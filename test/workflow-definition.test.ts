@@ -67,6 +67,13 @@ function tripPlannerFixture(): unknown {
 // ─── parseWorkflowDefinition ──────────────────────────────────────────────
 
 describe('parseWorkflowDefinition', () => {
+  it.each(['__proto__', 'constructor', 'prototype'])('rejects reserved node id %s', (id) => {
+    const raw = JSON.parse(
+      `{"workflowId":"wf-proto","version":3,"nodes":{"ok":{"type":"subagent","bot":"codex","prompt":"ok"},${JSON.stringify(id)}:{"type":"subagent","bot":"codex","prompt":"x"}}}`,
+    );
+    expect(() => parseWorkflowDefinition(raw)).toThrow(/reserved prototype key/);
+  });
+
   it('accepts the trip-planner fixture', () => {
     const def = parseWorkflowDefinition(tripPlannerFixture());
     expect(def.workflowId).toBe('trip-planner');

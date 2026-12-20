@@ -77,4 +77,30 @@ describe('mergeHydratedCards', () => {
     expect(noop.appliedIds).toEqual([]);
     expect(mergeHydratedCards(current, {}).appliedIds).toEqual([]);
   });
+
+  it('never attaches a hydrated card to a protected row even with a replace intent', () => {
+    const secretCard = { schema: '2.0' as const, elements: [{ tag: 'markdown', content: 'SECRET' }] };
+    const current = [message({
+      messageId: 'om_protected', content: 'masked', protectedRedacted: true,
+    })];
+    const result = mergeHydratedCards(
+      current,
+      { om_protected: { card: secretCard, content: 'SECRET' } },
+      undefined,
+      new Set(['om_protected']),
+    );
+    expect(result.appliedIds).toEqual([]);
+    expect(result.messages[0]?.card).toBeUndefined();
+    expect(result.messages[0]?.protectedRedacted).toBe(true);
+  });
+
+  it('never attaches a hydrated card to a recalled/deleted row', () => {
+    const current = [message({ messageId: 'om_deleted', deleted: true, content: '' })];
+    const result = mergeHydratedCards(
+      current,
+      { om_deleted: { card: goodCard, content: 'stale' } },
+    );
+    expect(result.appliedIds).toEqual([]);
+    expect(result.messages[0]?.card).toBeUndefined();
+  });
 });

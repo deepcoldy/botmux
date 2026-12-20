@@ -679,6 +679,7 @@ function KanbanCardBase(props: {
       onKeyDown={event => props.onCardKeyDown(row, event)}
       onMouseEnter={() => callbacks.onPreloadHistory?.(row)}
       onFocus={() => callbacks.onPreloadHistory?.(row)}
+      onPointerDown={() => callbacks.onPreloadHistory?.(row)}
       onDragStart={event => props.onDragStartCard(row, event)}
     >
       <div className="kanban-card-head">

@@ -19,6 +19,7 @@ vi.mock('../src/core/cost-calculator.js', () => ({
 import { config } from '../src/config.js';
 import { getSessionUsageWithContext } from '../src/core/cost-calculator.js';
 import { composeRowFromActive, composeRowFromClosed } from '../src/core/dashboard-rows.js';
+import { bumpSessionHistoryRevision } from '../src/dashboard/session-history-live-bridge.js';
 import {
   STATUSLINE_STALE_MS,
   __testOnly_resetStatuslineCache,
@@ -98,6 +99,12 @@ describe('Claude Code row context', () => {
   it('passes an unknown compaction count through as null', () => {
     vi.mocked(getSessionUsageWithContext).mockReturnValue(claudeRead(null));
     expect(composeRowFromActive(activeSession('claude-code')).contextUsage?.compactions).toBeNull();
+  });
+
+  it('projects a zero history baseline and advances it after an actual history mutation', () => {
+    expect(composeRowFromActive(activeSession('claude-code'), { includeTokenUsage: false }).historyRevision).toBe(0);
+    const revision = bumpSessionHistoryRevision('sess-1');
+    expect(composeRowFromActive(activeSession('claude-code'), { includeTokenUsage: false }).historyRevision).toBe(revision);
   });
 });
 

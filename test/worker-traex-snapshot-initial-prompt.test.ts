@@ -30,11 +30,13 @@ import {
 } from '../src/core/startup-commands.js';
 import { spawnHasStartupWork } from '../src/core/initial-native-rename.js';
 import { shouldSkipScratchResumeProbe } from '../src/services/atomcode-sessions.js';
+import { resumeFallbackNotice } from '../src/services/resume-fallback-notice.js';
 import { withCodexAppContext } from '../src/utils/codex-app-context.js';
 import { applyOncallBytedcliTraceBinEnv, applyOncallTraceDirEnv, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../src/utils/child-env.js';
 import type { CodexAppTurnInput } from '../src/types.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
+import { publishCliSessionIdToDaemon } from '../src/core/cli-session-id-publisher.js';
 
 const SKILL_CATALOG = '<botmux_skills mode="priority"><skill name="demo-skill">demo</skill></botmux_skills>';
 const STOP_AFTER_BUILD_ARGS = 'STOP_AFTER_BUILD_ARGS';
@@ -70,6 +72,20 @@ function buildInitHandlerHarness(overrides: Record<string, any> = {}) {
     lastSpawnArgvDurableInitialPrompt: false,
     lastSpawnArgvDurableInitialPromptSubmission: undefined,
     argvDurableInitialPromptCompletion: undefined,
+    deliveredPromptCatalog: undefined,
+    deliveredPromptCatalogDirty: false,
+    promptCatalogNativeIdentityEpoch: 0,
+    promptCatalogWriteIdentities: new WeakMap(),
+    inputDeliveryObservedCliSessionId: undefined,
+    nativeSessionForkPending: () => false,
+    deliveredWikiIndexFingerprint: undefined,
+    pluginSkillCatalogWriteSequence: 0,
+    deliveredPluginSkillCatalogWriteSequence: 0,
+    pluginSkillCatalogWriteSequences: new WeakMap(),
+    wikiIndexWriteSequence: 0,
+    deliveredWikiIndexWriteSequence: 0,
+    pendingItemWikiIndexFingerprints: new WeakMap(),
+    pendingItemWikiIndexWriteSequences: new WeakMap(),
     deliveredPluginSkillCatalogFingerprint: undefined,
     deferredPluginSkillCatalog: null,
     deferredPluginSkillCatalogDigest: undefined,
@@ -162,6 +178,11 @@ function buildInitHandlerHarness(overrides: Record<string, any> = {}) {
     ...overrides,
   };
 
+  scope.publishDeliveredPromptCatalog = loadWorkerFunction('publishDeliveredPromptCatalog', scope);
+  scope.noteDeliveredPromptCatalogDelivery = loadWorkerFunction('noteDeliveredPromptCatalogDelivery', scope);
+  scope.bindPromptCatalogWriteIdentity = loadWorkerFunction('bindPromptCatalogWriteIdentity', scope);
+  scope.notePluginSkillCatalogWrite = loadWorkerFunction('notePluginSkillCatalogWrite', scope);
+  scope.promoteDeliveredPluginSkillCatalog = loadWorkerFunction('promoteDeliveredPluginSkillCatalog', scope);
   const handleInit = loadWorkerMessageHandler('init', scope);
   return {
     scope,
@@ -181,6 +202,10 @@ async function runRealSpawnBody(opts: {
   promptCodexAppInput?: CodexAppTurnInput;
   turnId?: string;
   willReattachPersistent?: boolean;
+  resume?: boolean;
+  cliSessionId?: string;
+  resumeTargetExists?: boolean;
+  deliveredPromptCatalog?: { cliId: 'traex'; cliSessionId: string; skillCatalogFingerprint?: string };
   traceBytedcli?: 'ordinary' | 'trigger';
 }) {
   const createdOverrides: Array<string | undefined> = [];
@@ -192,6 +217,7 @@ async function runRealSpawnBody(opts: {
     id: 'traex',
     resolvedBin: override ?? '/opt/traex/current/traex',
     passesInitialPromptViaArgs: false,
+    checkResumeTargetExists: () => opts.resumeTargetExists ?? true,
     buildArgs: (ctx: { initialPrompt?: string; env?: NodeJS.ProcessEnv; shellSubprocessEnv?: Record<string, string> }) => {
       buildArgsCalls.push({ initialPrompt: ctx.initialPrompt, path: ctx.env?.PATH, shellSubprocessEnv: ctx.shellSubprocessEnv });
       throw new Error(STOP_AFTER_BUILD_ARGS);
@@ -210,7 +236,9 @@ async function runRealSpawnBody(opts: {
     prompt: opts.initialPrompt,
     ...(opts.cliPathOverride !== undefined ? { cliPathOverride: opts.cliPathOverride } : {}),
     ...(opts.promptCodexAppInput ? { promptCodexAppInput: opts.promptCodexAppInput } : {}),
-    resume: false,
+    resume: opts.resume ?? false,
+    ...(opts.cliSessionId ? { cliSessionId: opts.cliSessionId } : {}),
+    ...(opts.deliveredPromptCatalog ? { deliveredPromptCatalog: opts.deliveredPromptCatalog } : {}),
     larkAppId: 'app-traex',
     larkAppSecret: '',
     ...(opts.traceBytedcli ? {
@@ -371,6 +399,7 @@ async function runRealSpawnBody(opts: {
     inputDeliveryObservedSessionIdAtSpawn: () => undefined,
     applyTraexStartupLaunchMode: noop,
     preflightTraexAutoModelBeforeSpawn: async () => {},
+    resumeFallbackNotice,
     isTtadkWrapper: () => false,
     shouldPrepareInitialPromptArg: ({ hasPrompt }: { hasPrompt: boolean }) => hasPrompt,
     shouldDeferScheduledInitialPrompt,
@@ -402,15 +431,17 @@ async function runRealSpawnBody(opts: {
       return false;
     },
     withCodexAppContext,
-    prepareCliPluginGeneration: vi.fn((genOpts: { prompt: string }) => {
+    prepareCliPluginGeneration: vi.fn((genOpts: { prompt: string; replacesPriorGeneration?: boolean; previousSkillCatalogFingerprint?: string }) => {
       const hasPrompt = genOpts.prompt.trim().length > 0;
+      const unchanged = genOpts.replacesPriorGeneration === true
+        && genOpts.previousSkillCatalogFingerprint === 'fp-traex-1';
       return {
         pluginManifest: { pluginIds: ['demo-plugin'] },
-        prompt: hasPrompt ? `${genOpts.prompt}\n\n${SKILL_CATALOG}` : genOpts.prompt,
-        skillCatalog: SKILL_CATALOG,
+        prompt: hasPrompt && !unchanged ? `${genOpts.prompt}\n\n${SKILL_CATALOG}` : genOpts.prompt,
+        skillCatalog: unchanged ? undefined : SKILL_CATALOG,
         skillCatalogDigest: 'digest-1',
         skillCatalogFingerprint: 'fp-traex-1',
-        ...(hasPrompt ? {} : { deferredSkillCatalog: SKILL_CATALOG }),
+        ...(!hasPrompt && !unchanged ? { deferredSkillCatalog: SKILL_CATALOG } : {}),
         diagnostics: [],
       };
     }),
@@ -420,8 +451,15 @@ async function runRealSpawnBody(opts: {
   });
 
   h.scope.applySpawnOncallBytedcliTracePath = loadWorkerFunction('applySpawnOncallBytedcliTracePath', h.scope);
+  h.scope.preRefreshPluginPrompts = new WeakMap();
+  h.scope.deliveredPromptCatalog = undefined;
+  h.scope.deliveredPromptCatalogDirty = false;
   const sharedSpawnBody = loadWorkerFunction<(cfg: any, spawnOpts?: any) => Promise<any>>('spawnCliBody', h.scope);
   const sharedRefresh = loadWorkerFunction<(cfg: any, adapter: any, preserve?: boolean) => void>('refreshCliPluginGeneration', h.scope);
+  h.scope.refreshCliPluginGeneration = sharedRefresh;
+  h.scope.refreshCliPluginGenerationAfterFreshFallback = loadWorkerFunction(
+    'refreshCliPluginGenerationAfterFreshFallback', h.scope,
+  );
   h.scope.prepareCliPluginGenerationAndGateway = async (cfg: any, adapter: any, preserve?: boolean) => {
     sharedRefresh(cfg, adapter, preserve);
     return null;
@@ -606,6 +644,31 @@ ${SKILL_CATALOG}`);
     expect(result.buildArgsCalls).toMatchObject([{ initialPrompt: undefined }]);
   });
 
+  it('restores fresh catalog injection when a matching persisted fingerprint targets a missing resume transcript', async () => {
+    const result = await runRealSpawnBody({
+      initialPrompt: '[BOTMUX_CONTINUE]\n继续原任务',
+      resume: true,
+      cliSessionId: 'native-missing',
+      resumeTargetExists: false,
+      deliveredPromptCatalog: {
+        cliId: 'traex', cliSessionId: 'native-missing', skillCatalogFingerprint: 'fp-traex-1',
+      },
+    });
+
+    expect(result.scope.lastSpawnEffectiveResume).toBe(false);
+    expect(result.scope.prepareCliPluginGeneration).toHaveBeenCalledTimes(2);
+    expect(result.scope.prepareCliPluginGeneration).toHaveBeenLastCalledWith(expect.objectContaining({
+      prompt: '[BOTMUX_CONTINUE]\n继续原任务',
+      replacesPriorGeneration: false,
+      previousSkillCatalogFingerprint: undefined,
+    }));
+    expect(result.pendingMessages).toHaveLength(1);
+    expect(result.pendingMessages[0].content).toBe(`[BOTMUX_CONTINUE]\n继续原任务\n\n${SKILL_CATALOG}`);
+    expect(result.pendingMessages[0].skillCatalogFingerprint).toBe('fp-traex-1');
+    expect(result.initMsg.cliSessionId).toBeUndefined();
+    expect(result.scope.lastInitConfig.cliSessionId).toBeUndefined();
+  });
+
   it('keeps persistent reattach skipping plugin generation and preserving original opening prompt', async () => {
     const result = await runRealSpawnBody({
       initialPrompt: 'reattach waking turn',
@@ -621,6 +684,162 @@ ${SKILL_CATALOG}`);
 });
 
 describe('init handler downstream consistency and non-regression', () => {
+  function argvProofHarness(confirm: (baseline: number, content: string) => Promise<any>) {
+    const h = buildInitHandlerHarness({
+      cliAdapter: {
+        passesInitialPromptViaArgs: true,
+        durableInitialPromptViaArgs: true,
+        confirmInitialPromptArgSubmission: vi.fn(confirm),
+      },
+      codexBridgeFallbackActive: () => true,
+      lastSpawnDeferInitialPrompt: false,
+      lastSpawnQueuedInitialPrompt: undefined,
+      lastSpawnStructuredArgvPrompt: 'argv proof opening',
+      lastSpawnArgvDurableInitialPrompt: true,
+      lastSpawnArgvDurableInitialPromptSubmission: { baseline: 17, content: 'argv proof opening' },
+      workerSessionEventScope: undefined,
+      cliRestartInProgress: false,
+      t: (key: string) => key,
+      codexBridgeNotifyCliSessionId: vi.fn(),
+      spawnCli: vi.fn(async () => ({
+        effectiveInitialPrompt: 'argv proof opening',
+        effectivePromptCodexAppInput: undefined,
+        effectiveInitialSkillCatalogFingerprint: 'fp-argv-proven',
+        effectiveInitialWikiIndexFingerprint: 'wiki-argv-proven',
+      })),
+    });
+    h.scope.publishCliSessionIdToDaemon = publishCliSessionIdToDaemon;
+    h.scope.persistCliSessionId = loadWorkerFunction('persistCliSessionId', h.scope);
+    return h;
+  }
+
+  function argvProofMessage(): any {
+    return {
+      type: 'init', sessionId: 'sess-argv-proof', chatId: 'oc_chat', rootMessageId: 'om_argv_proof',
+      turnId: 'om_argv_proof', dispatchAttempt: 1, workingDir: '/tmp/repo', cliId: 'opencode', backendType: 'pty',
+      prompt: 'argv proof opening', resume: false, larkAppId: 'app-argv', larkAppSecret: '',
+    };
+  }
+
+  it('keeps argv spawn fingerprints process-local until exact native submission evidence exists', async () => {
+    const h = buildInitHandlerHarness({
+      cliAdapter: { passesInitialPromptViaArgs: true },
+      codexBridgeFallbackActive: () => true,
+      lastSpawnDeferInitialPrompt: false,
+      lastSpawnQueuedInitialPrompt: undefined,
+      lastSpawnStructuredArgvPrompt: 'resume with changed catalog',
+      spawnCli: vi.fn(async () => ({
+        effectiveInitialPrompt: 'resume with changed catalog',
+        effectivePromptCodexAppInput: undefined,
+        effectiveInitialSkillCatalogFingerprint: 'fp-argv-resume-changed',
+      })),
+    });
+    h.scope.deliveredPromptCatalog = undefined;
+    h.scope.deliveredPromptCatalogDirty = false;
+    h.scope.nativeSessionForkPending = () => false;
+    h.scope.publishDeliveredPromptCatalog = loadWorkerFunction('publishDeliveredPromptCatalog', h.scope);
+    h.scope.noteDeliveredPromptCatalogDelivery = loadWorkerFunction('noteDeliveredPromptCatalogDelivery', h.scope);
+    await h.handleInit({
+      type: 'init', sessionId: 'sess-grok-argv-resume', chatId: 'oc_chat', rootMessageId: 'om_argv_resume',
+      turnId: 'om_argv_resume', workingDir: '/tmp/repo', cliId: 'grok', backendType: 'pty',
+      prompt: 'resume with changed catalog', resume: true, cliSessionId: 'native-resume-known',
+      larkAppId: 'app-grok', larkAppSecret: '',
+    });
+    expect(h.sent.filter(message => message.type === 'delivered_prompt_catalog')).toEqual([]);
+    expect(h.scope.deliveredPluginSkillCatalogFingerprint).toBe('fp-argv-resume-changed');
+  });
+
+  it('publishes argv Skill and Wiki fingerprints only after an exact immediate native proof', async () => {
+    let resolveProof!: (value: { submitted: true; cliSessionId: string }) => void;
+    const proof = new Promise<{ submitted: true; cliSessionId: string }>(resolve => { resolveProof = resolve; });
+    let proofStarted!: () => void;
+    const started = new Promise<void>(resolve => { proofStarted = resolve; });
+    const h = argvProofHarness(() => { proofStarted(); return proof; });
+    const pending = h.handleInit(argvProofMessage());
+    await started;
+    expect(h.sent.filter(message => message.type === 'delivered_prompt_catalog')).toEqual([]);
+    expect(h.inflightWrites[0]).toMatchObject({ skillCatalogFingerprint: 'fp-argv-proven' });
+
+    resolveProof({ submitted: true, cliSessionId: 'native-argv-proven' });
+    await pending;
+    expect(h.sent.filter(message => message.type === 'delivered_prompt_catalog')).toEqual([{
+      type: 'delivered_prompt_catalog', cliId: 'opencode', cliSessionId: 'native-argv-proven',
+      skillCatalogFingerprint: 'fp-argv-proven', wikiIndexFingerprint: 'wiki-argv-proven',
+    }]);
+    expect(h.sent.filter(message => message.type === 'cli_session_id')).toEqual([
+      expect.objectContaining({ cliSessionId: 'native-argv-proven' }),
+    ]);
+  });
+
+  it('publishes an argv catalog only when a deferred receipt becomes authoritative', async () => {
+    const h = argvProofHarness(async () => ({ submitted: false, recheck: () => false }));
+    let confirmed: ((cliSessionId?: string) => void) | undefined;
+    h.scope.scheduleSubmitFailureNotify = vi.fn((...args: any[]) => {
+      confirmed = args[9];
+      return undefined;
+    });
+    await h.handleInit(argvProofMessage());
+    expect(h.sent.filter(message => message.type === 'delivered_prompt_catalog')).toEqual([]);
+    expect(confirmed).toBeDefined();
+
+    confirmed!('native-argv-deferred');
+    expect(h.sent.filter(message => message.type === 'delivered_prompt_catalog')).toEqual([
+      expect.objectContaining({
+        cliSessionId: 'native-argv-deferred', skillCatalogFingerprint: 'fp-argv-proven',
+        wikiIndexFingerprint: 'wiki-argv-proven',
+      }),
+    ]);
+  });
+
+  it('drops an argv proof that resolves after its CLI generation was replaced', async () => {
+    let resolveProof!: (value: { submitted: true; cliSessionId: string }) => void;
+    const proof = new Promise<{ submitted: true; cliSessionId: string }>(resolve => { resolveProof = resolve; });
+    let proofStarted!: () => void;
+    const started = new Promise<void>(resolve => { proofStarted = resolve; });
+    const h = argvProofHarness(() => { proofStarted(); return proof; });
+    const pending = h.handleInit(argvProofMessage());
+    await started;
+    h.scope.cliSpawnGeneration++;
+    resolveProof({ submitted: true, cliSessionId: 'native-argv-stale' });
+    await pending;
+    expect(h.sent.filter(message => message.type === 'delivered_prompt_catalog')).toEqual([]);
+    expect(h.sent.filter(message => message.type === 'cli_session_id')).toEqual([]);
+  });
+
+  it('fences an immediate argv proof across a native /clear before persisting any old identity', async () => {
+    let resolveProof!: (value: { submitted: true; cliSessionId: string }) => void;
+    const proof = new Promise<{ submitted: true; cliSessionId: string }>(resolve => { resolveProof = resolve; });
+    let proofStarted!: () => void;
+    const started = new Promise<void>(resolve => { proofStarted = resolve; });
+    const h = argvProofHarness(() => { proofStarted(); return proof; });
+    const pending = h.handleInit(argvProofMessage());
+    await started;
+    h.scope.persistCliSessionId('native-after-clear');
+    resolveProof({ submitted: true, cliSessionId: 'native-abandoned-by-clear' });
+    await pending;
+
+    expect(h.sent.filter(message => message.type === 'cli_session_id')
+      .map(message => message.cliSessionId)).toEqual(['native-after-clear']);
+    expect(h.sent.filter(message => message.type === 'delivered_prompt_catalog')).toEqual([]);
+  });
+
+  it('fences a deferred argv proof across a native /clear before persisting any old identity', async () => {
+    const h = argvProofHarness(async () => ({ submitted: false, recheck: () => false }));
+    let confirmed: ((cliSessionId?: string) => void) | undefined;
+    h.scope.scheduleSubmitFailureNotify = vi.fn((...args: any[]) => {
+      confirmed = args[9];
+      return undefined;
+    });
+    await h.handleInit(argvProofMessage());
+    expect(confirmed).toBeDefined();
+    h.scope.persistCliSessionId('native-after-clear');
+    confirmed!('native-abandoned-by-clear');
+
+    expect(h.sent.filter(message => message.type === 'cli_session_id')
+      .map(message => message.cliSessionId)).toEqual(['native-after-clear']);
+    expect(h.sent.filter(message => message.type === 'delivered_prompt_catalog')).toEqual([]);
+  });
+
   it('submits argv-baked adapter prompt once without double-queueing and threads enhanced prompt to bridge, structured input, and inflight replay', async () => {
     const rawPrompt = 'investigate prod alert';
     const enhancedPrompt = `${rawPrompt}\n\n${SKILL_CATALOG}`;
@@ -1029,7 +1248,7 @@ describe('previousSkillCatalogFingerprint / deliveredPluginSkillCatalogFingerpri
     // Case B: submit succeeds -> fingerprint recorded and auto-model runtime published with delivered fingerprint
     const okFingerprintsAtPublish: Array<string | undefined> = [];
     const okHarness = workerSubmitHarness();
-    okHarness.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true, cliSessionId: 'native-ok-1' }));
+    okHarness.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true, cliSessionId: 'native-ok-1', ownershipProven: true }));
     okHarness.scope.deliveredPluginSkillCatalogFingerprint = undefined;
     okHarness.scope.traexAutoModelRuntimeEligible = () => true;
     okHarness.scope.admitTraexAutoModelPendingInput = () => true;
@@ -1521,7 +1740,7 @@ describe('previousSkillCatalogFingerprint / deliveredPluginSkillCatalogFingerpri
     okHarness.scope.deferredPluginSkillCatalog = '<botmux_skills_refresh>v2</botmux_skills_refresh>';
     okHarness.scope.deferredPluginSkillCatalogDigest = 'digest-v2';
     okHarness.scope.deferredPluginSkillCatalogFingerprint = 'fp-v2';
-    okHarness.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true }));
+    okHarness.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true, ownershipProven: true }));
     okHarness.scope.pendingMessages.splice(0, okHarness.scope.pendingMessages.length, {
       content: `hello\n\n${SKILL_CATALOG}`,
       turnId: 'om_v1_then_v2',

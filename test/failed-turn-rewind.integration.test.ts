@@ -54,6 +54,12 @@ function startWorker(init: Partial<Extract<DaemonToWorker, { type: 'init' }>> = 
   const dataDir = join(root, 'data');
   mkdirSync(workDir, { recursive: true });
   mkdirSync(dataDir, { recursive: true });
+  // This harness asserts the visible `<botmux_skills_refresh>` catalog riding
+  // along with a cut-and-rewound turn. Claude auto/native now delivers via
+  // --plugin-dir only, so pin the preserved prompt channel for this invariant.
+  const globalConfigFile = join(root, '.botmux', 'config.json');
+  mkdirSync(join(root, '.botmux'), { recursive: true });
+  writeFileSync(globalConfigFile, JSON.stringify({ skills: { delivery: 'prompt' } }));
   const cliSessionId = 'deadbeef-1234-4678-9abc-def012345692';
   const projectDir = join(root, '.claude', 'projects', realpathSync(workDir).replace(/[^A-Za-z0-9-]/g, '-'));
   mkdirSync(projectDir, { recursive: true });
@@ -159,6 +165,7 @@ process.stdin.on('data', chunk => {
     cwd: resolve('.'),
     env: {
       ...process.env, HOME: root, SESSION_DATA_DIR: dataDir,
+      BOTMUX_GLOBAL_CONFIG_FILE: globalConfigFile,
       BOTMUX_SESSION_ID: sid, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test-only',
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -228,7 +235,9 @@ const refreshes = (texts: string[]) => texts.join('\n').match(REFRESH)?.length ?
 
 describe('a turn that failed without output is cut before the next input (real worker, fake Claude Code)', () => {
   it('keeps at most the latest failure, hands the CLI the failed input with each new one, and continues once the provider is back', async () => {
-    const w = startWorker();
+    // A policy forces manifest resolution so the global prompt-delivery pin
+    // below applies; the selector need not resolve to a materialized skill.
+    const w = startWorker({ skillPolicy: { include: ['skill:rewind-catalog-probe'] } });
 
     // The batch prompt meets the outage.
     const first = await send(w, 'board:app:hint-1', HINT, undefined);

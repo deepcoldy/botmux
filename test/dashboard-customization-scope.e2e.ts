@@ -54,6 +54,7 @@ type ApiResult = {status: number; headers: Record<string, string>; body: string}
 
 /** Hand one browser request to the real customization API, in process, as the host admin. */
 async function realApi(method: string, url: URL, body: string | undefined, csrf?: string): Promise<ApiResult> {
+  if (method === 'GET' && url.pathname === '/api/bots') return {status: 200, headers: {'content-type': 'application/json'}, body: '{"bots":[]}'};
   const out: ApiResult = {status: 0, headers: {}, body: ''};
   const res = {
     writeHead(status: number, headers?: Record<string, string>) { out.status = status; out.headers = headers ?? {}; return res; },
@@ -102,6 +103,7 @@ async function openPage(width: number, roster: {lark?: number; wecom?: number}, 
   page.setDefaultTimeout(8000);
   await page.goto(`${origin}/#/customization`);
   await page.locator('.cz-stage-tab').first().waitFor();
+  await page.locator('.cz-preview-total').waitFor({state: 'attached'});
   await page.mouse.move(0, 0);
   return {page, calls, errors};
 }
@@ -109,24 +111,79 @@ async function openPage(width: number, roster: {lark?: number; wecom?: number}, 
 /** Root DOM with the page's own <style> block dropped (it is static text). */
 const rootHtml = (page: Page) => page.evaluate(() => document.getElementById('root')!.innerHTML);
 
-async function capture(page: Page, name: string): Promise<void> {
+async function capture(page: Page, name: string, options: { fullPage?: boolean; scrollMainToTop?: boolean } = {}): Promise<void> {
   if (!CAPTURE_DIR) return;
   mkdirSync(CAPTURE_DIR, {recursive: true});
+  if (options.scrollMainToTop) await page.evaluate(() => document.querySelector('main')?.scrollTo({top: 0}));
   await page.waitForTimeout(350);
   writeFileSync(join(CAPTURE_DIR, `${name}.html`), await rootHtml(page));
-  await page.screenshot({path: join(CAPTURE_DIR, `${name}.png`), fullPage: true});
+  // Dashboard's real scroll container is main, not the document. Full-page is
+  // useful for legacy comparisons; PR workbench images use the actual viewport
+  // so a sticky preview cannot create thousands of pixels of artificial blank.
+  await page.screenshot({path: join(CAPTURE_DIR, `${name}.png`), fullPage: options.fullPage ?? true});
 }
 
 const scopeTab = (page: Page, label: '飞书' | '企业微信') => page.locator('.cz-scope-tabs [role=tab]', {hasText: label});
-const row = (page: Page, key: string) => page.locator('.cz-frag', {has: page.locator('.cz-frag-key', {hasText: key})});
+const row = (page: Page, key: string) => page.locator(`[data-fragment-key="${key}"]`);
+const mutationCalls = (calls: ApiCall[]) => calls.filter(call => call.method !== 'GET' && !call.path.startsWith('/api/customization/preview'));
+const previewCalls = (calls: ApiCall[], scope?: 'wecom') => calls.filter(call => call.path.startsWith('/api/customization/preview') && (scope ? urlScope(call.path) === scope : !urlScope(call.path)));
+const urlScope = (path: string) => new URL(`http://x${path}`).searchParams.get('scope') ?? undefined;
 const DEFENSE = 'ai.routing.hidden_context_defense'; // listed by both scopes
 const publishRoster = (page: Page, count: number) => page.evaluate(n => (window as unknown as {__publishRoster: (p: string, c: number) => void}).__publishRoster('wecom', n), count);
+async function confirmDiscardIfPresent(page: Page): Promise<void> {
+  const button = page.locator('.confirm-modal-dialog[open] .btn-danger');
+  if (await button.count()) await button.click();
+}
+async function revealRow(page: Page, key: string): Promise<void> {
+  if (await row(page, key).locator('.cz-frag-text').isVisible().catch(() => false)) return;
+  const drawer = page.locator('.cz-inactive-toggle');
+  if (await drawer.count()) await drawer.click();
+  const target = row(page, key);
+  await target.waitFor();
+  const jump = target.locator('button', {hasText: '切到此场景预览'});
+  if (await jump.count()) {
+    await jump.click();
+    await expect.poll(async () => {
+      try {
+        const current = row(page, key);
+        return await current.getAttribute('data-scenario-active') === 'true'
+          && await current.locator('.cz-frag-text').isVisible();
+      } catch {
+        return false;
+      }
+    }).toBe(true);
+  }
+}
+function contrastRatio(color: string, background: string): { ratio: number; alpha: number } {
+  const channels = (value: string) => (value.match(/[\d.]+/g) ?? []).map(Number);
+  const fg = channels(color);
+  const bg = channels(background);
+  const luminance = (rgb: number[]) => {
+    const [r, g, b] = rgb.slice(0, 3).map(value => {
+      const channel = value / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const light = luminance(fg);
+  const dark = luminance(bg);
+  return {ratio: (Math.max(light, dark) + 0.05) / (Math.min(light, dark) + 0.05), alpha: bg[3] ?? 1};
+}
+async function controlContrast(page: Page, selector: string): Promise<{ ratio: number; alpha: number }> {
+  const colors = await page.locator(selector).evaluate(element => {
+    const style = getComputedStyle(element);
+    return {color: style.color, background: style.backgroundColor};
+  });
+  return contrastRatio(colors.color, colors.background);
+}
 async function toWecom(page: Page): Promise<void> {
   await scopeTab(page, '企业微信').click();
+  await confirmDiscardIfPresent(page);
   await page.locator('.cz-scope-note').waitFor();
 }
 async function toFeishu(page: Page): Promise<void> {
   await scopeTab(page, '飞书').click();
+  await confirmDiscardIfPresent(page);
   await page.locator('.cz-stage-tab', {hasText: '内置 Skill'}).waitFor();
 }
 
@@ -172,6 +229,8 @@ describe('customization page with a WeCom connection', () => {
     for (const label of stages) {
       if (label.includes('内置 Skill')) continue;
       await page.locator('.cz-stage-tab', {hasText: label.replace(/\d+$/, '')}).first().click();
+      const drawer = page.locator('.cz-inactive-toggle');
+      if (await drawer.count()) await drawer.click();
       for (const key of await page.locator('.cz-frag-key').allTextContents()) keys.add(key);
     }
     return [...keys];
@@ -183,17 +242,18 @@ describe('customization page with a WeCom connection', () => {
       const tabs = page.locator('.cz-scope-tabs [role=tab]');
       expect(await tabs.allTextContents()).toEqual(['飞书', '企业微信']);
       expect(await page.locator('.cz-scope-tab-on').textContent()).toBe('飞书');
-      expect(calls.map(call => `${call.method} ${call.path}`)).toEqual(['GET /api/customization']);
+      expect(calls.filter(call => call.method === 'GET' && call.path === '/api/customization')).toHaveLength(1);
+      expect(previewCalls(calls)).toHaveLength(1);
       expect(await page.locator('.cz-stage-tab', {hasText: '内置 Skill'}).count()).toBe(1);
 
       await toWecom(page);
-      expect(calls.at(-1)).toEqual({method: 'GET', path: '/api/customization?scope=wecom'});
+      expect(calls.filter(call => call.method === 'GET' && call.path === '/api/customization?scope=wecom')).toHaveLength(1);
       expect(await page.locator('.cz-scope-note').textContent()).toContain('Bot 配置');
       expect(await page.locator('.cz-stage-tab', {hasText: '内置 Skill'}).count()).toBe(0);
       expect((await listedKeys(page)).sort()).toEqual((await wecomKeys()).sort());
 
       await toFeishu(page);
-      expect(calls.at(-1)).toEqual({method: 'GET', path: '/api/customization'});
+      expect(calls.filter(call => call.method === 'GET' && call.path === '/api/customization')).toHaveLength(2);
       expect(await page.locator('.cz-scope-note').count()).toBe(0);
       expect(errors).toEqual([]);
     } finally {
@@ -225,6 +285,7 @@ describe('customization page with a WeCom connection', () => {
       await toWecom(page);
       // Even with the EN locale open, a Chinese-only gateway line edits its zh text.
       await page.locator('.cz-tab', {hasText: 'EN'}).click();
+      await revealRow(page, 'wecom.task.channel_private');
       const line = row(page, 'wecom.task.channel_private');
       expect(await line.locator('.cz-chip', {hasText: '仅 ZH'}).count()).toBe(1);
       await line.locator('.cz-frag-text').click();
@@ -248,7 +309,7 @@ describe('customization page with a WeCom connection', () => {
     try {
       await toWecom(page);
       expect(await page.locator('a', {hasText: '导出 bundle'}).getAttribute('href')).toBe('/api/customization/export?scope=wecom');
-      const writes = () => calls.filter(call => call.method !== 'GET');
+      const writes = () => mutationCalls(calls);
 
       await page.locator('.cz-master-switch').click();
       await page.locator('.cz-dim-off').waitFor();
@@ -280,6 +341,8 @@ describe('customization page with a WeCom connection', () => {
         `POST /api/customization/reset-all?scope=wecom ${CSRF}`,
         `POST /api/customization/rollback?scope=wecom ${CSRF}`,
       ]);
+      expect(previewCalls(calls, 'wecom').length).toBeGreaterThan(0);
+      expect(previewCalls(calls, 'wecom').every(call => call.csrf === CSRF)).toBe(true);
       expect(stateOf('customizations')).toBeNull();
       expect(errors).toEqual([]);
     } finally {
@@ -299,7 +362,7 @@ describe('customization page with a WeCom connection', () => {
       await row(page, DEFENSE).locator('textarea').fill('TYPED_ON_FEISHU_TAB');
       await toWecom(page);
       expect(await row(page, DEFENSE).locator('textarea').count()).toBe(0);
-      expect(calls.filter(call => call.method !== 'GET')).toEqual([]);
+      expect(mutationCalls(calls)).toEqual([]);
     } finally {
       await page.close();
     }
@@ -332,7 +395,7 @@ describe('customization page with a WeCom connection', () => {
       await publishRoster(page, 0);
       await dialog.waitFor({state: 'detached'}).catch(() => {});
       expect(await page.locator('.confirm-modal-dialog[open]').count()).toBe(0);
-      expect(calls.filter(call => call.method !== 'GET')).toEqual([]);
+      expect(mutationCalls(calls)).toEqual([]);
     } finally {
       await page.close();
     }
@@ -369,6 +432,7 @@ describe('customization page with a WeCom connection', () => {
       await toFeishu(page);
       slowWecomReads = true;
       await toWecom(page); // the cached WeCom set shows at once; its reload is in flight
+      await revealRow(page, 'wecom.task.channel_private');
       const line = row(page, 'wecom.task.channel_private');
       await line.locator('.cz-frag-text').click();
       await line.locator('textarea').fill('SAVED_DURING_RELOAD');
@@ -421,6 +485,7 @@ describe('customization page with a WeCom connection', () => {
     });
     try {
       await toWecom(page);
+      await revealRow(page, 'wecom.task.channel_private');
       const line = row(page, 'wecom.task.channel_private');
       await line.locator('.cz-frag-text').click();
       await line.locator('textarea').fill('IN_FLIGHT_SAVE');
@@ -430,7 +495,122 @@ describe('customization page with a WeCom connection', () => {
       expect(await page.locator('.cz-frag-key', {hasText: 'wecom.task'}).count()).toBe(0);
       expect(await page.locator('.cz-chip-mod').count()).toBe(0);
       await toWecom(page);
+      await revealRow(page, 'wecom.task.channel_private');
       await expect.poll(() => row(page, 'wecom.task.channel_private').locator('.cz-chip-mod').count()).toBe(1);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+describe('customization scenario workbench in a real browser', () => {
+  beforeEach(() => {
+    rmSync(join(dataDir(), 'customizations'), {recursive: true, force: true});
+    invalidateCustomizationCache();
+  });
+
+  it('uses real three-channel output, switches transcript and previews an unsaved draft without a store write', async () => {
+    const {page, errors} = await openPage(1440, {lark: 1, wecom: 0});
+    try {
+      await page.locator('[data-channel-kind=system-prompt]').waitFor();
+      expect(await page.locator('[data-channel-kind=hook-additional-context]').count()).toBe(1);
+      expect(await page.locator('[data-channel-kind=pty-inline]').count()).toBe(1);
+      expect(await row(page, 'ai.routing.intro').getAttribute('data-scenario-active')).toBe('true');
+      expect(await row(page, 'ai.routing.intro_transcript').count()).toBe(0);
+      await capture(page, 'workbench-claude-send-light-1440', {fullPage: false, scrollMainToTop: true});
+
+      await page.locator('.cz-inactive-toggle').click();
+      await row(page, 'ai.routing.intro_transcript').locator('button', {hasText: '切到此场景预览'}).click();
+      await row(page, 'ai.routing.intro_transcript').waitFor();
+      await expect.poll(() => row(page, 'ai.routing.intro_transcript').getAttribute('data-scenario-active')).toBe('true');
+      await row(page, 'ai.routing.intro_transcript').locator('.cz-frag-text').click();
+      await row(page, 'ai.routing.intro_transcript').locator('textarea').fill('E2E_UNSAVED_TRANSCRIPT_DRAFT');
+      await page.locator('.cz-channel-text', {hasText: 'E2E_UNSAVED_TRANSCRIPT_DRAFT'}).waitFor();
+      await page.locator('.cz-draft-badge', {hasText: '含未保存草稿预览'}).waitFor();
+      expect(stateOf('customizations')).toBeNull();
+      await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+      await capture(page, 'workbench-claude-transcript-draft-dark-1440', {fullPage: false});
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('keeps the narrow-screen preview tab free of horizontal overflow', async () => {
+    const {page, errors} = await openPage(375, {lark: 1, wecom: 0});
+    try {
+      expect(await page.locator('.cz-preview').isVisible()).toBe(false);
+      await page.locator('.cz-mobile-workbench-tabs [role=tab]', {hasText: '最终效果'}).click();
+      expect(await page.locator('.cz-preview').isVisible()).toBe(true);
+      await page.locator('[data-channel-kind=system-prompt]').waitFor();
+      await capture(page, 'workbench-preview-light-375', {fullPage: false});
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      expect(overflow).toBeLessThanOrEqual(1);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('keeps selected tabs and primary actions readable in both themes and renders the active follow-up fragment', async () => {
+    const {page, errors} = await openPage(1440, {lark: 1, wecom: 0});
+    try {
+      await row(page, 'ai.routing.intro').locator('.cz-frag-text').click();
+      for (const theme of ['light', 'dark']) {
+        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+        for (const selector of ['.cz-stage-tab-on', '.cz-edit-actions .cz-btn-primary']) {
+          const contrast = await controlContrast(page, selector);
+          expect(contrast.alpha, `${theme}:${selector}`).toBeGreaterThan(0.95);
+          expect(contrast.ratio, `${theme}:${selector}`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+      await page.locator('.cz-stage-tab', {hasText: '每条新消息'}).click();
+      const reminder = page.locator('[data-fragment-key="ai.followup.reminder_hook"]');
+      await reminder.waitFor();
+      await expect.poll(() => reminder.getAttribute('data-scenario-active')).toBe('true');
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('keeps the sticky preview usable at the real main scroll container bottom without document whitespace', async () => {
+    const {page, errors} = await openPage(1440, {lark: 1, wecom: 0});
+    try {
+      const initial = await page.evaluate(() => {
+        const main = document.querySelector('main')!;
+        const preview = document.querySelector('.cz-preview')!;
+        return {
+          viewport: innerHeight, documentHeight: document.documentElement.scrollHeight,
+          mainClient: main.clientHeight, mainScroll: main.scrollHeight,
+          previewClient: preview.clientHeight, previewScroll: preview.scrollHeight,
+          position: getComputedStyle(preview).position,
+        };
+      });
+      expect(initial.mainClient).toBe(initial.viewport);
+      expect(initial.documentHeight).toBe(initial.viewport);
+      expect(initial.mainScroll).toBeGreaterThan(initial.mainClient);
+      expect(initial.position).toBe('sticky');
+      expect(initial.previewScroll).toBeGreaterThan(initial.previewClient);
+
+      await page.evaluate(() => {
+        const main = document.querySelector('main')!;
+        main.scrollTop = main.scrollHeight;
+      });
+      await page.waitForTimeout(100);
+      const rect = await page.locator('.cz-preview').evaluate(element => {
+        const box = element.getBoundingClientRect();
+        return {top: box.top, bottom: box.bottom, viewport: innerHeight};
+      });
+      expect(rect.top).toBeGreaterThanOrEqual(0);
+      expect(rect.bottom).toBeLessThanOrEqual(rect.viewport + 1);
+      const previewScrollTop = await page.locator('.cz-preview').evaluate(element => {
+        element.scrollTop = element.scrollHeight;
+        return element.scrollTop;
+      });
+      expect(previewScrollTop).toBeGreaterThan(0);
+      await capture(page, 'workbench-scrolled-light-1440', {fullPage: false});
+      expect(errors).toEqual([]);
     } finally {
       await page.close();
     }

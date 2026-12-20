@@ -229,9 +229,13 @@ export type WorkflowNode = z.infer<typeof WorkflowNodeSchema>;
  * imported workflow cannot escape the run directory.
  */
 export const NODE_ID_PATTERN = /^[A-Za-z0-9_.-]+$/;
+const RESERVED_NODE_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 const NodeIdSchema = z.string().regex(
   NODE_ID_PATTERN,
   'nodeId must match [A-Za-z0-9_.-]+ (no path separators or whitespace)',
+).refine(
+  id => !RESERVED_NODE_IDS.has(id),
+  'nodeId must not be a reserved prototype key (__proto__, constructor, prototype)',
 );
 
 export const WorkflowDefinitionSchema = z.object({

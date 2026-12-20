@@ -823,6 +823,7 @@ import type {
   CodexAppTurnInput,
   CotEntry,
   DaemonToWorker,
+  DeliveredPromptCatalog,
   WorkerToDaemon,
   DisplayMode,
   FailedTurnRewindDirective,
@@ -2615,6 +2616,9 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       const firstTurnPendingFingerprint = pendingInitialSkillCatalogFingerprint;
       const firstTurnWikiIndex = cfg.cliId === 'traex' ? cfg.deferredWikiIndex : undefined;
       const firstTurnPendingWikiFingerprint = cfg.pendingWikiIndexFingerprint;
+      let firstTurnPromptCatalogDelivered = false;
+      let firstTurnSkillCatalogDelivered = false;
+      let firstTurnWikiIndexDelivered = false;
       const initialTraexContext = cfg.cliId === 'traex'
         ? prepareFreshTraexFirstTurn(cfg.prompt, threadId, cfg.traexNativeContextReceipt, firstTurnWikiIndex)
         : undefined;
@@ -2659,6 +2663,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         // The frame left with the catalog inside it; never attach it again.
         if (deferredPluginSkillCatalogFingerprint !== undefined) {
           deliveredPluginSkillCatalogFingerprint = deferredPluginSkillCatalogFingerprint;
+          firstTurnPromptCatalogDelivered = true;
+          firstTurnSkillCatalogDelivered = true;
         }
         deferredPluginSkillCatalog = null;
         deferredPluginSkillCatalogDigest = undefined;
@@ -2667,10 +2673,14 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         && pendingInitialSkillCatalogFingerprint === firstTurnPendingFingerprint) {
         deliveredPluginSkillCatalogFingerprint = firstTurnPendingFingerprint;
         pendingInitialSkillCatalogFingerprint = undefined;
+        firstTurnPromptCatalogDelivered = true;
+        firstTurnSkillCatalogDelivered = true;
       }
       if (firstTurnWikiIndex && deferredWikiIndex === firstTurnWikiIndex) {
         if (deferredWikiIndexFingerprint !== undefined) {
           deliveredWikiIndexFingerprint = deferredWikiIndexFingerprint;
+          firstTurnPromptCatalogDelivered = true;
+          firstTurnWikiIndexDelivered = true;
         }
         deferredWikiIndex = null;
         deferredWikiIndexFingerprint = undefined;
@@ -2679,7 +2689,18 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         && pendingInitialWikiIndexFingerprint === firstTurnPendingWikiFingerprint) {
         deliveredWikiIndexFingerprint = firstTurnPendingWikiFingerprint;
         pendingInitialWikiIndexFingerprint = undefined;
+        firstTurnPromptCatalogDelivered = true;
+        firstTurnWikiIndexDelivered = true;
         delete cfg.pendingWikiIndexFingerprint;
+      }
+      // Durable delivery needs an accepted turn (or equivalent positive native
+      // proof). Ambiguous means dispatched without ACK/rollout evidence: retain
+      // the in-memory anti-replay state above, but never persist that fingerprint.
+      if (first.outcome === 'accepted' && firstTurnPromptCatalogDelivered && typeof noteDeliveredPromptCatalogDelivery === 'function') {
+        noteDeliveredPromptCatalogDelivery(
+          { cliId: cfg.cliId, cliSessionId: threadId },
+          { skill: firstTurnSkillCatalogDelivered, wiki: firstTurnWikiIndexDelivered },
+        );
       }
       if (first.outcome === 'accepted') {
         // Acknowledged (or rollout-evidenced) first turn on the fresh thread.
@@ -3721,7 +3742,87 @@ let pluginSkillCatalogWriteSequence = 0;
 let deliveredPluginSkillCatalogWriteSequence = 0;
 const pluginSkillCatalogWriteSequences = new WeakMap<object, number>();
 
+/** Native identity is part of delivery authority. A callback that crosses a
+ * /clear/fork/fresh-fallback boundary belongs to the old epoch, even when the
+ * CLI process/backend generation itself is still current. */
+interface PromptCatalogWriteIdentity {
+  epoch: number;
+  cliId?: string;
+  cliSessionId?: string;
+}
+let promptCatalogNativeIdentityEpoch = 0;
+const promptCatalogWriteIdentities = new WeakMap<object, PromptCatalogWriteIdentity>();
+const preRefreshPluginPrompts = new WeakMap<Extract<DaemonToWorker, { type: 'init' }>, {
+  prompt: string;
+  promptCodexAppInput?: CodexAppTurnInput;
+}>();
+
+/** Generic durable delivery ledger. Unlike the legacy in-memory fingerprints,
+ * every value here is explicitly bound to one native conversation. */
+let deliveredPromptCatalog: DeliveredPromptCatalog | undefined;
+let deliveredPromptCatalogDirty = false;
+
+function publishDeliveredPromptCatalog(): void {
+  const catalog = deliveredPromptCatalog;
+  if (!deliveredPromptCatalogDirty || !catalog) return;
+  const cfg = lastInitConfig;
+  if (cfg?.cliId !== catalog.cliId || cfg.cliSessionId !== catalog.cliSessionId) return;
+  if (typeof nativeSessionForkPending === 'function' && nativeSessionForkPending()) return;
+  send({
+    type: 'delivered_prompt_catalog',
+    cliId: catalog.cliId,
+    cliSessionId: catalog.cliSessionId,
+    ...(catalog.skillCatalogFingerprint
+      ? { skillCatalogFingerprint: catalog.skillCatalogFingerprint } : {}),
+    ...(catalog.wikiIndexFingerprint ? { wikiIndexFingerprint: catalog.wikiIndexFingerprint } : {}),
+  });
+  deliveredPromptCatalogDirty = false;
+}
+
+function noteDeliveredPromptCatalogDelivery(
+  identity: { cliId?: string; cliSessionId?: string } | undefined,
+  fields: { skill: boolean; wiki: boolean },
+): void {
+  if (!identity?.cliId || !identity.cliSessionId) return;
+  const previous = deliveredPromptCatalog?.cliId === identity.cliId
+    && deliveredPromptCatalog.cliSessionId === identity.cliSessionId
+    ? deliveredPromptCatalog : undefined;
+  const next: DeliveredPromptCatalog = {
+    cliId: identity.cliId as CliId,
+    cliSessionId: identity.cliSessionId,
+    ...(previous?.skillCatalogFingerprint
+      ? { skillCatalogFingerprint: previous.skillCatalogFingerprint } : {}),
+    ...(previous?.wikiIndexFingerprint
+      ? { wikiIndexFingerprint: previous.wikiIndexFingerprint } : {}),
+  };
+  if (fields.skill) next.skillCatalogFingerprint = deliveredPluginSkillCatalogFingerprint;
+  if (fields.wiki) next.wikiIndexFingerprint = deliveredWikiIndexFingerprint;
+  if (!next.skillCatalogFingerprint && !next.wikiIndexFingerprint) return;
+  deliveredPromptCatalog = next;
+  deliveredPromptCatalogDirty = true;
+  publishDeliveredPromptCatalog();
+}
+
+/** Rebind only on an adapter result/proof for this exact write. Merely learning
+ * a first native id later must never adopt an older, unbound confirmation. */
+function bindPromptCatalogWriteIdentity(item: object, cliSessionId: string): void {
+  if (typeof promptCatalogWriteIdentities === 'undefined' || !promptCatalogWriteIdentities.has(item)) return;
+  promptCatalogWriteIdentities.set(item, {
+    epoch: promptCatalogNativeIdentityEpoch,
+    cliId: lastInitConfig?.cliId,
+    cliSessionId,
+  });
+}
+
 function notePluginSkillCatalogWrite(item: PendingCliInput): void {
+  if (typeof promptCatalogWriteIdentities !== 'undefined'
+    && (item.skillCatalogFingerprint || pendingItemWikiIndexFingerprints?.has(item))) {
+    promptCatalogWriteIdentities.set(item, {
+      epoch: promptCatalogNativeIdentityEpoch,
+      cliId: lastInitConfig?.cliId,
+      cliSessionId: lastInitConfig?.cliSessionId ?? inputDeliveryObservedCliSessionId,
+    });
+  }
   if (item.skillCatalogFingerprint) {
     pluginSkillCatalogWriteSequences.set(item, ++pluginSkillCatalogWriteSequence);
   }
@@ -3739,6 +3840,11 @@ function promoteDeliveredPluginSkillCatalog(
   isCurrent: () => boolean,
 ): void {
   if (!isCurrent()) return;
+  const catalogIdentity = typeof promptCatalogWriteIdentities !== 'undefined'
+    ? promptCatalogWriteIdentities.get(item) : undefined;
+  if (typeof promptCatalogWriteIdentities !== 'undefined'
+    && (!catalogIdentity || catalogIdentity.epoch !== promptCatalogNativeIdentityEpoch
+      || catalogIdentity.cliId !== lastInitConfig?.cliId)) return;
   let promoted = false;
   const wikiFingerprint = pendingItemWikiIndexFingerprints?.get(item);
   if (wikiFingerprint) {
@@ -3767,6 +3873,12 @@ function promoteDeliveredPluginSkillCatalog(
         promoted = true;
       }
     }
+  }
+  if (promoted && typeof noteDeliveredPromptCatalogDelivery === 'function') {
+    noteDeliveredPromptCatalogDelivery(catalogIdentity, {
+      skill: !!fingerprint,
+      wiki: !!wikiFingerprint,
+    });
   }
   if (promoted
     && typeof traexAutoModelRuntimeEligible === 'function'
@@ -4233,6 +4345,12 @@ function refreshCliPluginGeneration(
    *  instead of the cfg-env-resolved host dir. */
   isolatedDataHome?: string,
 ): void {
+  if (typeof preRefreshPluginPrompts !== 'undefined') {
+    preRefreshPluginPrompts.set(cfg, {
+      prompt: cfg.prompt,
+      promptCodexAppInput: cfg.promptCodexAppInput,
+    });
+  }
   if (cfg.substituteReadOnly) {
     const reason = substituteReadOnlySupportReason(cfg);
     if (reason || cfg.adoptMode || cfg.existingAppServerEndpoint || cfg.codexRpcInput) {
@@ -4249,6 +4367,25 @@ function refreshCliPluginGeneration(
   const sameAutoSession = cfg.cliId === 'traex' && cfg.resume === true
     && !!cfg.cliSessionId && cfg.cliSessionId === lastInitConfig?.cliSessionId
     && traexAutoModelRuntimeEligible();
+  const persistedResumeCatalog = cfg.resume === true && !!cfg.cliSessionId
+    && cfg.deliveredPromptCatalog?.cliId === cfg.cliId
+    && cfg.deliveredPromptCatalog.cliSessionId === cfg.cliSessionId
+    ? cfg.deliveredPromptCatalog : undefined;
+  if (persistedResumeCatalog
+    && (deliveredPromptCatalog?.cliId !== persistedResumeCatalog.cliId
+      || deliveredPromptCatalog.cliSessionId !== persistedResumeCatalog.cliSessionId)) {
+    deliveredPromptCatalog = { ...persistedResumeCatalog };
+  }
+  const preserveWorkerCatalog = preserveUnchangedCatalog || sameAutoSession;
+  // A live worker may have confirmed a newer catalog than its original init.
+  // Otherwise only an exact persisted CLI + native-session match may suppress
+  // a cold --resume refresh; missing or stale identity always re-injects.
+  const previousSkillCatalogFingerprint = preserveWorkerCatalog
+    ? deliveredPluginSkillCatalogFingerprint ?? persistedResumeCatalog?.skillCatalogFingerprint
+    : persistedResumeCatalog?.skillCatalogFingerprint;
+  const previousWikiIndexFingerprint = preserveWorkerCatalog
+    ? deliveredWikiIndexFingerprint ?? persistedResumeCatalog?.wikiIndexFingerprint
+    : persistedResumeCatalog?.wikiIndexFingerprint;
 
   const effectiveSkillsDir = isolatedDataHome
     ? join(isolatedDataHome, 'skills')
@@ -4302,10 +4439,8 @@ function refreshCliPluginGeneration(
       && codexRpcEligible(cfg, { sandboxForced: sandboxEnabled() }),
     deferCatalogToContextManager: cfg.cliId === 'traex'
       && codexRpcEligible(cfg, { sandboxForced: sandboxEnabled() }),
-    previousSkillCatalogFingerprint: preserveUnchangedCatalog || sameAutoSession
-      ? deliveredPluginSkillCatalogFingerprint : undefined,
-    previousWikiIndexFingerprint: preserveUnchangedCatalog || sameAutoSession
-      ? deliveredWikiIndexFingerprint : undefined,
+    previousSkillCatalogFingerprint,
+    previousWikiIndexFingerprint,
     wikiExtraDenyRoots: cfg.wikiEffectiveDenyRoots,
     locale: cfg.locale,
   });
@@ -4342,10 +4477,12 @@ function refreshCliPluginGeneration(
     );
   }
   cfg.skillPluginDir = generation.skillPluginDir;
+  cfg.skillSystemPrompt = generation.skillSystemPrompt;
   cfg.skillReadonlyRoots = generation.skillReadonlyRoots;
   cfg.wikiReadonlyRoots = generation.wikiReadonlyRoots;
   cfg.wikiRoot = generation.wikiRoot;
   cfg.wikiIndexPath = generation.wikiIndexPath;
+  cfg.wikiSystemPrompt = generation.wikiSystemPrompt;
   cfg.deferredWikiIndex = generation.deferredWikiIndex;
   deferredPluginSkillCatalog = generation.deferredSkillCatalog ?? null;
   deferredPluginSkillCatalogDigest = generation.skillCatalogDigest;
@@ -4375,6 +4512,41 @@ function refreshCliPluginGeneration(
     deliveredWikiIndexFingerprint = generation.wikiIndexFingerprint;
   }
   log(`Plugin generation refreshed: ${generation.pluginManifest.pluginIds.join(', ') || '(none)'}`);
+}
+
+/** Resume suppression is invalid once the adapter proves that no transcript can
+ * be resumed. Rebuild from the pristine input captured before the first
+ * generation; reusing the already-rendered cfg.prompt could duplicate a changed
+ * Wiki/catalog block. The outer launch keeps its existing effectiveResume flag. */
+function refreshCliPluginGenerationAfterFreshFallback(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>,
+  adapter: CliAdapter,
+  isolatedDataHome?: string,
+): void {
+  // The old native target is abandoned for this launch. Do not let a fresh
+  // opening write inherit that identity merely because the daemon has not yet
+  // observed the replacement id. Its next exact native result may rebind the
+  // write; until then a durable report stays unbound and fails safe to re-inject.
+  promptCatalogNativeIdentityEpoch++;
+  cfg.cliSessionId = undefined;
+  if (lastInitConfig?.sessionId === cfg.sessionId) lastInitConfig.cliSessionId = undefined;
+  deliveredPromptCatalog = undefined;
+  deliveredPromptCatalogDirty = false;
+  deliveredPluginSkillCatalogFingerprint = undefined;
+  deliveredWikiIndexFingerprint = undefined;
+  const pristine = typeof preRefreshPluginPrompts !== 'undefined'
+    ? preRefreshPluginPrompts.get(cfg) : undefined;
+  if (pristine) {
+    cfg.prompt = pristine.prompt;
+    cfg.promptCodexAppInput = pristine.promptCodexAppInput;
+  }
+  const requestedResume = cfg.resume;
+  cfg.resume = false;
+  try {
+    refreshCliPluginGeneration(cfg, adapter, false, isolatedDataHome);
+  } finally {
+    cfg.resume = requestedResume;
+  }
 }
 
 function pluginCardActionCapabilitiesEnv(
@@ -40730,7 +40902,21 @@ function persistCliSessionId(cliSessionId: string, owner = {
   if (nativeSessionForkPending()) return;
   if (lastInitConfig?.cliId === 'antigravity') cliSessionId = cliSessionId.toLowerCase();
   const previousCliSessionId = inputDeliveryObservedCliSessionId;
+  const previousPromptCatalogCliSessionId = lastInitConfig?.cliSessionId ?? previousCliSessionId;
+  if (previousPromptCatalogCliSessionId !== cliSessionId) promptCatalogNativeIdentityEpoch++;
   inputDeliveryObservedCliSessionId = cliSessionId;
+  if (previousPromptCatalogCliSessionId && previousPromptCatalogCliSessionId !== cliSessionId) {
+    // Old-epoch confirmations can no longer mutate this conversation. Preserve
+    // only a ledger explicitly written for the new id by an exact RPC result.
+    deliveredPluginSkillCatalogFingerprint = undefined;
+    deliveredWikiIndexFingerprint = undefined;
+    if (deliveredPromptCatalog
+      && (deliveredPromptCatalog.cliId !== lastInitConfig?.cliId
+        || deliveredPromptCatalog.cliSessionId !== cliSessionId)) {
+      deliveredPromptCatalog = undefined;
+      deliveredPromptCatalogDirty = false;
+    }
+  }
   if (lastInitConfig?.cliId === 'antigravity' && previousCliSessionId && previousCliSessionId !== cliSessionId) {
     antigravityFooterBackgroundTasks = 0;
     antigravityRawFooterTasks = 0;
@@ -40761,7 +40947,12 @@ function persistCliSessionId(cliSessionId: string, owner = {
     dispatchAttempt: owner.dispatchAttempt,
     send,
   });
-  if (published) log(`Published CLI session id for daemon persistence: ${cliSessionId}`);
+  if (published) {
+    log(`Published CLI session id for daemon persistence: ${cliSessionId}`);
+    // A catalog confirmed before the first native id was observed stays dirty;
+    // publish it only after the daemon receives that exact id on this channel.
+    if (typeof publishDeliveredPromptCatalog === 'function') publishDeliveredPromptCatalog();
+  }
   if (lastInitConfig?.cliId === 'antigravity') {
     ensureAntigravityCotReader(cliSessionId);
   }
@@ -41441,7 +41632,12 @@ function scheduleSubmitFailureNotify(
         // catalog ledger. Accept positive ownership or the already-observed id.
         const receiptOwnsCurrentSession = settlement.ownershipProven === true
           || (!!cliSessionId && cliSessionId === observedCliSessionIdBeforeReceipt);
-        if (receiptOwnsCurrentSession) confirmDeferredSkillCatalogDelivery();
+        if (receiptOwnsCurrentSession) {
+          if (turnIdentity && cliSessionId && typeof bindPromptCatalogWriteIdentity === 'function') {
+            bindPromptCatalogWriteIdentity(turnIdentity, cliSessionId);
+          }
+          confirmDeferredSkillCatalogDelivery();
+        }
         // A late exact history match is the same owned-log evidence as an
         // immediate one; other CLIs' rechecks stay on the terminal fallback.
         const deferredProofKind = settlement.ownershipProven === true || settlement.proveConsumed
@@ -42194,6 +42390,11 @@ function observeQueuedActivationReceipt(
             // this same authoritative proof, not the previous init snapshot.
             // Bare adapter-recheck success remains warning evidence only: its
             // shared-history match may belong to a sibling pane.
+            // Rebind only because this exact authoritative proof names the id;
+            // an unrelated later identity observation never grants this binding.
+            if (cliSessionId && typeof bindPromptCatalogWriteIdentity === 'function') {
+              bindPromptCatalogWriteIdentity(item, cliSessionId);
+            }
             promoteDeliveredPluginSkillCatalog(item, receiptIsCurrent);
           }
           opts?.onSettledExtra?.(proof);
@@ -45475,6 +45676,7 @@ async function flushPending(): Promise<void> {
       // (Claude's pid file, Codex's history). Done independently of submit
       // outcome — the rotation is real even when the current Enter didn't
       // land, and we want next-resume to use the right id.
+      const observedCliSessionIdBeforeReceipt = inputDeliveryObservedCliSessionId;
       if (result?.cliSessionId) {
         if (lastInitConfig?.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput) {
           const preserveLiveTurn = shouldPreserveAntigravitySubmittedTurn(bridgeTurnId);
@@ -45491,7 +45693,15 @@ async function flushPending(): Promise<void> {
           turnId: item.turnId, bridgeTurnId, dispatchAttempt: item.dispatchAttempt,
         });
       }
-      if ((item.skillCatalogFingerprint || pendingItemWikiIndexFingerprints?.has(item)) && result?.submitted !== false) {
+      const unownedSharedHistory = writeAdapter?.sharedHistorySubmitEvidence === true
+        && !writeRpcEngine && result?.submitted === true
+        && result.ownershipProven !== true
+        && (!result.cliSessionId || result.cliSessionId !== observedCliSessionIdBeforeReceipt);
+      if ((item.skillCatalogFingerprint || pendingItemWikiIndexFingerprints?.has(item))
+        && result?.submitted !== false && !unownedSharedHistory) {
+        if (result?.cliSessionId && typeof bindPromptCatalogWriteIdentity === 'function') {
+          bindPromptCatalogWriteIdentity(item, result.cliSessionId);
+        }
         promoteDeliveredPluginSkillCatalog(item, writeContinuationIsCurrent);
       }
       // Exact owned history match: the model's own log holds this input.
@@ -51364,6 +51574,12 @@ async function spawnCliBody(
     effectiveResume = false;
     effectiveCliSessionId = undefined;
     effectiveAdapterSessionId = cfg.sessionId;
+    refreshCliPluginGenerationAfterFreshFallback(cfg, cliAdapter, isolatedAtomcodeHome);
+    // The first generation may have suppressed an unchanged catalog. Fallback
+    // rebuilt it from pristine input, so publish the NEW pending fingerprints to
+    // the init queue instead of returning the stale pre-fallback snapshots.
+    lastSpawnInitialSkillCatalogFingerprint = pendingInitialSkillCatalogFingerprint;
+    lastSpawnInitialWikiIndexFingerprint = pendingInitialWikiIndexFingerprint;
     if (cfg.forkSession) {
       cfg.forkSession = false;
       if (lastInitConfig && lastInitConfig.sessionId === cfg.sessionId) {
@@ -52187,6 +52403,8 @@ async function spawnCliBody(
     bypassHookTrust: config.bypassCodexHookTrust,
     hideRateLimitModelNudge: config.hideCodexRateLimitModelNudge,
     skillPluginDir: cfg.skillPluginDir,
+    skillSystemPrompt: cfg.skillSystemPrompt,
+    wikiSystemPrompt: cfg.wikiSystemPrompt,
     sandboxSessionDir,
     // Per-bot CODEX_HOME can be enabled without the OS sandbox. Only the latter
     // needs Codex's read-isolation shell-env behavior.
@@ -65581,6 +65799,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // tmux panes gone seconds after a cold start), the restart re-delivers
           // it instead of coming up empty, and the turn's end retires it. RPC
           // engines own an accepted turn themselves (same exclusion as flushPending).
+          let argvInput: PendingCliInput | undefined;
           if (!codexRpcEngine && cliAdapter?.passesInitialPromptViaArgs === true) {
             if (effectiveInitialSkillCatalogFingerprint) {
               deliveredPluginSkillCatalogFingerprint = effectiveInitialSkillCatalogFingerprint;
@@ -65588,8 +65807,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             if (effectiveInitialWikiIndexFingerprint) {
               deliveredWikiIndexFingerprint = effectiveInitialWikiIndexFingerprint;
             }
-            const argvInput: PendingCliInput = {
+            // spawn() returning only proves that argv was handed to the process,
+            // not that the CLI consumed its opening turn. Keep the process-local
+            // fingerprints for anti-replay, but leave the durable ledger untouched
+            // until an adapter supplies exact native submission evidence.
+            argvInput = {
               content: effectiveInitialPrompt,
+              ...(effectiveInitialSkillCatalogFingerprint
+                ? { skillCatalogFingerprint: effectiveInitialSkillCatalogFingerprint } : {}),
               ...(msg.turnId ? { turnId: msg.turnId } : {}),
               ...(msg.replyTurnId ? { replyTurnId: msg.replyTurnId } : {}),
               ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
@@ -65600,6 +65825,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               ...(msg.turnCallerOpenId ? { turnCallerOpenId: msg.turnCallerOpenId } : {}),
               ...(msg.atMostOnce ? { noReplay: true } : {}),
             };
+            if (effectiveInitialWikiIndexFingerprint) {
+              pendingItemWikiIndexFingerprints.set(argvInput, effectiveInitialWikiIndexFingerprint);
+            }
+            notePluginSkillCatalogWrite(argvInput);
             inflightInputs.onWrite(argvInput);
           }
           if (lastSpawnArgvDurableInitialPrompt) {
@@ -65620,6 +65849,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               };
             }
             const argvGeneration = cliSpawnGeneration;
+            const argvNativeIdentityEpoch = promptCatalogNativeIdentityEpoch;
             const argvBackend = backend;
             const argvEvidenceTurnId = msg.turnId ?? argvBridgeTurnId;
             const argvWriteStartedAtMs = argvEvidenceStartedAtMs;
@@ -65636,12 +65866,17 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
                 cliInterruptGeneration,
               );
             }
-            const argvIsCurrent = (): boolean => (
+            const argvTransportIsCurrent = (): boolean => (
               cliSpawnGeneration === argvGeneration
               && argvBackend !== null
               && backend === argvBackend
               && !cliRestartInProgress
             );
+            // Validate the write-time native epoch BEFORE the first persist.
+            // Otherwise a delayed proof for A can undo an intervening /clear to B.
+            // The proof's own first-ID transition is handled after this fence.
+            const argvIsCurrent = (): boolean => argvTransportIsCurrent()
+              && promptCatalogNativeIdentityEpoch === argvNativeIdentityEpoch;
             let argvChainKey: SubmitFailureChainKey | undefined;
             const needsArgvDurableCompletionWatcher = !!submission
               && submission.baseline !== null
@@ -65653,8 +65888,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               if (!argvIsCurrent()) return;
               if (cliSessionId) {
                 persistCliSessionId(cliSessionId);
+                if (argvInput && typeof bindPromptCatalogWriteIdentity === 'function') {
+                  bindPromptCatalogWriteIdentity(argvInput, cliSessionId);
+                }
                 if (msg.cliId === 'opencode' && codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(cliSessionId);
               }
+              // Only this exact accepted/deferred proof may promote the argv
+              // opening. Spawn-only, ambiguous and replaced-generation outcomes
+              // never reach this durable delivery boundary.
+              if (argvInput) promoteDeliveredPluginSkillCatalog(argvInput, argvTransportIsCurrent);
               if (msg.turnId && workerSessionEventScope?.canSubmit(msg.turnId, msg.dispatchAttempt, msg.sessionCommand?.execution)) {
                 const scopeBinding = workerSessionEventScope.currentBinding();
                 if (scopeBinding) {
@@ -65743,7 +65985,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               try {
                 const result = await confirm(submission.baseline, submission.content);
                 if (argvIsCurrent()) {
-                  if (result.cliSessionId) persistCliSessionId(result.cliSessionId);
                   if (result.submitted) {
                     finalizeArgvSubmission(result.cliSessionId);
                   } else {
