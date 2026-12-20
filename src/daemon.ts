@@ -45908,7 +45908,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       if (!live || live.larkAppId !== observed.larkAppId
         || live.session.projectRouteRevision !== observed.projectRouteRevision) return;
       live.session.projectImportPending = false;
-      try { sessionStore.updateSession(live.session); } catch { live.session.projectImportPending = true; }
+      try { sessionStore.updateSession(live.session, { projectImportPendingWrite: true }); }
+      catch { live.session.projectImportPending = true; }
     },
   });
   const projectCardContext = (project: ProjectGroupState) => ({

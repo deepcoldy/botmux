@@ -663,7 +663,7 @@ import {
   setCodexAppThreadName,
 } from './services/codex-app-threads.js';
 import { buildBotmuxLarkNativeSessionTitle } from './core/session-title.js';
-import { CODEX_RATE_LIMIT_ERROR_CODE, CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
+import { CODEX_RATE_LIMIT_ERROR_CODE, CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, recoverAntigravitySplitOpenInputs, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
 import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds, isSameRolloutFile } from './services/codex-rollout-replay.js';
 import {
@@ -772,7 +772,7 @@ import {
   shouldForceAntigravityFileTokenStorage,
 } from './services/antigravity-credentials.js';
 import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents, supportsAntigravityReadyFooterQuota, supportsAntigravitySharedServer } from './adapters/cli/antigravity.js';
-import { discoverAntigravityCliServer, redactDiscoveredAntigravityServer, resolveAntigravitySharedStateDir } from './services/antigravity-shared-server.js';
+import { antigravitySharedSpawnRequiredEnv, createAntigravitySharedServerBinding, discoverAntigravityCliServer, redactDiscoveredAntigravityServer, resolveAntigravitySharedStateDir } from './services/antigravity-shared-server.js';
 import {
   ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
   antigravityPendingCommandCount,
@@ -5193,10 +5193,13 @@ let lastSpawnEffectiveCliSessionId: string | undefined;
 let antigravityTerminalActiveStateDir: string | undefined;
 
 function resolveEffectiveAntigravityHome(
-  cfg: Pick<Extract<DaemonToWorker, { type: 'init' }>, 'env' | 'envPolicy' | 'envUnset' | 'protectedMcpPolicy'> | undefined,
+  cfg: Pick<Extract<DaemonToWorker, { type: 'init' }>, 'env' | 'envPolicy' | 'envUnset' | 'protectedMcpPolicy' | 'sharedServer'> | undefined,
   perBotEnv?: Readonly<Record<string, string>>,
 ): string {
   if (!cfg) return process.env.HOME ?? homedir();
+  // A shared binding is a durable server identity. Later global/bot HOME edits
+  // apply to new sessions, not to this already-bound conversation.
+  if (cfg.sharedServer?.transport === 'agy-connect') return cfg.sharedServer.home;
   const baseEnv = typeof buildSessionChildEnv === 'function'
     ? buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy)
     : process.env;
@@ -25568,6 +25571,7 @@ function structuredBridgeIngestPath(
       // adoptMode gates the drainer's bare-sentinel synthesis: adopt posts
       // transcript text verbatim, so a synthesised token would leak into Lark.
       adoptMode: lastInitConfig?.adoptMode === true,
+      sharedServerMode: lastInitConfig?.sharedServer?.transport === 'agy-connect',
       backendType: lastInitConfig?.cliId === 'cursor' ? effectiveBackendType : undefined,
       cursorInputMarkers: lastInitConfig?.cliId === 'cursor' && lastInitConfig.promptInjection !== 'none',
       cursorTranscriptIdentity: cursorLaunch?.identity,
@@ -26308,8 +26312,20 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       : { ...(traexSplit ?? splitCodexEventsByCutoff(result.events, cutoff)), restored: 0 };
     const promotedInputIds = new Set(traexSplit?.live.filter(event => event.timestampMs < cutoff && event.kind === 'user').map(event => event.uuid));
     const promotedInputs = baseline.history.filter(event => promotedInputIds.has(event.uuid));
-    const history = baseline.history.filter(event => !promotedInputIds.has(event.uuid));
-    const live = [...promotedInputs, ...baseline.live];
+    const recoveredShared = antigravity && lastInitConfig?.sharedServer?.transport === 'agy-connect'
+      ? recoverAntigravitySplitOpenInputs(
+          baseline.history,
+          baseline.live,
+          (result.state as AntigravityTranscriptState | undefined)?.hasOpenTurn
+            ? (result.state as AntigravityTranscriptState).sourceTurnId
+            : undefined,
+          (result.state as AntigravityTranscriptState | undefined)?.sharedTurnAttributionBlocked
+            ? (result.state as AntigravityTranscriptState).sharedBlockedSourceTurnId
+            : undefined,
+        )
+      : { history: baseline.history, recovered: [] };
+    const history = recoveredShared.history.filter(event => !promotedInputIds.has(event.uuid));
+    const live = [...promotedInputs, ...recoveredShared.recovered, ...baseline.live];
     const restored = baseline.restored;
     if (journalPath) {
       codexAdoptRecoveryAttempted = true;
@@ -26317,6 +26333,13 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     }
     if (backend instanceof OrcaBackend) {
       backend.setWebHistory(renderOrcaTranscriptHistory([...history, ...live]));
+    }
+    if (recoveredShared.recovered.length > 0) {
+      // The recovered input predates the ordinary local-turn cutoff by design.
+      // Only its exact native UUID was promoted, so widening the queue's lower
+      // bound cannot replay the absorbed completed history.
+      const recoveredFloor = Math.min(...recoveredShared.recovered.map(event => event.timestampMs));
+      codexBridgeQueue.setLocalTurns(true, recoveredFloor);
     }
     codexBridgeQueue.absorb(history);
     codexBridgeQueue.ingest(live);
@@ -29362,7 +29385,8 @@ function codexBridgeMarkPendingTurn(
   if (opening && launch.phase === 'retired') return undefined;
   structuredTurnsWithSubmitNotice.delete(turnId);
   const recoveryCursorAtMark = opening ? undefined : structuredBridgeRecoveryCursorAtMark();
-  const requireExactInput = lastInitConfig?.adoptMode === true && structuredBridgeIs('antigravity');
+  const requireExactInput = (lastInitConfig?.adoptMode === true
+    || lastInitConfig?.sharedServer?.transport === 'agy-connect') && structuredBridgeIs('antigravity');
   const markWallTimeMs = structuredBridgeIs('pi') ? performance.timeOrigin + performance.now() : undefined;
   codexBridgeQueue.mark(
     turnId,
@@ -49072,10 +49096,12 @@ async function spawnCliBody(
     if (cfg.cliVersion !== undefined && cfg.cliVersion !== 'unknown' && !supportsAntigravitySharedServer(cfg.cliVersion)) {
       throw new Error(`Antigravity shared server attachment requires agy >= 1.6.0 (found ${cfg.cliVersion})`);
     }
-    const agyHome = resolveEffectiveAntigravityHome(cfg);
+    // Revalidate the IPC payload, including the frozen absolute HOME and the
+    // only discovery location the real thin client can consume.
+    const binding = createAntigravitySharedServerBinding(cfg.sharedServer.serverFile, cfg.sharedServer.home);
     const discovered = discoverAntigravityCliServer({
-      serverFile: cfg.sharedServer.serverFile,
-      home: agyHome,
+      serverFile: binding.serverFile,
+      home: binding.home,
     });
     log(
       `Antigravity shared server attach prepared for conversation ${cfg.cliSessionId.substring(0, 12)} `
@@ -52147,6 +52173,10 @@ async function spawnCliBody(
         ...(credentialSourceFiles ? { exclude: CLAUDE_AUTH_OVERRIDE_ENV_KEYS } : {}),
       })
     : botInjectedEnv(harnessEnv, cfg.envPolicy, cfg.protectedMcpPolicy);
+  // `--server` discovers through the child's HOME. Pin it to the same durable
+  // source the daemon used for List/Get; merely fixing worker-side path
+  // resolution would still let the real agy process attach elsewhere.
+  if (cfg.sharedServer?.transport === 'agy-connect') perBotInjectEnv.HOME = cfg.sharedServer.home;
   if (isolatedAtomcodeHome) delete perBotInjectEnv.ATOMCODE_HOME;
   if (isolatedQoderHome) {
     // Under read isolation, QODER_CONFIG_DIR is pinned to <BOT_HOME>/qoder;
@@ -55845,6 +55875,12 @@ async function spawnCliBody(
       ...(isolatedQoderHome ? ['QODER_CONFIG_DIR'] : []),
       ...(antigravityForceFileToken ? [ANTIGRAVITY_FORCE_FILE_TOKEN_ENV] : []),
     ];
+    const requiredSpawnEnv = {
+      ...(antigravityForceFileToken ? { [ANTIGRAVITY_FORCE_FILE_TOKEN_ENV]: '1' } : {}),
+      ...(cfg.sharedServer?.transport === 'agy-connect'
+        ? antigravitySharedSpawnRequiredEnv(cfg.sharedServer)
+        : {}),
+    };
     const spawnEnvPlan = planChildSpawnEnv({
       baseEnv: childEnv,
       botEnv: perBotInjectKeys.length ? perBotInjectEnv : undefined,
@@ -55856,9 +55892,9 @@ async function spawnCliBody(
       // filter and (b) resurrect vars the plugin removed in pre-spawn
       // consumers that merge childEnv + injectEnv.
       runtimeEnv: runtime ? freezeRuntimeHostEnv(runtime.env, childEnv) : undefined,
-      // Re-assert the agy file-storage selector even if an allowlist runtime
-      // plugin shrank the env after the early hook baseline.
-      requiredEnv: antigravityForceFileToken ? { [ANTIGRAVITY_FORCE_FILE_TOKEN_ENV]: '1' } : undefined,
+      // Re-assert host-required values (agy file-storage selector and any frozen
+      // shared-server HOME) even if an allowlist plugin shrank or rewrote them.
+      requiredEnv: Object.keys(requiredSpawnEnv).length > 0 ? requiredSpawnEnv : undefined,
       envUnset: filterAppliedAdapterEnvUnset(cfg.envUnset, protectedSpawnEnvKeys),
       scope: dshTuiResumeScope({
         resume: effectiveResume,
@@ -55866,6 +55902,14 @@ async function spawnCliBody(
         willReattachPersistent,
       }),
     });
+    if (cfg.sharedServer?.transport === 'agy-connect') {
+      // PTY merges childEnv + injectEnv; shell backends apply the injected layer
+      // after rcfile setup. Both must resolve to the durable binding's HOME.
+      const finalHome = { ...spawnEnvPlan.childEnv, ...spawnEnvPlan.injectEnv }.HOME;
+      if (finalHome !== cfg.sharedServer.home) {
+        throw new Error('Antigravity shared server final child HOME differs from its durable binding');
+      }
+    }
     // A deferred Pi long prompt is delivered by the bundled extension reading
     // BOTMUX_PI_INITIAL_PROMPT_FILE at runtime (the argv @file is deliberately
     // not baked in defer mode). An allowlist runtime plugin can withhold that

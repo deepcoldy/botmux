@@ -361,7 +361,6 @@ import { sessionEnvFingerprint } from '../services/session-env-stamp.js';
 import {
   isAntigravityExistingAppServerConfig,
   isCodexExistingAppServerConfig,
-  normalizeAntigravityServerFile,
   normalizeExistingAppServerEndpoint,
   type SharedServerBinding,
 } from './existing-app-server.js';
@@ -376,6 +375,7 @@ import { notifySessionClose } from '../features/preview-card/lifecycle-hook.js';
 import { logger } from '../utils/logger.js';
 import { createCliAdapterSync, type CliAdapterOptions } from '../adapters/cli/registry.js';
 import { antigravityTransport } from '../services/antigravity-transport.js';
+import { createAntigravitySharedServerBinding } from '../services/antigravity-shared-server.js';
 import { doubaoTransport } from '../services/doubao-transport.js';
 import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { cliSupportsConfigDir } from './cli-config-dir.js';
@@ -12832,30 +12832,25 @@ export function resolveSessionEnvForSession(
 }
 
 /**
- * Effective environment for daemon-side resume freshness probes
- * (`resumeSuccessMessage` → `resumeStartsFresh` →
- * `adapter.checkResumeTargetExists`). It must compose the same layers as the
- * worker tier-1 probe in worker.ts: the session-composed env that the worker
- * init receives (`resolveSessionEnvForSession`, including the `/cli`
- * startup-snapshot skip rule via `sessionSkipsBotEnvSet`) is overlaid through
- * the child-env boundary and the bot env injection. Adapters whose native
- * session store moves with a bot-configured home variable (Kimi
- * `KIMI_CODE_HOME`, OpenCode `XDG_DATA_HOME`, …) would otherwise be probed with
- * the daemon process env and the receipt could promise a fresh start while the
- * worker actually resumes the custom-location session.
- *
- * Fail safe: if env resolution fails (bot deregistered / malformed config),
- * return the daemon process env — the historical no-overlay probe shape — so
- * receipt rendering never breaks the resume response.
+ * Exact daemon-side view of the environment this session will launch with:
+ * global + bot overlays, `/cli` skip-bot-set semantics, envPolicy and envUnset.
+ * Unlike resumeProbeEnvForSession, this strict form surfaces resolution errors
+ * to callers that commit a durable server identity and must not guess a HOME.
  */
+export function sessionEffectiveEnvForSession(ds: DaemonSession, botCfg: BotConfig): NodeJS.ProcessEnv {
+  const resolved = resolveSessionEnvForSession(ds, botCfg);
+  return {
+    ...buildSessionChildEnv(process.env, botCfg.envPolicy, resolved.envUnset),
+    ...botInjectedEnv(resolved.env, botCfg.envPolicy),
+  };
+}
+
+/** Best-effort resume freshness probe. Preserve the historical process-env
+ * fallback when the bot disappeared or its config became malformed. */
 export function resumeProbeEnvForSession(ds: DaemonSession, botCfg: BotConfig | undefined): NodeJS.ProcessEnv {
   if (!botCfg) return process.env;
   try {
-    const resolved = resolveSessionEnvForSession(ds, botCfg);
-    return {
-      ...buildSessionChildEnv(process.env, botCfg.envPolicy, resolved.envUnset),
-      ...botInjectedEnv(resolved.env, botCfg.envPolicy),
-    };
+    return sessionEffectiveEnvForSession(ds, botCfg);
   } catch {
     return process.env;
   }
@@ -30385,9 +30380,9 @@ function forkWorkerPrepared(
         `session ${ds.session.sessionId} sharedServer transport is unsupported: ${String((ds.session.sharedServer as { transport?: unknown }).transport)}`,
       );
     }
-    const normalizedServerFile = normalizeAntigravityServerFile(
+    const normalizedBinding = createAntigravitySharedServerBinding(
       ds.session.sharedServer.serverFile,
-      `session ${ds.session.sessionId} sharedServer.serverFile`,
+      ds.session.sharedServer.home,
     );
     if (ds.session.cliId !== 'antigravity') {
       throw new Error(
@@ -30415,7 +30410,7 @@ function forkWorkerPrepared(
         + 'the local shared server runs outside that boundary',
       );
     }
-    sharedServer = { transport: 'agy-connect', serverFile: normalizedServerFile };
+    sharedServer = normalizedBinding;
     // Shared-server attach always resumes the explicitly selected conversation.
     // Never let cold-resume/restart policy demote it into a new standalone session.
     resume = true;

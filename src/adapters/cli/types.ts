@@ -1667,6 +1667,9 @@ export interface StructuredBridgeDrainContext {
   /** Terminal `/adopt`: the drainer must post transcript text verbatim (no
    *  synthesised bare-sentinel). */
   adoptMode: boolean;
+  /** Antigravity shared Server: multiple external writers require exact input
+   *  matching, native user-turn identity, and fail-closed overlap handling. */
+  sharedServerMode?: boolean;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
   /** The worker may have tagged managed raw-PTY Cursor inputs. */

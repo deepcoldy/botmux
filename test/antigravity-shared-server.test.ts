@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import {
   AgyCliServerClient,
   antigravityConversationTitle,
+  createAntigravitySharedServerBinding,
   discoverAntigravityCliServer,
   redactDiscoveredAntigravityServer,
   resolveAntigravityServerFilePath,
@@ -22,7 +23,9 @@ import {
   isSharedAdoptSession,
 } from '../src/core/shared-adopt.js';
 import { isAntigravityQuotaAutoRotateEligible } from '../src/core/antigravity-rotation.js';
-import { findConflictingAntigravitySharedBinding } from '../src/core/command-handler.js';
+import { findConflictingAntigravitySharedBinding, antigravitySharedBindingForSession } from '../src/core/command-handler.js';
+import { applyGlobalSessionEnvOps, invalidateGlobalConfigCache } from '../src/global-config.js';
+import { parseBotConfigsFromText } from '../src/bot-registry.js';
 import { validateBotConfigEntries } from '../src/setup/bots-config-validation.js';
 import { buildAntigravitySharedConvSelectCard } from '../src/im/lark/card-builder.js';
 import { larkToolBindingEffective } from '../src/core/lark-tool-binding.js';
@@ -66,6 +69,49 @@ describe('Antigravity shared CLI server discovery & attestation', () => {
       .toBe('/custom/agy-root');
     expect(resolveAntigravitySharedStateDir('/var/tmp/agy.json', tempHome))
       .toBe(join(tempHome, '.gemini', 'antigravity-cli'));
+  });
+
+  it('freezes the session-effective HOME and rejects discovery paths agy cannot read', () => {
+    expect(createAntigravitySharedServerBinding(undefined, tempHome)).toEqual({
+      transport: 'agy-connect',
+      serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+      home: tempHome,
+    });
+    expect(() => createAntigravitySharedServerBinding('/custom/agy/daemon/cli-server.json', tempHome))
+      .toThrow(/thin client default/);
+    expect(() => createAntigravitySharedServerBinding(undefined, 'relative-home'))
+      .toThrow(/absolute effective HOME/);
+  });
+
+  it('uses global sessionEnv HOME and honors cliLaunchSnapshot skip-bot-set semantics', () => {
+    const previousConfigPath = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    const hostHome = process.env.HOME;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(tempHome, 'config.json');
+    invalidateGlobalConfigCache();
+    const ds = (cliLaunchSnapshot?: unknown) => ({
+      session: { sessionId: 'sess-source', status: 'active', backendType: 'pty', cliLaunchSnapshot },
+      chatId: 'oc_source', larkAppId: 'cli_source',
+    }) as any;
+    const bot = (home?: string) => ({
+      cliId: 'antigravity', backendType: 'pty',
+      existingAppServer: { serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json' },
+      ...(home ? { env: { HOME: home } } : {}),
+    }) as any;
+    try {
+      const globalHome = join(tempHome, 'global-home');
+      applyGlobalSessionEnvOps([{ op: 'set', key: 'HOME', value: globalHome }]);
+      expect(antigravitySharedBindingForSession(ds(), bot()).home).toBe(globalHome);
+
+      applyGlobalSessionEnvOps([{ op: 'reset', key: 'HOME' }]);
+      const botHome = join(tempHome, 'bot-home');
+      expect(antigravitySharedBindingForSession(
+        ds({ cliId: 'antigravity', state: 'pending' }), bot(botHome),
+      ).home).toBe(hostHome);
+    } finally {
+      if (previousConfigPath === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousConfigPath;
+      invalidateGlobalConfigCache();
+    }
   });
 
   it.each(['local', 'remote-control'] as const)(
@@ -593,7 +639,7 @@ describe('Antigravity adapter & shared-server invariants', () => {
       cliSessionId: 'de944915-f46a-444e-a8e1-70afdd4fb7c4',
       sharedServer: {
         transport: 'agy-connect',
-        serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+        serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json', home: '/tmp/agy-home',
       },
       modelPin: { model: 'gemini-helium-medium', pinnedAt: '2026-12-20T00:00:00Z' },
     };
@@ -643,7 +689,7 @@ describe('Antigravity adapter & shared-server invariants', () => {
           cliSessionId: 'DE944915-F46A-444E-A8E1-70AFDD4FB7C4',
           sharedServer: {
             transport: 'agy-connect' as const,
-            serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+            serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json', home: '/tmp/agy-home',
           },
         },
       },
@@ -656,7 +702,7 @@ describe('Antigravity adapter & shared-server invariants', () => {
         cliSessionId: '11111111-1111-1111-1111-111111111111',
         sharedServer: {
           transport: 'agy-connect' as const,
-          serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+          serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json', home: '/tmp/agy-home',
         },
       },
     ];
@@ -693,6 +739,17 @@ describe('Antigravity adapter & shared-server invariants', () => {
     }];
 
     expect(validateBotConfigEntries(makeEntry({ existingAppServer: {} }))).toEqual({ ok: true, count: 1 });
+
+    const nonCanonicalTransport = validateBotConfigEntries(makeEntry({
+      existingAppServer: {},
+      env: { AGY_BOTMUX_TRANSPORT: ' Terminal ' },
+    }));
+    expect(nonCanonicalTransport.ok).toBe(false);
+    if (!nonCanonicalTransport.ok) expect(nonCanonicalTransport.message).toMatch(/terminal or acp/);
+    expect(() => parseBotConfigsFromText(JSON.stringify(makeEntry({
+      existingAppServer: {},
+      env: { AGY_BOTMUX_TRANSPORT: ' Terminal ' },
+    })))).toThrow(/terminal or acp/);
 
     const acpRes = validateBotConfigEntries(makeEntry({
       existingAppServer: {},

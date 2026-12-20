@@ -11,6 +11,9 @@
  * Run:  pnpm vitest run test/session-adopt.test.ts
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────
 
@@ -83,6 +86,7 @@ vi.mock('../src/services/session-store.js', () => ({
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
+  listSessions: vi.fn(() => []),
   updateSession: vi.fn(),
   createSession: vi.fn(),
   collectBotmuxSessionIdentities: vi.fn(() => new Set<string>()),
@@ -186,6 +190,7 @@ import * as sessionStore from '../src/services/session-store.js';
 import { deleteMessage, getMessageDetail } from '../src/im/lark/client.js';
 import { getBot } from '../src/bot-registry.js';
 import { listCodexAppThreads } from '../src/services/codex-app-threads.js';
+import { __setLoopbackTransportForTests } from '../src/core/loopback-fetch.js';
 import { sessionKey } from '../src/core/types.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -260,6 +265,17 @@ function makeCodexAppThreadSelectEvent(rootId: string, selectedValue: string, op
     action: {
       option: selectedValue,
       value: { key: 'codex_app_thread_select', root_id: rootId },
+    },
+    operator: { open_id: operatorOpenId },
+    context: { open_message_id: 'om_card_msg' },
+  };
+}
+
+function makeAntigravitySharedSelectEvent(rootId: string, selectedValue: string, operatorOpenId = 'ou_user') {
+  return {
+    action: {
+      option: selectedValue,
+      value: { key: 'antigravity_shared_conv_select', root_id: rootId },
     },
     operator: { open_id: operatorOpenId },
     context: { open_message_id: 'om_card_msg' },
@@ -895,6 +911,80 @@ describe('Adopt card actions', () => {
       expect(sessionStore.updateSession).not.toHaveBeenCalled();
       expect(deleteMessage).not.toHaveBeenCalled();
       expect(ds.session.cliSessionId).toBeUndefined();
+    });
+  });
+
+  describe('antigravity shared conversation select', () => {
+    it('resolves the selected conversation and carries the frozen HOME through a real card click', async () => {
+      const home = mkdtempSync(join(tmpdir(), 'agy-shared-card-'));
+      const discoveryDir = join(home, '.gemini', 'antigravity-cli', 'daemon');
+      mkdirSync(discoveryDir, { recursive: true });
+      writeFileSync(join(discoveryDir, 'cli-server.json'), JSON.stringify({
+        schemaVersion: 1, protocolVersion: 1, pid: process.pid, port: 13733,
+        csrfToken: 'card-test-token', mode: 'local', version: '1.6.1',
+      }), { mode: 0o600 });
+      __setLoopbackTransportForTests(async () => new Response(JSON.stringify({
+        conversation: { id: 'conv-card', annotations: { title: 'Card shared target' } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      vi.mocked(getBot).mockReturnValue({
+        config: {
+          larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'antigravity',
+          existingAppServer: { serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json' },
+          env: { HOME: home },
+        },
+        resolvedAllowedUsers: [], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
+      } as any);
+      const ds = makeDaemonSession();
+      const sessions = new Map([[sessionKey(ROOT_ID, APP_ID), ds]]);
+      const deps = makeDeps(sessions);
+      try {
+        await handleCardAction(
+          makeAntigravitySharedSelectEvent(ROOT_ID, JSON.stringify({ conversationId: 'conv-card' })),
+          deps,
+          APP_ID,
+        );
+        expect(ds.session.cliSessionId).toBe('conv-card');
+        expect(ds.session.sharedServer).toEqual({
+          transport: 'agy-connect', serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json', home,
+        });
+        expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session, {
+          antigravitySharedBindingTransition: {
+            expectedSharedServer: undefined,
+            expectedCliSessionId: undefined,
+            expectedLastTurn: undefined,
+            expectedLastHumanMessageAt: undefined,
+          },
+        });
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, { onAdmission: expect.any(Function) });
+        expect(deleteMessage).toHaveBeenCalledWith(APP_ID, 'om_card_msg');
+        expect(vi.mocked(deps.sessionReply).mock.calls.some(([, content]) => String(content).includes('Card shared target'))).toBe(true);
+      } finally {
+        __setLoopbackTransportForTests(undefined);
+        rmSync(home, { recursive: true, force: true });
+      }
+    });
+
+    it('rejects a non-operator before discovery, RPC, persistence, or fork', async () => {
+      vi.mocked(getBot).mockReturnValue({
+        config: {
+          larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'antigravity',
+          existingAppServer: { serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json' },
+          allowedUsers: ['ou_someone_else'],
+        },
+        resolvedAllowedUsers: ['ou_someone_else'], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
+      } as any);
+      const ds = makeDaemonSession();
+      const sessions = new Map([[sessionKey(ROOT_ID, APP_ID), ds]]);
+      const deps = makeDeps(sessions);
+      const result = await handleCardAction(
+        makeAntigravitySharedSelectEvent(ROOT_ID, JSON.stringify({ conversationId: 'conv-card' })),
+        deps,
+        APP_ID,
+      );
+      expect(result?.toast?.type).toBe('error');
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(sessionStore.updateSession).not.toHaveBeenCalled();
+      expect(ds.session.sharedServer).toBeUndefined();
     });
   });
 

@@ -1,4 +1,5 @@
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
+import { antigravityTransport } from './services/antigravity-transport.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
 import {
   isQoderPermissionModeAllowed,
@@ -5184,11 +5185,12 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       if (entry.codexRpcInput === true) {
         throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with codexRpcInput`);
       }
-      const agyTransportRaw = typeof entry.env?.AGY_BOTMUX_TRANSPORT === 'string'
-        ? entry.env.AGY_BOTMUX_TRANSPORT.trim().toLowerCase()
-        : '';
-      if (entryCliId === 'antigravity' && agyTransportRaw && agyTransportRaw !== 'terminal') {
-        throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with AGY_BOTMUX_TRANSPORT=${entry.env?.AGY_BOTMUX_TRANSPORT}`);
+      if (entryCliId === 'antigravity') {
+        // Match worker parsing byte-for-byte; no validator-only normalization.
+        const transport = antigravityTransport(entry.env);
+        if (transport !== 'terminal') {
+          throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with AGY_BOTMUX_TRANSPORT=${entry.env?.AGY_BOTMUX_TRANSPORT}`);
+        }
       }
       if (typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim()) {
         throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with wrapperCli`);

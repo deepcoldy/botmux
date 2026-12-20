@@ -1018,6 +1018,7 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
       flushTrailingFinal: ctx.flushTrailingFinal,
       expectedTrailingFinal: ctx.expectedTrailingFinal,
       adoptMode: ctx.adoptMode,
+      sharedServerMode: ctx.sharedServerMode,
       ...(ctx.knownScheduledTaskIds?.size ? { knownScheduledTaskIds: ctx.knownScheduledTaskIds } : {}),
     },
   ),

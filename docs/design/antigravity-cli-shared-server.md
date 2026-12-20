@@ -45,8 +45,19 @@ auto-rotation exclusion) stay unified, discriminated by `cliId`:
 - `antigravity` uses `serverFile` (optional; defaults to
   `~/.gemini/antigravity-cli/daemon/cli-server.json`). `endpoint` is rejected
   for `antigravity`; `newTopics: "create"` is rejected fail-closed until PR 2.
+  Because agy 1.6.x `--server` has no discovery-file override, a configured path
+  must resolve to that exact default beneath the session's effective HOME;
+  other paths are rejected before binding instead of listing one server and
+  attaching another.
+- The binding stores both `serverFile` and the absolute effective `HOME` used by
+  the lookup. Worker discovery, transcript paths and the real CLI child all pin
+  that HOME, so later global/bot env edits cannot redirect an existing session.
+  A result returned by an async List/Get is committed only if this source
+  descriptor still matches inside the turn-mutation lock.
 - Dynamic `port` and `csrfToken` are **never** configured or persisted; they
-  are resolved fresh from `serverFile` on each discovery / RPC call.
+  are resolved fresh from `serverFile` on each discovery / RPC call. The CSRF
+  token is never logged; the non-secret loopback port may appear in redacted
+  diagnostics.
 - Mutually exclusive (fail-closed) with `AGY_BOTMUX_TRANSPORT=acp`,
   `wrapperCli`, `sandbox`, and `readIsolation`.
 
@@ -70,10 +81,15 @@ auto-rotation exclusion) stay unified, discriminated by `cliId`:
 ## Session Persistence & Runtime Behavior
 
 - Bound sessions store a stable descriptor
-  `sharedServer: { transport: "agy-connect", serverFile }` alongside
+  `sharedServer: { transport: "agy-connect", serverFile, home }` alongside
   `cliSessionId` (`conversationId`). `isSharedAdoptPersistedSession` and
   `isExistingAppServerSharedAdoptPersistedSession` recognize both
   `existingAppServerEndpoint` (Codex) and `sharedServer` (Antigravity).
+  Changing or clearing the binding requires an explicit semantic-CAS transition
+  naming the expected binding and conversation; ordinary stale whole-row writes
+  carry forward the complete launch identity instead. Worker-start admission
+  distinguishes accepted / rejected / deferred, and only accepted reports
+  success.
 - **BotMux does not own the server**: BotMux never starts, stops, or restarts
   `agy server` / `agy remote-control`. `/detach` and close disconnect only
   BotMux's thin `agy --server` client.
@@ -86,6 +102,20 @@ auto-rotation exclusion) stay unified, discriminated by `cliId`:
   (held by the shared server, not the thin client), and anchors submit
   confirmation and turn settlement on
   `brain/<id>/.system_generated/logs/transcript_full.jsonl`.
+- **Multi-writer attribution**: shared transcripts use exact whole-input hashes
+  and the USER_INPUT record's native UUID, not a fingerprint substring. If a new
+  input arrives while its predecessor still has an open sourceTurnId (including
+  a provisional, not-yet-quiet-flushed final), planner rows have no native turn
+  id with which to disprove a late-final mixup: both sides close as `ambiguous`
+  (`antigravity_shared_turn_overlap`) and subsequent output stays unpublished.
+  The same boundary is reconstructed when a reconnect replays the full
+  transcript. A pre-attach external input is re-opened only when its identity is
+  unique and no unresolved predecessor exists; its future terminal then belongs
+  to that open owner. Otherwise only the original input and a stable-UUID
+  ambiguous terminal are surfaced, never the suspected answer text. Completed
+  history is absorbed without replay.
 - **Single-binding guard**: while SSH CLI, `agentview`, and Web UI may attach
-  concurrently to the same conversation, BotMux refuses to bind two active
-  BotMux sessions to the same Antigravity `conversationId`.
+  concurrently to the same conversation, one daemon/appId session store refuses
+  to bind two active BotMux sessions to the same Antigravity `conversationId`.
+  This is intentionally not a cross-daemon/cross-app mutex; that stronger
+  topology needs a shared interprocess lease and is follow-up scope.

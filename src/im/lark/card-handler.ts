@@ -7480,10 +7480,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const { isAntigravityExistingAppServerConfig } = await import('../../core/existing-app-server.js');
     if (botCfg.cliId !== 'antigravity' || !isAntigravityExistingAppServerConfig(botCfg.existingAppServer)) return;
 
+    const { antigravitySharedBindingForSession } = await import('../../core/command-handler.js');
+    let sourceBinding: ReturnType<typeof antigravitySharedBindingForSession>;
+    try {
+      sourceBinding = antigravitySharedBindingForSession(ds, botCfg);
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, localeForBot(ds.larkAppId)));
+      return;
+    }
     const { AgyCliServerClient } = await import('../../services/antigravity-shared-server.js');
     const client = new AgyCliServerClient({
-      serverFile: botCfg.existingAppServer.serverFile,
-      home: botCfg.env?.HOME,
+      serverFile: sourceBinding.serverFile,
+      home: sourceBinding.home,
     });
     let target: Awaited<ReturnType<typeof client.getConversation>>;
     try {
@@ -7517,12 +7525,20 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
 
     const { startAntigravitySharedConversationSession } = await import('../../core/command-handler.js');
-    await startAntigravitySharedConversationSession(
-      target,
-      ds,
-      { activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan },
-      larkAppId,
-    );
+    try {
+      await startAntigravitySharedConversationSession(
+        target,
+        ds,
+        { activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan },
+        larkAppId,
+        sourceBinding,
+      );
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.start_failed', {
+        error: err?.message ?? String(err),
+      }, localeForBot(ds.larkAppId)));
+      return;
+    }
     if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
     return;
   }

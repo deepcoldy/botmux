@@ -25,6 +25,10 @@ export interface AntigravityExistingAppServerConfig {
 export interface SharedServerBinding {
   transport: 'agy-connect';
   serverFile: string;
+  /** Effective CLI HOME frozen at lookup/commit time. `serverFile` is usually
+   *  ~/relative, so retaining only that string would let a later env edit move
+   *  both discovery and the thin client to a different server. */
+  home: string;
 }
 
 export type ExistingAppServerConfig =

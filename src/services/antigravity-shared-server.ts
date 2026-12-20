@@ -4,8 +4,9 @@
  *
  * Security & lifecycle boundaries:
  * - BotMux never starts, stops, or restarts the shared server.
- * - Dynamic `port` and `csrfToken` are read fresh from `cli-server.json` on
- *   each call and are NEVER persisted, logged, or included in error messages.
+ * - Dynamic `csrfToken` is read fresh from `cli-server.json` and is NEVER
+ *   persisted, logged, or included in error messages. `port` is read fresh too;
+ *   it is not a credential and may appear in redacted diagnostics.
  * - All RPC calls strictly use `loopbackFetch` against `http://127.0.0.1:<port>`.
  */
 
@@ -16,6 +17,7 @@ import { loopbackFetch } from '../core/loopback-fetch.js';
 import {
   DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE,
   normalizeAntigravityServerFile,
+  type SharedServerBinding,
 } from '../core/existing-app-server.js';
 import { isLinuxZombie, readProcessStartIdentity } from '../utils/process-identity.js';
 import { supportsAntigravitySharedServer } from '../adapters/cli/antigravity.js';
@@ -93,6 +95,36 @@ export function resolveAntigravitySharedStateDir(
     return dirname(parent);
   }
   return join(home, '.gemini', 'antigravity-cli');
+}
+
+/** Freeze the exact server source used by a lookup into the durable binding.
+ * agy 1.6.x `--server` has no discovery-file override: it always reads
+ * `<HOME>/.gemini/antigravity-cli/daemon/cli-server.json`. Accepting another
+ * file only in BotMux's HTTP client would therefore list one server and attach
+ * another (or fail when the default file is absent). */
+export function createAntigravitySharedServerBinding(
+  serverFile: string | undefined,
+  home: string | undefined,
+): SharedServerBinding {
+  const normalizedFile = normalizeAntigravityServerFile(serverFile ?? DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE);
+  if (!home || !isAbsolute(home)) {
+    throw new Error('Antigravity shared server requires an absolute effective HOME');
+  }
+  const normalizedHome = resolve(home);
+  const resolvedFile = resolveAntigravityServerFilePath(normalizedFile, normalizedHome);
+  const cliReadFile = resolveAntigravityServerFilePath(DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE, normalizedHome);
+  if (resolvedFile !== cliReadFile) {
+    throw new Error(
+      'Antigravity shared server serverFile must resolve to the thin client default '
+      + `<HOME>/.gemini/antigravity-cli/daemon/cli-server.json (got ${normalizedFile})`,
+    );
+  }
+  return { transport: 'agy-connect', serverFile: normalizedFile, home: normalizedHome };
+}
+
+/** Host-owned value that must survive runtime-plugin allowlist freezing. */
+export function antigravitySharedSpawnRequiredEnv(binding: SharedServerBinding): Record<string, string> {
+  return { HOME: binding.home };
 }
 
 function defaultIsProcessAlive(pid: number): boolean {

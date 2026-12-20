@@ -44,6 +44,7 @@ import { plannedOpeningBackendType } from './opening-backend.js';
 import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
@@ -113,7 +114,7 @@ import {
 } from './schedule-task-generation.js';
 import { effectiveTalkerSchedulePolicy, talkerSchedulePolicy } from './schedule-talker.js';
 import { isAssistantOwnerOfChat } from './assistant-spawn.js';
-import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, updateQoderMode, updateOnlyLoopsEffort, updateOnlyLoopsRuntimeConfig, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, updateQoderMode, updateOnlyLoopsEffort, updateOnlyLoopsRuntimeConfig, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, sessionEffectiveEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -139,11 +140,13 @@ import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/cod
 import {
   AgyCliServerClient,
   antigravityConversationTitle,
+  createAntigravitySharedServerBinding,
   type AntigravitySharedConversationSummary,
 } from '../services/antigravity-shared-server.js';
 import {
   isAntigravityExistingAppServerConfig,
   isCodexExistingAppServerConfig,
+  type SharedServerBinding,
 } from './existing-app-server.js';
 import { generateAuthUrl, trackAuthorizationCodeRequest, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
 import { deliverUserAuthorizationCard, registerUserAuthorizationCardRecoveryHandler, type UserAuthorizationCardRecoveryBinding } from './user-authorization-card.js';
@@ -1095,6 +1098,9 @@ export interface CommandHandlerDeps {
   /** Source entry, independent of a shared session or newly created topic. */
   invocationContext?: 'new-topic' | 'thread';
   activeSessions: Map<string, DaemonSession>;
+  /** Narrow test/embedding seam for the shared-adopt transition. Production
+   *  callers omit this and use the authoritative worker-pool forkWorker. */
+  forkWorkerForSharedAdopt?: typeof forkWorker;
   sessionReply: (rootId: string, content: string, msgType?: string, larkAppId?: string, turnId?: string, opts?: WorkerSessionReplyOptions) => Promise<string>;
   getActiveCount: () => number;
   lastRepoScan: Map<string, import('../services/project-scanner.js').ProjectInfo[]>;
@@ -10235,6 +10241,17 @@ export function findConflictingAntigravitySharedBinding(
   return undefined;
 }
 
+export function antigravitySharedBindingForSession(
+  ds: DaemonSession,
+  botCfg: BotConfig,
+): SharedServerBinding {
+  if (botCfg.cliId !== 'antigravity' || !isAntigravityExistingAppServerConfig(botCfg.existingAppServer)) {
+    throw new Error('Antigravity shared conversation attachment requires an antigravity bot with existingAppServer');
+  }
+  const effectiveEnv = sessionEffectiveEnvForSession(ds, botCfg);
+  return createAntigravitySharedServerBinding(botCfg.existingAppServer.serverFile, effectiveEnv.HOME);
+}
+
 async function handleAntigravitySharedAdoptCommand(
   args: string,
   rootId: string,
@@ -10246,16 +10263,19 @@ async function handleAntigravitySharedAdoptCommand(
     deps.sessionReply(rid, content, msgType, larkAppId);
   const loc: Locale = localeForBot(ds.larkAppId ?? larkAppId);
   const botCfg = getBot(ds.larkAppId).config;
-  if (!isAntigravityExistingAppServerConfig(botCfg.existingAppServer)) {
-    await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: 'Antigravity existingAppServer is not configured' }, loc));
+  let sourceBinding: SharedServerBinding;
+  try {
+    sourceBinding = antigravitySharedBindingForSession(ds, botCfg);
+  } catch (err: any) {
+    await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, loc));
     return;
   }
   const sourceSession = ds.session;
   const sourceActiveKey = activeSessionKey(ds);
 
   const client = new AgyCliServerClient({
-    serverFile: botCfg.existingAppServer.serverFile,
-    home: botCfg.env?.HOME,
+    serverFile: sourceBinding.serverFile,
+    home: sourceBinding.home,
   });
 
   let conversations: AntigravitySharedConversationSummary[];
@@ -10311,7 +10331,13 @@ async function handleAntigravitySharedAdoptCommand(
       await sessionReply(rootId, t('cmd.antigravity_shared_adopt.conversation_not_found', { conversationId: trimmedArgs }, loc));
       return;
     }
-    await startAntigravitySharedConversationSession(target, ds, deps, larkAppId);
+    try {
+      await startAntigravitySharedConversationSession(target, ds, deps, larkAppId, sourceBinding);
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.start_failed', {
+        error: err?.message ?? String(err),
+      }, loc));
+    }
     return;
   }
 
@@ -10328,7 +10354,8 @@ export async function startAntigravitySharedConversationSession(
   conversation: AntigravitySharedConversationSummary,
   ds: DaemonSession,
   deps: CommandHandlerDeps,
-  larkAppId?: string,
+  larkAppId: string | undefined,
+  sourceBinding: SharedServerBinding,
 ): Promise<void> {
   if (ds.session.cliInstanceBinding) {
     throw new Error('A bound Codex instance session cannot attach to a shared Antigravity conversation; use a new session');
@@ -10336,11 +10363,6 @@ export async function startAntigravitySharedConversationSession(
   const sessionReply = (rid: string, content: string, msgType?: string) =>
     deps.sessionReply(rid, content, msgType, larkAppId);
   const loc: Locale = localeForBot(ds.larkAppId ?? larkAppId);
-  const botCfg = getBot(ds.larkAppId).config;
-  if (botCfg.cliId !== 'antigravity' || !isAntigravityExistingAppServerConfig(botCfg.existingAppServer)) {
-    throw new Error('Antigravity shared conversation attachment requires an antigravity bot with existingAppServer');
-  }
-  const serverFile = botCfg.existingAppServer.serverFile;
   const title = antigravityConversationTitle(conversation);
 
   if (isSessionTransferring(ds)) {
@@ -10368,6 +10390,18 @@ export async function startAntigravitySharedConversationSession(
     ) {
       return { status: 'already_attached' as const, anchor: sessionAnchorId(current) };
     }
+    // The lookup result belongs to this exact serverFile + effective HOME. Bot
+    // config hot reload mutates the registered object in place, so recheck the
+    // descriptor INSIDE the same synchronous mutation section as the commit.
+    let currentSource: SharedServerBinding;
+    try {
+      currentSource = antigravitySharedBindingForSession(current, getBot(current.larkAppId).config);
+    } catch {
+      return { status: 'source_changed' as const, anchor: sessionAnchorId(current) };
+    }
+    if (!isDeepStrictEqual(currentSource, sourceBinding)) {
+      return { status: 'source_changed' as const, anchor: sessionAnchorId(current) };
+    }
     const conflictSessionId = findConflictingAntigravitySharedBinding(
       conversation.conversationId,
       current.session.sessionId,
@@ -10387,6 +10421,43 @@ export async function startAntigravitySharedConversationSession(
       lastScreenStatus: current.lastScreenStatus,
       session: structuredClone(current.session),
     };
+    const restoreRuntimeSnapshot = () => {
+      current.adoptedFrom = prevSnapshot.adoptedFrom;
+      current.workingDir = prevSnapshot.workingDir;
+      current.hasHistory = prevSnapshot.hasHistory;
+      current.currentTurnTitle = prevSnapshot.currentTurnTitle;
+      current.lastScreenContent = prevSnapshot.lastScreenContent;
+      current.lastScreenStatus = prevSnapshot.lastScreenStatus;
+    };
+    const restoreSessionSnapshot = () => {
+      // Object.assign alone leaves keys introduced by the failed transition.
+      for (const key of Object.keys(current.session)) delete (current.session as unknown as Record<string, unknown>)[key];
+      Object.assign(current.session, structuredClone(prevSnapshot.session));
+    };
+    const restoreRuntimeAfterWriteFailure = () => {
+      if (!current.session.sharedServer) {
+        restoreRuntimeSnapshot();
+        return;
+      }
+      current.adoptedFrom = current.session.adoptedFrom as DaemonSession['adoptedFrom'];
+      current.workingDir = current.session.workingDir;
+      current.hasHistory = true;
+    };
+    const hasCurrentBinding = () => (
+      current === ds
+      && current.session.status === 'active'
+      && current.session.cliSessionId === conversation.conversationId
+      && current.session.projectRouteRevision === importedRevision
+      && current.session.sharedServer?.transport === sourceBinding.transport
+      && current.session.sharedServer.serverFile === sourceBinding.serverFile
+      && current.session.sharedServer.home === sourceBinding.home
+    );
+    const isCurrentAttachment = () => (
+      hasCurrentBinding()
+      && current.session.lastHumanMessageAt === importedLastHumanMessageAt
+      && isDeepStrictEqual(current.session.lastTurn, importedLastTurn)
+    );
+
     const cwd = current.workingDir ?? current.session.workingDir ?? getSessionWorkingDir(current);
     current.adoptedFrom = undefined;
     current.workingDir = cwd;
@@ -10398,18 +10469,15 @@ export async function startAntigravitySharedConversationSession(
     current.session.title = `Antigravity: ${title}`;
     current.session.cliId = 'antigravity';
     current.session.cliSessionId = conversation.conversationId;
-    current.session.sharedServer = {
-      transport: 'agy-connect',
-      serverFile,
-    };
+    current.session.sharedServer = structuredClone(sourceBinding);
     delete current.session.existingAppServerEndpoint;
-    current.session.projectRouteRevision = (current.session.projectRouteRevision ?? 1) + 1;
+    const importedRevision = (current.session.projectRouteRevision ?? 1) + 1;
+    const importedLastHumanMessageAt = current.session.lastHumanMessageAt;
+    const importedLastTurn = structuredClone(current.session.lastTurn);
+    current.session.projectRouteRevision = importedRevision;
     current.session.projectImportSource = 'adopt';
     markProjectImportPending(current.session);
-    // Do not reuse a possibly frozen runner/wrapper/model from the temporary
-    // BotMux topic shell. The shared server owns the conversation state; the
-    // serverFile itself is copied onto the session so later edits to bots.json
-    // cannot silently redirect an already-bound conversation.
+    // Do not reuse a frozen runner/wrapper/model from the temporary topic shell.
     delete current.session.cliRuntime;
     delete current.session.cliPathOverride;
     delete current.session.wrapperCli;
@@ -10420,24 +10488,93 @@ export async function startAntigravitySharedConversationSession(
     delete current.session.serviceTier;
     delete current.session.agentFrozen;
     current.session.adoptedFrom = undefined;
-    sessionStore.updateSession(current.session);
     try {
-      forkWorker(current, '', true);
-    } catch (err) {
-      current.adoptedFrom = prevSnapshot.adoptedFrom;
-      current.workingDir = prevSnapshot.workingDir;
-      current.hasHistory = prevSnapshot.hasHistory;
-      current.currentTurnTitle = prevSnapshot.currentTurnTitle;
-      current.lastScreenContent = prevSnapshot.lastScreenContent;
-      current.lastScreenStatus = prevSnapshot.lastScreenStatus;
-      Object.assign(current.session, prevSnapshot.session);
-      if (!prevSnapshot.session.sharedServer) delete current.session.sharedServer;
-      if (!prevSnapshot.session.cliSessionId) delete current.session.cliSessionId;
-      try { sessionStore.updateSession(current.session); } catch { /* best-effort rollback */ }
-      throw err;
+      sessionStore.updateSession(current.session, {
+        antigravitySharedBindingTransition: {
+          expectedSharedServer: prevSnapshot.session.sharedServer,
+          expectedCliSessionId: prevSnapshot.session.cliSessionId,
+          expectedLastTurn: prevSnapshot.session.lastTurn,
+          expectedLastHumanMessageAt: prevSnapshot.session.lastHumanMessageAt,
+        },
+      });
+    } catch (error) {
+      // updateSession restores the actual durable row on write failure. Mirror
+      // its runtime fields instead of claiming that our old snapshot won.
+      restoreRuntimeAfterWriteFailure();
+      throw error;
+    }
+
+    const replies: Promise<string>[] = [];
+    const queueReply = (key: string, params?: Record<string, string | number>) => {
+      const reply = sessionReply(sessionAnchorId(current), t(key, params, loc));
+      replies.push(reply);
+      void reply.catch(error => logger.warn(`[adopt] Failed to deliver shared-server admission reply: ${String(error)}`));
+    };
+    let admission: 'accepted' | 'deferred' | 'rejected' | undefined;
+    let terminal = false;
+    let deferredReplySent = false;
+    const succeed = () => {
+      if (terminal) return;
+      terminal = true;
+      if (isCurrentAttachment()) queueReply('cmd.antigravity_shared_adopt.success', { title });
+    };
+    const reject = (cause?: unknown) => {
+      if (terminal) return;
+      terminal = true;
+      if (!hasCurrentBinding()) return;
+      if (!isCurrentAttachment() || hasProtectedSessionMutationOwnership(current)) {
+        // A newer human turn owns the current state. Do not roll it back, but
+        // never hide the late worker rejection either.
+        queueReply('cmd.antigravity_shared_adopt.rollback_failed', { error: String(cause ?? 'worker_rejected') });
+        return;
+      }
+      restoreRuntimeSnapshot();
+      restoreSessionSnapshot();
+      try {
+        sessionStore.updateSession(current.session, {
+          antigravitySharedBindingTransition: {
+            expectedSharedServer: sourceBinding,
+            expectedCliSessionId: conversation.conversationId,
+            expectedLastTurn: importedLastTurn,
+            expectedLastHumanMessageAt: importedLastHumanMessageAt,
+          },
+        });
+        noteProjectAssociationChanged(current.session);
+        queueReply('cmd.antigravity_shared_adopt.start_failed', { error: String(cause ?? 'worker_rejected') });
+      } catch (error) {
+        // The failed CAS leaves current.session on the actual durable row. Keep
+        // runtime state compatible with that row and make uncertainty visible.
+        restoreRuntimeAfterWriteFailure();
+        noteProjectAssociationChanged(current.session);
+        logger.warn(`[adopt] Failed to roll back shared-server attachment: ${String(error)}`);
+        queueReply('cmd.antigravity_shared_adopt.rollback_failed', { error: String(error) });
+      }
+    };
+    let started: boolean;
+    try {
+      started = (deps.forkWorkerForSharedAdopt ?? forkWorker)(current, '', true, {
+        onAdmission: value => {
+          admission = value;
+          if (value === 'accepted') succeed();
+          else if (value === 'rejected') reject();
+          else if (!terminal && !deferredReplySent) {
+            deferredReplySent = true;
+            if (isCurrentAttachment()) queueReply('cmd.antigravity_shared_adopt.start_pending');
+          }
+        },
+      });
+    } catch (error) {
+      started = false;
+      reject(error);
     }
     noteProjectAssociationChanged(current.session);
-    return { status: 'switched' as const, anchor: sessionAnchorId(current) };
+    // Real forkWorker reports accepted/rejected/deferred. Preserve compatibility
+    // with older mocks, but an explicit false without a callback is a rejection.
+    if (!admission) {
+      if (started === false) reject(new Error('worker admission refused'));
+      else succeed();
+    }
+    return { status: 'switched' as const, anchor: sessionAnchorId(current), replies };
   });
 
   if (switched.status === 'gone') {
@@ -10445,17 +10582,15 @@ export async function startAntigravitySharedConversationSession(
     return;
   }
   if (switched.status === 'already_attached') {
-    await sessionReply(
-      switched.anchor,
-      t('cmd.antigravity_shared_adopt.already_attached', undefined, loc),
-    );
+    await sessionReply(switched.anchor, t('cmd.antigravity_shared_adopt.already_attached', undefined, loc));
     return;
   }
   if (switched.status === 'pending') {
-    await sessionReply(
-      switched.anchor,
-      t('cmd.antigravity_shared_adopt.pending_mutation', undefined, loc),
-    );
+    await sessionReply(switched.anchor, t('cmd.antigravity_shared_adopt.pending_mutation', undefined, loc));
+    return;
+  }
+  if (switched.status === 'source_changed') {
+    await sessionReply(switched.anchor, t('cmd.antigravity_shared_adopt.source_changed', undefined, loc));
     return;
   }
   if (switched.status === 'conflict') {
@@ -10465,10 +10600,7 @@ export async function startAntigravitySharedConversationSession(
     );
     return;
   }
-  await sessionReply(
-    switched.anchor,
-    t('cmd.antigravity_shared_adopt.success', { title }, loc),
-  );
+  await Promise.all(switched.replies);
 }
 
 export async function startAdoptSession(
