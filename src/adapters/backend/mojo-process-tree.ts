@@ -62,6 +62,8 @@ export interface MojoTreeMember {
    * is treated as executing, so the discount can never be a free pass.
    */
   zombie: boolean;
+  /** `/proc/<pid>/stat` starttime observed by the scan; pid-recycle fingerprint for signalling. */
+  starttime: number;
 }
 
 /**
@@ -111,7 +113,7 @@ export type MojoTreeScan =
 export type TurnQuiescence =
   | { kind: 'contained-proven'; boundaryProof: true }
   | { kind: 'diagnostic-clean'; boundaryProof: false }
-  | { kind: 'alive'; boundaryProof: false; pids: number[] }
+  | { kind: 'alive'; boundaryProof: false; pids: number[]; starttimes?: Record<number, number> }
   | { kind: 'unscannable'; boundaryProof: false; reason: string }
   | { kind: 'unsupported-platform'; boundaryProof: false; platform: string };
 
@@ -286,7 +288,7 @@ export type MojoIdentityRead =
 /** Injected into every turn child; inherited by the whole subtree. */
 export const MOJO_TREE_NONCE_ENV = 'BOTMUX_MOJO_TREE_NONCE';
 
-interface RawProc { pid: number; ppid: number; pgid: number; hasNonce: boolean; zombie: boolean }
+interface RawProc { pid: number; ppid: number; pgid: number; hasNonce: boolean; zombie: boolean; starttime: number }
 
 interface ParsedStat { ppid: number; pgid: number; starttime: number; state: string; flags: number }
 
@@ -531,6 +533,7 @@ function readProcTable(
       // Only a definite 'Z' counts; an unreadable or surprising state must not
       // become an excuse to discount a live process.
       zombie: parsed.state === 'Z',
+      starttime: parsed.starttime,
       // Zero-separated; a substring test is enough for a unique nonce.
       hasNonce: environ.state === 'read' && environ.text.includes(nonce),
     };
@@ -628,7 +631,7 @@ export function scanMojoTree(
 
   const claim = (p: RawProc, via: MojoTreeMember['via']): void => {
     if (excluded.has(p.pid) || members.has(p.pid)) return;
-    members.set(p.pid, { pid: p.pid, ppid: p.ppid, pgid: p.pgid, via, zombie: p.zombie });
+    members.set(p.pid, { pid: p.pid, ppid: p.ppid, pgid: p.pgid, via, zombie: p.zombie, starttime: p.starttime });
   };
 
   for (const p of read.table) {
@@ -676,7 +679,10 @@ export function quiescenceFromScan(scan: MojoTreeScan): TurnQuiescence {
   // counts as executing.
   const executing = scan.members.filter(m => !m.zombie);
   if (executing.length > 0) {
-    return { kind: 'alive', boundaryProof: false, pids: executing.map(m => m.pid) };
+    return {
+      kind: 'alive', boundaryProof: false, pids: executing.map(m => m.pid),
+      starttimes: Object.fromEntries(executing.map(m => [m.pid, m.starttime])),
+    };
   }
   return { kind: 'diagnostic-clean', boundaryProof: false };
 }
@@ -719,6 +725,23 @@ export function readProcessIdentity(
   }
 
   return { ok: true, identity: { pid, bootId: boot.bootId, starttime: parsed.starttime } };
+}
+
+/**
+ * Signal `pid` only if it is still the process the scan observed: re-read
+ * `/proc/<pid>/stat` starttime and skip on mismatch (pid recycled) or when it
+ * cannot be read (gone / unverifiable). Returns whether a signal was sent.
+ */
+export function killVerifiedPid(
+  pid: number,
+  expectedStarttime: number | undefined,
+  signal: NodeJS.Signals,
+  opts: { procRoot?: string } = {},
+): boolean {
+  if (expectedStarttime === undefined) return false;
+  const now = readProcessIdentity(pid, opts);
+  if (!now.ok || now.identity.starttime !== expectedStarttime) return false;
+  try { process.kill(pid, signal); return true; } catch { return false; /* raced us */ }
 }
 
 /** Same process, or a recycled pid wearing its number? */
