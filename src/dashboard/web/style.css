@@ -1623,6 +1623,16 @@ button,
   font: inherit;
 }
 
+/* Plugin dashboards bring their own surface colors (see the control exclusions
+   below), but color-scheme is inherited: the dark host scheme would make native
+   date/time picker indicators render white on the plugin's light controls and
+   become invisible. Default the contributed boundary to the light scheme; a
+   plugin that paints a dark surface can declare color-scheme: dark on its own
+   root to opt back in. */
+[data-plugin-dashboard-root] {
+  color-scheme: light;
+}
+
 /* ── Unified form controls ──────────────────────────────────────────────────
    One consistent look for every text input, <select> and <textarea>: themed
    surface, 1px border, var(--radius) corners, a custom dropdown chevron and a
