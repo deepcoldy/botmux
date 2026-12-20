@@ -84,7 +84,7 @@ function volcengineSteps(mode: string, key = 'VOLC_KEY_CANARY', rate = ''): Step
 }
 
 function savedVoice() {
-  return z.object({ voice: z.record(z.unknown()), lang: z.string() }).parse(JSON.parse(readFileSync(config, 'utf8')));
+  return z.object({ voice: z.record(z.string(), z.unknown()), lang: z.string() }).parse(JSON.parse(readFileSync(config, 'utf8')));
 }
 
 // Runs on the active test runtime via spawnTsScript: Vitest covers Node and

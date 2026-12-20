@@ -46,7 +46,7 @@ const authorityV2Schema = z.object({
   capabilities: z.array(scheduleCreateCapabilitySchema).min(1).max(64),
 }).strict();
 const payloadBase = {
-  deliveryId: z.string().uuid(),
+  deliveryId: z.uuid(),
   sourceAppId: identity('cli_'),
   sourceSessionId: z.string().min(1).max(256),
   sourceTurnId: z.string().min(1).max(256),

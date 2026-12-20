@@ -85,7 +85,7 @@ export function parseWorkCalendar(value: unknown): WorkCalendar {
 export function readWorkCalendarDefinitions(appId: string, dataDir = config.session.dataDir): Record<string, unknown> {
   const path = workCalendarPath(appId, dataDir);
   if (statSync(path).size > MAX_BYTES) throw new Error('calendar_invalid');
-  const file = z.object({ version: z.literal(1), calendars: z.record(z.unknown()) }).strict()
+  const file = z.object({ version: z.literal(1), calendars: z.record(z.string(), z.unknown()) }).strict()
     .parse(JSON.parse(readFileSync(path, 'utf8')));
   return file.calendars;
 }

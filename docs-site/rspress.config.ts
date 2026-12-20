@@ -218,6 +218,10 @@ export default defineConfig({
   logoText: 'botmux 文档',
   // llms.txt 支持：产出 /llms.txt（索引）+ /llms-full.txt（全文），并为每篇文档
   // 生成 .md 纯文本版，方便 AI / LLM 抓取本站内容（AI 友好）。
+  // Rspress 2.2 起核心内置了同名 llms 产物（默认开启），与 @rspress/plugin-llms
+  // 同时产出会触发 “Multiple assets … llms-full.txt” 冲突；这里显式关闭核心内置
+  // 实现，继续使用 plugin-llms 保持既有产物与行为（SSG 不受影响，ssg 默认仍为 true）。
+  llms: false,
   plugins: [pluginLlms()],
   // 多语言：zh 为默认语（无前缀），en 走 /en/ 前缀
   locales: [
