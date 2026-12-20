@@ -19,6 +19,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
 import { canonicalJsonStringify } from '../utils/canonical-json.js';
+import { safeRecord } from '../utils/zod-safe-record.js';
 
 // Compatibility export for callers that historically imported the encoder
 // from the legacy definition module.
@@ -241,20 +242,9 @@ const NodeIdSchema = z.string().regex(
 
 // Zod 4's record parser drops `__proto__` keys before the key schema runs
 // (prototype-pollution hardening), which would turn an explicit rejection into
-// a silent drop. Re-check the raw node map first so reserved ids are rejected
-// fail-closed with the same contract as Zod 3.
-const NodesSchema = z
-  .any()
-  .superRefine((raw, ctx) => {
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      for (const key of Object.keys(raw as Record<string, unknown>)) {
-        if (RESERVED_NODE_IDS.has(key)) {
-          ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: RESERVED_NODE_ID_MESSAGE });
-        }
-      }
-    }
-  })
-  .pipe(z.record(NodeIdSchema, WorkflowNodeSchema));
+// a silent drop. safeRecord restores the fail-closed rejection; constructor /
+// prototype still reach NodeIdSchema's reserved-id refine.
+const NodesSchema = safeRecord(NodeIdSchema, WorkflowNodeSchema, { protoMessage: RESERVED_NODE_ID_MESSAGE });
 
 export const WorkflowDefinitionSchema = z.object({
   workflowId: z.string().min(1),
