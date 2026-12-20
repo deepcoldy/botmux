@@ -44,6 +44,12 @@ interface DeliveryView {
    *  redelivery (PrincipalLane / XPI shared-CWD) that supersedes prior numeric
    *  attempts for fencing purposes. Generation-scoped. */
   turnAttempts: Map<string, AttemptHighWater>;
+  /** Bounded ordered history of distinct numeric attempts admitted for a turn.
+   *  Used to restore the previous valid high-water when the latest attempt is
+   *  definitively rejected before admission (possibly after its card row aged
+   *  out), so repeated rejections do not collapse the fence to the permissive
+   *  path. Generation-scoped and LRU-bounded with {@link turnAttempts}. */
+  turnAttemptHistory: Map<string, number[]>;
 }
 
 type Message = Extract<DaemonToWorker, { type: 'message' }>;
@@ -59,6 +65,9 @@ const DELIVERY_TARGET_LIMIT = 16;
 const DELIVERY_TURN_TARGET_LIMIT = 256;
 // Attempt high-water bindings are tiny per turn and also bounded.
 const DELIVERY_TURN_ATTEMPT_LIMIT = 512;
+// Per-turn numeric attempt history only needs to roll back a short chain of
+// recent rejections; older attempts are already fenced by the retained max.
+const DELIVERY_TURN_ATTEMPT_HISTORY_LIMIT = 16;
 /** Sentinel for a latest attemptless admission (dispatchAttempt undefined). */
 const ATTEMPTLESS_HIGH_WATER = 'attemptless' as const;
 type AttemptHighWater = number | typeof ATTEMPTLESS_HIGH_WATER;
@@ -118,10 +127,22 @@ function rememberTurnAttempt(view: DeliveryView, turnId: string, attempt: number
   // newest identity and supersedes a prior numeric high-water.
   view.turnAttempts.delete(turnId);
   view.turnAttempts.set(turnId, attempt === undefined ? ATTEMPTLESS_HIGH_WATER : attempt);
+  if (attempt !== undefined) {
+    const history = view.turnAttemptHistory.get(turnId) ?? [];
+    if (!history.includes(attempt)) {
+      history.push(attempt);
+      // Keep the most recent distinct attempts; the max remaining is what the
+      // rollback restores, so dropping the oldest entries cannot lose the
+      // immediate predecessor of a recent rejection.
+      while (history.length > DELIVERY_TURN_ATTEMPT_HISTORY_LIMIT) history.shift();
+      view.turnAttemptHistory.set(turnId, history);
+    }
+  }
   while (view.turnAttempts.size > DELIVERY_TURN_ATTEMPT_LIMIT) {
     const oldestTurn = view.turnAttempts.keys().next().value;
     if (typeof oldestTurn !== 'string') return;
     view.turnAttempts.delete(oldestTurn);
+    view.turnAttemptHistory.delete(oldestTurn);
   }
 }
 
@@ -137,7 +158,7 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
     || message.rerouteEnvelope || message.nativeQuestionAnswer) return false;
   let view = current(ds);
   if (!view) {
-    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map() };
+    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(), turnAttemptHistory: new Map() };
     recent.set(ds, view);
   }
   const previous = locate(view, turnId);
@@ -298,7 +319,7 @@ export function noteDeliveryAdmissionAttempt(
   if (!view) {
     view = {
       generation, chatId: ds.chatId, sessionId: ds.session.sessionId,
-      lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(),
+      lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(), turnAttemptHistory: new Map(),
     };
     recent.set(ds, view);
   }
@@ -324,7 +345,25 @@ export function rollbackDeliveryAdmissionAttempt(
   const sameIdentity = attempt === undefined
     ? highWater === ATTEMPTLESS_HIGH_WATER
     : typeof highWater === 'number' && highWater === attempt;
-  if (sameIdentity) view.turnAttempts.delete(turnId);
+  if (attempt !== undefined) {
+    // Restore the highest remaining admitted attempt so a rejected latest does
+    // not collapse the fence to the permissive path (the prior card row may
+    // already have aged out).
+    const history = view.turnAttemptHistory.get(turnId);
+    if (history) {
+      const idx = history.lastIndexOf(attempt);
+      if (idx >= 0) history.splice(idx, 1);
+      if (sameIdentity) {
+        const prev = history.length ? Math.max(...history) : undefined;
+        if (prev !== undefined) view.turnAttempts.set(turnId, prev);
+        else view.turnAttempts.delete(turnId);
+      }
+    } else if (sameIdentity) {
+      view.turnAttempts.delete(turnId);
+    }
+  } else if (sameIdentity) {
+    view.turnAttempts.delete(turnId);
+  }
   for (const lane of view.lanes.values()) {
     const kept = lane.rows.filter(row => !(row.turnId === turnId && row.dispatchAttempt === attempt));
     if (kept.length !== lane.rows.length) lane.rows = kept;

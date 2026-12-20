@@ -988,4 +988,59 @@ describe('authoritative type-ahead queue retirement', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w1');
   });
+
+  it('restores the prior valid attempt after a later rejection whose row aged out', async () => {
+    // attempt-2 is admitted and its card row later ages out. attempt-3 is sent
+    // but rejected before admission. Rolling back attempt-3 must restore HW=2
+    // (not delete the watermark), so a stale attempt-1 snapshot still cannot
+    // clear the retained attempt-2 sidecar/membership.
+    const historyApp = 'app_rejection_history_hw';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: historyApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_rejection_history_hw';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = historyApp;
+    ds.session.larkAppId = historyApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+
+    // Age the attempt-2 display row out of the five-row window.
+    for (let i = 0; i < 8; i += 1) {
+      beginDelivery(ds, { type: 'message', turnId: `om_history_filler_${i}`, content: `f${i}` }, 'plain:oc_chat');
+    }
+    expect(deliveryRows(ds)?.some(row => row.turnId === turnId)).toBe(false);
+
+    // attempt-3 is sent then definitively rejected before admission.
+    expect(sendWorkerInput(ds, { content: 'three' }, turnId, { dispatchAttempt: 3 })).toBe(true);
+    worker.emit('message', {
+      type: 'turn_input_rejected', turnId, dispatchAttempt: 3,
+      reason: 'busy', rejectedBeforeAdmission: true,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // The previous valid attempt-2 identity is restored, not a permissive gap.
+    expect(deliveryAttemptCurrent(ds, turnId, 2)).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, 1)).toBe(false);
+
+    // A late attempt-1 snapshot must not clear attempt-2's sidecar/membership.
+    worker.emit('message', {
+      type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: { [turnId]: 1 },
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+    expect(liveTypeAheadTurnIds(ds) ?? []).toContain(turnId);
+  });
 });
