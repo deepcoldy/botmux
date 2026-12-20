@@ -503,15 +503,38 @@ function matchRawAntigravityErrorComposer(plain: string): { id: string; index: n
   for (let i = lines.length - 1; i >= 0; i--) {
     const m = /^[ \t]*Error ID:[ \t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \t]*$/.exec(lines[i]!);
     if (!m) continue;
-    let gt = -1;
-    for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
-      const line = lines[j]!;
-      if (isEmptyComposerRow(line.trim())) { gt = j; break; }
-      if (line.trim() !== '' && !/^[─━\s]*$/.test(line)) break;
+    // Locate the composer block. A native placeholder may wrap across several
+    // rows on a narrow pane; join up to 3 trimmed rows and reuse the same strict
+    // empty-composer matcher as the preserved path.
+    let composerStart = -1;
+    let composerEnd = -1;
+    const searchLimit = Math.min(lines.length, i + 8);
+    for (let j = i + 1; j < searchLimit && composerStart < 0; j++) {
+      const first = lines[j]!.trim();
+      if (first === '') continue;
+      if (!isEmptyComposerRow(first)) {
+        let matched = false;
+        for (let span = 2; span <= 3 && j + span - 1 < lines.length; span++) {
+          const block = lines.slice(j, j + span).map(line => line.trim()).join('\n');
+          if (isEmptyComposerRow(block)) {
+            composerStart = j;
+            composerEnd = j + span - 1;
+            matched = true;
+            break;
+          }
+        }
+        if (matched) break;
+        // A non-blank, non-rule row that cannot start a composer block means
+        // we have left the error layout; stop looking.
+        if (!/^[─━\s]*$/.test(lines[j]!)) break;
+      } else {
+        composerStart = j;
+        composerEnd = j;
+      }
     }
-    if (gt < 0) continue;
-    const composerIsPlaceholder = lines[gt]!.trim() !== '>';
-    const tail = lines.slice(gt + 1).map(line => line.trim());
+    if (composerStart < 0) continue;
+    const composerIsPlaceholder = lines[composerStart]!.trim() !== '>';
+    const tail = lines.slice(composerEnd + 1).map(line => line.trim());
     let end = tail.length;
     while (end > 0 && tail[end - 1] === '') end--;
     const nonEmpty = tail.slice(0, end).filter(line => line !== '');
@@ -572,10 +595,17 @@ export function isAntigravityProactiveFeedbackScreen(screen: string): boolean {
   let end = rows.length;
   while (end > 0 && rows[end - 1] === '') end--;
   if (end === 0 || !/^\? for shortcuts(?:\s|$)/.test(rows[end - 1]!)) return false;
+  // Consume the single bottom-rule slot directly above the footer first. In
+  // rawSnapshot that rule can collapse to a bare `ctx …` row; this is the ONLY
+  // position where a bare ctx is a legitimate separator. Above the slot, a bare
+  // ctx is composer/draft or quoted output and must stop the match — otherwise
+  // a quoted survey header/options in scrollback plus a ctx-shaped draft would
+  // read as the live widget and trigger a spurious Escape.
+  const firstCandidate = skipAntigravityBottomDividerRows(rows, end - 1) - 1;
   let sawOptions = false;
-  for (let i = end - 2, visited = 0; i >= 0 && visited < 12; i--, visited++) {
+  for (let i = firstCandidate, visited = 0; i >= 0 && visited < 12; i--, visited++) {
     const row = rows[i]!;
-    if (isAntigravityComposerSeparatorRow(row)) continue;
+    if (isAntigravityTopRuleRow(row)) continue;
     // Layouts with a background task/subagent strip place a bounded `● …`
     // status row (and its wrapped continuations) between the composer/survey
     // and the footer. Skip only that native strip; arbitrary model output

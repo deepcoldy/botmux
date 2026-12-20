@@ -379,6 +379,52 @@ describe('Antigravity idle-composer viewport classifier', () => {
     // Control: ordinary newer text behaves the same.
     expect(isAntigravityInterruptedScreen(screen.replace('ctx 27%', 'newer response'))).toBe(false);
   });
+
+  it('does not read a quoted survey plus a ctx draft as the live survey widget', () => {
+    const topRule = '────────────────────────────────────────────────────────────────────────';
+    const bottomRule = '────────────────────────────────────────────────────────────────────────';
+    const ctxBottom = '────────────────────────────────────────────────────────────── ctx 27% ──';
+    const footer = '? for shortcuts                                          auto · Gemini Neon · high';
+    const header = "How's the CLI experience so far? Help us improve:";
+    const options = '[1] Great  [2] Good  [3] Bad  [0] Dismiss';
+
+    // Survey text quoted in scrollback, then a real composer holding a ctx draft.
+    for (const bottom of [bottomRule, ctxBottom]) {
+      const quotedDraft = [header, options, topRule, '>', 'ctx 27%', bottom, footer, ''].join('\n');
+      expect(isAntigravityProactiveFeedbackScreen(quotedDraft)).toBe(false);
+      expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(quotedDraft))).toBe(false);
+    }
+    // A newer ctx line between the options and the bottom rule is content too.
+    const optionsThenCtx = [header, options, 'ctx 27%', bottomRule, footer, ''].join('\n');
+    expect(isAntigravityProactiveFeedbackScreen(optionsThenCtx)).toBe(false);
+    expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(optionsThenCtx))).toBe(false);
+
+    // Positive control: the real widget (options directly over the ctx/plain
+    // bottom rule) still matches, including after rawSnapshot stripping.
+    for (const bottom of [bottomRule, ctxBottom]) {
+      const live = [header, options, bottom, footer, ''].join('\n');
+      expect(isAntigravityProactiveFeedbackScreen(live)).toBe(true);
+      expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(live))).toBe(true);
+    }
+  });
+
+  it('recognizes wrapped native placeholders in a rawSnapshot ctx error page', () => {
+    const banner = '⚠ Individual quota reached. Resets in 124h24m15s.';
+    const rule = '────────────────────────';
+    const ctx = '──────────────── ctx 27% ──';
+    const wrapped = [
+      ['> Auto mode: edits & safe commands', 'auto-approved (shift+tab to cycle)'],
+      ['> Accept-edits mode: file edits auto-approved', '(shift+tab to cycle)'],
+      ['> Plan mode: research & plan only', '(shift+tab to cycle)'],
+      ['> Best-of-N mode: fork into parallel arms', 'and pick a winner (shift+tab to cycle)'],
+    ];
+    for (const [line1, line2] of wrapped) {
+      const raw = toRawSnapshot([banner, 'Error ID: native-error-fixture', rule, line1, line2, ctx, ''].join('\n'));
+      expect(isAntigravityEmptyComposerScreen(raw)).toBe(true);
+      expect(isAntigravityIdleComposerScreen(raw)).toBe(true);
+      expect(extractAntigravityErrorComposerKey(raw)).toBe('composer:native-error-fixture');
+    }
+  });
 });
 
 describe('Antigravity adapter isSessionBusy screen reconciliation', () => {
