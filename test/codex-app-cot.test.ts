@@ -318,6 +318,28 @@ describe('CodexAppCotCollector', () => {
     )).toBe('First. Second. Completion-only tail.');
   });
 
+  it('prefers the cap-safe candidate when a completion-only later block has long leading whitespace', () => {
+    // The second block never arrives as a stream delta, so `state.full` stays
+    // clean and only the first block was emitted. The raw global-trim candidate
+    // still contains the later block's long leading run (the global trim only
+    // removes the start of the whole join), which caps into "…"; the
+    // per-block-trimmed candidate is cap-safe and already shares the prefix, so
+    // it must win and preserve the completion-only tail.
+    const collector = new CodexAppCotCollector();
+    const id = 'r';
+    const entries = [
+      ...collector.observe('item/reasoning/summaryTextDelta', { itemId: id, summaryIndex: 0, delta: 'First.' }),
+      ...collector.observe('item/completed', {
+        item: { id, type: 'reasoning', summary: ['First.', `${' '.repeat(3_000)}Second. Completion-only tail.`] },
+      }),
+    ];
+    const text = entries
+      .map(entry => (entry.kind === 'thinking' || entry.kind === 'text' ? entry.text : ''))
+      .join(' ');
+    expect(text).toBe('First. Second. Completion-only tail.');
+    expect(text).not.toContain('…');
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [

@@ -276,13 +276,17 @@ export class CodexAppCotCollector {
       ? boundedAuthoritative(rawAuthoritative, THINKING_MAX_CHARS, THINKING_MAX_BYTES)
       : normalized;
     if (state.full) {
-      // Prefer the stream-coordinate candidate; fall back to the per-block
-      // trimmed candidate. If neither aligns, keep the streamed prefix rather
-      // than drop its separators or completion-only tail.
-      if (aligned && aligned.startsWith(state.full)) {
-        state.full = aligned;
-      } else if (normalized && normalized.startsWith(state.full)) {
+      // Prefer the cap-safe per-block-trimmed candidate whenever it shares the
+      // stream prefix: it cannot be poisoned by a later block's over-long
+      // leading whitespace that never entered the stream. Only when that
+      // coordinate differs (the stream preserved a later block's leading
+      // spaces as internal separators) fall back to the global-trim
+      // stream-coordinate candidate. If neither aligns, keep the streamed prefix
+      // rather than drop its separators or completion-only tail.
+      if (normalized && normalized.startsWith(state.full)) {
         state.full = normalized;
+      } else if (aligned && aligned.startsWith(state.full)) {
+        state.full = aligned;
       }
     } else {
       // No stream: the cap-safe trimmed candidate is the whole answer; the raw
