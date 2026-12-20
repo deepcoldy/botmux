@@ -508,26 +508,6 @@ export function rollbackDeliveryAdmissionAttempt(
     if (removedToken && removedIdx >= 0) history.splice(removedIdx, 1);
     if (history && history.length === 0) view.turnAttempts.delete(turnId);
   }
-  const sameIdentitySurvives = !!history?.some(token => token.identity === identity);
-
-  // Display-row phase. There is at most one projection row per turn (beginDelivery
-  // replaces the prior one), so act on that current row precisely rather than
-  // sweeping every matching row. Row cleanup is independent of token removal: a
-  // stale send that never produced a token still created a row that its rejection
-  // must remove (review 17 P2-1).
-  if (seq !== undefined) {
-    // Exact per-send correlation (future wire seq): remove the tagged row.
-    for (const lane of view.lanes.values()) {
-      const target = lane.rows.find(row => row.turnId === turnId && row.admissionSeq === seq);
-      if (target) lane.rows = lane.rows.filter(row => row !== target);
-    }
-    const stack = view.displacedRows.get(turnId);
-    const predecessor = stack?.pop();
-    if (predecessor) restoreDisplacedRow(view, turnId, predecessor);
-    if (stack && stack.length === 0) view.displacedRows.delete(turnId);
-    return;
-  }
-
   const located = locate(view, turnId);
   const currentRow = located?.row;
   // No visible row: it aged out of the five-row window. Do not resurrect an
@@ -536,12 +516,19 @@ export function rollbackDeliveryAdmissionAttempt(
   // The rejection names a different (usually older/deeper) attempt than the
   // turn's current row: leave the newer projection untouched.
   if (currentRow.dispatchAttempt !== attempt) return;
-  // A same-identity token is still live (a retransmission): the current row
-  // belongs to that surviving send and must stay (review 15 retransmission).
-  if (sameIdentitySurvives) return;
+  // Row ownership must follow the row's admission seq, not mere identity: a
+  // confirmed predecessor token of the same attempt can survive while the
+  // current row belongs to a different stale re-entry being rejected (review
+  // 18). A seq-tagged row stays only while its owning token is still live
+  // (covers a same-attempt retransmission). An untagged matching row has no
+  // surviving-token proof and is the rejected optimistic/stale row.
+  if (currentRow.admissionSeq !== undefined) {
+    const ownerAlive = !!history?.some(token => token.seq === currentRow.admissionSeq);
+    if (ownerAlive) return;
+  }
 
-  // The rejected send owns the current row and no same-identity token remains:
-  // remove it and restore the immediate displaced predecessor.
+  // The rejected send owns the current row: remove it and restore the immediate
+  // displaced predecessor.
   located.lane.rows = located.lane.rows.filter(row => row !== currentRow);
   const stack = view.displacedRows.get(turnId);
   const predecessor = stack?.pop();

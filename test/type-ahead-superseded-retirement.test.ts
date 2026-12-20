@@ -1657,4 +1657,35 @@ describe('authoritative type-ahead queue retirement', () => {
     ds.streamCardReplyTargetKey = targetB;
     expect(deliveryRows(ds)?.map(row => row.state)).toEqual(['acceptedInTurn']);
   });
+
+  it('does not confuse a confirmed predecessor token with ownership of a stale re-entry row', async () => {
+    // Review 18 P2: the original attempt-1 token is confirmed (w1), but the
+    // current ordinal-3 row belongs to the unrecorded stale attempt-1 re-entry.
+    // Its rejection must remove ordinal-3 and restore attempt-2's ordinal-2,
+    // even though a same-identity (confirmed) token survives.
+    const turnId = 'om_confirmed_predecessor_stale_row';
+    const { worker, ds } = makeHarness(turnId);
+    ds.session.cliId = 'codex';
+    ds.chatType = 'group';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w1', dispatchAttempt: 1 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+
+    ds.captureIdentity = { workerGeneration: 1, revision: 1, turnId: 'om_root' };
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([2]);
+    expect(sendWorkerInput(ds, { content: 'stale-one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([3]);
+
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 1, reason: 'busy', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([2]);
+  });
 });
