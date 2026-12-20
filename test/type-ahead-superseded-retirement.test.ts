@@ -37,7 +37,7 @@ import {
   noteTypeAheadPromptTurn,
 } from '../src/core/type-ahead-prompt-queue.js';
 import { sessionWaiting } from '../src/core/session-waiting.js';
-import { beginDelivery, deliveryAttemptCurrent, deliveryRows, noteDeliveryAdmissionAttempt } from '../src/core/message-delivery.js';
+import { beginDelivery, deliveryAttemptCurrent, deliveryRows, noteDeliveryAdmissionAttempt, observeDelivery } from '../src/core/message-delivery.js';
 import {
   CodexBridgeQueue,
   pruneExpiredPreStartHeadsAndEmit,
@@ -1541,5 +1541,120 @@ describe('authoritative type-ahead queue retirement', () => {
 
     expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w1');
     expect(deliveryRows(ds)?.some(row => row.ordinal === 1)).toBe(true);
+  });
+
+  it('removes the stale send row and restores the prior row even with no token removed', async () => {
+    // Review 17 P2-1: send attempt-2 (row ord1), then a stale attempt-1 send is
+    // refused by the numeric guard (no token) but still created row ord2. Its
+    // rejection must remove ord2 and restore the attempt-2 row ord1.
+    const turnId = 'om_unrecorded_stale_row_noop';
+    const { worker, ds } = makeHarness(turnId);
+    ds.session.cliId = 'codex';
+    ds.chatType = 'group';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+    ds.captureIdentity = { workerGeneration: 1, revision: 1, turnId: 'om_root' };
+    expect(sendWorkerInput(ds, { content: 'stale-one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([2]);
+
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 1, reason: 'busy', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+  });
+
+  it('does not resurrect an old predecessor after the current row aged out', async () => {
+    // Review 17 P2-2a: attempt-2 row aged out under five fillers; rejecting the
+    // deep attempt-1 must not re-insert the long-displaced ordinal-1 row.
+    const turnId = 'om_rejected_predecessor_resurrected';
+    const { worker, ds } = makeHarness(turnId);
+    ds.session.cliId = 'codex';
+    ds.chatType = 'group';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    ds.captureIdentity = { workerGeneration: 1, revision: 1, turnId: 'om_root' };
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    for (let i = 0; i < 5; i += 1) {
+      beginDelivery(ds, { type: 'message', turnId: `om_rejected_pred_filler_${i}`, content: 'f' }, 'plain:oc_chat');
+    }
+    expect(deliveryRows(ds)?.length).toBe(5);
+
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 1, reason: 'busy', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryRows(ds)?.some(row => row.ordinal === 1)).toBe(false);
+  });
+
+  it('keeps the five-row bound when a predecessor restore would overflow', async () => {
+    // Review 17 P2-2b: restore must never grow the lane beyond five rows.
+    const turnId = 'om_restore_row_overflow';
+    const { worker, ds } = makeHarness(turnId);
+    ds.session.cliId = 'codex';
+    ds.chatType = 'group';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    ds.captureIdentity = { workerGeneration: 1, revision: 1, turnId: 'om_root' };
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    for (let i = 0; i < 5; i += 1) {
+      beginDelivery(ds, { type: 'message', turnId: `om_restore_overflow_filler_${i}`, content: 'f' }, 'plain:oc_chat');
+    }
+    expect(deliveryRows(ds)?.length).toBe(5);
+
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 2, reason: 'busy', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryRows(ds)?.length ?? 0).toBeLessThanOrEqual(5);
+  });
+
+  it('restores the turn target binding with the predecessor row', async () => {
+    // Review 17 P2-3: after A->B and rollback to A, turnTargets must point back
+    // to A so a late promote resolves to A and does not clobber B's settled row.
+    const turnId = 'om_restore_target_binding';
+    const targetA = 'plain:oc_a';
+    const targetB = 'plain:oc_b';
+    const { worker, ds } = makeHarness(turnId);
+    ds.session.cliId = 'codex';
+    ds.chatType = 'group';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_a' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.streamCardReplyTargetKey = targetA;
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+
+    ds.captureIdentity = { workerGeneration: 1, revision: 1, turnId: 'om_root' };
+    ds.session.turnReplyContexts[turnId]!.target = { mode: 'plain', chatId: 'oc_b' };
+    ds.streamCardReplyTargetKey = targetB;
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 2, reason: 'busy', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    ds.streamCardReplyTargetKey = targetA;
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+
+    beginDelivery(ds, { type: 'message', turnId: 'om_b_settled', content: 'b' }, targetB);
+    observeDelivery(ds, { type: 'native_input_consumed', turnId: 'om_b_settled', proofKind: 'codex_rpc_turn_steer' } as any);
+    for (let i = 0; i < 5; i += 1) {
+      beginDelivery(ds, { type: 'message', turnId: `om_target_a_filler_${i}`, content: 'f' }, targetA);
+    }
+    expect(observeDelivery(ds, { type: 'promoted', turnId, dispatchAttempt: 1 })).toBe(true);
+    ds.streamCardReplyTargetKey = targetB;
+    expect(deliveryRows(ds)?.map(row => row.state)).toEqual(['acceptedInTurn']);
   });
 });

@@ -91,6 +91,9 @@ const DELIVERY_TURN_ATTEMPTLESS_LIMIT = 16;
 const DELIVERY_TURN_ATTEMPT_HARD_LIMIT = 128;
 // Displaced predecessor rows retained per turn for rollback restoration.
 const DELIVERY_TURN_DISPLACED_ROW_LIMIT = 8;
+// Each display lane projects at most this many rows (matches beginDelivery's
+// slice(-4) + append). Restored rows must honor the same bound.
+const DELIVERY_LANE_ROW_LIMIT = 5;
 /** Sentinel for a latest attemptless admission (dispatchAttempt undefined). */
 const ATTEMPTLESS_HIGH_WATER = 'attemptless' as const;
 type AttemptHighWater = number | typeof ATTEMPTLESS_HIGH_WATER;
@@ -228,11 +231,37 @@ function rememberDisplacedRow(view: DeliveryView, turnId: string, row: DeliveryR
   view.displacedRows.set(turnId, stack);
 }
 
-/** Re-insert a restored predecessor row in ordinal order within its lane. */
+/** Insert a row in ordinal order within its lane. */
 function reinsertRowSorted(lane: DeliveryLane, row: DeliveryRow): void {
   const idx = lane.rows.findIndex(item => item.ordinal > row.ordinal);
   if (idx < 0) lane.rows.push(row);
   else lane.rows.splice(idx, 0, row);
+}
+
+/** Re-insert a restored predecessor row in ordinal order within its lane and
+ *  re-enforce the five-row projection bound (a low-ordinal restored row that
+ *  falls outside the newest five is trimmed). */
+function restoreDisplacedRow(view: DeliveryView, turnId: string, row: DeliveryRow): void {
+  let lane = view.lanes.get(row.target);
+  if (!lane) {
+    lane = { parent: undefined, nextOrdinal: row.ordinal + 1, rows: [] };
+    view.lanes.set(row.target, lane);
+  }
+  if (!lane.rows.some(item => item === row || item.turnId === turnId)) reinsertRowSorted(lane, row);
+  if (lane.rows.length > DELIVERY_LANE_ROW_LIMIT) {
+    lane.rows.sort((a, b) => a.ordinal - b.ordinal);
+    lane.rows = lane.rows.slice(-DELIVERY_LANE_ROW_LIMIT);
+  }
+  // The turn's owner target moves back with the restored row so a late promote /
+  // receipt resolves to this lane instead of a newer target the turn moved to
+  // (review 17 P2-3).
+  view.turnTargets.delete(turnId);
+  view.turnTargets.set(turnId, row.target);
+  while (view.turnTargets.size > DELIVERY_TURN_TARGET_LIMIT) {
+    const oldest = view.turnTargets.keys().next().value;
+    if (typeof oldest !== 'string') break;
+    view.turnTargets.delete(oldest);
+  }
 }
 
 export function beginDelivery(ds: DaemonSession, message: Message, target: string, displayText?: string): boolean {
@@ -257,6 +286,11 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
     // of this newer send can restore it (P2-3).
     rememberDisplacedRow(view, turnId, previous.row);
     previous.lane.rows = previous.lane.rows.filter(row => row !== previous.row);
+  } else {
+    // The turn has no visible row (its prior row aged out of the five-row
+    // window or was already rolled back). Any retained displacement chain is now
+    // stale and must not be resurrected by a later rejection (review 17 P2-2a).
+    view.displacedRows.delete(turnId);
   }
   const lane = view.lanes.get(target) ?? { parent: ds.captureIdentity?.turnId, nextOrdinal: 1, rows: [] };
   const serial = !!message.queueAfterActiveTurn || (isCodexAppCliId(cli) && !message.codexAppSteerable);
@@ -474,37 +508,45 @@ export function rollbackDeliveryAdmissionAttempt(
     if (removedToken && removedIdx >= 0) history.splice(removedIdx, 1);
     if (history && history.length === 0) view.turnAttempts.delete(turnId);
   }
-  // No attributable pending token: the rejection targets a send we never
-  // recorded (a stale re-entry) or an already-confirmed one. Touch nothing.
-  if (!removedToken) return;
-
   const sameIdentitySurvives = !!history?.some(token => token.identity === identity);
-  for (const lane of view.lanes.values()) {
-    const kept = lane.rows.filter(row => {
-      if (row.turnId !== turnId || row.dispatchAttempt !== attempt) return true;
-      // Seq-tagged row: drop only the row owned by the exact rejected send. A
-      // surviving same-attempt retransmission row carries a newer seq and stays.
-      if (row.admissionSeq !== undefined) return row.admissionSeq !== removedToken.seq;
-      // Untagged row: keep it while a sibling token of the same identity lives
-      // (retransmission); remove only when the identity is fully rolled back.
-      return sameIdentitySurvives;
-    });
-    if (kept.length !== lane.rows.length) lane.rows = kept;
-  }
 
-  // Restore the displaced predecessor row if this turn now has no projection row
-  // (P2-3). Re-insert it in ordinal order in its original lane.
-  if (!locate(view, turnId)) {
+  // Display-row phase. There is at most one projection row per turn (beginDelivery
+  // replaces the prior one), so act on that current row precisely rather than
+  // sweeping every matching row. Row cleanup is independent of token removal: a
+  // stale send that never produced a token still created a row that its rejection
+  // must remove (review 17 P2-1).
+  if (seq !== undefined) {
+    // Exact per-send correlation (future wire seq): remove the tagged row.
+    for (const lane of view.lanes.values()) {
+      const target = lane.rows.find(row => row.turnId === turnId && row.admissionSeq === seq);
+      if (target) lane.rows = lane.rows.filter(row => row !== target);
+    }
     const stack = view.displacedRows.get(turnId);
     const predecessor = stack?.pop();
-    if (predecessor) {
-      const lane = view.lanes.get(predecessor.target)
-        ?? { parent: undefined, nextOrdinal: predecessor.ordinal + 1, rows: [] };
-      if (!view.lanes.has(predecessor.target)) view.lanes.set(predecessor.target, lane);
-      reinsertRowSorted(lane, predecessor);
-      if (stack && stack.length === 0) view.displacedRows.delete(turnId);
-    }
+    if (predecessor) restoreDisplacedRow(view, turnId, predecessor);
+    if (stack && stack.length === 0) view.displacedRows.delete(turnId);
+    return;
   }
+
+  const located = locate(view, turnId);
+  const currentRow = located?.row;
+  // No visible row: it aged out of the five-row window. Do not resurrect an
+  // older displaced predecessor (review 17 P2-2a).
+  if (!located || !currentRow) return;
+  // The rejection names a different (usually older/deeper) attempt than the
+  // turn's current row: leave the newer projection untouched.
+  if (currentRow.dispatchAttempt !== attempt) return;
+  // A same-identity token is still live (a retransmission): the current row
+  // belongs to that surviving send and must stay (review 15 retransmission).
+  if (sameIdentitySurvives) return;
+
+  // The rejected send owns the current row and no same-identity token remains:
+  // remove it and restore the immediate displaced predecessor.
+  located.lane.rows = located.lane.rows.filter(row => row !== currentRow);
+  const stack = view.displacedRows.get(turnId);
+  const predecessor = stack?.pop();
+  if (predecessor) restoreDisplacedRow(view, turnId, predecessor);
+  if (stack && stack.length === 0) view.displacedRows.delete(turnId);
 }
 
 /** Whether a physical-write observation belongs to the attempt currently tracked
