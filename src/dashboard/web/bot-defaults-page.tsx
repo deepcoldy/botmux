@@ -6766,13 +6766,34 @@ export function BotAgentSection(props: {
       </div>
     </details>;
 
+  const savedModel = selectedAgentCliId(initialKey) === 'traex' && (bot.traexAutoModel?.enabled || bot.model?.toLowerCase() === 'auto')
+    ? 'auto'
+    : (typeof bot.model === 'string' ? bot.model : '');
+  const agentDirty = cliKey !== initialKey
+    || cliSelectionTouched
+    || model !== savedModel
+    || reasoningEffort !== (bot.reasoningEffort ?? '')
+    || (serviceTierTouched && serviceTier !== (bot.serviceTier ?? ''))
+    || (codexProfileTouched && codexProfile !== (bot.codexProfile ?? ''))
+    || (launcherTouched && launcherCommand.trim() !== (bot.wrapperCli ?? '').trim())
+    || autoModelTouched
+    || (modelBackendVariantTouched && modelBackendVariant !== (bot.modelBackendVariant ?? ''))
+    || (turnTimeoutTouched && turnTimeoutMin !== turnTimeoutMinFromMs(bot.turnTimeoutMs))
+    || (inactivityTouched && inactivityMin !== turnTimeoutMinFromMs(bot.turnInactivityTimeoutMs))
+    || (dshRuntimeTouched && dshRuntime !== (bot.dshRuntime === 'tui' ? 'tui' : 'official'))
+    || (dshProfileTouched && dshProfile !== (bot.dshProfile ?? ''))
+    || (qoderPermissionModeTouched && qoderPermissionMode !== (normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? ''))
+    || (cliConfigDirTouched && cliConfigDir.trim() !== (bot.cliConfigDir ?? '').trim())
+    || runtimeTouched
+    || nativePolicyTouched;
+
   if (props.commonOnly) return <BotSettingSection title={tr('botDefaults.sectionAgent')}>
     {launcherCliField}
     <BotModelField value={model} onChange={updateModel} options={modelCandidates} modelLabels={modelLabels} disabled={agentBusy || modelDisabledByCli}
       dataInput="agentModel" ariaLabel={tr('botDefaults.agentModel')} defaultLabel={tr('botDefaults.modelPickerDefault')}
       customLabel={tr('botDefaults.modelPickerCustom')} includeDefault menuClassName="bd-field-menu"
       strictCatalogue={detectedModels?.claudePickerReplace === true} />
-    <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} onSave={() => void saveAgent()}
+    <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} dirty={agentDirty} onSave={() => void saveAgent()}
       section status={agentStatus} statusAttr="data-agent-status" />
     {bot.localLauncherConfigSupported && disclosure(launcherControls)}
   </BotSettingSection>;
@@ -6947,7 +6968,7 @@ export function BotAgentSection(props: {
       </AgentManagedLock>
       {!isRiff && (
         <AgentManagedLock lock={props.lock} section="exec" quiet>
-          <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} onSave={()=>void saveAgent()} section status={agentStatus} statusAttr="data-agent-status"/>
+          <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} dirty={agentDirty} onSave={()=>void saveAgent()} section status={agentStatus} statusAttr="data-agent-status"/>
         </AgentManagedLock>
       )}
     {disclosure(<>
@@ -8926,6 +8947,20 @@ export function WorkingDirSection(props: {
     });
   }
 
+  const workingDirDirty = mode !== initial.mode
+    || workingDir.trim() !== initial.workingDir.trim()
+    || (mode === 'default' && (
+      autoWorktree !== (bot.defaultWorkingDirAutoWorktree === true)
+      || (autoWorktree && (
+        autoWorktreeNotify !== (bot.defaultWorkingDirAutoWorktreeNotify !== false)
+        || autoWorktreeFailClosed !== (bot.defaultWorkingDirAutoWorktreeFailClosed === true)
+      ))
+    ))
+    || (mode === 'oncall' && !props.onOpenOncall && (
+      oncallTraceDir.trim() !== (bot.defaultOncall?.traceDir ?? '').trim()
+      || oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
+    ));
+
   return (
     <BotSettingSection title={tr('botDefaults.sectionWorkingDir')}>
       <AgentManagedLock lock={props.lock} section="workspace">
@@ -8953,7 +8988,7 @@ export function WorkingDirSection(props: {
       >
         <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-status': '' }} /></div>
       </WorkingDirModeFields>
-      <BotSettingActions action="save-working-dir" label={tr('botDefaults.save')} busy={busy} onSave={()=>void save()}/>
+      <BotSettingActions action="save-working-dir" label={tr('botDefaults.save')} busy={busy} dirty={workingDirDirty} onSave={()=>void save()}/>
       {mode === 'oncall' && props.onOpenOncall && !bot.apiOnly && bot.brand !== 'lark' && <div className="oncall-wd-link">
         <div><strong>{tr('botDefaults.oncallV2Entry')}</strong><p>{tr('botDefaults.oncallV2EntryHelp')}</p></div>
         <button type="button" className="btn-sm btn-primary" onClick={props.onOpenOncall}>{tr('botDefaults.oncallV2Enter')}</button>
@@ -11498,6 +11533,8 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
   // WeCom assembles its own role outside the daemon's session prompt.
   const injectOptions = roleInjectOptions(tr, !isWecomSource(bot));
 
+  const roleDirty = Boolean(snapshot && role !== snapshot.role);
+
   return (
     <BotSettingSection title={<FieldTitle help={tr(copy.roleHelp)}>{tr('botDefaults.sectionRole')}</FieldTitle>}>
       <textarea
@@ -11527,7 +11564,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
         </div>
       </div>
       <div className="actions">
-        <button type="button" className="primary" data-action="save-role" disabled={!snapshot || busy || conflict} onClick={() => void putRole(role, role.trim() === '')}>{tr('botDefaults.roleSave')}</button>
+        <button type="button" className="primary" data-action="save-role" data-state={roleDirty ? undefined : 'clean'} disabled={!snapshot || busy || conflict} onClick={() => void putRole(role, role.trim() === '')}>{tr('botDefaults.roleSave')}</button>
         {conflict && <button type="button" data-action="reload-role" disabled={loading || busy} onClick={() => setReloadVersion(value => value + 1)}>{tr('botDefaults.roleReload')}</button>}
         <StatusSpan status={status} attr={{ 'data-role-status': '' }} />
       </div>

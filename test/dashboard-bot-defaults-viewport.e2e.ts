@@ -391,4 +391,72 @@ describe('Bot configuration viewport', () => {
       expect(errors).toEqual([]);
     } finally { await page.close(); }
   });
+
+  it('keeps every common-tab group card child inset by 20px and toggles clean/dirty save buttons', async () => {
+    const {page, errors} = await openPage(1600, 960, 'lark', false);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project&tab=common`);
+      await page.locator('#bd-section-working-dir [data-action="open-traces"]').waitFor({state: 'visible'});
+      await page.locator('#bd-section-role [data-profile-roles]').waitFor({state: 'visible'});
+      await expect.poll(() => page.locator('[data-input="teamRole"]').isEnabled()).toBe(true);
+
+      const geometry = await page.evaluate(() => {
+        const flush: string[] = [];
+        const overflow: string[] = [];
+        const cards = [...document.querySelectorAll<HTMLElement>('#bd-panel-common .bd-group-card')].filter(el => el.getBoundingClientRect().width > 0);
+        for (const card of cards) {
+          const cr = card.getBoundingClientRect();
+          const cardId = card.closest('section[id]')?.id ?? card.className;
+          const inspect = (el: HTMLElement) => {
+            const r = el.getBoundingClientRect();
+            if (!r.width || !r.height || el.hidden || getComputedStyle(el).display === 'none') return;
+            if (el.classList.contains('bd-agent-lock') || el.classList.contains('bd-agent-lock-body')) {
+              [...el.children].forEach(child => inspect(child as HTMLElement));
+              return;
+            }
+            const cs = getComputedStyle(el);
+            const target = el.tagName === 'DETAILS' ? (el.querySelector(':scope > summary') as HTMLElement | null) ?? el : el;
+            const tr = target.getBoundingClientRect();
+            const tcs = getComputedStyle(target);
+            const effL = Math.round((tr.left - cr.left) + (parseFloat(tcs.paddingLeft) || 0));
+            const effR = Math.round((cr.right - tr.right) + (parseFloat(tcs.paddingRight) || 0));
+            if (r.left < cr.left - 1 || r.right > cr.right + 1) {
+              overflow.push(`${cardId}>${el.tagName}.${el.className}`);
+            } else if (effL < 18 || effR < 18) {
+              flush.push(`${cardId}>${el.tagName}.${el.className}(${effL},${effR})`);
+            }
+          };
+          [...card.children].forEach(child => inspect(child as HTMLElement));
+        }
+        const rgbLum = (color: string) => {
+          const m = color.match(/\d+/g)?.map(Number) ?? [0, 0, 0];
+          return m[0] + m[1] + m[2];
+        };
+        const segTrack = document.querySelector<HTMLElement>('#bd-section-working-dir .bd-mode-opt-grid')!;
+        const segActive = document.querySelector<HTMLElement>('#bd-section-working-dir .bd-mode-opt.is-selected')!;
+        return {
+          cardCount: cards.length,
+          flush,
+          overflow,
+          darkSegElevated: rgbLum(getComputedStyle(segActive).backgroundColor) > rgbLum(getComputedStyle(segTrack).backgroundColor),
+        };
+      });
+      expect(geometry.cardCount).toBeGreaterThanOrEqual(4);
+      expect(geometry.flush).toEqual([]);
+      expect(geometry.overflow).toEqual([]);
+      expect(geometry.darkSegElevated).toBe(true);
+
+      // Untouched save buttons start quiet (`data-state="clean"`), remain enabled, and light up on edit.
+      for (const action of ['save-agent', 'save-working-dir', 'save-role']) {
+        const btn = page.locator(`#bd-panel-common button[data-action="${action}"]`);
+        expect(await btn.getAttribute('data-state'), action).toBe('clean');
+        expect(await btn.isDisabled(), action).toBe(false);
+      }
+      await page.locator('[data-input="workingDir"]').fill('/workspace/project-edited');
+      expect(await page.locator('#bd-panel-common button[data-action="save-working-dir"]').getAttribute('data-state')).toBeNull();
+      await page.locator('[data-input="teamRole"]').fill('Updated role');
+      expect(await page.locator('#bd-panel-common button[data-action="save-role"]').getAttribute('data-state')).toBeNull();
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
 });

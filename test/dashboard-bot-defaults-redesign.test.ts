@@ -1,9 +1,9 @@
 import { createElement, Fragment } from 'react';
 import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BotAgentSection, BotOverviewPanel, BotDescriptionControl, BotDefaultsPage, focusBotDefaultsTarget, isBotListHash } from '../src/dashboard/web/bot-defaults-page.js';
+import { BotAgentSection, BotOverviewPanel, BotDescriptionControl, BotDefaultsPage, BOT_PROFILE_SHARED_PARTS, focusBotDefaultsTarget, isBotListHash } from '../src/dashboard/web/bot-defaults-page.js';
 import { findBotDefaultsSection, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
-import { BotProfileIdentityFields } from '../src/dashboard/web/bot-profile-ui.js';
+import { BotProfileIdentityFields, BotSettingActions } from '../src/dashboard/web/bot-profile-ui.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
@@ -427,5 +427,57 @@ describe('Bot directory navigation', () => {
     expect(rows()).toHaveLength(2);
     expect(confirm).toHaveBeenCalledTimes(2);
     expect(pendingLeavePrompt()).toBeNull();
+  });
+
+  it('marks untouched common save actions as clean without disabling clicks, and activates on edit', async () => {
+    const onSave = vi.fn();
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Fragment, null,
+        createElement(BotSettingActions, { action: 'save-clean', label: 'Save', busy: false, dirty: false, onSave }),
+        createElement(BotSettingActions, { action: 'save-dirty', label: 'Save', busy: false, dirty: true, onSave }),
+        createElement(BotSettingActions, { action: 'save-default', label: 'Save', busy: false, onSave }),
+      ));
+    });
+    const cleanBtn = renderer!.root.findByProps({ 'data-action': 'save-clean' });
+    expect(cleanBtn.props['data-state']).toBe('clean');
+    expect(cleanBtn.props.disabled).toBe(false);
+    act(() => cleanBtn.props.onClick());
+    expect(onSave).toHaveBeenCalledOnce();
+    expect(renderer!.root.findByProps({ 'data-action': 'save-dirty' }).props['data-state']).toBeUndefined();
+    expect(renderer!.root.findByProps({ 'data-action': 'save-default' }).props['data-state']).toBeUndefined();
+
+    await act(async () => renderer!.unmount());
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { ...bot, defaultWorkingDir: '/repo' },
+        patchBot: vi.fn(),
+        putCardPref: vi.fn(),
+        onOpenTraces: vi.fn(),
+        onOpenMemory: vi.fn(),
+      }));
+    });
+    const saveWd = () => renderer!.root.findByProps({ 'data-action': 'save-working-dir' });
+    expect(saveWd().props['data-state']).toBe('clean');
+    expect(saveWd().props.disabled).toBe(false);
+    expect(renderer!.root.findByProps({ 'data-action': 'open-traces' })).toBeDefined();
+    expect(renderer!.root.findByProps({ 'data-action': 'open-memory' })).toBeDefined();
+    await act(async () => renderer!.root.findByProps({ 'data-input': 'workingDir' }).props.onChange({ currentTarget: { value: '/repo-next' } }));
+    expect(saveWd().props['data-state']).toBeUndefined();
+    await act(async () => renderer!.root.findByProps({ 'data-input': 'workingDir' }).props.onChange({ currentTarget: { value: '/repo' } }));
+    expect(saveWd().props['data-state']).toBe('clean');
+
+    await act(async () => renderer!.unmount());
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BotAgentSection, {
+        bot, sessionFallback: 'codex',
+        cliState: { options: [], ttadkModelDefault: '', ttadkModelSuggestions: [] },
+        patchBot: vi.fn(),
+      }));
+    });
+    const saveAgent = () => renderer!.root.findByProps({ 'data-action': 'save-agent' });
+    expect(saveAgent().props['data-state']).toBe('clean');
+    expect(saveAgent().props.disabled).toBe(false);
+    await act(async () => renderer!.root.findByProps({ dataInput: 'agentReasoningEffort' }).props.onChange('high'));
+    expect(saveAgent().props['data-state']).toBeUndefined();
   });
 });
