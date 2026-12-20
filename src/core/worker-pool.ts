@@ -80,7 +80,7 @@ import {
   promoteTypeAheadPromptTurn,
   reconcileTypeAheadPromptTurns,
 } from './type-ahead-prompt-queue.js';
-import { beginDelivery, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, observeDelivery, pendingCancellation } from './message-delivery.js';
+import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from './message-delivery.js';
 import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
 import { runtimeStartRefusal } from '../services/runtime-reservation.js';
 import { observeTraexInstall, observeReattachedTraexSnapshot, verifyReattachedTraexSnapshotFresh } from '../services/traex-install-watch.js';
@@ -20800,6 +20800,12 @@ type OrdinaryImDelivery = {
   attempt: number;
   received: boolean;
   transportConfirmed: boolean;
+  /** The attempt high-water for this exact record has been recorded at its first
+   *  physical IPC handoff. Retries retransmit the same identity and must not
+   *  re-assert it after a newer attempt (e.g. numeric-2) was admitted meanwhile.
+   *  Deliberately not keyed on `attempt === 1`: a synchronous throw on the first
+   *  send leaves this false so the next normal retry records it. */
+  watermarkRecorded?: boolean;
   /** At most one daemon ownership handoff may run for a logical delivery.
    * Duplicate worker reject events join this promise instead of creating a
    * second durable record. */
@@ -21274,6 +21280,13 @@ function sendOrdinaryImDeliveryAttempt(record: OrdinaryImDelivery): boolean {
         + `turn=${record.turnId.substring(0, 16)} generation=${record.workerGeneration} attempt=${attempt}`,
       );
     });
+    // Physical tracked IPC handoff reached; record the identity only on the
+    // record's first successful enqueue. Callback/timeout retries are the same
+    // admission and must not overwrite a newer attempt admitted in the meantime.
+    if (!record.watermarkRecorded) {
+      noteDispatchedDeliveryAttempt(record.ds, record.message);
+      record.watermarkRecorded = true;
+    }
     if (record.ds.session.oncallTraceDir) {
       rememberOncallTraceDispatch(record.ds, record.turnId,
         record.message.type === 'init' ? record.message.prompt : record.message.content, record.message.dispatchAttempt);
@@ -21326,6 +21339,31 @@ export function ensurePrincipalLaneInboundTurnBinding(
       throw new Error('principal-lane inbound provenance identity conflict');
     }
   }
+}
+
+/** Attempt high-water fencing only matters for the delivery-capable CLIs that
+ *  create the display projection; other CLIs keep the legacy permissive path. */
+function deliveryAttemptCliSupported(ds: DaemonSession): boolean {
+  try {
+    return messageDeliveryCliSupported(sessionCliId(ds, getBot(ds.larkAppId).config));
+  } catch {
+    return false;
+  }
+}
+
+/** Record an attempt high-water ONLY at the physical worker.send boundary.
+ *  Recording earlier (admission/allow) would poison the monotonic fence when the
+ *  send is later rejected pre-IPC (disconnected/stale generation/abort), leaving
+ *  an over-advanced watermark that rejects an already-dispatched older attempt.
+ *  The worker's queued event arrives on a later IPC tick, so this synchronous
+ *  record always precedes it. */
+function noteDispatchedDeliveryAttempt(
+  ds: DaemonSession,
+  message: { type?: string; turnId?: unknown; dispatchAttempt?: number },
+): void {
+  if (message.type !== 'message' || typeof message.turnId !== 'string' || !message.turnId.startsWith('om_')) return;
+  if (!deliveryAttemptCliSupported(ds)) return;
+  noteDeliveryAdmissionAttempt(ds, message.turnId, message.dispatchAttempt);
 }
 
 function sendOrdinaryImDeliveryTracked(
@@ -21899,6 +21937,10 @@ export function sendWorkerSessionInput(
       }
       if (!current(queued)) { abort(queued); return; }
       const sent = worker.send(annotated);
+      // Physical IPC handoff succeeded (a throw is caught below); only now may
+      // the attempt high-water advance, so a pre-send reject cannot leave a
+      // phantom newer watermark that fences an already-dispatched older attempt.
+      noteDispatchedDeliveryAttempt(ds, annotated);
       // send() returning false is IPC backpressure, not rejection; real send
       // failures throw above (caught below) or fail the connected check above.
       if (isStopAction) {
@@ -23603,6 +23645,7 @@ function releaseTransferInputGate(
           if (!afterWorkerIpcBootstrap(worker, () => {
             if (!assistantTransferInputDeliveryAllowed(ds, message, 'transfer replay after bootstrap')) return;
             const sent = worker.send(message);
+            noteDispatchedDeliveryAttempt(ds, message);
             if (message.type === 'message' && ds.session.oncallTraceDir) {
               rememberOncallTraceDispatch(ds, message.turnId, message.content, message.dispatchAttempt);
             }
@@ -27488,6 +27531,16 @@ export function promoteQueuedActivationTail(
       + `${err instanceof Error ? err.message : String(err)}`,
     );
     return false;
+  }
+
+  // The tail promotion is an authoritative admission boundary (it re-sends the
+  // frozen input to a live worker, or persists it for the init/fork send when
+  // opts.send === false). Record its attempt on the same unconditional
+  // high-water lifecycle as sendWorkerInput so the sidecar fence accepts the
+  // promoted turn's queued/delivered events even when the card is off or the
+  // display row is stale/aged out.
+  if (head.turnId && deliveryAttemptCliSupported(ds)) {
+    noteDeliveryAdmissionAttempt(ds, head.turnId, head.dispatchAttempt);
   }
 
   // A picker follower owns a receipt only when this exact queued turn starts.
@@ -31552,6 +31605,13 @@ function forkWorkerPrepared(
         rollbackUndeliveredForkInit();
         throw sendError;
       }
+      // Non-tracked fork init (e.g. numeric durable dispatch) bypasses
+      // sendWorkerSessionInput; bind the high-water to this real init IPC so a
+      // replacement-generation snapshot cannot fence the new attempt's events.
+      if (typeof initMsg.turnId === 'string' && initMsg.turnId.startsWith('om_')
+        && deliveryAttemptCliSupported(ds)) {
+        noteDeliveryAdmissionAttempt(ds, initMsg.turnId, initMsg.dispatchAttempt);
+      }
       if (ds.session.oncallTraceDir) {
         rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
       }
@@ -34825,6 +34885,12 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored turn_input_rejected from stale worker generation`);
           break;
         }
+        // A pre-admission rejection means the named attempt never ran. Undo the
+        // optimistic send-boundary high-water / display row so the prior admitted
+        // attempt's delayed events stay accepted (never touch a newer identity).
+        if (msg.rejectedBeforeAdmission) {
+          rollbackDeliveryAdmissionAttempt(ds, msg.turnId, msg.dispatchAttempt);
+        }
         try { rejectDutyWaiter(ds, msg.turnId, new Error(`Duty input rejected: ${msg.reason}`)); }
         catch (error) { logger.error(`[${t}] Failed to persist rejected private input: ${String(error)}`); }
         settleScheduledRunBinding(ds, msg.turnId, msg.dispatchAttempt,
@@ -35117,6 +35183,10 @@ function setupWorkerHandlers(
             logger.debug(`[${t}] Ignored stale-attempt type-ahead ${msg.type} turn=${msg.turnId.substring(0, 16)}`);
             break;
           }
+          // The worker admitted this physical send: protect its token from a
+          // later identity-only pre-admission rejection (which must target a
+          // different, still-pending retransmission sharing the attempt number).
+          confirmDeliveryAdmission(ds, msg.turnId, msg.dispatchAttempt);
           if (msg.type === 'type_ahead_queued') noteTypeAheadPromptTurn(ds, msg.turnId, msg.writeId);
           else noteTypeAheadDelivery(ds, msg.turnId, msg.writeId, msg.delivery);
         } else if (msg.type === 'type_ahead_turn_dropped') {

@@ -18,6 +18,10 @@ interface DeliveryRow extends DeliveryCardRow {
   turnId: string;
   dispatchAttempt?: number;
   dispatchId?: string;
+  /** Daemon-local admission sequence of the physical send whose token currently
+   *  owns this projection row. Lets rollback remove only the rejected send's row
+   *  and preserve a same-attempt retransmission row. */
+  admissionSeq?: number;
   serial: boolean;
   writeId?: string;
   appTurnId?: string;
@@ -37,6 +41,39 @@ interface DeliveryView {
   /** Turn → owning target, retained past row aging so a late promote for an
    *  aged-out turn only touches its own lane, never the currently viewed one. */
   turnTargets: Map<string, string>;
+  /** Per-turn ordered, bounded history of physical admissions, kept independently
+   *  of the five-row display window so a rejected newest admission can roll back
+   *  to the immediately preceding valid identity instead of falling into a
+   *  permissive void. Each genuine send gets its own daemon-local sequence token:
+   *  a same-attempt retransmission is a distinct token, so rejecting one send does
+   *  not invalidate a still-valid sibling. The last token's identity is the
+   *  current high-water. A numeric identity is a durable attempt; the
+   *  `'attemptless'` marker records an attemptless redelivery (PrincipalLane /
+   *  XPI shared-CWD). Generation scoped and LRU-bounded. */
+  turnAttempts: Map<string, AttemptAdmission[]>;
+  /** Per-turn stack of projection rows displaced by a newer send's row. When a
+   *  newer admission is rejected before admission, its row is removed and the
+   *  most recently displaced predecessor row is restored so receipts for the
+   *  still-valid attempt have a row to update. Bounded and generation-scoped. */
+  displacedRows: Map<string, DeliveryRow[]>;
+  /** Synchronous correlation between the physical-send admission recorded at the
+   *  send boundary and the display row beginDelivery creates immediately after
+   *  (production order is performSend() then beginDelivery()). Maps turnId to
+   *  the just-recorded admission: `seq` is the owner token, or `null` when the
+   *  send was refused by the stale high-water guard (so its row is unowned/stale).
+   *  Consumed when the row is created. */
+  pendingRowOwner: Map<string, { attempt: number | undefined; seq: number | null }>;
+}
+
+/** One physical admission (a real worker send) for a turn. `seq` is a
+ *  daemon-local monotonic token that distinguishes retransmissions sharing the
+ *  same {@link AttemptHighWater} identity. `confirmed` is set once a queued /
+ *  delivered receipt proves the worker admitted that send; a
+ *  `rejectedBeforeAdmission` event can never invalidate a confirmed token. */
+interface AttemptAdmission {
+  seq: number;
+  identity: AttemptHighWater;
+  confirmed: boolean;
 }
 
 type Message = Extract<DaemonToWorker, { type: 'message' }>;
@@ -50,6 +87,27 @@ const recent = new WeakMap<DaemonSession, DeliveryView>();
 const DELIVERY_TARGET_LIMIT = 16;
 // Turn→target bindings outlive the five-row window, but stay bounded for long sessions.
 const DELIVERY_TURN_TARGET_LIMIT = 256;
+// Attempt high-water bindings are tiny per turn and also bounded.
+const DELIVERY_TURN_ATTEMPT_LIMIT = 512;
+// Per-turn identity stack only needs to roll back a short chain of recent
+// rejections. This caps the number of ATTEMPTLESS tokens retained: an
+// attemptless redelivery flood must never evict the sparse numeric high-water
+// tokens, which are retained separately (and protected by the hard total cap).
+const DELIVERY_TURN_ATTEMPTLESS_LIMIT = 16;
+// Hard safety cap on total tokens for a pathological numeric-retry loop.
+const DELIVERY_TURN_ATTEMPT_HARD_LIMIT = 128;
+// Displaced predecessor rows retained per turn for rollback restoration.
+const DELIVERY_TURN_DISPLACED_ROW_LIMIT = 8;
+// Each display lane projects at most this many rows (matches beginDelivery's
+// slice(-4) + append). Restored rows must honor the same bound.
+const DELIVERY_LANE_ROW_LIMIT = 5;
+/** Sentinel for a latest attemptless admission (dispatchAttempt undefined). */
+const ATTEMPTLESS_HIGH_WATER = 'attemptless' as const;
+type AttemptHighWater = number | typeof ATTEMPTLESS_HIGH_WATER;
+// Daemon-local monotonic admission sequence. In-memory only: it distinguishes
+// same-attempt retransmissions within a generation view and never needs
+// persistence (the fence is a display-side, generation-scoped projection).
+let deliveryAdmissionSeq = 0;
 
 export function messageDeliveryCliSupported(cli: string | undefined): boolean {
   return isCodexAppCliId(cli) || cli === 'codex' || cli === 'traex';
@@ -99,6 +157,121 @@ function rememberTurnTarget(view: DeliveryView, turnId: string, target: string):
   }
 }
 
+function rememberTurnAttempt(view: DeliveryView, turnId: string, attempt: number | undefined): number | undefined {
+  const identity: AttemptHighWater = attempt === undefined ? ATTEMPTLESS_HIGH_WATER : attempt;
+  let history = view.turnAttempts.get(turnId);
+  if (!history) {
+    history = [];
+    view.turnAttempts.set(turnId, history);
+  }
+  // Reject a stale numeric re-entry against the HIGHEST numeric identity still
+  // retained for the turn, not just the stack top: an attemptless redelivery may
+  // sit on top of a newer numeric, and an old numeric note must not downgrade
+  // the fence past that attemptless identity. Strict "<" keeps a same-attempt
+  // retransmission (equal) as a distinct token below.
+  let maxNumeric = Number.NEGATIVE_INFINITY;
+  for (const token of history) {
+    if (typeof token.identity === 'number' && token.identity > maxNumeric) maxNumeric = token.identity;
+  }
+  if (attempt !== undefined && attempt < maxNumeric) return undefined;
+  // Refresh LRU position (delete + re-set) and append a distinct sequence token
+  // for this physical admission. Identical identities are intentionally not
+  // collapsed: a retransmission is a separate send that one rejection must not
+  // invalidate.
+  view.turnAttempts.delete(turnId);
+  const seq = ++deliveryAdmissionSeq;
+  history.push({ seq, identity, confirmed: false });
+  // Bound attemptless redelivery history by evicting the OLDEST attemptless
+  // tokens only. A flood of attemptless sends must never push the sparse numeric
+  // high-water out of the window (the P2-2 hole), so numeric tokens survive.
+  let attemptlessCount = 0;
+  for (const token of history) if (token.identity === ATTEMPTLESS_HIGH_WATER) attemptlessCount += 1;
+  while (attemptlessCount > DELIVERY_TURN_ATTEMPTLESS_LIMIT) {
+    const idx = history.findIndex(token => token.identity === ATTEMPTLESS_HIGH_WATER);
+    if (idx < 0) break;
+    history.splice(idx, 1);
+    attemptlessCount -= 1;
+  }
+  // Hard cap for a pathological numeric-retry loop: drop the oldest token.
+  while (history.length > DELIVERY_TURN_ATTEMPT_HARD_LIMIT) history.shift();
+  view.turnAttempts.set(turnId, history);
+  while (view.turnAttempts.size > DELIVERY_TURN_ATTEMPT_LIMIT) {
+    const oldestTurn = view.turnAttempts.keys().next().value;
+    if (typeof oldestTurn !== 'string') return seq;
+    view.turnAttempts.delete(oldestTurn);
+    view.displacedRows.delete(oldestTurn);
+    view.pendingRowOwner.delete(oldestTurn);
+  }
+  return seq;
+}
+
+/** Mark the oldest pending token of this identity as admitted by a queued /
+ *  delivered receipt. A confirmed token is never removed by a later
+ *  `rejectedBeforeAdmission` event: that rejection can only target a different,
+ *  still-pending physical send sharing the attempt identity. */
+export function confirmDeliveryAdmission(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  attempt: number | undefined,
+): void {
+  if (!turnId?.startsWith('om_')) return;
+  const view = current(ds);
+  if (!view) return;
+  const identity: AttemptHighWater = attempt === undefined ? ATTEMPTLESS_HIGH_WATER : attempt;
+  const history = view.turnAttempts.get(turnId);
+  if (!history) return;
+  // FIFO correspondence: the earliest pending token of this identity is the
+  // send the worker just admitted. Already-confirmed tokens are left untouched.
+  const token = history.find(item => item.identity === identity && !item.confirmed);
+  if (token) token.confirmed = true;
+}
+
+/** Save a row displaced by a newer same-turn row so rollback can restore it. */
+function rememberDisplacedRow(view: DeliveryView, turnId: string, row: DeliveryRow): void {
+  let stack = view.displacedRows.get(turnId);
+  if (!stack) {
+    stack = [];
+    view.displacedRows.set(turnId, stack);
+  }
+  stack.push(row);
+  while (stack.length > DELIVERY_TURN_DISPLACED_ROW_LIMIT) stack.shift();
+  view.displacedRows.delete(turnId);
+  view.displacedRows.set(turnId, stack);
+}
+
+/** Insert a row in ordinal order within its lane. */
+function reinsertRowSorted(lane: DeliveryLane, row: DeliveryRow): void {
+  const idx = lane.rows.findIndex(item => item.ordinal > row.ordinal);
+  if (idx < 0) lane.rows.push(row);
+  else lane.rows.splice(idx, 0, row);
+}
+
+/** Re-insert a restored predecessor row in ordinal order within its lane and
+ *  re-enforce the five-row projection bound (a low-ordinal restored row that
+ *  falls outside the newest five is trimmed). */
+function restoreDisplacedRow(view: DeliveryView, turnId: string, row: DeliveryRow): void {
+  let lane = view.lanes.get(row.target);
+  if (!lane) {
+    lane = { parent: undefined, nextOrdinal: row.ordinal + 1, rows: [] };
+    view.lanes.set(row.target, lane);
+  }
+  if (!lane.rows.some(item => item === row || item.turnId === turnId)) reinsertRowSorted(lane, row);
+  if (lane.rows.length > DELIVERY_LANE_ROW_LIMIT) {
+    lane.rows.sort((a, b) => a.ordinal - b.ordinal);
+    lane.rows = lane.rows.slice(-DELIVERY_LANE_ROW_LIMIT);
+  }
+  // The turn's owner target moves back with the restored row so a late promote /
+  // receipt resolves to this lane instead of a newer target the turn moved to
+  // (review 17 P2-3).
+  view.turnTargets.delete(turnId);
+  view.turnTargets.set(turnId, row.target);
+  while (view.turnTargets.size > DELIVERY_TURN_TARGET_LIMIT) {
+    const oldest = view.turnTargets.keys().next().value;
+    if (typeof oldest !== 'string') break;
+    view.turnTargets.delete(oldest);
+  }
+}
+
 export function beginDelivery(ds: DaemonSession, message: Message, target: string, displayText?: string): boolean {
   const { turnId, dispatchAttempt, codexAppDispatchId: dispatchId } = message;
   const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
@@ -111,18 +284,42 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
     || message.rerouteEnvelope || message.nativeQuestionAnswer) return false;
   let view = current(ds);
   if (!view) {
-    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map() };
+    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(), displacedRows: new Map(), pendingRowOwner: new Map() };
     recent.set(ds, view);
   }
   const previous = locate(view, turnId);
-  if (previous && previous.row.dispatchAttempt === dispatchAttempt && previous.row.dispatchId === dispatchId) return false;
-  if (previous) previous.lane.rows = previous.lane.rows.filter(row => row !== previous.row);
+  if (previous && previous.row.dispatchAttempt === dispatchAttempt && previous.row.dispatchId === dispatchId) {
+    // Dedup reuse: the send-boundary note already re-stamped this existing row,
+    // so the pending owner correlation is consumed.
+    view.pendingRowOwner.delete(turnId);
+    return false;
+  }
+  if (previous) {
+    // Preserve the displaced predecessor row so a later pre-admission rollback
+    // of this newer send can restore it (P2-3).
+    rememberDisplacedRow(view, turnId, previous.row);
+    previous.lane.rows = previous.lane.rows.filter(row => row !== previous.row);
+  } else {
+    // The turn has no visible row (its prior row aged out of the five-row
+    // window or was already rolled back). Any retained displacement chain is now
+    // stale and must not be resurrected by a later rejection (review 17 P2-2a).
+    view.displacedRows.delete(turnId);
+  }
+  // Bind the new row to the physical admission recorded immediately before this
+  // call (performSend precedes beginDelivery). A `null` seq marks a stale
+  // guard-rejected send whose row must be removable on rejection (review 20).
+  const pendingOwner = view.pendingRowOwner.get(turnId);
+  const ownerSeq = pendingOwner && pendingOwner.attempt === dispatchAttempt
+    ? (pendingOwner.seq ?? undefined)
+    : undefined;
+  view.pendingRowOwner.delete(turnId);
   const lane = view.lanes.get(target) ?? { parent: ds.captureIdentity?.turnId, nextOrdinal: 1, rows: [] };
   const serial = !!message.queueAfterActiveTurn || (isCodexAppCliId(cli) && !message.codexAppSteerable);
   const preview = ds.chatType === 'p2p' && displayText
     ? Array.from(displayText.replace(/\s+/gu, ' ').trim()).slice(0, 20).join('') : undefined;
   const row: DeliveryRow = {
     turnId, target, dispatchAttempt, dispatchId, serial, state: 'pending', preview,
+    ...(ownerSeq !== undefined ? { admissionSeq: ownerSeq } : {}),
     receivedAtMs: message.enqueuedAt ?? Date.now(), ordinal: lane.nextOrdinal++,
   };
   lane.rows = [...lane.rows.slice(-4), row];
@@ -130,6 +327,10 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
   view.lanes.delete(target);
   view.lanes.set(target, lane);
   rememberTurnTarget(view, turnId, target);
+  // Note: the attempt high-water is intentionally NOT recorded here. beginDelivery
+  // is a display projection and also runs on pending-dedup calls that perform no
+  // new IPC; recording it would let a dedup re-admission downgrade the fence.
+  // The high-water is recorded only at genuine admission/send boundaries.
   trimTargets(view);
   return true;
 }
@@ -251,13 +452,160 @@ export function latestDeliveryMatches(ds: DaemonSession, turnId: string): boolea
   return currentLane(ds)?.rows.at(-1)?.turnId === turnId;
 }
 
+/** Record the admitted dispatch attempt at the authoritative admission path,
+ *  independent of card-display eligibility. The sidecar attempt fence runs even
+ *  when beginDelivery is skipped (card disabled / silent / etc.), so the
+ *  high-water must not be fed only by the display projection. Creates the
+ *  generation-scoped metadata view when no display row exists yet. */
+export function noteDeliveryAdmissionAttempt(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  attempt: number | undefined,
+): void {
+  if (!turnId?.startsWith('om_')) return;
+  const generation = ds.workerGeneration;
+  if (generation === undefined || generation !== ds.session.workerGeneration) return;
+  let view = current(ds);
+  if (!view) {
+    view = {
+      generation, chatId: ds.chatId, sessionId: ds.session.sessionId,
+      lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(), displacedRows: new Map(), pendingRowOwner: new Map(),
+    };
+    recent.set(ds, view);
+  }
+  const seq = rememberTurnAttempt(view, turnId, attempt);
+  // Correlate this send with the row beginDelivery creates immediately after
+  // performSend() (production order is send-then-row). `seq === null` means the
+  // stale guard refused the token, so the forthcoming row is unowned/stale.
+  view.pendingRowOwner.set(turnId, { attempt, seq: seq ?? null });
+  // Pair the new admission token with an already-existing projection row for
+  // this same identity (e.g. a same-attempt retransmission where beginDelivery
+  // dedups and keeps the row). The newest send owns the surviving row.
+  if (seq !== undefined) {
+    const located = locate(view, turnId);
+    if (located && located.row.dispatchAttempt === attempt) located.row.admissionSeq = seq;
+  }
+}
+
+/** Roll back optimistic admission state when the worker definitively rejects an
+ *  attempt BEFORE admission (`turn_input_rejected { rejectedBeforeAdmission }`).
+ *  The watermark was advanced at physical send, but the worker never admitted the
+ *  attempt, so leaving it would fence the prior admitted attempt's valid events.
+ *
+ *  Correlation rules:
+ *  - With an explicit per-send `seq`, remove exactly that token; an unknown seq is
+ *    a no-op (never guess by identity).
+ *  - With only the attempt identity (current wire), remove the OLDEST PENDING
+ *    token of that identity. A token already confirmed by a queued/delivered
+ *    receipt is protected: a `rejectedBeforeAdmission` cannot refer to a send the
+ *    worker admitted, so a late rejection for an older attempt must not consume
+ *    the original valid token (P2-1). A same-attempt retransmission token keeps
+ *    the identity alive after one rejection.
+ *
+ *  Display rows are targeted by seq when tagged, otherwise by whether the identity
+ *  still has a live token. If the rejected send owned the turn's only row, the
+ *  displaced predecessor row is restored so receipts for the surviving attempt
+ *  still have a row to update (P2-3). */
+export function rollbackDeliveryAdmissionAttempt(
+  ds: DaemonSession,
+  turnId: string,
+  attempt: number | undefined,
+  seq?: number,
+): void {
+  if (!turnId?.startsWith('om_')) return;
+  const view = current(ds);
+  if (!view) return;
+  const identity: AttemptHighWater = attempt === undefined ? ATTEMPTLESS_HIGH_WATER : attempt;
+  const history = view.turnAttempts.get(turnId);
+
+  let removedToken: AttemptAdmission | undefined;
+  let removedIdx = -1;
+  if (history && history.length > 0) {
+    if (seq !== undefined) {
+      removedIdx = history.findIndex(token => token.seq === seq);
+      if (removedIdx >= 0) removedToken = history[removedIdx];
+    } else {
+      // FIFO among unconfirmed tokens of this identity. Confirmed tokens already
+      // have a receipt and must survive a later identity-only rejection.
+      removedIdx = history.findIndex(token => token.identity === identity && !token.confirmed);
+      if (removedIdx >= 0) removedToken = history[removedIdx];
+    }
+    if (removedToken && removedIdx >= 0) history.splice(removedIdx, 1);
+    if (history && history.length === 0) view.turnAttempts.delete(turnId);
+  }
+  const located = locate(view, turnId);
+  const currentRow = located?.row;
+  // No visible row: it aged out of the five-row window. Do not resurrect an
+  // older displaced predecessor (review 17 P2-2a).
+  if (!located || !currentRow) return;
+  // The rejection names a different (usually older/deeper) attempt than the
+  // turn's current row: leave the newer projection untouched.
+  if (currentRow.dispatchAttempt !== attempt) return;
+  // Row ownership must follow the row's admission seq, not mere identity: a
+  // confirmed predecessor token of the same attempt can survive while the
+  // current row belongs to a different stale re-entry being rejected (review
+  // 18). A seq-tagged row stays only while its owning token is still live
+  // (covers a same-attempt retransmission). If the owner was removed but another
+  // token of the same identity survives (e.g. the original confirmed send when
+  // only a same-attempt retrans is rejected), fall the row back to the newest
+  // surviving owner instead of deleting a still-valid row (review 19). An
+  // untagged matching row has no surviving-token proof and is the rejected
+  // optimistic/stale row.
+  if (currentRow.admissionSeq !== undefined) {
+    const ownerAlive = !!history?.some(token => token.seq === currentRow.admissionSeq);
+    if (ownerAlive) return;
+    const fallback = [...(history ?? [])].reverse().find(token => token.identity === identity);
+    if (fallback) {
+      currentRow.admissionSeq = fallback.seq;
+      return;
+    }
+  }
+
+  // The rejected send owns the current row: remove it and restore the immediate
+  // displaced predecessor.
+  located.lane.rows = located.lane.rows.filter(row => row !== currentRow);
+  const stack = view.displacedRows.get(turnId);
+  const predecessor = stack?.pop();
+  if (predecessor) restoreDisplacedRow(view, turnId, predecessor);
+  if (stack && stack.length === 0) view.displacedRows.delete(turnId);
+}
+
 /** Whether a physical-write observation belongs to the attempt currently tracked
- *  for this turn. Turns the display cache does not track (or whose row aged out)
- *  report true so the pre-existing type-ahead sidecar/waiting path is untouched. */
+ *  for this turn.
+ *
+ *  The fence rejects only events older than the newest admitted identity:
+ *  - a numeric event strictly older than the numeric high-water (or display row);
+ *  - any numeric event after an explicit attemptless admission, which is the
+ *    newest identity (numeric → attemptless redelivery).
+ *  Equality is the same/current attempt (duplicates handled by writeId
+ *  idempotency), and a newer numeric event is accepted.
+ *
+ *  Attemptless events are allowed through: a numeric → attemptless redelivery
+ *  (PrincipalLane / XPI shared-CWD) is a legitimate new admission, and its
+ *  per-write writeId token invalidates stale receipts in the sidecar. The
+ *  display cache missing entirely keeps the legacy permissive behavior. */
 export function deliveryAttemptCurrent(ds: DaemonSession, turnId: string, dispatchAttempt: number | undefined): boolean {
   const view = current(ds);
-  const row = view ? locate(view, turnId)?.row : undefined;
-  return !row || row.dispatchAttempt === dispatchAttempt;
+  if (!view) return true;
+  const history = view.turnAttempts.get(turnId);
+  const highWater: AttemptHighWater | undefined = history && history.length > 0
+    ? history[history.length - 1]!.identity
+    : undefined;
+  const row = locate(view, turnId)?.row;
+
+  if (highWater === ATTEMPTLESS_HIGH_WATER) {
+    return dispatchAttempt === undefined;
+  }
+  if (dispatchAttempt === undefined) {
+    // A numeric high-water/row is the newer identity after an earlier
+    // attemptless redelivery; a late undefined event is stale.
+    if (typeof highWater === 'number') return false;
+    if (row && row.dispatchAttempt !== undefined) return false;
+    return true;
+  }
+  if (typeof highWater === 'number' && dispatchAttempt < highWater) return false;
+  if (row?.dispatchAttempt !== undefined && dispatchAttempt < row.dispatchAttempt) return false;
+  return true;
 }
 
 export function deliveryRows(ds: DaemonSession): DeliveryCardRow[] | undefined {

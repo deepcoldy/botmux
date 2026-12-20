@@ -96,6 +96,9 @@ function manualInput(failPersistence: boolean) {
     cancelQuotaFallbackChainSwitch: () => false,
     withTurnCaller: (_session: unknown, message: unknown) => message, bufferTransferInput: () => false,
     afterWorkerIpcBootstrap: (_worker: unknown, effect: () => void) => { effect(); return true; },
+    // This harness slices sendWorkerSessionInput to exercise deployment
+    // cancellation; the attempt watermark sidecar is out of scope here.
+    noteDispatchedDeliveryAttempt: () => {},
   };
   scope.assistantLiveInputAdmission = loadWorkerPoolFunction('assistantLiveInputAdmission', scope);
   scope.assistantTransferInputDeliveryAllowed = loadWorkerPoolFunction('assistantTransferInputDeliveryAllowed', scope);
