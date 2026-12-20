@@ -37,10 +37,13 @@ interface DeliveryView {
   /** Turn → owning target, retained past row aging so a late promote for an
    *  aged-out turn only touches its own lane, never the currently viewed one. */
   turnTargets: Map<string, string>;
-  /** Turn → highest admitted dispatch attempt, kept independently of the five-row
+  /** Turn → latest admitted attempt identity, kept independently of the five-row
    *  display window so a stale old-attempt snapshot/drop cannot clear the newer
-   *  attempt's sidecar after its card row aged out. Generation-scoped. */
-  turnAttempts: Map<string, number>;
+   *  attempt's sidecar after its card row aged out. A numeric value is the
+   *  durable attempt; the `'attemptless'` marker records a newer attemptless
+   *  redelivery (PrincipalLane / XPI shared-CWD) that supersedes prior numeric
+   *  attempts for fencing purposes. Generation-scoped. */
+  turnAttempts: Map<string, AttemptHighWater>;
 }
 
 type Message = Extract<DaemonToWorker, { type: 'message' }>;
@@ -56,6 +59,9 @@ const DELIVERY_TARGET_LIMIT = 16;
 const DELIVERY_TURN_TARGET_LIMIT = 256;
 // Attempt high-water bindings are tiny per turn and also bounded.
 const DELIVERY_TURN_ATTEMPT_LIMIT = 512;
+/** Sentinel for a latest attemptless admission (dispatchAttempt undefined). */
+const ATTEMPTLESS_HIGH_WATER = 'attemptless' as const;
+type AttemptHighWater = number | typeof ATTEMPTLESS_HIGH_WATER;
 
 export function messageDeliveryCliSupported(cli: string | undefined): boolean {
   return isCodexAppCliId(cli) || cli === 'codex' || cli === 'traex';
@@ -106,12 +112,12 @@ function rememberTurnTarget(view: DeliveryView, turnId: string, target: string):
 }
 
 function rememberTurnAttempt(view: DeliveryView, turnId: string, attempt: number | undefined): void {
-  if (attempt === undefined) return;
-  // Monotonic high-water: a retried turn's newer attempt supersedes older ones.
   const known = view.turnAttempts.get(turnId);
-  if (known !== undefined && known > attempt) return;
+  if (attempt !== undefined && typeof known === 'number' && known > attempt) return;
+  // Refresh LRU position (delete + set). An explicit attemptless admission is the
+  // newest identity and supersedes a prior numeric high-water.
   view.turnAttempts.delete(turnId);
-  view.turnAttempts.set(turnId, attempt);
+  view.turnAttempts.set(turnId, attempt === undefined ? ATTEMPTLESS_HIGH_WATER : attempt);
   while (view.turnAttempts.size > DELIVERY_TURN_ATTEMPT_LIMIT) {
     const oldestTurn = view.turnAttempts.keys().next().value;
     if (typeof oldestTurn !== 'string') return;
@@ -282,7 +288,7 @@ export function noteDeliveryAdmissionAttempt(
   turnId: string | undefined,
   attempt: number | undefined,
 ): void {
-  if (!turnId?.startsWith('om_') || attempt === undefined) return;
+  if (!turnId?.startsWith('om_')) return;
   const generation = ds.workerGeneration;
   if (generation === undefined || generation !== ds.session.workerGeneration) return;
   let view = current(ds);
@@ -297,18 +303,30 @@ export function noteDeliveryAdmissionAttempt(
 }
 
 /** Whether a physical-write observation belongs to the attempt currently tracked
- *  for this turn. The authoritative admission high-water takes precedence over a
- *  display row: with the card off, a newer attempt advances the high-water while
- *  the stale (still in-window) display row keeps the old attempt. When no
- *  high-water exists, fall back to the row; a turn never tracked reports true so
- *  the pre-existing type-ahead sidecar/waiting path is untouched. */
+ *  for this turn.
+ *
+ *  The fence rejects only events older than the newest admitted identity:
+ *  - a numeric event strictly older than the numeric high-water (or display row);
+ *  - any numeric event after an explicit attemptless admission, which is the
+ *    newest identity (numeric → attemptless redelivery).
+ *  Equality is the same/current attempt (duplicates handled by writeId
+ *  idempotency), and a newer numeric event is accepted.
+ *
+ *  Attemptless events are allowed through: a numeric → attemptless redelivery
+ *  (PrincipalLane / XPI shared-CWD) is a legitimate new admission, and its
+ *  per-write writeId token invalidates stale receipts in the sidecar. The
+ *  display cache missing entirely keeps the legacy permissive behavior. */
 export function deliveryAttemptCurrent(ds: DaemonSession, turnId: string, dispatchAttempt: number | undefined): boolean {
   const view = current(ds);
   if (!view) return true;
   const highWater = view.turnAttempts.get(turnId);
-  if (highWater !== undefined) return highWater === dispatchAttempt;
+  if (highWater === ATTEMPTLESS_HIGH_WATER) {
+    return dispatchAttempt === undefined;
+  }
+  if (dispatchAttempt === undefined) return true;
+  if (typeof highWater === 'number' && dispatchAttempt < highWater) return false;
   const row = locate(view, turnId)?.row;
-  if (row) return row.dispatchAttempt === dispatchAttempt;
+  if (row?.dispatchAttempt !== undefined && dispatchAttempt < row.dispatchAttempt) return false;
   return true;
 }
 

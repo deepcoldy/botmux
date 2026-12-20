@@ -645,4 +645,54 @@ describe('authoritative type-ahead queue retirement', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
   });
+
+  it('accepts a numeric → attemptless redelivery both with a visible row and after aging', async () => {
+    // PrincipalLane / XPI shared-CWD redeliveries can re-admit the same turnId
+    // without dispatchAttempt after a numeric attempt. The real attemptless
+    // admission must write an attemptless high-water identity so its event is
+    // accepted while a strictly older numeric event stays fenced. Covers both a
+    // still-visible old row and an aged-out one.
+    const crossApp = 'app_crossmode_attempt';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: crossApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+    const forms = ['visible', 'aged-out'] as const;
+    for (const form of forms) {
+      const turnId = `om_num_to_attemptless_${form}`;
+      const { worker, ds } = makeHarness(turnId);
+      ds.larkAppId = crossApp;
+      ds.session.cliId = 'codex';
+      ds.chatType = 'p2p';
+      ds.streamCardReplyTargetKey = 'plain:oc_chat';
+      ds.session.turnReplyContexts = {
+        [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+      };
+
+      // Numeric attempt 1 admitted.
+      beginDelivery(ds, { type: 'message', turnId, content: 'one', dispatchAttempt: 1 }, 'plain:oc_chat');
+      if (form === 'aged-out') {
+        for (let i = 0; i < 8; i += 1) {
+          beginDelivery(ds, { type: 'message', turnId: `om_na_filler_${i}_${form}`, content: 'f' }, 'plain:oc_chat');
+        }
+        expect(deliveryRows(ds)?.map(row => row.ordinal)).not.toContain(1);
+      }
+
+      // Real attemptless redelivery admission (no dispatchAttempt) records the
+      // attemptless high-water identity.
+      expect(sendWorkerInput(ds, { content: 'redeliver' }, turnId)).toBe(true);
+
+      // Its legitimate attemptless queued event is accepted into the sidecar.
+      worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: `w_${form}_attemptless` });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe(`w_${form}_attemptless`);
+
+      // A stale numeric event from attempt 1 is now fenced by the attemptless
+      // high-water and must not overwrite the current write token.
+      worker.emit('message', {
+        type: 'type_ahead_queued', turnId, writeId: `w_${form}_stale`, dispatchAttempt: 1,
+      });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe(`w_${form}_attemptless`);
+    }
+  });
 });
