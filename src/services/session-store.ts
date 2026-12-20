@@ -610,6 +610,7 @@ interface OwnSqliteStore {
   db: SqliteDatabaseLike;
   selectRow: SqliteStatementLike;
   selectAll: SqliteStatementLike;
+  selectActive: SqliteStatementLike;
   updateExact: SqliteStatementLike;
   insertNew: SqliteStatementLike;
 }
@@ -689,6 +690,7 @@ function attachOwnStore(path: string): OwnSqliteStore {
     db,
     selectRow: db.prepare('SELECT row FROM sessions WHERE session_id = ?'),
     selectAll: db.prepare('SELECT session_id, row FROM sessions'),
+    selectActive: db.prepare('SELECT session_id, row FROM sessions WHERE status = ?'),
     updateExact: db.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ? AND row = ?'),
     insertNew: db.prepare('INSERT INTO sessions (session_id, status, row) VALUES (?, ?, ?) ON CONFLICT(session_id) DO NOTHING'),
   };
@@ -2399,7 +2401,10 @@ function findStoreAntigravitySharedConversationConflict(
     conversationIds.map(id => id.trim().toLowerCase()).filter(Boolean),
   );
   if (targets.size === 0) return undefined;
-  for (const entry of store.selectAll.all() as Array<{ session_id: string; row: string }>) {
+  // Only active rows can occupy a shared conversation; closed history is
+  // filtered at the SQL level so a routine metadata write on a bound session
+  // stays proportional to live sessions instead of the whole archived history.
+  for (const entry of store.selectActive.all('active') as Array<{ session_id: string; row: string }>) {
     if (entry.session_id === sessionId) continue;
     const other = JSON.parse(entry.row) as Session;
     for (const occupiedId of activeAntigravitySharedConversationIds(other)) {
