@@ -27,7 +27,8 @@ TRAE 模型容量排队的卡片展示仍受 `dashboard.modelQueueNotify` 开关
 `ds.typeAheadDeliveryByTurnId`（实际写入完成且未明确失败后，worker 才上报的 `type_ahead_delivered` 回执）。
 每次物理写入另有 opaque `writeId`：queue 与 delivered 必须匹配当前 token；同一 turnId 的重试、attemptless 重写或 replacement worker replay 产生新 token，
 其 pre-write 观察会立即使旧回执失效，不能继承此前的 delivered。只有队列观察而没有当前 token 的完成回执时一律保持 Pending；
-回执携带当次实际写入通道，不从会话冻结的 RPC 偏好推断。
+回执携带当次实际写入通道，不从会话冻结的 RPC 偏好推断。带 `dispatchAttempt` 的 durable attempt 还在 queued、delivered、drop 和 queue snapshot 中携带精确 attempt 身份；
+无法匹配当前 attempt 的旧事件会被忽略，不能改写新 attempt 的 writeId、sidecar 或卡片状态。
 整个投影不改变调度、写入、重试或持久化。
 
 `waiting.dispatch` 为 `{ state, cliId? }`，`state` 取值：
@@ -55,7 +56,7 @@ Steer / Queued 的 CLI 分组以仓库内适配器的真实能力定义为准（
 `type_ahead_queued` / `type_ahead_delivered` / `type_ahead_turn_dropped` / `type_ahead_queue_snapshot` 边沿会触发一次仅展示用的
 waiting 扇出（Dashboard 补丁 + 卡片重绘），让 Pending → Steer/Queued 的切换不必等待 12 秒定时刷新；
 drop、promote 与 reconcile 会同步清理对应回执；新物理写入的 token、队列项离开后的重新注册及无 token 的旧协议观察也会使旧回执失效，
-迟到回执不能复活已终止或新一代写入的投影。该扇出失败只记调试日志，不影响消息处理。
+迟到回执不能复活已终止或新一代写入的投影。无法确认 turn→target 归属的 promoted 不修改任何卡片目标。该扇出失败只记调试日志，不影响消息处理。
 
 ## 飞书补充消息明细
 

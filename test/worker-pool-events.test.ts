@@ -476,6 +476,30 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'written' }] });
   });
 
+  it('applies a dropped receipt only to the exact attempt', async () => {
+    const { ds, worker } = setup('p2p', 'codex-app', false, false, {
+      streamCardReplyTargetKey: 'thread:om_original',
+    });
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'p1', dispatchAttempt: 1,
+      codexAppDispatchId: 'd1', codexAppSteerable: true }, 'thread:om_original');
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'p2', dispatchAttempt: 2,
+      codexAppDispatchId: 'd2', codexAppSteerable: true }, 'thread:om_original');
+    const emit = (event: object) => worker.emit('message', { turnId: 'om_next', ...event });
+    emit({ type: 'type_ahead_queued', writeId: 'w2', dispatchAttempt: 2 });
+    emit({ type: 'type_ahead_delivered', writeId: 'w2', delivery: { channel: 'adapter-write' }, dispatchAttempt: 2 });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'written' }] });
+
+    emit({ type: 'type_ahead_turn_dropped', dispatchAttempt: 1 });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'written' }] });
+    expect((ds as any).typeAheadDeliveryByTurnId?.has('om_next')).toBe(true);
+    emit({ type: 'type_ahead_turn_dropped', dispatchAttempt: 2 });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'unknown' }] });
+    expect((ds as any).typeAheadDeliveryByTurnId?.has('om_next') ?? false).toBe(false);
+  });
+
   it.each(['codex', 'codex-app'])('uses one quiet window and two notifications for %s', async cliId => {
     policy.cliEnabled = cliId === 'codex';
     const h = setup('p2p', cliId);

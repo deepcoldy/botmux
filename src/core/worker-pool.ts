@@ -34628,7 +34628,9 @@ function setupWorkerHandlers(
           // Advancing a queued turn promotes it to the current candidate. Remove
           // only its queue entry; its sidecar remains available for a delayed
           // current-turn hook claim. Rejected/out-of-order identities do neither.
-          if (msg.turnId) promoteTypeAheadPromptTurn(ds, msg.turnId);
+          if (msg.turnId && deliveryAttemptCurrent(ds, msg.turnId, msg.dispatchAttempt)) {
+            promoteTypeAheadPromptTurn(ds, msg.turnId);
+          }
           if (msg.turnId && observeDelivery(ds, { type: 'promoted', turnId: msg.turnId,
             dispatchAttempt: msg.dispatchAttempt })) publishWaitingStateChange(ds);
           if (msg.turnId) activateStartingCardHealth(ds, msg.turnId);
@@ -35092,9 +35094,13 @@ function setupWorkerHandlers(
           if (msg.type === 'type_ahead_queued') noteTypeAheadPromptTurn(ds, msg.turnId, msg.writeId);
           else noteTypeAheadDelivery(ds, msg.turnId, msg.writeId, msg.delivery);
         } else if (msg.type === 'type_ahead_turn_dropped') {
+          if (!deliveryAttemptCurrent(ds, msg.turnId, msg.dispatchAttempt)) {
+            logger.debug(`[${t}] Ignored stale-attempt type-ahead drop turn=${msg.turnId.substring(0, 16)}`);
+            break;
+          }
           dropTypeAheadPromptTurn(ds, msg.turnId);
         } else {
-          reconcileTypeAheadPromptTurns(ds, msg.turnIds);
+          reconcileTypeAheadPromptTurns(ds, msg.turnIds, msg.dispatchAttempts);
         }
         observeDelivery(ds, msg);
         // Presentation-only edge: the previous_turn projection moves

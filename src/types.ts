@@ -3461,10 +3461,10 @@ export type WorkerToDaemonBase =
    * the spawn-time RPC preference. */
   | { type: 'type_ahead_delivered'; turnId: string; writeId: string; delivery: TypeAheadDeliveryReceipt; dispatchAttempt?: number }
   /** A queued turn was dropped, folded or terminated before its hook claimed. */
-  | { type: 'type_ahead_turn_dropped'; turnId: string }
+  | { type: 'type_ahead_turn_dropped'; turnId: string; dispatchAttempt?: number }
   /** Complete live queue after binding a local CLI PID marker; includes records
    * restored by a replacement worker and reconciles daemon-side stale entries. */
-  | { type: 'type_ahead_queue_snapshot'; turnIds: string[] }
+  | { type: 'type_ahead_queue_snapshot'; turnIds: string[]; dispatchAttempts?: Record<string, number | null> }
   /** Provenance-only signal for a Web Terminal / sandbox hook direct-submit.
    *  Sent unconditionally when the submit hook fires, even when the worker has
    *  no prompt_ready (the exact stuck-after-terminal case this card fix

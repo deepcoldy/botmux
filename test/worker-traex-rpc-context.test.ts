@@ -172,7 +172,7 @@ describe('actual worker TraeX RPC write edge', () => {
     await flushing;
     expect(h.scope.send.mock.calls.map(([event]: any[]) => event)
       .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([{
-        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'rpc', steer: false },
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'rpc', steer: false }, dispatchAttempt: 1,
       }]);
   });
 
@@ -908,7 +908,7 @@ describe('actual worker TraeX RPC engagement', () => {
     expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
     expect(h.scope.send.mock.calls.map(([event]: any[]) => event)
       .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([{
-        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'adapter-write' },
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'adapter-write' }, dispatchAttempt: 1,
       }]);
   });
 

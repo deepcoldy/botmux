@@ -254,7 +254,7 @@ describe('authoritative type-ahead queue retirement', () => {
 
       const { sent, scope } = expireStructuredTurn(turnId);
       expect(scope.queuedTypeAheadTurns).toEqual([]);
-      expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [] });
+      expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: {} });
       await forwardQueueSignals(worker, sent);
 
       expect(liveTypeAheadTurnIds(ds) ?? []).not.toContain(turnId);
@@ -367,7 +367,7 @@ describe('authoritative type-ahead queue retirement', () => {
 
     const { sent, scope } = expireStructuredTurn(turnId, true);
     expect(scope.queuedTypeAheadTurns).toEqual([{ turnId, dispatchAttempt: 2 }]);
-    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [turnId] });
+    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [turnId], dispatchAttempts: { [turnId]: 2 } });
     await forwardQueueSignals(worker, sent);
 
     expect(ds.typeAheadClaimedTurnIds?.has(turnId)).toBe(true);
@@ -422,8 +422,8 @@ describe('authoritative type-ahead queue retirement', () => {
     };
     scope.retireStructuredTurnAttribution([{ turnId: retiredTurnId }]);
     expect(scope.queuedTypeAheadTurns).toEqual([{ turnId: restoredTurnId }]);
-    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [restoredTurnId] });
-    expect(sent).not.toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [] });
+    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [restoredTurnId], dispatchAttempts: { [restoredTurnId]: null } });
+    expect(sent).not.toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: {} });
   });
 
   it.each([false, true])('publishes marker-only survivor changes without a filter removal (markerFails=%s)', (markerFails) => {
@@ -442,6 +442,7 @@ describe('authoritative type-ahead queue retirement', () => {
     expect(scope.queuedTypeAheadTurns).toEqual([{ turnId: existingTurnId }, { turnId: restoredTurnId }]);
     expect(sent).toContainEqual({
       type: 'type_ahead_queue_snapshot', turnIds: [existingTurnId, restoredTurnId],
+      dispatchAttempts: { [existingTurnId]: null, [restoredTurnId]: null },
     });
   });
 
@@ -452,6 +453,6 @@ describe('authoritative type-ahead queue retirement', () => {
     const scope = structuredScope(queue, [{ turnId }], sent);
     scope.writeCliPidMarker = () => { throw new Error('injected marker write failure'); };
     expect(() => scope.retireStructuredTurnAttribution([{ turnId }])).toThrow('injected marker write failure');
-    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [] });
+    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: {} });
   });
 });

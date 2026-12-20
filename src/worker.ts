@@ -11043,7 +11043,8 @@ function retireSkippedQueuedPrefix(skippedCount: number): void {
     }
     const hasLiveSibling = surviving.some(q => q.turnId === record.turnId);
     if (!hasLiveSibling && typeof send === 'function') {
-      send({ type: 'type_ahead_turn_dropped', turnId: record.turnId });
+      send({ type: 'type_ahead_turn_dropped', turnId: record.turnId,
+        ...(record.dispatchAttempt !== undefined ? { dispatchAttempt: record.dispatchAttempt } : {}) });
     }
     if (!hasLiveSibling && typeof markTurnRetired === 'function') {
       markTurnRetired(record.turnId);
@@ -13610,12 +13611,14 @@ function bindCliPidMarker(markerPath: string, pid: number): void {
     log(`Restored executing turn ${currentBotmuxTurnId.slice(0, 12)} from the CLI PID marker`);
     // On success its tail rewrites the marker with the fresh capability.
     if (publishSandboxRelayCapability()) {
-      send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId) });
+      send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId),
+        dispatchAttempts: Object.fromEntries(queuedTypeAheadTurns.map(turn => [turn.turnId, turn.dispatchAttempt ?? null])) });
       return;
     }
   }
   writeCliPidMarker();
-  send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId) });
+  send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId),
+        dispatchAttempts: Object.fromEntries(queuedTypeAheadTurns.map(turn => [turn.turnId, turn.dispatchAttempt ?? null])) });
 }
 
 function syncQueuedTurnsFromMarkerDisk(): boolean {
@@ -30107,7 +30110,8 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
       // in-memory list so the first prune cannot permanently strand the daemon.
       // Reconcile/drop only retire candidates and never unlink sidecars, making
       // a later restored marker or retry safe to publish with its envelope intact.
-      send({ type: 'type_ahead_queue_snapshot', turnIds: survivorTurnIds });
+      send({ type: 'type_ahead_queue_snapshot', turnIds: survivorTurnIds,
+        dispatchAttempts: Object.fromEntries(queuedTypeAheadTurns.map(turn => [turn.turnId, turn.dispatchAttempt ?? null])) });
     }
   }
 }
@@ -63147,7 +63151,8 @@ function dropQueuedTurnRecord(
   // retire it. A late terminal for attempt N must not kill active attempt N+1.
   const hasLiveSibling = queuedTypeAheadTurns.some(queued => queued.turnId === turnId)
     || (currentBotmuxTurnId === turnId && currentBotmuxDispatchAttempt !== dispatchAttempt);
-  if (!hasLiveSibling && typeof send === 'function') send({ type: 'type_ahead_turn_dropped', turnId });
+  if (!hasLiveSibling && typeof send === 'function') send({ type: 'type_ahead_turn_dropped', turnId,
+    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) });
   if (opts.tombstone !== false && !hasLiveSibling && typeof markTurnRetired === 'function') markTurnRetired(turnId);
   return true;
 }

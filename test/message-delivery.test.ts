@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { DaemonSession } from '../src/core/types.js';
 import { beginDelivery, deliveryRows, observeDelivery } from '../src/core/message-delivery.js';
-import { noteTypeAheadDelivery, noteTypeAheadPromptTurn } from '../src/core/type-ahead-prompt-queue.js';
+import { noteTypeAheadDelivery, noteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns } from '../src/core/type-ahead-prompt-queue.js';
 
 function session(cliId = 'codex-app'): DaemonSession {
   return {
@@ -355,6 +355,28 @@ describe('follow-up delivery evidence', () => {
     ds.streamCardReplyTargetKey = 'thread:B';
     expect(observeDelivery(ds, { type: 'promoted', turnId: 'om_unknown' })).toBe(false);
     expect(deliveryRows(ds)?.map(row => row.state)).toEqual(['acceptedInTurn']);
+  });
+
+  it('applies drop and snapshot only to the matching physical attempt', () => {
+    const ds = session();
+    begin(ds, 'om_a', false, 1);
+    begin(ds, 'om_a', false, 2);
+    noteTypeAheadPromptTurn(ds, 'om_a', 'w2');
+    observeDelivery(ds, { type: 'type_ahead_queued', turnId: 'om_a', writeId: 'w2', dispatchAttempt: 2 });
+    noteTypeAheadDelivery(ds, 'om_a', 'w2', { channel: 'adapter-write' });
+    observeDelivery(ds, { type: 'type_ahead_delivered', turnId: 'om_a', writeId: 'w2',
+      delivery: { channel: 'adapter-write' }, dispatchAttempt: 2 });
+    expect(state(ds)).toBe('written');
+
+    expect(observeDelivery(ds, { type: 'type_ahead_turn_dropped', turnId: 'om_a', dispatchAttempt: 1 })).toBe(false);
+    expect(state(ds)).toBe('written');
+    reconcileTypeAheadPromptTurns(ds, [], { om_a: 1 });
+    expect(observeDelivery(ds, { type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: { om_a: 1 } })).toBe(false);
+    expect(state(ds)).toBe('written');
+    expect(ds.typeAheadPromptTurnIds).toContain('om_a');
+
+    expect(observeDelivery(ds, { type: 'type_ahead_turn_dropped', turnId: 'om_a', dispatchAttempt: 2 })).toBe(true);
+    expect(state(ds)).toBe('unknown');
   });
 
   it('accepts a display-only batch result once and ignores its replay', () => {

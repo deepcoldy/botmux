@@ -153,8 +153,16 @@ export function observeDelivery(ds: DaemonSession, event: Evidence): boolean {
     let changed = false;
     for (const lane of view.lanes.values()) {
       for (const item of lane.rows) {
-        if (!item.writeId || (event.type === 'type_ahead_turn_dropped'
-          ? item.turnId !== event.turnId : event.turnIds.includes(item.turnId))) continue;
+        if (!item.writeId) continue;
+        if (event.type === 'type_ahead_turn_dropped') {
+          if (item.turnId !== event.turnId || item.dispatchAttempt !== event.dispatchAttempt) continue;
+        } else {
+          if (event.turnIds.includes(item.turnId)) continue;
+          // A legacy snapshot cannot adjudicate an attempted row. With attempt
+          // metadata, only the matching attempt may mark that row unknown.
+          if (item.dispatchAttempt !== undefined && !event.dispatchAttempts) continue;
+          if (item.dispatchAttempt !== (event.dispatchAttempts?.[item.turnId] ?? undefined)) continue;
+        }
         if (item.state === 'queued' || item.state === 'written' || item.state === 'pending' || item.state === 'fallback') {
           item.state = 'unknown';
           changed = true;
