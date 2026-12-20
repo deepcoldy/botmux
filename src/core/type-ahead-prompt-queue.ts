@@ -140,14 +140,26 @@ export function reconcileTypeAheadPromptTurns(
   ds: DaemonSession,
   turnIds: readonly string[],
   dispatchAttempts?: Readonly<Record<string, number | null>>,
+  removedAttempts?: Readonly<Record<string, number>>,
 ): void {
   const next = normalizedTurnIds(turnIds);
   const live = new Set(next);
   // A snapshot from an older attempt must not delete the newer attempt's queue
   // membership, claimed state or write receipt. Unknown/aged-out rows retain the
-  // legacy behavior because there is no newer attempt to protect.
-  const preserveUnmatchedTurn = (turnId: string): boolean =>
-    !deliveryAttemptCurrent(ds, turnId, dispatchAttempts?.[turnId] ?? undefined);
+  // legacy behavior because there is no newer attempt to protect. An explicit
+  // removedAttempts entry positively identifies this emission's retired attempt,
+  // so that exact turn/attempt is reconciled away even though it is absent from
+  // the survivor-only dispatchAttempts map.
+  const preserveUnmatchedTurn = (turnId: string): boolean => {
+    const removedAttempt = removedAttempts?.[turnId];
+    if (removedAttempt !== undefined) {
+      // Honor the removal only for the attempt the daemon currently tracks; a
+      // stale removedAttempts entry for an older attempt must not clear a newer
+      // attempt's sidecar. Untracked turns resolve current (legacy removal).
+      return !deliveryAttemptCurrent(ds, turnId, removedAttempt);
+    }
+    return !deliveryAttemptCurrent(ds, turnId, dispatchAttempts?.[turnId] ?? undefined);
+  };
   if (ds.typeAheadClaimedTurnIds) {
     for (const turnId of [...ds.typeAheadClaimedTurnIds]) {
       if (!live.has(turnId) && !preserveUnmatchedTurn(turnId)) forgetClaimedTypeAheadTurn(ds, turnId);

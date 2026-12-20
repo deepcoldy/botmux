@@ -32,6 +32,7 @@ import {
   noteTypeAheadPromptTurn,
 } from '../src/core/type-ahead-prompt-queue.js';
 import { sessionWaiting } from '../src/core/session-waiting.js';
+import { beginDelivery, deliveryRows, observeDelivery } from '../src/core/message-delivery.js';
 import {
   CodexBridgeQueue,
   pruneExpiredPreStartHeadsAndEmit,
@@ -454,5 +455,113 @@ describe('authoritative type-ahead queue retirement', () => {
     scope.writeCliPidMarker = () => { throw new Error('injected marker write failure'); };
     expect(() => scope.retireStructuredTurnAttribution([{ turnId }])).toThrow('injected marker write failure');
     expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: {} });
+  });
+
+  it('retires an attempted card row through removedAttempts on the real producer→daemon path', async () => {
+    // Regression for the post-merge P2: the retirement snapshot is survivor-only,
+    // so a retired numeric attempt was absent from both turnIds and
+    // dispatchAttempts and the daemon's attempt fence preserved a stale
+    // "written" card row plus its sidecar. The producer must positively name the
+    // removed attempt, and the real daemon handler must retire it.
+    const turnId = 'om_numeric_structured_retired';
+    const queue = new CodexBridgeQueue();
+    const sent: any[] = [];
+    const scope = structuredScope(queue, [{ turnId, dispatchAttempt: 2 }], sent);
+    scope.retireStructuredTurnAttribution([{ turnId, dispatchAttempt: 2 }]);
+
+    const snapshot = sent.find(msg => msg.type === 'type_ahead_queue_snapshot');
+    expect(snapshot).toMatchObject({
+      type: 'type_ahead_queue_snapshot',
+      turnIds: [],
+      dispatchAttempts: {},
+      removedAttempts: { [turnId]: 2 },
+    });
+
+    // Daemon side: the same turn/attempt had already projected "written".
+    const { worker, ds } = makeHarness(turnId);
+    ds.session.cliId = 'codex-app';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    beginDelivery(ds, {
+      type: 'message', turnId, content: 'follow-up', dispatchAttempt: 2,
+      codexAppDispatchId: 'd2', codexAppSteerable: true,
+    }, 'plain:oc_chat');
+    noteTypeAheadPromptTurn(ds, turnId, 'w2');
+    observeDelivery(ds, { type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2 });
+    noteTypeAheadDelivery(ds, turnId, 'w2', { channel: 'adapter-write' });
+    observeDelivery(ds, {
+      type: 'type_ahead_delivered', turnId, writeId: 'w2',
+      delivery: { channel: 'adapter-write' }, dispatchAttempt: 2,
+    });
+    expect(deliveryRows(ds)?.[0]?.state).toBe('written');
+
+    await forwardQueueSignals(worker, sent);
+
+    expect(deliveryRows(ds)?.[0]?.state).toBe('unknown');
+    expect(ds.typeAheadWriteIdByTurnId?.has(turnId)).not.toBe(true);
+    expect(ds.typeAheadDeliveryByTurnId?.has(turnId)).not.toBe(true);
+  });
+
+  it('does not let a stale removedAttempts entry retire a newer card attempt', async () => {
+    const turnId = 'om_numeric_stale_removal';
+    const { ds } = makeHarness(turnId);
+    ds.session.cliId = 'codex-app';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    beginDelivery(ds, {
+      type: 'message', turnId, content: 'old', dispatchAttempt: 1,
+      codexAppDispatchId: 'd1', codexAppSteerable: true,
+    }, 'plain:oc_chat');
+    // A newer attempt replaces the row.
+    beginDelivery(ds, {
+      type: 'message', turnId, content: 'new', dispatchAttempt: 2,
+      codexAppDispatchId: 'd2', codexAppSteerable: true,
+    }, 'plain:oc_chat');
+    const changed = observeDelivery(ds, {
+      type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: {},
+      removedAttempts: { [turnId]: 1 },
+    });
+    expect(changed).toBe(false);
+    expect(deliveryRows(ds)?.[0]?.state).toBe('pending');
+  });
+
+  it('keeps a newer attempt sidecar when a stale snapshot arrives after its card row aged out', async () => {
+    // Non-blocking supplement from post-merge review: the attempt high-water must
+    // be independent of the five-row display window, otherwise a late
+    // old-attempt snapshot clears the newer attempt's membership/receipt.
+    const turnId = 'om_aged_out_attempt';
+    const { worker, ds } = makeHarness(turnId);
+    ds.session.cliId = 'codex-app';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    beginDelivery(ds, {
+      type: 'message', turnId, content: 'follow-up', dispatchAttempt: 2,
+      codexAppDispatchId: 'd2', codexAppSteerable: true,
+    }, 'plain:oc_chat');
+    noteTypeAheadPromptTurn(ds, turnId, 'w2');
+    markTypeAheadPromptClaimed(ds, turnId);
+    noteTypeAheadDelivery(ds, turnId, 'w2', { channel: 'adapter-write' });
+    observeDelivery(ds, {
+      type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2,
+    });
+    observeDelivery(ds, {
+      type: 'type_ahead_delivered', turnId, writeId: 'w2',
+      delivery: { channel: 'adapter-write' }, dispatchAttempt: 2,
+    });
+    expect(deliveryRows(ds)?.[0]?.state).toBe('written');
+
+    // Push the attempt-2 row out of the five-row window with newer follow-ups.
+    for (let i = 0; i < 8; i += 1) {
+      beginDelivery(ds, {
+        type: 'message', turnId: `om_filler_${i}`, content: `filler ${i}`,
+      }, 'plain:oc_chat');
+    }
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).not.toContain(1);
+
+    // A late snapshot from the older attempt 1 must not reconcile away attempt 2.
+    await forwardQueueSignals(worker, [{
+      type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: { [turnId]: 1 },
+    }]);
+
+    expect(ds.typeAheadDeliveryByTurnId?.has(turnId)).toBe(true);
+    expect(ds.typeAheadWriteIdByTurnId?.has(turnId)).toBe(true);
+    expect(liveTypeAheadTurnIds(ds) ?? []).toContain(turnId);
   });
 });

@@ -3463,8 +3463,12 @@ export type WorkerToDaemonBase =
   /** A queued turn was dropped, folded or terminated before its hook claimed. */
   | { type: 'type_ahead_turn_dropped'; turnId: string; dispatchAttempt?: number }
   /** Complete live queue after binding a local CLI PID marker; includes records
-   * restored by a replacement worker and reconciles daemon-side stale entries. */
-  | { type: 'type_ahead_queue_snapshot'; turnIds: string[]; dispatchAttempts?: Record<string, number | null> }
+   * restored by a replacement worker and reconciles daemon-side stale entries.
+   * `dispatchAttempts` describes live survivors; `removedAttempts` positively
+   * identifies attempted turns retired by this emission (survivor-only maps omit
+   * them), so the daemon can retire their card/sidecar without confusing a
+   * stale older-attempt snapshot for the current one. */
+  | { type: 'type_ahead_queue_snapshot'; turnIds: string[]; dispatchAttempts?: Record<string, number | null>; removedAttempts?: Record<string, number> }
   /** Provenance-only signal for a Web Terminal / sandbox hook direct-submit.
    *  Sent unconditionally when the submit hook fires, even when the worker has
    *  no prompt_ready (the exact stuck-after-terminal case this card fix

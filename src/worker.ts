@@ -30073,6 +30073,16 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
         && queued.dispatchAttempt !== turn.dispatchAttempt)) markTurnRetired(turn.turnId);
   }
   const previousTypeAheadTurnIds = queuedTypeAheadTurns.map(turn => turn.turnId);
+  // Capture the exact attempts removed from the type-ahead queue. The snapshot
+  // below only carries survivor dispatchAttempts, so a retired attempted turn
+  // would otherwise be invisible to the daemon's attempt fencing and could keep
+  // a stale "written" card row / sidecar alive.
+  const removedTypeAhead = queuedTypeAheadTurns.filter(turn => retired(turn.turnId, turn.dispatchAttempt));
+  const removedAttempts = Object.fromEntries(
+    removedTypeAhead
+      .filter(turn => turn.dispatchAttempt !== undefined)
+      .map(turn => [turn.turnId, turn.dispatchAttempt as number]),
+  );
   queuedTypeAheadTurns = queuedTypeAheadTurns.filter(turn => !retired(turn.turnId, turn.dispatchAttempt));
   try {
     if (retired(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
@@ -30111,7 +30121,8 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
       // Reconcile/drop only retire candidates and never unlink sidecars, making
       // a later restored marker or retry safe to publish with its envelope intact.
       send({ type: 'type_ahead_queue_snapshot', turnIds: survivorTurnIds,
-        dispatchAttempts: Object.fromEntries(queuedTypeAheadTurns.map(turn => [turn.turnId, turn.dispatchAttempt ?? null])) });
+        dispatchAttempts: Object.fromEntries(queuedTypeAheadTurns.map(turn => [turn.turnId, turn.dispatchAttempt ?? null])),
+        ...(Object.keys(removedAttempts).length ? { removedAttempts } : {}) });
     }
   }
 }

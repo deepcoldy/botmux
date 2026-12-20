@@ -35100,7 +35100,7 @@ function setupWorkerHandlers(
           }
           dropTypeAheadPromptTurn(ds, msg.turnId);
         } else {
-          reconcileTypeAheadPromptTurns(ds, msg.turnIds, msg.dispatchAttempts);
+          reconcileTypeAheadPromptTurns(ds, msg.turnIds, msg.dispatchAttempts, msg.removedAttempts);
         }
         observeDelivery(ds, msg);
         // Presentation-only edge: the previous_turn projection moves
