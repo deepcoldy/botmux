@@ -65,8 +65,9 @@ import { cliSupportsConfigDir } from './cli-config-dir.js';
 import { plannedOpeningBackendType } from './opening-backend.js';
 import { resolveEffectivePluginIds } from './plugins/effective.js';
 import { collectProtectedHttpEgressPolicies } from './protected-http-egress.js';
-import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, nativeGatewayIdentityBlock, needsFollowUpSessionIdMarker, transcriptPromptTeachesSend } from '../adapters/cli/shared-hints.js';
+import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, nativeGatewayIdentityBlock, needsFollowUpSessionIdMarker, transcriptPromptTeachesSend, type PromptHintFeatureOverrides } from '../adapters/cli/shared-hints.js';
 export { needsFollowUpSessionIdMarker };
+import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { usesLarkToolBinding } from './lark-tool-binding.js';
 import { effectiveReplyDelivery, type ReplyDelivery } from './reply-delivery.js';
 import {
@@ -1347,9 +1348,9 @@ export function ensureSessionWhiteboard(ds: DaemonSession): void {
   }
 }
 
-function renderWhiteboardBlock(opts?: { whiteboardId?: string; noTransport?: boolean; replyDelivery?: ReplyDelivery; locale?: Locale; sessionId?: string; cliId?: string; larkAppId?: string }): string {
-  if (!whiteboardEnabled() || !opts?.whiteboardId) return '';
-  const meta = getWhiteboard(opts.whiteboardId);
+function renderWhiteboardBlock(opts?: { whiteboardId?: string; noTransport?: boolean; replyDelivery?: ReplyDelivery; locale?: Locale; sessionId?: string; cliId?: string; larkAppId?: string; enabledOverride?: boolean; metaOverride?: { id: string; archived?: boolean } }): string {
+  if (!(opts?.enabledOverride ?? whiteboardEnabled()) || !opts?.whiteboardId) return '';
+  const meta = opts.metaOverride ?? getWhiteboard(opts.whiteboardId);
   if (!meta || meta.archived) return '';
   const id = xmlEscape(meta.id);
   const locale = opts.locale;
@@ -1381,17 +1382,22 @@ function renderWhiteboardBlock(opts?: { whiteboardId?: string; noTransport?: boo
   ].join('\n');
 }
 
-function renderSummaryMemoryBlock(larkAppId: string | undefined, locale?: Locale): string {
-  if (!larkAppId) return '';
+function renderSummaryMemoryBlock(larkAppId: string | undefined, locale?: Locale, override?: { enabled: boolean; path?: string }): string {
   let enabled = false;
   let memoryPath = 'summary.md';
-  try {
-    const cfg = getBot(larkAppId).config;
-    enabled = cfg.summaryMemory === true;
-    memoryPath = typeof cfg.summaryMemoryPath === 'string' && cfg.summaryMemoryPath.trim()
-      ? cfg.summaryMemoryPath.trim()
-      : 'summary.md';
-  } catch { return ''; }
+  if (override) {
+    enabled = override.enabled;
+    memoryPath = override.path?.trim() || memoryPath;
+  } else {
+    if (!larkAppId) return '';
+    try {
+      const cfg = getBot(larkAppId).config;
+      enabled = cfg.summaryMemory === true;
+      memoryPath = typeof cfg.summaryMemoryPath === 'string' && cfg.summaryMemoryPath.trim()
+        ? cfg.summaryMemoryPath.trim()
+        : 'summary.md';
+    } catch { return ''; }
+  }
   if (!enabled) return '';
   // Copy migrated to i18n keys ai.summary_memory.* (customizable, byte-identical
   // when uncustomized). {path} is a required placeholder — validateFragmentOverride
@@ -1884,11 +1890,37 @@ function mergeBackgroundAttachments(current: LarkAttachment[] | undefined, backg
   return [...merged.values()];
 }
 
+/** Request-local facts supplied only by the Dashboard prompt preview. Every
+ * live caller omits `preview`, preserving the existing registry/config reads. */
+export interface PromptPreviewTurnOverrides {
+  replyDelivery: ReplyDelivery;
+  attentionSendSupported: boolean;
+  whiteboard: boolean;
+  summaryMemory: boolean;
+  summaryMemoryPath?: string;
+  workflowHint: boolean;
+  noVisibleOutputHint: boolean;
+  crossPrincipalInterruption: boolean;
+  triggerUserAuth?: TriggerUserAuthConfig;
+  larkToolAppId?: string;
+  noTransport?: boolean;
+  nativeGateway?: boolean;
+}
+
+function previewHintFeatures(preview: PromptPreviewTurnOverrides | undefined): PromptHintFeatureOverrides | undefined {
+  return preview ? {
+    whiteboard: preview.whiteboard,
+    workflowHint: preview.workflowHint,
+    noVisibleOutputHint: preview.noVisibleOutputHint,
+    crossPrincipalInterruption: preview.crossPrincipalInterruption,
+  } : undefined;
+}
+
 /** opening 构建选项。在原有 larkAppId/chatId/whiteboardId 等之外，新增 hook 模式
  *  （#794 后续）所需的 turnId 与 sessionBackendType：turnId 是 opening 轮的权威
  *  turnId（= 发给 worker 的 turnId，最终成为 managedTurnOrigin.turnId），用于
  *  sidecar 绑定；sessionBackendType 取会话冻结的后端类型（远端后端无本地 hook 进程）。 */
-type NewTopicOpts = {
+export type NewTopicOpts = {
   compactDecision?: RoleRenderOptions['compactDecision'];
   /** A workflow node session (design 2026-11-03 §4.2): no workflow discovery
    *  hint and no workflow skill family in the opening input. */
@@ -1923,12 +1955,18 @@ type NewTopicOpts = {
   selfMention?: { name?: string | null; openId?: string | null };
   /** Force the compact first-turn envelope for a TraeX RPC session. */
   traexRpcContextEnabled?: boolean;
+  preview?: PromptPreviewTurnOverrides;
 };
 
-type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' | 'sessionId' | 'role' | 'steward'
+export type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' | 'sessionId' | 'role' | 'steward'
   | 'summaryMemory' | 'responseStyle' | 'formatting' | 'whiteboard' | 'groupJoin' | 'chatContextPolicy' | 'chatContext' | 'groupHistory'
   | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
   | 'mentions' | 'availableBots';
+
+/** Shared by the live sidecar path and its side-effect-free Dashboard preview. */
+export const NEW_TOPIC_ENVELOPE_KEYS: ReadonlySet<NewTopicBlockKey> = new Set<NewTopicBlockKey>([
+  'responseStyle', 'whiteboard', 'steward', 'sender', 'mentions', 'availableBots', 'relatedTopics',
+]);
 
 function buildCompactTraexRoutingHints(
   locale: Locale | undefined,
@@ -1997,7 +2035,7 @@ function buildCompactTraexBuiltinSkillCatalog(
 /** opening 的 hook 模式（#794 后续）：whiteboard/sender/mentions 搬进 hook envelope，
  *  PTY 文本只剩用户正文（+ role/summaryMemory 等稳定上下文）。与 follow-up 同一套
  *  sidecar/claim 机制。inline 模式（hookMode=false）输出与历史完全一致。 */
-function buildNewTopicBlocks(
+export function buildNewTopicBlocks(
   userMessage: string,
   sessionId: string,
   cliId: CliId,
@@ -2029,7 +2067,7 @@ function buildNewTopicBlocks(
   const adapter = createCliAdapterSync(effectiveCliId, cliPathOverride);
   // No-transport and zero-injection gate the optional response-style contract
   // in every envelope shape below (service-user, block, codex-app sidecar).
-  const noTransportOpening = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
+  const noTransportOpening = opts?.preview?.noTransport ?? sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const zeroInjectionOpening = zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection);
   const responseStyleBlock = renderResponseStyleBlock(locale, {
     noTransport: noTransportOpening,
@@ -2059,8 +2097,8 @@ function buildNewTopicBlocks(
   const noTransport = noTransportOpening;
   const session = sessionStore.getSession(sessionId);
   const tmates = isTMatesPrompt(session, cliId, opts?.larkAppId);
-  const replyDelivery: ReplyDelivery = tmates ? 'transcript' : noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined, opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined || session?.substituteTranscriptDelivery === true);
-  const attentionSupported = attentionSendSupported({
+  const replyDelivery: ReplyDelivery = tmates ? 'transcript' : noTransport ? 'send' : opts?.preview?.replyDelivery ?? replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined, opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined || session?.substituteTranscriptDelivery === true);
+  const attentionSupported = opts?.preview?.attentionSendSupported ?? attentionSendSupported({
     noTransport,
     coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
     cliId,
@@ -2093,6 +2131,7 @@ function buildNewTopicBlocks(
         sessionKind,
         hasNativeSkillChannel: Boolean(adapter.skillsDir || adapter.pluginDir),
         attentionSendSupported: attentionSupported,
+        featureOverrides: previewHintFeatures(opts?.preview),
       });
 
   const routingBlock = hints.length > 0
@@ -2110,7 +2149,7 @@ function buildNewTopicBlocks(
   // no catalog and no help pointer either.
   let skillBlock = '';
   const remoteRunnerSkillCatalog = !tmates && (cliId === 'remote-runner' || opts?.sessionBackendType === 'remote-runner') && !noTransport;
-  if (!builtinSkillsOffered()) {
+  if (opts?.preview?.nativeGateway || !builtinSkillsOffered()) {
     // Only the ask hint, for a CLI that used to learn about `botmux ask` from
     // this catalog / help pointer or from an ask skill file in its plugin or
     // global skills dir, and does not take questions through its own hook.
@@ -2146,7 +2185,7 @@ function buildNewTopicBlocks(
       // the catalog as a compact trigger for complex delivery and safety rules.
       const entries = builtinSkillEntries({
         asksViaHook: adapter.asksViaHook,
-        whiteboardEnabled: whiteboardEnabled(),
+        whiteboardEnabled: opts?.preview?.whiteboard ?? whiteboardEnabled(),
         chatManagerEnabled: chatManagerEnabledForApp(opts?.larkAppId),
         excludeRoutingCovered: true,
         sessionKind,
@@ -2159,7 +2198,7 @@ function buildNewTopicBlocks(
     }
   }
 
-  const unknown = t('ai.identity.unknown', undefined, locale);
+  const unknown = () => t('ai.identity.unknown', undefined, locale);
   let identityBlock = '';
   if (isNativeGatewayCoreProcess()) {
     // Native gateway core: only a human display name, never the internal bot id
@@ -2178,8 +2217,8 @@ function buildNewTopicBlocks(
     // 不教 send，这句也不加。
     identityBlock = [
       '<identity>',
-      `  <name>${xmlEscape(botIdentity.name ?? unknown)}</name>`,
-      `  <open_id>${xmlEscape(botIdentity.openId ?? unknown)}</open_id>`,
+      `  <name>${xmlEscape(botIdentity.name ?? unknown())}</name>`,
+      `  <open_id>${xmlEscape(botIdentity.openId ?? unknown())}</open_id>`,
       ...(noTransport || (replyDelivery === 'transcript' && (opts?.solo === true || !transcriptPromptTeachesSend(cliId)))
         ? []
         : [`  <routing_rules>${escapeXmlTagLikeTokens(t('ai.identity.short_routing', undefined, locale))}</routing_rules>`]),
@@ -2203,8 +2242,13 @@ function buildNewTopicBlocks(
     sessionId,
     cliId,
     larkAppId: opts?.larkAppId,
+    enabledOverride: opts?.preview?.whiteboard,
+    metaOverride: opts?.preview && opts.whiteboardId ? { id: opts.whiteboardId } : undefined,
   });
-  const summaryMemoryBlock = tmates ? '' : renderSummaryMemoryBlock(opts?.larkAppId, locale);
+  const summaryMemoryBlock = tmates ? '' : renderSummaryMemoryBlock(opts?.larkAppId, locale, opts?.preview ? {
+    enabled: opts.preview.summaryMemory,
+    path: opts.preview.summaryMemoryPath,
+  } : undefined);
   // Session-level Feishu formatting rule: injectsSessionContext CLIs declare it
   // once in their system prompt / runner instructions; inline-prompt CLIs get
   // it once here on the opening turn (and on cold refork) instead of repeating
@@ -2271,13 +2315,20 @@ function buildNewTopicBlocks(
     // hook-capable this is the difference between the agent seeing the boundary
     // and not. An envelope the CLI cannot read drops the block silently —
     // nothing errors when a constraint is merely absent.
-    const credentialBoundary = credentialBoundaryForPrompt(
-      opts?.larkAppId,
-      sessionId,
-      opts?.chatId,
-      opts?.larkToolResume !== false,
-      locale, undefined, !tmates,
-    );
+    const credentialBoundary = opts?.preview
+      ? buildManagedLarkToolPromptBlocks(
+        opts.preview.triggerUserAuth,
+        opts.preview.larkToolAppId,
+        locale,
+        noTransport,
+      )
+      : credentialBoundaryForPrompt(
+        opts?.larkAppId,
+        sessionId,
+        opts?.chatId,
+        opts?.larkToolResume !== false,
+        locale, undefined, !tmates,
+      );
     if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
     blocks.push({ key: 'sessionId', text: `<session_id>${xmlEscape(sessionId)}</session_id>` });
   }
@@ -2447,12 +2498,11 @@ export function buildNewTopicCliInput(
       userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
       availableBots, followUps, botIdentity, locale, sender, opts, true,
     );
-    const ENVELOPE_KEYS = new Set<NewTopicBlockKey>(['responseStyle', 'whiteboard', 'steward', 'sender', 'mentions', 'availableBots', 'relatedTopics']);
     const ptyText = blocks
-      .filter((b) => !ENVELOPE_KEYS.has(b.key))
+      .filter((b) => !NEW_TOPIC_ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
       .join('\n\n');
-    const hookEnvelope = buildHookEnvelope(blocks, ENVELOPE_KEYS);
+    const hookEnvelope = buildHookEnvelope(blocks, NEW_TOPIC_ENVELOPE_KEYS);
     if (!startsWithCliComposerPrefix(ptyText) && hookEnvelope.length <= HOOK_ENVELOPE_MAX_CHARS) {
       const writeResult = hookEnvelope
         ? writePromptContext(sessionId, hookTurnId, ptyText, hookEnvelope, { rejectDuplicate: true })
@@ -2572,7 +2622,11 @@ export function buildNewTopicCliInput(
  * Mirrors buildNewTopicPrompt structure but for subsequent messages.
  * Session ID is omitted for adopt mode and CLIs with injectsSessionContext.
  */
-type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'steward' | 'credentials' | 'summaryMemory' | 'responseStyle' | 'formatting' | 'reminder' | 'attentionPolicy' | 'whiteboard' | 'groupHistory' | 'sessionHistory' | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments' | 'mentions';
+export type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'steward' | 'credentials' | 'summaryMemory' | 'responseStyle' | 'formatting' | 'reminder' | 'attentionPolicy' | 'whiteboard' | 'groupHistory' | 'sessionHistory' | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments' | 'mentions';
+
+export const FOLLOW_UP_ENVELOPE_KEYS: ReadonlySet<FollowUpBlockKey> = new Set<FollowUpBlockKey>([
+  'responseStyle', 'formatting', 'reminder', 'whiteboard', 'steward', 'sender', 'mentions', 'messageLocation', 'sessionHistory', 'relatedTopics',
+]);
 
 /**
  * 按既有顺序构造 follow-up 的各个块。inline 模式直接 join；hook 模式
@@ -2580,7 +2634,8 @@ type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'steward' | '
  */
 /** follow-up 构建选项。sessionBackendType 取会话冻结的后端类型（非当前 bot 配置，
  *  那些是 next-session 生效），用于判断该会话是否有本地 Claude hook 进程。 */
-type FollowUpOpts = {
+export type FollowUpOpts = {
+  preview?: PromptPreviewTurnOverrides;
   compactDecision?: RoleRenderOptions['compactDecision'];
   messageLocation?: InboundMessageLocation;
   promptInjection?: PromptInjection;
@@ -2710,7 +2765,7 @@ function resolveFollowUpAttentionSupport(
   });
 }
 
-function buildFollowUpBlocks(
+export function buildFollowUpBlocks(
   content: string,
   sessionId: string,
   opts?: FollowUpOpts,
@@ -2735,10 +2790,12 @@ function buildFollowUpBlocks(
   // 沙箱用本会话 spawn 时的冻结值：live config 可能已把 sandbox 关掉并开了
   // transcript（next-session-only 改动），但这个 worker 仍在 scratch overlay 里、
   // 采集关闭，按 live 改口不 send 会静默（见 replyDeliveryFor 注释）。
-  const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
+  const noTransport = opts?.preview?.noTransport ?? sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const tmates = isTMatesPrompt(session, opts?.cliId, opts?.larkAppId);
   const transcript = tmates
-    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId), session?.substituteTranscriptDelivery === true || opts?.substituteTrigger?.replyAsOwner === true) === 'transcript');
+    || (!noTransport && (opts?.preview
+      ? opts.preview.replyDelivery === 'transcript'
+      : replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId), session?.substituteTranscriptDelivery === true || opts?.substituteTrigger?.replyAsOwner === true) === 'transcript'));
   const roleCliId = session?.cliLaunchSnapshot?.cliId ?? opts?.cliId ?? session?.cliId;
   const traexRpcContext = opts?.traexRpcContext ?? (roleCliId === 'traex' && !opts?.isAdoptMode
     ? traexRpcContextForInput(sessionId, session) : undefined);
@@ -2763,8 +2820,13 @@ function buildFollowUpBlocks(
     sessionId,
     cliId: opts?.cliId,
     larkAppId: opts?.larkAppId,
+    enabledOverride: opts?.preview?.whiteboard,
+    metaOverride: opts?.preview && opts.whiteboardId ? { id: opts.whiteboardId } : undefined,
   });
-  const summaryMemoryBlock = tmates ? '' : renderSummaryMemoryBlock(opts?.larkAppId, opts?.locale);
+  const summaryMemoryBlock = tmates ? '' : renderSummaryMemoryBlock(opts?.larkAppId, opts?.locale, opts?.preview ? {
+    enabled: opts.preview.summaryMemory,
+    path: opts.preview.summaryMemoryPath,
+  } : undefined);
   const effectiveCliId = opts?.cliId === 'dsh' && opts?.larkAppId
     ? (() => { try { return resolveEffectiveCliId(opts.cliId!, getBot(opts.larkAppId!).config.dshRuntime); } catch { return opts.cliId!; } })()
     : opts?.cliId;
@@ -2795,7 +2857,13 @@ function buildFollowUpBlocks(
   {
     const resume = !!session?.cliId || !!session?.lastCliInput || !!session?.backendType;
     const speakers = turnSpeakersForPrompt(opts?.larkAppId, sessionId, opts?.sender);
-    if (!tmates && noTransport && needsInlineCredentialBoundary && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
+    if (opts?.preview) {
+      const credentialBoundary = noTransport && needsInlineCredentialBoundary && opts.preview.larkToolAppId
+        ? buildManagedLarkToolPromptBlocks(opts.preview.triggerUserAuth, opts.preview.larkToolAppId, opts.locale, true, speakers)
+        : '';
+      if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
+      else if (speakers) blocks.push({ key: 'credentials', text: buildTurnSpeakersBlock(speakers, opts?.locale) });
+    } else if (!tmates && noTransport && needsInlineCredentialBoundary && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
       const credentialBoundary = credentialBoundaryForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume, opts?.locale, speakers);
       if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
     } else if (speakers) {
@@ -2827,10 +2895,10 @@ function buildFollowUpBlocks(
     // posts the reply into a chat people read, and the turn's <botmux_task> may
     // hand the model a delivery command — so not the program-only reminder.
     const reminderKey = isDutyTurn(opts?.turnId) ? 'ai.followup.reminder_no_transport' : noTransport
-      ? (isNativeGatewayCoreProcess() ? 'ai.followup.reminder_native_gateway' : 'ai.followup.reminder_no_transport')
+      ? ((opts?.preview?.nativeGateway || isNativeGatewayCoreProcess()) ? 'ai.followup.reminder_native_gateway' : 'ai.followup.reminder_no_transport')
       : hookMode
         ? 'ai.followup.reminder_hook'
-        : resolveConditionalLine('ai.followup.reminder_no_resend', config.noVisibleOutputHint)
+        : resolveConditionalLine('ai.followup.reminder_no_resend', opts?.preview?.noVisibleOutputHint ?? config.noVisibleOutputHint)
           ? 'ai.followup.reminder_no_resend'
           : 'ai.followup.reminder';
     const reminder = t(reminderKey, undefined, opts?.locale);
@@ -2963,7 +3031,7 @@ function buildServiceUserPrompt(
  */
 const HOOK_ENVELOPE_MAX_CHARS = 8000;
 
-function buildHookEnvelope<K extends string>(blocks: Array<{ key: K; text: string }>, keys: ReadonlySet<K>): string {
+export function buildHookEnvelope<K extends string>(blocks: Array<{ key: K; text: string }>, keys: ReadonlySet<K>): string {
   const selected = blocks.filter(block => keys.has(block.key));
   const core = selected.filter(block => block.key !== 'relatedTopics').map(block => block.text).join('\n\n');
   const related = selected.find(block => block.key === 'relatedTopics')?.text;
@@ -3538,12 +3606,11 @@ function buildFollowUpCliInputUnmarked(
     const blocks = buildFollowUpBlocks(content, sessionId, opts, true);
     // messageLocation 是宿主元数据，与 sender 同类：hook 模式下进 envelope，
     // 输入框与 transcript 仍只有用户正文。
-    const ENVELOPE_KEYS = new Set<FollowUpBlockKey>(['responseStyle', 'formatting', 'reminder', 'whiteboard', 'steward', 'sender', 'mentions', 'messageLocation', 'sessionHistory', 'relatedTopics']);
     const ptyText = blocks
-      .filter((b) => !ENVELOPE_KEYS.has(b.key))
+      .filter((b) => !FOLLOW_UP_ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
       .join('\n\n');
-    const hookEnvelope = buildHookEnvelope(blocks, ENVELOPE_KEYS);
+    const hookEnvelope = buildHookEnvelope(blocks, FOLLOW_UP_ENVELOPE_KEYS);
     if (!startsWithCliComposerPrefix(ptyText) && hookEnvelope.length <= HOOK_ENVELOPE_MAX_CHARS) {
       const writeResult = hookEnvelope
         ? writePromptContext(sessionId, hookTurnId, ptyText, hookEnvelope, { rejectDuplicate: true })

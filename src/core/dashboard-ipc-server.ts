@@ -577,9 +577,13 @@ import { DEFAULT_LONG_TASK_REMINDER } from '../services/long-task-reminder-polic
 import { updateLongTaskReminderConfig } from '../services/long-task-reminder-config-store.js';
 import { updateSessionTagConfig } from '../services/session-tag-config-store.js';
 import { updateBotCompiledWikiConfig } from '../services/compiled-wiki-config-store.js';
+import { buildPlatformDashboardLoginUrl } from './dashboard-url.js';
+import { resolveDashboardOrigin } from './workbench-link.js';
+import { buildBotMemoryProposalCard } from '../im/lark/bot-memory-card.js';
 import {
   abortBotMemoryCompile,
   addBotMemoryNote,
+  approveBotMemoryProposal,
   BOT_MEMORY_APP_HEADER,
   BotMemoryError,
   deleteBotMemoryPage,
@@ -589,6 +593,8 @@ import {
   getBotMemoryOverview,
   getBotMemoryPage,
   lintBotMemory,
+  registerBotMemoryProposalHooks,
+  rejectBotMemoryProposal,
   rollbackBotMemory,
   saveBotMemoryPage,
   startBotMemoryScheduler,
@@ -597,6 +603,7 @@ import {
   waitForBotMemoryAbortOrCommitSettlement,
   type BotMemoryAnalyzerFactory,
   type BotMemoryOptions,
+  type BotMemoryProposal,
 } from '../services/bot-memory.js';
 import {
   selectIdleSuspendCandidates,
@@ -669,6 +676,9 @@ import {
   handleSessionHistoryReactionsGet,
   type SessionHistoryRouteDeps,
 } from '../dashboard/session-history-structured.js';
+import { getDaemonSessionHistoryCache } from '../dashboard/session-history-cache.js';
+import { SessionHistoryLiveWriter } from '../dashboard/session-history-live-cache.js';
+import { setSessionHistoryLiveObserver } from '../dashboard/session-history-live-bridge.js';
 import {
   handleImUserBridgeStatusRequest,
   handleImUserBridgeMembersRequest,
@@ -979,6 +989,7 @@ import { activePlatformCredentialBindingKey, reasonTag, platformAuthorizeUrl, pl
 import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
 import { platformLarkAuthorization, refreshPlatformLarkGrant } from './platform-lark-identity-renewal.js';
 import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor, type PlatformAuthorizationRequestResult } from './platform-authorization-request.js';
+import { directPlatformAuthorizationDelivery } from './direct-platform-authorization.js';
 import { scopesCover } from './lark-scope-fallback.js';
 import { hasReason, PLATFORM_WILL_NOT_ISSUE_REASONS } from './refusal-reasons.js';
 import { requestUnattendedAuthorization, noticeUnattendedLapse, deliverUnattendedLapse, clearUnattendedLapse, definitelyNotAuthorized, missingAuthorizationEntries, privateNoticeSender, privateCardSender, unattendedTask, unattendedRefusalText, type UnattendedNoticeOutcome, type UnattendedProvider, type AuthorizationEntry } from './capability-authorization.js';
@@ -7549,6 +7560,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       const asked = await askPlatformToAuthorize({ botConfig: bot, openId: sender,
         sessionId: params.sessionId, turnId: senderTurnId,
         replyAnchor: platformAuthorizationReplyAnchorFor(ds, senderTurnId),
+        inPlaceDelivery: directPlatformAuthorizationDelivery({
+          ds, botConfig: bot, openId: sender, turnId: senderTurnId,
+          ...(sender === baseSender && !botActorOwner ? { continuationTurnId: turnId } : {}),
+          sessionDataDir: config.session.dataDir, isCurrent: credentialRequestStillCurrent,
+        }),
         isCurrent: credentialRequestStillCurrent });
       if (!credentialRequestStillCurrent()) return refusalIfChanged();
       const result = asked.kind !== 'legacy' ? await platformCardOutcome(ds, asked, credentialRequestStillCurrent)
@@ -7829,6 +7845,11 @@ async function handleProviderAuthRequest(
     }
     const asked = await askPlatformToAuthorize({ botConfig: cfg, openId, sessionId, turnId: publishedTurnId,
       replyAnchor: platformAuthorizationReplyAnchorFor(ds, publishedTurnId),
+      inPlaceDelivery: directPlatformAuthorizationDelivery({
+        ds, botConfig: cfg, openId, turnId: publishedTurnId,
+        ...(openId === callerOpenId && !botActorOwner ? { continuationTurnId: origin.turnId } : {}),
+        sessionDataDir: dataDir, isCurrent: executionStillCurrent,
+      }),
       ...(needsRenewalAuthorization ? { stillAllowed: canRequestRenewalAuthorization } : larkAuthorization),
     });
     if (needsRenewalAuthorization && !canRequestRenewalAuthorization()) return renewalUnavailable(true);
@@ -7979,7 +8000,11 @@ export async function requestBrokerActorAuthorization(
     platformPage:()=>platformAuthorizeUrl(selectedPlatformUrl()),
     locale:localeForBot(ds.larkAppId),chatId:ds.chatId,
     authorizationContext:{sessionId:authority.sessionId,turnId,
-      replyAnchor:platformAuthorizationReplyAnchorFor(ds,turnId)},
+      replyAnchor:platformAuthorizationReplyAnchorFor(ds,turnId),
+      inPlaceDelivery:directPlatformAuthorizationDelivery({
+        ds,botConfig:getBot(ds.larkAppId).config,openId,turnId,
+        continuationTurnId:authority.turnId,sessionDataDir:config.session.dataDir,
+      })},
     local:{
       bytedcliAuthorized:async person=>{
         const pending=pendingBytedcliChallenge(person);
@@ -8007,6 +8032,13 @@ export async function platformCardOutcome(
   const reply = (text: string) => replyInSession(ds, text, isCurrent).catch(() => undefined);
   switch (asked.kind) {
     case 'sent':
+      if (asked.delivery === 'in_place') {
+        return {
+          status: 'delivered', delivery: ds.chatType === 'p2p' ? 'inline' : 'ephemeral',
+          message: t(asked.autoContinue
+            ? 'provider_auth.platform_in_place' : 'provider_auth.platform_in_place_manual', undefined, loc),
+        };
+      }
       if (asked.deduped) return { status: 'pending', message: t('provider_auth.platform_pending', undefined, loc) };
       await reply(t('auth_link.platform_card_sent', undefined, loc));
       return { status: 'delivered', delivery: 'platform_dm', message: t('provider_auth.platform_sent', undefined, loc) };
@@ -8645,6 +8677,11 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
         const asked = await askPlatformToAuthorize({ botConfig: cfg, openId: callerOpenId, scopes,
           sessionId: params.sessionId, turnId: callerTurnId,
           replyAnchor: platformAuthorizationReplyAnchorFor(ds, callerTurnId),
+          ...(unattendedTurn ? {} : { inPlaceDelivery: directPlatformAuthorizationDelivery({
+            ds, botConfig: cfg, openId: callerOpenId, turnId: callerTurnId,
+            ...(!actingAsOwner && callerOpenId === originCallerOpenId ? { continuationTurnId: origin.turnId } : {}),
+            sessionDataDir: config.session.dataDir, isCurrent: authorizationOriginStillCurrent,
+          }) }),
           isCurrent: authorizationOriginStillCurrent });
         if (!authorizationOriginStillCurrent()) return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
         if (asked.kind === 'scope_not_enabled') {
@@ -11326,6 +11363,23 @@ ipcRoute('POST', '/api/chat-reply-mode', requireBoundBot(async (req, res) => {
 
 // 会话历史（结构化飞书消息、游标分页、表情回应、合并转发展开、鉴权媒体代理）。
 // 全部实现集中在 src/dashboard/session-history-structured.ts，这里只做薄路由挂载。
+// Live Lark traffic warms the same bounded cache used by the read route. The
+// observer is installed once per daemon process; standalone Lark client users
+// keep the dependency-free bridge's no-op default.
+let sessionHistoryLiveWriter: SessionHistoryLiveWriter | undefined;
+let sessionHistoryProtection: ProtectedResultStore | undefined;
+setSessionHistoryLiveObserver(observation => {
+  try {
+    sessionHistoryProtection ??= new ProtectedResultStore(config.session.dataDir);
+    sessionHistoryLiveWriter ??= new SessionHistoryLiveWriter({
+      cache: getDaemonSessionHistoryCache(),
+      listSessions: () => listActiveSessions().map(ds => ds.session),
+      redactMessage: (raw, chatId) => sessionHistoryProtection!.redactMessage(raw, chatId),
+    });
+    void sessionHistoryLiveWriter.observe(observation).catch(() => { /* best-effort warm cache */ });
+  } catch { /* configuration/cache initialization is non-fatal to delivery */ }
+});
+
 const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
   findSessionRecord: sessionId => findSessionRecord(sessionId),
   resolveAppId: session => session.larkAppId || cachedLarkAppId || undefined,
@@ -11351,6 +11405,22 @@ const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
     }
   },
   errorText: err => ipcErrorText(err),
+  redactCardMessage: (raw, chatId) => {
+    sessionHistoryProtection ??= new ProtectedResultStore(config.session.dataDir);
+    return sessionHistoryProtection.redactMessage(raw as never, chatId);
+  },
+  redactMessage: (raw, chatId) => {
+    sessionHistoryProtection ??= new ProtectedResultStore(config.session.dataDir);
+    return sessionHistoryProtection.redactMessage(raw as never, chatId);
+  },
+  protectedMessageIds: (messageIds, chatId) => {
+    sessionHistoryProtection ??= new ProtectedResultStore(config.session.dataDir);
+    return sessionHistoryProtection.protectedMessageIds(messageIds, chatId);
+  },
+  chatFenceActive: chatId => {
+    sessionHistoryProtection ??= new ProtectedResultStore(config.session.dataDir);
+    return sessionHistoryProtection.hasActiveChatFence(chatId);
+  },
 };
 
 ipcRoute('POST', '/api/sessions/:sessionId/duty-publication', async (req, res, params) => {
@@ -19728,10 +19798,41 @@ interface RequestBotMemoryLifecycle {
 }
 const requestBotMemoryLifecycles = new WeakMap<IncomingMessage, RequestBotMemoryLifecycle>();
 
+function botMemoryDashboardUrl(appId: string): string | undefined {
+  const path = `/#/bot-defaults?bot=${encodeURIComponent(appId)}&tab=memory`;
+  const login = buildPlatformDashboardLoginUrl(path);
+  if (login?.startsWith('https://')) return login;
+  const base = resolveDashboardOrigin();
+  return base && /^https?:\/\//.test(base) ? base + path : undefined;
+}
+
+function botMemoryCardMeta(appId: string): { botName: string; english: boolean; dashboardUrl?: string } {
+  let botName = appId;
+  try { botName = effectiveBotDisplayName(getBot(appId), appId); } catch { /* fallback to appId */ }
+  return {
+    botName,
+    english: localeForBot(appId) === 'en',
+    dashboardUrl: botMemoryDashboardUrl(appId),
+  };
+}
+
 async function botMemoryRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  action: '' | 'enable' | 'disable' | 'page' | 'notes' | 'compile' | 'settings' | 'lint' | 'history' | 'rollback',
+  action:
+    | ''
+    | 'enable'
+    | 'disable'
+    | 'page'
+    | 'notes'
+    | 'compile'
+    | 'settings'
+    | 'lint'
+    | 'history'
+    | 'rollback'
+    | 'proposal-approve'
+    | 'proposal-reject',
+  rawProposalId?: string,
 ): Promise<void> {
   res.setHeader('cache-control', 'no-store');
   if (!isTrustedHostIpcRequest(req)) {
@@ -19832,6 +19933,21 @@ async function botMemoryRequest(
     if (action === 'rollback' && method === 'POST') {
       return jsonRes(res, 200, await rollbackBotMemory(appId, body, opts));
     }
+    if ((action === 'proposal-approve' || action === 'proposal-reject') && method === 'POST') {
+      let proposalId = '';
+      try {
+        proposalId = decodeURIComponent(rawProposalId ?? '');
+      } catch {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_proposal_id' });
+      }
+      if (!proposalId) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_proposal_id' });
+      }
+      const result = action === 'proposal-approve'
+        ? await approveBotMemoryProposal(appId, proposalId, { ...opts, resolvedBy: 'dashboard' })
+        : await rejectBotMemoryProposal(appId, proposalId, { ...opts, resolvedBy: 'dashboard' });
+      return jsonRes(res, 200, result);
+    }
     return jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
   } catch (err) {
     if (err instanceof BotMemoryError) {
@@ -19854,6 +19970,8 @@ ipcRoute('PUT', '/api/bot-memory/settings', (req, res) => botMemoryRequest(req, 
 ipcRoute('POST', '/api/bot-memory/lint', (req, res) => botMemoryRequest(req, res, 'lint'));
 ipcRoute('GET', '/api/bot-memory/history', (req, res) => botMemoryRequest(req, res, 'history'));
 ipcRoute('POST', '/api/bot-memory/rollback', (req, res) => botMemoryRequest(req, res, 'rollback'));
+ipcRoute('POST', '/api/bot-memory/proposals/:proposalId/approve', (req, res, params) => botMemoryRequest(req, res, 'proposal-approve', params.proposalId));
+ipcRoute('POST', '/api/bot-memory/proposals/:proposalId/reject', (req, res, params) => botMemoryRequest(req, res, 'proposal-reject', params.proposalId));
 
 // Per-bot skill policy. Dashboard uses this for attach/detach; JSON policy
 // still shares the same applyConfigField path as /botconfig.
@@ -20819,6 +20937,39 @@ export function startIpcServer(opts: {
     // barrier. The controller never depends on the removed workspace/process.
     workspaceRecycleRuntime.start();
     let botMemoryReady = !opts.ready;
+    let proposalHooksRegistered = false;
+    if (opts.coreOnlyPublicRoutes !== true) {
+      proposalHooksRegistered = true;
+      registerBotMemoryProposalHooks({
+        onCreated: async (appId: string, proposal: BotMemoryProposal) => {
+          const ownerOpenId = getStrictOwnerOpenId(appId);
+          if (!ownerOpenId) return;
+          try {
+            const cardJson = buildBotMemoryProposalCard(proposal, botMemoryCardMeta(appId));
+            const cardMessageId = await larkClient.sendUserMessage(
+              appId,
+              ownerOpenId,
+              cardJson,
+              'interactive',
+              proposal.id,
+            );
+            return { cardMessageId, ownerOpenId };
+          } catch (err) {
+            logger.warn(`[bot-memory] failed to send proposal card (${appId}/${proposal.id}): ${err instanceof Error ? err.message : String(err)}`);
+            return {};
+          }
+        },
+        onResolved: async (appId: string, proposal: BotMemoryProposal) => {
+          if (!proposal.cardMessageId) return;
+          try {
+            const cardJson = buildBotMemoryProposalCard(proposal, botMemoryCardMeta(appId));
+            await larkClient.updateMessage(appId, proposal.cardMessageId, cardJson);
+          } catch (err) {
+            logger.warn(`[bot-memory] failed to update proposal card (${appId}/${proposal.id}): ${err instanceof Error ? err.message : String(err)}`);
+          }
+        },
+      });
+    }
     const botMemoryScheduler = opts.coreOnlyPublicRoutes === true
       ? undefined
       : startBotMemoryScheduler({
@@ -20835,6 +20986,10 @@ export function startIpcServer(opts: {
     const stopBotMemorySafely = (): Promise<void> => {
       if (!botMemoryStopPromise) {
         botMemoryServerStopping = true;
+        if (proposalHooksRegistered) {
+          proposalHooksRegistered = false;
+          registerBotMemoryProposalHooks({ onCreated: undefined, onResolved: undefined });
+        }
         botMemoryStopPromise = (async () => {
           if (cachedLarkAppId) {
             abortBotMemoryCompile(cachedLarkAppId);

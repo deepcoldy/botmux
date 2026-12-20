@@ -16,8 +16,12 @@ function bounded(value: unknown, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string {
-  const text = bounded(value, maxChars);
+function boundedRaw(value: unknown, max: number): string {
+  const text = typeof value === 'string' ? value : '';
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function capUtf8(text: string, maxBytes: number): string {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
   const ellipsis = '…';
   let result = '';
@@ -29,6 +33,26 @@ function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string
     bytes += characterBytes;
   }
   return `${result}${ellipsis}`;
+}
+
+function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string {
+  return capUtf8(bounded(value, maxChars), maxBytes);
+}
+
+function boundedUtf8Raw(value: unknown, maxChars: number, maxBytes: number): string {
+  return capUtf8(boundedRaw(value, maxChars), maxBytes);
+}
+
+// Authoritative completed text shares the stream's raw whitespace coordinates
+// (no edge trim) so `startsWith` stays valid. Unlike the streaming accumulator,
+// a whitespace-only completion is rejected BEFORE capping: otherwise an
+// over-long run of spaces would cap into a visible "…" and shadow a valid
+// fallback such as `item.text`. The stream path must keep using boundedUtf8Raw
+// directly so short whitespace-only separator deltas are still preserved.
+function boundedAuthoritative(value: unknown, maxChars: number, maxBytes: number): string {
+  const text = typeof value === 'string' ? value : '';
+  if (text.trim().length === 0) return '';
+  return capUtf8(boundedRaw(text, maxChars), maxBytes);
 }
 
 function appendBounded(current: string, delta: string, max: number): string {
@@ -141,17 +165,22 @@ function toolResult(item: Record<string, unknown>): CotEntry | undefined {
 }
 
 function completedReasoningText(item: Record<string, unknown>): string {
-  const summary = Array.isArray(item.summary)
-    ? item.summary
-        .map(block => typeof block === 'string'
-          ? bounded(block, THINKING_MAX_CHARS)
-          : block && typeof block === 'object'
-            ? bounded((block as Record<string, unknown>).text, THINKING_MAX_CHARS)
-            : '')
-        .filter(Boolean)
-        .join('\n\n')
-    : '';
-  return boundedUtf8(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+  // Keep the completed text raw (no edge trim) so it shares the exact
+  // whitespace coordinates of the streamed `state.full` prefix; trimming is
+  // applied only when an output slice is emitted. Blank blocks are dropped on
+  // the RAW text before capping, so an over-long whitespace-only block cannot
+  // cap into "…" and hide the `item.text` fallback.
+  const rawBlocks: unknown[] = Array.isArray(item.summary) ? item.summary : [];
+  const blocks = rawBlocks
+    .map(block => typeof block === 'string'
+      ? block
+      : block && typeof block === 'object'
+        ? (block as Record<string, unknown>).text
+        : '')
+    .filter((text): text is string => typeof text === 'string' && text.trim().length > 0)
+    .map(text => boundedRaw(text, THINKING_MAX_CHARS));
+  const summary = blocks.join('\n\n');
+  return boundedAuthoritative(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
 }
 
 interface TextStreamState {
@@ -204,17 +233,19 @@ export class CodexAppCotCollector {
 
   private appendStream(key: string, delta: string): TextStreamState {
     const state = this.streams.get(key) ?? { full: '', emitted: 0 };
-    state.full = boundedUtf8(appendBounded(state.full, delta, THINKING_MAX_CHARS), THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    state.full = boundedUtf8Raw(appendBounded(state.full, delta, THINKING_MAX_CHARS), THINKING_MAX_CHARS, THINKING_MAX_BYTES);
     this.streams.set(key, state);
     return state;
   }
 
   private completeStream(key: string, kind: 'thinking' | 'text', authoritativeText = ''): CotEntry[] {
     const state = this.streams.get(key) ?? { full: '', emitted: 0 };
+    // Raw capping keeps the `emitted` cursor aligned with the raw stream
+    // prefix; the final `.trim()` below is the only output-side normalization.
     if (authoritativeText && authoritativeText.startsWith(state.full)) {
-      state.full = boundedUtf8(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+      state.full = boundedUtf8Raw(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
     } else if (!state.full) {
-      state.full = boundedUtf8(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+      state.full = boundedUtf8Raw(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
     }
     this.streams.delete(key);
     const text = state.full.slice(state.emitted).trim();
@@ -270,7 +301,7 @@ export class CodexAppCotCollector {
         return this.completeStream(
           `message:${id}`,
           'text',
-          boundedUtf8(record.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES),
+          boundedAuthoritative(record.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES),
         );
       }
       this.streams.delete(`message:${id}`);

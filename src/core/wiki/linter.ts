@@ -478,11 +478,14 @@ function parseReferenceDestination(rawText: string): ParsedReferenceDestination 
         return { kind: 'invalid' };
       }
       if (ch === '\\' && pos + 1 < trimmed.length) {
+        // markdown-it parseLinkDestination: a backslash before a literal space ends the target.
+        if (trimmed[pos + 1] === ' ') break;
         pos += 2;
         continue;
       }
       if (ch === '(') {
         parenDepth += 1;
+        if (parenDepth > 32) return { kind: 'invalid' };
         pos += 1;
         continue;
       }
@@ -581,14 +584,18 @@ function parseReferenceDefinitionParagraph(
     const trailingTrimmed = trimInlineSpaceTab(dest.trailingAfterTarget);
     if (trailingTrimmed.length > 0) {
       // Title started on the same line as the destination (single-line or multi-line).
-      if (
-        dest.trailingAfterTarget[0] !== ' ' &&
-        dest.trailingAfterTarget[0] !== '\t'
-      ) {
-        continue;
-      }
+      // CommonMark requires separating whitespace before a same-line title, but
+      // markdown-it@14.3.0 accepts a spaceless opening delimiter right after an
+      // angle-bracket destination when the closing delimiter lands on a later
+      // line (`endLineIdx > destIdx`). Single-line spaceless titles (e.g.
+      // `<foo>"a"`, `<foo>""`, `<>""x`) and titles with trailing junk remain rejected.
+      const hasSpaceBeforeTitle =
+        dest.trailingAfterTarget[0] === ' ' || dest.trailingAfterTarget[0] === '\t';
       const titleMatch = matchMultiLineTitle(lines, destIdx, trailingTrimmed);
-      if (titleMatch.kind !== 'closed') {
+      if (
+        titleMatch.kind !== 'closed'
+        || (!hasSpaceBeforeTitle && titleMatch.endLineIdx === destIdx)
+      ) {
         continue;
       }
       consumedTo = titleMatch.endLineIdx;

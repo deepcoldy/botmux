@@ -33,6 +33,7 @@ import { prepareWorkflowClaudeTrust } from '../../core/claude-folder-trust.js';
 import { spawnWorker } from '../../core/self-spawn.js';
 import {
   expandWorkflowWorkingDir,
+  sendWorkerControlMessage,
   syntheticSessionUuid,
   type WorkerHandle,
   type WorkerProcessFactory,
@@ -518,7 +519,9 @@ async function runNodeWithLogs(
     // closes. Otherwise runtime could settle the node while an unfenced worker
     // continues executing. Escalate close → TERM → KILL and then preserve a
     // closed tombstone (or remove the still-armed record after proven close).
-    try { worker.send({ type: 'close' }); } catch { /* child may not have IPC */ }
+    // Best-effort close: the helper contains the broken-channel failure, and
+    // the TERM/KILL timers + outerClose wait below are the real teardown fence.
+    sendWorkerControlMessage(worker, { type: 'close' });
     const term = setTimeout(() => {
       try { worker.kill('SIGTERM'); } catch { /* already gone */ }
     }, 250);
@@ -736,7 +739,13 @@ async function runNodeWithLogs(
     function sendClose(): void {
       const operation = controller?.beginControl('close').operation;
       if (operation) controller!.controlStarted(operation.operationId);
-      worker.send({ type: 'close', ...(controller ? { sessionCommand: { version: 2, runtime: controller.currentRuntime(), operationId: operation?.operationId } } : {}) });
+      // Best-effort only: if the worker exited before the close message flushed,
+      // the broken-channel failure is contained by the helper and the outer
+      // worker `close` event still settles the attempt.
+      sendWorkerControlMessage(worker, {
+        type: 'close',
+        ...(controller ? { sessionCommand: { version: 2, runtime: controller.currentRuntime(), operationId: operation?.operationId } } : {}),
+      });
     }
 
     /** `detail` is the human-readable root cause kept for a failure that
@@ -873,11 +882,14 @@ async function runNodeWithLogs(
           if (!controller.admitsRegistration(event.type, event.bindingId, event.sessionContract, bootstrap.worker)) return;
           if (event.type === 'runtime_binding_started') {
             controller.reserveBinding(event.bindingId, bootstrap.worker);
-            worker.send({ type: 'runtime_contract_reserved', bindingId: event.bindingId, runtime: controller.store.binding(controller.ref, event.bindingId)?.ref, mayStart: !['closed', 'closing'].includes(controller.store.read(controller.ref)!.lifecycle) });
+            // The worker may have exited between emitting the binding event and
+            // this reply; a broken IPC channel here must not throw into the
+            // message listener (same EPIPE family as abort-close).
+            sendWorkerControlMessage(worker, { type: 'runtime_contract_reserved', bindingId: event.bindingId, runtime: controller.store.binding(controller.ref, event.bindingId)?.ref, mayStart: !['closed', 'closing'].includes(controller.store.read(controller.ref)!.lifecycle) });
           }
           else {
             const runtime = controller.bindReportedRuntime(event, bootstrap.worker);
-            worker.send({ type: 'runtime_contract_assigned', bindingId: event.bindingId, runtime: runtime.ref, mayExecute: runtime.phase !== 'retiring',
+            sendWorkerControlMessage(worker, { type: 'runtime_contract_assigned', bindingId: event.bindingId, runtime: runtime.ref, mayExecute: runtime.phase !== 'retiring',
               executions: controller.store.executions(controller.ref).filter(execution => execution.runtime?.runtimeId === runtime.ref.runtimeId).map(execution => execution.ref),
               admissionStates: controller.store.executions(controller.ref).map(({ ref, runtime, phase }) => ({ ref, runtime, phase })) });
             for (const deferred of controller.store.deferredEvents<WorkerEvent>(controller.ref, event.bindingId)) handleMessage(deferred);
@@ -1137,7 +1149,7 @@ export const spawnWorkerFactory: WorkerProcessFactory = {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     return {
-      send: (message) => child.send(message as never),
+      send: (message, callback) => child.send(message as never, callback as never),
       on: (event: string, cb: (...args: unknown[]) => void) => {
         child.on(event as never, cb);
       },
@@ -1155,6 +1167,9 @@ export const spawnWorkerFactory: WorkerProcessFactory = {
       },
       get stderr() {
         return child.stderr;
+      },
+      get connected() {
+        return child.connected;
       },
     } as WorkerHandle;
   },

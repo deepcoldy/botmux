@@ -979,9 +979,10 @@ describe('Codex App worker queued-turn attribution', () => {
       child.send({ type: 'raw_input', turnId: 'om_compact_restart', content: '/compact' });
       await waitFor(child, logs, () => readRequests(logPath).some(request => request.method === 'thread/compact/start'));
       child.send({ type: 'restart', reason: 'operator', attemptId: 'restart-during-compact' });
-      await waitFor(child, logs, () => messages.some(
-        m => m.type === 'turn_terminal' && m.turnId === 'om_compact_restart',
-      ), 10_000);
+      await waitFor(child, logs, () =>
+        messages.some(m => m.type === 'turn_terminal' && m.turnId === 'om_compact_restart')
+        && messages.some(m => m.type === 'user_notify' && m.turnId === 'om_compact_restart'),
+      10_000);
       expect(messages.filter(m => m.type === 'turn_terminal' && m.turnId === 'om_compact_restart')).toEqual([
         expect.objectContaining({ status: 'ambiguous', errorCode: 'compact_unconfirmed' }),
       ]);
@@ -1020,9 +1021,10 @@ describe('Codex App worker queued-turn attribution', () => {
 
       writeFileSync(compactModePath, 'rpc-error');
       child.send({ type: 'raw_input', turnId: 'auto-compact:new-generation', content: '/compact' });
-      await waitFor(child, logs, () => messages.some(
-        m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:new-generation',
-      ));
+      await waitFor(child, logs, () =>
+        messages.some(m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:new-generation')
+        && messages.some(m => m.type === 'user_notify' && m.turnId === 'auto-compact:new-generation'),
+      );
       expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'auto-compact:new-generation')).toHaveLength(1);
     } finally {
       await stopChild(child);
@@ -1086,9 +1088,10 @@ describe('Codex App worker queued-turn attribution', () => {
       await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       messages.length = 0;
       child.send({ type: 'raw_input', turnId: 'auto-compact:no-capability-1', content: '/compact' });
-      await waitFor(child, logs, () => messages.some(
-        m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:no-capability-1',
-      ));
+      await waitFor(child, logs, () =>
+        messages.some(m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:no-capability-1')
+        && messages.some(m => m.type === 'user_notify' && m.turnId === 'auto-compact:no-capability-1'),
+      );
       expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'auto-compact:no-capability-1')).toHaveLength(1);
 
       messages.length = 0;

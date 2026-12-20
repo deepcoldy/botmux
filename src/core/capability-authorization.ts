@@ -21,7 +21,7 @@ import { capabilityOn, credentialSourceOf, TRIGGER_USER_AUTH_TOOLS, type Trigger
 import type { ToolIdentityOutcome } from './turn-cli-identity.js';
 import { capabilityOfTool, policyFromConfig } from './identity-policy.js';
 import { platformAuthorizeUrl, platformBindingUrlForTransport } from './platform-credential-source.js';
-import { askPlatformToAuthorize } from './platform-authorization-request.js';
+import { askPlatformToAuthorize, type PlatformAuthorizationRequestArgs } from './platform-authorization-request.js';
 import { userTokenAuthState, generateAuthUrl } from '../utils/user-token.js';
 import { botAppUserOAuthConfigured } from './lark-tool-platform-credential.js';
 import * as scheduler from './scheduler.js';
@@ -132,12 +132,23 @@ export async function missingAuthorizationEntries(botConfig: BotConfig, openId: 
   published?: (tool: TriggerUserAuthTool) => string | undefined;
   /** Providers to omit before probing or minting login challenges (e.g. still inside creation cooldown). */
   skipProviders?: ReadonlySet<UnattendedProvider>;
+  /** Schedule creation: let the platform perform its read-only-in-effect gap
+   * check (POST creates a request only when something is missing). */
+  probePlatform?: boolean;
 } = {}): Promise<AuthorizationEntry[]> {
-  const { known, except, published, skipProviders } = opts;
+  const { known, except, published, skipProviders, probePlatform } = opts;
   const policy = policyFromConfig(botConfig.triggerUserAuth);
   const entries: AuthorizationEntry[] = [];
   for (const tool of TRIGGER_USER_AUTH_TOOLS) {
     if (tool === except || skipProviders?.has(tool) || !policy.capabilities.has(capabilityOfTool(tool))) continue;
+    if (probePlatform && platformBacked(botConfig, tool)) {
+      // A successful identity published by this exact creating turn is already
+      // positive coverage evidence. Everything else (including no publication
+      // or an outage) needs the platform's definite ready/missing answer.
+      if (published?.(tool)?.includes("BOTMUX_IDENTITY_MODE='user'")) continue;
+      entries.push({ provider: tool, platform: true });
+      continue;
+    }
     if (known?.provider !== tool) {
       // A session bound to the lark tool resolves lark-cli itself.
       if (tool === 'lark-cli' && botConfig.larkToolBinding !== false) continue;
@@ -167,11 +178,13 @@ export async function missingAuthorizationEntries(botConfig: BotConfig, openId: 
  */
 async function deliverPlatformEntries(args: {
   botConfig: BotConfig; openId: string; entries: readonly AuthorizationEntry[]; scopes?: readonly string[]; isCurrent?: () => boolean;
+  requestContext?: Pick<PlatformAuthorizationRequestArgs, 'sessionId' | 'turnId' | 'replyAnchor' | 'inPlaceDelivery'>;
 }): Promise<{ rest: AuthorizationEntry[]; platform: 'none' | 'sent' | 'ready' | 'failed' }> {
   const rest = args.entries.filter(e => !e.platform);
   if (rest.length === args.entries.length) return { rest, platform: 'none' };
   const result = await askPlatformToAuthorize({
     botConfig: args.botConfig, openId: args.openId, scopes: args.scopes, isCurrent: args.isCurrent,
+    ...args.requestContext,
   });
   if (result.kind === 'legacy') {
     const url = platformAuthorizeUrl(platformBindingUrlForTransport(args.botConfig.larkTransport)) ?? undefined;
@@ -344,6 +357,8 @@ export async function offerAuthorizationAtCreation(args: {
   published?: (tool: TriggerUserAuthTool) => string | undefined;
   /** Sends an interactive card privately: the shared-login consent card. */
   sendCard?: SendDirect;
+  /** Live schedule-add context for a direct Bot's in-place precheck card. */
+  requestContext?: Pick<PlatformAuthorizationRequestArgs, 'sessionId' | 'turnId' | 'replyAnchor' | 'inPlaceDelivery'>;
 }): Promise<void> {
   const { botConfig, openId, locale } = args;
   if (args.sendCard) await offerMeegoConsentAtCreation({ botConfig, openId, locale, sendCard: args.sendCard });
@@ -363,7 +378,7 @@ export async function offerAuthorizationAtCreation(args: {
     if (skipProviders.size === TRIGGER_USER_AUTH_TOOLS.length) return;
 
     const missing = await missingAuthorizationEntries(botConfig, openId, {
-      published: args.published, skipProviders,
+      published: args.published, skipProviders, probePlatform: true,
     });
     const now = Date.now();
     for (const [key, rec] of offeredAt) {
@@ -397,7 +412,9 @@ export async function offerAuthorizationAtCreation(args: {
     let entries: AuthorizationEntry[];
     let platform: 'none' | 'sent' | 'ready' | 'failed';
     try {
-      ({ rest: entries, platform } = await deliverPlatformEntries({ botConfig, openId, entries: due }));
+      ({ rest: entries, platform } = await deliverPlatformEntries({
+        botConfig, openId, entries: due, requestContext: args.requestContext,
+      }));
     } catch (e) {
       for (const key of claimed.keys()) rollback(key);
       throw e;

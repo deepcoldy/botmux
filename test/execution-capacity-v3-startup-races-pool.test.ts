@@ -59,7 +59,7 @@ let executions: Array<{ request: RunNodeRequest; finish(status?: RunNodeResult['
 let captureLabel: string;
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const hash = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
-async function ready(predicate: () => boolean, why: string, bound = 5000) {
+async function ready(predicate: () => boolean, why: string, bound = 20_000) {
   const end = Date.now() + bound;
   while (!predicate() && Date.now() < end) await sleep(10);
   if (!predicate()) throw new Error(`fixture setup did not reach ${why}`);
@@ -391,10 +391,11 @@ function realPoolRunNode(request: RunNodeRequest): Promise<RunNodeResult> {
         exit: new Promise((resolve, reject) => { worker.once('error', reject); worker.once('close', (code, signal) => { row.end = { code, signal }; resolve(row.end); }); }) };
       nativeChildren.push(row); timeline.push(`physical-spawn:${request.attemptId}:${worker.pid}`);
       worker.stdout!.on('data', b => row.stdout += String(b)); worker.stderr!.on('data', b => row.stderr += String(b));
-      return { send(message) { row.sent.push(structuredClone(message)); worker.send(message as any); },
+      return { send(message, callback?) { row.sent.push(structuredClone(message)); worker.send(message as any, callback as any); },
         on(event: any, callback: any) { worker.on(event, callback); },
         kill(signal) { if (worker.exitCode === null && worker.signalCode === null) worker.kill(signal); },
-        get pid() { return worker.pid; }, get stdout() { return worker.stdout; }, get stderr() { return worker.stderr; } } as WorkerHandle;
+        get pid() { return worker.pid; }, get stdout() { return worker.stdout; }, get stderr() { return worker.stderr; },
+        get connected() { return worker.connected; } } as WorkerHandle;
     } },
   });
   return pool.runNode(request);

@@ -11,6 +11,7 @@
  * POST /api/customization/reset-all  — wipe all overrides (snapshotted)
  * POST /api/customization/rollback   — { id }
  * GET  /api/customization/export     — download a portable bundle
+ * POST /api/customization/preview    — read-only real-renderer scenario preview
  * POST /api/customization/import     — { json, apply?: boolean } → diff preview or apply
  *
  * Scope: every route takes an optional `?scope=` query parameter
@@ -28,9 +29,9 @@
  * control CSRF check. dashboard.ts supplies both through `access`; without it
  * the WeCom scope is refused. The Feishu scope ignores `access` entirely.
  *
- * Auth: dashboard.ts routes all non-PUBLIC_READ_PATHS writes through
- * decideDashboardAuth first, so every mutation here is already owner-gated. Only
- * the GET snapshot + GET export are reads.
+ * Auth: dashboard.ts routes every customization path through decideDashboardAuth;
+ * none is on PUBLIC_READ_PATHS. The POST preview is read-only too: it writes no
+ * store/session/sidecar and carries the same scope + WeCom CSRF checks.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { jsonRes } from './http.js';
@@ -46,6 +47,7 @@ import {
   setSkillOverrideBody,
   setSkillDisabled,
   readSkillOverrideBody,
+  MAX_PROMPT_OVERRIDE_BYTES,
   resetAllToFactory,
   rollbackToSnapshot,
   listSnapshots,
@@ -61,6 +63,7 @@ import {
   validateFragmentOverride,
   validateOverrideForSpec,
   type PromptFragmentSpec,
+  type PromptStage,
 } from '../skills/prompt-fragments.js';
 import {
   wecomCustomizationFragments,
@@ -70,6 +73,12 @@ import {
 } from '../im/wecom/contract/prompt-fragments.js';
 import { customizationBundleScopeRejection, feishuStoreKeyRejection } from '../im/wecom/contract/customization.js';
 import { BUILTIN_SKILLS } from '../skills/definitions.js';
+import {
+  buildCustomizationPreview,
+  CustomizationPreviewInputError,
+  parseCustomizationPreviewScenario,
+} from './customization-preview.js';
+import type { PromptPreviewState } from '../i18n/prompt-preview-context.js';
 import { frontmatterDescription } from '../skills/injection-mode.js';
 import {
   exportBundle,
@@ -184,6 +193,64 @@ function buildSnapshot(scope: CustomizationScope = DEFAULT_CUSTOMIZATION_SCOPE) 
   };
 }
 
+function draftRecord(value: unknown, field: string): Record<string, unknown> {
+  if (value === undefined) return {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new CustomizationPreviewInputError(`bad_${field}`);
+  return value as Record<string, unknown>;
+}
+
+/** Clone the selected store into a request-local frame, then overlay unsaved
+ * drafts. No object reachable from the store cache is mutated. */
+function previewStateWithDrafts(scope: CustomizationScope, locale: Locale, body: any): {
+  state: PromptPreviewState;
+  skillBodies: Record<string, string | undefined>;
+} {
+  const base = readCustomizationState(scope);
+  const catalog = scope === 'wecom' ? wecomCustomizationFragments() : PROMPT_FRAGMENTS;
+  const byKey = new Map(catalog.map(spec => [spec.key, spec]));
+  const promptOverrides: PromptPreviewState['promptOverrides'] = {
+    zh: { ...(base.promptOverrides?.zh ?? {}) },
+    en: { ...(base.promptOverrides?.en ?? {}) },
+  };
+  const conditionalLines = { ...(base.conditionalLines ?? {}) };
+  const builtinSkills = Object.fromEntries(Object.entries(base.builtinSkills ?? {}).map(([name, value]) => [name, { ...value }]));
+  const state: PromptPreviewState = {
+    enabled: base.enabled !== false,
+    promptOverrides,
+    conditionalLines,
+    responseStyle: { ...(base.responseStyle ?? {}) },
+    builtinSkills,
+  };
+  for (const [key, raw] of Object.entries(draftRecord(body.draftOverrides, 'draftOverrides'))) {
+    const spec = byKey.get(key);
+    if (!spec) throw new CustomizationPreviewInputError('unknown_fragment');
+    const targetLocale = spec.fixedLocale ?? locale;
+    if (raw === null) {
+      delete promptOverrides[targetLocale]![key];
+      continue;
+    }
+    if (typeof raw !== 'string') throw new CustomizationPreviewInputError('bad_draft_override');
+    if (Buffer.byteLength(raw, 'utf8') > MAX_PROMPT_OVERRIDE_BYTES) throw new CustomizationPreviewInputError('prompt_override_too_large');
+    const rejection = scope === 'wecom'
+      ? wecomPromptRejection(targetLocale, key, raw)
+      : feishuStoreKeyRejection(key) ?? validateFragmentOverride(key, raw);
+    if (rejection) throw new CustomizationPreviewInputError(rejection);
+    promptOverrides[targetLocale]![key] = raw;
+  }
+  for (const [key, raw] of Object.entries(draftRecord(body.draftConditions, 'draftConditions'))) {
+    const spec = byKey.get(key);
+    if (!spec || spec.kind !== 'conditional' || scope === 'wecom') throw new CustomizationPreviewInputError('unknown_fragment');
+    if (raw === null) delete conditionalLines[key];
+    else if (typeof raw === 'boolean') conditionalLines[key] = raw;
+    else throw new CustomizationPreviewInputError('bad_draft_condition');
+  }
+  const skillBodies: Record<string, string | undefined> = {};
+  for (const [name, override] of Object.entries(builtinSkills)) {
+    if (override.body !== undefined) skillBodies[name] = readSkillOverrideBody(name, scope);
+  }
+  return { state, skillBodies };
+}
+
 /** What dashboard.ts knows about the caller, for the WeCom scope only. */
 export interface CustomizationApiAccess {
   /** Same test as the `/api/wecom/*` routes: legacyAuthed && identity.kind === 'legacy-dashboard'. */
@@ -219,6 +286,35 @@ export async function handleCustomizationApi(
   try {
     if (req.method === 'GET' && p === '/api/customization') {
       jsonRes(res, 200, snapshot());
+      return true;
+    }
+
+    if (req.method === 'POST' && p === '/api/customization/preview') {
+      try {
+        const body = await readJsonBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          jsonRes(res, 400, { ok: false, error: 'bad_body' });
+          return true;
+        }
+        if (!isLocale(body.locale) || !['new', 'followup', 'send'].includes(body.stage)) {
+          jsonRes(res, 400, { ok: false, error: 'bad_stage_or_locale' });
+          return true;
+        }
+        const scenario = parseCustomizationPreviewScenario(body.scenario);
+        const { state, skillBodies } = previewStateWithDrafts(scope, body.locale, body);
+        const result = buildCustomizationPreview({
+          stage: body.stage as PromptStage,
+          locale: body.locale,
+          scope,
+          scenario,
+          state,
+          skillBodies,
+        });
+        jsonRes(res, 200, { ok: true, ...result });
+      } catch (error: any) {
+        if (error instanceof CustomizationPreviewInputError) jsonRes(res, 400, { ok: false, error: error.message });
+        else throw error;
+      }
       return true;
     }
 

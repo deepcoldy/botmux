@@ -7,6 +7,7 @@ import { BytedcliBrokerAudit } from '../src/core/bytedcli-broker-audit.js';
 import { readCommittedBytedcliAudit } from './helpers/bytedcli-audit-records.js';
 import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
+import { bytedcliAuditLockTarget } from '../src/core/bytedcli-audit-lock.js';
 const fault = vi.hoisted(() => ({ root: '', fail: false, partial: false, zero: false }));
 vi.mock('node:fs', async importOriginal => {
   const original = await importOriginal<typeof import('node:fs')>();
@@ -109,6 +110,19 @@ describe('private durable broker audit', () => {
     expect(lines.map(line => line.phase).sort()).toEqual(['intent', 'result']);
     for (const name of readdirSync(join(path, 'records'))) expect(statSync(join(path, 'records', name)).mode & 0o777).toBe(0o600);
     expect(statSync(path).mode & 0o777).toBe(0o700);
+  });
+  it.skipIf(process.platform !== 'linux')('publishes broker records while holding the registration-visible audit lock', async () => {
+    const path = root(); let lockedRecordWrite = false;
+    const sync = (fd: number) => {
+      const target = readlinkSync('/proc/self/fd/' + fd);
+      if (target.startsWith(join(path, 'records') + '/') && target.endsWith('.pending')) {
+        const holder = JSON.parse(readFileSync(bytedcliAuditLockTarget(path) + '.lock', 'utf8'));
+        lockedRecordWrite = holder.pid === process.pid;
+      }
+      fsyncSync(fd);
+    };
+    await new BytedcliBrokerAudit(path, sync).append(record);
+    expect(lockedRecordWrite).toBe(true);
   });
   it('rejects unexpected credential or body fields rather than recording them', async () => {
     const audit = new BytedcliBrokerAudit(root());

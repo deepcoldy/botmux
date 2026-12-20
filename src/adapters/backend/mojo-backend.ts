@@ -80,7 +80,7 @@ import type { Readable } from 'node:stream';
 import { locateOnPath } from '../cli/registry.js';
 import { buildWrappedLaunch } from '../../setup/cli-selection.js';
 import { logger } from '../../utils/logger.js';
-import { t } from '../../i18n/index.js';
+import { buildMojoPromptPreamble } from './mojo-prompt.js';
 import type {
     BackendTurnFailure,
     SessionBackend,
@@ -2722,14 +2722,11 @@ export class MojoBackend implements SessionBackend {
      * mode the files are already on disk (~/.mojo/skills) so it stays empty.
      */
     private decorate(prompt: string): string {
-        const preamble = [
-            this.config.systemPrompt?.trim(),
-            this.config.builtinSkillBlock?.trim(),
-            t('ai.followup.feishu_safe_emphasis', undefined, 'zh'),
-            this.hostGuidanceBlock(),
-        ]
-            .filter((s): s is string => !!s)
-            .join('\n\n');
+        const preamble = buildMojoPromptPreamble({
+            systemPrompt: this.config.systemPrompt,
+            builtinSkillBlock: this.config.builtinSkillBlock,
+            hostGuidanceBlock: this.hostGuidanceBlock(),
+        });
         return preamble ? `${preamble}\n\n---\n\n${prompt}` : prompt;
     }
 

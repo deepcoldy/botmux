@@ -6,7 +6,8 @@ import { probeInternalParentTerminal, probeInternalParentWake, notifyInternalPar
 import { fingerprintInternalPlanAttachments } from './services/internal-task-plan-input.js';
 import { internalTaskResultManifest } from './services/internal-task-result-manifest.js';
 import { recordInternalTaskScopeReceipt, internalTaskScopesReady } from './core/internal-task-scope-receipt.js';
-import { observePlatformAuthorizationReady } from './core/platform-authorization-request.js';
+import { observePlatformAuthorizationReady, platformAuthorizationReplyAnchorFor } from './core/platform-authorization-request.js';
+import { platformAuthorizationContinuation } from './core/platform-authorization-continuation.js';
 import { continueInternalTaskAuthorization } from './core/internal-task-authorization-continuation.js';
 import { InternalTaskConfirmationStore, isCurrentInternalConfirmation } from './services/internal-task-confirmation.js';
 import { InternalTaskBlockedRuntime, internalBlockSettlementDefers, setInternalTaskBlockHandler } from './services/internal-task-blocked-runtime.js';
@@ -1031,6 +1032,7 @@ import { assertDispatchTaskApproved, confirmDispatchTask, deliverApprovedDispatc
 import { dispatchConsentCardAvailable } from './im/lark/client.js';
 import { authorityForDispatch, resolveDispatchSenderUnionId, directHumanForDispatchOnly, dispatchCallerFromReply, deliverDispatchWithUser, resolveDispatchUser, scheduleCreateCapabilities, DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_DELIVERY_MAX_BYTES, SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISPATCH_USER_MENTION_BIND_ROUTE, registerPendingDispatchUser, readPendingDispatchUser, bindPendingDispatchUser, dropPendingDispatchUser, handoffMessageMatches, readHandoffMessage } from './core/dispatch-user-delegation.js';
 import { resolveMessageSenderUnionId, resolveUnionIdFromOpenId } from './im/lark/client.js';
+import { personOf } from './services/person-directory.js';
 import { trustedCallerFromInbound } from './core/inbound-trusted-caller.js';
 import { ScheduleAuthorityStore } from './services/schedule-authority-store.js';
 import {
@@ -1046,7 +1048,7 @@ import { computeInputHash } from './utils/canonical-input-hash.js';
 import { matchingScheduleBotGrant, botScheduleAuthority, assertScheduleBotGrantActive } from './core/schedule-bot-grant.js';
 import { isBotAuthoredTurnCaller, matchingScheduleBotTurnFollowUpGrant, scheduleBotTurnFollowUpGrantId, validateScheduleBotTurnFollowUp, type ScheduleBotTurnFollowUpDecision } from './core/schedule-bot-turn-follow-up.js';
 import { authorizeDelegatedScheduleRun, authorizeScheduleSelfManage } from './core/schedule-delegated-runtime.js';
-import { authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerAuthorityIdentityIntact, talkerScheduleChatType, talkerSchedulePolicy, talkerScheduleScopeError } from './core/schedule-talker.js';
+import { authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, originalTalkerGroupTurn, talkerAuthorityIdentityIntact, talkerScheduleChatType, talkerSchedulePolicy, talkerScheduleScopeError } from './core/schedule-talker.js';
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, isManualScheduleRun, isManualScheduledTurn, parseScheduledTurnId, readScheduledTaskFromAuthority } from './core/scheduled-turn-provenance.js';
 import { validateScheduleChildOneShot } from './core/schedule-child-one-shot.js';
 import {
@@ -5821,6 +5823,7 @@ function talkerScheduleRuntimeDeps(
   target: { chatId: string; chatType: 'group' | 'p2p'; openId: string | undefined },
 ) {
   return {
+    appId, knownPerson: personOf,
     policy: () => talkerSchedulePolicyFor(appId, target),
     canTalk: (chatId: string, openId: string, unionId: string, chatType: 'group' | 'p2p') =>
       evaluateTalk(appId, chatId, openId, undefined, unionId, chatType).allowed,
@@ -5828,7 +5831,8 @@ function talkerScheduleRuntimeDeps(
       const resolved = await resolveTargetAppOpenId(appId, unionId);
       return resolved.status === 'resolved' ? resolved.openId : undefined;
     },
-    listChatMemberOpenIds: (chatId: string) => listChatMemberOpenIds(appId, chatId),
+    isChatMember: async (chatId: string, openId: string) =>
+      (await findCurrentChatUserMembers(appId, chatId, [openId])).has(openId),
   };
 }
 
@@ -6016,11 +6020,11 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     const admitted = await authorizeTalkerScheduleRun(task, authority,
       talkerScheduleRuntimeDeps(ds.larkAppId, { ...talkerTarget, openId: authority.controlOpenId }),
       talkerTarget);
-    if (reauthorizeTalkerOnly) {
-      assertScheduledAuthorityCurrent(authority, scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId),
-        { turnId, allowCompleted: true });
-      return;
-    }
+    // A destination edit during the member lookup must stop this turn
+    // before its creator's credentials can be published.
+    assertScheduledAuthorityCurrent(authority, scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId),
+      { turnId, allowCompleted: true });
+    if (reauthorizeTalkerOnly) return;
     identity = { ok: true, openId: admitted.openId, unionId: admitted.unionId, source: 'creator' };
   } else {
     identity = resolveScheduledRunIdentity(task, ds.larkAppId,
@@ -12968,8 +12972,18 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       })();
     if (directHuman) {
       controlOpenId = caller!.requestUserOpenId;
-      controlUnionId = caller!.requestUserUnionId
-        ?? (controlOpenId ? await resolveUnionIdFromOpenId(ds.larkAppId, controlOpenId) ?? undefined : undefined);
+      controlUnionId = caller!.requestUserUnionId;
+      if (!controlUnionId && controlOpenId) {
+        // The persisted reply registry may only carry an open_id. Recover
+        // the sender of this exact human turn, never the topic root.
+        const groupTalker = ds.chatType === 'group' && task.chatId === ds.chatId
+          && !getDashboardAdminOpenIds(ds.larkAppId).includes(controlOpenId)
+          && talkerSchedulePolicyFor(ds.larkAppId, { chatId: ds.chatId, chatType: 'group', openId: controlOpenId }).enabled;
+        controlUnionId = (groupTalker
+          ? await resolveDispatchSenderUnionId(ds.session, turnId, ds.larkAppId, controlOpenId,
+            resolveMessageSenderUnionId, resolveUnionIdFromOpenId)
+          : await resolveUnionIdFromOpenId(ds.larkAppId, controlOpenId)) ?? undefined;
+      }
       grantId = `direct:${sessionId}:${turnId}`;
       const talkerPolicy = talkerSchedulePolicyFor(ds.larkAppId,
         { chatId: ds.chatId, chatType: ds.chatType === 'p2p' ? 'p2p' : 'group', openId: controlOpenId });
@@ -13196,6 +13210,13 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
         && !(await listChatMemberOpenIds(ds.larkAppId, authorizationChatId)).includes(controlOpenId))) {
       return jsonRes(res, 403, { ok: false, error: talkerOwner ? 'schedule_talker_operator_denied'
         : botTurnFollowUp ? 'schedule_bot_turn_follow_up_controller_denied' : 'schedule_delegation_operator_denied' });
+    }
+    // Apply the same conflict check as group admission before committing the task.
+    if (talkerOwner && ds.chatType === 'group') {
+      const known = personOf(controlOpenId);
+      if (known && (known.appId !== ds.larkAppId || known.unionId !== controlUnionId)) {
+        return jsonRes(res, 403, { ok: false, error: 'schedule_talker_identity_unresolved' });
+      }
     }
     // Re-read after the identity/membership lookups: a switch or talk grant
     // revoked meanwhile commits nothing.
@@ -13671,8 +13692,8 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     // The static predicate above only proves identity and policy at entry. The
     // creator's talk access can be revoked, they can leave the group, or the
     // live turn can be replaced while the admission awaits network lookups.
-    // Re-run the same admission the execution path uses (live switch, union
-    // resolution, talk evaluation, group membership, with re-checks after the
+    // Re-run the same admission the execution path uses (live switch, creator
+    // binding, talk evaluation, group membership, with re-checks after the
     // waits) before any management write. Any lookup failure fails closed. This
     // covers update/resume/run as well as pause/remove through the single
     // talker gate.
@@ -13708,6 +13729,8 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
         && freshAuthority.task.chatId === authority!.task.chatId
         && freshAuthority.task.ownerOpenId === authority!.task.ownerOpenId
         && freshAuthority.task.ownerUnionId === authority!.task.ownerUnionId
+        && originalTalkerGroupTurn(freshAuthority, appId, talkerTarget.chatId)
+          === originalTalkerGroupTurn(authority!, appId, talkerTarget.chatId)
         && talkerAuthorityIdentityIntact(freshAuthority.task, freshAuthority);
       const turnTupleUnchanged = ds!.managedTurnOrigin?.turnId === entryTurnId
         && ds!.managedTurnOrigin?.capability === entryCapability
@@ -45070,11 +45093,28 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       && ds.managedTurnOrigin.turnId === creatingTurn!.turnId
       && identityStorageModelForDaemonSession(ds) === 'proven';
     const identityTurnId = ds?.managedTurnOrigin?.identityTurnId ?? creatingTurn?.turnId;
-    void offerAuthorizationAtCreation({
-      botConfig: getBot(appId).config, openId: runnerOpenId,
-      locale: localeForBot(appId), sendDirect: privateNoticeSender(appId, task), sendCard: privateCardSender(appId, task),
-      ...(sameTurn ? { published: tool => recallProvenIdentityContent(config.session.dataDir, creatingTurn!.sessionId, identityTurnId!, tool) } : {}),
-    });
+    const botConfig = getBot(appId).config;
+    const requestContext = sameTurn && ds && creatingTurn && identityTurnId
+      && botConfig.larkTransport?.mode !== 'hosted' ? {
+      sessionId: creatingTurn.sessionId,
+      turnId: identityTurnId,
+      replyAnchor: platformAuthorizationReplyAnchorFor(ds, identityTurnId),
+    } : undefined;
+    void (async () => {
+      // Keep the Lark/card/identity module graph out of daemon's top-level
+      // evaluation. Only a same-turn direct-Bot schedule precheck needs it.
+      const inPlaceDelivery = requestContext && ds && identityTurnId
+        ? (await import('./core/direct-platform-authorization.js')).directPlatformAuthorizationDelivery({
+          ds, botConfig, openId: runnerOpenId, turnId: identityTurnId,
+          sessionDataDir: config.session.dataDir, schedule: true,
+        }) : undefined;
+      await offerAuthorizationAtCreation({
+        botConfig, openId: runnerOpenId,
+        locale: localeForBot(appId), sendDirect: privateNoticeSender(appId, task), sendCard: privateCardSender(appId, task),
+        ...(sameTurn ? { published: tool => recallProvenIdentityContent(config.session.dataDir, creatingTurn!.sessionId, identityTurnId!, tool) } : {}),
+        ...(requestContext ? { requestContext: { ...requestContext, inPlaceDelivery } } : {}),
+      });
+    })().catch(error => logger.warn(`[schedule-auth] creation precheck failed: ${error instanceof Error ? error.message : String(error)}`));
   });
 
   scheduler.setScheduleRemovedObserver(task => {
@@ -46243,6 +46283,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     daemonShuttingDown = true;
+    // No authorization-ready poll may admit new work during remote drain or
+    // worker teardown. Disposal is synchronous and precedes every await.
+    platformAuthorizationContinuation.close();
     for (const stop of stopInternalTaskConsumers) stop();
     syncPrimaryInboxClaims();
     // Stop the CPU guard before the worker fleet is drained: a tick that

@@ -1,22 +1,24 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, fsyncSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnTsScript } from './helpers/ts-runner.js';
-import { appendBytedcliInvocation, bytedcliInvocationRoot, queryBytedcliInvocations, type BytedcliInvocationRecord } from '../src/core/bytedcli-invocation-audit.js';
+import { appendBytedcliInvocation, bytedcliInvocationRoot, existingBytedcliAuditSandboxRoots, queryBytedcliInvocations, type BytedcliInvocationRecord } from '../src/core/bytedcli-invocation-audit.js';
 import { BytedcliBrokerAudit } from '../src/core/bytedcli-broker-audit.js';
 import { bytedcliAuditCommand } from '../src/core/bytedcli-audit-command.js';
 import { prepareTriggerUserCliEnv, publishActiveTurn, writeSessionIdentity } from '../src/core/cli-identity.js';
 import { readDashboardBytedcliAudit, handleBytedcliAuditApi } from '../src/dashboard/bytedcli-audit-api.js';
 import { runBytedcliAuditCommand } from '../src/cli/bytedcli-audit.js';
+import { bytedcliAuditCommitLockRoot, bytedcliAuditLockTarget, withBytedcliAuditCommitLockSync } from '../src/core/bytedcli-audit-lock.js';
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
-function root() { const path = mkdtempSync(join(tmpdir(), 'bytedcli-invocation-')); roots.push(path); return path; }
+function root() { const path = realpathSync(mkdtempSync(join(tmpdir(), 'bytedcli-invocation-'))); roots.push(path); return path; }
 const row: BytedcliInvocationRecord = { schema: 'botmux.bytedcli-invocation.v1', phase: 'intent', requestId: 'native-call',
   sessionId: 'session-A', botAppId: 'cli_fixture', timestamp: '2026-12-17T01:00:00.000Z', command: ['codebase', 'repo', 'get', 'org/repo'],
   executionIdentity: 'none', executionMode: 'user' };
 function run(script: string, argv: string[], env: NodeJS.ProcessEnv = process.env) {
   return new Promise<{ code: number | null; out: string; err: string }>((resolveResult, reject) => {
+    if (env.SESSION_DATA_DIR) withBytedcliAuditCommitLockSync(env.SESSION_DATA_DIR, () => {});
     const child = spawnTsScript(script, argv, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';
     child.stdout?.on('data', bytes => out += bytes); child.stderr?.on('data', bytes => err += bytes);
@@ -141,5 +143,29 @@ describe('actual session bytedcli invocation records', () => {
     expect(() => readDashboardBytedcliAudit(new URL('http://fixture/?session=../escape'), data)).toThrow();
     const response: any = { setHeader() {}, writeHead: (code: number) => response.status = code, end: (body: string) => response.body = JSON.parse(body) };
     handleBytedcliAuditApi(response, url, data, false); expect(response.status).toBe(403);
+  });
+  it('grants sandboxes only their own audit root and the shared commit-lock directory', () => {
+    const data = root(), own = bytedcliInvocationRoot(data, 'session-A');
+    expect(existingBytedcliAuditSandboxRoots(data, 'session-A')).toEqual([]);
+    mkdirSync(own, { recursive: true, mode: 0o700 });
+    withBytedcliAuditCommitLockSync(data, () => {});
+    expect(existingBytedcliAuditSandboxRoots(data, 'session-A')).toEqual([
+      realpathSync(own), realpathSync(bytedcliAuditCommitLockRoot(data)),
+    ]);
+    expect(existingBytedcliAuditSandboxRoots(data, 'session-A')).not.toContain(bytedcliInvocationRoot(data, 'session-B'));
+    const unrelated = root(); withBytedcliAuditCommitLockSync(unrelated, () => {});
+    expect(existingBytedcliAuditSandboxRoots(unrelated, 'missing-session')).toEqual([]);
+  });
+  it('publishes native invocation records while holding the registration-visible audit lock', () => {
+    const path = root(); let lockedWrite = false;
+    appendBytedcliInvocation(path, row, {
+      fsyncSync,
+      writeFileSync: (...args: Parameters<typeof writeFileSync>) => {
+        const holder = JSON.parse(readFileSync(bytedcliAuditLockTarget(path) + '.lock', 'utf8'));
+        lockedWrite = holder.pid === process.pid;
+        return writeFileSync(...args);
+      },
+    });
+    expect(lockedWrite).toBe(true);
   });
 });

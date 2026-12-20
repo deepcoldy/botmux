@@ -65,6 +65,41 @@ describe('Claude scoped skill delivery', () => {
     expect(pluginDirs.length).toBeGreaterThan(1);
   });
 
+  it('Claude adapter carries the current Wiki at the system-prompt tail on fresh and resume', () => {
+    const adapter = createCliAdapterSync('claude-code');
+    const wiki = '<botmux_wiki_index root="/wiki">latest index</botmux_wiki_index>';
+    for (const resume of [false, true]) {
+      const args = adapter.buildArgs({
+        sessionId: 's1', resume, resumeSessionId: 'native-1', wikiSystemPrompt: wiki,
+      });
+      expect(args.includes('--resume')).toBe(resume);
+      const system = args[args.indexOf('--append-system-prompt') + 1] ?? '';
+      expect(system.endsWith(`\n\n${wiki}`)).toBe(true);
+    }
+    const zero = adapter.buildArgs({ sessionId: 's1', resume: true, promptInjection: 'none', wikiSystemPrompt: wiki });
+    expect(zero).not.toContain('--append-system-prompt');
+    expect(zero.join('\n')).not.toContain('botmux_wiki_index');
+  });
+
+  it('places native Skill revocation before the latest Wiki and keeps both out of zero injection', () => {
+    const adapter = createCliAdapterSync('claude-code');
+    const revocation = 'NATIVE_SKILL_HISTORY_REVOCATION';
+    const wiki = '<botmux_wiki_index root="/wiki">latest index</botmux_wiki_index>';
+    const args = adapter.buildArgs({
+      sessionId: 's1', resume: true, resumeSessionId: 'native-1', skillSystemPrompt: revocation, wikiSystemPrompt: wiki,
+    });
+    const system = args[args.indexOf('--append-system-prompt') + 1] ?? '';
+    expect(system).toContain(revocation);
+    expect(system.indexOf(revocation)).toBeLessThan(system.indexOf(wiki));
+    expect(system.endsWith(`\n\n${wiki}`)).toBe(true);
+
+    const zero = adapter.buildArgs({
+      sessionId: 's1', resume: true, promptInjection: 'none', skillSystemPrompt: revocation, wikiSystemPrompt: wiki,
+    });
+    expect(zero).not.toContain('--append-system-prompt');
+    expect(zero.join('\n')).not.toContain(revocation);
+  });
+
   it('fails native delivery explicitly when the CLI has no scoped native support', () => {
     write(join(root, 'deploy', 'SKILL.md'), '# Deploy');
     const manifest: SessionSkillManifest = {
@@ -195,6 +230,7 @@ describe('skill delivery read-only roots for the sandboxed reader', () => {
   it('prompt delivery grants exactly this session\'s snapshot root — no source dir, no shared parent', () => {
     const manifest = snapshotManifest('s-prompt', 'claude-code', ['deploy', 'review']);
     const prepared = prepareSkillDelivery(createCliAdapterSync('claude-code'), manifest, 'prompt');
+    expect(prepared.prompt).toBe(true);
     expect(prepared.readonlyRoots).toEqual([snapshotRoot('s-prompt')]);
     for (const forbidden of [join(root, 'src'), join(root, 'src', 'deploy'), join(root, 'src', 'not-enabled')]) {
       expect(prepared.readonlyRoots).not.toContain(forbidden);
@@ -211,6 +247,8 @@ describe('skill delivery read-only roots for the sandboxed reader', () => {
 
   it('claude-plugin delivery grants its copy dir AND the snapshot root (`botmux skill show` reads the snapshot)', () => {
     const prepared = prepareSkillDelivery(createCliAdapterSync('claude-code'), snapshotManifest('s-claude', 'claude-code', ['deploy']), 'auto');
+    expect(prepared.prompt).toBe(false);
+    expect(prepareSkillDelivery(createCliAdapterSync('claude-code'), snapshotManifest('s-claude', 'claude-code', ['deploy']), 'native').prompt).toBe(false);
     expect(prepared.pluginDir).toBe(join(dataDir, 'runtime-skills', 's-claude', 'claude-plugin'));
     expect(prepared.readonlyRoots).toEqual([prepared.pluginDir, snapshotRoot('s-claude')]);
   });

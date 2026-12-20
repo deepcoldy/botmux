@@ -14,6 +14,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { probeHostCredentialIsolationMechanism } from '../src/adapters/backend/sandbox.js';
+import { DSH_TEST_READY_FLUSH_BARRIER_ENV, dshTestReadyFlushBarrierContent } from '../src/services/dsh-test-barrier.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 // Dep gate for the sandbox case (same shape as sandbox.test.ts): the direct
@@ -239,6 +240,9 @@ describe('dsh worker final_output integration', () => {
         // The watchdog kill restarts the runner with --resume; the shared fake
         // server's session/resume handler needs a persistent store to answer.
         FAKE_DSH_STORE: join(root, 'native-store'),
+        // Queue a generation-scoped checkpoint through the real runner and fake
+        // server after the ready edge's pending-input flush has settled.
+        [DSH_TEST_READY_FLUSH_BARRIER_ENV]: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
@@ -277,11 +281,20 @@ describe('dsh worker final_output integration', () => {
       await waitFor(child, logs, () => messages.some(m => m.type === 'claude_exit'));
       child.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
       await waitFor(child, logs, () => runnerStarts() >= 2);
-      // Carried-over input is flushed on the replacement runner's ready edge;
-      // wait for that edge instead of a fixed settle delay, then give the write
-      // a moment to reach the fake server's log.
-      await waitFor(child, logs, () => messages.filter(m => m.type === 'prompt_ready').length >= 2);
-      await new Promise(resolvePromise => setTimeout(resolvePromise, 800));
+      // prompt_ready precedes flushPending, and the first prompt already makes
+      // prompts() >= 1. Wait instead for the fake server's exact checkpoint:
+      // the runner serializes it after this generation's prompt ACK operation,
+      // so every earlier replay has already been appended to the same fake log.
+      const readyMessages = () => messages.filter(
+        (m): m is Extract<WorkerToDaemon, { type: 'prompt_ready' }> => m.type === 'prompt_ready',
+      );
+      await waitFor(child, logs, () => readyMessages().length >= 2);
+      const secondReady = readyMessages()[1];
+      if (secondReady?.cliGeneration === undefined) throw new Error('second prompt_ready has no cliGeneration');
+      const barrierContent = dshTestReadyFlushBarrierContent(secondReady.cliGeneration, secondReady.episode ?? 0);
+      const barrierLogToken = `"readyFlushBarrier":${JSON.stringify(barrierContent)}`;
+      await waitFor(child, logs, () => existsSync(fakeLog)
+        && readFileSync(fakeLog, 'utf8').includes(barrierLogToken), 10_000);
 
       expect(prompts()).toBe(1);
     } finally {
