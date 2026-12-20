@@ -688,18 +688,16 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
       const gridWidth = grid.clientWidth;
       if (gridWidth <= 0) return;
 
-      // Decide the column count from the SAME width the CSS @container rule keys
-      // off (the .bd-detail container), instead of parsing
-      // getComputedStyle().gridTemplateColumns — that value contains spaces
-      // inside minmax(...) and, once we write an inline grid-column, can report a
-      // stale/implicit extra track, which previously produced a rogue 3rd column.
-      // Reading the container keeps JS placement and the CSS track count in lockstep.
-      const container = grid.closest<HTMLElement>('.bd-detail');
-      const decideWidth = container?.clientWidth ?? gridWidth;
-      const columns = decideWidth >= 1024 ? 2 : 1;
-
-      // Single column (mobile / narrow): normal flow already stacks with no gap.
-      if (columns < 2) { clearPlacement(tiles); return; }
+      // Read the actual CSS tracks, not a width proxy: BdTabGrid is also reused
+      // outside .bd-detail (for example the Agent editor), where that container
+      // query may not exist. Clear stale placement first so an old inline column
+      // cannot manufacture an implicit track and masquerade as a 2-column grid.
+      clearPlacement(tiles);
+      const computed = window.getComputedStyle(grid);
+      const columnTracks = computed.gridTemplateColumns.trim().split(/\s+/).filter(Boolean);
+      const rowTracks = computed.gridAutoRows.trim().split(/\s+/).filter(Boolean);
+      const columns = columnTracks.length;
+      if (columns !== 2 || rowTracks.length !== 1 || rowTracks[0] !== `${BD_GRID_ROW_PX}px`) return;
 
       const rowStep = BD_GRID_ROW_PX + BD_GRID_GAP_PX;
       const colBottom = new Array<number>(columns).fill(0); // running bottom, row units
