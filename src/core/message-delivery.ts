@@ -37,6 +37,10 @@ interface DeliveryView {
   /** Turn → owning target, retained past row aging so a late promote for an
    *  aged-out turn only touches its own lane, never the currently viewed one. */
   turnTargets: Map<string, string>;
+  /** Turn → highest admitted dispatch attempt, kept independently of the five-row
+   *  display window so a stale old-attempt snapshot/drop cannot clear the newer
+   *  attempt's sidecar after its card row aged out. Generation-scoped. */
+  turnAttempts: Map<string, number>;
 }
 
 type Message = Extract<DaemonToWorker, { type: 'message' }>;
@@ -50,6 +54,8 @@ const recent = new WeakMap<DaemonSession, DeliveryView>();
 const DELIVERY_TARGET_LIMIT = 16;
 // Turn→target bindings outlive the five-row window, but stay bounded for long sessions.
 const DELIVERY_TURN_TARGET_LIMIT = 256;
+// Attempt high-water bindings are tiny per turn and also bounded.
+const DELIVERY_TURN_ATTEMPT_LIMIT = 512;
 
 export function messageDeliveryCliSupported(cli: string | undefined): boolean {
   return isCodexAppCliId(cli) || cli === 'codex' || cli === 'traex';
@@ -99,6 +105,20 @@ function rememberTurnTarget(view: DeliveryView, turnId: string, target: string):
   }
 }
 
+function rememberTurnAttempt(view: DeliveryView, turnId: string, attempt: number | undefined): void {
+  if (attempt === undefined) return;
+  // Monotonic high-water: a retried turn's newer attempt supersedes older ones.
+  const known = view.turnAttempts.get(turnId);
+  if (known !== undefined && known > attempt) return;
+  view.turnAttempts.delete(turnId);
+  view.turnAttempts.set(turnId, attempt);
+  while (view.turnAttempts.size > DELIVERY_TURN_ATTEMPT_LIMIT) {
+    const oldestTurn = view.turnAttempts.keys().next().value;
+    if (typeof oldestTurn !== 'string') return;
+    view.turnAttempts.delete(oldestTurn);
+  }
+}
+
 export function beginDelivery(ds: DaemonSession, message: Message, target: string, displayText?: string): boolean {
   const { turnId, dispatchAttempt, codexAppDispatchId: dispatchId } = message;
   const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
@@ -111,7 +131,7 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
     || message.rerouteEnvelope || message.nativeQuestionAnswer) return false;
   let view = current(ds);
   if (!view) {
-    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map() };
+    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map() };
     recent.set(ds, view);
   }
   const previous = locate(view, turnId);
@@ -130,6 +150,7 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
   view.lanes.delete(target);
   view.lanes.set(target, lane);
   rememberTurnTarget(view, turnId, target);
+  rememberTurnAttempt(view, turnId, dispatchAttempt);
   trimTargets(view);
   return true;
 }
@@ -251,13 +272,43 @@ export function latestDeliveryMatches(ds: DaemonSession, turnId: string): boolea
   return currentLane(ds)?.rows.at(-1)?.turnId === turnId;
 }
 
+/** Record the admitted dispatch attempt at the authoritative admission path,
+ *  independent of card-display eligibility. The sidecar attempt fence runs even
+ *  when beginDelivery is skipped (card disabled / silent / etc.), so the
+ *  high-water must not be fed only by the display projection. Creates the
+ *  generation-scoped metadata view when no display row exists yet. */
+export function noteDeliveryAdmissionAttempt(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  attempt: number | undefined,
+): void {
+  if (!turnId?.startsWith('om_') || attempt === undefined) return;
+  const generation = ds.workerGeneration;
+  if (generation === undefined || generation !== ds.session.workerGeneration) return;
+  let view = current(ds);
+  if (!view) {
+    view = {
+      generation, chatId: ds.chatId, sessionId: ds.session.sessionId,
+      lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(),
+    };
+    recent.set(ds, view);
+  }
+  rememberTurnAttempt(view, turnId, attempt);
+}
+
 /** Whether a physical-write observation belongs to the attempt currently tracked
- *  for this turn. Turns the display cache does not track (or whose row aged out)
- *  report true so the pre-existing type-ahead sidecar/waiting path is untouched. */
+ *  for this turn. Turns the display cache does not track report true so the
+ *  pre-existing type-ahead sidecar/waiting path is untouched; once a card row
+ *  aged out of the five-row window, the independent attempt high-water still
+ *  fences stale older-attempt events. */
 export function deliveryAttemptCurrent(ds: DaemonSession, turnId: string, dispatchAttempt: number | undefined): boolean {
   const view = current(ds);
-  const row = view ? locate(view, turnId)?.row : undefined;
-  return !row || row.dispatchAttempt === dispatchAttempt;
+  if (!view) return true;
+  const row = locate(view, turnId)?.row;
+  if (row) return row.dispatchAttempt === dispatchAttempt;
+  const highWater = view.turnAttempts.get(turnId);
+  if (highWater === undefined) return true;
+  return highWater === dispatchAttempt;
 }
 
 export function deliveryRows(ds: DaemonSession): DeliveryCardRow[] | undefined {

@@ -15,6 +15,8 @@ import { join } from 'node:path';
 import {
   initWorkerPool,
   noteTurnDispatchAttempt,
+  sendWorkerInput,
+  streamingCardDisabled,
   __testOnly_setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
 import { init as initSessionStore } from '../src/services/session-store.js';
@@ -32,6 +34,7 @@ import {
   noteTypeAheadPromptTurn,
 } from '../src/core/type-ahead-prompt-queue.js';
 import { sessionWaiting } from '../src/core/session-waiting.js';
+import { beginDelivery, deliveryRows } from '../src/core/message-delivery.js';
 import {
   CodexBridgeQueue,
   pruneExpiredPreStartHeadsAndEmit,
@@ -41,7 +44,6 @@ import { BridgeTurnQueue, makeFingerprint } from '../src/services/bridge-turn-qu
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { settleStaleWriteContinuation } from '../src/services/submit-confirmation.js';
-import { beginDelivery, deliveryRows } from '../src/core/message-delivery.js';
 
 const originalDir = config.session.dataDir;
 const noop = () => {};
@@ -484,5 +486,79 @@ describe('authoritative type-ahead queue retirement', () => {
     scope.writeCliPidMarker = () => { throw new Error('injected marker write failure'); };
     expect(() => scope.retireStructuredTurnAttribution([{ turnId }])).toThrow('injected marker write failure');
     expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: { [turnId]: null } });
+  });
+
+  it('accepts a newer attempt sidecar after card-off admission even when the prior row aged out', async () => {
+    // The attempt high-water must be recorded on the authoritative admission
+    // path, not only inside display-gated beginDelivery. With the card disabled,
+    // a real sendWorkerInput admits attempt 2 but skips beginDelivery; the handler
+    // must still accept its valid type_ahead_queued/delivered sidecar writes.
+    const cardOffApp = 'app_cardoff_attempt';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: cardOffApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+      disableStreamingCard: true,
+    }]))[0]!);
+
+    const turnId = 'om_cardoff_new_attempt';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = cardOffApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    expect(streamingCardDisabled(ds, turnId)).toBe(true);
+
+    // Attempt 1 was displayed, then its row aged out of the five-row window.
+    beginDelivery(ds, { type: 'message', turnId, content: 'one', dispatchAttempt: 1 }, 'plain:oc_chat');
+    for (let i = 0; i < 6; i += 1) {
+      beginDelivery(ds, { type: 'message', turnId: `om_cardoff_filler_${i}`, content: 'f' }, 'plain:oc_chat');
+    }
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).not.toContain(1);
+
+    // Real admission of attempt 2 with the card off: beginDelivery is skipped.
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+
+    worker.emit('message', {
+      type: 'type_ahead_delivered', turnId, writeId: 'w2',
+      delivery: { channel: 'adapter-write' }, dispatchAttempt: 2,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadDeliveryByTurnId?.get(turnId)).toEqual({ channel: 'adapter-write' });
+  });
+
+  it('keeps a newer attempt sidecar when a stale snapshot arrives after its card row aged out', async () => {
+    // The attempt high-water must be independent of the five-row display window:
+    // a late old-attempt snapshot must not reconcile away the newer attempt's
+    // membership / receipt once its card row has aged out.
+    const turnId = 'om_aged_out_attempt';
+    const { worker, ds } = makeHarness(turnId);
+    ds.session.cliId = 'codex-app';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    beginDelivery(ds, {
+      type: 'message', turnId, content: 'follow-up', dispatchAttempt: 2,
+      codexAppDispatchId: 'd2', codexAppSteerable: true,
+    }, 'plain:oc_chat');
+    noteTypeAheadPromptTurn(ds, turnId, 'w2');
+    markTypeAheadPromptClaimed(ds, turnId);
+    noteTypeAheadDelivery(ds, turnId, 'w2', { channel: 'adapter-write' });
+
+    for (let i = 0; i < 8; i += 1) {
+      beginDelivery(ds, { type: 'message', turnId: `om_filler_${i}`, content: `filler ${i}` }, 'plain:oc_chat');
+    }
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).not.toContain(1);
+
+    await forwardQueueSignals(worker, [{
+      type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: { [turnId]: 1 },
+    }]);
+
+    expect(ds.typeAheadDeliveryByTurnId?.has(turnId)).toBe(true);
+    expect(ds.typeAheadWriteIdByTurnId?.has(turnId)).toBe(true);
+    expect(liveTypeAheadTurnIds(ds) ?? []).toContain(turnId);
   });
 });
