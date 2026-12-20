@@ -1623,14 +1623,25 @@ button,
   font: inherit;
 }
 
+/* Plugin dashboards bring their own surface colors (see the control exclusions
+   below), but color-scheme is inherited: the dark host scheme would make native
+   date/time picker indicators render white on the plugin's light controls and
+   become invisible. Default the contributed boundary to the light scheme; a
+   plugin that paints a dark surface can declare color-scheme: dark on its own
+   root to opt back in. */
+[data-plugin-dashboard-root] {
+  color-scheme: light;
+}
+
 /* ── Unified form controls ──────────────────────────────────────────────────
    One consistent look for every text input, <select> and <textarea>: themed
    surface, 1px border, var(--radius) corners, a custom dropdown chevron and a
    soft accent focus ring. Native appearance is reset so WebKit search fields and
-   selects stop rendering their own mismatched pill/rounded shapes. */
-input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file]):not([type=submit]):not([type=button]),
-select,
-textarea {
+   selects stop rendering their own mismatched pill/rounded shapes.
+   Plugin contributions retain their own controls, including native dropdown arrows. */
+input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file]):not([type=submit]):not([type=button]):not(:where([data-plugin-dashboard-root] *)),
+select:not(:where([data-plugin-dashboard-root] *)),
+textarea:not(:where([data-plugin-dashboard-root] *)) {
   min-height: 34px;
   padding: 7px 11px;
   border: 1px solid var(--border);
@@ -1651,7 +1662,7 @@ textarea {
   resize: vertical;
 }
 
-select {
+select:not(:where([data-plugin-dashboard-root] *)) {
   padding-right: 30px;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%23808a99' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' d='M3 4.5 6 7.5 9 4.5'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
@@ -1660,7 +1671,7 @@ select {
 }
 
 /* Multi-selects show a list, not a single value — no chevron, full padding. */
-select[multiple] {
+select[multiple]:not(:where([data-plugin-dashboard-root] *)) {
   background-image: none;
   padding-right: 8px;
 }
@@ -9128,7 +9139,6 @@ button.sidebar-create-btn:focus-visible {
 
 .sidebar-nav a.sidebar-plugin-item {
   margin-left: 12px;
-  color: var(--faint);
 }
 
 .sidebar-nav a.sidebar-plugin-item svg {
@@ -13315,9 +13325,10 @@ button.contrast:hover { background: var(--danger-soft); border-color: var(--dang
 /* ── 全站收尾：长尾页面对齐设计语言 ──────────────────────────────────────── */
 
 /* 兜底表单控件基线（零特异性 :where，不会压过上面的胶囊规则）：
-   接入点 / 团队 / 弹窗里的裸 input、select、textarea 统一圆角与底色 */
-.page :where(input:not([type=checkbox], [type=radio]), select, textarea),
-dialog :where(input:not([type=checkbox], [type=radio]), select, textarea) {
+   接入点 / 团队 / 弹窗里的裸 input、select、textarea 统一圆角与底色。
+   插件贡献区域使用自己的控件样式，避免宿主主题覆盖插件的背景与文字。 */
+.page :where(input:not([type=checkbox], [type=radio]), select, textarea):not(:where([data-plugin-dashboard-root] *)),
+dialog :where(input:not([type=checkbox], [type=radio]), select, textarea):not(:where([data-plugin-dashboard-root] *)) {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--surface-raised);
@@ -13325,8 +13336,8 @@ dialog :where(input:not([type=checkbox], [type=radio]), select, textarea) {
   padding: 8px 12px;
   font: inherit;
 }
-:root[data-theme="dark"] .page :where(input:not([type=checkbox], [type=radio]), select, textarea),
-:root[data-theme="dark"] dialog :where(input:not([type=checkbox], [type=radio]), select, textarea) {
+:root[data-theme="dark"] .page :where(input:not([type=checkbox], [type=radio]), select, textarea):not(:where([data-plugin-dashboard-root] *)),
+:root[data-theme="dark"] dialog :where(input:not([type=checkbox], [type=radio]), select, textarea):not(:where([data-plugin-dashboard-root] *)) {
   background: rgba(13, 17, 26, 0.55);
   border-color: rgba(255, 255, 255, 0.1);
 }
@@ -20165,15 +20176,15 @@ button.webhook-log-row.active {
 }
 
 /* Themed form controls in 2077 — inner glow + accent-cyan focus ring. */
-:root[data-skin="cyber"] input:not([type=checkbox]):not([type=radio]),
-:root[data-skin="cyber"] select,
-:root[data-skin="cyber"] textarea {
+:root[data-skin="cyber"] input:not([type=checkbox]):not([type=radio]):not(:where([data-plugin-dashboard-root] *)),
+:root[data-skin="cyber"] select:not(:where([data-plugin-dashboard-root] *)),
+:root[data-skin="cyber"] textarea:not(:where([data-plugin-dashboard-root] *)) {
   background-color: hsl(240 36% 9% / 0.7);
   box-shadow: inset 0 0 12px hsl(186 100% 52% / 0.06);
 }
-:root[data-skin="cyber"] input:focus,
-:root[data-skin="cyber"] select:focus,
-:root[data-skin="cyber"] textarea:focus {
+:root[data-skin="cyber"] input:focus:not(:where([data-plugin-dashboard-root] *)),
+:root[data-skin="cyber"] select:focus:not(:where([data-plugin-dashboard-root] *)),
+:root[data-skin="cyber"] textarea:focus:not(:where([data-plugin-dashboard-root] *)) {
   box-shadow: 0 0 0 3px hsl(186 100% 52% / 0.18), 0 0 14px hsl(186 100% 52% / 0.25);
 }
 
@@ -22523,9 +22534,10 @@ main:has(.workflows-page .v3r-runs-section) .v3r-run-list {
 
 /* ─── Dropdown baseline ────────────────────────────────────────────────────
    Workbench SortMenu is the source of truth: surface trigger, soft border,
-   capsule shape, compact typography, and light accent hover/selected states. */
-.page select:not([multiple]),
-dialog select:not([multiple]) {
+   capsule shape, compact typography, and light accent hover/selected states.
+   Contributed plugin controls keep the plugin's own presentation. */
+.page select:not([multiple]):not(:where([data-plugin-dashboard-root] *)),
+dialog select:not([multiple]):not(:where([data-plugin-dashboard-root] *)) {
   box-sizing: border-box;
   height: var(--button-height);
   min-height: var(--button-height);
@@ -22544,23 +22556,23 @@ dialog select:not([multiple]) {
   box-shadow: none;
 }
 
-.page select:not([multiple]):hover:not(:disabled),
-dialog select:not([multiple]):hover:not(:disabled) {
+.page select:not([multiple]):hover:not(:disabled):not(:where([data-plugin-dashboard-root] *)),
+dialog select:not([multiple]):hover:not(:disabled):not(:where([data-plugin-dashboard-root] *)) {
   border-color: color-mix(in srgb, var(--accent) 42%, var(--border-soft));
   background-color: color-mix(in srgb, var(--accent) 4%, var(--surface));
   color: var(--accent-strong);
 }
 
-.page select:not([multiple]):focus,
-dialog select:not([multiple]):focus {
+.page select:not([multiple]):focus:not(:where([data-plugin-dashboard-root] *)),
+dialog select:not([multiple]):focus:not(:where([data-plugin-dashboard-root] *)) {
   border-color: var(--accent);
   background-color: var(--surface);
   color: var(--fg);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.page select[multiple],
-dialog select[multiple] {
+.page select[multiple]:not(:where([data-plugin-dashboard-root] *)),
+dialog select[multiple]:not(:where([data-plugin-dashboard-root] *)) {
   min-height: 92px;
   padding: 8px;
   border: 1px solid var(--border-soft);
@@ -22571,19 +22583,19 @@ dialog select[multiple] {
   box-shadow: none;
 }
 
-.page select[multiple]:hover:not(:disabled),
-dialog select[multiple]:hover:not(:disabled) {
+.page select[multiple]:hover:not(:disabled):not(:where([data-plugin-dashboard-root] *)),
+dialog select[multiple]:hover:not(:disabled):not(:where([data-plugin-dashboard-root] *)) {
   border-color: color-mix(in srgb, var(--accent) 32%, var(--border-soft));
 }
 
-:root[data-theme="dark"] .page select:not([multiple]),
-:root[data-theme="dark"] dialog select:not([multiple]) {
+:root[data-theme="dark"] .page select:not([multiple]):not(:where([data-plugin-dashboard-root] *)),
+:root[data-theme="dark"] dialog select:not([multiple]):not(:where([data-plugin-dashboard-root] *)) {
   background-color: var(--surface);
   border-color: var(--border-soft);
 }
 
-:root[data-theme="dark"] .page select[multiple],
-:root[data-theme="dark"] dialog select[multiple] {
+:root[data-theme="dark"] .page select[multiple]:not(:where([data-plugin-dashboard-root] *)),
+:root[data-theme="dark"] dialog select[multiple]:not(:where([data-plugin-dashboard-root] *)) {
   background-color: var(--surface);
   border-color: var(--border-soft);
 }
