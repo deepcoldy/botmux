@@ -15601,9 +15601,11 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
 
   it('keeps a warning toast in the ACK while patching a deferred card', async () => {
     const toast = { type: 'warning', content: 'feedback changed' };
+    const afterCardPatch = vi.fn(async () => {});
     handlers.handleCardAction.mockResolvedValue({
       toast,
       deferredCard: { type: 'raw', data: { type: 'latest-feedback-card' } },
+      afterCardPatch,
     });
 
     const result = await capturedHandlers['card.action.trigger']({
@@ -15620,6 +15622,7 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       'om_feedback_stale',
       JSON.stringify({ type: 'latest-feedback-card' }),
     );
+    expect(afterCardPatch).toHaveBeenCalledWith(true);
   });
 
   it.each([false, true])('keeps shared Card 1.0 token updates visible to every recipient (preexisting open_ids=%s)', async withExistingOpenIds => {
@@ -15760,9 +15763,11 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
   it('still runs afterAck when the intermediate card update fails', async () => {
     mockUpdateInteractiveCardByToken.mockRejectedValueOnce(new Error('300030 token expired'));
     const afterAck = vi.fn(async () => {});
+    const afterCardPatch = vi.fn(async () => {});
     handlers.handleCardAction.mockResolvedValue({
       card: { type: 'raw', data: { schema: '2.0', body: { elements: [] } } },
       afterAck,
+      afterCardPatch,
     });
     const result = await capturedHandlers['card.action.trigger']({
       event_id: 'evt_failed_intermediate', token: 'c_failed_intermediate', message_id: 'om_failed_intermediate',
@@ -15770,6 +15775,7 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
     });
     expect(result).toEqual({});
     await vi.waitFor(() => expect(afterAck).toHaveBeenCalledOnce());
+    expect(afterCardPatch).toHaveBeenCalledWith(false);
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('300030 token expired'));
   });
 

@@ -193,6 +193,8 @@ export interface BoardCardClick {
 export interface BoardCardClickResult {
   toast?: { type: 'success' | 'info' | 'warning' | 'error'; content: string };
   card?: Record<string, unknown>;
+  /** 本次回调换卡的持久 token；只交给 card-action 做延迟 PATCH 确认，不进入飞书 ACK。 */
+  renderToken?: string;
   deliver?: () => Promise<void>;
 }
 
@@ -205,7 +207,7 @@ const CARD_TOASTS = {
     notDeciding: '这一项已经不在待拍板了，卡片已刷新',
     stale: '选项刚改过，卡片已刷新，请按最新选项再点',
     noteRequired: '先在说明框里写点什么',
-    replaced: '这张卡片已过期，请用管家群里这一项最新的卡片，或去看板上处理',
+    replaced: '这张卡片已过期，请使用最新卡片，或去看板上处理',
     duplicate: '这个决定已经交给管家了',
     accepted: (label: string) => `已选 ${label}，正在交给管家`,
     acceptedNote: '已提交说明，正在交给管家',
@@ -218,7 +220,7 @@ const CARD_TOASTS = {
     notDeciding: 'This item no longer awaits a decision; card refreshed',
     stale: 'The options just changed; card refreshed, please pick again',
     noteRequired: 'Write something in the note box first',
-    replaced: 'This card is outdated; use the latest card for this item in the steward chat, or the board',
+    replaced: 'This card is outdated; use the latest card for this item, or the board',
     duplicate: 'This decision was already sent to the steward',
     accepted: (label: string) => `Picked ${label}; sending to the steward`,
     acceptedNote: 'Note submitted; sending to the steward',
@@ -1442,17 +1444,27 @@ export class DecisionBoardService {
     if (!item) return { toast: { type: 'warning', content: T.gone } };
     const refreshed = (content: string, type: 'info' | 'warning' = 'warning'): BoardCardClickResult => {
       const r = cards.render(seq);
-      if (r && click.messageId) cards.noteRendered(seq, click.messageId, r.hash);
-      return { toast: { type, content }, ...(r ? { card: r.card } : {}) };
+      const renderToken = r && click.messageId ? cards.noteRendered(seq, click.messageId, r.hash) : undefined;
+      return { toast: { type, content }, ...(r ? { card: r.card } : {}), ...(renderToken ? { renderToken } : {}) };
+    };
+    const retire = (reason: 'moved' | 'superseded' | 'replaced'): BoardCardClickResult => {
+      const r = cards.render(seq, reason);
+      // 回调会把被点击的消息换成退休卡；若它仍是登记活卡，必须落新 hash，切回原群后才能按差异恢复按钮。
+      const renderToken = r && click.messageId ? cards.noteRendered(seq, click.messageId, r.hash) : undefined;
+      return { toast: { type: 'warning', content: T.replaced }, ...(r ? { card: r.card } : {}), ...(renderToken ? { renderToken } : {}) };
     };
     // 关了开关：不写入，把这张卡收成只有链接的版本。
     if (!cards.enabled()) return refreshed(T.disabled);
-    // 点的是被顶替的旧卡（卡片失效后另发过、或管家群换过）：不写入，也不把它换回能点的卡片，
-    // 免得一项有两张能点的卡。
-    if (click.messageId && !cards.isCurrentCard(seq, click.messageId)) {
-      const r = cards.render(seq, 'replaced');
-      return { toast: { type: 'warning', content: T.replaced }, ...(r ? { card: r.card } : {}) };
-    }
+    // 点的是被顶替的旧卡（跨轮重发、卡片失效后另发过、或管家会话换过）：不写入，也不把它换回能点的卡片，
+    // 免得一项有两张能点的卡；同时允许新一轮 / 新会话刚发出、尚未落库 putCard 的新卡正常提交。
+    const buttonRound = typeof v.round === 'string' && v.round ? v.round : undefined;
+    const buttonChat = typeof v.chat === 'string' && v.chat ? v.chat : undefined;
+    const cardState = cards.cardStatus(seq, click.messageId, {
+      ...(buttonRound ? { round: buttonRound } : {}),
+      ...(buttonChat ? { chatId: buttonChat } : {}),
+    });
+    if (cardState === 'stale') return refreshed(T.stale);
+    if (cardState !== 'current') return retire(cardState);
     // Close is separate from the form. Ignore all key/note fields and never return a delivery callback.
     if (v.action === DECISION_CARD_ACTION_CLOSE) {
       if (item.state !== 'decide') return refreshed(T.notDeciding);
@@ -1474,7 +1486,7 @@ export class DecisionBoardService {
     const latest = store.latestDecision(this.appId, seq);
     const latestBatch = latest ? store.getBatch(this.appId, latest.batchId) : undefined;
     if (latest && latestBatch && !latest.handledAt && latest.supersededBy === undefined
-      && latestBatch.createdAt >= item.stateAt && (latest.askKey ?? v.ask) === v.ask
+      && store.isDecisionInCurrentRound(this.appId, item, latestBatch) && (latest.askKey ?? v.ask) === v.ask
       && (latest.choice ?? undefined) === choice && latest.text.trim() === text) {
       const res = refreshed(T.duplicate, 'info');
       // 那一批没送达（失败，或上一轮进程死在投递途中）：顺带重投一次，同一个回合 id。
@@ -1488,14 +1500,24 @@ export class DecisionBoardService {
         seq, ...(choice ? { choice } : {}), text,
         submitter: click.operatorUnionId && /^[A-Za-z0-9_-]{1,128}$/.test(click.operatorUnionId) ? `u:${click.operatorUnionId}` : 'owner',
         nonce: `card:${seq}:${randomUUID()}`,
-        // 校验与写入在同一把写锁里：两次检查之间管家刚好改了选项或关掉事项，也不会按旧卡片写进去。
+        // 校验与写入在同一把写锁里：两次检查之间管家刚好改了选项、换了轮次或关掉事项，也不会按旧卡片写进去。
         verify: current => {
           if (current.state !== 'decide') throw new BoardError('item_not_deciding');
+          if (buttonRound) {
+            if (store.stateRound(this.appId, seq, current) !== buttonRound) throw new BoardError('card_superseded');
+          } else {
+            const liveState = cards.cardStatus(seq, click.messageId, { ...(buttonChat ? { chatId: buttonChat } : {}) });
+            if (liveState !== 'current') throw new BoardError(liveState === 'stale' ? 'card_stale' : `card_${liveState}`);
+          }
           if (decisionAskKey(current) !== v.ask) throw new BoardError('card_stale');
         },
       });
     } catch (error) {
       if (error instanceof BoardError && error.code === 'item_not_deciding') return refreshed(T.notDeciding);
+      if (error instanceof BoardError && (error.code === 'card_superseded' || error.code === 'card_moved' || error.code === 'card_replaced')) {
+        const retired = error.code === 'card_moved' ? 'moved' : error.code === 'card_replaced' ? 'replaced' : 'superseded';
+        return retire(retired);
+      }
       if (error instanceof BoardError && (error.code === 'card_stale' || error.code === 'unknown_choice')) return refreshed(T.stale);
       throw error;
     }
