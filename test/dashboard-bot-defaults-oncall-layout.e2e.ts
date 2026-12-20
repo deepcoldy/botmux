@@ -188,6 +188,64 @@ describe('Oncall workspace width parity', () => {
       await page.close();
     }
   });
+
+  it('keeps the narrow compact responsive values for find/metrics/reading-title/disabled-switch at 390px', async () => {
+    const { page, errors } = await openOncallPage(390, 900);
+    try {
+      await enterOncall(page);
+      const metrics = await page.evaluate(() => {
+        const board = document.querySelector('.oc-board') as HTMLElement;
+        const style = (el: Element) => getComputedStyle(el);
+        const out: Record<string, string> = {};
+
+        // 真实面包屑搜索按钮：窄屏应为 icon-only（font-size:0、6px 内边距）。
+        const find = document.querySelector('.oc-crumb .oc-find') as HTMLElement;
+        const findCs = style(find);
+        out.findFontSize = findCs.fontSize;
+        out.findPaddingTop = findCs.paddingTop;
+        out.findPaddingLeft = findCs.paddingLeft;
+
+        // 结构忠实的探针节点放进真实命名容器，验证样式表层叠（指标卡在 setup 态不渲染）。
+        const probe = (html: string) => {
+          const t = document.createElement('template');
+          t.innerHTML = html;
+          const node = t.content.firstElementChild as HTMLElement;
+          board.appendChild(node);
+          return node;
+        };
+        const metricsCard = probe('<section class="oc-card oc-metrics"><button type="button"><span>指标</span><strong>1</strong></button></section>');
+        const metricsBtn = metricsCard.querySelector('button') as HTMLElement;
+        out.metricsCardPaddingTop = style(metricsCard).paddingTop;
+        out.metricsBtnPadding = style(metricsBtn).padding;
+        metricsCard.remove();
+
+        const reading = probe('<section class="oc-card oc-traces" data-reading="true"><div class="oc-reading"><header><div class="oc-subject"><h3>阅读标题</h3></div></header></div></section>');
+        out.readingTitleSize = style(reading.querySelector('.oc-subject h3')!).fontSize;
+        reading.remove();
+
+        const toggle = probe('<div class="oc-trace-settings-group"><label class="toggle-row"><input type="checkbox" disabled /><span class="switch"></span></label></div>');
+        const label = toggle.querySelector('label.toggle-row') as HTMLLabelElement;
+        const switchEl = toggle.querySelector('.switch') as HTMLElement;
+        out.disabledLabelCursor = style(label).cursor;
+        out.disabledSwitchCursor = style(switchEl).cursor;
+        toggle.remove();
+
+        return out;
+      });
+
+      expect(metrics.findFontSize).toBe('0px');
+      expect(parseFloat(metrics.findPaddingTop)).toBe(6);
+      expect(parseFloat(metrics.findPaddingLeft)).toBe(6);
+      expect(metrics.metricsCardPaddingTop).toBe('0px');
+      expect(metrics.metricsBtnPadding).toBe('12px');
+      expect(metrics.readingTitleSize).toBe('21px');
+      expect(metrics.disabledLabelCursor).toBe('not-allowed');
+      expect(metrics.disabledSwitchCursor).toBe('not-allowed');
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
 });
 
 // 受阻 Bot 与健康 Bot 同时在 Oncall 下拉名册里：切换 Bot 不离开 Oncall 页签，

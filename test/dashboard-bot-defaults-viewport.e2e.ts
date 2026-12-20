@@ -704,4 +704,33 @@ describe('Bot configuration viewport', () => {
       expect(errors).toEqual([]);
     } finally { await page.close(); }
   });
+
+  it('reconciles the rail to the last section when ArrowDown at the boundary clears the lock with no scroll event', async () => {
+    const {page, errors} = await openPage(1440, 900, 'lark', false);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=local_assistant&tab=common`);
+      await page.locator('#bd-panel-common [data-bd-section-rail]').waitFor({state: 'visible'});
+
+      const wdRailBtn = page.locator('#bd-panel-common [data-rail-target="bd-section-working-dir"]');
+      const lastRailBtn = page.locator('#bd-panel-common [data-rail-target="bd-section-feishu-mention"]');
+      await wdRailBtn.click();
+      await expect.poll(() => wdRailBtn.getAttribute('aria-current')).toBe('location');
+
+      // Inside the lock window, jump to the bottom and settle the scroll events.
+      await page.locator('.bd-detail').evaluate(el => { el.scrollTop = el.scrollHeight; });
+      await page.waitForTimeout(120);
+      // Focus the scroller and press ArrowDown at the boundary: no new scroll event.
+      await page.locator('.bd-detail').evaluate(el => {
+        el.setAttribute('tabindex', '-1');
+        (el as HTMLElement).focus({preventScroll: true});
+      });
+      await page.keyboard.press('ArrowDown');
+
+      // The lock timer was cancelled by the key clear; the rAF fallback must still
+      // reconcile to the at-bottom last item once the lock window passes.
+      await expect.poll(() => lastRailBtn.getAttribute('aria-current')).toBe('location');
+      expect(await wdRailBtn.getAttribute('aria-current')).toBeNull();
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
 });

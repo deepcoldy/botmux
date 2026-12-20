@@ -324,13 +324,32 @@ export function useSectionRail(
       syncChromeVar(grid);
       computeActiveFromScroll();
     };
+    // A user scroll intent clears the click lock immediately, but the only
+    // trailing recompute was the lock timer we just cancelled. If the input
+    // produces no scroll event (e.g. End/ArrowDown already at the boundary),
+    // schedule one rAF recompute so aria-current still reconciles to position.
+    let intentRaf = 0;
+    const scheduleIntentRecompute = () => {
+      if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+        computeActiveFromScroll();
+        return;
+      }
+      if (intentRaf) window.cancelAnimationFrame(intentRaf);
+      intentRaf = window.requestAnimationFrame(() => {
+        intentRaf = 0;
+        computeActiveFromScroll();
+      });
+    };
     const onUserScrollIntent = () => {
-      if (clickLockRef.current) clearClickLock();
+      if (!clickLockRef.current) return;
+      clearClickLock();
+      scheduleIntentRecompute();
     };
     const onPointerDown = (event: PointerEvent) => {
       if (!clickLockRef.current) return;
       if (event.target instanceof Element && event.target.closest('[data-bd-section-rail]')) return;
       clearClickLock();
+      scheduleIntentRecompute();
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (!clickLockRef.current || !SCROLL_KEYS.has(event.key)) return;
@@ -338,6 +357,7 @@ export function useSectionRail(
       if (target && (target.isContentEditable || target.matches('input, textarea, select'))) return;
       if (event.key === ' ' && target?.matches('button, a, [role="button"]')) return;
       clearClickLock();
+      scheduleIntentRecompute();
     };
 
     scroller?.addEventListener('scroll', onScroll, { passive: true });
@@ -360,6 +380,7 @@ export function useSectionRail(
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (intentRaf) window.cancelAnimationFrame(intentRaf);
       scroller?.removeEventListener('scroll', onScroll);
       scroller?.removeEventListener('wheel', onUserScrollIntent);
       scroller?.removeEventListener('touchmove', onUserScrollIntent);
