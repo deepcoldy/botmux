@@ -1215,12 +1215,7 @@ describe('跨轮重入待拍板沉底重发', () => {
     const ask = pickButtons(service.cards!.render(seq)!.card)[0].behaviors[0].value.ask;
     const legacyValue = { action: DECISION_CARD_ACTION_PICK, app: APP, seq: String(seq), ask, key: 'A' };
 
-    // 未回填 round 且 createdAt === stateAt（无法排除同毫秒跨轮），旧按钮保守拒绝
-    const ambigClick = service.cardClick({ operatorOpenId: OWNER, value: legacyValue, messageId: 'om_legacy' });
-    expect(ambigClick.toast!.type).toBe('warning');
-    expect(service.store().listBatches(APP)).toHaveLength(0);
-
-    // 缺少 messageId 且无 round 的旧按钮同样保守拒绝
+    // 缺少 messageId 且无 round 的旧按钮保守拒绝
     const noMsgClick = service.cardClick({ operatorOpenId: OWNER, value: legacyValue });
     expect(noMsgClick.toast!.type).toBe('warning');
     expect(service.store().listBatches(APP)).toHaveLength(0);
@@ -1228,9 +1223,22 @@ describe('跨轮重入待拍板沉底重发', () => {
     // reconcile 确认为当前轮并成功刷新后，原地补齐 round 且不重发新卡
     await service.reconcileCards();
     expect(sent).toHaveLength(0);
-    expect(updated.at(-1)?.messageId).toBe('om_legacy');
+    const refreshedLegacy = updated.at(-1)!;
+    expect(refreshedLegacy.messageId).toBe('om_legacy');
     const backfilledRound = service.store().getCard(APP, seq)?.round;
     expect(backfilledRound).toBe(service.store().stateRound(APP, seq));
+
+    // createdAt === stateAt：即使已回填 round，延迟到达的原始无 round 旧按钮仍被拒绝，且不会把活卡误收起
+    const delayedOldClick = service.cardClick({ operatorOpenId: OWNER, value: legacyValue, messageId: 'om_legacy' });
+    expect(delayedOldClick.toast!.type).toBe('warning');
+    expect(service.store().listBatches(APP)).toHaveLength(0);
+    expect(pickButtons(delayedOldClick.card)).toHaveLength(2);
+    expect(cardText(delayedOldClick.card)).not.toContain('已过期');
+
+    // 同一消息刷新后的新版按钮携带正确 round，可正常提交
+    const freshClick = click(refreshedLegacy.card, { key: 'A', messageId: 'om_legacy' });
+    expect(freshClick.toast!.type).toBe('success');
+    expect(service.store().listBatches(APP)).toHaveLength(1);
 
     // 回填 round 后，即使在同一毫秒发生 decide → active → decide，reconcile 也能识别跨轮并重发新卡
     service.store().updateItem(APP, seq, { state: 'active' }, 's', sameMs);
@@ -1239,6 +1247,22 @@ describe('跨轮重入待拍板沉底重发', () => {
     expect(sent.map(s => s.messageId)).toEqual(['om_card_1']);
     expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
     expect(cardText(updated.filter(u => u.messageId === 'om_legacy').at(-1)!.card)).toContain('已发起新一轮拍板，见下方');
+
+    // 历史卡 createdAt > stateAt：正常同轮旧按钮（无 round）仍可正常提交
+    const { item: item2 } = service.store().addItem(APP, {
+      title: '旧库历史卡2', summary: '现状', question: '定不定？',
+      options: [{ key: 'A', label: '定' }, { key: 'B', label: '不定' }],
+      noChatReason: 'test',
+    }, 's', sameMs);
+    service.store().putCard(APP, { seq: item2.seq, chatId: 'oc_steward', messageId: 'om_legacy_2', hash: 'legacy_hash_2' }, sameMs + 10);
+    const ask2 = pickButtons(service.cards!.render(item2.seq)!.card)[0].behaviors[0].value.ask;
+    const legacyOk = service.cardClick({
+      operatorOpenId: OWNER,
+      value: { action: DECISION_CARD_ACTION_PICK, app: APP, seq: String(item2.seq), ask: ask2, key: 'A' },
+      messageId: 'om_legacy_2',
+    });
+    expect(legacyOk.toast!.type).toBe('success');
+    expect(service.store().listBatches(APP)).toHaveLength(2);
   });
 });
 

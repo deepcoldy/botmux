@@ -1455,6 +1455,7 @@ export class DecisionBoardService {
       ...(buttonRound ? { round: buttonRound } : {}),
       ...(buttonChat ? { chatId: buttonChat } : {}),
     });
+    if (cardState === 'stale') return refreshed(T.stale);
     if (cardState !== 'current') {
       const r = cards.render(seq, cardState);
       return { toast: { type: 'warning', content: T.replaced }, ...(r ? { card: r.card } : {}) };
@@ -1501,7 +1502,7 @@ export class DecisionBoardService {
             if (store.stateRound(this.appId, seq, current) !== buttonRound) throw new BoardError('card_superseded');
           } else {
             const liveState = cards.cardStatus(seq, click.messageId, { ...(buttonChat ? { chatId: buttonChat } : {}) });
-            if (liveState !== 'current') throw new BoardError(`card_${liveState}`);
+            if (liveState !== 'current') throw new BoardError(liveState === 'stale' ? 'card_stale' : `card_${liveState}`);
           }
           if (decisionAskKey(current) !== v.ask) throw new BoardError('card_stale');
         },

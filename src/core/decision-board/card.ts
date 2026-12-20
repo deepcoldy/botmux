@@ -700,6 +700,7 @@ export class DecisionCards {
   /**
    * 判定回调所属卡片是否仍为当前有效卡片：
    *   - 'current'：有效（含新一轮 / 新会话刚发出、尚未落库 putCard 的新卡）；
+   *   - 'stale'：同一张当前活卡上的旧按钮（无 round 且 stateAt >= createdAt），拒写并原地刷新当前卡；
    *   - 'moved'：管家会话已换，旧会话卡片；
    *   - 'superseded'：同会话已有新一轮拍板，旧轮次卡片；
    *   - 'replaced'：同轮失效替换、无法确认为当前轮的旧按钮或通用过期旧卡。
@@ -708,7 +709,7 @@ export class DecisionCards {
     seq: number,
     messageId: string | undefined,
     button?: { round?: string; chatId?: string },
-  ): 'current' | 'moved' | 'superseded' | 'replaced' {
+  ): 'current' | 'stale' | 'moved' | 'superseded' | 'replaced' {
     const store = this.deps.store();
     const app = this.deps.appId();
     const item = store.getItem(app, seq);
@@ -739,12 +740,13 @@ export class DecisionCards {
     }
 
     // 4. 点击的是数据库登记的这张卡：若记录已落后于当前会话或当前拍板轮次，拦截；
-    //    未回填 round 的旧库记录与 stateAt 处于同一毫秒时，无 round 旧按钮无法排除同毫秒跨轮，保守拒绝。
+    //    即使已回填 round，历史卡 createdAt <= stateAt 时延迟到达的无 round 旧按钮仍无法排除同毫秒跨轮，
+    //    返回 'stale' 拒写并刷新当前活卡（不把活卡误收起）。
     if (rec.messageId === messageId) {
       if (!recMatchesChat) return 'moved';
       if (!recMatchesRound) return 'superseded';
-      if (deciding && !button?.round && rec.round === undefined && item && item.stateAt >= rec.createdAt) {
-        return 'replaced';
+      if (deciding && !button?.round && item && item.stateAt >= rec.createdAt) {
+        return 'stale';
       }
       return 'current';
     }
@@ -761,7 +763,8 @@ export class DecisionCards {
 
   /** 这张卡片是不是这一项当前那张（不是被顶替的旧卡、也不是别的群里的那张）。 */
   isCurrentCard(seq: number, messageId: string): boolean {
-    return this.cardStatus(seq, messageId) === 'current';
+    const state = this.cardStatus(seq, messageId);
+    return state === 'current' || state === 'stale';
   }
 
   /** daemon 起来后对一遍：补发上次没发出去的卡，刷新内容过期的卡。 */
