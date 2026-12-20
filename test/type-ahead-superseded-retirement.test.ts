@@ -1716,4 +1716,44 @@ describe('authoritative type-ahead queue retirement', () => {
     expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w1-original');
     expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
   });
+
+  it('owner-binds the first card-on row at creation so a later card-off stale rejection keeps it', async () => {
+    // Review 20: production order is performSend() (token) before beginDelivery()
+    // (row). The first valid card-on row must be owner-bound at creation, so after
+    // a dynamic card-off and a stale attempt-1 rejection it is NOT treated as an
+    // unowned stale row and deleted.
+    const botConfig = parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'app_dynamic_cardoff', larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!;
+    registerBot(botConfig);
+    const turnId = 'om_cardoff_untagged_confirmed_row';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = botConfig.larkAppId;
+    ds.session.larkAppId = botConfig.larkAppId;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'group';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w1-original', dispatchAttempt: 1 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+
+    // Card-off takes effect without a daemon restart. Attempt-2 and stale
+    // attempt-1 advance token state only; the original row stays displayed.
+    botConfig.disableStreamingCard = true;
+    expect(streamingCardDisabled(ds, turnId)).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'stale-one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 1, reason: 'busy', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w1-original');
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+  });
 });

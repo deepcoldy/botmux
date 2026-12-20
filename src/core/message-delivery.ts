@@ -56,6 +56,13 @@ interface DeliveryView {
    *  most recently displaced predecessor row is restored so receipts for the
    *  still-valid attempt have a row to update. Bounded and generation-scoped. */
   displacedRows: Map<string, DeliveryRow[]>;
+  /** Synchronous correlation between the physical-send admission recorded at the
+   *  send boundary and the display row beginDelivery creates immediately after
+   *  (production order is performSend() then beginDelivery()). Maps turnId to
+   *  the just-recorded admission: `seq` is the owner token, or `null` when the
+   *  send was refused by the stale high-water guard (so its row is unowned/stale).
+   *  Consumed when the row is created. */
+  pendingRowOwner: Map<string, { attempt: number | undefined; seq: number | null }>;
 }
 
 /** One physical admission (a real worker send) for a turn. `seq` is a
@@ -193,6 +200,7 @@ function rememberTurnAttempt(view: DeliveryView, turnId: string, attempt: number
     if (typeof oldestTurn !== 'string') return seq;
     view.turnAttempts.delete(oldestTurn);
     view.displacedRows.delete(oldestTurn);
+    view.pendingRowOwner.delete(oldestTurn);
   }
   return seq;
 }
@@ -276,11 +284,16 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
     || message.rerouteEnvelope || message.nativeQuestionAnswer) return false;
   let view = current(ds);
   if (!view) {
-    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(), displacedRows: new Map() };
+    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(), displacedRows: new Map(), pendingRowOwner: new Map() };
     recent.set(ds, view);
   }
   const previous = locate(view, turnId);
-  if (previous && previous.row.dispatchAttempt === dispatchAttempt && previous.row.dispatchId === dispatchId) return false;
+  if (previous && previous.row.dispatchAttempt === dispatchAttempt && previous.row.dispatchId === dispatchId) {
+    // Dedup reuse: the send-boundary note already re-stamped this existing row,
+    // so the pending owner correlation is consumed.
+    view.pendingRowOwner.delete(turnId);
+    return false;
+  }
   if (previous) {
     // Preserve the displaced predecessor row so a later pre-admission rollback
     // of this newer send can restore it (P2-3).
@@ -292,12 +305,21 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
     // stale and must not be resurrected by a later rejection (review 17 P2-2a).
     view.displacedRows.delete(turnId);
   }
+  // Bind the new row to the physical admission recorded immediately before this
+  // call (performSend precedes beginDelivery). A `null` seq marks a stale
+  // guard-rejected send whose row must be removable on rejection (review 20).
+  const pendingOwner = view.pendingRowOwner.get(turnId);
+  const ownerSeq = pendingOwner && pendingOwner.attempt === dispatchAttempt
+    ? (pendingOwner.seq ?? undefined)
+    : undefined;
+  view.pendingRowOwner.delete(turnId);
   const lane = view.lanes.get(target) ?? { parent: ds.captureIdentity?.turnId, nextOrdinal: 1, rows: [] };
   const serial = !!message.queueAfterActiveTurn || (isCodexAppCliId(cli) && !message.codexAppSteerable);
   const preview = ds.chatType === 'p2p' && displayText
     ? Array.from(displayText.replace(/\s+/gu, ' ').trim()).slice(0, 20).join('') : undefined;
   const row: DeliveryRow = {
     turnId, target, dispatchAttempt, dispatchId, serial, state: 'pending', preview,
+    ...(ownerSeq !== undefined ? { admissionSeq: ownerSeq } : {}),
     receivedAtMs: message.enqueuedAt ?? Date.now(), ordinal: lane.nextOrdinal++,
   };
   lane.rows = [...lane.rows.slice(-4), row];
@@ -447,15 +469,18 @@ export function noteDeliveryAdmissionAttempt(
   if (!view) {
     view = {
       generation, chatId: ds.chatId, sessionId: ds.session.sessionId,
-      lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(), displacedRows: new Map(),
+      lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(), displacedRows: new Map(), pendingRowOwner: new Map(),
     };
     recent.set(ds, view);
   }
   const seq = rememberTurnAttempt(view, turnId, attempt);
-  // Pair the new admission token with the current projection row for this same
-  // identity so rollback can target the exact physical send's row. The newest
-  // send owns the surviving row (a retransmission replaces/reuses the turn's
-  // single row), so overwrite any prior seq on it.
+  // Correlate this send with the row beginDelivery creates immediately after
+  // performSend() (production order is send-then-row). `seq === null` means the
+  // stale guard refused the token, so the forthcoming row is unowned/stale.
+  view.pendingRowOwner.set(turnId, { attempt, seq: seq ?? null });
+  // Pair the new admission token with an already-existing projection row for
+  // this same identity (e.g. a same-attempt retransmission where beginDelivery
+  // dedups and keeps the row). The newest send owns the surviving row.
   if (seq !== undefined) {
     const located = locate(view, turnId);
     if (located && located.row.dispatchAttempt === attempt) located.row.admissionSeq = seq;
