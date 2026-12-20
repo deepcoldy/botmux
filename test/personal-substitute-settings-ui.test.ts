@@ -9,6 +9,7 @@ import {
   type PersonalSubstituteSettingsValue,
 } from '../src/dashboard/web/personal-substitute-settings.js';
 import { SettingsPage, parseSettings } from '../src/dashboard/web/settings-page.js';
+import { botPersonalSubstituteOwnerTarget } from '../src/dashboard/personal-substitute-owner-defaults.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -59,6 +60,19 @@ async function mountEditor(
 
 function bridgeResponse(bridges: Array<Record<string, unknown>>): Response {
   return Response.json({ ok: true, bridges });
+}
+
+function automaticOwnerValue(owner: string | null = 'ou_revoked', online = true): PersonalSubstituteSettingsValue {
+  return value({
+    enabled: true,
+    targets: [],
+    defaultOwnerTarget: null,
+    botOptions: [{
+      larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online,
+      legacyReplyAsOwner: false, readOnlySupported: true,
+      ...(owner ? { defaultOwnerTarget: { openId: owner } } : {}),
+    }],
+  });
 }
 
 describe('personal substitute settings projection', () => {
@@ -308,6 +322,171 @@ describe('PersonalSubstituteSettingsEditor', () => {
     await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-target' }).props.onChange({ currentTarget: { value: 'cli_b' } }));
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-target' }).props.value).toBe('cli_b');
     expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-target-row-0' })).toHaveLength(0);
+  });
+
+  it('saves only the verified current person without a hidden raw union companion', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const defaultOwnerTarget = botPersonalSubstituteOwnerTarget(
+      { ownerOpenId: 'ou_alice', ownerUnionId: 'on_bob' },
+      { resolvedAllowedUsers: ['ou_alice', 'ou_bob'] },
+    );
+    expect(defaultOwnerTarget).toEqual({ openId: 'ou_alice' });
+    const { renderer, onSave } = await mountEditor(value({
+      targets: [],
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true, defaultOwnerTarget: defaultOwnerTarget!,
+      }],
+    }));
+
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.type' }).props.value).toBe('openId');
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.id' }).props.value).toBe('ou_alice');
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    const config = onSave.mock.calls[0][0];
+    expect(config.targets).toEqual([{ openId: 'ou_alice' }]);
+    expect(JSON.stringify(config.targets)).not.toContain('on_bob');
+    expect(JSON.stringify(config.targets)).not.toContain('ou_bob');
+  });
+
+  it('blocks saving an old automatic owner while refresh is pending, then saves the fresh owner', async () => {
+    let completeRefresh!: (response: Response) => void;
+    const refresh = new Promise<Response>(resolve => { completeRefresh = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/settings') return refresh;
+      return bridgeResponse([]);
+    }));
+    const { renderer, onSave } = await mountEditor(automaticOwnerValue());
+    await act(async () => renderer.root.findByProps({ 'data-action': 'refresh-personal-substitute-owner' }).props.onClick());
+
+    const pendingSave = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(pendingSave.props.disabled).toBe(true);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('ownerRefresh');
+    await act(async () => pendingSave.props.onClick());
+    expect(onSave).not.toHaveBeenCalled();
+
+    await act(async () => {
+      completeRefresh(Response.json({ settings: { personalSubstitute: automaticOwnerValue('ou_current') } }));
+      await refresh;
+    });
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.id' }).props.value).toBe('ou_current');
+    const freshSave = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(freshSave.props.disabled).toBe(false);
+    await act(async () => freshSave.props.onClick());
+    expect(onSave.mock.calls[0][0].targets).toEqual([{ openId: 'ou_current' }]);
+  });
+
+  it('keeps a failed automatic-owner refresh unsaveable until the identity is manually replaced', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/settings') {
+        return Response.json({ settings: { personalSubstitute: automaticOwnerValue(null, false) } });
+      }
+      return bridgeResponse([]);
+    }));
+    const { renderer, onSave } = await mountEditor(automaticOwnerValue());
+    await act(async () => renderer.root.findByProps({ 'data-action': 'refresh-personal-substitute-owner' }).props.onClick());
+
+    const failedSave = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(failedSave.props.disabled).toBe(true);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('ownerRefresh');
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.id' }).props.value).toBe('ou_revoked');
+    await act(async () => failedSave.props.onClick());
+    expect(onSave).not.toHaveBeenCalled();
+
+    await act(async () => renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.name' }).props.onChange({
+      currentTarget: { value: 'Display name only' },
+    }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+
+    await act(async () => renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.id' }).props.onChange({
+      currentTarget: { value: 'ou_manual' },
+    }));
+    const manualSave = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(manualSave.props.disabled).toBe(false);
+    await act(async () => manualSave.props.onClick());
+    expect(onSave.mock.calls[0][0].targets).toEqual([{ openId: 'ou_manual', name: 'Display name only' }]);
+  });
+
+  it('does not clear the unconfirmed automatic owner when reset cancels an in-flight refresh', async () => {
+    let completeRefresh!: (response: Response) => void;
+    const refresh = new Promise<Response>(resolve => { completeRefresh = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/settings') return refresh;
+      return bridgeResponse([]);
+    }));
+    const { renderer, onSave } = await mountEditor(automaticOwnerValue());
+    await act(async () => renderer.root.findByProps({ 'data-action': 'refresh-personal-substitute-owner' }).props.onClick());
+    await act(async () => renderer.root.findByProps({ 'data-action': 'reset-personal-substitute' }).props.onClick());
+
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('ownerRefresh');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+    await act(async () => {
+      completeRefresh(Response.json({ settings: { personalSubstitute: automaticOwnerValue('ou_current') } }));
+      await refresh;
+    });
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.id' }).props.value).toBe('ou_revoked');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('keeps a failed automatic owner invalid after A-B-A retargeting', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/settings') {
+        return Response.json({ settings: { personalSubstitute: automaticOwnerValue(null, false) } });
+      }
+      return bridgeResponse([]);
+    }));
+    const initial = automaticOwnerValue();
+    initial.botOptions.push({
+      larkAppId: 'cli_b', botName: 'B', cliId: 'claude-code', online: true,
+      legacyReplyAsOwner: false, readOnlySupported: true,
+      defaultOwnerTarget: { openId: 'ou_b' },
+    });
+    const { renderer, onSave } = await mountEditor(initial);
+    await act(async () => renderer.root.findByProps({ 'data-action': 'refresh-personal-substitute-owner' }).props.onClick());
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+
+    const selector = renderer.root.findByProps({ 'data-testid': 'personal-substitute-target' });
+    await act(async () => selector.props.onChange({ currentTarget: { value: 'cli_b' } }));
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.id' }).props.value).toBe('ou_b');
+    await act(async () => selector.props.onChange({ currentTarget: { value: 'cli_target' } }));
+
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.id' }).props.value).toBe('ou_revoked');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('ownerRefresh');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('keeps a pending automatic owner invalid after A-B-A and drops the cancelled response', async () => {
+    let completeRefresh!: (response: Response) => void;
+    const refresh = new Promise<Response>(resolve => { completeRefresh = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/settings') return refresh;
+      return bridgeResponse([]);
+    }));
+    const initial = automaticOwnerValue();
+    initial.botOptions.push({
+      larkAppId: 'cli_b', botName: 'B', cliId: 'claude-code', online: true,
+      legacyReplyAsOwner: false, readOnlySupported: true,
+      defaultOwnerTarget: { openId: 'ou_b' },
+    });
+    const { renderer, onSave } = await mountEditor(initial);
+    await act(async () => renderer.root.findByProps({ 'data-action': 'refresh-personal-substitute-owner' }).props.onClick());
+    const selector = renderer.root.findByProps({ 'data-testid': 'personal-substitute-target' });
+    await act(async () => selector.props.onChange({ currentTarget: { value: 'cli_b' } }));
+    await act(async () => selector.props.onChange({ currentTarget: { value: 'cli_target' } }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+
+    await act(async () => {
+      completeRefresh(Response.json({ settings: { personalSubstitute: automaticOwnerValue('ou_current') } }));
+      await refresh;
+    });
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.id' }).props.value).toBe('ou_revoked');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('ownerRefresh');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+    expect(onSave).not.toHaveBeenCalled();
   });
 
   it('edits controlled fields locally and saves the complete known config once', async () => {

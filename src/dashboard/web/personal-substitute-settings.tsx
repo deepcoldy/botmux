@@ -243,6 +243,8 @@ type PersonalSubstituteTargetRow = {
   persisted: SubstituteTarget;
   originalIdField?: TargetIdField;
   autoOwnerSource?: OwnerDefaultSource;
+  /** Refresh started but has not confirmed this automatic identity yet. */
+  autoOwnerInvalid?: boolean;
   resolving?: boolean;
   resolution?: TargetRowResolution;
 };
@@ -255,6 +257,10 @@ function defaultOwnerFor(
   const bot = value.botOptions.find(option => option.larkAppId === targetBotAppId);
   if (bot?.defaultOwnerTarget) return { target: bot.defaultOwnerTarget, source: 'bot' };
   return value.defaultOwnerTarget ? { target: value.defaultOwnerTarget, source: 'deployment' } : null;
+}
+
+function autoOwnerKey(targetBotAppId: string, target: SubstituteTarget): string {
+  return `${targetBotAppId}\0${TARGET_ID_FIELDS.map(field => target[field]?.trim() ?? '').join('\0')}`;
 }
 
 function sameTargetIdentity(target: SubstituteTarget, defaultTarget: SubstituteTarget): boolean {
@@ -355,6 +361,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   const resolveEpochs = useRef(new Map<number, number>());
   const resolutionInFlight = useRef(new Map<number, string>());
   const ownerRefreshEpoch = useRef(0);
+  const invalidAutoOwners = useRef(new Set<string>());
   const [targetRows, setTargetRows] = useState<PersonalSubstituteTargetRow[]>(() => rowsFromValue(props.value));
   const targetRowsRef = useRef(targetRows);
   targetRowsRef.current = targetRows;
@@ -386,10 +393,20 @@ export function PersonalSubstituteSettingsEditor(props: {
   function rowsFromValue(value: PersonalSubstituteSettingsValue): PersonalSubstituteTargetRow[] {
     const owner = defaultOwnerFor(value);
     const targets = value.targets.length ? value.targets : owner ? [owner.target] : [];
-    return targets.map(target => makeTargetRow(
-      target,
-      owner && sameTargetIdentity(target, owner.target) ? owner.source : undefined,
-    ));
+    return targets.map(target => {
+      const autoOwnerSource = owner && sameTargetIdentity(target, owner.target) ? owner.source : undefined;
+      const row = makeTargetRow(target, autoOwnerSource);
+      if (autoOwnerSource && value.targetBotAppId && owner) {
+        const rowInvalid = invalidAutoOwners.current.has(autoOwnerKey(value.targetBotAppId, target));
+        const defaultInvalid = invalidAutoOwners.current.has(autoOwnerKey(value.targetBotAppId, owner.target));
+        if (rowInvalid || defaultInvalid) row.autoOwnerInvalid = true;
+      }
+      return row;
+    });
+  }
+
+  function invalidateAutoOwners(rows: PersonalSubstituteTargetRow[]): PersonalSubstituteTargetRow[] {
+    return rows.map(row => row.autoOwnerSource ? { ...row, autoOwnerInvalid: true } : row);
   }
 
   function updateTargetRows(update: (rows: PersonalSubstituteTargetRow[]) => PersonalSubstituteTargetRow[]): void {
@@ -483,11 +500,15 @@ export function PersonalSubstituteSettingsEditor(props: {
   const hasUnresolvedEmail = targetRows.some(row =>
     row.idField === 'email' && !!row.idValue.trim() && !targetForRow(row)?.openId);
   const targetsResolving = targetRows.some(row => row.resolving === true);
+  const ownerIdentityUncertain = ownerRefresh.kind === 'refreshing'
+    || targetRows.some(row => row.autoOwnerInvalid === true);
   const validation = !presenceValid
     ? 'presence'
     : !openIdsValid
       ? 'openIds'
-      : candidate.enabled && !candidate.targetBotAppId
+      : ownerIdentityUncertain
+        ? 'ownerRefresh'
+        : candidate.enabled && !candidate.targetBotAppId
         ? 'target'
         : candidate.enabled && targetsResolving
           ? 'resolving'
@@ -634,6 +655,14 @@ export function PersonalSubstituteSettingsEditor(props: {
     if (!targetBotAppId || controlsDisabled || ownerRefresh.kind === 'refreshing') return;
     const epoch = ++ownerRefreshEpoch.current;
     setOwnerRefresh({ kind: 'refreshing' });
+    const owner = defaultOwnerFor(draft, targetBotAppId);
+    if (owner) invalidAutoOwners.current.add(autoOwnerKey(targetBotAppId, owner.target));
+    for (const row of targetRowsRef.current) {
+      if (!row.autoOwnerSource) continue;
+      const target = targetForRow(row);
+      if (target) invalidAutoOwners.current.add(autoOwnerKey(targetBotAppId, target));
+    }
+    setTargetRows(rows => invalidateAutoOwners(rows));
     try {
       const response = await fetch('/api/settings', { cache: 'no-store' });
       const body = await response.json().catch(() => null) as { settings?: unknown } | null;
@@ -645,6 +674,9 @@ export function PersonalSubstituteSettingsEditor(props: {
       const owner = defaultOwnerFor(fresh, targetBotAppId);
       if (!owner) throw new Error(tr('settings.personalSubstituteOwnerUnavailable'));
       if (selectedTargetRef.current !== targetBotAppId || ownerRefreshEpoch.current !== epoch) return;
+      for (const key of invalidAutoOwners.current) {
+        if (key.startsWith(`${targetBotAppId}\0`)) invalidAutoOwners.current.delete(key);
+      }
       setDraft(current => ({
         ...current,
         botOptions: fresh.botOptions,
@@ -898,6 +930,7 @@ export function PersonalSubstituteSettingsEditor(props: {
                       idField: nextField,
                       idValue: current.persisted[nextField] ?? '',
                       autoOwnerSource: undefined,
+                      autoOwnerInvalid: undefined,
                       resolving: false,
                       resolution: undefined,
                     } : current));
@@ -919,6 +952,7 @@ export function PersonalSubstituteSettingsEditor(props: {
                       ...current,
                       idValue: nextValue,
                       autoOwnerSource: undefined,
+                      autoOwnerInvalid: undefined,
                       resolving: false,
                       resolution: undefined,
                     } : current));
@@ -1092,6 +1126,7 @@ export function PersonalSubstituteSettingsEditor(props: {
       <div className="personal-substitute-validation" data-testid="personal-substitute-validation" data-validation={validation ?? 'valid'} aria-live="polite">
         {validation === 'presence' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePresenceInvalid', { max: PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES })}</p> : null}
         {validation === 'openIds' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteOpenIdsInvalid')}</p> : null}
+        {validation === 'ownerRefresh' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteOwnerRefreshSaveBlocked')}</p> : null}
         {validation === 'target' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteTargetRequired')}</p> : null}
         {validation === 'resolving' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteTargetResolving')}</p> : null}
         {validation === 'targetResolution' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteEmailResolutionRequired')}</p> : null}

@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  __testOnly_resetBotRegistry,
+  getOwnerOpenId,
+  parseBotConfigsFromText,
+  registerBot,
+} from '../src/bot-registry.js';
+import {
   botPersonalSubstituteOwnerTarget,
   deploymentPersonalSubstituteOwnerTarget,
 } from '../src/dashboard/personal-substitute-owner-defaults.js';
@@ -69,6 +75,27 @@ describe('personal substitute owner defaults', () => {
       { ownerOpenId: 'ou_revoked' },
       { resolvedAllowedUsers: ['invalid', 'ou_first', 'ou_second'] },
     )).toEqual({ openId: 'ou_first' });
+  });
+
+  it('uses raw declaration bytes for allowlist membership before validating the suggested ID', () => {
+    __testOnly_resetBotRegistry();
+    try {
+      const [config] = parseBotConfigsFromText(JSON.stringify([{
+        larkAppId: 'cli_whitespace_owner', larkAppSecret: 'fixture', cliId: 'codex',
+        ownerOpenId: 'ou_alice ', allowedUsers: ['ou_bob', 'ou_alice'],
+      }]));
+      const state = registerBot(config!);
+      state.resolvedAllowedUsers = ['ou_bob', 'ou_alice'];
+      state.rawAllowedUserResolution = new Map([['ou_bob', 'ou_bob'], ['ou_alice', 'ou_alice']]);
+
+      expect(state.config.ownerOpenId).toBe('ou_alice ');
+      expect(getOwnerOpenId(config!.larkAppId)).toBe('ou_bob');
+      expect(botPersonalSubstituteOwnerTarget(state.config, {
+        resolvedAllowedUsers: state.resolvedAllowedUsers,
+      })).toEqual({ openId: 'ou_bob' });
+    } finally {
+      __testOnly_resetBotRegistry();
+    }
   });
 
   it('fails closed without an online resolved allowlist, including union-only declarations', () => {
