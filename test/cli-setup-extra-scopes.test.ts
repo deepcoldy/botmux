@@ -83,7 +83,17 @@ vi.mock('../src/setup/cli-availability.js', async importOriginal => ({
   checkCliAvailability: () => ({ available: true }),
 }));
 
-import { cmdSetupScripted } from '../src/cli.js';
+// Bun 1.5 exposes the test filename in argv[2]; cli.ts would treat it as an
+// unknown subcommand, print help and poison the file's exit status. Enter the
+// real dispatcher through its harmless --version arm before taking the export.
+const cliTestArgv = process.argv;
+let cmdSetupScripted: typeof import('../src/cli.js').cmdSetupScripted;
+try {
+  process.argv = [cliTestArgv[0]!, cliTestArgv[1]!, '--version'];
+  ({ cmdSetupScripted } = await import('../src/cli.js'));
+} finally {
+  process.argv = cliTestArgv;
+}
 import { mutateBotsJsonAtomic } from '../src/setup/bots-store.js';
 
 const botsFile = join(homedir(), '.botmux', 'bots.json');
@@ -146,7 +156,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   delete process.env.BOTMUX_COORDINATION_MODE;
-  process.exitCode = undefined;
+  process.exitCode = 0;
 });
 
 describe('setup configure --extra-scopes-file', () => {

@@ -76,6 +76,7 @@ import { pipeline } from 'node:stream/promises';
 import { GITHUB_REPO } from './restart-report.js';
 import { redactChildEnv } from '../utils/child-env.js';
 import { getReleaseStream, resolveHttpProxy } from './release-download.js';
+import { isAotBinary, isStandaloneBinary } from './self-spawn.js';
 import {
   fetchConfiguredPackageArtifact,
   parseUpdateTarget,
@@ -576,6 +577,10 @@ export async function replaceStandaloneBinary(
     emit('probe');
     runCandidateProbe(probeBinary, tmp, asset, version);
 
+    // An old JIT supervisor cannot learn the new resolver by replacing the file
+    // beneath it. Stop that host while it is still running the OLD binary, then
+    // resume the same running set on the new one (or on rollback). This is the
+    // official update path; manually overwriting the binary bypasses this fence.
     // Atomic swap with `.prev` backup + post-swap probe/activation rollback.
     // NOT a write to `target` — that is ETXTBSY (see header).
     emit('swap');
@@ -596,6 +601,17 @@ export async function replaceStandaloneBinary(
     } else {
       createdBackup = backupExistingBinary(target, backupPath, token);
     }
+
+    // Prepare only AFTER the backup succeeds. Otherwise a backup failure would
+    // leave the old host stopped even though the executable never changed.
+    const candidateCompileMode = isStandaloneBinary()
+      ? (await import('./compile-mode.js')).readBinaryCompileMode(tmp)
+      : null;
+    const compileModeChanges = isStandaloneBinary()
+      && (candidateCompileMode === null || (candidateCompileMode === 'aot') !== isAotBinary());
+    const resumePluginSupervisor = compileModeChanges
+      ? await (await import('./plugins/standalone-update-handoff.js')).prepareStandalonePluginSupervisorSwap()
+      : async () => {};
 
     let swapped = false;
     try {
@@ -619,6 +635,15 @@ export async function replaceStandaloneBinary(
           const rbMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
           throw new Error(`${asset} 替换后验证失败（${actMsg}），且自动回滚失败（${rbMsg}）`);
         }
+        try {
+          // Activation restored the previous binary: bring its plugin host back
+          // as well, rather than leaving the fleet stopped after a failed update.
+          await resumePluginSupervisor();
+        } catch (resumeError) {
+          const actMsg = activationError instanceof Error ? activationError.message : String(activationError);
+          const resumeMsg = resumeError instanceof Error ? resumeError.message : String(resumeError);
+          throw new Error(`${asset} 替换后验证失败（${actMsg}），且插件 supervisor 恢复失败（${resumeMsg}）`);
+        }
         const actMsg = activationError instanceof Error ? activationError.message : String(activationError);
         throw new Error(
           createdBackup
@@ -626,9 +651,15 @@ export async function replaceStandaloneBinary(
             : `${asset} 替换后验证失败，已移除异常文件（${actMsg}）`,
         );
       }
+      if (!swapped) {
+        // The binary never changed, but the handoff already stopped the old
+        // supervisor. Resume it before surfacing the activation failure.
+        await resumePluginSupervisor();
+      }
       throw activationError;
     }
 
+    await resumePluginSupervisor();
     const installedIdentity = readBinaryFileIdentity(target) ?? undefined;
     return {
       asset,

@@ -57,7 +57,8 @@ import {
   ensurePluginServicePreload, pluginServiceName, pluginSupervisorDir,
   readPluginSupervisorDesired, readPluginSupervisorResult, readPluginSupervisorState, type PluginServiceSpec,
 } from './supervisor-store.js';
-import { isStandaloneBinary } from '../self-spawn.js';
+import { isAotBinary, isStandaloneBinary } from '../self-spawn.js';
+import { AOT_EXTERNAL_SERVICE_SUBCOMMAND } from './external-service-entry.js';
 import type { InstalledPluginRecord, PluginServiceMode, PluginServiceState } from './types.js';
 
 export interface PluginServiceReport {
@@ -333,19 +334,24 @@ export function resolvePluginServiceSpec(
     ...baseEnv,
     BOTMUX_PLUGIN_LINKED: linked ? '1' : '0',
   };
-  // A standalone botmux executable contains the Bun runtime. BUN_BE_BUN runs
-  // the installed JS service with that runtime instead of entering botmux CLI.
+  // A standalone JIT executable contains the Bun CLI, so BUN_BE_BUN runs the
+  // installed JS service with that runtime. AOT has no CLI: enter through our
+  // hidden external-service module and require/import the disk entry instead.
   // https://bun.sh/docs/bundler/executables#act-as-the-bun-cli
   delete env.BUN_BE_BUN;
   const runtimeArgs: string[] = [];
-  // Recognized JS uses the host runtime, so Node gets no Bun-only flag.
-  // Direct executables are derived separately on every spawn below.
-  if (javascript && envInheritance === 'system' && hostBun) {
-    runtimeArgs.push('--no-env-file');
-  }
-  if (javascript && standalone) {
-    env.BUN_BE_BUN = '1';
-    runtimeArgs.push('--preload', ensurePluginServicePreload());
+  if (javascript && isAotBinary()) {
+    runtimeArgs.push(AOT_EXTERNAL_SERVICE_SUBCOMMAND, envInheritance === 'system' ? '--no-dotenv' : '--dotenv');
+  } else {
+    // Recognized JS uses the host runtime, so Node gets no Bun-only flag.
+    // Direct executables are derived separately on every spawn below.
+    if (javascript && envInheritance === 'system' && hostBun) {
+      runtimeArgs.push('--no-env-file');
+    }
+    if (javascript && standalone) {
+      env.BUN_BE_BUN = '1';
+      runtimeArgs.push('--preload', ensurePluginServicePreload());
+    }
   }
   const watchDelayMs = Number.isFinite(definition.pm2.watchDelayMs)
     ? Math.max(0, Number(definition.pm2.watchDelayMs))
@@ -354,15 +360,23 @@ export function resolvePluginServiceSpec(
     ? Math.max(0, Number(definition.pm2.killTimeoutMs))
     : undefined;
   const baseConfigHash = serviceConfigHash(record, definition, linked, baseEnv);
-  const runtime = !javascript && envInheritance === 'system'
+  const runtime = javascript
     ? {
-        resolveOnSpawn: 'shebang' as const,
+        resolveOnSpawn: 'javascript' as const,
         pluginId: record.id,
         script,
         args: [...(definition.pm2.args ?? [])],
         baseConfigHash,
       }
-    : undefined;
+    : envInheritance === 'system'
+      ? {
+          resolveOnSpawn: 'shebang' as const,
+          pluginId: record.id,
+          script,
+          args: [...(definition.pm2.args ?? [])],
+          baseConfigHash,
+        }
+      : undefined;
   const spec: PluginServiceSpec = {
     name: pluginServiceName(record.id), appId: '', botIndex: -1,
     logBaseName: record.id,
@@ -382,6 +396,12 @@ export function resolvePluginServiceSpec(
   const resolved = resolvePluginServiceRuntime(spec);
   const persistedEnv = { ...resolved.external.env };
   delete persistedEnv.BUN_BE_BUN;
+  if (runtime.resolveOnSpawn === 'javascript') {
+    return {
+      ...resolved,
+      external: { ...resolved.external, env: persistedEnv },
+    };
+  }
   return {
     ...resolved,
     external: {

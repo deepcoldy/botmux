@@ -26907,7 +26907,13 @@ switch (command) {
     break;
   }
   case '--version':
-  case '-v':      console.log(getVersion()); break;
+  case '-v':
+    if (process.env.BOTMUX_INSTALL_PROBE === '1') {
+      await (await import('./core/plugins/standalone-update-handoff.js'))
+        .completeStandalonePluginSupervisorSwapAfterInstallProbe();
+    }
+    console.log(getVersion());
+    break;
   case '__pty-smoke': {
     try {
       const { runNativePtySmoke } = await import('./cli/pty-smoke.js');

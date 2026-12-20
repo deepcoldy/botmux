@@ -238,7 +238,7 @@ describe('plugin services on the built-in supervisor', () => {
   async function startLegacyAckHost(
     capabilities?: string[],
     stopError = false,
-    options: { emptyOwnerLock?: boolean; tornAck?: boolean } = {},
+    options: { emptyOwnerLock?: boolean; tornAck?: boolean; ackCapabilities?: string[] } = {},
   ) {
     mkdirSync(pluginSupervisorDir(), { recursive: true });
     const child = spawn(process.execPath, ['-e', `
@@ -251,6 +251,7 @@ describe('plugin services on the built-in supervisor', () => {
           const current = JSON.parse(fs.readFileSync(${JSON.stringify(pluginSupervisorResultPath())}, 'utf8'));
           const ack = { revision: desired.revision, pid: process.pid,
             ...(${JSON.stringify(options.tornAck)} ? {} : { processStart: current.processStart }),
+            ...(${JSON.stringify(options.ackCapabilities)} ? { capabilities: ${JSON.stringify(options.ackCapabilities)} } : {}),
             ...(${JSON.stringify(stopError)} && desired.services[desired.target]?.running === false
               ? { error: 'synthetic_stop_failed' } : {}) };
           const tmp = ${JSON.stringify(pluginSupervisorResultPath())} + '.tmp';
@@ -784,7 +785,10 @@ describe('plugin services on the built-in supervisor', () => {
       ...definition,
       pm2: { ...definition.pm2, envInheritance: 'system' },
     });
-    const host = await startLegacyAckHost([PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE]);
+    const host = await startLegacyAckHost([
+      PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+      PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+    ], false, { ackCapabilities: [PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE] });
     try {
       const error = await changePluginService('downgraded-ack', 'start', system).then(
         () => undefined,
@@ -835,7 +839,10 @@ describe('plugin services on the built-in supervisor', () => {
       ...definition,
       pm2: { ...definition.pm2, envInheritance: 'system' },
     });
-    const host = await startLegacyAckHost([PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE], true);
+    const host = await startLegacyAckHost([
+      PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+      PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+    ], true, { ackCapabilities: [PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE] });
     try {
       const error = await changePluginService('rollback-failure', 'start', system).then(
         () => undefined,
@@ -890,6 +897,10 @@ describe('plugin services on the built-in supervisor', () => {
     const { record } = fixture('template');
     const spec = resolvePluginServiceSpec(record, (await loadPluginServiceDefinition(record))!);
     spec.name = 'botmux-plugin-unregistered';
+    // Exercise the real OS exec failure, not a module-load failure after the
+    // runtime has already spawned. Legacy records have no runtime metadata, so
+    // their explicit command remains the exec target.
+    spec.external.runtime = undefined;
     spec.external.command = join(home, 'missing-executable');
     await expect(changePluginService('unregistered', 'start', spec)).rejects.toThrow();
     const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
@@ -1131,6 +1142,7 @@ describe('plugin services on the built-in supervisor', () => {
   it('reports exec failure and removes its pending restart before allowing uninstall', async () => {
     const { record } = fixture('missing');
     const spec = resolvePluginServiceSpec(record, (await loadPluginServiceDefinition(record))!);
+    spec.external.runtime = undefined;
     spec.external.command = join(home, 'no-such-executable');
     await expect(changePluginService('missing', 'start', spec)).rejects.toThrow();
     expect(() => assertPluginServiceStopped('missing', 'uninstall')).toThrow('plugin_service_running');
