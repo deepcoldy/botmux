@@ -48,8 +48,8 @@ describe('private entry guide compatibility', () => {
   // so their hashes moved when the decide/waiting ownership wording was clarified;
   // case 3 is guideMode=replace with custom text and stays byte-identical.
   const hashes = {
-    zh: ['02cac0362528dec00e49316fb352c7f43b33bafb2920f0a85e14e1655e1da4ad', 'ad4a7913a52d9d3199ce8f5b8b91be7da2af547e1be4689fd2ef8eccf14f8bcd', '8e2037a6951e8d11132e18f44ad75f38543d4d898f5d66675f7922f2e9c2bb9b', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
-    en: ['471b4713e686f190adb072b3752c93f6d409de83257089213beb1e8bea38e42d', '537e5c0e46c29727b2f74f5be5791f3ce35f4a9b877adb24a793bd8bf5313f49', '3cb6d09e1438d6b38ecc7c2044774bda9b8fb14591714d243116e43369e34a14', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    zh: ['e273b1ec27dedac7e16c91236b3e18cdc1b3f43f2abad2cb8a0c0a88df21f1c9', '9139ea5cf6f540861c02bccbae00be8b2734fbc92dc710cb4d1f460b17339f4f', '621231f8b5b0d28f2788b8671fed7bc93a7647288e60d88760cf68200cd610fc', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    en: ['cededaa5e161c033894728e6efdd7bc796e3f032d855b7017a13e896a463b7e1', '6409043801929f59473a03986540e488a4031661590be99b0295b66cd8445629', '0ba90332a65386809b4f32ad6ad38e9a027055de6481f78dd1dbe240a5eeb334', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
   };
   it.each(['zh', 'en'] as const)('keeps inactive and custom %s guides byte-identical to master', locale => {
     for (const [i, cfg] of cases.entries()) {
@@ -159,6 +159,35 @@ describe('board guide decide/waiting boundary', () => {
       expect(guide).not.toContain('waiting on owner or topic inactive');
     }
   });
+
+  it.each(['zh', 'en'] as const)(
+    '%s entry patrol reconciles decide/accept but must not auto-close them on owner silence',
+    locale => {
+      const guide = composeStewardGuide({ enabled: true, dispatchChatId: 'oc_d', workerBot: 'cli_w' }, locale, 'ou_owner');
+      const startMark = locale === 'zh' ? '## 私聊入口规则' : '## Private-chat entry rules';
+      const endMark = locale === 'zh' ? '## 要 owner 拍板' : '## Asking the owner to decide';
+      const entry = guide.slice(guide.indexOf(startMark), guide.indexOf(endMark));
+
+      if (locale === 'zh') {
+        // 推断式「交付且无新要求即 done」只适用于 active/waiting。
+        expect(entry).toContain('只适用于你方在推进的活');
+        // accept/decide 必须有明确 owner 信号或已处理批次，沉默不等于验收/拍板。
+        expect(entry).toContain('accept（待验收）和 decide（待拍板）不能靠');
+        expect(entry).toContain('owner 的沉默不是验收或拍板');
+        expect(entry).toContain('accept/decide 必须读到 owner 明确验收/拍板/取消');
+        // 定时搁置窄例外贯穿入口路由与发现规则。
+        expect(entry).toContain('owner 明确要求延后且当下无 owner 待办的定时搁置');
+        expect(guide).toContain('owner 明确要求延后且当下无 owner 待办的定时搁置');
+      } else {
+        expect(entry).toContain('this delivered-then-silent close inference applies only to work you are driving');
+        expect(entry).toContain('must not be auto-done just because it was delivered and the owner stayed silent');
+        expect(entry).toContain('Silence is neither acceptance nor a decision');
+        expect(entry).toContain('apply the section 3 completion gate');
+        expect(entry).toContain('owner-requested timed park with no current owner action');
+        expect(guide).toContain('owner-requested timed park with no current owner action');
+      }
+    },
+  );
 
   it.each(['zh', 'en'] as const)(
     '%s entry daily report sources decide/accept and scheduled patrol never routes to mention-back',
