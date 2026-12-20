@@ -41,6 +41,7 @@ import { BridgeTurnQueue, makeFingerprint } from '../src/services/bridge-turn-qu
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { settleStaleWriteContinuation } from '../src/services/submit-confirmation.js';
+import { beginDelivery, deliveryRows } from '../src/core/message-delivery.js';
 
 const originalDir = config.session.dataDir;
 const noop = () => {};
@@ -254,7 +255,7 @@ describe('authoritative type-ahead queue retirement', () => {
 
       const { sent, scope } = expireStructuredTurn(turnId);
       expect(scope.queuedTypeAheadTurns).toEqual([]);
-      expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: {} });
+      expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: { [turnId]: null } });
       await forwardQueueSignals(worker, sent);
 
       expect(liveTypeAheadTurnIds(ds) ?? []).not.toContain(turnId);
@@ -266,6 +267,34 @@ describe('authoritative type-ahead queue retirement', () => {
       expect(sessionWaiting(ds, 1_001)?.dispatch?.state).toBe('pending');
     },
   );
+
+  it('retires an attempted row when the current empty snapshot carries its removed attempt', async () => {
+    const turnId = 'om_attempted_current_empty_snapshot';
+    const { worker, ds } = makeHarness(turnId);
+    ds.session.cliId = 'codex-app';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    beginDelivery(ds, { type: 'message', turnId, content: 'attempted follow-up', dispatchAttempt: 2,
+      codexAppDispatchId: 'dispatch-2', codexAppSteerable: true }, 'plain:oc_chat');
+    const emit = async (event: any) => {
+      worker.emit('message', event);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    };
+    await emit({ type: 'type_ahead_queued', turnId, writeId: 'write-2', dispatchAttempt: 2 });
+    await emit({ type: 'type_ahead_delivered', turnId, writeId: 'write-2',
+      delivery: { channel: 'adapter-write' }, dispatchAttempt: 2 });
+    expect(deliveryRows(ds)?.[0]?.state).toBe('written');
+
+    const sent: any[] = [];
+    const scope = structuredScope(new CodexBridgeQueue(), [{ turnId, dispatchAttempt: 2 }], sent);
+    scope.retireStructuredTurnAttribution([{ turnId, dispatchAttempt: 2 }]);
+    expect(scope.queuedTypeAheadTurns).toEqual([]);
+    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: { [turnId]: 2 } });
+    await forwardQueueSignals(worker, sent);
+
+    expect(deliveryRows(ds)?.[0]?.state).toBe('unknown');
+    expect(liveTypeAheadTurnIds(ds) ?? []).not.toContain(turnId);
+    expect(ds.typeAheadDeliveryByTurnId?.has(turnId) ?? false).toBe(false);
+  });
 
   it('preserves a pre-commit numeric retry after another turn replaces the high-water', async () => {
     const turnId = 'om_retry_before_commit';
@@ -422,7 +451,8 @@ describe('authoritative type-ahead queue retirement', () => {
     };
     scope.retireStructuredTurnAttribution([{ turnId: retiredTurnId }]);
     expect(scope.queuedTypeAheadTurns).toEqual([{ turnId: restoredTurnId }]);
-    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [restoredTurnId], dispatchAttempts: { [restoredTurnId]: null } });
+    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [restoredTurnId],
+      dispatchAttempts: { [retiredTurnId]: null, [restoredTurnId]: null } });
     expect(sent).not.toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: {} });
   });
 
@@ -453,6 +483,6 @@ describe('authoritative type-ahead queue retirement', () => {
     const scope = structuredScope(queue, [{ turnId }], sent);
     scope.writeCliPidMarker = () => { throw new Error('injected marker write failure'); };
     expect(() => scope.retireStructuredTurnAttribution([{ turnId }])).toThrow('injected marker write failure');
-    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: {} });
+    expect(sent).toContainEqual({ type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: { [turnId]: null } });
   });
 });

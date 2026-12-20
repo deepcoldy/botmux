@@ -13596,6 +13596,7 @@ function bindCliPidMarker(markerPath: string, pid: number): void {
   }
   const turnBefore = currentBotmuxTurnId;
   const attemptBefore = currentBotmuxDispatchAttempt;
+  const previousTypeAheadTurns = queuedTypeAheadTurns.slice();
   restoreQueuedTurnsFromMarkerDisk(markerPath);
   if (lastInitConfig?.cliId === 'doubao' && previousLiveTurn && backend
     && 'isReattach' in backend && backend.isReattach === true
@@ -13612,13 +13613,13 @@ function bindCliPidMarker(markerPath: string, pid: number): void {
     // On success its tail rewrites the marker with the fresh capability.
     if (publishSandboxRelayCapability()) {
       send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId),
-        dispatchAttempts: Object.fromEntries(queuedTypeAheadTurns.map(turn => [turn.turnId, turn.dispatchAttempt ?? null])) });
+        dispatchAttempts: typeAheadSnapshotAttempts(previousTypeAheadTurns) });
       return;
     }
   }
   writeCliPidMarker();
   send({ type: 'type_ahead_queue_snapshot', turnIds: queuedTypeAheadTurns.map(turn => turn.turnId),
-        dispatchAttempts: Object.fromEntries(queuedTypeAheadTurns.map(turn => [turn.turnId, turn.dispatchAttempt ?? null])) });
+        dispatchAttempts: typeAheadSnapshotAttempts(previousTypeAheadTurns) });
 }
 
 function syncQueuedTurnsFromMarkerDisk(): boolean {
@@ -30057,6 +30058,16 @@ function prepareCodexPreStartDiagnostic(
   };
 }
 
+function typeAheadSnapshotAttempts(
+  previous: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }>,
+): Record<string, number | null> {
+  // Include removed turns so an empty survivor list can still retire the exact
+  // attempted row. Current survivors overwrite any older attempt of the same turn.
+  const attempts = Object.fromEntries(previous.map(turn => [turn.turnId, turn.dispatchAttempt ?? null]));
+  for (const turn of queuedTypeAheadTurns) attempts[turn.turnId] = turn.dispatchAttempt ?? null;
+  return attempts;
+}
+
 /** Retired structured inputs must also leave the process-tree send queue.
  * Otherwise a later `botmux send` can promote an already-ended steer and
  * measure its old execution window, including idle time between turns. */
@@ -30072,7 +30083,8 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
       && !queuedTypeAheadTurns.some(queued => queued.turnId === turn.turnId
         && queued.dispatchAttempt !== turn.dispatchAttempt)) markTurnRetired(turn.turnId);
   }
-  const previousTypeAheadTurnIds = queuedTypeAheadTurns.map(turn => turn.turnId);
+  const previousTypeAheadTurns = queuedTypeAheadTurns.slice();
+  const previousTypeAheadTurnIds = previousTypeAheadTurns.map(turn => turn.turnId);
   queuedTypeAheadTurns = queuedTypeAheadTurns.filter(turn => !retired(turn.turnId, turn.dispatchAttempt));
   try {
     if (retired(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
@@ -30111,7 +30123,7 @@ function retireStructuredTurnAttribution(turns: readonly Pick<CodexPendingTurn, 
       // Reconcile/drop only retire candidates and never unlink sidecars, making
       // a later restored marker or retry safe to publish with its envelope intact.
       send({ type: 'type_ahead_queue_snapshot', turnIds: survivorTurnIds,
-        dispatchAttempts: Object.fromEntries(queuedTypeAheadTurns.map(turn => [turn.turnId, turn.dispatchAttempt ?? null])) });
+        dispatchAttempts: typeAheadSnapshotAttempts(previousTypeAheadTurns) });
     }
   }
 }
