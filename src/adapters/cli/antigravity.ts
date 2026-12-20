@@ -437,6 +437,15 @@ function isAntigravityComposerBlockBoundaryRow(row: string): boolean {
   return isAntigravityDividerRow(row);
 }
 
+/** Rule row directly ABOVE the composer `>` (the top rule). In preserved
+ *  captures it is an intact box rule; in rawSnapshot it collapses to a blank.
+ *  A bare `ctx …` row is NEVER a top rule — the context indicator only rides the
+ *  BOTTOM rule — so it is newer output that must stop the skip (otherwise an
+ *  interrupted notice buried above a ctx line would be misread as adjacent). */
+function isAntigravityTopRuleRow(row: string): boolean {
+  return row === '' || isAntigravityDividerRow(row);
+}
+
 /** Skip the single bottom-rule slot directly adjacent to the ready/busy footer
  *  (or to the status strip, when invoked from the strip fallback). In preserved
  *  captures the rule is one intact box row (plain or carrying `ctx …`); several
@@ -471,16 +480,17 @@ function skipAntigravityBottomDividerRows(rows: readonly string[], cursor: numbe
 const ERROR_COMPOSER_TAIL_ROW = `(?:[─━ \\t]*|[─━]{2,}[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]+[─━]{2,}[ \\t]*)`;
 const ERROR_COMPOSER_PATTERN = new RegExp(`(?:^|\\n)[ \\t]*Error ID:[ \\t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \\t]*\\r?\\n[─━ \\t\\r\\n]*${EMPTY_COMPOSER_ROW.source}[ \\t]*(?:\\r?\\n${ERROR_COMPOSER_TAIL_ROW})*$`);
 
-/** A rawSnapshot stripped ctx rule keeps the leading whitespace left by the
- *  collapsed left box run (e.g. ` ctx 27%`), unlike a column-0 typed draft. */
-const ANTIGRAVITY_RAW_ERROR_CTX_TAIL_RE = new RegExp(`^[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]*$`);
-
 /** Structural fallback for the footerless native error composer after
  *  rawSnapshot() removed the box rules. The preserved regex needs visible box
- *  characters; here the single bottom rule survives only as a blank row or one
- *  indented bare `ctx …` row. The tail is bounded to that ONE slot: a multiline
- *  draft leaves either an extra non-empty row or a column-0 ctx line, both of
- *  which fail closed. */
+ *  characters; here the bottom rule survives only as a blank row or one bare
+ *  `ctx …` row.
+ *
+ *  The raw text is lossy and cannot always distinguish an empty composer with a
+ *  ctx rule from an indented ctx draft followed by a plain rule (both collapse
+ *  to the same `>` + `ctx …` tail). We therefore accept the ctx tail only when
+ *  the composer row itself is a deterministic native empty-composer placeholder
+ *  (the four mode hints). A bare `>` plus a bare-ctx tail stays fail-closed. A
+ *  plain rule collapses to a blank tail, which is unambiguous and accepted. */
 function matchRawAntigravityErrorComposer(plain: string): { id: string; index: number } | undefined {
   if (!plain.includes('Error ID:')) return undefined;
   const lines = plain.split('\n');
@@ -496,16 +506,22 @@ function matchRawAntigravityErrorComposer(plain: string): { id: string; index: n
     let gt = -1;
     for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
       const line = lines[j]!;
-      if (line.trim() === '>') { gt = j; break; }
+      if (isEmptyComposerRow(line.trim())) { gt = j; break; }
       if (line.trim() !== '' && !/^[─━\s]*$/.test(line)) break;
     }
     if (gt < 0) continue;
-    const tail = lines.slice(gt + 1);
+    const composerIsPlaceholder = lines[gt]!.trim() !== '>';
+    const tail = lines.slice(gt + 1).map(line => line.trim());
     let end = tail.length;
-    while (end > 0 && tail[end - 1]!.trim() === '') end--;
-    const nonEmpty = tail.slice(0, end).filter(line => line.trim() !== '');
+    while (end > 0 && tail[end - 1] === '') end--;
+    const nonEmpty = tail.slice(0, end).filter(line => line !== '');
     if (nonEmpty.length > 1) continue;
-    if (nonEmpty.length === 1 && !ANTIGRAVITY_RAW_ERROR_CTX_TAIL_RE.test(nonEmpty[0]!)) continue;
+    if (nonEmpty.length === 1) {
+      if (!ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(nonEmpty[0]!)) continue;
+      // Bare `>` + bare ctx is the irreducible ambiguity; only a native
+      // placeholder on the composer row proves the composer is empty.
+      if (!composerIsPlaceholder) continue;
+    }
     return { id: m[1]!, index: offsets[i]! };
   }
   return undefined;
@@ -793,9 +809,10 @@ function readyComposerRowAbove(plain: string): number | undefined {
     while (pos > 0 && !rows[pos - 1]!.startsWith('>') && !isAntigravityComposerBlockBoundaryRow(rows[pos - 1]!)) pos--;
     if (pos === 0 || !isEmptyComposerRow(rows.slice(--pos, composerEnd).join('\n'))) return undefined;
     // The empty-composer check already passed; skip the TOP rule above `>` so
-    // the returned index points at the row beyond it (interruption notice). The
-    // loose predicate is intentional here: a rawSnapshot top rule is a blank.
-    while (pos > 0 && isAntigravityComposerSeparatorRow(rows[pos - 1]!)) pos--;
+    // the returned index points at the row beyond it (interruption notice).
+    // Only the intact rule or its raw blank collapse is skipped — never a bare
+    // ctx content line, which would hide newer output between the notice and rule.
+    while (pos > 0 && isAntigravityTopRuleRow(rows[pos - 1]!)) pos--;
     return pos - 1;
   };
   const direct = matchComposerAbove(end);

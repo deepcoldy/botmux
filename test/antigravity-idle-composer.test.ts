@@ -316,33 +316,68 @@ describe('Antigravity idle-composer viewport classifier', () => {
     }
   });
 
-  it('recognizes the rawSnapshot native error composer but rejects a ctx draft', () => {
+  it('handles the rawSnapshot native error composer with fail-closed ctx ambiguity', () => {
     const banner = 'Individual quota reached. Please upgrade your subscription. Resets in 124h24m15s.';
-    const errorHead = ['⚠ ' + banner, 'Error ID: native-error-fixture', '────────────────────────', '>'];
+    const errorHead = ['⚠ ' + banner, 'Error ID: native-error-fixture', '────────────────────────'];
 
-    // Positive: ctx bottom rule survives raw as one indented bare `ctx …` row.
-    const rawCtxError = toRawSnapshot([...errorHead, '──────────────── ctx 27% ──', ''].join('\n'));
-    expect(rawCtxError.split('\n')).toContain(' ctx 27%');
-    expect(isAntigravityEmptyComposerScreen(rawCtxError)).toBe(true);
-    expect(isAntigravityIdleComposerScreen(rawCtxError)).toBe(true);
-    expect(extractAntigravityErrorComposerKey(rawCtxError)).toBe('composer:native-error-fixture');
-
-    // Positive: plain bottom rule strips to a blank trailing row.
-    const rawPlainError = toRawSnapshot([...errorHead, '────────────────────────', ''].join('\n'));
+    // Plain bottom rule strips to a blank tail: unambiguous empty composer.
+    const rawPlainError = toRawSnapshot([...errorHead, '>', '────────────────────────', ''].join('\n'));
     expect(isAntigravityEmptyComposerScreen(rawPlainError)).toBe(true);
+    expect(isAntigravityIdleComposerScreen(rawPlainError)).toBe(true);
     expect(extractAntigravityErrorComposerKey(rawPlainError)).toBe('composer:native-error-fixture');
 
-    // Negative: a ctx-shaped draft plus the real ctx rule leaves two tail rows.
-    const draftWithRule = toRawSnapshot([...errorHead, 'ctx 27%', '──────────────── ctx 27% ──', ''].join('\n'));
+    // Bare `>` + one bare-ctx tail is irreducible: it is identical raw text to
+    // an indented ctx draft followed by a plain rule. Fail closed (do not release).
+    const rawCtxRuleBarePrompt = toRawSnapshot([...errorHead, '>', '──────────────── ctx 27% ──', ''].join('\n'));
+    expect(isAntigravityEmptyComposerScreen(rawCtxRuleBarePrompt)).toBe(false);
+    expect(isAntigravityIdleComposerScreen(rawCtxRuleBarePrompt)).toBe(false);
+    expect(extractAntigravityErrorComposerKey(rawCtxRuleBarePrompt)).toBeUndefined();
+
+    // An indented / tab-indented ctx draft + plain rule must not read as empty.
+    for (const draft of [' ctx 27%', '\tctx 27%']) {
+      const indentedDraft = toRawSnapshot([...errorHead, '>', draft, '────────────────────────', ''].join('\n'));
+      expect(isAntigravityEmptyComposerScreen(indentedDraft)).toBe(false);
+      expect(extractAntigravityErrorComposerKey(indentedDraft)).toBeUndefined();
+    }
+
+    // Two tail rows (ctx draft + ctx rule) stay rejected.
+    const draftWithRule = toRawSnapshot([...errorHead, '>', 'ctx 27%', '──────────────── ctx 27% ──', ''].join('\n'));
     expect(isAntigravityEmptyComposerScreen(draftWithRule)).toBe(false);
-    expect(isAntigravityIdleComposerScreen(draftWithRule)).toBe(false);
     expect(extractAntigravityErrorComposerKey(draftWithRule)).toBeUndefined();
 
-    // Negative: a column-0 ctx continuation with the plain rule stripped to blank
-    // is indistinguishable from typed draft text and must fail closed.
-    const loneDraft = toRawSnapshot([...errorHead, 'ctx 27%', '────────────────────────', ''].join('\n'));
-    expect(isAntigravityEmptyComposerScreen(loneDraft)).toBe(false);
-    expect(extractAntigravityErrorComposerKey(loneDraft)).toBeUndefined();
+    // The four native mode placeholders are deterministic empty-composer evidence,
+    // so a raw ctx bottom rule after a placeholder is accepted (P2-3).
+    const placeholders = [
+      '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+      '> Accept-edits mode: file edits auto-approved (shift+tab to cycle)',
+      '> Plan mode: research & plan only (shift+tab to cycle)',
+      '> Best-of-N mode: fork into parallel arms and pick a winner (shift+tab to cycle)',
+    ];
+    for (const placeholder of placeholders) {
+      const rawPlaceholderCtx = toRawSnapshot([...errorHead, placeholder, '──────────────── ctx 27% ──', ''].join('\n'));
+      expect(isAntigravityEmptyComposerScreen(rawPlaceholderCtx)).toBe(true);
+      expect(isAntigravityIdleComposerScreen(rawPlaceholderCtx)).toBe(true);
+      expect(extractAntigravityErrorComposerKey(rawPlaceholderCtx)).toBe('composer:native-error-fixture');
+    }
+  });
+
+  it('does not let a newer bare ctx line hide the interruption notice from the top-rule skip', () => {
+    const rule = '────────────────────────';
+    const screen = [
+      '  ⎿  Interrupted · What should Antigravity CLI do instead?',
+      'ctx 27%',
+      rule,
+      '>',
+      rule,
+      '? for shortcuts   auto · Gemini Neon · high',
+      '',
+    ].join('\n');
+    // The ctx line is newer output between the notice and the top rule, so the
+    // notice is no longer adjacent to the composer and must not release input.
+    expect(isAntigravityInterruptedScreen(screen)).toBe(false);
+    expect(isAntigravityInterruptedScreen(toRawSnapshot(screen))).toBe(false);
+    // Control: ordinary newer text behaves the same.
+    expect(isAntigravityInterruptedScreen(screen.replace('ctx 27%', 'newer response'))).toBe(false);
   });
 });
 
