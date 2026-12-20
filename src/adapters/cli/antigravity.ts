@@ -405,10 +405,32 @@ function isEmptyComposerRow(row: string): boolean {
   return new RegExp(`^${EMPTY_COMPOSER_ROW.source}$`).test(row);
 }
 
+const ANTIGRAVITY_CTX_USAGE_SOURCE = 'ctx[ \\t]+(?:\\d+(?:\\.\\d+)?%|\\d+(?:\\.\\d+)?[kKmMgG]?\\/\\d+(?:\\.\\d+)?[kKmMgG]?)';
+const ANTIGRAVITY_DIVIDER_ROW_RE = new RegExp(`^(?:[─━]+|[─━]{2,}[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]+[─━]{2,})$`);
+const ANTIGRAVITY_BOUNDARY_DIVIDER_ROW_RE = new RegExp(`^(?:[─━]{4,}|[─━]{2,}[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]+[─━]{2,})$`);
+const ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE = new RegExp(`^${ANTIGRAVITY_CTX_USAGE_SOURCE}$`);
+
+/** Matches both plain box-drawing dividers (`────`) and Antigravity's bottom
+ *  prompt divider with an embedded context usage indicator (e.g. `──── ctx 27% ──`
+ *  or `──── ctx 420k/1M ──`). */
+function isAntigravityDividerRow(row: string, opts?: { minPureRuleChars?: number }): boolean {
+  return opts?.minPureRuleChars === 4
+    ? ANTIGRAVITY_BOUNDARY_DIVIDER_ROW_RE.test(row)
+    : ANTIGRAVITY_DIVIDER_ROW_RE.test(row);
+}
+
+/** Matches a composer/status-strip separator row in both box-drawing-preserved
+ *  captures and `rawSnapshot()` captures where box-drawing bars were stripped
+ *  to blanks (or bare `ctx …` when the context indicator is enabled). */
+function isAntigravityComposerSeparatorRow(row: string): boolean {
+  return row === '' || isAntigravityDividerRow(row) || ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(row);
+}
+
 // Native agy errors end at an empty composer without the normal shortcuts
 // footer. Error ID anchors this to the CLI's error layout, rather than any
 // bare `>` in tool output, a draft or a permission menu.
-const ERROR_COMPOSER_PATTERN = new RegExp(`(?:^|\\n)[ \\t]*Error ID:[ \\t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \\t]*\\r?\\n[─━ \\t\\r\\n]*${EMPTY_COMPOSER_ROW.source}[ \\t]*(?:\\r?\\n[─━ \\t]*)*$`);
+const ERROR_COMPOSER_TAIL_ROW = `(?:[─━ \\t]*|[─━]{2,}[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]+[─━]{2,}[ \\t]*)`;
+const ERROR_COMPOSER_PATTERN = new RegExp(`(?:^|\\n)[ \\t]*Error ID:[ \\t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \\t]*\\r?\\n[─━ \\t\\r\\n]*${EMPTY_COMPOSER_ROW.source}[ \\t]*(?:\\r?\\n${ERROR_COMPOSER_TAIL_ROW})*$`);
 
 /** An agy task footer is positive work evidence; unrelated PTY/syslog output
  * alone is not proof that a native quota refusal recovered. */
@@ -446,7 +468,7 @@ export function isAntigravityProactiveFeedbackScreen(screen: string): boolean {
   let sawOptions = false;
   for (let i = end - 2, visited = 0; i >= 0 && visited < 12; i--, visited++) {
     const row = rows[i]!;
-    if (row === '' || /^[─━]+$/.test(row)) continue;
+    if (isAntigravityComposerSeparatorRow(row)) continue;
     // Layouts with a background task/subagent strip place a bounded `● …`
     // status row (and its wrapped continuations) between the composer/survey
     // and the footer. Skip only that native strip; arbitrary model output
@@ -484,17 +506,17 @@ const MAX_FOOTER_TAIL_SCAN_ROWS = 4;
  *  返回状态条之前的游标位置；若当前尾部并非状态条则返回 `undefined`。 */
 function skipAntigravityStatusStripBefore(rows: readonly string[], cursor: number): number | undefined {
   let stripEnd = cursor;
-  while (stripEnd > 0 && /^[─━]*$/.test(rows[stripEnd - 1]!)) stripEnd--;
+  while (stripEnd > 0 && isAntigravityComposerSeparatorRow(rows[stripEnd - 1]!)) stripEnd--;
   if (stripEnd === 0 || stripEnd === cursor) return undefined;
   let stripStart = stripEnd;
   while (
     stripStart > 0
-    && !/^[─━]*$/.test(rows[stripStart - 1]!)
+    && !isAntigravityComposerSeparatorRow(rows[stripStart - 1]!)
     && stripEnd - stripStart < MAX_FOOTER_STATUS_STRIP_ROWS
   ) {
     stripStart--;
   }
-  if (stripStart === 0 || !/^[─━]*$/.test(rows[stripStart - 1]!)) return undefined;
+  if (stripStart === 0 || !isAntigravityComposerSeparatorRow(rows[stripStart - 1]!)) return undefined;
   const stripRows = rows.slice(stripStart, stripEnd);
   if (stripRows.length === 0 || !/^●\s+\S/.test(stripRows[0]!)) return undefined;
   if (stripRows.some(row => /^[>⎿]/.test(row))) return undefined;
@@ -542,10 +564,12 @@ export function parseAntigravityFooterEvidence(screen: string): AntigravityFoote
   const hasValidFooterBoundary = (idx: number): boolean => {
     if (idx <= 0) return false;
     const aboveFooter = rows[idx - 1]!;
-    if (/^[─━]{4,}$/.test(aboveFooter)) return true;
-    // PTY rawSnapshot 会把盒画分隔线清成空行；无可见分隔线时，必须有正向原生空输入框证据，
-    // 绝不把普通正文或权限提示后的空行误当成页脚边界。
-    if (aboveFooter !== '') return false;
+    if (isAntigravityDividerRow(aboveFooter, { minPureRuleChars: 4 })) return true;
+    // PTY rawSnapshot strips box-drawing dividers to blanks (or bare `ctx …`
+    // when the context indicator is enabled); without visible rule characters,
+    // require positive native empty-composer evidence so prose/dialogs never
+    // spoof a footer boundary.
+    if (aboveFooter !== '' && !ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(aboveFooter)) return false;
     return readyComposerRowAbove(rows.slice(0, idx).concat('? for shortcuts').join('\n')) !== undefined;
   };
 
@@ -569,7 +593,7 @@ export function parseAntigravityFooterEvidence(screen: string): AntigravityFoote
   let stoppedAtAmbiguousCount = false;
   while (nextIdx < end) {
     const nextRow = rows[nextIdx]!;
-    if (/^[─━]+$/.test(nextRow) || /^[>●⎿]/.test(nextRow)) break;
+    if (isAntigravityDividerRow(nextRow) || /^[>●⎿]/.test(nextRow)) break;
     const startsWithNativeField = ANTIGRAVITY_FOOTER_WRAP_CONT_RE.test(nextRow);
     const startsWithNativeText = ANTIGRAVITY_FOOTER_WRAP_TEXT_RE.test(nextRow);
     const nextCounts = extractAntigravityFooterCountFields([nextRow]);
@@ -592,7 +616,7 @@ export function parseAntigravityFooterEvidence(screen: string): AntigravityFoote
   if (trailingRows.length > 1) return { visibleCounts };
   if (trailingRows.length === 1) {
     const trailing = trailingRows[0]!;
-    if (/^[─━]*$/.test(trailing) || /^[>⎿]/.test(trailing)) return { visibleCounts };
+    if (trailing === '' || isAntigravityDividerRow(trailing) || /^[>⎿]/.test(trailing)) return { visibleCounts };
     if (footerRows.length > 1
       && (sawTextContinuation || !/^●\s+\S/.test(trailing))) return { visibleCounts };
   }
@@ -672,13 +696,13 @@ function readyComposerRowAbove(plain: string): number | undefined {
   if (end === 0 || !/^\? for shortcuts(?:\s|$)/.test(rows[--end])) return undefined;
   const matchComposerAbove = (cursor: number): number | undefined => {
     let pos = cursor;
-    while (pos > 0 && /^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    while (pos > 0 && isAntigravityComposerSeparatorRow(rows[pos - 1]!)) pos--;
     const composerEnd = pos;
     // A wrapped placeholder ends above the separator; walk back only within
     // that composer block, without consuming earlier output or a draft prompt.
-    while (pos > 0 && !rows[pos - 1]!.startsWith('>') && !/^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    while (pos > 0 && !rows[pos - 1]!.startsWith('>') && !isAntigravityComposerSeparatorRow(rows[pos - 1]!)) pos--;
     if (pos === 0 || !isEmptyComposerRow(rows.slice(--pos, composerEnd).join('\n'))) return undefined;
-    while (pos > 0 && /^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    while (pos > 0 && isAntigravityComposerSeparatorRow(rows[pos - 1]!)) pos--;
     return pos - 1;
   };
   const direct = matchComposerAbove(end);

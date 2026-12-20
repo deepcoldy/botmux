@@ -5,8 +5,12 @@ import { join } from 'node:path';
 import {
   createAntigravityAdapter,
   extractAntigravityErrorComposerKey,
+  hasAntigravitySideQuestionComposer,
+  isAntigravityEmptyComposerScreen,
   isAntigravityIdleComposerScreen,
   isAntigravityInterruptedScreen,
+  isAntigravityProactiveFeedbackScreen,
+  isAntigravityReadyComposerScreen,
 } from '../src/adapters/cli/antigravity.js';
 
 // Tail captured from a live agy 1.2.13 pane after /close + resume: the turn
@@ -188,6 +192,57 @@ describe('Antigravity idle-composer viewport classifier', () => {
     // Must not mistake an Interrupted notice with a drafted composer or active `esc to cancel` as interrupted-ready.
     expect(isAntigravityInterruptedScreen(interruptedWithDaemonStrip.replace('\n>\n', '\n> drafted follow-up\n'))).toBe(false);
     expect(isAntigravityInterruptedScreen(interruptedWithDaemonStrip.replace('? for shortcuts', 'esc to cancel'))).toBe(false);
+  });
+
+  it('recognizes idle, ready, interrupted, empty, side-question, error and survey screens with ctx-indicator dividers', () => {
+    const idleWithCtx = [
+      '▸ Thought for 5s, 446 tokens',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────── ctx 27% ──',
+      '? for shortcuts                                          auto · Gemini Neon · high',
+      '',
+    ].join('\n');
+    expect(isAntigravityIdleComposerScreen(idleWithCtx)).toBe(true);
+    expect(isAntigravityReadyComposerScreen(idleWithCtx)).toBe(true);
+    expect(isAntigravityEmptyComposerScreen(idleWithCtx)).toBe(true);
+    expect(isAntigravityIdleComposerScreen(idleWithCtx.replace('ctx 27%', 'ctx 420k/1M'))).toBe(true);
+    // Stripped rawSnapshot form where box-drawing rules collapse to spaces.
+    expect(isAntigravityIdleComposerScreen(idleWithCtx.replace(/─+/g, ''))).toBe(true);
+
+    const busyWithCtx = idleWithCtx.replace('? for shortcuts', 'esc to cancel');
+    expect(hasAntigravitySideQuestionComposer(busyWithCtx)).toBe(true);
+    expect(isAntigravityEmptyComposerScreen(busyWithCtx)).toBe(true);
+    expect(isAntigravityIdleComposerScreen(busyWithCtx)).toBe(false);
+
+    const interruptedWithCtxAndStrip = [
+      '● Bash(git status) (ctrl+o to expand)',
+      '  ⎿  Interrupted · What should Antigravity CLI do instead?',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────── ctx 42% ──',
+      '● npm run dev',
+      '────────────────────────────────────────────────────────────────────────',
+      '? for shortcuts   auto · Gemini Neon · high · 1 task(s) · /tasks',
+      '',
+    ].join('\n');
+    expect(isAntigravityInterruptedScreen(interruptedWithCtxAndStrip)).toBe(true);
+    expect(isAntigravityInterruptedScreen(interruptedWithCtxAndStrip.replace(/─+/g, ''))).toBe(true);
+
+    const quotaWithCtx = QUOTA_ERROR_SCREEN.replace(
+      '\n>\n────────────────────────\n',
+      '\n>\n──────────────── ctx 27% ──\n',
+    );
+    expect(isAntigravityIdleComposerScreen(quotaWithCtx)).toBe(true);
+    expect(extractAntigravityErrorComposerKey(quotaWithCtx)).toBe('composer:native-error-fixture');
+
+    const surveyWithCtx = [
+      "How's the CLI experience so far? Help us improve:",
+      '[1] Great  [2] Good  [3] Bad  [0] Dismiss',
+      '────────────────────────────────────────────────────────────── ctx 27% ──',
+      '? for shortcuts                                          auto · Gemini Neon · high',
+    ].join('\n');
+    expect(isAntigravityProactiveFeedbackScreen(surveyWithCtx)).toBe(true);
   });
 });
 
