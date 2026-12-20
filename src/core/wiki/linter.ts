@@ -478,11 +478,14 @@ function parseReferenceDestination(rawText: string): ParsedReferenceDestination 
         return { kind: 'invalid' };
       }
       if (ch === '\\' && pos + 1 < trimmed.length) {
+        // markdown-it parseLinkDestination: a backslash before a literal space ends the target.
+        if (trimmed[pos + 1] === ' ') break;
         pos += 2;
         continue;
       }
       if (ch === '(') {
         parenDepth += 1;
+        if (parenDepth > 32) return { kind: 'invalid' };
         pos += 1;
         continue;
       }
