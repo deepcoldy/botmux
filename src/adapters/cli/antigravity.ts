@@ -426,38 +426,38 @@ function isAntigravityComposerSeparatorRow(row: string): boolean {
   return row === '' || isAntigravityDividerRow(row) || ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(row);
 }
 
-/** Boundary used while scanning the composer block itself. A bare `ctx …` row
- *  is excluded: it is only the stripped bottom rule at the divider slot (see
- *  {@link skipAntigravityBottomDividerRows}); a draft continuation can read
- *  exactly `ctx 27%`, and treating that text as a boundary would make a
- *  non-empty draft classify as an empty composer. */
+/** Hard boundary while walking INSIDE the composer block toward the `>`
+ *  prompt: only an intact box rule is unambiguous. A rawSnapshot() capture has
+ *  already turned the bottom rule into a blank or bare `ctx …` row, but a
+ *  draft continuation can be exactly such a row too — treating those as
+ *  boundaries would let a draft be swallowed and classify a non-empty composer
+ *  as empty. They are therefore traversed as composer content and left to the
+ *  {@link isEmptyComposerRow} check. */
 function isAntigravityComposerBlockBoundaryRow(row: string): boolean {
-  return row === '' || isAntigravityDividerRow(row);
+  return isAntigravityDividerRow(row);
 }
 
-/** Skip the separator run directly above the ready/busy footer. In preserved
- *  captures this is the bottom box rule (plain or carrying `ctx …`); in
- *  `rawSnapshot()` captures the bars are stripped to blanks or a bare `ctx …`
- *  token. The bare token is accepted as the stripped rule only before an intact
- *  bar rule has been crossed: once a real rule lies below it, a bare `ctx …`
- *  row sits on the composer side and is draft text that must remain in the
- *  composer block. */
+/** Skip the single bottom-rule slot directly adjacent to the ready/busy footer
+ *  (or to the status strip, when invoked from the strip fallback). In preserved
+ *  captures the rule is one intact box row (plain or carrying `ctx …`); several
+ *  consecutive intact box rows are all safe to consume because draft text can
+ *  never be pure box characters. In `rawSnapshot()` captures that rule degrades
+ *  to one blank row or one bare `ctx …` token; such a degraded row is accepted
+ *  AT MOST ONCE, as the unique slot, and never again — anything above it is
+ *  composer/draft content (a draft can itself be a blank or `ctx 27%` line). */
 function skipAntigravityBottomDividerRows(rows: readonly string[], cursor: number): number {
   let pos = cursor;
-  let crossedBarRule = false;
+  let slotConsumed = false;
   while (pos > 0) {
     const row = rows[pos - 1]!;
-    if (row === '') {
-      pos--;
-      continue;
-    }
     if (isAntigravityDividerRow(row)) {
       pos--;
-      crossedBarRule = true;
+      slotConsumed = true;
       continue;
     }
-    if (!crossedBarRule && ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(row)) {
+    if (!slotConsumed && (row === '' || ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(row))) {
       pos--;
+      slotConsumed = true;
       continue;
     }
     break;
@@ -470,6 +470,56 @@ function skipAntigravityBottomDividerRows(rows: readonly string[], cursor: numbe
 // bare `>` in tool output, a draft or a permission menu.
 const ERROR_COMPOSER_TAIL_ROW = `(?:[─━ \\t]*|[─━]{2,}[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]+[─━]{2,}[ \\t]*)`;
 const ERROR_COMPOSER_PATTERN = new RegExp(`(?:^|\\n)[ \\t]*Error ID:[ \\t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \\t]*\\r?\\n[─━ \\t\\r\\n]*${EMPTY_COMPOSER_ROW.source}[ \\t]*(?:\\r?\\n${ERROR_COMPOSER_TAIL_ROW})*$`);
+
+/** A rawSnapshot stripped ctx rule keeps the leading whitespace left by the
+ *  collapsed left box run (e.g. ` ctx 27%`), unlike a column-0 typed draft. */
+const ANTIGRAVITY_RAW_ERROR_CTX_TAIL_RE = new RegExp(`^[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]*$`);
+
+/** Structural fallback for the footerless native error composer after
+ *  rawSnapshot() removed the box rules. The preserved regex needs visible box
+ *  characters; here the single bottom rule survives only as a blank row or one
+ *  indented bare `ctx …` row. The tail is bounded to that ONE slot: a multiline
+ *  draft leaves either an extra non-empty row or a column-0 ctx line, both of
+ *  which fail closed. */
+function matchRawAntigravityErrorComposer(plain: string): { id: string; index: number } | undefined {
+  if (!plain.includes('Error ID:')) return undefined;
+  const lines = plain.split('\n');
+  const offsets: number[] = new Array(lines.length);
+  let offset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    offsets[i] = offset;
+    offset += lines[i]!.length + 1;
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^[ \t]*Error ID:[ \t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \t]*$/.exec(lines[i]!);
+    if (!m) continue;
+    let gt = -1;
+    for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
+      const line = lines[j]!;
+      if (line.trim() === '>') { gt = j; break; }
+      if (line.trim() !== '' && !/^[─━\s]*$/.test(line)) break;
+    }
+    if (gt < 0) continue;
+    const tail = lines.slice(gt + 1);
+    let end = tail.length;
+    while (end > 0 && tail[end - 1]!.trim() === '') end--;
+    const nonEmpty = tail.slice(0, end).filter(line => line.trim() !== '');
+    if (nonEmpty.length > 1) continue;
+    if (nonEmpty.length === 1 && !ANTIGRAVITY_RAW_ERROR_CTX_TAIL_RE.test(nonEmpty[0]!)) continue;
+    return { id: m[1]!, index: offsets[i]! };
+  }
+  return undefined;
+}
+
+function findAntigravityErrorComposer(plain: string): { id: string; index: number } | undefined {
+  const match = ERROR_COMPOSER_PATTERN.exec(plain);
+  if (match) return { id: match[1]!, index: match.index };
+  return matchRawAntigravityErrorComposer(plain);
+}
+
+function testAntigravityErrorComposer(plain: string): boolean {
+  return findAntigravityErrorComposer(plain) !== undefined;
+}
 
 const ANTIGRAVITY_BUSY_FOOTER_RE = /^[ \t]*esc to cancel(?:\s|$)/im;
 
@@ -693,13 +743,13 @@ const ANTIGRAVITY_QUOTA_BANNER_RE = /^⚠(?:️)?[ \t]*(?:[A-Za-z][A-Za-z0-9-]*[
  *  own footerless quota/error/composer layout (never model/tool output). */
 export function extractAntigravityErrorComposerKey(screen: string): `composer:${string}` | undefined {
   const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
-  const match = ERROR_COMPOSER_PATTERN.exec(plain);
+  const match = findAntigravityErrorComposer(plain);
   if (!match || /esc to cancel/i.test(plain)) return undefined;
   const rows = plain.slice(0, match.index).trimEnd().split('\n');
   for (let i = rows.length - 1; i >= Math.max(0, rows.length - 8); i--) {
     const row = rows[i]!;
     if (ANTIGRAVITY_QUOTA_BANNER_RE.test(row)) {
-      return `composer:${match[1]!}`;
+      return `composer:${match.id}`;
     }
     if (/^[ \t]*(?:⚠|Error ID:|>|●)/.test(row)) return undefined;
   }
@@ -742,7 +792,10 @@ function readyComposerRowAbove(plain: string): number | undefined {
     // that composer block, without consuming earlier output or a draft prompt.
     while (pos > 0 && !rows[pos - 1]!.startsWith('>') && !isAntigravityComposerBlockBoundaryRow(rows[pos - 1]!)) pos--;
     if (pos === 0 || !isEmptyComposerRow(rows.slice(--pos, composerEnd).join('\n'))) return undefined;
-    while (pos > 0 && isAntigravityComposerBlockBoundaryRow(rows[pos - 1]!)) pos--;
+    // The empty-composer check already passed; skip the TOP rule above `>` so
+    // the returned index points at the row beyond it (interruption notice). The
+    // loose predicate is intentional here: a rawSnapshot top rule is a blank.
+    while (pos > 0 && isAntigravityComposerSeparatorRow(rows[pos - 1]!)) pos--;
     return pos - 1;
   };
   const direct = matchComposerAbove(end);
@@ -793,7 +846,7 @@ export function isAntigravityInterruptedScreen(screen: string): boolean {
 export function isAntigravityIdleComposerScreen(screen: string): boolean {
   const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
   if (/esc to cancel/i.test(plain)) return false;
-  return readyComposerRowAbove(plain) !== undefined || ERROR_COMPOSER_PATTERN.test(plain);
+  return readyComposerRowAbove(plain) !== undefined || testAntigravityErrorComposer(plain);
 }
 
 /** Whether the visible composer input row is EMPTY in either the idle
@@ -810,7 +863,7 @@ export function isAntigravityEmptyComposerScreen(screen: string): boolean {
   // an EMPTY composer via the Error ID + separators + bare '>' row (the same
   // evidence isAntigravityIdleComposerScreen accepts). A draft in the error
   // composer does not match the empty-row anchor.
-  if (ERROR_COMPOSER_PATTERN.test(plain)) return true;
+  if (testAntigravityErrorComposer(plain)) return true;
   // Normalise the busy footer to the ready footer so the existing composer-row
   // walker can validate the empty prompt row above it (same trick as
   // hasAntigravitySideQuestionComposer).
@@ -1515,7 +1568,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           const preWritePlain = stripAnsiScreenText(preWriteScreen).replace(/\r\n/g, '\n');
           preWriteScreenKey = preWritePlain;
           preWriteCancelScreen = isAntigravityInterruptedScreen(preWriteScreen)
-            || ERROR_COMPOSER_PATTERN.test(preWritePlain);
+            || testAntigravityErrorComposer(preWritePlain);
         }
       } catch { /* no baseline: probe-side cancel evidence still applies */ }
       const initialCid = activeSessionId(pty) ?? knownCliSessionId;
@@ -1845,7 +1898,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           const screen = getCurrentScreen?.();
           if (!screen) return false;
           const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
-          if (!(isAntigravityInterruptedScreen(screen) || ERROR_COMPOSER_PATTERN.test(plain))) {
+          if (!(isAntigravityInterruptedScreen(screen) || testAntigravityErrorComposer(plain))) {
             return false;
           }
           // The same cancel/error viewport that was already on screen before
@@ -1977,7 +2030,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       try {
         const screen = getCurrentScreen?.();
         const plain = screen ? stripAnsiScreenText(screen).replace(/\r\n/g, '\n') : '';
-        if (screen && (isAntigravityInterruptedScreen(screen) || ERROR_COMPOSER_PATTERN.test(plain))) return false;
+        if (screen && (isAntigravityInterruptedScreen(screen) || testAntigravityErrorComposer(plain))) return false;
         // The composer also accepts type-ahead between live tool calls. Only
         // use it to dismiss work already present before a cold resume.
         if (screen && coldResumeTail?.conversationId === effectiveCid && coldResumeTail.step === step
