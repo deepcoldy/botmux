@@ -2048,7 +2048,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
   const work = handlers.handleCardAction(data, larkAppId)
     .then(shapeCardActionResult)
     .then(result => {
-      if (!result?.deferredCard && typeof result?.afterAck !== 'function') return result;
+      if (!result?.deferredCard && typeof result?.afterAck !== 'function' && typeof result?.afterCardPatch !== 'function') return result;
       // ACK the callback before patching. If we await message.patch here, Lark
       // applies the callback completion after the API patch and can restore the
       // pre-click card, making the expanded follow-up flash and disappear.
@@ -2058,11 +2058,20 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
       if (result.deferredCard) deferredCardUpdateScheduled = true;
       setTimeout(() => {
         void (async () => {
+          let cardPatchApplied = false;
           if (result.deferredCard) {
             try {
               await patchTimedOutCardActionResult(larkAppId, data, result);
+              cardPatchApplied = true;
             } catch (err) {
               logger.warn(`Failed to patch deferred card action result: ${cardActionPatchErrorDetail(err)}`);
+            }
+          }
+          if (result.deferredCard && typeof result.afterCardPatch === 'function') {
+            try {
+              await result.afterCardPatch(cardPatchApplied);
+            } catch (err) {
+              logger.warn(`Failed to confirm deferred card update: ${err}`);
             }
           }
           if (typeof result.afterAck === 'function') {
@@ -2080,7 +2089,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
         })();
       }, 0);
       if (result.deferredCard) return result.toast ? { toast: result.toast } : {};
-      const { afterAck: _afterAck, ...response } = result;
+      const { afterAck: _afterAck, afterCardPatch: _afterCardPatch, ...response } = result;
       return response;
     })
     .catch(err => {

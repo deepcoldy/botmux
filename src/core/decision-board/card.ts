@@ -10,7 +10,7 @@
  * 降级：事项不在待拍板（含已关闭 / 已完成）、选项超过 {@link DECISION_CARD_MAX_OPTIONS} 个、
  * 或卡片放不下时，只显示现状和「去看板细看」链接，不放按钮。
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Locale } from '../../i18n/types.js';
 import { threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
 import { turnReplyCardRequestBytes } from '../../im/lark/turn-reply-card-size.js';
@@ -674,12 +674,12 @@ export class DecisionCards {
     };
   }
 
-  /** 卡片回调已经把这张卡换成了 hash 对应的内容：记下来，后面的同步据此判断要不要 PATCH；旧库缺 round 时顺带回填。 */
-  noteRendered(seq: number, messageId: string, hash: string): void {
+  /** 回调应答计划换成 hash 对应的内容：目标 hash 与本次独立 token 原子落库；旧库缺 round 时顺带回填。 */
+  noteRendered(seq: number, messageId: string, hash: string): string | undefined {
     const store = this.deps.store();
     const app = this.deps.appId();
     const rec = store.getCard(app, seq);
-    if (!rec || rec.messageId !== messageId) return;
+    if (!rec || rec.messageId !== messageId) return undefined;
     let round = rec.round;
     if (round === undefined) {
       const item = store.getItem(app, seq);
@@ -688,7 +688,18 @@ export class DecisionCards {
         if (this.isCardForCurrentRound(rec, item, currentRound)) round = currentRound;
       }
     }
-    store.putCard(app, { ...rec, hash, ...(round ? { round } : {}) });
+    const renderToken = randomUUID();
+    store.putCard(app, { ...rec, hash, renderToken, ...(round ? { round } : {}) });
+    return renderToken;
+  }
+
+  /** event-dispatcher 确认延迟 PATCH 成功后清除本次 token；同 hash 的迟到旧确认不能误清新请求。 */
+  confirmRendered(seq: number, messageId: string, renderToken: string): void {
+    const store = this.deps.store();
+    const app = this.deps.appId();
+    const rec = store.getCard(app, seq);
+    if (rec?.messageId !== messageId || rec.renderToken !== renderToken) return;
+    store.putCard(app, { ...rec, renderToken: undefined });
   }
 
   /** 记录里的卡片是否属于当前拍板轮次（非 decide 态不判跨轮；旧库无 round 列时退回时间戳判断）。 */
@@ -833,6 +844,16 @@ export class DecisionCards {
     const item = store.getItem(app, seq);
     if (!item) return;
     let rec = store.getCard(app, seq);
+    // 上次发送结果未知：需要退休 / 禁用、或 owner 可用时，先按原 uuid 找回实体卡并对齐，不能删占位
+    // 或因换群配置直接返回。待拍板但 owner 暂缺时不抢先补发（可能从未受理），保留句柄等 owner 恢复。
+    if (rec?.sendUuid && (item.state !== 'decide' || !stewardDecisionCardsOn(steward) || this.deps.hasOwner())) {
+      const target = rec.pendingChatId ?? rec.chatId;
+      await this.post(seq, target, rec.messageId
+        ? { previous: rec, retirePrevious: rec.chatId === target ? 'superseded' : 'moved' }
+        : { placeholder: rec });
+      await this.syncOnce(seq, { create: false });
+      return;
+    }
     const on = stewardDecisionCardsOn(steward);
     if (!on) {
       // 关了开关（或管家）：不发新卡；已经发出去的卡改成只有链接，免得留着点不动的按钮。
@@ -854,6 +875,19 @@ export class DecisionCards {
     }
     const currentRound = store.stateRound(app, seq, item);
     const needsRoundRepost = item.state === 'decide' && !this.isCardForCurrentRound(rec, item, currentRound);
+    // 回调换卡的延迟 PATCH 可能失败或落在重启前后：即使 hash 已乐观写入，也必须按当前配置再确认一次。
+    // 当前群已变时重试的是旧群卡的退休，不是把旧群卡恢复成可拍板；成功后仍走下面的正常换群 / 跨轮判定。
+    if (rec.renderToken) {
+      const retired = rec.chatId !== steward.chatId ? 'moved' : needsRoundRepost ? 'superseded' : undefined;
+      try {
+        await this.patch(rec, this.render(seq, retired));
+        rec = store.getCard(app, seq)!;
+      } catch (error) {
+        if (!this.deps.isCardGone(error)) throw error;
+        await this.replaceGoneCard(seq, steward.chatId, item);
+        return;
+      }
+    }
     // 管家会话换过：仅在重新进入待拍板、改了选项，或已有未完成的换会话补发（含补发期间再换群）时才在新会话发卡；
     // pendingChatId 为空时单纯修改管家群配置不主动重发。发卡前记下 pendingChatId（不覆盖旧 messageId），确保失败重试与重启对账可续发。
     if (rec.chatId !== steward.chatId) {
@@ -891,10 +925,18 @@ export class DecisionCards {
       await this.patch(rec, rendered, backfillRound);
     } catch (error) {
       if (!this.deps.isCardGone(error)) throw error;
-      if (item.state !== 'decide') return;
-      this.deps.log('info', `[decision-board] card for #${seq} (${rec.messageId}) is gone; posting a new one`);
-      await this.post(seq, steward.chatId);
+      this.deps.log('info', `[decision-board] card for #${seq} (${rec.messageId}) is gone; aligning a replacement if still needed`);
+      await this.replaceGoneCard(seq, steward.chatId, item);
     }
+  }
+
+  /** 永久失效不再重试旧身份：仍需活卡时用全新 uuid 另发；否则删除已不存在的传输记录。 */
+  private async replaceGoneCard(seq: number, chatId: string, item: BoardItem): Promise<void> {
+    if (item.state === 'decide' && this.enabled() && this.deps.hasOwner()) {
+      await this.post(seq, chatId, { fresh: true });
+      return;
+    }
+    this.deps.store().deleteCard(this.deps.appId(), seq);
   }
 
   private async patch(
@@ -902,21 +944,24 @@ export class DecisionCards {
     rendered: { card: Record<string, unknown>; hash: string } | undefined,
     backfillRound?: string,
   ): Promise<void> {
-    if (!rendered || rendered.hash === rec.hash) return;
+    if (!rendered || (rendered.hash === rec.hash && !rec.renderToken)) return;
     await this.deps.updateCard(rec.messageId, JSON.stringify(rendered.card));
-    this.deps.store().putCard(this.deps.appId(), { ...rec, hash: rendered.hash, ...(backfillRound ? { round: backfillRound } : {}) });
+    this.deps.store().putCard(this.deps.appId(), {
+      ...rec, hash: rendered.hash, renderToken: undefined, ...(backfillRound ? { round: backfillRound } : {}),
+    });
   }
 
   /**
    * 发新卡：
-   *   - 首次发卡：先落一行占位（messageId 为空）再发，发成功再写上消息 id；失败或进程中断后补发沿用同一个去重键。
-   *   - 替换旧卡（跨轮重入 / 换会话）：保留旧记录不写空占位，用旧 messageId + 目标轮次派生幂等去重键；
-   *     发成功先落新 messageId 与轮次，再 best-effort 原地收起旧卡（与 TaskBoardCard.post 同口径）。
+   *   - 首次发卡：先落一行占位（messageId 为空）再发，发成功再写上消息 id；发送前持久化实际 uuid。
+   *   - 替换旧卡（跨轮重入 / 换会话）：保留旧记录不写空占位，用旧 messageId 派生稳定幂等键。
+   *   - 上次发送结果未知时沿用原 uuid：飞书可能回放首次受理的旧内容，所以返回后必须再 PATCH 到当前状态，
+   *     成功才清 sendUuid 并登记 confirmed hash。正常首次发送不多一次 PATCH。
    */
   private async post(
     seq: number,
     chatId: string,
-    opts?: { placeholder?: BoardCardRecord; previous?: BoardCardRecord; retirePrevious?: 'moved' | 'superseded' },
+    opts?: { placeholder?: BoardCardRecord; previous?: BoardCardRecord; retirePrevious?: 'moved' | 'superseded'; fresh?: boolean },
   ): Promise<void> {
     const store = this.deps.store();
     const app = this.deps.appId();
@@ -926,19 +971,55 @@ export class DecisionCards {
     const rendered = this.render(seq);
     if (!rendered) return;
     const previous = opts?.previous;
+    const placeholder = opts?.placeholder;
+    const attemptedUuid = opts?.fresh ? undefined : (previous ?? placeholder)?.sendUuid;
+    let slot = placeholder;
     let uuid: string;
-    if (previous?.messageId) {
-      uuid = createHash('sha256').update(`${app}:${seq}:${chatId}:replace:${previous.messageId}:${round}`).digest('hex').slice(0, 40);
+    if (opts?.fresh) {
+      store.putCard(app, { seq, chatId, messageId: '', hash: '' });
+      slot = store.getCard(app, seq)!;
+      uuid = randomUUID();
+    } else if (attemptedUuid) {
+      uuid = attemptedUuid;
+    } else if (previous?.messageId) {
+      uuid = createHash('sha256').update(`${app}:${seq}:${chatId}:replace:${previous.messageId}`).digest('hex').slice(0, 40);
     } else {
-      let slot = opts?.placeholder;
       if (!slot || slot.chatId !== chatId) {
         store.putCard(app, { seq, chatId, messageId: '', hash: '' });
         slot = store.getCard(app, seq)!;
       }
       uuid = createHash('sha256').update(`${app}:${seq}:${chatId}:${slot.createdAt}`).digest('hex').slice(0, 40);
     }
-    const messageId = await this.deps.sendCard(chatId, JSON.stringify(rendered.card), uuid);
-    store.putCard(app, { seq, chatId, messageId, hash: rendered.hash, round }, Math.max(Date.now(), item.stateAt));
+    if (!attemptedUuid) {
+      const pending = previous?.messageId ? previous : slot!;
+      store.putCard(app, {
+        ...pending, sendUuid: uuid,
+        ...(previous?.messageId && previous.chatId !== chatId ? { pendingChatId: chatId } : {}),
+      });
+    }
+    let messageId: string;
+    let aligned = rendered;
+    try {
+      messageId = await this.deps.sendCard(chatId, JSON.stringify(rendered.card), uuid);
+      const latestChatId = this.deps.steward()?.chatId;
+      aligned = attemptedUuid
+        ? this.render(seq, !this.enabled() ? 'disabled' : latestChatId && latestChatId !== chatId ? 'moved' : undefined) ?? rendered
+        : rendered;
+      if (attemptedUuid) await this.deps.updateCard(messageId, JSON.stringify(aligned.card));
+    } catch (error) {
+      if (!attemptedUuid || !this.deps.isCardGone(error)) throw error;
+      const latestItem = store.getItem(app, seq) ?? item;
+      await this.replaceGoneCard(seq, this.deps.steward()?.chatId ?? chatId, latestItem);
+      return;
+    }
+    // await 期间管家群可能再次变更：不能用发送前快照清掉 pending；以最新目标留给下一次同步 / 重启对账续发。
+    const currentChatId = this.deps.steward()?.chatId;
+    const storedItem = attemptedUuid ? store.getItem(app, seq) ?? item : item;
+    store.putCard(app, {
+      seq, chatId, messageId, hash: aligned.hash,
+      round: attemptedUuid ? store.stateRound(app, seq, storedItem) : round,
+      ...(currentChatId && currentChatId !== chatId ? { pendingChatId: currentChatId } : {}),
+    }, Math.max(Date.now(), storedItem.stateAt));
     this.deps.log('info', `[decision-board] posted decision card for #${seq} in ${chatId} (${messageId})`);
     if (previous?.messageId && previous.messageId !== messageId && opts?.retirePrevious) {
       const retired = this.render(seq, opts.retirePrevious);

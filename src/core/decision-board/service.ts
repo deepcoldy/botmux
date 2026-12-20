@@ -193,6 +193,8 @@ export interface BoardCardClick {
 export interface BoardCardClickResult {
   toast?: { type: 'success' | 'info' | 'warning' | 'error'; content: string };
   card?: Record<string, unknown>;
+  /** 本次回调换卡的持久 token；只交给 card-action 做延迟 PATCH 确认，不进入飞书 ACK。 */
+  renderToken?: string;
   deliver?: () => Promise<void>;
 }
 
@@ -1442,8 +1444,14 @@ export class DecisionBoardService {
     if (!item) return { toast: { type: 'warning', content: T.gone } };
     const refreshed = (content: string, type: 'info' | 'warning' = 'warning'): BoardCardClickResult => {
       const r = cards.render(seq);
-      if (r && click.messageId) cards.noteRendered(seq, click.messageId, r.hash);
-      return { toast: { type, content }, ...(r ? { card: r.card } : {}) };
+      const renderToken = r && click.messageId ? cards.noteRendered(seq, click.messageId, r.hash) : undefined;
+      return { toast: { type, content }, ...(r ? { card: r.card } : {}), ...(renderToken ? { renderToken } : {}) };
+    };
+    const retire = (reason: 'moved' | 'superseded' | 'replaced'): BoardCardClickResult => {
+      const r = cards.render(seq, reason);
+      // 回调会把被点击的消息换成退休卡；若它仍是登记活卡，必须落新 hash，切回原群后才能按差异恢复按钮。
+      const renderToken = r && click.messageId ? cards.noteRendered(seq, click.messageId, r.hash) : undefined;
+      return { toast: { type: 'warning', content: T.replaced }, ...(r ? { card: r.card } : {}), ...(renderToken ? { renderToken } : {}) };
     };
     // 关了开关：不写入，把这张卡收成只有链接的版本。
     if (!cards.enabled()) return refreshed(T.disabled);
@@ -1456,10 +1464,7 @@ export class DecisionBoardService {
       ...(buttonChat ? { chatId: buttonChat } : {}),
     });
     if (cardState === 'stale') return refreshed(T.stale);
-    if (cardState !== 'current') {
-      const r = cards.render(seq, cardState);
-      return { toast: { type: 'warning', content: T.replaced }, ...(r ? { card: r.card } : {}) };
-    }
+    if (cardState !== 'current') return retire(cardState);
     // Close is separate from the form. Ignore all key/note fields and never return a delivery callback.
     if (v.action === DECISION_CARD_ACTION_CLOSE) {
       if (item.state !== 'decide') return refreshed(T.notDeciding);
@@ -1511,8 +1516,7 @@ export class DecisionBoardService {
       if (error instanceof BoardError && error.code === 'item_not_deciding') return refreshed(T.notDeciding);
       if (error instanceof BoardError && (error.code === 'card_superseded' || error.code === 'card_moved' || error.code === 'card_replaced')) {
         const retired = error.code === 'card_moved' ? 'moved' : error.code === 'card_replaced' ? 'replaced' : 'superseded';
-        const r = cards.render(seq, retired);
-        return { toast: { type: 'warning', content: T.replaced }, ...(r ? { card: r.card } : {}) };
+        return retire(retired);
       }
       if (error instanceof BoardError && (error.code === 'card_stale' || error.code === 'unknown_choice')) return refreshed(T.stale);
       throw error;
