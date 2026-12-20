@@ -10454,7 +10454,7 @@ export async function startAntigravitySharedConversationSession(
   if (switched.status === 'pending') {
     await sessionReply(
       switched.anchor,
-      '当前会话仍有未结算消息，不能切换 Antigravity 共享对话；请等待本轮完成或先关闭会话。',
+      t('cmd.antigravity_shared_adopt.pending_mutation', undefined, loc),
     );
     return;
   }

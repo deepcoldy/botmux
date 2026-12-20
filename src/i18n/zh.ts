@@ -1381,6 +1381,7 @@ export const messages: Record<string, string> = {
   'cmd.antigravity_shared_adopt.already_attached': '本话题已共享接入一条 Antigravity 对话。请先 `/detach` 断开 BotMux 侧客户端，再选择另一条对话；请避免两端同时提交不同任务。',
   'cmd.antigravity_shared_adopt.already_bound_other_topic': '该 Antigravity 对话已绑定到另一个活跃的 BotMux 会话（{sessionId}）。请先在原话题 `/detach` 断开，再从这里接入，避免重复转发和并发写冲突。',
   'cmd.antigravity_shared_adopt.success': '🔗 已共享接入 Antigravity 对话：{title}。飞书与原生 CLI / WebUI / AgentView 共享同一条后端会话；BotMux 不会启动或停止本机共享 server。\n\n请避免从两端同时向同一对话提交不同任务；断开本话题接入请使用 `/detach`。',
+  'cmd.antigravity_shared_adopt.pending_mutation': '当前会话仍有未结算消息，不能切换 Antigravity 共享对话；请等待本轮完成或先关闭会话。',
   'cmd.oncall.need_group': '/oncall 需要在群聊中、以新话题方式使用。',
   'cmd.oncall.not_bound': '当前 bot 在本群尚未绑定 oncall 项目。\n\n用法：\n/oncall bind <path>     — 把当前 bot 在本群绑到某个项目目录，跳过仓库选择卡片\n/oncall unbind          — 解除当前 bot 在本群的 oncall 绑定\n/oncall status          — 查看当前 bot 的绑定状态\n\noncall 绑定按 bot 计：只影响被 @ 的那个 bot；多个 bot 一起绑用 @bot1 @bot2 /oncall bind <path>。\n绑定后：群内任何成员都可以 @ 机器人提问；仅 allowedUsers 能点卡片按钮、执行 /cd /restart /close 等命令。',
   'cmd.oncall.bound': '🟢 已绑定 oncall\n工作目录：{dir}\n\n/oncall unbind 可解除绑定；/cd <path> 切换工作目录（仍保留 oncall 模式）。',
