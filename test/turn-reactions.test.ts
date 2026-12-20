@@ -53,6 +53,7 @@ import { getBot, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { noteTurnReceived, __testOnly_claimNewDaemonSession as claimNewDaemonSession } from '../src/daemon.js';
+import { observeAutoWorktreeOpeningReaction } from '../src/core/turn-reaction-receipt.js';
 import { OncallGroupStore } from '../src/services/oncall-group-store.js';
 import { getSubstituteRoute, recordSubstituteRoute, recordSubstituteRouteReply } from '../src/services/substitute-route-audit.js';
 import * as sessionStore from '../src/services/session-store.js';
@@ -519,6 +520,32 @@ describe('two-phase turn reactions', () => {
     mocks.removeReaction.mockImplementationOnce(async () => { owns = false; });
     await finishTurnReactions(ds, { turnId: 'om_a', delivered: true, owns: () => owns });
     expect(mocks.addReaction).not.toHaveBeenCalled();
+  });
+
+  it('deferred-worktree receipt: replaced worker is removed but never gets DONE at the idle edge', async () => {
+    registerWith(true);
+    const firstWorker = Object.assign(new EventEmitter(), { killed: false });
+    const ds = makeDs({ worker: firstWorker as unknown as DaemonSession['worker'] });
+    const options = observeAutoWorktreeOpeningReaction(ds, 'om_auto', 'om_auto', () => true);
+    expect(options.preserveResumeImportSettlement).toBe(true);
+    options.onAdmission?.('accepted');
+    expect(ds.pendingAckReactions).toHaveLength(1);
+    // A refork replaces ds.worker before the old child's 'close' event lands.
+    ds.worker = Object.assign(new EventEmitter(), { killed: false }) as unknown as DaemonSession['worker'];
+    await finishTurnReactions(ds);
+    expect(mocks.removeReaction).toHaveBeenCalledWith(APP, 'om_auto', 'rid_om_auto');
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_auto', 'DONE');
+  });
+
+  it('deferred-worktree receipt: the current worker still flips to DONE', async () => {
+    registerWith(true);
+    const worker = Object.assign(new EventEmitter(), { killed: false });
+    const ds = makeDs({ worker: worker as unknown as DaemonSession['worker'] });
+    const options = observeAutoWorktreeOpeningReaction(ds, 'om_auto_ok', 'om_auto_ok', () => true);
+    options.onAdmission?.('accepted');
+    await finishTurnReactions(ds);
+    expect(mocks.removeReaction).toHaveBeenCalledWith(APP, 'om_auto_ok', 'rid_om_auto_ok');
+    expect(mocks.addReaction).toHaveBeenCalledWith(APP, 'om_auto_ok', 'DONE');
   });
 
   it('finishTurnReactions with no pending acks is a no-op', async () => {
