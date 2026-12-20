@@ -2278,8 +2278,14 @@ async function codexLaunchReasoningEffort(
   });
   if (decision.dropped) {
     const model = cfg.model?.trim() || '(CLI default)';
-    log(`Codex reasoning effort ${decision.dropped.effort} is not supported by model=${model}`
-      + ` per the ${decision.dropped.catalog ? 'live catalog' : 'static table'}`
+    // An unconfirmed drop means the catalogue could not attest the model, not
+    // that it affirmatively rejects the level; do not phrase it as unsupported.
+    const verdict = decision.dropped.unconfirmed
+      ? `could not be confirmed for model=${model}`
+      : `is not supported by model=${model}`;
+    const source = decision.dropped.unconfirmed ? 'unconfirmed catalog' : decision.dropped.catalog ? 'live catalog' : 'static table';
+    log(`Codex reasoning effort ${decision.dropped.effort} ${verdict}`
+      + ` per the ${source}`
       + ` (supported: ${decision.dropped.supported.join('/') || 'none'}); launching without it`);
     opts.onDrop?.(decision.dropped);
     // The saved setting is kept, so say why this launch does not honour it.
@@ -37091,8 +37097,14 @@ async function handleTrustedCodexAppMarker(
       ...(payload.unconfirmed === true ? { unconfirmed: true as const } : {}),
     };
     const model = payload.model.trim() || '(CLI default)';
-    log(`Codex App fresh fallback reasoning effort ${dropped.effort} is not supported by model=${model}`
-      + ` per the ${dropped.catalog ? 'live catalog' : 'static table'}`
+    // Same precision rule as the direct launch gate: unconfirmed is "could not
+    // be confirmed", never an affirmative unsupported verdict.
+    const verdict = dropped.unconfirmed
+      ? `could not be confirmed for model=${model}`
+      : `is not supported by model=${model}`;
+    const source = dropped.unconfirmed ? 'unconfirmed catalog' : dropped.catalog ? 'live catalog' : 'static table';
+    log(`Codex App fresh fallback reasoning effort ${dropped.effort} ${verdict}`
+      + ` per the ${source}`
       + ` (supported: ${dropped.supported.join('/') || 'none'}); launching without it`);
     // This marker is emitted only AFTER a missing-thread resume has committed
     // to a real fresh thread/start. A successful resume never produces it.
