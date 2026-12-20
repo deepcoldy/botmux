@@ -23,6 +23,7 @@ import { sessionAuthRequests } from '../src/core/session-auth-requests.js';
 import { __resetProviderAuthForTest } from '../src/core/provider-auth-request.js';
 import * as providerAuth from '../src/core/provider-auth-request.js';
 import { meegoAuthorizationContinuation } from '../src/core/meego-authorization-continuation.js';
+import { platformAuthorizationContinuation } from '../src/core/platform-authorization-continuation.js';
 import { __resetPersonDirectoryForTest } from '../src/services/person-directory.js';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
@@ -51,6 +52,7 @@ let ipc: IpcServerHandle;
 let session: any;
 
 beforeEach(async () => {
+  platformAuthorizationContinuation.resetForTest();
   __resetPersonDirectoryForTest();
   __resetPlatformScopeFallbackForTest();
   session = {
@@ -84,6 +86,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  platformAuthorizationContinuation.close();
   vi.useRealTimers();
   __setPlatformCredentialDepsForTest(null);
   __resetPlatformScopeFallbackForTest();
@@ -313,7 +316,7 @@ describe('legacy auto scope revalidation', () => {
     expect(refresh).not.toHaveBeenCalled();
   });
 
-  it('freezes authority before the mixed-tool receipt await, not at adoption time', async () => {
+  it('fences binding rotation inside the direct mixed-tool delivery before local fallback', async () => {
     const required = 'im:chat:read';
     let machineId = 'm-1';
     vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
@@ -336,9 +339,9 @@ describe('legacy auto scope revalidation', () => {
     vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
       accessToken: 'local-covering-token', scopes: [required],
     });
-    // The mixed bytedcli 'sent' receipt is delivered via replyMessage; rotate
-    // the binding inside that awaited window (before the adoption helper runs).
-    const replySpy = vi.spyOn(larkClient, 'replyMessage').mockImplementation(async () => {
+    // The direct in-place bytedcli receipt is delivered as a private interactive
+    // card; rotate the binding inside that same awaited mixed-tool window.
+    const receiptSpy = vi.spyOn(larkClient, 'sendUserMessage').mockImplementation(async () => {
       machineId = 'm-2';
       return 'om_reply';
     });
@@ -349,15 +352,16 @@ describe('legacy auto scope revalidation', () => {
 
     try {
       const response = await post('auth-request', { scopes: [required] });
-      // The mixed bytedcli card is still pending, so the combined request is 409;
-      // the Lark adoption nevertheless ran and must have been fenced by rotation.
+      // The direct mixed-tool delivery is where the rotation occurs; the combined
+      // request is refused before any local adoption can run.
       expect(response.status).toBe(409);
-      expect(replySpy).toHaveBeenCalled();
-      // Baseline was frozen at m-1 before the receipt await; the m-2 rotation
-      // must invalidate the adoption rather than become the new baseline.
+      expect(await response.clone().json()).toMatchObject({ ok: false, error: 'platform_authorization_required' });
+      expect(receiptSpy).toHaveBeenCalled();
+      // The platform request layer observes the m-2 rotation immediately after
+      // its direct delivery and never enters the local adoption fallback.
       expect(refresh).not.toHaveBeenCalled();
     } finally {
-      replySpy.mockRestore();
+      receiptSpy.mockRestore();
       if (rootBefore === undefined) delete session.session.rootMessageId;
       else session.session.rootMessageId = rootBefore;
     }
@@ -387,7 +391,7 @@ describe('legacy auto scope revalidation', () => {
     // unrelated CLI login tests which run later in this file.
     const epochSpy = vi.spyOn(cliAuthEpoch, 'readCliAuthEpoch').mockImplementation((id: string) =>
       revoked && ((kind === 'open' && id === 'ou_sender') || (kind === 'union' && id === 'on_sender')) ? 1 : 0);
-    vi.mocked(larkClient.replyMessage).mockImplementation(async () => {
+    vi.spyOn(larkClient, 'sendUserMessage').mockImplementation(async () => {
       if (kind === 'open' || kind === 'union') revoked = true;
       else machineId = 'm-2';
       return 'om_reply';
@@ -397,7 +401,9 @@ describe('legacy auto scope revalidation', () => {
     try {
       const response = await post('auth-request', { scopes: [required] });
       expect(response.status).toBe(409);
-      expect(await response.json()).toMatchObject({ ok: false, error: 'auth_request_expired' });
+      // Direct delivery moves the revocation observation into the platform
+      // request layer, which refuses before this route can mint a local fallback.
+      expect(await response.json()).toMatchObject({ ok: false, error: 'platform_authorization_required' });
       expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
     } finally {
       epochSpy.mockRestore();
@@ -2033,26 +2039,28 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     });
     afterEach(() => __setPlatformCredentialDepsForTest(null));
 
-    it.each([undefined, 'platform'])('credentialSource %s: the platform sends the card; no link goes to the agent, a DM, a card or the group', async source => {
+    it.each([undefined, 'platform'])('credentialSource %s: direct Bot sends the request-bound card in place without exposing its URL to the agent', async source => {
       botWith(source);
       publish('platform_not_authorized');
       const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
       const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
       const body = await (await ask({ provider: 'bytedcli' })).json();
-      expect(body).toMatchObject({ ok: true, status: 'delivered', delivery: 'platform_dm' });
+      expect(body).toMatchObject({ ok: true, status: 'delivered', delivery: 'ephemeral' });
       expect(JSON.stringify(body)).not.toMatch(/https?:/);
       expect(platformRequest).toHaveBeenCalledTimes(1);
-      expect(platformRequest.mock.calls[0][0]).toEqual({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'], sessionId: 'auth-session', turnId: 'om_turn',
+      expect(platformRequest.mock.calls[0][0]).toEqual({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'], sessionId: 'auth-session', turnId: 'om_turn', skipDm: true,
         replyAnchor: { replyToMessageId: 'om_turn', rootMessageId: 'om_root', replyInThread: true } });
       expect(dm).not.toHaveBeenCalled();
-      expect(ephemeral).not.toHaveBeenCalled();
+      expect(ephemeral).toHaveBeenCalledOnce();
+      expect(ephemeral.mock.calls[0]![3]).toContain('https://platform.example.test/credentials?request=cr_1');
       expectNoDeviceLogin();
-      expect(replies).toHaveLength(1);
-      expect(replies[0]).not.toMatch(/https?:/);
-      // Burst of retries: the platform is not asked again.
-      expect(await (await ask({ provider: 'bytedcli' })).json()).toMatchObject({ status: 'pending' });
+      expect(replies).toHaveLength(0);
+      // Burst of retries: the same in-place card and platform request are reused.
+      expect(await (await ask({ provider: 'bytedcli' })).json()).toMatchObject({ status: 'delivered', delivery: 'ephemeral' });
       expect(platformRequest).toHaveBeenCalledTimes(1);
-      expect(replies).toHaveLength(1);
+      expect(dm).not.toHaveBeenCalled();
+      expect(ephemeral).toHaveBeenCalledOnce();
+      expect(replies).toHaveLength(0);
     });
 
     it('starts local ByteCloud login when only Feishu uses the platform', async () => {
@@ -2080,9 +2088,11 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
           credentialSource: { 'lark-user': 'local', bytecloud: 'platform' },
         },
       } } as any);
-      expect(await (await ask({ provider: 'bytedcli' })).json()).toMatchObject({ ok: true, delivery: 'platform_dm' });
-      expect(platformRequest).toHaveBeenCalledExactlyOnceWith({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'], sessionId: 'auth-session', turnId: 'om_turn',
+      const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
+      expect(await (await ask({ provider: 'bytedcli' })).json()).toMatchObject({ ok: true, delivery: 'ephemeral' });
+      expect(platformRequest).toHaveBeenCalledExactlyOnceWith({ unionId: 'on_sender', appId: 'cli_test', tools: ['bytedcli'], sessionId: 'auth-session', turnId: 'om_turn', skipDm: true,
         replyAnchor: { replyToMessageId: 'om_turn', rootMessageId: 'om_root', replyInThread: true } });
+      expect(ephemeral).toHaveBeenCalledOnce();
       expectNoDeviceLogin();
     });
 
@@ -2202,10 +2212,11 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     it('uses the existing platform authorization flow when renewal reports authorization is required', async () => {
       await publishExpiringByteCloud();
       requestGrant.mockResolvedValue({ ok: false, reason: 'not_authorized', error: 'credential_reauth_required' });
+      vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
 
       const response = await ask({ provider: 'bytedcli' });
       expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'delivered', delivery: 'platform_dm' });
+      expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'delivered', delivery: 'ephemeral' });
       expect(requestGrant).toHaveBeenCalledTimes(1);
       expect(platformRequest).toHaveBeenCalledTimes(1);
       expectNoDeviceLogin();
@@ -2409,11 +2420,13 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
         larkAppId: 'cli_test', larkAppSecret: 'test-secret', triggerUserAuth: { enabled: true, tools: ['lark-cli'], capabilities: ['lark-user'] },
       } } as any);
       const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+      const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
       const body = await (await ask({ provider: 'lark-cli' })).json();
-      expect(body).toMatchObject({ ok: true, status: 'delivered', delivery: 'platform_dm' });
+      expect(body).toMatchObject({ ok: true, status: 'delivered', delivery: 'ephemeral' });
       expect(JSON.stringify(body)).not.toMatch(/https?:/);
-      expect(platformRequest.mock.calls[0][0]).toMatchObject({ tools: ['lark-cli'] });
+      expect(platformRequest.mock.calls[0][0]).toMatchObject({ tools: ['lark-cli'], skipDm: true });
       expect(dm).not.toHaveBeenCalled();
+      expect(ephemeral).toHaveBeenCalledOnce();
     });
 
     it('one card covers both tools: a lark-cli refusal right after a ByteCloud one asks nothing more', async () => {
@@ -2421,8 +2434,9 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
         larkAppId: 'cli_test', larkAppSecret: 'test-secret', triggerUserAuth: { enabled: true, capabilities: ['lark-user', 'bytecloud'] },
       } } as any);
       publish('platform_not_authorized');
-      expect(await (await ask({ provider: 'bytedcli' })).json()).toMatchObject({ status: 'delivered' });
-      expect(await (await ask({ provider: 'lark-cli' })).json()).toMatchObject({ status: 'pending' });
+      vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
+      expect(await (await ask({ provider: 'bytedcli' })).json()).toMatchObject({ status: 'delivered', delivery: 'ephemeral' });
+      expect(await (await ask({ provider: 'lark-cli' })).json()).toMatchObject({ status: 'delivered', delivery: 'ephemeral' });
       expect(platformRequest).toHaveBeenCalledTimes(1);
       expect(platformRequest.mock.calls[0][0]).toMatchObject({ tools: ['lark-cli', 'bytedcli'] });
     });

@@ -394,6 +394,58 @@ describe('askPlatformToAuthorize', () => {
     expect(requests).toHaveLength(1);
   });
 
+  it('delivers a direct in-place card with skipDm=true and a safe legacy-derived URL', async () => {
+    const platform = await import('../src/core/platform-credential-source.js');
+    const url = vi.spyOn(platform, 'activePlatformCredentialUrl').mockReturnValue('https://platform.example.test');
+    try {
+      const { requests, deps } = setup([{ ok: true, status: 'sent', deduped: false, requestId: 'cr_local' }]);
+      const delivered = vi.fn(async () => undefined);
+      const result = await askPlatformToAuthorize({
+        botConfig: bot(['bytecloud']), openId: 'ou_a', sessionId: 'sess_direct', turnId: 'om_turn',
+        inPlaceDelivery: delivered,
+      }, deps);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatchObject({ skipDm: true, sessionId: 'sess_direct', turnId: 'om_turn' });
+      expect(delivered).toHaveBeenCalledWith({
+        requestId: 'cr_local', authorizeUrl: 'https://platform.example.test/credentials?request=cr_local',
+        tools: ['bytedcli'],
+      });
+      expect(result).toMatchObject({ kind: 'sent', delivery: 'in_place', requestId: 'cr_local' });
+    } finally { url.mockRestore(); }
+  });
+
+  it('retries the same logical request with skipDm=false when local delivery fails', async () => {
+    const { requests, deps } = setup([
+      { ok: true, status: 'sent', deduped: false, requestId: 'cr_fallback',
+        authorizeUrl: 'https://platform.example.test/credentials?request=cr_fallback' },
+      { ok: true, status: 'sent', deduped: true, requestId: 'cr_fallback',
+        authorizeUrl: 'https://platform.example.test/credentials?request=cr_fallback' },
+    ]);
+    const result = await askPlatformToAuthorize({
+      botConfig: bot(['bytecloud']), openId: 'ou_a', sessionId: 'sess_direct', turnId: 'om_turn',
+      inPlaceDelivery: async () => { throw new Error('ephemeral unavailable'); },
+    }, deps);
+    expect(requests.map(request => request.skipDm)).toEqual([true, false]);
+    expect(requests.map(request => [request.unionId, request.appId, request.tools])).toEqual([
+      ['on_alice', 'cli_bot', ['bytedcli']], ['on_alice', 'cli_bot', ['bytedcli']],
+    ]);
+    expect(result).toMatchObject({ kind: 'sent', deduped: true, requestId: 'cr_fallback' });
+    expect(result).not.toMatchObject({ delivery: 'in_place' });
+  });
+
+  it('does not share an in-place delivery or its recent result across turns', async () => {
+    const { requests, deps } = setup([{ ok: true, status: 'sent', deduped: false, requestId: 'cr_turn',
+      authorizeUrl: 'https://platform.example.test/credentials?request=cr_turn' }]);
+    const first = vi.fn(async () => undefined);
+    const second = vi.fn(async () => undefined);
+    const base = { botConfig: bot(['bytecloud']), openId: 'ou_a', sessionId: 'sess_direct' };
+    await askPlatformToAuthorize({ ...base, turnId: 'om_first', inPlaceDelivery: first }, deps);
+    await askPlatformToAuthorize({ ...base, turnId: 'om_second', inPlaceDelivery: second }, deps);
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).toHaveBeenCalledOnce();
+    expect(requests).toHaveLength(2);
+  });
+
   it('asks for a hosted Bot without a turn proof, once per person across turns, and keeps the card metadata through ready', async () => {
     const sessionId = 'sess-hosted';
     const turnId = 'om_hosted_turn';
