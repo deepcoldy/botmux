@@ -1688,4 +1688,32 @@ describe('authoritative type-ahead queue retirement', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([2]);
   });
+
+  it('keeps the original confirmed row when its same-attempt retransmission is rejected', async () => {
+    // Review 19: original attempt-1 is confirmed (w1-original); a same-attempt
+    // retransmission reuses the row and overwrites its admissionSeq. Rejecting
+    // only the retrans token must fall ownership back to the confirmed original
+    // token and keep ordinal-1.
+    const turnId = 'om_confirmed_original_retransmission_rejected';
+    const { worker, ds } = makeHarness(turnId);
+    ds.session.cliId = 'codex';
+    ds.chatType = 'group';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'original' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w1-original', dispatchAttempt: 1 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+
+    expect(sendWorkerInput(ds, { content: 'retransmission' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 1, reason: 'busy', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w1-original');
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+  });
 });

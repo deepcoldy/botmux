@@ -520,11 +520,20 @@ export function rollbackDeliveryAdmissionAttempt(
   // confirmed predecessor token of the same attempt can survive while the
   // current row belongs to a different stale re-entry being rejected (review
   // 18). A seq-tagged row stays only while its owning token is still live
-  // (covers a same-attempt retransmission). An untagged matching row has no
-  // surviving-token proof and is the rejected optimistic/stale row.
+  // (covers a same-attempt retransmission). If the owner was removed but another
+  // token of the same identity survives (e.g. the original confirmed send when
+  // only a same-attempt retrans is rejected), fall the row back to the newest
+  // surviving owner instead of deleting a still-valid row (review 19). An
+  // untagged matching row has no surviving-token proof and is the rejected
+  // optimistic/stale row.
   if (currentRow.admissionSeq !== undefined) {
     const ownerAlive = !!history?.some(token => token.seq === currentRow.admissionSeq);
     if (ownerAlive) return;
+    const fallback = [...(history ?? [])].reverse().find(token => token.identity === identity);
+    if (fallback) {
+      currentRow.admissionSeq = fallback.seq;
+      return;
+    }
   }
 
   // The rejected send owns the current row: remove it and restore the immediate
