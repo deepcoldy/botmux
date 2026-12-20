@@ -226,7 +226,8 @@ describe('Dashboard v3.83 UI regressions', () => {
       for (const theme of ['light', 'dark'] as const) {
         await setTheme(page, theme);
         const geometry = await page.evaluate(() => {
-          const tiles = [...document.querySelectorAll<HTMLElement>('.ag-editor .bd-tab-grid > .bd-tile')]
+          const grid = document.querySelector<HTMLElement>('.ag-editor .bd-tab-grid')!;
+          const tiles = [...grid.querySelectorAll<HTMLElement>(':scope > .bd-tile')]
             .filter(tile => !tile.hidden).map(tile => {
               const box = tile.getBoundingClientRect();
               return { left: box.left, right: box.right, top: box.top, bottom: box.bottom, width: box.width };
@@ -237,9 +238,15 @@ describe('Dashboard v3.83 UI regressions', () => {
             if (first.left < second.right - 0.5 && first.right > second.left + 0.5
               && first.top < second.bottom - 0.5 && first.bottom > second.top + 0.5) overlaps.push([a, b]);
           }
-          return { tiles, overlaps, horizontalOverflow: document.documentElement.scrollWidth - innerWidth };
+          // Pin the claimed responsive structure itself: the wide editor is a
+          // real two-track masonry, the narrow one a single column. Without this,
+          // a missing container query degrades wide screens to one column while
+          // the width/overlap assertions still pass.
+          const columnCount = getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).filter(Boolean).length;
+          return { tiles, overlaps, columnCount, horizontalOverflow: document.documentElement.scrollWidth - innerWidth };
         });
         expect(geometry.tiles.length).toBeGreaterThan(2);
+        expect(geometry.columnCount).toBe(label === 'wide' ? 2 : 1);
         for (const tile of geometry.tiles) expect(tile.width).toBeGreaterThanOrEqual(300);
         expect(geometry.overlaps).toEqual([]);
         expect(geometry.horizontalOverflow).toBeLessThanOrEqual(1);
