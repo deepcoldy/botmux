@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   botDefaultsConfigHash,
+  botDefaultsRouteTab,
   botDefaultsQuerySyncsInPlace,
   botDefaultsQueryTransitionSyncable,
   canonicalTab,
@@ -17,6 +18,20 @@ describe('bot-defaults hash route helpers', () => {
     expect(parseBotDefaultsHash('#/bot-defaults?provider=wecom&bot=w1&tab=security')).toMatchObject({
       provider: 'wecom', bot: 'w1', tab: 'security',
     });
+  });
+
+  it.each([
+    ['?bot=cli_a', 'overview'],
+    ['?provider=feishu&bot=cli_a', 'overview'],
+    ['?bot=cli_a&tab=common', 'common'],
+    ['?bot=cli_a&tab=overview', 'overview'],
+    ['?bot=cli_a&section=agent', 'common'],
+    ['?bot=cli_a&field=botDefaults.agentCli', 'common'],
+    ['?provider=wecom&bot=w1', 'common'],
+    ['?provider=wecom&bot=w1&tab=overview', 'common'],
+    ['?provider=dingtalk&bot=d1', 'common'],
+  ])('selects the detail tab for %s', (query, tab) => {
+    expect(botDefaultsRouteTab(parseBotDefaultsHash('#/bot-defaults' + query))).toBe(tab);
   });
 
   it('merges patches while preserving unknown params and deleting nulls', () => {

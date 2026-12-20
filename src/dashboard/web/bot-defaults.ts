@@ -24,9 +24,10 @@ import {
 } from '../../services/qoder-permission-mode.js';
 
 /** Bot 配置页的分类 tab。放在这个轻量模块里：⌘K 索引（入口包）要按它生成条目，页面本身很重。 */
-export type BotDefaultsTab = 'common' | 'memory' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
+export type BotDefaultsTab = 'overview' | 'common' | 'memory' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
 
 export const BOT_DEFAULTS_TABS: readonly BotDefaultsTab[] = [
+  'overview',
   'common',
   'memory',
   'oncall',
@@ -42,6 +43,7 @@ export const BOT_DEFAULTS_TABS: readonly BotDefaultsTab[] = [
  * 中，供路由解析、深链归一化、⌘K 索引与区块登记表使用。
  */
 export const BOT_DEFAULTS_CONFIG_TABS: readonly BotDefaultsTab[] = [
+  'overview',
   'common',
   'memory',
   'sessions',
@@ -51,6 +53,7 @@ export const BOT_DEFAULTS_CONFIG_TABS: readonly BotDefaultsTab[] = [
 ];
 
 export const BOT_DEFAULTS_TAB_LABEL_KEYS: Readonly<Record<BotDefaultsTab, string>> = {
+  overview: 'botDefaults.tabOverview',
   common: 'botDefaults.tabCommon',
   memory: 'botDefaults.tabMemory',
   oncall: 'botDefaults.tabOncall',
