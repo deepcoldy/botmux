@@ -1354,6 +1354,7 @@ export const messages: Record<string, string> = {
   'cmd.dismiss.primary_unsupported': 'ℹ️ 当前部署启用了持久协调（primary），暂不支持用 `/dismiss` 在单个副本本地解散会话组；本次未删除任何会话。',
   'cmd.resume.forked': '✅ 已把会话「{title}」复制到这里继续（继承完整上下文），原会话保持关闭，仍可在原处恢复。',
   'cmd.resume.fork_unsupported': 'ℹ️ 该 {cli} 会话不支持跨话题/群恢复（需要 CLI 原生 fork，同 /fork 的限制）。请到原话题/群点击「恢复会话」，或在本机运行 `botmux resume {id}`。',
+  'cmd.resume.fork_scratch_unsupported': 'ℹ️ 当前会话运行在 scratch 沙箱中，无法跨话题/群 fork 恢复。请到原话题/群点击「恢复会话」，或在本机运行 `botmux resume {id}`。',
   'cmd.detach.success': '⏏ 已断开，原 CLI 会话不受影响',
   'cmd.detach.existing_app_server_success': '⏏ 已断开飞书侧的 Codex 远程客户端；开发机 App Server 和 Codex App 会话仍在运行。',
   'cmd.detach.failed': '⚠️ 未能安全断开 BotMux 共享入口；原 Codex App 会话未受影响，请稍后重试。',

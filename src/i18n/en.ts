@@ -1357,6 +1357,7 @@ export const messages: Record<string, string> = {
   'cmd.dismiss.primary_unsupported': 'ℹ️ This deployment runs durable coordination (primary). `/dismiss` cannot delete a session group from only one replica yet; no session was removed.',
   'cmd.resume.forked': '✅ Copied session "{title}" here with its full context. The original stays closed and can still be resumed where it was.',
   'cmd.resume.fork_unsupported': 'ℹ️ This {cli} session cannot be resumed in another topic/chat (needs a native CLI fork, same limit as /fork). Resume it from its original topic/chat, or run `botmux resume {id}` locally.',
+  'cmd.resume.fork_scratch_unsupported': 'ℹ️ This session runs in the scratch sandbox and cannot be forked into another topic/chat. Resume it from its original topic/chat, or run `botmux resume {id}` locally.',
   'cmd.detach.success': '⏏ Disconnected. The original CLI session is untouched.',
   'cmd.detach.existing_app_server_success': '⏏ Disconnected BotMux’s remote Codex client. The development-machine App Server and Codex App conversation are still running.',
   'cmd.detach.failed': '⚠️ BotMux could not safely disconnect this shared entry. The original Codex App conversation is unaffected; please retry shortly.',

@@ -7692,7 +7692,7 @@ export async function handleCommand(
             } else if (forked.error === 'workspace_retired') {
               await sessionReply(rootId, t('card.action.resume_workspace_retired', undefined, loc));
             } else if (forked.error === 'fork_scratch_unsupported') {
-              await sessionReply(rootId, t('cmd.fork.scratch_unsupported', undefined, loc));
+              await sessionReply(rootId, t('cmd.resume.fork_scratch_unsupported', { id: session.sessionId }, loc));
             } else if (forked.error === 'adopt_not_forkable') {
               await sessionReply(rootId, t('cmd.fork.adopt_not_forkable', undefined, loc));
             } else if (forked.error === 'not_started_yet') {
