@@ -18548,11 +18548,12 @@ form.dashboard-toolbar > input[type="text"]:focus {
 /* 27 个区块的导航项总高可能超过可视区：桌面端让导航自身限高并独立滚动，
    末项「版本更新」始终可达。高度按 shell 实际纵向占用倒推：
    100dvh - 顶栏 - .chrome-body 上下内边距(16+24) - main 上下内边距(12+24)
-   - 粘性上下呼吸位(约 12)。 */
-@media (min-width: 961px) {
+   - 粘性上下呼吸位(约 12)。断点与外壳一致取 981px：≤980px 时外壳侧栏已变成
+   顶部静态横条、main 起点下移，继续用桌面公式会让导航底边超出滚动口。 */
+@media (min-width: 981px) {
   .settings-nav {
-    max-height: calc(100vh - var(--topbar-height, 60px) - 88px);
-    max-height: calc(100dvh - var(--topbar-height, 60px) - 88px);
+    max-height: calc(100vh - var(--topbar-height, 52px) - 88px);
+    max-height: calc(100dvh - var(--topbar-height, 52px) - 88px);
     overflow-y: auto;
     overscroll-behavior: contain;
     scrollbar-width: thin;
@@ -18606,7 +18607,9 @@ form.dashboard-toolbar > input[type="text"]:focus {
   scroll-margin-top: 16px;
 }
 
-@media (max-width: 960px) {
+/* 断点与外壳的 980px 一致：≤980px 外壳侧栏已是顶部横条，设置布局同步收为
+   单栏、导航转为横向折行胶囊，避免 961–980px 过渡带里桌面限高公式失配。 */
+@media (max-width: 980px) {
   .settings-layout {
     grid-template-columns: 1fr;
   }

@@ -1976,9 +1976,11 @@ function focusSettingsTarget(sectionId: string, fieldTitle: string | null): void
 }
 
 /**
- * 滚动联动高亮的纯判定：按文档顺序给出各区块当前视口顶坐标，返回最后一个
- * 顶部已经越过判定线 anchorY 的区块；滚到容器底部时强制高亮最后一个区块
- * （末区块可能比判定线矮、永远越不过线）。几何采集在 SettingsNav 里做。
+ * 滚动联动高亮的纯判定：返回顶部坐标已经越过判定线 anchorY 的区块中 top 最大的
+ * 一个；滚到容器底部时强制高亮最后一个区块（末区块可能比判定线矮、永远越不过线）。
+ * 不依赖 entries 顺序——设置页「通用设置」卡片是 CSS multi-column 瀑布
+ * （columns: 300px 3），DOM 按列排布，后一列区块的 top 会跌回与第一列同高，
+ * top 序列不单调，不能按顺序遇到第一个 top>anchorY 就停止。几何采集在 SettingsNav。
  */
 export function pickActiveSettingsSection(
   entries: ReadonlyArray<{ id: string; top: number }>,
@@ -1987,12 +1989,16 @@ export function pickActiveSettingsSection(
 ): string | null {
   if (entries.length === 0) return null;
   if (atBottom) return entries[entries.length - 1].id;
-  let activeId = entries[0].id;
+  let activeId: string | null = null;
+  let bestTop = Number.NEGATIVE_INFINITY;
   for (const entry of entries) {
-    if (entry.top <= anchorY) activeId = entry.id;
-    else break;
+    if (entry.top <= anchorY && entry.top > bestTop) {
+      bestTop = entry.top;
+      activeId = entry.id;
+    }
   }
-  return activeId;
+  // 判定线在所有区块之上时，回退到文档顺序的第一个区块。
+  return activeId ?? entries[0].id;
 }
 
 /** 导航按 SETTINGS_SECTIONS 生成：它的顺序就是页面区块的顺序，导航与区块一一对应。 */
@@ -2000,6 +2006,10 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
   const tr = props.tr;
   const navRef = useRef<HTMLElement | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
+  // 点击锁定：多列瀑布里同一条判定线会穿过不同列的区块，纯几何无法唯一确定
+  // 高亮项；点击意图优先，锁定的区块仍在滚动口内时不被几何判定改写。
+  const clickPinRef = useRef<string | null>(null);
+  const armClickRef = useRef<(id: string) => void>(() => {});
   const groups: Array<{ module: string; items: SettingsSection[] }> = [];
   for (const section of SETTINGS_SECTIONS) {
     const last = groups[groups.length - 1];
@@ -2016,6 +2026,17 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
     const scroller = nav.closest('main');
     const anchorGap = 96;
     let frame = 0;
+    let settleTimer: number | null = null;
+    // 点击后的平滑滚动进行中为 true：此期间滚动回调不做几何改判，避免动画
+    // 途中的中间坐标把点击项覆盖成别的列区块。
+    let animating = false;
+
+    const clearSettle = () => {
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+    };
 
     const revealActiveLink = (id: string | null) => {
       if (!id || nav.scrollHeight <= nav.clientHeight + 1) return;
@@ -2033,9 +2054,8 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
 
     const update = () => {
       frame = 0;
-      const anchorY = scroller
-        ? scroller.getBoundingClientRect().top + anchorGap
-        : anchorGap;
+      const mainRect = scroller ? scroller.getBoundingClientRect() : null;
+      const anchorY = mainRect ? mainRect.top + anchorGap : anchorGap;
       const atBottom = scroller
         ? scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4
         : window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 4;
@@ -2045,17 +2065,62 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
           return el ? { id: section.id, top: el.getBoundingClientRect().top } : null;
         })
         .filter((entry): entry is { id: string; top: number } => entry !== null);
-      const next = pickActiveSettingsSection(entries, anchorY, atBottom);
+      let next = pickActiveSettingsSection(entries, anchorY, atBottom);
+
+      const pinId = clickPinRef.current;
+      if (pinId) {
+        if (animating) {
+          // 平滑滚动途中：无条件保留点击项。
+          next = pinId;
+        } else {
+          const pinEl = document.getElementById(pinId);
+          if (pinEl) {
+            const r = pinEl.getBoundingClientRect();
+            const topEdge = mainRect ? mainRect.top : 0;
+            const bottomEdge = mainRect ? mainRect.bottom : window.innerHeight;
+            // 收敛后点击区块仍与滚动口相交（还在读它）就以点击意图为准；
+            // 已滚出可视区或跳到远处（如测试/锚点直接回顶）则交还几何 spy。
+            const stillVisible = r.bottom > topEdge + 4 && r.top < bottomEdge - 4;
+            if (stillVisible) next = pinId;
+            else clickPinRef.current = null;
+          } else {
+            clickPinRef.current = null;
+          }
+        }
+      }
+
       setActiveId(previous => (previous === next ? previous : next));
       revealActiveLink(next);
     };
     const schedule = () => {
       if (!frame) frame = window.requestAnimationFrame(update);
     };
+    // 滚动停止 160ms 后结束「动画中」状态并做一次对账，让点击锁定按最终
+    // 位置生效；每次滚动事件都重置计时，长平滑滚动不会提前解锁。
+    const armSettle = () => {
+      animating = true;
+      clearSettle();
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        animating = false;
+        schedule();
+      }, 160);
+    };
+    const onScroll = () => {
+      schedule();
+      armSettle();
+    };
+    const armClick = (id: string) => {
+      clickPinRef.current = id;
+      animating = true;
+      setActiveId(id);
+      armSettle();
+    };
+    armClickRef.current = armClick;
 
     update();
-    if (scroller) scroller.addEventListener('scroll', schedule, { passive: true });
-    window.addEventListener('scroll', schedule, { passive: true });
+    if (scroller) scroller.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('resize', schedule);
     const content = nav.parentElement?.querySelector('.settings-content') ?? null;
     const resizeObserver = typeof ResizeObserver !== 'undefined' && content
@@ -2065,8 +2130,10 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
 
     return () => {
       if (frame) window.cancelAnimationFrame(frame);
-      scroller?.removeEventListener('scroll', schedule);
-      window.removeEventListener('scroll', schedule);
+      clearSettle();
+      armClickRef.current = () => {};
+      scroller?.removeEventListener('scroll', onScroll);
+      window.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', schedule);
       resizeObserver?.disconnect();
     };
@@ -2085,7 +2152,7 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
               data-section={item.id}
               aria-current={activeId === item.id ? 'location' : undefined}
               onClick={() => {
-                setActiveId(item.id);
+                armClickRef.current(item.id);
                 document.getElementById(item.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
               }}
             >

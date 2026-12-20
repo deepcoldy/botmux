@@ -34,4 +34,24 @@ describe('pickActiveSettingsSection', () => {
   it('没有可定位区块时返回 null', () => {
     expect(pickActiveSettingsSection([], 96, false)).toBeNull();
   });
+
+  // 设置页「通用设置」卡片是 CSS multi-column 瀑布：DOM 按列排布，后一列区块的
+  // top 会跌回与第一列同高，top 序列不单调。判定不能按顺序遇到第一个越线项就停。
+  it('top 非单调（多列瀑布）时取越过判定线的最大 top，不漏掉后一列区块', () => {
+    const entries = [
+      { id: 'settings-access', top: 132 },
+      { id: 'settings-task-routing', top: 3805 },
+      { id: 'settings-repo-picker', top: 140 },
+      { id: 'settings-schedule', top: 150 },
+    ];
+    expect(pickActiveSettingsSection(entries, 164, false)).toBe('settings-schedule');
+  });
+
+  it('多列中只有后一列区块越线时仍能选中它', () => {
+    const entries = [
+      { id: 'settings-access', top: 300 },
+      { id: 'settings-repo-picker', top: 120 },
+    ];
+    expect(pickActiveSettingsSection(entries, 164, false)).toBe('settings-repo-picker');
+  });
 });

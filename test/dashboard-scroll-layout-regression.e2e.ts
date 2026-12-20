@@ -238,6 +238,49 @@ describe('全局设置导航滚动', () => {
       if (!page.isClosed()) await page.close();
     }
   });
+
+  it('961–980px 过渡带与外壳断点对齐：横向折行且末项不被裁在视口外', async () => {
+    const page = await newPage(970, 800);
+    try {
+      await openSettings(page);
+      const band = await page.evaluate(() => {
+        const nav = document.querySelector('.settings-nav') as HTMLElement;
+        const cs = getComputedStyle(nav);
+        const last = document.querySelector('.settings-nav-link[data-section="settings-update"]') as HTMLElement;
+        const r = last.getBoundingClientRect();
+        return { position: cs.position, overflowY: cs.overflowY, maxHeight: cs.maxHeight, lastTop: r.top, lastBottom: r.bottom, vh: innerHeight };
+      });
+      expect(band.position).toBe('static');
+      expect(band.maxHeight).toBe('none');
+      expect(band.overflowY).toBe('visible');
+      expect(band.lastTop).toBeGreaterThanOrEqual(0);
+      expect(band.lastBottom).toBeLessThanOrEqual(band.vh + 1);
+      await page.close();
+    } finally {
+      if (!page.isClosed()) await page.close();
+    }
+  });
+
+  it('1440 宽多列瀑布布局下逐一点击全部导航项，收敛后高亮必须等于所点项', async () => {
+    const page = await newPage(1440, 900);
+    try {
+      await openSettings(page);
+      const ids = await page.locator('.settings-nav-link').evaluateAll(els =>
+        els.map(el => el.getAttribute('data-section')).filter((x): x is string => Boolean(x)));
+      const mismatches: Array<{ clicked: string; active: string | null }> = [];
+      for (const id of ids) {
+        await page.locator(`.settings-nav-link[data-section="${id}"]`).click();
+        // 等待 smooth scroll 收敛与 spy 的收敛对账（160ms settle + 余量）。
+        await page.waitForTimeout(650);
+        const active = await page.locator('.settings-nav-link.is-active').getAttribute('data-section');
+        if (active !== id) mismatches.push({ clicked: id, active });
+      }
+      expect(mismatches).toEqual([]);
+      await page.close();
+    } finally {
+      if (!page.isClosed()) await page.close();
+    }
+  }, 120_000);
 });
 
 describe('Bot 配置列表滚动', () => {
