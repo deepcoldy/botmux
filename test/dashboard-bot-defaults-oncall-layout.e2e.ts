@@ -172,6 +172,12 @@ describe('Oncall workspace width parity', () => {
       await enterOncall(page);
       const overflowHome = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
       expect(overflowHome).toBeLessThanOrEqual(1);
+      if (width === 390) {
+        // 窄屏主导航保持单行：高特异性的桌面间距不能把末位标签挤到第二行形成孤项。
+        const navRowCount = await page.locator('#bd-panel-oncall .oc-top nav button[data-oncall-page]')
+          .evaluateAll(buttons => new Set(buttons.map(b => Math.round(b.getBoundingClientRect().top))).size);
+        expect(navRowCount).toBe(1);
+      }
       await page.locator('nav button[data-oncall-page="traces"]').click();
       await page.waitForTimeout(150);
       const overflowTraces = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);

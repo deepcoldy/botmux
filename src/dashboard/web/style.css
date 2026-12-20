@@ -43803,6 +43803,15 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
   .page.bot-defaults-page .oc-board .oc-top {
     padding-top: 14px;
   }
+  /* 上方桌面导航规则带 .page 前缀、特异性更高，会压过旧的窄屏 gap/字号，
+     使 390px 下末位标签被挤到第二行形成孤项；在同一容器查询内以同等特异性收回。 */
+  .page.bot-defaults-page .oc-board .oc-top nav {
+    gap: 8px;
+  }
+  .page.bot-defaults-page .oc-board .oc-top nav button {
+    padding-block: 5px 11px;
+    font-size: 12px;
+  }
   .page.bot-defaults-page .oc-board .oc-card:not(.oc-metrics, .oc-welcome, .oc-traces[data-reading]) {
     padding-inline: 16px;
   }
