@@ -21322,6 +21322,16 @@ export function ensurePrincipalLaneInboundTurnBinding(
   }
 }
 
+/** Attempt high-water fencing only matters for the delivery-capable CLIs that
+ *  create the display projection; other CLIs keep the legacy permissive path. */
+function deliveryAttemptCliSupported(ds: DaemonSession): boolean {
+  try {
+    return messageDeliveryCliSupported(sessionCliId(ds, getBot(ds.larkAppId).config));
+  } catch {
+    return false;
+  }
+}
+
 function sendOrdinaryImDeliveryTracked(
   ds: DaemonSession,
   message: Extract<DaemonToWorker, { type: 'message' | 'init' }>,
@@ -21360,6 +21370,12 @@ function sendOrdinaryImDeliveryTracked(
     transportConfirmed: false,
   };
   pendingOrdinaryImDeliveries.set(key, record);
+  // This is a genuine new tracked admission (the dedup early-return above does
+  // not reach here). Record its attempt high-water so the sidecar fence accepts
+  // its events; a later dedup hit for the same pending key must not overwrite it.
+  if (turnId.startsWith('om_') && deliveryAttemptCliSupported(ds)) {
+    noteDeliveryAdmissionAttempt(ds, turnId, message.dispatchAttempt);
+  }
   onIpcDispatchAttempted?.();
   return sendOrdinaryImDeliveryAttempt(record);
 }
@@ -21835,6 +21851,13 @@ export function sendWorkerSessionInput(
     : message;
   const annotated = withTurnCaller(ds, scoped);
   if (!assistantTransferInputDeliveryAllowed(ds, annotated, 'worker session input')) return false;
+  // Genuine non-tracked admission (e.g. numeric durable dispatch). Record the
+  // attempt high-water at this real send boundary so the sidecar fence accepts
+  // its events even when the display projection was skipped (card off).
+  if (annotated.type === 'message' && typeof annotated.turnId === 'string' && annotated.turnId.startsWith('om_')
+    && deliveryAttemptCliSupported(ds)) {
+    noteDeliveryAdmissionAttempt(ds, annotated.turnId, annotated.dispatchAttempt);
+  }
   const noteAcceptedNonSilentDirectInput = (): void => {
     if (
       (message.type === 'raw_input' || message.type === 'inject_command')
@@ -26917,14 +26940,6 @@ function sendWorkerInputUnmetered(
   if (typeof noteAdmittedTurnSilentScheduleState === 'function') {
     noteAdmittedTurnSilentScheduleState(ds, turnId);
   }
-  // Record the admitted attempt at the authoritative admission path, decoupled
-  // from card display eligibility. The type-ahead sidecar attempt fence runs
-  // even when beginDelivery is skipped (card disabled / silent / ...), so the
-  // high-water must be current for a freshly admitted attempt or the handler
-  // would reject its valid queued/delivered events.
-  if (effectiveTurnId?.startsWith('om_') && messageDeliveryCliSupported(effectiveCliId)) {
-    noteDeliveryAdmissionAttempt(ds, effectiveTurnId, opts.dispatchAttempt ?? message.dispatchAttempt);
-  }
   if (!transferGate && !opts.foreignBotSender && replyContext.requesterIsBot !== true
     && !replyContext.crossChatOrigin && effectiveTurnId?.startsWith('om_')
     && messageDeliveryCliSupported(effectiveCliId)
@@ -27482,7 +27497,7 @@ export function promoteQueuedActivationTail(
   // high-water lifecycle as sendWorkerInput so the sidecar fence accepts the
   // promoted turn's queued/delivered events even when the card is off or the
   // display row is stale/aged out.
-  if (head.turnId && messageDeliveryCliSupported(sessionCliId(ds, getBot(ds.larkAppId).config))) {
+  if (head.turnId && deliveryAttemptCliSupported(ds)) {
     noteDeliveryAdmissionAttempt(ds, head.turnId, head.dispatchAttempt);
   }
 

@@ -36,7 +36,7 @@ import {
   noteTypeAheadPromptTurn,
 } from '../src/core/type-ahead-prompt-queue.js';
 import { sessionWaiting } from '../src/core/session-waiting.js';
-import { beginDelivery, deliveryRows } from '../src/core/message-delivery.js';
+import { beginDelivery, deliveryRows, noteDeliveryAdmissionAttempt } from '../src/core/message-delivery.js';
 import {
   CodexBridgeQueue,
   pruneExpiredPreStartHeadsAndEmit,
@@ -588,6 +588,9 @@ describe('authoritative type-ahead queue retirement', () => {
       type: 'message', turnId, content: 'follow-up', dispatchAttempt: 2,
       codexAppDispatchId: 'd2', codexAppSteerable: true,
     }, 'plain:oc_chat');
+    // The real admission boundary records the high-water (this test seeds the
+    // projected row/sidecar directly rather than replaying sendWorkerInput).
+    noteDeliveryAdmissionAttempt(ds, turnId, 2);
     noteTypeAheadPromptTurn(ds, turnId, 'w2');
     markTypeAheadPromptClaimed(ds, turnId);
     noteTypeAheadDelivery(ds, turnId, 'w2', { channel: 'adapter-write' });
@@ -764,6 +767,47 @@ describe('authoritative type-ahead queue retirement', () => {
 
     // A late attemptless write must not replace the numeric-2 token.
     worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'stale-attemptless' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+  });
+
+  it('does not let a pending-dedup attemptless call overwrite the numeric high-water', async () => {
+    // Dedup P2: a repeated attemptless send for the same (turn, generation)
+    // hits sendOrdinaryImDeliveryTracked's pending-key early return and performs
+    // no new IPC. Recording the high-water at the outer admission would turn
+    // that no-op into an attemptless sentinel and reject the real numeric-2
+    // queued event. The watermark must advance only on a genuine new send.
+    const dedupApp = 'app_dedup_attempt';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: dedupApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_dedup_highwater';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = dedupApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    const sendCount = { n: 0 };
+    worker.send = () => { sendCount.n += 1; return true; };
+
+    // 1) First attemptless admission: real tracked IPC (count 1).
+    expect(sendWorkerInput(ds, { content: 'plain' }, turnId)).toBe(true);
+    expect(sendCount.n).toBe(1);
+
+    // 2) Numeric attempt 2: non-tracked real send (count 2), high-water = 2.
+    expect(sendWorkerInput(ds, { content: 'durable' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sendCount.n).toBe(2);
+
+    // 3) Repeated attemptless call is a pending-key dedup hit: no new IPC.
+    expect(sendWorkerInput(ds, { content: 'plain-repeat' }, turnId)).toBe(true);
+    expect(sendCount.n).toBe(2);
+
+    // The genuine numeric-2 queued event must still be accepted.
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2 });
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
   });

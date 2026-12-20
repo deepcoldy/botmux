@@ -156,7 +156,10 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
   view.lanes.delete(target);
   view.lanes.set(target, lane);
   rememberTurnTarget(view, turnId, target);
-  rememberTurnAttempt(view, turnId, dispatchAttempt);
+  // Note: the attempt high-water is intentionally NOT recorded here. beginDelivery
+  // is a display projection and also runs on pending-dedup calls that perform no
+  // new IPC; recording it would let a dedup re-admission downgrade the fence.
+  // The high-water is recorded only at genuine admission/send boundaries.
   trimTargets(view);
   return true;
 }
