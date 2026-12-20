@@ -480,6 +480,7 @@ import { errorMessage } from './utils/error-message.js';
 import { gracefulProcessExitCode } from './pm2-graceful-exit.js';
 import { applyAllowedUsersResolve, shouldSilenceAllowedUsersOwnerDm, classifyAllowedUsersTerminalNotice, shouldOfferUserIdLookupGuidance } from './utils/allowed-users-apply.js';
 import { withFileLock, withFileLockSync } from './utils/file-lock.js';
+import { removeDaemonDescriptorForBoot, writeDaemonDescriptorIfCurrent } from './services/daemon-descriptor.js';
 import {
   hasUnsettledCodexAppDispatch,
   retireCodexAppDispatchAfterBackingMissing,
@@ -7780,24 +7781,15 @@ interface DaemonDescriptor {
 }
 
 function writeDaemonDescriptor(d: DaemonDescriptor): void {
-  mkdirSync(DAEMON_REGISTRY_DIR, { recursive: true });
   const fp = join(DAEMON_REGISTRY_DIR, `${d.larkAppId}.json`);
-  // 原子写：dashboard 进程并发轮询读这些描述符（30s 心跳高频重写）。
-  atomicWriteFileSync(fp, JSON.stringify(d), { mode: 0o600 });
+  // Keep the original atomic JSON shape, but fence a late older boot and
+  // serialize its compare-and-write against successor publication/cleanup.
+  writeDaemonDescriptorIfCurrent(fp, d);
 }
 
 function removeDaemonDescriptor(larkAppId: string, ownBootInstanceId: string): void {
   const fp = join(DAEMON_REGISTRY_DIR, `${larkAppId}.json`);
-  if (!existsSync(fp)) return;
-  try {
-    // Restart overlap: the successor may already have republished this file
-    // while we were still tearing down. Its descriptor is not ours to remove —
-    // unlinking it would hide a live daemon from IPC discovery for up to one
-    // heartbeat while its occupancy lease says the store is held.
-    const current = JSON.parse(readFileSync(fp, 'utf-8')) as { bootInstanceId?: unknown };
-    if (typeof current.bootInstanceId === 'string' && current.bootInstanceId !== ownBootInstanceId) return;
-  } catch { /* unreadable: treat as ours */ }
-  try { unlinkSync(fp); } catch { /* ignore */ }
+  removeDaemonDescriptorForBoot(fp, ownBootInstanceId);
 }
 
 /**
