@@ -41247,7 +41247,11 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
   --p-hover-2: var(--surface-hover);
   --p-ink: var(--fg);
   --p-ink-2: var(--muted);
-  --p-ink-3: var(--faint);
+  /* Global --faint (#69748a) is 3.74:1 on --surface and 3.36:1 on
+     --surface-raised, below the 4.5:1 required for the 12px/400 tertiary text
+     that consumes --p-ink-3 (directory subtitles, hints). Keep a darker-than-
+     muted blue-gray that still passes AA on every dark surface. */
+  --p-ink-3: #8a94a8;
   --p-line: var(--border-soft);
   --p-line-strong: var(--border-strong);
   --p-accent: var(--accent);
@@ -41274,7 +41278,10 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
   --p-control-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.32);
   --p-input-bg: var(--surface-raised);
   --p-input-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
-  --p-focus-ring: 0 0 0 3px var(--accent-soft);
+  /* --accent-soft is a 13%-alpha fill tint: used as a 3px ring it composites to
+     ~1.2:1 against dark surfaces, far below the 3:1 focus-indicator requirement.
+     Use the solid accent (>=5.2:1) so keyboard focus stays visible. */
+  --p-focus-ring: 0 0 0 3px var(--accent);
   --p-seg-track: var(--surface-muted);
   --p-seg-track-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
   --p-seg-active-bg: var(--surface-raised);

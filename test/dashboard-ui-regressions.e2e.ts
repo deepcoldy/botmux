@@ -255,4 +255,104 @@ describe('Dashboard v3.83 UI regressions', () => {
       expect(errors).toEqual([]);
     } finally { await page.close(); }
   });
+
+  it('keeps dark tertiary text at AA contrast and the keyboard focus ring visible', async () => {
+    const { page, errors } = await openPage('#/bot-defaults');
+    try {
+      await page.locator('.bd-dir-row-sub').first().waitFor({ state: 'visible' });
+      await setTheme(page, 'dark');
+      const textContrast = await page.evaluate(() => {
+        const parse = (s: string): [number, number, number, number] => {
+          const hex = s.trim().match(/^#([0-9a-f]{6}|[0-9a-f]{3})$/i);
+          if (hex) {
+            let h = hex[1]!;
+            if (h.length === 3) h = h.split('').map(c => c + c).join('');
+            return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), 1];
+          }
+          const m = s.match(/rgba?\(([^)]+)\)/)!;
+          const p = m[1]!.split(',').map(x => Number.parseFloat(x.trim()));
+          return [p[0]!, p[1]!, p[2]!, p[3] === undefined ? 1 : p[3]!];
+        };
+        const blend = (fg: number[], bg: number[]): [number, number, number] => {
+          const a = fg[3]!;
+          return [0, 1, 2].map(i => Math.round(fg[i]! * a + bg[i]! * (1 - a))) as [number, number, number];
+        };
+        const lum = ([r, g, b]: number[]) => {
+          const f = (c: number) => { c /= 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+          return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+        };
+        const ratio = (a: number[], b: number[]) => {
+          const la = lum(a); const lb = lum(b);
+          return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+        };
+        // Composite every ancestor background over the root --bg token so the
+        // measured color matches what the eye sees on the real surface stack.
+        const rootBg = parse(getComputedStyle(document.documentElement).getPropertyValue('--bg') || '#0a0d14');
+        const effectiveBg = (el: Element): number[] => {
+          const chain: Element[] = [];
+          let cur: Element | null = el;
+          while (cur) { chain.push(cur); cur = cur.parentElement; }
+          let acc: number[] = [rootBg[0]!, rootBg[1]!, rootBg[2]!];
+          for (const node of chain.reverse()) {
+            const bg = parse(getComputedStyle(node).backgroundColor);
+            if (bg[3]! > 0) acc = blend(bg, acc);
+          }
+          return acc;
+        };
+        const sub = document.querySelector<HTMLElement>('.bd-dir-row-sub')!;
+        const fg = parse(getComputedStyle(sub).color);
+        const bg = effectiveBg(sub);
+        return { ratio: ratio(blend(fg, bg), bg), color: getComputedStyle(sub).color, bg: `rgb(${bg.join(',')})` };
+      });
+      // 12px/400 tertiary subtitle must clear WCAG AA 4.5:1.
+      expect(textContrast.ratio).toBeGreaterThanOrEqual(4.5);
+
+      await page.locator('.bd-dir-search > input').click();
+      await page.waitForTimeout(120);
+      const ringContrast = await page.evaluate(() => {
+        const parse = (s: string): [number, number, number, number] => {
+          const hex = s.trim().match(/^#([0-9a-f]{6}|[0-9a-f]{3})$/i);
+          if (hex) {
+            let h = hex[1]!;
+            if (h.length === 3) h = h.split('').map(c => c + c).join('');
+            return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), 1];
+          }
+          const m = s.match(/rgba?\(([^)]+)\)/);
+          if (!m) return [0, 0, 0, 0];
+          const p = m[1]!.split(',').map(x => Number.parseFloat(x.trim()));
+          return [p[0]!, p[1]!, p[2]!, p[3] === undefined ? 1 : p[3]!];
+        };
+        const blend = (fg: number[], bg: number[]): [number, number, number] => {
+          const a = fg[3]!;
+          return [0, 1, 2].map(i => Math.round(fg[i]! * a + bg[i]! * (1 - a))) as [number, number, number];
+        };
+        const lum = ([r, g, b]: number[]) => {
+          const f = (c: number) => { c /= 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+          return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+        };
+        const ratio = (a: number[], b: number[]) => {
+          const la = lum(a); const lb = lum(b);
+          return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+        };
+        const input = document.activeElement as HTMLElement;
+        const shadow = getComputedStyle(input).boxShadow;
+        const colors = shadow.match(/rgba?\([^)]+\)/g) ?? [];
+        const ringColor = colors.map(parse).find(c => c[3]! > 0) ?? [0, 0, 0, 0];
+        const rootBg = parse(getComputedStyle(document.documentElement).getPropertyValue('--bg') || '#0a0d14');
+        const chain: Element[] = [];
+        let cur: Element | null = input;
+        while (cur) { chain.push(cur); cur = cur.parentElement; }
+        let acc: number[] = [rootBg[0]!, rootBg[1]!, rootBg[2]!];
+        for (const node of chain.reverse()) {
+          const bg = parse(getComputedStyle(node).backgroundColor);
+          if (bg[3]! > 0) acc = blend(bg, acc);
+        }
+        const ringOver = blend(ringColor, acc);
+        return { ratio: ratio(ringOver, acc), shadow };
+      });
+      // Focus indicator must clear 3:1 against its adjacent surface.
+      expect(ringContrast.ratio).toBeGreaterThanOrEqual(3);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
 });
