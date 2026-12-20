@@ -43,15 +43,14 @@ function boundedUtf8Raw(value: unknown, maxChars: number, maxBytes: number): str
   return capUtf8(boundedRaw(value, maxChars), maxBytes);
 }
 
-// Authoritative completed text shares the stream's raw whitespace coordinates
-// (no edge trim) so `startsWith` stays valid. Unlike the streaming accumulator,
-// a whitespace-only completion is rejected BEFORE capping: otherwise an
-// over-long run of spaces would cap into a visible "…" and shadow a valid
-// fallback such as `item.text`. The stream path must keep using boundedUtf8Raw
-// directly so short whitespace-only separator deltas are still preserved.
+// Authoritative completed text shares the stream's leading-trimmed coordinates
+// (leading whitespace stripped before capping; internal and trailing whitespace
+// preserved until emission) so `startsWith` and `emitted` stay aligned while
+// over-long leading whitespace runs can never fill the head cap with "…" and
+// drop the real tail (or shadow `item.text` fallback).
 function boundedAuthoritative(value: unknown, maxChars: number, maxBytes: number): string {
-  const text = typeof value === 'string' ? value : '';
-  if (text.trim().length === 0) return '';
+  const text = typeof value === 'string' ? value.trimStart() : '';
+  if (!text) return '';
   return capUtf8(boundedRaw(text, maxChars), maxBytes);
 }
 
@@ -165,11 +164,10 @@ function toolResult(item: Record<string, unknown>): CotEntry | undefined {
 }
 
 function completedReasoningText(item: Record<string, unknown>): string {
-  // Keep the completed text raw (no edge trim) so it shares the exact
-  // whitespace coordinates of the streamed `state.full` prefix; trimming is
-  // applied only when an output slice is emitted. Blank blocks are dropped on
-  // the RAW text before capping, so an over-long whitespace-only block cannot
-  // cap into "…" and hide the `item.text` fallback.
+  // Strip leading whitespace on each block before capping so neither a
+  // whitespace-only block nor an over-long leading whitespace prefix can cap
+  // into "…" and hide real text or the `item.text` fallback. Internal and
+  // trailing whitespace stay raw until emission to match `state.full`.
   const rawBlocks: unknown[] = Array.isArray(item.summary) ? item.summary : [];
   const blocks = rawBlocks
     .map(block => typeof block === 'string'
@@ -177,7 +175,8 @@ function completedReasoningText(item: Record<string, unknown>): string {
       : block && typeof block === 'object'
         ? (block as Record<string, unknown>).text
         : '')
-    .filter((text): text is string => typeof text === 'string' && text.trim().length > 0)
+    .map(text => (typeof text === 'string' ? text.trimStart() : ''))
+    .filter(text => text.length > 0)
     .map(text => boundedRaw(text, THINKING_MAX_CHARS));
   const summary = blocks.join('\n\n');
   return boundedAuthoritative(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
@@ -232,20 +231,29 @@ export class CodexAppCotCollector {
   }
 
   private appendStream(key: string, delta: string): TextStreamState {
-    const state = this.streams.get(key) ?? { full: '', emitted: 0 };
-    state.full = boundedUtf8Raw(appendBounded(state.full, delta, THINKING_MAX_CHARS), THINKING_MAX_CHARS, THINKING_MAX_BYTES);
-    this.streams.set(key, state);
+    const existing = this.streams.get(key);
+    const state = existing ?? { full: '', emitted: 0 };
+    // Strip leading whitespace before the first non-whitespace character enters
+    // the stream so leading padding shares coordinates with boundedAuthoritative
+    // and never consumes the head cap; once non-empty, keep deltas raw so
+    // whitespace-only separator deltas remain intact.
+    const nextDelta = state.full.length === 0 ? delta.trimStart() : delta;
+    if (!nextDelta) return state;
+    state.full = boundedUtf8Raw(appendBounded(state.full, nextDelta, THINKING_MAX_CHARS), THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    if (!existing) this.streams.set(key, state);
     return state;
   }
 
   private completeStream(key: string, kind: 'thinking' | 'text', authoritativeText = ''): CotEntry[] {
     const state = this.streams.get(key) ?? { full: '', emitted: 0 };
-    // Raw capping keeps the `emitted` cursor aligned with the raw stream
-    // prefix; the final `.trim()` below is the only output-side normalization.
-    if (authoritativeText && authoritativeText.startsWith(state.full)) {
-      state.full = boundedUtf8Raw(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    // Both stream accumulation and authoritative text share leading-trimmed
+    // coordinates so `startsWith` and `emitted` stay aligned; `.trim()` below
+    // is the only output-side normalization.
+    const normalized = boundedAuthoritative(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    if (normalized && normalized.startsWith(state.full)) {
+      state.full = normalized;
     } else if (!state.full) {
-      state.full = boundedUtf8Raw(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+      state.full = normalized;
     }
     this.streams.delete(key);
     const text = state.full.slice(state.emitted).trim();

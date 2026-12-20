@@ -175,6 +175,103 @@ describe('CodexAppCotCollector', () => {
     })).toEqual([]);
   });
 
+  it('preserves real tail content after an over-long leading whitespace prefix (#5740)', () => {
+    const longSpaces = ' '.repeat(3_000);
+    const longIdeographicSpaces = '　'.repeat(1_000); // 3,000 UTF-8 bytes > THINKING_MAX_BYTES
+
+    // Direct completion: reasoning summary string, object, multi-block, item.text, and multibyte whitespace
+    expect(new CodexAppCotCollector().observe('item/completed', {
+      item: { id: 'r1', type: 'reasoning', summary: [`${longSpaces}Tail.`] },
+    })).toEqual([{ kind: 'thinking', text: 'Tail.' }]);
+    expect(new CodexAppCotCollector().observe('item/completed', {
+      item: { id: 'r2', type: 'reasoning', summary: [{ type: 'summary_text', text: `${longSpaces}Tail.` }] },
+    })).toEqual([{ kind: 'thinking', text: 'Tail.' }]);
+    expect(new CodexAppCotCollector().observe('item/completed', {
+      item: { id: 'r3', type: 'reasoning', summary: ['First.', `${longSpaces}Second.`] },
+    })).toEqual([{ kind: 'thinking', text: 'First.\n\nSecond.' }]);
+    expect(new CodexAppCotCollector().observe('item/completed', {
+      item: { id: 'r4', type: 'reasoning', text: `${longIdeographicSpaces}中文尾段。` },
+    })).toEqual([{ kind: 'thinking', text: '中文尾段。' }]);
+
+    // Direct completion: commentary & async notice
+    const commentary = new CodexAppCotCollector();
+    commentary.observe('item/started', { item: { id: 'm1', type: 'agentMessage', phase: 'commentary' } });
+    expect(commentary.observe('item/completed', {
+      item: { id: 'm1', type: 'agentMessage', phase: 'commentary', text: `${longSpaces}Tail.` },
+    })).toEqual([{ kind: 'text', text: 'Tail.' }]);
+    expect(new CodexAppCotCollector().observe('item/completed', {
+      item: { id: 'n1', type: 'agentMessage', delivery: 'async', phase: 'final_answer', text: `${longSpaces}Notice.` },
+    })).toEqual([{ kind: 'text', text: 'Notice.' }]);
+
+    // Streaming delta + item/completed coordinate alignment for both reasoning and commentary
+    for (const [method, commentaryMode] of [
+      ['item/reasoning/summaryTextDelta', false],
+      ['item/agentMessage/delta', true],
+    ] as const) {
+      const makeCollector = (id: string) => {
+        const c = new CodexAppCotCollector();
+        if (commentaryMode) {
+          c.observe('item/started', { item: { id, type: 'agentMessage', phase: 'commentary' } });
+        }
+        return c;
+      };
+      const complete = (c: CodexAppCotCollector, id: string, text?: string) => c.observe(
+        'item/completed',
+        commentaryMode
+          ? { item: { id, type: 'agentMessage', phase: 'commentary', ...(text !== undefined ? { text } : {}) } }
+          : { item: { id, type: 'reasoning', ...(text !== undefined ? { summary: [text] } : {}) } },
+      );
+      const joinText = (entries: ReturnType<CodexAppCotCollector['observe']>) =>
+        entries.map(e => (e.kind === 'thinking' || e.kind === 'text' ? e.text : '')).join(' ');
+
+      // 1) Split pure-whitespace deltas before real text + completion-only tail
+      const c1 = makeCollector('s1');
+      const e1 = [
+        ...c1.observe(method, { itemId: 's1', delta: ' '.repeat(1_500) }),
+        ...c1.observe(method, { itemId: 's1', delta: ' '.repeat(1_500) }),
+        ...c1.observe(method, { itemId: 's1', delta: 'Step 1.' }),
+        ...complete(c1, 's1', `${longSpaces}Step 1. Step 2.`),
+      ];
+      expect(joinText(e1)).toBe('Step 1. Step 2.');
+
+      // 2) Single over-cap leading-whitespace delta + completion-only tail
+      const c2 = makeCollector('s2');
+      const e2 = [
+        ...c2.observe(method, { itemId: 's2', delta: `${longSpaces}Step 1.` }),
+        ...complete(c2, 's2', `${longSpaces}Step 1. Step 2.`),
+      ];
+      expect(joinText(e2)).toBe('Step 1. Step 2.');
+
+      // 3) Stream sends only leading whitespace; real text arrives only in item/completed
+      const c3 = makeCollector('s3');
+      const e3 = [
+        ...c3.observe(method, { itemId: 's3', delta: longSpaces }),
+        ...complete(c3, 's3', `${longSpaces}Tail.`),
+      ];
+      expect(joinText(e3)).toBe('Tail.');
+
+      // 4) Stream-only completion with no authoritative text
+      const c4 = makeCollector('s4');
+      const e4 = [
+        ...c4.observe(method, { itemId: 's4', delta: `${longSpaces}Stream only` }),
+        ...complete(c4, 's4'),
+      ];
+      expect(joinText(e4)).toBe('Stream only');
+
+      // 5) Real content itself exceeds THINKING_MAX_CHARS after leading spaces: still capped cleanly
+      const longBody = 'a'.repeat(2_500);
+      const c5 = makeCollector('s5');
+      const e5 = [
+        ...c5.observe(method, { itemId: 's5', delta: `${longSpaces}${longBody}` }),
+        ...complete(c5, 's5', `${longSpaces}${longBody}`),
+      ];
+      const joined5 = e5.map(e => (e.kind === 'thinking' || e.kind === 'text' ? e.text : '')).join('');
+      expect(joined5.length).toBe(2_000);
+      expect(joined5.endsWith('…')).toBe(true);
+      expect(joined5.startsWith('aaaa')).toBe(true);
+    }
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [
