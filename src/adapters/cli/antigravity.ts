@@ -603,8 +603,22 @@ export function isAntigravityProactiveFeedbackScreen(screen: string): boolean {
   // read as the live widget and trigger a spurious Escape.
   const firstCandidate = skipAntigravityBottomDividerRows(rows, end - 1) - 1;
   let sawOptions = false;
+  // When a `● …` status-strip head is crossed going up, the next row above it is
+  // the composer/survey-bottom rule (a SECOND rule slot in strip layouts). In
+  // rawSnapshot that slot collapses to a bare ctx row; consume exactly that one
+  // row. Any further bare ctx above it is composer/draft text and must stop.
+  let pendingSlotAboveStrip = false;
   for (let i = firstCandidate, visited = 0; i >= 0 && visited < 12; i--, visited++) {
     const row = rows[i]!;
+    if (pendingSlotAboveStrip) {
+      pendingSlotAboveStrip = false;
+      if (isAntigravityDividerRow(row) || row === '' || ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(row)) continue;
+      // No rule slot there; evaluate this row normally below.
+    }
+    if (/^●\s+\S/.test(row)) {
+      pendingSlotAboveStrip = true;
+      continue;
+    }
     if (isAntigravityTopRuleRow(row)) continue;
     // Layouts with a background task/subagent strip place a bounded `● …`
     // status row (and its wrapped continuations) between the composer/survey

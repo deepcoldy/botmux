@@ -406,6 +406,28 @@ describe('Antigravity idle-composer viewport classifier', () => {
       expect(isAntigravityProactiveFeedbackScreen(live)).toBe(true);
       expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(live))).toBe(true);
     }
+
+    // With a background status strip there are TWO rule slots: the strip↔footer
+    // rule and the composer/survey↔strip rule (the ctx indicator lives in the
+    // latter). Both preserved and raw must recognize the live widget.
+    const stripRow = '● npm run dev';
+    for (const slot2 of [bottomRule, ctxBottom]) {
+      for (const withComposer of [false, true]) {
+        const rows = [header, options];
+        if (withComposer) rows.push('>');
+        rows.push(slot2, stripRow, bottomRule, footer, '');
+        const liveStrip = rows.join('\n');
+        expect(isAntigravityProactiveFeedbackScreen(liveStrip)).toBe(true);
+        expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(liveStrip))).toBe(true);
+      }
+    }
+    // Quoted survey + a ctx DRAFT above the strip must still be rejected even
+    // though the slot-2 divider is structurally consumed.
+    const quotedDraftStrip = [
+      'quoted survey:', header, options, '>', 'ctx 27%', ctxBottom, stripRow, bottomRule, footer, '',
+    ].join('\n');
+    expect(isAntigravityProactiveFeedbackScreen(quotedDraftStrip)).toBe(false);
+    expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(quotedDraftStrip))).toBe(false);
   });
 
   it('recognizes wrapped native placeholders in a rawSnapshot ctx error page', () => {
