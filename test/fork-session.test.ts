@@ -116,6 +116,7 @@ import {
   forkClosedSession,
   withActiveSessionKeyLock,
   isForkCapableSession,
+  forkCapabilityError,
   forkWorker,
   setActiveSessionsRegistry,
   turnStartingCardStatus,
@@ -182,6 +183,8 @@ const callFork = (
 describe('isForkCapableSession', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // Keep positive cases independent of a machine-wide BOTMUX_SANDBOX force.
+    vi.stubEnv('BOTMUX_SANDBOX', '');
     vi.mocked(getBot).mockReturnValue({
       config: { cliId: 'claude-code', larkAppId: 'cli_app_test' },
       botName: 'TestBot',
@@ -233,6 +236,16 @@ describe('isForkCapableSession', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it('forkCapabilityError: scratch refusal gets its own code; remote and unknown CLIs stay generic', () => {
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'antigravity', sandbox: 'scratch' }))).toBe('fork_scratch_unsupported');
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'qodercli', sandbox: 'scratch' }))).toBe('fork_scratch_unsupported');
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'antigravity', sandbox: true }))).toBeUndefined();
+    // Remote backend bypasses the sandbox, so the generic refusal applies.
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'antigravity', sandbox: 'scratch', backendType: 'remote-runner' })))
+      .toBe('fork_unsupported_backend');
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'aiden', sandbox: 'scratch' }))).toBe('fork_unsupported_backend');
   });
 
   it('keeps Antigravity forkable under the oncall sandbox and other CLIs under scratch', () => {
@@ -1188,6 +1201,21 @@ describe('forkClosedSession（/resume <别处的 id>：从已关闭记录复制�
       childOwnerOpenId: 'ou_resumer',
     });
   };
+
+  it('已关闭的 Antigravity scratch 记录（无上报身份，退回冻结值）返回 scratch 专用错误而非通用不支持', async () => {
+    vi.stubEnv('BOTMUX_SANDBOX', '');
+    try {
+      const row = closedRow({ cliId: 'antigravity', sandbox: 'scratch' });
+      expect(await callClosedFork(row)).toEqual({ ok: false, error: 'fork_scratch_unsupported' });
+      expect(forkWorkerSpy).not.toHaveBeenCalled();
+      // Env-forced scratch on a row frozen off hits the same refusal.
+      vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+      expect(await callClosedFork(closedRow({ cliId: 'antigravity', sandbox: false })))
+        .toEqual({ ok: false, error: 'fork_scratch_unsupported' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('在目标锚点铸出带完整上下文的子会话，原关闭记录不动', async () => {
     const row = closedRow();

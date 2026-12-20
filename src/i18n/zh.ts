@@ -1643,6 +1643,7 @@ export const messages: Record<string, string> = {
   'cmd.fork.not_owner': '⚠️ 只有会话发起人（或本 Bot 管理员）能 fork 它。',
   'cmd.fork.wrong_bot': '⚠️ fork 只能把当前会话复制给**当前这个机器人**（分身要跑同一个 CLI）。不用 @ 别的机器人；直接 `/fork --create <新群名>` 即可，会默认用当前机器人。',
   'cmd.fork.unsupported_backend': 'ℹ️ 当前 {cli} 会话尚未接入 Botmux fork（已支持 Claude 系、Grok、Antigravity、Codex / TraeX 终端模式，以及连接共享 App Server 的 Codex 会话；Codex App、RPC 和其他远端会话暂不支持）。',
+  'cmd.fork.scratch_unsupported': 'ℹ️ 当前会话运行在 scratch 沙箱中，暂不支持 Botmux fork。',
   'cmd.fork.mid_turn': '⚠️ 会话正在处理中（mid-turn），无法 fork。请等它空闲（idle）后再发 /fork。',
   'cmd.fork.queued': '已排队。原会话空闲后会自动执行 /fork。BotMux 重启后需重新发送。',
   'cmd.fork.topic_pending': '分支会话还在准备中。请等执行卡片出现后再发。',

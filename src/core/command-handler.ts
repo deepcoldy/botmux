@@ -7691,6 +7691,8 @@ export async function handleCommand(
               await sessionReply(rootId, t('cmd.resume.fork_unsupported', { cli: cliName, id: session.sessionId }, loc));
             } else if (forked.error === 'workspace_retired') {
               await sessionReply(rootId, t('card.action.resume_workspace_retired', undefined, loc));
+            } else if (forked.error === 'fork_scratch_unsupported') {
+              await sessionReply(rootId, t('cmd.fork.scratch_unsupported', undefined, loc));
             } else if (forked.error === 'adopt_not_forkable') {
               await sessionReply(rootId, t('cmd.fork.adopt_not_forkable', undefined, loc));
             } else if (forked.error === 'not_started_yet') {
@@ -9262,8 +9264,13 @@ export async function handleCommand(
         // Capability gate — refuse non-forkable backends up front with a clear,
         // typed message (mirrors the design doc §4 refusal). Cheap check before
         // we create any group.
-        const { isForkCapableSession } = await import('./worker-pool.js');
-        if (!isForkCapableSession(ds)) {
+        const { forkCapabilityError } = await import('./worker-pool.js');
+        const forkGateError = forkCapabilityError(ds);
+        if (forkGateError === 'fork_scratch_unsupported') {
+          await sessionReply(rootId, t('cmd.fork.scratch_unsupported', undefined, loc));
+          break;
+        }
+        if (forkGateError) {
           const cliName = getCliDisplayName((ds.session.cliId ?? getBot(forkAppId).config.cliId ?? 'claude-code') as CliId);
           await sessionReply(rootId, t('cmd.fork.unsupported_backend', { cli: cliName }, loc));
           break;
@@ -9353,6 +9360,7 @@ export async function handleCommand(
             const errKey = result.error === 'worker_busy' ? 'cmd.fork.mid_turn'
               : result.error === 'adopt_not_forkable' ? 'cmd.fork.adopt_not_forkable'
               : result.error === 'fork_unsupported_backend' ? 'cmd.fork.unsupported_backend'
+              : result.error === 'fork_scratch_unsupported' ? 'cmd.fork.scratch_unsupported'
               : result.error === 'not_started_yet' ? 'cmd.fork.not_started_yet'
               : result.error === 'source_changed' ? 'cmd.fork.source_changed'
               : result.error === 'source_check_failed' ? 'cmd.fork.source_check_failed'
@@ -9505,6 +9513,7 @@ export async function handleCommand(
             : forkResult.error === 'worker_busy' ? 'cmd.fork.mid_turn'
             : forkResult.error === 'adopt_not_forkable' ? 'cmd.fork.adopt_not_forkable'
             : forkResult.error === 'fork_unsupported_backend' ? 'cmd.fork.unsupported_backend'
+            : forkResult.error === 'fork_scratch_unsupported' ? 'cmd.fork.scratch_unsupported'
             : forkResult.error === 'not_started_yet' ? 'cmd.fork.not_started_yet'
             : forkResult.error === 'source_changed' ? 'cmd.fork.source_changed'
             : forkResult.error === 'source_check_failed' ? 'cmd.fork.source_check_failed'

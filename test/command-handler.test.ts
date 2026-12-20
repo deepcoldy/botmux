@@ -531,6 +531,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   transferSession: vi.fn(async () => ({ ok: true })),
   forkSession: vi.fn(async () => ({ ok: true, childSessionId: 'child-sess-1' })),
   isForkCapableSession: vi.fn(() => true),
+  forkCapabilityError: vi.fn(() => undefined),
   isForkSourceBusy: (ds: DaemonSession) => !!ds.worker && !ds.worker.killed
     && ds.lastScreenStatus !== 'idle' && ds.lastScreenStatus !== 'limited',
   // /relay --create empty-leader path closes the scratch via this; default
