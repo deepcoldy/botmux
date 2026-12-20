@@ -547,3 +547,41 @@ describe('isRuntimeOnlyLegacyCard (progress counting)', () => {
     expect(isRuntimeOnlyLegacyCard(card([{ tag: 'markdown', content: 'hello' }]))).toBe(false);
   });
 });
+
+describe('isRuntimeOnlyLegacyCard authored-content matrix (round 4)', () => {
+  const card = (elements: unknown[], header?: unknown) => JSON.stringify({ schema: '2.0', header, body: { elements } });
+  const status = { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' };
+  const expectAuthored = (name: string, raw: string) => it(`${name} is not runtime-only`, () => {
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
+  });
+  expectAuthored('desktopInlineReply', card([
+    { tag: 'markdown', content: '[卡片: 🖥️ Codex · task — 工作中]\nPUBLIC_PEER_REPLY' },
+  ]));
+  expectAuthored('authoredNote', card([
+    status,
+    { tag: 'note', elements: [{ tag: 'plain_text', content: 'PUBLIC_PEER_REPLY' }] },
+  ]));
+  expectAuthored('authoredTable', card([
+    status,
+    { tag: 'table', columns: [{ name: 'c', data_type: 'text' }], rows: [{ c: 'PUBLIC_TABLE' }] },
+  ]));
+  expectAuthored('authoredChart', card([
+    status,
+    { tag: 'chart', chart_spec: '{"series":[]}', content: 'PUBLIC_CHART' },
+  ]));
+  expectAuthored('authoredUnknownWidget', card([
+    status,
+    { tag: 'custom_widget', widget_type: 'x', text: 'PUBLIC_WIDGET' },
+  ]));
+  expectAuthored('authoredDiv', card([
+    status,
+    { tag: 'div', text: { content: 'PUBLIC_DIV' } },
+  ]));
+  it('recognizes production header-title desktop card with button-only body', () => {
+    const raw = card(
+      [{ tag: 'column_set', columns: [{ elements: [{ tag: 'button', text: { content: '打开 Web 终端' } }] }] }],
+      { title: { tag: 'plain_text', content: '🖥️ Codex · task — 工作中' } },
+    );
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
+  });
+});

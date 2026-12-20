@@ -411,45 +411,68 @@ export function projectGroupContextCard(
   return { kind: 'unresolved' };
 }
 
-const DESKTOP_RUNTIME_STATUS = /^\[卡片: 🖥️ [^\r\n]*— (?:启动中…|工作中|等待输入|已处理 · 判定无需回复|已完成|正在分析…|长时间无进展|已中断|限额已达|可重试|Starting…|Working|Awaiting input|Handled · no reply needed|Completed|Analyzing…|No recent progress|Interrupted|Limit reached|Ready to retry)(?:[：:][^\r\n]*)?\](?:\s|$)/u;
+// Full-line status forms. The strict end anchor matters: a status prefix on a
+// Markdown node that also contains a reply line is authored content, not a
+// pure runtime card.
+const DESKTOP_BODY_STATUS = /^\[卡片: 🖥️ [^\r\n]*— (?:启动中…|工作中|等待输入|已处理 · 判定无需回复|已完成|正在分析…|长时间无进展|已中断|限额已达|可重试|Starting…|Working|Awaiting input|Handled · no reply needed|Completed|Analyzing…|No recent progress|Interrupted|Limit reached|Ready to retry)(?:[：:][^\r\n]*)?\]$/u;
+const DESKTOP_HEADER_STATUS = /^🖥️ [^\r\n]*— (?:启动中…|工作中|等待输入|已处理 · 判定无需回复|已完成|正在分析…|长时间无进展|已中断|限额已达|可重试|Starting…|Working|Awaiting input|Handled · no reply needed|Completed|Analyzing…|No recent progress|Interrupted|Limit reached|Ready to retry)(?:[：:][^\r\n]*)?$/u;
+const TEXT_CARRIER_TAG = /^(?:markdown|plain_text|lark_md|text|span|div|heading[1-9]?|blockquote)$/u;
+const MEDIA_OR_DATA_TAG = /^(?:img|image|img_v2|table|chart)$/u;
 
-/** Classify one card subtree as runtime/process-only. Returns false as soon as
- *  an authored text/media carrier is found; unknown shapes are treated as
- *  non-runtime so callers stay fail-closed (mark unverified) rather than drop
- *  a possible answer. */
+function isPureStatusText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || /[\r\n]/u.test(trimmed)) return false;
+  return LEGACY_STATUS.test(trimmed) || DESKTOP_BODY_STATUS.test(trimmed) || DESKTOP_HEADER_STATUS.test(trimmed);
+}
+
+function cardChildNodes(node: CardNode): CardNode[] {
+  const children: CardNode[] = [];
+  for (const key of ['elements', 'columns', 'actions']) {
+    const value = node[key];
+    if (Array.isArray(value)) children.push(...value.filter((child): child is CardNode => !!child && typeof child === 'object'));
+  }
+  if (node.body && typeof node.body === 'object' && Array.isArray((node.body as CardNode).elements)) {
+    children.push(...((node.body as CardNode).elements as CardNode[]));
+  }
+  return children;
+}
+
+/** Classify one card subtree as runtime/process-only. Only positively
+ *  identified status/control/runtime-id nodes return true; any authored text,
+ *  media, table, chart or unrecognized leaf returns false so the caller stays
+ *  fail-closed (mark unverified) rather than dropping a possible answer. */
 function subtreeIsRuntimeOnly(node: CardNode): boolean {
   if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
   const id = typeof node.element_id === 'string' ? node.element_id : '';
   if (id && RUNTIME_ID.test(id)) return true;
   if (node.tag === 'collapsible_panel' && isLegacyProcess(node)) return true;
-  if (node.tag === 'button' || node.tag === 'hr' || node.tag === 'hr_divider' || node.tag === 'note') return true;
-  if (node.tag === 'img' || node.tag === 'image' || node.tag === 'img_v2') return false;
+  if (node.tag === 'button' || node.tag === 'hr' || node.tag === 'hr_divider') return true;
+  // Authored media/data carriers are substantive unless a runtime-id ancestor
+  // already short-circuited above.
+  if (typeof node.tag === 'string' && MEDIA_OR_DATA_TAG.test(node.tag)) return false;
 
   const text = renderedText(node).trim();
-  if (typeof node.tag === 'string' && /markdown|plain_text|lark_md|text|div|span/.test(node.tag)) {
+  if (typeof node.tag === 'string' && TEXT_CARRIER_TAG.test(node.tag)) {
     if (!text) return true;
-    if (LEGACY_STATUS.test(text) || DESKTOP_RUNTIME_STATUS.test(text)) return true;
-    return false;
+    return isPureStatusText(text);
+  }
+  // Lark note blocks wrap notation text; classify by content, never blanket runtime.
+  if (node.tag === 'note') {
+    if (text) return isPureStatusText(text);
+    const kids = cardChildNodes(node);
+    return kids.length ? kids.every(subtreeIsRuntimeOnly) : false;
   }
 
-  const children: CardNode[] = [];
-  for (const key of ['elements', 'columns', 'actions', 'body']) {
-    const value = node[key];
-    if (Array.isArray(value)) children.push(...value.filter((child): child is CardNode => !!child && typeof child === 'object'));
-    else if (value && typeof value === 'object' && Array.isArray((value as CardNode).elements)) {
-      children.push(...((value as CardNode).elements as CardNode[]));
-    }
-  }
-  if (children.length) return children.every(child => subtreeIsRuntimeOnly(child));
-  // A node with no recognizable content carrier is not evidence of an answer;
-  // leave it out of the authored set.
-  return text.length === 0;
+  const kids = cardChildNodes(node);
+  if (kids.length) return kids.every(subtreeIsRuntimeOnly);
+  // Unknown leaf / widget: fail closed as authored/uncertain.
+  return false;
 }
 
 /** Counting-only guard for LEGACY runtime cards that predate purpose markers:
  *  true only when every top-level body element is a status/process/control row
- *  (no authored answer or media). Requires a runtime signal so an ordinary
- *  unmarked card is never silently skipped. */
+ *  (no authored answer/media/data). Requires a runtime status signal so an
+ *  ordinary unmarked card is never silently skipped. */
 export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
   let card: CardNode;
   try { card = JSON.parse(rawContent); } catch { return false; }
@@ -462,13 +485,17 @@ export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
   }
   const root = elements(card);
   if (!Array.isArray(root) || root.length === 0) return false;
-  let signal = false;
+
+  // Production desktop cards carry the status in header.title and only buttons
+  // in the body. Accept that header as the runtime signal.
+  const headerTitle = renderedText(card.header?.title ?? card.header?.title?.content ?? card.header).trim();
+  let signal = isPureStatusText(headerTitle) && DESKTOP_HEADER_STATUS.test(headerTitle);
   for (const element of root) {
-    if (!element || typeof element !== 'object') continue;
+    if (!element || typeof element !== 'object') return false;
     const id = typeof element.element_id === 'string' ? element.element_id : '';
     if (id && RUNTIME_ID.test(id)) signal = true;
     if (element.tag === 'collapsible_panel' && isLegacyProcess(element)) signal = true;
-    if (element.tag === 'markdown' && (LEGACY_STATUS.test(renderedText(element).trim()) || DESKTOP_RUNTIME_STATUS.test(renderedText(element).trim()))) signal = true;
+    if (element.tag === 'markdown' && isPureStatusText(renderedText(element))) signal = true;
     if (!subtreeIsRuntimeOnly(element)) return false;
   }
   return signal;

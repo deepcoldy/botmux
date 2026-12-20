@@ -62,9 +62,13 @@ export async function readQuotedMessages(
         // cannot be proven fails closed too.
         await assertChatAllowed(rawMessage.chat_id);
         for (const item of Array.isArray(detail?.items) ? detail.items : []) {
-          if (item && typeof item === 'object' && (item as any).message_id) {
-            await assertChatAllowed((item as any).chat_id);
-          }
+          if (!item || typeof item !== 'object') continue;
+          const record = item as Record<string, unknown>;
+          // Renderable merge-forward nodes can be keyed by upper_message_id and
+          // may omit their own message_id; authorize every message-like node.
+          const messageLike = 'message_id' in record || 'upper_message_id' in record
+            || 'root_id' in record || 'msg_type' in record || 'message_type' in record;
+          if (messageLike) await assertChatAllowed(record.chat_id);
         }
         const message: QuotedReadMessage = await renderQuotedMessage(
           appId, rawMessage, deps.expandMergeForward, deps.resolveMergedCard, detail, undefined, format,

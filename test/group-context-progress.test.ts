@@ -334,6 +334,25 @@ describe('progress-only group context', () => {
     expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_2');
   });
 
+  it('recognizes production header-title desktop runtime cards during counting', async () => {
+    await establish();
+    const headerCard = JSON.stringify({
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: '🖥️ Codex · task — 工作中' } },
+      body: { elements: [
+        { tag: 'column_set', columns: [{ elements: [{ tag: 'button', text: { content: '打开 Web 终端' } }] }] },
+      ] },
+    });
+    const preview = message(1, { sender: { sender_type: 'app', id: 'cli_other' }, msg_type: 'interactive', body: { content: headerCard } });
+    network.list.mockResolvedValueOnce([message(0), preview, message(2)]);
+    network.detail.mockImplementation(async () => ({ items: [{ body: { content: headerCard } }] }));
+    const turn = await prepare(2);
+    expect(turn.context.incomplete).toBe(false);
+    turn.dispatch();
+    turn.confirm();
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_2');
+  });
+
   it('counts a real reply seen only in authoritative detail, not the list status preview', async () => {
     await establish();
     const listStatus = JSON.stringify({ schema: '2.0', body: { elements: [

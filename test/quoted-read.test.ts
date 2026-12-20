@@ -78,6 +78,19 @@ describe('quoted read execution', () => {
     expect(d.expandMergeForward).not.toHaveBeenCalled();
     expect(d.decorate).not.toHaveBeenCalled();
   });
+  it('blocks a merge-forward descendant keyed only by upper_message_id without message_id', async () => {
+    const d = deps();
+    d.getMessageDetail.mockResolvedValue({ items: [
+      { message_id: 'om_parent', msg_type: 'merge_forward', create_time: '1700000000000', chat_id: 'oc_open', body: { content: '{}' } },
+      { upper_message_id: 'om_parent', msg_type: 'text', create_time: '1700000000001', chat_id: 'oc_progress', body: { content: '{"text":"NO_MESSAGE_ID_PRIVATE"}' } },
+    ] });
+    const isChatBlocked = vi.fn(async (chatId?: string) => chatId === 'oc_progress');
+    await expect(readQuotedMessages('app', { messageIds: ['om_parent'], batch: false, raw: true, download: false }, { ...d, isChatBlocked }))
+      .rejects.toMatchObject({ exitCode: 1 });
+    expect(isChatBlocked).toHaveBeenCalledWith('oc_progress');
+    expect(d.expandMergeForward).not.toHaveBeenCalled();
+    expect(d.decorate).not.toHaveBeenCalled();
+  });
   it('fails closed when policy is installed but the detail lacks a real chat id', async () => {
     const d = deps();
     d.getMessageDetail.mockResolvedValue({ items: [{ message_id: 'om_missing_chat', msg_type: 'text', create_time: '1700000000000', body: { content: '{"text":"MISSING_CHAT_PRIVATE"}' } }] });
