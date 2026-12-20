@@ -19,6 +19,9 @@ export interface OpenAntigravitySharedConversationOptions {
   maxClearAttempts?: number;
   /** Base backoff delay in ms between transient busy retries (defaults to 25). */
   clearRetryDelayMs?: number;
+  /** Maximum attempts for the idempotent Checkpoint-2 write (conversationId is
+   *  already known) on transient busy/locked contention (defaults to 5). */
+  maxCheckpointAttempts?: number;
 }
 
 function isTransientStoreBusyError(err: unknown): boolean {
@@ -29,6 +32,29 @@ function isTransientStoreBusyError(err: unknown): boolean {
   }
   const msg = typeof record.message === 'string' ? record.message : '';
   return /SQLITE_BUSY|SQLITE_LOCKED|database is (locked|busy)|session store is busy/i.test(msg);
+}
+
+/** Run an idempotent checkpoint write with bounded backoff on transient SQLite
+ *  contention. A non-busy error (state changed, closed, CAS mismatch) is
+ *  rethrown immediately. */
+async function runIdempotentCheckpointWrite<T>(
+  fn: () => T,
+  options: { maxAttempts: number; baseDelayMs: number },
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= options.maxAttempts; attempt += 1) {
+    try {
+      return fn();
+    } catch (err) {
+      lastError = err;
+      if (attempt >= options.maxAttempts || !isTransientStoreBusyError(err)) throw err;
+      const delayMs = options.baseDelayMs * attempt;
+      if (delayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+  throw lastError;
 }
 
 export type AntigravitySharedOpeningRemote = Pick<
@@ -94,7 +120,10 @@ export async function openAntigravitySharedConversation(
     return { needsPreflight: !value.conversationId };
   });
   if (precheck.needsPreflight) {
-    remote.preflight?.();
+    // Await so an async preflight implementation's rejection is observed and
+    // stops the opening instead of becoming an unhandled rejection. The shipped
+    // AgyCliServerClient.preflight() is synchronous; await is a no-op for it.
+    await remote.preflight?.();
   }
 
   const opening = mutate(session => {
@@ -214,8 +243,18 @@ export async function openAntigravitySharedConversation(
       throw new Error('Invalid Antigravity shared conversation creation receipt');
     }
     conversationId = receivedId;
-    mutate(session => {
+    // Checkpoint 2 is idempotent: the conversation id is already known, so a
+    // transient busy failure while persisting it is retried without re-running
+    // CreateConversation. Without this, a busy CP2 write after a successful RPC
+    // would strand phase:'creating' with the id only in memory.
+    const maxCheckpointAttempts = Math.max(1, Math.trunc(options?.maxCheckpointAttempts ?? 5));
+    const checkpointRetryDelayMs = Math.max(0, Math.trunc(options?.clearRetryDelayMs ?? 25));
+    await runIdempotentCheckpointWrite(() => mutate(session => {
       const current = session.antigravitySharedOpening;
+      // Deliberately no `status === 'active'` check here: if the topic was closed
+      // during the RPC, persisting `created` + the known id lets reactivation
+      // resume Checkpoint 3 without a second CreateConversation. Checkpoint 3
+      // enforces active status for the actual bind.
       if (
         !current
         || current.serverFile !== opening.binding.serverFile
@@ -236,7 +275,7 @@ export async function openAntigravitySharedConversation(
           ...(opening.reasoningEffort ? { reasoningEffort: opening.reasoningEffort } : {}),
         };
       }
-    });
+    }), { maxAttempts: maxCheckpointAttempts, baseDelayMs: checkpointRetryDelayMs });
   }
 
   const verified = await remote.getConversation(conversationId);

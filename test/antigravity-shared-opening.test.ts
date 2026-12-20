@@ -539,6 +539,147 @@ describe('openAntigravitySharedConversation three-checkpoint durability', () => 
     expect(sessionB.antigravitySharedOpening?.phase).toBe('creating');
   });
 
+  it('retries the idempotent Checkpoint-2 write on transient busy without a second CreateConversation', async () => {
+    let session = makePreparedSession(home);
+    let mutateCalls = 0;
+    const mutate = <T>(change: (row: Session) => T): T => {
+      mutateCalls += 1;
+      // precheck=1, CP1=2; CP2 attempts are calls 3..5. Fail the first two CP2 writes.
+      if (mutateCalls === 3 || mutateCalls === 4) {
+        throw Object.assign(new Error('session store is busy: SQLITE_BUSY'), { code: 'session_store_busy' });
+      }
+      const copy = structuredClone(session);
+      const result = change(copy);
+      session = copy;
+      return result;
+    };
+    let createCalls = 0;
+    const remote: AntigravitySharedOpeningRemote = {
+      async createConversation() {
+        createCalls += 1;
+        return { conversationId: '33333333-4444-5555-6666-777777777777' };
+      },
+      async getConversation(cid) {
+        return { conversationId: cid };
+      },
+    };
+
+    const id = await openAntigravitySharedConversation(mutate, remote, undefined, {
+      maxCheckpointAttempts: 5,
+      clearRetryDelayMs: 1,
+    });
+    expect(id).toBe('33333333-4444-5555-6666-777777777777');
+    expect(createCalls).toBe(1);
+    expect(session.antigravitySharedOpening?.phase).toBe('created');
+    expect(session.antigravitySharedOpening?.conversationId).toBe('33333333-4444-5555-6666-777777777777');
+  });
+
+  it('leaves creating and does not retry RPC when Checkpoint-2 stays busy', async () => {
+    let session = makePreparedSession(home);
+    const busyErr = Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+    const mutate = <T>(change: (row: Session) => T): T => {
+      const before = structuredClone(session);
+      const copy = structuredClone(session);
+      const result = change(copy);
+      // Fail the CP2 write (the transition creating -> created) on every attempt.
+      if (copy.antigravitySharedOpening?.phase === 'created' && before.antigravitySharedOpening?.phase === 'creating') {
+        throw busyErr;
+      }
+      session = copy;
+      return result;
+    };
+    let createCalls = 0;
+    const remote: AntigravitySharedOpeningRemote = {
+      async createConversation() {
+        createCalls += 1;
+        return { conversationId: '44444444-5555-6666-7777-888888888888' };
+      },
+      async getConversation() {
+        return { conversationId: '44444444-5555-6666-7777-888888888888' };
+      },
+    };
+    await expect(openAntigravitySharedConversation(mutate, remote, undefined, {
+      maxCheckpointAttempts: 2, clearRetryDelayMs: 1,
+    })).rejects.toThrow(/database is locked/);
+    expect(createCalls).toBe(1);
+    expect(session.antigravitySharedOpening?.phase).toBe('creating');
+    expect(session.antigravitySharedOpening?.conversationId).toBeUndefined();
+  });
+
+  it('persists created onto a session closed during RPC so reactivation resumes without a second create', async () => {
+    let session = makePreparedSession(home);
+    const mutate = <T>(change: (row: Session) => T): T => {
+      const copy = structuredClone(session);
+      const result = change(copy);
+      session = copy;
+      return result;
+    };
+    let createCalls = 0;
+    const remote: AntigravitySharedOpeningRemote = {
+      async createConversation() {
+        createCalls += 1;
+        // Close the topic while CreateConversation is in flight.
+        session.status = 'closed';
+        return { conversationId: '55555555-6666-7777-8888-999999999999' };
+      },
+      async getConversation(cid) {
+        return { conversationId: cid };
+      },
+    };
+    // Checkpoint 3 refuses to bind a closed session, but Checkpoint 2 has durably
+    // recorded created + the id (the id is not lost).
+    await expect(openAntigravitySharedConversation(mutate, remote)).rejects.toThrow(/session changed before binding/);
+    expect(session.status).toBe('closed');
+    expect(session.antigravitySharedOpening?.phase).toBe('created');
+    expect(session.antigravitySharedOpening?.conversationId).toBe('55555555-6666-7777-8888-999999999999');
+
+    // Reactivate and retry: resumes from `created`, verifies and binds with no second Create.
+    session.status = 'active';
+    let resumeCreates = 0;
+    const resumeRemote: AntigravitySharedOpeningRemote = {
+      async createConversation() {
+        resumeCreates += 1;
+        throw new Error('must not create again');
+      },
+      async getConversation(cid) {
+        return { conversationId: cid };
+      },
+    };
+    const id = await openAntigravitySharedConversation(mutate, resumeRemote);
+    expect(id).toBe('55555555-6666-7777-8888-999999999999');
+    expect(resumeCreates).toBe(0);
+    expect(createCalls).toBe(1);
+    expect(session.cliSessionId).toBe('55555555-6666-7777-8888-999999999999');
+  });
+
+  it('awaits an async preflight before writing Checkpoint 1', async () => {
+    let session = makePreparedSession(home);
+    const mutate = <T>(change: (row: Session) => T): T => {
+      const copy = structuredClone(session);
+      const result = change(copy);
+      session = copy;
+      return result;
+    };
+    let preflightResolved = false;
+    let createSawPreflight = false;
+    const remote: AntigravitySharedOpeningRemote = {
+      async preflight() {
+        await new Promise(resolve => setTimeout(resolve, 1));
+        preflightResolved = true;
+      },
+      async createConversation() {
+        createSawPreflight = preflightResolved;
+        return { conversationId: '66666666-7777-8888-9999-aaaaaaaaaaaa' };
+      },
+      async getConversation(cid) {
+        return { conversationId: cid };
+      },
+    };
+    await openAntigravitySharedConversation(mutate, remote);
+    expect(preflightResolved).toBe(true);
+    expect(createSawPreflight).toBe(true);
+  });
+
   it('never falls back to normal bot defaults on shared restart or partial effort-only snapshots, and guards ACP too', () => {
     const adapter = createAntigravityAdapter('/usr/local/bin/agy');
     const convId = '33333333-4444-5555-6666-777777777777';
