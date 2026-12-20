@@ -42,6 +42,7 @@ import type { WecomBridgePolicy } from '../im/wecom/gateway/bridge/types.js';
 import type { WecomInboundMessage } from '../im/wecom/protocol/types.js';
 import type { WecomLocalAttachment } from '../im/wecom/gateway/media.js';
 import type { ChatContext, LarkAttachment, LarkMention } from '../types.js';
+import { readGlobalConfig } from '../global-config.js';
 
 export type PreviewChatMode = 'group-multi-bot' | 'group-solo' | 'dm-solo';
 export type PreviewEnvelopeMode = 'auto' | 'hook' | 'inline';
@@ -62,6 +63,8 @@ export interface CustomizationPreviewScenario {
   workflowHint: boolean;
   noVisibleOutputHint: boolean;
   crossPrincipalInterruption: boolean;
+  /** Render one real personal-substitute trigger, including its saved prompt. */
+  personalSubstitute: boolean;
   promptInjection: 'default' | 'none';
   envelopeMode: PreviewEnvelopeMode;
   sendKind: PreviewSendKind;
@@ -136,6 +139,7 @@ export function parseCustomizationPreviewScenario(value: unknown): Customization
     workflowHint: bool(raw, 'workflowHint', false),
     noVisibleOutputHint: bool(raw, 'noVisibleOutputHint', false),
     crossPrincipalInterruption: bool(raw, 'crossPrincipalInterruption', false),
+    personalSubstitute: bool(raw, 'personalSubstitute', false),
     promptInjection: choice(raw, 'promptInjection', ['default', 'none'] as const, 'default'),
     envelopeMode: choice(raw, 'envelopeMode', ['auto', 'hook', 'inline'] as const, 'auto'),
     sendKind: choice(raw, 'sendKind', ['final', 'progress', 'auxiliary'] as const, 'final'),
@@ -382,7 +386,8 @@ function previewPathSummary(stage: PromptStage, scenario: CustomizationPreviewSc
   if (scenario.cliId === 'mojo') {
     return `Mojo · ${stage === 'new' ? '会话开始' : '每条新消息'}：MojoBackend.decorate 每轮前置 operator / skill / 格式提示，用户原文与本轮上下文随后进入同一请求。`;
   }
-  const prefix = scope === 'wecom' ? '企业微信网关指令 + 专用 core' : cliLabel;
+  const prefix = scope === 'wecom' ? '企业微信网关指令 + 专用 core'
+    : scenario.personalSubstitute ? `${cliLabel} · 个人替身触发回合（含已保存 customPrompt）` : cliLabel;
   if (stage === 'new' && injects) {
     return `${prefix} · 会话开始：系统规则走系统提示参数（Claude Code 为 --append-system-prompt）${hook ? '，本轮上下文走 UserPromptSubmit Hook（终端不可见）' : ''}，用户原文走 PTY${hook ? '' : '内联信封'}。`;
   }
@@ -476,7 +481,7 @@ export function buildCustomizationPreview(input: {
     if (rendered) channels.push(rendered);
   } else {
     const preview: PromptPreviewTurnOverrides = {
-      replyDelivery: scenario.replyDelivery,
+      replyDelivery: scenario.personalSubstitute ? 'transcript' : scenario.replyDelivery,
       attentionSendSupported: scenario.attentionSend,
       whiteboard: scenario.whiteboard,
       summaryMemory: scope === 'wecom' ? false : scenario.summaryMemory,
@@ -513,7 +518,7 @@ export function buildCustomizationPreview(input: {
           attentionSendSupported: scenario.attentionSend,
           triggerUserAuth: preview.triggerUserAuth,
           larkToolAppId: preview.larkToolAppId,
-          replyDelivery: scenario.replyDelivery,
+          replyDelivery: scenario.personalSubstitute ? 'transcript' : scenario.replyDelivery,
           solo: scenario.chatMode !== 'group-multi-bot',
           cliId: scenario.cliId,
           featureOverrides,
@@ -543,6 +548,15 @@ export function buildCustomizationPreview(input: {
     const mentions: LarkMention[] | undefined = undefined;
     const availableBots = scenario.chatMode === 'group-multi-bot' && scope !== 'wecom' ? SAMPLE_BOTS : undefined;
     const text = locale === 'en' ? SAMPLE_TEXT_EN : SAMPLE_TEXT_ZH;
+    const personal = scenario.personalSubstitute && scope !== 'wecom'
+      ? readGlobalConfig().personalSubstitute : undefined;
+    const substituteTrigger = scenario.personalSubstitute && scope !== 'wecom' ? {
+      target: { openId: 'ou_preview_owner', name: 'Preview Owner' },
+      disclosure: 'prefix' as const,
+      personalSubstitute: true as const,
+      replyAsOwner: true,
+      ...(personal?.customPrompt ? { customPrompt: personal.customPrompt } : {}),
+    } : undefined;
     const opts = {
       promptInjection: scenario.promptInjection,
       whiteboardId: scenario.whiteboard ? 'wb_preview' : undefined,
@@ -552,6 +566,7 @@ export function buildCustomizationPreview(input: {
       attentionSendSupported: scenario.attentionSend,
       turnId: 'preview_turn',
       sessionBackendType: 'pty' as const,
+      substituteTrigger,
     };
     const blocks = runWithPromptPreview({ state, skillBodies, onKey: (key, renderedText) => blockKeys.push({ key, text: renderedText }) }, () => stage === 'new'
       ? buildNewTopicBlocks(

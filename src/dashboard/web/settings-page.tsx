@@ -28,6 +28,11 @@ import { platformMachineBaseUrlForBinding } from '../../platform/machine-url.js'
 import { FeishuLoginModal } from './feishu-login-modal.js';
 import { callRepairRedirects } from './open-platform-redirect-repair-ui.js';
 import { SETTINGS_SECTIONS, type SettingsSection } from './settings-sections.js';
+import {
+  PersonalSubstituteSettingsEditor,
+  parsePersonalSubstituteSettings,
+  type PersonalSubstituteSettingsValue,
+} from './personal-substitute-settings.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { readPromptCacheConfig, resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
@@ -159,6 +164,7 @@ interface DashboardSettings {
     }>;
     targetDaemonOnline: boolean;
   };
+  personalSubstitute: PersonalSubstituteSettingsValue;
   noVisibleOutputHint: boolean;
   crossPrincipalInterruption: boolean;
   /** scheduleDelegation switches / botGrants. */
@@ -360,6 +366,7 @@ export function parseSettings(s: any): DashboardSettings {
       botOptions: Array.isArray(s?.hostOverloadAlert?.botOptions) ? s.hostOverloadAlert.botOptions : [],
       targetDaemonOnline: s?.hostOverloadAlert?.targetDaemonOnline === true,
     },
+    personalSubstitute: parsePersonalSubstituteSettings(s?.personalSubstitute),
     noVisibleOutputHint: s?.noVisibleOutputHint === true,
     crossPrincipalInterruption: s?.crossPrincipalInterruption === true,
     scheduleBotGrants: {
@@ -1101,6 +1108,15 @@ export function SettingsPage() {
     />
   );
 
+  const completePersonalSubstituteMigration = useCallback((rawSettings: unknown) => {
+    const saved = parseSettings(rawSettings);
+    acceptDashboardSettingsSnapshot(rawSettings);
+    setSettings(saved);
+    setSettingsMsg(null);
+    ui.publicReadOnly = saved.publicReadOnly;
+    store.setScheduleTimeZone(saved.effectiveScheduleTimeZone);
+  }, []);
+
   const settingsBody = settings ? (
     <SettingsBody
       settings={savingKey === 'sessionTitleMode' ? settings : { ...settings, sessionTitleMode: sharedTitleMode }}
@@ -1117,6 +1133,7 @@ export function SettingsPage() {
       feishuLoginQr={feishuLoginQr}
       onCloseFeishuLoginQr={() => setFeishuLoginQr(null)}
       onFeishuLoginQr={setFeishuLoginQr}
+      onPersonalSubstituteMigrationComplete={completePersonalSubstituteMigration}
       onSave={saveSettings}
     />
   ) : loadError ? (
@@ -1170,6 +1187,7 @@ export function SettingsBody(props: {
   onCloseFeishuLoginQr(): void;
   /** per-bot 前置配置失败且需要重新登录开放平台时，把二维码顶到本页已有的扫码面板。 */
   onFeishuLoginQr(qr: string | null): void;
+  onPersonalSubstituteMigrationComplete?(settings: unknown): void;
   onSave(key: string, payload: unknown, optimistic: (settings: DashboardSettings) => DashboardSettings): Promise<void>;
 }) {
   const tr = useT();
@@ -1747,6 +1765,29 @@ export function SettingsBody(props: {
             value={settings.compiledWiki}
             disabled={dis || savingKey === 'compiledWiki'}
             onSave={next => props.onSave('compiledWiki', { compiledWiki: next }, s => ({ ...s, compiledWiki: next }))}
+          />
+        </SettingsBlock>
+      </SettingsGroup>
+      <SettingsGroup className="settings-group-personal-substitute">
+        <SettingsBlock id="settings-personal-substitute" title={tr('settings.sectionPersonalSubstitute')}>
+          <PersonalSubstituteSettingsEditor
+            value={settings.personalSubstitute}
+            disabled={dis}
+            saving={savingKey === 'personalSubstitute'}
+            onSave={config => props.onSave(
+              'personalSubstitute',
+              { personalSubstitute: config },
+              current => ({
+                ...current,
+                personalSubstitute: parsePersonalSubstituteSettings({
+                  ...config,
+                  targetBotAppId: config.targetBotAppId ?? null,
+                  botOptions: current.personalSubstitute.botOptions,
+                  legacyOwnerBotAppIds: current.personalSubstitute.legacyOwnerBotAppIds,
+                }),
+              }),
+            )}
+            onMigrationComplete={props.onPersonalSubstituteMigrationComplete}
           />
         </SettingsBlock>
       </SettingsGroup>

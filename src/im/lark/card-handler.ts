@@ -211,6 +211,7 @@ import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOw
 import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
+import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-runtime.js';
 import { isSharedAdoptSession } from '../../core/shared-adopt.js';
 import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
 
@@ -4431,7 +4432,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (strictMode === 'p2p') {
         return reject(t('cmd.substitute.unsupported', undefined, loc));
       }
-      if (strictMode === 'topic' && getBot(receivedAppId).config.substituteMode?.topicGroups === false) {
+      if (strictMode === 'topic' && resolveEffectiveSubstituteMode(receivedAppId)?.topicGroups === false) {
         return reject(t('cmd.substitute.topic_disabled', undefined, loc));
       }
 
@@ -4456,7 +4457,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         if (!canOperate(receivedAppId, receivedChatId, operatorOpenId)) {
           return { ok: false, key: 'cmd.substitute.owner_only' };
         }
-        const liveCfg = getBot(receivedAppId).config.substituteMode;
+        const liveCfg = resolveEffectiveSubstituteMode(receivedAppId);
         if (liveCfg?.enabled !== true) return { ok: false, key: 'cmd.substitute.unsupported' };
         if (liveCfg.excludedChats?.includes(receivedChatId)) {
           return { ok: false, key: 'cmd.substitute.blocked' };

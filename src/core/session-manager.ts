@@ -1050,6 +1050,7 @@ function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
     `  ${renderLegacySubstituteTarget(trigger)}`,
     `  <disclosure>${xmlEscape(disclosure)}</disclosure>`,
     `  <instruction>${xmlEscape(substituteInstruction(disclosure))}</instruction>`,
+    ...(trigger.customPrompt ? [`  <custom_prompt>${xmlEscape(trigger.customPrompt)}</custom_prompt>`] : []),
     '</substitute_trigger>',
   ].join('\n');
 }
@@ -1061,9 +1062,10 @@ function renderSubstitutePolicy(trigger?: SubstituteTrigger): string {
   const disclosure = trigger.disclosure ?? 'prefix';
   return [
     '<substitute_policy>',
-    '  <match>configured_target_mention</match>',
+    `  <match>${trigger.personalSubstitute === true ? 'personal_global_trigger' : 'configured_target_mention'}</match>`,
     `  <disclosure>${disclosure}</disclosure>`,
     `  <instruction>${substituteInstruction(disclosure)}</instruction>`,
+    ...(trigger.customPrompt ? [`  <custom_prompt>${xmlEscape(trigger.customPrompt)}</custom_prompt>`] : []),
     '</substitute_policy>',
   ].join('\n');
 }

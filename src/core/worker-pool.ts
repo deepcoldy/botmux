@@ -278,6 +278,8 @@ import {
 import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './reply-delivery.js';
 import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, substituteOwnerDeliveryDecision, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
+import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
+import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
 import {
   externalAuthorizationTerminalReceiptKindFor,
@@ -19299,7 +19301,7 @@ export function substituteCardControlFor(ds: DaemonSession): SubstituteCardContr
     ds.larkAppId,
     ds.chatId,
     ds.chatType,
-    getBot(ds.larkAppId).config.substituteMode,
+    resolveEffectiveSubstituteMode(ds.larkAppId),
   );
 }
 
@@ -47452,6 +47454,7 @@ function deliverFinalOutput(
           sessionId: ds.session.sessionId,
           chatId: ds.chatId,
           target: substituteOwnerTarget,
+          ownerPolicy: ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy,
           text: prepareLocalAddressContent(safeAssistantText, 'text',
             localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)),
           clientRequestId: deliveryReplyOptions.uuid,
@@ -47482,6 +47485,7 @@ function deliverFinalOutput(
           sessionId: ds.session.sessionId,
           chatId: ds.chatId,
           target: substituteOwnerTarget,
+          ownerPolicy: ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy,
           text: sendReplyFile ? 'reply.md' : prepareLocalAddressContent(safeAssistantText, 'text',
             localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)),
           ...(ownerReplyFile ? { attachments: [{
@@ -47492,9 +47496,14 @@ function deliverFinalOutput(
             size: ownerReplyFile.bytes.length,
           }] } : {}),
           clientRequestId: deliveryReplyOptions.uuid,
+          readLiveGlobal: () => readGlobalConfig({ fresh: true }),
           ...(effectHooks ? { effectHooks } : {}),
           assertCurrent: () => {
             if (!ownsOpenSession()) throw new Error('substitute owner session is no longer current');
+            const policy = ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy;
+            if (policy?.personal === true && isPersonalSubstituteChatPaused(ds.larkAppId, ds.chatId)) {
+              throw new SubstituteOwnerSendError('chat_paused');
+            }
           },
         });
       const substituteOwnerDelivery = substituteOwnerTurn

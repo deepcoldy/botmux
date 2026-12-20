@@ -18809,6 +18809,257 @@ form.dashboard-toolbar > input[type="text"]:focus {
   align-content: start;
 }
 
+/* Machine-wide owner replies are a cohesive policy, not another narrow
+   waterfall tile. Keep target/readiness and safety full-width, with the denser
+   trigger and duty columns beside one another on desktop. */
+.settings-group-personal-substitute .settings-group-card {
+  display: block;
+}
+
+.settings-personal-substitute {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.personal-substitute-policy-grid,
+.personal-substitute-two-column,
+.personal-substitute-toggle-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  min-width: 0;
+}
+
+.personal-substitute-group {
+  min-width: 0;
+  margin: 0;
+  padding: 16px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg, 14px);
+  background: color-mix(in srgb, var(--surface-muted, var(--surface)) 58%, transparent);
+}
+
+.personal-substitute-group-target,
+.personal-substitute-group-scopes,
+.personal-substitute-group-safety {
+  grid-column: 1 / -1;
+}
+
+.personal-substitute-group > legend {
+  padding: 0 6px;
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 750;
+}
+
+.personal-substitute-group > .settings-help {
+  margin: 0 0 10px;
+}
+
+.personal-substitute-toggle-grid {
+  margin-bottom: 14px;
+}
+
+.personal-substitute-toggle-grid .toggle-row {
+  min-width: 0;
+}
+
+.personal-substitute-field {
+  display: grid;
+  align-content: start;
+  gap: 7px;
+  min-width: 0;
+  margin: 10px 0;
+}
+
+.personal-substitute-field :where(input, textarea, select),
+.personal-substitute-target-row :where(input, select) {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.personal-substitute-field textarea {
+  resize: vertical;
+  line-height: 1.55;
+}
+
+.personal-substitute-bot-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0;
+}
+
+.personal-substitute-bot-meta > span {
+  padding: 3px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-full);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.personal-substitute-bot-meta > .is-ready {
+  border-color: color-mix(in srgb, var(--success) 34%, var(--border-soft));
+  color: var(--success);
+}
+
+.personal-substitute-bot-meta > .is-warning {
+  border-color: color-mix(in srgb, var(--warning) 34%, var(--border-soft));
+  color: var(--warning);
+}
+
+.personal-substitute-bridge-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md, 10px);
+  color: var(--muted);
+  background: var(--surface);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.personal-substitute-bridge-status > span {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.personal-substitute-bridge-status > p {
+  margin: 0;
+}
+
+.personal-substitute-bridge-status.is-ready {
+  border-color: color-mix(in srgb, var(--success) 32%, var(--border-soft));
+  color: var(--success);
+}
+
+.personal-substitute-bridge-status.is-unavailable {
+  border-color: color-mix(in srgb, var(--warning) 36%, var(--border-soft));
+  background: color-mix(in srgb, var(--warning) 7%, var(--surface));
+  color: var(--warning);
+}
+
+.personal-substitute-migration {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--border-soft));
+  border-radius: var(--radius-md, 10px);
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface));
+}
+
+.personal-substitute-migration > p,
+.personal-substitute-migration > ul {
+  margin: 0;
+}
+
+.personal-substitute-migration > ul {
+  padding-left: 20px;
+}
+
+.personal-substitute-targets {
+  display: grid;
+  justify-items: start;
+  gap: 9px;
+  min-width: 0;
+  margin: 16px 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.personal-substitute-targets > .settings-help {
+  margin: 0;
+}
+
+.personal-substitute-target-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.7fr) minmax(180px, 1.4fr) minmax(140px, 1fr) auto;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.personal-substitute-validation:empty {
+  display: none;
+}
+
+.personal-substitute-validation p {
+  margin: 0;
+}
+
+.personal-substitute-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.personal-substitute-actions > .settings-help {
+  margin: 0 auto 0 0;
+}
+
+.bot-defaults-page .bd-personal-substitute-legacy-warning {
+  display: grid;
+  gap: 7px;
+  margin: 10px 0;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--warning) 48%, var(--border-soft));
+  border-radius: var(--radius-md, 10px);
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+  color: var(--warning);
+}
+
+.bd-personal-substitute-legacy-warning > p {
+  margin: 0;
+  color: var(--fg);
+  line-height: 1.5;
+}
+
+.bd-personal-substitute-legacy-warning > a {
+  width: fit-content;
+  font-weight: 700;
+}
+
+@media (max-width: 760px) {
+  .personal-substitute-policy-grid,
+  .personal-substitute-two-column,
+  .personal-substitute-toggle-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .personal-substitute-group-target,
+  .personal-substitute-group-scopes,
+  .personal-substitute-group-safety {
+    grid-column: auto;
+  }
+
+  .personal-substitute-target-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .personal-substitute-target-row > :where(input, select) {
+    grid-column: 1;
+  }
+
+  .personal-substitute-target-row > button {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+
 .settings-vc-block .settings-card {
   grid-template-columns: max-content minmax(280px, 1fr);
   align-items: center;

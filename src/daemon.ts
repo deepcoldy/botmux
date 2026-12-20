@@ -1408,6 +1408,13 @@ import type { SavedWorkflowActorContext } from './workflows/v3/library-service.j
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
 import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-send.js';
 import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { evaluatePersonalSubstituteGate, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
+import {
+  isPersonalSubstituteChatPaused,
+  isPersonalSubstituteOwnerMessage,
+  personalSubstituteOwnerSpokeAt,
+} from './services/personal-substitute-state-store.js';
+import { isSubstituteEnabledForChat } from './services/substitute-chat-toggle-store.js';
 import { resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
 import { pluginCommandGateway } from './core/plugins/commands/runtime.js';
 import type { PluginCommandTable } from './core/plugins/commands/gateway.js';
@@ -5363,20 +5370,71 @@ async function prepareSubstituteModeAdmission(
   effectiveBot = getBot(larkAppId).config,
 ): Promise<string | undefined> {
   const bot = effectiveBot;
-  const mode = bot.substituteMode;
+  const mode = resolveEffectiveSubstituteMode(larkAppId);
+  const personalSource = trigger.personalSubstitute === true || trigger.ownerPolicy?.personal === true;
+  if (personalSource && (!mode?.personalSubstitute || !trigger.personalEvidence)) {
+    return 'personal_policy_changed';
+  }
+  if (personalSource && mode?.personalSubstitute && trigger.personalEvidence) {
+    const evidence = trigger.personalEvidence;
+    if (!personalSubstituteTargetIsCurrent(trigger.target, mode.targets)) {
+      return 'personal_gate_target_changed';
+    }
+    const decision = evaluatePersonalSubstituteGate({
+      mode,
+      chatType: evidence.chatType,
+      chatId,
+      sender: evidence.sender,
+      text: evidence.gateText,
+      targetMentioned: evidence.targetMentioned,
+      keywordText: evidence.keywordText,
+      knownOwnerEcho: isPersonalSubstituteOwnerMessage(larkAppId, chatId, evidence.messageId),
+      manualPaused: isPersonalSubstituteChatPaused(larkAppId, chatId)
+        || (evidence.chatType === 'group' && !isSubstituteEnabledForChat(larkAppId, chatId)),
+      ownerSpokeAt: personalSubstituteOwnerSpokeAt(larkAppId, chatId),
+      now: Date.now(),
+      stewardSignature: bot.steward?.ownerSendSignature,
+      hasAttachments: evidence.hasAttachments,
+    });
+    if (!decision.ok) return `personal_gate_${decision.reason}`;
+  }
   delete trigger.readOnly;
   trigger.replyAsOwner = mode?.replyAsOwner === true;
+  if (mode?.personalSubstitute) {
+    trigger.personalSubstitute = true;
+    if (mode.personalSubstitute.customPrompt) trigger.customPrompt = mode.personalSubstitute.customPrompt;
+    else delete trigger.customPrompt;
+  } else {
+    delete trigger.personalSubstitute;
+    delete trigger.customPrompt;
+  }
+  trigger.ownerPolicy = trigger.replyAsOwner ? {
+    personal: mode?.personalSubstitute !== undefined,
+    ...(mode?.ownerSendSignature ? { ownerSendSignature: mode.ownerSendSignature } : {}),
+  } : undefined;
   if ((trigger.replyAsOwner || mode?.readOnlyTools === true)
     && !supportsTranscriptReplyDeliveryForBot(bot.cliId, { sandbox: bot.sandbox })) {
     return 'owner_reply_transcript_unsupported';
   }
-  if (mode?.readOnlyTools !== true) return undefined;
+  let trust: import('./core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy | undefined;
+  if (mode?.personalSubstitute || mode?.readOnlyTools === true) {
+    trust = await resolveSubstituteChatTrust(larkAppId, chatId);
+  }
+  if (mode?.personalSubstitute) {
+    const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!);
+    if (!admission.allow) return 'external_chat_disabled';
+    // External/unknown personal turns always use the cropped read-only snapshot,
+    // even when the operator disabled the broader internal read-only preset.
+    if (admission.readOnly) trigger.readOnly = trust!;
+  } else if (mode?.readOnlyTools === true) {
+    trigger.readOnly = trust!;
+  }
+  if (!trigger.readOnly) return undefined;
   const unsupported = substituteReadOnlySupportReason({
     ...bot,
     codexRpcInput: resolveBotCodexRpcInput(bot, config.codexRpcInputDefault),
   });
   if (unsupported) return `read_only_${unsupported}`;
-  trigger.readOnly = await resolveSubstituteChatTrust(larkAppId, chatId);
   return undefined;
 }
 
@@ -5406,6 +5464,11 @@ function validateExistingSubstituteSession(
 }
 
 async function rejectSubstituteAdmission(ctx: RoutingContext, reason: string): Promise<void> {
+  if (reason === 'external_chat_disabled' || reason === 'personal_policy_changed' || reason.startsWith('personal_gate_')) {
+    logger.info(`[personal-substitute:${ctx.larkAppId}] current policy kept message silent reason=${reason} message=${ctx.messageId}`);
+    markIngressAdmitted(ctx);
+    return;
+  }
   logger.warn(`[substitute:${ctx.larkAppId}] admission refused reason=${reason} message=${ctx.messageId}`);
   await replyMessage(ctx.larkAppId, ctx.messageId,
     tr('daemon.substitute_policy_rejected', { reason }, localeForBot(ctx.larkAppId)), 'text')
@@ -30822,6 +30885,7 @@ async function runPassthroughCascade(args: {
   senderIsBot: boolean;
   substitute: boolean;
   substituteReplyAsOwner?: boolean;
+  substituteOwnerPolicy?: import('./types.js').SubstituteOwnerTurnPolicy;
 }): Promise<void> {
   const { ds, items, anchor, larkAppId, data, ctx, parsed } = args;
   const loc = localeForBot(larkAppId);
@@ -30882,6 +30946,7 @@ async function runPassthroughCascade(args: {
           senderIsBot: args.senderIsBot,
           substitute: args.substitute,
           substituteReplyAsOwner: args.substituteReplyAsOwner,
+          substituteOwnerPolicy: args.substituteOwnerPolicy,
           inThread: !!parsed.threadId,
           // 最后一条沿用真实 messageId（与单条透传逐字相同）；之前的用派生 id。
           ...(last ? {} : { turnId: `${parsed.messageId}#c${i + 1}` }),
@@ -30972,6 +31037,7 @@ function deliverPassthroughToExistingSession(
     substitute: boolean;
     /** Frozen owner-identity choice for this exact inbound turn. */
     substituteReplyAsOwner?: boolean;
+    substituteOwnerPolicy?: import('./types.js').SubstituteOwnerTurnPolicy;
     /** The inbound message carried a Lark thread_id (see
      *  FrozenSessionReplyContext.inThread). */
     inThread?: boolean;
@@ -31055,7 +31121,7 @@ function deliverPassthroughToExistingSession(
     ds.session.quoteTargetSenderOpenId = turn.senderOpenId;
     ds.session.quoteTargetSenderIsBot = turn.senderIsBot;
     const substituteReplyMode = turn.substitute
-      ? (getBot(larkAppId).config.substituteMode?.replyMode ?? 'thread')
+      ? (resolveEffectiveSubstituteMode(larkAppId)?.replyMode ?? 'thread')
       : 'thread';
     // Passthrough is a raw CLI command (no @-mentions) — window is the sender only.
     const localCliCommand = isLocalCliCommand(cmd);
@@ -31064,6 +31130,7 @@ function deliverPassthroughToExistingSession(
       quoteOnly: substituteReplyMode === 'quote',
       substitute: turn.substitute,
       substituteReplyAsOwner: turn.substituteReplyAsOwner === true,
+      substituteOwnerPolicy: turn.substituteOwnerPolicy,
       senderOpenId: turn.senderOpenId,
       participants: passthroughWindow.participants,
       participantsIncomplete: passthroughWindow.incomplete,
@@ -31323,9 +31390,9 @@ async function startInitialPassthroughSession(args: {
   // existing session, existing-session passthrough): chat-scope substitute
   // turns need quoteOnly / substitute on the reply target.
   const substituteReplyMode = substitute
-    ? (getBot(larkAppId).config.substituteMode?.replyMode ?? 'thread')
+    ? (resolveEffectiveSubstituteMode(larkAppId)?.replyMode ?? 'thread')
     : 'thread';
-  beginReplyTargetTurn(ds, replyRootId, messageId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute, substituteReplyAsOwner: substitute && substituteReplyAsOwner === true, senderOpenId, participants: initialWindow.participants, participantsIncomplete: initialWindow.incomplete, inThread: !!parsed.threadId, sourceMessageId: parsed.messageId });
+  beginReplyTargetTurn(ds, replyRootId, messageId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute, substituteReplyAsOwner: substitute && substituteReplyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy, senderOpenId, participants: initialWindow.participants, participantsIncomplete: initialWindow.incomplete, inThread: !!parsed.threadId, sourceMessageId: parsed.messageId });
   sessionStore.updateSession(ds.session);
   const registration = await claimNewDaemonSession(activeSessions, ds);
   if (!registration.accepted) {
@@ -32683,6 +32750,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const newTopicCommandLane = explicit ? '' : parsed.content.trim();
   if (explicit) parsed.content = explicit.body;
   if (newTopicCommandPrompt) parsed.content = newTopicCommandPrompt;
+  if (ctx.substituteTrigger?.promptText !== undefined) parsed.content = ctx.substituteTrigger.promptText;
 
   const followupContent = parsed.content.trim();
   let content = composeForwardFollowupContent(forwardSeedContent, followupContent);
@@ -33329,7 +33397,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // and keep their normal streaming card — no compensation needed there.
   const shouldSendSubstituteControlCard = substituteTrigger
     && scope === 'chat'
-    && !botCfg.substituteMode?.disableControlCard
+    && !resolveEffectiveSubstituteMode(larkAppId)?.disableControlCard
     && !session.substituteControlCardSent;
 
   const ds: DaemonSession = {
@@ -33405,7 +33473,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     sessionStore.updateSession(ds.session);
   }
   const substituteReplyMode = substituteTrigger
-    ? (botCfg.substituteMode?.replyMode ?? 'thread')
+    ? (resolveEffectiveSubstituteMode(larkAppId)?.replyMode ?? 'thread')
     : 'thread';
   // Post inline-@ participants from BOTH the current message and a folded
   // forward seed — extracted once so the CAS-loser handoff below can carry the
@@ -33415,7 +33483,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // Turn key is the reply anchor (== messageId outside session-group births) so
   // the per-turn reply context and currentReplyTarget.turnId line up with the
   // worker's turn id — current-turn provenance requires that equality.
-  beginReplyTargetTurn(ds, replyRootId, replyAnchorId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, senderOpenId, participants: newTopicWindow.participants, participantsIncomplete: newTopicWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId });
+  beginReplyTargetTurn(ds, replyRootId, replyAnchorId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy, senderOpenId, participants: newTopicWindow.participants, participantsIncomplete: newTopicWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId });
   sessionStore.updateSession(ds.session);
   const registration = await claimNewDaemonSession(activeSessions, ds);
   if (!registration.accepted) {
@@ -35701,7 +35769,7 @@ async function handleThreadReplyAdmittedInner(
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, ctxChatId, parsed, zeroInjection)
     + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, data, zeroInjection);
-  const taskText = stripCrossPrincipalAsToken(parsed.content).text;
+  const taskText = ctx.substituteTrigger?.promptText ?? stripCrossPrincipalAsToken(parsed.content).text;
   let workflowPrompt: string | undefined;
   if (!prepared && !ctx.cascadeBodyReentry && !ctx.completionProposalContinuation) {
     const existingHookSession = activeSessions.get(runtimeSessionKey);
@@ -35749,11 +35817,14 @@ async function handleThreadReplyAdmittedInner(
     return threadSenderCached;
   };
 
-  let content = parsed.content.trim();
+  let content = ctx.substituteTrigger?.promptText ?? parsed.content.trim();
   // Strip leading @<bot> mentions so "@bot /restart" is recognized as a command.
   // threadCommandLane 是免@ 命令模板改写**之前**的正文；没有模板时与 content
   // 逐字相同（见上方 threadCommandPrompt 处的说明）。
   let cmdContent = stripLeadingMentions(threadCommandLane, followupMentions);
+  // The original /ai token remains in the command lane. Only model-facing text
+  // loses the prefix, so `/ai /stop` can never become a daemon control command.
+  if (ctx.substituteTrigger?.promptText !== undefined) parsed.content = ctx.substituteTrigger.promptText;
   // The administrative effort prefix was already consumed. Its attached task
   // remains literal model text while quota/resources/principal admission run.
   // Cross-chat thread follow-up replies from another group are also literal
@@ -36255,7 +36326,7 @@ async function handleThreadReplyAdmittedInner(
         dsPre.session.quoteTargetSenderIsBot = isForeignBot;
       }
       const substituteReplyMode = substituteTrigger
-        ? (getBot(larkAppId).config.substituteMode?.replyMode ?? 'thread')
+        ? (resolveEffectiveSubstituteMode(larkAppId)?.replyMode ?? 'thread')
         : 'thread';
       const postAt = prepared?.postParticipantMentions
         ?? collectPostAtMentions(data?.message, ctx.forwardSeedData?.message);
@@ -36269,7 +36340,7 @@ async function handleThreadReplyAdmittedInner(
       );
       beginReplyTargetTurn(dsPre, replyRootId, parsed.messageId, new Date().toISOString(), {
         quoteOnly: substituteReplyMode === 'quote',
-        substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
+        substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
         senderOpenId: callerOpenId,
         participants: window.participants,
         participantsIncomplete: window.incomplete,
@@ -36660,7 +36731,7 @@ async function handleThreadReplyAdmittedInner(
       }
     }
     const substituteReplyMode = substituteTrigger
-      ? (getBot(larkAppId).config.substituteMode?.replyMode ?? 'thread')
+      ? (resolveEffectiveSubstituteMode(larkAppId)?.replyMode ?? 'thread')
       : 'thread';
     // Sender name is best-effort here: getThreadSender() resolves later (this
     // hot path avoids an await before the buffering barrier), so the candidate
@@ -36675,7 +36746,7 @@ async function handleThreadReplyAdmittedInner(
     const existingWindow = buildTurnParticipants(larkAppId, callerOpenId, senderIsBotTriState(parsed.senderType, isForeignBot), parsed.mentions, undefined, existingPostAt);
     beginReplyTargetTurn(ds, replyRootId, parsed.messageId, new Date().toISOString(), {
       quoteOnly: substituteReplyMode === 'quote',
-      substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
+      substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
       senderOpenId: callerOpenId,
       participants: existingWindow.participants,
       participantsIncomplete: existingWindow.incomplete,
@@ -37203,7 +37274,7 @@ async function handleThreadReplyAdmittedInner(
     // sessions keep their streaming card, no control-card compensation).
     const shouldSendSubstituteControlCard = substituteTrigger
       && scope === 'chat'
-      && !botCfg.substituteMode?.disableControlCard
+      && !resolveEffectiveSubstituteMode(larkAppId)?.disableControlCard
       && !session.substituteControlCardSent;
 
     // Use the same layered oncall / inherit / default lookup as handleNewTopic
@@ -37280,11 +37351,11 @@ async function handleThreadReplyAdmittedInner(
       sessionStore.updateSession(newDs.session);
     }
     const substituteReplyMode = substituteTrigger
-      ? (botCfg.substituteMode?.replyMode ?? 'thread')
+      ? (resolveEffectiveSubstituteMode(larkAppId)?.replyMode ?? 'thread')
       : 'thread';
     const autoCreatePostAt = prepared?.postParticipantMentions ?? collectPostAtMentions(data?.message, ctx.forwardSeedData?.message);
     const autoCreateWindow = buildTurnParticipants(larkAppId, senderOId, senderIsBotTriState(parsed.senderType, isForeignBot), parsed.mentions, autoCreateSender?.name, autoCreatePostAt);
-    beginReplyTargetTurn(newDs, replyRootId, parsed.messageId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, senderOpenId: senderOId, participants: autoCreateWindow.participants, participantsIncomplete: autoCreateWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId });
+    beginReplyTargetTurn(newDs, replyRootId, parsed.messageId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy, senderOpenId: senderOId, participants: autoCreateWindow.participants, participantsIncomplete: autoCreateWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId });
     sessionStore.updateSession(newDs.session);
     const registration = await claimNewDaemonSession(activeSessions, newDs);
     if (!registration.accepted) {
@@ -38632,7 +38703,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       replyRootId,
       senderOpenId: senderOpenId,
       senderIsBot: isForeignBotSender,
-      substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
+      substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
     }).catch(err => {
       logger.error(`[${anchor.substring(0, 12)}] cascade failed: ${err instanceof Error ? err.message : String(err)}`);
     });
@@ -38916,7 +38987,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           replyRootId,
           senderOpenId: senderOpenId,
           senderIsBot: isForeignBotSender,
-          substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
+          substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
           inThread: !!parsed.threadId,
           onDelivered: () => markIngressAdmitted(ctx),
         });

@@ -15467,15 +15467,31 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       />
       <ToggleRow
         checked={replyAsOwner}
-        disabled={busy}
+        disabled={busy || !replyAsOwner}
         dataAction="toggle-substitute-reply-as-owner"
         title={tr('botDefaults.substituteReplyAsOwner')}
-        help={tr('botDefaults.substituteReplyAsOwnerHelp')}
+        help={tr('botDefaults.substituteReplyAsOwnerLegacyControlHelp')}
         onChange={value => {
-          setReplyAsOwner(value);
-          if (value) setReadOnlyTools(true);
+          // Legacy installations may always turn owner delivery OFF; new
+          // owner-identity enablement is deliberately global-only.
+          if (replyAsOwner && !value) setReplyAsOwner(false);
         }}
       />
+      {replyAsOwner ? (
+        <div className="bd-personal-substitute-legacy-warning" data-testid="legacy-reply-as-owner-warning" role="alert">
+          <strong>{tr('botDefaults.substituteReplyAsOwnerLegacyWarning')}</strong>
+          <p>{tr('botDefaults.substituteReplyAsOwnerLegacyWarningHelp')}</p>
+          <a href="#/settings?section=settings-personal-substitute" data-action="open-personal-substitute-settings">
+            {tr('botDefaults.substituteReplyAsOwnerMigrationLink')}
+          </a>
+        </div>
+      ) : (
+        <p className="help">
+          <a href="#/settings?section=settings-personal-substitute" data-action="open-personal-substitute-settings">
+            {tr('botDefaults.substituteReplyAsOwnerGlobalLink')}
+          </a>
+        </p>
+      )}
       {replyAsOwner && (
         <div className="bd-row">
           <p className="help" data-substitute-bridge-status={bridgeStatus.kind}>

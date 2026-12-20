@@ -849,6 +849,13 @@ describe('redactSettingsForPublic', () => {
       publicReadOnly: false,
       codexNotifier: { enabled: true, targetBotAppId: 'cli_codex' },
       hostOverloadAlert: { enabled: true, targetBotAppId: 'cli_notify' },
+      personalSubstitute: {
+        enabled: true,
+        targetBotAppId: 'cli_personal',
+        targets: [{ openId: 'ou_private_owner' }],
+        customPrompt: 'private prompt',
+        chats: ['oc_private'],
+      },
     }) as any;
     expect(out).toEqual({ publicReadOnly: false });
   });

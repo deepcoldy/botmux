@@ -309,6 +309,30 @@ vi.mock('../src/services/observed-bots-store.js', () => ({
   listObservedBots: (...args: any[]) => mockListObservedBots(...args),
 }));
 
+const personalRuntimeFixture = vi.hoisted(() => ({
+  global: undefined as undefined | import('../src/core/personal-substitute-config.js').PersonalSubstituteGlobalConfig,
+  paused: false,
+  ownerSpokeAt: undefined as number | undefined,
+  echo: false,
+  noteOwner: vi.fn(),
+}));
+vi.mock('../src/global-config.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/global-config.js')>();
+  return {
+    ...actual,
+    readGlobalConfig: (options?: Parameters<typeof actual.readGlobalConfig>[0]) => personalRuntimeFixture.global
+      ? { personalSubstitute: personalRuntimeFixture.global }
+      : actual.readGlobalConfig(options),
+  };
+});
+vi.mock('../src/services/personal-substitute-state-store.js', () => ({
+  isPersonalSubstituteChatPaused: () => personalRuntimeFixture.paused,
+  personalSubstituteOwnerSpokeAt: () => personalRuntimeFixture.ownerSpokeAt,
+  isPersonalSubstituteOwnerMessage: () => personalRuntimeFixture.echo,
+  notePersonalSubstituteOwnerSpoke: personalRuntimeFixture.noteOwner,
+  setPersonalSubstituteChatPaused: vi.fn(),
+}));
+
 const mockIsSubstituteEnabledForChat = vi.fn(() => true);
 vi.mock('../src/services/substitute-chat-toggle-store.js', async () => {
   const actual = await vi.importActual<typeof import('../src/services/substitute-chat-toggle-store.js')>(
@@ -431,6 +455,11 @@ beforeEach(() => {
   capturedWsClientOptions = undefined;
   config.daemon.forwardFollowupWaitMs = 0;
   mockReadFileSync.mockReset().mockReturnValue('[]');
+  personalRuntimeFixture.global = undefined;
+  personalRuntimeFixture.paused = false;
+  personalRuntimeFixture.ownerSpokeAt = undefined;
+  personalRuntimeFixture.echo = false;
+  personalRuntimeFixture.noteOwner.mockReset();
   mockListChatMessages.mockReset().mockResolvedValue([]);
   mockListChatMessagesUntil.mockReset().mockResolvedValue([]);
   mockListChats.mockReset().mockResolvedValue([]);
@@ -9469,6 +9498,114 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     await flushEventWork();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('personalSubstitute: routes mention + exact prefix with stripped model text and custom policy', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true,
+      targetBotAppId: MY_APP_ID,
+      targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      customPrompt: 'Answer briefly',
+      ownerSendSignature: '— personal',
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@_sub /ai please answer' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: expect.objectContaining({
+        target: expect.objectContaining({ openId: 'ou_sub' }),
+        promptText: 'please answer',
+        customPrompt: 'Answer briefly',
+        personalSubstitute: true,
+        ownerPolicy: { personal: true, ownerSendSignature: '— personal' },
+      }),
+    }));
+  });
+
+  it('personalSubstitute: manual pause wins over an explicit prefix in an owned relaxed chat', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+    };
+    personalRuntimeFixture.paused = true;
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: '@_sub /ai answer' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('personalSubstitute: owner presence silences ordinary text but explicit mention + prefix bypasses it', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      groupRequirePrefix: false, ownerPresencePauseMinutes: 10,
+    };
+    personalRuntimeFixture.ownerSpokeAt = Date.now() - 60_000;
+    mockGetChatMode.mockResolvedValue('group');
+    const mention = [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }];
+    await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'om_presence_plain', content: JSON.stringify({ text: '@_sub ordinary chat' }), mentions: mention,
+    }));
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'om_presence_explicit', content: JSON.stringify({ text: '@_sub /ai explicit question' }), mentions: mention,
+    }));
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic.mock.calls[0][1].substituteTrigger.promptText).toBe('explicit question');
+  });
+
+  it('personalSubstitute: persisted owner echo neither re-triggers nor records owner presence', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, ownerPresencePauseMinutes: 10, ownerSendSignature: '— new signature',
+    };
+    personalRuntimeFixture.echo = true;
+    const event = makeUserMessageEvent({
+      senderOpenId: 'ou_sub', messageId: 'om_known_owner_echo',
+      content: JSON.stringify({ text: '/ai recursive answer\n\n— old frozen signature' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(personalRuntimeFixture.noteOwner).not.toHaveBeenCalled();
+  });
+
+  it('personalSubstitute: DM requires opt-in and otherwise preserves ordinary Bot routing', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }], enableDm: false,
+    };
+    const ordinary = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatType: 'p2p', content: JSON.stringify({ text: 'hello' }) });
+    await capturedHandlers['im.message.receive_v1'](ordinary);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic.mock.calls[0][1].substituteTrigger).toBeUndefined();
+
+    handlers.handleNewTopic.mockClear();
+    personalRuntimeFixture.global = { ...personalRuntimeFixture.global, enableDm: true };
+    const personal = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_personal_dm', content: JSON.stringify({ text: 'hello again' }) });
+    await capturedHandlers['im.message.receive_v1'](personal);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(personal, expect.objectContaining({
+      substituteTrigger: expect.objectContaining({ personalSubstitute: true, promptText: 'hello again' }),
+    }));
   });
 
   for (const chatMode of ['group', 'topic'] as const) {

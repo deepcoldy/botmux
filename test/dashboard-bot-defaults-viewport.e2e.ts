@@ -1,7 +1,8 @@
 import {afterAll, beforeAll, describe, expect, it} from 'vitest';
 import {build} from 'esbuild';
 import {createServer, type Server} from 'node:http';
-import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {readFileSync, mkdirSync} from 'node:fs';
 import {chromium, type Browser, type Page} from 'playwright';
 import {botDefaultsSectionDomId} from '../src/dashboard/web/bot-defaults.js';
 import {botDefaultsLayoutApi} from './fixtures/bot-defaults-layout-api.js';
@@ -30,7 +31,7 @@ afterAll(async () => {
   await new Promise<void>(done => server ? server.close(() => done()) : done());
 });
 
-async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false) {
+async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false, legacyOwner = false) {
   const page = await browser.newPage({viewport: {width, height}, reducedMotion: 'reduce'});
   const errors: string[] = [];
   const writes: string[] = [];
@@ -39,7 +40,20 @@ async function openPage(width = 1280, height = 720, provider = 'lark', startOnOv
     const request = route.request();
     if (request.method() !== 'GET') writes.push(request.url());
     const path = new URL(request.url()).pathname;
-    const body = provider === 'wecom' ? wecomBotDefaultsApi(path).body : botDefaultsLayoutApi(path);
+    let body = provider === 'wecom' ? wecomBotDefaultsApi(path).body : botDefaultsLayoutApi(path);
+    if (legacyOwner && path === '/api/bots') {
+      const snapshot = body as { bots: Array<Record<string, unknown>> };
+      body = { ...snapshot, bots: snapshot.bots.map(bot => bot.larkAppId === 'local_assistant' ? {
+        ...bot,
+        substituteMode: {
+          enabled: true,
+          targets: [{ openId: 'ou_demo_owner', name: 'Owner（示例）' }],
+          replyAsOwner: true,
+          readOnlyTools: true,
+          ownerSendSignature: '— 本人授权代答（示例）',
+        },
+      } : bot) };
+    }
     await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify(body)}).catch(() => {});
   });
   page.setDefaultTimeout(8000);
@@ -129,30 +143,31 @@ describe('Bot configuration viewport', () => {
     } finally { await page.close(); }
   });
 
-  it('shows owner-reply safety controls and applies the read-only recommendation', async () => {
-    const {page, errors} = await openPage(1280, 900);
+  it('allows legacy owner-reply opt-out and links to global migration', async () => {
+    const {page, errors} = await openPage(1280, 900, 'lark', false, true);
     try {
-      await page.route('**/api/im-user-bridge/status?**', route => route.fulfill({
-        status: 200, contentType: 'application/json', body: JSON.stringify({
-          ok: true, available: true,
-          bridges: [{pluginId: 'bridge-demo', ready: true, authenticated: true, capabilities: ['status', 'send']}],
-        }),
-      }));
       await page.locator('#bd-tab-sessions').click();
       const section = page.locator(`#${botDefaultsSectionDomId('substitute')}`);
       await section.scrollIntoViewIfNeeded();
       const owner = page.locator('[data-action="toggle-substitute-reply-as-owner"]');
       await owner.scrollIntoViewIfNeeded();
-      await owner.locator('..').click();
-      await expect.poll(() => page.locator('[data-action="toggle-substitute-read-only-tools"]').isChecked()).toBe(true);
-      await page.locator('[data-substitute-bridge-status="ready"]').waitFor({state: 'visible'});
-      await page.locator('[data-substitute-external-policy]').waitFor({state: 'visible'});
-      await section.scrollIntoViewIfNeeded();
-      if (process.env.BOTMUX_SUBSTITUTE_SCREENSHOT) {
-        const box = await section.boundingBox();
-        if (box) await page.screenshot({path: process.env.BOTMUX_SUBSTITUTE_SCREENSHOT, clip: {
-          x: box.x, y: box.y, width: box.width, height: Math.min(box.height, 760),
-        }});
+      for (const theme of ['light', 'dark'] as const) {
+        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+        expect(await owner.isDisabled()).toBe(false);
+        expect(await owner.isChecked()).toBe(true);
+        const globalLink = page.locator('[data-action="open-personal-substitute-settings"]').first();
+        await globalLink.waitFor({state: 'visible'});
+        expect(await globalLink.getAttribute('href')).toBe('#/settings?section=settings-personal-substitute');
+        await expect.poll(() => page.locator('[data-testid="legacy-reply-as-owner-warning"]').isVisible()).toBe(true);
+        await section.scrollIntoViewIfNeeded();
+        const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
+        if (output) {
+          mkdirSync(output, {recursive: true});
+          await page.locator('[data-testid="legacy-reply-as-owner-warning"]').screenshot({path: join(output, `personal-substitute-legacy-${theme}.png`)});
+        }
+        if (process.env.BOTMUX_SUBSTITUTE_SCREENSHOT && theme === 'dark') {
+          await page.locator('[data-testid="legacy-reply-as-owner-warning"]').screenshot({path: process.env.BOTMUX_SUBSTITUTE_SCREENSHOT});
+        }
       }
       expect(errors).toEqual([]);
     } finally { await page.close(); }
