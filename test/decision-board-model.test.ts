@@ -48,8 +48,8 @@ describe('private entry guide compatibility', () => {
   // so their hashes moved when the decide/waiting ownership wording was clarified;
   // case 3 is guideMode=replace with custom text and stays byte-identical.
   const hashes = {
-    zh: ['21b0150d77b10c4dcdcbb4263d3b7cf6a01f23cc96af40bfad3fcca2c2086496', '818f8127e74b61769adeda4b086e9a3e5fd8eb9c41cd944c0452560773fc5332', '9da1bbe241fccc4c4e02d3d2d6b8aa04917e820977162a3f99dbd364efc4046e', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
-    en: ['d08cc4bbb5950e4c04cec3853af694a406eaa3c36829eebd8f93b2d4d37fce2d', '28a3999eb7729e59d8b4ec1d3079912086170068bf6779c4f8b0622cb1250896', 'e92b15db8e0ec1b68b1617044207c029918dd02e6ad18a92ca455b29cc613dca', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    zh: ['88e87c798164ce636a3992d4d536c7210e3e6806765edb84a2657c50523d4b6c', '52b7c6ba678e1a3e90a169f85020ce2159fa2a5f7296a951422f3df0e32616fc', '154abd74d0e1456772d0f1111d6a3386a804125e8b152a254335c247e19183e2', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    en: ['e2145760c01c850e722155f84a659cf23f070b2357170c1b36a7e4336aee176f', 'd14129530a668f5441493c5c9522097f79321da8275a6f62b7da28e0ec9b4bed', '861d71d4e47e4f6e7b9bc696d10198f21229b976c48d4181d1ff4eba74d8cf79', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
   };
   it.each(['zh', 'en'] as const)('keeps inactive and custom %s guides byte-identical to master', locale => {
     for (const [i, cfg] of cases.entries()) {
@@ -158,6 +158,9 @@ describe('board guide decide/waiting boundary', () => {
       // decide 视图（已含 accept），否则当天转成 decide 的 owner 卡点次日从日报输入消失。
       expect(entry).toContain('botmux board list --view active');
       expect(entry).toContain('botmux board list --view decide');
+      // 日报要「最后进展」：decide 数据源那一行必须说明用 progress 字段，且服务端 list 投影确实带它（见 service 测试）。
+      const decideSourceLine = entry.split('\n').find(l => l.includes('board list --view decide')) ?? '';
+      expect(decideSourceLine).toContain('progress');
 
       // P2：定时巡检不能把 decide 上报引用到真人回合的 --mention-back 命令。
       expect(entry).not.toContain(locale === 'zh' ? '按上文「要 owner 拍板」一节报 owner' : 'report it as in "Asking the owner to decide"');

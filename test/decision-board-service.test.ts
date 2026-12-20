@@ -1512,4 +1512,19 @@ describe('事项关联群', () => {
     await cli({ action: 'add', title: 'n', noChat: '只有 issue' });
     expect(service.detail(2, 'owner').item.noChatReason).toBe('只有 issue');
   });
+
+  it('list --json 的 decide 投影带 progress：入口日报合并 decide 列表即可取到最后进展', async () => {
+    await cli({ action: 'add', title: 'owner 要选 A/B', fields: { question: '选哪个？' }, options: ['A=做法一', 'B=做法二'], noChat: '用例里没有群' });
+    await cli({ action: 'set', ref: '1', fields: { state: 'decide', progress: '已给 A/B 两案，等 owner 拍板' } });
+
+    const decide = await cli({ action: 'list', view: 'decide' });
+    expect(decide.items).toHaveLength(1);
+    expect(decide.items[0]).toMatchObject({ seq: 1, state: 'decide', progress: '已给 A/B 两案，等 owner 拍板' });
+    // decide/accept 不在 active 视图：前置 active 巡检补不上这段进展。
+    const active = await cli({ action: 'list', view: 'active' });
+    expect(active.items).toHaveLength(0);
+    // show 同样带进展，两个数据源口径一致。
+    const shown = await cli({ action: 'show', ref: '1' });
+    expect(shown.item).toMatchObject({ progress: '已给 A/B 两案，等 owner 拍板' });
+  });
 });
