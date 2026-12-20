@@ -73,6 +73,42 @@ describe('personal substitute one-click migration', () => {
     expect(bots.every(item => item.substituteMode.replyAsOwner === undefined)).toBe(true);
   });
 
+  it('copies the selected legacy policy instead of fresh dashboard defaults', async () => {
+    const bots = [bot('cli_a', true, {
+      substituteMode: {
+        enabled: true,
+        targets: [{ openId: 'ou_owner_a' }],
+        replyAsOwner: true,
+        chats: ['oc_only'],
+        excludedChats: ['oc_blocked'],
+        keywords: ['urgent'],
+        replyMode: 'quote',
+        readOnlyTools: false,
+        ownerSendSignature: '— legacy',
+      },
+    })];
+    const h = harness(bots);
+    await h.deps.writeGlobal({
+      enabled: false,
+      targetBotAppId: 'cli_a',
+      chatScope: 'all',
+      chats: [],
+      keywords: [],
+      replyMode: 'thread',
+      readOnlyTools: true,
+    });
+    const result = await migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps);
+    expect(result.config).toMatchObject({
+      chatScope: 'allowlist',
+      chats: ['oc_only'],
+      excludedChats: ['oc_blocked'],
+      keywords: ['urgent'],
+      replyMode: 'quote',
+      readOnlyTools: false,
+      ownerSendSignature: '— legacy',
+    });
+  });
+
   it('rejects silently switching an already-active target during migration', async () => {
     const bots = [bot('cli_a', true), bot('cli_b', true)];
     const h = harness(bots);
@@ -97,6 +133,22 @@ describe('personal substitute one-click migration', () => {
     expect(result.config.readOnlyTools).toBe(false);
   });
 
+  it('shares apiOnly and transcript capability rejection with ordinary settings', async () => {
+    const bots = [bot('cli_a', true, { apiOnly: true })];
+    const h = harness(bots);
+    await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps))
+      .rejects.toThrow('personalSubstitute_target_apiOnly');
+    expect(h.calls).toEqual([]);
+
+    bots[0].apiOnly = false;
+    bots[0].cliId = 'antigravity';
+    bots[0].sandbox = 'scratch';
+    bots[0].substituteMode.readOnlyTools = false;
+    await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps))
+      .rejects.toThrow('personalSubstitute_transcript_unsupported');
+    expect(h.calls).toEqual([]);
+  });
+
   it('inherits the selected legacy owner when a freshly selected dashboard draft has no target rows', async () => {
     const bots = [bot('cli_a', true)];
     const h = harness(bots);
@@ -118,10 +170,14 @@ describe('personal substitute one-click migration', () => {
         targets: [{ openId: 'ou_new' }],
         triggerPrefixes: ['/assistant'],
         customPrompt: 'Brief answers',
+        pauseCommand: '',
+        resumeCommand: '',
         readOnlyTools: true,
       },
     }, h.deps);
     expect(result.config).toMatchObject({ targets: [{ openId: 'ou_new' }], triggerPrefixes: ['/assistant'], customPrompt: 'Brief answers' });
     expect(result.config.keywords).toBeUndefined();
+    expect(result.config).not.toHaveProperty('pauseCommand');
+    expect(result.config).not.toHaveProperty('resumeCommand');
   });
 });

@@ -5,6 +5,7 @@ import {
   PersonalSubstituteSettingsEditor,
   parsePersonalSubstituteSettings,
   personalSubstituteConfigForSave,
+  retargetPersonalSubstituteSettings,
   type PersonalSubstituteSettingsValue,
 } from '../src/dashboard/web/personal-substitute-settings.js';
 import { SettingsPage, parseSettings } from '../src/dashboard/web/settings-page.js';
@@ -179,6 +180,24 @@ describe('personal substitute settings projection', () => {
     expect(config.triggerPrefixes).toEqual(['/ai', '!ai']);
     expect(config.dutyMode).toEqual({ enabled: false, allowMentionWithoutPrefix: true, allowDmWithoutPrefix: false });
   });
+  it('drops app-scoped identities on retarget while preserving portable identity fields', () => {
+    const result = retargetPersonalSubstituteSettings(value({
+      targets: [
+        { openId: 'ou_owner_a', name: 'old app only' },
+        { openId: 'ou_shared_a', unionId: 'on_owner', name: 'portable' },
+        { email: 'owner@example.com' },
+      ],
+      trustedSenderOpenIds: ['ou_trusted_a'],
+      ignoredSenderOpenIds: ['ou_ignored_a'],
+    }), 'cli_b');
+    expect(result.targetBotAppId).toBe('cli_b');
+    expect(result.targets).toEqual([
+      { unionId: 'on_owner', name: 'portable' },
+      { email: 'owner@example.com' },
+    ]);
+    expect(result.trustedSenderOpenIds).toEqual([]);
+    expect(result.ignoredSenderOpenIds).toEqual([]);
+  });
 });
 
 describe('PersonalSubstituteSettingsEditor', () => {
@@ -202,6 +221,18 @@ describe('PersonalSubstituteSettingsEditor', () => {
     const status = renderer.root.findByProps({ 'data-testid': 'personal-substitute-bridge' });
     expect(status.props['data-bridge-state']).toBe('ready');
     expect(status.props['data-bridge-count']).toBe(1);
+  });
+
+  it('clears app-scoped Open IDs when the selected Bot changes', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const botOptions = [
+      { larkAppId: 'cli_a', botName: 'A', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+      { larkAppId: 'cli_b', botName: 'B', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+    ];
+    const { renderer } = await mountEditor(value({ targetBotAppId: 'cli_a', targets: [{ openId: 'ou_owner_a' }], botOptions }));
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-target' }).props.onChange({ currentTarget: { value: 'cli_b' } }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-target' }).props.value).toBe('cli_b');
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-target-row-0' })).toHaveLength(0);
   });
 
   it('edits controlled fields locally and saves the complete known config once', async () => {
@@ -292,7 +323,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
         migrationCalls += 1;
         const payload = JSON.parse(String(init?.body));
         expect(payload).toMatchObject({ targetBotAppId: 'cli_target' });
-        expect(payload.config).toMatchObject({ targetBotAppId: 'cli_target', triggerPrefixes: ['/ai', '!ai'] });
+        expect(payload).not.toHaveProperty('config');
         if (migrationCalls === 2) expect(payload.retryBotAppIds).toEqual(['cli_failed']);
         return Response.json(migrationCalls === 1
           ? { ok: true, settings: returnedSettings, failedBotAppIds: ['cli_failed'] }
@@ -311,6 +342,54 @@ describe('PersonalSubstituteSettingsEditor', () => {
     await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick());
     expect(migrationCalls).toBe(2);
     expect(onMigrationComplete).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not mistake automatic retarget identity cleanup for a migration policy edit', async () => {
+    let payload: Record<string, unknown> | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith('/api/im-user-bridge/status?')) return bridgeResponse([]);
+      if (String(input) === '/api/settings/personal-substitute/migrate') {
+        payload = JSON.parse(String(init?.body));
+        return Response.json({ ok: true, settings: { personalSubstitute: {} }, failedBotAppIds: [] });
+      }
+      throw new Error(`unexpected fetch: ${String(input)}`);
+    }));
+    const botOptions = [
+      { larkAppId: 'cli_a', botName: 'A', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+      { larkAppId: 'cli_b', botName: 'B', cliId: 'claude-code', online: true, legacyReplyAsOwner: true, readOnlySupported: true },
+    ];
+    const { renderer } = await mountEditor(value({
+      targetBotAppId: 'cli_a', targets: [{ openId: 'ou_owner_a' }], botOptions, legacyOwnerBotAppIds: ['cli_b'],
+    }));
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-target' }).props.onChange({ currentTarget: { value: 'cli_b' } }));
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick());
+    expect(payload).toEqual({ targetBotAppId: 'cli_b' });
+  });
+
+  it('sends the full candidate only after an explicit migration policy edit', async () => {
+    let payload: Record<string, unknown> | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith('/api/im-user-bridge/status?')) return bridgeResponse([]);
+      if (String(input) === '/api/settings/personal-substitute/migrate') {
+        payload = JSON.parse(String(init?.body));
+        return Response.json({ ok: true, settings: { personalSubstitute: {} }, failedBotAppIds: [] });
+      }
+      throw new Error(`unexpected fetch: ${String(input)}`);
+    }));
+    const { renderer } = await mountEditor(value({ legacyOwnerBotAppIds: ['cli_old'] }));
+    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-custom-prompt' }).props.onChange({
+      currentTarget: { value: 'Use the edited policy' },
+    }));
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick());
+    expect(payload).toMatchObject({
+      targetBotAppId: 'cli_target',
+      config: {
+        targetBotAppId: 'cli_target',
+        customPrompt: 'Use the edited policy',
+        pauseCommand: '',
+        resumeCommand: '',
+      },
+    });
   });
 
   it('locks controls while migration is pending and releases them after completion', async () => {
@@ -383,6 +462,8 @@ describe('SettingsPage personal substitute integration', () => {
       removeEventListener: () => {},
       location: { hash: '#/settings', reload },
     });
+    let migrationCalls = 0;
+    const migrationPayloads: Array<Record<string, unknown>> = [];
     const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === '/api/settings') {
@@ -390,10 +471,12 @@ describe('SettingsPage personal substitute integration', () => {
       }
       if (url.startsWith('/api/im-user-bridge/status?')) return bridgeResponse([]);
       if (url === '/api/settings/personal-substitute/migrate' && init?.method === 'POST') {
+        migrationCalls += 1;
+        migrationPayloads.push(JSON.parse(String(init.body)));
         return Response.json({
           ok: true,
-          settings: { personalSubstitute: { ...initialPersonal, enabled: true, legacyOwnerBotAppIds: [] } },
-          failedBotAppIds: ['cli_target'],
+          settings: { personalSubstitute: { ...initialPersonal, enabled: true, targets: [{ openId: 'ou_owner' }], legacyOwnerBotAppIds: [] } },
+          failedBotAppIds: migrationCalls === 1 ? ['cli_target'] : [],
         });
       }
       return Response.json({ error: 'not_available' }, { status: 503 });
@@ -408,6 +491,11 @@ describe('SettingsPage personal substitute integration', () => {
     await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick());
     expect(renderer.root.findByProps({ 'data-action': 'toggle-personal-substitute' }).props.checked).toBe(true);
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-migration-partial' })).toBeTruthy();
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' })).toBeTruthy();
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick());
+    expect(migrationCalls).toBe(2);
+    expect(migrationPayloads[1]).toMatchObject({ targetBotAppId: 'cli_target', retryBotAppIds: ['cli_target'] });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-migration-partial' })).toHaveLength(0);
     expect(reload).not.toHaveBeenCalled();
   });
 

@@ -25,9 +25,17 @@ describe('personalSubstitute config', () => {
     });
   });
 
-  it('rejects an enabled global policy without its unique target Bot', () => {
-    expect(() => normalizePersonalSubstituteConfig({ enabled: true }, { strict: true }))
-      .toThrow('personalSubstitute_target_required');
+  it('rejects an enabled global policy without its unique target Bot on every read', () => {
+    for (const options of [{}, { strict: true }]) {
+      expect(() => normalizePersonalSubstituteConfig({ enabled: true }, options))
+        .toThrow('personalSubstitute_target_required');
+    }
+  });
+
+  it('takes blank pause/resume commands as explicitly disabled', () => {
+    expect(normalizePersonalSubstituteConfig({
+      enabled: true, targetBotAppId: 'cli_target', pauseCommand: '', resumeCommand: '',
+    }, { strict: true })).toEqual({ enabled: true, targetBotAppId: 'cli_target' });
   });
 
   it('rejects built-in commands and pause/resume collisions instead of shadowing them', () => {
@@ -60,6 +68,9 @@ describe('personalSubstitute config', () => {
   it('bounds custom prompts and rejects hidden controls while allowing multiline text', () => {
     const base = { enabled: false, customPrompt: 'safe\nprompt' };
     expect(normalizePersonalSubstituteConfig(base, { strict: true })?.customPrompt).toBe('safe\nprompt');
+    expect(normalizePersonalSubstituteConfig({
+      enabled: false, customPrompt: 'first\r\nsecond\rthird',
+    }, { strict: true })?.customPrompt).toBe('first\nsecond\nthird');
     expect(() => normalizePersonalSubstituteConfig({
       enabled: false, customPrompt: 'bad\u0000prompt',
     }, { strict: true })).toThrow('invalid_personalSubstitute_customPrompt');

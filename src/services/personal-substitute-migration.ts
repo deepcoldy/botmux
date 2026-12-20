@@ -11,7 +11,7 @@ import {
 import {
   normalizePersonalSubstituteConfig,
 } from '../core/personal-substitute-config.js';
-import { substituteReadOnlySupportReason } from '../core/substitute-mode-policy.js';
+import { validatePersonalSubstituteTargetBot } from '../core/personal-substitute-target-policy.js';
 import { rmwBotEntry } from './config-store.js';
 import { logger } from '../utils/logger.js';
 
@@ -101,7 +101,10 @@ export async function migratePersonalSubstitute(
       && current.targetBotAppId !== input.targetBotAppId) {
     throw new Error('personalSubstitute_target_conflict');
   }
-  const candidate = input.config ?? current ?? legacyToGlobal(target);
+  // An active current block belongs to a retry/continuation. A missing or
+  // disabled placeholder must not defeat the selected Bot's legacy policy on a
+  // first one-click migration.
+  const candidate = input.config ?? (current?.enabled === true ? current : legacyToGlobal(target));
   const normalized = normalizePersonalSubstituteConfig({
     ...candidate,
     enabled: true,
@@ -109,11 +112,8 @@ export async function migratePersonalSubstitute(
     ...((candidate.targets === undefined || candidate.targets.length === 0)
       ? { targets: structuredClone(target.substituteMode?.targets ?? []) } : {}),
   }, { strict: true })!;
-  if (!normalized.targets?.length) throw new Error('personalSubstitute_targets_required');
-  if (normalized.readOnlyTools !== false) {
-    const unsupported = substituteReadOnlySupportReason(target);
-    if (unsupported) throw new Error(`personalSubstitute_read_only_${unsupported}`);
-  }
+  const validation = validatePersonalSubstituteTargetBot(target, normalized);
+  if (!validation.ok) throw new Error(validation.error);
 
   await deps.writeGlobal(normalized);
   const clearedBotAppIds: string[] = [];

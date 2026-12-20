@@ -282,6 +282,7 @@ import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
 import { hostLocalTimeZone, scheduleTimeZone } from './utils/timezone.js';
 import {
@@ -2092,18 +2093,7 @@ async function validatePersonalSubstituteTarget(
   try {
     const bot = loadBotConfigs().find(candidate => candidate.larkAppId === appId);
     if (!bot) return { ok: false, error: 'personalSubstitute_target_unknown' };
-    if (bot.apiOnly === true) return { ok: false, error: 'personalSubstitute_target_apiOnly' };
-    if (personal.enabled === true) {
-      const targets = personal.targets ?? bot.substituteMode?.targets ?? [];
-      if (!targets.some(target => !!(target.openId || target.userId || target.unionId))) {
-        return { ok: false, error: 'personalSubstitute_targets_required' };
-      }
-      if (personal.readOnlyTools !== false) {
-        const unsupported = substituteReadOnlySupportReason(bot);
-        if (unsupported) return { ok: false, error: `personalSubstitute_read_only_${unsupported}` };
-      }
-    }
-    return { ok: true };
+    return validatePersonalSubstituteTargetBot(bot, personal);
   } catch {
     return { ok: false, error: 'personalSubstitute_target_unknown' };
   }

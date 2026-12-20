@@ -192,20 +192,27 @@ export function normalizePersonalSubstituteConfig(
     });
 
   for (const key of ['pauseCommand', 'resumeCommand'] as const) {
+    // Blank is the explicit disabled state used by Dashboard and migration.
+    // Omitting it from the projection also prevents an empty token from being
+    // mistaken for a malformed configured command.
+    if (input[key] === '') continue;
     read(key, normalizeToken(input[key]), value => { out[key] = value; });
   }
   read('customPrompt', typeof input.customPrompt === 'string'
     && input.customPrompt.length <= PERSONAL_SUBSTITUTE_PROMPT_MAX
     && !hasForbiddenControl(input.customPrompt)
-    ? input.customPrompt.replace(/\r\n/g, '\n').trim() : undefined,
+    ? input.customPrompt.replace(/\r\n?/g, '\n').trim() : undefined,
   value => { if (value) out.customPrompt = value; });
   read('ownerSendSignature', typeof input.ownerSendSignature === 'string'
     && normalizeOwnerSendSignature(input.ownerSendSignature).length <= OWNER_SEND_SIGNATURE_MAX
     ? normalizeOwnerSendSignature(input.ownerSendSignature) : undefined,
   value => { if (value) out.ownerSendSignature = value; });
 
+  // This is an authority invariant, not merely a Dashboard write rule: runtime
+  // and cold/strict reads must never reinterpret an enabled targetless block as
+  // "global mode absent" and revive legacy owner identities on other Bots.
+  if (out.enabled && !out.targetBotAppId) throw new Error('personalSubstitute_target_required');
   if (strict) {
-    if (out.enabled && !out.targetBotAppId) throw new Error('personalSubstitute_target_required');
     validatePersonalSubstituteCommandConflicts(out);
   }
   return out;

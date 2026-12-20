@@ -76,6 +76,21 @@ describe('personal substitute pause/resume command', () => {
     expect(await tryHandlePersonalSubstituteCommand('cli_other', event('/ai-pause'), 'ou_owner')).toBe(false);
   });
 
+  it('takes blank pause/resume commands as disabled rather than runtime defaults', async () => {
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ personalSubstitute: {
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      pauseCommand: '',
+      resumeCommand: '',
+    } }));
+    invalidateGlobalConfigCache();
+    expect(await tryHandlePersonalSubstituteCommand('cli_target', event('/ai-pause'), 'ou_owner')).toBe(false);
+    expect(await tryHandlePersonalSubstituteCommand('cli_target', event('/ai-resume'), 'ou_owner')).toBe(false);
+    expect(isPersonalSubstituteChatPaused('cli_target', 'oc_chat')).toBe(false);
+    expect(mockReply).not.toHaveBeenCalled();
+  });
+
   it('never lets a per-chat resume override the configured blocklist', async () => {
     writeFileSync(join(dir, 'config.json'), JSON.stringify({ personalSubstitute: {
       enabled: true,

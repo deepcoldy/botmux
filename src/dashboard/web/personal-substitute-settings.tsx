@@ -228,6 +228,26 @@ function listText(values: string[]): string {
   return values.join('\n');
 }
 
+export function retargetPersonalSubstituteSettings(
+  value: PersonalSubstituteSettingsValue,
+  targetBotAppId: string | null,
+): PersonalSubstituteSettingsValue {
+  const targets = value.targets.flatMap(target => {
+    const next = { ...target };
+    delete next.openId;
+    // union/user/email identities can be revalidated in the target app. A row
+    // whose only authority was the old app's Open ID must not survive a switch.
+    return TARGET_ID_FIELDS.some(field => !!next[field]?.trim()) ? [next] : [];
+  });
+  return {
+    ...value,
+    targetBotAppId,
+    targets,
+    trustedSenderOpenIds: [],
+    ignoredSenderOpenIds: [],
+  };
+}
+
 export function PersonalSubstituteSettingsEditor(props: {
   value: PersonalSubstituteSettingsValue;
   disabled: boolean;
@@ -241,10 +261,12 @@ export function PersonalSubstituteSettingsEditor(props: {
   const [presenceDraft, setPresenceDraft] = useState(String(props.value.ownerPresencePauseMinutes));
   const [bridge, setBridge] = useState<BridgeStatus>({ kind: 'idle', count: 0 });
   const [migration, setMigration] = useState<MigrationStatus>(null);
+  const [migrationPolicyEdited, setMigrationPolicyEdited] = useState(false);
 
   useEffect(() => {
     setDraft(props.value);
     setPresenceDraft(String(props.value.ownerPresencePauseMinutes));
+    setMigrationPolicyEdited(false);
   }, [props.value]);
 
   useEffect(() => {
@@ -275,9 +297,11 @@ export function PersonalSubstituteSettingsEditor(props: {
   }, [draft.targetBotAppId]);
 
   const patch = (value: Partial<PersonalSubstituteSettingsValue>) => {
+    setMigrationPolicyEdited(true);
     setDraft(current => ({ ...current, ...value }));
   };
   const patchDuty = (value: Partial<PersonalSubstituteSettingsValue['dutyMode']>) => {
+    setMigrationPolicyEdited(true);
     setDraft(current => ({ ...current, dutyMode: { ...current.dutyMode, ...value } }));
   };
   const controlsDisabled = props.disabled || props.saving || migration?.kind === 'pending';
@@ -287,6 +311,10 @@ export function PersonalSubstituteSettingsEditor(props: {
   const candidate = personalSubstituteConfigForSave(draft, presenceValid ? parsedPresence : Number.NaN);
   const savedConfig = personalSubstituteConfigForSave(props.value);
   const dirty = JSON.stringify(candidate) !== JSON.stringify(savedConfig);
+  // Target selection and its automatic app-scoped identity cleanup are not a
+  // policy edit. Only an explicit form edit supplies a full migration candidate.
+  const migrationConfigDirty = JSON.stringify({ ...candidate, targetBotAppId: null })
+    !== JSON.stringify({ ...savedConfig, targetBotAppId: null });
   const openIdsValid = (['trustedSenderOpenIds', 'ignoredSenderOpenIds'] as const).every(field =>
     normalizedList(draft[field]).every(value => value.startsWith('ou_')));
   let commandError: string | null = null;
@@ -369,6 +397,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   );
 
   const updateTarget = (index: number, update: (target: SubstituteTarget) => SubstituteTarget) => {
+    setMigrationPolicyEdited(true);
     setDraft(current => ({
       ...current,
       targets: current.targets.map((target, targetIndex) => targetIndex === index ? update(target) : target),
@@ -385,7 +414,7 @@ export function PersonalSubstituteSettingsEditor(props: {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           targetBotAppId,
-          config: candidate,
+          ...(migrationPolicyEdited && migrationConfigDirty ? { config: candidate } : {}),
           ...(migration?.kind === 'partial' ? { retryBotAppIds: migration.failedBotAppIds ?? [] } : {}),
         }),
       });
@@ -441,7 +470,8 @@ export function PersonalSubstituteSettingsEditor(props: {
               disabled={controlsDisabled}
               onChange={event => {
                 setMigration(null);
-                patch({ targetBotAppId: event.currentTarget.value || null });
+                const targetBotAppId = event.currentTarget.value || null;
+                setDraft(current => retargetPersonalSubstituteSettings(current, targetBotAppId));
               }}
             >
               <option value="">{tr('settings.personalSubstituteTargetPlaceholder')}</option>
@@ -510,6 +540,18 @@ export function PersonalSubstituteSettingsEditor(props: {
           {!draft.legacyOwnerBotAppIds.length && migrationFeedback ? (
             <div className="personal-substitute-migration" data-testid="personal-substitute-migration-result">
               {migrationFeedback}
+              {migration?.kind === 'partial' ? (
+                <button
+                  type="button"
+                  className="secondary"
+                  data-action="migrate-personal-substitute"
+                  data-testid="personal-substitute-migrate"
+                  disabled={controlsDisabled || !draft.targetBotAppId || validation !== null || !props.onMigrationComplete}
+                  onClick={() => void migrateLegacy()}
+                >
+                  {tr('settings.personalSubstituteMigrate')}
+                </button>
+              ) : null}
             </div>
           ) : null}
         </fieldset>
@@ -645,7 +687,10 @@ export function PersonalSubstituteSettingsEditor(props: {
               aria-label={tr('settings.personalSubstitutePresence')}
               value={presenceDraft}
               disabled={controlsDisabled}
-              onChange={event => setPresenceDraft(event.currentTarget.value)}
+              onChange={event => {
+                setMigrationPolicyEdited(true);
+                setPresenceDraft(event.currentTarget.value);
+              }}
             />
           </label>
           <ToggleRow title={tr('settings.personalSubstitutePresencePrefixBypass')} checked={draft.explicitPrefixBypassesPresencePause} disabled={controlsDisabled} dataAction="personal-substitute-presence-prefix-bypass" onChange={explicitPrefixBypassesPresencePause => patch({ explicitPrefixBypassesPresencePause })} />
@@ -699,6 +744,7 @@ export function PersonalSubstituteSettingsEditor(props: {
           <button type="button" className="secondary" data-action="reset-personal-substitute" disabled={controlsDisabled} onClick={() => {
             setDraft(props.value);
             setPresenceDraft(String(props.value.ownerPresencePauseMinutes));
+            setMigrationPolicyEdited(false);
           }}>
             {tr('settings.personalSubstituteReset')}
           </button>

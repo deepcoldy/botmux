@@ -5370,34 +5370,56 @@ async function prepareSubstituteModeAdmission(
   effectiveBot = getBot(larkAppId).config,
 ): Promise<string | undefined> {
   const bot = effectiveBot;
-  const mode = resolveEffectiveSubstituteMode(larkAppId);
+  // Freeze the ingress source before any await or trigger mutation. A legacy
+  // hand-off must never be reinterpreted as a personal turn without evidence.
   const personalSource = trigger.personalSubstitute === true || trigger.ownerPolicy?.personal === true;
-  if (personalSource && (!mode?.personalSubstitute || !trigger.personalEvidence)) {
-    return 'personal_policy_changed';
-  }
-  if (personalSource && mode?.personalSubstitute && trigger.personalEvidence) {
-    const evidence = trigger.personalEvidence;
-    if (!personalSubstituteTargetIsCurrent(trigger.target, mode.targets)) {
-      return 'personal_gate_target_changed';
+  const validateCurrent = (mode: ReturnType<typeof resolveEffectiveSubstituteMode>): string | undefined => {
+    const personalCurrent = mode?.personalSubstitute !== undefined;
+    if (personalSource !== personalCurrent) return 'personal_policy_changed';
+    if (personalSource && !trigger.personalEvidence) return 'personal_policy_changed';
+    if (personalSource && mode?.personalSubstitute && trigger.personalEvidence) {
+      const evidence = trigger.personalEvidence;
+      if (!personalSubstituteTargetIsCurrent(trigger.target, mode.targets)) {
+        return 'personal_gate_target_changed';
+      }
+      const decision = evaluatePersonalSubstituteGate({
+        mode,
+        chatType: evidence.chatType,
+        chatId,
+        sender: evidence.sender,
+        text: evidence.gateText,
+        targetMentioned: evidence.targetMentioned,
+        keywordText: evidence.keywordText,
+        knownOwnerEcho: isPersonalSubstituteOwnerMessage(larkAppId, chatId, evidence.messageId),
+        manualPaused: isPersonalSubstituteChatPaused(larkAppId, chatId)
+          || (evidence.chatType === 'group' && !isSubstituteEnabledForChat(larkAppId, chatId)),
+        ownerSpokeAt: personalSubstituteOwnerSpokeAt(larkAppId, chatId),
+        now: Date.now(),
+        stewardSignature: bot.steward?.ownerSendSignature,
+        hasAttachments: evidence.hasAttachments,
+      });
+      if (!decision.ok) return `personal_gate_${decision.reason}`;
     }
-    const decision = evaluatePersonalSubstituteGate({
-      mode,
-      chatType: evidence.chatType,
-      chatId,
-      sender: evidence.sender,
-      text: evidence.gateText,
-      targetMentioned: evidence.targetMentioned,
-      keywordText: evidence.keywordText,
-      knownOwnerEcho: isPersonalSubstituteOwnerMessage(larkAppId, chatId, evidence.messageId),
-      manualPaused: isPersonalSubstituteChatPaused(larkAppId, chatId)
-        || (evidence.chatType === 'group' && !isSubstituteEnabledForChat(larkAppId, chatId)),
-      ownerSpokeAt: personalSubstituteOwnerSpokeAt(larkAppId, chatId),
-      now: Date.now(),
-      stewardSignature: bot.steward?.ownerSendSignature,
-      hasAttachments: evidence.hasAttachments,
-    });
-    if (!decision.ok) return `personal_gate_${decision.reason}`;
-  }
+    if ((mode?.replyAsOwner === true || mode?.readOnlyTools === true)
+      && !supportsTranscriptReplyDeliveryForBot(bot.cliId, { sandbox: bot.sandbox })) {
+      return 'owner_reply_transcript_unsupported';
+    }
+    return undefined;
+  };
+
+  const initialMode = resolveEffectiveSubstituteMode(larkAppId);
+  const initialRejection = validateCurrent(initialMode);
+  if (initialRejection) return initialRejection;
+  const waitedForTrust = initialMode?.personalSubstitute !== undefined || initialMode?.readOnlyTools === true;
+  let trust: import('./core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy | undefined;
+  if (waitedForTrust) trust = await resolveSubstituteChatTrust(larkAppId, chatId);
+
+  // A trust lookup yields to operator edits and pause/resume commands. Re-read
+  // the complete policy afterwards and keep every trigger mutation after the
+  // last await, so no stale snapshot can freeze owner authority into the turn.
+  const mode = waitedForTrust ? resolveEffectiveSubstituteMode(larkAppId) : initialMode;
+  const rejection = validateCurrent(mode);
+  if (rejection) return rejection;
   delete trigger.readOnly;
   trigger.replyAsOwner = mode?.replyAsOwner === true;
   if (mode?.personalSubstitute) {
@@ -5412,14 +5434,6 @@ async function prepareSubstituteModeAdmission(
     personal: mode?.personalSubstitute !== undefined,
     ...(mode?.ownerSendSignature ? { ownerSendSignature: mode.ownerSendSignature } : {}),
   } : undefined;
-  if ((trigger.replyAsOwner || mode?.readOnlyTools === true)
-    && !supportsTranscriptReplyDeliveryForBot(bot.cliId, { sandbox: bot.sandbox })) {
-    return 'owner_reply_transcript_unsupported';
-  }
-  let trust: import('./core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy | undefined;
-  if (mode?.personalSubstitute || mode?.readOnlyTools === true) {
-    trust = await resolveSubstituteChatTrust(larkAppId, chatId);
-  }
   if (mode?.personalSubstitute) {
     const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!);
     if (!admission.allow) return 'external_chat_disabled';

@@ -7,6 +7,7 @@ import {
   writePersonalSubstituteConfig,
   writePersonalSubstituteMigrationConfig,
 } from '../src/global-config.js';
+import { composeEffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 
 describe('personalSubstitute global persistence', () => {
   let dir: string;
@@ -56,6 +57,31 @@ describe('personalSubstitute global persistence', () => {
       enabled: true,
       targetBotAppId: 'cli_target',
     });
+  });
+
+  it('keeps the last valid unique target on hot read and rejects a cold strict read when it disappears', () => {
+    writePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      readOnlyTools: true,
+    });
+    expect(readGlobalConfig({ fresh: true }).personalSubstitute?.targetBotAppId).toBe('cli_target');
+    const raw = JSON.parse(readFileSync(path, 'utf-8'));
+    delete raw.personalSubstitute.targetBotAppId;
+    writeFileSync(path, JSON.stringify(raw));
+
+    const hot = readGlobalConfig({ fresh: true });
+    expect(hot.personalSubstitute?.targetBotAppId).toBe('cli_target');
+    expect(composeEffectiveSubstituteMode('cli_other', {
+      enabled: true, targets: [{ openId: 'ou_other' }], replyAsOwner: true,
+    }, hot.personalSubstitute)?.replyAsOwner).toBe(false);
+    expect(() => readGlobalConfig({ fresh: true, strict: true })).toThrow('personalSubstitute_target_required');
+
+    const coldPath = join(dir, 'cold.json');
+    writeFileSync(coldPath, JSON.stringify({ personalSubstitute: { enabled: true } }));
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', coldPath);
+    expect(() => readGlobalConfig({ fresh: true, strict: true })).toThrow('personalSubstitute_target_required');
   });
 
   it('checks migration target conflicts against the latest document inside the write lock', () => {
