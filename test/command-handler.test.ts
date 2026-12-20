@@ -3414,9 +3414,9 @@ describe('handleCommand', () => {
       const msg = makeLarkMessage('/fork 继承上下文', { messageId: 'om_fork_scratch', chatId: CHAT_ID, rootId: '' });
       await handleCommand('/fork', CHAT_ID, msg, deps, LARK_APP_ID);
       const replies = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
-      expect(replies).toContain(t('cmd.fork.scratch_unsupported'));
-      // The generic copy enumerates Antigravity as supported and must not be used.
-      expect(replies.some(text => text.includes('已支持'))).toBe(false);
+      // Exactly the dedicated scratch notice; the generic unsupported-backend
+      // copy (which names Antigravity as supported) must not be rendered.
+      expect(replies).toEqual([t('cmd.fork.scratch_unsupported')]);
       expect(forkSession).not.toHaveBeenCalled();
       expect(replyMessage).not.toHaveBeenCalled();
     });
@@ -4612,6 +4612,28 @@ describe('handleCommand', () => {
         expect(texts).toContain(t('cmd.fork.server_turn_in_progress', undefined, 'zh'));
         expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
         expect(isPendingForkTopic(ds, ROOT_ID)).toBe(false);
+      } finally { restoreRetention(); disband.mockRestore(); }
+    });
+
+    it('maps a scratch refusal in the --create path to the scratch notice and cleans the new group', async () => {
+      useBotDefault('chat');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+      const restoreRetention = proveGroupRetained(groups);
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_scratch_unsupported' } as any);
+      const ds = makeDaemonSession({
+        scope: 'chat',
+        lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }),
+      });
+      const deps = makeDeps(ds);
+      try {
+        await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+        const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+        expect(texts).toContain(t('cmd.fork.scratch_unsupported', undefined, 'zh'));
+        expect(texts.some(text => text.includes('fork_scratch_unsupported'))).toBe(false);
+        // The half-created group is torn down on fork failure.
+        expect(disband).toHaveBeenCalledWith(LARK_APP_ID, NEW_CHAT);
       } finally { restoreRetention(); disband.mockRestore(); }
     });
 

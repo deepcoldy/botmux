@@ -24,7 +24,7 @@
  *
  * The real forkWorker spawns a child process; we inject a spy via opts.
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 vi.mock('../src/services/session-store.js', () => {
   let counter = 0;
@@ -180,11 +180,20 @@ const callFork = (
   forkWorkerImpl: forkWorkerSpy as any,
 });
 
+// Fork capability resolves BOTMUX_SANDBOX with env-first precedence, so pin
+// it to "no force" for EVERY test: a scratch-forced host must not make a
+// positive forkable case fail when run alone, and the stub is restored after
+// each test instead of leaking into later describes.
+beforeEach(() => {
+  vi.stubEnv('BOTMUX_SANDBOX', '');
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 describe('isForkCapableSession', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    // Keep positive cases independent of a machine-wide BOTMUX_SANDBOX force.
-    vi.stubEnv('BOTMUX_SANDBOX', '');
     vi.mocked(getBot).mockReturnValue({
       config: { cliId: 'claude-code', larkAppId: 'cli_app_test' },
       botName: 'TestBot',
