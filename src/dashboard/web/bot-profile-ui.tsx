@@ -143,7 +143,7 @@ export function BotModelField(props: ComponentProps<typeof ModelPickerField>) {
     </label>
   </div>;
 }
-export function BotSettingActions(props:{action:string;label:string;busy:boolean;onSave():void;status?:StatusMessage;section?:boolean;statusAttr?:string}){return <div className={`actions${props.section?' bd-section-actions':''}`}><button type="button" className="primary" data-action={props.action} disabled={props.busy} onClick={props.onSave}>{props.label}</button>{props.status!==undefined?<BotSettingStatus status={props.status} attr={props.statusAttr}/>:null}</div>;}
+export function BotSettingActions(props:{action:string;label:string;busy:boolean;onSave():void;status?:StatusMessage;section?:boolean;statusAttr?:string;dirty?:boolean}){return <div className={`actions${props.section?' bd-section-actions':''}`}><button type="button" className="primary" data-action={props.action} data-state={props.dirty===false?'clean':undefined} disabled={props.busy} onClick={props.onSave}>{props.label}</button>{props.status!==undefined?<BotSettingStatus status={props.status} attr={props.statusAttr}/>:null}</div>;}
 export function BotSettingStatus(props:{status:StatusMessage;attr?:string}){return <span key={props.status?.text??''} role="status" aria-live="polite" className={`oncall-status${props.status?(props.status.ok?' hint-ok':' hint-warn-inline'):''}`} {...(props.attr?{[props.attr]:''}:{})}>{props.status?.text??''}</span>;}
 export function BotSettingSection(props: { title: ReactNode; children: ReactNode }) {
   return (

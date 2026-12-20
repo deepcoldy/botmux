@@ -92,6 +92,7 @@ import * as scheduler from '../src/core/scheduler.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import { executeScheduledTaskForTargets, ScheduleTargetExecutionError } from '../src/services/schedule-target-executor.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
+import { safeCollectScheduleRunSessions } from '../src/services/schedule-run-sessions.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { config } from '../src/config.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
@@ -801,7 +802,11 @@ describe('target daemon consumes signed message authority', () => {
       getDashboardAdminOpenIds: () => [ALICE],
       canOperate: vi.fn((_appId: string, _chatId: string, openId?: string) => openId === ALICE),
       scheduleAuthorityStore: undefined as any,
-      sessionStore: { updateSession: vi.fn() },
+      // The extracted scheduler callback collects execution-session locations;
+      // bind the real best-effort helper and an empty session read so the
+      // location metadata path cannot swallow the injected run-log mock.
+      safeCollectScheduleRunSessions,
+      sessionStore: { updateSession: vi.fn(), listSessions: () => [] },
       // noteTurnReceived's reaction bookkeeping: a card-on session stops there.
       streamingCardDisabledFor: () => false,
       // This harness isolates identity; Oncall acceptance has no configured source.

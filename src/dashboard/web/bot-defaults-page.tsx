@@ -83,6 +83,7 @@ import {
 import { CodexProfilePicker } from './codex-profile-picker.js';
 import { afterNextPaint } from './deferred-task.js';
 import { BotMemoryPanel } from './bot-memory-panel.js';
+import { BotSectionRail, useSectionRail } from './bot-section-rail.js';
 import { LazyTabPanel } from './lazy-tab-panel.js';
 import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
 import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
@@ -613,18 +614,20 @@ function flattenGridChildren(node: ReactNode): ReactNode[] {
   return out;
 }
 
-export function BdTabGrid(props: { children: ReactNode; className?: string; filter?: BotDefaultsFilter; layout?: 'common' | 'oncall' }) {
+export function BdTabGrid(props: { children: ReactNode; className?: string; filter?: BotDefaultsFilter; layout?: 'common' | 'oncall' | 'rail' }) {
   const tr = useT();
   const ref = useRef<HTMLDivElement | null>(null);
+  const layoutRef = useRef<HTMLDivElement | null>(null);
   const [searchText, setSearchText] = useState<ReadonlyMap<string, string> | null>(null);
   const query = normalizeSettingsSearch(props.filter?.query ?? '');
   const hasQuery = Boolean(query);
+  const railLayout = props.layout === 'rail';
 
   useLayoutEffect(() => {
     const grid = ref.current;
     if (!hasQuery || !grid) return;
     const read = () => {
-      const text = new Map([...grid.querySelectorAll<HTMLElement>(':scope > .bd-tile[id], :scope > .bd-common-col > .bd-tile[id]')]
+      const text = new Map([...grid.querySelectorAll<HTMLElement>(':scope > .bd-tile[id], :scope > .bd-mention-group[id], :scope > .bd-common-col > .bd-tile[id]')]
         .map(tile => [tile.id, tileSearchText(tile)]));
       setSearchText(previous => previous?.size === text.size
         && [...text].every(([id, value]) => previous.get(id) === value) ? previous : text);
@@ -643,11 +646,18 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
       return cloneElement(child, {}, Children.map(flattenGridChildren(child.props.children), filterTile));
     }
     if (!hasQuery && !modifiedIds) return child;
-    if (!isValidElement<{ id?: string; hidden?: boolean }>(child) || !child.props.id) return child;
+    if (!isValidElement<{ id?: string; hidden?: boolean; 'data-bd-filter-section'?: string }>(child) || !child.props.id) return child;
     const tileId = child.props.id;
-    const sections = BOT_DEFAULTS_SECTIONS.filter(section => botDefaultsSectionDomId(section.tile ?? section.id) === tileId);
-    const translated = () => sections.flatMap(section => [section.titleKey, ...(section.fieldKeys ?? [])])
-      .map(key => tr(key)).join(' ').toLowerCase();
+    const filterSectionId = child.props['data-bd-filter-section'];
+    const sections = filterSectionId
+      ? BOT_DEFAULTS_SECTIONS.filter(section => section.id === filterSectionId)
+      : BOT_DEFAULTS_SECTIONS.filter(section => botDefaultsSectionDomId(section.tile ?? section.id) === tileId);
+    const translated = () => {
+      const keys = filterSectionId === 'agent' && tileId === 'bd-section-feishu-mention'
+        ? ['entryAgent.feishu', 'entryStats.title']
+        : sections.flatMap(section => [section.titleKey, ...(section.fieldKeys ?? [])]);
+      return keys.map(key => tr(key)).join(' ').toLowerCase();
+    };
     const hidden = Boolean((modifiedIds && !sections.some(section => modifiedIds.has(section.id)))
       || (hasQuery && !(searchText?.get(tileId) ?? translated()).includes(query)));
     if (!hidden) visibleCount += 1;
@@ -655,8 +665,11 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
   };
   const children = props.filter ? Children.map(flattenGridChildren(props.children), filterTile) : props.children;
   const empty = Boolean((hasQuery || modifiedIds) && !visibleCount);
+  const railDepsKey = `${tr('botDefaults.railTitle')}|${query}|${modifiedIds ? modifiedIds.size : -1}|${visibleCount}`;
+  const rail = useSectionRail(ref, layoutRef, railLayout, railDepsKey);
+  const showRail = railLayout && !empty && rail.items.length >= 2;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const grid = ref.current;
     if (!grid || props.layout || typeof window === 'undefined') return undefined;
 
@@ -721,8 +734,9 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
       }
     };
 
-    // Measure after paint; re-run on any tile resize (content toggles, textarea
-    // growth, async loads, tab becoming visible) and on viewport resize.
+    // Measure immediately when visible so switching tabs never flashes a 1px
+    // stacked frame, then re-run after paint and on any tile or viewport resize.
+    layout();
     const raf = window.requestAnimationFrame(layout);
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => layout()) : null;
     if (ro) {
@@ -737,8 +751,10 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
     };
   });
 
-  return <>
-    <div ref={ref} className={props.className ? `bd-tab-grid ${props.className}` : 'bd-tab-grid'}>
+  const gridClassName = ['bd-tab-grid', railLayout ? 'bd-tab-grid-rail' : '', props.className ?? '']
+    .filter(Boolean).join(' ');
+  const gridBody = <>
+    <div ref={ref} className={gridClassName}>
       {children}
     </div>
     {empty && <div className="bd-filter-empty" data-bd-filter-empty>
@@ -746,6 +762,15 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
       <button type="button" data-action="bot-defaults-clear-filter" onClick={props.filter?.onClear}>{tr('botDefaults.filterClear')}</button>
     </div>}
   </>;
+
+  if (!railLayout) return gridBody;
+
+  return (
+    <div ref={layoutRef} className="bd-rail-layout" data-bd-rail-layout data-has-rail={showRail ? 'true' : 'false'}>
+      {showRail ? <BotSectionRail items={rail.items} activeId={rail.activeId} onSelect={rail.selectItem} /> : null}
+      <div className="bd-rail-main">{gridBody}</div>
+    </div>
+  );
 }
 
 /**
@@ -1127,7 +1152,8 @@ export function resolveBotDefaultsTarget(
   const sectionEl = section.tile ? findLabeledElement(tile, label(section.titleKey))?.closest<HTMLElement>('.bd-section') ?? tile : tile;
   if (!link.field) return { target: sectionEl, block: 'start', missing: null };
   if (section.id === 'agent' && link.field === 'entryAgent.feishu') {
-    const group = sectionEl.querySelector<HTMLElement>('.bd-mention-group');
+    const group = sectionEl.querySelector<HTMLElement>('.bd-mention-group')
+      ?? doc.getElementById('bd-section-feishu-mention');
     return { target: group ?? sectionEl, block: 'start', missing: null };
   }
   if (section.id === 'agent' && link.field === 'botDefaults.advancedDisclosureTitle') {
@@ -2830,32 +2856,28 @@ export function BotDefaultsCard(props: {
         {caps.agent||caps.workingDirectory||caps.role?<>
         <LazyTabPanel id="common" active={activeTab === 'common'}>
           <div className="bd-common-flow">
-            <BdTabGrid layout="common" className="bd-common-grid" filter={commonFilter}>
-              <div className="bd-common-col bd-common-col-left">
-                {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
-                  <BotAgentSection {...sectionProps.agent} filterQuery={commonFilter.query} modifiedOnly={props.modifiedOnly} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
-                  {(!bot.provider || bot.provider === 'lark') && (
-                    <div className="bd-mention-group">
-                      <h4 className="bd-group-label">{tr(!bot.apiOnly ? 'entryAgent.feishu' : 'entryStats.title')}</h4>
-                      <div className="bd-group-card bd-mention-card">
-                        {!bot.apiOnly && <div className="bd-mention-agent-setting">
-                          <FeishuMentionAgentRow key={bot.larkAppId} appId={bot.larkAppId} cliOptions={cliState.options} agentsSnapshot={props.agentsSnapshot} />
-                        </div>}
-                        <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />
-                      </div>
-                    </div>
-                  )}
-                </section>:null}
-              </div>
-              <div className="bd-common-col bd-common-col-right">
-                {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
-                  <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
-                    onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined}
-                    onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined}
-                    onOpenMemory={supportsCompiledWiki ? () => props.onLocate('compiled-wiki', 'botDefaults.compiledWikiRoot') : undefined} />
-                </section>:null}
-                {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
-              </div>
+            <BdTabGrid layout="rail" className="bd-common-grid" filter={commonFilter}>
+              {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
+                <BotAgentSection {...sectionProps.agent} filterQuery={commonFilter.query} modifiedOnly={props.modifiedOnly} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
+              </section>:null}
+              {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
+                <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
+                  onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined}
+                  onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined}
+                  onOpenMemory={supportsCompiledWiki ? () => props.onLocate('compiled-wiki', 'botDefaults.compiledWikiRoot') : undefined} />
+              </section>:null}
+              {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
+              {caps.agent && (!bot.provider || bot.provider === 'lark') ? (
+                <div className="bd-mention-group" id="bd-section-feishu-mention" data-bd-filter-section="agent">
+                  <h4 className="bd-group-label">{tr(!bot.apiOnly ? 'entryAgent.feishu' : 'entryStats.title')}</h4>
+                  <div className="bd-group-card bd-mention-card">
+                    {!bot.apiOnly && <div className="bd-mention-agent-setting">
+                      <FeishuMentionAgentRow key={bot.larkAppId} appId={bot.larkAppId} cliOptions={cliState.options} agentsSnapshot={props.agentsSnapshot} />
+                    </div>}
+                    <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />
+                  </div>
+                </div>
+              ) : null}
             </BdTabGrid>
           </div>
         </LazyTabPanel>
@@ -2916,7 +2938,7 @@ export function BotDefaultsCard(props: {
         </LazyTabPanel>}
         {caps.sessions?<>
         <LazyTabPanel id="sessions" active={activeTab === 'sessions'}>
-          <BdTabGrid filter={filterForTab('sessions')}>
+          <BdTabGrid layout="rail" filter={filterForTab('sessions')}>
             <section className="bd-tile" id={botDefaultsSectionDomId('session-mode')}><SessionModeSection bot={bot} bots={props.bots} patchBot={patchBot} putCardPref={putCardPref} active={activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} bots={props.bots} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
@@ -2952,7 +2974,7 @@ export function BotDefaultsCard(props: {
         </>:null}
         {caps.security?<>
         <LazyTabPanel id="security" active={activeTab === 'security'}>
-          <BdTabGrid filter={filterForTab('security')}>
+          <BdTabGrid layout="rail" filter={filterForTab('security')}>
             {/* riff 在远端沙箱执行、本地无 CLI 进程，文件沙盒对它无意义（worker 侧已旁路）。 */}
             {bot.cliId !== 'riff' ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('sandbox')}><SandboxSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} /><NetworkPolicySection bot={bot} patchBot={patchBot} /></section>
@@ -2977,7 +2999,7 @@ export function BotDefaultsCard(props: {
         </>:null}
         {caps.cards?<>
         <LazyTabPanel id="cards" active={activeTab === 'cards'}>
-          <BdTabGrid filter={filterForTab('cards')}>
+          <BdTabGrid layout="rail" filter={filterForTab('cards')}>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} saveReactionEmojis={props.saveReactionEmojis} reactionSave={props.reactionSave} saveCardVisibility={props.saveCardVisibility} visibilitySave={props.visibilitySave} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('long-task-reminder')}><LongTaskReminderSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('session-tag')}><SessionTagSection bot={bot} patchBot={patchBot} /></section>
@@ -2992,7 +3014,7 @@ export function BotDefaultsCard(props: {
         </>:null}
         {caps.backend||caps.advancedOther||caps.runtimeStatus?<>
         <LazyTabPanel id="advanced" active={activeTab === 'advanced'}>
-          <BdTabGrid filter={filterForTab('advanced')}>
+          <BdTabGrid layout="rail" filter={filterForTab('advanced')}>
             {/* 远端 CLI（riff/mojo）：backendType 与 CLI 选择 1:1 绑定 ——
                 reconcileRiffBackendType 在 spawn 层按 isRemoteBackendId(cliId)
                 无条件改写为同名后端，所以这里手动切 pty/tmux 只是一个会被
@@ -6766,13 +6788,34 @@ export function BotAgentSection(props: {
       </div>
     </details>;
 
+  const savedModel = selectedAgentCliId(initialKey) === 'traex' && (bot.traexAutoModel?.enabled || bot.model?.toLowerCase() === 'auto')
+    ? 'auto'
+    : (typeof bot.model === 'string' ? bot.model : '');
+  const agentDirty = cliKey !== initialKey
+    || cliSelectionTouched
+    || model !== savedModel
+    || reasoningEffort !== (bot.reasoningEffort ?? '')
+    || (serviceTierTouched && serviceTier !== (bot.serviceTier ?? ''))
+    || (codexProfileTouched && codexProfile !== (bot.codexProfile ?? ''))
+    || (launcherTouched && launcherCommand.trim() !== (bot.wrapperCli ?? '').trim())
+    || autoModelTouched
+    || (modelBackendVariantTouched && modelBackendVariant !== (bot.modelBackendVariant ?? ''))
+    || (turnTimeoutTouched && turnTimeoutMin !== turnTimeoutMinFromMs(bot.turnTimeoutMs))
+    || (inactivityTouched && inactivityMin !== turnTimeoutMinFromMs(bot.turnInactivityTimeoutMs))
+    || (dshRuntimeTouched && dshRuntime !== (bot.dshRuntime === 'tui' ? 'tui' : 'official'))
+    || (dshProfileTouched && dshProfile !== (bot.dshProfile ?? ''))
+    || (qoderPermissionModeTouched && qoderPermissionMode !== (normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? ''))
+    || (cliConfigDirTouched && cliConfigDir.trim() !== (bot.cliConfigDir ?? '').trim())
+    || runtimeTouched
+    || nativePolicyTouched;
+
   if (props.commonOnly) return <BotSettingSection title={tr('botDefaults.sectionAgent')}>
     {launcherCliField}
     <BotModelField value={model} onChange={updateModel} options={modelCandidates} modelLabels={modelLabels} disabled={agentBusy || modelDisabledByCli}
       dataInput="agentModel" ariaLabel={tr('botDefaults.agentModel')} defaultLabel={tr('botDefaults.modelPickerDefault')}
       customLabel={tr('botDefaults.modelPickerCustom')} includeDefault menuClassName="bd-field-menu"
       strictCatalogue={detectedModels?.claudePickerReplace === true} />
-    <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} onSave={() => void saveAgent()}
+    <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} dirty={agentDirty} onSave={() => void saveAgent()}
       section status={agentStatus} statusAttr="data-agent-status" />
     {bot.localLauncherConfigSupported && disclosure(launcherControls)}
   </BotSettingSection>;
@@ -6947,7 +6990,7 @@ export function BotAgentSection(props: {
       </AgentManagedLock>
       {!isRiff && (
         <AgentManagedLock lock={props.lock} section="exec" quiet>
-          <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} onSave={()=>void saveAgent()} section status={agentStatus} statusAttr="data-agent-status"/>
+          <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} dirty={agentDirty} onSave={()=>void saveAgent()} section status={agentStatus} statusAttr="data-agent-status"/>
         </AgentManagedLock>
       )}
     {disclosure(<>
@@ -8926,6 +8969,20 @@ export function WorkingDirSection(props: {
     });
   }
 
+  const workingDirDirty = mode !== initial.mode
+    || workingDir.trim() !== initial.workingDir.trim()
+    || (mode === 'default' && (
+      autoWorktree !== (bot.defaultWorkingDirAutoWorktree === true)
+      || (autoWorktree && (
+        autoWorktreeNotify !== (bot.defaultWorkingDirAutoWorktreeNotify !== false)
+        || autoWorktreeFailClosed !== (bot.defaultWorkingDirAutoWorktreeFailClosed === true)
+      ))
+    ))
+    || (mode === 'oncall' && !props.onOpenOncall && (
+      oncallTraceDir.trim() !== (bot.defaultOncall?.traceDir ?? '').trim()
+      || oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
+    ));
+
   return (
     <BotSettingSection title={tr('botDefaults.sectionWorkingDir')}>
       <AgentManagedLock lock={props.lock} section="workspace">
@@ -8953,7 +9010,7 @@ export function WorkingDirSection(props: {
       >
         <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-status': '' }} /></div>
       </WorkingDirModeFields>
-      <BotSettingActions action="save-working-dir" label={tr('botDefaults.save')} busy={busy} onSave={()=>void save()}/>
+      <BotSettingActions action="save-working-dir" label={tr('botDefaults.save')} busy={busy} dirty={workingDirDirty} onSave={()=>void save()}/>
       {mode === 'oncall' && props.onOpenOncall && !bot.apiOnly && bot.brand !== 'lark' && <div className="oncall-wd-link">
         <div><strong>{tr('botDefaults.oncallV2Entry')}</strong><p>{tr('botDefaults.oncallV2EntryHelp')}</p></div>
         <button type="button" className="btn-sm btn-primary" onClick={props.onOpenOncall}>{tr('botDefaults.oncallV2Enter')}</button>
@@ -11498,6 +11555,8 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
   // WeCom assembles its own role outside the daemon's session prompt.
   const injectOptions = roleInjectOptions(tr, !isWecomSource(bot));
 
+  const roleDirty = Boolean(snapshot && role !== snapshot.role);
+
   return (
     <BotSettingSection title={<FieldTitle help={tr(copy.roleHelp)}>{tr('botDefaults.sectionRole')}</FieldTitle>}>
       <textarea
@@ -11527,7 +11586,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
         </div>
       </div>
       <div className="actions">
-        <button type="button" className="primary" data-action="save-role" disabled={!snapshot || busy || conflict} onClick={() => void putRole(role, role.trim() === '')}>{tr('botDefaults.roleSave')}</button>
+        <button type="button" className="primary" data-action="save-role" data-state={roleDirty ? undefined : 'clean'} disabled={!snapshot || busy || conflict} onClick={() => void putRole(role, role.trim() === '')}>{tr('botDefaults.roleSave')}</button>
         {conflict && <button type="button" data-action="reload-role" disabled={loading || busy} onClick={() => setReloadVersion(value => value + 1)}>{tr('botDefaults.roleReload')}</button>}
         <StatusSpan status={status} attr={{ 'data-role-status': '' }} />
       </div>
