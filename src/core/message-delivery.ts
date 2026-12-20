@@ -320,12 +320,19 @@ export function deliveryAttemptCurrent(ds: DaemonSession, turnId: string, dispat
   const view = current(ds);
   if (!view) return true;
   const highWater = view.turnAttempts.get(turnId);
+  const row = locate(view, turnId)?.row;
+
   if (highWater === ATTEMPTLESS_HIGH_WATER) {
     return dispatchAttempt === undefined;
   }
-  if (dispatchAttempt === undefined) return true;
+  if (dispatchAttempt === undefined) {
+    // A numeric high-water/row is the newer identity after an earlier
+    // attemptless redelivery; a late undefined event is stale.
+    if (typeof highWater === 'number') return false;
+    if (row && row.dispatchAttempt !== undefined) return false;
+    return true;
+  }
   if (typeof highWater === 'number' && dispatchAttempt < highWater) return false;
-  const row = locate(view, turnId)?.row;
   if (row?.dispatchAttempt !== undefined && dispatchAttempt < row.dispatchAttempt) return false;
   return true;
 }

@@ -695,4 +695,38 @@ describe('authoritative type-ahead queue retirement', () => {
       expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe(`w_${form}_attemptless`);
     }
   });
+
+  it('rejects a late attemptless event after an attemptless → numeric re-admission', async () => {
+    // Reverse ordering P2: an attemptless admission is followed by a numeric
+    // attempt 2 admission. A late undefined (attemptless) event must be treated
+    // as stale and must not overwrite the numeric-2 write token.
+    const reverseApp = 'app_reverse_attempt';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: reverseApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_attemptless_to_numeric';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = reverseApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+
+    // First an attemptless admission, then a numeric attempt 2 admission.
+    expect(sendWorkerInput(ds, { content: 'plain redelivery' }, turnId)).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'durable retry' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+
+    // The current numeric-2 write is accepted.
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+
+    // A late attemptless event must be fenced by the numeric high-water.
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'stale-attemptless' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+  });
 });
