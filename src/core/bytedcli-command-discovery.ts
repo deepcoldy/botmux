@@ -6,6 +6,7 @@ import { parseBytedcliCommandDeclaration, type BytedcliCommandParameter } from '
 import { ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
 import { bytedcliMinimalEnv, runBoundedBytedcliChild, type BytedcliChildRunner, type BytedcliTrustedCli } from './bytedcli-broker-process.js';
 import { BYTEDCLI_COMMAND_DISCOVERY_SCHEMA, type BytedcliCommandDiscovery, type BytedcliDiscoveryWarningCode } from './bytedcli-command-discovery-protocol.js';
+import { selectBytedcliOfficialPackRuntime, type BytedcliTrustedOfficialPackRuntime } from './bytedcli-official-pack.js';
 
 export class BytedcliCommandDiscoveryError extends Error {
   constructor(readonly code: 'invalid_help' | 'command_not_found' | 'command_group' | 'discovery_unavailable' | 'busy' | 'cancelled' | 'timeout' | 'output_limit') {
@@ -97,6 +98,7 @@ export async function discoverBytedcliCommand(rawPath: unknown, deps: {
   readonly privateRoot: string;
   readonly trustedCli: (signal: AbortSignal) => Promise<BytedcliTrustedCli>;
   readonly networkEnv?: Readonly<NodeJS.ProcessEnv>;
+  readonly officialPackRuntime?: BytedcliTrustedOfficialPackRuntime;
   readonly run?: BytedcliChildRunner;
 }, signal: AbortSignal = new AbortController().signal): Promise<BytedcliCommandDiscovery> {
   const path = parseBytedcliCustomCommandPath(rawPath);
@@ -106,12 +108,15 @@ export async function discoverBytedcliCommand(rawPath: unknown, deps: {
   try {
     mkdirSync(home, {mode: 0o700}); mkdirSync(cwd, {mode: 0o700});
     const cli = await deps.trustedCli(signal);
+    const officialPackRuntime = selectBytedcliOfficialPackRuntime(['--site', 'cn', ...path], deps.officialPackRuntime);
     if (!cli.stillCurrent()) fail('discovery_unavailable');
     const result = await (deps.run ?? runBoundedBytedcliChild)({executable: cli.executable,
       argv: [...cli.prefixArgs ?? [], '--no-auto-upgrade', '--json', '--site', 'cn', ...path, '--help'],
-      cwd, env: bytedcliMinimalEnv(home, cwd, cli.path, deps.networkEnv), signal, timeoutMs: 15_000, outputLimitBytes: 256 * 1024});
+      cwd, env: { ...bytedcliMinimalEnv(home, cwd, cli.path, deps.networkEnv),
+        ...(officialPackRuntime ? { BYTECLOUD_OFFICIAL_PACK_PATH: officialPackRuntime.executable } : {}) }, signal, timeoutMs: 15_000, outputLimitBytes: 256 * 1024});
     if (signal.aborted) fail('cancelled');
     if (!cli.stillCurrent()) fail('discovery_unavailable');
+    if (officialPackRuntime && !officialPackRuntime.stillCurrent()) fail('discovery_unavailable');
     if (result.exitCode !== 0) fail('invalid_help');
     let raw: unknown;
     try {raw = JSON.parse(result.stdout.toString('utf8'));} catch {fail('invalid_help');}

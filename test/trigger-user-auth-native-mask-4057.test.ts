@@ -32,6 +32,7 @@ import {
 } from '../src/adapters/cli/fs-policy.js';
 import { prepareTriggerUserCliEnv, sessionIdentityBinDir, resolveBytedcliAuditRunnerRuntime } from '../src/core/cli-identity.js';
 import { bytedcliInvocationRoot } from '../src/core/bytedcli-invocation-audit.js';
+import { bytedcliAuditCommitLockRoot } from '../src/core/bytedcli-audit-lock.js';
 import { enumerateScratchSecretPaths } from '../src/adapters/backend/scratch-credentials.js';
 import { buildMacScratchProfile, macScratchNativeCarvePaths } from '../src/adapters/backend/scratch-sandbox-darwin.js';
 
@@ -491,7 +492,7 @@ printf 'MG_STORE='; read_host "$HOME/.meegle/credentials.enc"; printf '\\n'
       sessionId, botHome, redirectedCliData: true,
       authPaths: [join(home, '.local', 'share', 'bytedcli')],
       execPaths: [realBin, ...resolveBytedcliAuditRunnerRuntime().readOnlyPaths],
-      extraWritePaths: [bytedcliInvocationRoot(dataDir, sessionId)],
+      extraWritePaths: [bytedcliInvocationRoot(dataDir, sessionId), bytedcliAuditCommitLockRoot(dataDir)],
       maskHostBytedcliCredentials: governed === 'meego'
         ? { bytecloud: false, meego: true }
         : { bytecloud: true, meego: false },

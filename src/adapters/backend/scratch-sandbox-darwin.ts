@@ -31,7 +31,7 @@
  * of $HOME are granted write (and documented as host-visible):
  * ~/Library/{Caches,Application Support,Logs} and /private/var/folders.
  */
-import { existingBytedcliInvocationRoot } from '../../core/bytedcli-invocation-audit.js';
+import { existingBytedcliAuditSandboxRoots } from '../../core/bytedcli-invocation-audit.js';
 import {
   mkdirSync,
   existsSync,
@@ -1195,17 +1195,17 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   });
 
   const profilePath = join(sessionRoot, 'scratch.sb');
-  const auditRoot = existingBytedcliInvocationRoot(opts.dataDir, opts.sessionId);
+  const auditRoots = existingBytedcliAuditSandboxRoots(opts.dataDir, opts.sessionId);
   const lines = buildMacScratchProfile({
     net: opts.net !== false,
     authorityRootDenies: [...authorityRoots].sort((a, b) => b.length - a.length),
-    writable: [homeCloneRoot, workCloneRoot, tmp, outbox, shimBin, ...extraConfigWritable, ...(auditRoot ? [auditRoot] : [])],
+    writable: [homeCloneRoot, workCloneRoot, tmp, outbox, shimBin, ...extraConfigWritable, ...auditRoots],
     hostWritable,
     fileDenyPaths: [...new Set([...callerFileDenies, ...macLarkDenies, ...subpathDenies])],
     fileWriteDenyPaths: [...degradedWriteDeny, claudeMcpCache]
       .filter(p => !authorityRoots.has(p)),
     finalReadOnlyCarvePaths: nativeCarves.readOnly,
-    finalWritableCarvePaths: [...nativeCarves.writable, ...(auditRoot ? [auditRoot] : [])],
+    finalWritableCarvePaths: [...nativeCarves.writable, ...auditRoots],
     mcpSocket: sandboxMcpSocket,
   });
   writeFileSync(profilePath, lines.join('\n') + '\n', { mode: 0o600 });

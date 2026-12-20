@@ -199,6 +199,7 @@ import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
 import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
+import { handleBytedcliFailureReportsApi } from './dashboard/bytedcli-failure-reports-api.js';
 import { handleBytedcliConfigApi } from './dashboard/bytedcli-config-api.js';
 import { handleFeedbackExtensionApi } from './dashboard/feedback-extension-api.js';
 import { getFeedbackStorage, closeFeedbackStorage } from './services/feedback-storage.js';
@@ -5788,6 +5789,17 @@ const server = createServer(async (req, res) => {
       if (!legacyAuthed || requestIdentity?.kind !== 'legacy-dashboard') return jsonRes(res, 403, { error: 'feedback_storage_admin_required' });
       if (req.method !== 'GET' && !enforceControlCsrf(req, res, requestIdentity)) return;
       await handleFeedbackStorageApi(req, res, url, { dataDir: config.session.dataDir, isHostAdmin: true, csrfValid: true });
+      return;
+    }
+    if (url.pathname === '/api/bytedcli-daily' || url.pathname.startsWith('/api/bytedcli-daily/')) {
+      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
+      jsonRes(res, hostAdmin ? 410 : 403, {error: hostAdmin ? 'bytedcli_daily_retired' : 'bytedcli_report_admin_required'});
+      return;
+    }
+    if (url.pathname.startsWith('/api/bytedcli-failure-reports/')) {
+      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
+      if (hostAdmin && !enforceControlCsrf(req, res, requestIdentity!)) return;
+      await handleBytedcliFailureReportsApi(req, res, url, {hostAdmin, csrfValid: hostAdmin, dataDir: config.session.dataDir, readBody: readJsonBody});
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/bytedcli-audit') {
