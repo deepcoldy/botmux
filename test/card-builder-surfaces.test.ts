@@ -343,6 +343,14 @@ describe('streaming execution activity', () => {
     expect(JSON.stringify(render('working', 'pi'))).not.toContain('botmux_delivery');
   });
 
+  it('renders delivery rows alongside a background task label', () => {
+    const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
+      undefined, undefined, false, false, 'zh', undefined, undefined, false, undefined, undefined, undefined,
+      { backgroundTasks: 1, deliveries: [{ ordinal: 1, receivedAtMs: 1000, state: 'pending' }] }));
+    expect(card.elements.find((element: any) => element.element_id === 'botmux_delivery')?.content)
+      .toContain(t('card.delivery.pending', undefined, 'zh'));
+  });
+
   it.each(['zh', 'en'] as const)('renders phase and running time with output collapsed (%s)', locale => {
     function card(activity: ActivityCardLabel, status: 'working' | 'idle' = 'working') {
       return JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', status, 'traex', 'hidden',

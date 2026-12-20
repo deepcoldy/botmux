@@ -80,7 +80,7 @@ import {
   promoteTypeAheadPromptTurn,
   reconcileTypeAheadPromptTurns,
 } from './type-ahead-prompt-queue.js';
-import { beginDelivery, deliveryRows, latestDeliveryMatches, observeDelivery, pendingCancellation } from './message-delivery.js';
+import { beginDelivery, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, observeDelivery, pendingCancellation } from './message-delivery.js';
 import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
 import { runtimeStartRefusal } from '../services/runtime-reservation.js';
 import { observeTraexInstall, observeReattachedTraexSnapshot, verifyReattachedTraexSnapshotFresh } from '../services/traex-install-watch.js';
@@ -3691,8 +3691,12 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
       ...(todos ? { todos } : {}),
     };
   }
+  const rows = deliveryRows(ds);
+  const deliveries = rows && !isActiveTurnSilentSchedule(ds, ds.lastScreenStatus, now)
+    && !silentTurnReactions(ds) && !isSessionTransferring(ds) ? rows : undefined;
   if (ds.backgroundTaskCount && (ds.lastScreenStatus === 'working' || ds.lastScreenStatus === 'idle')) {
-    return { backgroundTasks: ds.backgroundTaskCount, ...(todos ? { todos } : {}) };
+    return { backgroundTasks: ds.backgroundTaskCount,
+      ...(deliveries ? { deliveries } : {}), ...(todos ? { todos } : {}) };
   }
   const working = activeRemoteWorkingSince(ds);
   if (working) {
@@ -3719,9 +3723,6 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
     return { recoveryAt: recovery.nextAttemptAt, ...(recovery.nextAttemptAt <= now ? { due: true } : {}) };
   }
   let waiting = sessionWaiting(ds, now);
-  const rows = deliveryRows(ds);
-  const deliveries = rows && !isActiveTurnSilentSchedule(ds, ds.lastScreenStatus, now)
-    && !silentTurnReactions(ds) && !isSessionTransferring(ds) ? rows : undefined;
   // The waiting hint describes transport capability. Prefer the exact follow-up's
   // native result when both would occupy the same card.
   if (deliveries && waiting?.reason === 'previous_turn' && ds.streamCardDisplayTarget?.mode === 'waiting-exact-turn'
@@ -20830,11 +20831,10 @@ export function protectedMcpCallHoldUntil(ds: DaemonSession, now: number): numbe
  * cli-input-backlog.ts so both lifecycle guards and display projections read
  * the same generation-local fact. */
 
-/** TurnIds whose `turn_input_committed` ACK the daemon observed from this exact
- *  worker, including ACKs that drained after it retired (the stale-message
- *  branch still settles those). A retire-time "never reached the CLI" notice
- *  must not name a turn carrying such a receipt: the ACK is an exact fact, not
- *  a recency guess. Keyed by the process, like the backlog. */
+/** Exact `(turnId, dispatchAttempt)` commit keys observed from each worker,
+ *  including ACKs that drain after that worker retires. A retire-time "never
+ *  reached the CLI" notice must not name an attempt carrying such a receipt:
+ *  the key is an exact fact, not a recency guess. Keyed by process, like the backlog. */
 const workerCommittedTurnIds = new WeakMap<ChildProcess, Set<string>>();
 
 /** Workers whose own screen report has set `ds.lastScreenStatus`. Until the
@@ -21052,13 +21052,17 @@ function cardNeedsStartingExitRetry(
   return false;
 }
 
-function recordWorkerCommittedTurn(worker: ChildProcess, turnId: string): void {
+function workerCommitKey(turnId: string, dispatchAttempt?: number): string {
+  return `${turnId}\0${dispatchAttempt ?? ''}`;
+}
+
+function recordWorkerCommittedTurn(worker: ChildProcess, turnId: string, dispatchAttempt?: number): void {
   let committed = workerCommittedTurnIds.get(worker);
   if (!committed) {
     committed = new Set();
     workerCommittedTurnIds.set(worker, committed);
   }
-  committed.add(turnId);
+  committed.add(workerCommitKey(turnId, dispatchAttempt));
 }
 
 /** Input delivered to this session that its CLI has not taken yet: an ordinary
@@ -21444,7 +21448,7 @@ function completeWorkerOrdinaryImDelivery(worker: ChildProcess, turnId: string, 
         || actual.turnId !== expected.turnId || actual.turnId !== turnId
         || actual.dispatchAttempt !== expected.dispatchAttempt) continue;
     }
-    recordWorkerCommittedTurn(worker, turnId);
+    recordWorkerCommittedTurn(worker, turnId, context?.scope.execution?.dispatchAttempt);
     clearOrdinaryImDelivery(record);
   }
 }
@@ -21571,24 +21575,34 @@ function settleWorkerCliInputBacklog(
   worker: ChildProcess,
   options: { notify: boolean; ownedByDeliveryTracker: ReadonlySet<string> },
 ): void {
-  const turnId = clearWorkerCliInputBacklog(worker)?.writingTurnId;
+  const backlog = clearWorkerCliInputBacklog(worker);
+  const turnId = backlog?.writingTurnId;
+  const dispatchAttempt = backlog?.writingDispatchAttempt;
   clearWorkerQueueState(worker);
   const committedTurns = workerCommittedTurnIds.get(worker);
   workerCommittedTurnIds.delete(worker);
-  if (!turnId || !options.notify || options.ownedByDeliveryTracker.has(turnId)) return;
-  // A commit ACK that drained before exit proves the CLI took this turn, even
-  // if the backlog's own clear was dropped by the stale-worker fence.
-  if (committedTurns?.has(turnId)) {
+  if (!turnId || !options.notify || (dispatchAttempt === undefined && options.ownedByDeliveryTracker.has(turnId))) return;
+  // A commit ACK that drained before exit proves the CLI took this exact attempt,
+  // even if the backlog's own clear was dropped by the stale-worker fence.
+  if (committedTurns?.has(workerCommitKey(turnId, dispatchAttempt))) {
     logger.info(`[${tag(ds)}] Suppressed retire notice: turn=${turnId.substring(0, 16)} commit ACK observed before exit`);
     return;
   }
   logger.warn(`[${tag(ds)}] Worker retired while writing turn=${turnId.substring(0, 16)} to its CLI`);
-  reportOrdinaryTurnUndelivered(
-    ds,
-    turnId,
-    'worker_retired_before_cli_accept',
-    'worker.input_retired_before_cli_accept',
-  );
+  if (dispatchAttempt === undefined) {
+    reportOrdinaryTurnUndelivered(
+      ds,
+      turnId,
+      'worker_retired_before_cli_accept',
+      'worker.input_retired_before_cli_accept',
+    );
+  }
+  // Durable receiver-owned retries never reach this backlog field. A noReplay
+  // attempt does reach it and cannot return on a successor: settle only that
+  // exact attempt, without adding a second user-facing failure notification.
+  if (observeDelivery(ds, { type: 'failed', turnId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) })) {
+    publishWaitingStateChange(ds);
+  }
 }
 
 function ordinaryImTurnIdsForWorker(worker: ChildProcess): Set<string> {
@@ -26903,7 +26917,7 @@ function sendWorkerInputUnmetered(
   }
   if (!transferGate && !opts.foreignBotSender && replyContext.requesterIsBot !== true
     && !replyContext.crossChatOrigin && effectiveTurnId?.startsWith('om_')
-    && (effectiveCliId === 'codex-app' || effectiveCliId === 'codex' || effectiveCliId === 'traex')
+    && messageDeliveryCliSupported(effectiveCliId)
     && !silentTurnReactions(ds) && !streamingCardDisabled(ds, effectiveTurnId)
     && beginDelivery(ds, message, replyTargetKey(replyContext.target), opts.deliveryPreview)) publishWaitingStateChange(ds);
   return true;
@@ -34362,7 +34376,7 @@ function setupWorkerHandlers(
       // nothing about execution and must keep the visible-failure timers
       // running. Stale workers gain no other authority.
       if (msg.type === 'turn_input_committed') {
-        recordWorkerCommittedTurn(worker, msg.turnId);
+        recordWorkerCommittedTurn(worker, msg.turnId, msg.dispatchAttempt);
         completeWorkerOrdinaryImDelivery(worker, msg.turnId);
       }
       logger.debug(`[${t}] Ignored stale worker message: ${msg.type}`);
@@ -35248,7 +35262,7 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored turn_input_committed from stale worker generation`);
           break;
         }
-        recordWorkerCommittedTurn(worker, msg.turnId);
+        recordWorkerCommittedTurn(worker, msg.turnId, msg.dispatchAttempt);
         // Queue ownership is not native submission and not completion. Keep the
         // turn protected until its terminal/rejection, even though the
         // transport delivery record settles right below.
@@ -43813,7 +43827,7 @@ function setupWorkerHandlers(
           && Number.isSafeInteger(metadata.sequence) && metadata.sequence >= 1
           && metadata.eventId === `${contractWorker.workerId}:${metadata.sequence}`
           && sameExecution(sessionController.store.execution(sessionController.ref, execution.executionId)?.ref, execution)) {
-          recordWorkerCommittedTurn(worker, msg.turnId);
+          recordWorkerCommittedTurn(worker, msg.turnId, msg.dispatchAttempt);
         }
         completeWorkerOrdinaryImDelivery(worker, msg.turnId, metadata);
       }

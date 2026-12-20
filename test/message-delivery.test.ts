@@ -202,4 +202,78 @@ describe('follow-up delivery evidence', () => {
     observeDelivery(ds, { type: 'promoted', turnId: 'om_unrelated' });
     expect(deliveryRows(ds)).toBeUndefined();
   });
+
+  it.each([['written', 'unknown'], ['queued', 'failed'], ['steering', 'failed']] as const)(
+    'lets a terminal outcome correct %s without changing terminal guards', (phase, outcome) => {
+      const ds = session();
+      if (phase === 'steering') {
+        begin(ds);
+        observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'attempt' });
+      } else {
+        begin(ds, 'om_a', phase === 'queued');
+        write(ds, 'w');
+        write(ds, 'w', true);
+      }
+      expect(state(ds)).toBe(phase);
+      expect(observeDelivery(ds, { type: outcome, turnId: 'om_a' })).toBe(true);
+      expect(state(ds)).toBe(outcome);
+    });
+
+  it.each(['acceptedInTurn', 'startedSeparately', 'cancelled', 'failed'] as const)(
+    'does not downgrade %s on a late failure or unknown outcome', terminal => {
+      const ds = session();
+      begin(ds);
+      if (terminal === 'acceptedInTurn') {
+        observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'attempt' });
+        observeDelivery(ds, { ...native, type: 'steer_accepted' });
+      } else if (terminal === 'startedSeparately') {
+        observeDelivery(ds, { type: 'native_input_consumed', turnId: 'om_a', proofKind: 'codex_rpc_turn_start' });
+      } else {
+        observeDelivery(ds, { type: terminal, turnId: 'om_a' });
+      }
+      expect(state(ds)).toBe(terminal);
+      expect(observeDelivery(ds, { type: 'unknown', turnId: 'om_a' })).toBe(false);
+      expect(observeDelivery(ds, { type: 'failed', turnId: 'om_a' })).toBe(false);
+      expect(state(ds)).toBe(terminal);
+    });
+
+  it('bounds and promotes history independently for every card target', () => {
+    const ds = session();
+    begin(ds);
+    for (let i = 1; i <= 5; i++) beginDelivery(ds, { type: 'message', turnId: `om_b${i}`,
+      content: 'private prompt' }, 'thread:om_b', 'other');
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1]);
+    for (let i = 2; i <= 6; i++) begin(ds, `om_a${i}`);
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([2, 3, 4, 5, 6]);
+    const accepted = { ...native, turnId: 'om_a2', dispatchId: 'dispatch-om_a2' };
+    observeDelivery(ds, { ...accepted, type: 'steer_progress', phase: 'attempt' });
+    observeDelivery(ds, { ...accepted, type: 'steer_accepted' });
+    observeDelivery(ds, { type: 'promoted', turnId: 'om_b1' });
+    expect(deliveryRows(ds)?.find(row => row.ordinal === 2)?.state).toBe('acceptedInTurn');
+    ds.streamCardReplyTargetKey = 'thread:om_b';
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([1, 2, 3, 4, 5]);
+    expect(deliveryRows(ds)?.[0]?.state).toBe('pending');
+  });
+
+  it('lets a fresh attempt replace a failed attempt without inheriting its terminal state', () => {
+    const ds = session();
+    begin(ds, 'om_a', false, 1);
+    observeDelivery(ds, { type: 'failed', turnId: 'om_a', dispatchAttempt: 1 });
+    expect(state(ds)).toBe('failed');
+    begin(ds, 'om_a', false, 2);
+    expect(state(ds)).toBe('pending');
+    observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'attempt', dispatchAttempt: 2 });
+    observeDelivery(ds, { ...native, type: 'steer_accepted', dispatchAttempt: 2 });
+    expect(state(ds)).toBe('acceptedInTurn');
+  });
+
+  it('accepts a display-only batch result once and ignores its replay', () => {
+    const ds = session();
+    begin(ds);
+    expect(observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'attempt' })).toBe(true);
+    expect(observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'accepted' })).toBe(true);
+    expect(state(ds)).toBe('acceptedInTurn');
+    expect(observeDelivery(ds, { ...native, type: 'steer_progress', phase: 'accepted' })).toBe(false);
+    expect(state(ds)).toBe('acceptedInTurn');
+  });
 });

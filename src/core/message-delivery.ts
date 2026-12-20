@@ -1,4 +1,5 @@
 import type { DaemonToWorker, WorkerToDaemon } from '../types.js';
+import { isCodexAppCliId } from '../adapters/cli/types.js';
 import type { DaemonSession } from './types.js';
 import { cliWaitDeliveryKind } from './wait-dispatch.js';
 
@@ -22,6 +23,19 @@ interface DeliveryRow extends DeliveryCardRow {
   appTurnId?: string;
 }
 
+interface DeliveryLane {
+  parent?: string;
+  nextOrdinal: number;
+  rows: DeliveryRow[];
+}
+
+interface DeliveryView {
+  generation: number;
+  sessionId: string;
+  chatId: string;
+  lanes: Map<string, DeliveryLane>;
+}
+
 type Message = Extract<DaemonToWorker, { type: 'message' }>;
 type Evidence = Extract<WorkerToDaemon, { type: 'type_ahead_queued' | 'type_ahead_delivered' |
   'type_ahead_turn_dropped' | 'type_ahead_queue_snapshot' | 'native_input_consumed' | 'turn_progress' |
@@ -29,49 +43,87 @@ type Evidence = Extract<WorkerToDaemon, { type: 'type_ahead_queued' | 'type_ahea
   | { type: 'promoted' | 'failed' | 'cancelled' | 'unknown'; turnId: string; dispatchAttempt?: number };
 
 // A display cache only. Never use this bounded history to schedule, count or replay input.
-const recent = new WeakMap<DaemonSession, {
-  generation: number; sessionId: string; chatId: string; parent?: string; rows: DeliveryRow[];
-}>();
+const recent = new WeakMap<DaemonSession, DeliveryView>();
+const DELIVERY_TARGET_LIMIT = 16;
 
-function current(ds: DaemonSession) {
+export function messageDeliveryCliSupported(cli: string | undefined): boolean {
+  return isCodexAppCliId(cli) || cli === 'codex' || cli === 'traex';
+}
+
+function current(ds: DaemonSession): DeliveryView | undefined {
   const view = recent.get(ds);
   if (view && view.sessionId === ds.session.sessionId && view.chatId === ds.chatId
     && view.generation === ds.workerGeneration && view.generation === ds.session.workerGeneration) return view;
+}
+
+function currentLane(ds: DaemonSession, target = ds.streamCardReplyTargetKey): DeliveryLane | undefined {
+  return target ? current(ds)?.lanes.get(target) : undefined;
+}
+
+function locate(view: DeliveryView, turnId: string): { lane: DeliveryLane; row: DeliveryRow } | undefined {
+  for (const lane of view.lanes.values()) {
+    const row = lane.rows.find(item => item.turnId === turnId);
+    if (row) return { lane, row };
+  }
+}
+
+function trimTargets(view: DeliveryView): void {
+  while (view.lanes.size > DELIVERY_TARGET_LIMIT) {
+    // Prefer collecting a settled target. If every target is live, bound memory
+    // by the least-recently-used target rather than letting one chat grow forever.
+    const inactive = [...view.lanes].find(([, lane]) => lane.rows.every(row =>
+      row.state === 'acceptedInTurn' || row.state === 'startedSeparately'
+      || row.state === 'failed' || row.state === 'cancelled'));
+    const oldest = inactive?.[0] ?? view.lanes.keys().next().value;
+    if (typeof oldest !== 'string') return;
+    view.lanes.delete(oldest);
+  }
 }
 
 export function beginDelivery(ds: DaemonSession, message: Message, target: string, displayText?: string): boolean {
   const { turnId, dispatchAttempt, codexAppDispatchId: dispatchId } = message;
   const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
   const generation = ds.workerGeneration;
-  if (!turnId?.startsWith('om_') || (cli !== 'codex-app' && cli !== 'codex' && cli !== 'traex')
+  if (!turnId?.startsWith('om_') || !messageDeliveryCliSupported(cli)
     || generation === undefined || generation !== ds.session.workerGeneration
     || ds.lastScreenStatus !== 'working' || ds.captureIdentity?.turnId === turnId
     || ds.adoptedFrom || ds.initConfig?.adoptMode || ds.session.backendType === 'remote-runner'
     || message.scheduledRun || message.vcMeetingImTurnOrigin || message.foreignBotInput
     || message.rerouteEnvelope || message.nativeQuestionAnswer) return false;
-  const view = current(ds);
-  const rows = view?.rows ?? [];
-  const previous = rows.find(row => row.turnId === turnId);
-  if (previous && previous.dispatchAttempt === dispatchAttempt && previous.dispatchId === dispatchId) return false;
-  const serial = !!message.queueAfterActiveTurn || (cli === 'codex-app' && !message.codexAppSteerable);
+  let view = current(ds);
+  if (!view) {
+    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map() };
+    recent.set(ds, view);
+  }
+  const previous = locate(view, turnId);
+  if (previous && previous.row.dispatchAttempt === dispatchAttempt && previous.row.dispatchId === dispatchId) return false;
+  if (previous) previous.lane.rows = previous.lane.rows.filter(row => row !== previous.row);
+  const lane = view.lanes.get(target) ?? { parent: ds.captureIdentity?.turnId, nextOrdinal: 1, rows: [] };
+  const serial = !!message.queueAfterActiveTurn || (isCodexAppCliId(cli) && !message.codexAppSteerable);
   const preview = ds.chatType === 'p2p' && displayText
     ? Array.from(displayText.replace(/\s+/gu, ' ').trim()).slice(0, 20).join('') : undefined;
   const row: DeliveryRow = {
     turnId, target, dispatchAttempt, dispatchId, serial, state: 'pending', preview,
-    receivedAtMs: message.enqueuedAt ?? Date.now(), ordinal: (rows.at(-1)?.ordinal ?? 0) + 1,
+    receivedAtMs: message.enqueuedAt ?? Date.now(), ordinal: lane.nextOrdinal++,
   };
-  recent.set(ds, { generation, chatId: ds.chatId, sessionId: ds.session.sessionId,
-    parent: view?.parent ?? ds.captureIdentity?.turnId,
-    rows: [...rows.filter(r => r !== previous).slice(-4), row] });
+  lane.rows = [...lane.rows.slice(-4), row];
+  // Refresh the target's LRU position without replacing unrelated target lanes.
+  view.lanes.delete(target);
+  view.lanes.set(target, lane);
+  trimTargets(view);
   return true;
 }
 
 /** A delayed cancellation ACK must never retire a later admission of the same turn. */
 export function pendingCancellation(ds: DaemonSession, turnId: string): (() => boolean) | undefined {
-  const item = current(ds)?.rows.find(row => row.turnId === turnId);
+  const view = current(ds);
+  const item = view && locate(view, turnId)?.row;
   if (!item || item.state !== 'pending' || item.writeId || item.dispatchAttempt !== undefined) return;
-  return () => !!current(ds)?.rows.includes(item) && !item.writeId
-    && observeDelivery(ds, { type: 'cancelled', turnId });
+  return () => {
+    const live = current(ds);
+    return !!live && locate(live, turnId)?.row === item && !item.writeId
+      && observeDelivery(ds, { type: 'cancelled', turnId });
+  };
 }
 
 export function observeDelivery(ds: DaemonSession, event: Evidence): boolean {
@@ -79,29 +131,33 @@ export function observeDelivery(ds: DaemonSession, event: Evidence): boolean {
   if (!view) return false;
   if (event.type === 'type_ahead_turn_dropped' || event.type === 'type_ahead_queue_snapshot') {
     let changed = false;
-    for (const item of view.rows) {
-      if (!item.writeId || (event.type === 'type_ahead_turn_dropped'
-        ? item.turnId !== event.turnId : event.turnIds.includes(item.turnId))) continue;
-      if (item.state === 'queued' || item.state === 'written' || item.state === 'pending' || item.state === 'fallback') {
-        item.state = 'unknown';
-        changed = true;
+    for (const lane of view.lanes.values()) {
+      for (const item of lane.rows) {
+        if (!item.writeId || (event.type === 'type_ahead_turn_dropped'
+          ? item.turnId !== event.turnId : event.turnIds.includes(item.turnId))) continue;
+        if (item.state === 'queued' || item.state === 'written' || item.state === 'pending' || item.state === 'fallback') {
+          item.state = 'unknown';
+          changed = true;
+        }
       }
     }
     return changed;
   }
-  const row = view.rows.find(item => item.turnId === event.turnId);
-  if (event.type === 'promoted' && view.parent !== event.turnId) {
+  const found = locate(view, event.turnId);
+  const row = found?.row;
+  const lane = found?.lane ?? currentLane(ds);
+  if (event.type === 'promoted' && lane && lane.parent !== event.turnId) {
     if (row && (row.dispatchAttempt !== event.dispatchAttempt || row.state === 'acceptedInTurn')) return false;
-    // The promoted head can already have aged out of this small view.
-    view.rows = row ? view.rows.slice(view.rows.indexOf(row)) : view.rows.filter(item =>
+    // The promoted head can already have aged out of this target's small view.
+    lane.rows = row ? lane.rows.slice(lane.rows.indexOf(row)) : lane.rows.filter(item =>
       item.state === 'pending' || item.state === 'written' || item.state === 'queued' || item.state === 'fallback');
-    view.parent = event.turnId;
+    lane.parent = event.turnId;
     // Capture can move before Enter is sent. Only promote a confirmed serial write.
     if (row && (row.state === 'queued' || row.state === 'fallback')) row.state = 'startedSeparately';
     else if (row?.state === 'steering') row.state = 'unknown';
     return true;
   }
-  if (!row || row.state === 'cancelled' || row.state === 'failed' || row.state === 'acceptedInTurn'
+  if (!lane || !row || row.state === 'cancelled' || row.state === 'failed' || row.state === 'acceptedInTurn'
     || row.state === 'startedSeparately') return false;
   const previous = row.state;
   switch (event.type) {
@@ -130,8 +186,8 @@ export function observeDelivery(ds: DaemonSession, event: Evidence): boolean {
         row.state = 'steering';
       } else {
         if ((previous !== 'steering' && previous !== 'unknown') || event.appTurnId !== row.appTurnId) return false;
-        row.state = event.type === 'steer_accepted' ? 'acceptedInTurn'
-          : event.phase === 'fallback' ? 'fallback' : 'unknown';
+        row.state = event.type === 'steer_accepted' || (event.type === 'steer_progress' && event.phase === 'accepted')
+          ? 'acceptedInTurn' : event.type === 'steer_progress' && event.phase === 'fallback' ? 'fallback' : 'unknown';
       }
       break;
     case 'native_input_consumed':
@@ -140,26 +196,28 @@ export function observeDelivery(ds: DaemonSession, event: Evidence): boolean {
       else if (event.proofKind === 'codex_rpc_turn_start') row.state = 'startedSeparately';
       break;
     case 'turn_progress':
-      if (event.dispatchAttempt !== row.dispatchAttempt || view.parent !== row.turnId) return false;
+      if (event.dispatchAttempt !== row.dispatchAttempt || lane.parent !== row.turnId) return false;
       row.state = 'startedSeparately';
       break;
     default:
-      if (event.type === 'promoted' || event.dispatchAttempt !== row.dispatchAttempt || previous !== 'pending') return false;
+      if (event.type === 'promoted' || event.dispatchAttempt !== row.dispatchAttempt) return false;
+      // Queue cancellation is only valid for the exact still-pending write. A
+      // terminal failure/unknown outcome may correct every nonterminal phase,
+      // including an already completed physical write or an in-flight steer.
+      if (event.type === 'cancelled' && previous !== 'pending') return false;
       row.state = event.type;
   }
   return row.state !== previous;
 }
 
 export function latestDeliveryMatches(ds: DaemonSession, turnId: string): boolean {
-  return current(ds)?.rows.filter(row => row.target === ds.streamCardReplyTargetKey).at(-1)?.turnId === turnId;
+  return currentLane(ds)?.rows.at(-1)?.turnId === turnId;
 }
 
 export function deliveryRows(ds: DaemonSession): DeliveryCardRow[] | undefined {
-  const view = current(ds);
-  if (!view || ds.lastScreenStatus !== 'working') return;
-  const rows = view.rows.filter(row => row.target === ds.streamCardReplyTargetKey);
-  if (!rows.length) return;
-  return rows.map(({ ordinal, receivedAtMs, state, preview }) => ({
+  const lane = currentLane(ds);
+  if (!lane || ds.lastScreenStatus !== 'working' || !lane.rows.length) return;
+  return lane.rows.map(({ ordinal, receivedAtMs, state, preview }) => ({
     ordinal, receivedAtMs, state, ...(ds.chatType === 'p2p' && preview ? { preview } : {}),
   }));
 }

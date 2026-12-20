@@ -1154,6 +1154,7 @@ export type IdleCardLabel = 'silent' | 'completed' | 'failed';
  *  worker 既有规则决定），卡头一律显示「⏳ 主回合已结束 · 后台子任务运行中（N）」。 */
 export interface BackgroundWaitCardLabel {
   backgroundTasks: number;
+  deliveries?: readonly DeliveryCardRow[];
 }
 
 export interface ActivityCardLabel {

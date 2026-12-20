@@ -9402,7 +9402,7 @@ const ordinaryImTurnDedupe = new InputTurnDeduper(256);
 const submittedCodexAppReplyTurnIds = new Map<string, number>();
 const pendingCodexAppSteerAckIds = new Map<string, {
   appTurnId: string; handle: number; dispatchId?: string; dispatchAttempt?: number;
-  announced?: boolean; result?: 'accepted' | 'fallback' | 'unknown';
+  announced?: boolean; result?: 'accepted' | 'fallback' | 'unknown'; deliveryOnly?: boolean;
 }>();
 const acknowledgedCodexAppSteers = new Set<string>();
 const CODEX_APP_CORRELATION_LIMIT = 256;
@@ -9443,7 +9443,12 @@ function flushSteerReceipt(turnId: string): void {
   pendingCodexAppSteerAckIds.delete(turnId);
   rememberBounded(acknowledgedCodexAppSteers, `${appTurnId}\0${turnId}`);
   if (result === 'accepted') {
-    send({ type: 'steer_accepted', ...identity, ...(dispatchId ? { dispatchId } : {}) });
+    if (pending.deliveryOnly) {
+      // Non-head batch members update the card without another chat acknowledgement.
+      if (dispatchId) send({ type: 'steer_progress', ...identity, dispatchId, phase: 'accepted' });
+    } else {
+      send({ type: 'steer_accepted', ...identity, ...(dispatchId ? { dispatchId } : {}) });
+    }
   } else if (dispatchId) {
     send({ type: 'steer_progress', ...identity, dispatchId, phase: result });
   }
@@ -37409,7 +37414,10 @@ async function handleTrustedCodexAppMarker(
       });
     } else {
       if (!pending || pending.result || pending.appTurnId !== appTurnId || pending.handle !== reservation.handle) return true;
-      if (event.kind === 'steer_accepted') pending.result = 'accepted';
+      if (event.kind === 'steer_accepted') {
+        pending.result = 'accepted';
+        pending.deliveryOnly = event.deliveryOnly === true;
+      }
       else if (event.kind === 'steer_rejected_fallback') pending.result = 'fallback';
       else if (event.kind === 'unknown_outcome' && event.operation === 'turn/steer') pending.result = 'unknown';
       else return true;
@@ -63591,12 +63599,18 @@ function workerIpcPayload(msg: WorkerToDaemon): WorkerToDaemon {
 type CliInputBacklog = Omit<Extract<WorkerToDaemon, { type: 'cli_input_backlog' }>, 'type'>;
 
 function cliInputBacklogKey(backlog: CliInputBacklog): string {
-  return `${backlog.pending}:${backlog.writingTurnId ?? ''}`;
+  return `${backlog.pending}:${backlog.writingTurnId ?? ''}:${backlog.writingDispatchAttempt ?? ''}`;
 }
 
 function cliInputBacklog(): CliInputBacklog {
   const writing = cliSubmissionInFlight?.item;
-  const writingTurnId = writing?.turnId && writing.dispatchAttempt === undefined ? writing.turnId : undefined;
+  // Replayable durable attempts are owned by the receiver's next-attempt loop,
+  // not by this ordinary non-replay retirement notice. A noReplay attempt has no
+  // such successor: expose its exact attempt so the card can settle this attempt
+  // without ever failing a replayable one by accident.
+  const writingTurnId = writing?.turnId
+    && (writing.dispatchAttempt === undefined || writing.noReplay === true) ? writing.turnId : undefined;
+  const writingDispatchAttempt = writingTurnId ? writing?.dispatchAttempt : undefined;
   return {
     pending: pendingMessages.length > 0
       || pendingRawInputs.length > 0
@@ -63605,6 +63619,7 @@ function cliInputBacklog(): CliInputBacklog {
       || submitFailureChains.size() > 0
       || (typeof queuedActivationReceipts?.size === 'function' && queuedActivationReceipts.size() > 0),
     ...(writingTurnId ? { writingTurnId } : {}),
+    ...(writingDispatchAttempt !== undefined ? { writingDispatchAttempt } : {}),
   };
 }
 

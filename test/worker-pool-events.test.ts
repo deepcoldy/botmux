@@ -426,6 +426,33 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(JSON.stringify(streamCardLabel(ds) ?? {})).not.toContain('run tests');
   });
 
+  it('keeps delivery rows visible with background tasks', () => {
+    const { ds } = setup('p2p', 'codex-app', false, false, {
+      streamCardReplyTargetKey: 'thread:om_original', backgroundTaskCount: 1,
+    });
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'raw prompt',
+      codexAppDispatchId: 'd', codexAppSteerable: true }, 'thread:om_original', 'run tests');
+    expect(streamCardLabel(ds)).toMatchObject({ backgroundTasks: 1, deliveries: [{ state: 'pending' }] });
+  });
+
+  it('accepts each display batch member with only the head chat acknowledgement', async () => {
+    const { ds, worker, reply } = setup('p2p', 'codex-app', false, false, {
+      streamCardReplyTargetKey: 'thread:om_original',
+    });
+    for (const turnId of ['om_B', 'om_C']) beginDelivery(ds, { type: 'message', turnId, content: 'raw prompt',
+      codexAppDispatchId: `dispatch-${turnId}`, codexAppSteerable: true }, 'thread:om_original', turnId);
+    const emit = (turnId: string, event: object) => worker.emit('message', { turnId, ...event });
+    emit('om_B', { type: 'steer_progress', phase: 'attempt', dispatchId: 'dispatch-om_B', appTurnId: 'native' });
+    emit('om_B', { type: 'steer_progress', phase: 'accepted', dispatchId: 'dispatch-om_B', appTurnId: 'native' });
+    emit('om_C', { type: 'steer_progress', phase: 'attempt', dispatchId: 'dispatch-om_C', appTurnId: 'native' });
+    emit('om_C', { type: 'steer_accepted', dispatchId: 'dispatch-om_C', appTurnId: 'native' });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [
+      { state: 'acceptedInTurn', preview: 'om_B' }, { state: 'acceptedInTurn', preview: 'om_C' },
+    ] });
+    expect(reply).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['codex', 'codex-app'])('uses one quiet window and two notifications for %s', async cliId => {
     policy.cliEnabled = cliId === 'codex';
     const h = setup('p2p', cliId);

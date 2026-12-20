@@ -3414,12 +3414,15 @@ export type WorkerToDaemonBase =
   /** Snapshot of input this worker holds that its CLI has not taken yet.
    * `pending`: anything still queued, being written, or submitted with its
    * receipt unresolved — destroying the CLI now would lose it. `writingTurnId`:
-   * the ordinary turn being written to the CLI right now; no exit path hands
-   * it to a successor worker. Sent before any other message whenever it
-   * changed, so it never trails the commit ACK or the screen status it
-   * qualifies. The daemon also projects `pending` as inputPending/waiting;
-   * it does not overload the parked-session `queued` flag or invent `working`. */
-  | { type: 'cli_input_backlog'; pending: boolean; writingTurnId?: string }
+   * the non-replayable turn being written to the CLI right now; no exit path hands
+   * it to a successor worker. Replayable durable attempts stay out of this field
+   * because their receiver owns the next attempt. `writingDispatchAttempt` keeps
+   * a terminal no-replay attempt distinct from a later retry of the same turn.
+   * Sent before any other message whenever it changed, so it never trails the
+   * commit ACK or the screen status it qualifies. The daemon also projects
+   * `pending` as inputPending/waiting; it does not overload the parked-session
+   * `queued` flag or invent `working`. */
+  | { type: 'cli_input_backlog'; pending: boolean; writingTurnId?: string; writingDispatchAttempt?: number }
   /** Per-session worker queue telemetry: count of queued entries (not raw
    *  coalesced message count) and earliest entry `enqueuedAt` (epoch ms, or
    *  null when empty / untimestamped). */
@@ -3978,7 +3981,7 @@ export type WorkerToDaemonBase =
    * `appTurnId` is diagnostic/protocol identity; `turnId` is the immutable
    * botmux/Lark reply route. This must never enter the attention path. */
   | { type: 'steer_accepted'; appTurnId: string; turnId: string; dispatchId?: string; dispatchAttempt?: number }
-  | { type: 'steer_progress'; phase: 'attempt' | 'fallback' | 'unknown'; appTurnId: string; turnId: string; dispatchId: string; dispatchAttempt?: number }
+  | { type: 'steer_progress'; phase: 'attempt' | 'accepted' | 'fallback' | 'unknown'; appTurnId: string; turnId: string; dispatchId: string; dispatchAttempt?: number }
   /** Claude Code `/btw` side answer, read from its overlay (never in the
    *  transcript). `turnId` is the `/btw` passthrough's turn. */
   | {

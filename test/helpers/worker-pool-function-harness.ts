@@ -3,7 +3,7 @@ import { normalizeReplyFooter } from '../../src/services/reply-footer.js';
 import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
 import { recordInternalWorkerOutputException } from '../../src/services/internal-task-output-policy.js';
 import { InternalParentWaitStore } from '../../src/core/internal-parent-wait.js';
-import { beginDelivery, deliveryRows, latestDeliveryMatches, observeDelivery, pendingCancellation } from '../../src/core/message-delivery.js';
+import { beginDelivery, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, observeDelivery, pendingCancellation } from '../../src/core/message-delivery.js';
 /** Execute a production closure with explicit host dependencies, matching the
  * worker-function harness while the pool still has no importable host seam. */
 import { randomUUID } from 'node:crypto';
@@ -111,6 +111,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'observeDelivery') return observeDelivery;
   if (key === 'deliveryRows') return deliveryRows;
   if (key === 'latestDeliveryMatches') return latestDeliveryMatches;
+  if (key === 'messageDeliveryCliSupported') return messageDeliveryCliSupported;
   if (key === 'pendingCancellation') return pendingCancellation;
   // isWorkerReadyForSuspend (PR #5377) reads the restart coordinator fence;
   // scopes that do not model a restart have none in flight.
@@ -285,7 +286,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'scheduleStreamingCardTitlePatch') return scope[key] ??= () => false;
   if (typeof key === 'string' && ['canForkRegisteredSession', 'ownsCodexAppFinalDelivery', 'completeWorkerOrdinaryImDelivery',
     'guardRecoveredImOutput', 'recoveryOutputId', 'recoveryTurnIsCurrent',
-    'clearOrdinaryImDelivery', 'recordWorkerCommittedTurn', 'speculateStatuslineLaunchGen',
+    'clearOrdinaryImDelivery', 'recordWorkerCommittedTurn', 'workerCommitKey', 'speculateStatuslineLaunchGen',
     'recordLaunchModel', 'assistantLiveInputAdmission', 'assistantTransferInputDeliveryAllowed',
     'releaseHeldCotMessage', 'isReplayOfHeldCotTerminal', 'isSynthesizedBackgroundTurnId', 'finalizeOrHoldCotMessage',
     'acceptedInputTurnKey', 'currentTurnDispatchAttempt', 'hasOpenCurrentTurnExecution', 'isSupersededLiveTurn',

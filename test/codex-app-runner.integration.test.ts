@@ -2650,6 +2650,13 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       if (prefix.length) {
         expect(steers[0].params.input.map((i: { text: string }) => i.text).slice(0, -1)).toEqual(prefix);
         if (finished) for (const id of prefix) expect(text(starts[1])).toContain(id);
+        const outcomes = control.markers.filter(m => m.kind === 'lifecycle'
+          && m.payload.kind === (finished ? 'steer_rejected_fallback' : 'steer_accepted')).map(m => m.payload);
+        expect(outcomes.map(outcome => outcome.replyTurnId)).toEqual(prefix);
+        if (!finished) {
+          expect(outcomes.at(-1)?.deliveryOnly).toBeUndefined();
+          for (const outcome of outcomes.slice(0, -1)) expect(outcome.deliveryOnly).toBe(true);
+        }
       }
       for (const [i, id] of waiting.entries()) {
         const startsAfterRoot = starts.slice(finished ? 2 : 1);
