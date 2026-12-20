@@ -306,10 +306,9 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     // scope, so resolve the real extracted function (its dashboardEventBus
     // publish is best-effort wrapped and resolves through the same proxy).
     'clearQoderLiveMetadata',
-    // PR #5766: genuine-admission high-water recording calls this CLI guard from
-    // sliced send/notify closures; wire the real local plus its pure CLI resolver
-    // (the guard's internal try/catch degrades to false when a fixture lacks getBot).
-    'deliveryAttemptCliSupported', 'sessionCliId'].includes(key)) {
+    // PR #5766: admission watermark is recorded at the physical send boundary;
+    // sliced send closures reference these locals, so resolve the real slices.
+    'deliveryAttemptCliSupported', 'noteDispatchedDeliveryAttempt', 'sessionCliId'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
   return (globalThis as any)[key];

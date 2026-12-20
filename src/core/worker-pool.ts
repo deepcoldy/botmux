@@ -21268,6 +21268,9 @@ function sendOrdinaryImDeliveryAttempt(record: OrdinaryImDelivery): boolean {
         + `turn=${record.turnId.substring(0, 16)} generation=${record.workerGeneration} attempt=${attempt}`,
       );
     });
+    // Physical tracked IPC handoff reached; record the identity only now so a
+    // pre-send reject/abort cannot leave a phantom high-water.
+    noteDispatchedDeliveryAttempt(record.ds, record.message);
     if (record.ds.session.oncallTraceDir) {
       rememberOncallTraceDispatch(record.ds, record.turnId,
         record.message.type === 'init' ? record.message.prompt : record.message.content, record.message.dispatchAttempt);
@@ -21332,6 +21335,21 @@ function deliveryAttemptCliSupported(ds: DaemonSession): boolean {
   }
 }
 
+/** Record an attempt high-water ONLY at the physical worker.send boundary.
+ *  Recording earlier (admission/allow) would poison the monotonic fence when the
+ *  send is later rejected pre-IPC (disconnected/stale generation/abort), leaving
+ *  an over-advanced watermark that rejects an already-dispatched older attempt.
+ *  The worker's queued event arrives on a later IPC tick, so this synchronous
+ *  record always precedes it. */
+function noteDispatchedDeliveryAttempt(
+  ds: DaemonSession,
+  message: { type?: string; turnId?: unknown; dispatchAttempt?: number },
+): void {
+  if (message.type !== 'message' || typeof message.turnId !== 'string' || !message.turnId.startsWith('om_')) return;
+  if (!deliveryAttemptCliSupported(ds)) return;
+  noteDeliveryAdmissionAttempt(ds, message.turnId, message.dispatchAttempt);
+}
+
 function sendOrdinaryImDeliveryTracked(
   ds: DaemonSession,
   message: Extract<DaemonToWorker, { type: 'message' | 'init' }>,
@@ -21370,12 +21388,6 @@ function sendOrdinaryImDeliveryTracked(
     transportConfirmed: false,
   };
   pendingOrdinaryImDeliveries.set(key, record);
-  // This is a genuine new tracked admission (the dedup early-return above does
-  // not reach here). Record its attempt high-water so the sidecar fence accepts
-  // its events; a later dedup hit for the same pending key must not overwrite it.
-  if (turnId.startsWith('om_') && deliveryAttemptCliSupported(ds)) {
-    noteDeliveryAdmissionAttempt(ds, turnId, message.dispatchAttempt);
-  }
   onIpcDispatchAttempted?.();
   return sendOrdinaryImDeliveryAttempt(record);
 }
@@ -21851,13 +21863,6 @@ export function sendWorkerSessionInput(
     : message;
   const annotated = withTurnCaller(ds, scoped);
   if (!assistantTransferInputDeliveryAllowed(ds, annotated, 'worker session input')) return false;
-  // Genuine non-tracked admission (e.g. numeric durable dispatch). Record the
-  // attempt high-water at this real send boundary so the sidecar fence accepts
-  // its events even when the display projection was skipped (card off).
-  if (annotated.type === 'message' && typeof annotated.turnId === 'string' && annotated.turnId.startsWith('om_')
-    && deliveryAttemptCliSupported(ds)) {
-    noteDeliveryAdmissionAttempt(ds, annotated.turnId, annotated.dispatchAttempt);
-  }
   const noteAcceptedNonSilentDirectInput = (): void => {
     if (
       (message.type === 'raw_input' || message.type === 'inject_command')
@@ -21916,6 +21921,10 @@ export function sendWorkerSessionInput(
       }
       if (!current(queued)) { abort(queued); return; }
       const sent = worker.send(annotated);
+      // Physical IPC handoff succeeded (a throw is caught below); only now may
+      // the attempt high-water advance, so a pre-send reject cannot leave a
+      // phantom newer watermark that fences an already-dispatched older attempt.
+      noteDispatchedDeliveryAttempt(ds, annotated);
       // send() returning false is IPC backpressure, not rejection; real send
       // failures throw above (caught below) or fail the connected check above.
       if (isStopAction) {
@@ -23620,6 +23629,7 @@ function releaseTransferInputGate(
           if (!afterWorkerIpcBootstrap(worker, () => {
             if (!assistantTransferInputDeliveryAllowed(ds, message, 'transfer replay after bootstrap')) return;
             const sent = worker.send(message);
+            noteDispatchedDeliveryAttempt(ds, message);
             if (message.type === 'message' && ds.session.oncallTraceDir) {
               rememberOncallTraceDispatch(ds, message.turnId, message.content, message.dispatchAttempt);
             }

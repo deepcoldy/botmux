@@ -811,4 +811,47 @@ describe('authoritative type-ahead queue retirement', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
   });
+
+  it('does not advance the high-water for a numeric attempt rejected before IPC', async () => {
+    // A higher numeric attempt that fails the live connected/current guard must
+    // not leave a phantom high-water: the already-dispatched attempt-1 event
+    // stays current in the same generation. The watermark is recorded only at
+    // the physical worker.send boundary.
+    const phantomApp = 'app_phantom_hw';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: phantomApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_phantom_highwater';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = phantomApp;
+    ds.session.larkAppId = phantomApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    let ipcSends = 0;
+    const originalSend = worker.send.bind(worker);
+    worker.send = (message: unknown) => { ipcSends += 1; return originalSend(message); };
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(ipcSends).toBe(1);
+
+    // Same generation, but the worker is disconnected before attempt 2: the
+    // send is rejected with no IPC and no generation change.
+    worker.connected = false;
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(false);
+    expect(ipcSends).toBe(1);
+    expect(ds.workerGeneration).toBe(ds.session.workerGeneration);
+
+    // Restore and deliver the legitimate attempt-1 observation.
+    worker.connected = true;
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w1', dispatchAttempt: 1 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w1');
+  });
 });
