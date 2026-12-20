@@ -29,12 +29,12 @@ vi.mock('node:child_process', () => ({
   spawn: vi.fn(),
 }));
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(),
 }));
 
 import { execFileSync, spawn } from 'node:child_process';
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import {
   HerdrBackend, PANE_AGENT_START_TIMEOUT_MS, PANE_AGENT_START_ATTEMPTS, __testOnly_resetHerdrAgentWaitProbe, chunkByUtf8Bytes, resolveHerdrResumeCliSessionId, herdrResumeLockTarget,
 } from '../src/adapters/backend/herdr-backend.js';

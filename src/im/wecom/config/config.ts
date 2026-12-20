@@ -6,7 +6,8 @@ import { validateWecomCommandTriggers, wecomTriggerPassthrough } from './command
 import type { CommandTriggerConfig } from '../../../bot-registry.js';
 import { validateWecomMessageConfig, type WecomMessageConfig } from './message-config.js';
 import type { WecomManagedCoreSettings } from './managed-core-env.js';
-import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile, type CoreOnlyBotProfile } from '../../../core/core-only-bot-profile.js';
+import { normalizeBackendType, parseEditableBackendType } from '../../../core/backend-type.js';
+import { validateCoreOnlyBotProfile, type CoreOnlyBotProfile } from '../../../core/core-only-bot-profile.js';
 import { parseBotConfigsFromText } from '../../../bot-registry.js';
 import { readFileSync, openSync, closeSync, fstatSync, constants, mkdirSync, unlinkSync, existsSync } from 'node:fs';
 import { join, isAbsolute, dirname } from 'node:path';
@@ -159,7 +160,7 @@ export function parseWecomConfig(raw: unknown): WecomConfig {
     if ((core.model !== undefined
       && (typeof core.model !== 'string' || core.model.length > 200 || /[\x00-\x1f]/.test(core.model)))
       || typeof core.cli !== 'string' || !/^[a-z][a-z0-9-]*$/.test(core.cli)
-      || !(CORE_ONLY_BACKENDS as readonly unknown[]).includes(core.backend)
+      || parseEditableBackendType(normalizeBackendType(core.backend)) === undefined
       || !Number.isInteger(core.port) || (core.port as number) < 1 || (core.port as number) > 65535
       || typeof core.botId !== 'string' || !/^local_[a-z0-9_-]+$/.test(core.botId)
       || typeof core.workingDirectory !== 'string' || !isAbsolute(core.workingDirectory)
@@ -206,6 +207,11 @@ export function parseWecomConfig(raw: unknown): WecomConfig {
   }
   if (result.message !== undefined) {
     result.message = validateWecomMessageConfig(result.message);
+  }
+  if (result.managedCore) {
+    const backend = parseEditableBackendType(normalizeBackendType(result.managedCore.backend));
+    if (!backend) throw new Error('托管 core 配置无效');
+    result.managedCore = { ...result.managedCore, backend };
   }
   if (result.managedCore?.botConfig !== undefined) {
     const core = result.managedCore;

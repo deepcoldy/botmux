@@ -79,12 +79,11 @@ export function parseCollabPreflightRequest(bodyRaw: string):
 }
 
 /**
- * 能力判定：PTY 家族（缺省/pty）与 TmuxBackend 能持久提供执行终态 + delivered
- * messageId，声明 durable-turn-output-receipt-v1。其余 backend（herdr/zellij/zmx/riff/
- * mojo/remote-runner/orca/hc）不声明，配 afterAgentTurn 在 S0 拒绝。
+ * 能力判定：本地 tmux / hc 能持久提供执行终态 + delivered messageId，声明
+ * durable-turn-output-receipt-v1。远端与纯观察 backend 不声明，配 afterAgentTurn 在 S0 拒绝。
  */
 export function declaresDurableTurnOutputReceipt(backendType: string | undefined): boolean {
-  return backendType === undefined || backendType === 'pty' || backendType === 'tmux';
+  return backendType === undefined || backendType === 'hc' || backendType === 'tmux';
 }
 
 /** creator 与 peer handler 共用的实际 CLI/backend 配对能力口径。 */

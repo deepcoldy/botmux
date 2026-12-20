@@ -642,7 +642,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
             whiteboardEnabled: whiteboardEnabled(),
             launch: {
               cliId: 'qodercli',
-              backendType: 'pty',
+              backendType: 'tmux',
               redirected: readIsolation === true,
             },
           }),

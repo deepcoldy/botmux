@@ -111,7 +111,7 @@ export interface DispatchLaunchPolicyV1 {
 }
 
 /** Local session backends a v1 launch may run on (wire values). */
-export const DISPATCH_LAUNCH_BACKEND_TYPES = ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const;
+export const DISPATCH_LAUNCH_BACKEND_TYPES = ['tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const;
 
 export type DispatchLaunchBackendType = typeof DISPATCH_LAUNCH_BACKEND_TYPES[number];
 

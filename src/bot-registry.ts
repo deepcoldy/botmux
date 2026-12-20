@@ -10,6 +10,7 @@ import { parseAgentAliases, type AgentAlias } from './core/agent-template-select
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
 import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
+import { normalizeBackendType } from './core/backend-type.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -4509,7 +4510,7 @@ function maybeSynthesizeCoreOnlyConfig(env: NodeJS.ProcessEnv = process.env): Bo
   // configuration and passes the choice here); anything else fails instead of
   // falling back. The choice is limited to this synthetic apiOnly Bot and never
   // changes fleet defaults.
-  const coreBackend = env.BOTMUX_CORE_BACKEND;
+  const coreBackend = normalizeBackendType(env.BOTMUX_CORE_BACKEND);
   if (coreBackend !== undefined && !(CORE_ONLY_BACKENDS as readonly string[]).includes(coreBackend)) {
     throw new Error(`Core-only BOTMUX_CORE_BACKEND must be a supported session backend, got: ${coreBackend}`);
   }
@@ -5535,7 +5536,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     const normalizedQuotaFallbackChain = normalizeQuotaFallbackChainConfig(entry.quotaFallbackChain, {
       cliId: entryCliId,
       model,
-      backendType: typeof entry.backendType === 'string' ? entry.backendType : undefined,
+      backendType: normalizeBackendType(entry.backendType),
       codexRpcInput: entry.codexRpcInput === true,
     });
     if (normalizedQuotaFallbackChain.error) {
@@ -5846,7 +5847,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       ...(entry.sandboxNetworkPolicy !== undefined ? { sandboxNetworkPolicy: parseSandboxNetworkPolicy(entry.sandboxNetworkPolicy) } : {}),
       readIsolation: entry.readIsolation === true,
       readDenyExtraPaths: normalizeStringList(entry.readDenyExtraPaths),
-      backendType: entry.backendType,
+      backendType: normalizeBackendType(entry.backendType),
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),

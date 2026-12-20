@@ -2550,7 +2550,7 @@ function createZmxLaunchPayload(bin: string, args: string[], opts: SpawnOpts): Z
 
 /**
  * Env for the one-shot client that CREATES a fresh session. Unlike the
- * node-pty backends (which force TERM via `name: 'xterm-256color'`), zmx sets
+ * Bun.Terminal backends (which force TERM via `name: 'xterm-256color'`), zmx sets
  * no TERM of its own: the forkpty child inherits the create client's env
  * verbatim, and the daemon/worker env arrives here with TERM scrubbed at the
  * pm2 boundary (INVOKER_TERMINAL_ENV_KEYS). Left absent, every CLI in the

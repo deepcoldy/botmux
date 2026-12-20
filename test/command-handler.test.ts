@@ -43,7 +43,7 @@ import { isSessionGroup } from '../src/services/session-groups-store.js';
 // ─── Mock external modules ──────────────────────────────────────────────────
 
 // Command routing must not load or start a native terminal through transitive imports.
-vi.mock('node-pty', () => ({ spawn: vi.fn(() => { throw new Error('unexpected native terminal spawn'); }) }));
+vi.mock('../src/utils/pty.js', () => ({ spawn: vi.fn(() => { throw new Error('unexpected native terminal spawn'); }) }));
 
 // Mock node builtins that command-handler imports directly
 // Global bot registry as seen via bots-info.json (the deployment-wide source the

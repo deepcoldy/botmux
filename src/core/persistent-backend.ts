@@ -14,6 +14,7 @@
 import { execFileSync } from 'node:child_process';
 import { getBot } from '../bot-registry.js';
 import { isRemoteBackendId, reconcilePairedBackendId } from './remote-cli-ids.js';
+import { normalizeBackendType } from './backend-type.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
 import { guardedRetiredTmuxPaneKillArgs, guardedTmuxPaneArgs, readGuardedTmuxPaneOutput } from '../adapters/backend/tmux-exact-pane-guard.js';
 import { HerdrBackend, type HerdrAgentListing } from '../adapters/backend/herdr-backend.js';
@@ -80,7 +81,7 @@ export function isSuspendableBackendType(
  * (and gets stamped then).
  */
 export function getSessionPersistentBackendType(ds: DaemonSession): PersistentBackendType | undefined {
-  let backendType: BackendType | undefined = ds.initConfig?.backendType ?? ds.session.backendType;
+  let backendType = normalizeBackendType(ds.initConfig?.backendType ?? ds.session.backendType);
   if (!backendType) {
     try {
       backendType = getBot(ds.larkAppId).config.backendType;
@@ -102,7 +103,8 @@ export function resolveSpawnBackendType(
   botType: BackendType | undefined,
   defaultType: BackendType,
 ): BackendType {
-  return sessionStamp ?? botType ?? defaultType;
+  return normalizeBackendType(sessionStamp) ?? normalizeBackendType(botType)
+    ?? normalizeBackendType(defaultType) ?? 'tmux';
 }
 
 /**

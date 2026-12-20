@@ -5,7 +5,7 @@ vi.mock('node:child_process', () => {
   const actual = require('node:child_process') as typeof import('node:child_process');
   return { ...actual, execFile: vi.fn(), execSync: vi.fn(() => ''), execFileSync: vi.fn(() => '') };
 });
-vi.mock('node-pty', () => ({ spawn: vi.fn() }));
+vi.mock('../src/utils/pty.js', () => ({ spawn: vi.fn() }));
 vi.mock('node:fs', () => {
   const memfs = require('memfs') as typeof import('memfs');
   return memfs.fs;

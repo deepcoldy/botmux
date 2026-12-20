@@ -43,7 +43,7 @@ export interface DingtalkConfigViewDto {
   revision: string;
   displayName: string;
   cli: string;
-  backend: 'pty' | 'tmux';
+  backend: 'hc' | 'tmux';
   model: string;
   workingDirectory: string;
   groupSessionMode: 'per_user' | 'shared';
@@ -57,14 +57,14 @@ export interface DingtalkConfigViewDto {
   credentialSource: 'file' | 'env';
   secretEnvName?: string;
   availableClis: string[];
-  availableBackends: Array<'pty' | 'tmux'>;
+  availableBackends: Array<'hc' | 'tmux'>;
   requiresRestartFields: string[];
 }
 export interface DingtalkConfigPatchDto {
   revision: string;
   displayName?: string;
   cli?: string;
-  backend?: 'pty' | 'tmux';
+  backend?: 'hc' | 'tmux';
   model?: string;
   workingDirectory?: string;
   groupSessionMode?: 'per_user' | 'shared';

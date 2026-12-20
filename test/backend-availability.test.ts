@@ -20,14 +20,16 @@ function deps(overrides: Partial<BackendAvailabilityDeps> = {}): BackendAvailabi
 }
 
 describe('ensureBackendAvailable', () => {
-  it('accepts pty without probing or installing anything', async () => {
-    const d = deps();
-    await expect(ensureBackendAvailable('pty', d)).resolves.toEqual({ ok: true, backendType: 'pty' });
-    expect(d.ensureTmux).not.toHaveBeenCalled();
+  it('falls back to prepared hc when tmux cannot be installed', async () => {
+    const d = deps({
+      ensureTmux: vi.fn(async () => ({ installed: false, freshInstall: false, reason: 'missing', binaryPresent: false })),
+    });
+    await expect(ensureBackendAvailable('tmux', d)).resolves.toEqual({ ok: true, backendType: 'hc', version: 'hc 0.1.19' });
+    expect(d.ensureTmux).toHaveBeenCalledTimes(1);
+    expect(d.probeHcFunctional).toHaveBeenCalledTimes(1);
     expect(d.ensureHerdr).not.toHaveBeenCalled();
     expect(d.probeZellijFunctional).not.toHaveBeenCalled();
     expect(d.probeZmxFunctional).not.toHaveBeenCalled();
-    expect(d.probeHcFunctional).not.toHaveBeenCalled();
   });
 
   it('prepares tmux and herdr before a dashboard save is allowed', async () => {
@@ -81,7 +83,7 @@ describe('ensureBackendAvailable', () => {
     expect(d.probeZellijFunctional).not.toHaveBeenCalled();
   });
 
-  it('probes hc on its own and never installs it', async () => {
+  it('probes and automatically prepares hc on its own', async () => {
     const d = deps({
       probeHcFunctional: vi.fn(() => ({ ok: false as const, reason: '没有可用的 herdr-core >= 0.1.19' })),
     });

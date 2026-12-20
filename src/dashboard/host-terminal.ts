@@ -1,6 +1,6 @@
 // src/dashboard/host-terminal.ts
 //
-// 宿主网页终端（Dashboard → 管理 → 终端）：dashboard 进程内用 node-pty 起
+// 宿主网页终端（Dashboard → 管理 → 终端）：dashboard 进程内用 Bun.Terminal 起
 //   - 本机登录 shell（passwd 里登记的那个，`-l`，HOME 起步）——不问目录、不继承
 //     dashboard 进程 env，按 SSH 登录的口径给一份干净环境，其余交给用户自己的 rc；
 //   - `tmux attach` 到本机任一 tmux session（botmux 托管的 `bmx-*` 带 ignore-size，
@@ -12,8 +12,8 @@
 //  - 下行零转码：PTY 用 `encoding: null` 读出原始字节，二进制 WS 帧直发，服务端不做
 //    UTF-8 解码/JSON 包装；同一轮 IO 里读到的多块在 setImmediate 合并成一帧——空闲时
 //    单个回显不额外等待，洪水输出时帧数大幅下降。
-//  - 背压：按客户端 ack 的「已发未消化」字节做水位线，超线 pause PTY（写端被内核
-//    阻塞），浏览器不会被 `cat` 大文件灌死，Ctrl-C 也不会排在几十 MB 输出后面。
+//  - 背压：按客户端 ack 的「已发未消化」字节做水位线，超线暂停向下游投递并保序缓冲；
+//    Bun.Terminal 不暴露 read-pause，因此这里不再宣称内核级 PTY backpressure。
 //    后台标签页（浏览器节流定时器）不参与背压，积压超限就停投、回到前台整屏重同步——
 //    不能让一个看不见的标签页把正在跑的构建卡住。
 //  - tmux / herdr 走它们自己的 attach 客户端：原生、实时、带全量重绘，不经 worker 那条
@@ -660,10 +660,9 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     const rows = spec.size?.rows ?? size?.rows ?? DEFAULT_ROWS;
     let proc: pty.IPty;
     try {
-      // encoding:null 让输出保持原始字节（零转码），但 node-pty 只在 encoding==='utf8' 时给
-      // PTY 打开 IUTF8——没有它，规范模式（cat / read / python input）里退格一次只删一个
-      // 字节，输入中文再退格会留下半个字符。由 sh 先 `stty iutf8` 再 exec 目标程序（同一
-      // pid、同一 argv），失败（不支持的平台）就照常 exec。
+      // encoding:null 让输出保持原始字节（零转码）；由 sh 先 `stty iutf8` 再 exec
+      // 目标程序（同一 pid、同一 argv），保证规范模式（cat / read / python input）
+      // 里中文退格不会留下半个字符。平台不支持 stty iutf8 时照常 exec。
       proc = pty.spawn('/bin/sh', ['-c', 'stty iutf8 2>/dev/null; exec "$@"', 'sh', spec.file, ...spec.args], {
         name: 'xterm-256color',
         cols,
@@ -702,9 +701,9 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       lastRedrawAt: 0,
       exited: false,
     };
-    // node-pty 的类型把 onData 标成 string；encoding:null 下实际是 Buffer（测试桩可能给 string）。
+    // encoding:null 下是 Buffer（测试桩也可能给 string）。
     proc.onData((d: string | Buffer) => onOutput(term, typeof d === 'string' ? Buffer.from(d, 'utf8') : d));
-    // node-pty 用 signal 0 表示「不是被信号杀的」。
+    // signal 0 表示「不是被信号杀的」。
     proc.onExit(({ exitCode, signal }) => destroy(term, 'process_exited', { code: exitCode ?? null, signal: signal || null }));
     terminals.set(term.id, term);
     armIdleTimer(term);

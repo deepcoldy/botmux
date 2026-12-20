@@ -465,12 +465,12 @@ function setsidAvailable(): boolean {
  * IT JUST INSTALLED CHANGED THE RUNTIME FORM. This branch used to be an
  * unconditional `if (!standalone) return execPath`, i.e. `node <root>/dist/cli.js
  * restart`. Since 3.18.0 the npm package ships the CLI as a platform-subpackage
- * BINARY: `bin` is gone, `node-pty` left `dependencies`, and postinstall points the
+ * BINARY: `bin` is gone, native terminal addons left `dependencies`, and postinstall points the
  * launcher at the binary — but `dist/` is still published and still statically
- * imports `node-pty` (MEASURED on the published 3.18.8 tarball: 4 import chains
+ * imports native addons (MEASURED on an older published tarball: 4 import chains
  * from `dist/cli.js`, 5 from `dist/worker.js`). So after a Node-form daemon
  * auto-updates itself across that boundary, the very next thing it does is spawn
- * `node <root>/dist/cli.js restart` — and npm has just PRUNED node-pty from that
+ * `node <root>/dist/cli.js restart` — and npm has just PRUNED those addons from that
  * tree (MEASURED, 3.17.0 → 3.18.6: "removed 2 packages"). The driver dies on
  * `ERR_MODULE_NOT_FOUND` and the fleet never comes back, having reported
  * "restarting to apply".

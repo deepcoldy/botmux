@@ -8,7 +8,7 @@ import { strictPaneCommand, strictPaneEnvArgs } from '../src/adapters/backend/st
 import { buildLayoutString } from '../src/adapters/backend/zellij-backend.js';
 import { buildZmxLaunchFiles } from '../src/adapters/backend/zmx-backend.js';
 import { type SpawnOpts } from '../src/adapters/backend/types.js';
-import { nodeTsRunnerPrefix, spawnTsEval, spawnNodeTsScript } from './helpers/ts-runner.js';
+import { nodeTsRunnerPrefix, spawnTsEval, spawnTsScript, isBunRuntime } from './helpers/ts-runner.js';
 
 // Native PTY and the fake CLI are Node fixtures even under the Bun runner.
 // See nodeTsRunnerPrefix: Bun-native PTY fixtures otherwise exit with SIGHUP.
@@ -56,10 +56,10 @@ function prepare() {
 function launchBackend(kind: string, script: string, dir: string, opts: SpawnOpts, session = 'bmx-strict-probe') {
   const options = join(dir, 'options.json');
   writeFileSync(options, JSON.stringify(opts), { mode: 0o600 });
-  return spawnNodeTsScript('test/fixtures/strict-env-backend-probe.ts',
+  return spawnTsScript('test/fixtures/strict-env-backend-probe.ts',
     [kind, runner.command, script, join(dir, 'report'), options, session], { env: opts.env, stdio: 'ignore' });
 }
-async function stopBackend(child: ReturnType<typeof spawnNodeTsScript>) {
+async function stopBackend(child: ReturnType<typeof spawnTsScript>) {
   if (child.exitCode !== null || child.signalCode !== null) return;
   child.kill('SIGTERM');
   await new Promise<void>(resolve => {
@@ -85,8 +85,8 @@ describe('strict environment real process probes', () => {
     opts.env.TERM = 'tmux-256color';
     expect(strictPaneEnvArgs(opts)).toContain('TERM=tmux-256color');
   });
-  it('PTY child receives only approved bot runtime/auth and trusted identity', async () => {
-    const { dir, script } = prepare(); let child: ReturnType<typeof spawnNodeTsScript> | undefined;
+  it.runIf(isBunRuntime())('PTY child receives only approved bot runtime/auth and trusted identity', async () => {
+    const { dir, script } = prepare(); let child: ReturnType<typeof spawnTsScript> | undefined;
     try {
       child = launchBackend('pty', script, dir, optsFor(dir));
       await report(join(dir, 'report'));

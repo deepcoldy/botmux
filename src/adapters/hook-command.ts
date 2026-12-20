@@ -164,7 +164,7 @@ export function zcodeSessionHookCommandParts(): { cmd: string; args: string[] } 
  * 换成 v1 不认识的子命令后，混装只会「命令无法解释 → 一个请求都不发」（插件
  * fire-and-forget，静默 fail-closed），该轮退回既有兜底路径，绝不误判空闲。
  *
- * 名字用 `__` 前缀（本仓库内部子命令的既有形态，如 `__pty-smoke`）是为了**结构上
+ * 名字用 `__` 前缀（本仓库内部子命令的既有形态，如 `__terminal-smoke`）是为了**结构上
  * 不可能被插件命中**：v1 CLI 的 default 分支是 `runPluginCommandByName(command, …)`
  * 按**精确名**匹配已安装插件声明的 CLI 命令，而插件命令名的语法是
  * `^[a-z][a-z0-9._:-]{0,63}$`（core/plugins/convention-scanner.ts:114，首字符必须是

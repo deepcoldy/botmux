@@ -1,9 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-vi.mock('../src/adapters/backend/pty-backend.js', () => ({
-  PtyBackend: class MockPtyBackend {},
-}));
-
 vi.mock('../src/adapters/backend/tmux-backend.js', () => ({
   TmuxBackend: class MockTmuxBackend {
     static sessionName = vi.fn((id: string) => `bmx-${id.slice(0, 8)}`);

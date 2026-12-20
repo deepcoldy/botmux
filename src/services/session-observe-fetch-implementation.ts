@@ -2,7 +2,7 @@
 //
 // Contract:
 // - Only source of runtime facts is the daemon loopback IPC (GET /api/sessions
-//   and GET /api/sessions/:id). Nothing else is probed — no PtyBackend, tmux
+//   and GET /api/sessions/:id). Nothing else is probed — no direct terminal backend, tmux
 //   introspection, /proc scan, session-store re-derivation. That is the entire
 //   point of the seam: the daemon has already composed the SessionRow.
 // - Probe failures never fall back to a cached SessionRow or persisted store.

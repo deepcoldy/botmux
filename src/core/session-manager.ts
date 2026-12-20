@@ -3047,7 +3047,7 @@ export function buildHookEnvelope<K extends string>(blocks: Array<{ key: K; text
 
 /** Backends known to run the CLI on this host, where botmux's UserPromptSubmit
  *  hook can run (an allowlist). */
-const PROMPT_HOOK_LOCAL_BACKENDS = new Set(['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc']);
+const PROMPT_HOOK_LOCAL_BACKENDS = new Set(['tmux', 'herdr', 'zellij', 'zmx', 'hc']);
 
 /**
  * 判定该 turn 是否走 hook 注入模式（#794 默认开启）。以下守卫全部满足才走 hook，任一
@@ -4143,8 +4143,8 @@ export function rememberLastCliInput(
  * carry `suppressRecoveryCard`, so the recovery re-fork stays silent in the
  * Lark thread without having to skip recovery altogether.
  */
-export function shouldAutoForkOnRestore(backendType: BackendType): boolean {
-  return backendType !== 'pty';
+export function shouldAutoForkOnRestore(_backendType: BackendType): boolean {
+  return true;
 }
 
 // Optional chaining: some unit tests mock ../config.js with a minimal config

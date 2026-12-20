@@ -63,8 +63,8 @@ export async function runDingtalkSetup(options: {
     if (!(ALL_CLI_IDS as readonly string[]).includes(cli)) throw new Error('invalid');
     const workingDirectory = realpathSync(resolve(await ask('项目目录', { defaultValue: process.cwd() })));
     if (!statSync(workingDirectory).isDirectory()) throw new Error('invalid');
-    const backend = (await ask('会话后端 pty/tmux', { defaultValue: 'pty' })).trim();
-    if (backend !== 'pty' && backend !== 'tmux') throw new Error('invalid');
+    const backend = (await ask('会话后端 tmux/hc', { defaultValue: 'tmux' })).trim();
+    if (backend !== 'hc' && backend !== 'tmux') throw new Error('invalid');
     const model = (await ask('模型（留空使用 CLI 默认）')).trim();
     const ports = registeredPorts(root);
     let suggestedPort = 19130;

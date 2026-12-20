@@ -1940,7 +1940,8 @@ const BTW_ANSWER_MAX_CHARS = 6_000;
 // and the real result is delivered as a visible message. So it can afford a
 // larger fence as a last-resort safety net. The COMMON hang, however, is not a
 // slow teardown — it's the worker ACKing the detach in ~9ms but then wedging in
-// node-pty's native process-exit teardown (a still-open web-terminal client PTY
+// A worker may fail to exit cleanly after a close/detach request (a busy event
+// loop or a blocked native addon). SIGKILL is the bounded safety backstop, not
 // blocks `process.exit()` in the reader-thread join; the JS event loop is
 // already stopped so the worker cannot self-rescue). We handle that below by
 // force-killing the worker once its ACK proves the observer already detached, so
@@ -1950,7 +1951,7 @@ export const TRANSFER_DETACH_FENCE_PICKER_MS = 8_000;
 // it. The ACK proves killCli({preserveSandbox:true}) already ran — backend
 // detached, CLI/tmux/sandbox left intact for the replacement — so the ACKed
 // worker process is disposable. Give it a brief window to exit cleanly on its
-// own; if node-pty's exit teardown wedges it (the real bug), SIGKILL it rather
+// own; if its exit path wedges, SIGKILL it rather
 // than stranding the transfer behind the full fence. Short because a healthy
 // worker exits within a few ms of the ACK.
 const TRANSFER_DETACH_POST_ACK_KILL_MS = 300;
@@ -6030,17 +6031,12 @@ function taskContinuationWorkerExitRecovery(
   if (!state || (state.status !== 'active' && state.status !== 'backoff')
     || state.currentWorkerGeneration !== workerGeneration) return undefined;
 
-  const frozenBackend = ds.initConfig?.backendType ?? ds.session.backendType;
   let action: TaskContinuationWorkerExitRecovery['action'] = 'fail';
-  if (frozenBackend === 'pty') {
-    action = 'resume';
-  } else {
-    try {
-      const target = persistentBackendTargetForSession(ds);
-      if (target) action = probePersistentBackendTarget(target) === 'missing' ? 'resume' : 'fail';
-    } catch {
-      action = 'fail';
-    }
+  try {
+    const target = persistentBackendTargetForSession(ds);
+    if (target) action = probePersistentBackendTarget(target) === 'missing' ? 'resume' : 'fail';
+  } catch {
+    action = 'fail';
   }
   return {
     leaseId: state.leaseId,
@@ -12601,7 +12597,7 @@ export async function detachWorkerForTransfer(
   };
   // Once the worker ACKs, its observer is already detached (killCli ran); the
   // process itself is disposable. A healthy worker exits within a few ms, but a
-  // web-terminal client PTY makes node-pty's process.exit() teardown wedge the
+  // A stuck worker must not strand transfer after its ACK. Use a bounded post-ACK kill;
   // process for the whole fence (JS loop already stopped → it can't self-kill).
   // So on ACK, arm a short grace timer, then SIGKILL — turning an 8s stall into
   // a ~300ms one. Cleared if the worker exits on its own first.
@@ -12610,7 +12606,7 @@ export async function detachWorkerForTransfer(
     if (postAckKillTimer || exited) return;
     postAckKillTimer = setTimeout(() => {
       if (exited) return;
-      logger.info(`[${tag(ds)}] Detach ACK received but worker still alive after ${TRANSFER_DETACH_POST_ACK_KILL_MS}ms (node-pty exit wedge); SIGKILL`);
+      logger.info(`[${tag(ds)}] Detach ACK received but worker still alive after ${TRANSFER_DETACH_POST_ACK_KILL_MS}ms (exit timeout); SIGKILL`);
       try { w.kill('SIGKILL'); } catch { /* already gone */ }
     }, TRANSFER_DETACH_POST_ACK_KILL_MS);
     postAckKillTimer.unref?.();
@@ -12780,7 +12776,7 @@ export function destroyLivePaneBeforeRestart(ds: DaemonSession): void {
 
 /** The backend a session's CLI actually runs on (worker-reported first). */
 function sessionEnvBackendType(ds: DaemonSession, botCfg: BotConfig): BackendType {
-  return ds.initConfig?.backendType ?? ds.session?.backendType ?? botCfg.backendType ?? 'pty';
+  return ds.initConfig?.backendType ?? ds.session?.backendType ?? botCfg.backendType ?? 'tmux';
 }
 
 /**
@@ -16816,7 +16812,7 @@ export function sessionUsesClaudeCode(ds: DaemonSession): boolean {
 /** Session settings apply only at a launch BotMux owns. */
 export function supportsClaudeSessionSettings(ds: DaemonSession): boolean {
   const backend = ds.initConfig?.backendType ?? ds.session.backendType;
-  if (!sessionUsesClaudeCode(ds) || (backend !== 'pty' && backend !== 'tmux' && backend !== 'hc')
+  if (!sessionUsesClaudeCode(ds) || (backend !== 'tmux' && backend !== 'hc')
     || (ds.initConfig?.cliId && ds.initConfig.cliId !== 'claude-code') || ds.session.cliLaunchSnapshot?.state === 'pending'
     || ds.initConfig?.wrapperCli || ds.session.wrapperCli || ds.session.cliLaunchSnapshot?.wrapperCli
     || isSharedAdoptSession(ds) || ds.initConfig?.workflowNodeSession || isWorkflowNodeSessionMarker(ds.session.workflowNode)
@@ -17037,7 +17033,7 @@ export function sessionReasoningControl(ds: DaemonSession): CardUsageSnapshot['r
 export function topicReasoningControl(ds: DaemonSession): { model: string; choices: readonly string[]; selected?: string; active?: string; pending: boolean } | undefined {
   const cfg = ds.initConfig ?? ds.session;
   if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId) !== 'traex'
-    || !['pty', 'tmux', 'hc'].includes(cfg.backendType ?? '') || cfg.wrapperCli || ds.initConfig?.traexAutoModel?.enabled
+    || !['tmux', 'hc'].includes(cfg.backendType ?? '') || cfg.wrapperCli || ds.initConfig?.traexAutoModel?.enabled
     || ds.initConfig?.workflowNodeSession || isSharedAdoptSession(ds)
     || sandboxBoolValue(cfg.sandbox) || sandboxEnabled() || ds.initConfig?.readIsolation) return;
   const model = ds.activeModel?.trim() || cfg.model?.trim();
@@ -18801,9 +18797,7 @@ function promptInjectionUpdater(appId: string): SessionPromptInjectionUpdater {
       if (!ds) return false;
       const target = persistentBackendTargetForSession(ds);
       if (target) return probePersistentBackendTarget(target) === 'missing';
-      // PTY has no persistent backing. With no live owner and no accepted
-      // input, only its next cold launch will consume this configuration.
-      return (ds.initConfig?.backendType ?? row.backendType ?? getBot(appId).config.backendType ?? config.daemon.backendType) === 'pty';
+      return false;
     },
     lock: fn => withBotTurnMutation(appId, fn),
     coldUpdate: async (ds, owns, commit) => {
@@ -19603,7 +19597,7 @@ async function closeSessionBody(
   opts?: { onExecutionStopped?: () => void; trackRetirement?: (retired: Promise<void>) => void; executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
 ): Promise<CloseSessionResult> {
   // `awaitWorkerExit` (default true): whether to block on the worker process
-  // actually exiting before returning. A busy CLI wedges in node-pty teardown
+  // actually exiting before returning. A busy CLI can stall its teardown
   // and only dies at the ~7s SIGKILL backstop, so callers behind a tight ACK
   // window (the Lark card "关闭会话" button, whose callback must ACK inside ~3s
   // or the client surfaces the "code: 300000" toast) pass false: the logical
@@ -22368,7 +22362,7 @@ export function updateCodexCliEffort(
   if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'codex'
     || !worker || worker.killed || !ds.workerReady
     || ds.session.status !== 'active' || isSessionTransferring(ds)
-    || !['pty', 'tmux', 'hc'].includes(cfg.backendType ?? '') || cfg.wrapperCli
+    || !['tmux', 'hc'].includes(cfg.backendType ?? '') || cfg.wrapperCli
     || sandboxBoolValue(cfg.sandbox) || sandboxEnabled() || ds.initConfig?.readIsolation
     || sharedAdopt
     || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds) || !effortAuthorityAllowed(canApply)) {
@@ -34844,13 +34838,18 @@ function setupWorkerHandlers(
         break;
       }
       case 'persistent_backend_target': {
+        const ackPersisted = () => {
+          if (msg.persistId) worker.send({ type: 'persistent_backend_target_ack', persistId: msg.persistId });
+        };
         const prior = ds.session.nativeStatusRelayWitness;
         if (msg.retiredNativeStatusRelayNonce !== undefined && prior) {
           if (!ownsLifecycleMutation() || ds.workerGeneration !== workerGeneration
             || prior.relay.launchNonceDigest !== msg.retiredNativeStatusRelayNonce || !nativeStatusRelayProcessRetired(prior)
             || !sessionStore.replaceRetiredNativeStatusRelayTarget(ds.session, workerGeneration, msg.retiredNativeStatusRelayNonce, msg.target)) {
             logger.warn(`[${t}] Refusing to replace an unretired native tmux relay route`);
+            break;
           }
+          ackPersisted();
           break;
         }
         if (prior && effectiveCliId === 'claude-code' && ds.session.backendType === 'tmux'
@@ -34860,8 +34859,27 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Refusing to move a checkpointed native tmux route without retirement`);
           break;
         }
-        ds.session.persistentBackendTarget = msg.target;
-        sessionStore.updateSession(ds.session);
+        const previousInitBackend = ds.initConfig?.backendType;
+        try {
+          if (msg.target && ds.session.backendType !== msg.target.backendType) {
+            logger.info(`[${t}] effective backend ${ds.session.backendType ?? '(unset)'} → ${msg.target.backendType}; freezing the automatic fallback beside its persistent target`);
+            ds.session.backendType = msg.target.backendType;
+            if (ds.initConfig) ds.initConfig.backendType = msg.target.backendType;
+          }
+          ds.session.persistentBackendTarget = msg.target;
+          sessionStore.updateSession(ds.session);
+        } catch (error) {
+          // updateSession has already rebuilt ds.session from the LATEST durable
+          // row. Never overwrite that with stale pre-call snapshots: a concurrent
+          // committed target may be newer than the one this handler started with.
+          const committedBackend = ds.session.backendType;
+          if (ds.initConfig) {
+            if (previousInitBackend === undefined) Reflect.deleteProperty(ds.initConfig, 'backendType');
+            else ds.initConfig.backendType = committedBackend ?? previousInitBackend;
+          }
+          throw error;
+        }
+        ackPersisted();
         break;
       }
       case 'terminal_viewer_presence':

@@ -19,7 +19,7 @@ import { existsSync } from 'node:fs';
 import { consumeProgramStatusRelayPlan, relayChildLaunch } from './core/program-status-relay-launch.js';
 import { tryExecNativeStatusRelay } from './core/native-program-status-relay.js';
 import { isStandaloneBinary } from './core/self-spawn.js';
-import { ProgramStatusProbeRelay, writeProbeReplySync } from './utils/program-status-probe-relay.js';
+import { ProgramStatusProbeRelay, writeProbeReplyOrdered } from './utils/program-status-probe-relay.js';
 import type { IPty } from './utils/pty.js';
 
 /** A lone trailing ESC (or partial probe) is held at most this long. */
@@ -65,8 +65,16 @@ function runDirect(reason: unknown): void {
   // The pane was put into raw mode for the relay; hand the CLI a sane terminal.
   spawnSync(STTY, ['sane'], { stdio: ['inherit', 'ignore', 'ignore'] });
   const child = spawnChild(plan.bin, plan.args, { stdio: 'inherit', env: childEnv, cwd: childCwd });
+  let escalation: ReturnType<typeof setTimeout> | null = null;
   for (const sig of ['SIGHUP', 'SIGTERM', 'SIGINT', 'SIGQUIT'] as const) {
-    process.on(sig, () => { try { child.kill(sig); } catch { /* exited */ } });
+    process.on(sig, () => {
+      try { child.kill(sig); } catch { /* already exited */ }
+      if (escalation) return;
+      escalation = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch { /* already exited */ }
+        setTimeout(() => process.kill(process.pid, 'SIGKILL'), FINAL_KILL_MS).unref();
+      }, SIGNAL_EXIT_GRACE_MS);
+    });
   }
   child.on('error', (err) => { process.stderr.write(`${err.message}\n`); process.exit(127); });
   child.on('exit', (code, signal) => process.exit(signal ? 128 + (signalNumber(signal) ?? 1) : (code ?? 1)));
@@ -84,7 +92,7 @@ function spawnInner(): IPty | null {
       rows: stdout.rows || 24,
       cwd: childCwd,
       env: childEnv as Record<string, string>,
-      // Keep node-pty's default UTF-8 mode: `encoding: null` would also leave
+      // Keep the wrapper's default UTF-8 mode: `encoding: null` would also leave
       // IUTF8 off on the inner PTY, so canonical-mode Backspace (e.g. a
       // wrapperCli prompt) would delete one byte of a multi-byte character.
       // Its StringDecoder reassembles characters split across reads.
@@ -118,6 +126,13 @@ function relayThrough(term: IPty): void {
   const relay = new ProgramStatusProbeRelay();
   let heldTimer: ReturnType<typeof setTimeout> | null = null;
 
+  let outbound = Promise.resolve();
+  const enqueue = (task: () => void | Promise<void>): void => {
+    outbound = outbound.then(task).catch(err => {
+      process.stderr.write(`[botmux] program-status relay output failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    });
+  };
+
   let paused = false;
   function forward(buf: Buffer): void {
     if (!stdout.write(buf) && !paused) {
@@ -130,24 +145,30 @@ function relayThrough(term: IPty): void {
   term.onData((data: string | Buffer) => {
     const chunk = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
     for (const action of relay.feed(chunk)) {
-      if ('answer' in action) writeProbeReplySync(term);
-      else forward(action.forward);
+      if ('answer' in action) enqueue(() => writeProbeReplyOrdered(term));
+      else {
+        const bytes = action.forward;
+        enqueue(() => forward(bytes));
+      }
     }
     if (heldTimer) { clearTimeout(heldTimer); heldTimer = null; }
     if (relay.hasPending()) {
       heldTimer = setTimeout(() => {
         heldTimer = null;
         const held = relay.flush();
-        if (held) forward(held);
+        if (held) enqueue(() => forward(held));
       }, HELD_FLUSH_MS);
     }
   });
 
   term.onExit(({ exitCode, signal }) => {
-    if (heldTimer) clearTimeout(heldTimer);
-    const held = relay.flush();
-    if (held) forward(held);
-    exitWithChildStatus(exitCode, signal);
+    void (async () => {
+      if (heldTimer) clearTimeout(heldTimer);
+      const held = relay.flush();
+      if (held) enqueue(() => forward(held));
+      await outbound;
+      exitWithChildStatus(exitCode, signal);
+    })();
   });
 
   stdin.on('data', (data: Buffer) => term.write(data));
@@ -165,8 +186,8 @@ function relayThrough(term: IPty): void {
     process.on(sig, () => {
       try { term.kill(sig); } catch { /* already exited */ }
       if (escalation) return;
-      // Never process.exit() while the child lives: node-pty's native waitpid
-      // thread would be joined during teardown and can block indefinitely.
+      // Never process.exit() while the child lives: keep the bounded signal
+      // escalation so output and IPC can settle before the final hard kill.
       // Kill the child instead; onExit then exits the relay normally.
       escalation = setTimeout(() => {
         try { term.kill('SIGKILL'); } catch { /* already exited */ }

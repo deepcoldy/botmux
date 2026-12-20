@@ -55,15 +55,10 @@ sudo ln -sf "$BUN_INSTALL/bin/bun" /usr/local/bin/bun
 sudo ln -sf "$BUN_INSTALL/bin/bunx" /usr/local/bin/bunx
 echo "[install] bun: $(bun --version)"
 
-# 4) 安装依赖（frozen lockfile）。trustedDependencies 会让 bun 跑 node-pty 的
-#    node-gyp 编出 build/Release/pty.node —— PTY 与编译版二进制都硬依赖它。
+# 4) 安装依赖（frozen lockfile）。本地交互终端使用 Bun.Terminal，编译版内嵌
+#    固定版本的 herdr-core；不再需要 native addon、lifecycle script 或 node-gyp。
 echo "[install] bun install --frozen-lockfile"
 bun install --frozen-lockfile
-
-if [ ! -f node_modules/node-pty/build/Release/pty.node ]; then
-  echo "[install] ERROR: node-pty native addon (pty.node) missing after install" >&2
-  exit 1
-fi
 
 # 5) 编译（tsc + dashboard bundle 等），产出 dist/cli.js。
 echo "[install] bun run build"

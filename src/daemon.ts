@@ -2182,7 +2182,6 @@ function vcMeetingBootBackingMissing(sessionId: string, destroy: boolean): boole
   const liveBackend = ds ? getSessionPersistentBackendType(ds) : undefined;
   const persistedSession = ds?.session ?? sessionStore.getSession(sessionId);
   const persistedBackend = liveBackend ?? persistedSession?.backendType;
-  if (persistedBackend === 'pty') return true;
   const backendTypes: readonly PersistentBackendType[] = isSuspendableBackendType(persistedBackend)
     ? [persistedBackend]
     : VC_MEETING_PERSISTENT_BACKENDS.filter(vcMeetingPersistentBackendAvailable);
@@ -2830,7 +2829,7 @@ export const __testOnly_createVcMeetingRuntimeLeaseRecovery = createVcMeetingRun
 function resolveVcMeetingMissingPersistentScope(sessionId: string): VcMeetingRuntimePersistentScope {
   const backendType = sessionStore.getSession(sessionId)?.backendType;
   if (isSuspendableBackendType(backendType)) return backendType;
-  return backendType === 'pty' ? 'none' : 'unknown';
+  return 'unknown';
 }
 
 export const __testOnly_vcMeetingPersistentScope = {
@@ -2850,8 +2849,7 @@ const vcMeetingRuntimeLeaseRecovery = createVcMeetingRuntimeLeaseRecovery({
   resolvePersistentScope(ds) {
     const backendType = getSessionPersistentBackendType(ds);
     if (backendType) return backendType;
-    const explicit = ds.initConfig?.backendType ?? ds.session.backendType;
-    return explicit === 'pty' ? 'none' : 'unknown';
+    return 'unknown';
   },
   resolveMissingPersistentScope: resolveVcMeetingMissingPersistentScope,
   resolvePersistentTarget(sessionId, ds) {

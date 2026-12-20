@@ -101,7 +101,7 @@ export class DingtalkDashboardConfig {
       clientIdHint: hint(config.clientId), corpIdHint: hint(config.corpId), robotCodeHint: hint(config.robotCode),
       managedCorePort: config.managedCore.port, credentialSource: config.secretEnv ? 'env' : 'file',
       ...(config.secretEnv ? { secretEnvName: config.secretEnv } : {}),
-      availableClis: [...ALL_CLI_IDS], availableBackends: ['pty', 'tmux'],
+      availableClis: [...ALL_CLI_IDS], availableBackends: ['tmux', 'hc'],
       requiresRestartFields: ['cli', 'backend', 'model', 'workingDirectory'],
     };
   }
@@ -137,7 +137,7 @@ export class DingtalkDashboardConfig {
       next.managedCore.cli = cli;
     }
     if (Object.hasOwn(body, 'backend')) {
-      if (body.backend !== 'pty' && body.backend !== 'tmux') return dingtalkError(400, 'dingtalk_invalid_configuration');
+      if (body.backend !== 'hc' && body.backend !== 'tmux') return dingtalkError(400, 'dingtalk_invalid_configuration');
       next.managedCore.backend = body.backend;
     }
     if (Object.hasOwn(body, 'model')) {

@@ -195,10 +195,12 @@ export function copyTrustedNodeExecutable(root: string): string {
 /**
  * Always Node + tsx, even when the test process is bun.
  *
- * Worker / PTY / shebang fixtures are Node programs (`node-pty`,
- * `#!/usr/bin/env node`). Driving them with `bun src/worker.ts` is a different
- * runtime: CI measured the fake CLI child getting SIGHUP (signal 1) and a
- * blank session-picker TUI. CI's bun-test job still installs Node.
+ * Node-specific fixtures and `#!/usr/bin/env node` shebang tests must resolve a
+ * real Node executable rather than the current runtime. Do NOT use this helper
+ * for local PTY coverage: utils/pty.ts is Bun.Terminal-only; run those cases on
+ * the Bun leg (or spawn Bun explicitly) instead.
+ *
+ * CI's bun-test job still installs Node.
  */
 export function nodeTsRunnerPrefix(pathValue: string = process.env.PATH ?? ''): { command: string; prefixArgs: string[] } {
   const nodeBin = resolveNodeExecutable(pathValue);

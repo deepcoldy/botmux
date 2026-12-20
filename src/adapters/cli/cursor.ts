@@ -124,7 +124,7 @@ export function cursorOpeningBridgeMarkInput(opts: {
   if (!opts.spawnMarker || opts.physicalPrompt === opts.logicalPrompt) return {};
   return {
     submittedMessage: opts.physicalPrompt,
-    ...(opts.backendType === 'pty' ? { cursorInputMarker: opts.spawnMarker } : {}),
+    ...(opts.backendType === 'hc' ? { cursorInputMarker: opts.spawnMarker } : {}),
   };
 }
 
@@ -140,7 +140,7 @@ export const cursorBridgeSpec: StructuredBridgeSpec = {
     // botmux-unaware and a leading BOTMUX_NOTHING_TO_SEND is content, so the
     // reader must not apply the sentinel-prefix leak strip (rule 1).
     const result = drainCursorTranscript(path, offset, { adoptMode: ctx.adoptMode === true, identity: ctx.cursorTranscriptIdentity });
-    if (ctx.backendType !== 'pty' || ctx.adoptMode) return result;
+    if (ctx.backendType !== 'hc' || ctx.adoptMode) return result;
     const prior = ctx.state as Pick<CodexBridgeEvent, 'softNewlineInput' | 'cursorInputMarker'> | undefined;
     let { softNewlineInput, cursorInputMarker } = prior ?? {};
     if (!ctx.cursorInputMarkers) cursorInputMarker = undefined;

@@ -39,7 +39,7 @@ function sessionTarget(ds: DaemonSession) {
   if (env?.TRAE_HOME && !isAbsolute(env.TRAE_HOME)) return;
   if (env && !env.TRAE_HOME && env.HOME !== undefined && env.HOME !== process.env.HOME) return;
   if (!init || !env || env.TRAECLI_PERSONAL_ACCESS_TOKEN || env.TRAECLI_ACCESS_TOKEN
-    || !['pty', 'tmux', 'zmx', 'zellij', 'herdr'].includes(init.backendType)
+    || !['hc', 'tmux', 'zmx', 'zellij', 'herdr'].includes(init.backendType)
     || init.cliRuntime?.source === 'configured') return;
   const frozenPath = init.cliPathOverride ?? (init.cliRuntime?.executable && isAbsolute(init.cliRuntime.executable) ? init.cliRuntime.executable : undefined);
   if ((init.cliPathOverride && !isAbsolute(init.cliPathOverride) && /[\/\\]/.test(init.cliPathOverride))

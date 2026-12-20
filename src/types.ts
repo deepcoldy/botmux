@@ -2919,6 +2919,8 @@ export interface QoderModeResult {
 
 /** Messages sent from Daemon to Worker */
 type DaemonToWorkerBase =
+  /** daemon 已持久化真实后端与 target，worker 此时才允许创建终端。 */
+  | { type: 'persistent_backend_target_ack'; persistId: string }
   | ({ type: 'internal_parent_park' } & import('./core/internal-parent-park-control.js').InternalParkControlRequest)
   | { type: 'goal_update_ack'; signature: string }
   /** The turn's last reply card settled and the bot has replyCardRecap on:
@@ -3446,7 +3448,7 @@ export type WorkerToDaemonBase =
       turnId?: string;
       dispatchAttempt?: number;
     }
-  | { type: 'persistent_backend_target'; target?: PersistentBackendTarget; retiredNativeStatusRelayNonce?: string }
+  | { type: 'persistent_backend_target'; target?: PersistentBackendTarget; retiredNativeStatusRelayNonce?: string; persistId?: string }
   /** The exact inbound turn is now durably owned by this worker generation's
    * CLI input queue. The daemon persists a root-bound receipt only after this
    * acknowledgement; IPC arrival alone is not acceptance. */

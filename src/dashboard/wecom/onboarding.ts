@@ -1,4 +1,5 @@
 import { isTMatesSelection } from '../../adapters/tmates/selection.js';
+import { ensureHc } from '../../setup/ensure-hc.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -35,7 +36,7 @@ interface Input {
   cliId: string;
   workingDir: string;
   model?: string;
-  backend: 'pty' | 'tmux';
+  backend: 'hc' | 'tmux';
   port: number;
   wrapperCli?: string;
   cliLaunchMode?: 'forge-traex';
@@ -248,13 +249,15 @@ export async function preflightWecomOnboarding(raw: Record<string, unknown>): Pr
   if (isTMatesSelection(selection.cliId, selection.wrapperCli) || !checkCliAvailability(selection).available) {
     throw new Error('wecom_cli_unavailable');
   }
-  const backend = raw.backend ?? 'pty';
-  if (backend !== 'pty' && backend !== 'tmux') {
+  const requestedBackend = raw.backend ?? 'tmux';
+  if (requestedBackend !== 'hc' && requestedBackend !== 'tmux') {
     throw new Error('wecom_invalid_backend');
   }
+  let backend: 'hc' | 'tmux' = requestedBackend;
   if (backend === 'tmux' && spawnSync('tmux', ['-V'], { stdio: 'ignore', timeout: 3000 }).status !== 0) {
-    throw new Error('wecom_backend_unavailable');
+    backend = 'hc';
   }
+  if (backend === 'hc' && !(await ensureHc()).ok) throw new Error('wecom_backend_unavailable');
   const workingDir = resolve(expandHomePath(typeof raw.workingDir === 'string' && raw.workingDir.trim() ? raw.workingDir.trim() : '~'));
   try {
     if (!statSync(workingDir).isDirectory()) {

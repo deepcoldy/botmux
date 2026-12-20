@@ -353,7 +353,7 @@ function isAdoptedSession(ds: DaemonSession): boolean {
 }
 
 function sessionBackendType(ds: DaemonSession): BackendType {
-  return ds.initConfig?.backendType ?? ds.session.backendType ?? 'pty';
+  return ds.initConfig?.backendType ?? ds.session.backendType ?? 'tmux';
 }
 
 /** Sessions of this daemon whose CLI is running now (botmux-launched only). */

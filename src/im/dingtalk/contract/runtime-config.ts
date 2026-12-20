@@ -6,7 +6,7 @@ import { parseDingtalkConfig, type DingtalkConfig } from '../config/config.js';
 export const managedCoreSchema = z.object({
   botId: z.string().regex(/^local_[a-zA-Z0-9._-]+$/),
   cli: z.string().regex(/^[a-z][a-z0-9-]*$/),
-  backend: z.enum(['pty', 'tmux']),
+  backend: z.preprocess(value => value === 'pty' ? 'hc' : value, z.enum(['hc', 'tmux'])),
   workingDirectory: z.string().refine(isAbsolute),
   stateDir: z.string().refine(isAbsolute),
   port: z.number().int().min(1024).max(65535),

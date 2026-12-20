@@ -272,7 +272,7 @@ export function DingtalkBotDefaultsCard({ connection, client = dingtalkStore }: 
                 </select>
               </label></div>
               <div className="bd-row"><label><span>{tr('dingtalk.field.backend')}</span>
-                <select name="backend" value={config.backend} onChange={event => update('backend', event.currentTarget.value as 'pty' | 'tmux')}>
+                <select name="backend" value={config.backend} onChange={event => update('backend', event.currentTarget.value as 'hc' | 'tmux')}>
                   {config.availableBackends.map(backend => <option key={backend} value={backend}>{backend}</option>)}
                 </select>
               </label></div>
