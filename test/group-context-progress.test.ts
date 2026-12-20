@@ -11,10 +11,12 @@ import { readGroupProgress } from '../src/services/group-context-progress.js';
 import { resetTransientGroupContextForTest, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
-const network = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), download: vi.fn(), thread: vi.fn() }));
+const network = { list: vi.fn(), detail: vi.fn(), download: vi.fn(), thread: vi.fn() };
 vi.mock('../src/im/lark/client.js', () => ({
-  listChatMessagesUntil: network.list, getMessageDetail: network.detail, downloadMessageResource: network.download,
-  getMessageThreadId: network.thread,
+  listChatMessagesUntil: (...args: any[]) => network.list(...args),
+  getMessageDetail: (...args: any[]) => network.detail(...args),
+  downloadMessageResource: (...args: any[]) => network.download(...args),
+  getMessageThreadId: (...args: any[]) => network.thread(...args),
 }));
 
 const room = { appId: 'cli_alpha', chatId: 'oc_test' };
