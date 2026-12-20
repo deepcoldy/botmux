@@ -199,8 +199,10 @@ describe('follow-up delivery evidence', () => {
     observeDelivery(ds, { type: 'promoted', turnId: 'om_b' });
     observeDelivery(ds, { type: 'turn_progress', turnId: 'om_b', stage: 'model_output' });
     expect(deliveryRows(ds)?.map(row => row.state)).toEqual(['startedSeparately']);
-    observeDelivery(ds, { type: 'promoted', turnId: 'om_unrelated' });
-    expect(deliveryRows(ds)).toBeUndefined();
+    // A promote for a turn this view never tracked must not clear the live lane:
+    // promotion is scoped to the owning target, not the currently viewed one.
+    expect(observeDelivery(ds, { type: 'promoted', turnId: 'om_unrelated' })).toBe(false);
+    expect(deliveryRows(ds)?.map(row => row.state)).toEqual(['startedSeparately']);
   });
 
   it.each([['written', 'unknown'], ['queued', 'failed'], ['steering', 'failed']] as const)(
@@ -297,6 +299,62 @@ describe('follow-up delivery evidence', () => {
     expect(state(ds)).toBe('steering');
     expect(observeDelivery(ds, { ...native, type: 'steer_accepted', dispatchAttempt: 2 })).toBe(true);
     expect(state(ds)).toBe('acceptedInTurn');
+  });
+
+  it('does not let a stale physical-write receipt from attempt 1 confirm attempt 2', () => {
+    const ds = session();
+    begin(ds, 'om_a', false, 1);
+    noteTypeAheadPromptTurn(ds, 'om_a', 'w1');
+    observeDelivery(ds, { type: 'type_ahead_queued', turnId: 'om_a', writeId: 'w1', dispatchAttempt: 1 });
+    expect(state(ds)).toBe('pending');
+    // A newer durable attempt for the same turn replaces the row.
+    begin(ds, 'om_a', false, 2);
+    expect(state(ds)).toBe('pending');
+    // Attempt 1's delayed queued/delivered observations arrive after attempt 2 admit.
+    noteTypeAheadPromptTurn(ds, 'om_a', 'w1');
+    expect(observeDelivery(ds, { type: 'type_ahead_queued', turnId: 'om_a', writeId: 'w1', dispatchAttempt: 1 })).toBe(false);
+    const staleReceipt = { channel: 'adapter-write' } as const;
+    noteTypeAheadDelivery(ds, 'om_a', 'w1', staleReceipt);
+    expect(observeDelivery(ds, {
+      type: 'type_ahead_delivered', turnId: 'om_a', writeId: 'w1', delivery: staleReceipt, dispatchAttempt: 1,
+    })).toBe(false);
+    expect(state(ds)).toBe('pending');
+    // The current attempt's own physical write still projects.
+    noteTypeAheadPromptTurn(ds, 'om_a', 'w2');
+    observeDelivery(ds, { type: 'type_ahead_queued', turnId: 'om_a', writeId: 'w2', dispatchAttempt: 2 });
+    const receipt2 = { channel: 'adapter-write' } as const;
+    noteTypeAheadDelivery(ds, 'om_a', 'w2', receipt2);
+    observeDelivery(ds, {
+      type: 'type_ahead_delivered', turnId: 'om_a', writeId: 'w2', delivery: receipt2, dispatchAttempt: 2,
+    });
+    expect(state(ds)).toBe('written');
+  });
+
+  it('scopes an aged-out promote to its owning target instead of the viewed target', () => {
+    const ds = session();
+    ds.streamCardReplyTargetKey = 'thread:A';
+    for (let i = 1; i <= 6; i++) {
+      beginDelivery(ds, { type: 'message', turnId: `om_A${i}`, content: `a${i}` }, 'thread:A');
+    }
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([2, 3, 4, 5, 6]);
+    // Switch the card to target B and accept its follow-up.
+    ds.streamCardReplyTargetKey = 'thread:B';
+    beginDelivery(ds, { type: 'message', turnId: 'om_B1', content: 'b1',
+      codexAppDispatchId: 'dB1', codexAppSteerable: true }, 'thread:B');
+    observeDelivery(ds, { type: 'steer_progress', turnId: 'om_B1', dispatchId: 'dB1',
+      appTurnId: 'natB', phase: 'attempt' });
+    observeDelivery(ds, { type: 'steer_accepted', turnId: 'om_B1', dispatchId: 'dB1', appTurnId: 'natB' });
+    expect(state(ds)).toBe('acceptedInTurn');
+    // The stale promote belongs to aged-out A1 and must not touch B.
+    expect(observeDelivery(ds, { type: 'promoted', turnId: 'om_A1' })).toBe(true);
+    expect(deliveryRows(ds)?.map(row => row.state)).toEqual(['acceptedInTurn']);
+    expect(ds.streamCardReplyTargetKey).toBe('thread:B');
+    ds.streamCardReplyTargetKey = 'thread:A';
+    expect(deliveryRows(ds)?.map(row => row.ordinal)).toEqual([2, 3, 4, 5, 6]);
+    // A promote for a turn never tracked by this view is also a no-op.
+    ds.streamCardReplyTargetKey = 'thread:B';
+    expect(observeDelivery(ds, { type: 'promoted', turnId: 'om_unknown' })).toBe(false);
+    expect(deliveryRows(ds)?.map(row => row.state)).toEqual(['acceptedInTurn']);
   });
 
   it('accepts a display-only batch result once and ignores its replay', () => {

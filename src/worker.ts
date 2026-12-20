@@ -44472,7 +44472,8 @@ async function flushPending(): Promise<void> {
         if (isTypeAhead && item.turnId && !reuseCodexRpcPreparation) {
           typeAheadWriteId = randomBytes(8).toString('hex');
           log(`Queuing type-ahead turn attribution: active=${currentBotmuxTurnId?.slice(0, 12)}, queued=${item.turnId.slice(0, 12)}`);
-          send({ type: 'type_ahead_queued', turnId: item.turnId, writeId: typeAheadWriteId });
+          send({ type: 'type_ahead_queued', turnId: item.turnId, writeId: typeAheadWriteId,
+            ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}) });
           const queuedTurn = {
             turnId: item.turnId,
             dispatchAttempt: item.dispatchAttempt,
@@ -45257,7 +45258,8 @@ async function flushPending(): Promise<void> {
               : writeBackend.submitTurn
                 ? { channel: 'runner', steer: item.activeTurnSteer === true }
                 : { channel: 'adapter-write' };
-          send({ type: 'type_ahead_delivered', turnId: item.turnId, writeId: typeAheadWriteId, delivery });
+          send({ type: 'type_ahead_delivered', turnId: item.turnId, writeId: typeAheadWriteId, delivery,
+            ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}) });
         }
         // Record frozen-escalation evidence only at the actual backend write
         // boundary. Adapter results (including recheck) cannot prove that any

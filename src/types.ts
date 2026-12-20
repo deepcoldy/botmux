@@ -3447,15 +3447,19 @@ export type WorkerToDaemonBase =
    * turn (type-ahead). Its UserPromptSubmit hook fires while the running turn
    * is still the managed origin, so the daemon accepts this turn's prompt
    * context sidecar at claim time as well. Delivery-aware workers include one
-   * opaque `writeId` per physical preparation; legacy observations omit it. */
-  | { type: 'type_ahead_queued'; turnId: string; writeId?: string }
+   * opaque `writeId` per physical preparation; legacy observations omit it.
+   * `dispatchAttempt` ties the physical write to one exact durable attempt so a
+   * late receipt from a retired attempt cannot attach to a newer attempt's row. */
+  | { type: 'type_ahead_queued'; turnId: string; writeId?: string; dispatchAttempt?: number }
   /** The type-ahead write completed without an explicit submission failure and
    * the worker/backend/RPC generation is still current. Adapter success may be
    * void or `{ submitted: true }`; RPC is sent only after its ACK. `writeId`
    * matches this physical write's queue observation, so retries and replacement
-   * workers cannot inherit an older turn's delivery evidence. The receipt also
-   * records the actual write channel, never the spawn-time RPC preference. */
-  | { type: 'type_ahead_delivered'; turnId: string; writeId: string; delivery: TypeAheadDeliveryReceipt }
+   * workers cannot inherit an older turn's delivery evidence. `dispatchAttempt`
+   * is the exact attempt the write belonged to (undefined for attemptless
+   * ordinary turns). The receipt also records the actual write channel, never
+   * the spawn-time RPC preference. */
+  | { type: 'type_ahead_delivered'; turnId: string; writeId: string; delivery: TypeAheadDeliveryReceipt; dispatchAttempt?: number }
   /** A queued turn was dropped, folded or terminated before its hook claimed. */
   | { type: 'type_ahead_turn_dropped'; turnId: string }
   /** Complete live queue after binding a local CLI PID marker; includes records

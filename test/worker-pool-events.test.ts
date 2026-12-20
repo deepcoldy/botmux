@@ -453,6 +453,29 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(reply).toHaveBeenCalledTimes(1);
   });
 
+  it('rejects a stale-attempt physical write before touching the sidecar or card', async () => {
+    const { ds, worker } = setup('p2p', 'codex-app', false, false, {
+      streamCardReplyTargetKey: 'thread:om_original',
+    });
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'p1', dispatchAttempt: 1,
+      codexAppDispatchId: 'd1', codexAppSteerable: true }, 'thread:om_original');
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'p2', dispatchAttempt: 2,
+      codexAppDispatchId: 'd2', codexAppSteerable: true }, 'thread:om_original');
+    const emit = (event: object) => worker.emit('message', { turnId: 'om_next', ...event });
+    // Attempt 1's delayed physical-write observations arrive after attempt 2 is admitted.
+    emit({ type: 'type_ahead_queued', writeId: 'w1', dispatchAttempt: 1 });
+    emit({ type: 'type_ahead_delivered', writeId: 'w1', delivery: { channel: 'adapter-write' }, dispatchAttempt: 1 });
+    await advance(1);
+    expect((ds as any).typeAheadWriteIdByTurnId?.get('om_next')).toBeUndefined();
+    expect((ds as any).typeAheadDeliveryByTurnId?.get('om_next')).toBeUndefined();
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'pending' }] });
+    // The current attempt's own write still projects.
+    emit({ type: 'type_ahead_queued', writeId: 'w2', dispatchAttempt: 2 });
+    emit({ type: 'type_ahead_delivered', writeId: 'w2', delivery: { channel: 'adapter-write' }, dispatchAttempt: 2 });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'written' }] });
+  });
+
   it.each(['codex', 'codex-app'])('uses one quiet window and two notifications for %s', async cliId => {
     policy.cliEnabled = cliId === 'codex';
     const h = setup('p2p', cliId);

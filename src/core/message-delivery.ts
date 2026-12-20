@@ -34,6 +34,9 @@ interface DeliveryView {
   sessionId: string;
   chatId: string;
   lanes: Map<string, DeliveryLane>;
+  /** Turn → owning target, retained past row aging so a late promote for an
+   *  aged-out turn only touches its own lane, never the currently viewed one. */
+  turnTargets: Map<string, string>;
 }
 
 type Message = Extract<DaemonToWorker, { type: 'message' }>;
@@ -45,6 +48,8 @@ type Evidence = Extract<WorkerToDaemon, { type: 'type_ahead_queued' | 'type_ahea
 // A display cache only. Never use this bounded history to schedule, count or replay input.
 const recent = new WeakMap<DaemonSession, DeliveryView>();
 const DELIVERY_TARGET_LIMIT = 16;
+// Turn→target bindings outlive the five-row window, but stay bounded for long sessions.
+const DELIVERY_TURN_TARGET_LIMIT = 256;
 
 export function messageDeliveryCliSupported(cli: string | undefined): boolean {
   return isCodexAppCliId(cli) || cli === 'codex' || cli === 'traex';
@@ -77,6 +82,20 @@ function trimTargets(view: DeliveryView): void {
     const oldest = inactive?.[0] ?? view.lanes.keys().next().value;
     if (typeof oldest !== 'string') return;
     view.lanes.delete(oldest);
+    for (const [turnId, target] of view.turnTargets) {
+      if (target === oldest) view.turnTargets.delete(turnId);
+    }
+  }
+}
+
+function rememberTurnTarget(view: DeliveryView, turnId: string, target: string): void {
+  // Refresh LRU position without changing the binding.
+  view.turnTargets.delete(turnId);
+  view.turnTargets.set(turnId, target);
+  while (view.turnTargets.size > DELIVERY_TURN_TARGET_LIMIT) {
+    const oldestTurn = view.turnTargets.keys().next().value;
+    if (typeof oldestTurn !== 'string') return;
+    view.turnTargets.delete(oldestTurn);
   }
 }
 
@@ -92,7 +111,7 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
     || message.rerouteEnvelope || message.nativeQuestionAnswer) return false;
   let view = current(ds);
   if (!view) {
-    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map() };
+    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map() };
     recent.set(ds, view);
   }
   const previous = locate(view, turnId);
@@ -110,6 +129,7 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
   // Refresh the target's LRU position without replacing unrelated target lanes.
   view.lanes.delete(target);
   view.lanes.set(target, lane);
+  rememberTurnTarget(view, turnId, target);
   trimTargets(view);
   return true;
 }
@@ -145,7 +165,12 @@ export function observeDelivery(ds: DaemonSession, event: Evidence): boolean {
   }
   const found = locate(view, event.turnId);
   const row = found?.row;
-  const lane = found?.lane ?? currentLane(ds);
+  // A row that aged out still belongs to the target it was admitted under.
+  // Resolve that owner lane instead of falling back to the currently viewed
+  // target, which a stale promote from another thread must never mutate.
+  const ownerTarget = view.turnTargets.get(event.turnId);
+  const ownerLane = ownerTarget ? view.lanes.get(ownerTarget) : undefined;
+  const lane = found?.lane ?? ownerLane ?? (event.type === 'promoted' ? undefined : currentLane(ds));
   if (event.type === 'promoted' && lane && lane.parent !== event.turnId) {
     if (row && (row.dispatchAttempt !== event.dispatchAttempt || row.state === 'acceptedInTurn')) return false;
     // The promoted head can already have aged out of this target's small view.
@@ -162,6 +187,9 @@ export function observeDelivery(ds: DaemonSession, event: Evidence): boolean {
   const previous = row.state;
   switch (event.type) {
     case 'type_ahead_queued':
+      // A physical write belongs to one exact attempt. A late queued observation
+      // from a retired attempt must not adopt its writeId onto the newer row.
+      if (event.dispatchAttempt !== row.dispatchAttempt) return false;
       if (event.writeId && row.writeId === event.writeId) return false;
       row.writeId = event.writeId;
       row.appTurnId = undefined;
@@ -170,7 +198,8 @@ export function observeDelivery(ds: DaemonSession, event: Evidence): boolean {
     case 'type_ahead_delivered': {
       // Consume only the receipt the existing queue validator accepted for this write.
       const receipt = ds.typeAheadDeliveryByTurnId?.get(row.turnId);
-      if (previous !== 'pending' || !receipt || !event.writeId || event.writeId !== row.writeId
+      if (event.dispatchAttempt !== row.dispatchAttempt
+        || previous !== 'pending' || !receipt || !event.writeId || event.writeId !== row.writeId
         || event.writeId !== ds.typeAheadWriteIdByTurnId?.get(row.turnId)) return false;
       const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
       row.state = row.serial || cliWaitDeliveryKind(cli, receipt) === 'queued' ? 'queued' : 'written';
@@ -212,6 +241,15 @@ export function observeDelivery(ds: DaemonSession, event: Evidence): boolean {
 
 export function latestDeliveryMatches(ds: DaemonSession, turnId: string): boolean {
   return currentLane(ds)?.rows.at(-1)?.turnId === turnId;
+}
+
+/** Whether a physical-write observation belongs to the attempt currently tracked
+ *  for this turn. Turns the display cache does not track (or whose row aged out)
+ *  report true so the pre-existing type-ahead sidecar/waiting path is untouched. */
+export function deliveryAttemptCurrent(ds: DaemonSession, turnId: string, dispatchAttempt: number | undefined): boolean {
+  const view = current(ds);
+  const row = view ? locate(view, turnId)?.row : undefined;
+  return !row || row.dispatchAttempt === dispatchAttempt;
 }
 
 export function deliveryRows(ds: DaemonSession): DeliveryCardRow[] | undefined {
