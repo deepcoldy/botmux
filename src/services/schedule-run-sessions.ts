@@ -28,13 +28,20 @@ export function projectScheduleRunSessions(value: unknown): ScheduleRunSession[]
  * materialized deferred topic. The internal routing `scope` intentionally stays
  * 'chat' for a silent `new-topic` run (only task-position runs are promoted to
  * 'thread'); `reconcileDeferredTopicBinding`/restore record the bound root in
- * `replyThreadAliases`. This is the same predicate `findChatReplyAlias` uses.
+ * `replyThreadAliases`.
+ *
+ * The deferred-run marker is required: `replyThreadAliases` alone is not
+ * deferred-specific — an ordinary flat-chat session can write a `foldedRootId`
+ * alias while its reply stays top-level (`beginReplyTargetTurn` plain mode).
+ * Without `deferredScheduleRun` such an alias must not flip the log location to
+ * a topic. This mirrors the discrimination in `findChatReplyAlias` plus the
+ * deferred binding identity.
  */
 export function chatRootIsBoundTopic(
-  session: Pick<Session, 'scope' | 'rootMessageId' | 'replyThreadAliases'> | undefined,
+  session: Pick<Session, 'scope' | 'rootMessageId' | 'replyThreadAliases' | 'deferredScheduleRun'> | undefined,
   rootMessageId?: string,
 ): boolean {
-  if (!session || session.scope !== 'chat' || !rootMessageId) return false;
+  if (!session || session.scope !== 'chat' || !rootMessageId || !session.deferredScheduleRun) return false;
   return !!session.replyThreadAliases?.[rootMessageId];
 }
 

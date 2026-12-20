@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { Session } from '../src/types.js';
 import {
-  buildScheduleRunSessionIndex, collectScheduleRunSessions, projectScheduleRunSessions,
-  refreshScheduleRunSession, safeCollectScheduleRunSessions, scheduleRunKey,
-  scheduleRunSessionLocation,
+  buildScheduleRunSessionIndex, chatRootIsBoundTopic, collectScheduleRunSessions,
+  projectScheduleRunSessions, refreshScheduleRunSession, safeCollectScheduleRunSessions,
+  scheduleRunKey, scheduleRunSessionLocation,
 } from '../src/services/schedule-run-sessions.js';
 
 const binding = { taskId: 'clock', runId: 'run-1', turnId: 'schedule:clock:turn-1' };
@@ -57,6 +57,7 @@ describe('schedule execution session locations', () => {
       rootMessageId: 'schedule:clock:virtual' };
     const current = session({
       scope: 'chat', rootMessageId: 'om_materialized', larkThreadId: undefined,
+      deferredScheduleRun: { taskId: 'clock', turnId: 'schedule:clock:turn-1', routingAnchor: 'schedule:clock:virtual', createdAt: '2026-12-20T00:00:00Z' },
       replyThreadAliases: { om_materialized: { createdAt: '2026-12-20T00:00:00Z', lastUsedAt: '2026-12-20T00:01:00Z' } },
     });
     const refreshed = refreshScheduleRunSession(recorded, current, 'cli_one');
@@ -84,14 +85,32 @@ describe('schedule execution session locations', () => {
     expect(new URL(plain.href!).searchParams.get('openChatId')).toBe('oc_chat');
   });
 
-  it('freezes topic-bound evidence at collection from the exact-root reply alias', () => {
+  it('freezes topic-bound evidence at collection from a deferred run plus exact-root alias', () => {
     const bound = session({
       scope: 'chat', rootMessageId: 'om_topic_root', larkThreadId: undefined,
+      deferredScheduleRun: { taskId: 'clock', turnId: 't1', routingAnchor: 'schedule-task:clock', createdAt: 'c' },
       replyThreadAliases: { om_topic_root: { createdAt: 'c', lastUsedAt: 'u' } },
     });
     const rows = collectScheduleRunSessions('clock', 'run-1', 'cli_one', [bound]);
     expect(rows[0]).toMatchObject({ scope: 'chat', rootMessageId: 'om_topic_root', topicBound: true });
     expect(scheduleRunSessionLocation(rows[0]!)).toEqual({ kind: 'thread' });
+  });
+
+  it('does not mark a plain chat session topic-bound from a foldedRootId alias alone', () => {
+    // Kimi counterexample: beginReplyTargetTurn plain mode writes a foldedRootId
+    // alias while the reply stays top-level and there is no deferred run.
+    const plainFlat = session({
+      scope: 'chat', rootMessageId: 'om_flat', larkThreadId: undefined,
+      deferredScheduleRun: undefined,
+      replyThreadAliases: { om_flat: { createdAt: 'c', lastUsedAt: 'u' } },
+    });
+    const rows = collectScheduleRunSessions('clock', 'run-1', 'cli_one', [plainFlat]);
+    expect(rows[0]?.topicBound).toBeUndefined();
+    const location = scheduleRunSessionLocation(rows[0]!);
+    expect(location.kind).toBe('chat');
+    expect(new URL(location.href!).searchParams.get('openChatId')).toBe('oc_one');
+    // The refresh predicate must agree with the collector.
+    expect(chatRootIsBoundTopic(plainFlat, 'om_flat')).toBe(false);
   });
 
   it('refuses another session, bot or chat when refreshing a recorded location', () => {

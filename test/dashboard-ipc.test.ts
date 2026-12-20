@@ -9359,6 +9359,7 @@ describe('GET /api/schedules/:id/logs', () => {
       const topicSession = {
         sessionId: 'topic-chat-session', larkAppId: appId, chatId: 'oc_topic', scope: 'chat',
         rootMessageId: 'om_topic_root',
+        deferredScheduleRun: { taskId: task.id, turnId: 'schedule:t', routingAnchor: 'schedule:t', createdAt: '2026-08-31T01:00:00Z' },
         replyThreadAliases: { om_topic_root: { createdAt: '2026-08-31T01:00:00Z', lastUsedAt: '2026-08-31T01:01:00Z' } },
         scheduledRun: { taskId: task.id, runId: 'run-topic', turnId: 'schedule:t' },
       } as Session;
