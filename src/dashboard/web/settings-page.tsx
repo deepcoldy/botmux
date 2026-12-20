@@ -1975,17 +1975,105 @@ function focusSettingsTarget(sectionId: string, fieldTitle: string | null): void
   window.setTimeout(() => target.classList.remove('palette-target-flash'), 2_400);
 }
 
+/**
+ * 滚动联动高亮的纯判定：按文档顺序给出各区块当前视口顶坐标，返回最后一个
+ * 顶部已经越过判定线 anchorY 的区块；滚到容器底部时强制高亮最后一个区块
+ * （末区块可能比判定线矮、永远越不过线）。几何采集在 SettingsNav 里做。
+ */
+export function pickActiveSettingsSection(
+  entries: ReadonlyArray<{ id: string; top: number }>,
+  anchorY: number,
+  atBottom: boolean,
+): string | null {
+  if (entries.length === 0) return null;
+  if (atBottom) return entries[entries.length - 1].id;
+  let activeId = entries[0].id;
+  for (const entry of entries) {
+    if (entry.top <= anchorY) activeId = entry.id;
+    else break;
+  }
+  return activeId;
+}
+
 /** 导航按 SETTINGS_SECTIONS 生成：它的顺序就是页面区块的顺序，导航与区块一一对应。 */
 export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.Element {
   const tr = props.tr;
+  const navRef = useRef<HTMLElement | null>(null);
+  const [activeId, setActiveId] = useState<string | null>(null);
   const groups: Array<{ module: string; items: SettingsSection[] }> = [];
   for (const section of SETTINGS_SECTIONS) {
     const last = groups[groups.length - 1];
     if (last?.module === section.module) last.items.push(section);
     else groups.push({ module: section.module, items: [section] });
   }
+
+  // 滚动联动：监听真正的页面滚动容器（桌面端是 <main>；无外壳的夹具/单测
+  // 退回 window），用 rAF 节流。导航自身在桌面端也是独立滚动容器，但只调整
+  // 自己的 scrollTop 把激活项带进可视区，不触发页面滚动。
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || typeof document === 'undefined' || typeof nav.closest !== 'function') return;
+    const scroller = nav.closest('main');
+    const anchorGap = 96;
+    let frame = 0;
+
+    const revealActiveLink = (id: string | null) => {
+      if (!id || nav.scrollHeight <= nav.clientHeight + 1) return;
+      const link = nav.querySelector<HTMLElement>(`[data-section="${id}"]`);
+      if (!link) return;
+      const navBox = nav.getBoundingClientRect();
+      const linkBox = link.getBoundingClientRect();
+      const edge = 8;
+      if (linkBox.top < navBox.top + edge) {
+        nav.scrollTop -= navBox.top + edge - linkBox.top;
+      } else if (linkBox.bottom > navBox.bottom - edge) {
+        nav.scrollTop += linkBox.bottom - (navBox.bottom - edge);
+      }
+    };
+
+    const update = () => {
+      frame = 0;
+      const anchorY = scroller
+        ? scroller.getBoundingClientRect().top + anchorGap
+        : anchorGap;
+      const atBottom = scroller
+        ? scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4
+        : window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 4;
+      const entries = SETTINGS_SECTIONS
+        .map(section => {
+          const el = document.getElementById(section.id);
+          return el ? { id: section.id, top: el.getBoundingClientRect().top } : null;
+        })
+        .filter((entry): entry is { id: string; top: number } => entry !== null);
+      const next = pickActiveSettingsSection(entries, anchorY, atBottom);
+      setActiveId(previous => (previous === next ? previous : next));
+      revealActiveLink(next);
+    };
+    const schedule = () => {
+      if (!frame) frame = window.requestAnimationFrame(update);
+    };
+
+    update();
+    if (scroller) scroller.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    const content = nav.parentElement?.querySelector('.settings-content') ?? null;
+    const resizeObserver = typeof ResizeObserver !== 'undefined' && content
+      ? new ResizeObserver(schedule)
+      : null;
+    if (resizeObserver && content) resizeObserver.observe(content);
+
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      scroller?.removeEventListener('scroll', schedule);
+      window.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      resizeObserver?.disconnect();
+    };
+  }, []);
+
   return (
-    <nav className="settings-nav" aria-label={tr('settings.title')}>
+    <nav ref={navRef} className="settings-nav" aria-label={tr('settings.title')}>
       {groups.map(group => (
         <div key={group.module} className="settings-nav-group">
           <p className="settings-nav-group-label">{tr(group.module)}</p>
@@ -1993,9 +2081,11 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
             <button
               key={item.id}
               type="button"
-              className="settings-nav-link"
+              className={`settings-nav-link${activeId === item.id ? ' is-active' : ''}`}
               data-section={item.id}
+              aria-current={activeId === item.id ? 'location' : undefined}
               onClick={() => {
+                setActiveId(item.id);
                 document.getElementById(item.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
               }}
             >

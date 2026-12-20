@@ -511,22 +511,37 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
     overflow: hidden;
   }
 
+  /* 纵向 flex 而不是按位置枚举的 grid-template-rows：fusedHeading 下
+     .page-heading 不渲染、错误横幅 .bd-page-utilities 又是可选块，按位置数行
+     会把 .bd-layout / .bd-dir-body 放进 auto 行，长列表按完整内容高度撑开后被
+     overflow:hidden 裁断且完全滚不动。头部 / 横幅 flex:none，主区域吃剩余高度。 */
   main:has(.page.bot-defaults-page) .page.bot-defaults-page {
     height: 100%;
     min-height: 0;
-    display: grid;
-    grid-template-rows: auto minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
     overflow: hidden;
   }
 
-  main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(> .bd-page-utilities) {
-    grid-template-rows: auto auto minmax(0, 1fr);
+  main:has(.page.bot-defaults-page) .page.bot-defaults-page > .page-heading,
+  main:has(.page.bot-defaults-page) .page.bot-defaults-page > .bd-page-utilities {
+    flex: none;
   }
 
   main:has(.page.bot-defaults-page) .bd-layout {
-    height: 100%;
+    flex: 1 1 0;
     min-height: 0;
     align-items: stretch;
+  }
+
+  /* Bot 目录列表（BotDirectoryView）：标题行固定，长列表主体在剩余高度内
+     独立滚动；缺这条时 .bd-dir-body 是 visible，40+ 行直接被页面 overflow 裁掉。 */
+  main:has(.page.bot-defaults-page) .bd-dir-body {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
   }
 
   main:has(.page.bot-defaults-page) .bd-roster {
@@ -18517,13 +18532,31 @@ form.dashboard-toolbar > input[type="text"]:focus {
 }
 
 /* ── 粘性锚点导航 ───────────────────────────────────────────────────────── */
+/* main 本身就是 topbar / chrome 之下的独立纵向滚动容器，sticky 的 top 只相对
+   main 的滚动口，不能再叠加 --topbar-height——否则导航在初始位置就被向下推一个
+   顶栏的距离，页面上方空出一大截、和右侧内容标题错位。 */
 .settings-nav {
   position: sticky;
-  top: calc(var(--topbar-height, 56px) + 12px);
+  top: 12px;
+  align-self: start;
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
   padding: var(--sp-3) 0;
+}
+
+/* 27 个区块的导航项总高可能超过可视区：桌面端让导航自身限高并独立滚动，
+   末项「版本更新」始终可达。高度按 shell 实际纵向占用倒推：
+   100dvh - 顶栏 - .chrome-body 上下内边距(16+24) - main 上下内边距(12+24)
+   - 粘性上下呼吸位(约 12)。 */
+@media (min-width: 961px) {
+  .settings-nav {
+    max-height: calc(100vh - var(--topbar-height, 60px) - 88px);
+    max-height: calc(100dvh - var(--topbar-height, 60px) - 88px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
 }
 
 .settings-nav-group {
@@ -18568,6 +18601,11 @@ form.dashboard-toolbar > input[type="text"]:focus {
   font-weight: 600;
 }
 
+/* 锚点定位 / ⌘K 深链落点：给设置区块留足顶部间距，避免标题贴住 main 滚动口。 */
+.settings-content .settings-block {
+  scroll-margin-top: 16px;
+}
+
 @media (max-width: 960px) {
   .settings-layout {
     grid-template-columns: 1fr;
@@ -18578,6 +18616,8 @@ form.dashboard-toolbar > input[type="text"]:focus {
     flex-wrap: wrap;
     gap: var(--sp-2);
     padding: 0;
+    max-height: none;
+    overflow: visible;
   }
   .settings-nav-group {
     flex-direction: row;
@@ -18597,7 +18637,11 @@ form.dashboard-toolbar > input[type="text"]:focus {
     font-size: var(--fs-12);
   }
   .settings-nav-link.is-active {
+    border-color: var(--accent);
     border-left-color: var(--accent);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+    font-weight: 600;
   }
 }
 
@@ -39920,6 +39964,8 @@ dialog.workspace-agents-dialog.is-fullscreen {
    JSX 在 oncall 页签不渲染它们，这里再兜底任何仍挂载的入口。 */
 .bd-profile:has(#bd-panel-oncall:not([hidden])) > :is(.bd-profile-overview, .bd-profile-chrome, .bd-agent-linked, .bd-startup-blocked) { display: none; }
 main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) {
+  /* 窄屏仍是 .page 的 grid 布局，这行给它单行吃满；桌面端页面已改 flex 列，
+     grid-template-rows 被忽略，gap:0 同样作用于 flex。 */
   grid-template-rows: minmax(0,1fr); gap: 0;
 }
 /* 宽度与普通 Bot 配置完全一致：沿用 --p-measure (1280px) 居中版心，只清纵向外边距。 */
