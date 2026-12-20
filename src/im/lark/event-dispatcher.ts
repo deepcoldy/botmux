@@ -1,5 +1,6 @@
 import { extractInternalTaskProtocolText, isUnsupportedInternalTaskWire, type InternalTaskIngressHandler, type InternalTaskProviderInput } from '../../services/internal-task-protocol.js';
 import { readInternalTaskCard } from './internal-task-card.js';
+import { recordDurableAdmissionReceipt } from '../../services/durable-primary-turn-admission.js';
 import { agentCommand } from './mention-entry-agent.js';
 import { ProtectedResultReadError, redactProtectedLarkEvent } from './protected-event.js';
 import { OwnerGroupFollowStore } from '../../services/owner-group-follow-store.js';
@@ -8215,6 +8216,7 @@ export function createLarkEventDispatcherRuntime(
     primary: PrimaryProcessContext,
   ): void => {
     ctx.ingressAdmission ??= { admitted: false };
+    recordDurableAdmissionReceipt(ctx, primary.context.claim.event.createdAt);
     ctx.durablePrimaryDispatch = {
       attempt: primary.context.claim.attempts,
       signal: primary.context.signal,
