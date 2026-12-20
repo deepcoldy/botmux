@@ -426,6 +426,45 @@ function isAntigravityComposerSeparatorRow(row: string): boolean {
   return row === '' || isAntigravityDividerRow(row) || ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(row);
 }
 
+/** Boundary used while scanning the composer block itself. A bare `ctx …` row
+ *  is excluded: it is only the stripped bottom rule at the divider slot (see
+ *  {@link skipAntigravityBottomDividerRows}); a draft continuation can read
+ *  exactly `ctx 27%`, and treating that text as a boundary would make a
+ *  non-empty draft classify as an empty composer. */
+function isAntigravityComposerBlockBoundaryRow(row: string): boolean {
+  return row === '' || isAntigravityDividerRow(row);
+}
+
+/** Skip the separator run directly above the ready/busy footer. In preserved
+ *  captures this is the bottom box rule (plain or carrying `ctx …`); in
+ *  `rawSnapshot()` captures the bars are stripped to blanks or a bare `ctx …`
+ *  token. The bare token is accepted as the stripped rule only before an intact
+ *  bar rule has been crossed: once a real rule lies below it, a bare `ctx …`
+ *  row sits on the composer side and is draft text that must remain in the
+ *  composer block. */
+function skipAntigravityBottomDividerRows(rows: readonly string[], cursor: number): number {
+  let pos = cursor;
+  let crossedBarRule = false;
+  while (pos > 0) {
+    const row = rows[pos - 1]!;
+    if (row === '') {
+      pos--;
+      continue;
+    }
+    if (isAntigravityDividerRow(row)) {
+      pos--;
+      crossedBarRule = true;
+      continue;
+    }
+    if (!crossedBarRule && ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(row)) {
+      pos--;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
 // Native agy errors end at an empty composer without the normal shortcuts
 // footer. Error ID anchors this to the CLI's error layout, rather than any
 // bare `>` in tool output, a draft or a permission menu.
@@ -697,14 +736,13 @@ function readyComposerRowAbove(plain: string): number | undefined {
   skipBlankRows();
   if (end === 0 || !/^\? for shortcuts(?:\s|$)/.test(rows[--end])) return undefined;
   const matchComposerAbove = (cursor: number): number | undefined => {
-    let pos = cursor;
-    while (pos > 0 && isAntigravityComposerSeparatorRow(rows[pos - 1]!)) pos--;
+    let pos = skipAntigravityBottomDividerRows(rows, cursor);
     const composerEnd = pos;
     // A wrapped placeholder ends above the separator; walk back only within
     // that composer block, without consuming earlier output or a draft prompt.
-    while (pos > 0 && !rows[pos - 1]!.startsWith('>') && !isAntigravityComposerSeparatorRow(rows[pos - 1]!)) pos--;
+    while (pos > 0 && !rows[pos - 1]!.startsWith('>') && !isAntigravityComposerBlockBoundaryRow(rows[pos - 1]!)) pos--;
     if (pos === 0 || !isEmptyComposerRow(rows.slice(--pos, composerEnd).join('\n'))) return undefined;
-    while (pos > 0 && isAntigravityComposerSeparatorRow(rows[pos - 1]!)) pos--;
+    while (pos > 0 && isAntigravityComposerBlockBoundaryRow(rows[pos - 1]!)) pos--;
     return pos - 1;
   };
   const direct = matchComposerAbove(end);

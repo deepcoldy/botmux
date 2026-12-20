@@ -257,6 +257,32 @@ describe('Antigravity idle-composer viewport classifier', () => {
     expect(isAntigravityReadyComposerScreen(idleQuotingEsc)).toBe(true);
     expect(createAntigravityAdapter().busyPattern!.test(idleQuotingEsc)).toBe(false);
   });
+
+  it('does not mistake a draft line shaped like the ctx indicator for a stripped divider', () => {
+    const topRule = '────────────────────────────────────────────────────────────────────────';
+    const plainBottom = '────────────────────────────────────────────────────────────────────────';
+    const ctxBottom = '────────────────────────────────────────────────────────────── ctx 27% ──';
+    const footer = '? for shortcuts                                          auto · Gemini Neon · high';
+    // A multiline draft whose continuation is exactly `ctx 27%` (or the
+    // `ctx 420k/1M` ratio form) sits ABOVE an intact bottom rule. The bare
+    // token is draft text there, not a stripped divider, so the composer is
+    // non-empty and must fail closed.
+    for (const draftLine of ['ctx 27%', 'ctx 420k/1M']) {
+      const draftAbovePlainRule = [topRule, '>', draftLine, plainBottom, footer, ''].join('\n');
+      expect(isAntigravityEmptyComposerScreen(draftAbovePlainRule)).toBe(false);
+      expect(isAntigravityReadyComposerScreen(draftAbovePlainRule)).toBe(false);
+      expect(isAntigravityIdleComposerScreen(draftAbovePlainRule)).toBe(false);
+
+      const draftAboveCtxRule = [topRule, '>', draftLine, ctxBottom, footer, ''].join('\n');
+      expect(isAntigravityEmptyComposerScreen(draftAboveCtxRule)).toBe(false);
+      expect(isAntigravityReadyComposerScreen(draftAboveCtxRule)).toBe(false);
+    }
+    // Positive control: the same bare token in the divider slot (rawSnapshot
+    // stripping, no intact rule below it) still proves an EMPTY composer.
+    const strippedEmptyComposer = ['', '>', 'ctx 27%', footer, ''].join('\n');
+    expect(isAntigravityEmptyComposerScreen(strippedEmptyComposer)).toBe(true);
+    expect(isAntigravityReadyComposerScreen(strippedEmptyComposer)).toBe(true);
+  });
 });
 
 describe('Antigravity adapter isSessionBusy screen reconciliation', () => {
