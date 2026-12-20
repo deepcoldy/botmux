@@ -220,7 +220,7 @@ import { isLoopbackPeer } from '../utils/loopback-peers.js';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleReasoningEffort } from '../services/schedule-store.js';
 import { queryScheduleRunLogs } from '../services/schedule-run-log-store.js';
-import { collectScheduleRunSessions, refreshScheduleRunSession } from '../services/schedule-run-sessions.js';
+import { buildScheduleRunSessionIndex, refreshScheduleRunSession, scheduleRunKey } from '../services/schedule-run-sessions.js';
 import {
   resolveSchedulePrecondition,
   schedulePreconditionTrustedFilesRoot,
@@ -13035,16 +13035,26 @@ ipcRoute('GET', '/api/schedules/:id/logs', (req, res, p) => {
       limit: Number.isFinite(rawLimit) ? rawLimit : 50,
       offset: Number.isFinite(rawOffset) ? rawOffset : 0,
     }, appId);
-    const sessions = sessionStore.listSessions();
-    const byId = new Map(sessions.map(session => [session.sessionId, session]));
-    result.logs = result.logs.map(entry => {
-      const locations = entry.sessions ?? collectScheduleRunSessions(entry.taskId, entry.id, appId, sessions);
-      if (locations.length === 0) return entry;
-      return { ...entry, sessions: locations.map(location => ({
-        ...refreshScheduleRunSession(location, byId.get(location.sessionId), appId),
-        brand: getBotBrand(appId),
-      })) };
-    });
+    // Session-location enrichment is best-effort metadata: a store read/index
+    // failure must not turn a healthy run-log query into a 500.
+    try {
+      const sessions = sessionStore.listSessions();
+      const byId = new Map(sessions.map(session => [session.sessionId, session]));
+      const runIndex = buildScheduleRunSessionIndex(sessions, appId);
+      result.logs = result.logs.map(entry => {
+        const locations = entry.sessions
+          ?? runIndex.get(scheduleRunKey(entry.taskId, entry.id)) ?? [];
+        if (locations.length === 0) return entry;
+        return { ...entry, sessions: locations.map(location => ({
+          ...refreshScheduleRunSession(location, byId.get(location.sessionId), appId),
+          brand: getBotBrand(appId),
+        })) };
+      });
+    } catch (enrichError) {
+      logger.warn(
+        `[schedule-run-log] session location enrichment unavailable for task ${p.id}: ${ipcErrorText(enrichError)}`,
+      );
+    }
     return jsonRes(res, 200, result);
   } catch (err) {
     logger.error(

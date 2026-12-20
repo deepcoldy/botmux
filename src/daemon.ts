@@ -439,7 +439,7 @@ import {
   type ScheduledTaskPreconditionOutcome,
 } from './services/schedule-precondition-gate.js';
 import { SchedulePreconditionError } from './services/schedule-precondition-runner.js';
-import { collectScheduleRunSessions } from './services/schedule-run-sessions.js';
+import { safeCollectScheduleRunSessions } from './services/schedule-run-sessions.js';
 import {
   appendScheduleRunLog,
   markScheduleRunLogFailed,
@@ -45233,8 +45233,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           ...(errorDetails?.errorCode ? { errorCode: errorDetails.errorCode } : {}),
           ...(errorDetails?.error !== undefined ? { error: errorDetails.error } : {}),
           ...(targetResults !== undefined ? { targetResults } : {}),
-          sessions: collectScheduleRunSessions(task.id, executionContext.runId, effectiveAppId,
-            [...sessionStore.listSessions(), ...[...activeSessions.values()].map(ds => ds.session)]),
+          sessions: safeCollectScheduleRunSessions(task.id, executionContext.runId, effectiveAppId,
+            () => [...sessionStore.listSessions(), ...[...activeSessions.values()].map(ds => ds.session)]),
           ...(deliveryFailureBaseline ? { deliveryFailureBaseline } : {}),
           ...(executionContext.triggerMessageId ? { triggerMessageId: executionContext.triggerMessageId } : {}),
         }, effectiveAppId);

@@ -27,39 +27,117 @@ export function scheduleRunSessionLocation(session: ScheduleRunSession): {
   kind: 'thread' | 'chat' | 'background'; href?: string;
 } {
   if (!/^oc_[A-Za-z0-9_-]+$/.test(session.chatId)) return { kind: 'background' };
-  if (session.scope === 'thread') return {
-    kind: 'thread',
-    ...(isNativeTopicId(session.larkThreadId)
-      ? { href: threadAppLink(session.chatId, session.larkThreadId, session.brand) } : {}),
-  };
+  // A valid native topic id is the deterministic proof that the execution landed
+  // in a topic. It must win over the internal routing `scope`: a silent
+  // `new-topic` run is born scope='chat' on a virtual anchor and keeps that
+  // routing scope after the real topic materializes (only task-position runs are
+  // promoted to scope='thread'). Do not change routing state to fix the display.
+  if (isNativeTopicId(session.larkThreadId)) {
+    return {
+      kind: 'thread',
+      href: threadAppLink(session.chatId, session.larkThreadId, session.brand),
+    };
+  }
+  if (session.scope === 'thread') {
+    // Topic not yet materialized: show the topic label but no dead link.
+    return { kind: 'thread' };
+  }
   return { kind: 'chat', href: chatAppLink(session.chatId, session.brand) };
+}
+
+/**
+ * Session stores are per bot app (`session-stores/<appId>/sessions.db`), so every
+ * row handed to a collector belongs to the requesting app's boundary. Rows
+ * written before `larkAppId` was persisted may omit it; treat those as own rows.
+ * Only an explicit *different* app id excludes a row (e.g. an aggregated snapshot).
+ */
+function isOwnAppSession(sessionAppId: string | undefined, appId: string): boolean {
+  return !sessionAppId || sessionAppId === appId;
+}
+
+function toScheduleRunSession(session: Session): ScheduleRunSession {
+  return {
+    sessionId: session.sessionId, chatId: session.chatId,
+    scope: session.scope ?? 'thread',
+    ...(session.rootMessageId ? { rootMessageId: session.rootMessageId } : {}),
+    ...(session.larkThreadId ? { larkThreadId: session.larkThreadId } : {}),
+  };
+}
+
+function sessionRunKeys(session: Session): Set<string> {
+  const keys = new Set<string>();
+  const runs = [...Object.values(session.scheduledRuns ?? {}), session.scheduledRun];
+  for (const run of runs) {
+    if (run?.taskId && run.runId) keys.add(scheduleRunKey(run.taskId, run.runId));
+  }
+  return keys;
+}
+
+export function scheduleRunKey(taskId: string, runId: string): string {
+  // NUL cannot occur in task/run ids; keeps the composite key collision-free.
+  return `${taskId}\u0000${runId}`;
+}
+
+/**
+ * Index every session's exact (taskId, runId) bindings once so a page of legacy
+ * logs does not rescan all sessions per row. Each key maps to the distinct
+ * location rows that host-record that exact occurrence.
+ */
+export function buildScheduleRunSessionIndex(
+  sessions: Iterable<Session>, appId: string,
+): Map<string, ScheduleRunSession[]> {
+  const index = new Map<string, Map<string, ScheduleRunSession>>();
+  for (const session of sessions) {
+    if (!isOwnAppSession(session.larkAppId, appId)) continue;
+    const keys = sessionRunKeys(session);
+    if (keys.size === 0) continue;
+    const location = toScheduleRunSession(session);
+    for (const key of keys) {
+      let bucket = index.get(key);
+      if (!bucket) {
+        bucket = new Map<string, ScheduleRunSession>();
+        index.set(key, bucket);
+      }
+      // Last occurrence wins: callers pass the persisted store first and the
+      // fresher in-memory/active snapshot later, so a live row must replace a
+      // stale copy missing late-materialized anchors.
+      bucket.set(location.sessionId, location);
+    }
+  }
+  return new Map([...index].map(([key, bucket]) => [key, [...bucket.values()]]));
 }
 
 /** Join only host-recorded exact occurrences; never guess from a task's current routing. */
 export function collectScheduleRunSessions(
   taskId: string, runId: string, appId: string, sessions: Iterable<Session>,
 ): ScheduleRunSession[] {
-  const found = new Map<string, ScheduleRunSession>();
-  for (const session of sessions) {
-    if (session.larkAppId !== appId) continue;
-    const runs = [...Object.values(session.scheduledRuns ?? {}), session.scheduledRun];
-    if (!runs.some(run => run?.taskId === taskId && run.runId === runId)) continue;
-    found.set(session.sessionId, {
-      sessionId: session.sessionId, chatId: session.chatId,
-      scope: session.scope ?? 'thread',
-      ...(session.rootMessageId ? { rootMessageId: session.rootMessageId } : {}),
-      ...(session.larkThreadId ? { larkThreadId: session.larkThreadId } : {}),
-    });
+  return buildScheduleRunSessionIndex(sessions, appId).get(scheduleRunKey(taskId, runId)) ?? [];
+}
+
+/**
+ * Location metadata is auxiliary to the execution log. A throwing session
+ * store (or a malformed row accessor) must degrade to "no locations" rather than
+ * suppress the base log write or fail a logs query. Accepts either a materialized
+ * iterable or a thunk so the store read itself is inside the guard.
+ */
+export function safeCollectScheduleRunSessions(
+  taskId: string, runId: string, appId: string,
+  sessions: Iterable<Session> | (() => Iterable<Session>),
+): ScheduleRunSession[] {
+  try {
+    const resolved = typeof sessions === 'function' ? sessions() : sessions;
+    return collectScheduleRunSessions(taskId, runId, appId, resolved);
+  } catch {
+    return [];
   }
-  return [...found.values()];
 }
 
 /** Complete a late-materialized silent topic, without moving an old real topic. */
 export function refreshScheduleRunSession(
   recorded: ScheduleRunSession, current: Session | undefined, appId: string,
 ): ScheduleRunSession {
-  if (!current || current.sessionId !== recorded.sessionId || current.larkAppId !== appId
-    || current.chatId !== recorded.chatId) return recorded;
+  if (!current || current.sessionId !== recorded.sessionId
+    || !isOwnAppSession(current.larkAppId, appId) || current.chatId !== recorded.chatId) return recorded;
   const realRoot = /^om_[A-Za-z0-9_-]+$/;
   if (realRoot.test(recorded.rootMessageId ?? '') && recorded.rootMessageId !== current.rootMessageId) return recorded;
   return {

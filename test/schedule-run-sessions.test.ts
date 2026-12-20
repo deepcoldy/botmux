@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { Session } from '../src/types.js';
 import {
-  collectScheduleRunSessions, projectScheduleRunSessions, refreshScheduleRunSession,
+  buildScheduleRunSessionIndex, collectScheduleRunSessions, projectScheduleRunSessions,
+  refreshScheduleRunSession, safeCollectScheduleRunSessions, scheduleRunKey,
   scheduleRunSessionLocation,
 } from '../src/services/schedule-run-sessions.js';
 
@@ -49,12 +50,73 @@ describe('schedule execution session locations', () => {
       .toEqual(refreshed);
   });
 
+  it('links a materialized silent new-topic even while internal routing scope stays chat', () => {
+    // Real deferred `new-topic` lifecycle: the session is born scope='chat' on a
+    // virtual anchor and reconcileDeferredTopicBinding only writes the real root
+    // + native thread id; it does not promote scope (only task-position does).
+    const recorded = { sessionId: 'session-1', chatId: 'oc_one', scope: 'chat' as const,
+      rootMessageId: 'schedule:clock:virtual' };
+    const current = session({ scope: 'chat', rootMessageId: 'om_materialized', larkThreadId: 'omt_materialized' });
+    const refreshed = refreshScheduleRunSession(recorded, current, 'cli_one');
+    expect(refreshed.scope).toBe('chat');
+    expect(refreshed.larkThreadId).toBe('omt_materialized');
+    const location = scheduleRunSessionLocation(refreshed);
+    expect(location.kind).toBe('thread');
+    const url = new URL(location.href!);
+    expect(url.searchParams.get('open_thread_id')).toBe('omt_materialized');
+    expect(url.searchParams.get('open_chat_id')).toBe('oc_one');
+    // A valid native topic id is decisive even without a refresh.
+    expect(scheduleRunSessionLocation({
+      sessionId: 's', chatId: 'oc_one', scope: 'chat', larkThreadId: 'omt_direct',
+    })).toMatchObject({ kind: 'thread' });
+  });
+
   it('refuses another session, bot or chat when refreshing a recorded location', () => {
     const recorded = { sessionId: 'session-1', chatId: 'oc_one', scope: 'thread' as const };
     for (const current of [undefined, session({ sessionId: 'other' }),
       session({ larkAppId: 'cli_two' }), session({ chatId: 'oc_two' })]) {
       expect(refreshScheduleRunSession(recorded, current, 'cli_one')).toEqual(recorded);
     }
+  });
+
+  it('accepts legacy own-store rows missing larkAppId but rejects an explicit foreign app', () => {
+    const legacy = session({ larkAppId: undefined });
+    expect(collectScheduleRunSessions('clock', 'run-1', 'cli_one', [legacy]).map(row => row.sessionId))
+      .toEqual(['session-1']);
+    // A legacy row with no app id still completes a late materialization.
+    const recorded = { sessionId: 'session-1', chatId: 'oc_one', scope: 'chat' as const,
+      rootMessageId: 'schedule:clock:virtual' };
+    const refreshed = refreshScheduleRunSession(recorded, session({ larkAppId: undefined }), 'cli_one');
+    expect(refreshed.rootMessageId).toBe('om_one');
+    // An explicit foreign app remains rejected at both collect and refresh.
+    expect(collectScheduleRunSessions('clock', 'run-1', 'cli_one', [session({ larkAppId: 'cli_two' })]))
+      .toEqual([]);
+    expect(refreshScheduleRunSession(recorded, session({ larkAppId: 'cli_two' }), 'cli_one')).toEqual(recorded);
+  });
+
+  it('never throws when the session source fails and normalizes a throwing thunk to empty', () => {
+    expect(safeCollectScheduleRunSessions('clock', 'run-1', 'cli_one', () => {
+      throw new Error('sqlite busy');
+    })).toEqual([]);
+    expect(safeCollectScheduleRunSessions('clock', 'run-1', 'cli_one', () => [session()]))
+      .toHaveLength(1);
+  });
+
+  it('builds one run index that matches collect for many logs and dedupes repeated bindings', () => {
+    const sessions = [
+      session(),
+      session({ sessionId: 'second', chatId: 'oc_two', scope: 'chat',
+        scheduledRuns: undefined, scheduledRun: { ...binding, runId: 'run-9' } }),
+    ];
+    const index = buildScheduleRunSessionIndex(sessions, 'cli_one');
+    expect(index.get(scheduleRunKey('clock', 'run-1'))?.map(row => row.sessionId)).toEqual(['session-1']);
+    expect(collectScheduleRunSessions('clock', 'run-1', 'cli_one', sessions))
+      .toEqual(index.get(scheduleRunKey('clock', 'run-1')));
+    expect(index.has(scheduleRunKey('clock', 'run-9'))).toBe(true);
+    // The same run bound through both scheduledRun and scheduledRuns is one row.
+    const repeated = session();
+    const repeatedIndex = buildScheduleRunSessionIndex([repeated], 'cli_one');
+    expect(repeatedIndex.get(scheduleRunKey('clock', 'run-1'))).toHaveLength(1);
   });
 
   it('opens the exact native topic and respects Feishu and Lark domains', () => {
@@ -66,7 +128,9 @@ describe('schedule execution session locations', () => {
     expect(lark.searchParams.get('open_thread_id')).toBe('omt_one');
     expect(lark.searchParams.get('open_chat_id')).toBe('oc_one');
     expect(scheduleRunSessionLocation({ ...recorded, larkThreadId: 'om_root' })).toEqual({ kind: 'thread' });
-    const chat = scheduleRunSessionLocation({ ...recorded, scope: 'chat' });
+    // A chat-scope row without a native topic id opens the chat; with a valid
+    // omt_ the topic anchor is decisive (covered by the new-topic lifecycle test).
+    const chat = scheduleRunSessionLocation({ ...recorded, scope: 'chat', larkThreadId: undefined });
     expect(chat.kind).toBe('chat');
     expect(new URL(chat.href!).searchParams.get('openChatId')).toBe('oc_one');
   });

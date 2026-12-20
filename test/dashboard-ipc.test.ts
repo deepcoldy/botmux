@@ -9280,6 +9280,22 @@ describe('GET /api/schedules/:id/logs', () => {
       } finally {
         sessionSpy.mockRestore();
       }
+      // Location enrichment is auxiliary: a failing session-store read must
+      // never turn a healthy run-log query into a 500.
+      const throwingSpy = vi.spyOn(sessionStore, 'listSessions').mockImplementation(() => {
+        throw new Error('session store unavailable');
+      });
+      try {
+        const degraded = await fetch(`${base}${routePath}`, {
+          headers: trustedHostHeaders('GET', routePath, handle.port),
+        });
+        expect(degraded.status).toBe(200);
+        const degradedBody = await degraded.json();
+        expect(degradedBody.logs).toHaveLength(2);
+        expect(degradedBody.logs.map((entry: any) => entry.id)).toEqual(['run-log-2', 'run-log-1']);
+      } finally {
+        throwingSpy.mockRestore();
+      }
       expect(JSON.stringify(body)).not.toContain('secret prompt');
       expect(JSON.stringify(body)).not.toContain('echo 1');
       expect(JSON.stringify(body)).not.toContain('/tmp/private');

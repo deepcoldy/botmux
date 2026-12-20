@@ -804,6 +804,29 @@ describe('deferred scheduled run lifecycle', () => {
     expect(queryScheduleRunLogs(task.id, {}, APP).logs.filter(entry => entry.id === parked.runId)).toHaveLength(1);
   });
 
+  it('still writes the accepted run log when session location collection throws', async () => {
+    const task = addTwoTargetTask();
+    const { callback } = makeDaemonCallback({ action: () => 'defer' });
+    scheduler.setExecuteCallback(async (current, context) => callback(current, context));
+    scheduler.runNow(task.id);
+    await flush();
+    const parked = scheduler.getRuntimeTask(task.id, APP)!.deferredRun!;
+    // The auxiliary location read fails hard; the base execution log must survive.
+    vi.spyOn(sessionStore, 'listSessions').mockImplementation(() => {
+      throw new Error('session store unavailable');
+    });
+    for (const [chatId, turnId] of Object.entries(parked.targetTurnIds!)) {
+      scheduler.noteWorkerRuntimeAccepted(task.id, parked.runId, chatId, turnId, APP);
+    }
+    vi.useFakeTimers({ now: new Date(Date.parse(parked.since) + 30_000) });
+    scheduler.startScheduler();
+    await vi.advanceTimersByTimeAsync(5_000);
+    const logs = queryScheduleRunLogs(task.id, {}, APP).logs.filter(entry => entry.id === parked.runId);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({ outcome: 'model_dispatched', precondition: 'passed' });
+    expect(logs[0].sessions).toBeUndefined();
+  });
+
   describe('private result task', () => {
     const PRIVATE = 'deferpriv';
     const ANCHOR = `schedule-private:${PRIVATE}`;

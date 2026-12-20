@@ -16,7 +16,7 @@ import {
 import { checkTaskCalendar, manualCalendarCheck, normalizeCalendarBinding, normalizeCalendarDayType } from '../services/work-calendar.js';
 import { appendScheduleRunLog, queryScheduleRunLogs, removeScheduleRunLogs, retainedNativeScheduleLogs } from '../services/schedule-run-log-store.js';
 import type { ScheduleRunLogEntry, ScheduleRunTargetResult } from '../services/schedule-run-log-store.js';
-import { collectScheduleRunSessions } from '../services/schedule-run-sessions.js';
+import { safeCollectScheduleRunSessions } from '../services/schedule-run-sessions.js';
 import { listSessions } from '../services/session-store.js';
 import type { ScheduledTaskPreconditionOutcome } from '../services/schedule-precondition-gate.js';
 import { scheduleTimeZone, zonedTomorrowAt } from '../utils/timezone.js';
@@ -1215,7 +1215,7 @@ function appendAcceptedRunLogOnce(
       id: context.runId,
       taskId: task.id,
       trigger: context.trigger,
-      sessions: collectScheduleRunSessions(task.id, context.runId, scope, listSessions()),
+      sessions: safeCollectScheduleRunSessions(task.id, context.runId, scope, () => listSessions()),
       outcome,
       precondition: deferred?.precondition ?? 'not_checked',
       startedAt,
@@ -1562,7 +1562,7 @@ export function settleParkedRunOnce(
         id: runId,
         taskId: id,
         trigger: log.trigger ?? 'scheduler',
-        sessions: collectScheduleRunSessions(id, runId, scope, listSessions()),
+        sessions: safeCollectScheduleRunSessions(id, runId, scope, () => listSessions()),
         outcome: 'error',
         precondition: deferred.precondition ?? 'not_checked',
         startedAt: deferred.since,
