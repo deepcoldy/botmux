@@ -614,7 +614,7 @@ function flattenGridChildren(node: ReactNode): ReactNode[] {
   return out;
 }
 
-export function BdTabGrid(props: { children: ReactNode; className?: string; filter?: BotDefaultsFilter; layout?: 'common' | 'oncall' | 'rail' }) {
+export function BdTabGrid(props: { children: ReactNode; className?: string; filter?: BotDefaultsFilter; layout?: 'oncall' | 'rail' }) {
   const tr = useT();
   const ref = useRef<HTMLDivElement | null>(null);
   const layoutRef = useRef<HTMLDivElement | null>(null);
@@ -627,7 +627,7 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
     const grid = ref.current;
     if (!hasQuery || !grid) return;
     const read = () => {
-      const text = new Map([...grid.querySelectorAll<HTMLElement>(':scope > .bd-tile[id], :scope > .bd-mention-group[id], :scope > .bd-common-col > .bd-tile[id]')]
+      const text = new Map([...grid.querySelectorAll<HTMLElement>(':scope > .bd-tile[id], :scope > .bd-mention-group[id]')]
         .map(tile => [tile.id, tileSearchText(tile)]));
       setSearchText(previous => previous?.size === text.size
         && [...text].every(([id, value]) => previous.get(id) === value) ? previous : text);
@@ -641,10 +641,6 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
   let visibleCount = 0;
   const modifiedIds = props.filter?.modifiedIds;
   const filterTile = (child: ReactNode): ReactNode => {
-    if (props.layout === 'common' && isValidElement<{ className?: string; children?: ReactNode }>(child)
-      && child.props.className?.split(' ').includes('bd-common-col')) {
-      return cloneElement(child, {}, Children.map(flattenGridChildren(child.props.children), filterTile));
-    }
     if (!hasQuery && !modifiedIds) return child;
     if (!isValidElement<{ id?: string; hidden?: boolean; 'data-bd-filter-section'?: string }>(child) || !child.props.id) return child;
     const tileId = child.props.id;
@@ -11555,7 +11551,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
   // WeCom assembles its own role outside the daemon's session prompt.
   const injectOptions = roleInjectOptions(tr, !isWecomSource(bot));
 
-  const roleDirty = Boolean(snapshot && role !== snapshot.role);
+  const roleDirty = Boolean(snapshot && (role !== snapshot.role || injectMode !== snapshot.injectMode));
 
   return (
     <BotSettingSection title={<FieldTitle help={tr(copy.roleHelp)}>{tr('botDefaults.sectionRole')}</FieldTitle>}>

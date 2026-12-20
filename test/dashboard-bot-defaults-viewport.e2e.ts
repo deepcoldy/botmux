@@ -596,4 +596,58 @@ describe('Bot configuration viewport', () => {
       expect(errors).toEqual([]);
     } finally { await page.close(); }
   });
+
+  it('clears the section rail click lock on filter collapse/restore within 500ms and reconciles to actual scroll position', async () => {
+    const {page, errors} = await openPage(1600, 760, 'lark', false);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project&tab=common`);
+      await page.locator('#bd-panel-common [data-bd-section-rail]').waitFor({state: 'visible'});
+
+      const roleRailBtn = page.locator('#bd-panel-common [data-rail-target="bd-section-role"]');
+      const agentRailBtn = page.locator('#bd-panel-common [data-rail-target="bd-section-agent"]');
+      await roleRailBtn.click();
+      await expect.poll(() => roleRailBtn.getAttribute('aria-current')).toBe('location');
+
+      // Collapse the rail (<2 items) via filter, scroll back to top, and restore within 500ms.
+      const filterInput = page.locator('#bot-defaults-filter');
+      await filterInput.fill('大脑与模型');
+      await expect.poll(() => page.locator('#bd-panel-common [data-bd-rail-layout]').getAttribute('data-has-rail')).toBe('false');
+      await page.locator('.bd-detail').evaluate(el => { el.scrollTop = 0; });
+      await filterInput.fill('');
+      await expect.poll(() => page.locator('#bd-panel-common [data-bd-rail-layout]').getAttribute('data-has-rail')).toBe('true');
+
+      // Wait past the 500ms click-lock window and verify aria-current reflects the real top scroll position.
+      await page.waitForTimeout(560);
+      await expect.poll(() => agentRailBtn.getAttribute('aria-current')).toBe('location');
+      expect(await roleRailBtn.getAttribute('aria-current')).toBeNull();
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('clears the section rail click lock on keyboard End scroll and updates aria-current to the last section', async () => {
+    const {page, errors} = await openPage(1600, 680, 'lark', false);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project&tab=common`);
+      await page.locator('#bd-panel-common [data-bd-section-rail]').waitFor({state: 'visible'});
+
+      const wdRailBtn = page.locator('#bd-panel-common [data-rail-target="bd-section-working-dir"]');
+      const mentionRailBtn = page.locator('#bd-panel-common [data-rail-target="bd-section-feishu-mention"]');
+      await wdRailBtn.click();
+      await expect.poll(() => wdRailBtn.getAttribute('aria-current')).toBe('location');
+
+      // Press End immediately inside the click-lock window while focused in the scrollable pane.
+      await page.locator('.bd-detail').evaluate(el => {
+        el.setAttribute('tabindex', '-1');
+        (el as HTMLElement).focus({preventScroll: true});
+      });
+      await page.keyboard.press('End');
+
+      await expect.poll(() => page.locator('.bd-detail').evaluate(
+        el => el.scrollTop + el.clientHeight >= el.scrollHeight - 4,
+      )).toBe(true);
+      await expect.poll(() => mentionRailBtn.getAttribute('aria-current')).toBe('location');
+      expect(await wdRailBtn.getAttribute('aria-current')).toBeNull();
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
 });

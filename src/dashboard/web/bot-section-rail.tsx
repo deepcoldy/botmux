@@ -8,6 +8,7 @@ export interface SectionRailItem {
 }
 
 const HEADING_SKIP_SELECTOR = '.bd-info-tip, .info-tip, .bd-disclosure-count, button, [aria-hidden="true"]';
+const SCROLL_KEYS = new Set(['End', 'Home', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', ' ']);
 
 /** Extract clean plain text from a section heading, stripping help icons/buttons/counts. */
 export function extractSectionRailTitle(heading: HTMLElement | null | undefined): string {
@@ -182,6 +183,17 @@ export function useSectionRail(
   const itemsRef = useRef<readonly SectionRailItem[]>(items);
   itemsRef.current = items;
   const clickLockRef = useRef<{ id: string; until: number } | null>(null);
+  const lockTimerRef = useRef<number | null>(null);
+
+  const clearClickLock = useCallback(() => {
+    clickLockRef.current = null;
+    if (lockTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(lockTimerRef.current);
+      lockTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearClickLock, [clearClickLock]);
 
   const syncChromeVar = useCallback((grid: HTMLElement) => {
     const layout = layoutRef.current;
@@ -231,7 +243,9 @@ export function useSectionRail(
   }, [enabled, gridRef, syncChromeVar]);
 
   useLayoutEffect(() => {
+    clearClickLock();
     if (!enabled) {
+      itemsRef.current = [];
       setItems(prev => (prev.length === 0 ? prev : []));
       setActiveId(prev => (prev === null ? prev : null));
       return;
@@ -242,6 +256,10 @@ export function useSectionRail(
     const sync = () => {
       syncChromeVar(grid);
       const next = collectSectionRailItems(grid);
+      itemsRef.current = next;
+      if (next.length < 2 || (clickLockRef.current && !next.some(item => item.id === clickLockRef.current!.id))) {
+        clearClickLock();
+      }
       setItems(prev => (sameRailItems(prev, next) ? prev : next));
       setActiveId(prev => {
         if (next.length === 0) return null;
@@ -282,10 +300,13 @@ export function useSectionRail(
       observer.disconnect();
       panelObserver?.disconnect();
     };
-  }, [enabled, gridRef, depsKey, syncChromeVar, computeActiveFromScroll]);
+  }, [enabled, gridRef, depsKey, syncChromeVar, computeActiveFromScroll, clearClickLock]);
 
   useEffect(() => {
-    if (!enabled || items.length < 2 || typeof window === 'undefined') return;
+    if (!enabled || items.length < 2 || typeof window === 'undefined') {
+      clearClickLock();
+      return;
+    }
     const grid = gridRef.current;
     if (!grid) return;
 
@@ -303,15 +324,31 @@ export function useSectionRail(
       syncChromeVar(grid);
       computeActiveFromScroll();
     };
-    const clearClickLock = () => {
-      clickLockRef.current = null;
+    const onUserScrollIntent = () => {
+      if (clickLockRef.current) clearClickLock();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (!clickLockRef.current) return;
+      if (event.target instanceof Element && event.target.closest('[data-bd-section-rail]')) return;
+      clearClickLock();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!clickLockRef.current || !SCROLL_KEYS.has(event.key)) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (target && (target.isContentEditable || target.matches('input, textarea, select'))) return;
+      if (event.key === ' ' && target?.matches('button, a, [role="button"]')) return;
+      clearClickLock();
     };
 
     scroller?.addEventListener('scroll', onScroll, { passive: true });
-    scroller?.addEventListener('wheel', clearClickLock, { passive: true });
-    scroller?.addEventListener('touchmove', clearClickLock, { passive: true });
+    scroller?.addEventListener('wheel', onUserScrollIntent, { passive: true });
+    scroller?.addEventListener('touchmove', onUserScrollIntent, { passive: true });
+    scroller?.addEventListener('pointerdown', onPointerDown, { passive: true });
     window.addEventListener('scroll', onScroll, { passive: true });
-    window.addEventListener('wheel', clearClickLock, { passive: true });
+    window.addEventListener('wheel', onUserScrollIntent, { passive: true });
+    window.addEventListener('touchmove', onUserScrollIntent, { passive: true });
+    window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    window.addEventListener('keydown', onKeyDown, { passive: true });
     window.addEventListener('resize', onResize, { passive: true });
 
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
@@ -324,14 +361,18 @@ export function useSectionRail(
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       scroller?.removeEventListener('scroll', onScroll);
-      scroller?.removeEventListener('wheel', clearClickLock);
-      scroller?.removeEventListener('touchmove', clearClickLock);
+      scroller?.removeEventListener('wheel', onUserScrollIntent);
+      scroller?.removeEventListener('touchmove', onUserScrollIntent);
+      scroller?.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('scroll', onScroll);
-      window.removeEventListener('wheel', clearClickLock);
+      window.removeEventListener('wheel', onUserScrollIntent);
+      window.removeEventListener('touchmove', onUserScrollIntent);
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onResize);
       ro?.disconnect();
     };
-  }, [enabled, items, gridRef, computeActiveFromScroll, syncChromeVar]);
+  }, [enabled, items, gridRef, computeActiveFromScroll, syncChromeVar, clearClickLock]);
 
   const selectItem = useCallback((item: SectionRailItem) => {
     setActiveId(item.id);
@@ -341,7 +382,14 @@ export function useSectionRail(
     const stickyOffset = chromeHeight + 18;
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     const behavior: ScrollBehavior = reduced ? 'instant' : 'smooth';
-    clickLockRef.current = { id: item.id, until: performance.now() + (reduced ? 500 : 900) };
+    const lockMs = reduced ? 500 : 900;
+    clearClickLock();
+    clickLockRef.current = { id: item.id, until: performance.now() + lockMs };
+    lockTimerRef.current = window.setTimeout(() => {
+      lockTimerRef.current = null;
+      clickLockRef.current = null;
+      computeActiveFromScroll();
+    }, lockMs);
 
     const scroller = grid?.closest<HTMLElement>('.bd-detail') ?? null;
     if (isScrollableElement(scroller)) {
@@ -353,7 +401,7 @@ export function useSectionRail(
       item.target.style.scrollMarginTop = `${stickyOffset}px`;
       item.target.scrollIntoView({ behavior, block: 'start' });
     }
-  }, [gridRef, syncChromeVar]);
+  }, [gridRef, syncChromeVar, clearClickLock, computeActiveFromScroll]);
 
   return { items, activeId, selectItem };
 }

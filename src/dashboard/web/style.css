@@ -39922,9 +39922,8 @@ dialog.workspace-agents-dialog.is-fullscreen {
 main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) {
   grid-template-rows: minmax(0,1fr); gap: 0;
 }
-/* 宽度与普通 Bot 配置完全一致：.bd-layout 沿用全站 max-width:1680px 与全宽网格，
-   不再单独收到 1140px 居中——否则从配置页切入 Oncall 时整块突然内缩、跳变突兀。 */
-.bd-profile:has(#bd-panel-oncall:not([hidden])) > .bd-tab-panels { margin: 0; }
+/* 宽度与普通 Bot 配置完全一致：沿用 --p-measure (1280px) 居中版心，只清纵向外边距。 */
+.bd-profile:has(#bd-panel-oncall:not([hidden])) > .bd-tab-panels { margin-block: 0; }
 .oc-board { gap: 20px; padding-bottom: 8px; }
 .oc-board .oc-top { display: grid; gap: 19px; min-width: 0; }
 .oc-board .oc-crumb { display: flex; align-items: center; gap: 12px; min-width: 0; color: var(--muted); }
@@ -41409,7 +41408,7 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
   min-width: 0;
 }
 
-/* All settings views share the same content edges. Oncall owns its full-width workbench. */
+/* All settings views share the same 1280px centered measure, including Oncall & Traces. */
 .page.bot-defaults-page :is(.page-heading, .bd-directory, .bd-profile-overview, .bd-profile-chrome, .bd-body, .bd-startup-blocked, .bd-agent-linked) {
   box-sizing: border-box;
   width: 100%;
@@ -41425,11 +41424,7 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
 .page.bot-defaults-page:not(:has(.bd-directory)) .bd-dir-head { padding-block-start: 20px; }
 .page.bot-defaults-page:not(:has(.bd-directory)) .bd-dir-body { padding: 0 var(--p-gutter) 40px; }
 .page.bot-defaults-page .bd-body { padding-block: 0 40px; }
-.page.bot-defaults-page .bd-body:has(#bd-panel-oncall:not([hidden])) {
-  max-width: none;
-  padding: 0;
-}
-.page.bot-defaults-page #bd-panel-oncall { width: 100%; max-width: none; }
+.page.bot-defaults-page #bd-panel-oncall { width: 100%; min-width: 0; }
 
 .page.bot-defaults-page .page-heading {
   margin-block: 0 6px;
@@ -43111,9 +43106,6 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
   padding: 0;
   overflow: hidden;
 }
-.page.bot-defaults-page #bd-panel-common :is(.bd-common-col, .bd-common-col-left, .bd-common-col-right) { min-width: 0; }
-.page.bot-defaults-page #bd-panel-common :is(.bd-common-col, .bd-common-col-left, .bd-common-col-right) > .bd-group-card { margin-bottom: 20px; }
-.page.bot-defaults-page #bd-panel-common .bd-common-col > .bd-tile + .bd-tile { margin-top: 20px; }
 .page.bot-defaults-page #bd-panel-common .bd-group-card > :is(.bd-row, .bd-mention-agent-setting, .model-pin-summary, .bd-codex-runtime, .bd-section-note, .bd-subsection):not([hidden]),
 .page.bot-defaults-page #bd-panel-common .bd-group-card .bd-agent-lock-body > :is(.bd-row, .bd-mention-agent-setting, .model-pin-summary, .bd-codex-runtime, .bd-section-note, .bd-subsection):not([hidden]) {
   margin: 0;
@@ -43442,5 +43434,382 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
   }
   .page.bot-defaults-page .bd-section-rail {
     display: none;
+  }
+}
+
+/* Oncall & Execution Traces workbench: align visual language with Bot Defaults */
+.page.bot-defaults-page .oc-board {
+  gap: 20px;
+  padding-bottom: 0;
+  color: var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .oc-top {
+  padding-top: 20px;
+  background: var(--p-chrome-glass);
+  backdrop-filter: blur(16px) saturate(160%);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+  box-shadow: none;
+}
+.page.bot-defaults-page .oc-board[data-standalone-traces="true"] .oc-top {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--p-line);
+}
+.page.bot-defaults-page .oc-board .oc-crumb {
+  gap: 8px;
+  color: var(--p-ink-3);
+}
+.page.bot-defaults-page .oc-board .oc-crumb > button.oc-link:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--p-control-border);
+  border-radius: 8px;
+  background: var(--p-control-bg);
+  box-shadow: var(--p-control-shadow);
+  color: var(--p-ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.page.bot-defaults-page .oc-board .oc-crumb > button.oc-link:first-child:hover {
+  background: var(--p-control-hover);
+  border-color: var(--p-control-border-hover);
+  color: var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .oc-crumb .oncall-bot-menu > .sect-sort-trigger {
+  height: 30px;
+  min-height: 30px;
+  padding-block: 0;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.page.bot-defaults-page .oc-board .oc-head h2 {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--p-ink);
+  gap: 10px;
+}
+.page.bot-defaults-page .oc-board .oc-head h2::before {
+  color: var(--p-ink-3);
+}
+.page.bot-defaults-page .oc-board .oc-top nav {
+  gap: 22px;
+  border-bottom: 1px solid var(--p-line);
+}
+.page.bot-defaults-page .oc-board .oc-top nav button {
+  padding: 8px 0 10px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--p-ink-2);
+  transition: color 0.14s ease;
+}
+.page.bot-defaults-page .oc-board .oc-top nav button:hover {
+  color: var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .oc-top nav button[aria-current] {
+  color: var(--p-ink);
+  font-weight: 600;
+  box-shadow: inset 0 -2px var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .oc-top .oc-find {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  color: var(--p-ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.page.bot-defaults-page .oc-board .oc-top .oc-find:hover {
+  background: var(--p-hover);
+  color: var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .btn-sm {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--p-control-border);
+  border-radius: 8px;
+  background: var(--p-control-bg);
+  box-shadow: var(--p-control-shadow);
+  color: var(--p-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.page.bot-defaults-page .oc-board .btn-sm:enabled:hover {
+  background: var(--p-control-hover);
+  border-color: var(--p-control-border-hover);
+}
+.page.bot-defaults-page .oc-board .btn-sm.btn-primary {
+  border-color: transparent;
+  background: var(--p-accent);
+  color: #fff;
+  box-shadow: var(--p-primary-shadow);
+}
+.page.bot-defaults-page .oc-board .btn-sm.btn-primary:enabled:hover {
+  background: var(--p-accent-hover);
+  border-color: transparent;
+  color: #fff;
+}
+.page.bot-defaults-page .oc-board .btn-sm.btn-primary:disabled {
+  background: var(--p-clean-btn-bg);
+  border-color: var(--p-clean-btn-border);
+  color: var(--p-clean-btn-ink);
+  box-shadow: var(--p-primary-disabled-shadow);
+  opacity: 0.78;
+}
+.page.bot-defaults-page .oc-board .oc-card {
+  border: 0;
+  border-radius: 12px;
+  background: var(--p-surface);
+  box-shadow: var(--p-shadow-card);
+  padding: 0 22px;
+}
+.page.bot-defaults-page .oc-board .oc-card > header {
+  padding-block: 16px;
+  border-bottom: 1px solid var(--p-line);
+}
+.page.bot-defaults-page .oc-board .oc-card h3 {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .oc-card.oc-metrics {
+  padding: 16px 0;
+}
+.page.bot-defaults-page .oc-board .oc-metrics button {
+  padding: 6px 22px;
+  gap: 8px;
+}
+.page.bot-defaults-page .oc-board .oc-metrics button + button {
+  border-inline-start-color: var(--p-line);
+}
+.page.bot-defaults-page .oc-board .oc-metrics button > span {
+  color: var(--p-ink-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.page.bot-defaults-page .oc-board .oc-metrics strong {
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .oc-card.oc-welcome {
+  padding: 26px 28px;
+  background: linear-gradient(108deg, var(--p-surface) 48%, color-mix(in srgb, var(--p-accent) 7%, var(--p-surface)));
+}
+.page.bot-defaults-page .oc-board .oc-card.oc-traces[data-reading] {
+  padding: 0;
+}
+.page.bot-defaults-page .oc-board .oc-split {
+  gap: 20px;
+}
+.page.bot-defaults-page .oc-board :is(.oc-rule, .oc-row) + button,
+.page.bot-defaults-page .oc-board .oc-session + .oc-session {
+  border-top-color: var(--p-line);
+}
+.page.bot-defaults-page .oc-board .oc-trace-head {
+  padding-block: 14px;
+  gap: 14px;
+}
+.page.bot-defaults-page .oc-board .oc-trace-tabs {
+  gap: 3px;
+  padding: 3px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--p-seg-track);
+  box-shadow: var(--p-seg-track-shadow);
+}
+.page.bot-defaults-page .oc-board .oc-trace-tab {
+  min-height: 28px;
+  padding: 4px 12px;
+  border-radius: 7px;
+  color: var(--p-ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.page.bot-defaults-page .oc-board .oc-trace-tab:hover {
+  color: var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .oc-trace-tab[aria-selected="true"] {
+  background: var(--p-seg-active-bg);
+  color: var(--p-ink);
+  font-weight: 600;
+  box-shadow: var(--p-seg-active-shadow);
+}
+.page.bot-defaults-page .oc-board .oc-trace-summary-bar {
+  margin-top: 16px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--p-line);
+  background: var(--p-inset);
+  color: var(--p-ink-2);
+  font-size: 12.5px;
+}
+.page.bot-defaults-page .oc-board .oc-trace-summary-bar[data-on] {
+  background: color-mix(in srgb, var(--p-green) 7%, var(--p-surface));
+  border-color: color-mix(in srgb, var(--p-green) 24%, var(--p-line));
+}
+.page.bot-defaults-page .oc-board .oc-trace-toolbar {
+  padding: 14px 0;
+  border-bottom-color: var(--p-line);
+}
+.page.bot-defaults-page .oc-board .oc-trace-search {
+  height: 32px;
+  min-height: 32px;
+  font-size: 12.5px;
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings {
+  gap: 16px;
+  padding: 20px 0 24px;
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings-group {
+  gap: 14px;
+  padding: 18px 20px;
+  border: 1px solid var(--p-line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--p-inset) 50%, var(--p-surface));
+}
+:root[data-theme="dark"] .page.bot-defaults-page .oc-board .oc-trace-settings-group {
+  background: color-mix(in srgb, var(--p-field) 42%, var(--p-surface));
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings-advanced {
+  background: color-mix(in srgb, var(--p-inset) 62%, var(--p-surface));
+}
+:root[data-theme="dark"] .page.bot-defaults-page .oc-board .oc-trace-settings-advanced {
+  background: color-mix(in srgb, var(--p-field) 56%, var(--p-surface));
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings-group-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--p-ink-3);
+  letter-spacing: 0.015em;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--p-line);
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings-group > label.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  width: 100%;
+  margin: 0;
+  padding: 2px 0;
+  cursor: pointer;
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings-group > label.toggle-row > .toggle-tx {
+  order: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings-group > label.toggle-row > .toggle-tx strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings-group > label.toggle-row > .toggle-tx small {
+  margin-top: 3px;
+  color: var(--p-ink-2);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings-group > label.toggle-row > .switch {
+  order: 2;
+  flex: none;
+  margin-inline-start: auto;
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings-group > :is(.oc-path, .oc-storage) {
+  padding-top: 14px;
+  border-top: 1px solid var(--p-line);
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings-group > :not(.oc-trace-settings-group-title) + label.toggle-row {
+  padding-top: 14px;
+  border-top: 1px solid var(--p-line);
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings .oc-path label > span {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings .oc-path :is(input, .btn-sm) {
+  height: 32px;
+  min-height: 32px;
+  border-radius: 8px;
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings .oc-storage {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings .oc-storage > span:first-child {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings .oc-storage .bd-field-menu {
+  order: 3;
+  margin-inline-start: auto;
+  min-width: min(220px, 100%);
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings .oc-storage > small {
+  order: 2;
+  margin: 0;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--p-field);
+  color: var(--p-ink-2);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings-group > small {
+  margin: -6px 0 0;
+  color: var(--p-ink-3);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.page.bot-defaults-page .oc-board .oc-trace-settings .oc-followup input {
+  height: 32px;
+  min-height: 32px;
+}
+.page.bot-defaults-page .oc-board .oc-page-btn {
+  border-color: var(--p-control-border);
+  border-radius: 8px;
+  background: var(--p-control-bg);
+  color: var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .oc-page-btn:enabled:hover {
+  background: var(--p-control-hover);
+  border-color: var(--p-control-border-hover);
+  color: var(--p-ink);
+}
+.page.bot-defaults-page .oc-board .oc-page-btn[aria-current="page"],
+.page.bot-defaults-page .oc-board .oc-page-btn[aria-current="page"]:hover {
+  background: var(--p-accent);
+  border-color: transparent;
+  color: #fff;
+}
+@container oncall (max-width: 760px) {
+  .page.bot-defaults-page .oc-board .oc-top {
+    padding-top: 14px;
+  }
+  .page.bot-defaults-page .oc-board .oc-card:not(.oc-metrics, .oc-welcome, .oc-traces[data-reading]) {
+    padding-inline: 16px;
+  }
+  .page.bot-defaults-page .oc-board .oc-trace-settings-group {
+    padding: 14px 16px;
+  }
+  .page.bot-defaults-page .oc-board .oc-trace-settings .oc-storage .bd-field-menu {
+    min-width: 0;
   }
 }
