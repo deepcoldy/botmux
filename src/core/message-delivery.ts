@@ -297,18 +297,19 @@ export function noteDeliveryAdmissionAttempt(
 }
 
 /** Whether a physical-write observation belongs to the attempt currently tracked
- *  for this turn. Turns the display cache does not track report true so the
- *  pre-existing type-ahead sidecar/waiting path is untouched; once a card row
- *  aged out of the five-row window, the independent attempt high-water still
- *  fences stale older-attempt events. */
+ *  for this turn. The authoritative admission high-water takes precedence over a
+ *  display row: with the card off, a newer attempt advances the high-water while
+ *  the stale (still in-window) display row keeps the old attempt. When no
+ *  high-water exists, fall back to the row; a turn never tracked reports true so
+ *  the pre-existing type-ahead sidecar/waiting path is untouched. */
 export function deliveryAttemptCurrent(ds: DaemonSession, turnId: string, dispatchAttempt: number | undefined): boolean {
   const view = current(ds);
   if (!view) return true;
+  const highWater = view.turnAttempts.get(turnId);
+  if (highWater !== undefined) return highWater === dispatchAttempt;
   const row = locate(view, turnId)?.row;
   if (row) return row.dispatchAttempt === dispatchAttempt;
-  const highWater = view.turnAttempts.get(turnId);
-  if (highWater === undefined) return true;
-  return highWater === dispatchAttempt;
+  return true;
 }
 
 export function deliveryRows(ds: DaemonSession): DeliveryCardRow[] | undefined {

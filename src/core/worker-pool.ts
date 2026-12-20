@@ -27476,6 +27476,16 @@ export function promoteQueuedActivationTail(
     return false;
   }
 
+  // The tail promotion is an authoritative admission boundary (it re-sends the
+  // frozen input to a live worker, or persists it for the init/fork send when
+  // opts.send === false). Record its attempt on the same unconditional
+  // high-water lifecycle as sendWorkerInput so the sidecar fence accepts the
+  // promoted turn's queued/delivered events even when the card is off or the
+  // display row is stale/aged out.
+  if (head.turnId && messageDeliveryCliSupported(sessionCliId(ds, getBot(ds.larkAppId).config))) {
+    noteDeliveryAdmissionAttempt(ds, head.turnId, head.dispatchAttempt);
+  }
+
   // A picker follower owns a receipt only when this exact queued turn starts.
   if (head.explicitMention !== undefined) recordTurnExplicitMention(ds, head.turnId, head.explicitMention);
 

@@ -13,8 +13,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  admitQueuedActivationTail,
   initWorkerPool,
   noteTurnDispatchAttempt,
+  promoteQueuedActivationTail,
   sendWorkerInput,
   streamingCardDisabled,
   __testOnly_setupWorkerHandlers,
@@ -532,6 +534,48 @@ describe('authoritative type-ahead queue retirement', () => {
     expect(ds.typeAheadDeliveryByTurnId?.get(turnId)).toEqual({ channel: 'adapter-write' });
   });
 
+  it('prefers the newer admission high-water over an in-window stale display row', async () => {
+    // P2 follow-up: the attempt-1 display row is still inside the five-row window
+    // (not aged out), but /card off makes the attempt-2 admission skip
+    // beginDelivery and leave that row at attempt 1. The admission high-water
+    // (2) must win over the stale row when fencing the attempt-2 event.
+    const cardOffApp = 'app_cardoff_inwindow';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: cardOffApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+      disableStreamingCard: true,
+    }]))[0]!);
+
+    const turnId = 'om_inwindow_new_attempt';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = cardOffApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+
+    // Attempt 1 row stays visible (no fillers -> still in the five-row window).
+    beginDelivery(ds, { type: 'message', turnId, content: 'one', dispatchAttempt: 1 }, 'plain:oc_chat');
+    expect(deliveryRows(ds)?.[0]?.state).toBe('pending');
+
+    // Card-off real admission of attempt 2: beginDelivery skipped, but the
+    // unconditional admission note advances the high-water to 2.
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+
+    // The stale in-window row still reads attempt 1; the fence must have used 2.
+    worker.emit('message', {
+      type: 'type_ahead_delivered', turnId, writeId: 'w2',
+      delivery: { channel: 'adapter-write' }, dispatchAttempt: 2,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadDeliveryByTurnId?.get(turnId)).toEqual({ channel: 'adapter-write' });
+  });
+
   it('keeps a newer attempt sidecar when a stale snapshot arrives after its card row aged out', async () => {
     // The attempt high-water must be independent of the five-row display window:
     // a late old-attempt snapshot must not reconcile away the newer attempt's
@@ -560,5 +604,45 @@ describe('authoritative type-ahead queue retirement', () => {
     expect(ds.typeAheadDeliveryByTurnId?.has(turnId)).toBe(true);
     expect(ds.typeAheadWriteIdByTurnId?.has(turnId)).toBe(true);
     expect(liveTypeAheadTurnIds(ds) ?? []).toContain(turnId);
+  });
+
+  it('records the attempt when promoting a queued activation tail (send:false init/fork boundary)', async () => {
+    // P2 follow-up: admitQueuedActivationTail stages a frozen entry without the
+    // sendWorkerInput admission note; promotion is the real delivery boundary for
+    // both live send and opts.send:false (persisted for init/fork). The promoted
+    // attempt must advance the high-water so its queued event is accepted even
+    // when the prior display row aged out.
+    const codexApp = 'app_codex_tail_promote';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: codexApp, larkAppSecret: 'fixture', cliId: 'codex-app', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_tail_promote_attempt';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = codexApp;
+    ds.session.cliId = 'codex-app';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+
+    // Stale attempt-1 high-water whose row aged out of the five-row window.
+    beginDelivery(ds, { type: 'message', turnId, content: 'one', dispatchAttempt: 1 }, 'plain:oc_chat');
+    for (let i = 0; i < 8; i += 1) {
+      beginDelivery(ds, { type: 'message', turnId: `om_tail_filler_${i}`, content: 'f' }, 'plain:oc_chat');
+    }
+
+    // Stage an attempt-2 tail entry directly through the real admission API.
+    const admitted = admitQueuedActivationTail(ds, {
+      turnId,
+      dispatchAttempt: 2,
+      userPrompt: 'two',
+      cliInput: { content: 'two' },
+    });
+    expect(admitted).toBeTruthy();
+
+    // send:false mirrors the activation init/fork persistence boundary.
+    expect(promoteQueuedActivationTail(ds, { send: false })).toBe(true);
+
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
   });
 });
