@@ -18,6 +18,7 @@ import {
   noteTurnDispatchAttempt,
   promoteQueuedActivationTail,
   sendWorkerInput,
+  sendWorkerSessionInput,
   streamingCardDisabled,
   __testOnly_setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
@@ -1393,5 +1394,152 @@ describe('authoritative type-ahead queue retirement', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
 
     expect(deliveryRows(ds)?.length ?? 0).toBe(0);
+  });
+
+  it('does not let an unrecorded stale rejection consume the already-admitted token (card on)', async () => {
+    // Review 16 P2-1: attempt-1 w1 is admitted, then a stale attempt-1 re-entry
+    // is refused by the numeric high-water guard (no token). Its later identity-1
+    // rejection must not remove the original confirmed attempt-1 token; after
+    // attempt-2 is also rolled back, a late attemptless receipt stays fenced and
+    // w1 survives.
+    const staleRejectApp = 'app_stale_reject_confirmed';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: staleRejectApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_stale_reject_confirmed';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = staleRejectApp;
+    ds.session.larkAppId = staleRejectApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'group';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w1', dispatchAttempt: 1 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w1');
+
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'stale-one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 1, reason: 'busy', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 2, reason: 'busy', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'stale-attemptless' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w1');
+  });
+
+  it('protects a confirmed token from a stale identity rejection on the card-off path', async () => {
+    // Card-off has no display row / row fallback, so the confirmed-token rule is
+    // the sole defense against the P2-1 ambiguity.
+    const staleRejectOffApp = 'app_stale_reject_confirmed_off';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: staleRejectOffApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+      disableStreamingCard: true,
+    }]))[0]!);
+
+    const turnId = 'om_stale_reject_confirmed_off';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = staleRejectOffApp;
+    ds.session.larkAppId = staleRejectOffApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'group';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+    expect(streamingCardDisabled(ds, turnId)).toBe(true);
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w1', dispatchAttempt: 1 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'stale-one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 1, reason: 'busy', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 2, reason: 'busy', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'stale-attemptless' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w1');
+  });
+
+  it('retains the numeric fence through an attemptless flood that fills the token window', async () => {
+    // Review 16 P2-2: sixteen attemptless sends must not evict numeric-2 from
+    // the high-water retention, otherwise a stale numeric-1 note downgrades the
+    // fence and the latest attemptless receipt is rejected.
+    const floodApp = 'app_attemptless_flood';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: floodApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_attemptless_flood';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = floodApp;
+    ds.session.larkAppId = floodApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'group';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerSessionInput(ds, { type: 'message', content: 'two', turnId, dispatchAttempt: 2 })).toBe(true);
+    for (let i = 0; i < 16; i += 1) {
+      expect(sendWorkerSessionInput(ds, { type: 'message', content: `attemptless-${i}`, turnId })).toBe(true);
+    }
+    expect(sendWorkerSessionInput(ds, { type: 'message', content: 'stale-one', turnId, dispatchAttempt: 1 })).toBe(true);
+
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'wAttemptless-latest' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('wAttemptless-latest');
+  });
+
+  it('restores the predecessor ordinal row after rejecting the newer admission', async () => {
+    // Review 16 P2-3: attempt-2's row replaced attempt-1's ordinal-1 row. After
+    // rejecting attempt-2 the ordinal-1 row must be restored so the w1 receipt
+    // has a row to update.
+    const restoreRowApp = 'app_restore_predecessor_row';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: restoreRowApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_restore_predecessor_row';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = restoreRowApp;
+    ds.session.larkAppId = restoreRowApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'group';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(deliveryRows(ds)?.some(row => row.ordinal === 1)).toBe(true);
+    ds.captureIdentity = { workerGeneration: 1, revision: 1, turnId: 'om_root' };
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(deliveryRows(ds)?.some(row => row.ordinal === 2)).toBe(true);
+
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 2, reason: 'busy', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w1', dispatchAttempt: 1 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w1');
+    expect(deliveryRows(ds)?.some(row => row.ordinal === 1)).toBe(true);
   });
 });

@@ -51,14 +51,22 @@ interface DeliveryView {
    *  `'attemptless'` marker records an attemptless redelivery (PrincipalLane /
    *  XPI shared-CWD). Generation scoped and LRU-bounded. */
   turnAttempts: Map<string, AttemptAdmission[]>;
+  /** Per-turn stack of projection rows displaced by a newer send's row. When a
+   *  newer admission is rejected before admission, its row is removed and the
+   *  most recently displaced predecessor row is restored so receipts for the
+   *  still-valid attempt have a row to update. Bounded and generation-scoped. */
+  displacedRows: Map<string, DeliveryRow[]>;
 }
 
 /** One physical admission (a real worker send) for a turn. `seq` is a
  *  daemon-local monotonic token that distinguishes retransmissions sharing the
- *  same {@link AttemptHighWater} identity. */
+ *  same {@link AttemptHighWater} identity. `confirmed` is set once a queued /
+ *  delivered receipt proves the worker admitted that send; a
+ *  `rejectedBeforeAdmission` event can never invalidate a confirmed token. */
 interface AttemptAdmission {
   seq: number;
   identity: AttemptHighWater;
+  confirmed: boolean;
 }
 
 type Message = Extract<DaemonToWorker, { type: 'message' }>;
@@ -75,8 +83,14 @@ const DELIVERY_TURN_TARGET_LIMIT = 256;
 // Attempt high-water bindings are tiny per turn and also bounded.
 const DELIVERY_TURN_ATTEMPT_LIMIT = 512;
 // Per-turn identity stack only needs to roll back a short chain of recent
-// rejections; older identities are already fenced by the retained top.
-const DELIVERY_TURN_ATTEMPT_HISTORY_LIMIT = 16;
+// rejections. This caps the number of ATTEMPTLESS tokens retained: an
+// attemptless redelivery flood must never evict the sparse numeric high-water
+// tokens, which are retained separately (and protected by the hard total cap).
+const DELIVERY_TURN_ATTEMPTLESS_LIMIT = 16;
+// Hard safety cap on total tokens for a pathological numeric-retry loop.
+const DELIVERY_TURN_ATTEMPT_HARD_LIMIT = 128;
+// Displaced predecessor rows retained per turn for rollback restoration.
+const DELIVERY_TURN_DISPLACED_ROW_LIMIT = 8;
 /** Sentinel for a latest attemptless admission (dispatchAttempt undefined). */
 const ATTEMPTLESS_HIGH_WATER = 'attemptless' as const;
 type AttemptHighWater = number | typeof ATTEMPTLESS_HIGH_WATER;
@@ -156,15 +170,69 @@ function rememberTurnAttempt(view: DeliveryView, turnId: string, attempt: number
   // invalidate.
   view.turnAttempts.delete(turnId);
   const seq = ++deliveryAdmissionSeq;
-  history.push({ seq, identity });
-  while (history.length > DELIVERY_TURN_ATTEMPT_HISTORY_LIMIT) history.shift();
+  history.push({ seq, identity, confirmed: false });
+  // Bound attemptless redelivery history by evicting the OLDEST attemptless
+  // tokens only. A flood of attemptless sends must never push the sparse numeric
+  // high-water out of the window (the P2-2 hole), so numeric tokens survive.
+  let attemptlessCount = 0;
+  for (const token of history) if (token.identity === ATTEMPTLESS_HIGH_WATER) attemptlessCount += 1;
+  while (attemptlessCount > DELIVERY_TURN_ATTEMPTLESS_LIMIT) {
+    const idx = history.findIndex(token => token.identity === ATTEMPTLESS_HIGH_WATER);
+    if (idx < 0) break;
+    history.splice(idx, 1);
+    attemptlessCount -= 1;
+  }
+  // Hard cap for a pathological numeric-retry loop: drop the oldest token.
+  while (history.length > DELIVERY_TURN_ATTEMPT_HARD_LIMIT) history.shift();
   view.turnAttempts.set(turnId, history);
   while (view.turnAttempts.size > DELIVERY_TURN_ATTEMPT_LIMIT) {
     const oldestTurn = view.turnAttempts.keys().next().value;
     if (typeof oldestTurn !== 'string') return seq;
     view.turnAttempts.delete(oldestTurn);
+    view.displacedRows.delete(oldestTurn);
   }
   return seq;
+}
+
+/** Mark the oldest pending token of this identity as admitted by a queued /
+ *  delivered receipt. A confirmed token is never removed by a later
+ *  `rejectedBeforeAdmission` event: that rejection can only target a different,
+ *  still-pending physical send sharing the attempt identity. */
+export function confirmDeliveryAdmission(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  attempt: number | undefined,
+): void {
+  if (!turnId?.startsWith('om_')) return;
+  const view = current(ds);
+  if (!view) return;
+  const identity: AttemptHighWater = attempt === undefined ? ATTEMPTLESS_HIGH_WATER : attempt;
+  const history = view.turnAttempts.get(turnId);
+  if (!history) return;
+  // FIFO correspondence: the earliest pending token of this identity is the
+  // send the worker just admitted. Already-confirmed tokens are left untouched.
+  const token = history.find(item => item.identity === identity && !item.confirmed);
+  if (token) token.confirmed = true;
+}
+
+/** Save a row displaced by a newer same-turn row so rollback can restore it. */
+function rememberDisplacedRow(view: DeliveryView, turnId: string, row: DeliveryRow): void {
+  let stack = view.displacedRows.get(turnId);
+  if (!stack) {
+    stack = [];
+    view.displacedRows.set(turnId, stack);
+  }
+  stack.push(row);
+  while (stack.length > DELIVERY_TURN_DISPLACED_ROW_LIMIT) stack.shift();
+  view.displacedRows.delete(turnId);
+  view.displacedRows.set(turnId, stack);
+}
+
+/** Re-insert a restored predecessor row in ordinal order within its lane. */
+function reinsertRowSorted(lane: DeliveryLane, row: DeliveryRow): void {
+  const idx = lane.rows.findIndex(item => item.ordinal > row.ordinal);
+  if (idx < 0) lane.rows.push(row);
+  else lane.rows.splice(idx, 0, row);
 }
 
 export function beginDelivery(ds: DaemonSession, message: Message, target: string, displayText?: string): boolean {
@@ -179,12 +247,17 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
     || message.rerouteEnvelope || message.nativeQuestionAnswer) return false;
   let view = current(ds);
   if (!view) {
-    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map() };
+    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(), displacedRows: new Map() };
     recent.set(ds, view);
   }
   const previous = locate(view, turnId);
   if (previous && previous.row.dispatchAttempt === dispatchAttempt && previous.row.dispatchId === dispatchId) return false;
-  if (previous) previous.lane.rows = previous.lane.rows.filter(row => row !== previous.row);
+  if (previous) {
+    // Preserve the displaced predecessor row so a later pre-admission rollback
+    // of this newer send can restore it (P2-3).
+    rememberDisplacedRow(view, turnId, previous.row);
+    previous.lane.rows = previous.lane.rows.filter(row => row !== previous.row);
+  }
   const lane = view.lanes.get(target) ?? { parent: ds.captureIdentity?.turnId, nextOrdinal: 1, rows: [] };
   const serial = !!message.queueAfterActiveTurn || (isCodexAppCliId(cli) && !message.codexAppSteerable);
   const preview = ds.chatType === 'p2p' && displayText
@@ -340,7 +413,7 @@ export function noteDeliveryAdmissionAttempt(
   if (!view) {
     view = {
       generation, chatId: ds.chatId, sessionId: ds.session.sessionId,
-      lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(),
+      lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(), displacedRows: new Map(),
     };
     recent.set(ds, view);
   }
@@ -359,58 +432,78 @@ export function noteDeliveryAdmissionAttempt(
  *  attempt BEFORE admission (`turn_input_rejected { rejectedBeforeAdmission }`).
  *  The watermark was advanced at physical send, but the worker never admitted the
  *  attempt, so leaving it would fence the prior admitted attempt's valid events.
- *  The rejection names only the attempt identity (not the per-send sequence), so
- *  exactly ONE oldest matching admission token is invalidated (FIFO): a same
- *  attempt retransmission is a distinct token and survives a single rejection,
- *  while repeated rejections walk the chain back. Removing the top restores the
- *  immediately preceding valid identity; removing a deeper token never touches the
- *  newer current identity. Optimistic display rows for the rejected identity are
- *  dropped so the row fence cannot keep blocking the prior attempt. */
+ *
+ *  Correlation rules:
+ *  - With an explicit per-send `seq`, remove exactly that token; an unknown seq is
+ *    a no-op (never guess by identity).
+ *  - With only the attempt identity (current wire), remove the OLDEST PENDING
+ *    token of that identity. A token already confirmed by a queued/delivered
+ *    receipt is protected: a `rejectedBeforeAdmission` cannot refer to a send the
+ *    worker admitted, so a late rejection for an older attempt must not consume
+ *    the original valid token (P2-1). A same-attempt retransmission token keeps
+ *    the identity alive after one rejection.
+ *
+ *  Display rows are targeted by seq when tagged, otherwise by whether the identity
+ *  still has a live token. If the rejected send owned the turn's only row, the
+ *  displaced predecessor row is restored so receipts for the surviving attempt
+ *  still have a row to update (P2-3). */
 export function rollbackDeliveryAdmissionAttempt(
   ds: DaemonSession,
   turnId: string,
   attempt: number | undefined,
+  seq?: number,
 ): void {
   if (!turnId?.startsWith('om_')) return;
   const view = current(ds);
   if (!view) return;
   const identity: AttemptHighWater = attempt === undefined ? ATTEMPTLESS_HIGH_WATER : attempt;
   const history = view.turnAttempts.get(turnId);
-  let removedSeq: number | undefined;
+
+  let removedToken: AttemptAdmission | undefined;
+  let removedIdx = -1;
   if (history && history.length > 0) {
-    // FIFO by daemon-local admission sequence: invalidate the oldest still-recorded
-    // admission of this identity (the first physical send's rejection before its
-    // retransmission). Same-attempt tokens carry distinct seq values.
-    let idx = -1;
-    let oldestSeq = Number.POSITIVE_INFINITY;
-    history.forEach((token, i) => {
-      if (token.identity === identity && token.seq < oldestSeq) {
-        oldestSeq = token.seq;
-        idx = i;
-      }
-    });
-    if (idx >= 0) {
-      removedSeq = history[idx]!.seq;
-      history.splice(idx, 1);
+    if (seq !== undefined) {
+      removedIdx = history.findIndex(token => token.seq === seq);
+      if (removedIdx >= 0) removedToken = history[removedIdx];
+    } else {
+      // FIFO among unconfirmed tokens of this identity. Confirmed tokens already
+      // have a receipt and must survive a later identity-only rejection.
+      removedIdx = history.findIndex(token => token.identity === identity && !token.confirmed);
+      if (removedIdx >= 0) removedToken = history[removedIdx];
     }
-    if (history.length === 0) view.turnAttempts.delete(turnId);
+    if (removedToken && removedIdx >= 0) history.splice(removedIdx, 1);
+    if (history && history.length === 0) view.turnAttempts.delete(turnId);
   }
-  // A same-identity retransmission token may still be live after this rejection.
+  // No attributable pending token: the rejection targets a send we never
+  // recorded (a stale re-entry) or an already-confirmed one. Touch nothing.
+  if (!removedToken) return;
+
   const sameIdentitySurvives = !!history?.some(token => token.identity === identity);
   for (const lane of view.lanes.values()) {
     const kept = lane.rows.filter(row => {
       if (row.turnId !== turnId || row.dispatchAttempt !== attempt) return true;
       // Seq-tagged row: drop only the row owned by the exact rejected send. A
       // surviving same-attempt retransmission row carries a newer seq and stays.
-      if (removedSeq !== undefined && row.admissionSeq !== undefined) {
-        return row.admissionSeq !== removedSeq;
-      }
-      // Untagged row / no token correlation: preserve it while a sibling token of
-      // the same identity survives (retransmission); only remove when the identity
-      // is fully rolled back, matching the legacy identity-based cleanup.
+      if (row.admissionSeq !== undefined) return row.admissionSeq !== removedToken.seq;
+      // Untagged row: keep it while a sibling token of the same identity lives
+      // (retransmission); remove only when the identity is fully rolled back.
       return sameIdentitySurvives;
     });
     if (kept.length !== lane.rows.length) lane.rows = kept;
+  }
+
+  // Restore the displaced predecessor row if this turn now has no projection row
+  // (P2-3). Re-insert it in ordinal order in its original lane.
+  if (!locate(view, turnId)) {
+    const stack = view.displacedRows.get(turnId);
+    const predecessor = stack?.pop();
+    if (predecessor) {
+      const lane = view.lanes.get(predecessor.target)
+        ?? { parent: undefined, nextOrdinal: predecessor.ordinal + 1, rows: [] };
+      if (!view.lanes.has(predecessor.target)) view.lanes.set(predecessor.target, lane);
+      reinsertRowSorted(lane, predecessor);
+      if (stack && stack.length === 0) view.displacedRows.delete(turnId);
+    }
   }
 }
 

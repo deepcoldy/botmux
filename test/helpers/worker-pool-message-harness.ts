@@ -25,6 +25,7 @@ import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigra
 import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
 import {
+  confirmDeliveryAdmission,
   deliveryAttemptCurrent,
   noteDeliveryAdmissionAttempt,
   observeDelivery,
@@ -93,6 +94,7 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // clause, so wire the real implementations like deliveryAttemptCurrent.
   if (!('rollbackDeliveryAdmissionAttempt' in scope)) scope.rollbackDeliveryAdmissionAttempt = rollbackDeliveryAdmissionAttempt;
   if (!('noteDeliveryAdmissionAttempt' in scope)) scope.noteDeliveryAdmissionAttempt = noteDeliveryAdmissionAttempt;
+  if (!('confirmDeliveryAdmission' in scope)) scope.confirmDeliveryAdmission = confirmDeliveryAdmission;
   // A completed turn_terminal clears the usage limit it was holding through
   // setupWorkerHandlers' closure-local clearUsageLimitOnCompletedTerminal
   // (#4501). Sliced clauses run outside that closure and these fixtures carry

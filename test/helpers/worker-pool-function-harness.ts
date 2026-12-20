@@ -3,7 +3,7 @@ import { normalizeReplyFooter } from '../../src/services/reply-footer.js';
 import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
 import { recordInternalWorkerOutputException } from '../../src/services/internal-task-output-policy.js';
 import { InternalParentWaitStore } from '../../src/core/internal-parent-wait.js';
-import { beginDelivery, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from '../../src/core/message-delivery.js';
+import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from '../../src/core/message-delivery.js';
 /** Execute a production closure with explicit host dependencies, matching the
  * worker-function harness while the pool still has no importable host seam. */
 import { randomUUID } from 'node:crypto';
@@ -116,6 +116,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'deliveryAttemptCurrent') return deliveryAttemptCurrent;
   if (key === 'noteDeliveryAdmissionAttempt') return noteDeliveryAdmissionAttempt;
   if (key === 'rollbackDeliveryAdmissionAttempt') return rollbackDeliveryAdmissionAttempt;
+  if (key === 'confirmDeliveryAdmission') return confirmDeliveryAdmission;
   // isWorkerReadyForSuspend (PR #5377) reads the restart coordinator fence;
   // scopes that do not model a restart have none in flight.
   if (key === 'isSessionRestartInFlight') return () => false;
