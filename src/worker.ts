@@ -113,6 +113,7 @@ import {
   LegacyAgentAckPairer,
   applyClaudeTranscriptEventToAuthorityHold,
   isDeferrableAuthorityReleaseReason,
+  isVisibleTurnBoundaryRelease,
   type BackgroundAuthorityTransition,
 } from './core/background-turn-authority.js';
 /**
@@ -386,8 +387,10 @@ import {
   pendingInputMayFlush,
   promoteInteractiveInputPastSchedules,
   promoteInteractiveInputPastQuotaSchedules,
-  heldBotInputAllowsTypeAhead,
+  visibleTurnInputAllowsTypeAhead,
   isHeldBotInput,
+  isQueuedScheduleRun,
+  waitsForVisibleTurnOnly,
   pendingInputAllowsTypeAhead,
   resolveInitialPromptDelivery,
   resolveInitEffectivePrompt,
@@ -16243,6 +16246,13 @@ function applyBackgroundAuthorityTransition(tr: BackgroundAuthorityTransition): 
   }
   writeCliPidMarker();
   if (released) scheduleConsumedQueuedTurnAdvance();
+  // A queued schedule run waited behind this hold without superseding it.
+  // When the hold just runs out with nothing new starting, the visible turn
+  // it leaves behind is that run's boundary. A supersede, interrupt, reset or
+  // foreign notification is not: a new turn is starting, which must not take
+  // the schedule in as type-ahead.
+  if (released && isVisibleTurnBoundaryRelease(tr.reason)
+    && typeof redriveVisibleTurnInputAtBoundary === 'function') redriveVisibleTurnInputAtBoundary();
   if (!released
     && tr.reason !== 'superseded_by_message'
     && tr.reason !== 'superseded_by_raw_input'
@@ -17052,9 +17062,9 @@ function refreshBackgroundWait(): void {
   const prevBackgroundWaitTasks = backgroundWaitTasks;
   backgroundWaitTasks = next;
   // The transcript / footer just showed the main turn ended with background
-  // work running: the boundary a held bot input waits for.
-  if (next > 0 && prevBackgroundWaitTasks === 0 && typeof redriveHeldBotInputAtTurnBoundary === 'function') {
-    redriveHeldBotInputAtTurnBoundary();
+  // work running: the boundary a held bot input or queued schedule waits for.
+  if (next > 0 && prevBackgroundWaitTasks === 0 && typeof redriveVisibleTurnInputAtBoundary === 'function') {
+    redriveVisibleTurnInputAtBoundary();
   }
   const nextHold = next > 0 ? false : computeBackgroundCotHold();
   // Flush any buffered anchor CoT BEFORE clearing `backgroundCotHold`, so the
@@ -17314,6 +17324,10 @@ let scheduledAdmissionRetry: {
   attempt: number;
   timer?: ReturnType<typeof setTimeout>;
 } | undefined;
+/** The retry backoff belongs to the item, not to one retry entry: an
+ *  admission that allows at selection cancels the entry, and a later gate
+ *  that keeps holding the item must not restart the 1s cadence each time. */
+const scheduledAdmissionRetryAttempts = new WeakMap<PendingCliInput, { backend: SessionBackend; generation: number; attempt: number }>();
 
 function cancelScheduledAdmissionRetry(item?: PendingCliInput): void {
   if (!scheduledAdmissionRetry || (item && scheduledAdmissionRetry.item !== item)) return;
@@ -17325,14 +17339,15 @@ function scheduleScheduledAdmissionRetry(item: PendingCliInput): void {
   const targetBackend = backend;
   if (!targetBackend) return;
   const generation = cliSpawnGeneration;
-  const prior = scheduledAdmissionRetry;
-  const attempt = prior?.item === item && prior.backend === targetBackend && prior.generation === generation
+  const prior = scheduledAdmissionRetryAttempts.get(item);
+  const attempt = prior && prior.backend === targetBackend && prior.generation === generation
     ? prior.attempt : 0;
   cancelScheduledAdmissionRetry();
   const entry: NonNullable<typeof scheduledAdmissionRetry> = {
     item, backend: targetBackend, generation, attempt: attempt + 1,
   };
   scheduledAdmissionRetry = entry;
+  scheduledAdmissionRetryAttempts.set(item, { backend: targetBackend, generation, attempt: attempt + 1 });
   // Retain is fail-closed, not fail-silent. Back off a transient authority/IPC
   // outage without letting every ready edge create an unbounded retry loop.
   const delayMs = Math.min(30_000, 1_000 * 2 ** Math.min(attempt, 5));
@@ -32674,7 +32689,7 @@ function beginCliWriteCycle(opts: { preserveTraexRetiredOwnerCompletion?: boolea
   });
   // Input is about to reach the CLI: the main agent's turn starts here, before
   // its transcript record lands (a turn terminal record ends it again).
-  backgroundTaskTracker.noteMainTurn(true);
+  backgroundTaskTracker.noteMainTurn(true, { workerWrite: true });
   backgroundWaitTasks = 0;
   backgroundCotHold = false;
 }
@@ -43071,13 +43086,15 @@ function promotePendingHumanInterruption(): boolean {
     && !(typeof argvFirstTurnTypeAheadBooted === 'function' && argvFirstTurnTypeAheadBooted(effectiveSupportsTypeAhead));
   const pendingHead = pendingMessages[0];
   // A serial schedule at queue head is blocked either by an active turn
-  // authority OR by a non-ready CLI (e.g., OSC 7501 working held by a
-  // background shell or a local/wake turn after authority was released).
+  // authority OR by a non-ready CLI (e.g., a local/wake turn running after
+  // authority was released, with no closed-visible-turn evidence).
   // When the CLI is idle and no authority blocks the schedule, preserve FIFO.
-  // A held bot input at a closed visible turn is admissible, not blocked: it
-  // goes first, in arrival order, and a human behind it follows normally.
+  // A held bot input or a queued schedule run at a closed visible turn
+  // (only background work keeps OSC 7501 at `working`) is admissible, not
+  // blocked: it goes first, in arrival order, and a human behind it follows
+  // normally.
   const scheduleHeadBlocked = !!pendingHead
-    && !heldBotHeadAdmissible(pendingHead, effectiveSupportsTypeAhead)
+    && !visibleTurnHeadAdmissible(pendingHead, effectiveSupportsTypeAhead)
     && (activeTurnBlocks(pendingHead) || (!isPromptReady && !startupBooting));
   if (effectiveSupportsTypeAhead && !programStatusBlockedHoldsTypeAhead()
     && !isRemoteBackendType(effectiveBackendType)
@@ -43089,7 +43106,7 @@ function promotePendingHumanInterruption(): boolean {
     // so a bot's @steer moved to the head there would only overtake the held bots.
     const promotionTarget = activeTurnAuthority.snapshot();
     const steeredBotsMayJoin = !codexRpcEngine
-      && (!!promotionTarget || isPromptReady || heldBotVisibleTurnClosed());
+      && (!!promotionTarget || isPromptReady || visibleTurnClosed());
     return promoteInteractiveInputPastSchedules(pendingMessages, input =>
       !activeTurnAuthority.blocks(turnAuthorityIdentity(input)),
     input => !activeTurnBlocks(input), steeredBotsMayJoin,
@@ -43116,34 +43133,39 @@ function promotePendingHumanInterruption(): boolean {
  *  running.
  *  Claude Code keeps OSC 7501 at `working` through a background Bash / Agent /
  *  Monitor, so no prompt-ready edge comes until all of it ends — a held bot
- *  input must not wait for that (heldBotInputAllowsTypeAhead). Callers still
+ *  input or a queued schedule run must not wait for that
+ *  (visibleTurnInputAllowsTypeAhead). Callers still
  *  apply the authority gate (activeTurnBlocks); outside an idle hold a turn
  *  that holds authority is still running (the Antigravity footer counts
  *  background work during a turn too), so it is not a boundary — and the
  *  queued-message idle probe in sendToPty stays armed. Without such evidence
  *  (e.g. a reattached mid-turn CLI with no restored authority) it keeps
  *  waiting for prompt-ready. */
-function heldBotVisibleTurnClosed(): boolean {
+function visibleTurnClosed(): boolean {
   if (typeof backgroundAuthorityHold !== 'undefined' && typeof backgroundAuthorityHold.phase === 'function' && backgroundAuthorityHold.phase() === 'HELD_WAITING_BG') return true;
   if (activeTurnAuthority.snapshot()) return false;
   return (typeof backgroundWaitTasks === 'number' && backgroundWaitTasks > 0)
     || (typeof backgroundTaskTracker !== 'undefined' && backgroundTaskTracker.backgroundWait() > 0);
 }
 
-/** flushPending would write this held bot head now: the visible turn closed,
- *  the ordinary type-ahead gates pass, and either no turn authority blocks it
- *  or the only authority is a HELD_WAITING_BG background hold it may supersede
- *  (the cross-principal gate still applies when isolation is on). */
-function heldBotHeadAdmissible(item: PendingCliInput, adapterSupportsTypeAhead: boolean): boolean {
-  if (!isHeldBotInput(item) || !heldBotInputAllowsTypeAhead(
+/** flushPending would write this held bot / queued schedule head now: the
+ *  visible turn closed, the ordinary type-ahead gates pass, and either no turn
+ *  authority blocks it or the only authority is a HELD_WAITING_BG background
+ *  hold it may supersede (the cross-principal gate still applies when
+ *  isolation is on; a schedule supersedes only after its host admission). */
+function visibleTurnHeadAdmissible(item: PendingCliInput, adapterSupportsTypeAhead: boolean): boolean {
+  if (!visibleTurnInputAllowsTypeAhead(
     adapterSupportsTypeAhead,
     durableTurnInFlight,
     item,
     directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-    heldBotVisibleTurnClosed(),
+    visibleTurnClosed(),
   )) return false;
   if (!activeTurnBlocks(item)) return true;
-  return typeof backgroundAuthorityHold !== 'undefined'
+  // A schedule supersedes an idle hold only once its host admission allows
+  // the write, which may not happen; until then the hold blocks it, and a
+  // human behind it goes first, as at a ready prompt.
+  return isHeldBotInput(item) && typeof backgroundAuthorityHold !== 'undefined'
     && backgroundAuthorityHold.phase() === 'HELD_WAITING_BG'
     && typeof supersedeBackgroundAuthorityHold === 'function'
     && (!crossPrincipalIsolationOn() || !activeTurnAuthority.blocks(turnAuthorityIdentity({
@@ -43154,13 +43176,14 @@ function heldBotHeadAdmissible(item: PendingCliInput, adapterSupportsTypeAhead: 
     })));
 }
 
-/** Nothing else re-drives a held bot input when the visible turn closes while
- *  background work keeps the CLI busy (no prompt-ready edge follows). Kick the
- *  queue once at that boundary; flushPending re-checks every gate. */
-function redriveHeldBotInputAtTurnBoundary(): void {
+/** Nothing else re-drives a held bot input or a queued schedule run when the
+ *  visible turn closes while background work keeps the CLI busy (no
+ *  prompt-ready edge follows). Kick the queue once at that boundary;
+ *  flushPending re-checks every gate. */
+function redriveVisibleTurnInputAtBoundary(): void {
   const head = pendingMessages[0];
-  if (!head || !isHeldBotInput(head) || !backend || cliRestartInProgress) return;
-  if (!heldBotVisibleTurnClosed()) return;
+  if (!head || !waitsForVisibleTurnOnly(head) || !backend || cliRestartInProgress) return;
+  if (!visibleTurnClosed()) return;
   queueMicrotask(() => { void flushPending(); });
 }
 
@@ -43437,19 +43460,20 @@ async function flushPending(): Promise<void> {
         runtimeSupportsTypeAhead,
       )
     : runtimeSupportsTypeAhead;
-  // Boundary observation for the held-admissibility gate. The entry decision
-  // captures the boundary the head met before an idle-hold supersede below:
-  // the supersede itself ends the hold, and the held bot must still see the
-  // boundary it met. The stale-steer rollback path refreshes this for the
-  // restored FIFO head before re-entering the loop gates (R3 P2).
-  let heldBotBoundaryClosed = pendingMessages.length > 0 && isHeldBotInput(pendingMessages[0]!)
-    && heldBotVisibleTurnClosed();
-  const heldBotMayTypeAhead = (candidate: PendingCliInput | undefined): boolean => heldBotInputAllowsTypeAhead(
+  // Boundary observation for the visible-turn admissibility gate (held bot
+  // inputs and queued schedule runs). The entry decision captures the
+  // boundary the head met before an idle-hold supersede below: the supersede
+  // itself ends the hold, and the head must still see the boundary it met.
+  // The stale-steer rollback path refreshes this for the restored FIFO head
+  // before re-entering the loop gates (R3 P2).
+  let visibleTurnBoundaryClosed = pendingMessages.length > 0 && waitsForVisibleTurnOnly(pendingMessages[0]!)
+    && visibleTurnClosed();
+  const visibleTurnInputMayTypeAhead = (candidate: PendingCliInput | undefined): boolean => visibleTurnInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
     candidate,
     directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-    heldBotBoundaryClosed,
+    visibleTurnBoundaryClosed,
   );
   const canSupersedeIdleHoldFor = (candidate: PendingCliInput): boolean => (
     typeof backgroundAuthorityHold !== 'undefined'
@@ -43482,18 +43506,21 @@ async function flushPending(): Promise<void> {
         nextMsg,
         directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
       )
-      || heldBotMayTypeAhead(nextMsg)
+      || visibleTurnInputMayTypeAhead(nextMsg)
     );
     if (nextMsgCanDrain) {
       supersedeBackgroundAuthorityHold('superseded_by_message');
     }
   }
+  // A queued schedule run that meets an idle background hold (HELD_WAITING_BG)
+  // waits for the hold to end (it supersedes no hold before prompt-ready);
+  // the hold's release re-drives it at the then closed visible turn.
   const typeAheadAllowed = (pendingInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
     pendingMessages[0],
     directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-  ) || heldBotMayTypeAhead(pendingMessages[0])) && !activeTurnBlocks(pendingMessages[0] ?? {});
+  ) || visibleTurnInputMayTypeAhead(pendingMessages[0])) && !activeTurnBlocks(pendingMessages[0] ?? {});
   // Native /rename is an administrative command, not a steer/queued model
   // message. It must wait for a real prompt even on type-ahead CLIs. Normal
   // pending messages can still drain while busy; the rename stays queued.
@@ -43630,6 +43657,36 @@ async function flushPending(): Promise<void> {
   // pending adopt writes re-arm inside writeAdoptMessage. Clearing readiness
   // here would make an adopt rename's in-queue readiness recheck always see a
   // synthetic false. Normal prompt/startup flushes keep the original re-arm.
+  // beginCliWriteCycle() marks the main turn open for the input it is about
+  // to write. A flush that came in at the closed visible turn (no prompt-ready
+  // edge, only background work) can still hold its head back — a schedule's
+  // host admission may retain it — and then the boundary it came in on must
+  // count again, or the retry waits for the next transcript turn end.
+  const snapshotVisibleTurnBoundary = () => (
+    typeof backgroundTaskTracker !== 'undefined' && typeof backgroundTaskTracker.mainTurnSnapshot === 'function'
+      ? { tracker: backgroundTaskTracker.mainTurnSnapshot(), backgroundWaitTasks }
+      : undefined);
+  // Whatever the head: a normal flush opens its write cycle below before any
+  // queue item is chosen, and one that then writes nothing (a promoted head
+  // dropped or rolled back, a hold) must not leave that marking behind — the
+  // boundary a queued schedule waits for would not come back until the next
+  // transcript record. Raw input, native rename, adopt and startup-command
+  // flushes write outside the queue count and take none.
+  const mainTurnBeforeWriteCycle = !rawInputReady && !supportedSessionRenameReady && !adoptInputReady
+    && hasRunStartupCommands ? snapshotVisibleTurnBoundary() : undefined;
+  // Mutable: the stale-steer rollback path takes it for the restored head when
+  // the flush began with a promoted head that met no such boundary.
+  let visibleTurnBoundaryBeforeWrite = !promptReadyAtFlushStart && visibleTurnBoundaryClosed
+    ? mainTurnBeforeWriteCycle ?? snapshotVisibleTurnBoundary()
+    : undefined;
+  // The admission awaits between that boundary and the schedule's write leave
+  // room for the CLI to open a turn of its own (a background task's wake-up);
+  // a main-turn record since the snapshot retains the schedule instead.
+  // prepareNormalWrite asks after its last transcript read: during admission
+  // the wake-up record has usually only reached the jsonl.
+  const visibleTurnBoundaryStillClosed = (): boolean => !visibleTurnBoundaryBeforeWrite
+    || itemsWrittenInThisFlush > 0
+    || backgroundTaskTracker.mainTurnSnapshot().seq === visibleTurnBoundaryBeforeWrite.tracker.seq;
   if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady
     && !traexAdmissionWriteCyclePending) {
     // No queue item has been dequeued yet. A viewport/admission refusal here is
@@ -43925,8 +43982,9 @@ async function flushPending(): Promise<void> {
           pendingMessages[0],
           directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
         )
-        // A held bot input at a closed visible turn goes first and alone.
-        && !(itemsWrittenInThisFlush === 0 && heldBotMayTypeAhead(pendingMessages[0]))) {
+        // A held bot input or queued schedule run at a closed visible turn
+        // goes first and alone.
+        && !(itemsWrittenInThisFlush === 0 && visibleTurnInputMayTypeAhead(pendingMessages[0]))) {
         break;
       }
       // The previous adapter can await while another human correction arrives.
@@ -44127,12 +44185,19 @@ async function flushPending(): Promise<void> {
         // head (not a held bot); recompute it for the restored FIFO head so the
         // re-entered serial/type-ahead gate judges the current terminal /
         // background-hold state instead of the stale capture.
-        heldBotBoundaryClosed = heldBotVisibleTurnClosed();
+        visibleTurnBoundaryClosed = visibleTurnClosed();
         // Likewise refresh the frozen entry readiness: a prompt-ready edge that
         // landed during the await may have had its nested flush swallowed by
         // isFlushing; the re-entered gates must see readiness as it is now so a
         // ready restored held head drains in this same flush.
         promptReadyAtFlushStart = isPromptReady;
+        // A flush that began with the promoted head took no boundary snapshot.
+        // If the restored head now meets the closed visible turn, take it here,
+        // so its admission awaits still re-check that no main-turn record (a
+        // wake-up) has landed since.
+        if (!visibleTurnBoundaryBeforeWrite && !promptReadyAtFlushStart && visibleTurnBoundaryClosed) {
+          visibleTurnBoundaryBeforeWrite = snapshotVisibleTurnBoundary();
+        }
         continue;
       }
       const admittedPromotion = pendingInterruptionPromotion;
@@ -44330,14 +44395,23 @@ async function flushPending(): Promise<void> {
           webWireWriteRefused = true;
           throw new SubmissionWriteError('Web terminal wire is dirty before the native write', 'web_terminal_input_wire_dirty', false);
         }
-        normalWritePrepared = true;
-        if (cliSubmissionInFlight?.item === item) cliSubmissionInFlight.scheduledWritePending = undefined;
-        if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
         // Drain any unread prior-turn/wake records BEFORE rotating authority to
         // `item` so prior `turn_duration` or launches never mutate or destroy
         // the newly started foreground turn.
         if (claudeBridgeActive) {
           try { bridgeIngest(); } catch { /* best-effort */ }
+        }
+        // That drain is the last transcript read before the write. A schedule
+        // re-checks its visible-turn boundary after it: a wake-up record read
+        // only now retains the schedule, still unprepared and queue-owned.
+        if (isScheduledWrite && !visibleTurnBoundaryStillClosed()) {
+          settleScheduledCliInputHold(item, 'retain', recordScheduledHold);
+          throw new Error('scheduled_input_retain');
+        }
+        normalWritePrepared = true;
+        if (cliSubmissionInFlight?.item === item) cliSubmissionInFlight.scheduledWritePending = undefined;
+        if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
+        if (claudeBridgeActive) {
           if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isIdleWaiting()
             && typeof supersedeBackgroundAuthorityHold === 'function') {
             const canSupersede = !crossPrincipalIsolationOn()
@@ -46167,6 +46241,28 @@ async function flushPending(): Promise<void> {
   } finally {
     if (cliSubmissionInFlight) settleSubmission(cliSubmissionInFlight.item);
     isFlushing = false;
+    // Nothing reached the CLI: hand back the closed-visible-turn evidence this
+    // flush's write cycle erased (unless a transcript record has spoken since).
+    // No redrive here — a retained schedule retries on its own timer.
+    if (itemsWrittenInThisFlush === 0) {
+      if (mainTurnBeforeWriteCycle
+        && backgroundTaskTracker.restoreMainTurn(mainTurnBeforeWriteCycle.tracker)) {
+        backgroundWaitTasks = mainTurnBeforeWriteCycle.backgroundWaitTasks;
+      }
+      // Some holds on the way (a readiness revision or web input during the
+      // admission await) break without a retry of their own, and no edge
+      // follows at this boundary — also when this flush was that retry (its
+      // timer already fired), or when the CLI opened and closed a wake-up turn
+      // meanwhile (the snapshot no longer restores, but the turn is closed
+      // again). Retry a schedule head the queue would write now on the
+      // backed-off timer, unless a retry is already pending.
+      const head = pendingMessages[0];
+      if (head && isQueuedScheduleRun(head)
+        && !(scheduledAdmissionRetry?.item === head && scheduledAdmissionRetry.timer !== undefined)
+        && visibleTurnHeadAdmissible(head, effectiveSupportsTypeAhead)) {
+        scheduleScheduledAdmissionRetry(head);
+      }
+    }
     if ((retriggerTraexNativeViewportRefresh || (traexFirstInputAdmissionPending && hasPendingInputForFlush()))
       && typeof scheduleTraexNativeViewportRefreshIfNeeded === 'function'
       && (typeof traexNativeViewportEvidence === 'undefined' || !activeTraexNativeViewportEvidence())) {
@@ -46444,13 +46540,13 @@ function sendToPty(
     directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
   ) && !activeTurnBlocks(next))
     // flushPending supersedes an idle background hold before writing it.
-    || (isHeldBotInput(next) && heldBotInputAllowsTypeAhead(
+    || visibleTurnInputAllowsTypeAhead(
       sendSupportsTypeAhead,
       durableTurnInFlight,
       next,
       directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-      heldBotVisibleTurnClosed(),
-    ));
+      visibleTurnClosed(),
+    );
   const reattachSteerReady = lastSpawnPersistentReattach && lastInitConfig?.cliId === 'traex'
     && traexPersistentReattachSteeringFence(next) !== undefined;
   const argvFirstTurnBooted = typeof argvFirstTurnTypeAheadBooted === 'function'
@@ -63567,9 +63663,9 @@ function emitTurnTerminal(
   // After the terminal is on the wire, re-drive the exact attempt's busy
   // deferral through the fenced readiness probe. Never force a live composer.
   recoverDeferredPromptReadyAtTurnTerminal({ turnId, dispatchAttempt });
-  // A held bot input waits for exactly this boundary, even when background
-  // work keeps the CLI from reporting prompt-ready afterwards.
-  if (typeof redriveHeldBotInputAtTurnBoundary === 'function') redriveHeldBotInputAtTurnBoundary();
+  // A held bot input or queued schedule run waits for exactly this boundary,
+  // even when background work keeps the CLI from reporting prompt-ready afterwards.
+  if (typeof redriveVisibleTurnInputAtBoundary === 'function') redriveVisibleTurnInputAtBoundary();
   let wakePending = false;
   if (terminalReleasesDurableTurn(
     { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt },
