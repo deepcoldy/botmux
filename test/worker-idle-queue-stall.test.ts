@@ -12,6 +12,7 @@ import {
   pendingInputMayFlush,
   promoteInteractiveInputPastQuotaSchedules,
   promoteInteractiveInputPastSchedules,
+  scheduledRecoveryInputTask,
   shouldStopPendingBatch,
   visibleTurnInputAllowsTypeAhead,
 } from '../src/utils/pending-input-queue.js';
@@ -2420,7 +2421,7 @@ describe('queued schedule run at the closed visible turn (background work only)'
       expect(tracker.backgroundWait()).toBe(1);
       expect(h.backgroundWaitTasks).toBe(1);
       await vi.advanceTimersByTimeAsync(1_000);
-      expect(written).toEqual(['check the approval']);
+      await vi.waitFor(() => expect(written).toEqual(['check the approval']));
     } finally { vi.useRealTimers(); }
   });
 
@@ -2454,7 +2455,7 @@ describe('queued schedule run at the closed visible turn (background work only)'
       await h.flushPending();
       expect(written).toEqual([]);
       await vi.advanceTimersByTimeAsync(1_000);
-      expect(written).toEqual(['check the approval', '<botmux_task trusted="true">report 1</botmux_task>']);
+      await vi.waitFor(() => expect(written).toEqual(['check the approval', '<botmux_task trusted="true">report 1</botmux_task>']));
     } finally { vi.useRealTimers(); }
   });
 
@@ -2469,8 +2470,236 @@ describe('queued schedule run at the closed visible turn (background work only)'
       await h.flushPending();
       expect(written).toEqual([]);
       await vi.advanceTimersByTimeAsync(1_000);
-      expect(written).toEqual(['check the approval']);
+      await vi.waitFor(() => expect(written).toEqual(['check the approval']));
     } finally { vi.useRealTimers(); }
+  });
+
+  it('retries again when the retry flush itself breaks without a retry of its own', async () => {
+    vi.useFakeTimers();
+    try {
+      const { h, written } = trackedBoundary();
+      let admissions = 0;
+      h.requestScheduledInputAdmission = vi.fn(async () => {
+        admissions++;
+        if (admissions === 1) return 'retain'; // the first flush: retained, timed retry
+        if (admissions === 2) h.promptReadinessRevision++; // the retry flush: readiness moved meanwhile
+        return 'allow';
+      });
+      h.pendingMessages = [scheduled()];
+      await h.flushPending();
+      expect(written).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.waitFor(() => expect(h.requestScheduledInputAdmission).toHaveBeenCalledTimes(2));
+      expect(written).toEqual([]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(written).toEqual(['check the approval']));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('arms no retry for a schedule the queue would not write now (a turn started during admission)', async () => {
+    const { h, written } = trackedBoundary();
+    const retry = loadWorkerFunction<(item: unknown) => void>('scheduleScheduledAdmissionRetry', h);
+    h.scheduleScheduledAdmissionRetry = vi.fn((item: unknown) => retry(item));
+    const owner = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
+    h.requestScheduledInputAdmission = vi.fn(async () => {
+      // The owner's turn starts meanwhile and the readiness moves with it.
+      h.activeTurnAuthority.reserve({ turnId: 'om_local', caller: owner });
+      h.activeTurnAuthority.markStarted({ turnId: 'om_local', caller: owner });
+      h.promptReadinessRevision++;
+      return 'allow';
+    });
+    h.pendingMessages = [scheduled()];
+    await h.flushPending();
+    expect(written).toEqual([]);
+    expect(h.pendingMessages.map((m: any) => m.turnId)).toEqual([turnId]);
+    expect(h.scheduleScheduledAdmissionRetry).not.toHaveBeenCalled();
+  });
+
+  it('retries the schedule when a wake-up turn opened and closed again during admission', async () => {
+    vi.useFakeTimers();
+    try {
+      const { h, written, tracker } = trackedBoundary();
+      let admissions = 0;
+      h.requestScheduledInputAdmission = vi.fn(async () => {
+        if (++admissions === 1) {
+          // The transcript watcher reads a whole wake-up turn while the shell runs on.
+          tracker.observe({ type: 'user', uuid: 'w1', message: { role: 'user', content: 'continue' } } as any);
+          tracker.observe({ type: 'system', subtype: 'turn_duration' } as any);
+          h.promptReadinessRevision++;
+        }
+        return 'allow';
+      });
+      h.pendingMessages = [scheduled()];
+      await h.flushPending();
+      expect(written).toEqual([]);
+      // The visible turn is closed again with the background shell still running.
+      expect(tracker.hasOpenMainTurn()).toBe(false);
+      expect(tracker.backgroundWait()).toBe(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(written).toEqual(['check the approval']));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps backing off while a later gate holds the schedule after its admission allows', async () => {
+    vi.useFakeTimers();
+    try {
+      const { h, written } = trackedBoundary();
+      // A gate after the selection admission holds every dequeue.
+      h.freshnessInputQueue = { takeNormal: vi.fn(() => undefined) };
+      h.pendingMessages = [scheduled()];
+      await h.flushPending();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(h.requestScheduledInputAdmission.mock.calls.length).toBeGreaterThan(1));
+      // Backed off (1s, 2s, 4s, … up to 30s): a handful of admissions a minute, not one a second.
+      expect(h.requestScheduledInputAdmission.mock.calls.length).toBeLessThanOrEqual(8);
+      expect(written).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('hands the boundary back after a flush that began with a promoted head and wrote nothing', async () => {
+    vi.useFakeTimers();
+    try {
+      const { h, written, tracker } = trackedBoundary();
+      // The transcript has closed the owner's turn (the shell runs on) while
+      // its authority is still held; the owner's message is promoted past the
+      // schedule, bound to that turn.
+      const owner = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
+      h.activeTurnAuthority.reserve({ turnId: 'om_running', caller: owner });
+      h.activeTurnAuthority.markStarted({ turnId: 'om_running', caller: owner });
+      let promoted = false;
+      h.promotePendingHumanInterruption = () => {
+        if (promoted) return false;
+        promoted = true;
+        const [schedule, moved] = h.pendingMessages;
+        h.pendingMessages.splice(0, 2, moved, schedule);
+        h.pendingInterruptionPromotion = { targetTurnId: 'om_running', movedItem: moved, crossedPrefix: [schedule], turnBound: true };
+        return true;
+      };
+      let releaseSettle: () => void = () => {};
+      const settled = new Promise<void>((resolve) => { releaseSettle = resolve; });
+      let settleEntered: () => void = () => {};
+      const entered = new Promise<void>((resolve) => { settleEntered = resolve; });
+      h.openingInputBoxSettled = false;
+      h.inputBoxJudgeable = () => true;
+      h.adapterInputHandle = (target: unknown) => target;
+      h.cliAdapter = { ...h.cliAdapter, settleInputBox: vi.fn(async () => { settleEntered(); await settled; return undefined; }) };
+      h.pendingMessages = [scheduled(), human()];
+      const flushP = h.flushPending();
+      await entered;
+      // The authority is released during the settle await: the promotion is stale.
+      h.activeTurnAuthority.clear();
+      releaseSettle();
+      await flushP;
+      expect(written).toEqual([]);
+      // The write cycle's marking is undone: the closed visible turn again.
+      expect(tracker.hasOpenMainTurn()).toBe(false);
+      expect(h.backgroundWaitTasks).toBe(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(written[0]).toBe('check the approval'));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps the write-cycle marking after a flush that typed startup commands', async () => {
+    vi.useFakeTimers();
+    try {
+      const { h, written, tracker } = trackedBoundary();
+      // The first flush of a fresh CLI types its startup commands, which may
+      // start a turn of their own before the transcript shows it.
+      h.hasRunStartupCommands = false;
+      h.runStartupCommands = vi.fn(async () => true);
+      h.runInitialNativeRename = vi.fn(async () => {});
+      h.requestScheduledInputAdmission = vi.fn().mockResolvedValueOnce('retain').mockResolvedValue('allow');
+      h.pendingMessages = [scheduled()];
+      await h.flushPending();
+      expect(h.runStartupCommands).toHaveBeenCalled();
+      expect(tracker.hasOpenMainTurn()).toBe(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+      expect(written).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  function bridgedTranscript(h: Record<string, any>, tracker: BackgroundTaskTracker) {
+    // Claude bridge on: a record appended to the jsonl reaches the tracker only
+    // when bridgeIngest() drains it.
+    const jsonl: any[] = [];
+    h.bridgeJsonlPath = '/nonexistent/wake-probe.jsonl';
+    h.bridgeBaselineDone = true;
+    h.bridgeIngest = vi.fn(() => { for (const ev of jsonl.splice(0)) tracker.observe(ev); });
+    h.scheduleSubmitFailureNotify = vi.fn();
+    h.bridgeMarkPendingTurn = vi.fn();
+    h.idleDetector = { ...h.idleDetector, noteClaudePtyWrite: () => {}, isStartupComplete: () => true, reset: () => {} };
+    return jsonl;
+  }
+  const wakeRecord = () => ({ type: 'user', uuid: 'w1', message: { role: 'user', content: 'continue with the next step' } });
+
+  it('retains the schedule when the wake-up record is read only by the last drain before the write', async () => {
+    const { h, written, tracker } = trackedBoundary();
+    const jsonl = bridgedTranscript(h, tracker);
+    let admissions = 0;
+    h.requestScheduledInputAdmission = vi.fn(async () => { admissions++; return 'allow'; });
+    // The CLI appends its wake-up record after the write-edge admission check
+    // has read the transcript, just before the write is prepared.
+    const cancelRetry = loadWorkerFunction<(item?: unknown) => void>('cancelScheduledAdmissionRetry', h);
+    let woke = false;
+    h.cancelScheduledAdmissionRetry = (item?: unknown) => {
+      if (admissions === 2 && !woke) { woke = true; jsonl.push(wakeRecord()); }
+      return cancelRetry(item);
+    };
+    h.pendingMessages = [scheduled()];
+    await h.flushPending();
+    expect(woke).toBe(true);
+    expect(tracker.hasOpenMainTurn()).toBe(true);
+    expect(written).toEqual([]);
+    expect(h.pendingMessages.map((m: any) => m.turnId)).toEqual([turnId]);
+  });
+
+  it('re-checks the boundary for a schedule restored behind a stale turn-bound promotion', async () => {
+    const { h, written, tracker } = trackedBoundary();
+    const jsonl = bridgedTranscript(h, tracker);
+    // The owner's turn is still running: the schedule waits and the owner's
+    // message is promoted past it to steer that turn, bound to it (as when it
+    // also crossed a followed reply).
+    const owner = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
+    h.activeTurnAuthority.reserve({ turnId: 'om_running', caller: owner });
+    h.activeTurnAuthority.markStarted({ turnId: 'om_running', caller: owner });
+    tracker.noteMainTurn(true);
+    h.backgroundWaitTasks = 0;
+    let promoted = false;
+    h.promotePendingHumanInterruption = () => {
+      if (promoted) return false;
+      promoted = true;
+      const [schedule, moved] = h.pendingMessages;
+      h.pendingMessages.splice(0, 2, moved, schedule);
+      h.pendingInterruptionPromotion = { targetTurnId: 'om_running', movedItem: moved, crossedPrefix: [schedule], turnBound: true };
+      return true;
+    };
+    // The owner's input-box settle await spans the end of that turn.
+    let releaseSettle: () => void = () => {};
+    const settled = new Promise<void>((resolve) => { releaseSettle = resolve; });
+    let settleEntered: () => void = () => {};
+    const entered = new Promise<void>((resolve) => { settleEntered = resolve; });
+    h.openingInputBoxSettled = false;
+    h.inputBoxJudgeable = () => true;
+    h.adapterInputHandle = (target: unknown) => target;
+    h.cliAdapter = { ...h.cliAdapter, settleInputBox: vi.fn(async () => { settleEntered(); await settled; return undefined; }) };
+    // The CLI wakes up while the restored schedule awaits its host admission.
+    let woke = false;
+    h.requestScheduledInputAdmission = vi.fn(async () => {
+      if (!woke) { woke = true; jsonl.push(wakeRecord()); }
+      return 'allow';
+    });
+    h.pendingMessages = [scheduled(), human()];
+    const flushP = h.flushPending();
+    await entered;
+    h.activeTurnAuthority.clear();
+    tracker.observe({ type: 'system', subtype: 'turn_duration' } as any);
+    h.backgroundWaitTasks = tracker.backgroundWait();
+    releaseSettle();
+    await flushP;
+    expect(h.requestScheduledInputAdmission).toHaveBeenCalled();
+    expect(written).toEqual([]);
+    expect(h.pendingMessages.map((m: any) => m.turnId)).toEqual([turnId, 'om_human']);
   });
 
   it('retains the schedule when the CLI opens a wake-up turn during admission (read from the transcript)', async () => {
@@ -2612,6 +2841,14 @@ describe('isQueuedScheduleRun', () => {
     ['a task continuation', { ...base, taskContinuation: { appId: 'app', openId: 'owner' } }],
     ['a failed-turn recovery', { ...base, trustedCaller: { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const, source: 'failed_turn_recovery' as const } }],
   ])('rejects %s', (_name, item) => {
+    expect(isQueuedScheduleRun(item as any)).toBe(false);
+  });
+  it('rejects a schedule recovery run, which keeps the schedule creator as its caller', () => {
+    const recoveryTurnId = 'schedule:5c4ed01e:9a1f3c7e-2b4d-4e6f-8a0b-1c2d3e4f5a6b';
+    const item = { turnId: recoveryTurnId, content: 'x', queueAfterActiveTurn: true as const,
+      trustedCaller: { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const, source: 'schedule_creator' as const },
+      scheduledRun: { taskId: '5c4ed01e', runId: 'r2', turnId: recoveryTurnId, trigger: 'scheduler' as const, recoveryOfTurnId: turnId } };
+    expect(scheduledRecoveryInputTask(item as any)).toBe('5c4ed01e');
     expect(isQueuedScheduleRun(item as any)).toBe(false);
   });
 });

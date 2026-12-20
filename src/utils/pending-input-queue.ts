@@ -670,10 +670,13 @@ export function isHeldBotInput(item: PendingCliInput): boolean {
 /** A schedule run (automatic, manual or legacy ownerless) queued behind the
  *  active turn. Runs with a delivery owner of their own (durable attempt,
  *  continuation, activation, meeting, Codex App, at-most-once, failed-turn
- *  recovery) are not included and keep their own rules. */
+ *  recovery) are not included and keep their own rules. A schedule's recovery
+ *  run keeps the schedule creator as its caller; its run marker names the
+ *  turn it recovers. */
 export function isQueuedScheduleRun(item: PendingCliInput): boolean {
   return item.queueAfterActiveTurn === true
     && !!item.turnId && parseScheduledTurnId(item.turnId) !== null
+    && !item.scheduledRun?.recoveryOfTurnId
     && isPromotableScheduleItem(item)
     && !hasHardPromotionBarrier(item);
 }

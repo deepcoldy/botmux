@@ -17324,6 +17324,10 @@ let scheduledAdmissionRetry: {
   attempt: number;
   timer?: ReturnType<typeof setTimeout>;
 } | undefined;
+/** The retry backoff belongs to the item, not to one retry entry: an
+ *  admission that allows at selection cancels the entry, and a later gate
+ *  that keeps holding the item must not restart the 1s cadence each time. */
+const scheduledAdmissionRetryAttempts = new WeakMap<PendingCliInput, { backend: SessionBackend; generation: number; attempt: number }>();
 
 function cancelScheduledAdmissionRetry(item?: PendingCliInput): void {
   if (!scheduledAdmissionRetry || (item && scheduledAdmissionRetry.item !== item)) return;
@@ -17335,14 +17339,15 @@ function scheduleScheduledAdmissionRetry(item: PendingCliInput): void {
   const targetBackend = backend;
   if (!targetBackend) return;
   const generation = cliSpawnGeneration;
-  const prior = scheduledAdmissionRetry;
-  const attempt = prior?.item === item && prior.backend === targetBackend && prior.generation === generation
+  const prior = scheduledAdmissionRetryAttempts.get(item);
+  const attempt = prior && prior.backend === targetBackend && prior.generation === generation
     ? prior.attempt : 0;
   cancelScheduledAdmissionRetry();
   const entry: NonNullable<typeof scheduledAdmissionRetry> = {
     item, backend: targetBackend, generation, attempt: attempt + 1,
   };
   scheduledAdmissionRetry = entry;
+  scheduledAdmissionRetryAttempts.set(item, { backend: targetBackend, generation, attempt: attempt + 1 });
   // Retain is fail-closed, not fail-silent. Back off a transient authority/IPC
   // outage without letting every ready edge create an unbounded retry loop.
   const delayMs = Math.min(30_000, 1_000 * 2 ** Math.min(attempt, 5));
@@ -43657,21 +43662,31 @@ async function flushPending(): Promise<void> {
   // edge, only background work) can still hold its head back — a schedule's
   // host admission may retain it — and then the boundary it came in on must
   // count again, or the retry waits for the next transcript turn end.
-  const visibleTurnBoundaryBeforeWrite = !promptReadyAtFlushStart && visibleTurnBoundaryClosed
-    && typeof backgroundTaskTracker !== 'undefined' && typeof backgroundTaskTracker.mainTurnSnapshot === 'function'
-    ? { tracker: backgroundTaskTracker.mainTurnSnapshot(), backgroundWaitTasks }
+  const snapshotVisibleTurnBoundary = () => (
+    typeof backgroundTaskTracker !== 'undefined' && typeof backgroundTaskTracker.mainTurnSnapshot === 'function'
+      ? { tracker: backgroundTaskTracker.mainTurnSnapshot(), backgroundWaitTasks }
+      : undefined);
+  // Whatever the head: a normal flush opens its write cycle below before any
+  // queue item is chosen, and one that then writes nothing (a promoted head
+  // dropped or rolled back, a hold) must not leave that marking behind — the
+  // boundary a queued schedule waits for would not come back until the next
+  // transcript record. Raw input, native rename, adopt and startup-command
+  // flushes write outside the queue count and take none.
+  const mainTurnBeforeWriteCycle = !rawInputReady && !supportedSessionRenameReady && !adoptInputReady
+    && hasRunStartupCommands ? snapshotVisibleTurnBoundary() : undefined;
+  // Mutable: the stale-steer rollback path takes it for the restored head when
+  // the flush began with a promoted head that met no such boundary.
+  let visibleTurnBoundaryBeforeWrite = !promptReadyAtFlushStart && visibleTurnBoundaryClosed
+    ? mainTurnBeforeWriteCycle ?? snapshotVisibleTurnBoundary()
     : undefined;
   // The admission awaits between that boundary and the schedule's write leave
   // room for the CLI to open a turn of its own (a background task's wake-up);
-  // a main-turn record since the snapshot retains the schedule instead. Read
-  // the transcript first: nothing else need have drained that record yet.
-  const visibleTurnBoundaryStillClosed = (): boolean => {
-    if (!visibleTurnBoundaryBeforeWrite || itemsWrittenInThisFlush > 0) return true;
-    if (claudeBridgeActive && bridgeBaselineDone && typeof bridgeIngest === 'function') {
-      try { bridgeIngest(); } catch { /* best-effort */ }
-    }
-    return backgroundTaskTracker.mainTurnSnapshot().seq === visibleTurnBoundaryBeforeWrite.tracker.seq;
-  };
+  // a main-turn record since the snapshot retains the schedule instead.
+  // prepareNormalWrite asks after its last transcript read: during admission
+  // the wake-up record has usually only reached the jsonl.
+  const visibleTurnBoundaryStillClosed = (): boolean => !visibleTurnBoundaryBeforeWrite
+    || itemsWrittenInThisFlush > 0
+    || backgroundTaskTracker.mainTurnSnapshot().seq === visibleTurnBoundaryBeforeWrite.tracker.seq;
   if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady
     && !traexAdmissionWriteCyclePending) {
     // No queue item has been dequeued yet. A viewport/admission refusal here is
@@ -44176,6 +44191,13 @@ async function flushPending(): Promise<void> {
         // isFlushing; the re-entered gates must see readiness as it is now so a
         // ready restored held head drains in this same flush.
         promptReadyAtFlushStart = isPromptReady;
+        // A flush that began with the promoted head took no boundary snapshot.
+        // If the restored head now meets the closed visible turn, take it here,
+        // so its admission awaits still re-check that no main-turn record (a
+        // wake-up) has landed since.
+        if (!visibleTurnBoundaryBeforeWrite && !promptReadyAtFlushStart && visibleTurnBoundaryClosed) {
+          visibleTurnBoundaryBeforeWrite = snapshotVisibleTurnBoundary();
+        }
         continue;
       }
       const admittedPromotion = pendingInterruptionPromotion;
@@ -44339,8 +44361,7 @@ async function flushPending(): Promise<void> {
       let lateScheduledHold: 'reject' | 'retain' | undefined;
       const recordScheduledHold = (decision: 'reject' | 'retain') => { lateScheduledHold = decision; };
       const scheduledWriteIsCurrent = () => writeContinuationIsCurrent()
-        && cliInterruptGeneration === writeInterruptGeneration && !webTerminalInputWireDirty()
-        && visibleTurnBoundaryStillClosed();
+        && cliInterruptGeneration === writeInterruptGeneration && !webTerminalInputWireDirty();
       let normalWritePrepared = false;
       // Opaque identity allocated by each established type-ahead preparation.
       // It separates physical writes of the same turnId across retries and
@@ -44374,14 +44395,23 @@ async function flushPending(): Promise<void> {
           webWireWriteRefused = true;
           throw new SubmissionWriteError('Web terminal wire is dirty before the native write', 'web_terminal_input_wire_dirty', false);
         }
-        normalWritePrepared = true;
-        if (cliSubmissionInFlight?.item === item) cliSubmissionInFlight.scheduledWritePending = undefined;
-        if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
         // Drain any unread prior-turn/wake records BEFORE rotating authority to
         // `item` so prior `turn_duration` or launches never mutate or destroy
         // the newly started foreground turn.
         if (claudeBridgeActive) {
           try { bridgeIngest(); } catch { /* best-effort */ }
+        }
+        // That drain is the last transcript read before the write. A schedule
+        // re-checks its visible-turn boundary after it: a wake-up record read
+        // only now retains the schedule, still unprepared and queue-owned.
+        if (isScheduledWrite && !visibleTurnBoundaryStillClosed()) {
+          settleScheduledCliInputHold(item, 'retain', recordScheduledHold);
+          throw new Error('scheduled_input_retain');
+        }
+        normalWritePrepared = true;
+        if (cliSubmissionInFlight?.item === item) cliSubmissionInFlight.scheduledWritePending = undefined;
+        if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
+        if (claudeBridgeActive) {
           if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isIdleWaiting()
             && typeof supersedeBackgroundAuthorityHold === 'function') {
             const canSupersede = !crossPrincipalIsolationOn()
@@ -46214,14 +46244,22 @@ async function flushPending(): Promise<void> {
     // Nothing reached the CLI: hand back the closed-visible-turn evidence this
     // flush's write cycle erased (unless a transcript record has spoken since).
     // No redrive here — a retained schedule retries on its own timer.
-    if (visibleTurnBoundaryBeforeWrite && itemsWrittenInThisFlush === 0
-      && backgroundTaskTracker.restoreMainTurn(visibleTurnBoundaryBeforeWrite.tracker)) {
-      backgroundWaitTasks = visibleTurnBoundaryBeforeWrite.backgroundWaitTasks;
+    if (itemsWrittenInThisFlush === 0) {
+      if (mainTurnBeforeWriteCycle
+        && backgroundTaskTracker.restoreMainTurn(mainTurnBeforeWriteCycle.tracker)) {
+        backgroundWaitTasks = mainTurnBeforeWriteCycle.backgroundWaitTasks;
+      }
       // Some holds on the way (a readiness revision or web input during the
       // admission await) break without a retry of their own, and no edge
-      // follows at this boundary: retry a schedule head on the backed-off timer.
+      // follows at this boundary — also when this flush was that retry (its
+      // timer already fired), or when the CLI opened and closed a wake-up turn
+      // meanwhile (the snapshot no longer restores, but the turn is closed
+      // again). Retry a schedule head the queue would write now on the
+      // backed-off timer, unless a retry is already pending.
       const head = pendingMessages[0];
-      if (head && isQueuedScheduleRun(head) && scheduledAdmissionRetry?.item !== head) {
+      if (head && isQueuedScheduleRun(head)
+        && !(scheduledAdmissionRetry?.item === head && scheduledAdmissionRetry.timer !== undefined)
+        && visibleTurnHeadAdmissible(head, effectiveSupportsTypeAhead)) {
         scheduleScheduledAdmissionRetry(head);
       }
     }
