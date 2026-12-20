@@ -808,7 +808,7 @@ describe('target daemon consumes signed message authority', () => {
       safeCollectScheduleRunSessions,
       sessionStore: { updateSession: vi.fn(), listSessions: () => [] },
       // noteTurnReceived's reaction bookkeeping: a card-on session stops there.
-      streamingCardDisabledFor: () => false,
+      startTurnReceivedReaction: () => undefined,
       // This harness isolates identity; Oncall acceptance has no configured source.
       registerOncallTurn: () => {},
       // noteTurnReceived records admission time for the Codex family; bind the
