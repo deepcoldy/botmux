@@ -1,0 +1,231 @@
+import { mkdirSync, readFileSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { config } from '../config.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { withFileLockSync } from '../utils/file-lock.js';
+import { outputDeliveryJournal } from './output-delivery-journal.js';
+
+type Store = {
+  schemaVersion: 1;
+  paused: Record<string, string[]>;
+  ownerSpokeAt: Record<string, Record<string, number>>;
+  ownerMessages: Record<string, Record<string, { chatId: string; sentAt: number }>>;
+};
+
+const EMPTY: Store = { schemaVersion: 1, paused: {}, ownerSpokeAt: {}, ownerMessages: {} };
+const MAX_PRESENCE_CHATS_PER_BOT = 2_048;
+const MAX_OWNER_MESSAGES_PER_BOT = 2_048;
+const PRESENCE_RETENTION_MS = 8 * 24 * 60 * 60 * 1000;
+const OWNER_MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const lastValid = new Map<string, Store>();
+const pendingOwnerMessages = new Map<string, { larkAppId: string; chatId: string; messageId: string; sentAt: number }>();
+const MAX_PENDING_OWNER_MESSAGES = 4_096;
+
+function ownerMessageKey(larkAppId: string, chatId: string, messageId: string): string {
+  return `${larkAppId}\0${chatId}\0${messageId}`;
+}
+
+function filePath(): string {
+  return join(config.session.dataDir, 'personal-substitute-state.json');
+}
+
+function normalize(raw: unknown): Store {
+  const invalid = () => { throw new Error('invalid_personal_substitute_state'); };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid();
+  const record = raw as Record<string, unknown>;
+  if (record.schemaVersion !== undefined && record.schemaVersion !== 1) invalid();
+  if (record.paused !== undefined) {
+    if (!record.paused || typeof record.paused !== 'object' || Array.isArray(record.paused)) invalid();
+    for (const chats of Object.values(record.paused as Record<string, unknown>)) {
+      if (!Array.isArray(chats) || chats.some(chat => typeof chat !== 'string' || !chat.trim())) invalid();
+    }
+  }
+  if (record.ownerSpokeAt !== undefined) {
+    if (!record.ownerSpokeAt || typeof record.ownerSpokeAt !== 'object' || Array.isArray(record.ownerSpokeAt)) invalid();
+    for (const chats of Object.values(record.ownerSpokeAt as Record<string, unknown>)) {
+      if (!chats || typeof chats !== 'object' || Array.isArray(chats)) invalid();
+      for (const timestamp of Object.values(chats as Record<string, unknown>)) {
+        if (typeof timestamp !== 'number' || !Number.isSafeInteger(timestamp) || timestamp < 0) invalid();
+      }
+    }
+  }
+  if (record.ownerMessages !== undefined) {
+    if (!record.ownerMessages || typeof record.ownerMessages !== 'object' || Array.isArray(record.ownerMessages)) invalid();
+    for (const messages of Object.values(record.ownerMessages as Record<string, unknown>)) {
+      if (!messages || typeof messages !== 'object' || Array.isArray(messages)) invalid();
+      for (const value of Object.values(messages as Record<string, unknown>)) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) invalid();
+        const entry = value as Record<string, unknown>;
+        if (typeof entry.chatId !== 'string' || !entry.chatId
+            || typeof entry.sentAt !== 'number' || !Number.isSafeInteger(entry.sentAt) || entry.sentAt < 0) invalid();
+      }
+    }
+  }
+  const paused: Store['paused'] = {};
+  const ownerSpokeAt: Store['ownerSpokeAt'] = {};
+  const ownerMessages: Store['ownerMessages'] = {};
+  if (record.paused && typeof record.paused === 'object' && !Array.isArray(record.paused)) {
+    for (const [appId, chats] of Object.entries(record.paused)) {
+      if (!appId || !Array.isArray(chats)) continue;
+      const ids = [...new Set(chats.filter((chat): chat is string => typeof chat === 'string' && !!chat.trim()).map(chat => chat.trim()))];
+      if (ids.length) paused[appId] = ids;
+    }
+  }
+  if (record.ownerSpokeAt && typeof record.ownerSpokeAt === 'object' && !Array.isArray(record.ownerSpokeAt)) {
+    for (const [appId, chats] of Object.entries(record.ownerSpokeAt)) {
+      if (!appId || !chats || typeof chats !== 'object' || Array.isArray(chats)) continue;
+      const entries = Object.entries(chats).filter((entry): entry is [string, number] =>
+        !!entry[0] && typeof entry[1] === 'number' && Number.isSafeInteger(entry[1]) && entry[1] >= 0);
+      if (entries.length) ownerSpokeAt[appId] = Object.fromEntries(entries);
+    }
+  }
+  if (record.ownerMessages && typeof record.ownerMessages === 'object' && !Array.isArray(record.ownerMessages)) {
+    for (const [appId, messages] of Object.entries(record.ownerMessages)) {
+      if (!appId || !messages || typeof messages !== 'object' || Array.isArray(messages)) continue;
+      const entries = Object.entries(messages).flatMap(([messageId, value]) => {
+        if (!messageId || !value || typeof value !== 'object' || Array.isArray(value)) return [];
+        const entry = value as Record<string, unknown>;
+        return typeof entry.chatId === 'string' && entry.chatId
+          && typeof entry.sentAt === 'number' && Number.isSafeInteger(entry.sentAt) && entry.sentAt >= 0
+          ? [[messageId, { chatId: entry.chatId, sentAt: entry.sentAt }] as const] : [];
+      });
+      if (entries.length) ownerMessages[appId] = Object.fromEntries(entries);
+    }
+  }
+  return { schemaVersion: 1, paused, ownerSpokeAt, ownerMessages };
+}
+
+function readStore(): Store {
+  const path = filePath();
+  try {
+    const value = normalize(JSON.parse(readFileSync(path, 'utf-8')));
+    lastValid.set(path, structuredClone(value));
+    return value;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return lastValid.get(path) ?? structuredClone(EMPTY);
+    }
+    const cached = lastValid.get(path);
+    if (cached) return cached;
+    // A cold process cannot prove that an existing malformed/unreadable store
+    // was unpaused. Fail the personal route instead of manufacturing EMPTY.
+    throw new Error('personal_substitute_state_unavailable', { cause: error });
+  }
+}
+
+function writeStore(path: string, store: Store): void {
+  atomicWriteFileSync(path, JSON.stringify(store, null, 2) + '\n', { mode: 0o600 });
+  lastValid.set(path, structuredClone(store));
+}
+
+function mutate<T>(fn: (store: Store) => T): T {
+  const path = filePath();
+  mkdirSync(dirname(path), { recursive: true });
+  return withFileLockSync(path, () => {
+    const store = readStore();
+    const result = fn(store);
+    writeStore(path, store);
+    return result;
+  });
+}
+
+export function isPersonalSubstituteChatPaused(larkAppId: string, chatId: string): boolean {
+  return readStore().paused[larkAppId]?.includes(chatId) ?? false;
+}
+
+export function setPersonalSubstituteChatPaused(larkAppId: string, chatId: string, paused: boolean): void {
+  mutate(store => {
+    const chats = new Set(store.paused[larkAppId] ?? []);
+    if (paused) chats.add(chatId);
+    else chats.delete(chatId);
+    if (chats.size) store.paused[larkAppId] = [...chats].sort();
+    else delete store.paused[larkAppId];
+  });
+}
+
+/** Record the original event creation time (clamped to observation time), so a
+ * durable replay of an old owner message cannot start a fresh silence window. */
+export function notePersonalSubstituteOwnerSpoke(
+  larkAppId: string,
+  chatId: string,
+  eventAt: number,
+  now = Date.now(),
+): void {
+  const at = Math.max(0, Math.min(now, Number.isSafeInteger(eventAt) ? eventAt : now));
+  mutate(store => {
+    const byBot = store.ownerSpokeAt[larkAppId] ?? {};
+    if ((byBot[chatId] ?? -1) >= at) return;
+    byBot[chatId] = at;
+    const entries = Object.entries(byBot)
+      .filter(([, timestamp]) => now - timestamp <= PRESENCE_RETENTION_MS)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, MAX_PRESENCE_CHATS_PER_BOT);
+    if (entries.length) store.ownerSpokeAt[larkAppId] = Object.fromEntries(entries);
+    else delete store.ownerSpokeAt[larkAppId];
+  });
+}
+
+export function personalSubstituteOwnerSpokeAt(larkAppId: string, chatId: string): number | undefined {
+  return readStore().ownerSpokeAt[larkAppId]?.[chatId];
+}
+
+/** Persist the provider-returned message ID after a successful owner send. This
+ * remains valid when a later config edit changes the signature. */
+function persistPersonalSubstituteOwnerMessage(
+  larkAppId: string,
+  chatId: string,
+  messageId: string,
+  sentAt: number,
+): void {
+  mutate(store => {
+    const messages = store.ownerMessages[larkAppId] ?? {};
+    messages[messageId] = { chatId, sentAt };
+    const entries = Object.entries(messages)
+      .filter(([, entry]) => sentAt - entry.sentAt <= OWNER_MESSAGE_RETENTION_MS)
+      .sort((a, b) => b[1].sentAt - a[1].sentAt)
+      .slice(0, MAX_OWNER_MESSAGES_PER_BOT);
+    store.ownerMessages[larkAppId] = Object.fromEntries(entries);
+  });
+}
+
+export function notePersonalSubstituteOwnerMessage(
+  larkAppId: string,
+  chatId: string,
+  messageId: string,
+  now = Date.now(),
+): void {
+  if (!messageId || !chatId) return;
+  const key = ownerMessageKey(larkAppId, chatId, messageId);
+  // Set the volatile fence BEFORE touching disk. If the write fails, a later
+  // inbound echo remains suppressed and its read performs storage-only healing;
+  // no provider effect is ever rerun to repair bookkeeping.
+  pendingOwnerMessages.set(key, { larkAppId, chatId, messageId, sentAt: now });
+  while (pendingOwnerMessages.size > MAX_PENDING_OWNER_MESSAGES) {
+    pendingOwnerMessages.delete(pendingOwnerMessages.keys().next().value!);
+  }
+  persistPersonalSubstituteOwnerMessage(larkAppId, chatId, messageId, now);
+  pendingOwnerMessages.delete(key);
+}
+
+export function isPersonalSubstituteOwnerMessage(
+  larkAppId: string,
+  chatId: string,
+  messageId: string | undefined,
+): boolean {
+  if (!messageId) return false;
+  const key = ownerMessageKey(larkAppId, chatId, messageId);
+  const pending = pendingOwnerMessages.get(key);
+  if (pending) {
+    try {
+      persistPersonalSubstituteOwnerMessage(pending.larkAppId, pending.chatId, pending.messageId, pending.sentAt);
+      pendingOwnerMessages.delete(key);
+    } catch {
+      // Keep the volatile fence; a later observation retries storage only.
+    }
+    return true;
+  }
+  if (readStore().ownerMessages[larkAppId]?.[messageId]?.chatId === chatId) return true;
+  const journalPath = join(config.session.dataDir, 'output-delivery-journals', `${larkAppId}.db`);
+  if (!existsSync(journalPath)) return false;
+  return outputDeliveryJournal(config.session.dataDir, larkAppId).hasDeliveredOwnerMessage(chatId, messageId);
+}

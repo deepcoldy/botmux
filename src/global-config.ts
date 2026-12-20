@@ -7,7 +7,13 @@ import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core
 import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 import { normalizeOpenApiBaseUrl, type LarkOpenApiBaseUrls, type OpenApiBaseUrlBrand } from './im/lark/open-api-base-url.js';
-import { isValidSessionTmpIdleMaxDays, normalizeSessionTmpRoot } from './core/session-temp-config.js';
+import { normalizeSessionTmpRoot, isValidSessionTmpIdleMaxDays } from './core/session-temp-config.js';
+import {
+  normalizePersonalSubstituteConfig,
+  PERSONAL_SUBSTITUTE_CONFIG_KEYS,
+  type PersonalSubstituteGlobalConfig,
+} from './core/personal-substitute-config.js';
+export type { PersonalSubstituteGlobalConfig } from './core/personal-substitute-config.js';
 export type { LarkOpenApiBaseUrls } from './im/lark/open-api-base-url.js';
 /**
  * Global botmux configuration stored at `~/.botmux/config.json`.
@@ -501,6 +507,9 @@ export interface GlobalConfig {
   codexNotifier?: CodexNotifierGlobalConfig;
   /** 机器过载告警。机器级、默认关闭，由 Dashboard 管理;走所选「通知 Bot」发送。 */
   hostOverloadAlert?: HostOverloadAlertGlobalConfig;
+  /** 个人替身（以本人身份代答）。机器级唯一目标 Bot，默认关闭；开启后压制其它
+   *  Bot 遗留的 replyAsOwner，Bot 自身身份代答仍走原 per-bot substituteMode。 */
+  personalSubstitute?: PersonalSubstituteGlobalConfig;
   /** 后端异常日志修复 Bot。机器级、默认关闭；supervisor 监听、所选 Bot 通知与诊断。 */
   bugfixBot?: BugfixBotGlobalConfig;
   /** 定时自动清理空闲会话。机器级、默认关闭，由 Dashboard 管理。开启后由 dashboard
@@ -1551,6 +1560,8 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (codexNotifier) out.codexNotifier = codexNotifier;
   const hostOverloadAlert = readHostOverloadAlert(raw.hostOverloadAlert);
   if (hostOverloadAlert) out.hostOverloadAlert = hostOverloadAlert;
+  const personalSubstitute = normalizePersonalSubstituteConfig(raw.personalSubstitute);
+  if (personalSubstitute) out.personalSubstitute = personalSubstitute;
   const bugfixBot = readBugfixBot(raw.bugfixBot);
   if (bugfixBot) out.bugfixBot = bugfixBot;
   const sessionCleanup = readSessionCleanup(raw.sessionCleanup);
@@ -1674,7 +1685,7 @@ export function readGlobalConfig(opts: { fresh?: boolean; strict?: boolean } = {
   } catch (error) {
     // Invalid explicit capacity (or any projection validation) keeps the last
     // complete valid snapshot on ordinary hot reads; strict startup rethrows.
-    console.warn(`[botmux] Invalid global config ${path}; executionConcurrency candidate refused: ${String(error)}`);
+    console.warn(`[botmux] Invalid global config ${path}; candidate refused: ${String(error)}`);
     const lastValid = lastValidGlobalConfig.get(path);
     if (!opts.strict && lastValid) {
       const value = structuredClone(lastValid);
@@ -2207,6 +2218,40 @@ export function clearWorkerConfig(): WorkerConfig {
   delete remaining.sessionMemoryMaxBytes;
   mergeGlobalConfig({ worker: Object.keys(remaining).length > 0 ? remaining as WorkerConfig : null });
   return readGlobalConfig().worker ?? {};
+}
+
+/** 写入个人替身的完整已知配置，同时保留配置块内的未来字段。严格校验在
+ *  获取文件锁后、写入前完成；开启时必须显式选择唯一目标 Bot。 */
+function writePersonalSubstituteConfigUnlocked(
+  config: PersonalSubstituteGlobalConfig,
+  migration: boolean,
+): PersonalSubstituteGlobalConfig {
+  const normalized = normalizePersonalSubstituteConfig(config, { strict: true })!;
+  const raw = readRawConfig(true);
+  if (migration) {
+    const current = normalizePersonalSubstituteConfig(raw.personalSubstitute);
+    if (current?.enabled === true && current.targetBotAppId
+        && current.targetBotAppId !== normalized.targetBotAppId) {
+      throw new Error('personalSubstitute_target_conflict');
+    }
+  }
+  const existing = raw.personalSubstitute && typeof raw.personalSubstitute === 'object' && !Array.isArray(raw.personalSubstitute)
+    ? { ...raw.personalSubstitute as Record<string, unknown> }
+    : {};
+  for (const key of PERSONAL_SUBSTITUTE_CONFIG_KEYS) delete existing[key];
+  mergeGlobalConfig({ personalSubstitute: { ...existing, ...normalized } });
+  return readGlobalConfig().personalSubstitute ?? { enabled: false };
+}
+
+export function writePersonalSubstituteConfig(config: PersonalSubstituteGlobalConfig): PersonalSubstituteGlobalConfig {
+  return withGlobalConfigFileLock(() => writePersonalSubstituteConfigUnlocked(config, false));
+}
+
+/** Migration retry may continue the same target, never replace a different
+ * active target observed only before the lock. Ordinary Settings writes use the
+ * unrestricted function above because an explicit operator edit may switch it. */
+export function writePersonalSubstituteMigrationConfig(config: PersonalSubstituteGlobalConfig): PersonalSubstituteGlobalConfig {
+  return withGlobalConfigFileLock(() => writePersonalSubstituteConfigUnlocked(config, true));
 }
 
 /** 写入 notifier 的完整已知配置，同时保留配置块内的未来字段。 */

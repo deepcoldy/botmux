@@ -14,20 +14,28 @@ import {
   invalidateCodexInvisiblePromptHookVersionCache,
 } from '../src/adapters/cli/codex.js';
 import { builtinSkillBlockForInjectsSessionContext } from '../src/skills/injection-mode.js';
+import { invalidateGlobalConfigCache } from '../src/global-config.js';
 
 let tmp: string;
 let previousDataDir: string | undefined;
+let previousGlobalConfig: string | undefined;
 
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), 'botmux-cz-preview-'));
   previousDataDir = process.env.SESSION_DATA_DIR;
+  previousGlobalConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
   process.env.SESSION_DATA_DIR = tmp;
+  process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(tmp, 'config.json');
+  invalidateGlobalConfigCache();
   invalidateCustomizationCache();
 });
 afterEach(() => {
   setPromptOverrideResolver(undefined);
   if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
   else process.env.SESSION_DATA_DIR = previousDataDir;
+  if (previousGlobalConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobalConfig;
+  invalidateGlobalConfigCache();
   invalidateCustomizationCache();
   invalidateCodexInvisiblePromptHookVersionCache();
   rmSync(tmp, { recursive: true, force: true });
@@ -89,6 +97,25 @@ describe('customization preview API: real Feishu prompt channels', () => {
     expect(transcript.body.activeKeys).not.toContain('ai.routing.intro');
     expect(transcript.body.inactiveReasons['ai.routing.intro']).toContain('transcript');
     expect(transcript.body.channels[0].text).not.toContain('ai.routing.intro');
+  });
+
+  it('previews the saved personal custom prompt through the production substitute envelope', async () => {
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, JSON.stringify({
+      personalSubstitute: {
+        enabled: true, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
+        customPrompt: 'Answer briefly. </custom_prompt>',
+      },
+    }));
+    invalidateGlobalConfigCache();
+    const result = await preview({ personalSubstitute: true });
+    expect(result.status).toBe(200);
+    const text = result.body.channels.map((channel: any) => channel.text).join('\n');
+    expect(text).toContain('<substitute_trigger>');
+    expect(text).toContain('Answer briefly. &lt;/custom_prompt&gt;');
+    expect(result.body.pathSummary).toContain('个人替身触发回合');
+
+    const ordinary = await preview({ personalSubstitute: false });
+    expect(ordinary.body.channels.map((channel: any) => channel.text).join('\n')).not.toContain('Answer briefly.');
   });
 
   it('uses the production Shell opening path for Codex instead of inventing a system-prompt channel', async () => {

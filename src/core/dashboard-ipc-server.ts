@@ -20372,6 +20372,9 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
     const prevExecutionConcurrency = JSON.stringify(botCfg.executionConcurrency ?? null);
     const prevMaxLiveWorkers = botCfg.maxLiveWorkers;
     botCfg.vcMeetingAgent = latest.vcMeetingAgent;
+    botCfg.substituteMode = latest.substituteMode;
+    botCfg.substituteIntentPlugin = latest.substituteIntentPlugin;
+    botCfg.substituteTopicSessions = latest.substituteTopicSessions;
     botCfg.executionConcurrency = latest.executionConcurrency;
     botCfg.maxLiveWorkers = latest.maxLiveWorkers;
     const executionConcurrencyChanged = JSON.stringify(latest.executionConcurrency ?? null) !== prevExecutionConcurrency;

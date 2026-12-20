@@ -1,0 +1,51 @@
+import { describe, expect, it } from 'vitest';
+import { validatePersonalSubstituteTargetBot } from '../src/core/personal-substitute-target-policy.js';
+import type { BotConfig } from '../src/bot-registry.js';
+import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
+
+function bot(patch: Record<string, unknown> = {}): BotConfig {
+  return {
+    larkAppId: 'cli_target',
+    cliId: 'claude-code',
+    backendType: 'pty',
+    apiOnly: false,
+    sandbox: false,
+    substituteMode: { enabled: true, targets: [{ openId: 'ou_owner' }] },
+    ...patch,
+  } as BotConfig;
+}
+
+function personal(patch: Partial<PersonalSubstituteGlobalConfig> = {}): PersonalSubstituteGlobalConfig {
+  return {
+    enabled: true,
+    targetBotAppId: 'cli_target',
+    targets: [{ openId: 'ou_owner' }],
+    readOnlyTools: true,
+    ...patch,
+  };
+}
+
+describe('personal substitute target policy', () => {
+  it('accepts a real target with matchable identity and required delivery support', () => {
+    expect(validatePersonalSubstituteTargetBot(bot(), personal())).toEqual({ ok: true });
+    expect(validatePersonalSubstituteTargetBot(bot(), personal({ readOnlyTools: false }))).toEqual({ ok: true });
+  });
+
+  it('rejects apiOnly and unmatchable owner identities', () => {
+    expect(validatePersonalSubstituteTargetBot(bot({ apiOnly: true }), personal({ readOnlyTools: false })))
+      .toEqual({ ok: false, error: 'personalSubstitute_target_apiOnly' });
+    expect(validatePersonalSubstituteTargetBot(bot(), personal({ targets: [{ appId: 'cli_owner' }] })))
+      .toEqual({ ok: false, error: 'personalSubstitute_targets_required' });
+  });
+
+  it('checks read-only and transcript support independently', () => {
+    expect(validatePersonalSubstituteTargetBot(bot({ cliId: 'codex' }), personal()))
+      .toEqual({ ok: false, error: 'personalSubstitute_read_only_cli_unsupported' });
+    expect(validatePersonalSubstituteTargetBot(bot({ cliId: 'codex' }), personal({ readOnlyTools: false })))
+      .toEqual({ ok: true });
+    expect(validatePersonalSubstituteTargetBot(
+      bot({ cliId: 'antigravity', sandbox: 'scratch' }),
+      personal({ readOnlyTools: false }),
+    )).toEqual({ ok: false, error: 'personalSubstitute_transcript_unsupported' });
+  });
+});

@@ -295,6 +295,16 @@ export class OutputDeliveryJournal {
     if (Number(saved.changes) !== 1) throw new Error('output_effect_receipt_conflict');
     return receipt;
   }
+  /** Read-only evidence for personal-owner echo suppression after a restart.
+   * A delivered provider receipt is authoritative even if the separate compact
+   * echo store failed to persist; this never invokes or replays the effect. */
+  hasDeliveredOwnerMessage(chatId: string, messageId: string): boolean {
+    const row = this.db.prepare("SELECT output_id FROM output_effects WHERE effect_key='substitute-owner-final' AND state='delivered' AND json_extract(receipt,'$.messageId')=? LIMIT 1")
+      .get(messageId) as { output_id: string } | undefined;
+    if (!row) return false;
+    const output = this.read(row.output_id);
+    return output?.sink.kind === 'im' && output.sink.chatId === chatId;
+  }
   settled(sessionId: string, turnId: string): OutputDeliveryRecord[] {
     return (this.db.prepare("SELECT id FROM outputs WHERE session_id=? AND turn_id=? AND state='settled' ORDER BY created_at")
       .all(sessionId, turnId) as Array<{ id: string }>).map(row => this.read(row.id)!);

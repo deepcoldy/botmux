@@ -7,6 +7,7 @@ import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES } from '../src/core/plugins/im-
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
 import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
+import { isPersonalSubstituteOwnerMessage } from '../src/services/personal-substitute-state-store.js';
 
 function gatewayWith(send: ReturnType<typeof vi.fn>, reachesSend = true): ImUserBridgeGateway {
   return {
@@ -189,6 +190,98 @@ describe('substitute owner-identity final delivery', () => {
     })).rejects.toMatchObject({ code: 'plugin_im_user_bridge_timeout' });
     expect(effectHooks.providerRequestStarted).toHaveBeenCalledTimes(1);
     expect(effectHooks.providerRequestNotDelivered).not.toHaveBeenCalled();
+  });
+
+  it('enforces the machine-wide target for legacy and personal owner turns', async () => {
+    const send = vi.fn().mockResolvedValue({
+      ok: true, status: 200, pluginId: 'generic_lark_bridge', result: { ok: true, platform: 'lark', messageId: 'om_owner' },
+    });
+    const global = { plugins: [], personalSubstitute: { enabled: true as const, targetBotAppId: 'cli_target' } };
+    await expect(sendSubstituteOwnerFinal({
+      ...base,
+      bot: { ...bot, larkAppId: 'cli_other' },
+      global,
+      target: { mode: 'plain', chatId: 'oc_chat' },
+      gateway: gatewayWith(send),
+    })).rejects.toMatchObject({ code: 'not_enabled' });
+    expect(send).not.toHaveBeenCalled();
+
+    await sendSubstituteOwnerFinal({
+      ...base,
+      bot: { ...bot, larkAppId: 'cli_target', substituteMode: { replyAsOwner: false } },
+      global: { ...global, personalSubstitute: { ...global.personalSubstitute, ownerSendSignature: '— new config' } },
+      ownerPolicy: { personal: true, ownerSendSignature: '— frozen personal' },
+      target: { mode: 'plain', chatId: 'oc_chat' },
+      gateway: gatewayWith(send),
+    });
+    expect(send.mock.calls[0][1].text).toBe('answer\n\n— frozen personal');
+  });
+
+  it('fails a frozen personal turn closed when its global target is removed or switched', async () => {
+    const send = vi.fn();
+    for (const personalSubstitute of [
+      { enabled: false, targetBotAppId: 'cli_target' },
+      { enabled: true, targetBotAppId: 'cli_new' },
+    ]) {
+      await expect(sendSubstituteOwnerFinal({
+        ...base,
+        bot: { ...bot, larkAppId: 'cli_target' },
+        global: { plugins: [], personalSubstitute },
+        ownerPolicy: { personal: true },
+        target: { mode: 'plain', chatId: 'oc_chat' },
+        gateway: gatewayWith(send),
+      })).rejects.toMatchObject({ code: 'not_enabled' });
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the live global target at the last provider-effect fence', async () => {
+    let global = { plugins: [], personalSubstitute: { enabled: true, targetBotAppId: 'cli_target' } };
+    const effectHooks = {
+      beforeProviderEffect: vi.fn(), providerRequestStarted: vi.fn(), providerRequestNotDelivered: vi.fn(),
+    };
+    const gateway = {
+      send: async (_platform: string, _request: unknown, options: any) => {
+        global = { ...global, personalSubstitute: { enabled: true, targetBotAppId: 'cli_other' } };
+        await options.beforeSend();
+        return { ok: true, status: 200, pluginId: 'generic_lark_bridge', result: { ok: true, platform: 'lark', messageId: 'om_should_not_send' } };
+      },
+    } as unknown as ImUserBridgeGateway;
+    await expect(sendSubstituteOwnerFinal({
+      ...base,
+      bot: { ...bot, larkAppId: 'cli_target' },
+      global,
+      readLiveGlobal: () => global,
+      ownerPolicy: { personal: true },
+      target: { mode: 'plain', chatId: 'oc_chat' },
+      gateway,
+      effectHooks,
+    })).rejects.toMatchObject({ code: 'not_enabled' });
+    expect(effectHooks.beforeProviderEffect).not.toHaveBeenCalled();
+    expect(effectHooks.providerRequestStarted).not.toHaveBeenCalled();
+    expect(effectHooks.providerRequestNotDelivered).toHaveBeenCalledOnce();
+  });
+
+  it('persists a successful personal answer message ID for echo suppression', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-personal-owner-echo-'));
+    vi.stubEnv('SESSION_DATA_DIR', directory);
+    try {
+      await sendSubstituteOwnerFinal({
+        ...base,
+        bot: { ...bot, larkAppId: 'cli_target' },
+        global: { plugins: [], personalSubstitute: { enabled: true, targetBotAppId: 'cli_target' } },
+        ownerPolicy: { personal: true, ownerSendSignature: '— old frozen signature' },
+        target: { mode: 'plain', chatId: 'oc_chat' },
+        gateway: gatewayWith(vi.fn().mockResolvedValue({
+          ok: true, status: 200, pluginId: 'generic_lark_bridge',
+          result: { ok: true, platform: 'lark', messageId: 'om_persistent_echo' },
+        })),
+      });
+      expect(isPersonalSubstituteOwnerMessage('cli_target', 'oc_chat', 'om_persistent_echo')).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it('cannot be used when replyAsOwner is off', async () => {

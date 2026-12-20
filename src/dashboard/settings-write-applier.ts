@@ -38,6 +38,7 @@ import {
   setGlobalLocale,
   writeCodexNotifierConfig,
   writeHostOverloadAlertConfig,
+  writePersonalSubstituteConfig,
   writeScheduleBotGrantConfig,
   writeGlobalTaskRoutingConfig,
   patchGlobalTaskRoutingConfig,
@@ -68,6 +69,7 @@ import { isLocalDevInstall } from '../utils/install-info.js';
 import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
 import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../core/session-temp-config.js';
+import { normalizePersonalSubstituteConfig } from '../core/personal-substitute-config.js';
 
 /**
  * Snapshot returned by `resolveDashboardSettings` — mirrors the existing
@@ -151,6 +153,18 @@ export interface ResolvedDashboardSettingsView {
     /** Whether the selected target bot's daemon is currently online (else the
      *  alert can't be delivered — the UI surfaces this). */
     targetDaemonOnline?: boolean;
+  };
+  personalSubstitute?: Omit<import('../global-config.js').PersonalSubstituteGlobalConfig, 'targetBotAppId'> & {
+    targetBotAppId: string | null;
+    botOptions?: Array<{
+      larkAppId: string;
+      botName: string | null;
+      cliId: string;
+      online: boolean;
+      legacyReplyAsOwner: boolean;
+      readOnlySupported: boolean;
+    }>;
+    legacyOwnerBotAppIds?: string[];
   };
   noVisibleOutputHint: boolean;
   crossPrincipalInterruption: boolean;
@@ -256,6 +270,8 @@ export interface SettingsWriteApplierDeps {
   writeCodexNotifierConfig: (config: import('../global-config.js').CodexNotifierGlobalConfig) => void;
   /** Replace known host-overload-alert fields while preserving future sibling keys. */
   writeHostOverloadAlertConfig: (config: import('../global-config.js').HostOverloadAlertGlobalConfig) => void;
+  /** Replace known personal-substitute fields while preserving future keys. */
+  writePersonalSubstituteConfig: (config: import('../global-config.js').PersonalSubstituteGlobalConfig) => void;
   /** Write the bot-grant entry; defaults are removed, other scheduleDelegation keys kept. */
   writeScheduleBotGrantConfig: (patch: Parameters<typeof writeScheduleBotGrantConfig>[0]) => void;
   /** Validate and write the machine-wide task-routing block (null clears it). */
@@ -294,6 +310,11 @@ export interface SettingsWriteApplierDeps {
     appId: string,
     options?: { requireReady?: boolean },
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Validate the selected Bot, inherited targets and launch/read-only support. */
+  validatePersonalSubstituteTarget?: (
+    appId: string,
+    config: import('../global-config.js').PersonalSubstituteGlobalConfig,
+  ) => Promise<{ ok: true } | { ok: false; error: string }>;
   /** Reconcile the stable core Hook command before enabling notification. */
   installCodexNotifierHook?: () => void;
   /** locked_only currently depends on macOS IORegistry. */
@@ -319,6 +340,7 @@ export function defaultSettingsWriteApplierDeps(
     mergeGlobalConfig,
     writeCodexNotifierConfig,
     writeHostOverloadAlertConfig,
+    writePersonalSubstituteConfig,
     writeScheduleBotGrantConfig,
     writeGlobalTaskRoutingConfig,
     patchGlobalTaskRoutingConfig,
@@ -377,6 +399,8 @@ export type ApplySettingsWriteError =
   | 'invalid_stuckCardInitiatorKeys'
   | 'invalid_modelQueueNotify'
   | 'invalid_codexNotifier'
+  | `personalSubstitute_${string}`
+  | 'invalid_personalSubstitute'
   | 'invalid_codexNotifier_enabled'
   | 'invalid_codexNotifier_targetBotAppId'
   | 'invalid_codexNotifier_notifyWhen'
@@ -906,6 +930,41 @@ export async function applySettingsWrite(
     hostOverloadAlertPatch = next;
   }
 
+  let personalSubstitutePatch: import('../global-config.js').PersonalSubstituteGlobalConfig | undefined;
+  if ('personalSubstitute' in obj) {
+    const raw = obj.personalSubstitute;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, error: 'invalid_personalSubstitute' };
+    }
+    const incoming = raw as Record<string, unknown>;
+    const current = deps.readGlobalConfig().personalSubstitute ?? { enabled: false };
+    const merged: Record<string, unknown> = {
+      ...current,
+      ...incoming,
+      enabled: incoming.enabled ?? current.enabled ?? false,
+    };
+    for (const [key, value] of Object.entries(incoming)) {
+      if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
+          || key === 'customPrompt' || key === 'ownerSendSignature') && value === '')) {
+        delete merged[key];
+      }
+    }
+    if (incoming.targetBotAppId === null || incoming.targetBotAppId === '') delete merged.targetBotAppId;
+    try {
+      personalSubstitutePatch = normalizePersonalSubstituteConfig(merged, { strict: true })!;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'invalid_personalSubstitute';
+      return { ok: false, error: reason as ApplySettingsWriteError };
+    }
+    if (personalSubstitutePatch.targetBotAppId && deps.validatePersonalSubstituteTarget) {
+      const validation = await deps.validatePersonalSubstituteTarget(
+        personalSubstitutePatch.targetBotAppId,
+        personalSubstitutePatch,
+      );
+      if (!validation.ok) return { ok: false, error: validation.error as ApplySettingsWriteError };
+    }
+  }
+
   let scheduleBotGrantPatch: Parameters<typeof writeScheduleBotGrantConfig>[0] | undefined;
   if ('scheduleBotGrants' in obj) {
     const raw = obj.scheduleBotGrants;
@@ -1350,6 +1409,11 @@ export async function applySettingsWrite(
 
   if (hostOverloadAlertPatch) {
     deps.writeHostOverloadAlertConfig(hostOverloadAlertPatch);
+    touched = true;
+  }
+
+  if (personalSubstitutePatch) {
+    deps.writePersonalSubstituteConfig(personalSubstitutePatch);
     touched = true;
   }
 

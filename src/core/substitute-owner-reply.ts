@@ -1,6 +1,6 @@
 import type { BotConfig } from '../bot-registry.js';
 import type { GlobalConfig } from '../global-config.js';
-import type { FrozenSessionReplyTarget } from '../types.js';
+import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
 import { appendOwnerSendSignature } from './owner-send-signature.js';
 import { resolveEffectivePluginIds } from './plugins/effective.js';
 import {
@@ -10,6 +10,7 @@ import {
 import { logger } from '../utils/logger.js';
 import type { OutputProviderEffectHooks } from '../services/output-delivery-journal.js';
 import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, type ImUserBridgeSendRequest } from './plugins/im-user-bridge/protocol.js';
+import { notePersonalSubstituteOwnerMessage } from '../services/personal-substitute-state-store.js';
 
 export class SubstituteOwnerSendError extends Error {
   readonly code: string;
@@ -24,16 +25,21 @@ export class SubstituteOwnerSendError extends Error {
 }
 
 export interface SubstituteOwnerFinalInput {
-  bot: Pick<BotConfig, 'plugins' | 'steward' | 'substituteMode'>;
-  global: Pick<GlobalConfig, 'plugins'>;
+  bot: Pick<BotConfig, 'larkAppId' | 'plugins' | 'steward' | 'substituteMode'>;
+  global: Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>;
   sessionId: string;
   chatId: string;
   target: FrozenSessionReplyTarget;
   text: string;
   attachments?: ImUserBridgeAttachment[];
+  /** Frozen per-turn authority; old persisted turns without it use legacy config. */
+  ownerPolicy?: SubstituteOwnerTurnPolicy;
   clientRequestId: string;
   gateway?: ImUserBridgeGateway;
   effectHooks?: OutputProviderEffectHooks;
+  /** Production passes a fresh global reader so the provider-effect fence also
+   * rejects a target switch that happened while the gateway was waiting. */
+  readLiveGlobal?: () => Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>;
   assertCurrent?: () => void;
   signal?: AbortSignal;
 }
@@ -43,7 +49,9 @@ function ownerSendPayload(input: SubstituteOwnerFinalInput): ImUserBridgeSendReq
   // A substitute-specific signature overrides the steward default. There is
   // exactly one append layer, so either a matching steward default or an
   // already-present trailing substitute signature remains idempotent.
-  const signature = mode?.ownerSendSignature ?? input.bot.steward?.ownerSendSignature;
+  const signature = input.ownerPolicy
+    ? input.ownerPolicy.ownerSendSignature ?? input.bot.steward?.ownerSendSignature
+    : mode?.ownerSendSignature ?? input.bot.steward?.ownerSendSignature;
   const target = input.target;
   return {
     platform: 'lark',
@@ -72,9 +80,27 @@ export function substituteOwnerTextRequestExceedsLimit(input: SubstituteOwnerFin
 
 /** Automatic final-answer transport for substitute mode. Plugin selection is
  * entirely capability based; no bridge plugin id is baked into Botmux. */
+function assertOwnerSendEnabled(
+  input: SubstituteOwnerFinalInput,
+  global: Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>,
+): void {
+  const personal = global.personalSubstitute;
+  if (input.ownerPolicy?.personal === true) {
+    if (personal?.enabled !== true || !personal.targetBotAppId
+        || personal.targetBotAppId !== input.bot.larkAppId) {
+      throw new SubstituteOwnerSendError('not_enabled');
+    }
+  } else {
+    if (input.bot.substituteMode?.replyAsOwner !== true) throw new SubstituteOwnerSendError('not_enabled');
+    if (personal?.enabled === true && personal.targetBotAppId
+        && input.bot.larkAppId !== personal.targetBotAppId) {
+      throw new SubstituteOwnerSendError('not_enabled');
+    }
+  }
+}
+
 export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput): Promise<{ messageId: string; pluginId: string }> {
-  const mode = input.bot.substituteMode;
-  if (mode?.replyAsOwner !== true) throw new SubstituteOwnerSendError('not_enabled');
+  assertOwnerSendEnabled(input, input.global);
   const gateway = input.gateway ?? createImUserBridgeGateway();
   const outcome = await gateway.send('lark', ownerSendPayload(input), {
     enabledPluginIds: resolveEffectivePluginIds(input.bot, input.global),
@@ -82,11 +108,13 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     beforeSend: () => {
       try {
         input.assertCurrent?.();
+        assertOwnerSendEnabled(input, input.readLiveGlobal?.() ?? input.global);
         input.effectHooks?.beforeProviderEffect();
-      } catch {
+      } catch (error) {
         // The gateway invokes this fence before constructing /send, so this is
         // definite non-delivery rather than an uncertain provider attempt.
         input.effectHooks?.providerRequestNotDelivered();
+        if (error instanceof SubstituteOwnerSendError) throw error;
         throw new SubstituteOwnerSendError('session_not_current');
       }
       // From this point every upstream HTTP status is ambiguous: the plugin may
@@ -101,5 +129,14 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     throw new SubstituteOwnerSendError(outcome.code, outcome.pluginId);
   }
   logger.info(`[substitute] owner send succeeded plugin=${outcome.pluginId} chat=${input.chatId} session=${input.sessionId} message=${outcome.result.messageId}`);
+  if (input.ownerPolicy?.personal === true) {
+    try {
+      notePersonalSubstituteOwnerMessage(input.bot.larkAppId, input.chatId, outcome.result.messageId);
+    } catch (error) {
+      // The provider has already accepted the message; never turn a bookkeeping
+      // failure into an ambiguous retry that could duplicate the owner answer.
+      logger.warn(`[personal-substitute] failed to persist echo evidence chat=${input.chatId} message=${outcome.result.messageId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   return { messageId: outcome.result.messageId, pluginId: outcome.pluginId };
 }

@@ -284,6 +284,13 @@ export interface TurnParticipant {
  * ambiguity gate; `rootMessageId`/`quoteOnly`/`substitute` are chat-scope-only
  * routing metadata. `substituteOwnerDelivery` is scope-independent and never
  * participates in card suppression or footer addressing. */
+export interface SubstituteOwnerTurnPolicy {
+  /** True only for the machine-wide personal-substitute path. */
+  personal: boolean;
+  /** Frozen substitute signature; undefined inherits the steward signature. */
+  ownerSendSignature?: string;
+}
+
 export interface ReplyTargetEntry {
   rootMessageId?: string;
   updatedAt: string;
@@ -293,6 +300,8 @@ export interface ReplyTargetEntry {
   substituteOwnerDelivery?: boolean;
   /** Frozen replyMode=quote for this owner-delivery turn, including thread scope. */
   substituteOwnerQuote?: boolean;
+  /** Owner identity and signature authority captured for this exact turn. */
+  substituteOwnerPolicy?: SubstituteOwnerTurnPolicy;
   senderOpenId?: string;
   /** Turn-window counterparts (sender + @-mentions, self bot excluded, deduped
    *  by open_id) accumulated across every message folded into this turn,
@@ -2084,6 +2093,25 @@ export interface SubstituteTriggerIdentity {
   unionId?: string;
 }
 
+export interface PersonalSubstituteTurnEvidence {
+  chatType: 'group' | 'p2p';
+  targetMentioned: boolean;
+  /** Immutable inbound message ID for persisted owner-echo evidence. */
+  messageId: string;
+  /** Immutable inbound sender facts, used only for policy revalidation. */
+  sender: {
+    openId?: string;
+    userId?: string;
+    unionId?: string;
+    senderType?: string;
+  };
+  /** Mention-stripped authored text before prefix removal. */
+  gateText: string;
+  /** Full immutable keyword projection, including post title and link text. */
+  keywordText: string;
+  hasAttachments?: boolean;
+}
+
 export interface SubstituteTrigger {
   /** Canonical identity copied only from Botmux configuration. */
   target: SubstituteTriggerIdentity;
@@ -2093,6 +2121,14 @@ export interface SubstituteTrigger {
   /** Daemon-resolved launch policy for this exact substitute admission. */
   readOnly?: import('./core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy;
   replyAsOwner?: boolean;
+  /** Personal global trigger only: prefix-free user text and operator policy. */
+  promptText?: string;
+  customPrompt?: string;
+  personalSubstitute?: true;
+  /** Immutable event facts for revalidating pause/presence/duty at admission. */
+  personalEvidence?: PersonalSubstituteTurnEvidence;
+  /** Frozen into the exact reply-target turn before any queue/worker wait. */
+  ownerPolicy?: SubstituteOwnerTurnPolicy;
 }
 
 export interface LarkMessage {

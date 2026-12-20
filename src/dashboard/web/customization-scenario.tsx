@@ -17,6 +17,7 @@ export interface CustomizationScenario {
   workflowHint: boolean;
   noVisibleOutputHint: boolean;
   crossPrincipalInterruption: boolean;
+  personalSubstitute: boolean;
   promptInjection: 'default' | 'none';
   envelopeMode: 'auto' | 'hook' | 'inline';
   sendKind: 'final' | 'progress' | 'auxiliary';
@@ -28,6 +29,7 @@ export const DEFAULT_CUSTOMIZATION_SCENARIO: CustomizationScenario = {
   attentionSend: true, triggerUserAuth: false, larkTool: false,
   whiteboard: false, chatContext: false, attachments: false, summaryMemory: false,
   workflowHint: false, noVisibleOutputHint: false, crossPrincipalInterruption: false,
+  personalSubstitute: false,
   promptInjection: 'default', envelopeMode: 'auto', sendKind: 'final', unifiedReply: false,
 };
 
@@ -130,7 +132,7 @@ function scenarioCliLabel(id: string, label: string): string {
 
 const FEATURE_LABELS: Array<{ key: keyof Pick<CustomizationScenario,
   'attentionSend' | 'triggerUserAuth' | 'larkTool' | 'whiteboard' | 'chatContext' | 'attachments'
-  | 'summaryMemory' | 'workflowHint' | 'noVisibleOutputHint' | 'crossPrincipalInterruption'>; label: string }> = [
+  | 'summaryMemory' | 'workflowHint' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'personalSubstitute'>; label: string }> = [
   { key: 'attentionSend', label: '--attention 举手' },
   { key: 'triggerUserAuth', label: '按触发人鉴权' },
   { key: 'larkTool', label: '托管 lark-cli 工具' },
@@ -141,6 +143,7 @@ const FEATURE_LABELS: Array<{ key: keyof Pick<CustomizationScenario,
   { key: 'workflowHint', label: 'Workflow 提示' },
   { key: 'noVisibleOutputHint', label: '无可见输出防重发' },
   { key: 'crossPrincipalInterruption', label: '跨主体 XPI' },
+  { key: 'personalSubstitute', label: '个人替身触发回合（含 customPrompt）' },
 ];
 
 export function CustomizationScenarioSelector(props: {
@@ -155,7 +158,11 @@ export function CustomizationScenarioSelector(props: {
   loading?: boolean;
 }) {
   const { value } = props;
-  const update = <K extends keyof CustomizationScenario>(key: K, next: CustomizationScenario[K]) => props.onChange({ ...value, [key]: next });
+  const update = <K extends keyof CustomizationScenario>(key: K, next: CustomizationScenario[K]) => props.onChange({
+    ...value,
+    [key]: next,
+    ...(key === 'personalSubstitute' && next === true ? { replyDelivery: 'transcript' as const } : {}),
+  });
   const optionalCount = FEATURE_LABELS.filter(feature => value[feature.key]).length + (value.envelopeMode === 'inline' ? 1 : 0);
   return (
     <div className="cz-scenario" data-testid="customization-scenario">
@@ -191,7 +198,7 @@ export function CustomizationScenarioSelector(props: {
       <details className="cz-feature-details">
         <summary>更多场景条件（可选）{optionalCount ? ` · 已选 ${optionalCount}` : ''}</summary>
         <div className="cz-feature-grid">
-          {FEATURE_LABELS.map(feature => <label key={feature.key} className="cz-feature-check">
+          {FEATURE_LABELS.filter(feature => props.scope === 'feishu' || feature.key !== 'personalSubstitute').map(feature => <label key={feature.key} className="cz-feature-check">
             <input type="checkbox" checked={value[feature.key]} onChange={e => update(feature.key, e.target.checked)} />
             <span>{feature.label}</span>
           </label>)}

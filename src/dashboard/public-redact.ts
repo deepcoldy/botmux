@@ -387,6 +387,7 @@ export function redactSettingsForPublic(settings: unknown): unknown {
   // httpProxy may embed `user:pass@` credentials.
   const {
     codexNotifier: _privateNotifier, hostOverloadAlert: _privateOverload, httpProxy: _privateProxy,
+    personalSubstitute: _privatePersonalSubstitute,
     bugfixBot: _privateBugfixBot,
     larkOpenApiBaseUrls: _privateOpenApiBaseUrls,
     scheduleBotGrants: _privateScheduleGrants, taskRouting: _privateTaskRouting,
