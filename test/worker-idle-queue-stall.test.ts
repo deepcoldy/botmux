@@ -2473,10 +2473,19 @@ describe('queued schedule run at the closed visible turn (background work only)'
     } finally { vi.useRealTimers(); }
   });
 
-  it('retains the schedule when the CLI opens a wake-up turn during admission', async () => {
+  it('retains the schedule when the CLI opens a wake-up turn during admission (read from the transcript)', async () => {
     const { h, written, tracker } = trackedBoundary();
+    // Claude bridge on: a record appended to the jsonl reaches the tracker only
+    // when bridgeIngest() drains it. Nothing else reads it during admission.
+    const jsonl: any[] = [];
+    h.bridgeJsonlPath = '/nonexistent/wake-probe.jsonl';
+    h.bridgeBaselineDone = true;
+    h.bridgeIngest = vi.fn(() => { for (const ev of jsonl.splice(0)) tracker.observe(ev); });
+    h.scheduleSubmitFailureNotify = vi.fn();
+    h.bridgeMarkPendingTurn = vi.fn();
+    h.idleDetector = { ...h.idleDetector, noteClaudePtyWrite: () => {}, isStartupComplete: () => true, reset: () => {} };
     h.requestScheduledInputAdmission = vi.fn(async () => {
-      tracker.observe({ type: 'user', uuid: 'w1', message: { role: 'user', content: 'continue with the next step' } } as any);
+      jsonl.push({ type: 'user', uuid: 'w1', message: { role: 'user', content: 'continue with the next step' } });
       return 'allow';
     });
     h.pendingMessages = [scheduled()];

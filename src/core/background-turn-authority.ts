@@ -179,10 +179,12 @@ export function isDeferrableAuthorityReleaseReason(reason: string): boolean {
     || reason === 'structured_turn_retired';
 }
 
-/** Releases that leave the CLI at the visible turn the hold kept: the hold
- *  ran out or its work settled with no new turn starting. A supersede,
- *  interrupt, reset, foreign notification or failed wake starts or marks a
- *  turn of its own and is no such boundary. */
+/** Releases after which the CLI may still sit at the visible turn the hold
+ *  kept: the hold ran out or its work settled. A supersede, interrupt, reset,
+ *  foreign notification or failed wake starts or marks a turn of its own and
+ *  is no such boundary. A TTL release can also come as a wake-up opens its
+ *  turn; the tracker has read that record before the hold moves, so the
+ *  re-driven flush sees the open turn and writes nothing. */
 export function isVisibleTurnBoundaryRelease(reason: BackgroundAuthorityRevokeReason): boolean {
   return reason === 'hold_ttl_exceeded'
     || reason === 'all_tasks_settled'

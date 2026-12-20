@@ -43663,10 +43663,15 @@ async function flushPending(): Promise<void> {
     : undefined;
   // The admission awaits between that boundary and the schedule's write leave
   // room for the CLI to open a turn of its own (a background task's wake-up);
-  // a main-turn record since the snapshot retains the schedule instead.
-  const visibleTurnBoundaryStillClosed = (): boolean => !visibleTurnBoundaryBeforeWrite
-    || itemsWrittenInThisFlush > 0
-    || backgroundTaskTracker.mainTurnSnapshot().seq === visibleTurnBoundaryBeforeWrite.tracker.seq;
+  // a main-turn record since the snapshot retains the schedule instead. Read
+  // the transcript first: nothing else need have drained that record yet.
+  const visibleTurnBoundaryStillClosed = (): boolean => {
+    if (!visibleTurnBoundaryBeforeWrite || itemsWrittenInThisFlush > 0) return true;
+    if (claudeBridgeActive && bridgeBaselineDone && typeof bridgeIngest === 'function') {
+      try { bridgeIngest(); } catch { /* best-effort */ }
+    }
+    return backgroundTaskTracker.mainTurnSnapshot().seq === visibleTurnBoundaryBeforeWrite.tracker.seq;
+  };
   if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady
     && !traexAdmissionWriteCyclePending) {
     // No queue item has been dequeued yet. A viewport/admission refusal here is
