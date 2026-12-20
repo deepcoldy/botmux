@@ -1,9 +1,10 @@
 import { createElement, Fragment } from 'react';
 import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BotAgentSection, BotOverviewPanel, BotDescriptionControl, BotDefaultsPage, focusBotDefaultsTarget, isBotListHash } from '../src/dashboard/web/bot-defaults-page.js';
+import { BotAgentSection, BotOverviewPanel, BotDescriptionControl, BotDefaultsPage, BOT_PROFILE_SHARED_PARTS, focusBotDefaultsTarget, isBotListHash, resolveBotDefaultsTarget } from '../src/dashboard/web/bot-defaults-page.js';
+import { BotSectionRail, extractSectionRailTitle } from '../src/dashboard/web/bot-section-rail.js';
 import { findBotDefaultsSection, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
-import { BotProfileIdentityFields } from '../src/dashboard/web/bot-profile-ui.js';
+import { BotProfileIdentityFields, BotSettingActions } from '../src/dashboard/web/bot-profile-ui.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
@@ -379,13 +380,21 @@ describe('Bot directory navigation', () => {
     expect(summary.findByProps({ 'data-bd-summary': 'directory' }).props.title).toBeTruthy();
   });
 
-  it('renders each common settings heading immediately above its card', async () => {
+  it('renders common settings in route 1B single-column reading order with independent mention group', async () => {
     await mountDirectory(`${listHash}?bot=test-bot&tab=common`);
     const root = renderer!.root;
-    expect(root.findByProps({ className: 'bd-common-col bd-common-col-left' }).findByProps({ id: 'bd-section-agent' })).toBeDefined();
-    const right = root.findByProps({ className: 'bd-common-col bd-common-col-right' });
-    expect(right.findAllByType('section').filter(node => node.props.className === 'bd-tile').map(node => node.props.id))
-      .toEqual(['bd-section-working-dir', 'bd-section-role']);
+    const panel = root.findByProps({ id: 'bd-panel-common' });
+    expect(panel.findByProps({ 'data-bd-rail-layout': true })).toBeDefined();
+    const grid = panel.findByProps({ className: 'bd-tab-grid bd-tab-grid-rail bd-common-grid' });
+    const directIds = grid.children
+      .filter((child): child is TestRenderer.ReactTestInstance => typeof child !== 'string' && typeof child.props?.id === 'string')
+      .map(child => child.props.id);
+    expect(directIds).toEqual([
+      'bd-section-agent',
+      'bd-section-working-dir',
+      'bd-section-role',
+      'bd-section-feishu-mention',
+    ]);
     for (const section of ['agent', 'working-dir', 'role']) {
       const tile = root.findByProps({ id: `bd-section-${section}` });
       const group = tile.findByProps({ className: 'bd-section' });
@@ -393,8 +402,54 @@ describe('Bot directory navigation', () => {
       const card = group.findByProps({ className: 'bd-group-card' });
       expect(group.children).toEqual([title, card]);
     }
-    const mentionCard = root.findByProps({ id: 'bd-section-agent' }).findByProps({ className: 'bd-group-card bd-mention-card' });
+    expect(root.findByProps({ id: 'bd-section-agent' }).findAllByProps({ className: 'bd-mention-group' })).toHaveLength(0);
+    const mentionGroup = root.findByProps({ id: 'bd-section-feishu-mention' });
+    const mentionCard = mentionGroup.findByProps({ className: 'bd-group-card bd-mention-card' });
     expect(mentionCard.findByProps({ className: 'bd-mention-agent-setting' })).toBeDefined();
+  });
+
+  it('resolves entryAgent.feishu deep link to the standalone mention section and hides rail with fewer than two items', async () => {
+    const mentionNode = { classList: { contains: (cls: string) => cls === 'bd-mention-group' } } as unknown as HTMLElement;
+    const agentNode = { querySelector: () => null } as unknown as HTMLElement;
+    const doc = {
+      getElementById: (id: string) => id === 'bd-section-agent' ? agentNode
+        : id === 'bd-section-feishu-mention' ? mentionNode : null,
+    };
+    const resolved = resolveBotDefaultsTarget(
+      { tab: 'common', section: findBotDefaultsSection('agent')!, field: 'entryAgent.feishu' },
+      doc,
+      en,
+      'lark',
+    );
+    expect(resolved.target).toBe(mentionNode);
+    expect(resolved.block).toBe('start');
+
+    expect(createDashboardTranslator('zh')('botDefaults.railTitle')).toBe('本页分组');
+    expect(en('botDefaults.railTitle')).toBe('On this page');
+
+    const onSelect = vi.fn();
+    const itemA = { id: 'bd-section-agent', label: '大脑与模型', target: agentNode };
+    const itemB = { id: 'bd-section-working-dir', label: '工作目录', target: mentionNode };
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BotSectionRail, { items: [itemA], activeId: itemA.id, onSelect }));
+    });
+    expect(renderer!.toJSON()).toBeNull();
+
+    await act(async () => {
+      renderer!.update(createElement(BotSectionRail, { items: [itemA, itemB], activeId: itemA.id, onSelect }));
+    });
+    const buttons = renderer!.root.findAllByProps({ className: 'bd-section-rail-item' })
+      .concat(renderer!.root.findAllByProps({ className: 'bd-section-rail-item is-active' }));
+    expect(buttons).toHaveLength(2);
+    expect(renderer!.root.findByProps({ 'data-rail-target': itemA.id }).props['aria-current']).toBe('location');
+    act(() => renderer!.root.findByProps({ 'data-rail-target': itemB.id }).props.onClick());
+    expect(onSelect).toHaveBeenCalledWith(itemB);
+
+    const mockHeading = {
+      querySelector: (sel: string) => sel === '.bd-field-title-text' ? { textContent: '  工作目录  ' } : null,
+      textContent: '工作目录 ?',
+    } as unknown as HTMLElement;
+    expect(extractSectionRailTitle(mockHeading)).toBe('工作目录');
   });
 
   it.each([['zh', '长期记忆'], ['en', 'Long-term memory']] as const)(
@@ -427,5 +482,57 @@ describe('Bot directory navigation', () => {
     expect(rows()).toHaveLength(2);
     expect(confirm).toHaveBeenCalledTimes(2);
     expect(pendingLeavePrompt()).toBeNull();
+  });
+
+  it('marks untouched common save actions as clean without disabling clicks, and activates on edit', async () => {
+    const onSave = vi.fn();
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Fragment, null,
+        createElement(BotSettingActions, { action: 'save-clean', label: 'Save', busy: false, dirty: false, onSave }),
+        createElement(BotSettingActions, { action: 'save-dirty', label: 'Save', busy: false, dirty: true, onSave }),
+        createElement(BotSettingActions, { action: 'save-default', label: 'Save', busy: false, onSave }),
+      ));
+    });
+    const cleanBtn = renderer!.root.findByProps({ 'data-action': 'save-clean' });
+    expect(cleanBtn.props['data-state']).toBe('clean');
+    expect(cleanBtn.props.disabled).toBe(false);
+    act(() => cleanBtn.props.onClick());
+    expect(onSave).toHaveBeenCalledOnce();
+    expect(renderer!.root.findByProps({ 'data-action': 'save-dirty' }).props['data-state']).toBeUndefined();
+    expect(renderer!.root.findByProps({ 'data-action': 'save-default' }).props['data-state']).toBeUndefined();
+
+    await act(async () => renderer!.unmount());
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { ...bot, defaultWorkingDir: '/repo' },
+        patchBot: vi.fn(),
+        putCardPref: vi.fn(),
+        onOpenTraces: vi.fn(),
+        onOpenMemory: vi.fn(),
+      }));
+    });
+    const saveWd = () => renderer!.root.findByProps({ 'data-action': 'save-working-dir' });
+    expect(saveWd().props['data-state']).toBe('clean');
+    expect(saveWd().props.disabled).toBe(false);
+    expect(renderer!.root.findByProps({ 'data-action': 'open-traces' })).toBeDefined();
+    expect(renderer!.root.findByProps({ 'data-action': 'open-memory' })).toBeDefined();
+    await act(async () => renderer!.root.findByProps({ 'data-input': 'workingDir' }).props.onChange({ currentTarget: { value: '/repo-next' } }));
+    expect(saveWd().props['data-state']).toBeUndefined();
+    await act(async () => renderer!.root.findByProps({ 'data-input': 'workingDir' }).props.onChange({ currentTarget: { value: '/repo' } }));
+    expect(saveWd().props['data-state']).toBe('clean');
+
+    await act(async () => renderer!.unmount());
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BotAgentSection, {
+        bot, sessionFallback: 'codex',
+        cliState: { options: [], ttadkModelDefault: '', ttadkModelSuggestions: [] },
+        patchBot: vi.fn(),
+      }));
+    });
+    const saveAgent = () => renderer!.root.findByProps({ 'data-action': 'save-agent' });
+    expect(saveAgent().props['data-state']).toBe('clean');
+    expect(saveAgent().props.disabled).toBe(false);
+    await act(async () => renderer!.root.findByProps({ dataInput: 'agentReasoningEffort' }).props.onChange('high'));
+    expect(saveAgent().props['data-state']).toBeUndefined();
   });
 });

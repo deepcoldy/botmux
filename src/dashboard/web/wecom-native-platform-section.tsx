@@ -45,6 +45,7 @@ export function WecomNativePlatformSection({ id, value, save }: {
       setBusy(false);
     }
   }
+  const dirty = JSON.stringify(draft) !== JSON.stringify(value ?? {});
   return (
     <section className="bd-tile" id={id} aria-label={tr('botDefaults.wecom.platform.aria')} data-provider-only="wecom">
       <NativeGroup title={tr('botDefaults.wecom.platform.sessionsTitle')}>
@@ -87,6 +88,7 @@ export function WecomNativePlatformSection({ id, value, save }: {
           savingLabel={tr('botDefaults.wecom.saving')}
           busy={busy}
           status={status}
+          dirty={dirty}
           onSave={() => void submit()}
         />
       </NativeGroup>
