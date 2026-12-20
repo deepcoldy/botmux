@@ -1520,6 +1520,18 @@ export interface Session {
    * `cli-server.json`). Dynamic port and CSRF token are never persisted here.
    */
   sharedServer?: import('./core/existing-app-server.js').SharedServerBinding;
+  /** Frozen at ordinary-topic creation for Antigravity `existingAppServer.newTopics: "create"`;
+   *  input stays in the activation journal until `CreateConversation` commits and binds `sharedServer`. */
+  antigravitySharedOpening?: {
+    serverFile: string;
+    home?: string;
+    cwd?: string;
+    title?: string;
+    projectRouteRevision?: number;
+    phase?: 'creating' | 'created';
+    conversationId?: string;
+    pendingDefaults?: Pick<Session, 'model' | 'reasoningEffort'>;
+  };
   /** Frozen at ordinary-topic creation; input stays in the activation journal. */
   sharedThreadOpening?: {
     endpoint: string;

@@ -11,6 +11,17 @@ export const ANTIGRAVITY_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['
 export function isAntigravityThinkingModel(model: string | undefined): boolean {
   return /-thinking$/i.test(model?.trim() ?? '');
 }
+/** Antigravity display/catalog labels ending in a parenthesized tier such as
+ *  `Gemini 4 Hydrogen (Low)` or `Gemini Neon (High)` encode the reasoning tier
+ *  inside the model identifier itself. Passing standalone `--effort` alongside
+ *  them causes `agy >= 1.6.0` to reject the override and fall back to default. */
+export function isAntigravityParenthesizedTierModel(model: string | undefined): boolean {
+  return /\((?:low|medium|high|xhigh|max|ultra)\)\s*$/i.test(model?.trim() ?? '');
+}
+/** Whether `agy` rejects or drops a standalone `--effort` flag for `model`. */
+export function antigravityModelDisallowsEffortFlag(model: string | undefined): boolean {
+  return isAntigravityThinkingModel(model) || isAntigravityParenthesizedTierModel(model);
+}
 /** Doubao's model-independent CLI flag accepts these BotMux levels; the
  * selected provider decides how to honour them. `ultra` is rejected by the CLI. */
 export const DOUBAO_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -492,9 +503,10 @@ export function reasoningEffortsForCliModel(
   catalog?: ReasoningCatalog | null,
 ): readonly CodexReasoningEffort[] {
   if (cliId === 'antigravity') {
-    // `-thinking` ids reject any standalone --effort; report no levels so the
-    // chooser, save validation and keep-rule all omit the flag.
-    return isAntigravityThinkingModel(model) ? [] : ANTIGRAVITY_REASONING_EFFORTS;
+    // `-thinking` ids and parenthesized-tier labels (`Gemini 4 Hydrogen (Low)`)
+    // reject standalone --effort; report no levels so the chooser, save
+    // validation, launch resolver, and shared-server snapshots all omit it.
+    return antigravityModelDisallowsEffortFlag(model) ? [] : ANTIGRAVITY_REASONING_EFFORTS;
   }
   if (cliId === 'atomcode') return ATOMCODE_REASONING_EFFORTS;
   if (cliId === 'onlyloops') return ONLYLOOPS_REASONING_EFFORTS;

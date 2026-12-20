@@ -10145,7 +10145,7 @@ export async function startCodexAppThreadSession(
         && candidate.session.status === 'active',
     );
     if (!current || current !== ds) return { status: 'gone' as const };
-    if (hasProtectedSessionMutationOwnership(current)) {
+    if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
       return { status: 'pending' as const, anchor: sessionAnchorId(current) };
     }
     current.adoptedFrom = undefined;
@@ -10219,19 +10219,30 @@ export function findConflictingAntigravitySharedBinding(
   conversationId: string,
   currentSessionId: string,
   activeSessions: Iterable<Pick<DaemonSession, 'session'>>,
-  storedSessions: Iterable<Pick<import('../types.js').Session, 'sessionId' | 'status' | 'cliId' | 'cliSessionId' | 'sharedServer'>> = [],
+  storedSessions: Iterable<Pick<import('../types.js').Session, 'sessionId' | 'status' | 'cliId' | 'cliSessionId' | 'sharedServer' | 'antigravitySharedOpening'>> = [],
 ): string | undefined {
   const target = conversationId.trim().toLowerCase();
   if (!target) return undefined;
   const matches = (
-    s: Pick<import('../types.js').Session, 'sessionId' | 'status' | 'cliId' | 'cliSessionId' | 'sharedServer'>,
-  ): boolean => (
-    s.sessionId !== currentSessionId
-    && s.status === 'active'
-    && s.sharedServer?.transport === 'agy-connect'
-    && typeof s.cliSessionId === 'string'
-    && s.cliSessionId.trim().toLowerCase() === target
-  );
+    s: Pick<import('../types.js').Session, 'sessionId' | 'status' | 'cliId' | 'cliSessionId' | 'sharedServer' | 'antigravitySharedOpening'>,
+  ): boolean => {
+    if (s.sessionId === currentSessionId || s.status !== 'active') return false;
+    if (
+      s.sharedServer?.transport === 'agy-connect'
+      && typeof s.cliSessionId === 'string'
+      && s.cliSessionId.trim().toLowerCase() === target
+    ) {
+      return true;
+    }
+    if (
+      s.antigravitySharedOpening?.phase === 'created'
+      && typeof s.antigravitySharedOpening.conversationId === 'string'
+      && s.antigravitySharedOpening.conversationId.trim().toLowerCase() === target
+    ) {
+      return true;
+    }
+    return false;
+  };
   for (const candidate of activeSessions) {
     if (matches(candidate.session)) return candidate.session.sessionId;
   }
@@ -10379,7 +10390,7 @@ export async function startAntigravitySharedConversationSession(
         && candidate.session.status === 'active',
     );
     if (!current || current !== ds) return { status: 'gone' as const };
-    if (hasProtectedSessionMutationOwnership(current)) {
+    if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
       return { status: 'pending' as const, anchor: sessionAnchorId(current) };
     }
     if (
@@ -10470,6 +10481,7 @@ export async function startAntigravitySharedConversationSession(
     current.session.cliId = 'antigravity';
     current.session.cliSessionId = conversation.conversationId;
     current.session.sharedServer = structuredClone(sourceBinding);
+    delete current.session.antigravitySharedOpening;
     delete current.session.existingAppServerEndpoint;
     const importedRevision = (current.session.projectRouteRevision ?? 1) + 1;
     const importedLastHumanMessageAt = current.session.lastHumanMessageAt;
@@ -10684,7 +10696,7 @@ export async function startAdoptSession(
         && candidate.session.status === 'active',
     );
     if (!current || current !== ds) return { status: 'gone' as const };
-    if (hasProtectedSessionMutationOwnership(current)) {
+    if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
       return { status: 'pending' as const, anchor: sessionAnchorId(current) };
     }
     const previousAdoptLineage = {
@@ -10924,7 +10936,7 @@ export async function startResumeImportSession(
         && candidate.session.status === 'active',
     );
     if (!current || current !== ds) return { status: 'gone' as const };
-    if (hasProtectedSessionMutationOwnership(current)) {
+    if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
       return { status: 'pending' as const, anchor: sessionAnchorId(current) };
     }
     const owningAppId = current.larkAppId || larkAppId;
