@@ -26,16 +26,16 @@ const personalSubstitute = {
   targetBotAppId: emptyScenario ? null : 'cli_demo_target',
   targets: legacyEmailScenario ? [{ email: 'legacy@example.invalid', name: '旧配置示例' }] : [],
   enableGroup: true,
-  enableDm: false,
-  chatScope: 'allowlist',
+  enableDm: true,
+  chatScope: 'all',
   chats: ['oc_demo_engineering'],
   excludedChats: ['oc_demo_external'],
   allowExternal: false,
-  replyMode: 'thread',
+  replyMode: 'quote',
   requireMention: true,
   triggerPrefixes: ['/ai', '!ai'],
   groupRequirePrefix: true,
-  dmRequirePrefix: false,
+  dmRequirePrefix: true,
   keywords: ['请代答', '帮忙回复'],
   trustedSenderOpenIds: ['ou_demo_collaborator'],
   ignoredSenderOpenIds: ['ou_demo_muted'],
@@ -51,7 +51,6 @@ const personalSubstitute = {
   pauseCommand: '/ai-pause',
   resumeCommand: '/ai-resume',
   customPrompt: '仅回答已确认的事实；不确定时明确说明，不替本人作承诺。',
-  ownerSendSignature: '— 本人授权代答（示例）',
   readOnlyTools: true,
   defaultOwnerTarget: { unionId: 'on_demo_dashboard_owner', name: 'Dashboard 示例机主' },
   botOptions: [{
@@ -102,7 +101,7 @@ window.fetch = async (input, init) => {
     return Response.json({
       ok: true,
       available: true,
-      bridges: [{ ready: true, authenticated: true, capabilities: ['send', 'status'] }],
+      bridges: [{ ready: true, authenticated: true, capabilities: ['send', 'inbound', 'status'] }],
     });
   }
   if (url.endsWith('/substitute-targets/resolve') && init?.method === 'POST') {

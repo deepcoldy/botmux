@@ -126,6 +126,7 @@ import {
   resolveEffectiveSubstituteMode,
   type EffectiveSubstituteMode,
 } from '../../core/personal-substitute-runtime.js';
+import { personalSubstituteMessageDedup } from '../../core/personal-substitute-inbound.js';
 import {
   isPersonalSubstituteChatPaused,
   notePersonalSubstituteOwnerSpoke,
@@ -3037,7 +3038,7 @@ export function resolveSubstituteTrigger(
     },
     ownerPolicy: {
       personal: true,
-      ...(cfg.ownerSendSignature ? { ownerSendSignature: cfg.ownerSendSignature } : {}),
+      ...(cfg.ownerSendSignature !== undefined ? { ownerSendSignature: cfg.ownerSendSignature } : {}),
     },
   };
 }
@@ -4439,6 +4440,9 @@ export interface RoutingContext {
   summaryCommand?: SummaryCommandRuntimeContext;
   /** This turn was triggered by @mentioning a configured substitute person. */
   substituteTrigger?: import('../../types.js').SubstituteTrigger;
+  /** Authenticated generic imUserBridge ingress. Personal policy replaces Bot
+   * canTalk/allowedUsers and no Bot chat metadata lookup is required. */
+  personalBridgeInbound?: true;
   /** 本轮由免@ 斜杠命令（commandTriggers）触发；带配置的模板与本条消息的参数。 */
   commandTrigger?: CommandTriggerMatch;
   /** 不 @ 的话题回复只因「本话题有接受文字作答的问题卡」被群聊闸放行：daemon 只拿它
@@ -9488,7 +9492,9 @@ export function createLarkEventDispatcherRuntime(
         recordSubstituteRoute(config.session.dataDir, larkAppId, { messageId, chatId, reason, ignored });
       };
       let substituteChatMode: 'group' | 'topic' | undefined;
-      const personalDmCandidate = chatType === 'p2p' && substituteCfg?.personalSubstitute?.enableDm === true;
+      // Personal DM substitution belongs exclusively to authenticated human↔human
+      // imUserBridge ingress. A human→Bot WS DM must always retain the Bot's own
+      // private-chat / p2pMode=group route, even when personal DM prefixes are on.
       // chats 白名单在 getChatMode 之前（纯内存判断走在 API roundtrip 前），
       // 对普通群与话题群统一生效：白名单是「替身可触发的群」清单，与群形态无关。
       if (substituteCfg?.enabled === true && chatType === 'group'
@@ -9544,11 +9550,28 @@ export function createLarkEventDispatcherRuntime(
         });
         return;
       }
-      let substituteTrigger = (substituteChatMode || personalDmCandidate)
+      let substituteTrigger = substituteChatMode
         // Keep the same snapshot across getChatMode's async lookup: mixing
         // old keywords with newly saved targets can bypass the hand-off gate.
         ? resolveSubstituteTrigger(larkAppId, message, substituteCfg, sender)
         : undefined;
+      if (substituteTrigger?.personalSubstitute === true && substituteTrigger.personalEvidence) {
+        const evidence = substituteTrigger.personalEvidence;
+        const claimed = personalSubstituteMessageDedup(larkAppId).claim({
+          larkAppId,
+          source: 'bot-ws',
+          chatId,
+          senderId: evidence.sender.openId ?? evidence.sender.userId ?? evidence.sender.unionId ?? 'unknown',
+          text: evidence.gateText,
+          createdAtMs: Number(message.create_time) || Date.now(),
+          eventId: typeof data?.header?.event_id === 'string' ? data.header.event_id : undefined,
+          messageIds: [message.message_id],
+        });
+        if (!claimed) {
+          logger.info(`[personal-substitute:${larkAppId}] duplicate bridge/WS message kept silent msg=${messageId}`);
+          return;
+        }
+      }
       // Slash-command exemption predates the keyword gate: the "@目标" inside
       // `/solve @someone …` is a command argument rather than a substitute
       // hand-off, so the message keeps its ordinary routing (see mention-mode
@@ -9581,7 +9604,7 @@ export function createLarkEventDispatcherRuntime(
       // @this-Bot requests retain their ordinary route.
       if (substituteCfg?.personalSubstitute && !substituteTrigger && !explicitlyMentionedThisBot
           && sender?.sender_type === 'user'
-          && ((chatType === 'group' && (!!substituteMention || personalMentionlessPrefixCandidate)) || personalDmCandidate)) {
+          && chatType === 'group' && (!!substituteMention || personalMentionlessPrefixCandidate)) {
         logger.info(`[personal-substitute:${larkAppId}] trigger gates kept message silent msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`);
         return;
       }

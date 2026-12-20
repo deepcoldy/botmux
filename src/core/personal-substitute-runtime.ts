@@ -3,6 +3,7 @@ import { readGlobalConfig } from '../global-config.js';
 import { logger } from '../utils/logger.js';
 import { normalizeOwnerSendSignature } from './owner-send-signature.js';
 import {
+  DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
@@ -55,7 +56,7 @@ export function composeEffectiveSubstituteMode(
     // remaining legacy fields explicitly so hidden per-bot rules cannot survive.
     replyAsOwner: true,
     readOnlyTools: personal!.readOnlyTools !== false,
-    ...(personal!.replyMode ? { replyMode: personal!.replyMode } : {}),
+    replyMode: personal!.replyMode ?? 'quote',
     topicGroups: personal!.topicGroups !== false,
     topicActiveSessionTrigger: personal!.topicActiveSessionTrigger !== false,
     ...(personal!.disableControlCard !== undefined ? { disableControlCard: personal!.disableControlCard } : {}),
@@ -65,7 +66,7 @@ export function composeEffectiveSubstituteMode(
     ...(personal!.ignoredSenderOpenIds?.length ? { ignoredSenderOpenIds: personal!.ignoredSenderOpenIds } : {}),
     ...(personal!.ignoreMentionsBetweenTargets !== undefined
       ? { ignoreMentionsBetweenTargets: personal!.ignoreMentionsBetweenTargets } : {}),
-    ...(personal!.ownerSendSignature ? { ownerSendSignature: personal!.ownerSendSignature } : {}),
+    ownerSendSignature: personal!.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
     personalSubstitute: personal!,
   };
 }
@@ -89,6 +90,8 @@ export interface PersonalSubstituteSenderIdentity {
   userId?: string;
   unionId?: string;
   senderType?: string;
+  /** Personal-bridge authenticated self identity; Bot WS events leave this absent. */
+  isSelf?: boolean;
 }
 
 export function personalSubstituteTargetMatchesSender(
@@ -117,7 +120,7 @@ export function isPersonalSubstituteOwnerSender(
   sender: PersonalSubstituteSenderIdentity,
 ): boolean {
   return !!mode?.personalSubstitute
-    && mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender));
+    && (sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender)));
 }
 
 /** Owner-bridge output is observed again as a user message on Lark. A configured
@@ -127,11 +130,11 @@ export function isSignedPersonalSubstituteMessage(
   mode: EffectiveSubstituteMode | undefined,
   sender: PersonalSubstituteSenderIdentity,
   text: string,
-  stewardSignature?: string,
+  _stewardSignature?: string,
 ): boolean {
   if (!isPersonalSubstituteOwnerSender(mode, sender)) return false;
   const signature = normalizeOwnerSendSignature(
-    mode?.personalSubstitute?.ownerSendSignature ?? stewardSignature ?? '',
+    mode?.personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   );
   return !!signature
     && (text.trimEnd() === signature || text.trimEnd().endsWith(`\n${signature}`));
@@ -239,7 +242,14 @@ export function evaluatePersonalSubstituteGate(
   const { mode, sender } = input;
   const config = mode.personalSubstitute;
   if (!config.enabled || mode.replyAsOwner !== true || mode.targets.length === 0) return denied('disabled');
-  if (input.chatType === 'group' ? config.enableGroup === false : config.enableDm !== true) {
+  // Echo suppression precedes every scene/scope/sender early return. A known or
+  // signed AI answer must never become owner-presence evidence merely because
+  // the operator disabled the scene or changed a filter before it arrived.
+  if (input.knownOwnerEcho
+      || isSignedPersonalSubstituteMessage(mode, sender, input.text, input.stewardSignature)) {
+    return denied('signed_owner_message');
+  }
+  if (input.chatType === 'group' ? config.enableGroup === false : config.enableDm === false) {
     return denied('scene_disabled');
   }
   if (config.excludedChats?.includes(input.chatId)) return denied('chat_blocked');
@@ -250,10 +260,6 @@ export function evaluatePersonalSubstituteGate(
   const senderOpenId = sender.openId;
   if (sender.senderType !== undefined && sender.senderType !== 'user') return denied('sender_ignored');
   if (senderOpenId && config.ignoredSenderOpenIds?.includes(senderOpenId)) return denied('sender_ignored');
-  if (input.knownOwnerEcho
-      || isSignedPersonalSubstituteMessage(mode, sender, input.text, input.stewardSignature)) {
-    return denied('signed_owner_message');
-  }
   const ownerSender = isPersonalSubstituteOwnerSender(mode, sender);
   if (ownerSender && config.ignoreMentionsBetweenTargets === true) return denied('sender_ignored');
 
@@ -269,7 +275,7 @@ export function evaluatePersonalSubstituteGate(
     : dutyActive && config.dutyMode?.allowDmWithoutPrefix === true;
   const prefixRequired = input.chatType === 'group'
     ? config.groupRequirePrefix !== false
-    : config.dmRequirePrefix === true;
+    : config.dmRequirePrefix !== false;
   if (prefixRequired && !prefix && !trusted && !dutyPrefixBypass) {
     return denied('prefix_required', false, dutyActive);
   }
@@ -280,7 +286,7 @@ export function evaluatePersonalSubstituteGate(
     && input.now >= input.ownerSpokeAt
     && input.now - input.ownerSpokeAt < pauseMinutes * 60_000;
   const explicitPresenceBypass = config.explicitPrefixBypassesPresencePause !== false
-    && explicitPrefix && !ownerSender && (input.chatType === 'p2p' || input.targetMentioned);
+    && explicitPrefix && (input.chatType === 'p2p' || input.targetMentioned);
   if (presencePaused && !explicitPresenceBypass) {
     return denied('owner_presence_pause', explicitPrefix, dutyActive);
   }

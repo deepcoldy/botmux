@@ -281,6 +281,7 @@ import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-av
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES } from './core/personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
@@ -2692,6 +2693,20 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       ...personalSubstitute,
       enabled: personalSubstitute?.enabled === true,
       targetBotAppId: personalSubstitute?.targetBotAppId ?? null,
+      enableGroup: personalSubstitute?.enableGroup !== false,
+      enableDm: personalSubstitute?.enableDm !== false,
+      chatScope: personalSubstitute?.chatScope ?? 'all',
+      allowExternal: personalSubstitute?.allowExternal === true,
+      replyMode: personalSubstitute?.replyMode ?? 'quote',
+      topicGroups: personalSubstitute?.topicGroups !== false,
+      topicActiveSessionTrigger: personalSubstitute?.topicActiveSessionTrigger !== false,
+      disableControlCard: personalSubstitute?.disableControlCard === true,
+      requireMention: personalSubstitute?.requireMention !== false,
+      triggerPrefixes: personalSubstitute?.triggerPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES],
+      groupRequirePrefix: personalSubstitute?.groupRequirePrefix !== false,
+      dmRequirePrefix: personalSubstitute?.dmRequirePrefix !== false,
+      ownerSendSignature: personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+      readOnlyTools: personalSubstitute?.readOnlyTools !== false,
       ...(personalSubstitute?.targets === undefined && personalTarget?.substituteMode?.targets
         ? { targets: structuredClone(personalTarget.substituteMode.targets) } : {}),
       botOptions: personalSubstituteBotOptions(botSnapshot),

@@ -10,7 +10,8 @@ import {
 import { logger } from '../utils/logger.js';
 import type { OutputProviderEffectHooks } from '../services/output-delivery-journal.js';
 import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, type ImUserBridgeSendRequest } from './plugins/im-user-bridge/protocol.js';
-import { notePersonalSubstituteOwnerMessage } from '../services/personal-substitute-state-store.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE } from './personal-substitute-config.js';
+import { notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
 
 export class SubstituteOwnerSendError extends Error {
   readonly code: string;
@@ -49,9 +50,11 @@ function ownerSendPayload(input: SubstituteOwnerFinalInput): ImUserBridgeSendReq
   // A substitute-specific signature overrides the steward default. There is
   // exactly one append layer, so either a matching steward default or an
   // already-present trailing substitute signature remains idempotent.
-  const signature = input.ownerPolicy
-    ? input.ownerPolicy.ownerSendSignature ?? input.bot.steward?.ownerSendSignature
-    : mode?.ownerSendSignature ?? input.bot.steward?.ownerSendSignature;
+  const signature = input.ownerPolicy?.personal === true
+    ? input.ownerPolicy.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE
+    : input.ownerPolicy
+      ? input.ownerPolicy.ownerSendSignature ?? input.bot.steward?.ownerSendSignature
+      : mode?.ownerSendSignature ?? input.bot.steward?.ownerSendSignature;
   const target = input.target;
   return {
     platform: 'lark',
@@ -131,8 +134,14 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
   logger.info(`[substitute] owner send succeeded plugin=${outcome.pluginId} chat=${input.chatId} session=${input.sessionId} message=${outcome.result.messageId}`);
   if (input.ownerPolicy?.personal === true) {
     try {
-      notePersonalSubstituteOwnerMessage(input.bot.larkAppId, input.chatId, outcome.result.messageId);
-    } catch (error) {
+      const chatIds = [...new Set([
+        input.chatId,
+        input.ownerPolicy.personalBridge?.providerChatId,
+        input.ownerPolicy.personalBridge?.openChatId,
+      ].filter((chatId): chatId is string => !!chatId))];
+      const messageIds = [...new Set([outcome.result.messageId, outcome.result.openMessageId]
+        .filter((messageId): messageId is string => !!messageId))];
+      notePersonalSubstituteOwnerMessageAliases(input.bot.larkAppId, chatIds, messageIds);    } catch (error) {
       // The provider has already accepted the message; never turn a bookkeeping
       // failure into an ambiguous retry that could duplicate the owner answer.
       logger.warn(`[personal-substitute] failed to persist echo evidence chat=${input.chatId} message=${outcome.result.messageId}: ${error instanceof Error ? error.message : String(error)}`);

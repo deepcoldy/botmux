@@ -66,6 +66,8 @@ async function admit(
     resolveSubstituteChatTrust: options.trust ?? (async () => ({ external: false })),
     personalSubstituteTrustAdmission,
     substituteReadOnlySupportReason: () => undefined,
+    resolveBotCodexRpcInput: () => false,
+    config: { codexRpcInputDefault: false },
   };
   const proxy = new Proxy(scope, {
     has: () => true,
@@ -187,5 +189,26 @@ describe('personal substitute admission source freeze', () => {
     expect(result.rejection).toBeUndefined();
     expect(result.gate).toHaveBeenCalledTimes(2);
     expect(result.trigger).toMatchObject({ replyAsOwner: true, ownerPolicy: { personal: true } });
+  });
+
+  it('uses bridge trust without a Bot chat lookup and freezes provider/open aliases', async () => {
+    const trigger = personalTrigger();
+    trigger.personalEvidence!.bridge = {
+      external: false,
+      chatMode: 'group',
+      providerMessageId: '80001',
+      openMessageId: 'om_source',
+      providerChatId: '70001',
+      openChatId: 'oc_chat',
+    };
+    const trust = vi.fn(async () => ({ external: true, trust: 'external' as const }));
+    const result = await admit(trigger, mode(true, { readOnlyTools: true }), { trust });
+    expect(result.rejection).toBeUndefined();
+    expect(trust).not.toHaveBeenCalled();
+    expect(result.trigger.readOnly).toEqual({ external: false, trust: 'internal', source: 'im-user-bridge' });
+    expect(result.trigger.ownerPolicy).toMatchObject({
+      personal: true,
+      personalBridge: { providerChatId: '70001', openChatId: 'oc_chat' },
+    });
   });
 });

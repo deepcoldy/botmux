@@ -432,6 +432,7 @@ import { InputCaptureTerminalRejection } from '../src/core/plugins/input-capture
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { _resetMentionDropCountsForTest } from '../src/im/lark/mention-drop-telemetry.js';
 import { resolve } from 'node:path';
+import { __testOnly_resetPersonalSubstituteMessageDedup } from '../src/core/personal-substitute-inbound.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 const MY_APP_ID = 'app-bot-a';
@@ -460,6 +461,7 @@ beforeEach(() => {
   personalRuntimeFixture.ownerSpokeAt = undefined;
   personalRuntimeFixture.echo = false;
   personalRuntimeFixture.noteOwner.mockReset();
+  __testOnly_resetPersonalSubstituteMessageDedup();
   mockListChatMessages.mockReset().mockResolvedValue([]);
   mockListChatMessagesUntil.mockReset().mockResolvedValue([]);
   mockListChats.mockReset().mockResolvedValue([]);
@@ -9671,10 +9673,11 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(personalRuntimeFixture.noteOwner).not.toHaveBeenCalled();
   });
 
-  it('personalSubstitute: DM requires opt-in and otherwise preserves ordinary Bot routing', async () => {
-    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+  it('personalSubstitute: never hijacks direct human-to-Bot DMs, including p2pMode=group', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
     personalRuntimeFixture.global = {
-      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }], enableDm: false,
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: true, dmRequirePrefix: true,
     };
     const ordinary = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatType: 'p2p', content: JSON.stringify({ text: 'hello' }) });
     await capturedHandlers['im.message.receive_v1'](ordinary);
@@ -9683,12 +9686,11 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleNewTopic.mock.calls[0][1].substituteTrigger).toBeUndefined();
 
     handlers.handleNewTopic.mockClear();
-    personalRuntimeFixture.global = { ...personalRuntimeFixture.global, enableDm: true };
-    const personal = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_personal_dm', content: JSON.stringify({ text: 'hello again' }) });
-    await capturedHandlers['im.message.receive_v1'](personal);
+    const prefixedForHumanBridge = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_direct_bot_dm', content: JSON.stringify({ text: '/ai hello again' }) });
+    await capturedHandlers['im.message.receive_v1'](prefixedForHumanBridge);
     await flushEventWork();
-    expect(handlers.handleNewTopic).toHaveBeenCalledWith(personal, expect.objectContaining({
-      substituteTrigger: expect.objectContaining({ personalSubstitute: true, promptText: 'hello again' }),
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(prefixedForHumanBridge, expect.objectContaining({
+      substituteTrigger: undefined,
     }));
   });
 

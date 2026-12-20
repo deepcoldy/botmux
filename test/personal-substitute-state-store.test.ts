@@ -8,6 +8,7 @@ import {
   personalSubstituteOwnerSpokeAt,
   setPersonalSubstituteChatPaused,
   notePersonalSubstituteOwnerMessage,
+  notePersonalSubstituteOwnerMessageAliases,
   isPersonalSubstituteOwnerMessage,
 } from '../src/services/personal-substitute-state-store.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -50,6 +51,16 @@ describe('personal substitute per-chat state store', () => {
     expect(isPersonalSubstituteOwnerMessage('cli_b', 'oc_1', 'om_owner_answer')).toBe(false);
   });
 
+  it('merges provider/open chat aliases for the same message without losing either echo key', () => {
+    notePersonalSubstituteOwnerMessage('cli_a', 'oc_1', '80001', NOW);
+    notePersonalSubstituteOwnerMessage('cli_a', '70001', '80001', NOW);
+    expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_1', '80001')).toBe(true);
+    expect(isPersonalSubstituteOwnerMessage('cli_a', '70001', '80001')).toBe(true);
+    expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_other', '80001')).toBe(false);
+    const persisted = JSON.parse(readFileSync(join(dir, 'personal-substitute-state.json'), 'utf-8'));
+    expect(persisted.ownerMessages.cli_a['80001'].chatIds).toEqual(['70001', 'oc_1']);
+  });
+
   it('keeps a volatile echo fence after write failure and heals storage on read', () => {
     const path = join(dir, 'personal-substitute-state.json');
     // A directory at the file path gives a real read/write failure without mocks.
@@ -61,6 +72,25 @@ describe('personal substitute per-chat state store', () => {
     expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_1', 'om_write_failed')).toBe(true);
     const persisted = JSON.parse(readFileSync(path, 'utf-8'));
     expect(persisted.ownerMessages.cli_a.om_write_failed).toEqual({ chatId: 'oc_1', sentAt: NOW });
+  });
+
+  it('pre-fences every alias before a batch write and heals the complete set after failure', () => {
+    const path = join(dir, 'personal-substitute-state.json');
+    mkdirSync(path);
+    expect(() => notePersonalSubstituteOwnerMessageAliases(
+      'cli_a', ['oc_1', '70001'], ['80001', 'om_owner'], NOW,
+    )).toThrow();
+    for (const chatId of ['oc_1', '70001']) {
+      for (const messageId of ['80001', 'om_owner']) {
+        expect(isPersonalSubstituteOwnerMessage('cli_a', chatId, messageId)).toBe(true);
+      }
+    }
+    rmSync(path, { recursive: true });
+    for (const chatId of ['oc_1', '70001']) {
+      for (const messageId of ['80001', 'om_owner']) {
+        expect(isPersonalSubstituteOwnerMessage('cli_a', chatId, messageId)).toBe(true);
+      }
+    }
   });
 
   it('uses a delivered output-journal receipt as cold-restart echo evidence', async () => {

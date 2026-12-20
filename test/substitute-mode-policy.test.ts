@@ -127,6 +127,16 @@ describe('substitute read-only execution and restart lifecycle', () => {
     await expect(assertSubstituteReadOnlyExecutionPolicy(marker, resolveTrust)).resolves.toBeUndefined();
     expect(resolveTrust).not.toHaveBeenCalled();
   });
+
+  it('uses authenticated bridge evidence instead of a Bot chat lookup at worker boundaries', async () => {
+    const marker = {
+      schemaVersion: 1 as const, external: false, trust: 'internal' as const, source: 'im-user-bridge' as const,
+    };
+    const resolveTrust = vi.fn();
+    await expect(resolveSubstituteReadOnlyLaunchPolicy(marker, resolveTrust)).resolves.toEqual({ marker, downgraded: false });
+    await expect(assertSubstituteReadOnlyExecutionPolicy(marker, resolveTrust)).resolves.toBeUndefined();
+    expect(resolveTrust).not.toHaveBeenCalled();
+  });
 });
 
 describe('substitute chat trust cache', () => {
