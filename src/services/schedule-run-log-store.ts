@@ -49,6 +49,13 @@ export interface ScheduleRunSession {
   rootMessageId?: string;
   larkThreadId?: string;
   brand?: 'feishu' | 'lark';
+  /**
+   * Display-only evidence that a chat-scope session's exact root is a
+   * materialized deferred topic (its reply-thread alias / binding). Internal
+   * routing scope stays 'chat'; this only corrects the log's landing label.
+   * Derived from host session evidence, never from client input.
+   */
+  topicBound?: boolean;
 }
 
 export interface ScheduleRunLogEntry {

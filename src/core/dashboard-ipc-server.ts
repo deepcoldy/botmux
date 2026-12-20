@@ -13041,14 +13041,32 @@ ipcRoute('GET', '/api/schedules/:id/logs', (req, res, p) => {
       const sessions = sessionStore.listSessions();
       const byId = new Map(sessions.map(session => [session.sessionId, session]));
       const runIndex = buildScheduleRunSessionIndex(sessions, appId);
+      // Materialized deferred-topic bindings outlive in-memory session eviction;
+      // cache one read per session and compare the exact root.
+      const bindingCache = new Map<string, ReturnType<typeof readDeferredTopicBinding>>();
+      const bindingMatchesRoot = (sessionId: string, rootMessageId?: string): boolean => {
+        if (!rootMessageId) return false;
+        if (!bindingCache.has(sessionId)) {
+          bindingCache.set(sessionId, readDeferredTopicBinding(config.session.dataDir, sessionId));
+        }
+        return bindingCache.get(sessionId)?.rootMessageId === rootMessageId;
+      };
       result.logs = result.logs.map(entry => {
         const locations = entry.sessions
           ?? runIndex.get(scheduleRunKey(entry.taskId, entry.id)) ?? [];
         if (locations.length === 0) return entry;
-        return { ...entry, sessions: locations.map(location => ({
-          ...refreshScheduleRunSession(location, byId.get(location.sessionId), appId),
-          brand: getBotBrand(appId),
-        })) };
+        return { ...entry, sessions: locations.map(location => {
+          const refreshed = refreshScheduleRunSession(location, byId.get(location.sessionId), appId);
+          // Alias evidence is computed in refresh; the sidecar binding covers
+          // sessions no longer held in the in-memory store.
+          const topicBound = refreshed.topicBound === true
+            || bindingMatchesRoot(location.sessionId, refreshed.rootMessageId);
+          return {
+            ...refreshed,
+            ...(topicBound ? { topicBound: true as const } : {}),
+            brand: getBotBrand(appId),
+          };
+        }) };
       });
     } catch (enrichError) {
       logger.warn(

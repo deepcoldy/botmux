@@ -50,25 +50,48 @@ describe('schedule execution session locations', () => {
       .toEqual(refreshed);
   });
 
-  it('links a materialized silent new-topic even while internal routing scope stays chat', () => {
-    // Real deferred `new-topic` lifecycle: the session is born scope='chat' on a
-    // virtual anchor and reconcileDeferredTopicBinding only writes the real root
-    // + native thread id; it does not promote scope (only task-position does).
+  it('labels a materialized silent new-topic as a topic without a wrong chat link when omt is unresolved', () => {
+    // Real deferred `new-topic` shape: scope stays 'chat'; reconcile/restore records
+    // the om_ root in replyThreadAliases but the binding never persisted an omt_.
     const recorded = { sessionId: 'session-1', chatId: 'oc_one', scope: 'chat' as const,
       rootMessageId: 'schedule:clock:virtual' };
-    const current = session({ scope: 'chat', rootMessageId: 'om_materialized', larkThreadId: 'omt_materialized' });
+    const current = session({
+      scope: 'chat', rootMessageId: 'om_materialized', larkThreadId: undefined,
+      replyThreadAliases: { om_materialized: { createdAt: '2026-12-20T00:00:00Z', lastUsedAt: '2026-12-20T00:01:00Z' } },
+    });
     const refreshed = refreshScheduleRunSession(recorded, current, 'cli_one');
     expect(refreshed.scope).toBe('chat');
-    expect(refreshed.larkThreadId).toBe('omt_materialized');
-    const location = scheduleRunSessionLocation(refreshed);
-    expect(location.kind).toBe('thread');
-    const url = new URL(location.href!);
-    expect(url.searchParams.get('open_thread_id')).toBe('omt_materialized');
-    expect(url.searchParams.get('open_chat_id')).toBe('oc_one');
-    // A valid native topic id is decisive even without a refresh.
-    expect(scheduleRunSessionLocation({
-      sessionId: 's', chatId: 'oc_one', scope: 'chat', larkThreadId: 'omt_direct',
-    })).toMatchObject({ kind: 'thread' });
+    expect(refreshed.larkThreadId).toBeUndefined();
+    expect(refreshed.topicBound).toBe(true);
+    // No omt_ → topic label with no href; it must NOT fall back to a chat link.
+    expect(scheduleRunSessionLocation(refreshed)).toEqual({ kind: 'thread' });
+  });
+
+  it('emits a topic deep link only when a validated omt exists for the bound root', () => {
+    const boundWithThread = scheduleRunSessionLocation({
+      sessionId: 's', chatId: 'oc_one', scope: 'chat', topicBound: true, larkThreadId: 'omt_topic',
+    });
+    expect(boundWithThread.kind).toBe('thread');
+    expect(new URL(boundWithThread.href!).searchParams.get('open_thread_id')).toBe('omt_topic');
+  });
+
+  it('keeps the chat-scope invariant: ignores a stray larkThreadId without exact-root topic evidence', () => {
+    // Mirrors dashboard-resource-row: chat-scope rows must not expose a topic id.
+    const plain = scheduleRunSessionLocation({
+      sessionId: 's_chat', chatId: 'oc_chat', scope: 'chat', larkThreadId: 'omt_should_be_ignored',
+    });
+    expect(plain.kind).toBe('chat');
+    expect(new URL(plain.href!).searchParams.get('openChatId')).toBe('oc_chat');
+  });
+
+  it('freezes topic-bound evidence at collection from the exact-root reply alias', () => {
+    const bound = session({
+      scope: 'chat', rootMessageId: 'om_topic_root', larkThreadId: undefined,
+      replyThreadAliases: { om_topic_root: { createdAt: 'c', lastUsedAt: 'u' } },
+    });
+    const rows = collectScheduleRunSessions('clock', 'run-1', 'cli_one', [bound]);
+    expect(rows[0]).toMatchObject({ scope: 'chat', rootMessageId: 'om_topic_root', topicBound: true });
+    expect(scheduleRunSessionLocation(rows[0]!)).toEqual({ kind: 'thread' });
   });
 
   it('refuses another session, bot or chat when refreshing a recorded location', () => {

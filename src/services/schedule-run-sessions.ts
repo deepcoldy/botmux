@@ -17,9 +17,25 @@ export function projectScheduleRunSessions(value: unknown): ScheduleRunSession[]
       ...(typeof raw.rootMessageId === 'string' ? { rootMessageId: raw.rootMessageId } : {}),
       ...(typeof raw.larkThreadId === 'string' ? { larkThreadId: raw.larkThreadId } : {}),
       ...(raw.brand === 'feishu' || raw.brand === 'lark' ? { brand: raw.brand } : {}),
+      ...(raw.topicBound === true ? { topicBound: true } : {}),
     });
   }
   return sessions.length ? sessions : undefined;
+}
+
+/**
+ * Precise session/root evidence that a chat-scope session's root is a
+ * materialized deferred topic. The internal routing `scope` intentionally stays
+ * 'chat' for a silent `new-topic` run (only task-position runs are promoted to
+ * 'thread'); `reconcileDeferredTopicBinding`/restore record the bound root in
+ * `replyThreadAliases`. This is the same predicate `findChatReplyAlias` uses.
+ */
+export function chatRootIsBoundTopic(
+  session: Pick<Session, 'scope' | 'rootMessageId' | 'replyThreadAliases'> | undefined,
+  rootMessageId?: string,
+): boolean {
+  if (!session || session.scope !== 'chat' || !rootMessageId) return false;
+  return !!session.replyThreadAliases?.[rootMessageId];
 }
 
 /** A topic link needs an omt_ id; virtual execution chats have no IM destination. */
@@ -27,20 +43,22 @@ export function scheduleRunSessionLocation(session: ScheduleRunSession): {
   kind: 'thread' | 'chat' | 'background'; href?: string;
 } {
   if (!/^oc_[A-Za-z0-9_-]+$/.test(session.chatId)) return { kind: 'background' };
-  // A valid native topic id is the deterministic proof that the execution landed
-  // in a topic. It must win over the internal routing `scope`: a silent
-  // `new-topic` run is born scope='chat' on a virtual anchor and keeps that
-  // routing scope after the real topic materializes (only task-position runs are
-  // promoted to scope='thread'). Do not change routing state to fix the display.
-  if (isNativeTopicId(session.larkThreadId)) {
+  const nativeThread = isNativeTopicId(session.larkThreadId)
+    ? session.larkThreadId
+    : undefined;
+  // Thread-scope sessions are topics by definition. A chat-scope session is only
+  // treated as a topic when precise session/root deferred-topic evidence says so
+  // (`topicBound`); a stray larkThreadId on a plain chat-scope row is ignored,
+  // matching dashboard-rows' pinned invariant.
+  const isTopic = session.scope === 'thread' || session.topicBound === true;
+  if (isTopic) {
+    // The real deferred new-topic binding currently records only the om_ root and
+    // no omt_; show the topic label without a dead/wrong chat link until a
+    // validated native thread id is available.
     return {
       kind: 'thread',
-      href: threadAppLink(session.chatId, session.larkThreadId, session.brand),
+      ...(nativeThread ? { href: threadAppLink(session.chatId, nativeThread, session.brand) } : {}),
     };
-  }
-  if (session.scope === 'thread') {
-    // Topic not yet materialized: show the topic label but no dead link.
-    return { kind: 'thread' };
   }
   return { kind: 'chat', href: chatAppLink(session.chatId, session.brand) };
 }
@@ -56,11 +74,13 @@ function isOwnAppSession(sessionAppId: string | undefined, appId: string): boole
 }
 
 function toScheduleRunSession(session: Session): ScheduleRunSession {
+  const rootMessageId = session.rootMessageId || undefined;
   return {
     sessionId: session.sessionId, chatId: session.chatId,
     scope: session.scope ?? 'thread',
-    ...(session.rootMessageId ? { rootMessageId: session.rootMessageId } : {}),
+    ...(rootMessageId ? { rootMessageId } : {}),
     ...(session.larkThreadId ? { larkThreadId: session.larkThreadId } : {}),
+    ...(chatRootIsBoundTopic(session, rootMessageId) ? { topicBound: true } : {}),
   };
 }
 
@@ -140,9 +160,12 @@ export function refreshScheduleRunSession(
     || !isOwnAppSession(current.larkAppId, appId) || current.chatId !== recorded.chatId) return recorded;
   const realRoot = /^om_[A-Za-z0-9_-]+$/;
   if (realRoot.test(recorded.rootMessageId ?? '') && recorded.rootMessageId !== current.rootMessageId) return recorded;
+  const nextRoot = realRoot.test(current.rootMessageId) ? current.rootMessageId : recorded.rootMessageId;
+  const topicBound = recorded.topicBound === true || chatRootIsBoundTopic(current, nextRoot);
   return {
     ...recorded,
     ...(realRoot.test(current.rootMessageId) ? { scope: current.scope ?? 'thread', rootMessageId: current.rootMessageId } : {}),
     ...(!recorded.larkThreadId && current.larkThreadId ? { larkThreadId: current.larkThreadId } : {}),
+    ...(topicBound ? { topicBound: true } : {}),
   };
 }

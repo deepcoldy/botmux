@@ -9334,6 +9334,57 @@ describe('GET /api/schedules/:id/logs', () => {
     }
   });
 
+  it('marks a chat-scope session as topic-bound only via the exact-root deferred alias', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-schedule-run-topic-'));
+    const previousDataDir = config.session.dataDir;
+    const appId = 'cli_ipc_test_bot001';
+    try {
+      config.session.dataDir = join(dir, 'data');
+      mkdirSync(config.session.dataDir, { recursive: true });
+      setLarkAppId(appId);
+      setIpcAuthSecret(TEST_IPC_SECRET);
+      const task = scheduleStore.createTask({
+        id: 'schedule_run_topic_bound',
+        name: '静默话题',
+        schedule: '0 0 * * *',
+        parsed: { kind: 'cron', expr: '0 0 * * *', display: '每天 00:00' },
+        prompt: 'p', workingDir: '/tmp/wd', chatId: 'oc_topic', larkAppId: appId,
+        owner: { kind: 'ownerless' },
+      });
+      appendScheduleRunLog({
+        id: 'run-topic', taskId: task.id, trigger: 'scheduler', outcome: 'model_dispatched',
+        precondition: 'passed', startedAt: '2026-08-31T01:00:00.000Z',
+        finishedAt: '2026-08-31T01:00:00.040Z', durationMs: 40, additionalPrompt: false,
+      }, appId);
+      const topicSession = {
+        sessionId: 'topic-chat-session', larkAppId: appId, chatId: 'oc_topic', scope: 'chat',
+        rootMessageId: 'om_topic_root',
+        replyThreadAliases: { om_topic_root: { createdAt: '2026-08-31T01:00:00Z', lastUsedAt: '2026-08-31T01:01:00Z' } },
+        scheduledRun: { taskId: task.id, runId: 'run-topic', turnId: 'schedule:t' },
+      } as Session;
+      const spy = vi.spyOn(sessionStore, 'listSessions').mockReturnValue([topicSession]);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const routePath = `/api/schedules/${task.id}/logs`;
+      const response = await fetch(`http://127.0.0.1:${handle.port}${routePath}`, {
+        headers: trustedHostHeaders('GET', routePath, handle.port),
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body.logs[0].sessions).toEqual([{
+        sessionId: 'topic-chat-session', chatId: 'oc_topic', scope: 'chat',
+        rootMessageId: 'om_topic_root', topicBound: true, brand: 'feishu',
+      }]);
+      spy.mockRestore();
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      setLarkAppId('');
+      setIpcAuthSecret(null);
+      config.session.dataDir = previousDataDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('returns 404 before reading history when the task is missing or belongs to another daemon', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-schedule-run-logs-owner-'));
     const previousDataDir = config.session.dataDir;
