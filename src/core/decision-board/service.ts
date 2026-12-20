@@ -1480,7 +1480,7 @@ export class DecisionBoardService {
     const latest = store.latestDecision(this.appId, seq);
     const latestBatch = latest ? store.getBatch(this.appId, latest.batchId) : undefined;
     if (latest && latestBatch && !latest.handledAt && latest.supersededBy === undefined
-      && latestBatch.createdAt >= item.stateAt && (latest.askKey ?? v.ask) === v.ask
+      && store.isDecisionInCurrentRound(this.appId, item, latestBatch) && (latest.askKey ?? v.ask) === v.ask
       && (latest.choice ?? undefined) === choice && latest.text.trim() === text) {
       const res = refreshed(T.duplicate, 'info');
       // 那一批没送达（失败，或上一轮进程死在投递途中）：顺带重投一次，同一个回合 id。
@@ -1497,14 +1497,20 @@ export class DecisionBoardService {
         // 校验与写入在同一把写锁里：两次检查之间管家刚好改了选项、换了轮次或关掉事项，也不会按旧卡片写进去。
         verify: current => {
           if (current.state !== 'decide') throw new BoardError('item_not_deciding');
-          if (buttonRound && store.stateRound(this.appId, seq, current) !== buttonRound) throw new BoardError('card_superseded');
+          if (buttonRound) {
+            if (store.stateRound(this.appId, seq, current) !== buttonRound) throw new BoardError('card_superseded');
+          } else {
+            const liveState = cards.cardStatus(seq, click.messageId, { ...(buttonChat ? { chatId: buttonChat } : {}) });
+            if (liveState !== 'current') throw new BoardError(`card_${liveState}`);
+          }
           if (decisionAskKey(current) !== v.ask) throw new BoardError('card_stale');
         },
       });
     } catch (error) {
       if (error instanceof BoardError && error.code === 'item_not_deciding') return refreshed(T.notDeciding);
-      if (error instanceof BoardError && error.code === 'card_superseded') {
-        const r = cards.render(seq, 'superseded');
+      if (error instanceof BoardError && (error.code === 'card_superseded' || error.code === 'card_moved' || error.code === 'card_replaced')) {
+        const retired = error.code === 'card_moved' ? 'moved' : error.code === 'card_replaced' ? 'replaced' : 'superseded';
+        const r = cards.render(seq, retired);
         return { toast: { type: 'warning', content: T.replaced }, ...(r ? { card: r.card } : {}) };
       }
       if (error instanceof BoardError && (error.code === 'card_stale' || error.code === 'unknown_choice')) return refreshed(T.stale);

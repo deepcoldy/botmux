@@ -2113,6 +2113,23 @@ export class DecisionBoardStore {
     return `at:${stateAt}`;
   }
 
+  /**
+   * 判断某批次的决定是否属于事项当前状态轮次：按 board_events 中 decision 与最新 create/state
+   * 事件的自增 id 先后判定（同毫秒跨轮也能准确隔离）；老库缺失任一事件时回退到时间戳比较。
+   */
+  isDecisionInCurrentRound(
+    appId: string,
+    item: Pick<BoardItem, 'seq' | 'stateAt'>,
+    batch: Pick<BoardBatch, 'id' | 'createdAt'>,
+  ): boolean {
+    const stateRow = this.stmt(`SELECT id FROM board_events WHERE app_id = ? AND seq = ? AND kind IN ('create', 'state') ORDER BY id DESC LIMIT 1`)
+      .get(appId, item.seq) as { id: number } | undefined;
+    const decisionRow = this.stmt(`SELECT id FROM board_events WHERE app_id = ? AND seq = ? AND kind = 'decision' AND batch_id = ? ORDER BY id DESC LIMIT 1`)
+      .get(appId, item.seq, batch.id) as { id: number } | undefined;
+    if (stateRow && decisionRow) return decisionRow.id > stateRow.id;
+    return batch.createdAt >= item.stateAt;
+  }
+
   getCard(appId: string, seq: number): BoardCardRecord | undefined {
     const r = this.stmt('SELECT * FROM board_cards WHERE app_id = ? AND seq = ?').get(appId, seq) as
       { seq: number; chat_id: string; message_id: string; hash: string; round?: string | null; pending_chat_id?: string | null; created_at: number; updated_at: number } | undefined;

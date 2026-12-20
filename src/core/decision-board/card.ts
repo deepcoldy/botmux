@@ -659,7 +659,7 @@ export class DecisionCards {
     if (!decision) return undefined;
     const batch = store.getBatch(app, decision.batchId);
     if (!batch) return undefined;
-    if (item.state === 'decide' && batch.createdAt < item.stateAt) return undefined;
+    if (item.state === 'decide' && !store.isDecisionInCurrentRound(app, item, batch)) return undefined;
     const sourceOf = (id: number): BatchSource => store.getBatch(app, id)?.source ?? 'web';
     const option = item.options.find(o => o.key === decision.choice);
     // 没记指纹的旧决定按「没改过」处理（与之前的显示一致）。
@@ -674,10 +674,27 @@ export class DecisionCards {
     };
   }
 
-  /** 卡片回调已经把这张卡换成了 hash 对应的内容：记下来，后面的同步据此判断要不要 PATCH。 */
+  /** 卡片回调已经把这张卡换成了 hash 对应的内容：记下来，后面的同步据此判断要不要 PATCH；旧库缺 round 时顺带回填。 */
   noteRendered(seq: number, messageId: string, hash: string): void {
-    const rec = this.deps.store().getCard(this.deps.appId(), seq);
-    if (rec && rec.messageId === messageId) this.deps.store().putCard(this.deps.appId(), { ...rec, hash });
+    const store = this.deps.store();
+    const app = this.deps.appId();
+    const rec = store.getCard(app, seq);
+    if (!rec || rec.messageId !== messageId) return;
+    let round = rec.round;
+    if (round === undefined) {
+      const item = store.getItem(app, seq);
+      if (item?.state === 'decide') {
+        const currentRound = store.stateRound(app, seq, item);
+        if (this.isCardForCurrentRound(rec, item, currentRound)) round = currentRound;
+      }
+    }
+    store.putCard(app, { ...rec, hash, ...(round ? { round } : {}) });
+  }
+
+  /** 记录里的卡片是否属于当前拍板轮次（非 decide 态不判跨轮；旧库无 round 列时退回时间戳判断）。 */
+  private isCardForCurrentRound(rec: BoardCardRecord, item: BoardItem, currentRound: string): boolean {
+    if (item.state !== 'decide') return true;
+    return rec.round !== undefined ? rec.round === currentRound : item.stateAt <= rec.createdAt;
   }
 
   /**
@@ -685,7 +702,7 @@ export class DecisionCards {
    *   - 'current'：有效（含新一轮 / 新会话刚发出、尚未落库 putCard 的新卡）；
    *   - 'moved'：管家会话已换，旧会话卡片；
    *   - 'superseded'：同会话已有新一轮拍板，旧轮次卡片；
-   *   - 'replaced'：同轮失效替换或通用过期旧卡。
+   *   - 'replaced'：同轮失效替换、无法确认为当前轮的旧按钮或通用过期旧卡。
    */
   cardStatus(
     seq: number,
@@ -698,29 +715,41 @@ export class DecisionCards {
     const currentChat = this.deps.steward()?.chatId;
     const currentRound = item ? store.stateRound(app, seq, item) : undefined;
     const rec = store.getCard(app, seq);
+    const deciding = item?.state === 'decide';
 
     // 1. 按钮携带的会话或轮次已落后：即使新卡尚在发送中或发卡失败等待重试，也立刻拦截旧卡。
     if (button?.chatId && currentChat && button.chatId !== currentChat) return 'moved';
-    if (button?.round && currentRound && item?.state === 'decide' && button.round !== currentRound) return 'superseded';
+    if (button?.round && currentRound && deciding && button.round !== currentRound) return 'superseded';
 
-    // 2. 无记录或处于首次发卡空占位：放行。
-    if (!rec || !rec.messageId) return 'current';
+    // 2. 无记录或处于首次发卡空占位：带当前轮次标识的新按钮放行；无 round 的旧按钮无法确认为当前轮，保守拒绝。
+    if (!rec || !rec.messageId) {
+      if (deciding && !button?.round) return 'replaced';
+      return 'current';
+    }
 
     const recMatchesChat = !currentChat || rec.chatId === currentChat;
-    const recMatchesRound = !item || item.state !== 'decide' || !currentRound
-      ? true
-      : rec.round !== undefined
-        ? rec.round === currentRound
-        : item.stateAt <= rec.createdAt;
+    const recMatchesRound = !item || !currentRound ? true : this.isCardForCurrentRound(rec, item, currentRound);
 
-    // 3. 点击的是数据库登记的这张卡：若它已落后于当前会话或当前拍板轮次（旧构建按钮无 round/chat），拦截。
-    if (!messageId || rec.messageId === messageId) {
+    // 3. 未传 messageId：仅当按钮显式带当前轮次且记录未落后时放行；无 round 的旧按钮保守拒绝。
+    if (!messageId) {
+      if (deciding && !button?.round) return 'replaced';
       if (!recMatchesChat) return 'moved';
       if (!recMatchesRound) return 'superseded';
       return 'current';
     }
 
-    // 4. 点击的是另一张 messageId：只有当旧记录已落后（跨轮/换会话）且按钮携带当前轮次与当前会话时，
+    // 4. 点击的是数据库登记的这张卡：若记录已落后于当前会话或当前拍板轮次，拦截；
+    //    未回填 round 的旧库记录与 stateAt 处于同一毫秒时，无 round 旧按钮无法排除同毫秒跨轮，保守拒绝。
+    if (rec.messageId === messageId) {
+      if (!recMatchesChat) return 'moved';
+      if (!recMatchesRound) return 'superseded';
+      if (deciding && !button?.round && rec.round === undefined && item && item.stateAt >= rec.createdAt) {
+        return 'replaced';
+      }
+      return 'current';
+    }
+
+    // 5. 点击的是另一张 messageId：只有当旧记录已落后（跨轮/换会话）且按钮携带当前轮次与当前会话时，
     //    说明它是刚发出、尚未完成 putCard 的新卡，放行；否则为已被顶替的旧卡。
     const recStale = !recMatchesChat || !recMatchesRound;
     const clickMatchesCurrent = !!button?.round
@@ -821,17 +850,15 @@ export class DecisionCards {
       return;
     }
     const currentRound = store.stateRound(app, seq, item);
-    const needsRoundRepost = item.state === 'decide' && (
-      rec.round !== undefined ? rec.round !== currentRound : item.stateAt > rec.createdAt
-    );
-    // 管家会话换过：仅在重新进入待拍板、改了选项，或已有未完成的换会话补发时才在新会话发卡；
-    // 仅修改管家群配置不主动重发。发卡前记下 pendingChatId（不覆盖旧 messageId），确保失败重试与重启对账可续发。
+    const needsRoundRepost = item.state === 'decide' && !this.isCardForCurrentRound(rec, item, currentRound);
+    // 管家会话换过：仅在重新进入待拍板、改了选项，或已有未完成的换会话补发（含补发期间再换群）时才在新会话发卡；
+    // pendingChatId 为空时单纯修改管家群配置不主动重发。发卡前记下 pendingChatId（不覆盖旧 messageId），确保失败重试与重启对账可续发。
     if (rec.chatId !== steward.chatId) {
       if (item.state !== 'decide') {
         if (rec.pendingChatId) store.putCard(app, { ...rec, pendingChatId: undefined });
         return;
       }
-      const wantsMove = opts.create || needsRoundRepost || rec.pendingChatId === steward.chatId;
+      const wantsMove = opts.create || needsRoundRepost || !!rec.pendingChatId;
       if (!wantsMove) return;
       if (rec.pendingChatId !== steward.chatId) {
         store.putCard(app, { ...rec, pendingChatId: steward.chatId });
@@ -850,10 +877,15 @@ export class DecisionCards {
       if (this.deps.hasOwner()) await this.post(seq, steward.chatId, { previous: rec, retirePrevious: 'superseded' });
       return;
     }
+    const backfillRound = item.state === 'decide' && rec.round === undefined ? currentRound : undefined;
     const rendered = this.render(seq);
-    if (!rendered || rendered.hash === rec.hash) return;
+    if (!rendered) return;
+    if (rendered.hash === rec.hash) {
+      if (backfillRound) store.putCard(app, { ...rec, round: backfillRound });
+      return;
+    }
     try {
-      await this.patch(rec, rendered);
+      await this.patch(rec, rendered, backfillRound);
     } catch (error) {
       if (!this.deps.isCardGone(error)) throw error;
       if (item.state !== 'decide') return;
@@ -862,10 +894,14 @@ export class DecisionCards {
     }
   }
 
-  private async patch(rec: BoardCardRecord, rendered: { card: Record<string, unknown>; hash: string } | undefined): Promise<void> {
+  private async patch(
+    rec: BoardCardRecord,
+    rendered: { card: Record<string, unknown>; hash: string } | undefined,
+    backfillRound?: string,
+  ): Promise<void> {
     if (!rendered || rendered.hash === rec.hash) return;
     await this.deps.updateCard(rec.messageId, JSON.stringify(rendered.card));
-    this.deps.store().putCard(this.deps.appId(), { ...rec, hash: rendered.hash });
+    this.deps.store().putCard(this.deps.appId(), { ...rec, hash: rendered.hash, ...(backfillRound ? { round: backfillRound } : {}) });
   }
 
   /**
