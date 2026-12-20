@@ -35,6 +35,7 @@ import {
   stewardJoinsNewGroups,
   stewardReady,
 } from '../src/core/decision-board/model.js';
+import { validateMentionDecision } from '../src/services/send-policy.js';
 
 describe('private entry guide compatibility', () => {
   const cases = [
@@ -47,8 +48,8 @@ describe('private entry guide compatibility', () => {
   // so their hashes moved when the decide/waiting ownership wording was clarified;
   // case 3 is guideMode=replace with custom text and stays byte-identical.
   const hashes = {
-    zh: ['2c6ba2aa45073b977e167f480cb39c301ae5545eb9aececde72a05d518e1370a', '03636545168c915d5893a8318df3f5980288f10a23a592bd0329d25f9b089488', 'c5299fcfdfe999f43606bd15ff26e397ad5123e3caac1471646b2c468ad172bf', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
-    en: ['fd96e4e4c1b83da5b47fcb42b3cc535da0236bda3ef2e8abddef19f36382a5ad', '64bc03f1a48e5575f058d2d34b099f55aba4b182e29bf27fe0cb83d7927ee807', '0363f90044e4b91f5faeab0b42fc34a32bc39360a901e53e9b3e2873cdb86a8a', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    zh: ['21b0150d77b10c4dcdcbb4263d3b7cf6a01f23cc96af40bfad3fcca2c2086496', '818f8127e74b61769adeda4b086e9a3e5fd8eb9c41cd944c0452560773fc5332', '9da1bbe241fccc4c4e02d3d2d6b8aa04917e820977162a3f99dbd364efc4046e', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    en: ['d08cc4bbb5950e4c04cec3853af694a406eaa3c36829eebd8f93b2d4d37fce2d', '28a3999eb7729e59d8b4ec1d3079912086170068bf6779c4f8b0622cb1250896', 'e92b15db8e0ec1b68b1617044207c029918dd02e6ad18a92ca455b29cc613dca', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
   };
   it.each(['zh', 'en'] as const)('keeps inactive and custom %s guides byte-identical to master', locale => {
     for (const [i, cfg] of cases.entries()) {
@@ -98,14 +99,16 @@ describe('private entry guide compatibility', () => {
 
 describe('board guide decide/waiting boundary', () => {
   const ownerBlockedZh = [
-    '要 owner 确认、拍板选方向或亲手操作的用 decide',
+    '需要 owner 拍板选方向、在方案间取舍或亲手解锁操作的用 decide',
+    '已交付结果等 owner 核对验收用 accept',
     '硬边界：waiting 只用于等外部第三方或前置依赖',
     '绝不放进 waiting',
     '某条 waiting 实际卡在 owner 本人',
     '建包、2FA、审批、授权',
   ];
   const ownerBlockedEn = [
-    'use decide (with options or a concrete action) when the owner must confirm',
+    'use decide (with options or a concrete action) when the owner must choose a direction',
+    'accept for delivered work awaiting the owner',
     'Hard boundary: waiting is only for external third parties or prerequisite dependencies',
     'If a waiting item is actually blocked on the owner',
     'creating packages, 2FA, approval, authorization',
@@ -138,6 +141,52 @@ describe('board guide decide/waiting boundary', () => {
       expect(guide).not.toContain('waiting on owner or topic inactive');
     }
   });
+
+  it.each(['zh', 'en'] as const)(
+    '%s entry daily report sources decide/accept and scheduled patrol never routes to mention-back',
+    locale => {
+      const guide = composeStewardGuide({ enabled: true, dispatchChatId: 'oc_d', workerBot: 'cli_w' }, locale, 'ou_owner');
+      const startMark = locale === 'zh' ? '## 私聊入口规则' : '## Private-chat entry rules';
+      const endMark = locale === 'zh' ? '## 要 owner 拍板' : '## Asking the owner to decide';
+      const start = guide.indexOf(startMark);
+      const end = guide.indexOf(endMark);
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      const entry = guide.slice(start, end);
+
+      // P2：巡检只拉 active（active+waiting）；日报要求列 decide/accept，必须另查
+      // decide 视图（已含 accept），否则当天转成 decide 的 owner 卡点次日从日报输入消失。
+      expect(entry).toContain('botmux board list --view active');
+      expect(entry).toContain('botmux board list --view decide');
+
+      // P2：定时巡检不能把 decide 上报引用到真人回合的 --mention-back 命令。
+      expect(entry).not.toContain(locale === 'zh' ? '按上文「要 owner 拍板」一节报 owner' : 'report it as in "Asking the owner to decide"');
+      // ZH 入口里的命令是裸行、EN 多为反引号包裹；按行抽取所有调用 botmux send 的指令，
+      // 兼容两种排版。禁止性说明只提 --mention-back 旗标、不含 "botmux send"，不会被误抽。
+      const sendLines = entry.split('\n')
+        .map(l => l.replace(/`/g, '').trim())
+        .filter(l => l.includes('botmux send'));
+      expect(sendLines.length).toBeGreaterThan(0);
+      for (const line of sendLines) {
+        expect(line, `entry send must not use --mention-back in a scheduled turn: ${line}`).not.toContain('--mention-back');
+      }
+
+      // 日报「需要你看」用显式 --mention <owner>，在无触发发送者的定时回合过真实门禁；
+      // 对照：--mention-back 在同一上下文确定性被拒。
+      const dailyAttention = sendLines.find(c => /--mention\s/.test(c));
+      expect(dailyAttention, 'daily attention send with explicit --mention').toBeTruthy();
+      const gate = validateMentionDecision({
+        enabled: true, sendTopLevel: false,
+        hasMentionArgs: true, mentionBack: false, noMention: false,
+        hasQuoteTargetSender: false,
+      });
+      expect(gate.ok, gate.error ?? '').toBe(true);
+      expect(validateMentionDecision({
+        enabled: true, sendTopLevel: false, hasMentionArgs: false,
+        mentionBack: true, noMention: false, hasQuoteTargetSender: false,
+      }).ok).toBe(false);
+    },
+  );
 
   it.each(['zh', 'en'] as const)('keeps the HINT_RULES afterLine anchor and inserts the close-hint bullet once (%s)', locale => {
     const anchor = locale === 'zh' ? '一句话用 `--note` 进历史。\n' : 'add a one-line `--note` for the history.\n';
