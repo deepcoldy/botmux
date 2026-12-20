@@ -18984,10 +18984,51 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .personal-substitute-target-row {
   display: grid;
-  grid-template-columns: minmax(120px, 0.7fr) minmax(180px, 1.4fr) minmax(140px, 1fr) auto;
+  grid-template-columns: minmax(120px, 0.7fr) minmax(180px, 1.4fr) minmax(140px, 1fr) auto auto;
+  align-items: center;
   gap: 8px;
   width: 100%;
   min-width: 0;
+}
+
+.personal-substitute-target-resolve {
+  white-space: nowrap;
+}
+
+.personal-substitute-target-resolution {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+  color: var(--success);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.personal-substitute-target-resolution.is-error {
+  color: var(--warning);
+}
+
+.personal-substitute-target-resolution > img {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--surface-muted, var(--surface));
+}
+
+.personal-substitute-target-resolution > small {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.personal-substitute-target-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .personal-substitute-validation:empty {
@@ -19054,9 +19095,14 @@ form.dashboard-toolbar > input[type="text"]:focus {
     grid-column: 1;
   }
 
-  .personal-substitute-target-row > button {
+  .personal-substitute-target-row > .icon-button {
     grid-column: 2;
     grid-row: 1;
+  }
+
+  .personal-substitute-target-row > .personal-substitute-target-resolve {
+    grid-column: 1 / -1;
+    justify-self: start;
   }
 }
 

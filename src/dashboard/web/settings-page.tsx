@@ -1783,6 +1783,7 @@ export function SettingsBody(props: {
                   ...config,
                   targetBotAppId: config.targetBotAppId ?? null,
                   botOptions: current.personalSubstitute.botOptions,
+                  defaultOwnerTarget: current.personalSubstitute.defaultOwnerTarget,
                   legacyOwnerBotAppIds: current.personalSubstitute.legacyOwnerBotAppIds,
                 }),
               }),

@@ -853,11 +853,19 @@ describe('redactSettingsForPublic', () => {
         enabled: true,
         targetBotAppId: 'cli_personal',
         targets: [{ openId: 'ou_private_owner' }],
+        defaultOwnerTarget: { unionId: 'on_private_dashboard_owner', name: 'Private Dashboard Owner' },
+        botOptions: [{
+          larkAppId: 'cli_personal',
+          defaultOwnerTarget: { openId: 'ou_private_bot_owner', name: 'Private Bot Owner' },
+        }],
         customPrompt: 'private prompt',
         chats: ['oc_private'],
       },
     }) as any;
     expect(out).toEqual({ publicReadOnly: false });
+    expect(JSON.stringify(out)).not.toContain('on_private_dashboard_owner');
+    expect(JSON.stringify(out)).not.toContain('ou_private_bot_owner');
+    expect(JSON.stringify(out)).not.toContain('Private Dashboard Owner');
   });
 
   it('projects only boolean/count queued-activation metadata without leaking tokens or buffered prompts', async () => {

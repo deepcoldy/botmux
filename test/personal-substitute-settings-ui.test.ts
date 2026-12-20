@@ -98,6 +98,7 @@ describe('personal substitute settings projection', () => {
       ownerSendSignature: '',
       readOnlyTools: true,
       botOptions: [],
+      defaultOwnerTarget: null,
       legacyOwnerBotAppIds: [],
     });
   });
@@ -197,6 +198,80 @@ describe('personal substitute settings projection', () => {
     ]);
     expect(result.trustedSenderOpenIds).toEqual([]);
     expect(result.ignoredSenderOpenIds).toEqual([]);
+  });
+
+  it('parses safe owner suggestions as UI metadata and never includes them out of band in saves', () => {
+    const parsed = value({
+      targets: [],
+      defaultOwnerTarget: { unionId: 'on_dashboard', name: 'Dashboard Owner' },
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true,
+        defaultOwnerTarget: { openId: 'ou_bot_owner', unionId: 'on_bot_owner', name: 'Bot Owner' },
+      }],
+    });
+    expect(parsed.defaultOwnerTarget).toEqual({ unionId: 'on_dashboard', name: 'Dashboard Owner' });
+    expect(parsed.botOptions[0]?.defaultOwnerTarget).toEqual({
+      openId: 'ou_bot_owner', unionId: 'on_bot_owner', name: 'Bot Owner',
+    });
+    const saved = personalSubstituteConfigForSave(parsed);
+    expect(saved).not.toHaveProperty('defaultOwnerTarget');
+    expect(saved).not.toHaveProperty('botOptions');
+  });
+
+  it('replaces an automatic owner on retarget and falls back when cleanup empties the list', () => {
+    const botOptions = [
+      {
+        larkAppId: 'cli_a', botName: 'A', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true,
+        defaultOwnerTarget: { openId: 'ou_owner_a', unionId: 'on_shared_owner', name: 'Owner A' },
+      },
+      {
+        larkAppId: 'cli_b', botName: 'B', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true,
+        defaultOwnerTarget: { openId: 'ou_owner_b', name: 'Owner B' },
+      },
+    ];
+    const automatic = value({ targetBotAppId: 'cli_a', targets: [botOptions[0]!.defaultOwnerTarget], botOptions });
+    expect(retargetPersonalSubstituteSettings(automatic, 'cli_b').targets).toEqual([
+      { openId: 'ou_owner_b', name: 'Owner B' },
+    ]);
+
+    const mixed = value({
+      targetBotAppId: 'cli_a',
+      targets: [botOptions[0]!.defaultOwnerTarget, { unionId: 'on_additional_person', name: 'Additional' }],
+      botOptions,
+    });
+    expect(retargetPersonalSubstituteSettings(mixed, 'cli_b').targets).toEqual([
+      { openId: 'ou_owner_b', name: 'Owner B' },
+      { unionId: 'on_additional_person', name: 'Additional' },
+    ]);
+
+    const empty = value({ targetBotAppId: 'cli_a', targets: [], botOptions });
+    expect(retargetPersonalSubstituteSettings(empty, 'cli_b').targets).toEqual([
+      { openId: 'ou_owner_b', name: 'Owner B' },
+    ]);
+    const cleanedEmpty = value({ targetBotAppId: 'cli_a', targets: [{ openId: 'ou_manual_old_app' }], botOptions });
+    expect(retargetPersonalSubstituteSettings(cleanedEmpty, 'cli_b').targets).toEqual([
+      { openId: 'ou_owner_b', name: 'Owner B' },
+    ]);
+
+    const resolvedAutomatic = value({
+      targetBotAppId: 'cli_a',
+      targets: [{ openId: 'ou_owner_a', unionId: 'on_shared_owner', name: 'Owner A' }],
+      botOptions: [{ ...botOptions[0]!, defaultOwnerTarget: { unionId: 'on_shared_owner', name: 'Owner A' } }, botOptions[1]!],
+    });
+    expect(retargetPersonalSubstituteSettings(resolvedAutomatic, 'cli_b').targets).toEqual([
+      { openId: 'ou_owner_b', name: 'Owner B' },
+    ]);
+
+    const conflicting = value({
+      targetBotAppId: 'cli_a', targets: [{ openId: 'ou_owner_a', unionId: 'on_someone_else' }], botOptions,
+    });
+    expect(retargetPersonalSubstituteSettings(conflicting, 'cli_b').targets).toEqual([{ unionId: 'on_someone_else' }]);
+
+    const manual = value({ targetBotAppId: 'cli_a', targets: [{ openId: 'ou_other_a', unionId: 'on_manual' }], botOptions });
+    expect(retargetPersonalSubstituteSettings(manual, 'cli_b').targets).toEqual([{ unionId: 'on_manual' }]);
   });
 });
 
