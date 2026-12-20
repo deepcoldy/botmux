@@ -765,6 +765,9 @@ export class DecisionBoardService {
           ...(i.parent ? { parentSeq: i.parent.seq } : {}), ...(i.childStats ? { childStats: i.childStats } : {}),
           ...(i.children?.length ? { children: i.children } : {}),
           ...this.itemLinks(i.seq),
+          // CLI/入口日报需要可点击的真实飞书话题链接；itemLinks 只给 Dashboard URL，
+          // 这里与 show 同一套 renderLinks，把 thread/chat 渲染成 applink。
+          ...(i.links?.length ? { links: this.renderLinks(i.links, i.primaryChat) } : {}),
           ...this.chatState(i, i.links),
           ...(this.withVisibleHint(i).hint ? { hint: i.hint } : {}),
         }));

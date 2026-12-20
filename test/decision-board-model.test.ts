@@ -48,8 +48,8 @@ describe('private entry guide compatibility', () => {
   // so their hashes moved when the decide/waiting ownership wording was clarified;
   // case 3 is guideMode=replace with custom text and stays byte-identical.
   const hashes = {
-    zh: ['88e87c798164ce636a3992d4d536c7210e3e6806765edb84a2657c50523d4b6c', '52b7c6ba678e1a3e90a169f85020ce2159fa2a5f7296a951422f3df0e32616fc', '154abd74d0e1456772d0f1111d6a3386a804125e8b152a254335c247e19183e2', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
-    en: ['e2145760c01c850e722155f84a659cf23f070b2357170c1b36a7e4336aee176f', 'd14129530a668f5441493c5c9522097f79321da8275a6f62b7da28e0ec9b4bed', '861d71d4e47e4f6e7b9bc696d10198f21229b976c48d4181d1ff4eba74d8cf79', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    zh: ['02cac0362528dec00e49316fb352c7f43b33bafb2920f0a85e14e1655e1da4ad', 'ad4a7913a52d9d3199ce8f5b8b91be7da2af547e1be4689fd2ef8eccf14f8bcd', '8e2037a6951e8d11132e18f44ad75f38543d4d898f5d66675f7922f2e9c2bb9b', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    en: ['471b4713e686f190adb072b3752c93f6d409de83257089213beb1e8bea38e42d', '537e5c0e46c29727b2f74f5be5791f3ce35f4a9b877adb24a793bd8bf5313f49', '3cb6d09e1438d6b38ecc7c2044774bda9b8fb14591714d243116e43369e34a14', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
   };
   it.each(['zh', 'en'] as const)('keeps inactive and custom %s guides byte-identical to master', locale => {
     for (const [i, cfg] of cases.entries()) {
@@ -101,7 +101,7 @@ describe('board guide decide/waiting boundary', () => {
   const ownerBlockedZh = [
     '需要 owner 拍板选方向、在方案间取舍或亲手解锁操作的用 decide',
     '已交付结果等 owner 核对验收用 accept',
-    '硬边界：waiting 只用于等外部第三方或前置依赖',
+    '硬边界：waiting 只用于等外部第三方、前置依赖',
     '绝不放进 waiting',
     '某条 waiting 实际卡在 owner 本人',
     '建包、2FA、审批、授权',
@@ -109,7 +109,7 @@ describe('board guide decide/waiting boundary', () => {
   const ownerBlockedEn = [
     'use decide (with options or a concrete action) when the owner must choose a direction',
     'accept for delivered work awaiting the owner',
-    'Hard boundary: waiting is only for external third parties or prerequisite dependencies',
+    'Hard boundary: waiting is only for external third parties, prerequisite dependencies',
     'If a waiting item is actually blocked on the owner',
     'creating packages, 2FA, approval, authorization',
   ];
@@ -126,6 +126,24 @@ describe('board guide decide/waiting boundary', () => {
       // waiting 机制本身保留：外部示例、--waiting-on 与 --depends-on 都还在。
       expect(guide).toContain('--state waiting --waiting-on');
       expect(guide).toContain('--depends-on');
+    },
+  );
+
+  it.each(['zh', 'en'] as const)(
+    '%s keeps the narrow owner-requested park exception but still forbids parking an owner decision',
+    locale => {
+      const guide = stewardGuidePreset(locale);
+      if (locale === 'zh') {
+        // owner 明确要求延后、当下无 owner 待办：允许 waiting + next-check（设计 §15.4）。
+        expect(guide).toContain('owner 明确要求「先搁到某时间再看」');
+        expect(guide).toContain('当下没有待 owner 拍板或亲手做的动作');
+        // 但仍卡在 owner 拍板/解锁的不得借搁置沉到 waiting。
+        expect(guide).toContain('不能借搁置沉到 waiting');
+      } else {
+        expect(guide).toContain('owner explicitly asked to revisit it at a later time');
+        expect(guide).toContain('no decision or hands-on action owed by the owner');
+        expect(guide).toContain('never parked in waiting');
+      }
     },
   );
 
@@ -154,13 +172,23 @@ describe('board guide decide/waiting boundary', () => {
       expect(end).toBeGreaterThan(start);
       const entry = guide.slice(start, end);
 
-      // P2：巡检只拉 active（active+waiting）；日报要求列 decide/accept，必须另查
-      // decide 视图（已含 accept），否则当天转成 decide 的 owner 卡点次日从日报输入消失。
+      // P2 根因：巡检不能只枚举 active，否则转成 decide/accept 后 owner 在话题里完成
+      // 2FA/验收也不再被对账，事项卡死。必须同时枚举 active+decide、按 seq 去重，
+      // 并明确对已是 decide/accept 的项照样做话题对账。
       expect(entry).toContain('botmux board list --view active');
       expect(entry).toContain('botmux board list --view decide');
-      // 日报要「最后进展」：decide 数据源那一行必须说明用 progress 字段，且服务端 list 投影确实带它（见 service 测试）。
-      const decideSourceLine = entry.split('\n').find(l => l.includes('board list --view decide')) ?? '';
-      expect(decideSourceLine).toContain('progress');
+      if (locale === 'zh') {
+        expect(entry).toContain('按 seq 合并去重');
+        expect(entry).toContain('包括已经是 decide/accept');
+        // 日报复用对账结果，并用 list 的 progress 与渲染后的 thread links。
+        expect(entry).toMatch(/progress/);
+        expect(entry).toContain('kind=thread');
+      } else {
+        expect(entry).toContain('merge and dedupe by seq');
+        expect(entry).toContain('including items already in decide/accept');
+        expect(entry).toMatch(/progress/);
+        expect(entry).toContain('kind=thread');
+      }
 
       // P2：定时巡检不能把 decide 上报引用到真人回合的 --mention-back 命令。
       expect(entry).not.toContain(locale === 'zh' ? '按上文「要 owner 拍板」一节报 owner' : 'report it as in "Asking the owner to decide"');
