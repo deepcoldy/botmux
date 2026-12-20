@@ -3408,7 +3408,7 @@ export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boole
     const cfg = getBot(ds.larkAppId).config;
     return cfg.disableStreamingCard === true
       || (!!ds.chatId && !!cfg.noCardChats?.includes(ds.chatId))
-      // Per-turn substitute gate — see streamingCardDisabledFor in daemon.ts.
+      // Per-turn substitute gate — see streamingCardDisabledFor in turn-reaction-receipt.ts.
       // Callers with a turnId (screen updates) get an exact per-turn answer.
       || isSubstituteTurn(ds, turnId);
   } catch { return false; }
@@ -46083,15 +46083,17 @@ async function swapAckReactionBatch(
   const silent = silentTurnReactions(ds);
   const doneEmoji = doneReactionEmojiFor(ds);
   for (const ack of list) {
-    if (terminal && !terminal.owns()) return;
-    if (ack.reactionId) {
+    if (!ack.pendingReactionId && terminal && !terminal.owns()) continue;
+    const reactionId = ack.pendingReactionId ? await ack.pendingReactionId : ack.reactionId;
+    if (ack.pendingReactionId && reactionId === undefined) continue;
+    if (reactionId) {
       try {
-        await removeReaction(ds.larkAppId, ack.messageId, ack.reactionId);
+        await removeReaction(ds.larkAppId, ack.messageId, reactionId);
       } catch (err: any) {
-        logger.debug(`[reaction] failed to remove received reaction ${ack.reactionId}: ${err?.message ?? err}`);
+        logger.debug(`[reaction] failed to remove received reaction ${reactionId}: ${err?.message ?? err}`);
       }
     }
-    if (silent || (terminal && (!terminal.delivered || !terminal.owns()))) continue;
+    if (silent || ack.owns?.() === false || (terminal && (!terminal.delivered || !terminal.owns()))) continue;
     try {
       await addReaction(ds.larkAppId, ack.messageId, doneEmoji);
     } catch (err: any) {

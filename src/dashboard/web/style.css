@@ -511,22 +511,37 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
     overflow: hidden;
   }
 
+  /* 纵向 flex 而不是按位置枚举的 grid-template-rows：fusedHeading 下
+     .page-heading 不渲染、错误横幅 .bd-page-utilities 又是可选块，按位置数行
+     会把 .bd-layout / .bd-dir-body 放进 auto 行，长列表按完整内容高度撑开后被
+     overflow:hidden 裁断且完全滚不动。头部 / 横幅 flex:none，主区域吃剩余高度。 */
   main:has(.page.bot-defaults-page) .page.bot-defaults-page {
     height: 100%;
     min-height: 0;
-    display: grid;
-    grid-template-rows: auto minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
     overflow: hidden;
   }
 
-  main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(> .bd-page-utilities) {
-    grid-template-rows: auto auto minmax(0, 1fr);
+  main:has(.page.bot-defaults-page) .page.bot-defaults-page > .page-heading,
+  main:has(.page.bot-defaults-page) .page.bot-defaults-page > .bd-page-utilities {
+    flex: none;
   }
 
   main:has(.page.bot-defaults-page) .bd-layout {
-    height: 100%;
+    flex: 1 1 0;
     min-height: 0;
     align-items: stretch;
+  }
+
+  /* Bot 目录列表（BotDirectoryView）：标题行固定，长列表主体在剩余高度内
+     独立滚动；缺这条时 .bd-dir-body 是 visible，40+ 行直接被页面 overflow 裁掉。 */
+  main:has(.page.bot-defaults-page) .bd-dir-body {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
   }
 
   main:has(.page.bot-defaults-page) .bd-roster {
@@ -18517,13 +18532,35 @@ form.dashboard-toolbar > input[type="text"]:focus {
 }
 
 /* ── 粘性锚点导航 ───────────────────────────────────────────────────────── */
+/* main 本身就是 topbar / chrome 之下的独立纵向滚动容器，sticky 的 top 只相对
+   main 的滚动口，不能再叠加 --topbar-height——否则导航在初始位置就被向下推一个
+   顶栏的距离，页面上方空出一大截、和右侧内容标题错位。 */
 .settings-nav {
   position: sticky;
-  top: calc(var(--topbar-height, 56px) + 12px);
+  top: 12px;
+  align-self: start;
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
   padding: var(--sp-3) 0;
+}
+
+/* 27 个区块的导航项总高可能超过可视区：桌面端让导航自身限高并独立滚动，
+   末项「版本更新」始终可达。高度按 shell 实际纵向占用倒推：
+   100dvh - 顶栏 - .chrome-body 上下内边距(16+24) - main 上下内边距(12+24)
+   - 粘性上下呼吸位(约 12)。断点与外壳一致取 981px：≤980px 时外壳侧栏已变成
+   顶部静态横条、main 起点下移，继续用桌面公式会让导航底边超出滚动口。 */
+@media (min-width: 981px) {
+  .settings-nav {
+    /* 兜底预算：比纯外壳估算再多留一段给生产页 .page-heading（首屏导航在其下方）。
+       运行时 SettingsNav 会按真实 main 滚动口与导航自然顶边用
+       settingsNavMaxHeightPx 写入更精确的 inline max-height，以此为准。 */
+    max-height: calc(100vh - var(--topbar-height, 52px) - 112px);
+    max-height: calc(100dvh - var(--topbar-height, 52px) - 112px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
 }
 
 .settings-nav-group {
@@ -18568,7 +18605,14 @@ form.dashboard-toolbar > input[type="text"]:focus {
   font-weight: 600;
 }
 
-@media (max-width: 960px) {
+/* 锚点定位 / ⌘K 深链落点：给设置区块留足顶部间距，避免标题贴住 main 滚动口。 */
+.settings-content .settings-block {
+  scroll-margin-top: 16px;
+}
+
+/* 断点与外壳的 980px 一致：≤980px 外壳侧栏已是顶部横条，设置布局同步收为
+   单栏、导航转为横向折行胶囊，避免 961–980px 过渡带里桌面限高公式失配。 */
+@media (max-width: 980px) {
   .settings-layout {
     grid-template-columns: 1fr;
   }
@@ -18578,6 +18622,8 @@ form.dashboard-toolbar > input[type="text"]:focus {
     flex-wrap: wrap;
     gap: var(--sp-2);
     padding: 0;
+    max-height: none;
+    overflow: visible;
   }
   .settings-nav-group {
     flex-direction: row;
@@ -18597,7 +18643,11 @@ form.dashboard-toolbar > input[type="text"]:focus {
     font-size: var(--fs-12);
   }
   .settings-nav-link.is-active {
+    border-color: var(--accent);
     border-left-color: var(--accent);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+    font-weight: 600;
   }
 }
 
@@ -18984,10 +19034,51 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .personal-substitute-target-row {
   display: grid;
-  grid-template-columns: minmax(120px, 0.7fr) minmax(180px, 1.4fr) minmax(140px, 1fr) auto;
+  grid-template-columns: minmax(120px, 0.7fr) minmax(180px, 1.4fr) minmax(140px, 1fr) auto auto;
+  align-items: center;
   gap: 8px;
   width: 100%;
   min-width: 0;
+}
+
+.personal-substitute-target-resolve {
+  white-space: nowrap;
+}
+
+.personal-substitute-target-resolution {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+  color: var(--success);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.personal-substitute-target-resolution.is-error {
+  color: var(--warning);
+}
+
+.personal-substitute-target-resolution > img {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--surface-muted, var(--surface));
+}
+
+.personal-substitute-target-resolution > small {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.personal-substitute-target-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .personal-substitute-validation:empty {
@@ -19054,9 +19145,14 @@ form.dashboard-toolbar > input[type="text"]:focus {
     grid-column: 1;
   }
 
-  .personal-substitute-target-row > button {
+  .personal-substitute-target-row > .icon-button {
     grid-column: 2;
     grid-row: 1;
+  }
+
+  .personal-substitute-target-row > .personal-substitute-target-resolve {
+    grid-column: 1 / -1;
+    justify-self: start;
   }
 }
 
@@ -31437,7 +31533,15 @@ button.skills-issue-badge:hover {
 /* 编辑面板渲染在 `.bot-defaults-page` 作用域内，卡片 / 表单 / 模式卡片 / 下拉弹层全部
    沿用 Bot 配置页（bd-tile + BdTabGrid）。这里只补 Agent 特有的部分：头部身份、分组
    托管开关、已连接 Bot 列表、保存条。 */
-.agents-page .ag-editor { display: grid; gap: 12px; min-width: 0; }
+.agents-page .ag-editor {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  /* Agent reuses BdTabGrid outside Bot configuration's .bd-detail. Provide the
+     inline-size container here so the shared @container rule can really create
+     its two 1px-row tracks before the JS waterfall places any tiles. */
+  container-type: inline-size;
+}
 .agents-page .ag-editor .bd-tab-grid { margin: 0; }
 .agents-page .ag-editor-head {
   display: grid;
@@ -39920,6 +40024,8 @@ dialog.workspace-agents-dialog.is-fullscreen {
    JSX 在 oncall 页签不渲染它们，这里再兜底任何仍挂载的入口。 */
 .bd-profile:has(#bd-panel-oncall:not([hidden])) > :is(.bd-profile-overview, .bd-profile-chrome, .bd-agent-linked, .bd-startup-blocked) { display: none; }
 main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) {
+  /* 窄屏仍是 .page 的 grid 布局，这行给它单行吃满；桌面端页面已改 flex 列，
+     grid-template-rows 被忽略，gap:0 同样作用于 flex。 */
   grid-template-rows: minmax(0,1fr); gap: 0;
 }
 /* 宽度与普通 Bot 配置完全一致：沿用 --p-measure (1280px) 居中版心，只清纵向外边距。 */
@@ -41227,52 +41333,62 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 }
 
 :root[data-theme="dark"] {
-  --p-canvas: #0b0b0c;
-  --p-page: #111113;
-  --p-surface: #161618;
-  --p-inset: #101012;
-  --p-field: #1b1b1e;
-  --p-hover: #1e1e21;
-  --p-hover-2: #252529;
-  --p-ink: #f5f5f7;
-  --p-ink-2: #a3a3ab;
-  --p-ink-3: #8e8e98;
-  --p-line: #232328;
-  --p-line-strong: #323238;
-  --p-accent: #3d9aff;
-  --p-accent-hover: #55a8ff;
+  /* Keep the focused settings UI on the same final Design Tokens as every other
+     dashboard page. These aliases resolve at :root, before the local --bg /
+     --surface mappings below, so focused-page controls inherit one coherent palette. */
+  --p-canvas: var(--bg);
+  --p-page: var(--bg);
+  --p-surface: var(--surface);
+  --p-inset: var(--surface-muted);
+  --p-field: var(--surface-raised);
+  --p-hover: var(--surface-hover);
+  --p-hover-2: var(--surface-hover);
+  --p-ink: var(--fg);
+  --p-ink-2: var(--muted);
+  /* Global --faint (#69748a) is 3.74:1 on --surface and 3.36:1 on
+     --surface-raised, below the 4.5:1 required for the 12px/400 tertiary text
+     that consumes --p-ink-3 (directory subtitles, hints). Keep a darker-than-
+     muted blue-gray that still passes AA on every dark surface. */
+  --p-ink-3: #8a94a8;
+  --p-line: var(--border-soft);
+  --p-line-strong: var(--border-strong);
+  --p-accent: var(--accent);
+  --p-accent-hover: var(--accent-strong);
   --p-primary-disabled-bg: var(--p-clean-btn-bg);
   --p-primary-disabled-ink: var(--p-clean-btn-ink);
   --p-primary-disabled-shadow: none;
-  --p-accent-ink: #7ec0ff;
-  --p-green: #4ade80;
-  --p-green-dot: #34d399;
-  --p-green-tint: #3dbb7224;
-  --p-orange: #f0a66c;
-  --p-orange-tint: #f68f3c24;
-  --p-red: #ff929a;
-  --p-switch-on: #30d158;
-  --p-switch-off: #3d3d46;
-  --p-shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.06);
-  --p-shadow-btn: 0 0 0 1px rgba(255, 255, 255, .09);
+  --p-accent-ink: var(--accent-strong);
+  --p-green: var(--success);
+  --p-green-dot: var(--success);
+  --p-green-tint: var(--success-soft);
+  --p-orange: var(--warning);
+  --p-orange-tint: var(--warning-soft);
+  --p-red: var(--danger);
+  --p-switch-on: var(--success);
+  --p-switch-off: var(--border-strong);
+  --p-shadow-card: var(--sh-sm);
+  --p-shadow-btn: var(--sh-sm);
   --p-shadow-knob: 0 2px 4px #00000066, 0 1px 1px #00000033;
-  --p-control-bg: #252528;
-  --p-control-hover: #2d2d31;
-  --p-control-border: rgba(255, 255, 255, 0.10);
-  --p-control-border-hover: rgba(255, 255, 255, 0.17);
+  --p-control-bg: var(--surface-raised);
+  --p-control-hover: var(--surface-hover);
+  --p-control-border: var(--border);
+  --p-control-border-hover: var(--border-strong);
   --p-control-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.32);
-  --p-input-bg: #121214;
+  --p-input-bg: var(--surface-raised);
   --p-input-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
-  --p-focus-ring: 0 0 0 3px rgba(61, 154, 255, 0.28);
-  --p-seg-track: #101012;
+  /* --accent-soft is a 13%-alpha fill tint: used as a 3px ring it composites to
+     ~1.2:1 against dark surfaces, far below the 3:1 focus-indicator requirement.
+     Use the solid accent (>=5.2:1) so keyboard focus stays visible. */
+  --p-focus-ring: 0 0 0 3px var(--accent);
+  --p-seg-track: var(--surface-muted);
   --p-seg-track-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
-  --p-seg-active-bg: #35353b;
+  --p-seg-active-bg: var(--surface-raised);
   --p-seg-active-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.16), 0 1px 3px rgba(0, 0, 0, 0.48), 0 0 0 0.5px rgba(255, 255, 255, 0.09);
-  --p-clean-btn-bg: #232327;
-  --p-clean-btn-hover: #2c2c31;
-  --p-clean-btn-border: rgba(255, 255, 255, 0.10);
-  --p-clean-btn-ink: #a3a3ab;
-  --p-chrome-glass: rgba(17, 17, 19, 0.80);
+  --p-clean-btn-bg: var(--surface-muted);
+  --p-clean-btn-hover: var(--surface-hover);
+  --p-clean-btn-border: var(--border);
+  --p-clean-btn-ink: var(--muted);
+  --p-chrome-glass: var(--mat-chrome-bg);
   --p-primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
 }
 
@@ -41280,13 +41396,6 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
 
 .app-shell:has(.page.bot-defaults-page) {
   background: var(--p-canvas);
-  --mat-chrome-bg: var(--p-canvas);
-  --mat-sidebar-bg: var(--p-canvas);
-  --mat-popover-bg: var(--p-surface);
-  --sidebar-control-bg: var(--p-field);
-  --sidebar-control-hover: var(--p-hover);
-  --sidebar-divider: var(--p-line);
-  --topbar-divider: var(--p-line);
 }
 
 .app-shell:has(.page.bot-defaults-page) .chrome-body {
@@ -42612,6 +42721,7 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
   justify-content: space-between;
   gap: 12px;
   margin: 0 auto 14px;
+  padding-block-end: 12px;
 }
 .page.bot-defaults-page :is(.bd-dir-title-wrap, .bd-dir-actions) {
   display: flex;
@@ -42964,6 +43074,13 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
   overflow-wrap: anywhere;
 }
 .page.bot-defaults-page .bd-page-top #bd-bot-selector { width: auto; min-width: 0; flex: none; }
+/* While renaming, the selector is a direct child of the vertical profile grid.
+   Opt out of that grid's default stretch instead of becoming a full-row bar. */
+.page.bot-defaults-page .bd-page-top .bd-profile-id > #bd-bot-selector {
+  justify-self: start;
+  width: max-content;
+  max-width: 100%;
+}
 .page.bot-defaults-page .bd-page-top #bd-bot-selector > .sect-sort-trigger {
   display: inline-flex;
   gap: 4px;

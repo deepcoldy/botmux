@@ -38,7 +38,7 @@ import { admitInternalTaskMessage, resolveInternalTaskSource, validInternalTaskI
 import { InternalTaskInboxStore } from './core/internal-task-inbox-store.js';
 import { installCredentialRecovery } from './core/credential-recovery.js';
 import { computeCodexAppSteerable } from './utils/codex-app-steerable.js';
-import { dutyStreamingCardSuppressed, isDutyTurn } from './utils/duty-turn.js';
+import { isDutyTurn } from './utils/duty-turn.js';
 import { settleGroupJoinStatusForTerminal } from './core/group-join-status-card.js';
 import { recentRepoChoices } from './core/recent-repo-choices.js';
 import { freezeBytedcliHostLayout } from './core/bytedcli-host-layout.js';
@@ -238,7 +238,7 @@ import { SESSION_STORE_PROTOCOL } from './utils/daemon-version-display.js';
 import { readSupervisorProcessStartIdentity } from './core/process-start-identity.js';
 import { statSync } from 'node:fs';
 import { deliverWelcomeMessageOnce, planStartupWelcomeMessages } from './services/welcome-message.js';
-import { addReaction, deleteMessage, getChatContext, getChatMode, getChatModeStrict, getChatNameAndMode, getLastKnownChatMode, getLatestThreadPosition, getMessageChatId, getMessageDetail, lookupMessageChatId, findCurrentChatUserMembers, firstDispatchReply, listChatMemberOpenIds, listChatMessages, listThreadMessages, createChatModeEventAttempt, MessageUpdateExpiredError, MessageWithdrawnError, patchCardStreamElement, replyMessage, resolveAllowedUsersWithMap, resolveCurrentChatBotOpenIdsByLarkAppIds, resolveTargetAppOpenId, sendMessage, sendUserMessage, updateCardStreamElementContent, updateMessage, type EntryResolveStatus } from './im/lark/client.js';
+import { deleteMessage, getChatContext, getChatMode, getChatModeStrict, getChatNameAndMode, getLastKnownChatMode, getLatestThreadPosition, getMessageChatId, getMessageDetail, lookupMessageChatId, findCurrentChatUserMembers, firstDispatchReply, listChatMemberOpenIds, listChatMessages, listThreadMessages, createChatModeEventAttempt, MessageUpdateExpiredError, MessageWithdrawnError, patchCardStreamElement, replyMessage, resolveAllowedUsersWithMap, resolveCurrentChatBotOpenIdsByLarkAppIds, resolveTargetAppOpenId, sendMessage, sendUserMessage, updateCardStreamElementContent, updateMessage, type EntryResolveStatus } from './im/lark/client.js';
 import { ChatModeEventAttemptRegistry } from './im/lark/chat-mode-event-attempt.js';
 import { GROUP_JOIN_ANCHOR_SCAN_LIMIT, pickGroupJoinAnchorMessageId, resolveGroupJoinPrompt, waitForAllowedUserInChat } from './core/auto-start.js';
 import {
@@ -480,6 +480,7 @@ import { errorMessage } from './utils/error-message.js';
 import { gracefulProcessExitCode } from './pm2-graceful-exit.js';
 import { applyAllowedUsersResolve, shouldSilenceAllowedUsersOwnerDm, classifyAllowedUsersTerminalNotice, shouldOfferUserIdLookupGuidance } from './utils/allowed-users-apply.js';
 import { withFileLock, withFileLockSync } from './utils/file-lock.js';
+import { removeDaemonDescriptorForBoot, writeDaemonDescriptorIfCurrent } from './services/daemon-descriptor.js';
 import {
   hasUnsettledCodexAppDispatch,
   retireCodexAppDispatchAfterBackingMissing,
@@ -693,7 +694,8 @@ import { buildQuotaExhaustedCard, buildRepoSelectCard, buildStreamingCard, getCl
 import { codexServiceTierBadge } from './services/codex-service-tier.js';
 import { sessionConfiguredRuntimeDisplayName } from './core/cli-runtime-display.js';
 import { isLocalCliOpenReady } from './services/local-cli-opener.js';
-import { RECEIVED_REACTION_EMOJI_TYPE, SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE } from './core/pending-response.js';
+import { SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE } from './core/pending-response.js';
+import { startTurnReceivedReaction, streamingCardDisabledFor } from './core/turn-reaction-receipt.js';
 import { t as tr, localeForBot } from './i18n/index.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
 import { syncAntigravityBoardSyncHooks } from './adapters/hook-installer.js';
@@ -1123,7 +1125,7 @@ import {
 import { parseCollabKickoffRequest, validateCollabKickoffPrepare, type CollabKickoffMutation } from './core/collab-kickoff-ipc.js';
 import { prepareCollabKickoff, startCollabKickoff, cancelCollabKickoff, readCollabKickoffOperation } from './core/collab-kickoff-store.js';
 import { collabPayloadHash } from './services/collab-group-config.js';
-import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, isSubstituteTurn, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
+import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
 import { resolveStreamingCardTitle } from './core/cli-auto-title.js';
 import { isSerialGroupInput, trustedSessionController } from './core/trusted-session-controller.js';
@@ -5292,55 +5294,7 @@ function startMemoryDiagnostics(): ReturnType<typeof setInterval> | undefined {
   return timer;
 }
 
-/**
- * Reply into a session — scope-aware.
- *
- * `anchor` is whatever the caller has at hand:
- *   - thread-scope sessions → rootMessageId
- *   - chat-scope sessions  → chatId
- *
- * Behaviour:
- *   - thread-scope (or no matching DS, the legacy default) → reply with
- *     reply_in_thread=true to the anchor message_id
- *   - chat-scope                                           → send a plain
- *     message to ds.chatId (no reply, no thread). Cards / button values
- *     embed the chatId so handleCardAction can route back into the same
- *     session.
- *
- * Lark message ids start with `om_` and chat ids with `oc_`, so the two
- * address spaces never collide; the lookup just tries both.
- */
-export function streamingCardDisabledFor(ds: DaemonSession, turnId?: string): boolean {
-  if (dutyStreamingCardSuppressed(ds, turnId)) return true;
-  if (isSilentMessageListenerSession(ds.session)) return true;
-  if (privateReplyEnabled(ds.session, turnId ?? ds.currentTurnId)) return true;
-  if (ds.streamingCardForced) return false;
-  try {
-    const cfg = getBot(ds.larkAppId).config;
-    return (ds.chatType !== 'p2p' && oncallPrivateIntakeEnabled(cfg.oncallGroup, ds.chatId)) || cfg.disableStreamingCard === true
-      || (!!ds.chatId && !!cfg.noCardChats?.includes(ds.chatId))
-      // Substitute (avatar-style) turns hide the streaming card per-turn: the
-      // shared chat-scope session serves substitute AND direct @bot turns, so a
-      // session-level latch would permanently kill cards for normal turns too.
-      // Callers with a turnId (turn reactions) get an exact per-turn answer.
-      || isSubstituteTurn(ds, turnId);
-  } catch { return false; }
-}
-
-function silentTurnReactionsFor(ds: DaemonSession): boolean {
-  if (isSilentMessageListenerSession(ds.session)) return true;
-  try {
-    return getBot(ds.larkAppId).config.silentTurnReactions === true;
-  } catch { return false; }
-}
-
-function receivedReactionEmojiFor(ds: DaemonSession, fallbackEmoji?: string): string {
-  try {
-    // A bot-level choice applies to ordinary and substitute turns alike. The
-    // caller-provided substitute marker is only the fallback when unconfigured.
-    return getBot(ds.larkAppId).config.receivedReactionEmoji || fallbackEmoji || RECEIVED_REACTION_EMOJI_TYPE;
-  } catch { return fallbackEmoji || RECEIVED_REACTION_EMOJI_TYPE; }
-}
+export { streamingCardDisabledFor };
 
 function rememberOncallOrigin(ds: DaemonSession, data: Parameters<typeof parseEventMessage>[0], ctx: RoutingContext) {
   if (!canRememberOncallOrigin(ds.chatType, ctx)) return;
@@ -5535,27 +5489,11 @@ export async function noteTurnReceived(
   // never reach this inbound-message acceptance point at all.
   let reactionId: string;
   try {
-    if (ds.session.vcMeetingReceiver
-      && resolveVcMeetingImTurnOrigin(ds.session, triggerMessageId) !== undefined) return;
-    // Turn-exact card-off check: the reaction ack belongs to THIS message's turn,
-    // not to whichever turn most recently overwrote currentReplyTarget.
-    if (!streamingCardDisabledFor(ds, triggerMessageId)) return;
-    if (silentTurnReactionsFor(ds)) return;
-    // Only Lark messages carry reactions — doc-comment ids / chat anchors can't.
-    if (!triggerMessageId.startsWith('om_')) return;
-    if ((ds.pendingAckReactions ??= []).some(a => a.messageId === triggerMessageId)) return;
-    // Add the ✋ FIRST, register the entry only after it lands. If we pushed the
-    // entry before awaiting addReaction, a previous turn's idle edge
-    // (finishTurnReactions) could detach this half-formed entry mid-flight —
-    // DONE-ing a message that hasn't even reached the worker yet and orphaning its
-    // reactionId. Callers await this before dispatching the message to the worker,
-    // so a registered entry is always in place before its own turn can go idle.
-    try {
-      reactionId = await addReaction(ds.larkAppId, triggerMessageId, receivedReactionEmojiFor(ds, receivedReactionEmoji));
-    } catch (err) {
-      logger.debug(`[reaction] received add failed for ${triggerMessageId}: ${err instanceof Error ? err.message : String(err)}`);
-      return;
-    }
+    const pendingReaction = startTurnReceivedReaction(ds, triggerMessageId, triggerMessageId, receivedReactionEmoji);
+    if (!pendingReaction) return;
+    const received = await pendingReaction;
+    if (received === undefined) return;
+    reactionId = received;
   } finally {
     // 每个入口都先完成本轮身份准备，再把消息交给 worker。
     // 表情先展示；登记待完成表情时身份已就绪，完成状态与本轮执行保持一致。
@@ -6827,6 +6765,24 @@ function zeroPromptTaskContent(content: string, larkAppId: string, dispatchRoot?
   } catch { return content; }
 }
 
+/**
+ * Reply into a session — scope-aware.
+ *
+ * `anchor` is whatever the caller has at hand:
+ *   - thread-scope sessions → rootMessageId
+ *   - chat-scope sessions  → chatId
+ *
+ * Behaviour:
+ *   - thread-scope (or no matching DS, the legacy default) → reply with
+ *     reply_in_thread=true to the anchor message_id
+ *   - chat-scope                                           → send a plain
+ *     message to ds.chatId (no reply, no thread). Cards / button values
+ *     embed the chatId so handleCardAction can route back into the same
+ *     session.
+ *
+ * Lark message ids start with `om_` and chat ids with `oc_`, so the two
+ * address spaces never collide; the lookup just tries both.
+ */
 async function sessionReply(
   anchor: string,
   content: string,
@@ -7825,24 +7781,15 @@ interface DaemonDescriptor {
 }
 
 function writeDaemonDescriptor(d: DaemonDescriptor): void {
-  mkdirSync(DAEMON_REGISTRY_DIR, { recursive: true });
   const fp = join(DAEMON_REGISTRY_DIR, `${d.larkAppId}.json`);
-  // 原子写：dashboard 进程并发轮询读这些描述符（30s 心跳高频重写）。
-  atomicWriteFileSync(fp, JSON.stringify(d), { mode: 0o600 });
+  // Keep the original atomic JSON shape, but fence a late older boot and
+  // serialize its compare-and-write against successor publication/cleanup.
+  writeDaemonDescriptorIfCurrent(fp, d);
 }
 
 function removeDaemonDescriptor(larkAppId: string, ownBootInstanceId: string): void {
   const fp = join(DAEMON_REGISTRY_DIR, `${larkAppId}.json`);
-  if (!existsSync(fp)) return;
-  try {
-    // Restart overlap: the successor may already have republished this file
-    // while we were still tearing down. Its descriptor is not ours to remove —
-    // unlinking it would hide a live daemon from IPC discovery for up to one
-    // heartbeat while its occupancy lease says the store is held.
-    const current = JSON.parse(readFileSync(fp, 'utf-8')) as { bootInstanceId?: unknown };
-    if (typeof current.bootInstanceId === 'string' && current.bootInstanceId !== ownBootInstanceId) return;
-  } catch { /* unreadable: treat as ours */ }
-  try { unlinkSync(fp); } catch { /* ignore */ }
+  removeDaemonDescriptorForBoot(fp, ownBootInstanceId);
 }
 
 /**
@@ -26995,10 +26942,9 @@ function willAutoWorktree(larkAppId: string, pinnedWorkingDir: string | undefine
  * session, and surface it on the dashboard immediately (`announcePendingRepoSession`
  * — otherwise the row is invisible until the worktree's git fetch completes). Shared
  * by every daemon new-session spawn path (passthrough / new-topic / group-join /
- * safety-net). Does NOT `noteTurnReceived` (no ✋ ack): the turn only truly starts
- * when runAutoWorktreeCommit → commitRepoSelection forks, and forking may not happen
- * (build fails / user /closes) — an early ✋ would be orphaned. The pending dashboard
- * row is announced inside runAutoWorktreeCommit (one place for all callers). */
+ * safety-net). The receipt is sent only when commitRepoSelection's fork
+ * admits the opening turn. The pending dashboard row is announced inside
+ * runAutoWorktreeCommit. */
 function startAutoWorktreePending(ds: DaemonSession, args: {
   anchor: string; baseDir: string; title?: string; prompt: string; operatorOpenId?: string; force?: boolean;
   worktreePath?: string; branch?: string; reuseExisting?: boolean; targetSubdir?: string;

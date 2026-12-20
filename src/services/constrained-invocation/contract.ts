@@ -6,7 +6,7 @@ export const invocationRequest = z.object({
   model: z.string().trim().min(1).max(200),
   reasoningEffort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional(),
   deadlineMs: z.number().int().min(100).max(300_000),
-  outputSchema: z.record(z.unknown()),
+  outputSchema: z.record(z.string(), z.unknown()),
   maxOutputTokens: z.number().int().min(1).max(128_000).optional(),
 }).strict();
 export type InvocationRequest = z.infer<typeof invocationRequest>;

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { isAbsolute } from 'node:path';
 import { dingtalkIdSchema } from '../config/config.js';
+import { safeRecord } from '../../../utils/zod-safe-record.js';
 
 const absolutePath = z.string().min(1).max(8192).refine(isAbsolute).refine(value => !/[\u0000-\u001f\u007f]/.test(value));
 const relativePath = z.string().min(1).max(8192).refine(value =>
@@ -91,6 +92,6 @@ export const stateSchema = z.object({
   version: z.literal(1), binding: z.string(),
   routes: z.record(z.string(), z.string()),
   repositories: z.record(z.string(), dingtalkWorkspaceSchema).optional(),
-  tasks: z.record(z.string().regex(/^[a-f0-9]{64}$/), taskSchema),
+  tasks: safeRecord(z.string().regex(/^[a-f0-9]{64}$/), taskSchema),
 }).strict();
 export type DingtalkState = z.infer<typeof stateSchema>;

@@ -2,11 +2,11 @@
  * Deployment identity: stable id; a corrupt file is quarantined (not overwritten by a fresh identity).
  * Run: npx vitest run --project unit test/deployment-identity.test.ts
  */
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getDeploymentIdentity, setDeploymentOwner } from '../src/services/deployment-identity.js';
+import { getDeploymentIdentity, peekDeploymentIdentity, setDeploymentOwner } from '../src/services/deployment-identity.js';
 import { logger } from '../src/utils/logger.js';
 
 let dataDir: string;
@@ -45,5 +45,36 @@ describe('deployment-identity', () => {
     const id = setDeploymentOwner(dataDir, { unionId: 'on_2', name: 'Alice' });
     expect(id.ownerUnionId).toBe('on_2');
     expect(readFileSync(join(dataDir, corruptFiles()[0]), 'utf-8')).toBe(orphan);
+  });
+
+  it('peek returns an existing identity without changing the file or directory', () => {
+    const identity = getDeploymentIdentity(dataDir);
+    const path = join(dataDir, 'deployment-identity.json');
+    const before = readFileSync(path, 'utf8');
+    const entries = readdirSync(dataDir);
+    expect(peekDeploymentIdentity(dataDir)).toEqual(identity);
+    expect(readFileSync(path, 'utf8')).toBe(before);
+    expect(readdirSync(dataDir)).toEqual(entries);
+  });
+
+  it('peek does not create an identity or data directory when the file is missing', () => {
+    const missing = join(dataDir, 'missing-install');
+    expect(peekDeploymentIdentity(missing)).toBeNull();
+    expect(existsSync(missing)).toBe(false);
+    expect(peekDeploymentIdentity(dataDir)).toBeNull();
+    expect(readdirSync(dataDir)).toEqual([]);
+  });
+
+  it.each([
+    '{"deploymentId":"dep_original","ownerUnionId":"on_1","na',
+    JSON.stringify({ name: 'orphan', ownerUnionId: 'on_9' }),
+  ])('peek leaves corrupt input and quarantine layout untouched: %s', raw => {
+    const path = join(dataDir, 'deployment-identity.json');
+    writeFileSync(path, raw);
+    const entries = readdirSync(dataDir);
+    expect(peekDeploymentIdentity(dataDir)).toBeNull();
+    expect(readFileSync(path, 'utf8')).toBe(raw);
+    expect(readdirSync(dataDir)).toEqual(entries);
+    expect(corruptFiles()).toEqual([]);
   });
 });

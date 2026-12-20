@@ -16,7 +16,7 @@ const message = z.discriminatedUnion('role', [
   z.object({ role: z.literal('assistant'), content: content.nullable().optional(), name: name.optional(), tool_calls: z.array(call).min(1).optional() }).strict(),
   z.object({ role: z.literal('tool'), content, tool_call_id: z.string().min(1).max(128) }).strict(),
 ]);
-const tool = z.object({ type: z.literal('function'), function: z.object({ name, description: z.string().optional(), parameters: z.record(z.unknown()), strict: z.boolean().optional() }).strict() }).strict();
+const tool = z.object({ type: z.literal('function'), function: z.object({ name, description: z.string().optional(), parameters: z.record(z.string(), z.unknown()), strict: z.boolean().optional() }).strict() }).strict();
 const requestSchema = z.object({
   model: z.string().min(1).max(200), messages: z.array(message).min(1).max(2000),
   tools: z.array(tool).max(128).optional(),
@@ -24,7 +24,7 @@ const requestSchema = z.object({
   parallel_tool_calls: z.boolean().optional(), stream: z.literal(false).optional(), n: z.literal(1).optional(),
   response_format: z.union([
     z.object({ type: z.literal('text') }).strict(), z.object({ type: z.literal('json_object') }).strict(),
-    z.object({ type: z.literal('json_schema'), json_schema: z.object({ name, description: z.string().optional(), strict: z.boolean().optional(), schema: z.record(z.unknown()) }).strict() }).strict(),
+    z.object({ type: z.literal('json_schema'), json_schema: z.object({ name, description: z.string().optional(), strict: z.boolean().optional(), schema: z.record(z.string(), z.unknown()) }).strict() }).strict(),
   ]).optional(),
   // Chat Completions accepts null as unspecified; normalize before capability
   // checks and prompt serialization so null/omitted also share idempotency.

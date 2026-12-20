@@ -42,6 +42,7 @@ import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getStrictO
 import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
 import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_PROMPT_FIELD } from './next-step-card.js';
 import { noteReplyCardTurnStarted } from '../../core/reply-card-turn-start.js';
+import { observeAutoWorktreeOpeningReaction } from '../../core/turn-reaction-receipt.js';
 import {
   advancePendingStreamingCardTurn,
   invalidateTurnStreamingCardPostSlot,
@@ -1078,14 +1079,15 @@ export async function commitRepoSelection(
           selfBot.botOpenId,
         ));
       }
-      const forkAccepted = forkWorker(
-        ds,
-        openingInput,
-        !emptyStart && !pendingRawInput && pendingTurnId ? {
-          turnId: pendingTurnId,
-          ...(ds.pendingTrustedCaller ? { trustedCaller: ds.pendingTrustedCaller } : {}),
-        } : false,
-      ) !== false;
+      const opening = !emptyStart && !pendingRawInput && pendingTurnId ? {
+        turnId: pendingTurnId,
+        ...(ds.pendingTrustedCaller ? { trustedCaller: ds.pendingTrustedCaller } : {}),
+      } : false;
+      const sourceMessageId = opening && ds.session.pendingRepoSetup?.mode === 'auto_worktree'
+        ? ds.session.turnReplyContexts?.[opening.turnId]?.sourceMessageId : undefined;
+      const forkAccepted = (opening && sourceMessageId
+        ? forkWorker(ds, openingInput, opening, observeAutoWorktreeOpeningReaction(ds, sourceMessageId, opening.turnId, sessionStillActive))
+        : forkWorker(ds, openingInput, opening)) !== false;
       if (!forkAccepted) return false;
       initialUserTurnAccepted = true;
       ds.pendingRepo = false;
