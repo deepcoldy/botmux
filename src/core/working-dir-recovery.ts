@@ -33,6 +33,33 @@ export class MissingWorkingDirError extends Error {
   }
 }
 
+/**
+ * Whether an error is the terminal "the session's working directory is gone"
+ * refusal ({@link MissingWorkingDirError}), walking `cause` for wrappers.
+ *
+ * This refusal is terminal for the delivery: the fork boundary invokes
+ * `onMissingWorkingDir` (which publishes the recovery card/notice) BEFORE
+ * throwing, so the chat has already been handed the rebuild/switch-directory
+ * path. A durable redelivery seed (forward-followup, inbox replay) must retire
+ * on this error instead of surviving and re-posting the same card on every
+ * daemon restart. Transient failures (network, locks, capacity) are NOT
+ * classified and keep their seed for retry.
+ *
+ * The stable `name` check additionally recognises a duplicate module copy /
+ * cross-realm instance that `instanceof` would miss.
+ */
+export function isTerminalMissingWorkingDirError(err: unknown): boolean {
+  let current: unknown = err;
+  const seen = new Set<unknown>();
+  while (current && (typeof current === 'object' || typeof current === 'function') && !seen.has(current)) {
+    seen.add(current);
+    if (current instanceof MissingWorkingDirError) return true;
+    if ((current as { name?: unknown }).name === 'MissingWorkingDirError') return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 /** The recovery card still describes the session: the directory it lost is
  *  still its directory and still missing. `/cd`, a manual re-create or a
  *  finished rebuild each retire it. */

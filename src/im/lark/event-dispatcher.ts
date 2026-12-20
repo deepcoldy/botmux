@@ -7981,7 +7981,27 @@ export function createLarkEventDispatcherRuntime(
     // thread reply isn't misrouted to handleNewTopic during daemon startup.
     const dispatch = async () => {
       await sessionsReady;
-      await dispatchHumanMessage(payload);
+      try {
+        await dispatchHumanMessage(payload);
+      } catch (err) {
+        // The fork boundary already published the working-dir recovery card /
+        // notice (onMissingWorkingDir fires before the throw). A missing
+        // directory is permanent until the user rebuilds it or moves the
+        // session, so keeping this durable seed would replay the same history
+        // message and re-post the recovery card on EVERY daemon restart. Retire
+        // the seed on that terminal error; transient failures (network / locks)
+        // rethrow so the persisted seed survives for a later retry.
+        const { isTerminalMissingWorkingDirError } = await import('../../core/working-dir-recovery.js');
+        if (isTerminalMissingWorkingDirError(err)) {
+          logger.warn(
+            `[forward-followup] retiring persisted seed=${seedMessageId.substring(0, 12)} `
+            + 'after terminal missing-working-dir refusal (recovery card already published)',
+          );
+          removeForwardFollowup(larkAppId, seedMessageId);
+          return;
+        }
+        throw err;
+      }
       removeForwardFollowup(larkAppId, seedMessageId);
     };
     // Register synchronously, before the first await. Join an existing tail even
