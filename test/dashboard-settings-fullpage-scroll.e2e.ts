@@ -94,6 +94,71 @@ describe('完整生产 SettingsPage 导航几何', () => {
   );
 });
 
+describe('导航限高随滚动/视口稳定', () => {
+  it('吸顶后 inline max-height 不随 scrollTop 缩小，回顶保持一致', async () => {
+    const page = await newPage(1440, 900);
+    try {
+      await openSettings(page);
+      const read = () => page.evaluate(() => {
+        const nav = document.querySelector('.settings-nav') as HTMLElement;
+        const main = document.querySelector('main') as HTMLElement;
+        return {
+          maxHeight: getComputedStyle(nav).maxHeight,
+          inline: nav.style.maxHeight,
+          clientH: nav.clientHeight,
+          scrollTop: main.scrollTop,
+        };
+      });
+      await page.waitForTimeout(200);
+      const atTop = await read();
+      const topPx = Number.parseFloat(atTop.maxHeight);
+      expect(topPx).toBeGreaterThan(300);
+
+      for (const y of [100, 400, 800, 2000]) {
+        await page.evaluate((yy) => { (document.querySelector('main') as HTMLElement).scrollTop = yy; }, y);
+        await page.waitForTimeout(160);
+        const mid = await read();
+        // 关键：不能把 sticky 位移重复计入自然顶边，导致高度随滚动单调缩到最小值。
+        expect(Number.parseFloat(mid.maxHeight)).toBeCloseTo(topPx, 1);
+        expect(mid.clientH).toBeGreaterThan(300);
+      }
+
+      await page.evaluate(() => { (document.querySelector('main') as HTMLElement).scrollTop = 0; });
+      await page.waitForTimeout(160);
+      const back = await read();
+      expect(Number.parseFloat(back.maxHeight)).toBeCloseTo(topPx, 1);
+      await page.close();
+    } finally {
+      if (!page.isClosed()) await page.close();
+    }
+  }, 60_000);
+
+  it('极矮桌面视口（1280×320）下限不突破滚动口，末项仍可达可见', async () => {
+    const page = await newPage(1280, 320);
+    try {
+      await openSettings(page);
+      await page.evaluate(() => { (document.querySelector('main') as HTMLElement).scrollTop = 0; });
+      await page.waitForTimeout(200);
+      const geom = await page.evaluate(() => {
+        const main = document.querySelector('main') as HTMLElement;
+        const nav = document.querySelector('.settings-nav') as HTMLElement;
+        const last = document.querySelector('.settings-nav-link[data-section="settings-update"]') as HTMLElement;
+        const mr = main.getBoundingClientRect();
+        const padBottom = Number.parseFloat(getComputedStyle(main).paddingBottom) || 0;
+        const visibleBottom = mr.bottom - padBottom;
+        nav.scrollTop = nav.scrollHeight;
+        const lr = last.getBoundingClientRect();
+        return { visibleBottom, lastBottom: lr.bottom, navBottom: nav.getBoundingClientRect().bottom, maxH: getComputedStyle(nav).maxHeight };
+      });
+      expect(geom.lastBottom).toBeLessThanOrEqual(geom.visibleBottom + 2);
+      expect(geom.navBottom).toBeLessThanOrEqual(geom.visibleBottom + 2);
+      await page.close();
+    } finally {
+      if (!page.isClosed()) await page.close();
+    }
+  }, 60_000);
+});
+
 describe('完整生产 SettingsPage 真实 hash 深链', () => {
   it.each([
     [1440, 900, 'settings-repo-picker'],

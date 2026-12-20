@@ -2006,18 +2006,17 @@ export function pickActiveSettingsSection(
 
 /**
  * 依据真实滚动口几何计算设置导航的最大高度（px）。上界取「滚动到顶时导航的
- * 自然视口顶边」（navRect.top + scroller.scrollTop，与当前滚动位置无关），
- * 因此首屏（导航上方还有 .page-heading）与 sticky 收敛后，导航框都不会超出
- * main 的可视底边。bottomReserve 为滚动容器下内边距加呼吸位。
+ * 自然视口顶边」——必须用非 sticky 的布局祖先换算（见 SettingsNav），不能直接
+ * 对 sticky 当前矩形加 scrollTop，否则吸顶后会把 sticky 位移重复计入、高度随
+ * 滚动单调缩小。结果即该自然顶边到滚动口底边（扣除下内边距/呼吸）的可用高度；
+ * 极矮视口下可用空间可能很小，也绝不能用硬性下限突破它，否则末项反被裁出滚动口。
  */
 export function settingsNavMaxHeightPx(args: {
   mainBottom: number;
   navTopAtScrollZero: number;
   bottomReserve: number;
-  minHeight?: number;
 }): number {
-  const minHeight = args.minHeight ?? 180;
-  return Math.max(minHeight, Math.round(args.mainBottom - args.navTopAtScrollZero - args.bottomReserve));
+  return Math.max(0, Math.round(args.mainBottom - args.navTopAtScrollZero - args.bottomReserve));
 }
 
 /** 深链/命令面板请求高亮某区块的窗口事件名：与导航点击复用同一 intent/锁定入口。 */
@@ -2089,7 +2088,12 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
       // .page-heading 把导航下推之后，限高框在首屏超出 main 可视底边被裁。
       if (scroller && mainRect) {
         if (desktopMQ?.matches) {
-          const navTopAtScrollZero = nav.getBoundingClientRect().top + scroller.scrollTop;
+          // nav 自身 sticky，吸顶后 rect.top 含 sticky 位移；用非 sticky 的
+          // 父网格 .settings-layout 换算滚动到顶时的自然顶边（grid align-start，
+          // 导航 border-top 与布局顶对齐），保证该值不随滚动变化。
+          const layout = nav.parentElement;
+          const naturalTopSource = layout ?? nav;
+          const navTopAtScrollZero = naturalTopSource.getBoundingClientRect().top + scroller.scrollTop;
           const maxH = settingsNavMaxHeightPx({
             mainBottom: mainRect.bottom,
             navTopAtScrollZero,

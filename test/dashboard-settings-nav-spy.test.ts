@@ -61,8 +61,10 @@ describe('settingsNavMaxHeightPx', () => {
     // 900 视口、main 底边 900、导航滚动到顶时顶边 132、下内边距 24 + 呼吸 8。
     expect(settingsNavMaxHeightPx({ mainBottom: 900, navTopAtScrollZero: 132, bottomReserve: 32 })).toBe(736);
   });
-  it('短视口下不小于最小可用高度', () => {
-    expect(settingsNavMaxHeightPx({ mainBottom: 576, navTopAtScrollZero: 560, bottomReserve: 32, minHeight: 180 })).toBe(180);
+  it('极矮视口可用空间不足时不套用硬性下限，返回真实可用高度（可为 0）', () => {
+    // 320 高视口：main 底边 320、自然顶边 200、储备 32 → 仅 88，绝不能返回 180 把末项推出滚动口。
+    expect(settingsNavMaxHeightPx({ mainBottom: 320, navTopAtScrollZero: 200, bottomReserve: 32 })).toBe(88);
+    expect(settingsNavMaxHeightPx({ mainBottom: 120, navTopAtScrollZero: 200, bottomReserve: 32 })).toBe(0);
   });
   it('导航顶边越靠下（page-heading 占位）高度越小，保证首屏不被裁', () => {
     const withHeading = settingsNavMaxHeightPx({ mainBottom: 876, navTopAtScrollZero: 150, bottomReserve: 32 });
