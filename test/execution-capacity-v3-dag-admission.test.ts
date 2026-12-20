@@ -9,6 +9,12 @@ import { spawnTsScript } from './helpers/ts-runner.js';
 import { closeNativeExternalLease, nativeExternalLeaseProvider, nativeReceiverFetch, NATIVE_RECEIVER_BOOT_ID } from './helpers/execution-capacity-v3-native-receiver.js';
 import type { BotSnapshot, RunNodeRequest, RunNodeResult } from '../src/workflows/v3/contract.js';
 import type { ExecutionCapacityPort, ExecutionCapacityPreparation, AttemptLeaseBinding } from '../src/workflows/v3/runtime-host-contract.js';
+
+// Real receiver process boot (native receiver + sqlite) can exceed the default
+// unit 30s test timeout on a contended GitHub-hosted runner. The setup ready-IPC
+// bound is 60s; give the outer test room without changing strict semantic race
+// windows or explicit per-it timeouts (e.g. 5s/20s).
+vi.setConfig({ testTimeout: 120_000 });
 let dataDir: string;
 vi.mock('../src/config.js', async original => {
   const actual = await original<typeof import('../src/config.js')>();
@@ -108,7 +114,7 @@ async function setupReceiver(disabled: boolean) {
   child.stdout!.on('data', b => childOutput.stdout += String(b)); child.stderr!.on('data', b => childOutput.stderr += String(b));
   childExit = new Promise((resolve, reject) => { child!.once('error', reject); child!.once('close', (code, signal) => resolve({ code, signal })); });
   receiver = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`receiver fixture start bound: ${childOutput.stderr}`)), 10000);
+    const timer = setTimeout(() => reject(new Error(`receiver fixture start bound: ${childOutput.stderr}`)), 60_000);
     child!.on('message', message => { if ((message as any)?.kind === 'ready') { clearTimeout(timer); resolve(message as any); } });
     child!.once('error', error => { clearTimeout(timer); reject(error); });
     child!.once('exit', code => { clearTimeout(timer); reject(new Error(`receiver fixture exited ${code}: ${childOutput.stderr}`)); });

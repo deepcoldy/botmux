@@ -5,6 +5,7 @@ import { promises as fsp, mkdtempSync, readFileSync, rmSync, writeFileSync } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
+import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { loadBotConfigs, registerBot } from '../src/bot-registry.js';
 import { getBotCardPrefs, updateBotCardPrefs } from '../src/services/card-prefs-store.js';
 import { createDurableConfigCoordinator } from '../src/services/durable-config-coordinator.js';
@@ -103,7 +104,8 @@ describe('Dashboard card visibility save ordering', () => {
         await entered.promise;
       });
       for (const id of [otherId, appId]) {
-        await act(async () => renderer.root.findByProps({ 'data-appid': id, role: 'button' }).props.onClick());
+        // 机器人选择已从常驻侧栏改为标题栏可搜索下拉，经 selector 的 onChange 切换。
+        await act(async () => renderer.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!.props.onChange(`lark:${id}`));
       }
       expect(toggle(renderer, field).props.disabled).toBe(true);
       expect(writes).toEqual([true]);

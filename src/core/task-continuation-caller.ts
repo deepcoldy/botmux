@@ -5,20 +5,39 @@ import {
   registryTurnMayAuthenticateHuman,
 } from './reply-target.js';
 
+export type TaskContinuationSourceRegistry = Pick<Session,
+  | 'status'
+  | 'replyTargets'
+  | 'currentReplyTarget'
+  | 'quoteTargetId'
+  | 'quoteTargetSenderOpenId'
+  | 'ordinaryTurnRecovery'
+  | 'failedTurnRecovery'
+  | 'readonlyTaskContinuation'
+  | 'turnReplyContexts'>;
+
+/** The daemon-owned registry evidence a replacement worker needs to reassess a
+ * continuation recovered from its predecessor's journal. Do not send the whole
+ * session: only the exact fields read by taskContinuationSourceOpenId cross IPC. */
+export function snapshotTaskContinuationSourceRegistry(session: Session): TaskContinuationSourceRegistry {
+  return {
+    status: session.status,
+    replyTargets: session.replyTargets,
+    currentReplyTarget: session.currentReplyTarget,
+    quoteTargetId: session.quoteTargetId,
+    quoteTargetSenderOpenId: session.quoteTargetSenderOpenId,
+    ordinaryTurnRecovery: session.ordinaryTurnRecovery,
+    failedTurnRecovery: session.failedTurnRecovery,
+    readonlyTaskContinuation: session.readonlyTaskContinuation,
+    turnReplyContexts: session.turnReplyContexts,
+  };
+}
+
 /** Return the exact human who opened a source turn, or fail closed. The
  * daemon-owned per-turn registry is the authority; session owner and any later
  * cross-chat responder are deliberately irrelevant. */
 export function taskContinuationSourceOpenId(
-  session: Pick<Session,
-    | 'status'
-    | 'replyTargets'
-    | 'currentReplyTarget'
-    | 'quoteTargetId'
-    | 'quoteTargetSenderOpenId'
-    | 'ordinaryTurnRecovery'
-    | 'failedTurnRecovery'
-    | 'readonlyTaskContinuation'
-    | 'turnReplyContexts'>,
+  session: TaskContinuationSourceRegistry,
   sourceTurnId: string,
 ): string | undefined {
   if (session.status !== 'active' || !registryTurnMayAuthenticateHuman(session, sourceTurnId)) {
@@ -26,6 +45,38 @@ export function taskContinuationSourceOpenId(
   }
   const target = pickTurnReplyTarget(session, sourceTurnId);
   return registryEntryProvesHumanSender(target) ? target.senderOpenId : undefined;
+}
+
+/** Reassess a journaled continuation against the daemon's current source-turn
+ * registry before it re-enters a successor worker's queue. The body and its
+ * serial constraint survive even when the old continuation identity does not:
+ * stripping only that nested grant leaves an ordinary peer-bot serial input. */
+export function revalidateRestoredTaskContinuation<T extends {
+  queueAfterActiveTurn?: true;
+  trustedCaller?: TrustedCaller;
+}>(
+  input: T,
+  context: {
+    sessionId: string;
+    larkAppId: string;
+    sourceRegistry?: TaskContinuationSourceRegistry;
+  },
+): T {
+  const caller = input.trustedCaller;
+  const continuation = caller?.taskContinuation;
+  if (!caller || !continuation) return input;
+  const sourceOpenId = context.sourceRegistry && typeof continuation.sourceTurnId === 'string'
+    ? taskContinuationSourceOpenId(context.sourceRegistry, continuation.sourceTurnId)
+    : undefined;
+  const valid = caller.senderType === 'bot'
+    && continuation.sourceSessionId === context.sessionId
+    && continuation.appId === context.larkAppId
+    && sourceOpenId !== undefined
+    && continuation.openId === sourceOpenId;
+  if (valid) return input.queueAfterActiveTurn === true ? input : { ...input, queueAfterActiveTurn: true };
+  const trustedCaller = { ...caller };
+  delete trustedCaller.taskContinuation;
+  return { ...input, queueAfterActiveTurn: true, trustedCaller };
 }
 
 /** Attach an independently scoped continuation principal while preserving the

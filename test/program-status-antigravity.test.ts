@@ -22,9 +22,12 @@ import {
   programStatusBlockHoldsTypeAhead,
   programStatusDisabledByEnv,
   programStatusEnabledForLaunch,
+  programStatusHoldReasonForBusyProbe,
   refreshStructuredPreStartLeaseFromProgramStatus,
   shouldDeferAntigravityQuietFinalForProgramStatus,
   shouldFireIdleAfterAntigravityQuietFlush,
+  shouldReleaseHeldWorkingAfterAntigravityInterrupted,
+  shouldReleaseStaleAntigravityWorkingForBusyProbe,
 } from '../src/core/program-status-gate.js';
 import {
   BOTMUX_INJECTED_ENV_KEYS,
@@ -1081,5 +1084,115 @@ describe('Antigravity non-modal Approve plan OSC 7501 normalization', () => {
     expect(detector.programStatusHeldBusy()).toBe(true);
     vi.advanceTimersByTime(4_000);
     expect(edges).toEqual([]);
+  });
+});
+
+describe('Antigravity OSC 7501 busy-probe hold and lost-idle backstop', () => {
+  it('holds Antigravity busy probes on active working/blocked while preserving non-Antigravity working fallback', () => {
+    // Antigravity: both blocked and working hold screen probes.
+    expect(programStatusHoldReasonForBusyProbe({
+      cliId: 'antigravity',
+      programStatusActive: true,
+      programStatusBlock: { kind: 'permission', msg: 'Approve Bash' },
+      programStatusHeldWorking: false,
+    })).toBe('blocked');
+    expect(programStatusHoldReasonForBusyProbe({
+      cliId: 'antigravity',
+      programStatusActive: true,
+      programStatusBlock: null,
+      programStatusHeldWorking: true,
+    })).toBe('working');
+    // Inactive detector or idle/terminal record never holds.
+    expect(programStatusHoldReasonForBusyProbe({
+      cliId: 'antigravity',
+      programStatusActive: false,
+      programStatusBlock: null,
+      programStatusHeldWorking: true,
+    })).toBeUndefined();
+    expect(programStatusHoldReasonForBusyProbe({
+      cliId: 'antigravity',
+      programStatusActive: true,
+      programStatusBlock: null,
+      programStatusHeldWorking: false,
+    })).toBeUndefined();
+
+    // Cross-CLI guard: Pi / oh-my-pi / Claude / Codex / Cursor still hold on
+    // blocked, but do NOT hold screen probes on working (Pi / OMP rely on the
+    // post-submit probe loop when an OSC idle frame is lost).
+    for (const cliId of ['pi', 'oh-my-pi', 'claude-code', 'codex', 'cursor']) {
+      expect(programStatusHoldReasonForBusyProbe({
+        cliId,
+        programStatusActive: true,
+        programStatusBlock: { kind: 'permission' },
+        programStatusHeldWorking: false,
+      })).toBe('blocked');
+      expect(programStatusHoldReasonForBusyProbe({
+        cliId,
+        programStatusActive: true,
+        programStatusBlock: null,
+        programStatusHeldWorking: true,
+      })).toBeUndefined();
+    }
+  });
+
+  it('releases stale Antigravity working only when every independent signal agrees past staleQuietMs', () => {
+    const base = {
+      cliId: 'antigravity',
+      programStatusActive: true,
+      programStatusBlock: null,
+      programStatusHeldWorking: true,
+      sessionStateBusy: false,
+      idleComposerVerified: true,
+      hasProvisionalFinal: false,
+      hasPendingBackgroundWork: false,
+      hasActiveStartedTurn: false,
+      programStatusQuietMs: STALE_PROGRAM_STATUS_QUIET_MS,
+      ptyQuietMs: STALE_PROGRAM_STATUS_QUIET_MS,
+      staleQuietMs: STALE_PROGRAM_STATUS_QUIET_MS,
+    };
+
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe(base)).toBe(true);
+    // Exact boundary: 1ms shy on either OSC or PTY silence stays held.
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({
+      ...base,
+      programStatusQuietMs: STALE_PROGRAM_STATUS_QUIET_MS - 1,
+    })).toBe(false);
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({
+      ...base,
+      ptyQuietMs: STALE_PROGRAM_STATUS_QUIET_MS - 1,
+    })).toBe(false);
+    // Every active-work or human-gate signal vetoes release.
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, cliId: 'pi' })).toBe(false);
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, programStatusActive: false })).toBe(false);
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, programStatusHeldWorking: false })).toBe(false);
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({
+      ...base,
+      programStatusBlock: { kind: 'permission', msg: 'Approve Bash' },
+    })).toBe(false);
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, sessionStateBusy: true })).toBe(false);
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, idleComposerVerified: false })).toBe(false);
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, hasProvisionalFinal: true })).toBe(false);
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, hasPendingBackgroundWork: true })).toBe(false);
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, hasActiveStartedTurn: true })).toBe(false);
+  });
+
+  it('releases the interrupted-owner hold only when the abort settled it with no background work or successor', () => {
+    const ok = {
+      ownerSettled: true,
+      heldWorking: true,
+      hasPendingBackgroundWork: false,
+      hasUnresolvedBridgeTurn: false,
+      hasPendingLocalPassthrough: false,
+      hasSuccessorIdentity: false,
+    };
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted(ok)).toBe(true);
+    // Any successor signal vetoes the release: an unresolved bridge turn (even
+    // unstarted), a raw passthrough tracker entry (`/clear`), or a newer identity.
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, hasUnresolvedBridgeTurn: true })).toBe(false);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, hasPendingLocalPassthrough: true })).toBe(false);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, hasSuccessorIdentity: true })).toBe(false);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, hasPendingBackgroundWork: true })).toBe(false);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, ownerSettled: false })).toBe(false);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, heldWorking: false })).toBe(false);
   });
 });

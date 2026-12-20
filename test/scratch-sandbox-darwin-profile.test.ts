@@ -230,12 +230,36 @@ describe('macLarkKeystoreDenies (N1: scratch must seal macOS lark-cli keys)', ()
       '/clone/home',
     )).toEqual(['runner.js', '--data-dir', '/opt/custom-atomcode']);
   });
+
+  it('remapMacScratchCliArgs maps Pi --session-dir into the same clone HOME', () => {
+    expect(remapMacScratchCliArgs(
+      ['pi', '--session-id', 'native-id', '--session-dir', '/Users/u/.pi/agent/sessions/botmux/adapter-id'],
+      '/Users/u',
+      '/clone/home',
+    )).toEqual([
+      'pi', '--session-id', 'native-id', '--session-dir', '/clone/home/.pi/agent/sessions/botmux/adapter-id',
+    ]);
+    expect(remapMacScratchCliArgs(
+      ['pi', '--session-dir=/Users/u/.pi/agent/sessions/botmux/adapter-id'],
+      '/Users/u',
+      '/clone/home',
+    )).toEqual(['pi', '--session-dir=/clone/home/.pi/agent/sessions/botmux/adapter-id']);
+  });
+
+  it('remapMacScratchCliArgs leaves oh-my-pi and other non-Pi session dirs untouched', () => {
+    for (const args of [
+      ['omp', '--session-dir', '/Users/u/.omp/sessions/adapter-id'],
+      ['other-cli', '--session-dir=/Users/u/.config/other/session'],
+    ]) {
+      expect(remapMacScratchCliArgs(args, '/Users/u', '/clone/home')).toEqual(args);
+    }
+  });
 });
 
 describe('macOS scratch Qoder CLI support (.qoder COW clone, QODER_CONFIG_DIR, --config-dir, Seatbelt)', () => {
   it('includes .qoder in CORE_CLONE_HOME_DIRS alongside other core CLI state dirs', () => {
     expect(CORE_CLONE_HOME_DIRS.has('.qoder')).toBe(true);
-    for (const dir of ['.atomcode', '.claude', '.codex', '.qoder', '.trae', '.trae-cn', '.claude-runtime']) {
+    for (const dir of ['.atomcode', '.claude', '.codex', '.qoder', '.trae', '.trae-cn', '.claude-runtime', '.pi']) {
       expect(CORE_CLONE_HOME_DIRS.has(dir)).toBe(true);
     }
   });

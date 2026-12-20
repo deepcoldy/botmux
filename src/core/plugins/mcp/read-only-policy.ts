@@ -5,7 +5,7 @@ import { pluginRuntimeDir, pluginsHome } from '../paths.js';
 import type { SessionMcpRuntimeManifest } from './session-runtime.js';
 import type { GatewayTrustedTurnIdentity } from './gateway.js';
 import type { WorkerSessionEventScope } from '../../../services/session-event-scope.js';
-import { PROTECTED_MCP_CONTAINMENT_PROFILE, PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE, type ProtectedMcpWorkerPolicy } from '../../protected-mcp-capabilities.js';
+import { PROTECTED_MCP_CONTAINMENT_PROFILE, PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE, PROTECTED_MCP_HOST_TASK_CONTAINMENT_PROFILE, type ProtectedMcpWorkerPolicy } from '../../protected-mcp-capabilities.js';
 import { normalizeProtectedHttpEgressPolicy } from '../../protected-http-egress.js';
 import type { PluginMcpServer } from '../types.js';
 
@@ -36,7 +36,8 @@ export function approvedProtectedMcpServer(pluginId: string, server: PluginMcpSe
     && capability.allowedPluginIds.includes(pluginId)
     && (capability.containmentProfile === PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE
       ? !!normalizeProtectedHttpEgressPolicy(server.protectedEgressPolicy)
-      : capability.containmentProfile === PROTECTED_MCP_CONTAINMENT_PROFILE && !server.protectedEgressPolicy));
+      : (capability.containmentProfile === PROTECTED_MCP_CONTAINMENT_PROFILE
+        || capability.containmentProfile === PROTECTED_MCP_HOST_TASK_CONTAINMENT_PROFILE) && !server.protectedEgressPolicy));
 }
 
 /** Strict host execution consumes only a regular, private runtime tree. A link

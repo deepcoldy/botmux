@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
+import {parseBytedcliExecResponse} from '../src/cli/bytedcli-exec-protocol.js';
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
 function setup(options: any = {}) {
@@ -21,6 +22,20 @@ function setup(options: any = {}) {
   const operation = parseBytedcliOperation(['--json', 'skill-api', 'bits.release.owner.update', '--request', JSON.stringify({ ticketId: '123', version: '1', releaseApprovers: ['alice'] })]);
   return { calls, audits, executor, request: { requestId: 'test', operation, authority } };
 }
+it('executes configured API machine writes with frozen declarations, real audit and the unchanged final adapter',async()=>{
+ const {parseBytedcliOperationPolicy}=await import('../src/core/bytedcli-operation-policy-config.js');
+ const policy=parseBytedcliOperationPolicy({schema:'botmux.bytedcli-operation-policy.v2',cliVersion:'0.199.0',catalogVersion:'2026-11-27.2',rules:{},
+  customCommands:[{path:['skill-api','selfdo.auth.me'],rule:'machine',parameters:{flags:[{name:'--request',type:'string',required:true}],positionals:[]},effect:'write'}]})!;
+ const s=setup();s.request.operation=parseBytedcliOperation(['skill-api','selfdo.auth.me','--request','{"view":"draft"}'],undefined,policy.customCommands);
+ s.request.authority={...s.request.authority,executionIdentity:'machine',operationPolicy:Object.freeze({globalRevision:'fixture',botPolicy:policy})};
+ const result=await s.executor.execute(s.request);
+ expect(result).toMatchObject({outcome:'completed',operationEffect:'write',effectiveIdentity:{kind:'machine'},commandDeclarations:policy.customCommands});
+ expect(parseBytedcliExecResponse(result)).toMatchObject({operationEffect:'write',commandDeclarations:policy.customCommands});
+ expect(s.audits.map(row=>[row.phase,row.effect])).toEqual([['intent','write'],['result','write']]);
+ expect(s.calls).toHaveLength(1);expect(s.calls[0].descriptor.method).toBe('GET');
+ expect(new URL(s.calls[0].descriptor.url).search).toBe('?view=draft');
+ expect(await s.executor.execute(s.request)).toEqual(result);expect(s.calls).toHaveLength(1);
+});
 it('host API uses actual executor intent, lease, redaction and dedup without native discovery', async () => {
   const s = setup(); const result = await s.executor.execute(s.request);
   expect(result).toMatchObject({ outcome: 'completed', operationEffect: 'write', effectiveIdentity: { kind: 'actor' } });

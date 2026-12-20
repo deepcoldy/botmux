@@ -5,6 +5,12 @@ import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { isProtectedResultReadAuthorized, isValidProtectedResultObject, type ProtectedResultObject } from './protected-result-read-authorization.js';
+import { legacyProtectedResultReadPolicy } from '../core/plugins/mcp/compat/data-mcp-read-legacy.js';
+
+export interface ProtectedResultReadPolicy {
+  resourceOpaque: boolean;
+  cardTitleOnly: boolean;
+}
 
 export interface ProtectedResultContext {
   appId: string;
@@ -15,6 +21,8 @@ export interface ProtectedResultContext {
   chatId: string;
   rootMessageId?: string;
   responseKind?: 'final' | 'auxiliary';
+  /** Host-derived at delivery time and persisted with the record. */
+  readProtection?: ProtectedResultReadPolicy;
 }
 export interface ProtectedResultRecord {
   context: ProtectedResultContext;
@@ -40,6 +48,10 @@ const CHAT_ID = /^oc_[A-Za-z0-9_-]{1,200}$/;
 const MAX_INDEX_BYTES = 4 * 1024 * 1024;
 const MAX_DELIVERIES = 2_000;
 export const PROTECTED_RESULT_PLACEHOLDER = '[受保护的查询结果：仅可查询脱敏投递状态]';
+// Prefix emitted ONLY by the cardTitleOnly redaction for the explicitly public
+// card header. The history cache uses it to recognise a redactor-approved safe
+// title projection and preserve it instead of collapsing to the generic mask.
+export const PROTECTED_TITLE_PREFIX = '[查数结果卡标题]';
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
 function validateContext(context: ProtectedResultContext): void {
@@ -49,7 +61,11 @@ function validateContext(context: ProtectedResultContext): void {
     || !/^[A-Za-z0-9._-]{1,200}$/.test(context.sessionId)
     || !/^on_[A-Za-z0-9_-]{1,200}$/.test(context.ownerUnionId)
     || context.rootMessageId !== undefined && !MESSAGE_ID.test(context.rootMessageId)
-    || context.responseKind !== undefined && !['final', 'auxiliary'].includes(context.responseKind)) {
+    || context.responseKind !== undefined && !['final', 'auxiliary'].includes(context.responseKind)
+    || context.readProtection !== undefined && (!context.readProtection
+      || typeof context.readProtection.resourceOpaque !== 'boolean'
+      || typeof context.readProtection.cardTitleOnly !== 'boolean'
+      || Object.keys(context.readProtection).some(key => !['resourceOpaque', 'cardTitleOnly'].includes(key)))) {
     throw new Error('protected_result_invalid_context');
   }
 }
@@ -63,6 +79,23 @@ function deliveryKey(context: ProtectedResultContext, deliveryId: string): strin
 /** Host-private provenance, shared across applications. Protection does not
  * expire with artifact retention: the provider message may still exist. A
  * pending/unknown write fences reads until reconciled; a timeout never opens it. */
+export type ProtectedResultBeginObserver = (context: ProtectedResultContext) => void;
+const protectedResultBeginObservers = new Set<ProtectedResultBeginObserver>();
+
+/**
+ * Registers a synchronous observer invoked whenever `ProtectedResultStore.begin()`
+ * creates or updates a protection record so subsystems like Bot Memory can immediately
+ * abort in-flight compilation for the affected bot.
+ */
+export function registerProtectedResultBeginObserver(
+  observer: ProtectedResultBeginObserver,
+): () => void {
+  protectedResultBeginObservers.add(observer);
+  return () => {
+    protectedResultBeginObservers.delete(observer);
+  };
+}
+
 export class ProtectedResultStore {
   private readonly root: string;
   constructor(dataDir: string, private readonly options: {
@@ -132,6 +165,17 @@ export class ProtectedResultStore {
     this.ensureRoot();
     return withFileLockSync(this.path(chatId), publish, { maxWaitMs: 0 });
   }
+  /** Serialize a synchronous multi-chat verification/publish section in sorted chat order. */
+  withTraceProtectionFences<T>(chatIds: readonly string[], fn: () => T, maxWaitMs = 2_000): T {
+    const sorted = [...new Set(chatIds.filter((id) => typeof id === 'string' && id.length > 0))].sort();
+    if (sorted.length === 0) return fn();
+    this.ensureRoot();
+    const acquire = (idx: number): T => {
+      if (idx >= sorted.length) return fn();
+      return withFileLockSync(this.path(sorted[idx]!), () => acquire(idx + 1), { maxWaitMs });
+    };
+    return acquire(0);
+  }
   private mutate<T>(chatId: string, work: (index: ChatIndex) => T): T {
     this.ensureRoot();
     const path = this.path(chatId);
@@ -148,7 +192,7 @@ export class ProtectedResultStore {
   begin(context: ProtectedResultContext, deliveryId: string, payloadDigest: string): { created: boolean; record: ProtectedResultRecord } {
     const key = deliveryKey(context, deliveryId);
     if (!/^[a-f0-9]{64}$/.test(payloadDigest)) throw new Error('protected_result_invalid_digest');
-    return this.mutate(context.chatId, index => {
+    const outcome = this.mutate(context.chatId, index => {
       const previous = index.deliveries[key];
       if (previous) {
         if (previous.payloadDigest !== payloadDigest
@@ -179,6 +223,10 @@ export class ProtectedResultStore {
       index.deliveries[key] = record;
       return { created: true, record: structuredClone(record) };
     });
+    for (const observer of protectedResultBeginObservers) {
+      try { observer(context); } catch { /* observer must never break protected delivery */ }
+    }
+    return outcome;
   }
   update(context: ProtectedResultContext, deliveryId: string, change: {
     message?: ProtectedResultRecord['messages'][number]; resource?: string; resourceRegistrationPending?: boolean; status?: ProtectedResultRecord['status'];
@@ -336,13 +384,18 @@ export class ProtectedResultStore {
     for (const index of this.indices()) {
       for (const record of Object.values(index.deliveries)) {
         if (this.pendingObjectFence(record, object)) throw new Error('protected_result_object_read_denied');
-        if (this.objectMatches(record, object) && (record.context.pluginId === 'data-mcp' && object.kind === 'resource'
+        if (this.objectMatches(record, object) && (this.readProtection(record).resourceOpaque && object.kind === 'resource'
           || record.status !== 'delivered' || !isProtectedResultReadAuthorized({ ...object,
           chatId: object.kind === 'document' ? undefined : record.context.chatId }))) {
           throw new Error('protected_result_object_read_denied');
         }
       }
     }
+  }
+  private readProtection(record: ProtectedResultRecord): ProtectedResultReadPolicy {
+    return record.context.readProtection
+      ?? legacyProtectedResultReadPolicy(record.context.pluginId)
+      ?? { resourceOpaque: false, cardTitleOnly: false };
   }
   private pendingFence(record: ProtectedResultRecord, chatId?: string): boolean {
     return ['pending', 'unknown'].includes(record.status) && (!chatId || record.context.chatId === chatId);
@@ -362,6 +415,15 @@ export class ProtectedResultStore {
         && (object.kind !== 'resource' || scoped || record.status !== 'delivered'));
   }
   hasProtection(): boolean { return this.indices().some(index => Object.keys(index.deliveries).length > 0); }
+
+  /**
+   * Whether any unresolved (pending/unknown) delivery currently raises the
+   * chat-wide temporary fence for the given chat. Used by history reconciliation
+   * to refuse clearing a fence mask from a page that may pre-date the fence.
+   */
+  hasActiveChatFence(chatId?: string): boolean {
+    return this.indices().some(index => Object.values(index.deliveries).some(record => this.pendingFence(record, chatId)));
+  }
   sessionHasProtection(appId: string, sessionId: string): boolean {
     return this.indices().some(index => Object.values(index.deliveries).some(record =>
       record.context.appId === appId && record.context.sessionId === sessionId && record.status !== 'aborted'));
@@ -426,6 +488,27 @@ export class ProtectedResultStore {
   isProtected(messageId: string, chatId?: string): boolean {
     return this.isObjectProtected({ kind: 'message', id: messageId, chatId });
   }
+
+  /**
+   * Batch membership check for reaction/card authorization. Loads the index
+   * directory ONCE instead of rescanning every chat index per message id (a
+   * reaction request can carry up to 80 ids). Returns the subset of ids that a
+   * non-aborted delivery record (or pending fence) protects. Throws when the
+   * store is unreadable so callers can fail closed for the whole batch.
+   */
+  protectedMessageIds(messageIds: readonly string[], chatId?: string): Set<string> {
+    const wanted = new Set(messageIds);
+    const protectedIds = new Set<string>();
+    if (wanted.size === 0) return protectedIds;
+    const indices = this.indices();
+    for (const id of wanted) {
+      const object: ProtectedResultObject = { kind: 'message', id, chatId };
+      const protected_ = indices.some(index => Object.values(index.deliveries).some(record =>
+        this.objectMatches(record, object) || this.pendingObjectFence(record, object)));
+      if (protected_) protectedIds.add(id);
+    }
+    return protectedIds;
+  }
   assertResourceReadable(messageId: string, resource: string, chatId?: string): void {
     try {
       this.checkObjectReadable({ kind: 'message', id: messageId, chatId });
@@ -450,11 +533,11 @@ export class ProtectedResultStore {
       && (!chatId || record.context.chatId === chatId)
       && [...record.resources, ...(record.objects ?? []).filter(object => object.kind === 'resource').map(object => object.id)]
         .some(id => body.includes(id) && !isProtectedResultReadAuthorized({ kind: 'resource', id, chatId: record.context.chatId })));
-    // A Data MCP result remains opaque even after an explicit analysis request.
+    // A title-only result remains opaque even after an explicit analysis request.
     // Only the real card header is public to the outer model; never infer a title
     // from body text, tables, image labels or attachment names.
     const titleOnly = !fenced && originals.length > 0
-      && originals.every(record => record.context.pluginId === 'data-mcp' && record.status === 'delivered');
+      && originals.every(record => this.readProtection(record).cardTitleOnly && record.status === 'delivered');
     let title: string | undefined;
     if (titleOnly && raw.msg_type === 'interactive') {
       try {
@@ -462,8 +545,28 @@ export class ProtectedResultStore {
         if (header?.tag === 'plain_text' && typeof header.content === 'string') title = header.content.slice(0, 4096);
       } catch { /* Missing/unreadable header: ask for the analysis scope. */ }
     }
+    // Idempotency for the inbound-event -> live-writer double redaction: the
+    // first pass already collapsed the interactive card to a title-prefixed text
+    // projection. Re-redacting that text (msg_type is now 'text', so the header
+    // extraction above no longer runs) must preserve the approved title instead
+    // of degrading it to "无可用标题". Only the registered title-only record can
+    // reach this branch, so a look-alike prefix in unrelated text is not trusted.
+    if (titleOnly && title === undefined && raw.msg_type !== 'interactive') {
+      try {
+        const priorText: unknown = JSON.parse(body)?.text;
+        if (typeof priorText === 'string' && priorText.startsWith(PROTECTED_TITLE_PREFIX)) {
+          title = priorText.slice(PROTECTED_TITLE_PREFIX.length).trim().slice(0, 4096) || undefined;
+        }
+      } catch { /* Not a JSON text projection: fall back to the generic title. */ }
+    }
     if (!titleOnly && !fenced && !originalDenied && !resourceDenied) return raw;
-    return {
+    // A mask caused ONLY by an unresolved chat-wide pending/unknown fence (this
+    // row is not itself a registered message/resource of the delivery) is
+    // transient: once the delivery aborts/resolves, an authoritative page may
+    // restore the ordinary body. Message/resource-specific protection stays
+    // durable and sticky.
+    const fenceOnly = fenced && !titleOnly && originals.length === 0 && !resourceDenied;
+    const redacted: any = {
       message_id: messageId, ...(chatId ? { chat_id: chatId } : {}),
       ...(raw.root_id ? { root_id: raw.root_id } : {}),
       ...(raw.parent_id ? { parent_id: raw.parent_id } : {}),
@@ -471,8 +574,10 @@ export class ProtectedResultStore {
       ...(typeof raw.deleted === 'boolean' ? { deleted: raw.deleted } : {}),
       create_time: raw.create_time, sender: raw.sender, msg_type: 'text',
       body: { content: JSON.stringify({ text: titleOnly
-        ? `[查数结果卡标题] ${title || '无可用标题，请确认分析对象与时间范围'}` : PROTECTED_RESULT_PLACEHOLDER }) },
+        ? `${PROTECTED_TITLE_PREFIX} ${title || '无可用标题，请确认分析对象与时间范围'}` : PROTECTED_RESULT_PLACEHOLDER }) },
     };
+    if (fenceOnly) redacted.__protectionFence = true;
+    return redacted;
   }
   status(context: ProtectedResultContext, deliveryId: string) {
     const key = deliveryKey(context, deliveryId);

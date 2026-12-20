@@ -11,6 +11,7 @@
 import type { CardUsageSnapshot } from '../im/lark/md-card.js';
 import { MAX_SEGMENTS, MAX_SEGMENT_CHARS } from '../services/card-footer-extension.js';
 import { MODEL_DISPLAY_UNSAFE_CONTROL } from '../services/model-display-name.js';
+import { isCardCostCurrency } from '../services/model-pricing.js';
 import type { StatuslineQuota } from '../services/statusline-snapshot.js';
 
 function nonNegativeFinite(v: unknown): v is number {
@@ -52,6 +53,15 @@ function normalizeExtensionSegments(value: unknown): string[] | undefined {
     .filter((v): v is string => typeof v === 'string' && v.trim().length > 0 && [...v].length <= MAX_SEGMENT_CHARS)
     .slice(0, MAX_SEGMENTS);
   return out.length > 0 ? out : undefined;
+}
+
+/** 会话累计费用段：仅收合法币种（usd | cny）与正有限金额。 */
+function normalizeCardCost(value: unknown): CardUsageSnapshot['cost'] | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const c = value as Record<string, unknown>;
+  if (!isCardCostCurrency(c.currency)) return undefined;
+  if (!nonNegativeFinite(c.amount) || c.amount <= 0) return undefined;
+  return { amount: c.amount, currency: c.currency };
 }
 
 export function normalizeCardUsageSnapshot(value: unknown): CardUsageSnapshot | null {
@@ -120,11 +130,13 @@ export function normalizeCardUsageSnapshot(value: unknown): CardUsageSnapshot | 
   }
   const extensionSegments = normalizeExtensionSegments(raw.extensionSegments);
   const credits = nonNegativeFinite(raw.credits) && raw.credits > 0 ? raw.credits : undefined;
+  const cost = normalizeCardCost(raw.cost);
   return {
     context,
     tokens,
     ...(quota ? { quota } : {}),
     ...(credits !== undefined ? { credits } : {}),
+    ...(cost ? { cost } : {}),
     ...(extensionSegments ? { extensionSegments } : {}),
     ...identity,
   };

@@ -295,7 +295,8 @@ export async function handleClusterObservabilityApi(
     if (disconnect.signal.aborted || res.destroyed || res.writableEnded) return true;
 
     const failedSections = overview.degradedSections.filter(d => d.reason !== 'truncated');
-    if (deps.coordinationMode === 'primary' && failedSections.length >= 3) {
+    const coreFailedSections = failedSections.filter(d => d.section !== 'queues');
+    if (deps.coordinationMode === 'primary' && coreFailedSections.length >= 3) {
       if (format === 'prometheus') {
         res.writeHead(503, {
           'Content-Type': 'text/plain; charset=utf-8',
@@ -343,6 +344,7 @@ export async function handleClusterObservabilityApi(
           byApp: overview.schedules.byApp,
           truncated: overview.schedules.truncated,
         },
+        ...(overview.queues ? { queues: overview.queues } : {}),
         degradedSections: overview.degradedSections,
       });
       return true;

@@ -7,6 +7,13 @@ import { botDefaultsPayload, botStatusPayload, botSummaryPayload, brandMapByAppI
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 
 describe('dashboard bot payload helpers', () => {
+  it('preserves group trace settings without enabling Oncall', () => {
+    const defaultOncall = { enabled: false, workingDir: '', traceDir: '/trace',
+      traceScope: 'all_chats' as const, traceIncludePrivate: true,
+      traceGroupNameRegexEnabled: false, traceGroupNameRegex: '^incident' };
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { defaultOncall }).defaultOncall).toEqual(defaultOncall);
+  });
+
   it('keeps saved document delivery choices in online and offline rows, defaulting missing or malformed values off', () => {
     for (const [saved, expected] of [[true, true], [false, false], [undefined, false], ['true', false], [null, false]]) {
       const raw = { larkBotDocumentDelivery: saved };
@@ -42,6 +49,32 @@ describe('dashboard bot payload helpers', () => {
     }).toEqual({ commandTriggersConfigured: undefined, blockedUsersConfigured: undefined });
     expect(botDefaultsPayload(bot, { commandTriggersConfigured: false, blockedUsersConfigured: false }))
       .toMatchObject({ commandTriggersConfigured: false, blockedUsersConfigured: false });
+  });
+
+  it('keeps the saved prompt-injection mode on offline recovery rows and lets the daemon value win online', () => {
+    // Offline rows have no daemon oncall payload (`j`): the saved bots.json mode
+    // must survive instead of being projected as default, otherwise the Agent
+    // sync gate falsely locks the apply action for every linked Bot.
+    expect(botDefaultsPayload({ larkAppId: 'offline-none', promptInjection: 'none' }, {}).promptInjection).toBe('none');
+    expect(botDefaultsPayload({ larkAppId: 'offline-default', promptInjection: 'default' }, {}).promptInjection).toBe('default');
+    expect(botDefaultsPayload({ larkAppId: 'offline-unset' }, {}).promptInjection).toBe('default');
+    // Online rows: an explicit daemon value is authoritative even if the descriptor differs.
+    expect(botDefaultsPayload({ larkAppId: 'online', promptInjection: 'default' }, { promptInjection: 'none' }).promptInjection).toBe('none');
+    expect(botDefaultsPayload({ larkAppId: 'online', promptInjection: 'none' }, { promptInjection: 'default' }).promptInjection).toBe('default');
+  });
+
+  it('keeps the saved mode on the early error rows used when the daemon IPC is unreachable', () => {
+    // The /api/bots handler returns botDefaultsPayload(d, undefined, error) both
+    // for a non-2xx oncall response (`http_<status>`) and a thrown IPC fetch.
+    // The error early-return must still carry the saved bots.json mode; otherwise
+    // the Agent sync gate treats the row as default and locks the whole scope.
+    for (const error of ['http_503', 'fetch failed']) {
+      const row = botDefaultsPayload({ larkAppId: 'ipc-down', promptInjection: 'none' }, undefined, error);
+      expect(row).toMatchObject({ online: true, error });
+      expect(row.promptInjection).toBe('none');
+    }
+    // A descriptor without a saved mode still projects to default on error rows.
+    expect(botDefaultsPayload({ larkAppId: 'ipc-down-default' }, undefined, 'http_500').promptInjection).toBe('default');
   });
 
   it('keeps absent reaction settings distinct from explicit defaults and preserves offline values', () => {
@@ -121,6 +154,16 @@ describe('dashboard bot payload helpers', () => {
       .toMatchObject({ replyCardMode: 'legacy', disableStreamingCard: false });
   });
 
+  it('shows cotShowThinking as on unless explicitly false and preserves explicit false in offline sparse recovery', () => {
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).cotShowThinking).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { cotShowThinking: true }).cotShowThinking).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { cotShowThinking: false }).cotShowThinking).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { cotShowThinking: 'false' as unknown as boolean }).cotShowThinking).toBe(true);
+    expect(sparseOverridesFromRawBotConfig({ cotShowThinking: false }).cotShowThinking).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, sparseOverridesFromRawBotConfig({ cotShowThinking: false })).cotShowThinking).toBe(false);
+    expect(sparseOverridesFromRawBotConfig({}).cotShowThinking).toBeUndefined();
+  });
+
   it('shows unified-card tool visibility as on unless the raw config explicitly hides it', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {}).replyCardShowTools).toBe(true);
     expect(botDefaultsPayload({ larkAppId: 'app' }, { replyCardShowTools: true }).replyCardShowTools).toBe(true);
@@ -150,10 +193,10 @@ describe('dashboard bot payload helpers', () => {
       'defaultOncall', 'defaultWorkingDir', 'defaultWorkingDirAutoWorktree',
       'autoboundChatCount', 'brandLabel',
       'sandbox', 'sandboxPaths', 'readIsolationSupported', 'backendType', 'defaultBackendType',
-      'usageDisplay', 'showUsageQuota', 'usageSupported',
+      'usageDisplay', 'showUsageQuota', 'costDisplay', 'usageSupported',
       'disableStreamingCard', 'hiddenStreamingCardButtons', 'pinStreamingCard', 'silentTurnReactions',
       'codexAppCleanInput', 'codexBrowser', 'codexBrowserAutoApproveOrigins', 'writableTerminalLinkInCard', 'goalStatusCard', 'followUpReply', 'foldBackgroundUpdates', 'privateCard',
-      'cotEnabled', 'replyCardShowTools', 'senderTag', 'senderTagHideEmail', 'overloadAlert', 'botToBotSameDir', 'autoInviteOwnerOnGroupAdd', 'quotaFallbackBot',
+      'cotEnabled', 'cotShowThinking', 'replyCardShowTools', 'senderTag', 'senderTagHideEmail', 'overloadAlert', 'botToBotSameDir', 'autoInviteOwnerOnGroupAdd', 'quotaFallbackBot',
       'autoStartOnGroupJoin', 'autoStartOnGroupJoinPrompt', 'autoStartOnGroupJoinSeed', 'autoStartOnGroupJoinSeedDefault',
       'groupJoinCommandEnabled', 'groupJoinCommand',
       'autoStartOnNewTopic',
@@ -589,6 +632,13 @@ describe('dashboard bot payload helpers', () => {
     // showUsageQuota defaults to true; only explicit false disables.
     expect(botDefaultsPayload(daemon, {})).toMatchObject({ showUsageQuota: true });
     expect(botDefaultsPayload(daemon, { showUsageQuota: false })).toMatchObject({ showUsageQuota: false });
+    // costDisplay defaults to off; accepts usd/cny and preserves offline sparse overrides.
+    expect(botDefaultsPayload(daemon, {})).toMatchObject({ costDisplay: 'off' });
+    expect(botDefaultsPayload(daemon, { costDisplay: 'usd' })).toMatchObject({ costDisplay: 'usd' });
+    expect(botDefaultsPayload(daemon, { costDisplay: 'cny' })).toMatchObject({ costDisplay: 'cny' });
+    expect(botDefaultsPayload(daemon, { costDisplay: 'eur' })).toMatchObject({ costDisplay: 'off' });
+    expect(sparseOverridesFromRawBotConfig({ costDisplay: 'usd' }).costDisplay).toBe('usd');
+    expect(sparseOverridesFromRawBotConfig({ costDisplay: 'off' }).costDisplay).toBeUndefined();
     expect(botDefaultsPayload(daemon, { usageSupported: true, usageQuotaSupported: false }))
       .toMatchObject({ usageSupported: true, usageQuotaSupported: false });
     expect(botDefaultsPayload(daemon, { usageSupported: false, usageQuotaSupported: true }))

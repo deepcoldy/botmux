@@ -11,7 +11,6 @@ let dataDir = '';
 let prevDataDir: string | undefined;
 
 async function startConnectorApi(): Promise<void> {
-  vi.resetModules();
   const { handleConnectorApi } = await import('../src/dashboard/connector-api.js');
   server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
@@ -229,6 +228,35 @@ describe('connector-api write routes', () => {
     expect((await save(url, 'PUT', { target: { agent: { ...weighted, groups: [badGroup] } } })).status).toBe(400);
     expect((await json(await save(url, 'PUT', { enabled: false }))).connector.target.agent).toEqual(weighted);
     expect((await json(await save(url, 'PUT', { target: { agent: null } }))).connector.target.agent).toBeUndefined();
+  });
+
+  it('stores, preserves and clears the working directory root of a turn connector', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'connector-wd-root-'));
+    const save = (url: string, method: string, body: unknown) => fetch(url, {
+      method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const fixedTarget = { kind: 'turn', mode: 'fixed', botId: 'app1', chatId: 'oc_patrol' };
+    const created = await json(await save(`${baseUrl}/api/connectors`, 'POST', { name: 'Patrol', target: fixedTarget }));
+    expect(created.connector.target.workingDirRoot).toBeUndefined();
+    const url = `${baseUrl}/api/connectors/${created.connector.id}`;
+    expect((await json(await save(url, 'PUT', { target: { workingDirRoot: root } }))).connector.target)
+      .toEqual({ ...fixedTarget, workingDirRoot: root });
+    expect((await json(await save(url, 'PUT', { name: 'Patrol dispatch' }))).connector.target.workingDirRoot).toBe(root);
+    expect((await json(await save(url, 'PUT', { target: fixedTarget }))).connector.target.workingDirRoot).toBe(root);
+    // `src` exists relative to the test cwd, so this case specifically proves
+    // the absolute-path contract rather than rejection by realpath failure.
+    for (const invalid of ['relative/dir', 'src', join(root, 'missing'), 7]) {
+      const res = await save(url, 'PUT', { target: { workingDirRoot: invalid } });
+      expect(res.status).toBe(400);
+      expect((await json(res)).error).toBe('working_dir_root_invalid');
+    }
+    expect((await json(await fetch(url))).connector.target.workingDirRoot).toBe(root);
+    expect((await json(await save(url, 'PUT', { target: { workingDirRoot: null } }))).connector.target.workingDirRoot).toBeUndefined();
+
+    const legacy = await seedLegacyWorkflowConnector();
+    const workflowRoot = await save(`${baseUrl}/api/connectors/${legacy.id}`, 'PUT', { target: { workingDirRoot: root } });
+    expect(workflowRoot.status).toBe(400);
+    expect((await json(workflowRoot)).error).toBe('working_dir_root_requires_turn_target');
   });
 
   it('does not allow an existing turn connector to become a workflow connector', async () => {

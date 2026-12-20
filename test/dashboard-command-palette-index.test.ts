@@ -28,6 +28,7 @@ import type { ProviderCopy } from '../src/dashboard/web/providers/types.js';
 import {
   BOT_DEFAULTS_SECTIONS,
   BOT_DEFAULTS_TABS,
+  BOT_DEFAULTS_CONFIG_TABS,
   BOT_DEFAULTS_TAB_LABEL_KEYS,
   botDefaultsHref,
   botDefaultsSectionDomId,
@@ -36,6 +37,7 @@ import {
   type BotDefaultsTab,
 } from '../src/dashboard/web/bot-defaults.js';
 import { AutoStartControls, BotAgentSection, BotDefaultsTabs, OncallImprovementSection, OwnerGroupFollowControls, readBotDefaultsDeepLink, resolveBotDefaultsTarget } from '../src/dashboard/web/bot-defaults-page.js';
+import { TraceSettings } from '../src/dashboard/web/oncall-traces.js';
 import { botProfileCapabilities, botProfileTabs } from '../src/dashboard/web/providers/profile.js';
 import { dashboardRoutes, findDashboardRoute } from '../src/dashboard/web/dashboard-routes.js';
 import { INSIGHT_TABS } from '../src/dashboard/web/insight-tabs.js';
@@ -303,6 +305,10 @@ function renderedOncallLabels(): Set<string> {
   act(() => {
     const bot = { larkAppId: 'cli_palette', ownerGroupFollow: { includeRules: [{ field: 'name', op: 'contains', pattern: 'sample' } as const] } };
     renderer = TestRenderer.create(createElement('div', null,
+      createElement(TraceSettings, {
+        bot: { ...bot, defaultOncall: { enabled: false, traceDir: '/traces', traceGroupNameRegexEnabled: true, traceGroupNameRegex: 'incident' } },
+        saved: vi.fn(),
+      }),
       createElement(OwnerGroupFollowControls, { bot, patchBot: () => {}, flat: true }),
       createElement(AutoStartControls, { bot, putCardPref: async () => ({ ok: true, status: 200, body: {} }), flat: true }),
       createElement(OncallImprovementSection, {
@@ -328,7 +334,6 @@ const NOT_CONFIG_LABELS: ReadonlyMap<string, string> = new Map([
   ['botDefaults.stewardModeReplace', '同上，「管家指引」单选组的另一个选项'],
   ['sessionEnv.keyLabel', '新增/去掉环境变量弹窗里的表单字段名，只在弹窗打开时出现，页面上没有可定位的行'],
   ['sessionEnv.valueLabel', '同上，环境变量弹窗里的值字段名'],
-  ['botDefaults.sgTagRepairAllLabel', '飞书授权流程里一次性「顺便补齐」勾选，repairAll 只用于当次调用、不持久化为 bot 配置'],
   ['botDefaults.autoStartExcludedChatsHelp', '排除群文本框上方的说明文案，不是配置项；其入口 autoStartExcludedChats 是可展开 <button>，扫描器不识别 button 标签，登记需新增扫描规则，另行跟进'],
   ['botDefaults.autoWorktreeNotifyHelp', '自动 worktree 提示开关下方的说明文案与 FieldTitle 帮助气泡，不是独立配置项；设置行标签 botDefaults.autoWorktreeNotify 已登记进 working-dir 区块 fieldKeys'],
   ['botDefaults.autoWorktreeNotifyInherited', 'Agent 工作区模板未显式设置提示偏好时的「保留各 Bot 当前偏好」状态说明，不是配置项；显式设置时落到已登记的 botDefaults.autoWorktreeNotify'],
@@ -426,13 +431,24 @@ describe('⌘K index coverage', () => {
     expect(items.map(item => item.primary.href)).toEqual(BOT_DEFAULTS_TABS.map(tab => botDefaultsHref({ tab })));
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => { renderer = TestRenderer.create(createElement(BotDefaultsTabs, { active: 'common', onChange: () => {} })); });
-    const rendered = renderer.root.findAll(node => node.type === 'button' && node.props.role === 'tab')
-      .map(node => node.children.join(''));
+    const tabNodes = renderer.root.findAll(node => node.type === 'button' && node.props.role === 'tab');
+    // tablist 只承载纯页内配置分类，顺序与登记表一致；Oncall 不再是 role="tab"。
+    expect(tabNodes.map(node => node.props.id)).toEqual(BOT_DEFAULTS_CONFIG_TABS.map(tab => `bd-tab-${tab}`));
+    const rendered = tabNodes.map(node => node.children.join(''));
+    const configItems = items.filter(item => !item.primary.href.includes('tab=oncall'));
+    expect(configItems.map(item => item.title)).toEqual(rendered.map(label => expect.stringContaining(label)));
+    // Oncall 仍在 ⌘K 索引里（沿用 tabOncall 文案键），导航入口则用独立的「Oncall 值班」文案。
+    const oncallItem = items.find(item => item.primary.href.includes('tab=oncall'));
+    expect(oncallItem).toBeDefined();
+    expect(oncallItem!.title).toContain(t(BOT_DEFAULTS_TAB_LABEL_KEYS.oncall));
+    const entryLabel = renderer.root.findByProps({ className: 'bd-oncall-entry-label' });
+    expect(entryLabel.children.join('')).toBe(t('botDefaults.oncallEntry'));
+    expect(renderer.root.findByProps({ id: 'bd-tab-oncall' }).props.role).toBeUndefined();
     act(() => renderer.unmount());
-    expect(items.map(item => item.title)).toEqual(rendered.map(label => expect.stringContaining(label)));
     for (const tab of BOT_DEFAULTS_TABS) {
       expect(en(BOT_DEFAULTS_TAB_LABEL_KEYS[tab])).not.toBe(BOT_DEFAULTS_TAB_LABEL_KEYS[tab]);
     }
+    expect(en('botDefaults.oncallEntryOpen')).not.toBe('botDefaults.oncallEntryOpen');
   });
 
   // 源码结构护栏(K4)：设置页的区块是 SettingsBody 内部的 JSX（组件不导出、依赖整套设置数据），
@@ -486,10 +502,10 @@ describe('⌘K index coverage', () => {
     // 平台专属格子（data-provider-only，或登记表里标了 provider 的区块）。
     // 面板已改为 LazyTabPanel 懒挂载（id 传给组件，运行时仍渲染为 bd-panel-<tab>），按组件开头定位。
     const larkPanels = panelTiles(componentSource(page, 'BotDefaultsCard'), 'BotDefaultsCard', botProfileTabs(botProfileCapabilities('lark')),
-      tab => tab === 'oncall' ? 'id="bd-panel-oncall"' : `<LazyTabPanel id="${tab}"`);
+      tab => `<LazyTabPanel id="${tab}"`);
     const tiles: string[] = [];
     for (const { tab, tiles: found } of larkPanels) {
-      expect(found.length, tab).toBeGreaterThan(0);
+      if (registeredByTab.get(tab)!.size > 0) expect(found.length, tab).toBeGreaterThan(0);
       expect(found.filter(tile => tile.providerOnly).map(tile => tile.id), `BotDefaultsCard/${tab}: provider-only tile`).toEqual([]);
       tiles.push(...found.map(tile => `${tab}:${tile.id}`));
     }
@@ -898,8 +914,8 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
       ...buildBotItems([{ larkAppId: 'cli_dev123', name: '开发助手' }]),
       ...buildPageItems([...NAV_ITEMS.map(item => navPage(item.id)), ...subPages()]),
     ];
-    const visible = (items: PaletteItem[], query: string) =>
-      searchPalette({ items, query, scope: 'all' }).rows.flatMap(row => (row.type === 'item' ? [row.item] : []));
+    const visible = (items: PaletteItem[], query: string, expanded?: ReadonlyMap<'setting', number>) =>
+      searchPalette({ items, query, scope: 'all', expanded }).rows.flatMap(row => (row.type === 'item' ? [row.item] : []));
 
     for (const locale of ['zh', 'en'] as const) {
       it(`keeps the categories, and quick actions, ahead of the sections and options under them (${locale} UI)`, () => {
@@ -908,9 +924,13 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
         ui.setLocale(locale);
         try {
           const items = fullItems();
-          // 搜页面自己的名字（两种语言）：五个分类都在「全部」的首屏里，不被区块 / 配置项挤掉。
+          const expandedSettings = new Map([['setting', 1]] as const);
+          for (const alias of ['记忆', '长期记忆', 'memory', 'wiki']) {
+            expect(visible(items, alias, expandedSettings).map(item => item.primary.href)).toContain(botDefaultsHref({ section: 'bot-memory' }));
+          }
+          // 搜页面名时，展开设置结果后，分类优先于区块和配置项。
           for (const query of [zh('nav.botDefaults'), en('nav.botDefaults')]) {
-            const keys = visible(items, query).map(item => item.key);
+            const keys = visible(items, query, expandedSettings).map(item => item.key);
             expect(keys[0], query).toBe('page:bot-defaults');
             for (const tab of BOT_DEFAULTS_TABS) expect(keys, `${query}: ${tab}`).toContain(`setting:bot-defaults:${tab}`);
           }

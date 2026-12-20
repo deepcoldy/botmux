@@ -8,9 +8,17 @@
 import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Worker } from 'node:worker_threads';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { resolveLoopbackPeerProcesses } from '../src/core/current-actor-attestation.js';
+import {
+  LINUX_PEER_SCAN_SHARED_SLOTS,
+  linuxPeerScanWorker,
+  type LinuxPeerScanWorkerMessage,
+} from '../src/core/loopback-peer-scan-worker.js';
+import { procStatStartTimeDigits } from '../src/utils/proc-stat.js';
+import { logger } from '../src/utils/logger.js';
 
 const SERVER_PORT = 7_951;
 const PIDS = 400;
@@ -86,6 +94,152 @@ describe('socket owner scan', () => {
     expect(await resolve(50_001, { sliceMs: 0, budgetMs: 0 })).toEqual({ ok: false, reason: 'peer_unresolved' });
   });
 
+  it('refuses multiple socket inodes before starting a holder scan', async () => {
+    connection(50_090, 9_000_090);
+    connection(50_090, 9_001_090);
+    const details: string[] = [];
+    expect(await resolveLoopbackPeerProcesses({
+      remoteAddress: '127.0.0.1', remotePort: 50_090, localPort: SERVER_PORT, procRoot,
+      onRefusal: detail => details.push(detail),
+    })).toEqual({ ok: false, reason: 'peer_unresolved' });
+    expect(details).toEqual(['ambiguous_socket_inodes(2)']);
+  });
+
+  it('fails closed when the sole holder start identity is unreadable', async () => {
+    connection(50_091, 9_000_091);
+    holdSocket(1_040, 130, 9_000_091);
+    const statPath = join(procRoot, '1040', 'stat');
+    const original = readFileSync(statPath, 'utf8');
+    rmSync(statPath);
+    const details: string[] = [];
+    try {
+      expect(await resolveLoopbackPeerProcesses({
+        remoteAddress: '127.0.0.1', remotePort: 50_091, localPort: SERVER_PORT, procRoot,
+        onRefusal: detail => details.push(detail),
+      })).toEqual({ ok: false, reason: 'peer_unresolved' });
+      expect(details).toEqual(['holder_proc_start_unreadable(pid=1040)']);
+    } finally {
+      writeFileSync(statPath, original);
+    }
+  });
+
+  it('keeps the legacy PID <= 1 refusal in both scan backends', async () => {
+    const isolated = mkdtempSync(join(tmpdir(), 'peer-scan-pid-one-'));
+    try {
+      mkdirSync(join(isolated, '1', 'fd'), { recursive: true });
+      mkdirSync(join(isolated, 'net'), { recursive: true });
+      writeFileSync(join(isolated, '1', 'stat'), procStat(1, 0, '10'));
+      symlinkSync('socket:[9900092]', join(isolated, '1', 'fd', '3'));
+      writeFileSync(join(isolated, 'net', 'tcp'), [
+        'sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode',
+        `0: 0100007F:${hex(51_092)} 0100007F:${hex(SERVER_PORT)} 01 00000000:00000000 00:00000000 00000000 1000 0 9900092`,
+      ].join('\n'));
+      writeFileSync(join(isolated, 'net', 'tcp6'), '');
+      for (const backend of [undefined, 'inline'] as const) {
+        const details: string[] = [];
+        expect(await resolveLoopbackPeerProcesses({
+          remoteAddress: '127.0.0.1', remotePort: 51_092, localPort: SERVER_PORT, procRoot: isolated,
+          scanTuning: backend ? { backend } : {},
+          onRefusal: detail => details.push(detail),
+        })).toEqual({ ok: false, reason: 'peer_unresolved' });
+        expect(details).toEqual(['holder_proc_start_unreadable(pid=1)']);
+      }
+    } finally {
+      rmSync(isolated, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the inline fallback full-host and fail-closed', async () => {
+    expect(await resolve(50_001, { backend: 'inline' })).toEqual({
+      ok: true, peer: { pid: 1_200, procStart: '12000' },
+    });
+    expect(await resolve(50_002, { backend: 'inline' })).toEqual({ ok: false, reason: 'peer_unresolved' });
+    expect(await resolve(50_001, { backend: 'inline', sliceMs: 0, budgetMs: 0 })).toEqual({
+      ok: false, reason: 'peer_unresolved',
+    });
+  });
+
+  it('accepts an in-budget worker result whose message queued past the parent deadline', async () => {
+    // A real worker finishes well inside 500ms; the test-only delivery delay
+    // puts its result deterministically behind the 500ms watchdog, independent
+    // of whether the host runtime schedules timers or port messages first.
+    expect(await resolve(50_001, { budgetMs: 500, resultDelayMs: 600 })).toEqual({
+      ok: true, peer: { pid: 1_200, procStart: '12000' },
+    });
+  });
+
+  it('separates inline event-loop yield waiting from actual scan work', async () => {
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      setImmediate(() => {
+        const until = Date.now() + 50;
+        while (Date.now() < until) { /* one congested callback */ }
+      });
+      expect(await resolve(50_001, { backend: 'inline', sliceMs: 0, budgetMs: 20 })).toEqual({
+        ok: false, reason: 'peer_unresolved',
+      });
+      const call = warning.mock.calls.find(([message]) => message.includes('socket owner scan exceeded 20ms'));
+      const diagnostics = call?.[1] as Record<string, number | string>;
+      expect(diagnostics).toMatchObject({ backend: 'inline', totalPids: PIDS, queuedJobs: 1 });
+      expect(diagnostics.yields).toBeGreaterThan(0);
+      expect(diagnostics.yieldWaitMs).toBeGreaterThanOrEqual(20);
+      expect(diagnostics.elapsedMs).toBeGreaterThanOrEqual(diagnostics.yieldWaitMs as number);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it('reports proc_scan_failed diagnostics when procfs disappears between the TCP and holder passes', async () => {
+    const isolated = mkdtempSync(join(tmpdir(), 'peer-scan-vanish-'));
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const details: string[] = [];
+    try {
+      mkdirSync(join(isolated, 'net'), { recursive: true });
+      writeFileSync(join(isolated, 'net', 'tcp6'), '');
+      writeFileSync(join(isolated, 'net', 'tcp'), [
+        'sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode',
+        `0: 0100007F:${hex(51_090)} 0100007F:${hex(SERVER_PORT)} 01 00000000:00000000 00:00000000 00000000 1000 0 9990090`,
+      ].join('\n'));
+      expect(await resolveLoopbackPeerProcesses({
+        remoteAddress: '127.0.0.1', remotePort: 51_090, localPort: SERVER_PORT, procRoot: isolated,
+        scanTuning: { beforePass: () => rmSync(isolated, { recursive: true, force: true }) },
+        onRefusal: detail => details.push(detail),
+      })).toEqual({ ok: false, reason: 'peer_unresolved' });
+      expect(details).toEqual(['proc_scan_failed']);
+      const call = warning.mock.calls.find(([message]) => message.includes('scan failed while reading procfs'));
+      const diagnostics = call?.[1] as Record<string, unknown>;
+      expect(diagnostics).toMatchObject({
+        backend: 'worker', totalPids: 0, scannedPids: 0, scannedFds: 0,
+        fdAccessDenied: 0, queuedJobs: 1,
+      });
+      expect(JSON.stringify(call)).not.toContain(isolated);
+    } finally {
+      warning.mockRestore();
+      rmSync(isolated, { recursive: true, force: true });
+    }
+  });
+
+  it('parses only TCP rows whose exact hexadecimal ports are candidates', async () => {
+    const isolated = mkdtempSync(join(tmpdir(), 'peer-scan-tcp-filter-'));
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      mkdirSync(join(isolated, 'net'), { recursive: true });
+      const unrelated = `0: 0100007F:${hex(40_000)} 0100007F:${hex(40_001)} 01 00000000:00000000 00:00000000 00000000 1000 0 8000000`;
+      const target = `0: 0100007F:${hex(51_091)} 0100007F:${hex(SERVER_PORT)} 01 00000000:00000000 00:00000000 00000000 1000 0 9990091`;
+      writeFileSync(join(isolated, 'net', 'tcp'), ['header', ...Array(5_000).fill(unrelated), target].join('\n'));
+      writeFileSync(join(isolated, 'net', 'tcp6'), '');
+      expect(await resolveLoopbackPeerProcesses({
+        remoteAddress: '127.0.0.1', remotePort: 51_091, localPort: SERVER_PORT, procRoot: isolated,
+        scanTuning: { budgetMs: 0 },
+      })).toEqual({ ok: false, reason: 'peer_unresolved' });
+      const call = warning.mock.calls.find(([message]) => message.includes('socket owner scan exceeded 0ms'));
+      expect((call?.[1] as Record<string, unknown>).tcpRowsParsed).toBe(1);
+    } finally {
+      warning.mockRestore();
+      rmSync(isolated, { recursive: true, force: true });
+    }
+  });
+
   it('concurrent requests each get their own owner', async () => {
     connection(50_003, 9_000_003);
     holdSocket(1_005, 102, 9_000_003);
@@ -95,16 +249,15 @@ describe('socket owner scan', () => {
   });
 
   it('a request that arrives after the running pass swept its holder is resolved by a fresh pass', async () => {
-    // Wait by observed yield count, not by a fixed number of turns: with
-    // sliceMs 0 the pass yields on every check, so the process that is first
-    // in readdir order is provably behind the scan head after a few processes
-    // worth of checks. Its fd dir has already been read, so the new socket is
+    // Wait by observed process progress, not by a fixed number of turns: both
+    // the worker and inline fallback report the number of pid dirs entered.
+    // After six, the first process is provably behind the scan head.
     // invisible to the running pass and MUST be picked up by a second pass.
     const order = readdirSync(procRoot).filter(e => /^\d+$/.test(e)).map(Number);
     const behind = order[0];
-    let yields = 0;
-    const running = resolve(50_001, { sliceMs: 0, onYield: () => { yields++; } });
-    while (yields < (FDS_PER_PID + 1) * 6) await new Promise(r => setImmediate(r));
+    let scannedPids = 0;
+    const running = resolve(50_001, { sliceMs: 0, onYield: progress => { scannedPids = progress?.scannedPids ?? 0; } });
+    while (scannedPids < 6) await new Promise(r => setImmediate(r));
     connection(50_004, 9_000_004);
     holdSocket(behind, 103, 9_000_004);
     const late = resolve(50_004, { sliceMs: 0 });
@@ -119,9 +272,9 @@ describe('socket owner scan', () => {
     const order = readdirSync(procRoot).filter(e => /^\d+$/.test(e)).map(Number);
     const behind = order[0];
     const ahead = order[20];
-    let yields = 0;
-    const running = resolve(50_001, { sliceMs: 0, onYield: () => { yields++; } });
-    while (yields < (FDS_PER_PID + 1) * 6) await new Promise(r => setImmediate(r));
+    let scannedPids = 0;
+    const running = resolve(50_001, { sliceMs: 0, onYield: progress => { scannedPids = progress?.scannedPids ?? 0; } });
+    while (scannedPids < 6) await new Promise(r => setImmediate(r));
     connection(50_006, 9_000_006);
     holdSocket(behind, 107, 9_000_006);
     holdSocket(ahead, 107, 9_000_006);
@@ -151,13 +304,86 @@ describe('socket owner scan', () => {
     const statPath = join(procRoot, String(holder), 'stat');
     const original = readFileSync(statPath, 'utf8');
     try {
-      let yields = 0;
-      const promise = resolve(50_008, { sliceMs: 0, onYield: () => { yields++; } });
-      while (yields < (FDS_PER_PID + 1) * 6) await new Promise(r => setImmediate(r));
+      let scannedPids = 0;
+      const promise = resolve(50_008, { sliceMs: 0, onYield: progress => { scannedPids = progress?.scannedPids ?? 0; } });
+      while (scannedPids < 6) await new Promise(r => setImmediate(r));
       writeFileSync(statPath, original.replace(`${holder * 10}`, '999999'));
       expect(await promise).toEqual({ ok: true, peer: { pid: holder, procStart: String(holder * 10) } });
     } finally {
       writeFileSync(statPath, original);
+    }
+  });
+
+  it('captures each coalesced socket identity at its own fd sighting during pid reuse', async () => {
+    const isolated = mkdtempSync(join(tmpdir(), 'peer-scan-two-needle-reuse-'));
+    let worker: Worker | undefined;
+    try {
+      mkdirSync(join(isolated, '1200', 'fd'), { recursive: true });
+      const statPath = join(isolated, '1200', 'stat');
+      writeFileSync(statPath, procStat(1_200, 1, '12000'));
+      const needles = ['socket:[9800001]', 'socket:[9800002]'];
+      symlinkSync(needles[0], join(isolated, '1200', 'fd', '3'));
+      symlinkSync(needles[1], join(isolated, '1200', 'fd', '4'));
+      const shared = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * LINUX_PEER_SCAN_SHARED_SLOTS));
+      // Execute the REAL serialized worker, but instrument its builtin fs module
+      // inside the test worker. The second distinct socket sighting simulates
+      // pid reuse before that sighting's stat read. No production test hook or
+      // dependency on fd-directory ordering is needed.
+      const source = `
+        const __name = (fn) => fn;
+        const __realProcess = globalThis.process;
+        const __testData = __realProcess.getBuiltinModule('node:worker_threads').workerData;
+        const process = {
+          getBuiltinModule(id) {
+            const builtin = __realProcess.getBuiltinModule(id);
+            if (id !== 'node:fs') return builtin;
+            let sightings = 0;
+            return {
+              ...builtin,
+              readlinkSync(path) {
+                const link = builtin.readlinkSync(path);
+                if (__testData.needles.includes(link)) {
+                  sightings += 1;
+                  if (sightings === 2) builtin.writeFileSync(__testData.statPath, __testData.rewrittenStat);
+                }
+                return link;
+              },
+            };
+          },
+        };
+        (${linuxPeerScanWorker.toString()})()
+      `;
+      worker = new Worker(source, {
+        eval: true,
+        workerData: {
+          procRoot: isolated,
+          needles,
+          budgetMs: 5_000,
+          reportProgress: false,
+          shared: shared.buffer,
+          statPath,
+          rewrittenStat: procStat(1_200, 1, '999999'),
+        },
+      });
+      const message = await new Promise<LinuxPeerScanWorkerMessage>((resolveMessage, reject) => {
+        const timeout = setTimeout(() => reject(new Error('two-needle worker timed out')), 10_000);
+        worker!.once('error', error => { clearTimeout(timeout); reject(error); });
+        worker!.on('message', (value: LinuxPeerScanWorkerMessage) => {
+          if (value.type === 'result') { clearTimeout(timeout); resolveMessage(value); }
+        });
+      });
+      if (message.type !== 'result') throw new Error('expected worker result');
+      expect(message.result.outcome).toBe('completed');
+      expect(message.result.holdersByNeedle[needles[0]]).toHaveLength(1);
+      expect(message.result.holdersByNeedle[needles[1]]).toHaveLength(1);
+      const starts = Object.values(message.result.holdersByNeedle).flat().map(holder =>
+        procStatStartTimeDigits(holder.procStat ?? ''));
+      // A per-PID stat cache returns 12000 twice and fails here. Whichever fd is
+      // enumerated first keeps 12000; the second must observe the new identity.
+      expect(starts.sort()).toEqual(['12000', '999999']);
+    } finally {
+      if (worker) await worker.terminate();
+      rmSync(isolated, { recursive: true, force: true });
     }
   });
 

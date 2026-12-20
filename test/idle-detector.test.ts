@@ -700,6 +700,26 @@ describe('IdleDetector: static capacity-queue pre-idle latch', () => {
     detector.dispose();
   });
 
+  it.each(['left', 'used', 'unused'])('ZMX wording %s: the queue screen meter never clears the static-busy latch', wording => {
+    // 0.223.0 spells the same meter "unused". Whether or not the unanchored
+    // ready arm recognises the wording (it covers left|unused, not used), the
+    // latch is cleared ONLY by staticBusyClearPattern (composer glyph/rule),
+    // so the queue chunk must still hold idle until the real composer redraws.
+    const detector = new IdleDetector(traexAdapter);
+    const idleCb = vi.fn();
+    detector.onIdle(idleCb);
+
+    detector.feed(`\x1b[2KQueued for capacity\nContext 100% ${wording}`);
+    expect(idleCb).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(10_000);
+    expect(idleCb).not.toHaveBeenCalled();
+
+    detector.feed(`\x1b[2K› Ask TraeCode CLI to do anything\nContext 100% ${wording}`);
+    vi.advanceTimersByTime(2_500);
+    expect(idleCb).toHaveBeenCalledTimes(1);
+    detector.dispose();
+  });
+
   it('holds the spinner-prefixed queue screen busy the same way', () => {
     // The queue screen can render a frozen braille frame in front of the
     // label; the spinner guard alone would expire after 3s and still

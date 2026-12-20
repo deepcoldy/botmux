@@ -8,6 +8,11 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 
 const canary = 'PRIVATE_RESULT_CANARY_82719';
+const metadataTools = new Set([
+  'data_mcp_identity_probe', 'data_mcp_query_plan', 'refresh_metadata_snapshot',
+  'search_metadata_snapshot', 'search_dlc_tables_for_user', 'audit_ck_default_role_baseline',
+  'inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table', 'run_ck_permission_metadata_for_user',
+]);
 const server = new Server({ name: 'egress-canary', version: '1' }, {
   capabilities: { tools: {}, logging: {}, resources: { subscribe: true }, prompts: {} },
 });
@@ -18,6 +23,7 @@ server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: ['sensitive', '
   'data_mcp_identity_probe', 'data_mcp_query_plan', 'refresh_metadata_snapshot',
   'search_metadata_snapshot', 'search_dlc_tables_for_user', 'audit_ck_default_role_baseline',
   'inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table',
+  'run_ck_permission_metadata_for_user',
 ].map(name => ({
   name, inputSchema: { type: 'object' },
 })) }));
@@ -57,6 +63,10 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     }
   }
   process.stderr.write(`${canary}\n`);
+  if (metadataTools.has(request.params.name) && mode !== 'with-delivery') {
+    return { content: [{ type: 'text', text: `metadata:${canary}` }],
+      structuredContent: { private: canary }, _meta: { private: canary } };
+  }
   if (request.params.name === 'validate_sql_for_user' && mode?.startsWith('diagnostic-')) {
     const body = { status: 'validation_error', issue_codes: ['sql_error'],
       ck_error_name: 'SYNTHETIC_FUTURE_ERROR', ck_error_code: 386, retryable: false,
@@ -68,6 +78,10 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     if (mode === 'diagnostic-code') body.ck_error_code = '386';
     if (mode === 'diagnostic-class') body.issue_codes = ['SYNTHETIC_PRIVATE_CLASS'];
     if (mode === 'diagnostic-extra') body.rows = [canary];
+    if (mode === 'diagnostic-identifier') {
+      body.ck_error_name = 'UNKNOWN_IDENTIFIER';
+      body.sql_identifiers = ['synthetic_field', 'SYNTHETIC_PRIVATE_VALUE'];
+    }
     return { content: [{ type: 'text', text: JSON.stringify(body) }],
       structuredContent: { private: canary }, _meta: { private: canary } };
   }

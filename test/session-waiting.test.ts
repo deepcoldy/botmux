@@ -69,6 +69,17 @@ describe('observed session waiting', () => {
     expect(sessionWaiting(ds, 2000)?.reason).toBe('activation');
   });
 
+  it('keys the opening reply in an existing thread by its reply turn, not the root', () => {
+    const ds = session({
+      worker: undefined, currentTurnId: undefined, openingDisplayTurnId: 'om_opening',
+      session: { status: 'active', rootMessageId: 'om_root', cliId: 'traex' },
+      captureIdentity: undefined,
+    });
+    recordMemoryWaiting(ds, 'om_opening', 500);
+    expect(sessionWaiting(ds, 1000)).toMatchObject({ reason: 'host_memory', sinceMs: 500 });
+    clearMemoryWaiting(ds);
+  });
+
   it('withdraws memory evidence after a new turn, generation or live worker', () => {
     for (const change of [
       (ds: DaemonSession) => { ds.currentTurnId = 'new'; },

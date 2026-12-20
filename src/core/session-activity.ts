@@ -6,7 +6,7 @@
 import * as sessionStore from '../services/session-store.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { type DashboardRowOptions, composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
-import { buildSessionMessagePreview } from './session-message-preview.js';
+import { buildSessionMessagePreview, CLEARED_SESSION_MESSAGE_PREVIEW } from './session-message-preview.js';
 import { holdLastTurnThrough, isMaintenanceTurnId, turnStartedAt } from './turn-outcome.js';
 import type { DaemonSession } from './types.js';
 import { sessionWaiting } from './session-waiting.js';
@@ -106,13 +106,7 @@ export function publishClosedSessionPatch(
         closedAt: closedAt ?? Date.now(),
         restoreFailed: null,
         ...extraPatch,
-        previewUserText: null,
-        previewBotText: null,
-        previewUserFullText: null,
-        previewBotFullText: null,
-        previewUserAt: null,
-        previewBotAt: null,
-        previewBotState: null,
+        ...CLEARED_SESSION_MESSAGE_PREVIEW,
         queuedActivationPending: null,
         queuedActivationTailCount: null,
       },

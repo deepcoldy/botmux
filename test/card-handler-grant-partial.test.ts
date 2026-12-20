@@ -70,17 +70,17 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('card-handler 部分授权失败', () => {
-  function multiAction(ids: string[], names: string[], nonce: string) {
+  function multiAction(ids: string[], names: string[], nonce: string, identities?: string[]) {
     return {
       operator: { open_id: 'ou_owner' }, context: { open_message_id: 'om_card' },
-      action: { value: { action: 'grant_chat', target_open_ids: ids, target_names: names, chat_id: 'oc_1', nonce } },
+      action: { value: { action: 'grant_chat', target_open_ids: ids, target_names: names, ...(identities ? { target_identities: identities } : {}), chat_id: 'oc_1', nonce } },
     };
   }
 
   it('部分成功：失败 target 的 pending 被清（不再永久 throttle），owner 收到失败清单，成功 bot 仍登记，原卡就地更新为终态（不撤卡）', async () => {
     const { pending, handler } = await fresh();
     const nonce = pending.openPendingMulti('h1', 'oc_1', ['ou_ok', 'ou_fail']);
-    const res = await handler.handleCardAction(multiAction(['ou_ok', 'ou_fail'], ['好机器人', '坏目标'], nonce), deps, 'h1');
+    const res = await handler.handleCardAction(multiAction(['ou_ok', 'ou_fail'], ['好机器人', '坏目标'], nonce, ['bot', 'unknown']), deps, 'h1');
 
     // 失败 target 的 pending 必须清掉：checkNonce/isThrottled 都不再挡它（同步发生，扣 pending 在落库阶段）
     expect(pending.checkNonce('h1', 'oc_1', 'ou_fail', nonce)).toBe(false);

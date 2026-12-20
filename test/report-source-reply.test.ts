@@ -3,8 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDispatchReportBinding, verifyDispatchReportBinding } from '../src/core/dispatch-report-binding.js';
+import { buildMarkdownCard } from '../src/im/lark/md-card.js';
+import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import {
   deliverReportSourceReply,
+  buildReportCard,
   buildReportReplyContext,
   appendReportReplyReference,
   MAX_REPORT_REPLY_REFERENCES,
@@ -27,7 +30,7 @@ function fixture() {
   const references: { messageId: string; dispatchRoot: string }[] = [];
   return { dataDir, binding, session, posted, references,
     request: { dispatchRoot: 'om_task', binding, sourceLarkAppId: 'cli_project', content: '完成\n\n| 项目 | 结果 |\n| --- | --- |\n| A | 通过 |' },
-    deps: { dataDir, secret, selfLarkAppId: 'cli_source',
+    deps: { dataDir, secret, selfLarkAppId: 'cli_source', footerPreferences: {},
       session: () => session,
       publish: async (content: string) => { posted.push(content); return 'om_answer'; },
       remember: async (reference: { messageId: string; dispatchRoot: string }) => { references.push(reference); },
@@ -48,9 +51,37 @@ describe('source topic result delivery', () => {
     const second = await deliverReportSourceReply(f.request, f.deps);
     expect(first).toMatchObject({ status: 200, body: { ok: true, delivery: 'reply', publishedMessageId: 'om_answer' } });
     expect(second).toEqual(first);
-    expect(f.posted).toEqual([f.request.content]);
+    expect(f.posted).toEqual([buildMarkdownCard(f.request.content, undefined, '')]);
     expect(f.references).toEqual([{ messageId: 'om_answer', dispatchRoot: 'om_task' }]);
     expect(buildReportReplyContext(f.references)).toContain('om_answer');
+  });
+  it('replays a settled report after enabling the short session footer without a false 413', async () => {
+    // The idempotency key covers binding/session/turn/content but NOT footer
+    // preferences. A preference toggle after the first success rebuilds a
+    // slightly larger card; the settled receipt must replay (200, one post),
+    // and the 30KB gate must only judge a genuinely new publication.
+    const f = fixture();
+    const chatId = 'oc_source';
+    const wireBytes = (units: number, session: boolean) => turnReplyCardRequestBytes(
+      buildReportCard('报'.repeat(units), 'session-source', session ? { replyFooterSession: true } : {}), chatId);
+    let lo = 0;
+    let hi = 12000;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (wireBytes(mid, false) < TURN_REPLY_CARD_MAX_BYTES) lo = mid;
+      else hi = mid;
+    }
+    expect(wireBytes(lo, false)).toBeLessThan(TURN_REPLY_CARD_MAX_BYTES);
+    expect(wireBytes(lo, true)).toBeGreaterThan(TURN_REPLY_CARD_MAX_BYTES);
+    f.request.content = '报'.repeat(lo);
+    const first = await deliverReportSourceReply(f.request, { ...f.deps, footerPreferences: {} });
+    expect(first.status).toBe(200);
+    const replay = await deliverReportSourceReply(f.request, {
+      ...f.deps, footerPreferences: { replyFooterSession: true },
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.body).toMatchObject({ ok: true, publishedMessageId: 'om_answer' });
+    expect(f.posted).toHaveLength(1);
   });
   it('protects the source root and delivery policy with the host signature', async () => {
     const f = fixture();
@@ -84,7 +115,7 @@ describe('source topic result delivery', () => {
     const deps = { ...f.deps, publish: async (content: string) => { f.posted.push(content); throw new Error('response lost'); } };
     expect((await deliverReportSourceReply(f.request, deps)).status).toBe(502);
     expect((await deliverReportSourceReply(f.request, deps)).status).toBe(409);
-    expect(f.posted).toEqual([f.request.content]);
+    expect(f.posted).toEqual([buildMarkdownCard(f.request.content, undefined, '')]);
   });
   it('recovers reference persistence after publication without repeating the message', async () => {
     const f = fixture();

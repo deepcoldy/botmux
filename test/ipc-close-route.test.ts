@@ -35,6 +35,7 @@ async function postClose(sessionId: string, opts: {
   capability?: string;
   rootId?: string;
   scheduledIdleCleanup?: boolean;
+  dashboardClose?: boolean;
   signal?: AbortSignal;
   cardVisibility?: 'private';
 } = {}): Promise<Response> {
@@ -55,6 +56,7 @@ async function postClose(sessionId: string, opts: {
     body.idleCleanup = true;
     body.idleCleanupSource = 'scheduled';
   }
+  if (opts.dashboardClose) body.closeSource = 'dashboard';
   if (opts.cardVisibility) body.cardVisibility = opts.cardVisibility;
   const headers: HeadersInit = auth === 'signed'
     ? daemonIpcAuthHeaders({
@@ -74,9 +76,12 @@ async function postClose(sessionId: string, opts: {
 }
 
 describe('POST /api/sessions/:sessionId/close', () => {
-  it('lets new turns through after a scheduled idle close cannot drain an earlier admission', async () => {
-    const larkAppId = 'app-idle-cleanup';
-    const sessionId = 's-idle-cleanup';
+  it.each([
+    { scheduledIdleCleanup: true, error: 'idle_cleanup_admission_busy' },
+    { scheduledIdleCleanup: false, error: 'close_admission_busy' },
+  ])('lets new turns through when close cannot drain an earlier admission ($error)', async ({ scheduledIdleCleanup, error }) => {
+    const larkAppId = `app-${error}`;
+    const sessionId = `s-${error}`;
     vi.spyOn(globalConfig, 'readGlobalConfig').mockReturnValue({
       sessionCleanup: { enabled: true, olderThanHours: 24 },
     });
@@ -98,12 +103,14 @@ describe('POST /api/sessions/:sessionId/close', () => {
       await hold.promise;
     });
     await admitted.promise;
-    const cleanup = { auth: 'signed', authRequired: true, scheduledIdleCleanup: true } as const;
+    const close = {
+      auth: 'signed', authRequired: true, scheduledIdleCleanup, dashboardClose: !scheduledIdleCleanup,
+    } as const;
 
     try {
-      const response = await postClose(sessionId, { ...cleanup, signal: AbortSignal.timeout(3_000) });
+      const response = await postClose(sessionId, { ...close, signal: AbortSignal.timeout(3_000) });
       expect(response.status).toBe(409);
-      expect(await response.json()).toEqual({ ok: false, error: 'idle_cleanup_admission_busy' });
+      expect(await response.json()).toMatchObject({ ok: false, error });
       const next = vi.fn();
       await withBotTurnAdmission(larkAppId, next);
       expect(next).toHaveBeenCalledOnce();
@@ -113,11 +120,12 @@ describe('POST /api/sessions/:sessionId/close', () => {
       await earlier;
     }
 
-    const retried = await postClose(sessionId, cleanup);
+    expect(closeSpy).not.toHaveBeenCalled();
+    const retried = await postClose(sessionId, close);
     expect(retried.status).toBe(200);
-    expect(closeSpy).toHaveBeenCalledExactlyOnceWith(sessionId, expect.objectContaining({
-      backgroundExecutionCleanup: true,
-    }));
+    expect(closeSpy).toHaveBeenCalledExactlyOnceWith(sessionId, expect.objectContaining(
+      scheduledIdleCleanup ? { backgroundExecutionCleanup: true } : { userClosed: true },
+    ));
   });
 
   it.each(['new message', 'busy worker', 'locked', 'cleanup disabled', 'threshold raised'] as const)(

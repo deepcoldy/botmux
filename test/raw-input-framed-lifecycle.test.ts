@@ -113,6 +113,58 @@ describe('deliverRawInput — framed dirty submit fences before any further disp
     expect(writer).not.toHaveBeenCalled();
   });
 
+  it('forwards followUpDisplayText to sendToPty on the normal raw-input delivery path', async () => {
+    // The bundled follow-up rides the raw_input IPC; after the raw command's
+    // fence accepts, its own write must carry the original display text so
+    // OnlyLoops can echo [user] instead of the assembled prompt.
+    const sendToPty = vi.fn(() => true);
+    const finalizeRawCommandDelivery = vi.fn((opts: { onFollowUp?: () => void }) => {
+      opts.onFollowUp?.();
+      return true;
+    });
+    const scope: Record<string, unknown> = {
+      effectiveBackendType: 'pty',
+      backend: { id: 'pane' },
+      lastInitConfig: { cliId: 'onlyloops', adoptMode: false },
+      sendToPty,
+      finalizeRawCommandDelivery,
+      sendRawCommandLineWithRecoveryFence: vi.fn(async () => {}),
+      flushPending: vi.fn(),
+      log: vi.fn(),
+      isPromptReady: true,
+      commandLineWritesPending: 0,
+      cliRestartInProgress: false,
+      currentBotmuxTurnId: undefined,
+      pendingRawInputs: [],
+      activeTurnAuthority: { inheritOrStartControl: () => true },
+      SubmissionWriteError,
+      classifyRawDispatchFailure: () => 'notify',
+      isWorkflowWorker: () => false,
+      send: vi.fn(),
+      emitTurnTerminal: vi.fn(),
+      t: (key: string) => key,
+      cliName: () => 'onlyloops',
+      idleDetector: { reset: vi.fn() },
+      revokePromptReadiness: vi.fn(),
+      armLocalPassthroughTurn: vi.fn(),
+    };
+    const deliver = loadWorkerFunction<(msg: any) => Promise<void>>('deliverRawInput', scope);
+    await deliver({
+      type: 'raw_input',
+      content: '/goal finish migration',
+      turnId: 'om_main',
+      followUpContent: '组装后的追问',
+      followUpTurnId: 'om_follow',
+      followUpDisplayText: '用户原文追问',
+    });
+    expect(sendToPty).toHaveBeenCalledTimes(1);
+    expect(sendToPty).toHaveBeenCalledWith(
+      '组装后的追问',
+      'om_follow',
+      expect.objectContaining({ displayText: '用户原文追问' }),
+    );
+  });
+
   it('calls sendFatalWorkerErrorAndExit and stops dispatch before further scheduling', async () => {
     // sendFatalWorkerErrorAndExit ends with process.exit in production; it
     // never returns. Simulate that so code after it cannot run.

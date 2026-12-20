@@ -15,10 +15,11 @@ import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { beginDelivery, deliveryRows } from '../src/core/message-delivery.js';
 import { dropTypeAheadPromptTurn, noteTypeAheadDelivery, noteTypeAheadPromptTurn, promoteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns } from '../src/core/type-ahead-prompt-queue.js';
 import type { WorkerToDaemon } from '../src/types.js';
 import type { RuntimeEventBinding } from '../src/services/session-event-scope.js';
-import { sameWorker, sameRuntime } from '../src/services/session-contract.js';
+import { sameWorker, sameRuntime, type RuntimeIdentity } from '../src/services/session-contract.js';
 import { RestartCoordinator } from '../src/core/restart-coordinator.js';
 import { RUNTIME_RESERVATION_DEADLINE_MS, RuntimeReservationExpiredError } from '../src/services/runtime-reservation.js';
 import { prepareCodexAppDispatch, hasUnsettledCodexAppDispatch } from '../src/utils/codex-app-dispatch-ledger.js';
@@ -27,6 +28,7 @@ import { baselineJsonlCursor } from '../src/services/jsonl-cursor.js';
 import { readBridgeTurnJournal, writeBridgeTurnJournal, stageBridgeTurnNotice, acknowledgeBridgeTurnNotice } from '../src/services/bridge-turn-journal.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { doubaoLiveUser, doubaoSystemDirForSession } from '../src/services/doubao-transcript.js';
+import { doubaoExportOwnsTerminals } from '../src/services/doubao-export-recovery.js';
 import { createManagedAskControl, managedAskOriginKey } from '../src/core/managed-ask-control.js';
 import { PromptSuggestionPublisher, promptSuggestionReportTurn } from '../src/utils/prompt-suggestion-publisher.js';
 
@@ -1241,6 +1243,7 @@ describe('contract gateway and real worker boundaries', () => {
     writeBridgeTurnJournal(journal, [{ turnId, markTimeMs: stamp, jsonlPath: rolloutPath, offsetAtMark: 0, nativeUserProof: proof }]);
     const env: any = {
       workerSessionEventScope: scope, backend: { cliPid: 111 }, effectiveBackendType: 'tmux',
+      config: { session: { dataDir: s.data } }, doubaoExportOwnsTerminals,
       lastInitConfig: { cliId: 'doubao', cliSessionId: nativeSessionId }, lastSpawnEffectiveCliSessionId: nativeSessionId,
       sessionId: s.ref.sessionId, currentBotmuxTurnId: turnId, currentBotmuxDispatchAttempt: undefined,
       nativeSessionForkPending: () => false, structuredBridgeIs: (id: string) => id === 'doubao',
@@ -1380,6 +1383,29 @@ describe('contract gateway and real worker boundaries', () => {
     env.readProcessStartIdentity = vi.fn().mockReturnValueOnce('start1').mockReturnValueOnce('start2');
     expect(identity(scope.beginRuntime()).proof).toBe('opaque');
   });
+  it.each(['codex', 'codex-app', 'traex', 'claude-code', 'grok', 'doubao', 'antigravity', 'codex-rpc'])(
+    'discards %s recovery evidence if the same backend switches processes during the probe', cli => {
+      const scope = new WorkerSessionEventScope({ appId: 'a', sessionId: 's' }, { workerId: 'w', generation: 2 });
+      const rpc = cli === 'codex-rpc';
+      const backend = { cliPid: rpc ? undefined : 111 };
+      const engine = rpc ? { appServerPid: 111 } : undefined;
+      const env = {
+        backend, codexRpcEngine: engine, workerSessionEventScope: scope, effectiveBackendType: 'tmux',
+        lastInitConfig: { cliId: rpc ? 'codex' : cli }, cliAdapter: { claudeDataDir: cli === 'claude-code' ? '/tmp' : undefined },
+        bridgeDataDir: '/tmp', doubaoRestoredRuntimeIdentity: undefined,
+        readCodexLiveSessionId: () => 'thread', findCodexRolloutSetByPid: () => new Set(['thread']),
+        findTraexRolloutSetByPid: () => new Set(['thread']), findTraexRolloutByPid: () => ({ cliSessionId: 'thread' }),
+        readClaudeLiveSessionId: () => 'thread', findGrokSessionByPid: () => ({ sessionId: 'thread' }),
+        readProcessStartIdentity: () => {
+          if (engine) engine.appServerPid = 222;
+          else backend.cliPid = 222;
+          return 'still-alive';
+        },
+      };
+      const identity = loadWorkerFunction<(binding: RuntimeEventBinding) => RuntimeIdentity>('runtimeIdentityForContract', env);
+      expect(identity(scope.beginRuntime())).toMatchObject({ proof: 'opaque' });
+      expect(identity(scope.beginRuntime())).toMatchObject({ physicalId: '222:still-alive', proof: 'process_start' });
+    });
   it.each([
     { inputState: 'queued', continuation: false }, { inputState: 'submitted', continuation: false },
     { inputState: 'queued', continuation: true }, { inputState: 'submitted', continuation: true },
@@ -1827,6 +1853,30 @@ describe('contract gateway and real worker boundaries', () => {
     expect(s.store.executions(s.ref)).toHaveLength(0);
     expect(s.store.read(s.ref)?.revision).toBe(revision);
   });
+  it('routes a steer observation without starting its queued execution', async () => {
+    const s = fixture();
+    const execution = s.controller.admitInput('om_queued');
+    const scope = new WorkerSessionEventScope(s.ref, s.worker);
+    const binding = scope.beginRuntime(); scope.assign(binding.bindingId, s.runtime);
+    scope.noteAdmission({ ref: execution, phase: 'queued' });
+    s.ds.workerGeneration = s.ds.session.workerGeneration = 1;
+    s.ds.lastScreenStatus = 'working';
+    s.ds.session.cliId = 'codex-app';
+    s.ds.streamCardReplyTargetKey = 'plain:oc_test';
+    const { env, wires } = nativeSessionWorker(scope);
+    const { handle } = nativeSessionHandler(s);
+    beginDelivery(s.ds, { type: 'message', turnId: 'om_queued', content: 'example',
+      codexAppSteerable: true, codexAppDispatchId: 'dispatch-1' }, 'plain:oc_test');
+    scope.enterTurn('om_queued');
+    env.send({ type: 'steer_progress', turnId: 'om_queued', phase: 'attempt', dispatchId: 'dispatch-1', appTurnId: 'native' });
+    const event = wires.shift() as any;
+    expect(event.sessionContract.scope).toEqual({});
+    await handle(event);
+    expect(deliveryRows(s.ds)?.[0].state).toBe('steering');
+    expect(s.store.execution(s.ref, execution.executionId)?.phase).toBe('queued');
+    expect(s.store.execution(s.ref, execution.executionId)?.runtime).toBeUndefined();
+  });
+
   it('admits type-ahead queue observations through the full contract handler before execution starts', async () => {
     const s = fixture();
     const execution = s.controller.admitInput('om_queued');

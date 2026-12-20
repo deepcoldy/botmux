@@ -38,7 +38,11 @@ export function terminalAuthorization(
     && this.state.routes[task.route] === input.sessionId
     && !this.state.sessionLocks?.[input.sessionId]
     && this.taskAllowed(task);
-  const capability = task ? this.capability({ ...task.message, userId: actor.userId }, false) : 'denied';
+  // A group may talk to the bot, but this link does not prove group membership
+  // and can expose the whole terminal. Require the clicker's own access.
+  const capability = task
+    ? nativeCapability(this.state.native!, p, { ...task.message, userId: actor.userId }, Date.now(), false, 'individual')
+    : 'denied';
   const allowed = exact
     && capability !== 'denied'
     && (input.permission === 'read'
@@ -82,13 +86,15 @@ export function taskAllowed(this: WecomBridge, task: Task): boolean {
   }
 }
 
-export function allowed(this: WecomBridge, userId: string): boolean {
+export function allowed(this: WecomBridge, userId: string, chat?: WecomInboundMessage): boolean {
   // A removed or unreadable policy fails closed even during an awaited poll.
   try {
     const policy = this.policy();
     return !policy.blockedUsers?.includes(userId)
       && (policy.allowedUsers.includes(userId)
         || Object.values(this.state.tasks).some(task => task.message.userId === userId
+          // An active task elsewhere cannot authorise reminders for a closed group.
+          && (!chat || (task.message.chatType === chat.chatType && task.message.conversationId === chat.conversationId))
           && nativeTaskAllowed(this.state.native!, policy, task.message, task.streamId, Date.now())));
   } catch {
     return false;

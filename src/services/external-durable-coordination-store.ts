@@ -8,6 +8,8 @@ import type {
   BeginOutboxAttemptInput,
   BeginOutboxAttemptResult,
   ClaimInboxInput,
+  CommitControlOperationCanonicalInput,
+  CommitControlOperationCanonicalResult,
   CompleteControlOperationAttemptInput,
   CompleteOutboxAttemptInput,
   ControlOperationMutationResult,
@@ -16,9 +18,11 @@ import type {
   DeleteSessionInput,
   DeleteSessionResult,
   DurableAuxiliaryStateRecord,
+  DurableCoordinationQueueStats,
   DurableCoordinationStore,
   DurableControlOperationRecord,
   DurableInboxEvent,
+  DurableInboxStatus,
   DurableInsertResult,
   DurableJson,
   DurableOutboxRecord,
@@ -33,6 +37,8 @@ import type {
   MarkOutboxAmbiguousInput,
   OutboxMutationResult,
   OutboxReservation,
+  PruneTerminalCoordinationRecordsInput,
+  PruneTerminalCoordinationRecordsResult,
   ReconcileControlOperationInput,
   ReconcileControlOperationResult,
   RenewInboxClaimInput,
@@ -320,6 +326,31 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
       this.deleteAuxiliaryState = response.capabilities?.includes('deleteAuxiliaryState')
         ? async input => await this.call('deleteAuxiliaryState', input) as unknown as DeleteAuxiliaryStateResult
         : undefined;
+      this.commitControlOperationCanonical = response.capabilities?.includes('commitControlOperationCanonical')
+        ? async input => await this.call(
+            'commitControlOperationCanonical', input,
+          ) as unknown as CommitControlOperationCanonicalResult
+        : undefined;
+      this.readInboxStatus = response.capabilities?.includes('readInboxStatus')
+        ? async eventId => {
+            const result = await this.call('readInboxStatus', eventId);
+            if (result === null) return undefined;
+            const status = result as unknown as DurableInboxStatus;
+            if (status.eventId !== eventId) {
+              throw new Error('provider returned a mismatched inbox status');
+            }
+            return status;
+          }
+        : undefined;
+      this.readCoordinationQueueStats = response.capabilities?.includes('readCoordinationQueueStats')
+        ? async () => await this.call('readCoordinationQueueStats', null) as unknown as DurableCoordinationQueueStats
+        : undefined;
+      this.pruneTerminalCoordinationRecords = response.capabilities?.includes('pruneTerminalCoordinationRecords')
+        ? async input => await this.call(
+            'pruneTerminalCoordinationRecords',
+            input,
+          ) as unknown as PruneTerminalCoordinationRecordsResult
+        : undefined;
       this.connected = true;
       this.initialConnectDone = true;
     } catch (error) {
@@ -525,6 +556,10 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
 
   readStoreTime?: () => Promise<number>;
 
+  commitControlOperationCanonical?: (
+    input: CommitControlOperationCanonicalInput,
+  ) => Promise<CommitControlOperationCanonicalResult>;
+
   readSessionLease?: (sessionKey: string) => Promise<SessionLease | undefined>;
 
   async acquireSessionLease(input: AcquireSessionLeaseInput): Promise<SessionLeaseAcquisition> {
@@ -615,6 +650,14 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
     const result = await this.call('readInboxOrderingKey', eventId);
     return result === null ? undefined : result as unknown as { orderingKey: string | null };
   }
+
+  readInboxStatus?: (eventId: string) => Promise<DurableInboxStatus | undefined>;
+
+  readCoordinationQueueStats?: () => Promise<DurableCoordinationQueueStats>;
+
+  pruneTerminalCoordinationRecords?: (
+    input: PruneTerminalCoordinationRecordsInput,
+  ) => Promise<PruneTerminalCoordinationRecordsResult>;
 
   async enqueueOutbox(input: EnqueueOutboxInput): Promise<DurableInsertResult | { kind: 'stale_lease' }> {
     return await this.call('enqueueOutbox', input) as unknown as DurableInsertResult | { kind: 'stale_lease' };

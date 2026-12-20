@@ -54,6 +54,7 @@ export type LaunchModelBotConfig = {
 };
 
 export type SessionLaunchModelChoice = {
+  codexAppResumePin?: 'model' | 'model-effort';
   model?: string;
   traexAutoModel?: TraexAutoModelConfig;
   /** A durable pool state that forbids launching any out-of-pool default. */
@@ -108,6 +109,22 @@ export function resolveSessionLaunchModelChoice(
     logicalModel = ds.session.codexModelSelection.override;
   } else if (ds.session.modelPin && modelPinMatchesCli(ds.session, botCfg) && !isPinSuspendedForAdopt(ds)) {
     logicalModel = ds.session.modelPin.model;
+    // Carry provenance, not just the resolved name: a default must never
+    // override the native model of an existing Codex App thread.
+    if (cliId === 'codex-app') {
+      // Claim model-effort only when the pinned level is actually keepable on
+      // the resolved model; resolveSessionLaunchEffort would otherwise drop it
+      // (historical/upgrade pin), and the marker must not promise an effort
+      // the runner will not send. The incompatible case stays model-only so
+      // resume preserves the thread's native level; the pin view still shows
+      // the downgrade note.
+      const pinnedEffort = ds.session.modelPin.effort;
+      const effortApplicable = !!pinnedEffort
+        && cliModelMayKeepReasoningEffort(cliId, logicalModel, pinnedEffort);
+      return {
+        model: logicalModel, codexAppResumePin: effortApplicable ? 'model-effort' : 'model',
+      };
+    }
   } else if (ds.session.cliLaunchSnapshot?.entryAgent) {
     logicalModel = ds.session.cliLaunchSnapshot.model ?? undefined;
   } else {
@@ -221,6 +238,15 @@ export function resolveSessionLaunchEffort(
 ): CodexReasoningEffort | undefined {
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
   if (resolveQoderEffortIntent(ds, botCfg, model)) return undefined;
+  // Uniform constraint keyed on the FINAL effective launch model (the same
+  // `model` the argv builders receive), not on where the level came from.
+  // Antigravity `-thinking` ids encode the tier in the model id and agy hard
+  // rejects a standalone --effort for them; the capability table reports no
+  // levels for exactly those ids. This single gate covers every source — pin
+  // effort, residual row/snapshot effort, a mismatched or adopt-suspended pin
+  // returning `prior`, and a frozen dispatchLaunchSpec — without touching the
+  // priority boundaries below for effort-capable models.
+  if (cliId === 'antigravity' && model && reasoningEffortsForCliModel(cliId, model).length === 0) return undefined;
   // A saved Claude / Qoder preference survives an incompatible launch model.
   // Cold resume and in-worker restart omit it until the model supports it.
   const compatible = (cliId === 'claude-code' || cliId === 'qodercli') && fallback && !cliModelMayKeepReasoningEffort(cliId, model, fallback)
@@ -240,6 +266,8 @@ export function resolveSessionLaunchEffort(
     // pin must derive the level from the id instead of inheriting the previous
     // session model's. Levels without a supported --effort value (xhigh/max in
     // the verified table) resolve to undefined so --model selects the tier.
+    // `-thinking` ids never reach this regex: the final-model gate above drops
+    // their effort before the pin branch runs.
     const variant = /-(low|medium|high|xhigh|max)$/.exec(pin.model.trim().toLowerCase())?.[1];
     if (!variant) return prior;
     return reasoningEffortsForCliModel(cliId, model).find(level => level === variant);

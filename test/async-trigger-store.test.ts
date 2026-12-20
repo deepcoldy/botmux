@@ -9,9 +9,11 @@
  * Run:  pnpm vitest run test/async-trigger-store.test.ts
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { NATIVE_GATEWAY_MERGED_TURNS_ENV } from '../src/core/runtime-mode.js';
 
 let tempDir: string;
 
@@ -31,6 +33,9 @@ import {
   recordPending,
   recordCompleted,
   recordCompletedStrict,
+  bindGatewayAbsorptionsStrict,
+  lookupGatewayAbsorption,
+  repairPendingCompletion,
   recordFailedStrict,
   recordTerminalFailureStrict,
   supersedePendingTriggerByCompletedSuccessorStrict,
@@ -76,6 +81,260 @@ describe('recordPending + lookup', () => {
   it('returns undefined for an unknown triggerId on a known session', () => {
     recordPending('sess1', 'trg_a', 1000, 'cli_test');
     expect(lookup('sess1', 'trg_missing')).toBeUndefined();
+  });
+
+  it('never downgrades completed, failed, or interrupted triggers back to pending', () => {
+    recordPending('sess_term', 'trg_completed', 1000, 'cli_test');
+    recordCompletedStrict('sess_term', 'trg_completed', 'final answer', 2000, 'cli_test');
+    recordPending('sess_term', 'trg_failed_unknown', 1100, 'cli_test');
+    recordFailedStrict('sess_term', 'trg_failed_unknown', 2100, 'cli_test', 'dispatch_unknown');
+    recordPending('sess_term', 'trg_failed_worker', 1200, 'cli_test');
+    recordTerminalFailureStrict('sess_term', 'trg_failed_worker', 2200, 'cli_test', 'provider_500');
+    recordPending('sess_term', 'trg_interrupted', 1300, 'cli_test');
+    recordInterruptedStrict('sess_term', 'trg_interrupted', 2300, 'cli_test');
+    recordPending('sess_term', 'trg_latest', 1400, 'cli_test');
+
+    for (const id of ['trg_completed', 'trg_failed_unknown', 'trg_failed_worker', 'trg_interrupted']) {
+      const before = lookupStrict('sess_term', id)?.result;
+      recordPending('sess_term', id, 9999, 'cli_test');
+      expect(lookupStrict('sess_term', id)?.result).toEqual(before);
+    }
+    // Re-entrant recordPending on settled triggers must not move latestTriggerId backwards.
+    expect(lookupStrict('sess_term')?.triggerId).toBe('trg_latest');
+  });
+
+  it('preserves steerParkedBy, existing pending createdAt, and latestTriggerId on re-entry', () => {
+    recordPending('sess_reentry', 'trg_parked', 1000, 'cli_test');
+    recordPending('sess_reentry', 'trg_plain', 1500, 'cli_test');
+    recordSteerParked('sess_reentry', 'trg_parked', 'trg_plain', 1600, 'cli_test');
+
+    recordPending('sess_reentry', 'trg_parked', 9000, 'cli_test');
+    recordPending('sess_reentry', 'trg_plain', 9500, 'cli_test');
+
+    expect(lookupStrict('sess_reentry', 'trg_parked')?.result).toEqual({
+      status: 'pending',
+      createdAt: 1000,
+      steerParkedBy: 'trg_plain',
+    });
+    expect(lookupStrict('sess_reentry', 'trg_plain')?.result).toEqual({
+      status: 'pending',
+      createdAt: 1500,
+    });
+    expect(lookupStrict('sess_reentry')?.triggerId).toBe('trg_plain');
+  });
+
+  it('preserves absorbedTurnIds on a pending host and absorbedIntoTurnId on an absorbed member', () => {
+    vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+    vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, '1');
+    try {
+      recordPending('sess_abs', 'trg_member', 1000, 'cli_test');
+      recordPending('sess_abs', 'trg_host', 1100, 'cli_test');
+      bindGatewayAbsorptionsStrict('sess_abs', 'cli_test', 'trg_host', ['trg_member']);
+
+      // Re-entrant recordPending on a pending host must keep its bound absorption membership.
+      recordPending('sess_abs', 'trg_host', 8000, 'cli_test');
+      expect(lookupStrict('sess_abs', 'trg_host')?.result).toEqual({
+        status: 'pending',
+        createdAt: 1100,
+        absorbedTurnIds: ['trg_member'],
+      });
+
+      recordCompletedStrict('sess_abs', 'trg_host', 'merged host answer', 2000, 'cli_test');
+      const settledHost = lookupStrict('sess_abs', 'trg_host')?.result;
+      const settledMember = lookupStrict('sess_abs', 'trg_member')?.result;
+      expect(settledMember?.absorbedIntoTurnId).toBe('trg_host');
+
+      recordPending('sess_abs', 'trg_host', 9000, 'cli_test');
+      recordPending('sess_abs', 'trg_member', 9100, 'cli_test');
+      expect(lookupStrict('sess_abs', 'trg_host')?.result).toEqual(settledHost);
+      expect(lookupStrict('sess_abs', 'trg_member')?.result).toEqual(settledMember);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('refuses cross-owner writes and leaves corrupt files untouched (best-effort fail-closed)', () => {
+    recordPending('sess_owner', 'trg_a', 1000, 'cli_botA');
+    recordPending('sess_owner', 'trg_b', 2000, 'cli_botB');
+    recordPending('sess_owner', 'trg_c', 3000, '');
+    expect(lookupStrict('sess_owner', 'trg_a')?.ownerLarkAppId).toBe('cli_botA');
+    expect(lookupStrict('sess_owner', 'trg_b')).toBeUndefined();
+    expect(lookupStrict('sess_owner', 'trg_c')).toBeUndefined();
+
+    const dir = join(tempDir, 'async-triggers');
+    mkdirSync(dir, { recursive: true });
+    const corruptPath = join(dir, 'sess_corrupt.json');
+    writeFileSync(corruptPath, '{{corrupt', 'utf-8');
+    expect(() => recordPending('sess_corrupt', 'trg_x', 1000, 'cli_botA')).not.toThrow();
+    expect(readFileSync(corruptPath, 'utf-8')).toBe('{{corrupt');
+  });
+
+  it('serializes under the per-session file lock against a concurrent cross-process writer', async () => {
+    recordPending('sess_lock', 'trg_done', 1000, 'cli_test');
+    const filePath = join(tempDir, 'async-triggers', 'sess_lock.json');
+    const lockPath = `${filePath}.lock`;
+    const childScript = [
+      'const fs = require("node:fs");',
+      'const [filePath, lockPath] = process.argv.slice(1);',
+      'const fd = fs.openSync(lockPath, "wx");',
+      'fs.writeSync(fd, String(process.pid));',
+      'fs.closeSync(fd);',
+      'const data = JSON.parse(fs.readFileSync(filePath, "utf8"));',
+      'process.stdout.write("LOCKED\\n");',
+      'setTimeout(() => {',
+      '  data.results.trg_done = { status: "completed", createdAt: 1000, completedAt: 5000, content: "settled under lock" };',
+      '  fs.writeFileSync(filePath, JSON.stringify(data, null, 2));',
+      '  fs.unlinkSync(lockPath);',
+      '}, 150);',
+    ].join('\n');
+
+    const child = spawn(process.execPath, ['-e', childScript, filePath, lockPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const childExited = new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', code => resolve(code));
+    });
+    await new Promise<void>((resolve, reject) => {
+      let out = '';
+      child.once('error', reject);
+      child.stdout.on('data', (chunk: Buffer) => {
+        out += chunk.toString('utf8');
+        if (out.includes('LOCKED\n')) resolve();
+      });
+    });
+
+    recordPending('sess_lock', 'trg_done', 9999, 'cli_test');
+    recordPending('sess_lock', 'trg_sibling', 2000, 'cli_test');
+    expect(await childExited).toBe(0);
+
+    expect(lookupStrict('sess_lock', 'trg_done')?.result).toEqual({
+      status: 'completed',
+      createdAt: 1000,
+      completedAt: 5000,
+      content: 'settled under lock',
+    });
+    expect(lookupStrict('sess_lock', 'trg_sibling')?.result).toEqual({
+      status: 'pending',
+      createdAt: 2000,
+    });
+  });
+});
+
+describe('managed gateway shared native completions', () => {
+  beforeEach(() => {
+    vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+    vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, '1');
+  });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('leaves requests independent without opt-in, including an earlier incomplete group on disk', () => {
+    for (const id of ['trg_member', 'trg_host', 'trg_other']) recordPending('s', id, 1, 'app');
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_member']);
+    expect(lookupStrict('s', 'trg_host')?.result.absorbedTurnIds).toEqual(['trg_member']);
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, undefined);
+    repairPendingCompletion('s', 'trg_host', 'app', 1, 'host answer');
+    const host = lookupStrict('s', 'trg_host')?.result;
+    expect(host?.content).toBe('host answer');
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_other']);
+    expect(lookupStrict('s', 'trg_host')?.result).toEqual(host);
+    for (const id of ['trg_member', 'trg_other']) {
+      expect(lookupStrict('s', id)?.result).toEqual({ status: 'pending', createdAt: 1 });
+    }
+  });
+
+  it('validates extension fields only when the core opted in', () => {
+    recordCompletedStrict('s', 'trg_host', 'answer', 2, 'app');
+    const path = join(tempDir, 'async-triggers', 's.json');
+    const snapshot = JSON.parse(readFileSync(path, 'utf8'));
+    snapshot.results.trg_host.absorbedTurnIds = 'invalid';
+    writeFileSync(path, JSON.stringify(snapshot));
+    expect(() => lookupStrict('s', 'trg_host')).toThrow();
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, undefined);
+    expect(lookupStrict('s', 'trg_host')?.result.content).toBe('answer');
+  });
+
+  it('does not follow old links or reject independent output on a core without opt-in', () => {
+    recordPending('s', 'trg_member', 1, 'app');
+    recordCompletedStrict('s', 'trg_host', 'host answer', 2, 'app');
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_member']);
+    expect(lookupGatewayAbsorption('s', 'app', 'trg_member')?.output.content).toBe('host answer');
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, '0');
+    expect(lookupGatewayAbsorption('s', 'app', 'trg_member')).toBeUndefined();
+    expect(recordCompletedStrict('s', 'trg_member', 'own answer', 3, 'app')).toBe('completed');
+    expect(lookupStrict('s', 'trg_member')?.result.content).toBe('own answer');
+  });
+
+  it('recovers a deferred host after restart, preserving cancellation, unrelated triggers and an independent answer', () => {
+    const ids = ['trg_member', 'trg_cancel', 'trg_own', 'trg_unrelated', 'trg_host', 'trg_next'];
+    ids.forEach((id, i) => recordPending('s', id, i, 'app'));
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', [...ids.slice(0, 3), 'trg_missing']);
+    expect(lookupStrict('s', 'trg_member')?.result.status).toBe('pending');
+    recordInterruptedStrict('s', 'trg_cancel', 10, 'app');
+    recordCompletedStrict('s', 'trg_own', 'independent', 11, 'app');
+    repairPendingCompletion('s', 'trg_host', 'app', 4, 'one answer');
+    // An outdated terminal or an independent retry cannot widen a committed group.
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_unrelated']);
+    recordCompletedStrict('s', 'trg_member', 'late', 12, 'app');
+    recordCompletedStrict('s', 'trg_host', 'late', 13, 'app');
+    expect(lookupGatewayAbsorption('s', 'app', 'trg_member')).toEqual({
+      absorbedIntoTurnId: 'trg_host', output: { content: 'one answer' },
+    });
+    expect(lookupStrict('s', 'trg_cancel')?.result.status).toBe('interrupted');
+    expect(lookupStrict('s', 'trg_own')?.result.content).toBe('independent');
+    expect(lookupStrict('s', 'trg_missing')).toBeUndefined();
+    expect(lookupStrict('s', 'trg_unrelated')?.result.status).toBe('pending');
+    expect(lookupStrict('s')?.result.status).toBe('pending');
+    for (const id of ids.slice(1)) expect(lookupGatewayAbsorption('s', 'app', id)).toBeUndefined();
+  });
+
+  it.each(['interrupted', 'failed'] as const)('closes pending members when a bound host is %s before final output', status => {
+    recordPending('s', 'trg_member', 5000, 'app');
+    recordPending('s', 'trg_host', 4000, 'app'); // the wall clock moved backwards
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_member', 'trg_in_memory'],
+      new Map([['trg_in_memory', { status: 'pending', createdAt: 4500 }]]));
+    if (status === 'interrupted') recordInterruptedStrict('s', 'trg_host', 6000, 'app');
+    else recordTerminalFailureStrict('s', 'trg_host', 6000, 'app', 'execution_failed');
+    recordCompletedStrict('s', 'trg_host', 'late', 7000, 'app');
+    for (const id of ['trg_member', 'trg_in_memory']) {
+      expect(lookupStrict('s', id)?.result.status).toBe(status);
+      expect(lookupGatewayAbsorption('s', 'app', id)).toBeUndefined();
+    }
+  });
+
+  it('refuses cross-owner settlement or reads and a forged one-way link to another answer', () => {
+    recordPending('s', 'trg_member', 1, 'app');
+    recordCompletedStrict('s', 'trg_host', 'authentic', 2, 'app');
+    recordCompletedStrict('s', 'trg_foreign', 'private', 2, 'app');
+    bindGatewayAbsorptionsStrict('s', 'other', 'trg_host', ['trg_member']);
+    expect(lookupStrict('s', 'trg_member')?.result.status).toBe('pending');
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_member']);
+    expect(lookupGatewayAbsorption('s', 'other', 'trg_member')).toBeUndefined();
+    expect(lookupGatewayAbsorption('s', 'app', 'trg_member')?.output.content).toBe('authentic');
+    const filePath = join(tempDir, 'async-triggers', 's.json');
+    const file = JSON.parse(readFileSync(filePath, 'utf8'));
+    file.results.trg_member.absorbedIntoTurnId = 'trg_foreign';
+    writeFileSync(filePath, JSON.stringify(file));
+    expect(lookupGatewayAbsorption('s', 'app', 'trg_member')).toBeUndefined();
+  });
+
+  // 变异复验：把 canRecoverCompletion 放宽成任意 failed 会把明确失败的成员
+  // 改写成宿主的合并成功；只有 dispatch_unknown（结果未知）允许被宿主答复覆盖。
+  it('keeps a definitively failed member terminal when its host later completes', () => {
+    recordPending('s', 'trg_host', 1, 'app');
+    recordPending('s', 'trg_member', 2, 'app');
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_member']);
+    recordTerminalFailureStrict('s', 'trg_member', 5, 'app', 'worker_failed');
+    const failedReason = lookupStrict('s', 'trg_member')?.result.reason;
+    expect(failedReason).toBeTruthy();
+    expect(failedReason).not.toBe('dispatch_unknown');
+    recordCompletedStrict('s', 'trg_host', 'the answer', 9, 'app');
+    const member = lookupStrict('s', 'trg_member')?.result;
+    expect(member?.status).toBe('failed');
+    expect(member?.reason).toBe(failedReason);
+    expect(member?.absorbedIntoTurnId).toBeUndefined();
   });
 });
 

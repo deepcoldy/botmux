@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { projectProtectedValidationStatus } from '../src/core/plugins/mcp/result-egress-policy.js';
+import { projectLegacyDataMcpValidationStatus as projectProtectedValidationStatus } from '../src/core/plugins/mcp/compat/data-mcp-validation.js';
 
 // Every SQL, literal and identifier in these fixtures is independently synthetic.
 const vectors = JSON.parse(readFileSync(new URL('./fixtures/protected-validation-adversarial.json', import.meta.url), 'utf8')) as Array<{
@@ -76,5 +76,45 @@ describe('protected validation failure format', () => {
     const changed = { ...failure, issue_codes: ['sql_error', 'permission_denied', 'sql_error'] };
     expect(parse(changed).issue_codes).toEqual(['permission_denied', 'sql_error']);
     expect(parse({ ...changed, masked_message: encoded[0].value }).masked_message).toBe(parse(changed).masked_message);
+  });
+});
+
+describe('protected validation analysis-time identifiers', () => {
+  // Synthetic SQL only. Identifiers are returned solely when the engine rejected
+  // the text before reading rows and the model itself wrote the name.
+  const sql = "SELECT synth_col, synthFn(x) FROM synth_db.synth_tbl WHERE note = 'synth_secret_literal' -- synth_comment_word\n /* synth_block_word */ AND `synth_quoted` = 1";
+  const project = (body: unknown, submitted: string | null = sql) =>
+    JSON.parse(projectProtectedValidationStatus(envelope(body), submitted ?? undefined).content[0]!.text);
+  const unknown = { ...failure, ck_error_name: 'UNKNOWN_IDENTIFIER', ck_error_code: 47 };
+
+  it('returns names the submitted SQL contains, for analysis-time errors', () => {
+    expect(project({ ...unknown, sql_identifiers: ['synth_col'] }).sql_identifiers).toEqual(['synth_col']);
+    expect(project({ ...unknown, sql_identifiers: ['synth_db.synth_tbl'] }).sql_identifiers).toEqual(['synth_db.synth_tbl']);
+    expect(project({ ...unknown, sql_identifiers: ['synth_quoted'] }).sql_identifiers).toEqual(['synth_quoted']);
+    expect(project({ ...unknown, ck_error_name: 'UNKNOWN_FUNCTION', sql_identifiers: ['synthFn'] }).sql_identifiers).toEqual(['synthFn']);
+  });
+
+  it.each(['synth_secret_literal', 'synth_comment_word', 'synth_block_word', 'synth_absent', 'synth_co', 'synth_db.synth_absent'])(
+    'drops %s because the model did not write it as a name', name => {
+      expect(project({ ...unknown, sql_identifiers: [name] })).not.toHaveProperty('sql_identifiers');
+    });
+
+  it.each(['CANNOT_PARSE_TEXT', 'FUNCTION_THROW_IF_VALUE_IS_NON_ZERO', 'NO_COMMON_TYPE', 'SYNTHETIC_FUTURE_ENGINE_ERROR'])(
+    'never names identifiers for %s, which may depend on rows', name => {
+      expect(project({ ...unknown, ck_error_name: name, sql_identifiers: ['synth_col'] })).not.toHaveProperty('sql_identifiers');
+    });
+
+  it('drops identifiers without a host-known submitted SQL, invalid shapes, and keeps at most three', () => {
+    expect(project({ ...unknown, sql_identifiers: ['synth_col'] }, null)).not.toHaveProperty('sql_identifiers');
+    expect(project({ ...unknown, sql_identifiers: 'synth_col' })).not.toHaveProperty('sql_identifiers');
+    expect(project({ ...unknown, sql_identifiers: ['synth col', 'a.b.c', 7] })).not.toHaveProperty('sql_identifiers');
+    expect(project({ ...unknown, sql_identifiers: ['a1.a2.a3'] }, 'SELECT a1, a2, a3 FROM t')).not.toHaveProperty('sql_identifiers');
+    const many = 'SELECT a1, a2, a3, a4 FROM t';
+    expect(project({ ...unknown, sql_identifiers: ['a1', 'a2', 'a3', 'a4'] }, many).sql_identifiers).toEqual(['a1', 'a2', 'a3']);
+  });
+
+  it('never lets identifiers change host-owned message text', () => {
+    const projected = project({ ...unknown, sql_identifiers: ['synth_col'], masked_message: 'synth_col synth_secret_literal' });
+    expect(projected.masked_message).toBe(summary());
   });
 });

@@ -78,6 +78,7 @@ describe('Dashboard session list route', () => {
       // Oldest closed row of all: far below the first page of 50.
       'cli-list-renamed': [{
         sessionId: 'closed-renamed', status: 'closed', title: 'Routine archive', botName: 'Old name',
+        previewCliTitle: 'Billing reconciliation',
         lastMessageAt: base, closedAt: base,
       }],
     };
@@ -154,8 +155,19 @@ describe('Dashboard session list route', () => {
     expect(withTaskStatus.body.sessions.find((row: Row) => row.sessionId === 'live-1')?.taskStatus)
       .toMatchObject({ kind: 'working' });
 
+    // A new client learns the saved mode from the board without reading
+    // management settings. Older list clients keep the original wire shape.
+    expect(legacy.body).not.toHaveProperty('sessionTitleMode');
+    const saved = await loopbackFetch(`${origin}/api/settings`, {
+      method: 'PUT', headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionTitleMode: 'summary' }), signal: AbortSignal.timeout(5_000),
+    });
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ ok: true, settings: { sessionTitleMode: 'summary' } });
     const board = await list('?view=board');
     expect(board.status).toBe(200);
+    expect(board.body.sessionTitleMode).toBe('summary');
+    expect((await list('?view=closed&q=billing')).body.sessions).toMatchObject([{ sessionId: 'closed-renamed' }]);
     const boardIds = (board.body.sessions as Row[]).map(row => row.sessionId);
     expect(boardIds).toContain('live-1');
     expect(boardIds.filter(id => id !== 'live-1')).toHaveLength(50);

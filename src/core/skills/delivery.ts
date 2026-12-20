@@ -17,6 +17,9 @@ export interface PreparedSkillDelivery {
   readonlyRoots: string[];
   diagnostics: string[];
   skippedSkills?: UnavailableSkillEntry[];
+  /** Claude native delivery revokes historical prompt catalogs through the
+   *  resumed process's system prompt, including when no Skills remain. */
+  nativeKind?: 'claude-plugin';
   fatal?: boolean;
 }
 
@@ -41,7 +44,15 @@ export function prepareSkillDelivery(
   requested: 'auto' | 'prompt' | 'native',
 ): PreparedSkillDelivery {
   if (!manifest || manifest.prioritySkills.length === 0) {
-    return { prompt: false, readonlyRoots: [], diagnostics: [] };
+    return {
+      // Empty prompt catalogs still need to revoke an older in-conversation
+      // catalog on resume. Native Claude instead gets a system-level revocation
+      // on every resumed process, covering pre-ledger and upgraded sessions.
+      prompt: adapter.skillDelivery?.nativeKind !== 'claude-plugin' || requested === 'prompt',
+      ...(adapter.skillDelivery?.nativeKind === 'claude-plugin' && requested !== 'prompt'
+        ? { nativeKind: 'claude-plugin' as const } : {}),
+      readonlyRoots: [], diagnostics: [],
+    };
   }
   const snapshotRoots = skillSnapshotRoots(manifest);
   if (requested === 'prompt') return { prompt: true, readonlyRoots: snapshotRoots, diagnostics: [] };
@@ -52,7 +63,10 @@ export function prepareSkillDelivery(
       try { rmSync(prepared.pluginDir, { recursive: true, force: true }); } catch { /* best effort */ }
     }
     return {
-      prompt: hasDelivered,
+      // Claude reads the per-session plugin natively on every fresh/resumed
+      // spawn. Do not also spend a user-visible PTY turn on the same catalog.
+      prompt: false,
+      nativeKind: 'claude-plugin',
       ...(hasDelivered ? { pluginDir: prepared.pluginDir } : {}),
       readonlyRoots: hasDelivered ? [prepared.pluginDir, ...snapshotRoots] : snapshotRoots,
       diagnostics: prepared.diagnostics,

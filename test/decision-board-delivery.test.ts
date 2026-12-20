@@ -33,6 +33,9 @@ vi.mock('../src/core/worker-pool.js', () => ({
   forkWorker: wp.forkWorker,
   sendWorkerInput: wp.sendWorkerInput,
   getCurrentCliVersion: vi.fn(() => '1.0.0-test'),
+  // rememberLastCliInput consults this predicate; this fixture bot is
+  // claude-code, so the real predicate is false.
+  codexAppCleanInputAcceptedForSession: vi.fn(() => false),
   withActiveSessionKeyLock: vi.fn(async (_map: Map<string, any>, _key: string, action: () => any) => action()),
   setActiveSessionIfActive: vi.fn((map: Map<string, any>, key: string, ds: any) => {
     const current = map.get(key);

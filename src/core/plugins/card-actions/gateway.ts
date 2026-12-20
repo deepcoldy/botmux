@@ -2,7 +2,15 @@ import { Buffer } from 'node:buffer';
 import type { CardActionData } from '../../../im/lark/card-handler.js';
 import { loopbackFetch, type LoopbackFetchInit } from '../../loopback-fetch.js';
 import { logger } from '../../../utils/logger.js';
-import { isBotmuxCardAction } from '../../card-action-namespace.js';
+import {
+  isBotmuxCardAction,
+  isPluginMicroFeedbackAction,
+  parsePluginMicroFeedbackVerdict,
+} from '../../card-action-namespace.js';
+import {
+  withPluginMicroFeedbackPolicy,
+  type InteractiveCardCallbackPolicy,
+} from '../../card-callback-policy.js';
 import { readPluginRegistry } from '../../../services/plugin-registry-store.js';
 import { readPluginServiceState } from '../service-manager.js';
 import type {
@@ -17,6 +25,7 @@ import type { CardActionProvenance, CardActionProvenanceSource } from '../card-a
 import {
   buildPluginCardActionRequest,
   parsePluginCardActionResponse,
+  parsePluginMicroFeedbackPayload,
   pluginCardActionLegacyName,
   pluginCardActionMessageId,
   pluginCardActionName,
@@ -25,6 +34,7 @@ import {
   PLUGIN_CARD_ACTION_SCHEMA_VERSION,
   PLUGIN_CARD_ACTION_TIMEOUT_MS,
   type PluginCardActionAck,
+  type PluginMicroFeedbackPayload,
 } from './protocol.js';
 
 export interface PluginCardActionGatewayLogger {
@@ -109,6 +119,7 @@ const contributionFor = (record: PluginCardActionRoutingRecord): PluginCardActio
     contribution.actionPrefixes !== undefined
     && (!Array.isArray(contribution.actionPrefixes) || contribution.actionPrefixes.some(value => typeof value !== 'string'))
   ) return undefined;
+  if (contribution.microFeedback !== undefined && contribution.microFeedback !== true) return undefined;
   return contribution;
 };
 
@@ -122,6 +133,9 @@ export const resolvePluginCardActionRoute = (
   records: readonly PluginCardActionRoutingRecord[],
   actionName: string,
 ): PluginCardActionRouteResolution => {
+  // Micro-feedback actions are routed exclusively by card provenance, never via
+  // global selector matching (defense-in-depth against tampered/legacy registries).
+  if (isPluginMicroFeedbackAction(actionName)) return { kind: 'unmatched' };
   const candidates = records
     .map(record => ({ record, contribution: contributionFor(record) }))
     .filter((entry): entry is { record: PluginCardActionRoutingRecord; contribution: PluginCardActionsContribution } => (
@@ -161,6 +175,28 @@ export const resolvePluginCardActionRoute = (
     record: selected[0].record,
     contribution: selected[0].contribution,
   };
+};
+
+/**
+ * Build the send-time / response-card callback policy for one enabled plugin.
+ * Shared across `botmux send --plugin-card-action`, plugin slash-command reply
+ * cards, and card-action replacement cards so selector and micro-feedback rules
+ * stay identical everywhere.
+ */
+export const createPluginCardCallbackPolicy = (
+  enabledRecords: readonly PluginCardActionRoutingRecord[],
+  pluginId: string,
+): InteractiveCardCallbackPolicy => {
+  const ownerRecord = enabledRecords.find(record => record.id === pluginId);
+  const ownerContribution = ownerRecord ? contributionFor(ownerRecord) : undefined;
+  const allowsMicroFeedback = ownerContribution?.microFeedback === true;
+  return withPluginMicroFeedbackPolicy({
+    allowsAction(candidate: string): boolean {
+      if (isBotmuxCardAction(candidate)) return false;
+      const route = resolvePluginCardActionRoute(enabledRecords, candidate);
+      return route.kind === 'matched' && route.record.id === pluginId;
+    },
+  }, allowsMicroFeedback);
 };
 
 export const readResponseBodyLimited = async (response: Response, maxBytes: number): Promise<string> => {
@@ -263,11 +299,14 @@ const forwardPluginCardAction = async (
   data: CardActionData,
   larkAppId: string,
   actionName: string,
+  microFeedback?: PluginMicroFeedbackPayload,
 ): Promise<PluginCardActionAck | undefined> => {
   const port = assertServicePort(options.readServiceState(record.id), record.id);
   const token = options.readToken(record.id);
   const privileges = await resolveCardActionPrivileges(options, larkAppId, data);
-  const payload = JSON.stringify(buildPluginCardActionRequest(data, larkAppId, actionName, privileges));
+  const payload = JSON.stringify(
+    buildPluginCardActionRequest(data, larkAppId, actionName, privileges, microFeedback),
+  );
   const bodyBytes = Buffer.byteLength(payload);
   if (bodyBytes > options.requestMaxBytes) throw new Error('plugin_card_action_request_too_large');
 
@@ -303,13 +342,7 @@ const forwardPluginCardAction = async (
       throw new Error('invalid_plugin_card_action_response_json');
     }
     return parsePluginCardActionResponse(parsed, {
-      callbackPolicy: {
-        allowsAction(candidate) {
-          if (isBotmuxCardAction(candidate)) return false;
-          const callbackRoute = resolvePluginCardActionRoute(enabledRecords, candidate);
-          return callbackRoute.kind === 'matched' && callbackRoute.record.id === record.id;
-        },
-      },
+      callbackPolicy: createPluginCardCallbackPolicy(enabledRecords, record.id),
     });
   } finally {
     clearTimeout(timeout);
@@ -440,11 +473,12 @@ const forwardRoutedCardAction = async (
   data: CardActionData,
   larkAppId: string,
   actionName: string,
+  microFeedback?: PluginMicroFeedbackPayload,
 ): Promise<PluginCardActionAck | undefined> => {
   const startedAt = options.now();
   try {
     const result = await forwardPluginCardAction(
-      options, record, contribution, records, data, larkAppId, actionName,
+      options, record, contribution, records, data, larkAppId, actionName, microFeedback,
     );
     options.log.info(
       `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(actionName)} `
@@ -460,6 +494,117 @@ const forwardRoutedCardAction = async (
     );
     return undefined;
   }
+};
+
+/**
+ * Provenance-bound, fail-closed dispatch for host-reserved
+ * `botmux.micro_feedback.*` actions. Multiple plugins may enable
+ * `microFeedback: true` on the same Bot without selector conflicts because
+ * every click routes strictly to the card message's recorded sender plugin.
+ * Never falls back to Botmux's built-in handler and never rebinds across plugins.
+ */
+const dispatchMicroFeedbackCardAction = async (
+  options: ResolvedPluginCardActionGatewayOptions,
+  data: CardActionData,
+  larkAppId: string,
+  explicitAction: string,
+): Promise<PluginCardActionAck | undefined> => {
+  const verdict = parsePluginMicroFeedbackVerdict(explicitAction);
+  if (!verdict) {
+    options.log.warn(
+      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(explicitAction)} `
+      + `status=isolated error=invalid_plugin_micro_feedback_verdict`,
+    );
+    return undefined;
+  }
+
+  const messageId = pluginCardActionMessageId(data);
+  if (!messageId || !options.readProvenance) {
+    options.log.warn(
+      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(explicitAction)} `
+      + `status=isolated error=plugin_micro_feedback_provenance_missing`,
+    );
+    return undefined;
+  }
+
+  let provenance: CardActionProvenance | undefined;
+  try {
+    provenance = options.readProvenance(messageId);
+  } catch (error) {
+    options.log.warn(
+      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(explicitAction)} `
+      + `status=isolated error=${safeErrorCode(error)}`,
+    );
+    return undefined;
+  }
+  if (!provenance || provenance.larkAppId !== larkAppId) {
+    options.log.warn(
+      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(explicitAction)} `
+      + `status=isolated error=${provenance ? 'plugin_micro_feedback_provenance_app_mismatch' : 'plugin_micro_feedback_provenance_missing'}`,
+    );
+    return undefined;
+  }
+
+  let records: PluginCardActionRoutingRecord[];
+  try {
+    records = loadEnabledRoutingRecords(options, larkAppId);
+  } catch (error) {
+    options.log.error(
+      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(explicitAction)} `
+      + `status=route-error error=${safeErrorCode(error)}`,
+    );
+    return undefined;
+  }
+
+  const senderRecord = records.find(record => record.id === provenance.pluginId);
+  const contribution = senderRecord ? contributionFor(senderRecord) : undefined;
+  if (!senderRecord || !contribution || contribution.microFeedback !== true) {
+    options.log.warn(
+      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(explicitAction)} `
+      + `plugin=${safeLogField(provenance.pluginId)} status=isolated `
+      + `error=${!senderRecord ? 'plugin_micro_feedback_plugin_disabled' : 'plugin_micro_feedback_not_declared'}`,
+    );
+    return undefined;
+  }
+
+  const parsed = parsePluginMicroFeedbackPayload(data, larkAppId, explicitAction);
+  if (!parsed.ok) {
+    options.log.warn(
+      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(explicitAction)} `
+      + `plugin=${safeLogField(senderRecord.id)} status=isolated error=${parsed.error}`,
+    );
+    return undefined;
+  }
+
+  const feedbackAck = await forwardRoutedCardAction(
+    options,
+    senderRecord,
+    contribution,
+    records,
+    data,
+    larkAppId,
+    explicitAction,
+    parsed.payload,
+  );
+  // A micro-feedback replacement card is the latest visible update just like an
+  // explicit-action replacement. Stage its ownership refresh and attach the
+  // token so the dispatcher commits it only after the Lark update succeeds (or
+  // rolls it back on failure). Without this, a slow micro-feedback response that
+  // lands after another plugin's committed takeover would leave the visible
+  // card owned by the responder while provenance still points at the takeover
+  // owner, routing the next feedback to the wrong plugin.
+  const rebindToken = recordResponseCardProvenance(
+    options,
+    data,
+    larkAppId,
+    senderRecord.id,
+    feedbackAck,
+    true,
+  );
+  if (rebindToken && feedbackAck?.card && typeof feedbackAck.card === 'object') {
+    (feedbackAck.card as Record<string, unknown>).provenanceRebindToken = rebindToken;
+  }
+  return feedbackAck;
 };
 
 const dispatchPluginCardAction = async (
@@ -481,6 +626,12 @@ const dispatchPluginCardAction = async (
   // callbacks are normalized into action.value by normalizeCardActionData).
   const explicitAction = pluginCardActionName(data);
   if (explicitAction) {
+    // Host-reserved micro-feedback namespace: route strictly via card-sender
+    // provenance before global selector routing, and never fall back to core.
+    if (isPluginMicroFeedbackAction(explicitAction)) {
+      return dispatchMicroFeedbackCardAction(options, data, larkAppId, explicitAction);
+    }
+
     // Core owns these selectors even if an older/tampered registry contains a
     // colliding plugin declaration. Keep this runtime fence in addition to the
     // install-time scanner so upgrades cannot leave existing Botmux cards
@@ -542,6 +693,13 @@ const dispatchPluginCardAction = async (
   // uninstrumented paths) take the built-in fallback.
   const legacyName = pluginCardActionLegacyName(data);
   if (!legacyName) return options.fallback?.(data, larkAppId);
+  if (isPluginMicroFeedbackAction(legacyName)) {
+    options.log.warn(
+      `[plugin-card-action] app=${safeLogField(larkAppId)} name=${safeLogField(legacyName)} `
+      + `status=isolated error=invalid_plugin_micro_feedback_channel`,
+    );
+    return undefined;
+  }
   if (isBotmuxCardAction(legacyName)) return options.fallback?.(data, larkAppId);
 
   const messageId = pluginCardActionMessageId(data);
@@ -574,8 +732,11 @@ const dispatchPluginCardAction = async (
     (record): record is InstalledPluginRecord => record.id === provenance!.pluginId,
   );
   const contribution = senderRecord ? contributionFor(senderRecord) : undefined;
-  if (!senderRecord || !contribution) {
-    // The sender plugin is no longer enabled or no longer declares card actions.
+  const hasSelectors = Boolean(contribution?.actions?.length || contribution?.actionPrefixes?.length);
+  if (!senderRecord || !contribution || !hasSelectors) {
+    // The sender plugin is no longer enabled, no longer declares card-action
+    // selectors, or opted only into microFeedback (which never uses legacy
+    // action.name routing).
     return options.fallback?.(data, larkAppId);
   }
 

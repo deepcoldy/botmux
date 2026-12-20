@@ -115,6 +115,7 @@ function defaultLocalExecutable(cliId: CliId, adapterResolvedBin: string, cliPat
   if (cliId === 'qodercli') return 'qodercli';
   if (cliId === 'mira' || cliId === 'dsh') return null;
   if (cliId === 'mir') return 'mircli';
+  if (cliId === 'linbo') return 'linbo';
   return adapterResolvedBin;
 }
 

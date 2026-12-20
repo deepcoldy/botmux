@@ -3,6 +3,11 @@ import { useEffect, useRef, useState } from 'react';
 import { Popover } from '@base-ui/react/popover';
 import { floatingPortalContainer } from './floating-host.js';
 import type { FeedGroupPickerImplProps } from './feed-group-picker.js';
+import { clampUnicodeCodePoints } from './reply-style-form.js';
+
+/** 与 feed-group-tagger 的服务端上限一致；maxLength 只作 UTF-16 宽松兜底，
+ *  真正的 60 码点限制在 onChange 中执行，60 个 emoji 不会被提前截成 30 个。 */
+const MAX_SESSION_TAG_NAME_CODEPOINTS = 60;
 
 /** FeedGroupPicker on Base UI Popover. Loaded on demand by FeedGroupPicker. */
 export default function FeedGroupPickerPopover(props: FeedGroupPickerImplProps): React.JSX.Element {
@@ -51,10 +56,12 @@ export default function FeedGroupPickerPopover(props: FeedGroupPickerImplProps):
                 <span>新建标签</span>
                 <input
                   type="text"
-                  maxLength={60}
+                  maxLength={MAX_SESSION_TAG_NAME_CODEPOINTS * 2}
                   value={props.newName}
                   placeholder="输入新标签名称"
-                  onChange={event => props.onChange('', event.currentTarget.value.trimStart())}
+                  onChange={event => props.onChange('', clampUnicodeCodePoints(
+                    event.currentTarget.value.trimStart(), MAX_SESSION_TAG_NAME_CODEPOINTS,
+                  ))}
                 />
               </label>
               <button

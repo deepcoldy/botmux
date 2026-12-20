@@ -7,17 +7,18 @@
 
 import type { ServerResponse } from 'node:http';
 import { registerAsk, resolveHookAskFromCli } from './ask-broker.js';
+import { supportsDropdownAskForm } from './ask-form.js';
 import { parseOption, parseAskQuestions } from './ask-questions.js';
 export { parseAskQuestions } from './ask-questions.js';
-import { sanitizeAskAnswererLabel } from './ask-args.js';
-import type { CreateAskInput, AskResult, AskOption, AskQuestion, CliPermissionOutcome } from './ask-types.js';
-import { MAX_ASK_DIFF_BYTES, isCliPermissionOutcome, shouldReturnAskStartupNotReady, NATIVE_STANDALONE_ASK_ORIGIN } from './ask-types.js';
+import { AskArgsError, parseAskBodyMarkdown, sanitizeAskAnswererLabel, sanitizeAskTitle } from './ask-args.js';
+import type { CreateAskInput, AskResult, AskOption, AskQuestion, AskCardShell, CliPermissionOutcome } from './ask-types.js';
+import { ASK_TITLE_MAX_CHARS, MAX_ASK_DIFF_BYTES, isAskCardTemplate, isCliPermissionOutcome, shouldReturnAskStartupNotReady, NATIVE_STANDALONE_ASK_ORIGIN } from './ask-types.js';
 import type { Locale } from '../i18n/types.js';
 import { authorizeSessionScopedIpc } from './daemon-ipc-session-auth.js';
 import type { VcMeetingLiveManagedOrigin } from '../services/vc-meeting-send-policy.js';
 import { isCodexAsyncAskOrigin, parseCodexAsyncUserInput, type CodexAsyncUserInput } from '../services/codex-async-user-input.js';
 
-export interface AskApiBody {
+export interface AskApiBody extends AskCardShell {
   sessionId: string;
   chatId: string;
   larkAppId: string;
@@ -85,7 +86,12 @@ export type AskApiBodyError =
   | 'bad_mentionedOpenId'
   | 'bad_acknowledge'
   | 'bad_noWait'
-  | 'bad_asyncUserInput';
+  | 'bad_asyncUserInput'
+  | 'bad_title'
+  | 'bad_template'
+  | 'bad_bodyMarkdown'
+  | 'bad_layout'
+  | 'bad_timeoutDefaultKey';
 
 /** Validate the request body. Returns either the parsed body or an error code
  *  ready to be sent back as `{ ok: false, error }` with HTTP 400.
@@ -218,7 +224,10 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
     // settled redraws see exactly the bytes confirmed by the user.
     questions[0]!.diff = r.diff;
   }
+  const shell = parseAskCardShell(r, originKind, questions);
+  if ('error' in shell) return shell;
   const parsed: AskApiBody = {
+    ...shell,
     ...(r.answererOpenId !== undefined ? { answererOpenId: r.answererOpenId as string } : {}),
     ...(answererLabel !== undefined ? { answererLabel } : {}),
     ...(r.allowTextReply !== undefined ? { allowTextReply: r.allowTextReply as boolean } : {}),
@@ -244,6 +253,47 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
     return { error: 'unsupported_fields' };
   }
   return parsed;
+}
+
+/** Validate the explicit card shell fields (`--title`, `--template`, `--body-file`,
+ *  `--layout row`, `--timeout-default`). Each one is explicit-only: a hook or permission
+ *  card keeps the stock look and never picks an answer on timeout. Values are re-sanitized
+ *  here with the CLI's own helpers so an HTTP client cannot bypass them. */
+function parseAskCardShell(
+  r: Record<string, unknown>,
+  originKind: string | undefined,
+  questions: AskQuestion[],
+): AskCardShell | { error: AskApiBodyError } {
+  const out: AskCardShell = {};
+  const explicit = originKind === 'explicit';
+  const singleChoice = questions.length === 1 && !questions[0]!.multiSelect && !questions[0]!.input
+    && questions[0]!.inputMode === undefined && questions[0]!.options.length >= 2;
+  if (r.title !== undefined) {
+    const title = typeof r.title === 'string' ? sanitizeAskTitle(r.title) : undefined;
+    if (!explicit || !title || [...title].length > ASK_TITLE_MAX_CHARS) return { error: 'bad_title' };
+    out.title = title;
+  }
+  if (r.template !== undefined) {
+    if (!explicit || !isAskCardTemplate(r.template)) return { error: 'bad_template' };
+    out.template = r.template;
+  }
+  if (r.bodyMarkdown !== undefined) {
+    if (!explicit || typeof r.bodyMarkdown !== 'string' || r.diff !== undefined) return { error: 'bad_bodyMarkdown' };
+    try { out.bodyMarkdown = parseAskBodyMarkdown(r.bodyMarkdown); }
+    catch (error) { if (error instanceof AskArgsError) return { error: 'bad_bodyMarkdown' }; throw error; }
+  }
+  if (r.layout !== undefined) {
+    if (!explicit) return { error: 'bad_layout' };
+    if (r.layout === 'row' && singleChoice) out.layout = 'row';
+    else if (r.layout === 'dropdown' && supportsDropdownAskForm(questions)) out.layout = 'dropdown';
+    else return { error: 'bad_layout' };
+  }
+  if (r.timeoutDefaultKey !== undefined) {
+    if (!explicit || typeof r.timeoutDefaultKey !== 'string' || !singleChoice || r.timeoutMs === 0
+      || !questions[0]!.options.some(option => option.key === r.timeoutDefaultKey)) return { error: 'bad_timeoutDefaultKey' };
+    out.timeoutDefaultKey = r.timeoutDefaultKey;
+  }
+  return out;
 }
 
 /**

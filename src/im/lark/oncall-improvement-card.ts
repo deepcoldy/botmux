@@ -30,6 +30,17 @@ const droppedReasons: Record<string, [zh: string, en: string]> = {
   invalid_analyzer_edit_evidence: ['引用的证据都无效', 'cited no valid evidence'],
   invalid_analyzer_edit_context_only: ['只引用了旧记录', 'cited only earlier context'],
   invalid_inject_mode: ['角色注入频率无效', 'specified an invalid role injection frequency'],
+  invalid_analyzer_wiki_note_shape: ['Wiki 笔记缺少必填字段或格式无效', 'had an invalid wiki note shape'],
+  invalid_analyzer_wiki_note_kind: ['Wiki 笔记类型不在允许列表内', 'used an unsupported wiki note kind'],
+  invalid_analyzer_wiki_note_confidence: ['Wiki 笔记置信度无效', 'used an invalid wiki note confidence'],
+  invalid_analyzer_wiki_note_too_long: ['Wiki 笔记正文超出 40 行上限', 'exceeded the 40-line wiki note limit'],
+  invalid_analyzer_wiki_note_hidden_characters: ['Wiki 笔记含有控制或不可见字符', 'contained hidden characters in a wiki note'],
+  invalid_analyzer_wiki_note_evidence: ['Wiki 笔记引用的证据无效', 'cited invalid evidence in a wiki note'],
+  invalid_analyzer_wiki_note_context_only: ['Wiki 笔记只引用了旧记录', 'cited only earlier context in a wiki note'],
+  invalid_analyzer_wiki_note_sensitive: ['Wiki 笔记疑似含有凭据或原始飞书 ID', 'contained a secret or raw Feishu ID in a wiki note'],
+  unsafe_analyzer_wiki_note: ['Wiki 笔记含有危险指令或外发凭据', 'contained an unsafe instruction in a wiki note'],
+  too_many_wiki_notes: ['Wiki 笔记数量超出单次上限', 'exceeded the wiki note count limit'],
+  duplicate_fact: ['与已有 Wiki 事实完全重复，已跳过', 'duplicated an existing wiki fact'],
 };
 
 /** One line per dropped edit: which file and why, so a partial proposal is not mistaken for the whole answer. */
@@ -57,17 +68,43 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
     const diff = edit.diff.slice(0, 260);
     return `**${markdown(label)}**\n${markdown(edit.rationale.slice(0, 250))}\n${references.join(' · ')}\n${markdown(diff)}${edit.diff.length > diff.length ? '…' : ''}`;
   });
+  const noteItems = (proposal.wikiNotes ?? []).map(note => {
+    const label = english ? `Wiki inbox · ${note.kind}` : `Wiki 收件箱 · ${note.kind}`;
+    const references = note.evidenceIds.map(id => {
+      const ref = refs.get(id);
+      const link = ref && improvementEvidenceLink(ref);
+      const locator = ref?.messageId ?? (ref?.sessionId ? `${ref.sessionId} · #${(ref.turnIndex ?? 0) + 1}` : id);
+      return link ? `[${markdown(locator)}](${link})` : markdown(locator);
+    });
+    const preview = note.body.slice(0, 220);
+    return `**${markdown(label)} · ${markdown(note.entity)}**\n${markdown(note.title)}\n${references.join(' · ')}\n${markdown(preview)}${note.body.length > preview.length ? '…' : ''}`;
+  });
+  const noteCount = proposal.wikiNotes?.length ?? 0;
+  const wikiInbox = proposal.wikiInbox;
+  const wikiInboxStatusLine = wikiInbox && wikiInbox.status !== 'pending'
+    ? (english
+        ? `Wiki inbox: ${wikiInbox.status} (${wikiInbox.notes.length} note(s))${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`
+        : `Wiki 收件箱：${wikiInbox.status}（${wikiInbox.notes.length} 条笔记）${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`)
+    : undefined;
+  const wikiOnly = noteCount > 0 && proposal.edits.length === 0;
   const state = proposal.state;
   const stateLabel = state === 'applied' ? (english ? 'Changes applied' : '改动已应用')
     : state === 'rejected' ? (english ? 'Proposal rejected' : '提案已忽略')
     : state === 'conflict' ? (english ? 'Files changed. Review the Dashboard.' : '文件存在冲突，请在 Dashboard 查看。')
-    : state === 'rolled_back' ? (english ? 'Changes rolled back' : '改动已回滚')
+    : state === 'rolled_back'
+      ? (wikiInbox?.notes.length
+          ? (english ? 'Role/skill changes rolled back (Wiki inbox/ notes were retained)' : '角色/技能改动已回滚（Wiki inbox/ 笔记不会自动删除）')
+          : (english ? 'Changes rolled back' : '改动已回滚'))
     : (english ? 'Proposal closed. Review the Dashboard.' : '提案已关闭，请在 Dashboard 查看。');
+  const pendingDecisions: ReadonlyArray<'approve' | 'reject'> = wikiOnly ? ['reject'] : ['approve', 'reject'];
+  const approveText = noteCount > 0
+    ? (english ? 'Approve edits only' : '仅应用改动')
+    : (english ? 'Approve all' : '应用全部');
   const buttons = state === 'pending' ? [{
     tag: 'action',
-    actions: (['approve', 'reject'] as const).map(decision => ({
+    actions: pendingDecisions.map(decision => ({
       tag: 'button', type: decision === 'approve' ? 'primary' : 'default',
-      text: { tag: 'plain_text', content: decision === 'approve' ? (english ? 'Approve all' : '应用全部') : (english ? 'Reject' : '忽略') },
+      text: { tag: 'plain_text', content: decision === 'approve' ? approveText : (english ? 'Reject' : '忽略') },
       value: { action: ONCALL_IMPROVEMENT_ACTION, decision, proposalId: proposal.id, version: proposal.version, nonce: proposal.nonce },
     })),
   }] : [];
@@ -79,16 +116,24 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
         ? `Chats read ${v.chatsRead} · gaps ${v.chatsSkipped.length} · sessions ${v.sessionsRead} · unavailable ${v.sessionsSkipped}${v.truncated ? ' · scan capped' : ''}.`
         : `已读群 ${v.chatsRead} 个 · 读取缺口 ${v.chatsSkipped.length} 处 · 已读会话 ${v.sessionsRead} 个 · 不可读 ${v.sessionsSkipped} 个${v.truncated ? ' · 已达扫描上限' : ''}。` },
       ...items.map(content => ({ tag: 'markdown', content })),
+      ...noteItems.map(content => ({ tag: 'markdown', content })),
       ...(droppedEditsSummary(proposal.dropped, english)
         ? [{ tag: 'div', text: { tag: 'plain_text', content: droppedEditsSummary(proposal.dropped, english)! } }] : []),
-      { tag: 'div', text: { tag: 'plain_text', content: english
-        ? `${proposal.edits.length} change(s). Full diff and rollback in Bot Defaults.`
-        : `共 ${proposal.edits.length} 项改动。可在 Bot 配置页查看完整差异并回滚。` } },
+      { tag: 'div', text: { tag: 'plain_text', content: noteCount > 0
+        ? (english
+            ? `${proposal.edits.length} change(s) and ${noteCount} wiki inbox note(s). This card shows summary previews only; review the full Markdown and confirm Wiki notes in Dashboard (Bot Defaults). Wiki inbox/ notes are not deleted automatically on rollback.`
+            : `共 ${proposal.edits.length} 项改动、${noteCount} 条 Wiki 收件箱笔记。飞书卡片仅显示摘要预览，完整 Markdown 需在 Dashboard（Bot 配置页）查看并确认。Wiki inbox/ 笔记不会随回滚自动删除。`)
+        : (english
+            ? `${proposal.edits.length} change(s). Full diff and rollback in Bot Defaults.`
+            : `共 ${proposal.edits.length} 项改动。可在 Bot 配置页查看完整差异并回滚。`) } },
       ...(dashboardUrl ? [{ tag: 'action', actions: [{
-        tag: 'button', type: 'default', url: dashboardUrl,
-        text: { tag: 'plain_text', content: english ? 'View full diff' : '查看完整差异' },
+        tag: 'button', type: wikiOnly && state === 'pending' ? 'primary' : 'default', url: dashboardUrl,
+        text: { tag: 'plain_text', content: noteCount > 0
+          ? (english ? 'View full Markdown & diff' : '查看完整 Markdown 与差异')
+          : (english ? 'View full diff' : '查看完整差异') },
       }] }] : []),
       ...buttons,
+      ...(wikiInboxStatusLine ? [{ tag: 'div', text: { tag: 'plain_text', content: wikiInboxStatusLine } }] : []),
       ...(proposal.publications ?? []).map(item => ({
         tag: 'div', text: { tag: 'plain_text', content: skillPublicationText(item, english) },
       })),

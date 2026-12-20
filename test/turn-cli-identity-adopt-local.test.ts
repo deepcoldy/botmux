@@ -289,4 +289,31 @@ describe('adoptLocalBytedcliAuthorization', () => {
     expect(current()).toContain('[reason=provider_unavailable]');
     expect(current()).not.toContain('should-not-write');
   });
+
+  it('auto source falls back to local for a hosted bot whose own platform is unbound while primary is bound (#5323)', async () => {
+    const PRIMARY = 'https://platform-primary.example.test';
+    const HOSTED = 'https://platform-hosted.example.test';
+    // Primary A is bound; the executing hosted bot's platform B has no binding.
+    __setPlatformCredentialDepsForTest({
+      readBinding: (platformUrl?: string) => (
+        platformUrl === undefined
+          ? { platformUrl: PRIMARY, machineToken: 'mt-a', machineId: 'm-primary' }
+          : null
+      ),
+    });
+    const hostedAutoConfig = {
+      larkAppId: 'cli_bot', larkAppSecret: 'secret', brand: 'feishu' as const,
+      larkTransport: { mode: 'hosted', platformUrl: HOSTED },
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['bytedcli'], credentialSource: 'auto' }) ?? undefined,
+    } as any;
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', mode: 'denied', turnId: TURN, openId: ALICE,
+      message: 'botmux: unavailable\n[reason=provider_unavailable]',
+    } as any, 'proven');
+    minted = { cloudJwt: 'hosted-auto-local-jwt' };
+
+    // The admission gate must evaluate the bot's own platform B, not primary A.
+    expect(await adopt({ botConfig: hostedAutoConfig })).toBe('adopted');
+    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='hosted-auto-local-jwt'");
+  });
 });

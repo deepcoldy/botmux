@@ -12,6 +12,8 @@ import { isPersonActorTurnId } from '../core/workflow-event-turn.js';
 import type { LinkRefMode } from '../services/link-ref-types.js';
 
 export interface PendingCliInput {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   scheduledRun?: Session['scheduledRun'];
   queueAfterActiveTurn?: true;
   /** Bot queue provenance. Followed replies still carry their own serial
@@ -90,6 +92,12 @@ export interface PendingCliInput {
    * the original turn id for reply attribution but is never merged with a
    * later user input. */
   traexAutoModelRecovery?: true;
+  /** The exact unwritten at-most-once head is committed to survive the planned
+   * in-worker TraeX catalog model-switch restart (preservePending) so it is
+   * submitted once on the replacement process. A crash/non-intentional backend
+   * exit still drops it; the marker only relaxes the drop under intentional
+   * restart. Set on the specific item, never on the whole queue. */
+  traexSwitchPreserveUnwritten?: true;
   /** Captured before teardown; only the host can authorize its new runtime. */
   traexAutoModelContinuation?: import('../services/session-contract.js').RuntimeExecutionContinuation;
   traexAutoModelContinuationDeadlineAt?: number;
@@ -106,6 +114,10 @@ export interface PendingCliInput {
    *  coalescing (earliest timestamp wins), requeue, promotion, and unsent-input
    *  persistence. */
   enqueuedAt?: number;
+  /** Internal unsent-journal lineage and first-save age. The journal stores these
+   *  in aligned file metadata rather than as user-input content; queue transforms
+   *  preserve them so repeated handoffs cannot renew an expired input. */
+  unsentInputRecovery?: { ids: string[]; savedAtMs: number };
 }
 
 export function isValidEnqueuedAt(value: unknown): value is number {
@@ -186,9 +198,12 @@ export function handoffQueuedDurableInputsOnBackendExit(
 }
 
 /** Remove only at-most-once inputs whose backend generation ended. Ordinary
- * inputs and an intentional TraeX recovery restart keep their existing queue
- * ownership. Returning the exact removed items lets probes prove that a
- * deferred precheck cannot recreate them after the daemon terminalizes them. */
+ * inputs keep their existing queue ownership. Under an intentional restart,
+ * TraeX recovery items and the exact unwritten head of a planned catalog model
+ * switch (`traexSwitchPreserveUnwritten`) are preserved; a crash exit drops
+ * every at-most-once item. Returning the exact removed items lets probes prove
+ * that a deferred precheck cannot recreate them after the daemon terminalizes
+ * them. */
 export function dropNoReplayPendingInputsOnBackendExit(
   pending: PendingCliInput[],
   opts: { intentionalRestart: boolean },
@@ -196,7 +211,9 @@ export function dropNoReplayPendingInputsOnBackendExit(
   const dropped: PendingCliInput[] = [];
   for (let index = pending.length - 1; index >= 0; index -= 1) {
     const item = pending[index]!;
-    if (item.noReplay !== true || (opts.intentionalRestart && item.traexAutoModelRecovery)) continue;
+    if (item.noReplay !== true) continue;
+    if (opts.intentionalRestart
+      && (item.traexAutoModelRecovery || item.traexSwitchPreserveUnwritten)) continue;
     dropped.unshift(item);
     pending.splice(index, 1);
   }
@@ -295,6 +312,7 @@ export function mergeQueuedCliInput(
   const sourceIds = (item: PendingCliInput) => item.structuredSourceTurnIds ?? (item.turnId ? [item.turnId] : []);
   tail.structuredSourceTurnIds = [...sourceIds(tail), ...sourceIds(next)];
   tail.content = `${tail.content}\n\n${next.content}`;
+  if (tail.displayText || next.displayText) tail.displayText = [tail.displayText, next.displayText].filter(Boolean).join("\n\n");
   if (!isPersonActorTurnId(tail.turnId) || isPersonActorTurnId(next.turnId)) {
     tail.turnId = next.turnId ?? tail.turnId;
   }
@@ -304,6 +322,14 @@ export function mergeQueuedCliInput(
     tail.enqueuedAt = Math.min(tailEnqueuedAt, nextEnqueuedAt);
   } else if (tailEnqueuedAt === undefined && nextEnqueuedAt !== undefined) {
     tail.enqueuedAt = nextEnqueuedAt;
+  }
+  const recoveries = [tail.unsentInputRecovery, next.unsentInputRecovery]
+    .filter((recovery): recovery is NonNullable<PendingCliInput['unsentInputRecovery']> => !!recovery);
+  if (recoveries.length > 0) {
+    tail.unsentInputRecovery = {
+      ids: [...new Set(recoveries.flatMap(recovery => recovery.ids))],
+      savedAtMs: Math.min(...recoveries.map(recovery => recovery.savedAtMs)),
+    };
   }
   return true;
 }
@@ -407,27 +433,31 @@ export interface SpawnEffectiveInitialPrompt<TCodexAppInput = unknown> {
   effectiveInitialPrompt: string;
   effectivePromptCodexAppInput?: TCodexAppInput;
   effectiveInitialSkillCatalogFingerprint?: string;
+  effectiveInitialWikiIndexFingerprint?: string;
 }
 
 /** Resolve the authoritative opening-turn prompt, structured input, and
- * embedded skill-catalog fingerprint consumed by the worker `init` handler
- * after `spawnCli` completes. Prefers the explicit `spawnCli` return value,
- * then the module-level last-spawn state, falling back to the incoming `init`
- * payload only when neither was produced (e.g. legacy test stubs). */
+ * embedded skill-catalog/wiki-index fingerprints consumed by the worker `init`
+ * handler after `spawnCli` completes. Prefers the explicit `spawnCli` return
+ * value, then the module-level last-spawn state, falling back to the incoming
+ * `init` payload only when neither was produced (e.g. legacy test stubs). */
 export function resolveInitEffectivePrompt<TCodexAppInput = unknown>(opts: {
   spawnResult?: SpawnEffectiveInitialPrompt<TCodexAppInput>;
   lastSpawnEffectiveInitialPrompt?: string;
   lastSpawnEffectivePromptCodexAppInput?: TCodexAppInput;
   lastSpawnInitialSkillCatalogFingerprint?: string;
+  lastSpawnInitialWikiIndexFingerprint?: string;
   fallbackPrompt: string;
   fallbackPromptCodexAppInput?: TCodexAppInput;
   fallbackPendingSkillCatalogFingerprint?: string;
+  fallbackPendingWikiIndexFingerprint?: string;
 }): SpawnEffectiveInitialPrompt<TCodexAppInput> {
   if (opts.spawnResult) {
     return {
       effectiveInitialPrompt: opts.spawnResult.effectiveInitialPrompt,
       effectivePromptCodexAppInput: opts.spawnResult.effectivePromptCodexAppInput,
       effectiveInitialSkillCatalogFingerprint: opts.spawnResult.effectiveInitialSkillCatalogFingerprint,
+      effectiveInitialWikiIndexFingerprint: opts.spawnResult.effectiveInitialWikiIndexFingerprint,
     };
   }
   return {
@@ -435,6 +465,8 @@ export function resolveInitEffectivePrompt<TCodexAppInput = unknown>(opts: {
     effectivePromptCodexAppInput: opts.lastSpawnEffectivePromptCodexAppInput ?? opts.fallbackPromptCodexAppInput,
     effectiveInitialSkillCatalogFingerprint: opts.lastSpawnInitialSkillCatalogFingerprint
       ?? opts.fallbackPendingSkillCatalogFingerprint,
+    effectiveInitialWikiIndexFingerprint: opts.lastSpawnInitialWikiIndexFingerprint
+      ?? opts.fallbackPendingWikiIndexFingerprint,
   };
 }
 

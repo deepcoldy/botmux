@@ -36,6 +36,8 @@ import {
   CODEX_CONNECTION_ERROR_CODE,
   CODEX_UPSTREAM_ERROR_CODE,
   codexTaskFailureCode,
+  codexModelUnavailableErrorCode,
+  codexStructuredInternalServerErrorCode,
   isCodexCapacityError,
   isExactCodexOutputLimitError,
 } from './services/codex-transcript.js';
@@ -44,22 +46,35 @@ import { validateCodexServiceTier, type CodexServiceTierCheck } from './services
 import { pidIsSignalable } from './utils/process-alive.js';
 import { PROCESS_TABLE_MAX_BUFFER } from './utils/exec-limits.js';
 import type { CodexModelPinApply, CodexModelPinApplied } from './services/codex-model-selection.js';
+import {
+  buildCodexAppTurnStartParams,
+  isCleanInputCapabilityError,
+  parseCodexVersion,
+  type CodexVersion,
+} from './adapters/cli/codex-app-turn.js';
+import { CODEX_APP_CONTEXT_CHUNK_BYTES } from './utils/codex-app-context.js';
+import type { CodexAppTurnInput } from './types.js';
 
 type Json = Record<string, any>;
 type LogFn = (msg: string) => void;
 
 function rpcTurnErrorCode(error: unknown, fallback = 'rpc_turn_failed'): string {
+  const modelUnavailable = codexModelUnavailableErrorCode(error);
+  if (modelUnavailable) return modelUnavailable;
   if (isCodexCapacityError(error)) return CODEX_CAPACITY_ERROR_CODE;
   if (isExactCodexOutputLimitError(error)) return CODEX_OUTPUT_LIMIT_ERROR_CODE;
   // Promote gateway-5xx / dropped-connection errors to the shared stable
   // taxonomy even when the native RPC record carries a generic code (e.g.
   // code=stream_error) that would otherwise shadow the transient message.
-  // Only the two transient codes are promoted; every other error keeps the
-  // historical code/message fallback below (auth, rate limit, unknown, …).
+  // A structured codex_error_info=internal_server_error may likewise omit the
+  // HTTP status. Only these transient signals are promoted; every other error
+  // keeps the historical code/message fallback below (auth, rate limit, …).
   const classified = codexTaskFailureCode(error);
   if (classified === CODEX_UPSTREAM_ERROR_CODE || classified === CODEX_CONNECTION_ERROR_CODE) {
     return classified;
   }
+  const structuredUpstream = codexStructuredInternalServerErrorCode(error, classified);
+  if (structuredUpstream) return structuredUpstream;
   if (error && typeof error === 'object') {
     const record = error as Record<string, unknown>;
     const code = String(record.code ?? '').trim();
@@ -230,6 +245,8 @@ export interface CodexRpcEngineDependencies {
     model?: string;
     serviceTier?: CodexServiceTier;
   }): Promise<CodexServiceTierCheck>;
+  /** Lazily probed only when a structured sidecar is present. */
+  readCliVersion?(): string;
   /** Test seam: replace group signalling to simulate a verified group that
    *  survives its bounded SIGKILL cleanup (an ordinary process cannot). */
   killProcessGroup?(pid: number, signal: NodeJS.Signals): void;
@@ -347,6 +364,9 @@ export class CodexRpcEngine {
     terminal?: { status: CodexRpcTurnTerminalStatus; errorCode?: string };
   };
   private steeringUnsupported = false;
+  private cleanInputUnsupported = false;
+  private codexVersionProbed = false;
+  private codexVersion: CodexVersion | undefined;
   private terminalCallbacksPending = 0;
   private readonly steeringClosedNativeTurns = new Set<string>();
   private readonly nativeTurnByOwner = new Map<string, string>();
@@ -648,6 +668,46 @@ export class CodexRpcEngine {
     };
   }
 
+  private readStructuredInputVersion(): CodexVersion | undefined {
+    if (this.codexVersionProbed) return this.codexVersion;
+    this.codexVersionProbed = true;
+    try {
+      const output = this.dependencies.readCliVersion?.() ?? execFileSync(this.opts.cliBin, ['--version'], {
+        encoding: 'utf8', timeout: 2_000, stdio: ['ignore', 'pipe', 'ignore'], env: this.opts.env,
+      });
+      this.codexVersion = parseCodexVersion(output);
+    } catch { this.codexVersion = undefined; }
+    return this.codexVersion;
+  }
+
+  private buildTurnStart(
+    legacyContent: string,
+    identity: CodexRpcTurnIdentity,
+    codexAppInput?: CodexAppTurnInput,
+    forceLegacy = false,
+  ): { params: Json; structured: boolean; content: string } {
+    const oversized = Object.values(codexAppInput?.additionalContext ?? {})
+      .some(entry => Buffer.byteLength(entry.value, 'utf8') > CODEX_APP_CONTEXT_CHUNK_BYTES);
+    const built = buildCodexAppTurnStartParams({
+      threadId: this.threadId!,
+      cwd: this.opts.cwd,
+      legacyContent,
+      codexAppInput,
+      codexVersion: codexAppInput && !forceLegacy && !oversized && !this.cleanInputUnsupported
+        ? this.readStructuredInputVersion() : undefined,
+      structuredDisabled: forceLegacy || oversized || this.cleanInputUnsupported,
+    });
+    // Preserve the engine's established identity semantics even when the
+    // structured builder omitted its optional client id on an older release.
+    built.params.clientUserMessageId = identity.turnId;
+    for (const path of built.skippedImages) this.log(`[codex-rpc] skipped unreadable local image: ${path}`);
+    return {
+      params: built.params as Json,
+      structured: built.structured,
+      content: typeof built.params.input[0]?.text === 'string' ? built.params.input[0].text : legacyContent,
+    };
+  }
+
   /** Inject one user message as a turn. Resolves when the app-server acks the
    *  turn start (fast); the turn itself streams to the attached TUI.
    *  `clientUserMessageId` (a stable botmux turn id) is forwarded so codex can
@@ -663,36 +723,44 @@ export class CodexRpcEngine {
     opts?: {
       timeoutMs?: number;
       fatalOnTimeout?: boolean;
+      codexAppInput?: CodexAppTurnInput;
       /** Runs synchronously once the frame is on the socket, before any reply
        *  can be processed. A `not_sent` rejection guarantees it never ran. */
       onDispatch?: () => void;
     },
-  ): Promise<{ nativeTurnId: string }> {
+  ): Promise<{ nativeTurnId: string; content?: string }> {
     if (!this.threadId) {
       throw new CodexRpcDeliveryError(
         'sendTurn before startThread/resumeThread', 'rpc_turn_start_not_sent', 'not_sent',
       );
     }
-    const params: Json = {
-      threadId: this.threadId,
-      input: [{ type: 'text', text: content, text_elements: [] }],
-      cwd: this.opts.cwd,
-      approvalPolicy: 'never',
-      sandboxPolicy: { type: 'dangerFullAccess' },
-    };
-    params.clientUserMessageId = identity.turnId;
+    const { onDispatch, codexAppInput, ...requestOpts } = opts ?? {};
+    let built = this.buildTurnStart(content, identity, codexAppInput);
     let dispatched = false;
-    const { onDispatch, ...requestOpts } = opts ?? {};
+    let capabilityRejected = false;
+    let retryDispatched = false;
     try {
-      await this.request('turn/start', params, requestOpts, () => {
-        dispatched = true;
-        onDispatch?.();
-      }, identity);
+      try {
+        await this.request('turn/start', built.params, requestOpts, () => {
+          dispatched = true;
+          onDispatch?.();
+        }, identity);
+      } catch (err) {
+        if (!built.structured || !(err instanceof CodexRpcResponseError) || !isCleanInputCapabilityError(err)) throw err;
+        // An explicit protocol rejection before a turn id was bound is the only
+        // safe retry. Transport errors/timeouts remain ambiguous and never replay.
+        capabilityRejected = true;
+        this.cleanInputUnsupported = true;
+        this.log('[codex-rpc] additionalContext unsupported; retrying this turn with the legacy inline prompt');
+        built = this.buildTurnStart(content, identity, opts?.codexAppInput, true);
+        await this.request('turn/start', built.params, requestOpts, () => { retryDispatched = true; }, identity);
+      }
     } catch (err) {
+      const notSent = capabilityRejected ? !retryDispatched : !dispatched;
       throw new CodexRpcDeliveryError(
         err instanceof Error ? err.message : String(err),
-        dispatched ? 'rpc_turn_start_ambiguous' : 'rpc_turn_start_not_sent',
-        dispatched ? 'ambiguous' : 'not_sent',
+        notSent ? 'rpc_turn_start_not_sent' : 'rpc_turn_start_ambiguous',
+        notSent ? 'not_sent' : 'ambiguous',
         err,
       );
     }
@@ -703,7 +771,7 @@ export class CodexRpcEngine {
       );
     }
     this.captureGroupIdentity();
-    return { nativeTurnId };
+    return { nativeTurnId, ...(codexAppInput ? { content: built.content } : {}) };
   }
 
   /** Append one authorized correction to an exact active native turn. A
@@ -712,8 +780,8 @@ export class CodexRpcEngine {
     content: string,
     identity: CodexRpcTurnIdentity,
     expectedTurnId: string,
-    opts?: { timeoutMs?: number; fatalOnTimeout?: boolean; onDispatch?: () => void },
-  ): Promise<{ nativeTurnId: string }> {
+    opts?: { timeoutMs?: number; fatalOnTimeout?: boolean; codexAppInput?: CodexAppTurnInput; onDispatch?: () => void },
+  ): Promise<{ nativeTurnId: string; content?: string }> {
     if (!this.threadId || !this.canSteerTurn(expectedTurnId)) {
       throw new CodexRpcDeliveryError(
         'native turn is not available for steering', 'rpc_turn_steer_not_sent', 'not_sent',
@@ -727,21 +795,40 @@ export class CodexRpcEngine {
     }
     const flight: NonNullable<CodexRpcEngine['steerInFlight']> = { nativeTurnId: expectedTurnId };
     this.steerInFlight = flight;
+    const { onDispatch, codexAppInput, ...requestOpts } = opts ?? {};
+    let built = this.buildTurnStart(content, identity, codexAppInput);
     let dispatched = false;
-    const { onDispatch, ...requestOpts } = opts ?? {};
+    let capabilityRejected = false;
+    let retryDispatched = false;
     try {
-      await this.request('turn/steer', {
-        threadId: this.threadId,
-        input: [{ type: 'text', text: content, text_elements: [] }],
-        expectedTurnId,
-      }, requestOpts, () => { dispatched = true; onDispatch?.(); }, identity, expectedTurnId);
+      try {
+        await this.request('turn/steer', {
+          threadId: built.params.threadId,
+          input: built.params.input,
+          expectedTurnId,
+          ...(built.params.additionalContext ? { additionalContext: built.params.additionalContext } : {}),
+          ...(built.structured && built.params.clientUserMessageId ? { clientUserMessageId: built.params.clientUserMessageId } : {}),
+        }, requestOpts, () => { dispatched = true; onDispatch?.(); }, identity, expectedTurnId);
+      } catch (err) {
+        if (!built.structured || !(err instanceof CodexRpcResponseError) || !isCleanInputCapabilityError(err)) throw err;
+        capabilityRejected = true;
+        this.cleanInputUnsupported = true;
+        this.log('[codex-rpc] additionalContext unsupported during steer; retrying with the legacy inline prompt');
+        built = this.buildTurnStart(content, identity, opts?.codexAppInput, true);
+        await this.request('turn/steer', {
+          threadId: built.params.threadId,
+          input: built.params.input,
+          expectedTurnId,
+          ...(built.structured && built.params.clientUserMessageId ? { clientUserMessageId: built.params.clientUserMessageId } : {}),
+        }, requestOpts, () => { retryDispatched = true; }, identity, expectedTurnId);
+      }
       if (this.takeNativeTurnId(identity) !== expectedTurnId) {
         throw new Error('turn/steer response did not confirm the expected active native turn');
       }
       this.captureGroupIdentity();
-      return { nativeTurnId: expectedTurnId };
+      return { nativeTurnId: expectedTurnId, ...(codexAppInput ? { content: built.content } : {}) };
     } catch (error) {
-      const definite = !dispatched || definiteSteerRejection(error);
+      const definite = (capabilityRejected ? !retryDispatched : !dispatched) || definiteSteerRejection(error);
       if (error instanceof CodexRpcResponseError && error.code === -32601) this.steeringUnsupported = true;
       // A rejected precondition closes steering for this native turn. Retain
       // the worker's FIFO input until its terminal instead of retrying busy.
@@ -841,38 +928,50 @@ export class CodexRpcEngine {
   async sendFirstTurn(
     content: string,
     identity: CodexRpcTurnIdentity,
-    rolloutProbe: (threadId: string) => Promise<boolean>,
-  ): Promise<{ outcome: 'accepted' | 'not-sent' | 'ambiguous'; nativeTurnId?: string }> {
+    rolloutProbe: (threadId: string, content: string) => Promise<boolean>,
+    opts?: { codexAppInput?: CodexAppTurnInput },
+  ): Promise<{ outcome: 'accepted' | 'not-sent' | 'ambiguous'; nativeTurnId?: string; content?: string }> {
     const threadId = this.threadId;
     if (!threadId) throw new Error('sendFirstTurn before startThread');
     let dispatched = false;
-    const params: Json = {
-      threadId,
-      input: [{ type: 'text', text: content, text_elements: [] }],
-      cwd: this.opts.cwd,
-      approvalPolicy: 'never',
-      sandboxPolicy: { type: 'dangerFullAccess' },
-    };
-    params.clientUserMessageId = identity.turnId;
+    let capabilityRejected = false;
+    let retryDispatched = false;
+    let built = this.buildTurnStart(content, identity, opts?.codexAppInput);
     try {
-      await this.request(
-        'turn/start',
-        params,
-        { timeoutMs: this.opts.requestTimeoutMs ?? 15_000, fatalOnTimeout: false },
-        () => { dispatched = true; },
-        identity,
-      );
+      try {
+        await this.request(
+          'turn/start',
+          built.params,
+          { timeoutMs: this.opts.requestTimeoutMs ?? 15_000, fatalOnTimeout: false },
+          () => { dispatched = true; },
+          identity,
+        );
+      } catch (err) {
+        if (!built.structured || !(err instanceof CodexRpcResponseError) || !isCleanInputCapabilityError(err)) throw err;
+        capabilityRejected = true;
+        this.cleanInputUnsupported = true;
+        this.log('[codex-rpc] additionalContext unsupported on the first turn; retrying with the legacy inline prompt');
+        built = this.buildTurnStart(content, identity, opts?.codexAppInput, true);
+        await this.request(
+          'turn/start', built.params,
+          { timeoutMs: this.opts.requestTimeoutMs ?? 15_000, fatalOnTimeout: false },
+          () => { retryDispatched = true; }, identity,
+        );
+      }
       // Mirror sendTurn(): a tool child spawned before this ack is only provable
       // as this group's while the leader is alive. Snapshot now so a leader crash
       // before the turn/completed event still leaves the successor a verified
       // member — the completion callback never fires after a crash. capture is
       // best-effort, so a scan fault cannot downgrade this already-acked result.
       this.captureGroupIdentity();
-      return { outcome: 'accepted', nativeTurnId: this.takeNativeTurnId(identity) };
+      return { outcome: 'accepted', nativeTurnId: this.takeNativeTurnId(identity), ...(opts ? { content: built.content } : {}) };
     } catch (err) {
-      if (!dispatched) {
+      if (!dispatched || (capabilityRejected && !retryDispatched)) {
+        // The explicit capability rejection proves the structured frame did not
+        // start a turn. If the inline retry never crossed the socket, this is a
+        // fresh not-sent outcome, NOT ambiguity inherited from the rejected frame.
         this.log(`[codex-rpc] first turn/start not dispatched (${(err as Error).message}); safe to paste`);
-        return { outcome: 'not-sent' };
+        return { outcome: 'not-sent', ...(opts ? { content: built.content } : {}) };
       }
       // Dispatched but no ack — the ONLY safe resolution is positive rollout
       // evidence; absence is NOT proof it didn't run (it may persist >window or be
@@ -880,7 +979,7 @@ export class CodexRpcEngine {
       this.log(`[codex-rpc] first turn ack lost after dispatch (${(err as Error).message}); checking rollout for positive evidence`);
       let landed = false;
       try {
-        landed = await rolloutProbe(threadId);
+        landed = await rolloutProbe(threadId, built.content);
       } catch (probeErr) {
         // The frame crossed the socket boundary, so a failed evidence probe is
         // still ambiguous. Never bubble this into engageCodexRpc's paste
@@ -893,9 +992,9 @@ export class CodexRpcEngine {
         // capture is best-effort: rollout already proved the turn landed, so a
         // scan fault cannot escape here into a duplicate paste fallback.
         this.captureGroupIdentity();
-        return { outcome: 'accepted', nativeTurnId: undefined };
+        return { outcome: 'accepted', nativeTurnId: undefined, ...(opts ? { content: built.content } : {}) };
       }
-      return { outcome: 'ambiguous' };
+      return { outcome: 'ambiguous', ...(opts ? { content: built.content } : {}) };
     }
   }
 

@@ -118,7 +118,16 @@ describe('grant gates', () => {
     expect(canTalk('oncall_scope_b', 'oc_shared_oncall', 'ou_owner_b')).toBe(true);
   });
 
-  it('evaluateTalk prefers chat grant over global grant and emits a chat quota key', () => {
+  it('evaluateTalk prefers an unmetered global grant over a chat grant', () => {
+    expect(evaluateTalk('g1', 'oc_1', 'ou_both')).toEqual({
+      allowed: true,
+      reason: 'globalGrant',
+      quotaKey: 'global:ou_both',
+    });
+  });
+
+  it('evaluateTalk prefers chat grant over a metered global grant and emits a chat quota key', () => {
+    getBot('g1').config.quotaState = { 'global:ou_both': { limit: 5, used: 0 } };
     expect(evaluateTalk('g1', 'oc_1', 'ou_both')).toEqual({
       allowed: true,
       reason: 'chatGrant',

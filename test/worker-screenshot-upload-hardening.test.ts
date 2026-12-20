@@ -491,6 +491,11 @@ function executeProductionSetCaptureIdentity(send: (msg: unknown) => void): Iden
   const factory = new Function('send', `
     const workerSessionEventScope = undefined;
     const lastInitConfig = undefined;
+    let cliAdapter;
+    // The extracted setCaptureIdentity gates runner-final reset through this
+    // predicate (PR #5578). These identity/revision tests never run a framed
+    // runner, so the inert gate keeps the reset branch out of scope.
+    const hasMinimaxFinalControl = () => false;
     let currentBotmuxTurnId;
     let currentBotmuxDispatchAttempt;
     let captureRevision = 0;
@@ -616,6 +621,9 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       const usageLimitTracker = { beginTurn: () => 1 }, currentUsageLimitSnapshot = () => undefined;
       const claudeBridgeActive = false, codexBridgeActive = false;
       const lastInitConfig = { cliId: 'dsh-tui' }, cliAdapter = { reliableTurnTerminal: false };
+      // setCaptureIdentity gates runner-final reset via this predicate (PR #5578);
+      // this queue/promotion harness uses dsh-tui and never resets a final receiver.
+      const hasMinimaxFinalControl = () => false;
       // Durable output handoff is negotiated per worker init; this queue-only
       // harness runs without one, so the fence write stays inert (the guard
       // short-circuits before TurnSendLedger is touched).
@@ -647,7 +655,7 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       retired: [], started: [],
     });
     expect(send.mock.calls.map(call => call[0])).toEqual([
-      { type: 'type_ahead_queued', turnId: 'om_queued', writeId: expect.any(String) },
+      { type: 'type_ahead_queued', turnId: 'om_queued', writeId: expect.any(String), dispatchAttempt: 7 },
       { type: 'turn_input_committed', turnId: 'om_queued' },
     ]);
 

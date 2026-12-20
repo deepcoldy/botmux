@@ -18,7 +18,7 @@ import { askResponseBody, parseAskBody, registerAskForResponse, verifiedAskMenti
 import { isHookPermissionAsk } from '../src/core/ask-hook/types.js';
 import { getHookAdapter } from '../src/core/ask-hook/registry.js';
 import { ASK_SELECT_ACTION, handleAskCardAction, type AskCardActionDeps } from '../src/im/lark/ask-card.js';
-import { NATIVE_STANDALONE_ASK_ORIGIN, type PendingAsk } from '../src/core/ask-types.js';
+import { NATIVE_STANDALONE_ASK_ORIGIN, pickAskCardShell, type PendingAsk } from '../src/core/ask-types.js';
 import { authorizeSessionScopedIpc, bindSessionScopedIpcIdentity } from '../src/core/daemon-ipc-session-auth.js';
 import { isSilentMessageListenerSession } from '../src/core/message-listener-silence.js';
 import { resolveAskDeliveryRoute } from '../src/core/native-gateway-ask-dispatch.js';
@@ -89,7 +89,7 @@ function world(ds: Ds, dependencies: Record<string, unknown> = {}) {
   const scope: Record<string, any> = {
     readJsonBody: async (req: { body: unknown }) => req.body,
     jsonRes: (res: { status: number; payload: unknown }, status: number, payload: unknown) => { res.status = status; res.payload = payload; },
-    parseAskBody, NATIVE_STANDALONE_ASK_ORIGIN,
+    parseAskBody, NATIVE_STANDALONE_ASK_ORIGIN, pickAskCardShell,
     findActiveBySessionId: (id: string) => [...activeSessions.values()].find(s => s.session.sessionId === id),
     shouldReturnAskStartupNotReady: () => false,
     isTrustedHostIpcRequest: () => true,

@@ -12,6 +12,7 @@
  * Who the credentials belong to is decided HERE, from the sender the daemon
  * saw, never from anything the CLI passes in.
  */
+import { normalizeActorEmail } from '../cli/current-actor.js';
 import { readPlatformBinding, readPlatformBindingByUrl } from '../platform/binding.js';
 import {
   requestCredentialGrant,
@@ -23,9 +24,7 @@ import {
   type CredentialGrantResult,
   type CredentialGrantRequest,
   type HostedTurnConsent,
-  type HostedTurnGrantSource,
 } from '../platform/credential-grant-client.js';
-import { hostedTurnProvenance } from './hosted-turn-provenance.js';
 import { resolveUnionIdFromOpenId } from '../im/lark/client.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import { logger } from '../utils/logger.js';
@@ -75,9 +74,19 @@ function platformBindingKey(binding: NonNullable<ReturnType<Deps['readBinding']>
   return JSON.stringify([binding.platformUrl.replace(/\/+$/, ''), binding.machineId]);
 }
 
-export function activePlatformCredentialBindingKey(): string | undefined {
-  const binding = deps.readBinding();
+/** Only hosted transports select a URL-level binding; direct preserves the legacy primary lookup. */
+export function platformBindingUrlForTransport(transport: BotConfig['larkTransport']): string | undefined {
+  return transport?.mode === 'hosted' ? transport.platformUrl : undefined;
+}
+
+export function activePlatformCredentialBindingKey(platformUrl?: string): string | undefined {
+  const binding = deps.readBinding(platformUrl);
   return binding ? platformBindingKey(binding) : undefined;
+}
+
+/** Canonical URL shared by authorization and later identity selection. */
+export function activePlatformCredentialUrl(platformUrl?: string): string | undefined {
+  return deps.readBinding(platformUrl)?.platformUrl.replace(/\/+$/, '');
 }
 
 const realDeps: Deps = {
@@ -103,6 +112,7 @@ export function __setPlatformCredentialDepsForTest(override: Partial<Deps> | nul
   depsGeneration++;
   unionIdCache.clear();
   unionIdLookups.clear();
+  personEmails.clear();
 }
 
 /** open_id → union_id is stable for a person within an app; cache it so a
@@ -180,6 +190,8 @@ export async function platformUnionIdFor(larkAppId: string, openId: string, sign
     recordPerson(larkAppId, openId, hit.unionId, () => revokeLegacyCredentialsBeforePersonRecord(larkAppId, openId, hit.unionId));
     return hit.unionId;
   }
+  const person = personOf(openId);
+  if (person?.appId === larkAppId) return person.unionId;
   // A broker's cancellation must not affect legacy/shared lookups or another
   // request's signal. Only request-owned contact calls take this path.
   if (signal) return lookupUnionId(larkAppId, openId, key, depsGeneration, signal);
@@ -269,21 +281,37 @@ function toIdentity(
   };
 }
 
-/** The platform page a refused person should open (null when unbound). */
-export function platformAuthorizeUrl(): string | null {
-  const binding = deps.readBinding();
-  return binding ? platformCredentialsUrl({ binding }) : null;
+/** Each person's email as the platform's directory reported it with their last grant. */
+const personEmails = new Map<string, string>();
+
+function rememberPersonEmail(unionId: string, email: string): void {
+  personEmails.delete(unionId);
+  personEmails.set(unionId, email);
+  while (personEmails.size > UNION_ID_CACHE_MAX) {
+    const oldest = personEmails.keys().next().value;
+    if (oldest === undefined) break;
+    personEmails.delete(oldest);
+  }
 }
 
-export function hostedTurnGrantSourceFor(
-  botConfig: Pick<BotConfig, 'larkAppId' | 'larkTransport'>,
-  sessionId: string | undefined,
-  turnId: string | undefined,
-): HostedTurnGrantSource | null | undefined {
-  if (botConfig.larkTransport?.mode !== 'hosted') return undefined;
-  if (!sessionId || !turnId) return null;
-  try { return hostedTurnProvenance.resolveTurn(botConfig.larkAppId, sessionId, turnId); }
-  catch { return null; }
+/** The email in the person's own ByteCloud JWT, for a grant whose directory entry the platform could not read. */
+function cloudJwtEmail(identity: LarkCliIdentity | BytedCliIdentity): string | undefined {
+  if (!('cloudJwt' in identity)) return undefined;
+  const email = jwtClaims(identity.cloudJwt)?.email;
+  if (typeof email !== 'string' || !email || /[\x00-\x1f\x7f]/.test(email)) return undefined;
+  try { return normalizeActorEmail(email); } catch { return undefined; }
+}
+
+/** The email the platform reported for this app's open_id, known once any of their credentials was issued. */
+export function platformEmailFor(larkAppId: string, openId: string): string | undefined {
+  const person = personOf(openId);
+  return person?.appId === larkAppId ? personEmails.get(person.unionId) : undefined;
+}
+
+/** The platform page a refused person should open (null when the selected platform is unbound). */
+export function platformAuthorizeUrl(platformUrl?: string): string | null {
+  const binding = deps.readBinding(platformUrl);
+  return binding ? platformCredentialsUrl({ binding }) : null;
 }
 
 /**
@@ -291,12 +319,7 @@ export function hostedTurnGrantSourceFor(
  */
 export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs): Promise<PlatformIdentityResolution> {
   if (args.signal?.aborted) return { state: 'unavailable', detail: 'credential request cancelled' };
-  const hostedTurn = hostedTurnGrantSourceFor(args.botConfig, args.sessionId, args.turnId);
-  if (hostedTurn === null) {
-    return { state: 'unavailable', detail: 'hosted turn source unavailable' };
-  }
-  const binding = deps.readBinding(args.botConfig.larkTransport?.mode === 'hosted'
-    ? args.botConfig.larkTransport.platformUrl : undefined);
+  const binding = deps.readBinding(platformBindingUrlForTransport(args.botConfig.larkTransport));
   if (!binding) return { state: 'unbound' };
 
   const unionId = args.unionId !== undefined
@@ -324,7 +347,6 @@ export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs)
     appId: args.botConfig.larkAppId,
     sessionId: args.sessionId,
     ...(args.turnId ? { turnId: args.turnId } : {}),
-    ...(hostedTurn ? { hostedTurn } : {}),
     ...(args.cloudJwtRegions ? { cloudJwtRegions: args.cloudJwtRegions } : {}),
   }, { binding, ...(args.signal ? { signal: args.signal } : {}) });
   if (args.signal?.aborted) return { state: 'unavailable', detail: 'credential request cancelled' };
@@ -336,6 +358,8 @@ export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs)
       logger.warn(`[trigger-user-auth] platform ${args.tool} grant malformed: required variable missing`);
       return { state: 'unavailable', detail: 'malformed grant' };
     }
+    const email = result.value.person?.email || cloudJwtEmail(identity);
+    if (email) rememberPersonEmail(unionId, email);
     return { state: 'granted', identity, expiresAt: result.value.expiresAt, unionId, bindingKey: platformBindingKey(binding), ...(result.value.grantedScopes!==undefined?{grantedScopes:result.value.grantedScopes}:{}) };
   }
   const detail = describeCredentialGrantFailure(result);

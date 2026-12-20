@@ -26,6 +26,8 @@
     "workflow-core:build": "node scripts/build-workflow-core-package.mjs",
     "workflow-core:test": "bun run workflow-core:build && node scripts/test-workflow-core-package.mjs",
     "workflow-core:pack": "bun run workflow-core:build && node scripts/pack-workflow-core-package.mjs",
+    "native-gateway-sdk:build": "node scripts/build-native-gateway-sdk.mjs",
+    "native-gateway-sdk:test": "node scripts/build-native-gateway-sdk.mjs && node scripts/test-native-gateway-sdk.mjs && vitest run --project unit test/native-gateway-public-sdk.test.ts test/native-gateway-protocol-sdk.test.ts test/native-gateway-managed-core-sdk.test.ts test/native-gateway-contract-routes.test.ts",
     "build:bun": "bun scripts/build-bun-binary.mjs",
     "audit:domains": "node scripts/audit-public-domains.mjs",
     "dashboard:bundle": "node scripts/build-dashboard.mjs",

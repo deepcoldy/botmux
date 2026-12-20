@@ -12,6 +12,7 @@
  * - 首次进工作台没有本地记录时，`mode` 继承全站 `readStoredThemeMode()` 的值，
  *   之后工作台存自己的一份，全站再改浅色/深色不覆盖工作台的显式选择。
  */
+import { WEB_TERMINAL_APPEARANCE } from '../../core/web-terminal-appearance.js';
 import {
   normalizeThemeMode,
   readStoredThemeMode,
@@ -216,24 +217,8 @@ export interface WorkbenchTermTheme {
   white: string;
 }
 
-/**
- * `classic` = 终端页现有配色**原样**（Tokyo Night，src/worker.ts 里那份字面量）。
- * 存量用户切不切主题都看不出变化，这也是默认风格。
- */
-export const WORKBENCH_CLASSIC_TERM_THEME: WorkbenchTermTheme = {
-  background: '#1a1b26',
-  foreground: '#a9b1d6',
-  cursor: '#c0caf5',
-  selectionBackground: '#33467c',
-  black: '#15161e',
-  red: '#f7768e',
-  green: '#9ece6a',
-  yellow: '#e0af68',
-  blue: '#7aa2f7',
-  magenta: '#bb9af7',
-  cyan: '#7dcfff',
-  white: '#a9b1d6',
-};
+/** `classic` 沿用会话终端启动时的配色（Tokyo Night）。 */
+export const WORKBENCH_CLASSIC_TERM_THEME: WorkbenchTermTheme = WEB_TERMINAL_APPEARANCE.theme;
 
 /**
  * `reader`（「阅读」）= 低饱和 muted 版：直接映射该套配色的 token（--term-bg /

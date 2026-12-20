@@ -51,8 +51,17 @@ import { listPendingAsks } from './ask-broker.js';
 import { isPermissionApprovalAsk } from './ask-hook/types.js';
 import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
 import { composeSessionQueueState, type SessionQueueState } from './session-queue-state.js';
+import { sessionDisplayPreview } from './session-display-preview.js';
+import type { SessionDisplayFields } from './session-display-title.js';
+import { getSessionHistoryRevision } from '../dashboard/session-history-live-bridge.js';
 
 export interface SessionRow extends SessionMessagePreview {
+  /** Authenticated display data. The anonymous projector drops preview* on both snapshots and SSE. */
+  previewCliTitle?: string | null;
+  previewFixedTitle?: boolean;
+  previewTaskSince?: number;
+  nativeSessionTitleUserDefined?: boolean;
+  previewRuntime?: SessionDisplayFields['previewRuntime'];
   waiting?: SessionWaiting | null;
   /** Current-turn execution observation (working rows only). */
   executionActivity?: ExecutionActivity;
@@ -118,6 +127,8 @@ export interface SessionRow extends SessionMessagePreview {
   traeHome?: string;
   spawnedAt: number;
   lastMessageAt: number;
+  /** Advances on live history writes, including edits/recalls/card-only updates. */
+  historyRevision?: number;
   closedAt?: number;
   workingDir?: string;
   chatId: string;
@@ -623,6 +634,10 @@ function maybeSessionRowUsage(
   return base;
 }
 
+function sessionHistoryRevisionField(sessionId: string): Pick<SessionRow, 'historyRevision'> {
+  return { historyRevision: getSessionHistoryRevision(sessionId) ?? 0 };
+}
+
 export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptions): SessionRow {
   const brand = getBotBrand(ds.larkAppId);
   const topicLink = sessionThreadLink(ds.session, brand);
@@ -662,6 +677,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: ds.session.entryAgentHit,
     ...sessionRuntimeFields(ds.session),
+    ...sessionDisplayPreview(ds.session, ds),
     ...qoderLiveMetadataFields(ds),
     ...modelPinField(ds.session, ds),
     // 待办池(queued)会话 CLI 没起，不该算「忙」——报 'idle' 免得 overview 的忙碌
@@ -696,6 +712,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
       : {}),
     spawnedAt: sessionCreatedAtMs(ds.session) || ds.spawnedAt,
     lastMessageAt,
+    ...sessionHistoryRevisionField(ds.session.sessionId),
     ...(lastActivityAt > 0 ? { lastActivityAt } : {}),
     ...(executionActivity ? { executionActivity } : {}),
     waiting: waiting ?? null,
@@ -793,6 +810,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: s.entryAgentHit,
     ...sessionRuntimeFields(s),
+    ...sessionDisplayPreview(s),
     ...modelPinField(s),
     status: 'closed',
     ...closedResumabilityFields(s),
@@ -809,6 +827,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
       : {}),
     spawnedAt: sessionCreatedAtMs(s),
     lastMessageAt: s.closedAt ? (parseSessionTime(s.closedAt) ?? sessionLastActivityAtMs(s)) : sessionLastActivityAtMs(s),
+    ...sessionHistoryRevisionField(s.sessionId),
     closedAt: s.closedAt ? Date.parse(s.closedAt) : undefined,
     workingDir: s.workingDir,
     chatId: s.chatId,
@@ -876,6 +895,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: s.entryAgentHit,
     ...sessionRuntimeFields(s),
+    ...sessionDisplayPreview(s),
     ...modelPinField(s),
     status: s.queued ? 'idle' : 'dormant',
     adopt: !!s.adoptedFrom,
@@ -890,6 +910,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
       : {}),
     spawnedAt: sessionCreatedAtMs(s),
     lastMessageAt: sessionLastActivityAtMs(s),
+    ...sessionHistoryRevisionField(s.sessionId),
     workingDir: s.workingDir,
     chatId: s.chatId,
     chatType: s.chatType,

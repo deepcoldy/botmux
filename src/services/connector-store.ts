@@ -49,6 +49,11 @@ export interface ConnectorDefinition {
     chatId?: string;
     allowChats?: string[];
     workflowId?: string;
+    /** Absolute directory set by a Dashboard administrator on a turn connector.
+     *  A webhook request may name `workingDir` in its body for the new session
+     *  it opens; that directory must resolve inside this root. Absent = the
+     *  body field is ordinary event data and selects no directory. */
+    workingDirRoot?: string;
   };
   promptEnvelope: {
     sourceName: string;

@@ -33,8 +33,12 @@ export interface NativeGrantRequest {
 
 export interface NativeCoreState {
   grants: Record<string, NativeGrant>;
+  /** Open group scopes and their generation. Unlike individual grants these
+   * have neither an expiry nor a quota. Absent on older connections. */
+  openGroups?: Record<string, number>;
   requests: Record<string, NativeGrantRequest>;
   receipts: Record<string, {
+    /** Personal grant hash or the group scope (group:<chatid>) used for admission. */
     grant: string;
     revision: number;
   }>;
@@ -53,9 +57,16 @@ export interface NativeCoreState {
     hash: string;
     sourceId: string;
     sourceUser: string;
+    /** Scope for rechecking an active fallback without another source request. */
+    fallback?: { sourceBotId: string; chatType: WecomInboundMessage['chatType']; sourceChat: string };
     sessionId?: string;
     triggerId?: string;
-    status: 'pending' | 'accepted' | 'uncertain' | 'cancelled';
+    /** A revoked fallback had already been acknowledged to its source. */
+    status: 'pending' | 'accepted' | 'uncertain' | 'cancelled' | 'revoked';
+    /** Retry only this receipt's exact interrupt, including after restart. */
+    interruptPending?: true;
+    /** The core already returned a terminal result or confirmed interruption. */
+    finished?: true;
     request?: unknown;
     /** `mention`: a group hand-over taken as task `taskKey` at `at`. Absent: a quota-limit hand-over. */
     operation?: 'mention';
@@ -111,22 +122,36 @@ export const nativeScope = (m: Pick<WecomInboundMessage, 'chatType' | 'conversat
 export const nativeGrantKey = (userId: string, scope: string) =>
   createHash('sha256').update(JSON.stringify([userId, scope])).digest('hex');
 
+type NativeActor = Pick<WecomInboundMessage, 'userId' | 'chatType' | 'conversationId'>;
+
+function openGroupRevision(state: NativeCoreState, message: NativeActor): number | undefined {
+  if (message.chatType !== 'group' || !message.conversationId) return undefined;
+  const revision = state.openGroups?.[nativeScope(message)];
+  return Number.isSafeInteger(revision) ? revision : undefined;
+}
+
 export function nativeCapability(
   state: NativeCoreState,
   policy: NativeAdmissionPolicy,
-  message: Pick<WecomInboundMessage, 'userId' | 'chatType' | 'conversationId'>,
+  message: NativeActor,
   now: number,
   checkQuota = true,
+  audience: 'chat' | 'individual' = 'chat',
 ): 'operate' | 'talk' | 'denied' {
-  if (policy.blockedUsers?.includes(message.userId)) {
+  if (!message.userId || policy.blockedUsers?.includes(message.userId)) {
     return 'denied';
   }
   if (policy.allowedUsers.includes(message.userId)) {
     return 'operate';
   }
   const grant = state.grants[nativeGrantKey(message.userId, nativeScope(message))];
-  if (grant && nativeGrantLive(grant, now) && (!checkQuota || grant.used < grant.limit)) {
-    return grant.rights;
+  if (grant && nativeGrantLive(grant, now)) {
+    if (!checkQuota || grant.used < grant.limit) return grant.rights;
+    // An operator cannot use group talk to bypass a spent personal quota.
+    if (message.chatType === 'group' && grant.rights === 'operate') return 'denied';
+  }
+  if (audience === 'chat' && openGroupRevision(state, message) !== undefined) {
+    return 'talk';
   }
   return message.chatType === 'single' && policy.p2pOpen ? 'talk' : 'denied';
 }
@@ -172,14 +197,21 @@ export function nativeReserve(
   if (state.receipts[key]) {
     return nativeTaskAllowed(state, p, m, key, now);
   }
-  if (nativeCapability(state, p, m, now) === 'denied') {
+  const capability = nativeCapability(state, p, m, now);
+  if (capability === 'denied') {
     return false;
+  }
+  if (p.allowedUsers.includes(m.userId)) return true;
+  // Like Feishu, group talk takes precedence over metered personal talk.
+  // Keep a receipt so closing and reopening cannot revive a queued task.
+  const revision = openGroupRevision(state, m);
+  if (capability === 'talk' && revision !== undefined) {
+    state.receipts[key] = { grant: nativeScope(m), revision };
+    return true;
   }
   const gkey = nativeGrantKey(m.userId, nativeScope(m));
   const grant = state.grants[gkey];
-  if (!p.allowedUsers.includes(m.userId)
-    && grant
-    && nativeGrantLive(grant, now)) {
+  if (grant && nativeGrantLive(grant, now)) {
     if (grant.used >= grant.limit) {
       // Reached only in a private chat open to everyone (nativeCapability says
       // `talk` there). A talk grant whose quota is used up talks like anyone
@@ -196,19 +228,25 @@ export function nativeReserve(
 export function nativeTaskAllowed(
   state: NativeCoreState,
   p: NativeAdmissionPolicy,
-  m: WecomInboundMessage,
+  m: NativeActor,
   key: string,
   now: number,
 ): boolean {
   const receipt = state.receipts[key];
   if (receipt) {
+    if (p.blockedUsers?.includes(m.userId)) return false;
+    if (receipt.grant === nativeScope(m)) {
+      const revision = openGroupRevision(state, m);
+      return revision !== undefined && receipt.revision === revision;
+    }
     const grant = state.grants[receipt.grant];
-    return !p.blockedUsers?.includes(m.userId)
-      && !!grant
+    return !!grant
       && nativeGrantLive(grant, now)
       && grant.revision === receipt.revision;
   }
-  return nativeCapability(state, p, m, now, false) !== 'denied';
+  // Every task admitted via group talk has a receipt. Opening a group later
+  // must not authorise unrelated older tasks.
+  return nativeCapability(state, p, m, now, false, 'individual') !== 'denied';
 }
 
 export function nativeRequestGrant(

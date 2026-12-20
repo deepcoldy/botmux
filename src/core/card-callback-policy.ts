@@ -1,6 +1,45 @@
+import {
+  isPluginMicroFeedbackAction,
+  parsePluginMicroFeedbackVerdict,
+} from './card-action-namespace.js';
+
 export interface InteractiveCardCallbackPolicy {
   /** True only when this callback action belongs to the selected plugin. */
   allowsAction(action: string): boolean;
+}
+
+/**
+ * Compose a base plugin callback policy with host-reserved micro-feedback
+ * admission. When `microFeedbackEnabled` is true, the four canonical
+ * `botmux.micro_feedback.{accepted,snoozed,dismissed_noisy,corrected}` actions
+ * are admitted without conflicting across plugins; any other action under the
+ * reserved prefix is always rejected.
+ */
+export function withPluginMicroFeedbackPolicy(
+  base: InteractiveCardCallbackPolicy,
+  microFeedbackEnabled: boolean,
+): InteractiveCardCallbackPolicy {
+  return {
+    allowsAction(action: string): boolean {
+      if (isPluginMicroFeedbackAction(action)) {
+        return microFeedbackEnabled && parsePluginMicroFeedbackVerdict(action) !== undefined;
+      }
+      return base.allowsAction(action);
+    },
+  };
+}
+
+function isActionAllowedByPolicy(
+  action: string | undefined,
+  policy?: InteractiveCardCallbackPolicy,
+): boolean {
+  if (!action || !policy) return false;
+  // Defense-in-depth: never admit unknown actions under the reserved
+  // micro-feedback namespace even if a caller passes a permissive predicate.
+  if (isPluginMicroFeedbackAction(action) && parsePluginMicroFeedbackVerdict(action) === undefined) {
+    return false;
+  }
+  return policy.allowsAction(action);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -49,7 +88,7 @@ function hasAllowedCallbackBehavior(element: Record<string, unknown>, policy?: I
   return !!policy && Array.isArray(element.behaviors) && element.behaviors.some(behavior => {
     if (!isRecord(behavior) || behavior.type !== 'callback') return false;
     const action = pluginActionFor(behavior);
-    return !!action && policy.allowsAction(action);
+    return isActionAllowedByPolicy(action, policy);
   });
 }
 
@@ -81,7 +120,7 @@ function findAllowedFormSubmit(
       const action = pluginActionFor(value);
       // Card 2.0 stores the callback on the button's `behaviors`; the legacy
       // shape stores it on the button's top-level `value.action`.
-      if ((!!action && policy.allowsAction(action)) || hasAllowedCallbackBehavior(value, policy)) {
+      if (isActionAllowedByPolicy(action, policy) || hasAllowedCallbackBehavior(value, policy)) {
         return true;
       }
     }
@@ -116,7 +155,7 @@ function findDisallowedBehavior(
     if (behavior.type === 'open_url') continue;
     if (behavior.type !== 'callback') return `${itemPath}.type`;
     const action = pluginActionFor(behavior);
-    if (!action || !policy?.allowsAction(action)) return `${itemPath}.type`;
+    if (!isActionAllowedByPolicy(action, policy)) return `${itemPath}.type`;
     if (isRecord(behavior.value)) {
       for (const field of ['key', 'root_id'] as const) {
         if (typeof behavior.value[field] === 'string') return `${itemPath}.value.${field}`;
@@ -145,7 +184,7 @@ function walkCardCallback(
   const allowedPluginForm = inAllowedPluginForm
     || (value.tag === 'form' && !!policy && hasAllowedFormSubmit(value, policy));
   const action = pluginActionFor(value);
-  const allowedPluginAction = !!action && !!policy && policy.allowsAction(action);
+  const allowedPluginAction = isActionAllowedByPolicy(action, policy);
   const admittedByBehavior = hasAllowedCallbackBehavior(value, policy);
   const callbackAdmitted = allowedPluginAction || admittedByBehavior;
   // A native reset button (v2 `form_action_type: 'reset'` or v1
@@ -175,8 +214,21 @@ function walkCardCallback(
     return `${path}.action_type`;
   }
   if (typeof value.tag === 'string') {
-    if (CARD_CALLBACK_CONTROL_TAGS.has(value.tag) && !allowedPluginAction && !allowedPluginForm) {
-      return `${path}.tag(${value.tag})`;
+    if (CARD_CALLBACK_CONTROL_TAGS.has(value.tag)) {
+      // The top-level value fence only guards STANDALONE controls admitted via
+      // an allowed behavior. Inside an admitted form the submit is the trust
+      // anchor and a control's non-action `value` is legitimate metadata (the
+      // pre-existing behavior); a smuggled value.action is still caught by the
+      // generic `value.action` check below regardless of form context.
+      if (
+        !allowedPluginForm
+        && 'value' in value && value.value !== undefined && !allowedPluginAction
+      ) {
+        return `${path}.value`;
+      }
+      if (!callbackAdmitted && !allowedPluginForm) {
+        return `${path}.tag(${value.tag})`;
+      }
     }
     if (value.tag === 'button') {
       if ('value' in value && value.value !== undefined && !allowedPluginAction) return `${path}.value`;

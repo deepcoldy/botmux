@@ -1,19 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, lstatSync,
-  mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, writeFileSync,
+  mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { findOncallChat, type BotConfig } from '../bot-registry.js';
 import { config } from '../config.js';
+import { normalizeTraceFollowup } from '../core/oncall-trace-followup.js';
 import { turnFinishedStatus, type TurnFinishedTerminalStatus } from '../core/turn-finished-event.js';
 import { readSkillFrontmatter } from '../core/skills/frontmatter.js';
 import { directSkillNames, packIdsInPolicy } from '../core/skills/references.js';
 import type { Session } from '../types.js';
+import { getCachedChatName } from '../im/lark/client.js';
+import {
+  matchesTraceGroupNameRegex, needsGroupNameForTraceScope, resolveEffectiveTraceScope, validateTraceGroupNameRegex, type TraceMode,
+} from '../utils/trace-group-regex.js';
 import { atomicWriteFileAtSync, atomicWriteFileSync } from '../utils/atomic-write.js';
 import { readBoundedFileSync } from '../utils/bounded-file.js';
-import { FileLockTimeoutError, withFileLockSync } from '../utils/file-lock.js';
+import { FileLockTimeoutError, withFileLock, withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { expandHomePath } from '../utils/working-dir.js';
 import { buildSafeInsightConversation } from './insight/report.js';
@@ -24,6 +29,8 @@ import { oncallTraceLockDirectory } from './project-authority-paths.js';
 import {
   boundedTraceText, encodeTraceArtifact, maxArtifactBytes, persistTraceArtifact, safeTraceTurnId, traceLabel,
 } from './oncall-trace-artifact.js';
+import { maxEventBytes, reverseTraceEvents } from './oncall-trace-events.js';
+import type { FollowupCursor } from './oncall-trace-followup.js';
 import { scrubTraceArtifactText } from './oncall-trace-scrub.js';
 import { traceRepoVersions, type TraceRepoVersion } from './oncall-trace-repo.js';
 import { hashTraceSkill, type SkillHash } from './oncall-trace-skills.js';
@@ -44,6 +51,12 @@ export { suggestOncallTraceDir } from '../utils/oncall-trace-path.js';
 
 export interface OncallTraceMeta {
   schemaVersion: 1;
+  recordedFeedbackKeys?: string[];
+  interruptedFeedbackKeys?: string[];
+  threadFollowup?: FollowupCursor;
+  chatFollowup?: FollowupCursor;
+  /** Never collect replies from before a resume or a settled turn. */
+  followupAfter?: string;
   expired?: true;
   retentionBoundary?: true;
   /** Code and Skill versions when the CLI last started, before any turn. */
@@ -55,7 +68,9 @@ export interface OncallTraceMeta {
   transcriptPath?: string;
   model?: string;
   chatId: string;
+  chatType?: 'group' | 'p2p';
   chatName?: string;
+  traceMode?: TraceMode;
   rootMessageId?: string;
   scope?: string;
   workingDir?: string;
@@ -71,7 +86,8 @@ export interface OncallTraceMeta {
 
 type TraceDirValidation = { ok: true; resolvedPath: string } | { ok: false; error: string };
 type MessageCursor = { transcript: string; offset: number; prefixSha256?: string };
-type TraceProgress = Pick<OncallTraceMeta, 'status' | 'updatedAt' | 'closedAt' | 'turnCount' | 'recordedTurnIds'
+type TraceProgress = Pick<OncallTraceMeta, 'recordedFeedbackKeys' | 'interruptedFeedbackKeys' | 'threadFollowup' | 'chatFollowup' | 'followupAfter'
+  | 'status' | 'updatedAt' | 'closedAt' | 'turnCount' | 'recordedTurnIds'
   | 'cliId' | 'cliSessionId' | 'transcriptPath' | 'model' | 'workingDir'>
   & TraceCursors;
 type TraceCursors = {
@@ -102,7 +118,7 @@ type DiskMeta = OncallTraceMeta & TraceCursors & {
   };
 };
 
-type TraceSession = Pick<Session, 'sessionId' | 'chatId' | 'chatType' | 'chatDisplayName' | 'title'
+type TraceSession = Pick<Session, 'larkAppId' | 'closedAt' | 'lastTurn' | 'sessionId' | 'chatId' | 'chatType' | 'chatDisplayName' | 'title'
   | 'createdAt' | 'rootMessageId' | 'scope' | 'workingDir' | 'cliId' | 'cliSessionId'
   | 'cliLaunchSnapshot' | 'model' | 'protectedResults' | 'oncallTraceDir' | 'oncallTraceRoot' | 'status'>;
 type Protection = Pick<ProtectedResultStore, 'sessionHasProtection'>
@@ -119,7 +135,6 @@ type TraceTurn = {
   senderOpenId?: string;
 };
 
-const maxEventBytes = 64 * 1024;
 const maxMetaBytes = 512 * 1024;
 const maxSkillBytes = 64 * 1024;
 const maxTraceTranscriptBytes = 2 * 1024 * 1024;
@@ -267,9 +282,70 @@ export function validateOncallTraceDir(raw: string, opts?: { createIfMissing?: b
   }
 }
 
-export function isOncallTraceEligible(bot: BotConfig, session: Pick<Session, 'chatId' | 'chatType'>): boolean {
-  return bot.defaultOncall?.enabled === true && !!bot.defaultOncall.traceDir?.trim()
-    && session.chatType === 'group' && !!findOncallChat(bot.larkAppId, session.chatId);
+export function resolveOncallTraceMode(
+  bot: BotConfig,
+  session: Pick<Session, 'chatId' | 'chatType' | 'chatDisplayName'>,
+): TraceMode | undefined {
+  const settings = bot.defaultOncall;
+  if (!settings?.traceDir?.trim()) return undefined;
+  if (session.chatType === 'group') {
+    if (settings.enabled === true && findOncallChat(bot.larkAppId, session.chatId)) return 'oncall';
+    const scope = resolveEffectiveTraceScope(settings);
+    if (scope === 'all_chats') return 'general';
+    if (scope === 'group_regex') {
+      // Name matching is for trace collection only. It never creates a chat binding.
+      return matchesTraceGroupNameRegex(
+        settings.traceGroupNameRegex, session.chatDisplayName?.trim() || getCachedChatName(bot.larkAppId, session.chatId),
+      ) ? 'general' : undefined;
+    }
+    return undefined;
+  }
+  if (session.chatType === 'p2p') {
+    if (settings.traceIncludePrivate !== true) return undefined;
+    const scope = resolveEffectiveTraceScope(settings);
+    if (scope === 'all_chats') return 'general';
+    if (scope === 'group_regex') {
+      return validateTraceGroupNameRegex(settings.traceGroupNameRegex) ? 'general' : undefined;
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+export function isOncallTraceEligible(bot: BotConfig, session: Pick<Session, 'chatId' | 'chatType' | 'chatDisplayName'>): boolean {
+  return resolveOncallTraceMode(bot, session) !== undefined;
+}
+
+/** Whether Oncall report prompt hints should be injected for this session.
+ *  Bound Oncall groups and matching group_regex groups retain the PR #5531
+ *  hint; unbound all_chats groups and p2p chats are recorded silently. */
+export function isOncallPromptEligible(
+  bot: BotConfig,
+  session: Pick<Session, 'chatId' | 'chatType' | 'chatDisplayName'>,
+): boolean {
+  const settings = bot.defaultOncall;
+  if (session.chatType !== 'group' || !settings?.traceDir?.trim()) return false;
+  if (settings.enabled === true && findOncallChat(bot.larkAppId, session.chatId)) return true;
+  if (resolveEffectiveTraceScope(settings) === 'group_regex') {
+    return matchesTraceGroupNameRegex(
+      settings.traceGroupNameRegex, session.chatDisplayName?.trim() || getCachedChatName(bot.larkAppId, session.chatId),
+    );
+  }
+  return false;
+}
+
+/** Whether daemon admission should look up a group's display name for trace
+ *  matching or prompt eligibility. */
+export function shouldResolveGroupChatNameForTrace(
+  bot: BotConfig,
+  chatId: string,
+  chatType: 'group' | 'p2p' | undefined,
+): boolean {
+  if (chatType !== 'group' || !chatId) return false;
+  const settings = bot.defaultOncall;
+  if (!settings?.traceDir?.trim()) return false;
+  return needsGroupNameForTraceScope(settings)
+    || (settings.enabled === true && !!findOncallChat(bot.larkAppId, chatId));
 }
 
 function traceRoot(bot: BotConfig): string {
@@ -335,7 +411,7 @@ function withTraceFiles<T>(root: string, path: string, operation: (files: TraceF
   } finally { closeSync(fd); }
 }
 
-function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skills' | 'versions' | 'improvements' | 'changes' | 'bytedcli', operation: (files: TraceFiles) => T): T {
+function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skills' | 'versions' | 'improvements' | 'changes' | 'bytedcli' | 'followups', operation: (files: TraceFiles) => T): T {
   const child = join(parent.dir, name);
   const path = join(parent.path, name);
   let created = false;
@@ -354,20 +430,75 @@ function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skil
   } finally { closeSync(fd); }
 }
 
-function traceLockTarget(bot: BotConfig, session: TraceSession): string {
+export function resolveOncallTraceLockTarget(
+  larkAppId: string,
+  sessionId: string,
+  dataDir = config.session.dataDir,
+): string {
   // Keep host-owned coordination files outside the artifact directory that
   // the sandbox grants to the CLI.
-  const dir = oncallTraceLockDirectory(config.session.dataDir);
+  const dir = oncallTraceLockDirectory(dataDir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const key = sha256(Buffer.from(JSON.stringify([bot.larkAppId, session.sessionId])));
+  const key = sha256(Buffer.from(JSON.stringify([larkAppId, sessionId])));
   return join(dir, key);
+}
+
+function traceLockTarget(bot: BotConfig, session: TraceSession): string {
+  return resolveOncallTraceLockTarget(bot.larkAppId, session.sessionId, config.session.dataDir);
+}
+
+/**
+ * Acquires the cross-process + in-process trace file locks for one or more targets
+ * in deterministic lexicographical order, serializing async consumers (such as
+ * Bot Memory Phase 3 commit) with trace recording and retention expiry cleanup.
+ */
+export async function withOncallTraceLocks<T>(
+  targets: readonly string[],
+  operation: () => Promise<T>,
+  opts?: { maxWaitMs?: number },
+): Promise<T> {
+  const sorted = [...new Set(targets)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const waitMs = opts?.maxWaitMs ?? traceLockWaitMs();
+  const acquire = async (idx: number): Promise<T> => {
+    if (idx >= sorted.length) return operation();
+    const target = sorted[idx]!;
+    const previous = pendingTraceWrites.get(target);
+    let releaseQueue!: () => void;
+    const queueTail = new Promise<void>((resolve) => { releaseQueue = resolve; });
+    pendingTraceWrites.set(target, queueTail);
+    try {
+      await previous?.catch(() => {});
+      return await withFileLock(target, () => acquire(idx + 1), { maxWaitMs: waitMs });
+    } finally {
+      releaseQueue();
+      if (pendingTraceWrites.get(target) === queueTail) {
+        pendingTraceWrites.delete(target);
+      }
+    }
+  };
+  return acquire(0);
+}
+
+// A cross-process trace critical section performs transcript/skill reads plus
+// a meta + events.jsonl append/fsync commit. Under heavy CI oversubscription a
+// live holder can be descheduled for far longer than the old fixed 5s give-up.
+// Giving up used to throw FileLockTimeoutError that recordOncallTraceTurn then
+// swallowed, so the settlement was permanently lost while the spawned record
+// process still exited 0 (observed as 79/80 missing settlements). Wait
+// generously; the underlying file lock reclaims dead holders via its stale-break
+// protocol, so a live holder is the only thing we wait on. Tests can shrink it.
+const DEFAULT_TRACE_LOCK_WAIT_MS = 60_000;
+function traceLockWaitMs(): number {
+  const raw = Number(process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_TRACE_LOCK_WAIT_MS;
 }
 
 async function withQueuedTraceLock<T>(target: string, operation: () => T): Promise<T> {
   const previous = pendingTraceWrites.get(target);
+  const waitMs = traceLockWaitMs();
   const pending = (async () => {
     await previous?.catch(() => {});
-    const deadline = performance.now() + 5_000;
+    const deadline = performance.now() + waitMs;
     for (;;) {
       try {
         return withFileLockSync(target, operation, { maxWaitMs: 0 });
@@ -407,12 +538,49 @@ function readMeta(files: TraceFiles, bot: BotConfig, session: TraceSession): Dis
   } finally { closeSync(fd); }
 }
 
+class SessionTraceMetaExistsError extends Error {
+  constructor() {
+    super('session_trace_meta_exists');
+  }
+}
+
 function writeMeta(files: TraceFiles, meta: DiskMeta): void {
   const data = JSON.stringify(meta, null, 2) + '\n';
   if (Buffer.byteLength(data) > maxMetaBytes) throw new Error('session_trace_meta_too_large');
   const opts = { mode: 0o600, durable: true, followTargetSymlink: false };
   if (files.fd === undefined) atomicWriteFileSync(join(files.dir, 'meta.json'), data, opts);
   else atomicWriteFileAtSync(files.fd, 'meta.json', data, opts);
+}
+
+function writeMetaExclusive(files: TraceFiles, meta: DiskMeta): void {
+  const data = JSON.stringify(meta, null, 2) + '\n';
+  if (Buffer.byteLength(data) > maxMetaBytes) throw new Error('session_trace_meta_too_large');
+  const metaPath = join(files.dir, 'meta.json');
+  let fd: number;
+  try {
+    fd = openSync(metaPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow, 0o600);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST' || code === 'ELOOP') throw new SessionTraceMetaExistsError();
+    throw error;
+  }
+  let closed = false;
+  try {
+    writeFileSync(fd, data, 'utf8');
+    fchmodSync(fd, 0o600);
+    fsyncSync(fd);
+  } catch (error) {
+    try { closeSync(fd); closed = true; } catch {}
+    try { unlinkSync(metaPath); } catch {}
+    throw error;
+  } finally {
+    if (!closed) closeSync(fd);
+  }
+  if (files.fd !== undefined) fsyncSync(files.fd);
+  else if (process.platform !== 'win32') {
+    const directoryFd = openSync(files.dir, 'r');
+    try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
+  }
 }
 
 /** An improvement can span multiple sessions. Store its receipt at the Oncall trace root. */
@@ -527,7 +695,7 @@ function sessionTracePath(root: string, session: TraceSession, title: string, no
   const pad = (part: number) => String(part).padStart(2, '0');
   const day = `${time.getFullYear()}-${pad(time.getMonth() + 1)}-${pad(time.getDate())}`;
   const clock = [time.getHours(), time.getMinutes(), time.getSeconds()].map(pad).join('');
-  const clean = (value: string) => scrubTraceText(value).replace(/[^\p{L}\p{N}_-]+/gu, '-')
+  const clean = (value: string) => scrubTraceText(value.normalize('NFC')).replace(/[^\p{L}\p{N}_-]+/gu, '-')
     .replace(/-+/g, '-').replace(/^-|-$/g, '');
   const slug = Array.from(clean(title)).slice(0, 32).join('') || `chat-${clean(session.chatId.slice(-6))}`;
   const id = session.sessionId.slice(0, 8).replace(/[^A-Za-z0-9_-]/g, '_');
@@ -575,6 +743,109 @@ async function recordStartVersions(
   } catch (error) { warn('record start versions', error); }
 }
 
+const maxSessionTraceDirAttempts = 32;
+
+function isClaimableMeta(meta: DiskMeta): boolean {
+  if (!Array.isArray(meta.recordedTurnIds) || !Array.isArray(meta.loadedSkills)) return false;
+  if (typeof meta.turnCount !== 'number' || !Number.isFinite(meta.turnCount)) return false;
+  if (meta.status === 'active') return true;
+  return meta.status === 'closed'
+    && typeof meta.closedAt === 'string'
+    && Number.isFinite(Date.parse(meta.closedAt));
+}
+
+function tryWithClaimedSessionTraceDir<T>(
+  root: string,
+  candidate: string,
+  bot: BotConfig,
+  session: TraceSession,
+  use: (path: string, files: TraceFiles, claimedMeta: DiskMeta) => T,
+): { matched: true; value: T } | { matched: false } {
+  let invoked = false;
+  try {
+    const stat = lstatSync(candidate);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return { matched: false };
+    return withTraceFiles(root, candidate, files => {
+      const meta = readMeta(files, bot, session);
+      if (!isClaimableMeta(meta)) return { matched: false as const };
+      invoked = true;
+      return { matched: true as const, value: use(candidate, files, meta) };
+    });
+  } catch (error) {
+    if (invoked) throw error;
+    return { matched: false };
+  }
+}
+
+let beforeOpenCreatedDirForTest: ((candidate: string) => void) | undefined;
+
+export function __testOnly_setBeforeOpenCreatedSessionTraceDir(
+  hook: ((candidate: string) => void) | undefined,
+): void {
+  beforeOpenCreatedDirForTest = hook;
+}
+
+function withAllocatedSessionTraceDir<T>(
+  root: string,
+  basePath: string,
+  bot: BotConfig,
+  session: TraceSession,
+  use: (path: string, files: TraceFiles, claimedMeta: DiskMeta | undefined) => T,
+): T {
+  const day = dirname(basePath);
+  // Pass 1: prefer reusing an already-owned, structurally valid directory
+  // (e.g. -2 when basePath was removed) before allocating a fresh slot.
+  let dayExists = false;
+  try {
+    const dayStat = lstatSync(day);
+    dayExists = dayStat.isDirectory() && !dayStat.isSymbolicLink();
+  } catch {
+    dayExists = false;
+  }
+  if (dayExists) {
+    for (let attempt = 1; attempt <= maxSessionTraceDirAttempts; attempt++) {
+      const candidate = attempt === 1 ? basePath : `${basePath}-${attempt}`;
+      const claimed = tryWithClaimedSessionTraceDir(root, candidate, bot, session, use);
+      if (claimed.matched) return claimed.value;
+    }
+  }
+
+  // Pass 2: atomically claim a free slot or adopt a valid slot raced into existence.
+  mkdirSync(day, { recursive: true, mode: 0o700 });
+  checkTraceDirectory(root, day);
+  for (let attempt = 1; attempt <= maxSessionTraceDirAttempts; attempt++) {
+    const candidate = attempt === 1 ? basePath : `${basePath}-${attempt}`;
+    try {
+      mkdirSync(candidate, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const claimed = tryWithClaimedSessionTraceDir(root, candidate, bot, session, use);
+      if (claimed.matched) return claimed.value;
+      continue;
+    }
+    beforeOpenCreatedDirForTest?.(candidate);
+    const created = withTraceFiles(root, candidate, (files): { done: true; value: T } | { done: false } => {
+      try {
+        return { done: true, value: use(candidate, files, undefined) };
+      } catch (error) {
+        if (!(error instanceof SessionTraceMetaExistsError)) throw error;
+        let invoked = false;
+        try {
+          const meta = readMeta(files, bot, session);
+          if (!isClaimableMeta(meta)) return { done: false };
+          invoked = true;
+          return { done: true, value: use(candidate, files, meta) };
+        } catch (claimError) {
+          if (invoked) throw claimError;
+          return { done: false };
+        }
+      }
+    });
+    if (created.done) return created.value;
+  }
+  throw new Error('session_trace_directory_collision');
+}
+
 function prepareSessionOncallTraceDir({
   bot, session, protection, now, cliId, model, workingDir, stillActive, captureId,
 }: TraceContext & {
@@ -582,17 +853,20 @@ function prepareSessionOncallTraceDir({
   stillActive?: () => boolean; captureId: string;
 }): string | undefined {
   return traceAttempt('prepare session directory', () => {
-    if (session.status === 'closed' || !isOncallTraceEligible(bot, session)) return undefined;
-    const root = sessionTraceRoot(bot, session);
-    const path = session.oncallTraceDir ?? sessionTracePath(
-      root, session, session.chatDisplayName || (isProtected(bot, session, protection) ? '' : session.title), now,
-    );
-    if (!session.oncallTraceDir) {
-      const day = dirname(path);
-      mkdirSync(day, { recursive: true, mode: 0o700 });
-      checkTraceDirectory(root, day);
-      mkdirSync(path, { recursive: true, mode: 0o700 });
+    const traceMode = resolveOncallTraceMode(bot, session);
+    if (session.status === 'closed' || !traceMode) return undefined;
+    // A cold lookup can finish after the daemon's title budget but before
+    // worker launch. Persist the admitting name with the new trace path.
+    if (!session.oncallTraceDir && session.chatType === 'group' && !session.chatDisplayName?.trim()
+      && resolveEffectiveTraceScope(bot.defaultOncall) !== 'oncall_only') {
+      session.chatDisplayName = getCachedChatName(bot.larkAppId, session.chatId);
     }
+    const root = sessionTraceRoot(bot, session);
+    // Avoid embedding private message titles or personal names in p2p folder names.
+    const dirTitle = session.chatType === 'p2p'
+      ? '' : (session.chatDisplayName || (isProtected(bot, session, protection) ? '' : session.title));
+    const existingPath = session.oncallTraceDir;
+    const basePath = existingPath ? undefined : sessionTracePath(root, session, dirTitle, now);
 
     const target = traceLockTarget(bot, session);
     const cliSessionId = session.cliSessionId;
@@ -605,7 +879,7 @@ function prepareSessionOncallTraceDir({
     // The worker can start as soon as this method returns, even if metadata
     // refresh is queued. Capture its launch boundary before waiting for a lock.
     const opened = readCheckpoint();
-    const prepare = () => withTraceFiles(root, path, files => {
+    const prepareInFiles = (path: string, files: TraceFiles, initialMeta: DiskMeta | undefined): string | undefined => {
       const readback = readCheckpoint();
       const observed = readback === 'missing' ? undefined : readback;
       const transcriptPath = observed?.path;
@@ -613,13 +887,9 @@ function prepareSessionOncallTraceDir({
       const checkpoint = opened && opened !== 'missing' && observed
         && sameArtifactFile(opened, observed) && opened.offset <= observed.offset
         ? opened : undefined;
-      let meta: DiskMeta;
-      try {
-        meta = readMeta(files, bot, session);
-      } catch (error) {
-        if (session.oncallTraceDir || !isMissing(error)) throw error;
+      if (initialMeta === undefined) {
         const at = now.toISOString();
-        meta = {
+        const freshMeta: DiskMeta = {
           schemaVersion: 1,
           startVersionsCaptureId: captureId,
           sessionId: session.sessionId,
@@ -629,7 +899,9 @@ function prepareSessionOncallTraceDir({
           transcriptPath,
           model,
           chatId: session.chatId,
+          ...(session.chatType === 'group' || session.chatType === 'p2p' ? { chatType: session.chatType } : {}),
           chatName: session.chatDisplayName ? scrubTraceText(session.chatDisplayName) : undefined,
+          traceMode,
           rootMessageId: session.rootMessageId,
           scope: session.scope,
           workingDir,
@@ -644,9 +916,10 @@ function prepareSessionOncallTraceDir({
           artifactBaselineRequired: !checkpoint && !emptyAtOpen || undefined,
           artifactBaselineEmpty: !checkpoint && emptyAtOpen || undefined,
         };
-        writeMeta(files, meta);
+        writeMetaExclusive(files, freshMeta);
         return path;
       }
+      let meta = initialMeta;
       if (meta.pendingAppend) {
         const pending = meta;
         withEventFile(join(files.dir, 'events.jsonl'), fd => { meta = reconcileAppend(files, fd, pending); });
@@ -687,24 +960,50 @@ function prepareSessionOncallTraceDir({
       writeMeta(files, {
         ...meta, cliId, cliSessionId, transcriptPath, model, workingDir, loadedSkills, artifactCursor,
         artifactBaselineRequired, artifactBaselineEmpty, startVersionsCaptureId: captureId, startVersions: undefined,
-        status: 'active', expired: undefined, closedAt: null, updatedAt: now.toISOString(),
+        followupAfter: meta.status === 'closed' ? new Date(Math.max(now.getTime(), Date.parse(meta.closedAt!) || 0)).toISOString()
+          : meta.followupAfter,
+        status: 'active', expired: undefined, threadFollowup: undefined, chatFollowup: undefined, closedAt: null, updatedAt: now.toISOString(),
       });
       return path;
+    };
+
+    if (!existingPath) {
+      // Do not reject on the in-process queued-write map alone: its entry can
+      // exist while the OS lock is free (between queued retries / before the
+      // first lock open). The file lock below is the real mutual-exclusion
+      // boundary, and Pass 1 claims an already-owned, identity-matching dir.
+      return withFileLockSync(
+        target,
+        () => withAllocatedSessionTraceDir(root, basePath!, bot, session, (path, files, claimedMeta) =>
+          prepareInFiles(path, files, claimedMeta)),
+        { maxWaitMs: 0 },
+      );
+    }
+
+    const prepareExisting = () => withTraceFiles(root, existingPath, files => {
+      let meta: DiskMeta;
+      try {
+        meta = readMeta(files, bot, session);
+      } catch (error) {
+        if (session.oncallTraceDir || !isMissing(error)) throw error;
+        return prepareInFiles(existingPath, files, undefined);
+      }
+      return prepareInFiles(existingPath, files, meta);
     });
     if (!pendingTraceWrites.has(target)) {
-      try { return withFileLockSync(target, prepare, { maxWaitMs: 0 }); }
+      try { return withFileLockSync(target, prepareExisting, { maxWaitMs: 0 }); }
       catch (error) {
-        if (!(error instanceof FileLockTimeoutError) || !session.oncallTraceDir) throw error;
+        if (!(error instanceof FileLockTimeoutError)) throw error;
       }
     }
     // Reuse the durable directory without stalling launch. Queue metadata
     // refresh/reactivation ahead of upcoming turns and later launches.
-    withTraceFiles(root, path, files => readMeta(files, bot, session));
+    withTraceFiles(root, existingPath, files => readMeta(files, bot, session));
     void withQueuedTraceLock(target, () => {
       if (session.status !== 'active' || stillActive && !stillActive() || !isOncallTraceEligible(bot, session)) return;
-      prepare();
+      prepareExisting();
     }).catch(error => warn('refresh session directory', error));
-    return path;
+    return existingPath;
   });
 }
 
@@ -719,12 +1018,38 @@ function canScanFirstArtifactWindow(meta: TraceCursors): boolean {
     && !meta.protectedGap && !meta.messageCursor;
 }
 
+export type RecoveredTraceCloseInfo = {
+  larkAppId: string;
+  sessionId: string;
+  chatId: string;
+  traceDir: string;
+};
+
+let recoveredTraceCloseHook: ((info: RecoveredTraceCloseInfo) => void) | undefined;
+
+/** Register a non-blocking hook invoked when `reconcileAppend` recovers an interrupted `session_closed` entry. */
+export function setRecoveredTraceCloseHook(hook: ((info: RecoveredTraceCloseInfo) => void) | undefined): void {
+  recoveredTraceCloseHook = hook;
+}
+
 function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMeta {
   const { pendingAppend: pending, ...previous } = meta;
   if (!pending) return meta;
-  const size = fstatSync(fd).size;
+  let size = fstatSync(fd).size;
   if (size < pending.offset || size > pending.offset + pending.bytes
     || pending.bytes < 1 || pending.bytes > maxEventBytes) throw new Error('session_trace_events_changed');
+  // The daemon has no live session to re-emit an interrupted close. Recover
+  // only its exact deterministic event, never synthesize opt-in from today's
+  // settings. The usual digest check below still verifies the completed line.
+  if (size < pending.offset + pending.bytes && previous.status === 'active'
+    && pending.progress.status === 'closed' && (pending.progress.threadFollowup ?? pending.progress.chatFollowup)?.phase === 'initial') {
+    const close = Buffer.from(encodeSafeEvent({ type: 'session_closed', at: pending.progress.closedAt, reason: 'closed' }) + '\n');
+    if (close.length === pending.bytes && sha256(close) === pending.sha256) {
+      ftruncateSync(fd, pending.offset);
+      writeFileSync(fd, close);
+      size = fstatSync(fd).size;
+    }
+  }
   let recovered: DiskMeta = previous;
   if (size === pending.offset + pending.bytes) {
     const data = Buffer.alloc(pending.bytes);
@@ -735,12 +1060,21 @@ function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMet
     for (const field of clearedProgressFields) {
       if (pending.cleared?.includes(field)) delete recovered[field];
     }
-  } else if (size > pending.offset) {
+  } else {
     // Only an incomplete record is removed. All completed history stays intact.
-    ftruncateSync(fd, pending.offset);
+    if (size > pending.offset) ftruncateSync(fd, pending.offset);
+    // A turn or close may reconcile the torn line before the card callback
+    // is retried. Keep only its receipt hash, never the comment or operator.
+    const key = pending.progress.recordedFeedbackKeys?.at(-1);
+    if (key && !previous.interruptedFeedbackKeys?.includes(key)) {
+      recovered.interruptedFeedbackKeys = [...(previous.interruptedFeedbackKeys ?? []), key].slice(-32);
+    }
   }
   fsyncSync(fd);
   writeMeta(files, recovered);
+  if (previous.status === 'active' && recovered.status === 'closed' && recoveredTraceCloseHook) {
+    try { recoveredTraceCloseHook({ larkAppId: recovered.larkAppId, sessionId: recovered.sessionId, chatId: recovered.chatId, traceDir: files.path }); } catch { /* best effort */ }
+  }
   return recovered;
 }
 
@@ -1095,6 +1429,7 @@ export async function recordOncallTraceTurn({
           const progressBase: TraceProgress = {
             cliId, cliSessionId, transcriptPath: meta.transcriptPath, model, workingDir,
             status: meta.status, closedAt: meta.closedAt, updatedAt: at,
+            followupAfter: session.scope === 'chat' ? meta.followupAfter : at,
             turnCount: meta.turnCount + Number(!alreadyRecorded),
             recordedTurnIds: alreadyRecorded
               ? meta.recordedTurnIds : [...meta.recordedTurnIds, key].slice(-maxRecordedTurns),
@@ -1244,7 +1579,15 @@ export async function recordOncallTraceTurn({
         });
       });
     });
-  } catch (error) { warn('record settled turn', error); }
+  } catch (error) {
+    warn('record settled turn', error);
+    // A settled turn could not be committed within the lock-wait budget.
+    // Swallowing this used to make direct record subprocesses exit 0 while
+    // permanently dropping the settlement (CI 79/80). Propagate so direct
+    // recorders fail non-zero and worker callers can observe/log it; the
+    // business turn itself must not depend on trace recording.
+    if (error instanceof FileLockTimeoutError) throw error;
+  }
   finally {
     capturedInputs.delete(captureKey);
     deleteBytedcliCapture(captureKey);
@@ -1272,12 +1615,77 @@ export async function recordOncallTraceTurn({
   } catch (error) { warn('record turn repository versions', error); }
 }
 
+function unchangedProgress(meta: DiskMeta): TraceProgress {
+  const { cliId, cliSessionId, transcriptPath, model, workingDir, status, closedAt, updatedAt,
+    turnCount, recordedTurnIds, messageCursor, artifactCursor, protectedGap, artifactBaselineRequired, artifactBaselineEmpty } = meta;
+  return { cliId, cliSessionId, transcriptPath, model, workingDir, status, closedAt, updatedAt,
+    turnCount, recordedTurnIds, messageCursor, artifactCursor, protectedGap, artifactBaselineRequired, artifactBaselineEmpty };
+}
+
+/** Only the daemon's current owned session can authorize supplementary reads
+ * or writes. Never trust an app, chat, thread or path from a trace artifact. */
+export async function withOncallTraceSupplement<T>(
+  { bot, session, protection, fresh }: TraceContext & { protection: Protection; fresh(): TraceSession | undefined },
+  use: (meta: OncallTraceMeta, writer: {
+    append(event: object, progress: Pick<TraceProgress, 'threadFollowup' | 'chatFollowup' | 'recordedFeedbackKeys' | 'interruptedFeedbackKeys'>): void;
+    save(cursor: FollowupCursor): void;
+    publish(data: string): string;
+    hasFeedback(id: string, revision: number): boolean;
+  }) => T,
+): Promise<T | undefined> {
+  const path = session.oncallTraceDir;
+  if (!path || !isOncallTraceEligible(bot, session)) return;
+  try {
+    return await withQueuedTraceLock(traceLockTarget(bot, session), () => {
+      const publish = () => {
+        const row = fresh();
+        if (!row || row.sessionId !== session.sessionId || row.chatId !== session.chatId
+          || row.larkAppId && row.larkAppId !== bot.larkAppId || row.oncallTraceDir !== path
+          || row.rootMessageId !== session.rootMessageId || row.scope !== session.scope
+          || bot.protectedResults || session.protectedResults || !isOncallTraceEligible(bot, row)
+          || isProtected(bot, row, protection)) return;
+        return withTraceFiles(sessionTraceRoot(bot, row), path, files => {
+          const stored = readMeta(files, bot, row);
+          if (stored.expired) return;
+          let result: T | undefined;
+          withEventFile(join(files.dir, 'events.jsonl'), fd => {
+            const meta = reconcileAppend(files, fd, stored);
+            if (meta.expired || meta.protectedGap || meta.rootMessageId !== row.rootMessageId) return;
+            result = use(meta, {
+              append: (event, progress) => appendEvent(files, fd, meta, encodeSafeEvent(event),
+                { ...unchangedProgress(meta), ...progress }),
+              save: cursor => writeMeta(files, { ...meta, [row.scope === 'chat' ? 'chatFollowup' : 'threadFollowup']: cursor }),
+              publish: data => withArtifactDir(files, 'followups', dir => {
+                const leaf = sha256(Buffer.from(data)) + '.json';
+                const saved = persistTraceArtifact(dir.dir, dir.fd, leaf, () => data);
+                if (JSON.stringify(saved) + '\n' !== data) throw new Error('trace_followup_changed');
+                return 'followups/' + leaf;
+              }),
+              hasFeedback: (id, revision) => {
+                for (const event of reverseTraceEvents(fd)) {
+                  if (event.type === 'feedback' && event.feedbackId === id && event.revision === revision) return true;
+                }
+                return false;
+              },
+            });
+          });
+          return result;
+        });
+      };
+      return protection.withTraceProtectionFence ? protection.withTraceProtectionFence(session.chatId, publish) : publish();
+    });
+  } catch (error) {
+    if (!isMissing(error)) warn('write supplement', error);
+  }
+}
+
 export async function recordOncallTraceClosed({
-  bot, session, reason, stillClosed, now = new Date(),
-}: TraceContext & { reason: string; stillClosed?: () => boolean }): Promise<void> {
+  bot, session, reason, stillClosed, onFollowupDue, now = new Date(),
+}: TraceContext & { reason: string; stillClosed?: () => boolean; onFollowupDue?: () => Promise<void> }): Promise<void> {
   try {
     const path = session.oncallTraceDir;
     if (!path) return;
+    let due = false;
     await withQueuedTraceLock(traceLockTarget(bot, session), () => {
       if (stillClosed && !stillClosed()) return;
       clearOncallTraceInputs(session.sessionId);
@@ -1287,18 +1695,62 @@ export async function recordOncallTraceClosed({
           const meta = reconcileAppend(files, fd, stored);
           if (meta.status === 'closed') return;
           const at = now.toISOString();
+          const chat = session.scope === 'chat';
+          const settings = normalizeTraceFollowup(chat ? bot.defaultOncall?.traceChatFollowup : bot.defaultOncall?.traceThreadFollowup);
+          // A flat chat has no thread boundary. Require a delivered reply, and
+          // measure its window from delivery even if the idle close is late.
+          const deliveredAt = session.lastTurn?.outcome === 'delivered' ? session.lastTurn.deliveredAt ?? session.lastTurn.at : NaN;
+          const start = chat ? deliveredAt : now.getTime();
+          const cursor: FollowupCursor | undefined = session.chatType === 'group' && settings?.enabled && !meta.expired && !meta.protectedGap
+            && !bot.protectedResults && !session.protectedResults && (chat || session.rootMessageId)
+            && (!chat || (Number.isSafeInteger(start) && start >= Date.parse(session.createdAt) && start <= now.getTime()))
+            && session.rootMessageId === meta.rootMessageId && isOncallTraceEligible(bot, session)
+            ? { phase: 'initial', until: start + settings.delayHours * 3600_000,
+              sessionClosedAt: session.closedAt, nextAt: now.getTime(), failures: 0, messageKeys: [] } : undefined;
           appendEvent(files, fd, meta, encodeSafeEvent({ type: 'session_closed', at, reason }), {
-            cliId: meta.cliId, cliSessionId: meta.cliSessionId, transcriptPath: meta.transcriptPath,
-            model: meta.model, workingDir: meta.workingDir,
-            status: 'closed', closedAt: at, updatedAt: at, turnCount: meta.turnCount,
-            recordedTurnIds: meta.recordedTurnIds, messageCursor: meta.messageCursor,
-            artifactCursor: meta.artifactCursor, protectedGap: meta.protectedGap,
-            artifactBaselineRequired: meta.artifactBaselineRequired, artifactBaselineEmpty: meta.artifactBaselineEmpty,
+            ...unchangedProgress(meta), status: 'closed', closedAt: at, updatedAt: at,
+            [chat ? 'chatFollowup' : 'threadFollowup']: cursor,
           });
-      });
+          due = !!cursor;
+        });
       });
     });
-  } catch (error) { warn('record session close', error); }
+    // The durable cursor is committed before any network request or callback.
+    if (due && onFollowupDue) void onFollowupDue().catch(() => warn('start thread followup', undefined));
+  } catch (error) {
+    warn('record session close', error);
+    // Same durability contract as the turn path: a lock exhaustion must not
+    // look like a successful close (the audit session_closed line would be
+    // permanently missing and a direct recorder would exit 0).
+    if (error instanceof FileLockTimeoutError) throw error;
+  }
+}
+
+/**
+ * Worker/daemon policy seam: trace is best-effort telemetry and must never
+ * reject into the business turn. The strict `recordOncallTraceTurn` /
+ * `recordOncallTraceClosed` propagate durable lock/commit failures so direct
+ * recorders exit non-zero; these wrappers contain and observe them. Keeping the
+ * catch here (rather than inline in worker-pool) makes the contract unit-testable.
+ */
+export async function recordOncallTraceTurnBestEffort(
+  args: Parameters<typeof recordOncallTraceTurn>[0],
+): Promise<void> {
+  try {
+    await recordOncallTraceTurn(args);
+  } catch (error) {
+    logger.error('[oncall-trace] failed to durably record settled turn', error);
+  }
+}
+
+export async function recordOncallTraceClosedBestEffort(
+  args: Parameters<typeof recordOncallTraceClosed>[0],
+): Promise<void> {
+  try {
+    await recordOncallTraceClosed(args);
+  } catch (error) {
+    logger.error('[oncall-trace] failed to durably record session close', error);
+  }
 }
 
 /** Only use session-store paths. Never resolve a path supplied by the browser. */
@@ -1319,7 +1771,8 @@ export function withStoredOncallTrace<T>(
     // Keep cursor watermarks so an explicit resume cannot re-import expired messages.
     if (expire && value === true) writeMeta(files, {
       ...meta, expired: true, retentionBoundary: true, artifactBaselineRequired: true, artifactBaselineEmpty: undefined,
-      turnCount: 0, recordedTurnIds: [], startVersions: undefined, loadedSkills: [],
+      turnCount: 0, recordedTurnIds: [], recordedFeedbackKeys: undefined, interruptedFeedbackKeys: undefined,
+      threadFollowup: undefined, chatFollowup: undefined, startVersions: undefined, loadedSkills: [],
     });
     return value;
   });

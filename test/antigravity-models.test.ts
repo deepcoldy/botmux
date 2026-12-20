@@ -6,8 +6,8 @@ import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
 import { buildModelChoicesResponse, staticModelChoices } from '../src/services/model-catalog.js';
 
-vi.mock('node:child_process', async importOriginal => ({
-  ...await importOriginal<typeof import('node:child_process')>(),
+vi.mock('node:child_process', () => ({
+  ...require('node:child_process') as typeof import('node:child_process'),
   execFile: vi.fn(),
 }));
 const execFileMock = vi.mocked(execFile);

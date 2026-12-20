@@ -6,8 +6,8 @@ import { join } from 'node:path';
 
 // Real files plus a coarse filesystem clock. The stat signature stays the same
 // for same-size edits inside one second, so these tests exercise byte hashing.
-vi.mock('node:fs', async importOriginal => {
-  const actual = await importOriginal<typeof import('node:fs')>();
+vi.mock('node:fs', () => {
+  const actual = require('node:fs') as typeof import('node:fs');
   return { ...actual, statSync: (path: Parameters<typeof actual.statSync>[0], options?: { bigint?: boolean }) => {
     const stat = actual.statSync(path, options as { bigint: true });
     if (!options?.bigint) return stat;

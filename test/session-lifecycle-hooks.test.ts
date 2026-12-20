@@ -312,7 +312,7 @@ describe('worker-pool lifecycle hook integration', () => {
     }));
   });
 
-  it('mutes only the Lark push for codex_app_no_progress when the live bot opts out', async () => {
+  it('preserves the attention hook without reposting even an unmuted legacy App nudge', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
     initWorkerPool({
       sessionReply,
@@ -342,17 +342,17 @@ describe('worker-pool lifecycle hook integration', () => {
     }));
     expect(sessionReply).not.toHaveBeenCalled();
 
-    // Unmuted (config read is live): the same nudge goes through.
+    // A surviving older worker still sends the legacy event. Only the daemon timer may post.
     vi.mocked(getBot).mockImplementation(() => botWith({ enabled: true }) as never);
     worker.emit('message', { type: 'user_notify', kind: 'codex_app_no_progress', message: 'nudge delivered' });
     await flush();
-    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(sessionReply).not.toHaveBeenCalled();
 
     // Plain user_notify without the kind is never affected by the opt-out.
     vi.mocked(getBot).mockImplementation(() => botWith({ enabled: false }) as never);
     worker.emit('message', { type: 'user_notify', message: 'unrelated warning' });
     await flush();
-    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
 
     vi.mocked(getBot).mockImplementation(() => defaultGetBot() as never);
   });
@@ -480,6 +480,22 @@ describe('worker-pool lifecycle hook integration', () => {
       'session.requires_attention',
       expect.anything(),
     );
+  });
+
+  it('starts the OnlyLoops steer waiter without posting an acknowledgement', async () => {
+    botConfig.silentTurnReactions = false;
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn() });
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker });
+    ds.session.cliId = 'onlyloops';
+    const start = vi.fn();
+    ds.pendingWaitPromises = new Map([['om_guidance', { start, resolve: vi.fn(), reject: vi.fn() }]]);
+    __testOnly_setupWorkerHandlers(ds, worker);
+    worker.emit('message', { type: 'steer_accepted', appTurnId: 'host', turnId: 'om_guidance' });
+    await flush();
+    expect(start).toHaveBeenCalledOnce();
+    expect(sessionReply).not.toHaveBeenCalled();
   });
 
   it('ignores accepted steer feedback from a replaced worker generation', async () => {
@@ -917,7 +933,11 @@ describe('Codex App effort IPC', () => {
     expect(worker.listenerCount('message')).toBe(0);
     expect(worker.listenerCount('exit')).toBe(0);
     expect(worker.send).toHaveBeenCalledTimes(1);
-    expect(ds).toEqual(before);
+    // The confirmed receipt is the feature's intended new state; every
+    // pre-existing business/lifecycle field remains untouched.
+    const { codexAppEffortConfirmed, ...after } = ds;
+    expect(after).toEqual(before);
+    expect(codexAppEffortConfirmed).toMatchObject({ effort: 'high' });
   });
 
   it.each(['timeout', 'exit', 'replacement'] as const)('cleans up on %s without accepting a stale success', async mode => {

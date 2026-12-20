@@ -16,13 +16,16 @@ import {
   isGlobalRouterSurface,
   isTicketBoundToWorker,
   isTicketReusableStatus,
+  normalizeCardMarkdown,
   parseExplicitTicketTag,
+  truncateMarkdown,
   type SuperAgentConfig,
   type SuperAgentRoutingEvent,
   type SuperAgentRoutingPath,
   type SuperAgentTicket,
 } from './model.js';
 import { chatAppLink, threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
+import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../../im/lark/turn-reply-card-size.js';
 
 export interface SuperAgentResolvedAttachments {
   count: number;
@@ -512,7 +515,8 @@ export function buildSuperAgentRelayCard(input: {
   /** 旧代际结果只留痕，不得渲染成当前工单的绿色完成卡。 */
   stale?: boolean;
 }): string {
-  const { ticket, status, content, brand = 'feishu', autoRelay = false, stale = false } = input;
+  const { ticket, status, content: rawContent, brand = 'feishu', autoRelay = false, stale = false } = input;
+  const content = normalizeCardMarkdown(rawContent);
   const isDone = !stale && (status === 'completed' || ticket.status === 'done');
   const isWarn = !stale && (status === 'blocked' || status === 'failed' || ticket.status === 'waiting');
   const template = isDone ? 'green' : isWarn ? 'orange' : 'blue';
@@ -555,7 +559,8 @@ export function buildSuperAgentRelayMirrorCard(input: {
   globalMessageId: string;
   stale?: boolean;
 }): string {
-  const { ticket, status, content, globalMessageId, stale = false } = input;
+  const { ticket, status, content: rawContent, globalMessageId, stale = false } = input;
+  const content = normalizeCardMarkdown(rawContent);
   const isDone = !stale && (status === 'completed' || ticket.status === 'done');
   const isWarn = !stale && (status === 'blocked' || status === 'failed' || ticket.status === 'waiting');
   const template = isDone ? 'green' : isWarn ? 'orange' : 'blue';
@@ -579,6 +584,42 @@ export function buildSuperAgentRelayMirrorCard(input: {
       ],
     },
   });
+}
+
+/**
+ * 让 Markdown 正文塞进飞书卡片 create/reply/PATCH 的 30KB 请求体预算。
+ *
+ * 字符上限（UTF-16 码元）不能直接换算成请求字节：中文每码元 3 字节、emoji 占 2 码元 4 字节，
+ * 引号/反斜杠/换行还会经历卡片 JSON + 外层请求 JSON 两次转义。这里用仓库统一的
+ * `turnReplyCardRequestBytes` 尺子（含序列化、转义、uuid/收件人包装）对真实卡片实测，
+ * 超预算时按测得的字节密度下调字符上限并重跑结构截断，直到真实请求体达标。
+ * 只在确实超限时收缩；返回的正文一定能让 renderCard 的请求体 ≤ maxBytes。
+ */
+export function fitMarkdownToCardWire(input: {
+  content: string;
+  renderCard: (content: string) => string;
+  chatId: string;
+  uuid?: string;
+  maxBytes?: number;
+}): string {
+  const maxBytes = input.maxBytes ?? TURN_REPLY_CARD_MAX_BYTES;
+  const wireBytes = (content: string): number =>
+    turnReplyCardRequestBytes(input.renderCard(content), input.chatId, input.uuid);
+  if (wireBytes(input.content) <= maxBytes) return input.content;
+
+  const wrapperBytes = wireBytes('');
+  const measuredBytes = wireBytes(input.content);
+  const density = Math.max(1, (measuredBytes - wrapperBytes) / Math.max(1, input.content.length));
+  let cap = Math.min(input.content.length, Math.floor((maxBytes - wrapperBytes) / density));
+  let candidate = input.content;
+  // cap 每轮严格下降；cap=0 时正文为空，只剩卡片骨架（远小于 30KB），必然收敛。
+  while (cap > 0) {
+    candidate = truncateMarkdown(input.content, cap);
+    if (wireBytes(candidate) <= maxBytes) return candidate;
+    const overflow = wireBytes(candidate) - maxBytes;
+    cap = Math.max(0, cap - Math.max(1, Math.ceil(overflow / Math.max(1, density))));
+  }
+  return '';
 }
 
 export const SUPERAGENT_GUIDE_TEXT = `# botmux Super-Agent 使用指南

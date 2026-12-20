@@ -10,12 +10,13 @@ import { isOwnerActorTurnId, isWebhookCredentialTurn } from './workflow-event-tu
 import { currentLarkToolDelegation } from './lark-tool-delegation.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { personOf } from '../services/person-directory.js';
-import { activePlatformCredentialBindingKey } from './platform-credential-source.js';
+import { registryCustomPolicy } from './bytedcli-registry-migration.js';
+import { activePlatformCredentialBindingKey, platformBindingUrlForTransport } from './platform-credential-source.js';
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, parseScheduledTurnId,
   trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 import type { BytedcliFrozenAuthority } from './bytedcli-executor.js';
-import { isBytedcliWriteLike, applyBytedcliOperationDeclarations, BytedcliOperationPolicyError, type BytedcliOperation } from './bytedcli-operation-policy.js';
+import { isBytedcliWriteLike, reparseBytedcliOperation, BytedcliOperationPolicyError, type BytedcliOperation } from './bytedcli-operation-policy.js';
 import type { BytedcliExecErrorCode } from '../cli/bytedcli-exec-protocol.js';
 import type { DaemonSession } from './types.js';
 import { scheduledTaskExecutionChatMatches } from './schedule-execution-target.js';
@@ -28,12 +29,15 @@ import type { BytedcliHostOperationPolicySnapshot } from './bytedcli-host-operat
 import { bytedcliSafeFingerprint } from './bytedcli-broker-credentials.js';
 import { validGitPushHost } from './git-push-operation.js';
 import { messageListenerExecutionForTurn, resolveMessageListenerExecution } from '../services/message-listener-identity.js';
-import type { MessageListenerConfig } from '../bot-registry.js';
+import type { BotConfig, MessageListenerConfig } from '../bot-registry.js';
+import { withBytedcliRegistrySync } from './bytedcli-registry-context.js';
 export interface BytedcliAuthorityDependencies {
   readonly daemonBootId: string; readonly dataDir: string;
   readonly findSession: CurrentTurnPeerAttestationInput['findSession'];
   /** Return the registry's stable normalized object; configuration writes replace it. */
   readonly policy: (ds: DaemonSession) => TriggerUserAuthConfig | undefined;
+  /** Daemon registry lookup used to select the same hosted binding as the lease. */
+  readonly botConfig?: (appId: string) => Pick<BotConfig, 'larkAppId' | 'larkTransport'>;
   readonly contains: (ds: DaemonSession) => boolean;
   readonly canTalk: (ds: DaemonSession, openId?: string, memberUnionId?: string) => boolean;
   readonly canOperate?: (ds: DaemonSession, openId: string, memberUnionId?: string) => boolean;
@@ -50,6 +54,7 @@ export interface BytedcliAuthorityDependencies {
 }
 export interface BytedcliAuthorityRequestContext {
   readonly signal:AbortSignal;
+  readonly operationPolicySnapshot?:BytedcliHostOperationPolicySnapshot;
   /** Host proof publishes its frozen generation before any provider wait. */
   readonly freezeGeneration?:(workerGeneration:number)=>boolean;
 }
@@ -71,6 +76,10 @@ const stable = (value:unknown):string => JSON.stringify(value);
  * a request-owned signal, so an authorized replay has independent cancellation. */
 export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencies,
   sessionId:string, peer:ProcessIdentity, operation:BytedcliOperation,context?:BytedcliAuthorityRequestContext):Promise<BytedcliAuthorityResult> {
+  return resolveConfiguredBytedcliAuthority(deps,sessionId,peer,operation,context);
+}
+async function resolveConfiguredBytedcliAuthority(deps:BytedcliAuthorityDependencies,
+  sessionId:string, peer:ProcessIdentity, operation:BytedcliOperation,context:BytedcliAuthorityRequestContext|undefined):Promise<BytedcliAuthorityResult> {
   const input = {sessionId,peer,findSession:deps.findSession,procRoot:deps.procRoot};
   const proof = attestCurrentExecutionLoopbackPeer(input);
   const execution = resolveDaemonCurrentExecution(input);
@@ -100,18 +109,24 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
   let operationPolicy: BytedcliFrozenAuthority['operationPolicy'];
   let executionIdentity: BytedcliFrozenAuthority['executionIdentity'];
   try {
-    globalSnapshot = deps.operationPolicy?.() ?? { revision: 'audited-default' };
+    globalSnapshot = context?.operationPolicySnapshot??deps.operationPolicy?.()??{revision:'audited-default'};
     if (globalSnapshot.errorCode) return fail('operation_policy_invalid');
+    const current=deps.operationPolicy?.();
+    if(current&&(current.errorCode||current.revision!==globalSnapshot.revision))return fail('policy_changed');
+    const selected=withBytedcliRegistrySync(globalSnapshot.registry,()=>{
     const globalPolicy = parseBytedcliOperationPolicy(globalSnapshot.policy);
-    const botPolicy = parseBytedcliOperationPolicy(policy?.bytedcliOperationPolicy);
+    const botPolicy = registryCustomPolicy(globalSnapshot.registry,parseBytedcliOperationPolicy(policy?.bytedcliOperationPolicy),ds.larkAppId);
     operationPolicy = Object.freeze({ globalRevision: globalSnapshot.revision,
+      ...(globalSnapshot.registry?{registry:globalSnapshot.registry,registryRevision:globalSnapshot.registryRevision}:{}),
       ...(globalPolicy ? { globalPolicy } : {}), ...(botPolicy ? { botPolicy } : {}) });
-    operation = applyBytedcliOperationDeclarations(operation,[...globalPolicy?.customCommands??[],...botPolicy?.customCommands??[]]);
+    operation = reparseBytedcliOperation(operation,[...globalPolicy?.customCommands??[],...botPolicy?.customCommands??[]]);
     if (operation.effect === 'read' || isBytedcliWriteLike(operation.effect)) {
       const selected = resolveBytedcliOperationRule(operation.id, globalPolicy, botPolicy, operation.argv);
       if (!selected.enabled) return fail('operation_disabled');
       executionIdentity = selected.identity;
     }
+    });
+    if(selected)return selected;
   } catch(error) { return fail(error instanceof BytedcliOperationPolicyError ? error.code : 'operation_policy_invalid'); }
   const fingerprint = bytedcliSafeFingerprint([policyKey, globalSnapshot.revision]);
   if (internalOrigin && (operation.effect === 'read' || isBytedcliWriteLike(operation.effect))) executionIdentity = 'actor';
@@ -174,10 +189,19 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     : caller?.requestUserOpenId);
   const epochReader = deps.authEpoch ?? readCliAuthEpoch;
   const bindingReader = deps.bindingKey ?? activePlatformCredentialBindingKey;
+  const selectedBindingKey = () => {
+    // Production supplies the daemon registry; legacy isolated callers retain
+    // their primary-only fence. Never accept a transport from the worker.
+    if (!deps.botConfig) return bindingReader();
+    const bot = deps.botConfig(ds.larkAppId);
+    if (bot.larkAppId !== ds.larkAppId) throw new Error('bot registry identity mismatch');
+    return bindingReader(platformBindingUrlForTransport(bot.larkTransport));
+  };
   const epoch = needsActor && credentialOpenId ? epochReader(credentialOpenId) : undefined;
   const personKey = internalOrigin?.userUnionId ?? listenerCreator?.unionId ?? delegated?.unionId ?? scheduledCaller?.requestUserUnionId ?? caller?.requestUserUnionId ?? (credentialOpenId ? personOf(credentialOpenId)?.unionId : undefined);
   const personEpoch = needsActor && personKey ? epochReader(personKey) : undefined;
-  const binding = bindingReader();
+  let binding: string | undefined;
+  try { binding = selectedBindingKey(); } catch { return fail('execution_unverified'); }
   const synchronousCheck = ():BytedcliExecErrorCode | undefined => {
     if (!internalCurrent()) return 'delegation_revoked';
     if (!listenerGate()) return 'delegation_revoked';
@@ -199,7 +223,10 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
       || currentDelegation?.taskAuthorized !== delegated?.taskAuthorized) return 'delegation_revoked';
     if (needsActor && credentialOpenId && epochReader(credentialOpenId) !== epoch) return 'authorization_revoked';
     if (needsActor && personKey && epochReader(personKey) !== personEpoch) return 'authorization_revoked';
-    if (needsActor && bindingReader() !== binding) return 'binding_changed';
+    if (needsActor) {
+      try { if (selectedBindingKey() !== binding) return 'binding_changed'; }
+      catch { return 'execution_unverified'; }
+    }
   };
   const recheck = async ():Promise<BytedcliExecErrorCode | undefined> => {
     const error = synchronousCheck(); if (error) return error;

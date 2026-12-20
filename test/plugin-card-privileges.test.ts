@@ -1,13 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { partialOriginalModule } from './helpers/partial-original-module.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {} }));
-vi.mock('../src/im/lark/client.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/im/lark/client.js')>(),
-  getCachedChatMode: vi.fn(() => 'group'),
-}));
+vi.mock('../src/im/lark/client.js', function () {
+  type LarkClient = typeof import('../src/im/lark/client.js');
+  return partialOriginalModule(
+    arguments[0],
+    () => require('../src/im/lark/client.js') as LarkClient,
+    { getCachedChatMode: vi.fn(() => 'group') },
+  );
+});
 
 import { config } from '../src/config.js';
 import { registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';

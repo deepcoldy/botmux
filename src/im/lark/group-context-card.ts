@@ -79,7 +79,7 @@ function inlinePurposeCarrier(root: any[], marker: string): boolean {
  * exact text is matched by the legacy projection. */
 function inlineRuntimePurposeCarrier(root: any[], marker: string): boolean {
   const carriers = root.filter(node => node?.tag === 'markdown' && typeof node.content === 'string'
-    && /^botmux_turn_(?:usage|progress_\d+|thinking|tools)$/.test(node.element_id ?? ''));
+    && /^botmux_turn_(?:usage|progress_\d+|progress_missing_final|stage|thinking|tools)$/.test(node.element_id ?? ''));
   const node = carriers.find(node => node.element_id === 'botmux_turn_usage') ?? carriers[carriers.length - 1];
   if (!node) return false;
   node.content = `${stripTrailingGroupContextCardPurposeMarker(node.content)}${marker}`;
@@ -200,7 +200,7 @@ function optionButtons(node: CardNode): CardNode[] {
     && ['ask_select', 'ask_toggle'].includes(callbackValue(child)?.action));
 }
 
-const RUNTIME_ID = /^(?:botmux_turn_(?:status|usage|process|thinking|tools|control|plan)(?:_\d+|_hr|_ask_(?:\d+|[0-9a-f]{16}_\d+))?|botmux_turn_progress_\d+|botmux_stream_plan(?:_hr)?|botmux_feedback|botmux_oncall_group|botmux_reply_footer|botmux_reply_actions)$/;
+const RUNTIME_ID = /^(?:botmux_turn_(?:status|usage|process|thinking|tools|control|plan(?:_details|_summary)?|stage)(?:_\d+|_hr|_ask_(?:\d+|[0-9a-f]{16}_\d+))?|botmux_turn_progress_(?:\d+|missing_final)|botmux_stream_plan(?:_hr|_details|_summary(?:_\d+)?)?|botmux_feedback|botmux_oncall_group|botmux_reply_footer|botmux_reply_actions)$/;
 
 function buttonLink(node: CardNode): string | undefined {
   const destinations = [node.url, node.multi_url?.url, node.multi_url?.pc_url, node.multi_url?.android_url, node.multi_url?.ios_url];

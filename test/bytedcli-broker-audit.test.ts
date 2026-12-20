@@ -7,6 +7,7 @@ import { BytedcliBrokerAudit } from '../src/core/bytedcli-broker-audit.js';
 import { readCommittedBytedcliAudit } from './helpers/bytedcli-audit-records.js';
 import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
+import { bytedcliAuditLockTarget } from '../src/core/bytedcli-audit-lock.js';
 const fault = vi.hoisted(() => ({ root: '', fail: false, partial: false, zero: false }));
 vi.mock('node:fs', async importOriginal => {
   const original = await importOriginal<typeof import('node:fs')>();
@@ -27,6 +28,20 @@ const record = { phase: 'intent', daemonBootId: 'boot', botAppId: 'app', session
   catalogVersion: '2026-11-26.1', effect: 'write', accountFingerprint: 'sha256:person', source: 'local', resources: { repo: 'org/repo', mr: '1' },
   inputDigest: 'sha256:digest', timestamp: new Date().toISOString() };
 describe('private durable broker audit', () => {
+  it('persists bounded upstream error metadata and rejects provider bodies', async () => {
+    const path = root(); const audit = new BytedcliBrokerAudit(path);
+    const result: any = { ...record, phase: 'result', outcome: 'write_outcome_unknown', errorCode: 'write_outcome_unknown',
+      failureCode: 'upstream_failed', upstream: { httpStatus: 200, businessCode: 'RESOURCE_FORBIDDEN', logId: 'upstream-request-123' } };
+    await audit.append(result);
+    expect(readCommittedBytedcliAudit(path)[0]).toMatchObject({ failureCode: 'upstream_failed', upstream: result.upstream });
+    for (const upstream of [{ httpStatus: 200, message: 'private provider body' }, { httpStatus: 200, cookie: 'secret' },
+      { httpStatus: 200, logId: 'https://unsafe.invalid' }, { httpStatus: 200, businessCode: 'Bearer secret' },
+      { httpStatus: 200, businessCode: 'ERR_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwcm9iZSJ9.c2ln' }]) {
+      await expect(audit.append({ ...result, upstream })).rejects.toThrow();
+    }
+    await expect(audit.append({ ...result, failureCode: 'arbitrary-secret' })).rejects.toThrow();
+    expect(readCommittedBytedcliAudit(path)).toHaveLength(1);
+  });
   it('persists Git branch and fixed commit metadata while refusing malformed or unrelated resource fields', async () => {
     const path = root(); const audit = new BytedcliBrokerAudit(path);
     const git = { ...record, operationId: 'git.push', resources: { repo: 'ecom/mix', branch: 'topic/test', commit: 'a'.repeat(40) } };
@@ -95,6 +110,19 @@ describe('private durable broker audit', () => {
     expect(lines.map(line => line.phase).sort()).toEqual(['intent', 'result']);
     for (const name of readdirSync(join(path, 'records'))) expect(statSync(join(path, 'records', name)).mode & 0o777).toBe(0o600);
     expect(statSync(path).mode & 0o777).toBe(0o700);
+  });
+  it.skipIf(process.platform !== 'linux')('publishes broker records while holding the registration-visible audit lock', async () => {
+    const path = root(); let lockedRecordWrite = false;
+    const sync = (fd: number) => {
+      const target = readlinkSync('/proc/self/fd/' + fd);
+      if (target.startsWith(join(path, 'records') + '/') && target.endsWith('.pending')) {
+        const holder = JSON.parse(readFileSync(bytedcliAuditLockTarget(path) + '.lock', 'utf8'));
+        lockedRecordWrite = holder.pid === process.pid;
+      }
+      fsyncSync(fd);
+    };
+    await new BytedcliBrokerAudit(path, sync).append(record);
+    expect(lockedRecordWrite).toBe(true);
   });
   it('rejects unexpected credential or body fields rather than recording them', async () => {
     const audit = new BytedcliBrokerAudit(root());

@@ -1938,6 +1938,51 @@ export function extractCotEntries(event: TranscriptEvent): TranscriptCotEntry[] 
   return entries;
 }
 
+/**
+ * Buffers trailing `text` blocks per Claude turn so only mid-turn narration
+ * (proved by a subsequent tool call, tool result, or thinking block) enters
+ * the CoT channel, while the closing answer text stays exclusively in the
+ * final reply card instead of duplicating as exposed CoT text right above it.
+ *
+ * Claude Code frequently emits each content block (`text`, `tool_use`, …) on
+ * its own JSONL line, so a single `extractCotEntries(event)` call cannot tell
+ * whether a `text` block is narration or the closing answer. Holding trailing
+ * `text` until the next non-`text` entry in the same turn preserves exact
+ * transcript order with zero latency when a tool call follows, and silently
+ * drops the closing answer when the turn ends.
+ */
+export class ClaudeCotNarrationBuffer {
+  private turnKey: string | undefined;
+  private pending: TranscriptCotEntry[] = [];
+
+  push(turnKey: string, entries: readonly TranscriptCotEntry[]): TranscriptCotEntry[] {
+    if (this.turnKey !== turnKey) {
+      this.turnKey = turnKey;
+      this.pending = [];
+    }
+    const out: TranscriptCotEntry[] = [];
+    for (const entry of entries) {
+      if (entry.kind === 'text') {
+        this.pending.push(entry);
+      } else {
+        if (this.pending.length > 0) {
+          out.push(...this.pending);
+          this.pending = [];
+        }
+        out.push(entry);
+      }
+    }
+    return out;
+  }
+
+  clear(turnKey?: string): void {
+    if (turnKey === undefined || this.turnKey === turnKey) {
+      this.turnKey = undefined;
+      this.pending = [];
+    }
+  }
+}
+
 /** Convenience: filter+extract a list of events into a single concatenated string. */
 export function joinAssistantText(events: TranscriptEvent[]): string {
   return pickAssistantTextEvents(events)
@@ -2814,7 +2859,7 @@ export function stringifyUserContent(content: unknown): string {
  * hook composer-prefix safety checks, and submit-failure composer matching so
  * every side normalises the exact same character class.
  */
-export const CLAUDE_STRIPPED_INVISIBLE_RE = /[\u200B-\u200D\u2060\uFEFF\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+export const CLAUDE_STRIPPED_INVISIBLE_RE = /[\u200B-\u200D\u2060-\u2064\uFEFF\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 
 export function normaliseForFingerprint(s: string): string {
   return s.replace(/\s+/g, ' ').trim();

@@ -2,7 +2,7 @@ import { appendFileSync,mkdirSync,mkdtempSync,readFileSync,rmSync,statSync,write
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
-import { topicSearchCommand,parseTopicArguments } from '../src/cli/topic-search.js';
+import { topicSearchCommand,parseTopicArguments,type TopicSearchCommandDeps } from '../src/cli/topic-search.js';
 import { topicIndexPath,TopicIndexError } from '../src/services/topic-search/index-store.js';
 import { OutputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 import { _resetGroupContextStoreForTest, upsertGroupContextMessage } from '../src/services/group-context-store.js';
@@ -20,9 +20,9 @@ beforeEach(() => {
   vi.stubEnv('BOTMUX_SESSION_ID','');
 });
 afterEach(() => { _resetGroupContextStoreForTest(); vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dataDir,{ recursive: true,force: true }); });
-async function command(args: string[]) {
+async function command(args: string[], deps: TopicSearchCommandDeps = {}) {
   let out = ''; let err = '';
-  const code = await topicSearchCommand(args,{ out: text => { out += text; },err: text => { err += text; } });
+  const code = await topicSearchCommand(args,{ out: text => { out += text; },err: text => { err += text; } },deps);
   return { code,out,err };
 }
 function seed() {
@@ -66,6 +66,35 @@ describe('topic CLI', () => {
     expect(readTopicStatus(dataDir).index).toMatchObject({ stale: true,staleSources: 1 });
     rmSync(join(dataDir,'queues/om_root.jsonl'));
     expect(readTopicStatus(dataDir).index.staleSources).toBe(1);
+  });
+  it('resolves a legacy native thread id to the indexed root before showing it', async () => {
+    seed(); expect((await command(['reindex'])).code).toBe(0);
+    const resolveThreadRoot = vi.fn(async (threadId: string) => threadId === 'omt_legacy' ? 'om_root' : undefined);
+    const found = await command(['show','omt_legacy'],{ resolveThreadRoot });
+    expect(found.code,found.err).toBe(0);
+    expect(JSON.parse(found.out).topic).toMatchObject({ anchor: 'om_root' });
+    expect(resolveThreadRoot).toHaveBeenCalledExactlyOnceWith('omt_legacy');
+    const missing = await command(['show','omt_missing'],{ resolveThreadRoot });
+    expect(missing).toMatchObject({ code: 1,out: '' });
+  });
+  it('uses the real default root resolver after the entry preparation hook', async () => {
+    seed(); expect((await command(['reindex'])).code).toBe(0);
+    const appId = 'cli_topic_root_default';
+    const { registerBot,getBot } = await import('../src/bot-registry.js');
+    registerBot({ larkAppId: appId,larkAppSecret: 's',cliId: 'claude-code' });
+    const request = vi.fn(async () => ({ code: 0,data: { items: [{ message_id: 'om_root',thread_id: 'omt_default',root_id: null }] } }));
+    getBot(appId).client = { request } as any;
+    vi.stubEnv('BOTMUX_LARK_APP_ID',appId);
+    const beforeThreadRootLookup = vi.fn(async () => {});
+    const found = await command(['show','omt_default'],{ beforeThreadRootLookup });
+    expect(found.code,found.err).toBe(0);
+    expect(JSON.parse(found.out).topic).toMatchObject({ anchor: 'om_root' });
+    expect(beforeThreadRootLookup).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({
+      method: 'GET',url: '/open-apis/im/v1/messages',
+      params: { container_id_type: 'thread',container_id: 'omt_default',sort_type: 'ByCreateTimeAsc',page_size: 1 },
+    }));
+    expect(beforeThreadRootLookup.mock.invocationCallOrder[0]!).toBeLessThan(request.mock.invocationCallOrder[0]!);
   });
   it('keeps queries lightweight and ignores session-store revisions when reporting freshness', async () => {
     seed(); await command(['reindex']);

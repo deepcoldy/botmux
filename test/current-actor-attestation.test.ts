@@ -1,3 +1,4 @@
+import { OWNER_GUARD } from '../src/services/constrained-invocation/native-process.js';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -519,6 +520,42 @@ describe('daemon current actor attestation', () => {
       procRoot,
     })).resolves.toEqual({ ok: false, error: 'current_actor_unverified' });
     expect(resolveIdentity).not.toHaveBeenCalled();
+  });
+
+  it('binds later OnlyLoops tools to the exact guarded ACP child and rejects retained tasks', () => {
+    const procRoot = mkdtempSync(join(tmpdir(), 'actor-onlyloops-'));
+    try {
+      const ds = activeSession();
+      ds.session.cliId = 'onlyloops';
+      writeProc(procRoot, 90, 1, '900');
+      for (let pid = 100; pid <= 104; pid++) writeProc(procRoot, pid, pid - 1, String(pid * 10));
+      const prior = ds.managedTurnOrigin.preexistingProcessIdentities;
+      prior.push('101:1010', '102:1020');
+      const cmd = (pid: number, args: string[]) => writeFileSync(join(procRoot, String(pid), 'cmdline'), args.join('\0') + '\0');
+      const args = ['/native/cli.js', 'acp', '--sessions-dir', '/sessions', '--model', 'm'];
+      cmd(100, ['/node', 'onlyloops-runner.js', '--onlyloops-bin', args[0], '--sessions-dir', '/sessions', '--node-bin', '/native/node']);
+      cmd(101, ['/bin/sh', '-c', OWNER_GUARD, 'botmux-model-only', ...args]);
+      cmd(102, ['node', ...args]);
+      symlinkSync('/native/node', join(procRoot, '102', 'exe'));
+      const check = (pid: number) => resolveDaemonCurrentExecution({
+        sessionId: 's1', peer: { pid, procStart: String(pid * 10) }, findSession: () => ds, procRoot,
+      })?.status ?? 'blocked';
+      expect(check(103)).toBe('verified');
+      expect(check(101)).toBe('blocked');
+      expect(check(102)).toBe('blocked');
+      prior.push('103:1030');
+      expect(check(103)).toBe('blocked');
+      expect(check(104)).toBe('blocked');
+      prior.pop();
+      ds.session.cliId = 'codex';
+      expect(check(103)).toBe('blocked');
+      ds.session.cliId = 'onlyloops';
+      cmd(102, ['node', ...args, 'other']);
+      expect(check(103)).toBe('blocked');
+      cmd(102, ['node', ...args]);
+      cmd(101, ['/bin/sh', '-c', 'other', 'botmux-model-only', ...args]);
+      expect(check(103)).toBe('blocked');
+    } finally { rmSync(procRoot, { recursive: true, force: true }); }
   });
 
   describe('persistent native Codex tool host', () => {

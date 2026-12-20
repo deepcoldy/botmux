@@ -7,6 +7,8 @@ import * as workerPool from '../src/core/worker-pool.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as identities from '../src/im/lark/identity-cache.js';
 import * as tokens from '../src/utils/user-token.js';
+import * as larkClient from '../src/im/lark/client.js';
+import { __testOnly_resetUserAuthorizationCards } from '../src/core/user-authorization-card.js';
 import { isKnownLarkUserScope, ON_DEMAND_USER_SCOPES } from '../src/utils/lark-scope-catalog.js';
 import { readDefaultScopeManifest } from '../src/setup/open-platform-automation.js';
 
@@ -22,7 +24,7 @@ let session: any;
 
 beforeEach(async () => {
   session = {
-    session: { sessionId: 'auth-session', status: 'active' },
+    session: { sessionId: 'auth-session', status: 'active', rootMessageId: 'om_root' },
     larkAppId: 'cli_test', chatId: 'oc_test', chatType: 'p2p',
     worker: { killed: false }, workerGeneration: 4,
     managedTurnOrigin: { capability: CAP, turnId: 'om_turn', callerOpenId: 'ou_sender' },
@@ -34,11 +36,13 @@ beforeEach(async () => {
   vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
     authUrl: 'https://open.feishu.cn/authorize?x', scopes: ['base:app:create'], expiresIn: 600, poll: vi.fn(),
   } as any);
+  vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_auth_card');
   ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
 });
 
 afterEach(async () => {
   await ipc.close();
+  __testOnly_resetUserAuthorizationCards();
   setIpcAuthSecret(null);
   vi.restoreAllMocks();
 });
@@ -212,13 +216,16 @@ describe('auth-request handler — user scope authorization', () => {
     }
   });
 
-  it('mints an authorize URL for legal Base v3 scopes, bound to the verified caller', async () => {
+  it('delivers an interactive card for legal Base v3 scopes, bound to the verified caller', async () => {
     const scopes = ['base:app:read', 'base:table:read', 'base:field:read', 'base:record:read'];
     const res = await post({ scopes });
     expect(res.status).toBe(200);
     const body = await res.json() as any;
-    expect(body.ok).toBe(true);
-    expect(body.authUrl).toContain('authorize');
+    expect(body).toMatchObject({ ok: true, delivery: 'inline' });
+    expect(typeof body.requestId).toBe('string');
+    expect(body.authUrl).toBeUndefined();
+    expect(larkClient.replyMessage).toHaveBeenCalledWith('cli_test', 'om_root',
+      expect.stringContaining('https://open.feishu.cn/authorize?x'), 'interactive', true);
     expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(1);
     const call = vi.mocked(tokens.requestUserAuthorization).mock.calls[0];
     expect(call[3]).toEqual(scopes);

@@ -89,8 +89,12 @@ import {
   __resetEventClaimsForTest,
   type EventHandlers,
 } from '../src/im/lark/event-dispatcher.js';
-import { classifyIngressGapMessages, readIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, ingressGapApplicationContext } from '../src/im/lark/ingress-gap-recovery.js';
-import { registerLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
+import { classifyIngressGapMessages, readIngressGapCheckpoint, writeIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, ingressGapApplicationContext } from '../src/im/lark/ingress-gap-recovery.js';
+import { getLarkConnectionHealth, registerLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
+import { deliverHostedLarkEnvelope, updateHostedLarkTunnelState } from '../src/im/lark/transport/hosted-connection.js';
+import { parseHostedLarkEnvelope } from '../src/im/lark/hosted/hosted-delivery.js';
+import { hostedTestEnvelope, hostedTestEvent, marshalHostedTestEnvelope } from './helpers/hosted-lark-delivery.js';
+import type { HostedTunnelStateSnapshot } from '../src/im/lark/hosted/tunnel-state.js';
 import { _resetCacheForTest as resetSeen, claimMessageOnce, hasClaimedMessage, markListenerPreflightPending } from '../src/services/seen-message-store.js';
 import { _resetCacheForTest as resetTriggered } from '../src/services/triggered-message-store.js';
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
@@ -110,12 +114,14 @@ interface Bot {
   appId: string;
   openId: string;
   link: { lastInboundAt: number | null };
+  hostedPlatformUrl?: string;
   turns: Array<{ kind: 'new' | 'reply'; data: any; ctx: any }>;
   handlers: EventHandlers;
 }
 
 function newBot(options: {
   allowedUsers?: string[];
+  hostedPlatformUrl?: string;
   handle?: (data: any) => Promise<void>;
   extraHandlers?: Partial<EventHandlers>;
 } = {}): Bot {
@@ -127,6 +133,10 @@ function newBot(options: {
     larkAppSecret: 'secret',
     cliId: 'claude-code',
     allowedUsers: options.allowedUsers ?? [USER],
+    ...(options.hostedPlatformUrl ? { larkTransport: {
+      mode: 'hosted', platformUrl: options.hostedPlatformUrl,
+      credentialRef: '/tmp/hosted-ingress-gap-test-credential.json',
+    } } : {}),
   } as any);
   bot.botOpenId = openId;
   const link = { lastInboundAt: null as number | null };
@@ -143,6 +153,7 @@ function newBot(options: {
     appId,
     openId,
     link,
+    ...(options.hostedPlatformUrl ? { hostedPlatformUrl: options.hostedPlatformUrl } : {}),
     turns,
     handlers: {
       handleCardAction: vi.fn(async () => ({})),
@@ -263,6 +274,19 @@ async function reconnect(bot: Bot, at: number): Promise<void> {
   await drain();
 }
 
+function hostedTunnel(bot: Bot, input: Partial<HostedTunnelStateSnapshot>) {
+  if (!bot.hostedPlatformUrl) throw new Error('not a hosted test bot');
+  return updateHostedLarkTunnelState(bot.appId, {
+    v: 1,
+    platformUrl: bot.hostedPlatformUrl,
+    tunnelId: 'hosted-ingress-test',
+    revision: 1,
+    state: 'connected',
+    dataState: 'connected',
+    ...input,
+  });
+}
+
 /** 模拟进程重启：内存缓存清空，盘上状态保留。 */
 function restartProcess(): void {
   resetSeen();
@@ -295,6 +319,278 @@ afterEach(() => {
 });
 
 describe('单机长断线补收', () => {
+  it('托管控制隧道重连驱动原入口补扫，首次在线快照不额外全量扫描', async () => {
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_control_gap';
+    net.chats.set(bot.appId, [{ chatId }]);
+    writeIngressGapCheckpoint(bot.appId, { healthyAt: T0, aliveAt: T0 });
+    start(bot);
+    await drain();
+    expect(net.historyCalls).toEqual([]);
+
+    hostedTunnel(bot, { revision: 1 });
+    await drain();
+    expect(net.historyCalls).toEqual([]);
+    vi.setSystemTime(T0 + 30_000);
+    hostedTunnel(bot, { revision: 2, state: 'reconnecting' });
+
+    const asked = T0 + 3 * HOUR;
+    net.history.set(chatId, [row({ id: 'om_hosted_control_gap', chatId, at: asked, mentions: [bot.openId] })]);
+    vi.setSystemTime(asked + 10_000);
+    hostedTunnel(bot, { revision: 3 });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_control_gap']);
+    expect(bot.turns[0]!.ctx.ingressGapDelivery).toEqual({ createdAt: asked });
+    expect(net.historyCalls.at(-1)).toMatchObject({ app: bot.appId, chatId });
+  });
+
+  it('托管首个快照离线时，首次 registered 仍补回启动窗口消息', async () => {
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_startup_gap';
+    net.chats.set(bot.appId, [{ chatId }]);
+    writeIngressGapCheckpoint(bot.appId, { healthyAt: T0, aliveAt: T0 });
+    start(bot);
+    await drain();
+    hostedTunnel(bot, { revision: 1, state: 'reconnecting' });
+
+    const asked = T0 + 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_startup_gap', chatId, at: asked, mentions: [bot.openId] })]);
+    vi.setSystemTime(T0 + 5 * MIN + 10_000);
+    hostedTunnel(bot, { revision: 2 });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_startup_gap']);
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBe(T0 - 2 * MIN);
+  });
+
+  it('托管数据面持续断流按首次失败时刻补扫，不回溯到最后一条旧消息', async () => {
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_data_gap';
+    net.chats.set(bot.appId, [{ chatId }]);
+    writeIngressGapCheckpoint(bot.appId, { healthyAt: T0, aliveAt: T0 });
+    start(bot);
+    await drain();
+    hostedTunnel(bot, { revision: 1 });
+    await drain();
+
+    const outageSince = T0 + 30_000;
+    vi.setSystemTime(outageSince);
+    hostedTunnel(bot, {
+      revision: 2,
+      dataState: 'reconnecting',
+      dataOutageSince: outageSince,
+    });
+    const asked = T0 + 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_data_gap', chatId, at: asked, mentions: [bot.openId] })]);
+    vi.setSystemTime(T0 + 6 * MIN);
+    hostedTunnel(bot, { revision: 3, dataOutageSince: outageSince });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_data_gap']);
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBe(outageSince - 2 * MIN);
+  });
+
+  it('revision gap hiding an earlier control disconnect conservatively covers the hidden window', async () => {
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_gap_control';
+    net.chats.set(bot.appId, [{ chatId }]);
+    writeIngressGapCheckpoint(bot.appId, { healthyAt: T0, aliveAt: T0 });
+    start(bot);
+    await drain();
+    // drain() advances the fake clock a little; pin the baseline anchor to T0.
+    vi.setSystemTime(T0);
+    hostedTunnel(bot, { revision: 1 });
+    await drain();
+    // rev2 (control disconnect at T0+30s) and rev3 (reconnect) are lost. The
+    // daemon first sees rev4: a later data outage at T0+10min with its own T.
+    const dataSince = T0 + 10 * MIN;
+    vi.setSystemTime(dataSince);
+    hostedTunnel(bot, {
+      revision: 4,
+      state: 'connected',
+      dataState: 'reconnecting',
+      dataOutageSince: dataSince,
+    });
+    // A real message arrived during the hidden control gap at T0+5min.
+    const asked = T0 + 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_gap_control', chatId, at: asked, mentions: [bot.openId] })]);
+    vi.setSystemTime(T0 + 11 * MIN);
+    hostedTunnel(bot, { revision: 5, dataOutageSince: dataSince });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_gap_control']);
+    // Conservative boundary is the persistent real-frame time T0, not the later
+    // data T (which would start the scan at T0+8min and skip the T0+5min message).
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBe(T0 - 2 * MIN);
+  });
+
+  it('revision gap with a late live delivery still anchors before the hidden missed message', async () => {
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_late_frame';
+    net.chats.set(bot.appId, [{ chatId }]);
+    writeIngressGapCheckpoint(bot.appId, { healthyAt: T0, aliveAt: T0 });
+    start(bot);
+    await drain();
+    // drain() advances the fake clock a little; pin the baseline anchor to T0.
+    vi.setSystemTime(T0);
+    hostedTunnel(bot, { revision: 1 });
+    await drain();
+
+    // A missed @ message sits inside the hidden control gap at T0+5min.
+    const asked = T0 + 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_late_frame', chatId, at: asked, mentions: [bot.openId] })]);
+
+    // A later real-time hosted delivery at T0+9min advances lastInboundAt past
+    // the missed message. It must not become the reconstruction boundary.
+    vi.setSystemTime(T0 + 9 * MIN);
+    const eventBytes = hostedTestEvent('om_late_delivery');
+    const envelope = hostedTestEnvelope(eventBytes, { appId: bot.appId });
+    const parsed = parseHostedLarkEnvelope(marshalHostedTestEnvelope(envelope, eventBytes));
+    await deliverHostedLarkEnvelope(bot.appId, parsed);
+    await drain();
+    expect(getLarkConnectionHealth(bot.appId)?.lastInboundAt).toBe(T0 + 9 * MIN);
+
+    // Data outage T at T0+10min and recovery at T0+15min arrive across the gap.
+    const dataSince = T0 + 10 * MIN;
+    vi.setSystemTime(dataSince);
+    hostedTunnel(bot, {
+      revision: 4,
+      state: 'connected',
+      dataState: 'reconnecting',
+      dataOutageSince: dataSince,
+    });
+    vi.setSystemTime(T0 + 15 * MIN);
+    hostedTunnel(bot, { revision: 5, dataOutageSince: dataSince });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_late_frame']);
+    // Anchor is the rev1 connected state start T0, so the scan covers T0+5min
+    // even though current lastInboundAt advanced to T0+9min.
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBe(T0 - 2 * MIN);
+  });
+
+  it('contiguous control reconnect applied after a late delivery still anchors before the missed message', async () => {
+    // Kimi P2 #5: revision-contiguous does not order the health IPC against the
+    // delivery IPC. The reconnecting snapshot can be applied after a late frame
+    // advanced lastInboundAt; the control-only boundary must use the anchor.
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_reorder_control';
+    net.chats.set(bot.appId, [{ chatId }]);
+    writeIngressGapCheckpoint(bot.appId, { healthyAt: T0, aliveAt: T0 });
+    vi.setSystemTime(T0);
+    start(bot);
+    await drain();
+    vi.setSystemTime(T0);
+    hostedTunnel(bot, { revision: 1 });
+    await drain();
+
+    const asked = T0 + 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_reorder_control', chatId, at: asked, mentions: [bot.openId] })]);
+
+    // A late delivery at T0+9min lands BEFORE the delayed rev2 reconnect snapshot
+    // is applied, advancing the mutable lastInboundAt.
+    vi.setSystemTime(T0 + 9 * MIN);
+    const eventBytes = hostedTestEvent('om_reorder_late');
+    const envelope = hostedTestEnvelope(eventBytes, { appId: bot.appId });
+    await deliverHostedLarkEnvelope(bot.appId, parseHostedLarkEnvelope(marshalHostedTestEnvelope(envelope, eventBytes)));
+    await drain();
+    expect(getLarkConnectionHealth(bot.appId)?.lastInboundAt).toBe(T0 + 9 * MIN);
+
+    // rev2 is revision-contiguous (no gap) but is applied now, after the delivery.
+    vi.setSystemTime(T0 + 10 * MIN);
+    hostedTunnel(bot, { revision: 2, state: 'reconnecting' });
+    vi.setSystemTime(T0 + 15 * MIN);
+    hostedTunnel(bot, { revision: 3 });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_reorder_control']);
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBe(T0 - 2 * MIN);
+  });
+
+  it('suppresses a one-second control blip after a long connected episode via controlOutageSince', async () => {
+    // Kimi P2 #6: the episode anchor must not become the outage window. The
+    // Dashboard-provided controlOutageSince bounds the blip to ~1s so the 2-minute
+    // threshold suppresses any history scan despite a multi-hour connected episode.
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_short_blip';
+    net.chats.set(bot.appId, [{ chatId }]);
+    vi.setSystemTime(T0);
+    start(bot);
+    await drain();
+    vi.setSystemTime(T0);
+    hostedTunnel(bot, { revision: 1 });
+    await drain();
+
+    const blip = T0 + 3 * HOUR;
+    vi.setSystemTime(blip);
+    hostedTunnel(bot, { revision: 2, state: 'reconnecting', controlOutageSince: blip });
+    vi.setSystemTime(blip + 1_000);
+    hostedTunnel(bot, { revision: 3, controlOutageSince: blip });
+    await drain();
+
+    expect(turnIds(bot)).toEqual([]);
+    expect(net.historyCalls).toEqual([]);
+  });
+
+  it('brand-new idle hosted bot plans a scan from the connected anchor on its first long outage', async () => {
+    // No checkpoint and no inbound frame ever: only the connected anchor can bound
+    // the outage that fully happens after the daemon came online.
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_idle_first_outage';
+    net.chats.set(bot.appId, [{ chatId }]);
+    vi.setSystemTime(T0);
+    start(bot);
+    await drain();
+    vi.setSystemTime(T0);
+    hostedTunnel(bot, { revision: 1 });
+    await drain();
+
+    // Control-only disconnect (no data T) well past the 2-minute threshold.
+    vi.setSystemTime(T0 + 3 * MIN);
+    hostedTunnel(bot, { revision: 2, state: 'reconnecting' });
+    const asked = T0 + 4 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_idle_gap', chatId, at: asked, mentions: [bot.openId] })]);
+    vi.setSystemTime(T0 + 6 * MIN);
+    hostedTunnel(bot, { revision: 3 });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_idle_gap']);
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBe(T0 - 2 * MIN);
+  });
+
+  it('offline snapshots revealing an earlier dataOutageSince widen the scan and recover the earlier message', async () => {
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_earlier_t';
+    net.chats.set(bot.appId, [{ chatId }]);
+    // Daemon starts at T0+10min into an offline episode; first snapshot has no T.
+    vi.setSystemTime(T0 + 10 * MIN);
+    start(bot);
+    await drain();
+    vi.setSystemTime(T0 + 10 * MIN);
+    hostedTunnel(bot, { revision: 1, state: 'reconnecting' });
+    await drain();
+
+    // The true data failure began at T0; a message at T0+5min was missed.
+    const asked = T0 + 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_earlier_t', chatId, at: asked, mentions: [bot.openId] })]);
+
+    // A later offline snapshot reveals the earlier T.
+    vi.setSystemTime(T0 + 11 * MIN);
+    hostedTunnel(bot, {
+      revision: 2,
+      state: 'connected',
+      dataState: 'reconnecting',
+      dataOutageSince: T0,
+    });
+    vi.setSystemTime(T0 + 15 * MIN);
+    hostedTunnel(bot, { revision: 3 });
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_hosted_earlier_t']);
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBe(T0 - 2 * MIN);
+  });
+
   it('断线 7 小时后重连：窗口内真人 @ 经原入口处理一次，实时重推和同窗口第二遍都不重复', async () => {
     const bot = newBot();
     const chatId = 'oc_gap_main';
@@ -654,6 +950,34 @@ describe('单机长断线补收', () => {
     expect(turnIds(bot)).toEqual(['om_gap_busy', 'om_gap_queued']);
     await reconnect(bot, T0 + 7 * HOUR + 2_000);
     expect(turnIds(bot)).toEqual(['om_gap_busy', 'om_gap_queued']);
+  });
+
+  it('托管 primary 首个快照离线时保持恢复门禁，首次在线后补扫启动窗口', async () => {
+    const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
+    const chatId = 'oc_hosted_primary_startup_gap';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const enqueuePrimaryRecovery = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const runtime = createLarkEventDispatcherRuntime(bot.appId, 'secret', bot.handlers, 'feishu', undefined, {
+      enqueuePrimary, enqueuePrimaryRecovery, primaryRecoverySettleMs: 0,
+    });
+    cleanups.push(() => runtime.close());
+    const leadership = new AbortController();
+    const recovery = runtime.connectPrimary({ signal: leadership.signal });
+    hostedTunnel(bot, { revision: 1, state: 'reconnecting' });
+    await drain(2);
+
+    const asked = T0 + 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hosted_primary_startup_gap', chatId, at: asked, mentions: [bot.openId] })]);
+    vi.setSystemTime(T0 + 5 * MIN + 10_000);
+    hostedTunnel(bot, { revision: 2 });
+    await recovery.ready;
+    await drain();
+
+    expect(enqueuePrimaryRecovery).toHaveBeenCalledWith(expect.objectContaining({
+      eventId: `im.message.receive_v1:${bot.appId}:om_hosted_primary_startup_gap`,
+    }));
+    leadership.abort();
   });
 
   it('primary 模式不启用单机补收：不写断点、不扫历史', async () => {

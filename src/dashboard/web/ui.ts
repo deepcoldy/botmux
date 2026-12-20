@@ -25,6 +25,8 @@ import {
 } from './agent-workbench-capabilities.js';
 import { larkHosts, normalizeBrand } from '../../im/lark/lark-hosts.js';
 import { deriveSessionTaskStatus, type NeedsYouReason } from '../../core/session-task-status.js';
+import { originalSessionDisplayTitle, resolveSessionDisplayTitle, type SessionDisplayFields } from '../../core/session-display-title.js';
+import { store } from './store.js';
 
 type UiListener = () => void;
 
@@ -406,6 +408,25 @@ export function overrideBotAvatar(larkAppId: string, name: string | undefined, u
 
 /** 名称 / 头像映射每次从服务端刷新成功就 +1；按会话行缓存展示文本的地方（⌘K 面板）据此失效。 */
 let nameMapsGeneration = 0;
+const nameMapListeners = new Set<() => void>();
+
+export function subscribeNameMaps(listener: () => void): () => void {
+  nameMapListeners.add(listener);
+  return () => { nameMapListeners.delete(listener); };
+}
+
+/** Reset page-lifetime name/avatar state, then hydrate from the current storage. */
+export function __testOnly_resetNameMaps(): void {
+  botAvatarByAppId.clear();
+  botAvatarByName.clear();
+  botNameByAppId.clear();
+  registryBotAppIds.clear();
+  chatNameById.clear();
+  chatAvatarById.clear();
+  nameMapsPromise = null;
+  nameMapsGeneration = 0;
+  hydrateAvatarCache();
+}
 
 export function nameMapsVersion(): number {
   return nameMapsGeneration;
@@ -447,6 +468,7 @@ export function loadNameMaps(options: { force?: boolean } = {}): Promise<void> {
       }
       persistAvatarCache(); // 刷新本地缓存，下次冷加载首屏即出头像
       nameMapsGeneration += 1;
+      for (const listener of nameMapListeners) listener();
     } catch {
       // 失败不缓存（dashboard 刚启动 /api/groups 可能短暂 503）——
       // 清掉 memo，下一个页面 mount / strip 重绘再重试；期间显示原始 id。
@@ -493,6 +515,22 @@ export function chatDisplayTitle(s: Record<string, any>): string | null {
   const rowName = String(s.chatDisplayName ?? '').trim();
   if (rowName) return rowName;
   return (s.chatId && chatNameById.get(s.chatId)) || null;
+}
+
+export function sessionDisplayTitle(row: Record<string, any>): string {
+  return resolveSessionDisplayTitle(row, store.getSnapshot().sessionTitleMode, chatDisplayTitle(row) ?? undefined);
+}
+
+export function sessionTitleTooltip(row: SessionDisplayFields, title = sessionDisplayTitle(row)): string {
+  const original = originalSessionDisplayTitle(row);
+  return original && original !== title ? `${title}\n${t('settings.sessionTitleMode.original')} · ${original}` : title;
+}
+
+export function sessionRuntimeLabel(row: SessionDisplayFields | null) {
+  const info = row?.previewRuntime;
+  const text = [info?.model, info?.reasoningEffort].filter(Boolean).join(' · ');
+  const hint = text && t(info?.source === 'saved' ? 'sessions.runtime.saved' : 'sessions.runtime.observed', { runtime: text });
+  return { text, hint };
 }
 
 /** 话题首条消息常以 "@bot " 开头（群里要 @ 才能触发）——展示时剥掉开头的

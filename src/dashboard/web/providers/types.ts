@@ -5,7 +5,9 @@
 // descriptor 声明，页面与 ⌘K 命令面板读同一份。
 import type { StreamingCardButtonId } from '../../../im/lark/streaming-card-buttons.js';
 
-export type ProviderId = 'lark' | 'wecom' | 'dingtalk';
+/** Built-ins keep their literal names; installed Dashboard plugins use their
+ * validated pluginId. Unknown plugin providers receive no optional capabilities. */
+export type ProviderId = 'lark' | 'wecom' | 'dingtalk' | (string & {});
 
 /**
  * `providerOf()` 的结果：认得的平台，或显式的「未知」。未知平台不授予任何可选能力；
@@ -23,7 +25,7 @@ export type SessionCapability = typeof SESSION_CAPABILITIES[number];
 export type SessionCapabilitySet = Readonly<Record<SessionCapability, boolean>>;
 
 /** Bot 配置页的页签（与 `BotDefaultsTab` 相同，这里不引 bot-defaults 以免把整页模块拖进注册表）。 */
-export type BotProfileTab = 'common' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
+export type BotProfileTab = 'overview' | 'common' | 'memory' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
 
 /** 部署级入口：只看「部署里有哪些平台的机器人」，与具体某一行无关。 */
 export interface ProviderDeploymentCapabilities {
@@ -39,9 +41,9 @@ export interface ProviderDeploymentCapabilities {
  */
 export type CardBehaviorField =
   | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'receivedReactionEmoji' | 'doneReactionEmoji' | 'suppressResumeSuccessNotice' | 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand' | 'goalStatusCard'
-  | 'cotEnabled' | 'replyCardShowTools' | 'replyCardNativeCot' | 'pinStreamingCard'
+  | 'cotEnabled' | 'cotShowThinking' | 'replyCardShowTools' | 'replyCardNativeCot' | 'pinStreamingCard'
   | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterConsole' | 'replyFooterModel' | 'replyFooterEffortSource' | 'replyFooterUsage'
-  | 'replyFooterRecipients' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'
+  | 'replyFooterRecipients' | 'replyFooterSession' | 'replyFooterCompact' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'
   | 'writableTerminalLinkInCard' | 'replyCardActions' | 'privateCard' | 'taskProgressInCard';
 
 /** 区块内配置项（按 i18n 键）的收窄：`only` 只留这些，`hidden` 去掉这些。 */

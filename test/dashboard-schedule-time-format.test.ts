@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { computeNextRun, parseSchedule } from '../src/core/scheduler.js';
 import { formatScheduleNext } from '../src/dashboard/web/overview-page.js';
+import { previewNextScheduleRuns } from '../src/dashboard/web/schedules-helpers.js';
 
 // #5110: 守护进程下发的时区名在 WKWebView 较小的 ICU 表上可能无法识别，
 // toLocaleString 会在渲染期抛 RangeError 并打掉整个总览页。这里钉住降级行为。
@@ -22,4 +24,28 @@ describe('formatScheduleNext', () => {
   it('works without a time zone', () => {
     expect(formatScheduleNext(when)).toBeTruthy();
   });
+});
+
+it.each([
+  ['America/New_York', '2027-11-07T06:05:00Z', '每日 01:30', '2027-11-08T06:30:00.000Z'],
+  ['America/New_York', '2027-11-07T06:05:00Z', '* * * * *', '2027-11-07T07:00:00.000Z'],
+  ['Australia/Lord_Howe', '2027-04-03T14:20:00Z', '30 1 * * *', '2027-04-03T15:00:00.000Z'],
+])('previews the next five scheduler runs through a clock rollback in %s at %s for %s', (zone, at, rule, firstRun) => {
+  vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', zone);
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date(at));
+    const parsed = parseSchedule(rule);
+    const preview = previewNextScheduleRuns(rule, 5, zone);
+    expect(preview).toHaveLength(5);
+    expect(preview[0]).toBe(firstRun);
+    for (const iso of preview) {
+      expect(iso).toBe(computeNextRun(parsed));
+      expect(Date.parse(iso)).toBeGreaterThan(Date.now());
+      vi.setSystemTime(new Date(iso));
+    }
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  }
 });

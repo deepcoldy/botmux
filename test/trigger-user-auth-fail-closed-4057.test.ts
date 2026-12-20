@@ -28,9 +28,12 @@ import {
   missingManagedToolsAdvisory,
   prepareTriggerUserCliEnv,
   publishActiveTurn,
+  resolveBytedcliAuditRunnerRuntime,
   sessionIdentityBinDir,
   writeSessionIdentity,
 } from '../src/core/cli-identity.js';
+import { bytedcliInvocationRoot } from '../src/core/bytedcli-invocation-audit.js';
+import { bytedcliAuditCommitLockRoot } from '../src/core/bytedcli-audit-lock.js';
 import {
   accessForPath,
   buildFsPolicy,
@@ -62,6 +65,14 @@ function rmTmpRoot(dir: string): void {
     }
     for (const e of entries) {
       const full = join(cur, e.name);
+      // Never chmod through a symlink: chmod(2) follows it and would rewrite
+      // the mode of the external target. The bytedcli identity wrapper links
+      // the machine HOME's dependency tree into this root, so a link here can
+      // point at a real directory inside the same temp root; stripping its
+      // execute bit makes the later recursive rm fail EACCES for the non-root
+      // CI user. rm removes the link itself. Mirrors
+      // makeSessionTempTreeWritable in src/core/session-temp.ts.
+      if (e.isSymbolicLink()) continue;
       try {
         if (e.isDirectory()) {
           chmodSync(full, 0o700);
@@ -604,8 +615,8 @@ describe('Layer 3: sandbox masking of host ~/.local/share/bytedcli/data', () => 
       sessionId,
       botHome,
       redirectedCliData: true,
-      execPaths: [realBin],
-      extraWritePaths: [scratchDir],
+      execPaths: [realBin, ...resolveBytedcliAuditRunnerRuntime().readOnlyPaths],
+      extraWritePaths: [scratchDir, bytedcliInvocationRoot(dataDir, sessionId), bytedcliAuditCommitLockRoot(dataDir)],
       maskHostBytedcliCredentials: { bytecloud: true, meego: false },
     });
     policy.rules = policy.rules.filter(r => r.access === 'deny' || existsSync(r.path));

@@ -23,9 +23,9 @@ Botmux 统一持有每个飞书应用的长连接、回调 ACK、传输去重和
 }
 ```
 
-`actions` 和 `actionPrefixes` 都可省略，但至少一个数组必须非空。selector 必须是最长 256 字符的静态安全字符串，同一数组内不能重复，也不能与 Botmux 内置 action 或其保留前缀重叠。`endpoint` 只能是以 `/` 开头的相对 HTTP path，不能包含 scheme、host、query、hash、反斜杠或 `..` 路径段。
+`actions` 和 `actionPrefixes` 都可省略，但至少需要声明一个非空 selector 数组，或显式开启 `"microFeedback": true`。selector 必须是最长 256 字符的静态安全字符串，同一数组内不能重复，也不能与 Botmux 内置 action、其保留前缀或 `botmux.micro_feedback.` 命名空间重叠。`endpoint` 只能是以 `/` 开头的相对 HTTP path，不能包含 scheme、host、query、hash、反斜杠或 `..` 路径段。
 
-安装时 scanner 会拒绝缺少 service、schema 错误或路径不安全的声明。registry 和 materialized marker 只记录 `actions`、`actionPrefixes` 和 `endpoint`，不记录回调正文或鉴权信息。
+安装时 scanner 会拒绝缺少 service、schema 错误或路径不安全的声明。registry 和 materialized marker 只记录 `actions`、`actionPrefixes`、`microFeedback`（仅 `true`）和 `endpoint`，不记录回调正文或鉴权信息。
 
 ### 路由优先级
 
@@ -116,7 +116,35 @@ Content-Type: application/json
 }
 ```
 
-`ack` 可以省略或为空。`toast.type` 仅接受 `success`、`info`、`warning`、`error`；`card` 必须是 JSON object。插件返回的新卡片若继续带 callback，只能使用该插件已经声明的 selector；`key`、`root_id` 等 Botmux 内部路由字段始终禁止。重定向、非 2xx、非法 JSON/schema、越权 callback、超限响应、连接失败、离线状态和超时都会被隔离为合法空 ACK，不会让共享长连接退出。
+`ack` 可以省略或为空。`toast.type` 仅接受 `success`、`info`、`warning`、`error`；`card` 必须是 JSON object。插件返回的新卡片若继续带 callback，只能使用该插件已经声明的 selector（以及在 `microFeedback: true` 时使用 4 个标准微反馈动作）；`key`、`root_id` 等 Botmux 内部路由字段始终禁止。重定向、非 2xx、非法 JSON/schema、越权 callback、超限响应、连接失败、离线状态和超时都会被隔离为合法空 ACK，不会让共享长连接退出。
+
+## 结构化微反馈子协议（`botmux.micro_feedback.*`）
+
+主动型插件可在 `dist/card-actions/index.json` 中显式声明 `"microFeedback": true`（可单独声明，也可与 `actions`/`actionPrefixes` 并存），开启 4 态标准人机微反馈：
+
+- `botmux.micro_feedback.accepted`
+- `botmux.micro_feedback.snoozed`
+- `botmux.micro_feedback.dismissed_noisy`
+- `botmux.micro_feedback.corrected`
+
+`feedback_*` 仍专属于 Botmux 内置反馈系统，普通 `actions`/`actionPrefixes` 不得手动抢占 `botmux.micro_feedback.` 前缀。
+
+### 零冲突 Provenance 路由（Fail-Closed）
+
+同一 Bot 下多个插件可同时开启 `microFeedback: true` 而无 selector 冲突。收到 `action.value.action` 以 `botmux.micro_feedback.` 开头的回调时，网关在全局 selector 路由之前执行强 provenance 路由：
+
+1. 动作名必须精确命中上述 4 态之一；其它子动作直接 fail-closed 返回空 ACK（绝不回退到内置 handler，也不允许经旧 `action.name` 通道投递）；
+2. 根据 `open_message_id` 查询卡片发送来源（`CardActionProvenance`），必须同时满足：`provenance.larkAppId === larkAppId`、来源插件当前对该 Bot 仍处于启用态、且其有效 `cardActions` 声明包含 `microFeedback: true`；
+3. 宿主严格解析并附加可选字段 `microFeedback`（保持请求 `schemaVersion: 1` 向后兼容）：
+   - `schemaVersion`: `1`
+   - `verdict`: `'accepted' | 'snoozed' | 'dismissed_noisy' | 'corrected'`
+   - `targetId`: 来自 `action.value.targetId` / `action.value.target_id`，严格校验 `^[A-Za-z0-9._:/-]{1,128}$`
+   - `snoozeMinutes`: 仅 `verdict === 'snoozed'` 时有效，严格整数分钟 `5..10080`；逐一校验全部存在通道（任一通道非法即 fail-closed），并按交互优先于静态默认值的顺序取值：`form_value` → 独立 `input` 的 `input_value` → `action.option`（单选 `select_static`）→ `action.options`（多选 `multi_select_static`，恰一个选中生效，空选视作未填，多个/畸形 fail-closed）→ `action.value`（交互字段中 `null`/空白视作未填，静态 `action.value` 显式传入 `null`/空串仍 fail-closed）
+   - `correctionText`: 仅 `verdict === 'corrected'` 时提取，交互文本优先于静态默认值：`form_value` → 独立 `input` 的 `input_value` → `action.option`（单选）→ `action.options`（多选，仅恰一个选中接受；空数组 `[]` 是显式空白，与空 input 一样覆盖静态默认、归一化为无文本；`null`/缺省才视为无通道可回退；多个/畸形 fail-closed）→ 静态 `action.value`；剥离 C0/C1 控制字符并按 Unicode 码点硬截断至 `<= 1000`（扫描整个字段，请求体已有 256 KiB 上限）。`buildPluginCardActionRequest` 的原始 `action` 仅在 microFeedback 请求且通道实际存在时附加 `inputValue`/`options` 作为恢复路径；普通插件请求保持 `name/value/option/formValue` 的 legacy 信封，避免大型 `action.options` 被无条件转发后撑爆 256 KiB 请求预算
+   - `idempotencyKey`: 宿主基于 `(larkAppId, openMessageId, verified operator, eventId)` 无歧义编码派生的确定性 SHA-256 十六进制串（缺少稳定 `eventId` 或已验证操作者身份时 fail-closed）
+4. 仍复用既有 `127.0.0.1` 回环、`BOTMUX_PLUGIN_CARD_ACTION_TOKEN` 与 `resolvePrivileges`；返回可渲染替换卡时与显式动作一致地走两阶段 rebind：在卡片信封上挂 `provenanceRebindToken`，飞书更新成功后才把 provenance 提交到响应插件、失败则回滚，避免慢响应与并发 takeover 交叠后可见卡属主和路由属主分离；仅声明 `microFeedback: true`（无 `actions`/`actionPrefixes`）的插件不接入旧 `action.name` 通道。
+
+发卡期策略（`botmux send --plugin-card-action`、插件斜杠命令回复卡、卡片动作替换卡）与能力快照同步识别 `microFeedback: true`，仅对启用了该能力的插件放行 4 个精确微反馈动作（含按钮、表单提交及携带 `behaviors` 回调的独立 Card 2.0 `input`/`select_static`/`multi_select_static` 控件），仍严格封禁 `key`/`root_id`、未知子动作；独立控件携带未授权顶层 `value` 时拒绝，已授权表单内控件的非 action `value` 元数据保持基线放行，但任何未授权的 `value.action` 仍由通用检查拦截。
 
 ## ACK、慢响应与幂等
 

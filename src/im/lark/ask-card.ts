@@ -1,7 +1,7 @@
 import { checkAskFormValues, hasAskForm, type AskFormProblem } from '../../core/ask-form.js';
 import { buildDiffCard, parseUnifiedDiff } from './md-card.js';
 import { capChars } from './ask-option-descriptions.js';
-import { renderAskFormBody } from './ask-form-elements.js';
+import { ASK_FORM_CANCEL_ACTION, readDropdownFormButton, renderAskFormBody } from './ask-form-elements.js';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,8 +12,8 @@ import type {
   AskResult,
   PendingAsk,
 } from '../../core/ask-types.js';
-import { AskDispatchError, isNativeAsyncAskOrigin } from '../../core/ask-types.js';
-import { applyAskForm, getAskSnapshot, isPermissionAskOriginCurrent, submitAsk, submitAskChoices, submitAskForm, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
+import { AskDispatchError, hasAskCardShell, isNativeAsyncAskOrigin } from '../../core/ask-types.js';
+import { applyAskForm, cancelAskForm, getAskSnapshot, isPermissionAskOriginCurrent, submitAsk, submitAskChoices, submitAskForm, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
 import { sanitizeAskAnswererLabel } from '../../core/ask-args.js';
 import { askChoiceProblem } from '../../core/ask-choice.js';
 import { logger } from '../../utils/logger.js';
@@ -21,6 +21,7 @@ import { t, localeForBot, type Locale } from '../../i18n/index.js';
 import {
   ASK_CARD_ELEMENT_LIMIT, ASK_DENSITIES, askCardConfig, askFooter, askPresentation, askReplyHint, buildAskChoiceBody, buildAskListBody,
   buildAskSettledBody, countCardElements, deadlineLine, escapeAnswerText, escapeMd, escapeQuestion, pendingHeader, settledHeader, submittedByLine,
+  askActorName, askActorText, askRowLayoutApplies, shellPendingFooterLine, shellSettledFooterLine,
   type AskDensity,
 } from './ask-card-look.js';
 import { formValueTypes, parseAskChoiceFormValue } from './ask-choice-form.js';
@@ -76,6 +77,7 @@ export interface AskCardActionData {
   open_message_id?: string;
   operator?: { open_id?: string };
   action?: {
+    name?: string;
     value?: Record<string, unknown>;
     form_value?: Record<string, unknown>;
   };
@@ -398,9 +400,10 @@ export async function handleAskCardAction(
   data: AskCardActionData,
   deps: AskCardActionDeps = {},
 ): Promise<{ toast: { type: string; content: string } } | Record<string, unknown> | undefined> {
-  const value = data.action?.value;
+  const named = readDropdownFormButton(data.action?.name);
+  const value: Record<string, unknown> | undefined = named ?? data.action?.value;
   const action = asString(value?.action);
-  if (!isAskCardAction(action)) return undefined;
+  if (action !== ASK_FORM_CANCEL_ACTION && !isAskCardAction(action)) return undefined;
 
   if (action === PERMISSION_AUTO_APPROVE_DISABLE_ACTION) {
     return handleDisablePermissionAutoApproveAction(data, deps);
@@ -416,6 +419,7 @@ export async function handleAskCardAction(
     return staleToast(locale);
   }
   const pending = getAskSnapshot(askId);
+  if ((named && pending?.layout !== 'dropdown') || (!named && action === ASK_FORM_CANCEL_ACTION)) return staleToast(locale);
   if (deps.larkAppId && pending && pending.larkAppId !== deps.larkAppId) return staleToast(locale);
   if (pending?.replyCardTarget && !replyCardAskCanAct(pending, data.context?.open_message_id ?? data.open_message_id)) return staleToast(locale);
 
@@ -431,6 +435,13 @@ export async function handleAskCardAction(
     }
     return escalateUnauthorized(askId, nonce, by, locale, deps);
   };
+
+  if (action === ASK_FORM_CANCEL_ACTION) {
+    const outcome = cancelAskForm({ askId, nonce, by });
+    if (outcome !== 'accepted') return outcomeResponse(outcome);
+    const result = getAskSnapshot(askId)?.result;
+    return result ? settledCardResponse(askId, result) : undefined;
+  }
 
   if (action === ASK_FORM_ACTION) {
     const read = pending && hasAskForm(pending.questions) ? inputFormValues(pending, data.action?.form_value) : undefined;
@@ -751,7 +762,8 @@ export function renderAskCard(
   type Rendered = { json: string; promptTruncated: boolean; descriptionsTruncated: boolean; fits: boolean };
   const withinElements = (json: string) => countCardElements(JSON.parse(json)) <= ASK_CARD_ELEMENT_LIMIT;
   let last: Rendered | undefined;
-  for (const density of ASK_DENSITIES) {
+  const densities = !result && ask.layout === 'dropdown' ? (['dropdown'] as const) : ASK_DENSITIES;
+  for (const density of densities) {
     const render = (promptCap: number, descriptionCap: number) => renderAskCardWithCap(ask, result, opts, promptCap, descriptionCap, density, preview?.elements);
     const fitBytes = (): Rendered => {
       const full = render(Infinity, Infinity);
@@ -766,11 +778,11 @@ export function renderAskCard(
     };
     // Cutting text never removes an element (a cut prompt may add its notice line), so an
     // uncut render over the element limit rules this density out before any byte fitting.
-    if (density !== ASK_DENSITIES.at(-1) && !withinElements(render(Infinity, Infinity).json)) continue;
+    if (density !== densities.at(-1) && !withinElements(render(Infinity, Infinity).json)) continue;
     last = fitBytes();
-    if (density === ASK_DENSITIES.at(-1) || (last.fits && withinElements(last.json))) break;
+    if (density === densities.at(-1) || (last.fits && withinElements(last.json))) break;
   }
-  const base: AskCardRenderResult = { ...last!, fits: last!.fits && (!preview || withinElements(last!.json)), diffTruncated: !!preview?.truncated };
+  const base: AskCardRenderResult = { ...last!, fits: last!.fits && ((!preview && ask.layout !== 'dropdown') || withinElements(last!.json)), diffTruncated: !!preview?.truncated };
   // A settled card must always PATCH into its terminal state: the answer is already
   // accepted, so an over-budget card (large diff preview + long answer text) must be
   // degraded here rather than rejected by Feishu and left showing controls.
@@ -984,11 +996,19 @@ function renderAskCardWithCap(
     }, locale) });
   }
   if (diffElements) elements.push(...diffElements);
+  // Caller Markdown (`--body-file`) above the question; mentions were removed on admission.
+  // It is never shortened: the byte fitter cuts option descriptions and the question first.
+  if (ask.bodyMarkdown) elements.push({ tag: 'markdown', content: ask.bodyMarkdown });
+  const afterBody = elements.length;
+  // Any card shell field switches to the shell look: compact footers, a status tag next to a
+  // caller title, plain-language endings. Without one the card is exactly what it always was.
+  const shell = hasAskCardShell(ask);
+  const boldQuestion = ask.bodyMarkdown !== undefined;
   let header: Record<string, unknown>;
   let descriptionsTruncated: boolean;
   if (!result && density === 'list') {
     // Too large for any control within the element limit: list it, answer by chat reply.
-    const body = buildAskListBody(ask, { locale, prompt, descriptionCap });
+    const body = buildAskListBody(ask, { locale, prompt, descriptionCap, boldQuestion });
     header = pendingHeader(ask, locale, 'text_reply');
     if (mention) elements.push({ tag: 'markdown', content: mention });
     // A click-only ask that reached the list fallback has no controls and text
@@ -999,14 +1019,19 @@ function renderAskCardWithCap(
       : ask.deliveryTarget || isNativeAsyncAskOrigin(ask.originKind)
         ? askReplyHint(ask, locale) ?? ''
         : t('card.ask.list_reply_hint', undefined, locale);
-    elements.push(...body.elements, askFooter(deadlineLine(ask, locale), [
-      listHint,
-      body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
-    ]));
+    elements.push(...body.elements, shell
+      ? askFooter(shellPendingFooterLine(ask, locale, listHint), [
+        body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+      ])
+      : askFooter(deadlineLine(ask, locale), [
+        listHint,
+        body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+      ]));
     descriptionsTruncated = body.descriptionsTruncated;
   } else if (presentation === 'input_form') {
     const capped = { ...ask, questions: ask.questions.map(q => ({ ...q, prompt: capPrompt(q.prompt, promptCap, locale) })) };
-    const body = renderAskFormBody(capped, locale, result, Math.min(300, promptCap), { mention, descriptionCap, density });
+    const body = renderAskFormBody(capped, locale, result, Math.min(300, promptCap),
+      { mention, descriptionCap, density, boldQuestion, shell });
     header = result ? settledHeader(ask, result, locale) : pendingHeader(ask, locale, presentation);
     elements.push(...body.elements);
     descriptionsTruncated = body.descriptionsTruncated;
@@ -1018,29 +1043,43 @@ function renderAskCardWithCap(
     const reasonText = valueCap !== undefined && rawReason.length > valueCap
       ? escapeMd(capChars(rawReason, valueCap)) + t('card.ask.value_truncated', undefined, locale)
       : escapeMd(rawReason);
-    const detail = permission?.detail ?? (result.kind !== 'invalidated' ? undefined
+    // A shell card says how it ended in its footer (see shellSettledFooterLine), not in the body.
+    const detail = permission?.detail ?? (shell || result.kind !== 'invalidated' ? undefined
       : result.failureCode === 'claimant_gone' ? t('card.ask.invalidated_claimant_gone', undefined, locale)
         : result.failureCode === 'answer_undelivered' ? t('card.ask.invalidated_answer_undelivered', undefined, locale)
           : reasonText);
-    const body = buildAskSettledBody(ask, result, { locale, prompt, descriptionCap, detail, density, valueCap });
+    // A button-row card settles flat (question, then 「✓ option」) like it was drawn.
+    const settledDensity = askRowLayoutApplies(ask) && (density === 'rows' || density === 'compact') ? 'bare' : density;
+    const body = buildAskSettledBody(ask, result, { locale, prompt, descriptionCap, detail, density: settledDensity, valueCap, boldQuestion });
     header = settledHeader(ask, result, locale, permission?.headline);
     elements.push(...body.elements);
     if (permission?.autoApproveEnabled) {
       elements.push(buildDisablePermissionAutoApproveElement(ask.larkAppId, locale));
     }
-    elements.push(askFooter(result.kind === 'answered'
+    elements.push(askFooter(shell ? shellSettledFooterLine(ask, result, locale) : result.kind === 'answered'
       ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale)));
     descriptionsTruncated = body.descriptionsTruncated;
   } else {
     const confirmEmptyArmed = !!opts?.confirmEmptyArmed;
-    const body = buildAskChoiceBody(ask, { locale, density, prompt, descriptionCap, confirmEmptyArmed });
+    const body = buildAskChoiceBody(ask, { locale, density, prompt, descriptionCap, confirmEmptyArmed, boldQuestion });
     header = pendingHeader(ask, locale, presentation);
     if (mention) elements.push({ tag: 'markdown', content: mention });
-    elements.push(...body.elements, askFooter(deadlineLine(ask, locale), [
-      askReplyHint(ask, locale) ?? '',
-      body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
-    ]));
+    elements.push(...body.elements, shell
+      ? askFooter(shellPendingFooterLine(ask, locale, askReplyHint(ask, locale)), [
+        body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+      ])
+      : askFooter(deadlineLine(ask, locale), [
+        askReplyHint(ask, locale) ?? '',
+        body.descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+      ]));
     descriptionsTruncated = body.descriptionsTruncated;
+  }
+  // A rule between the caller Markdown and a question drawn without its grey block (a question
+  // in a grey block is already set apart).
+  if (ask.bodyMarkdown) {
+    const next = elements.slice(afterBody).find(e => !(e.tag === 'markdown' && e.content === mention));
+    const first = next?.tag === 'form' ? (next.elements as Array<Record<string, unknown>> | undefined)?.[0] : next;
+    if (!(first?.tag === 'column_set' && first.background_style === 'qblock')) elements.splice(afterBody, 0, { tag: 'hr' });
   }
   return { descriptionsTruncated, json: JSON.stringify({
     schema: '2.0', config: askCardConfig(), header, body: { vertical_spacing: '12px', elements },
@@ -1343,23 +1382,27 @@ function buildDisablePermissionAutoApproveElement(larkAppId: string, locale: Loc
   };
 }
 
-function disabledByLine(by: string, locale: Locale): string {
+/** 「由 <who> 关闭」: a known name as text; an unknown `ou_` keeps the native `<person>`
+ *  tag (the historical behaviour) so a cold local cache never hides the admin's name. */
+function disabledByLine(by: string, locale: Locale, larkAppId?: string): string {
   const grey = (text: string) => `<font color='grey'>${text}</font>`;
   if (/^ou_[A-Za-z0-9_-]+$/.test(by)) {
+    const name = askActorName(by, { larkAppId });
+    if (name) return grey(t('card.ask.footer.disabled_by', { by: askActorText(name) }, locale));
     const [before = '', after = ''] = t('card.ask.footer.disabled_by', { by: '\u0000' }, locale).split('\u0000');
-    return `${before ? grey(before) : ''}<person id='${by}' show_name=true show_avatar=false style='normal'></person>${after ? grey(after) : ''}`;
+    const person = `<person id='${by}' show_name=true show_avatar=false style='normal'></person>`;
+    return `${before ? grey(before) : ''}${person}${after ? grey(after) : ''}`;
   }
-  const who = escapeAnswerText(by.length > 28 ? `${by.slice(0, 28)}…` : by);
-  return grey(t('card.ask.footer.disabled_by', { by: who }, locale));
+  return grey(t('card.ask.footer.disabled_by', { by: askActorText(by) }, locale));
 }
 
 /** Terminal Card 2.0 rendered in-place after an admin clicks 「关闭自动允许」. */
-export function buildPermissionAutoApproveDisabledCard(locale: Locale, by?: string): string {
+export function buildPermissionAutoApproveDisabledCard(locale: Locale, by?: string, larkAppId?: string): string {
   const elements: Array<Record<string, unknown>> = [
     { tag: 'markdown', content: t('card.ask.permission_auto_approve_disabled_detail', undefined, locale) },
   ];
   if (by) {
-    elements.push(askFooter(disabledByLine(by, locale)));
+    elements.push(askFooter(disabledByLine(by, locale, larkAppId)));
   }
   return JSON.stringify({
     schema: '2.0',
@@ -1429,5 +1472,5 @@ async function handleDisablePermissionAutoApproveAction(
   if (cardMsgId) {
     disabledPermissionCards.set(`${appId}:${cardMsgId}`, Date.now());
   }
-  return JSON.parse(buildPermissionAutoApproveDisabledCard(locale, by)) as Record<string, unknown>;
+  return JSON.parse(buildPermissionAutoApproveDisabledCard(locale, by, appId)) as Record<string, unknown>;
 }

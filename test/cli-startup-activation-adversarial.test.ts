@@ -250,6 +250,8 @@ describe('worker raw activation: circuit, cancellation and asynchronous boundari
     expect(h.acks()).toEqual([]);
     expect(h.scope.emittedTurnTerminals.statusOf('raw-worker', 'first')).toBe('failed');
     expect(h.scope.emittedTurnTerminals.statusOf('raw-worker', 'second')).toBe('failed');
+    expect(h.scope.emittedTurnTerminals.retryPayload('raw-worker', 'first', undefined, 'failed')).toBeUndefined();
+    expect(h.scope.emittedTurnTerminals.retryPayload('raw-worker', 'second', undefined, 'failed')).toBeUndefined();
     await h.stop();
     expect(h.scope.send).toHaveBeenCalledTimes(2);
     expect(h.scope.spawnCli).not.toHaveBeenCalled();

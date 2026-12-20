@@ -1,4 +1,5 @@
 import type { FrozenSessionReplyTarget } from '../types.js';
+import { TASK_PROGRESS_TURN_ELEMENT_ID } from '../im/lark/task-progress-element-id.js';
 /** Notification-only state machine. No model request, restart or task replay. */
 export type ProgressStage = 'input_started' | 'model_output' | 'tool_started' | 'tool_returned';
 export interface CliProgressNotice {
@@ -15,6 +16,9 @@ export interface CliProgressNotice {
   /** Written before transport; cleared by ACK or a proven pre-transport abort. */
   deliveryPending?: boolean;
   stalled?: boolean;
+  fault?: 'disconnected' | 'exited';
+  /** Repaint the same alert on a subsequent disconnect, even after recovery. */
+  faultMessageId?: string;
   settled?: boolean;
   paused?: boolean;
   dirty?: boolean;
@@ -26,10 +30,15 @@ export interface CliProgressNoticeDeps {
   records: (create?: boolean) => CliProgressNotice[];
   now: () => number;
   persist: () => void;
+  /** Receipt ownership survives a live mute. Transport never bypasses allowed. */
+  owns?: (r: CliProgressNotice) => boolean;
   allowed: (r: CliProgressNotice) => boolean;
   waiting: (r: CliProgressNotice) => boolean;
   timeout: () => number;
-  send: (r: CliProgressNotice, level: number, beforeWrite: () => void) => Promise<string>;
+  quiet?: (r: CliProgressNotice, quiet: boolean) => void;
+  /** Display-only. Never persist text in the notification receipts. */
+  summary?: (r: CliProgressNotice) => string | undefined;
+  send: (r: CliProgressNotice, level: number, beforeWrite: () => void, summary?: string) => Promise<string>;
   update: (r: CliProgressNotice, messageId: string, beforeWrite: () => void) => Promise<void>;
   error: (error: unknown) => void;
   warn: (message: string) => void;
@@ -38,6 +47,7 @@ export interface CliProgressNoticeDeps {
 class PreTransportAbortError extends Error {}
 export class CliProgressNotifier {
   private activePoll?: Promise<void>;
+  private quiet = new WeakSet<CliProgressNotice>();
   private closing = false;
   private disposed = false;
   private persistedAt = new Map<string, number>();
@@ -71,14 +81,37 @@ export class CliProgressNotifier {
   private find(turn: string, attempt?: number) {
     return this.deps.records().find(r => r.turnId === turn && r.attempt === attempt);
   }
-  progress(turn: string, attempt: number | undefined, generation: number, stage: ProgressStage): void {
+  private setQuiet(r: CliProgressNotice, quiet: boolean): void {
+    if (!this.deps.quiet || this.quiet.has(r) === quiet || !this.deps.allowed(r)) return;
+    if (quiet) this.quiet.add(r);
+    else this.quiet.delete(r);
+    try { this.deps.quiet(r, quiet); }
+    catch (error) { this.deps.error(error); }
+  }
+  fault(turn: string, attempt: number | undefined, generation: number, fault: NonNullable<CliProgressNotice['fault']>): void {
+    const r = this.find(turn, attempt);
+    if (this.disposed || this.closing || !r || r.settled || r.generation !== generation || !this.deps.allowed(r)) return;
+    if (r.fault === fault) return;
+    r.fault = fault;
+    if (r.faultMessageId) { r.stalled = true; this.markDirty(r); }
+    this.persist();
+  }
+  reconnected(turn: string, attempt: number | undefined, generation: number): void {
+    const r = this.find(turn, attempt);
+    if (r?.fault !== 'disconnected') return;
+    this.progress(turn, attempt, generation);
+  }
+  progress(turn: string, attempt: number | undefined, generation: number, stage?: ProgressStage): void {
     if (this.disposed || this.closing) return;
     const r = this.find(turn, attempt);
     if (!r || r.settled || r.generation !== generation) return;
-    const changed = r.stage !== stage || !!r.stalled;
+    const changed = (stage !== undefined && r.stage !== stage) || !!r.stalled || !!r.fault;
     const key = JSON.stringify([turn, attempt]);
     const previous = this.persistedAt.get(key) ?? 0;
-    r.progressAt = this.deps.now(); r.stage = stage;
+    r.progressAt = this.deps.now();
+    if (stage) r.stage = stage;
+    delete r.fault;
+    this.setQuiet(r, false);
     if (r.stalled) { r.stalled = false; this.markDirty(r); }
     if (changed || r.progressAt - previous >= 10_000) {
       this.persist(); this.persistedAt.set(key, r.progressAt);
@@ -95,6 +128,7 @@ export class CliProgressNotifier {
     if (this.disposed) return;
     const r = this.find(turn, attempt);
     if (!r || r.settled) return;
+    this.quiet.delete(r);
     r.settled = true; r.stalled = false; this.markDirty(r);
     this.persistedAt.delete(JSON.stringify([turn, attempt])); this.persist();
   }
@@ -136,7 +170,8 @@ export class CliProgressNotifier {
       if (this.disposed || !this.deps.allowed(r)) continue;
       // Recovery retries must never patch an old card back to an @ warning
       // after a later silence window has already posted a new alert.
-      if (r.dirty && r.messages.length && (!r.stalled || r.settled)) {
+      const repaintFault = r.fault && r.stalled && !r.settled ? r.faultMessageId : undefined;
+      if (r.dirty && r.messages.length && (!r.stalled || r.settled || repaintFault)) {
         const attempt = (r.patchAttempts ?? 0) + 1;
         if (attempt > 3) { r.dirty = false; this.persist(); }
         else {
@@ -146,7 +181,7 @@ export class CliProgressNotifier {
           // Keep dirty durable until ACK; a crash must not lose the recovery.
           this.persist();
           let failed = false;
-          for (const id of r.messages) {
+          for (const id of repaintFault ? [repaintFault] : r.messages) {
             if (this.disposed) return;
             try {
               await this.deps.update(r, id, () => {
@@ -163,17 +198,24 @@ export class CliProgressNotifier {
         }
       }
       if (r.settled || this.closing || this.disposed) continue;
-      if (this.deps.waiting(r)) {
+      if (!r.fault && this.deps.waiting(r)) {
+        this.setQuiet(r, false);
         if (!r.paused) { r.paused = true; this.persist(); }
         continue;
       }
       if (r.paused) { r.paused = false; r.progressAt = this.deps.now(); this.persist(); }
       const idle = this.deps.now() - r.progressAt;
+      this.setQuiet(r, !r.fault && idle >= 90_000);
       const first = this.deps.timeout();
-      const level = idle >= Math.max(900_000, first * 3) ? 2 : idle >= first ? 1 : 0;
-      if (!level || level <= r.claimed || r.deliveryPending) continue;
+      const fault = r.fault;
+      const level = fault ? 3 : idle >= Math.max(900_000, first * 3) ? 2 : idle >= first ? 1 : 0;
+      if (!level || r.deliveryPending || (fault ? r.faultMessageId : level <= r.claimed)) continue;
+      const summary = !fault ? this.deps.summary?.(r) : undefined;
       const previousClaim = r.claimed;
-      r.claimed = level; r.stalled = true; r.deliveryPending = true;
+      // A confirmed fault has its own receipt. A later quiet window still
+      // owns the normal two thresholds after a successful recovery.
+      if (!fault) r.claimed = level;
+      r.stalled = true; r.deliveryPending = true;
       this.persist(); // Failure here prevents publication.
       const observedAt = r.progressAt;
       let enteredTransport = false;
@@ -181,22 +223,29 @@ export class CliProgressNotifier {
         const id = await this.deps.send(r, level, () => {
           try {
             this.guard(r);
-            if (this.closing || r.settled || !r.stalled || r.progressAt !== observedAt || this.deps.waiting(r)) {
+            if (this.closing || r.settled || !r.stalled || r.progressAt !== observedAt
+              || r.fault !== fault || (!fault && this.deps.waiting(r))
+              || (summary && this.deps.summary?.(r) !== summary)) {
               throw new Error('stale progress notification');
             }
           } catch { throw new PreTransportAbortError('CLI progress send cancelled before transport'); }
           // The API gate may retry after an ambiguous network/5xx failure.
           // A later beforeWrite abort cannot prove the earlier attempt unsent.
           enteredTransport = true;
-        });
-        if (this.disposed || !this.deps.allowed(r) || !this.deps.records().includes(r)) return;
+        }, summary);
+        if (!this.ownsReceipt(r)) return;
         r.messages.push(id); r.deliveryPending = false;
+        if (fault) {
+          r.faultMessageId = id;
+          // The connection may have recovered and failed again during POST.
+          if (r.fault && !r.settled) r.stalled = true;
+        }
         // An actual result may race the API acknowledgement; patch, do not resend.
-        if (r.settled || !r.stalled || r.progressAt !== observedAt) this.markDirty(r);
+        if (r.settled || !r.stalled || r.progressAt !== observedAt || r.fault !== fault) this.markDirty(r);
         this.persist();
       } catch (e) {
         if (this.disposed) throw e;
-        if (!this.deps.allowed(r) || !this.deps.records().includes(r)) return;
+        if (!this.ownsReceipt(r)) return;
         if (e instanceof PreTransportAbortError && !enteredTransport) {
           // Definitely no POST: undo only this claim, not a racing progress/
           // terminal event or previous delivery receipts. Waiting starts a
@@ -219,33 +268,59 @@ export class CliProgressNotifier {
     r.dirty = true; r.patchAttempts = 0;
     r.patchRevision = (r.patchRevision ?? 0) + 1;
   }
+  private ownsReceipt(r: CliProgressNotice): boolean {
+    return !this.disposed && (this.deps.owns ?? this.deps.allowed)(r) && this.deps.records().includes(r);
+  }
   private guard(r: CliProgressNotice) {
     if (this.disposed || !this.deps.allowed(r) || !this.deps.records().includes(r)) throw new Error('retired progress notification');
   }
 }
 
-/** Deliberately no free-form model/tool text. This is observation, not diagnosis. */
-export function cliProgressNoticeCard(r: CliProgressNotice, now: number, level = r.claimed, english = false): string {
+/** Only the daemon's bounded, public summary is rendered, always as literal text. */
+export function cliProgressNoticeCard(r: CliProgressNotice, now: number, level = r.claimed, english = false, summary?: string): string {
   const minutes = Math.max(1, Math.floor((now - r.progressAt) / 60_000));
   const stage = english ? {
-    input_started: 'Input submission started; no subsequent execution progress confirmed.',
-    model_output: 'Model output observed; no new progress since then.',
-    tool_started: 'A tool call was observed; its completion has not been confirmed. It may still be running.',
-    tool_returned: 'A tool response was observed; this does not prove that the task succeeded.',
+    input_started: 'The last signal was the start of input submission.',
+    model_output: 'The last signal was model output.',
+    tool_started: 'The last signal was a tool call. Its result has yet to arrive.',
+    tool_returned: 'A tool returned a result. The overall outcome is still unknown.',
   }[r.stage] : {
-    input_started: '执行端已开始提交本轮输入；尚未确认后续执行进展。',
-    model_output: '曾收到模型输出；之后未观察到新进展。',
-    tool_started: '曾观察到工具调用；尚未确认其结束，工具可能仍在运行。',
-    tool_returned: '曾观察到工具返回；不代表整个任务已成功。',
+    input_started: '上次收到的信号是开始提交本轮输入。',
+    model_output: '上次收到的是模型输出。',
+    tool_started: '上次进展是调用工具，尚未收到返回结果。',
+    tool_returned: '工具已返回结果，任务是否完成仍待确认。',
   }[r.stage];
   const active = r.stalled && !r.settled;
-  const title = english ? (active ? 'No recent execution progress' : 'Execution status updated')
-    : (active ? '暂未观察到新的执行进展' : '执行状态已更新');
-  const body = active ? (english
-    ? `<at id="${r.caller}"></at> No new observable progress for ${minutes} minutes.\nLast confirmed: ${stage}\n${level === 2 ? 'Do not assume the task is still making progress. ' : ''}Check this session before deciding whether to resume. Reconcile any existing write results first; do not blindly repeat creation or submission.\nThis notice has not restarted, interrupted or retried the task. The model may still be processing.`
-    : `<at id="${r.caller}"></at> 已连续 ${minutes} 分钟没有可确认的新进展。\n最后确认：${stage}\n${level === 2 ? '不建议继续把此状态当作正常执行等待。' : ''}建议先检查当前会话状态，再决定是否恢复；恢复前核对已有写入结果，避免重复创建或提交。\n本次提醒未重启、中断或重试任务；不能据此断言模型已停止。`)
-    : english ? (r.settled ? 'Monitoring for this turn has ended. Consult the task result; this status does not imply success.' : 'New execution progress has been observed. The task is not yet confirmed complete.')
-      : r.settled ? '本轮监测已结束，请以任务结果为准；此状态不代表业务成功。' : '已观察到新的执行进展；任务尚未确认完成。';
-  return JSON.stringify({ schema: '2.0', config: { update_multi: true }, header: { title: { tag: 'plain_text', content: title }, template: active ? 'orange' : 'grey' },
-    body: { elements: [{ tag: 'markdown', content: body }] } });
+  const fault = active && r.fault;
+  const mention = `<at id="${r.caller}"></at>`;
+  let title: string;
+  let body: string;
+  if (!active) {
+    title = english ? 'Execution status updated' : '执行状态已更新';
+    body = english
+      ? (r.settled ? 'Monitoring has ended. Check the task result.' : 'Execution signals have resumed. The task may still be running.')
+      : r.settled ? '本轮监测已结束，请以任务结果为准。' : '已重新收到执行信号，任务可能仍在进行。';
+  } else if (fault) {
+    title = fault === 'disconnected'
+      ? (english ? 'Execution connection lost' : '执行连接已断开')
+      : (english ? 'Execution process exited' : '执行进程异常退出');
+    body = english
+      ? `${mention} Check this session and any existing results before resubmitting.\n${stage}`
+      : `${mention} 请先检查当前会话和已有结果，避免重复提交。\n${stage}`;
+  } else {
+    title = level === 2
+      ? (english ? 'Check this task' : '请检查任务状态')
+      : (english ? 'Waiting for progress' : '等待新的执行进展');
+    const elapsed = now - r.progressAt < 60_000
+      ? (english ? `${Math.floor((now - r.progressAt) / 1000)} seconds` : `${Math.floor((now - r.progressAt) / 1000)} 秒`)
+      : (english ? `${minutes} minute${minutes === 1 ? '' : 's'}` : `${minutes} 分钟`);
+    body = english
+      ? `${mention} No new progress observed for ${elapsed}.\n${stage}\n${level === 2 ? 'Check the terminal and existing results before deciding whether to retry.' : 'The task may still be running. This card will update when progress resumes.'}`
+      : `${mention} 已有 ${elapsed} 未收到新进展。\n${stage}\n${level === 2 ? '建议检查终端和已有执行结果，再决定是否需要重试。' : '任务可能仍在运行，有新进展时会更新此卡。'}`;
+  }
+  const template = !active ? 'grey' : fault ? 'red' : level === 2 ? 'orange' : 'blue';
+  return JSON.stringify({ schema: '2.0', config: { update_multi: true }, header: { title: { tag: 'plain_text', content: title }, template },
+    body: { elements: [{ tag: 'markdown', content: body },
+      ...(active && !fault && summary ? [{ tag: 'div', element_id: TASK_PROGRESS_TURN_ELEMENT_ID, text: { tag: 'plain_text', content: summary } }] : []),
+    ] } });
 }

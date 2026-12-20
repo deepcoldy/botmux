@@ -57,7 +57,7 @@
 - `worker-traex-color-query.test.ts`：执行真实 worker 输出函数与真实 IdleDetector，
   验证持续查询不饿死静默窗口、字节仍原样转发、无凭空就绪、原生 working/blocked
   不被解除、其它 CLI 不变。
-- `worker-traex-startup-readiness.integration.test.ts` 的
+- `worker-traex-startup-web-protocol.integration.test.ts` 的
   `web-color-query-heartbeat`：真实 Worker + 模拟 CLI + 可写 WS，PTY/tmux 两种后端；
   初始化前零提交，持续双向查询/响应时初始化后仅提交一次，等待精确原生回执。
 

@@ -2,24 +2,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DaemonSession } from '../src/core/types.js';
 import type { TrustedCaller } from '../src/types.js';
 
-const mocks = vi.hoisted(() => ({
-  send: vi.fn(),
-  update: vi.fn(),
-  prepare: vi.fn(),
-  find: vi.fn(),
-  caller: vi.fn(),
-  remember: vi.fn(),
-}));
 vi.mock('../src/core/worker-pool.js', () => ({
-  sendWorkerInput: mocks.send,
-  findActiveBySessionId: mocks.find,
-  prepareFailedTurnRecoveryIdentity: mocks.prepare,
+  sendWorkerInput: vi.fn(),
+  findActiveBySessionId: vi.fn(),
+  prepareFailedTurnRecoveryIdentity: vi.fn(),
   externalAuthorizationScheduledTurnCaller: vi.fn(),
   isSessionTransferring: () => false,
 }));
-vi.mock('../src/services/session-store.js', () => ({ updateSession: mocks.update }));
-vi.mock('../src/core/session-manager.js', () => ({ rememberLastCliInput: mocks.remember }));
-vi.mock('../src/core/failed-turn-recovery.js', () => ({ failedTurnCaller: mocks.caller }));
+vi.mock('../src/services/session-store.js', () => ({ updateSession: vi.fn() }));
+vi.mock('../src/core/session-manager.js', () => ({ rememberLastCliInput: vi.fn() }));
+vi.mock('../src/core/failed-turn-recovery.js', () => ({ failedTurnCaller: vi.fn() }));
 vi.mock('../src/core/bot-turn-mutation-gate.js', () => ({
   withBotTurnMutation: async (_app: string, work: () => Promise<unknown>) => work(),
 }));
@@ -28,6 +20,19 @@ vi.mock('../src/bot-registry.js', () => ({
 }));
 
 import { continueAfterExternalAuthorization } from '../src/core/external-authorization-continuation.js';
+import { sendWorkerInput, findActiveBySessionId, prepareFailedTurnRecoveryIdentity } from '../src/core/worker-pool.js';
+import { updateSession } from '../src/services/session-store.js';
+import { rememberLastCliInput } from '../src/core/session-manager.js';
+import { failedTurnCaller } from '../src/core/failed-turn-recovery.js';
+
+const mocks = {
+  send: vi.mocked(sendWorkerInput),
+  update: vi.mocked(updateSession),
+  prepare: vi.mocked(prepareFailedTurnRecoveryIdentity),
+  find: vi.mocked(findActiveBySessionId),
+  caller: vi.mocked(failedTurnCaller),
+  remember: vi.mocked(rememberLastCliInput),
+};
 
 const caller: TrustedCaller = {
   senderType: 'user', requestLarkAppId: 'cli_app', requestUserOpenId: 'ou_actor',

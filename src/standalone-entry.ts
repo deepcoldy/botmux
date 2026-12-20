@@ -1,6 +1,15 @@
 const STANDALONE_WORKER_FIRST_IPC_TIMEOUT_MS = 30_000;
 
-if (process.argv[2] === '__worker' && typeof process.send === 'function') {
+const directCoreOnly = process.argv[2] === '__core-only'
+  || (process.argv[2] === '--no-env-file'
+    && (process.argv[3] === '--config' || process.argv[3]?.startsWith('--config='))
+    && process.argv[process.argv[3] === '--config' ? 5 : 4] === '__core-only');
+
+if (directCoreOnly) {
+  // Managed native-core settings and the per-launch credential must reach the
+  // dedicated entry before the full CLI/config graph can freeze them.
+  await import('./index-core-only.js');
+} else if (process.argv[2] === '__worker' && typeof process.send === 'function') {
   const {
     waitForWorkerIpcPreloadMessage,
   } = await import('./worker-ipc-preload.js');

@@ -57,7 +57,7 @@ describe('Oncall evidence collection', () => {
     expect(result.evidence.map(item => item.text)).toEqual(['Trace stopped', '[redacted] Follow-up context', 'Earlier context', 'Owner asks to record reproduction']);
     expect(result.evidence.find(item => item.text === 'Earlier context')?.context).toBe(true);
     expect(new Set(result.evidence.map(item => item.id)).size).toBe(result.evidence.length);
-    expect(result.coverage.chatsSkipped).toEqual([{ chatId: 'oc_extra', name: 'Oncall support', reason: 'history_unavailable' }]);
+    expect(result.coverage.chatsSkipped).toEqual([{ chatId: 'oc_extra', name: 'Oncall support', reason: 'bot_not_in_chat' }]);
   });
 
   it.each(['delivered', 'pending', 'unknown'] as const)('keeps %s protected results out of analyzer input', async status => {

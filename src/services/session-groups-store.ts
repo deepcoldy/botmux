@@ -15,9 +15,11 @@
  *      later message starts a fresh session, which becomes the resident once
  *      it wins registration; any successful resume re-points it.
  *   3. ownerOpenId                 — the DM user the group was born for.
- *   4. origin* provenance          — WHICH authorization birthed the group, so
- *      the dispatcher can keep charging that same quota/expiry instead of
- *      minting a fresh per-group allowance (see the origin* fields below).
+ *   4. origin* provenance          — WHICH authorization source birthed the group,
+ *      including the source DM chat id. For chat/global grants the dispatcher
+ *      rechecks both current grants against that source on every message and
+ *      applies the shared current precedence; it does not freeze the birth-time
+ *      quota key for the group's whole life (see event-dispatcher).
  *
  * File layout mirrors session-store / chat-first-seen-store: one file per bot
  * at `${config.session.dataDir}/session-groups-${appId}.json`, written
@@ -43,23 +45,25 @@ export interface SessionGroupEntry {
    * Provenance of the authorization that birthed this group — the DM-side
    * `evaluateTalk` verdict, captured at birth.
    *
-   * A session group is minted for ONE user off ONE authorization, so every
-   * later message in it must keep charging that SAME authorization instead of
-   * being re-judged against the brand-new chat id (which no chatGrant, no
-   * quota counter and no expiry has ever seen). Without this, the auto-written
-   * oncall binding — created only to carry the working dir — became the group's
-   * talk source: unmetered (the oncall leg never attaches a quotaKey), and
-   * `restrictGrantCommands` silently defeated because the reason was no longer
-   * `chatGrant`/`globalGrant`. (Historically it was ALSO a fresh per-group
-   * allowance whenever `messageQuota.defaultLimit` was set; oncall no longer
-   * reads that field — see event-dispatcher's oncallTalk.)
+   * A session group is minted for ONE user off ONE authorization source. For
+   * chat/global grants, every later message rechecks both grants on the source
+   * DM and applies the same current precedence as ordinary chats, rather than
+   * re-judging against the brand-new chat id (which no chatGrant, quota counter
+   * or expiry has ever seen), or freezing a stale birth-time quota key. Without
+   * this source binding, the auto-written oncall binding — created only to carry
+   * the working dir — became the group's talk source: unmetered (the oncall leg
+   * never attaches a quotaKey), and `restrictGrantCommands` silently defeated
+   * because the reason was no longer `chatGrant`/`globalGrant`. (Historically it
+   * was ALSO a fresh per-group allowance whenever `messageQuota.defaultLimit`
+   * was set; oncall no longer reads that field — see event-dispatcher's oncallTalk.)
    *
    * Typed as a plain string (not `TalkReason`) on purpose: importing the type
    * from `im/lark/event-dispatcher` would close an import cycle, since the
    * dispatcher reads this registry.
    */
   originReason?: string;
-  /** quotaKey of that authorization; absent = the source carried no quota. */
+  /** Birth-time quotaKey snapshot. For chat/global provenance the dispatcher
+   *  recomputes the current key from originChatId + sender on every message. */
   originQuotaKey?: string;
   /** Chat the source authorization lives on (the DM). Revoke / expiry cleanup
    *  must target it — the session group itself holds no grant record. */

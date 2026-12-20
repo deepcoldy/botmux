@@ -9,6 +9,7 @@
  * terminal batch fails.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const request = vi.fn();
 vi.mock('../src/bot-registry.js', () => ({
@@ -19,7 +20,11 @@ vi.mock('../src/bot-registry.js', () => ({
 import { mkdtempSync, existsSync, readdirSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus, abortCotMessage, sweepOrphanCotMessages, settleCotMessageForShutdown } from '../src/im/lark/cot-message.js';
+import {
+  handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus, abortCotMessage, sweepOrphanCotMessages,
+  settleCotMessageForShutdown, prepareCotMessageBeforeReply, deferCodexAppDetails, codexAppDetailsButton,
+  openCodexAppDetails, handleCotThinkingSuperseded,
+} from '../src/im/lark/cot-message.js';
 import { getBot } from '../src/bot-registry.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { t, localeForBot } from '../src/i18n/index.js';
@@ -50,11 +55,15 @@ const say = (text: string): any => ({ kind: 'text', text });
 const placeholder = (): string => t('cot.thinking_placeholder', undefined, localeForBot('app1'));
 const upd = (entries: any[], turnId = 'om_turn1'): any => ({ type: 'thinking_update', entries, turnId });
 
-/** All PUT event batches flattened to [event_type, parsed content] pairs. */
-function pushedEvents(): Array<{ type: string; content: any }> {
+/** All PUT event batches flattened to { type, content, timestamp } records. */
+function pushedEvents(): Array<{ type: string; content: any; timestamp: number }> {
   return request.mock.calls
     .filter(([req]) => req.method === 'PUT')
-    .flatMap(([req]) => req.data.events.map((e: any) => ({ type: e.event_type, content: JSON.parse(e.content) })));
+    .flatMap(([req]) => req.data.events.map((e: any) => ({
+      type: e.event_type,
+      content: JSON.parse(e.content),
+      timestamp: e.timestamp,
+    })));
 }
 
 beforeEach(() => {
@@ -70,6 +79,142 @@ beforeEach(() => {
 });
 
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
+
+describe('Codex App execution details on demand', () => {
+  const main = () => makeDs({ workerGeneration: 1, streamCardId: 'om_card', streamCardNonce: 'nonce',
+    currentTurnId: 'om_turn1', session: { status: 'active', cliId: 'codex-app' } });
+  const tool = { kind: 'tool_call', id: 'tool', name: 'shell', args: '{"command":"bun test"}' };
+  const result = { kind: 'tool_result', id: 'tool', result: 'verified' };
+  const creates = () => request.mock.calls.filter(([r]) => r.method === 'POST' && r.url === '/open-apis/im/v1/message_cot').length;
+
+  it('waits for a click, creates once and streams later entries into the same bubble', async () => {
+    const ds = main();
+    expect(deferCodexAppDetails(ds, upd([tool]))).toBe('refresh');
+    const { token, count } = codexAppDetailsButton(ds)!;
+    expect(count).toBe(1);
+    expect(creates()).toBe(0);
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    expect(openCodexAppDetails(ds, token)).toBe('existing');
+    const update = upd([tool, result, { ...tool, id: 'second' }]);
+    expect(deferCodexAppDetails(ds, update)).toBe('native');
+    expect(codexAppDetailsButton(ds)).toEqual({ token, count: 2 });
+    handleCotThinkingUpdate(ds, update);
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    await flush();
+    expect(openCodexAppDetails(ds, token)).toBe('existing');
+    expect(creates()).toBe(1);
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(1);
+    expect(pushedEvents().at(-1)?.type).toBe('RUN_FINISHED');
+  });
+
+  it.each(['completed', 'failed', 'cancelled'] as const)('can first open after %s without reviving the turn', async status => {
+    const ds = main();
+    const msg = { ...upd([tool, result]), dispatchAttempt: 2 };
+    ds.turnDispatchAttemptHighWater = { turnId: msg.turnId, dispatchAttempt: 2 };
+    deferCodexAppDetails(ds, msg);
+    const token = codexAppDetailsButton(ds)!.token;
+    finalizeCotMessage(ds, msg.turnId, status, 2);
+    ds.currentTurnId = undefined;
+    ds.lastThinkingUpdate = undefined;
+    ds.lastScreenStatus = 'idle';
+    expect(handleCotThinkingUpdate(ds, msg)).toBe(false);
+    expect(creates()).toBe(0);
+    expect(codexAppDetailsButton(ds)?.token).toBe(token);
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    await flush();
+    await flush();
+    expect(creates()).toBe(1);
+    expect(pushedEvents().some(e => e.type === 'TOOL_CALL_RESULT')).toBe(true);
+    if (status === 'completed') expect(pushedEvents().at(-1)?.type).toBe('RUN_FINISHED');
+    else expect(request.mock.calls.at(-1)![0].params).toMatchObject({ reason: 'error' });
+    expect(openCodexAppDetails(ds, token)).toBe('existing');
+    expect(ds.currentTurnId).toBeUndefined();
+    expect(ds.cotForced).toBeUndefined();
+  });
+
+  it('rejects old buttons across retries, newer turns, visibility changes and worker replacement', () => {
+    const ds = main();
+    deferCodexAppDetails(ds, upd([tool]));
+    const first = codexAppDetailsButton(ds)!.token;
+    ds.turnDispatchAttemptHighWater = { turnId: 'om_turn1', dispatchAttempt: 2 };
+    expect(openCodexAppDetails(ds, first)).toBe('unavailable');
+    deferCodexAppDetails(ds, { ...upd([tool]), dispatchAttempt: 2 });
+    const second = codexAppDetailsButton(ds)!.token;
+    expect(second).not.toBe(first);
+    expect(openCodexAppDetails(ds, first)).toBe('unavailable');
+    ds.currentTurnId = 'om_turn2';
+    expect(openCodexAppDetails(ds, second)).toBe('unavailable');
+    ds.currentTurnId = 'om_turn1';
+    ds.session.hiddenThinkingTurns = ['om_turn1'];
+    expect(openCodexAppDetails(ds, second)).toBe('unavailable');
+    ds.session.hiddenThinkingTurns = [];
+    ds.workerGeneration++;
+    expect(openCodexAppDetails(ds, second)).toBe('unavailable');
+    expect(creates()).toBe(0);
+  });
+
+  it('does not revive old snapshots or publish stale updates after retry or card turnover', () => {
+    const ds = main();
+    const msg = { ...upd([tool]), dispatchAttempt: 2 };
+    ds.turnDispatchAttemptHighWater = { turnId: msg.turnId, dispatchAttempt: 2 };
+    deferCodexAppDetails(ds, msg);
+    const { token } = codexAppDetailsButton(ds)!;
+    expect(deferCodexAppDetails(ds, { ...msg, dispatchAttempt: 1 })).toBe('deferred');
+    expect(deferCodexAppDetails(ds, upd([tool], 'om_prior'))).toBe('deferred');
+    expect(codexAppDetailsButton(ds)?.token).toBe(token);
+    ds.streamCardTurnGeneration = 1;
+    ds.currentTurnId = undefined;
+    expect(codexAppDetailsButton(ds)).toBeUndefined();
+    expect(openCodexAppDetails(ds, token)).toBe('unavailable');
+    expect(creates()).toBe(0);
+  });
+
+  it('honors explicit display, filtered events and a superseded snapshot', () => {
+    const ds = main();
+    vi.mocked(getBot).mockReturnValue({ config: { cotShowThinking: false } } as any);
+    expect(deferCodexAppDetails(ds, upd([think('hidden')]))).toBe('deferred');
+    expect(codexAppDetailsButton(ds)).toBeUndefined();
+    ds.cotForced = true;
+    expect(deferCodexAppDetails(ds, upd([tool]))).toBe('native');
+    ds.cotForced = undefined;
+    deferCodexAppDetails(ds, upd([tool]));
+    const { token } = codexAppDetailsButton(ds)!;
+    handleCotThinkingSuperseded(ds, { type: 'thinking_superseded', sessionId: 's1', turnId: 'om_turn1' });
+    expect(openCodexAppDetails(ds, token)).toBe('unavailable');
+    expect(deferCodexAppDetails(ds, upd([tool]))).toBe('deferred');
+  });
+
+  it('reports failed creation without retrying an uncertain POST', async () => {
+    const ds = main();
+    deferCodexAppDetails(ds, upd([tool]));
+    const { token } = codexAppDetailsButton(ds)!;
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    request.mockRejectedValueOnce(new Error('connection lost'));
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    await flush();
+    expect(openCodexAppDetails(ds, token)).toBe('unavailable');
+    expect(creates()).toBe(1);
+  });
+
+  it('honors chat opt-outs, hidden output and other CLI modes', async () => {
+    for (const cliId of ['codex', 'traex', 'claude-code']) {
+      const ds = main();
+      ds.session.cliId = cliId;
+      expect(deferCodexAppDetails(ds, upd([tool]))).toBe('native');
+      expect(codexAppDetailsButton(ds)).toBeUndefined();
+    }
+    const ds = main();
+    deferCodexAppDetails(ds, upd([tool, result]));
+    const token = codexAppDetailsButton(ds)!.token;
+    vi.mocked(getBot).mockReturnValue({ config: { noCotChats: [ds.chatId] } } as any);
+    expect(openCodexAppDetails(ds, token)).toBe('unavailable');
+    vi.mocked(getBot).mockReturnValue({ config: { thinkingCardToolResult: false } } as any);
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    await flush();
+    expect(JSON.stringify(pushedEvents())).not.toContain('verified');
+  });
+});
 
 // The local-address cases in this file are for bots that turned on
 // BotConfig.hideLocalAddresses (default off; the off path is covered in
@@ -317,9 +462,20 @@ describe('handleCotThinkingUpdate', () => {
     expect(start1.content.title).not.toContain('{'); // never the raw JSON blob
     expect(start1.content.parentMessageId).toBeDefined(); // attached to the preceding thinking node
     const args = events.find(e => e.type === 'TOOL_CALL_ARGS')!;
-    expect(args.content).toEqual({ toolCallId: 'toolu_1', delta: '{"command":"ls"}' });
+    expect(args.content).toEqual({
+      toolCallId: 'toolu_1',
+      delta: '{"command":"ls"}',
+      parentMessageId: start1.content.parentMessageId,
+    });
+    const end1 = events.find(e => e.type === 'TOOL_CALL_END' && e.content.toolCallId === 'toolu_1')!;
+    expect(end1.content).toEqual({
+      toolCallId: 'toolu_1',
+      parentMessageId: start1.content.parentMessageId,
+    });
     const result = events.find(e => e.type === 'TOOL_CALL_RESULT')!;
     expect(result.content.toolCallId).toBe('toolu_1');
+    expect(result.content.parentMessageId).toBe(start1.content.parentMessageId);
+    expect(result.content.status).toBe('done');
     // Shell output is tagged `bash` so the block highlights instead of
     // reading「plaintext」(the renderer never infers this on its own).
     expect(JSON.parse(result.content.content)).toEqual({ type: 'code', language: 'bash', code: 'file-a\nfile-b' });
@@ -330,11 +486,12 @@ describe('handleCotThinkingUpdate', () => {
     expect(events.filter(e => e.type === 'TOOL_CALL_END').map(e => e.content.toolCallId)).toEqual(['toolu_1', 'toolu_2']);
   });
 
-  it('renders interim assistant narration (text entries) as reasoning nodes, in transcript order', async () => {
+  it('renders interim assistant narration (text entries) as exposed TEXT_MESSAGE nodes, in transcript order', async () => {
     const ds = makeDs();
     // Extended thinking OFF is Claude Code's default: the turn carries text
-    // blocks and tool calls, no thinking at all. Both kinds must reach the
-    // bubble, interleaved exactly as the transcript ordered them.
+    // blocks and tool calls, no thinking at all. Mid-turn narration must use
+    // TEXT_MESSAGE_* (not REASONING_MESSAGE_*) so it surfaces outside the fold,
+    // and following tools hang under that text node without a placeholder.
     handleCotThinkingUpdate(ds, upd([
       say('先看一眼配置'),
       { kind: 'tool_call', id: 'x1', name: 'Read', args: '{"file_path":"/a/b.json"}' },
@@ -342,12 +499,14 @@ describe('handleCotThinkingUpdate', () => {
       say('确认了，改这里'),
     ]));
     await flush();
-    const deltas = pushedEvents().filter(e => e.type === 'REASONING_MESSAGE_CONTENT').map(e => e.content.delta);
+    const events = pushedEvents();
+    const textStarts = events.filter(e => e.type === 'TEXT_MESSAGE_START');
+    expect(textStarts.map(e => e.content.role)).toEqual(['assistant', 'assistant']);
+    const deltas = events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta);
     expect(deltas).toEqual(['先看一眼配置', '确认了，改这里']);
-    // The narration node is a real reasoning node — the tool hangs under it,
-    // so no placeholder is needed.
-    const start = pushedEvents().find(e => e.type === 'TOOL_CALL_START')!;
-    expect(start.content.parentMessageId).toBeDefined();
+    expect(events.filter(e => e.type === 'REASONING_MESSAGE_CONTENT')).toEqual([]);
+    const start = events.find(e => e.type === 'TOOL_CALL_START')!;
+    expect(start.content.parentMessageId).toBe(textStarts[0].content.messageId);
     expect(deltas).not.toContain(placeholder());
   });
 
@@ -674,6 +833,57 @@ describe('handleCotThinkingUpdate', () => {
     const result = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT')!;
     expect(result.content.toolCallId).toBe('E1');
     expect(JSON.parse(result.content.content)).toEqual({ type: 'text', text: '✓ 已完成' });
+  });
+
+  it('renders compact group and milestone titles once, retaining the edit label', async () => {
+    const ds = makeDs();
+    const tools = t('cot.compact.tools', {}, localeForBot(ds.larkAppId));
+    const build = t('cot.compact.build', {}, localeForBot(ds.larkAppId));
+    handleCotThinkingUpdate(ds, upd([
+      { kind: 'tool_call', id: 'group', name: tools, args: '', subject: '× 10', compact: true },
+      { kind: 'tool_call', id: 'build', name: 'shell', args: '', subject: build, compact: true },
+      { kind: 'tool_call', id: 'edit', name: 'apply_patch', args: '', subject: 'view.ts', compact: true },
+    ]));
+    await flush();
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_START').map(e => e.content.title))
+      .toEqual([tools + ' × 10', build, t('cot.tool.write', {}, localeForBot(ds.larkAppId)) + ' · view.ts']);
+  });
+
+  it.each([[true, false], [false, false], [true, true], [false, true]])('reports a silent detailed command failure (show=%s, capped=%s)', async (show, capped) => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: show } } as any);
+    const ds = makeDs();
+    const call = { kind: 'tool_call', id: 'silent', name: 'shell', args: '{"command":"false"}' };
+    const failure = { kind: 'tool_result', id: 'silent', result: '', failed: true };
+    if (capped) {
+      handleCotThinkingUpdate(ds, upd([call]));
+      await flush();
+      const scope = { thinkingCapNoted: true, thinkingEntries: [call, { kind: 'thinking', text: '…' }] };
+      loadWorkerFunction('completeCotToolResultsAfterCap', scope)([failure]);
+      handleCotThinkingUpdate(ds, upd(scope.thinkingEntries));
+    } else {
+      handleCotThinkingUpdate(ds, upd([call, failure]));
+    }
+    await flush();
+    const result = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT')?.content.content;
+    expect(result).toContain('✗');
+    expect(result).not.toContain('✓');
+  });
+
+  it.each([true, false])('keeps compact failures and missing results distinct from success (show results: %s)', async show => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: show } } as any);
+    handleCotThinkingUpdate(makeDs(), upd([
+      { kind: 'tool_call', id: 'first', name: 'shell', args: '', compact: true },
+      { kind: 'tool_result', id: 'first', result: '✗ 3s\nError: private', compactStatus: 'failed' },
+      { kind: 'tool_call', id: 'second', name: 'shell', args: '', compact: true },
+      { kind: 'tool_result', id: 'second', result: '', compactStatus: 'unknown' },
+    ]));
+    await flush();
+    const results = pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT').map(e => e.content.content);
+    expect(results).toHaveLength(2);
+    expect(results[0]).toContain('✗');
+    expect(results[0].includes('private')).toBe(show);
+    expect(results[1]).toContain('未收到执行结果');
+    expect(results.join('')).not.toContain('✓');
   });
 
   it('coalesces bursts to the latest entry list (single in-flight pump)', async () => {
@@ -1460,4 +1670,684 @@ describe('CoT stop policy', () => {
     expect(request.mock.calls.filter(([req]) => req.method !== 'GET').map(([req]) => req.method)).toEqual(['PUT']);
   });
 
+  it('brackets interleaved thinking and text with REASONING_START/END and mounts tools to the latest parent', async () => {
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([
+      think('先分析问题'),
+      say('我先查看构建脚本'),
+      { kind: 'tool_call', id: 't1', name: 'Read', args: '{"file_path":"package.json"}' },
+      { kind: 'tool_result', id: 't1', result: '{}' },
+      think('再确认依赖关系'),
+    ]));
+    await flush();
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+
+    const events = pushedEvents();
+    const types = events.map(e => e.type);
+    expect(types).toEqual([
+      'RUN_STARTED',
+      'REASONING_START',
+      'REASONING_MESSAGE_START',
+      'REASONING_MESSAGE_CONTENT',
+      'REASONING_MESSAGE_END',
+      'REASONING_END',
+      'TEXT_MESSAGE_START',
+      'TEXT_MESSAGE_CONTENT',
+      'TEXT_MESSAGE_END',
+      'TOOL_CALL_START',
+      'TOOL_CALL_ARGS',
+      'TOOL_CALL_END',
+      'TOOL_CALL_RESULT',
+      'REASONING_START',
+      'REASONING_MESSAGE_START',
+      'REASONING_MESSAGE_CONTENT',
+      'REASONING_MESSAGE_END',
+      'REASONING_END',
+      'RUN_FINISHED',
+    ]);
+    const textStart = events.find(e => e.type === 'TEXT_MESSAGE_START')!;
+    const toolStart = events.find(e => e.type === 'TOOL_CALL_START')!;
+    expect(toolStart.content.parentMessageId).toBe(textStart.content.messageId);
+  });
+
+  it('sanitizes local addresses in exposed TEXT_MESSAGE_CONTENT deltas', async () => {
+    const ds = makeDs({ workingDir: '/custom/project' });
+    handleCotThinkingUpdate(ds, upd([
+      say('正在查看 /Users/alice/secret/config.ts 和 http://localhost:3000/status'),
+    ]));
+    await flush();
+    const delta = pushedEvents().find(e => e.type === 'TEXT_MESSAGE_CONTENT')!.content.delta;
+    expect(delta).not.toContain('/Users/alice/secret/config.ts');
+    expect(delta).not.toContain('http://localhost:3000/status');
+  });
+
+  it('chunks oversized text deltas under Feishu 4096-byte event ceiling without splitting surrogate pairs', async () => {
+    const ds = makeDs();
+    const longText = '进度更新🚀'.repeat(900); // > 8KB UTF-8, includes 4-byte emoji surrogate pairs
+    handleCotThinkingUpdate(ds, upd([say(longText)]));
+    await flush();
+    const putEvents = request.mock.calls
+      .filter(([req]) => req.method === 'PUT')
+      .flatMap(([req]) => req.data.events as Array<{ event_type: string; content: string }>);
+    const contentEvents = putEvents.filter(e => e.event_type === 'TEXT_MESSAGE_CONTENT');
+    expect(contentEvents.length).toBeGreaterThan(1);
+    for (const ev of contentEvents) {
+      expect(Buffer.byteLength(ev.content, 'utf8')).toBeLessThanOrEqual(4096);
+    }
+    const reassembled = contentEvents.map(e => JSON.parse(e.content).delta).join('');
+    expect(reassembled).toBe(longText);
+  });
+
+  it('filters bridge sentinels from text entries and avoids creating an empty bubble for sentinel-only batches', async () => {
+    const ds = makeDs();
+    expect(handleCotThinkingUpdate(ds, upd([say('BOTMUX_NOTHING_TO_SEND')]))).toBe(false);
+    expect(handleCotThinkingUpdate(ds, upd([say('BOTMUX_NO_REPLY\n\nBOTMUX_NOTHING_TO_SEND')]))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // Mixed prose + trailing sentinel keeps only the prose.
+    expect(handleCotThinkingUpdate(ds, upd([say('已检查完毕\n\nBOTMUX_NOTHING_TO_SEND')]))).toBe(true);
+    await flush();
+    const deltas = pushedEvents().filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta);
+    expect(deltas).toEqual(['已检查完毕']);
+  });
+
+  it('strips stacked trailing memory citations and citation-before-sentinel from CoT text entries (#5562)', async () => {
+    const oai = '<oai-mem-citation>\n<citation_entries>MEMORY.md:10</citation_entries>\n<rollout_ids>1</rollout_ids>\n</oai-mem-citation>';
+    const trae = '<trae-mem-citation>\n<citation_entries>MEMORY.md:12</citation_entries>\n<rollout_ids>2</rollout_ids>\n</trae-mem-citation>';
+
+    const ds = makeDs();
+    // Citation before sentinel leaves no visible prose and creates no bubble.
+    expect(handleCotThinkingUpdate(ds, upd([say(`${trae}\n\nBOTMUX_NOTHING_TO_SEND`)]))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // Stacked citations and citation-before-sentinel after prose leave only clean prose.
+    expect(handleCotThinkingUpdate(ds, upd([
+      say(`步骤一完成\n\n${oai}\n${trae}`),
+      say(`步骤二完成\n\n${trae}\n\nBOTMUX_NOTHING_TO_SEND`),
+    ]))).toBe(true);
+    await flush();
+    const deltas = pushedEvents().filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta);
+    expect(deltas).toEqual(['步骤一完成', '步骤二完成']);
+  });
+
+  it('creates no CoT bubble and no orphan marker for a thinking-only turn when cotShowThinking is false', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    const ds = makeDs();
+    expect(handleCotThinkingUpdate(ds, upd([think('内部推理 1')]))).toBe(false);
+    expect(handleCotThinkingUpdate(ds, upd([think('内部推理 1'), think('内部推理 2')]))).toBe(false);
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+    expect(existsSync(orphanDir)).toBe(false);
+  });
+
+  it('defers bubble creation until a non-thinking entry arrives and omits placeholder reasoning when cotShowThinking is false', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    const ds = makeDs();
+    expect(handleCotThinkingUpdate(ds, upd([think('先想一下')]))).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+
+    expect(handleCotThinkingUpdate(ds, upd([
+      think('先想一下'),
+      { kind: 'tool_call', id: 'c1', name: 'Bash', args: '{"command":"ls"}' },
+      { kind: 'tool_result', id: 'c1', result: 'ok' },
+      think('再想一下'),
+      say('已完成目录扫描'),
+    ]))).toBe(true);
+    await flush();
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+
+    const events = pushedEvents();
+    expect(events.some(e => e.type.startsWith('REASONING_'))).toBe(false);
+    const toolStart = events.find(e => e.type === 'TOOL_CALL_START')!;
+    expect(toolStart.content.parentMessageId).toBeUndefined();
+    expect(events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['已完成目录扫描']);
+    expect(events.at(-1)?.type).toBe('RUN_FINISHED');
+  });
+
+  it('skips new thinking entries without empty PUT calls when cotShowThinking is toggled off mid-turn', async () => {
+    const cfg: any = { cotEnabled: true, cotShowThinking: true };
+    vi.mocked(getBot).mockImplementation(() => ({ config: cfg }) as any);
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([say('第一步')]));
+    await flush();
+    const putCountBefore = request.mock.calls.filter(([req]) => req.method === 'PUT').length;
+
+    cfg.cotShowThinking = false;
+    handleCotThinkingUpdate(ds, upd([say('第一步'), think('隐藏推理')]));
+    await flush();
+    const putCountAfter = request.mock.calls.filter(([req]) => req.method === 'PUT').length;
+    expect(putCountAfter).toBe(putCountBefore);
+
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    expect(pushedEvents().at(-1)?.type).toBe('RUN_FINISHED');
+  });
+
+  it('redacts local addresses across chunk boundaries and keeps post-redaction chunks under 4096 bytes', async () => {
+    const ds = makeDs({ workingDir: '/custom/project' });
+    // Put a local URL right across the 3600-byte split point, plus repeated short paths that expand when redacted.
+    const prefix = `${'a'.repeat(3570)} `;
+    const straddling = `${prefix}http://localhost:3000/boundary-secret ` + '/tmp/x '.repeat(80);
+    handleCotThinkingUpdate(ds, upd([say(straddling)]));
+    await flush();
+    const putEvents = request.mock.calls
+      .filter(([req]) => req.method === 'PUT')
+      .flatMap(([req]) => req.data.events as Array<{ event_type: string; content: string }>);
+    const contentEvents = putEvents.filter(e => e.event_type === 'TEXT_MESSAGE_CONTENT');
+    expect(contentEvents.length).toBeGreaterThan(1);
+    for (const ev of contentEvents) {
+      expect(Buffer.byteLength(ev.content, 'utf8')).toBeLessThanOrEqual(4096);
+    }
+    const joined = contentEvents.map(e => JSON.parse(e.content).delta).join('');
+    expect(joined).not.toContain('http://localhost:3000/boundary-secret');
+    expect(joined).not.toContain('/tmp/x');
+  });
+
+  it('preserves literal BOTMUX_NOTHING_TO_SEND in adopt mode', async () => {
+    const ds = makeDs({ session: { adoptedFrom: { tmuxTarget: 'ext:0.0' } } });
+    expect(handleCotThinkingUpdate(ds, upd([say('BOTMUX_NOTHING_TO_SEND')]))).toBe(true);
+    await flush();
+    expect(pushedEvents().filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta))
+      .toEqual(['BOTMUX_NOTHING_TO_SEND']);
+  });
+
+  it('brackets interrupted notice with REASONING_START/END during shutdown and worker disconnect when reasoning span is closed', async () => {
+    const ds1 = makeDs();
+    handleCotThinkingUpdate(ds1, upd([say('正在扫描')]));
+    await flush();
+    await settleCotMessageForShutdown(ds1);
+    const ev1 = pushedEvents();
+    const shutdownStart = ev1.findIndex(e => e.type === 'REASONING_START');
+    const shutdownEnd = ev1.findIndex(e => e.type === 'REASONING_END');
+    expect(shutdownStart).toBeGreaterThan(-1);
+    expect(shutdownEnd).toBeGreaterThan(shutdownStart);
+
+    request.mockClear();
+    const ds2 = makeDs();
+    handleCotThinkingUpdate(ds2, upd([say('正在扫描')]));
+    await flush();
+    abortCotMessage(ds2);
+    await flush();
+    const ev2 = pushedEvents();
+    const abortStart = ev2.findIndex(e => e.type === 'REASONING_START');
+    const abortEnd = ev2.findIndex(e => e.type === 'REASONING_END');
+    expect(abortStart).toBeGreaterThan(-1);
+    expect(abortEnd).toBeGreaterThan(abortStart);
+  });
+
+  it('keeps the unified prepareCotMessageBeforeReply ordering barrier when cotShowThinking is false while skipping thinking entries', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true, cotShowThinking: false } } as any);
+    const ds = makeDs();
+    const active = await prepareCotMessageBeforeReply(ds, { turnId: 'om_turn1' });
+    expect(active).toBe(true);
+    handleCotThinkingUpdate(ds, upd([think('内部推理'), say('公开进度')]), 'unified');
+    await flush();
+    const events = pushedEvents();
+    expect(events.some(e => e.type.startsWith('REASONING_'))).toBe(false);
+    expect(events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['公开进度']);
+  });
+});
+
+describe('AG-UI event ordering and tool call parent binding', () => {
+  it('assigns strictly monotonic timestamps across a same-millisecond batch and full turn lifecycle', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    try {
+      const ds = makeDs();
+      handleCotThinkingUpdate(ds, upd([
+        say('先跑 codemode 检查状态'),
+        { kind: 'tool_call', id: 'cm_1', name: 'codemode', args: '{"code":"return 1"}' },
+        { kind: 'tool_result', id: 'cm_1', result: '1' },
+      ]));
+      await flush();
+      finalizeCotMessage(ds, 'om_turn1', 'completed');
+      await flush();
+
+      const events = pushedEvents();
+      expect(events.map(e => e.type)).toEqual([
+        'RUN_STARTED',
+        'TEXT_MESSAGE_START',
+        'TEXT_MESSAGE_CONTENT',
+        'TEXT_MESSAGE_END',
+        'TOOL_CALL_START',
+        'TOOL_CALL_ARGS',
+        'TOOL_CALL_END',
+        'TOOL_CALL_RESULT',
+        'RUN_FINISHED',
+      ]);
+      for (let i = 1; i < events.length; i++) {
+        expect(events[i].timestamp).toBeGreaterThan(events[i - 1].timestamp);
+      }
+      // Reversing and sorting by timestamp alone must recover the exact wire sequence.
+      const reordered = [...events].reverse().sort((a, b) => a.timestamp - b.timestamp);
+      expect(reordered.map(e => e.type)).toEqual(events.map(e => e.type));
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('propagates parentMessageId across all TOOL_CALL_* events and keeps cross-batch tool_result bound to its originating text node', async () => {
+    const ds = makeDs();
+    const batch1 = [
+      say('第一步'),
+      { kind: 'tool_call', id: 'c1', name: 'codemode', args: '{"code":"step1()"}' },
+    ];
+    handleCotThinkingUpdate(ds, upd(batch1));
+    await flush();
+
+    const batch2 = [
+      ...batch1,
+      say('第二步'),
+      { kind: 'tool_result', id: 'c1', result: 'ok' },
+    ];
+    handleCotThinkingUpdate(ds, upd(batch2));
+    await flush();
+
+    const events = pushedEvents();
+    const textStarts = events.filter(e => e.type === 'TEXT_MESSAGE_START');
+    expect(textStarts).toHaveLength(2);
+    const firstTextId = textStarts[0].content.messageId;
+    const secondTextId = textStarts[1].content.messageId;
+    expect(firstTextId).not.toBe(secondTextId);
+
+    const toolEvents = events.filter(e => e.type.startsWith('TOOL_CALL_') && e.content.toolCallId === 'c1');
+    expect(toolEvents.map(e => e.type)).toEqual([
+      'TOOL_CALL_START',
+      'TOOL_CALL_ARGS',
+      'TOOL_CALL_END',
+      'TOOL_CALL_RESULT',
+    ]);
+    for (const event of toolEvents) {
+      expect(event.content.parentMessageId).toBe(firstTextId);
+    }
+    const toolEnd = toolEvents.find(e => e.type === 'TOOL_CALL_END')!;
+    expect(toolEnd.content.status).toBeUndefined();
+    const toolResult = toolEvents.find(e => e.type === 'TOOL_CALL_RESULT')!;
+    expect(toolResult.content.status).toBe('done');
+  });
+
+  it('emits AG-UI compliant sequence for cotShowThinking=false with hidden thinking, narration, and fast codemode call/result', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_500);
+    try {
+      const ds = makeDs();
+      handleCotThinkingUpdate(ds, upd([
+        think('内部推理步骤'),
+        say('先用 codemode 核对当前状态'),
+        { kind: 'tool_call', id: 'cm_fast', name: 'codemode', args: '{"code":"status()"}' },
+        { kind: 'tool_result', id: 'cm_fast', result: 'healthy' },
+      ]));
+      await flush();
+      finalizeCotMessage(ds, 'om_turn1', 'completed');
+      await flush();
+
+      const events = pushedEvents();
+      expect(events.some(e => e.type.startsWith('REASONING_'))).toBe(false);
+      expect(events.map(e => e.type)).toEqual([
+        'RUN_STARTED',
+        'TEXT_MESSAGE_START',
+        'TEXT_MESSAGE_CONTENT',
+        'TEXT_MESSAGE_END',
+        'TOOL_CALL_START',
+        'TOOL_CALL_ARGS',
+        'TOOL_CALL_END',
+        'TOOL_CALL_RESULT',
+        'RUN_FINISHED',
+      ]);
+      for (let i = 1; i < events.length; i++) {
+        expect(events[i].timestamp).toBeGreaterThan(events[i - 1].timestamp);
+      }
+      const textId = events.find(e => e.type === 'TEXT_MESSAGE_START')!.content.messageId;
+      for (const event of events.filter(e => e.type.startsWith('TOOL_CALL_'))) {
+        expect(event.content.parentMessageId).toBe(textId);
+      }
+      expect(events.find(e => e.type === 'TOOL_CALL_END')!.content.status).toBeUndefined();
+      expect(events.find(e => e.type === 'TOOL_CALL_RESULT')!.content.status).toBe('done');
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('omits parentMessageId on all TOOL_CALL_* events when cotShowThinking is false and no preceding text exists', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_001_000);
+    try {
+      const ds = makeDs();
+      handleCotThinkingUpdate(ds, upd([
+        { kind: 'tool_call', id: 'np_1', name: 'codemode', args: '{"code":"1"}' },
+        { kind: 'tool_result', id: 'np_1', result: '1' },
+      ]));
+      await flush();
+
+      const events = pushedEvents();
+      for (let i = 1; i < events.length; i++) {
+        expect(events[i].timestamp).toBeGreaterThan(events[i - 1].timestamp);
+      }
+      const toolEvents = events.filter(e => e.type.startsWith('TOOL_CALL_'));
+      expect(toolEvents.map(e => e.type)).toEqual([
+        'TOOL_CALL_START',
+        'TOOL_CALL_ARGS',
+        'TOOL_CALL_END',
+        'TOOL_CALL_RESULT',
+      ]);
+      for (const event of toolEvents) {
+        expect('parentMessageId' in event.content).toBe(false);
+      }
+      expect(toolEvents.find(e => e.type === 'TOOL_CALL_RESULT')!.content.status).toBe('done');
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('shows codemode script preview in title and renders script + output blocks in TOOL_CALL_RESULT without mis-tagging output language', async () => {
+    const ds = makeDs();
+    const script = 'const file = "config.ts";\nreturn { ok: true, file }; // config.ts';
+    handleCotThinkingUpdate(ds, upd([
+      say('执行 codemode 检查'),
+      { kind: 'tool_call', id: 'cm_vis', name: 'codemode', args: JSON.stringify({ code: script }) },
+      { kind: 'tool_result', id: 'cm_vis', result: '{"ok":true,"file":"config.ts"}' },
+    ]));
+    await flush();
+
+    const events = pushedEvents();
+    const start = events.find(e => e.type === 'TOOL_CALL_START' && e.content.toolCallId === 'cm_vis')!;
+    expect(start.content.title).toContain('const file = "config.ts"; return { ok: true, file };');
+    const result = events.find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'cm_vis')!;
+    expect(result.content.status).toBe('done');
+    expect(JSON.parse(result.content.content)).toEqual([
+      { type: 'code', language: 'javascript', code: script },
+      { type: 'code', code: '{"ok":true,"file":"config.ts"}' },
+    ]);
+  });
+
+  it('shows only the javascript script block when codemode returns empty output while preserving done status', async () => {
+    const ds = makeDs();
+    const script = 'await ping();';
+    handleCotThinkingUpdate(ds, upd([
+      { kind: 'tool_call', id: 'cm_empty', name: 'codemode', args: JSON.stringify({ code: script }) },
+      { kind: 'tool_result', id: 'cm_empty', result: '' },
+    ]));
+    await flush();
+
+    const result = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'cm_empty')!;
+    expect(result.content.status).toBe('done');
+    expect(JSON.parse(result.content.content)).toEqual({
+      type: 'code',
+      language: 'javascript',
+      code: script,
+    });
+  });
+
+  it('does not infer output language from a code/comment subject that merely ends in an extension', async () => {
+    // Negative: the global `code` subject field can be a script whose trailing
+    // comment mentions `agent.py` (with or without a space after #); stdout must
+    // not be tagged python. Source-field distinction: only path fields count.
+    for (const code of ['# see agent.py', '#agent.py', 'const x = 1 // script.py']) {
+      const dsCode = makeDs();
+      const id = `code_${code.length}`;
+      handleCotThinkingUpdate(dsCode, upd([
+        { kind: 'tool_call', id, name: 'run_code', args: JSON.stringify({ code }) },
+        { kind: 'tool_result', id, result: 'ok' },
+      ]));
+      await flush();
+      const codeResult = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === id)!;
+      const codeBlock = JSON.parse(codeResult.content.content);
+      expect(codeBlock.language, `code=${code}`).toBeUndefined();
+      expect(codeBlock.code).toBe('ok');
+    }
+
+    // Positive controls: genuine path fields name the language, including a
+    // path that contains spaces.
+    const dsPath = makeDs();
+    handleCotThinkingUpdate(dsPath, upd([
+      { kind: 'tool_call', id: 'write_py', name: 'Write', args: JSON.stringify({ file_path: '/repo/my file.py', content: 'print(1)' }) },
+      { kind: 'tool_result', id: 'write_py', result: 'written' },
+    ]));
+    await flush();
+    const pathResult = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'write_py')!;
+    expect(JSON.parse(pathResult.content.content).language).toBe('python');
+  });
+
+  it('preserves language for a truncated long path via the full subject and for a bare path arg', async () => {
+    // Compat: a >600-char path cuts the args JSON but the transcript supplied
+    // the full subject; the extension must still resolve (regression in a393).
+    const longPath = `/root/iserver/botmux/src/${'very/deep/nested/directory/structure/that/goes/on/'.repeat(14)}module.ts`;
+    expect(longPath.length).toBeGreaterThan(600);
+    const dsLong = makeDs();
+    handleCotThinkingUpdate(dsLong, upd([
+      { kind: 'tool_call', id: 'long', name: 'Read', args: `{"file_path":"${longPath}`, subject: longPath },
+      { kind: 'tool_result', id: 'long', result: 'export const x = 1;' },
+    ]));
+    await flush();
+    const longBlock = JSON.parse(pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'long')!.content.content);
+    expect(longBlock.language).toBe('typescript');
+
+    // Bare non-JSON path argument (legacy) still highlights.
+    const dsBare = makeDs();
+    handleCotThinkingUpdate(dsBare, upd([
+      { kind: 'tool_call', id: 'bare', name: 'Read', args: '/repo/bare.py' },
+      { kind: 'tool_result', id: 'bare', result: 'ok' },
+    ]));
+    await flush();
+    const bareBlock = JSON.parse(pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'bare')!.content.content);
+    expect(bareBlock.language).toBe('python');
+  });
+
+  it('recovers codemode script from truncated JSON args including escaped backslashes and ignores malformed fragments', async () => {
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([
+      { kind: 'tool_call', id: 'cm_trunc', name: 'codemode', args: '{"code":"const a = 1;\\nconsole.log(\\"hi\\");\\nreturn a…' },
+      { kind: 'tool_result', id: 'cm_trunc', result: '1' },
+      { kind: 'tool_call', id: 'cm_slash', name: 'codemode', args: '{"code":"const p = \\"a\\\\u12\\"\\\\…' },
+      { kind: 'tool_result', id: 'cm_slash', result: 'ok' },
+      { kind: 'tool_call', id: 'cm_broken', name: 'codemode', args: '{"code":' },
+      { kind: 'tool_result', id: 'cm_broken', result: 'done' },
+      { kind: 'tool_call', id: 'cm_exec_broken', name: 'codemode_exec', args: '{"code":' },
+      { kind: 'tool_result', id: 'cm_exec_broken', result: 'plain' },
+    ]));
+    await flush();
+
+    const truncResult = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'cm_trunc')!;
+    expect(JSON.parse(truncResult.content.content)).toEqual([
+      { type: 'code', language: 'javascript', code: 'const a = 1;\nconsole.log("hi");\nreturn a…' },
+      { type: 'code', code: '1' },
+    ]);
+
+    const slashResult = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'cm_slash')!;
+    expect(JSON.parse(slashResult.content.content)).toEqual([
+      { type: 'code', language: 'javascript', code: 'const p = "a\\u12"\\…' },
+      { type: 'code', code: 'ok' },
+    ]);
+
+    const brokenResult = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'cm_broken')!;
+    expect(JSON.parse(brokenResult.content.content)).toEqual({ type: 'code', code: 'done' });
+    expect(brokenResult.content.content).not.toContain('{"code":');
+
+    const execBrokenResult = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'cm_exec_broken')!;
+    expect(JSON.parse(execBrokenResult.content.content)).toEqual({ type: 'code', code: 'plain' });
+  });
+
+  it('omits both codemode script and output when thinkingCardToolResult is false', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: false } } as any);
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([
+      { kind: 'tool_call', id: 'cm_priv', name: 'codemode', args: JSON.stringify({ code: 'const secret = "top-secret-script";' }) },
+      { kind: 'tool_result', id: 'cm_priv', result: 'top-secret-output' },
+    ]));
+    await flush();
+
+    const result = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'cm_priv')!;
+    expect(result.content.status).toBe('done');
+    expect(JSON.parse(result.content.content)).toEqual({
+      type: 'text',
+      text: t('cot.tool.result_done', undefined, localeForBot('app1')),
+    });
+    expect(result.content.content).not.toContain('top-secret-script');
+    expect(result.content.content).not.toContain('top-secret-output');
+  });
+
+  it('redacts local addresses in codemode script and output and keeps serialized events under 4096 bytes', async () => {
+    const ds = makeDs({ workingDir: '/custom/project' });
+    const hugeScript = [
+      'const url = "http://localhost:3000/internal";',
+      'const secret = "/Users/alice/secret.env";',
+      ...Array.from({ length: 65 }, (_, i) => `const 中文变量_${i} = "测试🚀\\"行${i}\\" /tmp/secret_${i}";`),
+      'return url;',
+    ].join('\n');
+    const hugeResult = [
+      '/etc/shadow',
+      ...Array.from({ length: 50 }, (_, i) => `结果行_${i}: "值🚀" /tmp/out_${i}`),
+    ].join('\n');
+    const rawArgs = JSON.stringify({ code: hugeScript });
+
+    handleCotThinkingUpdate(ds, upd([
+      say('运行大脚本'),
+      { kind: 'tool_call', id: 'cm_big', name: 'codemode', args: rawArgs },
+      { kind: 'tool_result', id: 'cm_big', result: hugeResult },
+    ]));
+    await flush();
+
+    const rawEvents = request.mock.calls
+      .filter(([req]) => req.method === 'PUT')
+      .flatMap(([req]) => req.data.events as Array<{ event_type: string; content: string; timestamp: number }>);
+    const argsEvents = rawEvents.filter(e => e.event_type === 'TOOL_CALL_ARGS');
+    const resultEvent = rawEvents.find(e => e.event_type === 'TOOL_CALL_RESULT')!;
+
+    expect(argsEvents.length).toBeGreaterThan(1);
+    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    for (const ev of [...argsEvents, resultEvent]) {
+      expect(Buffer.byteLength(ev.content, 'utf8')).toBeLessThanOrEqual(4096);
+    }
+    const reassembledArgs = argsEvents.map(e => {
+      const delta = JSON.parse(e.content).delta as string;
+      expect(delta).not.toMatch(loneSurrogate);
+      return delta;
+    }).join('');
+    expect(reassembledArgs).toBe(rawArgs);
+
+    const parsedOuter = JSON.parse(resultEvent.content);
+    const blocks = JSON.parse(parsedOuter.content);
+    expect(Array.isArray(blocks)).toBe(true);
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0].type).toBe('code');
+    expect(blocks[0].language).toBe('javascript');
+    expect(blocks[0].code.length).toBeGreaterThan(0);
+    expect(blocks[1].type).toBe('code');
+    expect(blocks[1].code.length).toBeGreaterThan(0);
+    // Redacted in both blocks; no lone UTF-16 surrogates from truncation.
+    const combined = `${blocks[0].code}\n${blocks[1].code}`;
+    expect(combined).not.toContain('localhost:3000');
+    expect(combined).not.toContain('/Users/alice/secret.env');
+    expect(combined).not.toContain('/etc/shadow');
+    expect(combined).not.toMatch(loneSurrogate);
+  });
+
+  it('keeps TOOL_CALL_RESULT under 4096 bytes when truncation cuts a remote Markdown reference-link definition', async () => {
+    const ds = makeDs({ workingDir: '/custom/project' });
+    const links = '[a][r] '.repeat(120);
+    const pad = 'x'.repeat(1320);
+    const scriptWithRefDef = `${links}\n${pad}\n\n[r]: https://example.com/very/long/remote/path`;
+    const output = 'y'.repeat(2000);
+
+    handleCotThinkingUpdate(ds, upd([
+      { kind: 'tool_call', id: 'cm_reflink', name: 'codemode', args: JSON.stringify({ code: scriptWithRefDef }) },
+      { kind: 'tool_result', id: 'cm_reflink', result: output },
+    ]));
+    await flush();
+
+    const resultEvent = request.mock.calls
+      .filter(([req]) => req.method === 'PUT')
+      .flatMap(([req]) => req.data.events as Array<{ event_type: string; content: string }>)
+      .find(e => e.event_type === 'TOOL_CALL_RESULT')!;
+    expect(Buffer.byteLength(resultEvent.content, 'utf8')).toBeLessThanOrEqual(4096);
+    const blocks = JSON.parse(JSON.parse(resultEvent.content).content);
+    expect(Array.isArray(blocks)).toBe(true);
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0].code.length).toBeGreaterThan(0);
+    expect(blocks[1].code.length).toBeGreaterThan(0);
+  });
+
+  it('stops remaining chunks of a multi-chunk apiAppend once settleCotMessageForShutdown claims the bubble', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    try {
+      const ds = makeDs();
+      let releaseChunk1!: () => void;
+      const seenRequests: Array<{ method: string; url: string; events?: Array<{ event_type: string; timestamp: number }> }> = [];
+      let holdingChunk1 = false;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        seenRequests.push({ method: req.method, url: req.url, events: req.data?.events });
+        if (req.method === 'PUT' && req.data.events.length === 50 && !holdingChunk1) {
+          holdingChunk1 = true;
+          return new Promise(resolve => { releaseChunk1 = () => resolve({ code: 0, data: {} }); });
+        }
+        return { code: 0, data: {} };
+      });
+
+      // 15 tool calls + results = 60 events → splits into chunk 1 (50) + chunk 2 (10).
+      const entries = Array.from({ length: 15 }, (_, i) => ([
+        { kind: 'tool_call' as const, id: `tc_${i}`, name: 'Bash', args: '{"command":"echo hi"}' },
+        { kind: 'tool_result' as const, id: `tc_${i}`, result: 'hi' },
+      ])).flat();
+      handleCotThinkingUpdate(ds, upd(entries));
+      await flush();
+      expect(holdingChunk1).toBe(true);
+
+      await settleCotMessageForShutdown(ds);
+      releaseChunk1();
+      await flush();
+
+      const completeIdx = seenRequests.findIndex(r => r.url.includes('/complete/'));
+      expect(completeIdx).toBeGreaterThan(-1);
+      // No PUT may be dispatched after complete.
+      expect(seenRequests.slice(completeIdx + 1).some(r => r.method === 'PUT')).toBe(false);
+      // All emitted events must have strictly monotonic timestamps.
+      const allEvents = seenRequests.filter(r => r.method === 'PUT').flatMap(r => r.events ?? []);
+      for (let i = 1; i < allEvents.length; i++) {
+        expect(allEvents[i].timestamp).toBeGreaterThan(allEvents[i - 1].timestamp);
+      }
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('continues sending remaining 50-event chunks after a legacy non-zero business reject on the first chunk', async () => {
+    // Regression: a strict delivery boolean must not abort the shared
+    // best-effort apiAppend chunk loop. Legacy mode tolerates non-zero codes
+    // for ordinary batches; all chunks (and sentCount advancement) must still
+    // happen so later entries are not silently dropped.
+    const ds = makeDs();
+    let batchChunks = 0;
+    let rejectedFirst = false;
+    request.mockImplementation(async (req: any) => {
+      if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+        return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+      }
+      if (req.method === 'PUT' && req.data?.events?.length >= 50) {
+        batchChunks++;
+        if (!rejectedFirst) {
+          rejectedFirst = true;
+          return { code: 230099, msg: 'legacy tolerated reject' };
+        }
+      }
+      return { code: 0, data: {} };
+    });
+    // 30 call/result pairs produce well over 50 events -> >=2 chunks.
+    const entries = Array.from({ length: 30 }, (_, i) => ([
+      { kind: 'tool_call' as const, id: `tc_${i}`, name: 'Bash', args: '{"command":"echo hi"}' },
+      { kind: 'tool_result' as const, id: `tc_${i}`, result: 'hi' },
+    ])).flat();
+    handleCotThinkingUpdate(ds, upd(entries));
+    await flush();
+    expect(batchChunks).toBeGreaterThanOrEqual(2);
+    // The final tool result of the batch must still be on the wire.
+    const all = request.mock.calls.filter(([r]) => r.method === 'PUT').flatMap(([r]) => r.data.events as any[]);
+    expect(all.some(e => e.event_type === 'TOOL_CALL_RESULT' && e.content.includes('tc_29'))).toBe(true);
+  });
 });

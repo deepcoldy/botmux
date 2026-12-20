@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { askKeyFor } from './ask-persist-store.js';
 import {
+  hasAskCardShell,
   nativeGatewayExecutionEndedResult,
   isAskResult,
   type AskResult,
@@ -17,18 +18,34 @@ import {
  * - 2: input carries `questions[].diff` (`ask buttons --diff`). The sweep and
  *   reconnect paths re-register `input`, so a receipt containing a patch must be
  *   stamped 2: an older build only accepts `version === 1` and skips/throws on a
- *   2 receipt instead of re-registering it as a patch-less approval card. */
+ *   2 receipt instead of re-registering it as a patch-less approval card.
+ * - 3: input carries any `AskCardShell` field (title / template / bodyMarkdown /
+ *   layout / timeoutDefaultKey), with or without a diff. A build that reads only
+ *   1 and 2 would re-register it without the caller's body and lose the timeout
+ *   default, so it must skip the receipt instead.
+ * - 4: input uses dropdown form controls and can settle on user cancellation.
+ *   Older builds skip this receipt instead of re-registering it with unusable controls. */
+export type ExplicitAskReceiptVersion = 1 | 2 | 3 | 4;
 export const EXPLICIT_RECEIPT_VERSION = 1;
 export const EXPLICIT_RECEIPT_VERSION_WITH_DIFF = 2;
+export const EXPLICIT_RECEIPT_VERSION_WITH_SHELL = 3;
+const EXPLICIT_RECEIPT_VERSION_WITH_DROPDOWN = 4;
+const READABLE_EXPLICIT_RECEIPT_VERSIONS: ReadonlySet<unknown> = new Set<ExplicitAskReceiptVersion>([1, 2, 3, 4]);
 
-export function explicitReceiptVersionForInput(input: CreateAskInput): 1 | 2 {
+export function isReadableExplicitReceiptVersion(version: unknown): version is ExplicitAskReceiptVersion {
+  return READABLE_EXPLICIT_RECEIPT_VERSIONS.has(version);
+}
+
+export function explicitReceiptVersionForInput(input: CreateAskInput): ExplicitAskReceiptVersion {
+  if (input.layout === 'dropdown') return EXPLICIT_RECEIPT_VERSION_WITH_DROPDOWN;
+  if (hasAskCardShell(input)) return EXPLICIT_RECEIPT_VERSION_WITH_SHELL;
   return input.questions?.some(q => q.diff !== undefined)
     ? EXPLICIT_RECEIPT_VERSION_WITH_DIFF
     : EXPLICIT_RECEIPT_VERSION;
 }
 
 export interface ExplicitAskReceipt {
-  version: 1 | 2;
+  version: ExplicitAskReceiptVersion;
   input: CreateAskInput & { requestId: string };
   result?: AskResult;
   settledAt?: number;
@@ -103,7 +120,7 @@ export function readExplicitAskReceipt(dir: string, identity: Pick<CreateAskInpu
   let value: ExplicitAskReceipt;
   try { value = JSON.parse(readFileSync(join(dir, `${explicitReceiptKey(identity)}.json`), 'utf8')) as ExplicitAskReceipt; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
-  if ((value.version !== 1 && value.version !== 2) || !value.input || value.input.larkAppId !== identity.larkAppId
+  if (!isReadableExplicitReceiptVersion(value.version) || !value.input || value.input.larkAppId !== identity.larkAppId
     || value.input.sessionId !== identity.sessionId || value.input.requestId !== identity.requestId) throw new Error('Invalid explicit Ask receipt identity');
   return value;
 }
@@ -135,7 +152,7 @@ export function readExplicitAskCardResult(dir: string, ask: PendingAsk, messageI
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') readError ??= error;
       continue;
     }
-    if ((receipt.version !== 1 && receipt.version !== 2) || receipt.result === undefined || receipt.card?.askId !== ask.askId || !receipt.input
+    if (!isReadableExplicitReceiptVersion(receipt.version) || receipt.result === undefined || receipt.card?.askId !== ask.askId || !receipt.input
       || receipt.input.originKind !== 'host_explicit' || receipt.input.nativeGatewayOrigin || receipt.input.deliveryTarget
       || typeof receipt.input.requestId !== 'string' || file !== `${explicitReceiptKey(receipt.input)}.json`
       || receipt.input.larkAppId !== ask.larkAppId || receipt.input.sessionId !== ask.sessionId
@@ -458,7 +475,7 @@ export function createExplicitAskContinuation(deps: {
         try {
           const key = file.slice(0, -5);
           const receipt = read(key)!;
-          if ((receipt.version !== 1 && receipt.version !== 2) || receipt.input.larkAppId !== deps.appId
+          if (!isReadableExplicitReceiptVersion(receipt.version) || receipt.input.larkAppId !== deps.appId
             || keyFor(receipt.input) !== key) continue;
           // A durable result makes the broker handoff redundant; this also
           // finishes a release interrupted after the receipt write.
@@ -588,6 +605,10 @@ export function explicitAskOriginIsLive(receipt: ExplicitAskReceipt, session: {
     && !session.terminal;
 }
 
+/** Appended to the recovery instruction when the Ask timed out and the broker applied the
+ *  caller's `--timeout-default` key. Without it the model would read the timeout as "no". */
+export const EXPLICIT_ASK_DEFAULT_APPLIED_NOTE = ' result.defaultApplied is true: nobody answered before the deadline, so the default option the caller preset with --timeout-default (result.answers[0][0]) was applied. It was applied on timeout, not chosen by the person; you may continue with that option as the caller planned, and say so when you report the decision.';
+
 /** Shared production builder: group-only chat permission must never leak into
  * private sessions. Recovery is a quiet append, never a new task or a steer. */
 export function explicitAskRecoveryRequest(receipt: ExplicitAskReceipt, key: string, chatType?: 'group' | 'p2p'): TriggerRequest {
@@ -603,7 +624,8 @@ export function explicitAskRecoveryRequest(receipt: ExplicitAskReceipt, key: str
     target: { kind: 'turn', sessionId: receipt.input.sessionId },
     envelope: { format: 'json', sourceName: 'Ask result recovery', trusted: false,
       payload: { requestId: receipt.input.requestId, questions, result: receipt.result } },
-    instruction: 'Recover the result of this existing Ask in the original task and session. Read current task state and verify the question, scope and solution revision before consuming this decision. Do not ask it again, create a new task, or replay completed development, tests or deployment. A timeout or invalidation is not approval. Record the existing decision and continue only already-authorized pending work; if scope no longer matches, retain the evidence and report the conflict.',
+    instruction: 'Recover the result of this existing Ask in the original task and session. Read current task state and verify the question, scope and solution revision before consuming this decision. Do not ask it again, create a new task, or replay completed development, tests or deployment. A timeout or invalidation is not human approval. Record the existing decision and continue only already-authorized pending work; if scope no longer matches, retain the evidence and report the conflict.'
+      + (receipt.result?.kind === 'timedOut' && receipt.result.defaultApplied === true ? EXPLICIT_ASK_DEFAULT_APPLIED_NOTE : ''),
     options: { asyncReturnSessionId: true, turnIdempotencyKey: key,
       allowChatMessages: chatType === 'group', suppressFinalOutput: true },
   };

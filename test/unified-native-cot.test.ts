@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { DaemonSession } from '../src/core/types.js';
 import { config } from '../src/config.js';
+import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import { getBot, getBotClient } from '../src/bot-registry.js';
 import { updateMessage, MessageWithdrawnError } from '../src/im/lark/client.js';
 import { readHistoricalSink, replyCardModeFor, queueTurnReplyTools, flushTurnReplyTools, updateTurnReplyCard, updateReplyCardNativeThinking, prepareReplyCardNativeThinking, retireReplyCardDisplay, settleTurnReplyCardTerminal, supersedeTurnReplyCard, __testOnlyDrainTurnReplyTools } from '../src/core/turn-reply-card.js';
@@ -21,7 +22,7 @@ import { SessionContractStore } from '../src/services/session-contract-store.js'
 import { SessionController } from '../src/core/session-controller.js';
 
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '' } } }));
-vi.mock('../src/bot-registry.js', () => ({ getBot: vi.fn(), getBotClient: vi.fn(), normalizeUsageDisplay: () => 'off' }));
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off', getBot: vi.fn(), getBotClient: vi.fn(), normalizeUsageDisplay: () => 'off' }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn(() => ({ context: null, tokens: null })) }));
 vi.mock('../src/im/lark/card-handler.js', () => ({ resolveCardOperatorUnionId: vi.fn() }));
 vi.mock('../src/im/lark/client.js', () => ({
@@ -74,7 +75,7 @@ describe('unified replies with an independent native CoT channel', () => {
   function worker(owns = true, suppressed = false) {
     return loadWorkerPoolMessageHandlers(['thinking_update'], {
       ds, ownsLifecycleMutation: () => owns, managedAuxUiSuppressed: () => suppressed,
-      getBot, effectiveCliId: ds.session.cliId, replyCardModeFor, handleCotThinkingUpdate, queueTurnReplyTools, updateReplyCardNativeThinking,
+      getBot, isCodexAppCliId, effectiveCliId: ds.session.cliId, replyCardModeFor, handleCotThinkingUpdate, queueTurnReplyTools, updateReplyCardNativeThinking,
       scopedReply: (body: string, type: string, _turn: string, opts: any) => send(body, type, opts.uuid, opts.beforeWrite),
     });
   }
@@ -160,13 +161,75 @@ describe('unified replies with an independent native CoT channel', () => {
     expect(send).toHaveBeenCalledTimes(1);
     expect(vi.mocked(updateMessage).mock.calls.every(([, id]) => id === 'om_answer')).toBe(true);
     expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
-    expect(events().filter(e => e.type === 'REASONING_MESSAGE_CONTENT').map(e => e.content.delta))
+    expect(events().filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta))
       .toEqual(['progress 0', 'progress 1', 'progress 2', 'progress 3']);
     expect(events().at(-1)?.type).toBe('RUN_FINISHED');
     const card = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' })!;
     expect(card.finalText).toBe('final answer');
     expect(card.activity).toEqual([]);
     expect(vi.mocked(updateMessage).mock.calls.at(-1)?.[2]).toContain('final answer');
+  });
+
+  it('omits internal thinking from unified in-card activity when cotShowThinking is false while keeping narration and tools', async () => {
+    bot.config.cotEnabled = true;
+    bot.config.replyCardNativeCot = false;
+    bot.config.cotShowThinking = false;
+    const handle = worker();
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
+    handle({
+      ...update(''),
+      entries: [
+        { kind: 'thinking', text: '内部思考（应隐藏）' },
+        { kind: 'text', text: '先检查依赖' },
+        { kind: 'text', text: 'BOTMUX_NOTHING_TO_SEND' },
+        { kind: 'tool_call', id: 'tc1', name: 'Read', args: '{"file_path":"package.json"}' },
+      ],
+    });
+    await settle();
+    await flushTurnReplyTools(ds, 'om_turn');
+    const card = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' })!;
+    expect(card.activity).toEqual([
+      { kind: 'thinking', id: 'thinking:1', text: '先检查依赖' },
+      { kind: 'tool', id: 'tc1' },
+    ]);
+  });
+
+  it('preserves native CoT ordering barrier and renders tools/narration when replyCardNativeCot is true and cotShowThinking is false', async () => {
+    bot.config.cotEnabled = false;
+    bot.config.replyCardNativeCot = true;
+    bot.config.cotShowThinking = false;
+    const handle = worker();
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
+    // Native bubble was created before the answer card; answer card stays deferred until final.
+    expect(send).not.toHaveBeenCalled();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+
+    handle({
+      ...update(''),
+      entries: [{ kind: 'thinking', text: '隐藏思考' }],
+    });
+    await settle();
+    handle({
+      ...update(''),
+      entries: [
+        { kind: 'thinking', text: '隐藏思考' },
+        { kind: 'tool_call', id: 'tc1', name: 'Read', args: '{"file_path":"README.md"}' },
+        { kind: 'tool_result', id: 'tc1', result: 'ok' },
+        { kind: 'text', text: '已读取文档' },
+      ],
+    });
+    await settle();
+    await updateTurnReplyCard(ds, 'om_turn', finalAnswer('完成'), send);
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'terminal', phase: 'completed' }, send);
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settle();
+
+    const evs = events();
+    expect(evs.some(e => e.type.startsWith('REASONING_'))).toBe(false);
+    expect(evs.filter(e => e.type === 'TOOL_CALL_START')).toHaveLength(1);
+    expect(evs.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['已读取文档']);
+    expect(evs.at(-1)?.type).toBe('RUN_FINISHED');
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it.each(['create', 'prologue'] as const)('waits for a slow native %s before publishing the first answer', async stage => {

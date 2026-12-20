@@ -19,7 +19,8 @@ import { getBot, getOwnerOpenId, resolveReplyDelivery } from '../bot-registry.js
 import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { logger } from '../utils/logger.js';
 import { zeroPromptInjectionForBot, type PromptInjection } from './prompt-injection.js';
-import { supportsTranscriptReplyDeliveryForBot, supportsZeroPromptInjection, type ZeroPromptSandboxValue } from './zero-prompt-support.js';
+import { openCodeTranscriptEnvironment, supportsTranscriptReplyDeliveryForBot, supportsZeroPromptInjection, type OpenCodeTranscriptEnvOverrides, type ZeroPromptSandboxValue } from './zero-prompt-support.js';
+import { resolveSessionEnv, type SessionEnvBotInput } from './session-env-resolve.js';
 
 // 缺省值与类型在叶子模块（无 bot-registry 依赖），企微网关等独立进程也能直接用；这里原样转出。
 import { defaultReplyDeliveryFor, type ReplyDelivery } from './reply-delivery-default.js';
@@ -30,8 +31,21 @@ export type { ReplyDelivery };
  *  转出：daemon / worker-pool / dashboard / 测试的既有导入路径不变，且 config 写盘
  *  不变量可以直接用叶子模块而不必经本文件绕回 bot-registry 形成 import 环。 */
 export { supportsTranscriptReplyDelivery } from '../services/structured-bridge-clis.js';
-export { supportsTranscriptReplyDeliveryForBot } from './zero-prompt-support.js';
+export { supportsTranscriptReplyDeliveryForBot, openCodeTranscriptEnvironment } from './zero-prompt-support.js';
 export type { TranscriptDeliveryCapabilityOpts } from './zero-prompt-support.js';
+
+/** New-session/config view: compose the same global + bot sessionEnv layers that
+ * forkWorker sends in init. Reading only bot.env misses a global XDG override and
+ * can generate a transcript prompt before the worker degrades to send. */
+export function openCodeTranscriptEnvironmentForBot(
+  bot: SessionEnvBotInput,
+): ReturnType<typeof openCodeTranscriptEnvironment> {
+  const resolved = resolveSessionEnv({ bot, backendType: bot.backendType ?? 'pty' });
+  return openCodeTranscriptEnvironment(process.env, {
+    env: resolved.env,
+    envUnset: resolved.envUnset,
+  });
+}
 
 /** Pre-snapshot default (before BOTMUX_REPLY_DELIVERY existed in pane env):
  *  doubao transcript (#2828), everything else send. Used only when re-attaching
@@ -61,13 +75,19 @@ export function effectiveReplyDelivery(
   larkAppId: string | undefined,
   cliId: string | undefined,
   promptInjection?: PromptInjection,
-  opts?: { sessionSandbox?: ZeroPromptSandboxValue; legacyDefault?: boolean },
+  opts?: { sessionSandbox?: ZeroPromptSandboxValue; sessionEnv?: OpenCodeTranscriptEnvOverrides; legacyDefault?: boolean },
 ): ReplyDelivery {
   if (!larkAppId) return 'send';
   const zeroPrompt = zeroPromptInjectionForBot(larkAppId, cliId, promptInjection);
   let configured: ReplyDelivery | undefined;
   let sandbox: ZeroPromptSandboxValue | undefined;
+  let openCodeEnv: ReturnType<typeof openCodeTranscriptEnvironment>;
+  let transportEnv: Record<string, string> | undefined;
   try {
+    const cfg = getBot(larkAppId).config;
+    const sessionEnv = opts?.sessionEnv ?? resolveSessionEnv({ bot: cfg, backendType: cfg.backendType ?? 'pty' });
+    transportEnv = sessionEnv.env;
+    openCodeEnv = openCodeTranscriptEnvironment(process.env, sessionEnv);
     configured = resolveReplyDelivery(larkAppId);
     if (opts?.sessionSandbox !== undefined) {
       // 冻结值是该会话 spawn 时的 config 侧决策，但 worker 实际跑的沙盒还要
@@ -89,7 +109,6 @@ export function effectiveReplyDelivery(
           ? 'oncall'
           : frozen;
     } else {
-      const cfg = getBot(larkAppId).config;
       // 机器级 BOTMUX_SANDBOX 开关不会 materialise 进 cfg（与零注入同一约定，见
       // zero-prompt-support.ts 的 resolveLocalSandboxMode 说明）：只看 cfg.sandbox
       // 会在 BOTMUX_SANDBOX=scratch 时把 transcript 下发给一个采集已关的 cursor，
@@ -106,11 +125,11 @@ export function effectiveReplyDelivery(
   } catch { return 'send'; }
   // 零注入强制 transcript，但仍受同一宿主采集能力约束；否则 Hermes oncall
   // 会绕过下面的运行时回落，再次形成「提示不 send、宿主也采不到」的静默轮。
-  if (zeroPrompt) return supportsZeroPromptInjection(cliId, { sandbox }) ? 'transcript' : 'send';
+  if (zeroPrompt) return supportsZeroPromptInjection(cliId, { sandbox, env: transportEnv }) ? 'transcript' : 'send';
   const wanted: ReplyDelivery = configured
     ?? (opts?.legacyDefault ? legacyDefaultReplyDeliveryFor(cliId) : defaultReplyDeliveryFor(cliId));
   if (wanted !== 'transcript') return 'send';
-  if (supportsTranscriptReplyDeliveryForBot(cliId, { sandbox })) return 'transcript';
+  if (supportsTranscriptReplyDeliveryForBot(cliId, { sandbox, env: transportEnv, ...openCodeEnv })) return 'transcript';
   // 缺省值回落是预期内的（如 scratch 沙盒下的 cursor / doubao），不告警；只有使用者
   // 显式写了 transcript 却用不上时才提示一次。
   if (configured !== 'transcript') return 'send';

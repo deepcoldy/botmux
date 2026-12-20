@@ -12,7 +12,7 @@ import { bytecloudExportBlocked, registerBytedcliSessionPolicyReader } from './b
  * ever used. Missing credentials produce a denial in that turn's snapshot.
  */
 import { logger } from '../utils/logger.js';
-import { resolveUserToken, lookupAuthorizedUserName } from '../utils/user-token.js';
+import { resolveUserToken, resolveUserTokenWithScopes, lookupAuthorizedUserName } from '../utils/user-token.js';
 import { t } from '../i18n/index.js';
 import type { Locale } from '../i18n/index.js';
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
@@ -33,6 +33,8 @@ import { policyFromConfig, resolveIdentity, capabilityOfTool, type IdentityPolic
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import {
   activePlatformCredentialBindingKey,
+  activePlatformCredentialUrl,
+  platformBindingUrlForTransport,
   resolvePlatformIdentity,
   platformRefusalReason,
   platformAuthorizeUrl,
@@ -44,6 +46,8 @@ import {
   writeSessionIdentity,
   meegoStoreShape,
   clearSessionIdentity,
+  clearSessionIdentityIfUnchanged,
+  readSessionIdentityBodyForInvalidation,
   recallProvenIdentityContent,
   recallProvenIdentitySnapshot,
   type ProvenIdentitySnapshot,
@@ -57,6 +61,12 @@ import { writeProvenPlatformLarkIdentity } from './platform-lark-identity-renewa
 import { GRANT_WAIT_CAP_MS } from '../platform/credential-grant-budget.js';
 import { BYTEDCLI_OVERSEAS_REGIONS, type BytedcliGrantRegion, type BytedcliIdentityRegion, type BytedcliOverseasRegion } from '../platform/bytedcli-grant-regions.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
+import {
+  activePlatformScopeFallbacks,
+  forgetPlatformScopeFallback,
+  samePlatformScopeFallback,
+  scopesCover,
+} from './lark-scope-fallback.js';
 
 /** What was published for one tool this turn — drives the user-visible notice. */
 export interface ToolIdentityOutcome {
@@ -151,10 +161,22 @@ export interface PublishTurnIdentityArgs {
   /** Synchronous final fence for authority that can change while credentials
    *  resolve (owner replacement/revocation, opt-out, terminal or generation
    *  replacement). Checked before credential resolution and again immediately
-   *  before each personal-identity write. A publication that becomes invalid
-   *  is removed rather than left readable by a later policy flip. */
+   *  before each personal-identity write. If the publication becomes invalid,
+   *  only snapshots still owned by this call are removed, never a newer write. */
   validateBeforeWrite?: () => boolean;
+  /** Synchronous post-publication validation/persistence. `revoked=true` runs
+   *  after this call's owner-scoped rollback and may report its own failure;
+   *  otherwise a throw rolls back this call's snapshots and active-turn pin. */
+  afterPublication?: (outcomes: ToolIdentityOutcome[], revoked: boolean) => void;
 }
+
+interface PublicationOwner {
+  id: symbol;
+  /** Exact bodies written by this call, captured synchronously at each write. */
+  written: Map<TriggerUserAuthTool, string>;
+}
+
+type PublicationArgs = PublishTurnIdentityArgs & { publicationOwner: PublicationOwner };
 
 function publicationValid(validate: (() => boolean) | undefined): boolean {
   try { return validate?.() !== false; } catch { return false; }
@@ -181,6 +203,73 @@ function publicationValid(validate: (() => boolean) | undefined): boolean {
 export const PUBLICATION_WAIT_CAP_MS = GRANT_WAIT_CAP_MS;
 const publicationsInFlight = new Map<string, Set<Promise<unknown>>>();
 const publicationKey = (sessionDataDir: string, sessionId: string) => JSON.stringify([sessionDataDir, sessionId]);
+
+/** Latest writer of each tool snapshot and of each active-turn retention pin.
+ *  A stale fence may clean up only its own still-current generation. */
+const publicationSnapshotOwners = new Map<string, { id: symbol; body: string }>();
+const activeTurnPublicationOwners = new Map<string, symbol>();
+const snapshotOwnerKey = (args: Pick<PublicationArgs, 'sessionDataDir' | 'sessionId' | 'turnId' | 'storageModel'>, tool: TriggerUserAuthTool) =>
+  JSON.stringify([args.sessionDataDir, args.sessionId, args.turnId, tool, args.storageModel]);
+const activeTurnOwnerKey = (sessionDataDir: string, sessionId: string, turnId: string) =>
+  JSON.stringify([sessionDataDir, sessionId, turnId]);
+
+function recordPublicationWrite(
+  args: PublishTurnIdentityArgs & { publicationOwner?: PublicationOwner }, tool: TriggerUserAuthTool,
+): void {
+  const owner = args.publicationOwner;
+  if (!owner) return;
+  const body = readSessionIdentityBodyForInvalidation(
+    args.sessionDataDir, args.sessionId, tool, args.turnId, args.storageModel,
+  );
+  if (body === undefined) return;
+  owner.written.set(tool, body);
+  publicationSnapshotOwners.set(snapshotOwnerKey(args, tool), { id: owner.id, body });
+}
+
+function publicationCanWrite(
+  args: PublishTurnIdentityArgs & { publicationOwner?: PublicationOwner },
+): boolean {
+  const owner = args.publicationOwner;
+  if (!owner || !args.turnId) return true;
+  return activeTurnPublicationOwners.get(activeTurnOwnerKey(args.sessionDataDir, args.sessionId, args.turnId)) === owner.id;
+}
+
+function writePublicationIdentity(
+  args: PublishTurnIdentityArgs & { publicationOwner?: PublicationOwner }, tool: TriggerUserAuthTool, identity: CliIdentity,
+): boolean {
+  if (!publicationCanWrite(args)) return false;
+  writeSessionIdentity(args.sessionDataDir, args.sessionId, identity, args.storageModel);
+  recordPublicationWrite(args, tool);
+  return true;
+}
+
+function rollbackOwnedPublication(args: PublicationArgs): void {
+  const { sessionDataDir, sessionId, turnId } = args;
+  for (const [tool, body] of args.publicationOwner.written) {
+    const key = snapshotOwnerKey(args, tool);
+    if (publicationSnapshotOwners.get(key)?.id !== args.publicationOwner.id) continue;
+    const cleared = clearSessionIdentityIfUnchanged(
+      sessionDataDir, sessionId, tool, turnId, args.storageModel, body,
+    );
+    if (publicationSnapshotOwners.get(key)?.id === args.publicationOwner.id) publicationSnapshotOwners.delete(key);
+    if (cleared && turnId) transientRefusals.delete(transientKey(sessionDataDir, sessionId, turnId, tool));
+  }
+  if (turnId && activeTurnPublicationOwners.get(activeTurnOwnerKey(sessionDataDir, sessionId, turnId)) === args.publicationOwner.id) {
+    activeTurnPublicationOwners.delete(activeTurnOwnerKey(sessionDataDir, sessionId, turnId));
+    releaseActiveIdentityTurn(sessionDataDir, sessionId, turnId);
+  }
+}
+
+function forgetPublicationOwner(args: PublicationArgs): void {
+  for (const tool of args.publicationOwner.written.keys()) {
+    const key = snapshotOwnerKey(args, tool);
+    if (publicationSnapshotOwners.get(key)?.id === args.publicationOwner.id) publicationSnapshotOwners.delete(key);
+  }
+  if (args.turnId) {
+    const key = activeTurnOwnerKey(args.sessionDataDir, args.sessionId, args.turnId);
+    if (activeTurnPublicationOwners.get(key) === args.publicationOwner.id) activeTurnPublicationOwners.delete(key);
+  }
+}
 
 /** Resolves when no publication for this session is running, or after `capMs`. Never throws. */
 export async function awaitTurnIdentityPublication(
@@ -225,15 +314,21 @@ export function publishTurnCliIdentity(
   for (const key of [...keys]) { const person = personOf(key); if (person) keys.add(person.unionId); }
   const epochs = [...keys].map(key => [key, readCliAuthEpoch(key)] as const);
   const originalValidation = args.validateBeforeWrite;
-  args = { ...args, validateBeforeWrite: () => publicationValid(originalValidation)
-    && epochs.every(([key, epoch]) => readCliAuthEpoch(key) === epoch) };
+  const internalArgs: PublicationArgs = {
+    ...args,
+    publicationOwner: { id: Symbol('turn-identity-publication'), written: new Map() },
+    validateBeforeWrite: () => publicationValid(originalValidation)
+      && epochs.every(([key, epoch]) => readCliAuthEpoch(key) === epoch),
+  };
   registerBytedcliSessionPolicyReader(args.sessionDataDir, args.sessionId,
     args.currentPolicy ?? (() => args.botConfig.triggerUserAuth));
-  return trackTurnIdentityPublication(args.sessionDataDir, args.sessionId, publishTurnCliIdentityNow(args));
+  return trackTurnIdentityPublication(
+    args.sessionDataDir, args.sessionId, publishTurnCliIdentityNow(internalArgs),
+  ).finally(() => forgetPublicationOwner(internalArgs));
 }
 
 async function publishTurnCliIdentityNow(
-  args: PublishTurnIdentityArgs,
+  args: PublicationArgs,
 ): Promise<ToolIdentityOutcome[]> {
   const personalIdentityAllowedAtStart = allowsPersonalIdentityForTurn(args.turnId, args.botConfig.triggerUserAuth);
   if (!personalIdentityAllowedAtStart || !publicationValid(args.validateBeforeWrite)) {
@@ -248,7 +343,10 @@ async function publishTurnCliIdentityNow(
   // Anchor the published turn in the terminal-GC retention ledger for the whole
   // accept→queue→execute window. The worker's own queue marker is CLI-writable
   // and cannot serve as that anchor.
-  if (turnId) registerActiveIdentityTurn(sessionDataDir, sessionId, turnId);
+  if (turnId) {
+    registerActiveIdentityTurn(sessionDataDir, sessionId, turnId);
+    activeTurnPublicationOwners.set(activeTurnOwnerKey(sessionDataDir, sessionId, turnId), args.publicationOwner.id);
+  }
 
   // The tools are prepared side by side: they share no credential state (each
   // has its own provider queue and its own identity file / proven entry), and a
@@ -260,23 +358,26 @@ async function publishTurnCliIdentityNow(
   // Only an initially eligible personal publication is revoked here. A turn
   // that started with owner credentials disabled keeps its ordinary denial.
   if (personalIdentityAllowedAtStart && args.validateBeforeWrite && !publicationValid(args.validateBeforeWrite)) {
-    for (const tool of TRIGGER_USER_AUTH_TOOLS) {
-      clearSessionIdentity(sessionDataDir, sessionId, tool, turnId, args.storageModel);
-      if (turnId) transientRefusals.delete(transientKey(sessionDataDir, sessionId, turnId, tool));
-    }
-    if (turnId) releaseActiveIdentityTurn(sessionDataDir, sessionId, turnId);
+    rollbackOwnedPublication(args);
+    args.afterPublication?.([], true);
     return TRIGGER_USER_AUTH_TOOLS.map(tool => ({ tool, state: 'off' as const }));
   }
   for (const result of settled) {
     if (result.status === 'rejected') throw result.reason;
     outcomes.push(result.value);
   }
+  try {
+    args.afterPublication?.(outcomes, false);
+  } catch (error) {
+    rollbackOwnedPublication(args);
+    throw error;
+  }
   return outcomes;
 }
 
 async function publishToolIdentity(
   tool: TriggerUserAuthTool,
-  args: PublishTurnIdentityArgs,
+  args: PublicationArgs,
   privateChat: boolean,
 ): Promise<ToolIdentityOutcome> {
   const { botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel } = args;
@@ -296,10 +397,10 @@ async function publishToolIdentity(
     }
     if (tool === 'bytedcli' && turnId && isWebhookCredentialTurn(turnId)) {
       if (storageModel === 'single') {
-        writeSessionIdentity(sessionDataDir, sessionId, {
+        writePublicationIdentity(args, tool, {
           tool, mode: 'denied', turnId, openId: principal?.openId,
           message: 'botmux: 使用 Webhook JWT 需要支持按轮凭据隔离的会话。',
-        }, storageModel);
+        });
       }
       return { tool, state: 'off' };
     }
@@ -308,9 +409,9 @@ async function publishToolIdentity(
       // No human sender (scheduled run, hook, meeting event, bot-to-bot handoff):
       // there is no "trigger user" to act as. Withhold — never reach for the
       // session creator's or the owner's credentials to fill the gap.
-      return await withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat);
+      return await withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat, () => recordPublicationWrite(args, tool), () => publicationCanWrite(args));
     }
-    return await publishOne(tool, botConfig, sessionDataDir, sessionId, principal.openId, locale, turnId, storageModel, privateChat, policy, args.validateBeforeWrite);
+    return await publishOne(tool, botConfig, sessionDataDir, sessionId, principal.openId, locale, turnId, storageModel, privateChat, policy, args.validateBeforeWrite, args.currentPolicy, () => recordPublicationWrite(args, tool), () => publicationCanWrite(args));
   } catch (e) {
     // Fail closed through the SAME policy as an ordinary missing token, so a
     // credential-store outage and "this person never authorized" cannot end
@@ -321,16 +422,17 @@ async function publishToolIdentity(
     );
     if (tool === 'bytedcli') {
       try {
-        writeSessionIdentity(sessionDataDir, sessionId, {
+        if (!writePublicationIdentity(args, tool, {
           tool, mode: 'denied', ...(turnId ? { turnId } : {}),
           ...(!delegated && senderOpenId ? { openId: senderOpenId } : {}),
           message: locale === 'en'
             ? `botmux: bytedcli authorization service is unavailable. Stop automatic retries and repeated login requests; retry after the service recovers. Existing authorization is retained.\n${reasonTag('provider_unavailable')}`
             : `botmux: bytedcli 授权服务暂时不可用。请停止自动重试和重复要求用户登录；服务恢复后再重试，已有授权会保留。\n${reasonTag('provider_unavailable')}`,
-        }, storageModel);
+        })) return { tool, state: 'off' };
       } catch { clearSessionIdentity(sessionDataDir, sessionId, tool, turnId, storageModel); }
       if (!delegated && senderOpenId && turnId && storageModel === 'proven'
-        && policy.capabilities.has('bytecloud') && localCredentialSourceAllowed(policy, tool)) {
+        && policy.capabilities.has('bytecloud')
+        && localCredentialSourceAllowed(policy, tool, platformBindingUrlForTransport(botConfig.larkTransport))) {
         rememberTransientRefusal({
           source: 'local', botConfig, tool, sessionDataDir, sessionId, senderOpenId, locale, turnId,
           validateBeforeWrite: args.validateBeforeWrite, kind: 'unavailable',
@@ -340,7 +442,7 @@ async function publishToolIdentity(
     }
     return args.delegatedIdentity
       ? denyDelegated(tool, args, args.delegatedIdentity)
-      : await withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat);
+      : await withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat, () => recordPublicationWrite(args, tool), () => publicationCanWrite(args));
   }
 }
 
@@ -356,12 +458,12 @@ function denyDelegated(tool: TriggerUserAuthTool, args: PublishTurnIdentityArgs,
   } satisfies Record<NonNullable<DelegatedCliIdentity['denialReason']>, string>;
   const reason = user.denialReason ? reasons[user.denialReason] : 'The source must ask the original human to authorize.';
   try {
-    writeSessionIdentity(args.sessionDataDir, args.sessionId, {
+    if (!writePublicationIdentity(args, tool, {
       tool, mode: 'denied', ...(args.turnId ? { turnId: args.turnId } : {}),
       message: `botmux: delegated ${tool} execution refused for the requesting user. `
         + `Report this blocker with botmux report --dispatch-root ${user.dispatchRoot}; `
         + reason + ' Do not ask a bot to log in or use another identity.',
-    }, args.storageModel);
+    })) return { tool, state: 'off' };
   } catch {
     clearSessionIdentity(args.sessionDataDir, args.sessionId, tool, args.turnId, args.storageModel);
   }
@@ -422,7 +524,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
     ...(user.targetOpenId ? { openId: user.targetOpenId } : {}),
   }, policy, args.botConfig);
   if (!publicationValid(args.validateBeforeWrite)) return { tool, state: 'off' };
-  writeSessionIdentity(args.sessionDataDir, args.sessionId, stamped, args.storageModel);
+  if (!writePublicationIdentity(args, tool, stamped)) return { tool, state: 'off' };
   if (localMint && args.turnId && args.storageModel === 'proven' && stamped.tool === 'bytedcli' && !('mode' in stamped)) {
     trackBytedcliIdentityRenewal({
       sessionDataDir: args.sessionDataDir, sessionId: args.sessionId,
@@ -440,23 +542,36 @@ async function publishMeegoOnly(
   principal: { openId: string } | null,
   policy: IdentityPolicy,
 ): Promise<ToolIdentityOutcome> {
-  const { sessionDataDir, sessionId, locale, turnId, storageModel } = args;
+  const { locale, turnId } = args;
   const delegated = args.delegatedIdentity;
   const openId = delegated ? delegated.targetOpenId : principal?.openId;
   if (delegated && (!openId || !delegated.tools.includes('bytedcli'))) return denyDelegated('bytedcli', args, delegated);
   if (!openId) {
     // Only Meego is the person's here: the refusal must not mention ByteCloud.
-    writeSessionIdentity(sessionDataDir, sessionId, {
+    if (!writePublicationIdentity(args, 'bytedcli', {
       tool: 'bytedcli', mode: 'denied', ...(turnId ? { turnId } : {}),
       message: `${t('trigger_user_auth.meego_no_sender', undefined, locale)}\n${reasonTag('no_sender')}`,
-    }, storageModel);
+    })) return { tool: 'bytedcli', state: 'off' };
     return { tool: 'bytedcli', state: 'needs-authorization' };
   }
   if (!publicationValid(args.validateBeforeWrite)) return { tool: 'bytedcli', state: 'off' };
-  writeSessionIdentity(sessionDataDir, sessionId, withMeegoStore({
+  if (!writePublicationIdentity(args, 'bytedcli', withMeegoStore({
     tool: 'bytedcli', cloudJwt: '', meegoOnly: true, ...(turnId ? { turnId } : {}), openId,
-  }, policy, args.botConfig), storageModel);
+  }, policy, args.botConfig))) return { tool: 'bytedcli', state: 'off' };
   return { tool: 'bytedcli', state: 'user' };
+}
+
+function credentialRouteStillCurrent(
+  captured: IdentityPolicy,
+  tool: TriggerUserAuthTool,
+  live: TriggerUserAuthConfig | undefined,
+): boolean {
+  try {
+    const current = policyFromConfig(live);
+    const capability = capabilityOfTool(tool);
+    return current.capabilities.has(capability) === captured.capabilities.has(capability)
+      && current.credentialSources[capability] === captured.credentialSources[capability];
+  } catch { return false; }
 }
 
 async function publishOne(
@@ -471,12 +586,22 @@ async function publishOne(
   privateChat: boolean,
   policy: IdentityPolicy,
   validateBeforeWrite?: () => boolean,
+  currentPolicy?: () => TriggerUserAuthConfig | undefined,
+  recordWrite?: () => void,
+  canWrite?: () => boolean,
 ): Promise<ToolIdentityOutcome> {
   const withheld = async () =>
-    withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat);
+    withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat, recordWrite, canWrite);
+  const previousBody = readSessionIdentityBodyForInvalidation(sessionDataDir, sessionId, tool, turnId, storageModel);
+  const retireSuperseded = (): ToolIdentityOutcome => {
+    clearSessionIdentityIfUnchanged(sessionDataDir, sessionId, tool, turnId, storageModel, previousBody);
+    return { tool, state: 'off' };
+  };
 
   const publish = (identity: CliIdentity, localMint = false, platformGrant?: ProvenPlatformGrant): ToolIdentityOutcome => {
-    if (!publicationValid(validateBeforeWrite)) return { tool, state: 'off' };
+    if (canWrite?.() === false) return { tool, state: 'off' };
+    if (!publicationValid(validateBeforeWrite)
+      || !credentialRouteStillCurrent(policy, tool, (currentPolicy ?? (() => botConfig.triggerUserAuth))())) return retireSuperseded();
     const stamped = withMeegoStore({ ...identity, ...(turnId ? { turnId } : {}), openId: senderOpenId }, policy, botConfig);
     if (platformGrant && turnId && storageModel === 'proven') {
       writeProvenPlatformIdentity({
@@ -485,6 +610,7 @@ async function publishOne(
     } else {
       writeSessionIdentity(sessionDataDir, sessionId, stamped, storageModel);
     }
+    recordWrite?.();
     if (localMint && turnId && storageModel === 'proven' && stamped.tool === 'bytedcli' && !('mode' in stamped)) {
       trackBytedcliIdentityRenewal({
         sessionDataDir, sessionId, credentialOpenId: senderOpenId, identity: { ...stamped, turnId }, validateBeforeWrite,
@@ -497,12 +623,25 @@ async function publishOne(
   // are gathered here, the decision is resolveIdentity's:
   //   local            → this machine's per-person HOME only.
   //   auto, unbound    → same as local, including auto-starting a local login.
-  //   auto, bound      → platform grant or a refusal that has the platform send
-  //                      the person its authorization card; local is never consulted.
+  //   auto, bound      → platform grant or refusal, except a recent definite
+  //                      scope_not_enabled response paired with a local Bot-app
+  //                      token that covers the exact requested scope set.
   //   platform         → platform grant or refusal; local is never consulted.
-  const { platform, local, decision } = await gatherCredentials(tool, botConfig, policy, senderOpenId, sessionId, turnId);
+  const { platform, local, decision } = await gatherCredentials(tool, botConfig, policy, senderOpenId, sessionId, turnId, currentPolicy);
+  if (decision.kind === 'superseded') return retireSuperseded();
   if (decision.kind === 'person') {
-    if (decision.source !== 'platform') return publish(local!, true);
+    if (decision.source !== 'platform') {
+      if ('scopeFallback' in decision && decision.scopeFallback) {
+        const selector = {
+          platformUrl: activePlatformCredentialUrl(platformBindingUrlForTransport(botConfig.larkTransport)),
+          appId: botConfig.larkAppId, openId: senderOpenId,
+        };
+        const stillActive = activePlatformScopeFallbacks(selector)
+          .some(candidate => samePlatformScopeFallback(candidate, decision.scopeFallback!));
+        if (!stillActive) return retireSuperseded();
+      }
+      return publish(local!, true);
+    }
     const grant = platform as Extract<PlatformIdentityResolution, { state: 'granted' }>;
     return publish(grant.identity, false, grant);
   }
@@ -515,7 +654,9 @@ async function publishOne(
   // retryTransientTurnIdentity).
   const retryable = (refusal.state === 'unavailable' || (refusal.state === 'not_authorized' && !isUnattendedIdentityTurnId(turnId)))
     && !!turnId && storageModel === 'proven';
+  if (canWrite?.() === false) return { tool, state: 'off' };
   const outcome = refuseViaPlatform(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, refusal, retryable);
+  recordWrite?.();
   if (retryable) {
     rememberTransientRefusal({
       source: 'platform',
@@ -534,20 +675,56 @@ async function gatherCredentials(
   openId: string,
   sessionId: string,
   turnId?: string,
+  currentPolicy?: () => TriggerUserAuthConfig | undefined,
 ) {
   const source = policy.credentialSources[capabilityOfTool(tool)];
+  const livePolicy = () => (currentPolicy ?? (() => botConfig.triggerUserAuth))();
+  const superseded = (platform: PlatformIdentityResolution | undefined, local: CliIdentity | null = null) =>
+    ({ platform, local, decision: { kind: 'superseded' as const } });
   const platform = source !== 'local'
     ? await resolvePlatformIdentity({ botConfig, tool, openId, sessionId, ...(turnId ? { turnId } : {}) })
     : undefined;
+  if (!credentialRouteStillCurrent(policy, tool, livePolicy())) return superseded(platform);
   const granted = platform?.state === 'granted';
   const platformBound = !!platform && platform.state !== 'unbound';
-  const local = (source === 'local' || (source === 'auto' && !platformBound)) && !granted
-    ? await resolveIdentityFor(tool, botConfig, openId) : null;
-  const decision = resolveIdentity(source, {
-    platformBound,
-    platformGrant: granted,
-    localLogin: !!local,
+  const scopeSelector = {
+    platformUrl: activePlatformCredentialUrl(platformBindingUrlForTransport(botConfig.larkTransport)),
+    appId: botConfig.larkAppId,
+    openId,
+    ...(platform?.state === 'granted' ? { unionId: platform.unionId } : {}),
+  };
+  let scopeFallbacks = tool === 'lark-cli' && source === 'auto' && platformBound
+    ? activePlatformScopeFallbacks(scopeSelector) : [];
+  scopeFallbacks = scopeFallbacks.filter(fallback => {
+    if (platform?.state === 'granted' && scopesCover(fallback.requestedScopes, platform.grantedScopes)) {
+      // An administrator may have enabled this operation before the memory expires.
+      forgetPlatformScopeFallback(scopeSelector, fallback);
+      return false;
+    }
+    return true;
   });
+  const coverage: { scopes?: readonly string[] } = {};
+  const resolved = (scopeFallbacks.length > 0 || ((source === 'local' || (source === 'auto' && !platformBound)) && !granted))
+    ? await resolveIdentityFor(tool, botConfig, openId,
+      scopeFallbacks.length > 0 ? scopeFallbacks.map(fallback => fallback.requestedScopes) : undefined, coverage)
+    : null;
+  if (!credentialRouteStillCurrent(policy, tool, livePolicy())) return superseded(platform, resolved);
+  if (scopeFallbacks.length > 0) {
+    const active = activePlatformScopeFallbacks(scopeSelector);
+    scopeFallbacks = scopeFallbacks.filter(fallback => active.some(candidate => samePlatformScopeFallback(candidate, fallback)));
+  }
+  const local = resolved;
+  const scopeFallback = coverage.scopes
+    ? scopeFallbacks.find(fallback => fallback.requestedScopes.length === coverage.scopes!.length
+      && fallback.requestedScopes.every((scope, index) => scope === coverage.scopes![index]))
+    : undefined;
+  const decision = scopeFallback && local
+    ? { kind: 'person' as const, source: 'local' as const, scopeFallback }
+    : resolveIdentity(source, {
+      platformBound,
+      platformGrant: granted,
+      localLogin: !!local,
+    });
   return { platform, local, decision };
 }
 
@@ -649,7 +826,7 @@ function platformPublicationStillAllowed(entry: PlatformBytedcliPublication, arg
   const { sessionDataDir, sessionId, turnId } = entry;
   if (recallProvenIdentitySnapshot(sessionDataDir, sessionId, turnId, 'bytedcli') !== entry.snapshot
     || readCliAuthEpoch(entry.senderOpenId) !== entry.authEpoch
-    || activePlatformCredentialBindingKey() !== entry.bindingKey
+    || activePlatformCredentialBindingKey(platformBindingUrlForTransport(entry.botConfig.larkTransport)) !== entry.bindingKey
     || getLarkToolDelegation(sessionDataDir, sessionId, turnId)
     || !publicationValid(entry.validateBeforeWrite) || !args.executionStillCurrent()) return false;
   const policy = args.currentPolicy();
@@ -956,9 +1133,14 @@ type RetryableRefusalKind = 'unavailable' | 'not_authorized';
  *  membership, unattended, and delegation denials are deliberately excluded. */
 const LOCAL_ADOPTABLE_BYTEDCLI_REASONS = ['not_authorized', 'provider_unavailable'] as const;
 
-function localCredentialSourceAllowed(policy: IdentityPolicy, tool: TriggerUserAuthTool): boolean {
+function localCredentialSourceAllowed(
+  policy: IdentityPolicy, tool: TriggerUserAuthTool, platformUrl?: string,
+): boolean {
   const source = policy.credentialSources[capabilityOfTool(tool)];
-  return source === 'local' || (source === 'auto' && !platformAuthorizeUrl());
+  // `auto` falls back to a local login only when the EXECUTING bot's selected
+  // platform is unbound. A different (primary) binding must not count for a
+  // hosted bot pointed at another platform.
+  return source === 'local' || (source === 'auto' && !platformAuthorizeUrl(platformUrl));
 }
 
 function stampedOpenIdOf(body: string | undefined): string | undefined {
@@ -1132,8 +1314,9 @@ function policyStillWants(
   const current = policyFromConfig(policy);
   const capability = capabilityOfTool(entry.tool);
   if (!current.capabilities.has(capability)) return undefined;
+  const platformUrl = platformBindingUrlForTransport((fallbackConfig ?? entry.botConfig).larkTransport);
   return entry.source === 'local'
-    ? (localCredentialSourceAllowed(current, entry.tool) ? current : undefined)
+    ? (localCredentialSourceAllowed(current, entry.tool, platformUrl) ? current : undefined)
     : (current.credentialSources[capability] !== 'local' ? current : undefined);
 }
 
@@ -1148,7 +1331,8 @@ function localBytedcliPolicy(
     policy = fallbackConfig.triggerUserAuth;
   }
   const current = policyFromConfig(policy);
-  return current.capabilities.has('bytecloud') && localCredentialSourceAllowed(current, 'bytedcli') ? current : undefined;
+  const platformUrl = platformBindingUrlForTransport(fallbackConfig.larkTransport);
+  return current.capabilities.has('bytecloud') && localCredentialSourceAllowed(current, 'bytedcli', platformUrl) ? current : undefined;
 }
 
 async function runLocalTransientRetry(
@@ -1439,16 +1623,23 @@ async function withholdIdentity(
   turnId: string | undefined,
   storageModel: IdentityStorageModel,
   privateChat: boolean,
+  recordWrite?: () => void,
+  canWrite?: () => boolean,
 ): Promise<ToolIdentityOutcome> {
   if (isUnattendedIdentityTurnId(turnId)) {
-    return denyUnattended(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel);
+    if (canWrite?.() === false) return { tool, state: 'off' };
+    const outcome = denyUnattended(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel);
+    recordWrite?.();
+    return outcome;
   }
   // Outside a 1:1 chat no link is minted for the agent: it would relay it into
   // the group. The refusal points at /login instead, whose reply goes to the
   // sender privately.
   if (!privateChat) {
+    if (canWrite?.() === false) return { tool, state: 'off' };
     writeDenial(sessionDataDir, sessionId, tool, senderOpenId, botConfig, locale, turnId, storageModel,
       undefined, undefined, senderOpenId ? 'not_authorized' : 'no_sender');
+    recordWrite?.();
     return { tool, state: 'needs-authorization' };
   }
   // Pre-fetch a ready, valid authorization link for either tool so the moment a
@@ -1471,8 +1662,10 @@ async function withholdIdentity(
       );
     }
   }
+  if (canWrite?.() === false) return { tool, state: 'off' };
   writeDenial(sessionDataDir, sessionId, tool, senderOpenId, botConfig, locale, turnId, storageModel, authUrl,
     undefined, senderOpenId ? 'not_authorized' : 'no_sender');
+  recordWrite?.();
   return { tool, state: 'needs-authorization' };
 }
 
@@ -1575,6 +1768,8 @@ async function resolveIdentityFor(
   tool: TriggerUserAuthTool,
   botConfig: BotConfig,
   senderOpenId: string,
+  requiredScopeSets?: readonly (readonly string[])[],
+  covered?: { scopes?: readonly string[] },
 ): Promise<CliIdentity | null> {
   if (tool === 'lark-cli') {
     // Preferred path: the per-person HOME created by the lark-cli device-code
@@ -1586,7 +1781,9 @@ async function resolveIdentityFor(
     // The resolver polls a pending device login once before deciding: a browser
     // approval writes nothing locally, so without that poll "tap the link, then
     // retry" could never succeed on the turn path.
-    const home = await resolveLarkCliHomeForTurn(senderOpenId);
+    // A platform scope fallback specifically needs the Bot-app OAuth token and
+    // its same-snapshot scope metadata; an arbitrary HOME cannot prove coverage.
+    const home = requiredScopeSets === undefined ? await resolveLarkCliHomeForTurn(senderOpenId) : undefined;
     if (home) {
       return { tool: 'lark-cli', mode: 'user-home', home };
     }
@@ -1595,7 +1792,7 @@ async function resolveIdentityFor(
     // registered platform transport and keeps the legacy token application-bound.
     // clientAssertion bots may also omit the static secret.
     if (!botConfig.larkAppId || (!botConfig.larkAppSecret && !botConfig.clientAssertion && botConfig.larkTransport?.mode !== 'hosted')) return null;
-    const token = await resolveUserToken(
+    const tokenArgs = [
       botConfig.larkAppId,
       botConfig.larkAppSecret,
       normalizeBrand(botConfig.brand),
@@ -1603,7 +1800,17 @@ async function resolveIdentityFor(
       undefined,
       botConfig.openApiBaseUrl,
       botConfig.clientAssertion,
-    );
+    ] as const;
+    let token: string | null;
+    if (requiredScopeSets !== undefined) {
+      const snapshot = await resolveUserTokenWithScopes(...tokenArgs);
+      const coveredSet = snapshot ? requiredScopeSets.find(required => scopesCover(required, snapshot.scopes)) : undefined;
+      if (!snapshot || !coveredSet) return null;
+      if (covered) covered.scopes = coveredSet;
+      token = snapshot.accessToken;
+    } else {
+      token = await resolveUserToken(...tokenArgs);
+    }
     if (!token) return null;
     // The app id travels with the token: lark-cli refuses a token without it
     // ("blocked by env: …USER_ACCESS_TOKEN is set but …APP_ID is missing").

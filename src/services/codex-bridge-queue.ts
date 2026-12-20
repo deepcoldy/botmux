@@ -388,6 +388,16 @@ export class CodexMidTurnReplyCollector {
   }
 }
 
+/** Bridge-minted turns that have no Lark IM capacity/accepted-input contract
+ *  and must never be settled via `turn_input_superseded`. `local-*` covers
+ *  `local-headless-*`; Codex's own synth turn is `codex-local-*`. */
+export function isLocalOrScheduledBridgeTurnId(turnId: string | undefined): boolean {
+  if (!turnId) return false;
+  return turnId.startsWith('local-')
+    || turnId.startsWith('codex-local-')
+    || turnId.startsWith('scheduled-');
+}
+
 export class CodexBridgeQueue {
   private seen = new Set<string>();
   private seenNativeUserMessages = new Map<string, true>();
@@ -396,6 +406,7 @@ export class CodexBridgeQueue {
   private nextRestoredMarkOrder = 0;
   private lastTranscriptEventTimeMs: number | undefined;
   private collecting: CodexPendingTurn | null = null;
+  private readonly firstProgress = new WeakMap<CodexPendingTurn, NonNullable<CodexBridgeEvent['progressCursor']>>();
   private codexRolloutHandoff?: {
     predecessors: Map<CodexPendingTurn, number | undefined>;
     /** Predecessors protected at the previous observed tick. A release edge
@@ -411,10 +422,15 @@ export class CodexBridgeQueue {
    *  after the owning local turn has already drained; without this tombstone
    *  those stable-id events could fall back onto a newer id-less turn. */
   private closedNativeTurns: Array<{ sourceSessionId?: string; sourceTurnId: string }> = [];
+  /** Non-local turns removed via HOL drop or stripped from `supersededTurns`
+   *  without a surviving successor carrying them to `drainEmittable()`.
+   *  Drained by the worker to emit `turn_input_superseded` so daemon
+   *  `acceptedInputTurns` and `executing_session_capacity.inFlight` do not leak. */
+  private droppedUnattachedTurns: Array<Pick<CodexPendingTurn, 'turnId' | 'dispatchAttempt'>> = [];
   /** Cosmetic observer for 'cot' events attributed to the collecting turn —
    *  feeds the native CoT (thinking process) message. Never affects
    *  attribution or lifecycle; exceptions are swallowed at the call site. */
-  private cotObserver?: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn) => void;
+  private cotObserver?: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn, exitCode?: CodexBridgeEvent['cotExitCode']) => void;
   /** A steer can retire a collecting turn without producing its terminal or
    * any CoT on the successor. Let the UI close that exact abandoned timeline;
    * this notification is not evidence that the work completed. */
@@ -737,6 +753,34 @@ export class CodexBridgeQueue {
     if (this.collecting === turn) this.collecting = null;
   }
 
+  private recordDroppedSupersededTurns(
+    turns?: ReadonlyArray<Pick<CodexPendingTurn, 'turnId' | 'dispatchAttempt'>>,
+  ): void {
+    if (!turns?.length) return;
+    for (const entry of turns) {
+      if (!entry.turnId || entry.dispatchAttempt !== undefined) continue;
+      if (isLocalOrScheduledBridgeTurnId(entry.turnId)) continue;
+      this.droppedUnattachedTurns.push({ turnId: entry.turnId, dispatchAttempt: entry.dispatchAttempt });
+    }
+  }
+
+  private recordDroppedUnattachedTurn(
+    turn: Pick<CodexPendingTurn, 'turnId' | 'dispatchAttempt' | 'isLocal' | 'supersededTurns'>,
+  ): void {
+    this.recordDroppedSupersededTurns(turn.supersededTurns);
+    if (turn.isLocal || !turn.turnId || turn.dispatchAttempt !== undefined) return;
+    if (isLocalOrScheduledBridgeTurnId(turn.turnId)) return;
+    this.droppedUnattachedTurns.push({ turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt });
+  }
+
+  /** Drain ordinary turns dropped from the queue without a surviving
+   *  `supersededTurns` owner so the worker can settle them via
+   *  `turn_input_superseded` even on ticks with no ready turn. */
+  takeDroppedUnattachedTurns(): Array<Pick<CodexPendingTurn, 'turnId' | 'dispatchAttempt'>> {
+    if (this.droppedUnattachedTurns.length === 0) return [];
+    return this.droppedUnattachedTurns.splice(0);
+  }
+
   private hasRolledBackTaskStart(): boolean {
     return this.queue.some(turn => !turn.started
       && turn.finalText === undefined
@@ -804,6 +848,7 @@ export class CodexBridgeQueue {
       // above stays available; if X never terminates, its turn may stay pending.
       && !this.queue.some(turn => turn !== fallback && turn.started && turn.finalText === undefined)) {
       this.rememberClosedNativeTurn(fallback);
+      this.recordDroppedSupersededTurns(fallback.supersededTurns);
       fallback.sourceTurnId = ev.sourceTurnId;
       fallback.supersededTurns = undefined;
       return fallback;
@@ -1095,9 +1140,20 @@ export class CodexBridgeQueue {
     this.bufferedUnmatched = [];
     this.codexRolloutHandoff = undefined;
     this.recentlyDroppedInputs.length = 0;
+    this.droppedUnattachedTurns.length = 0;
     this.lastClosedAssistantFinalTimeMs = undefined;
     this.lastTranscriptEventTimeMs = undefined;
     return dropped;
+  }
+
+  /** Drop every buffered event from an outgoing native session before dropping
+   *  its unstarted marks. At the detach boundary no event from the incoming
+   *  session has been attached yet, so every buffered item belongs to the old
+   *  path — even when its record timestamp is late or ahead of the worker clock.
+   *  Keeping a time-filtered subset would let dropPendingTurn replay old records
+   *  against a newer mark immediately. */
+  discardUnmatched(): void {
+    this.bufferedUnmatched = [];
   }
 
   /** Remove one exact worker delivery attempt. Submit-confirmation cleanup is
@@ -1118,6 +1174,11 @@ export class CodexBridgeQueue {
     );
     if (index < 0) return null;
     const [dropped] = this.queue.splice(index, 1);
+    // The missing-final watchdog and other allowStarted removals delete an owner
+    // that may still carry folded predecessors. Record only those nested members
+    // (not the owner: its own expiry/terminal path owns its settlement) so they
+    // are emitted as turn_input_superseded instead of leaking inFlight.
+    this.recordDroppedSupersededTurns(dropped?.supersededTurns);
     if (dropped && !dropped.started && dropped.finalText === undefined) {
       // A cancelled or expired input can still reach the transcript. Retain
       // its whole-input digests as short-lived conflict evidence only.
@@ -1556,8 +1617,15 @@ export class CodexBridgeQueue {
     });
     return activeRemaining.length > 0 ? Math.max(...activeRemaining) : undefined;
   }
+  /** First tool row actually attributed to this turn, after the submit and
+   *  ownership checks. Offsets from another transcript are not comparable. */
+  firstProgressOffset(turn: CodexPendingTurn, path: string): number | undefined {
+    const cursor = this.firstProgress.get(turn);
+    return cursor?.jsonlPath === path ? cursor.offset : undefined;
+  }
+
   /** Register the CoT observer (see field doc). */
-  setCotObserver(fn: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn) => void): void {
+  setCotObserver(fn: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn, exitCode?: CodexBridgeEvent['cotExitCode']) => void): void {
     this.cotObserver = fn;
   }
 
@@ -1751,6 +1819,7 @@ export class CodexBridgeQueue {
     // provider execution (or missing proof) cannot inherit its send credit.
     if (turn.supersededTurns?.length && (turn.sourceTurnId !== ev.sourceTurnId
       || turn.sourceSessionId !== ev.sourceSessionId)) {
+      this.recordDroppedSupersededTurns(turn.supersededTurns);
       turn.supersededTurns = undefined;
       turn.steeredMidTurn = undefined;
     }
@@ -1972,12 +2041,13 @@ export class CodexBridgeQueue {
         && target.recoveryOffsetAtMark !== undefined
         && ev.progressCursor.offset < target.recoveryOffsetAtMark) return;
       if (target.sourceSessionId && ev.sourceSessionId && target.sourceSessionId !== ev.sourceSessionId) return;
+      if (ev.progressCursor && !this.firstProgress.has(target)) this.firstProgress.set(target, ev.progressCursor);
       if (this.midTurnReplyObserver) {
         try { this.midTurnReplyObserver(ev, target); } catch { /* observer channel — never break attribution */ }
       }
       if (this.cotObserver && ev.cotEntries && ev.cotEntries.length > 0) {
         if (!target.sourceTurnId && ev.sourceTurnId) target.sourceTurnId = ev.sourceTurnId;
-        try { this.cotObserver(ev.cotEntries, target); } catch { /* cosmetic channel — never break attribution */ }
+        try { this.cotObserver(ev.cotEntries, target, ev.cotExitCode); } catch { /* cosmetic channel — never break attribution */ }
       }
       return;
     }
@@ -2106,17 +2176,20 @@ export class CodexBridgeQueue {
         && !isDistinctNativeTurn
         && ev.preserveCollecting !== true) {
         const superseded = this.collecting;
+        let attachedToSuccessor = false;
         if (willStartNext && ev.sourceTurnId && ev.sourceTurnId === superseded.sourceTurnId
           && ev.sourceSessionId === superseded.sourceSessionId
           && this.sourceSessionsCompatible(superseded.sourceSessionId, ev.sourceSessionId)) {
           next!.supersededTurns = [...(superseded.supersededTurns ?? []),
             { turnId: superseded.turnId, dispatchAttempt: superseded.dispatchAttempt }];
           next!.steeredMidTurn = true;
+          attachedToSuccessor = true;
         }
         const idx = this.queue.indexOf(superseded);
         if (idx >= 0) this.queue.splice(idx, 1);
         this.collecting = null;
         if (idx >= 0) {
+          if (!attachedToSuccessor) this.recordDroppedUnattachedTurn(superseded);
           try { this.cotSupersededObserver?.(superseded); } catch { /* cosmetic only */ }
         }
       }
@@ -2318,8 +2391,13 @@ export function pruneExpiredPreStartHeadsAndEmit(
 ): CodexPendingTurn[] {
   const dropped = queue.pruneExpiredPreStartHeads(nowMs);
   if (dropped.length > 0) {
-    onDropped?.(dropped);
-    emitReady();
+    try {
+      onDropped?.(dropped);
+    } finally {
+      // Notification/terminal callbacks are fallible IPC producers too. Their
+      // failure must not strand a replayed successor that is already ready.
+      emitReady();
+    }
   }
   return dropped;
 }

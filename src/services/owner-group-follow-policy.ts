@@ -81,7 +81,7 @@ function regexGroup(adjacentVariableWidths: number, zeroWidth = false): RegexGro
 }
 
 /** Reject obvious backtracking risks before testing a pattern. */
-function isSafeRegex(pattern: string): boolean {
+export function isSafeRegex(pattern: string): boolean {
   const groups: RegexGroup[] = [regexGroup(0)];
   let wideVariableWidths = 0;
   let totalVariableWidths = 0;

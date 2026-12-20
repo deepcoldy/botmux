@@ -24,7 +24,7 @@
  *
  * The real forkWorker spawns a child process; we inject a spy via opts.
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 vi.mock('../src/services/session-store.js', () => {
   let counter = 0;
@@ -116,6 +116,7 @@ import {
   forkClosedSession,
   withActiveSessionKeyLock,
   isForkCapableSession,
+  forkCapabilityError,
   forkWorker,
   setActiveSessionsRegistry,
   turnStartingCardStatus,
@@ -179,6 +180,17 @@ const callFork = (
   forkWorkerImpl: forkWorkerSpy as any,
 });
 
+// Fork capability resolves BOTMUX_SANDBOX with env-first precedence, so pin
+// it to "no force" for EVERY test: a scratch-forced host must not make a
+// positive forkable case fail when run alone, and the stub is restored after
+// each test instead of leaking into later describes.
+beforeEach(() => {
+  vi.stubEnv('BOTMUX_SANDBOX', '');
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 describe('isForkCapableSession', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -189,7 +201,7 @@ describe('isForkCapableSession', () => {
   });
 
   it('accepts native fork-capable CLIs on a local terminal', () => {
-    for (const cliId of ['claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity', 'qodercli'] as const) {
+    for (const cliId of ['claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity', 'qodercli', 'onlyloops'] as const) {
       const ds = makeSourceDs({ cliId });
       expect(isForkCapableSession(ds)).toBe(true);
     }
@@ -235,6 +247,16 @@ describe('isForkCapableSession', () => {
     }
   });
 
+  it('forkCapabilityError: scratch refusal gets its own code; remote and unknown CLIs stay generic', () => {
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'antigravity', sandbox: 'scratch' }))).toBe('fork_scratch_unsupported');
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'qodercli', sandbox: 'scratch' }))).toBe('fork_scratch_unsupported');
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'antigravity', sandbox: true }))).toBeUndefined();
+    // Remote backend bypasses the sandbox, so the generic refusal applies.
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'antigravity', sandbox: 'scratch', backendType: 'remote-runner' })))
+      .toBe('fork_unsupported_backend');
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'aiden', sandbox: 'scratch' }))).toBe('fork_unsupported_backend');
+  });
+
   it('keeps Antigravity forkable under the oncall sandbox and other CLIs under scratch', () => {
     expect(isForkCapableSession(makeSourceDs({ cliId: 'antigravity', sandbox: true }))).toBe(true);
     expect(isForkCapableSession(makeSourceDs({ cliId: 'claude-code', sandbox: 'scratch' }))).toBe(true);
@@ -254,13 +276,26 @@ describe('isForkCapableSession', () => {
     }
   });
 
+  it('refuses OnlyLoops in the scratch COW sandbox (fork child overlay cannot see source session dir)', () => {
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'onlyloops', sandbox: 'scratch' }))).toBe(false);
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'onlyloops', sandbox: true }))).toBe(true);
+    vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+    try {
+      expect(isForkCapableSession(makeSourceDs({ cliId: 'onlyloops', sandbox: false }))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('refuses aiden because its adapter has no native fork contract', () => {
     const ds = makeSourceDs({ cliId: 'aiden' });
     expect(isForkCapableSession(ds)).toBe(false);
   });
 
-  it('refuses codex-app (app-server live session, no local rollout)', () => {
+  it('allows local Codex App but never forks an unconfirmed child', () => {
     const ds = makeSourceDs({ cliId: 'codex-app' });
+    expect(isForkCapableSession(ds)).toBe(true);
+    ds.session.pendingForkSession = true;
     expect(isForkCapableSession(ds)).toBe(false);
   });
 
@@ -362,6 +397,33 @@ describe('forkSession — frozen launch posture inheritance', () => {
       config: { cliId: 'claude-code', larkAppId: 'cli_app_test' },
       botName: 'TestBot',
     } as any);
+  });
+
+  it('forks a OnlyLoops session through daemon forkSession with pendingForkSession and source native ID', async () => {
+    vi.mocked(getBot).mockReturnValue({
+      config: { cliId: 'onlyloops', larkAppId: 'cli_app_test' },
+      botName: 'OnlyLoopsBot',
+    } as any);
+    const src = makeSourceDs({
+      cliId: 'onlyloops',
+      cliSessionId: 'fl_parent_daemon_1',
+      sandbox: false,
+      reasoningEffort: 'high',
+    });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect(isForkCapableSession(src)).toBe(true);
+    const res = await callFork(src);
+    expect(res.ok).toBe(true);
+    const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
+    expect(child.cliId).toBe('onlyloops');
+    expect(child.cliSessionId).toBe('fl_parent_daemon_1');
+    expect(child.pendingForkSession).toBe(true);
+    expect(child.reasoningEffort).toBe('high');
+    expect(forkWorkerSpy).toHaveBeenCalledTimes(1);
+    const childDs = forkWorkerSpy.mock.calls[0]?.[0] as DaemonSession;
+    expect(childDs.session.pendingForkSession).toBe(true);
+    expect(src.session.cliSessionId).toBe('fl_parent_daemon_1');
+    expect(src.session.pendingForkSession).toBeFalsy();
   });
 
   it('prepares a shared child without handing the source ID to terminal fork', async () => {
@@ -807,8 +869,8 @@ describe('forkSession — refusals', () => {
     expect(forkWorkerSpy).not.toHaveBeenCalled();
   });
 
-  it('fork_unsupported_backend for a codex-app source', async () => {
-    const src = makeSourceDs({ cliId: 'codex-app' });
+  it('fork_unsupported_backend for an externally adopted codex-app source', async () => {
+    const src = makeSourceDs({ cliId: 'codex-app', projectImportSource: 'adopt' });
     registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
     const r = await callFork(src);
     expect(r.ok).toBe(false);
@@ -1148,6 +1210,21 @@ describe('forkClosedSession（/resume <别处的 id>：从已关闭记录复制�
       childOwnerOpenId: 'ou_resumer',
     });
   };
+
+  it('已关闭的 Antigravity scratch 记录（无上报身份，退回冻结值）返回 scratch 专用错误而非通用不支持', async () => {
+    vi.stubEnv('BOTMUX_SANDBOX', '');
+    try {
+      const row = closedRow({ cliId: 'antigravity', sandbox: 'scratch' });
+      expect(await callClosedFork(row)).toEqual({ ok: false, error: 'fork_scratch_unsupported' });
+      expect(forkWorkerSpy).not.toHaveBeenCalled();
+      // Env-forced scratch on a row frozen off hits the same refusal.
+      vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+      expect(await callClosedFork(closedRow({ cliId: 'antigravity', sandbox: false })))
+        .toEqual({ ok: false, error: 'fork_scratch_unsupported' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('在目标锚点铸出带完整上下文的子会话，原关闭记录不动', async () => {
     const row = closedRow();

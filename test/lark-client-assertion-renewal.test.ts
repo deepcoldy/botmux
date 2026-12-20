@@ -728,11 +728,17 @@ describe('fetchTenantAccessToken & buildOAuthClientAuth', () => {
 
     try {
       const { syncClientAssertionApp } = await import('../src/im/lark/lark-auth.js');
-      const { generateAuthUrl, handleCallbackUrlDetailed, resolveUserToken } = await import('../src/utils/user-token.js');
+      const { generateAuthUrl, handleCallbackUrlDetailed, requestUserAuthorization, resolveUserToken } = await import('../src/utils/user-token.js');
       syncClientAssertionApp(appId, assertionConfig);
 
-      // 1. Authorization URL (aligned to oauthBaseUrl) + callback code exchange with empty appSecret.
-      const { authUrl, state } = generateAuthUrl(appId, '', 'feishu', [], userId);
+      // 1. Automatic supplemental authorization never calls the unsupported
+      // device endpoint: it issues authorization_code directly, then exchanges it.
+      const authorization = await requestUserAuthorization(
+        appId, '', 'feishu', [], userId, () => true, undefined, assertionConfig,
+      );
+      const { authUrl, state } = authorization;
+      expect(authorization.flow).toBe('authorization_code');
+      expect(fetchMock.mock.calls.some(([u]) => String(u).includes('device_authorization'))).toBe(false);
       expect(authUrl.startsWith('https://oauth.example.com/open-apis/authen/v1/authorize?')).toBe(true);
       const callback = await handleCallbackUrlDetailed(`http://127.0.0.1:9768/callback?code=auth-code-1&state=${state}`);
       expect(callback?.message).toContain('✅');
@@ -745,6 +751,7 @@ describe('fetchTenantAccessToken & buildOAuthClientAuth', () => {
         client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
         client_assertion: 'uat-assertion-jwt',
       });
+      await expect(authorization.poll()).resolves.toEqual({ status: 'ready', token: 'u-keyless-access' });
 
       // 2. Expired access token triggers keyless refresh_token exchange via client_assertion.
       const tokenDir = join(homedir(), '.botmux', 'data');

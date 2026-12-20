@@ -326,7 +326,8 @@ async function resolveAttachments(request: GroupContextTurnRequest, records: Gro
             // Any file at `path` is reused as complete by later turns.
             const partial = `${path}.${randomUUID()}.part`;
             try {
-              await downloadMessageResource(request.appId, record.messageId, resource.key, resource.type as 'image' | 'file' | 'video', partial, undefined, { allowUserTokenFallback: false, withinRoot: hostAttachmentsRoot() });
+              await downloadMessageResource(request.appId, record.messageId, resource.key, resource.type as 'image' | 'file' | 'video', partial, undefined,
+                { allowUserTokenFallback: false, withinRoot: hostAttachmentsRoot(), signal });
               renameSync(partial, path);
             } finally { rmSync(partial, { force: true }); }
           }

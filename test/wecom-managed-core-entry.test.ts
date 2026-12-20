@@ -7,6 +7,9 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolveWecomCoreEntry, startWecomManagedCore } from '../src/im/wecom/gateway/managed-core.js';
 import { releaseWecomCorePorts, reserveWecomCorePort } from './helpers/wecom-core-port.js';
+import { isBunRuntime } from './helpers/ts-runner.js';
+
+const BUN_CORE_BOUNDARY_ARGS = ['--no-env-file', `--config=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`];
 
 /**
  * The gateway starts its dedicated core from the same build it runs from, so
@@ -56,14 +59,19 @@ describe('WeCom managed core entry', () => {
 
     expect(resolveWecomCoreEntry(gatewayModule)).toEqual({
       command: process.execPath,
-      args: [join(root, 'dist', 'index-core-only.js')],
+      args: isBunRuntime()
+        ? [...BUN_CORE_BOUNDARY_ARGS, join(root, 'dist', 'index-core-only.js')]
+        : [join(root, 'dist', 'index-core-only.js')],
     });
   });
 
   it('re-executes the compiled binary with the hidden core-only entry', () => {
     process.argv[1] = '/$bunfs/root/cli.js';
 
-    expect(resolveWecomCoreEntry()).toEqual({ command: process.execPath, args: ['__core-only'] });
+    expect(resolveWecomCoreEntry()).toEqual({
+      command: process.execPath,
+      args: isBunRuntime() ? [...BUN_CORE_BOUNDARY_ARGS, '__core-only'] : ['__core-only'],
+    });
   });
 
   it('runs the source core-only entry when the gateway runs from source', async () => {
@@ -81,6 +89,11 @@ describe('WeCom managed core entry', () => {
     expect(spawned).toHaveLength(1);
     expect(spawned[0].command).toBe(process.execPath);
     expect(spawned[0].args.at(-1)).toBe(join(repoRoot, 'src', 'index-core-only.ts'));
+    if (isBunRuntime()) {
+      expect(spawned[0].args.slice(0, BUN_CORE_BOUNDARY_ARGS.length)).toEqual(BUN_CORE_BOUNDARY_ARGS);
+    } else {
+      expect(spawned[0].args).not.toContain('--no-env-file');
+    }
   });
 
   it('resolves a source entry this runtime can actually start', async () => {

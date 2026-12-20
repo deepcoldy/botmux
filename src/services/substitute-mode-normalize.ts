@@ -1,4 +1,5 @@
 import type { SubstituteModeConfig, SubstituteTarget } from '../bot-registry.js';
+import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from '../core/owner-send-signature.js';
 
 /**
  * Pure normalizer for a raw substituteMode object (from bots.json OR a dashboard
@@ -91,5 +92,11 @@ export function normalizeSubstituteMode(
   const replyMode = rec.replyMode === 'quote' ? 'quote' : 'thread';
   if (replyMode === 'quote') out.replyMode = 'quote';
   if (rec.disableControlCard === true) out.disableControlCard = true;
+  if (rec.replyAsOwner === true) out.replyAsOwner = true;
+  if (rec.readOnlyTools === true) out.readOnlyTools = true;
+  if (typeof rec.ownerSendSignature === 'string') {
+    const signature = normalizeOwnerSendSignature(rec.ownerSendSignature);
+    if (signature && signature.length <= OWNER_SEND_SIGNATURE_MAX) out.ownerSendSignature = signature;
+  }
   return out;
 }

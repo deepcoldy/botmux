@@ -15,10 +15,10 @@ import type { DaemonSession } from '../src/core/types.js';
 // ── in-memory session store ──────────────────────────────────────────────
 const store = new Map<string, Session>();
 let sessionSeq = 0;
-const assistant = vi.hoisted(() => ({ spawn: { kind: 'off' } as any }));
+const assistant = { spawn: { kind: 'off' } as any };
 vi.mock('../src/core/assistant-spawn.js', () => ({ resolveAssistantSpawn: () => assistant.spawn, assistantMultiUserGroupsOff: () => false }));
 // Group-level directory bindings recorded by /g --dir (created-groups.json).
-const groupDirState = vi.hoisted(() => ({ value: undefined as string | undefined }));
+const groupDirState = { value: undefined as string | undefined };
 vi.mock('../src/services/created-groups-store.js', () => ({
   createdGroupWorkingDir: vi.fn((_chatId: string) => groupDirState.value),
   getCreatedGroup: vi.fn(() => undefined),

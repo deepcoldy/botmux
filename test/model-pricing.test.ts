@@ -8,9 +8,14 @@ import {
   BUILT_IN_MODEL_PRICES,
   DEFAULT_USD_CNY,
   estimateCostCny,
+  estimateCostUsd,
+  estimateRemoteTokensCostUsd,
   normalizeModelId,
   normalizePricingOverrides,
+  resolveCardCost,
+  resolveCardPricingConfig,
   resolveModelPrice,
+  resolvePricingConfig,
   type PricingOverrides,
   type TokenUsagePricingInput,
 } from '../src/services/model-pricing.js';
@@ -220,5 +225,120 @@ describe('estimateCostCny', () => {
 
   it('prices zero usage as 0 CNY when the model is priced', () => {
     expect(estimateCostCny(usage(), pricing)).toBeCloseTo(0, 9);
+  });
+});
+
+describe('estimateCostUsd & resolveCardPricingConfig & resolveCardCost', () => {
+  const pricing = { usdCny: DEFAULT_USD_CNY };
+
+  it('matches estimateCostCny / usdCny across single-model and multi-model usage', () => {
+    const sample = usage({
+      inputTokens: 100_000,
+      outputTokens: 50_000,
+      cacheReadTokens: 200_000,
+      cacheCreateTokens: 10_000,
+    });
+    const usd = estimateCostUsd(sample, pricing);
+    const cny = estimateCostCny(sample, pricing);
+    expect(usd).toBeCloseTo(1.1475, 6);
+    expect(cny).toBeCloseTo(usd! * DEFAULT_USD_CNY, 6);
+
+    const multi = usage({
+      models: [
+        { model: 'claude-sonnet-4-5', inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 0, cacheCreateTokens: 0 },
+        { model: 'claude-haiku-4-5', inputTokens: 500_000, outputTokens: 20_000, cacheReadTokens: 0, cacheCreateTokens: 0 },
+      ],
+    });
+    const multiUsd = estimateCostUsd(multi, pricing);
+    expect(multiUsd).toBeCloseTo((0.3 + 0.15) + (0.5 + 0.1), 6);
+    expect(estimateCostCny(multi, pricing)).toBeCloseTo(multiUsd! * DEFAULT_USD_CNY, 6);
+  });
+
+  it('resolveCardPricingConfig falls back to built-in prices while resolvePricingConfig stays gated', () => {
+    expect(resolvePricingConfig(undefined)).toBeUndefined();
+    const cardDefault = resolveCardPricingConfig(undefined);
+    expect(cardDefault).toEqual({ usdCny: DEFAULT_USD_CNY });
+    expect(estimateCostUsd(usage({ inputTokens: 1_000_000 }), cardDefault)).toBeCloseTo(3, 6);
+
+    const cardWithOverride = resolveCardPricingConfig({
+      usdCny: 7.5,
+      models: { 'claude-sonnet-4': { input: 6, output: 20 } },
+    });
+    expect(cardWithOverride.usdCny).toBe(7.5);
+    expect(estimateCostUsd(usage({ inputTokens: 1_000_000 }), cardWithOverride)).toBeCloseTo(6, 6);
+  });
+
+  it('resolveCardCost prefers statuslineCostUsd over snapshot estimate and converts CNY using effective usdCny', () => {
+    expect(resolveCardCost({
+      costDisplay: 'off',
+      snapshot: { costUsd: 1.5, costCny: 10.8 },
+      statuslineCostUsd: 2.0,
+    })).toBeUndefined();
+
+    expect(resolveCardCost({
+      costDisplay: 'usd',
+      snapshot: { costUsd: 1.5, costCny: 10.8 },
+      statuslineCostUsd: 2.25,
+    })).toEqual({ amount: 2.25, currency: 'usd' });
+
+    expect(resolveCardCost({
+      costDisplay: 'cny',
+      pricing: { usdCny: 7.5 },
+      snapshot: { costUsd: 1.5, costCny: 11.25 },
+      statuslineCostUsd: 2.0,
+    })).toEqual({ amount: 15, currency: 'cny' });
+
+    // statuslineCostUsd = 0 (e.g. resumed session before first turn) falls back to transcript estimate
+    expect(resolveCardCost({
+      costDisplay: 'usd',
+      snapshot: { costUsd: 0.42 },
+      statuslineCostUsd: 0,
+    })).toEqual({ amount: 0.42, currency: 'usd' });
+
+    // Non-positive or missing cost omits
+    expect(resolveCardCost({
+      costDisplay: 'usd',
+      snapshot: { costUsd: 0, costCny: 0 },
+    })).toBeUndefined();
+  });
+});
+
+describe('built-in price table generation boundary & remote cache consistency', () => {
+  it('prices Opus 4.5–4.8 at the new $5/$25 tier instead of inheriting old Opus 4 $15/$75', () => {
+    const cardPricing = resolveCardPricingConfig(undefined);
+    for (const model of ['claude-opus-4-5', 'claude-opus-4-6', 'claude-opus-4-7', 'claude-opus-4-8']) {
+      const price = resolveModelPrice(model);
+      expect(price?.input).toBe(5);
+      expect(price?.output).toBe(25);
+      // 1M input + 1M output = $5 + $25 = $30 (old tier would be $90).
+      expect(estimateCostUsd(
+        { inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 0, cacheCreateTokens: 0, model },
+        cardPricing,
+      )).toBeCloseTo(30, 6);
+    }
+    // Older generations keep their published prices.
+    expect(estimateCostUsd(
+      { inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 0, cacheCreateTokens: 0, model: 'claude-opus-4-1' },
+      cardPricing,
+    )).toBeCloseTo(90, 6);
+    // Date-suffixed / provider-prefixed ids normalize to the new row.
+    expect(resolveModelPrice('model_hub/claude-opus-4-8-20261201')?.input).toBe(5);
+  });
+
+  it('does not manufacture a cost when remote cache subsets exceed total input', () => {
+    const cardPricing = resolveCardPricingConfig(undefined);
+    // cacheRead + cacheCreate (200) > in (100): impossible disjoint buckets.
+    expect(estimateRemoteTokensCostUsd(
+      { in: 100, out: 0, cacheReadTokens: 100, cacheCreateTokens: 100 },
+      'gpt-5',
+      cardPricing,
+    )).toBeNull();
+    // Consistent subsets still price the uncached remainder + cache buckets.
+    // in=1_000_000, cr=200_000, cc=0 → uncached 800K @1.25 + cr 200K @0.125 = 1.025
+    expect(estimateRemoteTokensCostUsd(
+      { in: 1_000_000, out: 0, cacheReadTokens: 200_000, cacheCreateTokens: 0 },
+      'gpt-5',
+      cardPricing,
+    )).toBeCloseTo(1.025, 6);
   });
 });

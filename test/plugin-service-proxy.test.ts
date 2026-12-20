@@ -228,6 +228,71 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
     expect(recorded).toHaveLength(0);
   });
 
+  it('enforces opt-in legacy host-admin policy without changing legacy plugin access', async () => {
+    const secure = makePlugin('secure');
+    secure.manifest.service = { mode: 'manual', hostAdminOnly: true, maxBodyBytes: 64 * 1024 };
+    const fixture = await startFixture({ plugins: { demo: makePlugin('demo'), secure } });
+    const coManager: DashboardRequestIdentity = {
+      kind: 'platform-dashboard',
+      authSessionId: 'platform:manager',
+      canManageHost: true,
+      legacyAuthed: false,
+      allowOwnerActor: false,
+      workbenchOnly: false,
+      previewCapability: 'operate',
+    };
+    fixture.setIdentity(coManager);
+
+    const legacyAllowed = await sendHttp(fixture.frontPort, {
+      method: 'GET', path: '/api/plugins/demo/service/status', headers: { 'sec-fetch-site': 'same-origin' },
+    });
+    expect(legacyAllowed.status).toBe(200);
+    const denied = await sendHttp(fixture.frontPort, {
+      method: 'GET', path: '/api/plugins/secure/service/status', headers: { 'sec-fetch-site': 'same-origin' },
+    });
+    expect(denied.status).toBe(403);
+    expect(JSON.parse(denied.body.toString('utf8'))).toEqual({ ok: false, error: 'plugin_host_admin_required' });
+    expect(denied.headers[PLUGIN_SERVICE_PROXY_HEADER]).toBeUndefined();
+
+    fixture.setIdentity(ADMIN_IDENTITY);
+    const allowed = await sendHttp(fixture.frontPort, {
+      method: 'GET', path: '/api/plugins/secure/service/status', headers: { 'sec-fetch-site': 'same-origin' },
+    });
+    expect(allowed.status).toBe(200);
+    expect(fixture.recorded.map(row => row.url)).toEqual(['/status', '/status']);
+    expect(fixture.recorded[1]?.headers.authorization).toBe(`Bearer ${fixture.loopbackToken}`);
+    expect(fixture.recorded[1]?.headers.cookie).toBeUndefined();
+  });
+
+  it('applies a declared 64 KiB limit to both framed and streaming uploads', async () => {
+    const secure = makePlugin('secure');
+    secure.manifest.service = { mode: 'manual', hostAdminOnly: true, maxBodyBytes: 64 * 1024 };
+    const { frontPort, csrfToken, recorded } = await startFixture({ plugins: { secure } });
+    const send = (body: Buffer, chunked = false) => sendHttp(frontPort, {
+      method: 'POST',
+      path: '/api/plugins/secure/service/config',
+      headers: {
+        origin: `http://127.0.0.1:${frontPort}`,
+        'sec-fetch-site': 'same-origin',
+        [CONTROL_CSRF_HEADER]: csrfToken,
+        ...(chunked ? { 'transfer-encoding': 'chunked' } : { 'content-length': String(body.byteLength) }),
+      },
+      body,
+    });
+
+    const exact = await send(Buffer.alloc(64 * 1024, 'a'));
+    expect(exact.status).toBe(200);
+    expect(recorded[0]?.body.byteLength).toBe(64 * 1024);
+    for (const chunked of [false, true]) {
+      const tooLarge = await send(Buffer.alloc(64 * 1024 + 1, 'b'), chunked);
+      expect(tooLarge.status).toBe(413);
+      expect(JSON.parse(tooLarge.body.toString('utf8'))).toMatchObject(chunked
+        ? { ok: false, error: 'body_too_large' }
+        : { ok: false, error: 'body_too_large', maxBodyBytes: 64 * 1024 });
+    }
+    expect(recorded).toHaveLength(1);
+  });
+
   it('blocks calls to internal host callback endpoints with 403', async () => {
     const { frontPort, csrfToken, recorded } = await startFixture();
 
@@ -255,6 +320,35 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
       expect(res.status).toBe(403);
       expect(res.headers[PLUGIN_SERVICE_PROXY_HEADER]).toBeUndefined();
       expect(JSON.parse(res.body.toString('utf8'))).toEqual({ ok: false, error: 'plugin_internal_endpoint_forbidden' });
+    }
+    expect(recorded).toHaveLength(0);
+  });
+
+  it('rejects dot-segment and encoded query/fragment bypass shapes at parse time without forwarding', async () => {
+    const { frontPort, csrfToken, recorded } = await startFixture();
+
+    // These are the parser-differential shapes the canonicalizer fails closed on.
+    // The shared strict parser now rejects the encoded delimiters/dot segments too,
+    // so they are refused before auth and never reach the plugin loopback service.
+    for (const blockedPath of [
+      '/api/plugins/demo/service/./cb/cards',
+      '/api/plugins/demo/service/%2e/cb/cards',
+      '/api/plugins/demo/service/cb/cards%3Fx=1',
+      '/api/plugins/demo/service/cb/cards%23frag',
+    ]) {
+      const res = await sendHttp(frontPort, {
+        method: 'POST',
+        path: blockedPath,
+        headers: {
+          origin: `http://127.0.0.1:${frontPort}`,
+          'sec-fetch-site': 'same-origin',
+          [CONTROL_CSRF_HEADER]: csrfToken,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      });
+      expect(res.status, blockedPath).toBe(400);
+      expect(JSON.parse(res.body.toString('utf8')), blockedPath).toEqual({ ok: false, error: 'invalid_service_path' });
     }
     expect(recorded).toHaveLength(0);
   });

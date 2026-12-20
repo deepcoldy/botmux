@@ -318,13 +318,16 @@ describe('已结束的卡', () => {
     expect(lines[1]).toBe('✓ 徒步\n✓ 美食');
   });
 
-  it('提交人显示成飞书里的名字（只展示、不 @ 人），不是一串 open_id；非飞书用户 id 照原文', () => {
+  it('提交人显示成名字（只展示、不 @ 人）；本地查不到名字时保留 <person> 让飞书解析；非飞书用户 id 照原文', () => {
     const answered = (by: string): AskResult => ({ kind: 'answered', answers: [['one'], []], by, comment: null, timedOut: false });
-    const footer = (by: string) => JSON.parse(buildAskCard(ask(), answered(by))).body.elements.at(-1).content as string;
+    const footer = (by: string, over: Partial<PendingAsk> = {}) =>
+      JSON.parse(buildAskCard({ ...ask(), ...over }, answered(by))).body.elements.at(-1).content as string;
     const human = footer('ou_75dd0123456789abcdef');
     expect(human).toContain("<person id='ou_75dd0123456789abcdef' show_name=true show_avatar=false style='normal'></person>");
     expect(human).not.toContain('<at');
-    expect(human.replace(/<person[^>]*><\/person>/, '')).not.toContain('ou_75dd');
+    const labelled = footer('ou_75dd0123456789abcdef', { answererOpenId: 'ou_75dd0123456789abcdef', answererLabel: '张三' });
+    expect(labelled).toContain(t('card.ask.footer.submitted_by', { by: '张三' }));
+    expect(labelled).not.toContain('<person');
     expect(footer('desktop')).toContain('desktop');
     expect(footer('desktop')).not.toContain('<person');
     // Anything that is not a plain open_id never becomes markup.

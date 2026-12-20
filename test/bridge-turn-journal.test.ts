@@ -126,6 +126,25 @@ describe('bridge turn journal file ops', () => {
     expect(readBridgeTurnJournal(path)).toEqual([]);
   });
 
+  it('round-trips Doubao export metadata and drops only malformed optional state', () => {
+    const doubaoExport = { trajectoryOffset: 123, calls: [
+      { id: 'call-1', description: '描述一' },
+      { id: 'call-2' },
+      { id: 'call-3', description: '描述一' },
+    ] };
+    appendBridgeTurnJournalEntry(path, entry({ doubaoExport }));
+    expect(readBridgeTurnJournal(path)[0]?.doubaoExport).toEqual(doubaoExport);
+
+    const malformed = entry();
+    writeFileSync(path, JSON.stringify({ version: 1, pending: [{
+      ...malformed, doubaoExport: { trajectoryOffset: 123, calls: [{ id: '' }] },
+    }] }));
+    const recovered = readBridgeTurnJournal(path);
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.turnId).toBe('turn-1');
+    expect(recovered[0]?.doubaoExport).toBeUndefined();
+  });
+
   it('re-marking the same turnId+attempt replaces the old entry', () => {
     appendBridgeTurnJournalEntry(path, entry({ turnId: 't1', offsetAtMark: 10 }));
     appendBridgeTurnJournalEntry(path, entry({ turnId: 't1', offsetAtMark: 99 }));

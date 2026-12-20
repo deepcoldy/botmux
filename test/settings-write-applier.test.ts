@@ -52,9 +52,9 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     openTerminalInFeishu: false,
     enableLocalCliOpen: false,
     localCliOpenMode: 'attach',
+    sessionTitleMode: 'task',
     chatBotDiscovery: true,
     cardBrandLabel: true,
-    herdrTraexPlugin: { enabled: false, source: '', ref: '', recommendedSource: '', recommendedRef: '' },
     codexRpcInput: false,
     autoUpgradeCodexSessions: true,
     reapOrphanTmuxServers: false,
@@ -77,6 +77,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     executionConcurrency: null,
     promptCache: null,
     providerRecovery: null,
+    compiledWiki: null,
     multiTopic: { enabled: true },
     taskRouting: { enabled: false },
     maintenance: {},
@@ -96,6 +97,9 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     }),
     writeHostOverloadAlertConfig: vi.fn((config) => {
       storedGlobal.hostOverloadAlert = config;
+    }),
+    writePersonalSubstituteConfig: vi.fn((config) => {
+      storedGlobal.personalSubstitute = config;
     }),
     writeScheduleBotGrantConfig: vi.fn(),
     patchGlobalTaskRoutingConfig: vi.fn((raw: unknown) => {
@@ -139,6 +143,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     isLocale: ((v: unknown): v is 'zh' | 'en' => v === 'zh' || v === 'en'),
     validateCodexNotifierTargetBotAppId: vi.fn(async () => ({ ok: true as const })),
     validateHostOverloadAlertTargetBotAppId: vi.fn(async () => ({ ok: true as const })),
+    validatePersonalSubstituteTarget: vi.fn(async () => ({ ok: true as const })),
     installCodexNotifierHook: vi.fn(),
     isCodexNotifierPlatformSupported: vi.fn(() => true),
     ...overrides,
@@ -289,6 +294,19 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ enableLocalCliOpen: true });
   });
 
+  it('updates only the dashboard title mode and rejects unknown modes before writing', async () => {
+    const deps = makeDeps();
+    for (const sessionTitleMode of ['original', 'summary', 'task']) {
+      expect((await applySettingsWrite({ sessionTitleMode }, deps)).ok).toBe(true);
+      expect(deps.mergeDashboardConfig).toHaveBeenLastCalledWith({ sessionTitleMode });
+    }
+    expect(await applySettingsWrite({ sessionTitleMode: 'generate', publicReadOnly: true }, deps))
+      .toEqual({ ok: false, error: 'invalid_sessionTitleMode' });
+    expect(await applySettingsWrite({ sessionTitleMode: 'summary', repoPickerMode: 'invalid' }, deps))
+      .toEqual({ ok: false, error: 'invalid_repoPickerMode' });
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledTimes(3);
+  });
+
   it('writes localCliOpenMode enum', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ localCliOpenMode: 'resume' }, deps);
@@ -429,15 +447,17 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
   });
 
-  it('writes herdrTraexPlugin opt-in and trims source/ref through the dashboard segment', async () => {
+  it('ignores the retired herdrTraexPlugin payload key while applying sibling fields', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({
-      herdrTraexPlugin: { enabled: true, source: ' owner/repo/subdir ', ref: ' reviewed-sha ' },
+      chatBotDiscovery: false,
+      herdrTraexPlugin: { enabled: true, source: ' owner/repo ', ref: 'sha' },
     }, deps);
     expect(r.ok).toBe(true);
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({
-      herdrTraexPlugin: { enabled: true, source: 'owner/repo/subdir', ref: 'reviewed-sha' },
+      chatBotDiscovery: false,
     });
+    expect(JSON.stringify(deps.mergeDashboardConfig.mock.calls[0]?.[0])).not.toContain('herdrTraexPlugin');
   });
 
   it('writes both dashboard fields in a single patch', async () => {
@@ -889,37 +909,16 @@ describe('applySettingsWrite — validation errors', () => {
     expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
   });
 
-  it('rejects invalid herdrTraexPlugin payloads', async () => {
+  it('treats the retired herdrTraexPlugin key as an unknown patch field', async () => {
     const deps = makeDeps();
-    const r1 = await applySettingsWrite({ herdrTraexPlugin: 'on' }, deps);
-    expect(r1.ok).toBe(false);
-    if (r1.ok) throw new Error('expected failure');
-    expect(r1.error).toBe('invalid_herdrTraexPlugin');
-
-    const r2 = await applySettingsWrite({ herdrTraexPlugin: { enabled: 'yes' } }, deps);
-    expect(r2.ok).toBe(false);
-    if (r2.ok) throw new Error('expected failure');
-    expect(r2.error).toBe('invalid_herdrTraexPlugin_enabled');
-
-    const r3 = await applySettingsWrite({ herdrTraexPlugin: { source: 42 } }, deps);
-    expect(r3.ok).toBe(false);
-    if (r3.ok) throw new Error('expected failure');
-    expect(r3.error).toBe('invalid_herdrTraexPlugin_source');
-
-    const r4 = await applySettingsWrite({ herdrTraexPlugin: { ref: 42 } }, deps);
-    expect(r4.ok).toBe(false);
-    if (r4.ok) throw new Error('expected failure');
-    expect(r4.error).toBe('invalid_herdrTraexPlugin_ref');
-
-    const r5 = await applySettingsWrite({ herdrTraexPlugin: { source: '--ref evil' } }, deps);
-    expect(r5.ok).toBe(false);
-    if (r5.ok) throw new Error('expected failure');
-    expect(r5.error).toBe('invalid_herdrTraexPlugin_source');
-
-    const r6 = await applySettingsWrite({ herdrTraexPlugin: { ref: '--yes' } }, deps);
-    expect(r6.ok).toBe(false);
-    if (r6.ok) throw new Error('expected failure');
-    expect(r6.error).toBe('invalid_herdrTraexPlugin_ref');
+    // The field was removed entirely: even a malformed legacy payload no
+    // longer validates as herdrTraexPlugin; with no recognized field the
+    // write is an empty patch and nothing is persisted.
+    const r = await applySettingsWrite({ herdrTraexPlugin: 'on' }, deps);
+    expect(r.ok).toBe(false);
+    if (r.ok) throw new Error('expected failure');
+    expect(r.error).toBe('empty_patch');
+    expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
   });
 
   it('rejects non-boolean openTerminalInFeishu → invalid_openTerminalInFeishu', async () => {
@@ -1622,6 +1621,77 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
     }, deps);
     expect(r.ok).toBe(true);
     expect(deps.writeHostOverloadAlertConfig).toHaveBeenCalledWith({ enabled: false });
+  });
+});
+
+describe('applySettingsWrite — personalSubstitute', () => {
+  it('validates and persists the full machine-wide policy', async () => {
+    const deps = makeDeps();
+    const personalSubstitute = {
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      enableGroup: true,
+      enableDm: false,
+      requireMention: true,
+      triggerPrefixes: ['/ai', '!ai'],
+      groupRequirePrefix: true,
+      ownerPresencePauseMinutes: 30,
+      customPrompt: 'Answer briefly',
+      readOnlyTools: true,
+    };
+    const result = await applySettingsWrite({ personalSubstitute }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.validatePersonalSubstituteTarget).toHaveBeenCalledWith('cli_target', personalSubstitute);
+    expect(deps.writePersonalSubstituteConfig).toHaveBeenCalledWith(personalSubstitute);
+  });
+
+  it('rejects prefix/command conflicts and invalid prompt controls without writing', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({
+      personalSubstitute: { enabled: true, targetBotAppId: 'cli_target', triggerPrefixes: ['/stop'] },
+    }, deps)).toEqual({ ok: false, error: 'personalSubstitute_trigger_conflict' });
+    expect(await applySettingsWrite({
+      personalSubstitute: { enabled: false, customPrompt: 'bad\u0000prompt' },
+    }, deps)).toEqual({ ok: false, error: 'invalid_personalSubstitute_customPrompt' });
+    expect(deps.writePersonalSubstituteConfig).not.toHaveBeenCalled();
+  });
+
+  it('merges a partial duty edit with the persisted target and rules', async () => {
+    const existing = {
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      triggerPrefixes: ['/ai'],
+      customPrompt: 'Existing',
+    };
+    const deps = makeDeps({ readGlobalConfig: vi.fn(() => ({ personalSubstitute: existing })) });
+    const result = await applySettingsWrite({
+      personalSubstitute: { dutyMode: { enabled: true, until: 123, allowMentionWithoutPrefix: true } },
+    }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.writePersonalSubstituteConfig).toHaveBeenCalledWith({
+      ...existing,
+      dutyMode: { enabled: true, until: 123, allowMentionWithoutPrefix: true },
+    });
+  });
+
+  it('surfaces target validation errors and supports a disabled target clear', async () => {
+    const validatePersonalSubstituteTarget = vi.fn(async () => ({ ok: false as const, error: 'personalSubstitute_target_unknown' }));
+    const deps = makeDeps({ validatePersonalSubstituteTarget });
+    expect(await applySettingsWrite({
+      personalSubstitute: { enabled: true, targetBotAppId: 'cli_missing' },
+    }, deps)).toEqual({ ok: false, error: 'personalSubstitute_target_unknown' });
+    expect(deps.writePersonalSubstituteConfig).not.toHaveBeenCalled();
+
+    const clearDeps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({ personalSubstitute: { enabled: false, targetBotAppId: 'cli_target' } })),
+      validatePersonalSubstituteTarget: vi.fn(async () => ({ ok: true as const })),
+    });
+    expect((await applySettingsWrite({
+      personalSubstitute: { enabled: false, targetBotAppId: null, pauseCommand: '', customPrompt: '' },
+    }, clearDeps)).ok).toBe(true);
+    expect(clearDeps.writePersonalSubstituteConfig).toHaveBeenCalledWith({ enabled: false });
   });
 });
 

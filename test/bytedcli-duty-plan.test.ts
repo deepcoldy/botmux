@@ -89,7 +89,8 @@ it.each([false, true])('Duty query uses detail API without native installation a
   const plan = native ? data.plan : data.results[0];
   expect(plan).toMatchObject({ name: 'demo-duty', period: 7, start_time_str: '2026-11-02 00:00:00', timezone: 'Asia/Shanghai', candidate_groups: [{ candidates: [{ primary: 'user.a', backups: ['user.b'] }] }] });
   expect(s.output).not.toMatch(/secret|token|metadata/);
-  expect(s.audits).toHaveLength(1);
+  expect(s.audits.filter(row => row.phase === 'result')).toHaveLength(1);
+  expect(s.audits.at(-1)).toMatchObject({ phase: 'result', executionIdentity: 'machine', dispatched: true, success: true });
 });
 it('uses the selected personal account rather than the machine or session sender as action user', async () => {
   const s = await execute(true, detail(), 'actor');
@@ -107,6 +108,16 @@ it.each([{ code: 403, message: 'plan-secret' }, { ...detail(), code: '403' }, { 
   expect(s.result).toMatchObject({ outcome: 'failed', exitCode: 1 });
   expect(JSON.parse(s.output)).toMatchObject({ status: 'error', error: { code: 'DUTY_API_ERROR' } });
   expect(s.output).not.toMatch(/plan-secret|user.a/);
+});
+it.each([{ ...detail(), code: '0200' }, { ...detail(), error_code: '0' }, { ...detail(), code: '00' }, { ...detail(), code: '.000' }, { ...detail(), error_code: '.000' }])('normalizes leading-zero/leading-dot success codes without DUTY_API_ERROR %#', async payload => {
+  const s = await execute(false, payload);
+  expect(s.result).toMatchObject({ outcome: 'completed' });
+  expect(JSON.parse(s.output)).toMatchObject({ status: 'success' });
+});
+it.each([{ ...detail(), code: 'INTERNAL_ERROR' }, { ...detail(), code: null }, { ...detail(), error_code: '2e3' }])('fails closed on unrecognized present duty code %#', async payload => {
+  const s = await execute(false, payload);
+  expect(s.result).toMatchObject({ outcome: 'failed', exitCode: 1 });
+  expect(JSON.parse(s.output)).toMatchObject({ status: 'error', error: { code: 'DUTY_API_ERROR' } });
 });
 it('does not claim a successful lookup on HTTP 403', async () => {
   const s = await execute(false, { token: 'plan-secret' }, 'machine', 403);

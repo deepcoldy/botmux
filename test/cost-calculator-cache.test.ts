@@ -422,6 +422,7 @@ describe('readSessionTokenUsageFile caching', () => {
         cacheCreateTokens: 0,
         model: '',
         turns: 0,
+        modelAttributionIncomplete: true,
       },
       turnTokens: null,
     });
@@ -1309,6 +1310,7 @@ describe('readSessionTokenUsageFile caching', () => {
         cacheCreateTokens: 0,
         model: '',
         turns: 0,
+        modelAttributionIncomplete: true,
       },
       turnTokens: null,
     });

@@ -29,7 +29,7 @@
  *      its daemon re-checks before every mutation on the relay path. The CLI
  *      schedules.json projection is only a preflight, never the final boundary.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { parseScheduledTurnId } from './scheduled-turn-id.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -38,6 +38,7 @@ import { scheduledTaskExecutionChatMatches, type ScheduleExecutionSession } from
 import { isAutoCompletedSchedule } from '../services/schedule-until-done.js';
 import type { ScheduledTask, TrustedCaller } from '../types.js';
 import { parseScheduleRunAsClaim, scheduledTaskRunAs } from './schedule-run-as.js';
+import { originalTalkerGroupTurn } from './schedule-talker.js';
 import { backgroundAuthorityKey } from './background-execution-policy.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 
@@ -54,6 +55,16 @@ export function isManualScheduledTurn(task: ScheduledTask, turnId: string): bool
     && task.manualRunAuthorization.turnIds.includes(turnId);
 }
 
+export function scheduledAuthorityAdmissionKey(record: ScheduleAuthorityRecord): string {
+  return createHash('sha256').update(JSON.stringify({
+    definition: backgroundAuthorityKey(record.task),
+    kind: record.kind, controlOpenId: record.controlOpenId, controlUnionId: record.controlUnionId,
+    credentialOpenId: record.credentialOpenId, runScopes: record.runScopes,
+    personalRunAuthorizationRevision: record.personalRunAuthorizationRevision,
+    grantId: record.grantId, selfManage: record.selfManage,
+  })).digest('hex');
+}
+
 /** A lookup or credential publication may await while the user edits/revokes
  * authority. Runtime accounting and topic materialization do not change this
  * definition fence. Call again after each asynchronous admission boundary. */
@@ -67,16 +78,11 @@ export function assertScheduledAuthorityCurrent(
     || (current.state === 'paused' && (context.turnId
       ? isManualScheduledTurn(current.task, context.turnId)
       : isManualScheduleRun(current.task, context.runId))));
-  const controlKey = (record: ScheduleAuthorityRecord) => JSON.stringify({
-    kind: record.kind, controlOpenId: record.controlOpenId, controlUnionId: record.controlUnionId,
-    credentialOpenId: record.credentialOpenId, runScopes: record.runScopes,
-    personalRunAuthorizationRevision: record.personalRunAuthorizationRevision,
-    grantId: record.grantId, selfManage: record.selfManage,
-  });
   if (!permitted || !current
     || (context.runId && current.task.lastRunId !== context.runId)
-    || backgroundAuthorityKey(current.task) !== backgroundAuthorityKey(original.task)
-    || controlKey(current) !== controlKey(original)) {
+    || originalTalkerGroupTurn(current, original.task.larkAppId, original.task.chatId)
+      !== originalTalkerGroupTurn(original, original.task.larkAppId, original.task.chatId)
+    || scheduledAuthorityAdmissionKey(current) !== scheduledAuthorityAdmissionKey(original)) {
     throw new Error('schedule authority changed during turn admission');
   }
 }

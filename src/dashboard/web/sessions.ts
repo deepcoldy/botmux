@@ -3,6 +3,8 @@ import { isWecomSource, providerBotKey, sessionSupports } from './providers/regi
 import {
   botDisplayName,
   chatDisplayTitle,
+  sessionDisplayTitle,
+  stripMentionPrefix,
   t,
   ui,
 } from './ui.js';
@@ -15,14 +17,13 @@ import { sessionMutationBlockedText } from './session-mutation-blocked.js';
 import { loadJson, type LoadFailure } from './load-failure.js';
 import { deriveDisplayTaskStatus } from '../../core/session-task-status.js';
 import { matchesStatusFilter, SESSION_STATUS_FILTERS } from './session-task-view.js';
-import { hasManualSessionTitle, isBootstrapDisplayTitle } from '../../core/session-title-content.js';
+import { hasManualSessionTitle } from '../../core/session-title-content.js';
 
-export function sessionDisplayTitle(row: Record<string, any>): string {
-  const title = String(row.title ?? '').trim();
-  if (!hasManualSessionTitle(row as { titleSource?: string; nativeSessionTitleUserDefined?: boolean }) && isBootstrapDisplayTitle(title)) {
-    return chatDisplayTitle(row) || title;
-  }
-  return title;
+export { sessionDisplayTitle };
+
+/** Editing always starts from the persisted name, including a deliberate @ prefix. */
+export function sessionEditableTitle(row: Record<string, any>): string {
+  return hasManualSessionTitle(row) ? String(row.title ?? '') : stripMentionPrefix(row.title);
 }
 
 export function sessionLastActivityAt(row: Record<string, any>): number | undefined {
@@ -413,7 +414,7 @@ export function clearSessionFilters(filters: SessionRowFilters): SessionRowFilte
 }
 
 export function sessionSearchText(s: any): string {
-  return `${JSON.stringify(s)} ${sessionLocationText(s)} ${sessionLocationTitle(s)}`.toLowerCase();
+  return `${sessionDisplayTitle(s)} ${JSON.stringify(s)} ${sessionLocationText(s)} ${sessionLocationTitle(s)}`.toLowerCase();
 }
 
 export const terminalHref = sessionTerminalHref;

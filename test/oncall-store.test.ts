@@ -58,6 +58,132 @@ describe('default-oncall store persistence', () => {
     return JSON.parse(readFileSync(configPath, 'utf-8'))[0];
   }
 
+  const saveFilter = (pattern?: string, enabled?: boolean, dir = '/trace') =>
+    store.setOncallTraceSettings('app_default', dir, 0, () => true, undefined, undefined, undefined, pattern, enabled);
+
+  it('persists trace-only settings without a binding, a working directory or access to Oncall prompts', async () => {
+    writeConfig();
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+    const saved = await saveFilter('  ^infra-告警  ', true);
+    expect(saved).toEqual({
+      enabled: false, workingDir: '', since: Date.now(), traceDir: '/trace',
+      traceGroupNameRegex: '^infra-告警', traceGroupNameRegexEnabled: true,
+    });
+    expect(live.defaultOncall).toEqual(saved);
+    expect(registry.loadBotConfigs()[0].defaultOncall).toEqual(saved);
+    expect(await store.ensureDefaultOncallBound('app_default', 'oc_new', 'group')).toBeUndefined();
+    expect(registry.findOncallChat('app_default', 'oc_new')).toBeUndefined();
+    expect(readConfig()).not.toHaveProperty('oncallChats');
+    const { prompts, revision } = store.getOncallTracePrompts('app_default');
+    await expect(store.setOncallTracePrompts('app_default', prompts, revision, () => true)).rejects.toThrow('oncall_required');
+    vi.advanceTimersByTime(1000);
+    await saveFilter(undefined, undefined, '');
+    expect(readConfig().defaultOncall).not.toHaveProperty('traceDir');
+    expect(await saveFilter()).toEqual(saved);
+    await saveFilter(undefined, false);
+    for (const mode of ['default', 'oncall', 'off'] as const) {
+      await store.setWorkingDirMode('app_default', mode, '/repo');
+      expect(live.defaultOncall).toMatchObject({ enabled: mode === 'oncall',
+        traceGroupNameRegex: '^infra-告警', traceGroupNameRegexEnabled: false });
+    }
+    await store.updateBotDefaultOncall('app_default', { enabled: false, workingDir: '' });
+    expect(registry.loadBotConfigs()[0].defaultOncall).toMatchObject({
+      traceGroupNameRegex: '^infra-告警', traceGroupNameRegexEnabled: false,
+    });
+    await saveFilter('   ', false);
+    expect(readConfig().defaultOncall).not.toHaveProperty('traceGroupNameRegex');
+  });
+
+  it('rejects invalid, missing and unsafe filters atomically and never restores one from disk', async () => {
+    const prior = { enabled: false, workingDir: '/saved', since: 12 };
+    writeConfig({ defaultOncall: prior });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    for (const pattern of [undefined, '   ', '(', '(a+)+$', 'x'.repeat(257)]) {
+      await expect(saveFilter(pattern, true)).rejects.toThrow('invalid_trace_group_regex');
+    }
+    await expect(saveFilter('([a-z]+)+', false)).rejects.toThrow('invalid_trace_group_regex');
+    expect(readConfig().defaultOncall).toEqual(prior);
+    expect(registry.getBot('app_default').config.defaultOncall).toEqual(prior);
+    writeConfig({ defaultOncall: { ...prior, traceDir: '/trace', traceGroupNameRegex: '(a+)+$', traceGroupNameRegexEnabled: true } });
+    expect(registry.loadBotConfigs()[0].defaultOncall?.traceGroupNameRegex).toBeUndefined();
+  });
+
+  it('persists, validates and preserves traceScope and traceIncludePrivate across writes and reloads', async () => {
+    writeConfig();
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, undefined, undefined, 'bogus' as any))
+      .rejects.toThrow('invalid_trace_scope');
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, undefined, undefined, 'all_chats', 'yes' as any))
+      .rejects.toThrow('invalid_trace_include_private');
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, undefined, undefined, 'group_regex'))
+      .rejects.toThrow('invalid_trace_group_regex');
+    expect(await store.updateBotDefaultOncall('app_default', { enabled: false, workingDir: '', traceScope: 'bad' as any }))
+      .toEqual({ ok: false, reason: 'invalid_trace_scope' });
+    expect(await store.setWorkingDirMode('app_default', 'default', '/repo', false, undefined, undefined, undefined, undefined, 'bad' as any))
+      .toEqual({ ok: false, reason: 'invalid_trace_scope' });
+
+    const saved = await store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, undefined, undefined, 'all_chats', true);
+    expect(saved).toMatchObject({ enabled: false, traceDir: '/trace', traceScope: 'all_chats', traceIncludePrivate: true });
+    expect(registry.loadBotConfigs()[0].defaultOncall).toMatchObject({ traceScope: 'all_chats', traceIncludePrivate: true });
+
+    for (const mode of ['default', 'oncall', 'off'] as const) {
+      await store.setWorkingDirMode('app_default', mode, '/repo');
+      expect(live.defaultOncall).toMatchObject({ enabled: mode === 'oncall', traceScope: 'all_chats', traceIncludePrivate: true });
+    }
+    await store.updateBotDefaultOncall('app_default', { enabled: false, workingDir: '', traceScope: 'oncall_only', traceIncludePrivate: false });
+    expect(registry.loadBotConfigs()[0].defaultOncall).toMatchObject({ traceScope: 'oncall_only', traceIncludePrivate: false });
+
+    // Legacy regex-only toggle keeps an explicit oncall_only traceScope from shadowing it.
+    await saveFilter('^ops', true);
+    expect(live.defaultOncall).toMatchObject({ traceScope: 'group_regex', traceGroupNameRegex: '^ops', traceGroupNameRegexEnabled: true });
+
+    // Hand-edited invalid traceScope/traceIncludePrivate fail closed without falling back to legacy flags.
+    writeConfig({
+      defaultOncall: {
+        enabled: false, workingDir: '', since: 1, traceDir: '/trace',
+        traceScope: 'everywhere', traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^ops', traceIncludePrivate: true,
+      },
+    });
+    const reparsed = registry.loadBotConfigs()[0].defaultOncall;
+    expect(reparsed).not.toHaveProperty('traceScope');
+    expect(reparsed).not.toHaveProperty('traceGroupNameRegexEnabled');
+    expect(reparsed).not.toHaveProperty('traceIncludePrivate');
+    expect(reparsed?.traceScopeInvalid).toBe(true);
+    // Saving with traceDir without repairing the invalid scope fails loudly.
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true))
+      .rejects.toThrow('invalid_trace_scope');
+    // Repairing with a valid scope clears traceScopeInvalid and derives the legacy boolean.
+    const repaired = await store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, undefined, undefined, 'all_chats', true);
+    expect(repaired).toMatchObject({ traceScope: 'all_chats', traceGroupNameRegexEnabled: false, traceIncludePrivate: true });
+    expect(repaired).not.toHaveProperty('traceScopeInvalid');
+
+    // Conflicting traceScope and traceGroupNameRegexEnabled are rejected.
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, '^ops', false, 'group_regex'))
+      .rejects.toThrow('conflicting_trace_scope');
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, '^ops', true, 'all_chats'))
+      .rejects.toThrow('conflicting_trace_scope');
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, '^ops', true, 'oncall_only'))
+      .rejects.toThrow('conflicting_trace_scope');
+
+    // Legacy client operating on all_chats narrows to group_regex or oncall_only instead of staying all_chats.
+    await saveFilter('^ops', true);
+    expect(live.defaultOncall).toMatchObject({ traceScope: 'group_regex', traceGroupNameRegexEnabled: true });
+    await store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, undefined, undefined, 'all_chats');
+    await saveFilter(undefined, false);
+    expect(live.defaultOncall).toMatchObject({ traceScope: 'oncall_only', traceGroupNameRegexEnabled: false });
+
+    // updateBotDefaultOncall and setWorkingDirMode enforce group_regex regex completeness.
+    writeConfig({ defaultOncall: { enabled: false, workingDir: '', since: 1, traceDir: '/trace', traceScope: 'oncall_only' } });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    expect(await store.updateBotDefaultOncall('app_default', { enabled: false, workingDir: '', traceScope: 'group_regex' }))
+      .toEqual({ ok: false, reason: 'invalid_trace_group_regex' });
+    expect(await store.setWorkingDirMode('app_default', 'default', '/repo', false, undefined, undefined, undefined, undefined, 'group_regex'))
+      .toEqual({ ok: false, reason: 'invalid_trace_group_regex' });
+    expect(readConfig().defaultOncall).toMatchObject({ traceScope: 'oncall_only' });
+  });
+
   it('updates only trace settings without advancing the group cutoff or applying a stale owner edit', async () => {
     const prior = { enabled: true, workingDir: '/repo', since: 123 };
     writeConfig({ defaultOncall: prior });
@@ -72,6 +198,48 @@ describe('default-oncall store persistence', () => {
     expect(readConfig().defaultOncall).toEqual(next);
     await store.setOncallTraceSettings('app_default', '', 0, () => true, false);
     expect(readConfig().defaultOncall).toEqual(prior);
+  });
+
+  it('requires explicit thread followup opt-in and preserves preferences across older writes', async () => {
+    const prior = { enabled: true, workingDir: '/repo', since: 123, traceDir: '/trace' };
+    writeConfig({ defaultOncall: prior });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+    expect(live.defaultOncall?.traceThreadFollowup).toBeUndefined();
+    const save = (settings: unknown) => store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, settings);
+    for (const invalid of [{ enabled: 'true' }, { enabled: true, delayHours: 1.5 },
+      { enabled: true, maxMessages: 0 }, { enabled: true, maxBytes: 2 ** 24 }, { enabled: true, typo: 1 }]) {
+      await expect(save(invalid)).rejects.toThrow('invalid_trace_thread_followup');
+      expect(readConfig().defaultOncall).toEqual(prior);
+    }
+    const followup = { enabled: true, delayHours: 12, maxMessages: 20, maxBytes: 4096 };
+    await save(followup);
+    await save(undefined);
+    await store.setWorkingDirMode('app_default', 'oncall', '/repo', false);
+    expect(registry.loadBotConfigs()[0].defaultOncall?.traceThreadFollowup).toEqual(followup);
+    await save({ enabled: false });
+    expect(live.defaultOncall?.traceThreadFollowup?.enabled).toBe(false);
+    writeConfig({ defaultOncall: { ...prior, traceThreadFollowup: { enabled: true, maxMessages: -1 } } });
+    expect(registry.loadBotConfigs()[0].defaultOncall?.traceThreadFollowup).toBeUndefined();
+  });
+
+  it('keeps flat group opt-in independent of thread preferences across legacy updates', async () => {
+    const prior = { enabled: true, workingDir: '/repo', since: 123, traceDir: '/trace' };
+    writeConfig({ defaultOncall: prior });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+    expect(live.defaultOncall?.traceChatFollowup).toBeUndefined();
+    const save = (chat: unknown) => store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, chat);
+    await expect(save({ enabled: 1 })).rejects.toThrow('invalid_trace_chat_followup');
+    expect(readConfig().defaultOncall).toEqual(prior);
+    await save({ enabled: true });
+    await store.setOncallTraceSettings('app_default', '/trace', 0, () => true, false, { enabled: false });
+    await store.setWorkingDirMode('app_default', 'oncall', '/repo', false);
+    expect(registry.loadBotConfigs()[0].defaultOncall).toMatchObject({
+      traceChatFollowup: { enabled: true, delayHours: 24 }, traceThreadFollowup: { enabled: false },
+    });
+    await save({ enabled: false });
+    expect(live.defaultOncall?.traceChatFollowup?.enabled).toBe(false);
   });
 
   it('round-trips a trimmed trace directory through old clients, mode changes, and a reload', async () => {

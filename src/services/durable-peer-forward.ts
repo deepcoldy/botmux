@@ -317,6 +317,8 @@ export interface PeerTriggerForwardPayload {
   allowOwnerActor: boolean;
   webhookUser?: VerifiedWebhookUser;
   connectorAgent?: ConnectorAgent;
+  /** Signed proof that the webhook edge confined options.workingDir to the connector root. */
+  webhookWorkingDir?: boolean;
   logContext?: TriggerDispatchLogContext;
 }
 
@@ -324,6 +326,7 @@ export function parsePeerTriggerForwardPayload(raw: unknown): PeerTriggerForward
   if (!isRecord(raw)) return undefined;
   if ((raw.version !== 1 && raw.version !== 2) || raw.type !== 'botmux.peer.trigger') return undefined;
   if (typeof raw.allowOwnerActor !== 'boolean') return undefined;
+  if (raw.webhookWorkingDir !== undefined && typeof raw.webhookWorkingDir !== 'boolean') return undefined;
   if (!isRecord(raw.request)) return undefined;
 
   let webhookUser: VerifiedWebhookUser | undefined;
@@ -355,6 +358,7 @@ export function parsePeerTriggerForwardPayload(raw: unknown): PeerTriggerForward
     allowOwnerActor: raw.allowOwnerActor,
     ...(webhookUser ? { webhookUser } : {}),
     ...(raw.connectorAgent !== undefined ? { connectorAgent: raw.connectorAgent as ConnectorAgent } : {}),
+    ...(raw.webhookWorkingDir !== undefined ? { webhookWorkingDir: raw.webhookWorkingDir } : {}),
     ...(logContext ? { logContext } : {}),
   };
 }
@@ -794,6 +798,7 @@ export interface PeerTriggerForwardHandlerDeps {
     logContext?: TriggerDispatchLogContext,
     webhookUser?: VerifiedWebhookUser,
     connectorAgent?: ConnectorAgent,
+    webhookWorkingDir?: boolean,
   ) => Promise<{ status: number; body: TriggerResponse }>;
   queryLocalTriggerResult?: (input: {
     sessionId: string;
@@ -980,8 +985,11 @@ export function createPeerTriggerForwardHandler(deps: PeerTriggerForwardHandlerD
       // Dashboard→daemon hop (trigger-api.ts). Normalize to that same shape
       // before the strict verified-webhook validation so the genuine payload is
       // not rejected for missing runAs; a raw request that already claims an
-      // identity is still refused by the check above.
-      if (!payload.allowOwnerActor && (hasTriggerIdentityClaim(payload.request) || hasTriggerHostOption(payload.request))) {
+      // identity is still refused. A workingDir is exempt from the host-option
+      // refusal only when the HMAC-signed marker proves that the webhook edge
+      // already confined it to the connector root.
+      const hasUnapprovedWorkingDir = hasTriggerHostOption(payload.request) && payload.webhookWorkingDir !== true;
+      if (!payload.allowOwnerActor && (hasTriggerIdentityClaim(payload.request) || hasUnapprovedWorkingDir)) {
         replySigned(403, {
           ok: false,
           errorCode: 'actor_not_allowed',
@@ -1033,6 +1041,7 @@ export function createPeerTriggerForwardHandler(deps: PeerTriggerForwardHandlerD
         payload.logContext,
         payload.webhookUser,
         payload.connectorAgent,
+        payload.webhookWorkingDir,
       );
       replySigned(result.status, result.body, {
         [PEER_FORWARD_EXECUTED_REPLICA_HEADER]: localReplicaId,

@@ -30,7 +30,7 @@ import type {
   CreateAskInput,
   PendingAsk,
 } from './ask-types.js';
-import { AskDispatchError, nativeGatewayExecutionEndedResult } from './ask-types.js';
+import { AskDispatchError, nativeGatewayExecutionEndedResult, pickAskCardShell } from './ask-types.js';
 import type { NativeGatewayAnswerAction } from './native-gateway-contract.js';
 import { supportsAskCustomInput, parseAskCustomFields } from './ask-custom-input.js';
 import { askChoiceProblem, splitAskTexts } from './ask-choice.js';
@@ -337,8 +337,23 @@ function expireAskAtDeadline(ask: InternalPending | undefined): void {
   if (ask && !ask.settled && ask.timeoutMs !== 0
     && (!ask.timeoutStartsAfterDelivery || ask.timeoutStartedAt !== undefined)
     && Date.now() >= ask.deadlineAt) {
-    settle(ask.askId, { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true });
+    settle(ask.askId, timedOutResult(ask));
   }
+}
+
+/** The terminal result for a deadline that passed with no answer. With a caller-preset
+ *  `timeoutDefaultKey` the result still says `timedOut` (nobody chose it) but carries the
+ *  key as `answers` and `defaultApplied: true`, so the caller can proceed on its own preset
+ *  instead of reading the timeout as a refusal. A key the question no longer offers (a
+ *  hand-edited record) falls back to the plain timeout. */
+function timedOutResult(ask: Pick<PendingAsk, 'timeoutDefaultKey' | 'questions'>): AskResult {
+  const key = ask.timeoutDefaultKey;
+  const [only] = ask.questions;
+  if (key !== undefined && ask.questions.length === 1 && !only!.multiSelect
+    && Array.isArray(only?.options) && only!.options.some(option => option.key === key)) {
+    return { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true, defaultApplied: true, answers: [[key]] };
+  }
+  return { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true };
 }
 
 function permissionOriginChanged(ask: InternalPending): boolean {
@@ -539,6 +554,7 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
       answererOpenId: input.answererOpenId,
       ...(input.answererLabel !== undefined ? { answererLabel: input.answererLabel } : {}),
       ...(input.allowTextReply !== undefined ? { allowTextReply: input.allowTextReply } : {}),
+      ...pickAskCardShell(input),
       mentionedOpenId: input.mentionedOpenId,
       deliveryTarget: input.deliveryTarget ? { ...input.deliveryTarget } : undefined,
       literalPrompt: input.literalPrompt,
@@ -624,6 +640,7 @@ function sameIdentity(ask: InternalPending, input: CreateAskInput): boolean {
     ask.answererOpenId === input.answererOpenId &&
     ask.answererLabel === input.answererLabel &&
     (ask.allowTextReply !== false) === (input.allowTextReply !== false) &&
+    JSON.stringify(pickAskCardShell(ask)) === JSON.stringify(pickAskCardShell(input)) &&
     JSON.stringify(ask.deliveryTarget) === JSON.stringify(input.deliveryTarget) &&
     JSON.stringify(ask.nativeGatewayOrigin) === JSON.stringify(input.nativeGatewayOrigin) &&
     isHookPermissionAsk(ask) === isHookPermissionAsk(input) &&
@@ -752,7 +769,7 @@ function armAskTimeout(ask: InternalPending, timeoutMs: number, startedAt: numbe
   ask.timeoutStartedAt = startedAt;
   ask.deadlineAt = startedAt + timeoutMs;
   ask.timeoutHandle = setTimeout(() => {
-    settle(ask.askId, { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true });
+    settle(ask.askId, timedOutResult(ask));
   }, timeoutMs);
   ask.timeoutHandle.unref?.();
 }
@@ -850,7 +867,7 @@ function persistFromInternal(ask: InternalPending, strict = false): void {
   // until claimed; a settled ask without one has nothing left to resume.
   if (ask.settled && !ask.answeredResult) return;
   const persisted: PersistedAsk = {
-    v: askPersistVersionForQuestions(ask.questions),
+    v: askPersistVersionForQuestions(ask.questions, ask),
     askKey: ask.askKey,
     requestId: ask.requestId,
     originKind: ask.originKind,
@@ -867,6 +884,7 @@ function persistFromInternal(ask: InternalPending, strict = false): void {
     answererOpenId: ask.answererOpenId,
     ...(ask.answererLabel !== undefined ? { answererLabel: ask.answererLabel } : {}),
     ...(ask.allowTextReply !== undefined ? { allowTextReply: ask.allowTextReply } : {}),
+    ...pickAskCardShell(ask),
     mentionedOpenId: ask.mentionedOpenId,
     deliveryTarget: ask.deliveryTarget,
     questions: ask.questions,
@@ -1046,6 +1064,18 @@ function submitAskWith(
 /** Atomic form submission shares identity, nonce, deadline and durable settlement. */
 export function submitAskForm(args: { askId: string; nonce: string; by: string; values: unknown }): AskClickOutcome {
   return submitAskFormWith(args, TALK_AUTHORITY);
+}
+
+/** A cancelled form uses the same deadline, nonce, and answerer checks as a submit. */
+export function cancelAskForm(args: { askId: string; nonce: string; by: string }): AskClickOutcome {
+  gcSettled();
+  const ask = pending.get(args.askId);
+  const gate = gateAskDecision(ask, args, TALK_AUTHORITY);
+  if (gate !== 'ready') return gate;
+  if (ask?.layout !== 'dropdown') return 'stale';
+  settle(args.askId, { kind: 'invalidated', reason: 'user_cancelled', failureCode: 'user_cancelled',
+    selected: null, by: null, comment: null, timedOut: false });
+  return 'accepted';
 }
 
 function submitAskFormWith(
@@ -1656,9 +1686,7 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
     const timeoutHandle = hasStashedAnswer || awaitsDelivery || noDeadline
       ? undefined
       : setTimeout(() => {
-          settle(p.askId, {
-            kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true,
-          });
+          settle(p.askId, timedOutResult(p));
         }, remaining);
     timeoutHandle?.unref?.();
 
@@ -1683,6 +1711,7 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
       answererOpenId: p.answererOpenId,
       ...(p.answererLabel !== undefined ? { answererLabel: p.answererLabel } : {}),
       ...(p.allowTextReply !== undefined ? { allowTextReply: p.allowTextReply } : {}),
+      ...pickAskCardShell(p),
       mentionedOpenId: p.mentionedOpenId,
       deliveryTarget: p.deliveryTarget,
       questions: p.questions,
@@ -1860,7 +1889,8 @@ function settle(askId: string, result: AskResult): void {
   // terminal result BEFORE any live promise is resolved or record removed.
   // Its receipt writer will explicitly release this handoff after fsync.
   if (ask.originKind === 'host_explicit') {
-    persistFromInternal({ ...ask, answeredResult: result, settledAt: Date.now() });
+    const humanCancelled = result.kind === 'invalidated' && result.failureCode === 'user_cancelled';
+    persistFromInternal({ ...ask, answeredResult: result, settledAt: Date.now() }, humanCancelled);
     ask.answeredResult = result;
   }
 

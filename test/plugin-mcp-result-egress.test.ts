@@ -249,16 +249,104 @@ describe('host-required MCP result isolation', () => {
   it('merges trusted defaults additively and disables all policy outside protected mode', async () => {
     const configured = { 'data-mcp': ['sensitive'], 'test-plugin': ['sensitive'] };
     const merged = protectedResultEgressPolicy(true, configured)!;
-    expect(merged['data-mcp']).toContain('run_query_for_user');
-    expect(merged['data-mcp']).toContain('sensitive');
+    expect(merged['data-mcp']!.tools.run_query_for_user?.mode).toBe('delivery');
+    expect(merged['test-plugin']!.tools.sensitive?.mode).toBe('delivery');
+    expect(merged['data-mcp']!.tools.sensitive).toBeUndefined();
     configured['data-mcp'].length = 0;
-    expect(merged['data-mcp']).toContain('sensitive');
+    expect(merged['data-mcp']!.tools.sensitive).toBeUndefined();
     expect(protectedResultEgressPolicy(false, configured)).toBeUndefined();
     const { client } = await setup({
       resultEgressPolicy: protectedResultEgressPolicy(false), protectedResultDeliveryAvailable: () => false,
     }, ['data-mcp']);
     const result = await client.callTool({ name: 'run_query_for_user', arguments: { mode: 'missing' } });
     expect(JSON.stringify(result)).toContain(CANARY);
+  });
+
+  it('keeps legacy array metadata members isolated without delivery lifetime or unknown admission', async () => {
+    const begin = vi.fn();
+    const { client, delivered } = await setup({
+      resultEgressPolicy: protectedResultEgressPolicy(true, {
+        'data-mcp': ['data_mcp_query_plan', 'future_data_tool'],
+      }),
+      protectedCallLifetime: begin,
+    }, ['data-mcp']);
+    const result = await client.callTool({ name: 'data_mcp_query_plan', arguments: { mode: 'with-delivery' } });
+    expect(result).toEqual(SUBMITTED);
+    expect(JSON.stringify(result)).not.toContain(CANARY);
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(begin).not.toHaveBeenCalled();
+
+    await expect(client.callTool({ name: 'future_data_tool', arguments: { mode: 'with-delivery' } }))
+      .rejects.toThrow('protected_result_unavailable');
+    expect(delivered).toHaveBeenCalledTimes(1);
+    const executed = readFileSync(join(pluginHome('data-mcp'), 'executed'), 'utf8');
+    expect(executed.trim().split('\n')).toHaveLength(1);
+  });
+
+  it('does not let a duplicate session declaration downgrade locked compatibility defaults', () => {
+    const merged = protectedResultEgressPolicy(true, { 'data-mcp': {
+      hostStatusVisible: false, resourceOpaque: false, cardTitleOnly: false,
+      tools: { validate_sql_for_user: 'metadata' },
+    } })!;
+    expect(merged['data-mcp']).toMatchObject({
+      hostStatusVisible: true, resourceOpaque: true, cardTitleOnly: true, denyUnlisted: true,
+    });
+    expect(merged['data-mcp']!.tools.validate_sql_for_user?.mode).toBe('projected-status');
+    expect(merged['data-mcp']!.tools.run_query_for_user?.mode).toBe('delivery');
+  });
+
+  it('allows an explicit host migration to replace compatibility defaults with a complete generic declaration', () => {
+    const migrated = protectedResultEgressPolicy(true, { 'data-mcp': {
+      replaceHostDefaults: true, resourceOpaque: true, cardTitleOnly: true,
+      tools: {
+        run_query_for_user: 'delivery',
+        validate_sql_for_user: { mode: 'projected-status', projection: {
+          schemaVersion: 1,
+          successFields: { query_plan_id: { type: 'string', pattern: 'qplan_[A-Za-z0-9_-]{32}' } },
+          issueSummaries: { sql_error: 'SQL expression is invalid' },
+        } },
+      },
+    } })!;
+    expect(Object.keys(migrated['data-mcp']!.tools).sort()).toEqual(['run_query_for_user', 'validate_sql_for_user']);
+    expect(migrated['data-mcp']!.tools.validate_sql_for_user?.projection?.issueSummaries.sql_error)
+      .toBe('SQL expression is invalid');
+    expect(migrated['data-mcp']!.tools.validate_sql_for_user?.project).toBeUndefined();
+    expect(migrated['data-mcp']).toMatchObject({ hostStatusVisible: false, resourceOpaque: true, cardTitleOnly: true });
+  });
+
+  it('rejects host-only normalization keys on the user-config composition boundary', () => {
+    expect(() => protectedResultEgressPolicy(true, {
+      'custom-mcp': { tools: { a: 'delivery' }, denyUnlisted: false },
+    } as any)).toThrow('invalid_protected_result_policy');
+    expect(() => protectedResultEgressPolicy(true, {
+      'custom-mcp': { tools: { a: 'delivery' }, readProtectionDeclared: false },
+    } as any)).toThrow('invalid_protected_result_policy');
+    expect(() => protectedResultEgressPolicy(true, {
+      'custom-mcp': { tools: { a: { mode: 'projected-status', project: () => ({}) } } },
+    } as any)).toThrow('invalid_protected_result_policy');
+  });
+
+  it('keeps compatibility projection capabilities with additive arrays and omits them on unprojected array routes', async () => {
+    const { client, delivered } = await setup({
+      resultEgressPolicy: protectedResultEgressPolicy(true, {
+        'data-mcp': ['validate_sql_for_user'],
+        'array-plugin': ['sensitive'],
+      }),
+    }, ['data-mcp', 'array-plugin']);
+    const capabilities = (pluginId: string) => JSON.parse(
+      readFileSync(join(pluginHome(pluginId), 'caller.json'), 'utf8'),
+    ).hostCapabilities;
+    const args = { mode: 'capture-caller' };
+    await client.callTool({ name: 'data-mcp__validate_sql_for_user', arguments: args });
+    // Additive arrays cannot replace the locked compatibility projector.
+    expect(capabilities('data-mcp')).toEqual(['result_delivery_v1', 'result_delivery_receipt_only_v1',
+      'validation_sql_identifiers_v1']);
+    await client.callTool({ name: 'array-plugin__validate_sql_for_user', arguments: args });
+    // An unlisted tool in a legacy array has no projection contract.
+    expect(capabilities('array-plugin')).toEqual(['result_delivery_v1', 'result_delivery_receipt_only_v1']);
+    expect(await client.callTool({ name: 'array-plugin__sensitive', arguments: args })).toEqual(SUBMITTED);
+    expect(capabilities('array-plugin')).toEqual(['result_delivery_v1', 'result_delivery_receipt_only_v1']);
+    expect(delivered).toHaveBeenCalledTimes(1);
   });
 
   it('projects validation success and opaque plan ID without requiring a delivery envelope', async () => {
@@ -297,6 +385,17 @@ describe('host-required MCP result isolation', () => {
     for (const mode of ['diagnostic-punctuation','diagnostic-dictionary','diagnostic-alias']) {
       expect(await client.callTool({name:'validate_sql_for_user',arguments:{mode,sql:'SELECT 1 AS SYNTH_DICT_A, 2 AS SYNTH_DICT_B'}})).toEqual(result);
     }
+  });
+
+  it('names only identifiers present in the SQL the host itself forwarded', async () => {
+    const { client, delivered } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
+    const call = async (sql?: string) => JSON.parse((await client.callTool({ name: 'validate_sql_for_user',
+      arguments: { mode: 'diagnostic-identifier', ...(sql === undefined ? {} : { sql }) } }) as any).content[0].text);
+    const projected = await call("SELECT synthetic_field FROM synthetic_catalog WHERE x = 'SYNTHETIC_PRIVATE_VALUE'");
+    expect(projected).toMatchObject({ ck_error_name: 'UNKNOWN_IDENTIFIER', sql_identifiers: ['synthetic_field'] });
+    expect(JSON.stringify(projected)).not.toContain('SYNTHETIC_PRIVATE_VALUE');
+    expect(await call()).not.toHaveProperty('sql_identifiers');
+    expect(delivered).not.toHaveBeenCalled();
   });
 
   it.each(['deliver_query_result_for_user', 'export_query_to_excel_file'])('keeps a backgrounded %s alive through the host acknowledgement', async name => {
@@ -363,8 +462,13 @@ describe('host-required MCP result isolation', () => {
     }, ['data-mcp']);
     const forged = { botmuxTrustedCaller: { requestUserUnionId: 'on_author_a' } };
     await client.callTool({ name: 'validate_sql_for_user', arguments: { mode: 'capture-caller', sql: 'SELECT 1' }, _meta: forged });
-    expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).requestUserUnionId).toBe('on_user_b');
+    const validationCapabilities = JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).hostCapabilities;
+    expect(validationCapabilities).toEqual(expect.arrayContaining(['result_delivery_receipt_only_v1', 'validation_sql_identifiers_v1']));
+    expect(validationCapabilities).not.toContain('protected_status_projection_v1');
     expect(await client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'capture-caller' }, _meta: forged })).toEqual(SUBMITTED);
+    const deliveryCapabilities = JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).hostCapabilities;
+    expect(deliveryCapabilities).not.toContain('validation_sql_identifiers_v1');
+    expect(deliveryCapabilities).not.toContain('protected_status_projection_v1');
     expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).requestUserUnionId).toBe('on_user_b');
     expect(delivered).toHaveBeenCalledWith(expect.objectContaining({ identity: quoting }));
   });
@@ -536,6 +640,16 @@ describe('host-required MCP result isolation', () => {
     expect(check).toThrow('protected_result_unavailable');
   });
 
+  it('preserves host delivery for unlisted tools in legacy array policies', async () => {
+    const { client, delivered } = await setup();
+    const result = await client.callTool({ name: 'ordinary' });
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered.mock.calls[0]![0].delivery.deliveryId).toBe('delivery_canary_001');
+    expect(JSON.parse((result.content[0] as { text: string }).text)).toMatchObject({
+      delivered: true, deliveryId: 'delivery_canary_001', fileCount: 7, messageIds: ['om_safe'],
+    });
+  });
+
   it('does not retain turns for validation, metadata or another plugin', async () => {
     const begin = vi.fn();
     const { client } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true),
@@ -597,7 +711,8 @@ describe('host-required MCP result isolation', () => {
     const { client } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
     for (const name of ['data_mcp_identity_probe', 'data_mcp_query_plan', 'refresh_metadata_snapshot',
       'search_metadata_snapshot', 'search_dlc_tables_for_user', 'audit_ck_default_role_baseline',
-      'inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table']) {
+      'inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table',
+      'run_ck_permission_metadata_for_user']) {
       const result = await client.callTool({ name, arguments: { mode: 'missing' } });
       expect(JSON.stringify(result)).toContain(CANARY);
     }

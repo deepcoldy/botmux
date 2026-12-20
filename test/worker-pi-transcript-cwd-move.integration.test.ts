@@ -28,7 +28,10 @@ afterEach(async () => {
   root = undefined;
 });
 
-async function waitUntil(check: () => boolean, logs: string[], timeoutMs = 15_000): Promise<void> {
+// Real bun worker + Pi transcript resume can exceed 15s on a contended
+// GitHub-hosted runner. This wait only awaits the final_output observation;
+// the assertions cover cwd bucket/profile attachment, not startup speed.
+async function waitUntil(check: () => boolean, logs: string[], timeoutMs = 60_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (check()) return;
@@ -156,7 +159,7 @@ describe('Pi worker: a session resumed in a different cwd', () => {
     expect(attached).toContain(`/${piSessionDirName(realpathSync(newCwd))}/`);
     if (profile) expect(attached).toContain(`/${profile}/sessions/`);
     expect(readFileSync(oldTranscript, 'utf8')).toBe(oldBytes);
-  }, 30_000);
+  }, 120_000);
 
   it('tells the thread when the turn never shows up in the transcript', async () => {
     const { messages, logs } = startPiWorker('');

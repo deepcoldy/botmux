@@ -26,7 +26,7 @@ vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '' } } }));
 vi.mock('../src/im/lark/ask-grant-request.js', () => ({ requestGrantForAskClicker: vi.fn(async () => 'unavailable') }));
 vi.mock('../src/im/lark/card-handler.js', () => ({ resolveCardOperatorUnionId: vi.fn() }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn() }));
-vi.mock('../src/bot-registry.js', () => ({ getBot: () => ({ config: { larkAppId: 'app', cliId: 'claude-code' } }), normalizeUsageDisplay: () => 'off' }));
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off', getBot: () => ({ config: { larkAppId: 'app', cliId: 'claude-code' } }), normalizeUsageDisplay: () => 'off' }));
 vi.mock('../src/im/lark/client.js', () => ({ replyMessage: vi.fn(), sendMessage: vi.fn(), sendUserMessage: vi.fn(), updateMessage: vi.fn(), uploadFile: vi.fn(async () => 'file_key_overflow'), MessageWithdrawnError: class extends Error {} }));
 vi.mock('../src/services/group-context-runtime.js', () => ({ observePublishedGroupMessage: vi.fn() }));
 
@@ -76,7 +76,7 @@ afterEach(async () => { _resetForTest(); await Promise.allSettled([...publishing
 async function ask(overrides: Partial<CreateAskInput> = {}) {
   const answer = registerAsk({ ...input, ...overrides });
   const id = _allAskIds().at(-1)!;
-  await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'));
+  await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'), { timeout: 5_000, interval: 50 });
   return { snapshot: getAskSnapshot(id)!, answer };
 }
 const cardNodes = (node: any = JSON.parse(body)): any[] => node && typeof node === 'object'
@@ -403,6 +403,10 @@ describe('Ask inside the running reply card', () => {
     expect(replyCardAskTarget(ds, { ...input, chatId: 'oc_other' }, origin)).toBeUndefined();
     expect(replyCardAskTarget(ds, input, { ...origin, originDispatchAttempt: 2 })).toBeUndefined();
     expect(replyCardAskTarget(ds, { ...input, mentionedOpenId: 'ou_human' }, origin)).toBeUndefined();
+    // A caller-chosen card shell exists only on the standalone card.
+    for (const shell of [{ title: '待确认' }, { template: 'orange' as const }, { bodyMarkdown: '正文' }, { layout: 'row' as const }, { timeoutDefaultKey: 'yes' }]) {
+      expect(replyCardAskTarget(ds, { ...input, ...shell }, origin)).toBeUndefined();
+    }
     expect(replyCardAskTarget(ds, { ...input, questions: [{ ...input.questions[0], prompt: '文'.repeat(2000) }] }, origin)).toBeUndefined();
     expect(replyCardAskTarget(ds, { ...input, questions: [{ prompt: 'Details', options: [], multiSelect: false, input: { type: 'text' } }] }, origin)).toBeUndefined();
     const group = { ...ds, scope: 'chat' as const };
@@ -543,7 +547,7 @@ describe('Ask inside the running reply card', () => {
 
     const waiting = registerAsk({ ...chatAskInput, replyCardTarget: target });
     const id = _allAskIds().at(-1)!;
-    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'));
+    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'), { timeout: 5_000, interval: 50 });
     await Promise.allSettled([...publishing]);
 
     // First delivery MUST reply into the frozen topic, never sendMessage to outer chat.
@@ -671,7 +675,7 @@ describe('Ask inside the running reply card', () => {
     // Standalone Ask card delivers cleanly into om_barrier_topic instead of invalidating with card_delivery_failed.
     const waiting = registerAsk({ ...barrierInput, replyCardTarget: target });
     const id = _allAskIds().at(-1)!;
-    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'));
+    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'), { timeout: 5_000, interval: 50 });
     expect(getAskSnapshot(id)?.settled).toBe(false);
     expect(replyMessage).toHaveBeenCalledTimes(1);
     expect(vi.mocked(replyMessage).mock.calls[0]?.[1]).toBe('om_barrier_topic');

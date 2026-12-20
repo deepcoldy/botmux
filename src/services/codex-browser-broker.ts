@@ -526,8 +526,9 @@ export function resolveCodexBrowserPluginRoot(
     throw new Error('Codex browser plugin root must be absolute');
   }
   const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
-  const pluginCache = join(codexHome, 'plugins', 'cache', 'openai-bundled', 'chrome');
-  const candidate = explicitRoot ? resolve(explicitRoot) : discoverPluginRoot(pluginCache, bundledRoots);
+  const pluginCache = join(codexHome, 'plugins', 'cache', 'openai-bundled');
+  const cacheRoots = [join(pluginCache, 'chrome'), join(pluginCache, 'browser')];
+  const candidate = explicitRoot ? resolve(explicitRoot) : discoverPluginRoot(cacheRoots, bundledRoots);
   const root = realpathSync(candidate);
   for (const relative of ['scripts/browser-client.mjs', 'scripts/browser-service.mjs']) {
     if (!existsSync(join(root, relative))) {
@@ -553,16 +554,14 @@ function defaultBundledPluginRoots(): string[] {
   });
 }
 
-function discoverPluginRoot(pluginCache: string, bundledRoots: readonly string[]): string {
-  // Desktop updates do not necessarily refresh the CLI cache (or its latest
-  // symlink). Loading that older service against an updated extension can
-  // break debugger attachment, including its network-policy contract. Start
-  // from the cache's own preference and replace it only with a complete
-  // client/service pair whose plugin version is known to be newer.
-  const candidates = [...cachedPluginRoots(pluginCache), ...bundledRoots.filter(isCompletePluginRoot)];
+function discoverPluginRoot(cacheRoots: readonly string[], bundledRoots: readonly string[]): string {
+  // Newer installs can put the complete service and matching client in the
+  // shared browser cache, leaving only a client in the Chrome cache.
+  // Prefer the existing cache order when versions cannot resolve a tie.
+  const candidates = [...cacheRoots.flatMap(cachedPluginRoots), ...bundledRoots.filter(isCompletePluginRoot)];
   if (!candidates[0]) {
     const desktop = bundledRoots.length ? ` or in a Codex/ChatGPT desktop app (${bundledRoots.join(', ')})` : '';
-    throw new Error(`Codex browser plugin is not installed under ${pluginCache}${desktop}`);
+    throw new Error(`Codex browser plugin is not installed under ${cacheRoots.join(', ')}${desktop}`);
   }
   let selected = { root: candidates[0], version: pluginVersion(candidates[0]) };
   for (const root of candidates.slice(1)) {

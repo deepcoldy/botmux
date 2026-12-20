@@ -8,8 +8,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { captureAttachedCodexAppProcessIdentity, captureCodexAppProcessIdentity, codexAppEngineHasExited, verifyCodexAppProcessIdentity } from '../src/services/codex-app-process-attestation.js';
 import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
 
-vi.mock('node:fs', async importOriginal => {
-  const actual = await importOriginal<typeof import('node:fs')>();
+vi.mock('node:fs', () => {
+  const actual = require('node:fs') as typeof import('node:fs');
   return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
 });
 

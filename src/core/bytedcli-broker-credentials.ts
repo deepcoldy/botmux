@@ -8,6 +8,7 @@ import { ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
 import { BytedcliBrokerError, bytedcliMinimalEnv, runBoundedBytedcliChild,
   type BytedcliChildRunner, type BytedcliTrustedCli } from './bytedcli-broker-process.js';
 import type { BytedcliExecErrorCode } from '../cli/bytedcli-exec-protocol.js';
+import type { BotConfig } from '../bot-registry.js';
 
 export type BytedcliAuthorityRecheck = () => Promise<BytedcliExecErrorCode | undefined>;
 export interface BytedcliVerifiedActor {
@@ -24,6 +25,7 @@ export interface BytedcliCredentialLease {
   readonly accountFingerprint: string; readonly source: 'machine' | 'local' | 'platform';
   /** Obtained from official userinfo for this exact lease, never caller env. */
   readonly accountUsername?: string;
+  readonly accountEmail?: string;
   readonly stillCurrent: (signal?: AbortSignal) => Promise<BytedcliExecErrorCode | undefined>;
 }
 export interface BytedcliLeaseResolver {
@@ -40,7 +42,7 @@ export interface BytedcliCredentialProvider {
   userinfo(jwt: string, signal: AbortSignal): Promise<BytedcliOfficialAccount>;
 }
 export interface BytedcliPlatformLeaseProvider {
-  bindingKey(): string | undefined;
+  bindingKey(request: BytedcliLeaseRequest): string | undefined;
   resolve(request: BytedcliLeaseRequest): Promise<{ jwt: string; expiresAt: number; bindingKey: string; unionId: string } | undefined>;
 }
 export interface BytedcliCredentialDependencies {
@@ -111,14 +113,14 @@ export class BytedcliCredentialResolver implements BytedcliLeaseResolver {
     await check(request); const actor = request.actor;
     if (!actor || !/^[^\s@]+@[^\s@]+$/.test(actor.verifiedEmail)) throw new BytedcliBrokerError('actor_required');
     if (!['local', 'platform', 'auto'].includes(actor.source)) throw new BytedcliBrokerError('invalid_request');
-    const binding = actor.source === 'local' ? undefined : this.deps.platform.bindingKey();
+    const binding = actor.source === 'local' ? undefined : this.deps.platform.bindingKey(request);
     const epoch = this.deps.readEpoch(actor.credentialOpenId);
     const epochCurrent = () => this.deps.readEpoch(actor.credentialOpenId) === epoch;
     if (actor.source === 'platform' || (actor.source === 'auto' && binding)) {
       if (!binding) throw new BytedcliBrokerError('actor_auth_required');
       const grant = await this.deps.platform.resolve(request); await check(request);
       if (!epochCurrent()) throw new BytedcliBrokerError('authorization_revoked');
-      if (this.deps.platform.bindingKey() !== binding || (grant && grant.bindingKey !== binding)) throw new BytedcliBrokerError('binding_changed');
+      if (this.deps.platform.bindingKey(request) !== binding || (grant && grant.bindingKey !== binding)) throw new BytedcliBrokerError('binding_changed');
       if (!grant) throw new BytedcliBrokerError('actor_auth_required');
       if (actor.unionId && actor.unionId !== grant.unionId) throw new BytedcliBrokerError('actor_identity_unverified');
       const expiresAt = Math.min(tokenExpiry(grant.jwt, request.region), grant.expiresAt);
@@ -127,18 +129,19 @@ export class BytedcliCredentialResolver implements BytedcliLeaseResolver {
       const fingerprint = accountFingerprint(info, grant.jwt, actor.verifiedEmail);
       const stillCurrent: BytedcliAuthorityRecheck = async () => {
         const code = await request.recheck(); if (code) return code;
-        if (this.deps.platform.bindingKey() !== binding) return 'binding_changed';
+        if (this.deps.platform.bindingKey(request) !== binding) return 'binding_changed';
         if (!epochCurrent()) return 'authorization_revoked';
         if (Date.now() >= expiresAt) return 'authorization_revoked';
         return undefined;
       };
       const code = await stillCurrent(); if (code) throw new BytedcliBrokerError(code);
-      return Object.freeze({ jwt: grant.jwt, kind: 'actor', region: 'cn', expiresAt, accountFingerprint: fingerprint, accountUsername: info.username, source: 'platform', stillCurrent });
+      return Object.freeze({ jwt: grant.jwt, kind: 'actor', region: 'cn', expiresAt, accountFingerprint: fingerprint,
+        accountUsername: info.username, accountEmail: info.email.toLowerCase(), source: 'platform', stillCurrent });
     }
     const home = this.deps.localHome(actor.credentialOpenId);
     const frozenRequest = actor.source === 'auto' ? { ...request, recheck: async () => {
       const code = await request.recheck(); if (code) return code;
-      return this.deps.platform.bindingKey() !== binding ? 'binding_changed' : undefined;
+      return this.deps.platform.bindingKey(request) !== binding ? 'binding_changed' : undefined;
     } } : request;
     return this.deps.localQueue(actor.credentialOpenId, () => this.localLease(frozenRequest, 'actor', home, undefined, epoch));
   }
@@ -169,13 +172,15 @@ export class BytedcliCredentialResolver implements BytedcliLeaseResolver {
     const stillCurrent = (signal?: AbortSignal) => kind === 'machine'
       ? machineQueue(JSON.stringify([home, profile]), () => current(signal))
       : this.deps.localQueue(openId!, () => current(signal));
-    return Object.freeze({ jwt, kind, region: 'cn', expiresAt, accountFingerprint: fingerprint, accountUsername: info.username,
+    return Object.freeze({ jwt, kind, region: 'cn', expiresAt, accountFingerprint: fingerprint, accountUsername: info.username, accountEmail: info.email.toLowerCase(),
       source: kind === 'machine' ? 'machine' : 'local', stillCurrent });
   }
 }
 
 export interface BytedcliHostCredentialOptions {
   readonly machineHome: string; readonly machineProfile?: string; readonly privateRoot: string;
+  /** Daemon registry configuration, never a worker-provided transport or URL. */
+  readonly botConfig: (appId: string) => Pick<BotConfig, 'larkAppId' | 'larkTransport'>;
   readonly trustedCli: (signal: AbortSignal) => Promise<BytedcliTrustedCli>;
   readonly networkEnv?: Readonly<NodeJS.ProcessEnv>; readonly run?: BytedcliChildRunner;
 }
@@ -290,11 +295,24 @@ export async function createBytedcliHostCredentialResolver(options: BytedcliHost
     mint: async ({ home, profile, signal }) => (await sdk(['auth', 'get-bytecloud-jwt-token'], signal, home, profile)).trim() || undefined,
     userinfo,
   };
+  const botConfigFor = (request: BytedcliLeaseRequest) => {
+    if (!request.botAppId) throw new BytedcliBrokerError('execution_unverified');
+    const bot = options.botConfig(request.botAppId);
+    if (bot.larkAppId !== request.botAppId) throw new BytedcliBrokerError('execution_unverified');
+    return bot;
+  };
   return new BytedcliCredentialResolver({ machineHome: options.machineHome, machineProfile: options.machineProfile, provider,
     localHome: bytedcliHomeFor, localQueue: serializedCredentialWork, readEpoch: readCliAuthEpoch, epochAllows: cliAuthEpochAllows,
-    platform: { bindingKey: platform.activePlatformCredentialBindingKey, resolve: async request => {
+    platform: { bindingKey: request => {
+      const transport = botConfigFor(request).larkTransport;
+      const hosted = transport?.mode === 'hosted';
+      const binding = platform.activePlatformCredentialBindingKey(platform.platformBindingUrlForTransport(transport));
+      // A missing hosted binding is host configuration failure, not personal login.
+      if (hosted && !binding) throw new BytedcliBrokerError('executor_unavailable');
+      return binding;
+    }, resolve: async request => {
       if (!request.actor || !request.botAppId || !request.sessionId) throw new BytedcliBrokerError('execution_unverified');
-      const result = await platform.resolvePlatformIdentity({ botConfig: { larkAppId: request.botAppId }, tool: 'bytedcli',
+      const result = await platform.resolvePlatformIdentity({ botConfig: botConfigFor(request), tool: 'bytedcli',
         sessionId: request.sessionId, turnId: request.identityTurnId, cloudJwtRegions: ['cn'], signal: request.signal,
         ...(request.actor.unionId ? { unionId: request.actor.unionId } : { openId: request.actor.credentialOpenId }) });
       if (result.state === 'denied') throw new BytedcliBrokerError('permission_denied');

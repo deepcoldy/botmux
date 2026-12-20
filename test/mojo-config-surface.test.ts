@@ -32,9 +32,9 @@ vi.mock('../src/im/lark/client.js', () => ({
 }));
 
 async function freshModules() {
-  vi.resetModules();
   const registry = await import('../src/bot-registry.js');
   const store = await import('../src/services/bot-config-store.js');
+  registry.__testOnly_resetBotRegistry();
   return { registry, store };
 }
 

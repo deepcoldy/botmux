@@ -59,6 +59,8 @@ let dir: string;
 beforeEach(async () => {
   replyMock.mockClear();
   isHumanMock.mockClear();
+  // mockResolvedValue/mockImplementation 会跨用例保留，这里统一还原默认判定，避免污染后续用例。
+  isHumanMock.mockImplementation(async (_larkAppId: string, openId: string) => !openId.endsWith('bot'));
   dir = mkdtempSync(join(tmpdir(), 'botmux-delegated-grant-'));
   process.env.BOTS_CONFIG = join(dir, 'bots.json');
   process.env.SESSION_DATA_DIR = dir;
@@ -117,6 +119,18 @@ describe('applyDelegatedGrants', () => {
     expect(messageId).toBe('om_kickoff');
     expect(msgType).toBe('interactive');
     expect(content).toContain('<at id=ou_req></at>');
+  });
+
+  it('通讯录不可见且 mention 无名的目标保持改动前原生 <at> 兜底，不渲染 masked 占位 id', async () => {
+    isHumanMock.mockResolvedValue(false); // 41050/瞬时失败：无法确认是人还是 bot
+    const msg = kickoffCard([{ open_id: 'ou_unknown_x', name: '' } as unknown as { open_id: string; name: string }]);
+
+    const granted = await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...SIB });
+
+    expect(granted).toEqual(['ou_unknown_x']);
+    const content = replyMock.mock.calls[0]![2] as string;
+    expect(content).toContain('<at id=ou_unknown_x></at>');
+    expect(content).not.toContain('…');
   });
 
   it("uses the bot owner's configured /grant defaults", async () => {

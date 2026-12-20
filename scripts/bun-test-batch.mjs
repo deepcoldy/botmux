@@ -12,10 +12,31 @@ export function resolveBunTestBatchSize(raw = process.env.BOTMUX_BUN_TEST_BATCH_
   return size;
 }
 
-export function chunkBunTestFiles(files, size) {
+/**
+ * Duration-cap batches without giving up startup amortisation for tiny files.
+ * `size` remains the hard file-count cap; `targetSeconds` closes a non-empty
+ * batch before adding a file would exceed the recorded-duration budget. A single
+ * file heavier than the target stays alone rather than being split or dropped.
+ * Unknown files receive the shard planner's median weight through `weightOf`.
+ */
+export function chunkBunTestFilesByDuration(files, size, weightOf, targetSeconds = 10) {
   if (!Number.isSafeInteger(size) || size < 1) throw new Error(`invalid Bun batch size ${size}`);
+  if (!Number.isFinite(targetSeconds) || targetSeconds <= 0) throw new Error(`invalid Bun batch duration target ${targetSeconds}`);
   const groups = [];
-  for (let index = 0; index < files.length; index += size) groups.push(files.slice(index, index + size));
+  let current = [];
+  let seconds = 0;
+  for (const file of files) {
+    const duration = weightOf(file);
+    if (!Number.isFinite(duration) || duration <= 0) throw new Error(`invalid Bun batch duration for ${file}: ${duration}`);
+    if (current.length > 0 && (current.length >= size || seconds + duration > targetSeconds)) {
+      groups.push(current);
+      current = [];
+      seconds = 0;
+    }
+    current.push(file);
+    seconds += duration;
+  }
+  if (current.length > 0) groups.push(current);
   return groups;
 }
 

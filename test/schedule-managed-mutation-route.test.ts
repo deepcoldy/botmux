@@ -11,7 +11,7 @@ import { pickTurnReplyTarget, registryTurnMayAuthenticateHuman } from '../src/co
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { isUntilDoneClosed, UNTIL_DONE_NOTE_MAX_CHARS } from '../src/services/schedule-until-done.js';
 import { readManagedScheduleUpdate } from '../src/core/schedule-managed-update.js';
-import { effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerSchedulePolicy } from '../src/core/schedule-talker.js';
+import { authorizeTalkerScheduleRun, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, originalTalkerGroupTurn, talkerAuthorityIdentityIntact, talkerSchedulePolicy } from '../src/core/schedule-talker.js';
 import { isSchedulePrivateDelivery } from '../src/core/schedule-result-targets.js';
 import { scheduledTaskExecutionChatMatches } from '../src/core/schedule-execution-target.js';
 
@@ -61,7 +61,7 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
     isTrustedHostIpcRequest: () => false,
     getDashboardAdminOpenIds: () => ['ou_admin'],
     // Talker policy inputs (core/schedule-talker): off unless a test enables it.
-    isTalkerScheduledTask, talkerSchedulePolicy, isSchedulePrivateDelivery,
+    isTalkerScheduledTask, originalTalkerGroupTurn, talkerSchedulePolicy, isSchedulePrivateDelivery,
     getBot: () => ({ config: {} }),
     parseScheduledTurnId,
     scheduledTaskExecutionChatMatches,
@@ -90,6 +90,22 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
   scope.talkerSchedulePolicyFor = (appId: string, target: { chatId: string; chatType: string; openId?: string }) =>
     effectiveTalkerSchedulePolicy(talkerSchedulePolicy(scope.getBot(appId).config),
       scope.isAssistantOwnerOfChat(appId, target.chatId, target.chatType, target.openId));
+  // Live talk/membership admission used by the talker management gate. Default
+  // to an allowed, present creator; individual tests override these to revoke.
+  scope.evaluateTalk = vi.fn(() => ({ allowed: true }));
+  scope.authorizeTalkerScheduleRun = authorizeTalkerScheduleRun;
+  scope.talkerAuthorityIdentityIntact = talkerAuthorityIdentityIntact;
+  scope.talkerScheduleRuntimeDeps = (appId: string, target: { chatId: string; chatType: 'group' | 'p2p'; openId?: string }) => ({
+    appId, knownPerson: () => undefined,
+    policy: () => scope.talkerSchedulePolicyFor(appId, target),
+    canTalk: (chatId: string, openId: string, unionId: string, chatType: 'group' | 'p2p') =>
+      scope.evaluateTalk(appId, chatId, openId, undefined, unionId, chatType).allowed,
+    resolveTargetOpenId: async (unionId: string) => {
+      const resolved = await scope.resolveTargetAppOpenId(appId, unionId);
+      return resolved.status === 'resolved' ? resolved.openId : undefined;
+    },
+    isChatMember: async (chatId: string, openId: string) => (await scope.listChatMemberOpenIds(appId, chatId)).includes(openId),
+  });
   const run = new Function('scope', `with (scope) { ${code}; return handler; }`)(scope);
   return { ds, record, scheduler, authorizeScheduleSelfManage, scope, run: () => run({}, {}) };
 }
@@ -839,14 +855,43 @@ function talkerOwnerHarness(action: 'update' | 'remove' | 'pause' | 'resume' | '
   h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_talker';
   h.ds.activeInteractiveTurn.caller.requestUserUnionId = 'on_talker';
   h.record.kind = 'direct';
+  h.record.runScopes = [];
+  h.record.selfManage = false;
   h.record.controlOpenId = 'ou_talker';
   h.record.controlUnionId = 'on_talker';
   h.record.task = { ...h.record.task, enabled: true, ownerAccess: 'talk', ownerOpenId: 'ou_talker', ownerUnionId: 'on_talker' };
   h.scope.getBot = () => ({ config: { scheduleCreateByTalkers: true } });
+  // A currently admitted creator: talk allowed, still a group member, union
+  // resolves back to the same app-scoped open id.
+  h.scope.evaluateTalk = vi.fn(() => ({ allowed: true }));
+  h.scope.listChatMemberOpenIds = vi.fn(async () => ['ou_talker']);
+  h.scope.resolveTargetAppOpenId = vi.fn(async () => ({ status: 'resolved', openId: 'ou_talker' }));
   return h;
 }
 
 describe('talker-owned schedule management', () => {
+  it.each(['unchanged', 'disabled', 'new destination', 'lost turn'])(
+    'rechecks group authority after the membership wait without Contact (%s)', async change => {
+      const h = talkerOwnerHarness('pause');
+      h.record.targetTurnId = 'om_create';
+      h.record.runtimeRootRepairProvenance = 'authority';
+      Object.assign(h.record.task, { larkAppId: 'cli_target', creatorLarkAppId: 'cli_target',
+        creatorChatId: 'oc_chat', chatType: 'group' });
+      h.scope.resolveTargetAppOpenId = vi.fn(async () => ({ status: 'definitive' }));
+      h.scope.listChatMemberOpenIds = vi.fn(async () => {
+        const fresh = { ...h.record, task: { ...h.record.task } };
+        if (change === 'disabled') h.scope.getBot = () => ({ config: {} });
+        if (change === 'new destination') fresh.task.resultDelivery = { users: [], chats: ['oc_other'] };
+        if (change === 'lost turn') delete fresh.targetTurnId;
+        h.scope.scheduleAuthorityStore.getRecord = () => fresh;
+        return ['ou_talker'];
+      });
+      expect((await h.run()).status).toBe(change === 'unchanged' ? 200 : 403);
+      expect(h.scheduler.disableTask).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
+      expect(h.scope.resolveTargetAppOpenId).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     ['pause', 'disableTask'], ['resume', 'enableTask'], ['remove', 'removeTask'], ['run', 'runTaskNow'],
     ['update', 'updateTask'],
@@ -888,6 +933,144 @@ describe('talker-owned schedule management', () => {
     h.scope.getDashboardAdminOpenIds = () => ['ou_talker'];
     expect((await h.run()).status).toBe(200);
     expect(h.scheduler.removeTask).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['update', 'applyManagedScheduleUpdate'],
+    ['resume', 'enableTask'],
+    ['run', 'runTaskNow'],
+    ['pause', 'disableTask'],
+    ['remove', 'removeTask'],
+  ] as const)('rechecks live talk before %s for a talker owner', async (action, writeMethod) => {
+    const h = talkerOwnerHarness(action);
+    h.scope.evaluateTalk = vi.fn(() => ({ allowed: false }));
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    if (writeMethod === 'applyManagedScheduleUpdate') {
+      expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+    } else {
+      expect(h.scheduler[writeMethod]).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    ['update', 'applyManagedScheduleUpdate'],
+    ['resume', 'enableTask'],
+    ['run', 'runTaskNow'],
+    ['pause', 'disableTask'],
+    ['remove', 'removeTask'],
+  ] as const)('refuses %s when the talker creator has left the group', async (action, writeMethod) => {
+    const h = talkerOwnerHarness(action);
+    h.scope.listChatMemberOpenIds = vi.fn(async () => []);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    if (writeMethod === 'applyManagedScheduleUpdate') {
+      expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+    } else {
+      expect(h.scheduler[writeMethod]).not.toHaveBeenCalled();
+    }
+  });
+
+  it('fails closed when the talk evaluation lookup errors', async () => {
+    const h = talkerOwnerHarness('resume');
+    h.scope.evaluateTalk = vi.fn(() => { throw new Error('lark talk store unavailable'); });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scheduler.enableTask).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the group membership lookup errors', async () => {
+    const h = talkerOwnerHarness('remove');
+    h.scope.listChatMemberOpenIds = vi.fn(async () => { throw new Error('membership unavailable'); });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+  });
+
+  it('denies when the policy switch is revoked during the admission waits', async () => {
+    const h = talkerOwnerHarness('update');
+    h.scope.resolveTargetAppOpenId = vi.fn(async () => {
+      h.scope.getBot = () => ({ config: {} });
+      return { status: 'resolved', openId: 'ou_talker' };
+    });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('denies when the live turn changes during the admission waits', async () => {
+    const h = talkerOwnerHarness('run');
+    h.scope.resolveTargetAppOpenId = vi.fn(async () => {
+      h.ds.managedTurnOrigin.turnId = 'om_next_turn';
+      return { status: 'resolved', openId: 'ou_talker' };
+    });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scheduler.runTaskNow).not.toHaveBeenCalled();
+  });
+
+  it('denies when the same turn republishes a rotated capability during the admission waits', async () => {
+    const h = talkerOwnerHarness('update');
+    h.scope.resolveTargetAppOpenId = vi.fn(async () => {
+      h.ds.managedTurnOrigin.capability = 'd'.repeat(64);
+      return { status: 'resolved', openId: 'ou_talker' };
+    });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('denies when the worker generation advances during the admission waits', async () => {
+    const h = talkerOwnerHarness('update');
+    h.scope.resolveTargetAppOpenId = vi.fn(async () => {
+      h.ds.workerGeneration += 1;
+      return { status: 'resolved', openId: 'ou_talker' };
+    });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('run observes a pause that landed during the admission waits', async () => {
+    const h = talkerOwnerHarness('run');
+    const pausedRecord = { ...h.record, task: { ...h.record.task, enabled: false } };
+    let reads = 0;
+    h.scope.scheduleAuthorityStore = {
+      getRecord: vi.fn(() => {
+        reads += 1;
+        return reads === 1 ? h.record : pausedRecord;
+      }),
+    };
+    const result = await h.run();
+    expect(result).toMatchObject({ status: 409, value: { error: 'schedule_task_disabled' } });
+    expect(h.scheduler.runTaskNow).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['swapped owner union', (r: any) => ({ ...r, task: { ...r.task, ownerUnionId: 'on_other' } })],
+    ['a claim marker', (r: any) => ({ ...r, task: { ...r.task, runAsClaim: { openId: 'ou_claimant' } } })],
+    ['delegated run scopes', (r: any) => ({ ...r, runScopes: ['bytedcli'] })],
+    ['self-manage flag', (r: any) => ({ ...r, selfManage: true })],
+  ])('rejects a fresh record with %s before adopting it', async (_label, mutate) => {
+    const h = talkerOwnerHarness('update');
+    const tampered = mutate(h.record);
+    let reads = 0;
+    h.scope.scheduleAuthorityStore = {
+      getRecord: vi.fn(() => {
+        reads += 1;
+        return reads === 1 ? h.record : tampered;
+      }),
+    };
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('still adopts a fresh record whose enabled state changed (pause observed, not rejected)', async () => {
+    // A pause must be observable: identity intact, only enabled flipped. The
+    // update verb is allowed through; the run verb path is covered separately.
+    const h = talkerOwnerHarness('update');
+    const paused = { ...h.record, task: { ...h.record.task, enabled: false } };
+    let reads = 0;
+    h.scope.scheduleAuthorityStore = {
+      getRecord: vi.fn(() => {
+        reads += 1;
+        return reads === 1 ? h.record : paused;
+      }),
+    };
+    expect((await h.run()).status).toBe(200);
+    expect(h.scope.applyManagedScheduleUpdate).toHaveBeenCalledOnce();
   });
 });
 

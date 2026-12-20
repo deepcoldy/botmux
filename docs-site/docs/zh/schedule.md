@@ -519,6 +519,33 @@ BotMux 会先确认结果发出去了，再删除当前任务。如果返回里 
 
 父任务必须由真人直接创建（或是升级时迁移的同类任务），创建者仍须是 Bot 管理员和群成员。子任务只会在当前精确回合把这个已验证控制人作为 `lark-cli` / `bytedcli` 工具身份及 `botmux actor current` 的执行人；持久化任务仍没有 owner，因此 workflow 和 schedule 变更继续被拒绝。子任务不能自管理，也不能继续创建孙任务；调用方不能另行指定 owner。普通跨 Bot 委托任务仍保持匿名。目标 Bot 必须对 `lark-cli` 和 `bytedcli` 开启 `triggerUserAuth` 身份隔离，避免复用话题会话时继承旧凭据。同一请求重试返回原任务，不重复占用额度；删除任务不会退回当轮额度。
 
+## 高级：机器人触发的回合给自己建跟进
+
+由其他机器人的消息触发的回合（编排者派单、审批中转的回报、Review 结论回传）不是真人直接发起的，默认不能建定时任务；`--delegate schedule:create` 也只对携带它的那一次派单回合有效，普通 @ 消息和之后的回合都不带。需要在这类回合里「到点叫醒自己」（审批超时检查、发布窗口关闭后改天再发、等外部回复的截止检查），宿主管理员可以在 `~/.botmux/config.json` 登记机器人回合跟进授权（默认无）：
+
+```json
+{
+  "scheduleDelegation": {
+    "botTurnFollowUpGrants": [
+      { "id": "workers", "appIds": ["cli_worker_a", "cli_worker_b"], "controllerUnionId": "on_accountable_admin" }
+    ],
+    "botTurnFollowUpMaxDelayMinutes": 1440,
+    "botTurnFollowUpMaxTasksPerTurn": 1
+  }
+}
+```
+
+登记后，列出的 Bot 在由其他机器人消息触发的回合里，可以直接 `botmux schedule add 2h "<到点要做的事>"`。边界：
+
+- **只叫醒自己**：同一个 Bot、当前群、当前话题（或群顶层；在话题里选群顶层会落到群里另开会话）、与会话完全相同的工作目录；不支持跨群、新话题、跟随话题、本地投递、个人投递、日历、`--until-done` 和通知。
+- **只建一次性任务**：只接受 `once`，默认最远 24 小时、每轮 1 个；`botTurnFollowUpMaxDelayMinutes` 最多 7 天，`botTurnFollowUpMaxTasksPerTurn` 最多 16。相同请求重试返回原任务，删除任务不退回当轮额度。
+- **不借真人身份**：任务没有 owner，匿名执行，不带个人工具凭据（`runScopes` 为空），不能自管理，它自己的定时轮也不能再建后续任务。
+- **有人负责**：`controllerUnionId` 是负责的管理员（用 union_id，不要跨应用复制 open_id）。创建时和每次执行前都会重新核验：授权还在且没改、这个人仍是该 Bot 管理员并在群里；删掉或改动授权、`runEnabled: false` 都会让已建的跟进停止执行。
+- **只认机器人消息**：真人的回合仍按原规则（管理员直接建；非管理员需要「允许能对话的用户为自己创建定时任务」）；定时轮、自动恢复、来源不明的回合都不算。回合本身已携带跨 Bot 委托时，仍按委托规则处理。
+- **只在受管模式下可用**：Bot 要对 `lark-cli` 和 `bytedcli` 开启完整的 `triggerUserAuth` 身份隔离（`"triggerUserAuth": { "enabled": true, "tools": ["lark-cli", "bytedcli"] }`）。完整原生模式会把控制人当作执行人，所以不支持；创建后切到原生模式，已建的跟进也不会执行。
+- 同一个 Bot 只能出现在一条授权里，重复会让两条都不生效。只认「发送者是机器人」，不区分是哪个机器人。每次使用都会记一条 `[schedule-delegation:audit] bot-turn follow-up` 日志。
+- 回滚到不支持本功能的版本前，先删除这类跟进任务（或等它们到点）。
+
 ## 高级：跨 Bot 委托创建
 
 当真人在 Bot A 的当前回合里明确要 Bot B 建定时任务，A 需要在受管派发里显式申请：

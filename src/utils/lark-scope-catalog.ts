@@ -27,6 +27,16 @@ const USER_SCOPES: ReadonlySet<string> = new Set(
 export const RESOURCE_DOWNLOAD_OAUTH_SCOPES: readonly string[] = ['im:resource'];
 
 /**
+ * 高敏用户权限：以用户本人身份发送消息（`im:message.send_as_user`）。
+ *
+ * 持有它的 token 可以冒充授权人发出消息，因此比普通读写权限更敏感：绝不进
+ * `src/setup/lark-scopes.json` 的默认 user 桶（新建 Bot 模板、setup、默认
+ * `/login` 都不得申请），也不并入任何功能桶的默认追加集；只能由本人显式
+ * `/login --scope im:message.send_as_user` 或平台按需授权卡片逐次申请。
+ */
+export const SEND_AS_USER_OAUTH_SCOPES: readonly string[] = ['im:message.send_as_user'];
+
+/**
  * 按需授权的用户权限：不进 /login 默认集；旧 token 里随默认集带来的不随后续授权延续，
  * 只有本人显式申请并拿到过的才延续（见 user-token.ts 的 authorizationScopes）。
  *
@@ -34,8 +44,16 @@ export const RESOURCE_DOWNLOAD_OAUTH_SCOPES: readonly string[] = ['im:resource']
  * 飞书会在授权页自动生成「Scope Authorization」版本并把本次申请里的这类权限一起放进去，
  * 带上它整个版本就卡在企业管理员审核（实测取消这一项后版本随即通过）。botmux 的权限清单
  * 本来也只给它开应用身份（lark-scopes.json 的 user 桶里没有它）。
+ *
+ * `im:message.send_as_user` 同为高敏按需权限：它不在默认 user 桶、不随普通 /login
+ * 申请，也不随「只追加文档/多维表格等其它 scope」的增量授权偷偷延续。只有本人在某次
+ * 显式申请中真正拿到（记进 token 的 onDemandScopes），之后的授权才把它一并带上，
+ * 既不偷偷申请、也不意外降权。
  */
-export const ON_DEMAND_USER_SCOPES: readonly string[] = RESOURCE_DOWNLOAD_OAUTH_SCOPES;
+export const ON_DEMAND_USER_SCOPES: readonly string[] = [
+  ...RESOURCE_DOWNLOAD_OAUTH_SCOPES,
+  ...SEND_AS_USER_OAUTH_SCOPES,
+];
 
 /**
  * 飞书确有用户身份、但 botmux 的默认权限清单（user 桶）没有的 scope。
@@ -47,7 +65,10 @@ export const ON_DEMAND_USER_SCOPES: readonly string[] = RESOURCE_DOWNLOAD_OAUTH_
 const EXTRA_USER_SCOPES: ReadonlySet<string> = new Set([
   'im:chat',
   'im:chat:readonly',
-  'im:message.group_msg:get_as_user',
+  'im:message.group_msg:get_as_user', // 仅供手工显式申请与既有授权的可选回退，不是默认必填项。
+  // 高敏按需权限：显式放行名称校验（/login --scope、auth-request、平台按需授权），
+  // 但不进默认清单；续权/降权语义由 ON_DEMAND_USER_SCOPES 单独决定。
+  'im:message.send_as_user',
   'docs:document.comment:update',
   'docx:document.block:convert',
   'minutes:minutes.artifacts:read',

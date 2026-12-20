@@ -148,7 +148,7 @@ describe('cursor plan B worker wiring (on #2009)', () => {
     expect(nextTopLevel).toBeGreaterThan(0);
     const spawnBody = source.slice(start, start + 1 + nextTopLevel);
     const anchor = 'lastResolvedSandboxMode = sandboxMode;';
-    const predicate = 'supportsTranscriptReplyDeliveryForBot(cfg.cliId, { sandbox: sandboxMode })';
+    const predicate = 'supportsTranscriptReplyDeliveryForBot(cfg.cliId, {';
     const anchorAt = spawnBody.indexOf(anchor);
     expect(anchorAt).toBeGreaterThanOrEqual(0);
     const predAt = spawnBody.indexOf(predicate);
@@ -161,6 +161,8 @@ describe('cursor plan B worker wiring (on #2009)', () => {
     expect(gateEnd).toBeGreaterThan(predAt);
     const gate = spawnBody.slice(gateStart, gateEnd);
     expect(gate).toContain("cfg.replyDelivery = 'send';");
+    expect(gate).toContain('sandbox: sandboxMode');
+    expect(gate).toContain('openCodeTranscriptEnvironment(process.env, cfg)');
     expect(gate).toContain('warnedTranscriptDeliveryDegraded');
     // 降级必须带 transcript 前提，不能误伤 send。
     expect(gate).toContain("cfg.replyDelivery === 'transcript'");

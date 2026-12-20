@@ -8,6 +8,12 @@ export interface DashboardRoute {
   routePrefix: string;
   exact?: boolean;
   rerenderOnUiChange?: boolean;
+  /**
+   * 同一路由路径下仅 query（如 `?bot=` / `?tab=`）变化时，已挂载页面可以自行同步状态，
+   * 壳层不再 dispose + 重挂整页（保留草稿 / 滚动 / 子组件状态，Back/Forward 即时生效）。
+   * 页面通过自己的 hashchange 监听完成同步；未标记的路由保持「任何 hashchange 都重挂」。
+   */
+  syncQueryInPlace?: boolean;
   load(): DashboardRouteLoadResult;
 }
 
@@ -58,11 +64,13 @@ function pageRoute<T extends Record<K, DashboardRouteRenderer>, K extends keyof 
   importer: () => Promise<T>,
   renderName: K,
   rerenderOnUiChange = false,
+  extra: Partial<Pick<DashboardRoute, 'syncQueryInPlace'>> = {},
 ): DashboardRoute {
   return {
     id,
     routePrefix,
     rerenderOnUiChange,
+    ...extra,
     load: async () => {
       const mod = await importer();
       return mod[renderName];
@@ -96,8 +104,10 @@ export const dashboardRoutes: DashboardRoute[] = [
   pageRoute('groups', '#/groups', () => import('./groups-page.js'), 'renderGroupsPage'),
   pageRoute('federation', '#/federation', () => import('./federation-page.js'), 'renderFederationPage'),
   pageRoute('settings', '#/settings', () => import('./settings-page.js'), 'renderSettingsPage'),
-  pageRoute('bot-defaults', '#/bot-defaults', () => import('./bot-defaults-page.js'), 'renderBotDefaultsPage'),
+  pageRoute('bot-defaults', '#/bot-defaults', () => import('./bot-defaults-page.js'), 'renderBotDefaultsPage', false, { syncQueryInPlace: true }),
   pageRoute('authorizations', '#/authorizations', () => import('./trigger-user-auth-page.js'), 'renderTriggerUserAuthPage'),
+  pageRoute('bytedcli-audit', '#/bytedcli-audit', () => import('./bytedcli-audit-page.js'), 'renderBytedcliAuditPage'),
+  pageRoute('bytedcli-config', '#/bytedcli-config', () => import('./bytedcli-config-page.js'), 'renderBytedcliConfigPage'),
   // `#/agents`（复数）：`#/agent` 会被 startsWith 匹配吞掉 `#/agent-workbench`。
   pageRoute('agents', '#/agents', () => import('./agents-page.js'), 'renderAgentsPage'),
   pageRoute('skills', '#/skills', () => import('./skills-page.js'), 'renderSkillsPage'),

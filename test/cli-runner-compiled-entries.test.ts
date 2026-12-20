@@ -42,6 +42,7 @@ import {
   entryForSubcommand,
   RUNNER_ENTRIES,
   runnerArgv0,
+  resolveEntrySpawn,
   type BotmuxEntry,
 } from '../src/core/self-spawn.js';
 import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
@@ -52,6 +53,9 @@ import { createAtomcodeAdapter } from '../src/adapters/cli/atomcode.js';
 import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
 import { createMirAdapter } from '../src/adapters/cli/mir.js';
+import { createOnlyLoopsAdapter } from '../src/adapters/cli/onlyloops.js';
+import { createLinboAdapter } from '../src/adapters/cli/linbo.js';
+import { createDoubaoAcpAdapter } from '../src/adapters/cli/doubao-acp.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const REAL_ARGV1 = process.argv[1];
@@ -68,6 +72,9 @@ const ADAPTERS: ReadonlyArray<{ id: string; entry: BotmuxEntry; make: () => { bu
   { id: 'atomcode', entry: 'atomcode-runner', make: () => createAtomcodeAdapter('/bin/true') as never },
   { id: 'qodercli', entry: 'qoder-runner', make: () => createQodercliAdapter('/bin/true') as never },
   { id: 'antigravity-acp', entry: 'antigravity-runner', make: () => createAntigravityAcpAdapter('/bin/true') as never },
+  { id: 'onlyloops', entry: 'onlyloops-runner', make: () => createOnlyLoopsAdapter('/bin/true') as never },
+  { id: 'linbo', entry: 'linbo-runner', make: () => createLinboAdapter('/bin/true') as never },
+  { id: 'doubao-acp', entry: 'doubao-runner', make: () => createDoubaoAcpAdapter('/bin/true') as never },
   { id: 'mir', entry: 'mir-runner', make: () => createMirAdapter() as never },
 ];
 
@@ -105,12 +112,27 @@ describe('CLI-adapter runners — compiled binary form', () => {
     }
   });
 
+  // 源码结构护栏(K1)：非阻塞 pin helper 在编译态只能 re-exec 自身；缺少字面量
+  // static import 时 Bun 不会嵌入 helper，隐藏 token 会落入普通 help 而不是启动 bwrap。
+  it('wires the sandbox mount launcher through the standalone hidden entry', () => {
+    const token = '__sandbox-mount-launcher';
+    expect(ENTRY_SUBCOMMANDS.has(token)).toBe(true);
+    expect(entryForSubcommand(token)).toBe('sandbox-mount-launcher');
+    const cliSource = readFileSync(resolve(REPO_ROOT, 'src', 'cli.ts'), 'utf-8');
+    expect(cliSource).toMatch(/'sandbox-mount-launcher'\)\s*await import\('\.\/sandbox-mount-launcher\.js'\)/);
+    asCompiledBinary();
+    expect(resolveEntrySpawn('sandbox-mount-launcher', '/ignored')).toEqual({
+      command: process.execPath,
+      args: [token],
+    });
+  });
+
   it('does not mint tokens for non-runner entries', () => {
     // Guards the reverse error: RUNNER_ENTRIES must not quietly grow to include
     // fleet entries, whose launch path is resolveEntrySpawn, not this one.
     expect([...RUNNER_ENTRIES]).toEqual([
       'codex-app-runner', 'dsh-runner', 'mira-runner', 'mir-runner',
-      'minimax-runner', 'atomcode-runner', 'qoder-runner', 'antigravity-runner', 'lark-tool-runner', 'cli-identity-runner',
+      'minimax-runner', 'atomcode-runner', 'qoder-runner', 'antigravity-runner', 'onlyloops-runner', 'linbo-runner', 'doubao-runner', 'lark-tool-runner', 'cli-identity-runner',
     ]);
   });
 });

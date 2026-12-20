@@ -1,0 +1,62 @@
+{
+  "name": "@botmux-ai/native-gateway-sdk",
+  "version": "0.0.0",
+  "description": "Versioned protocol, authenticated loopback client, and managed-core primitives for Botmux native IM gateways",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/cjs/index.cjs",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/types/packages/native-gateway-sdk/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/packages/native-gateway-sdk/src/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/cjs/index.cjs"
+    },
+    "./protocol": {
+      "types": "./dist/types/packages/native-gateway-sdk/src/protocol.d.ts",
+      "import": "./dist/esm/protocol.js",
+      "require": "./dist/cjs/protocol.cjs"
+    },
+    "./client": {
+      "types": "./dist/types/packages/native-gateway-sdk/src/client.d.ts",
+      "import": "./dist/esm/client.js",
+      "require": "./dist/cjs/client.cjs"
+    },
+    "./managed-core": {
+      "types": "./dist/types/packages/native-gateway-sdk/src/managed-core.d.ts",
+      "import": "./dist/esm/managed-core.js",
+      "require": "./dist/cjs/managed-core.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node ../../scripts/build-native-gateway-sdk.mjs",
+    "test": "node ../../scripts/test-native-gateway-sdk.mjs",
+    "prepare": "node ../../scripts/build-native-gateway-sdk.mjs",
+    "prepublishOnly": "node ../../scripts/test-native-gateway-sdk.mjs"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.19",
+    "esbuild": "0.28.0",
+    "typescript": "5.9.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/deepcoldy/botmux.git",
+    "directory": "packages/native-gateway-sdk"
+  },
+  "license": "MIT"
+}

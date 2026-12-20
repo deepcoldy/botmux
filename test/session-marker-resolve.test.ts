@@ -15,6 +15,13 @@ import {
   replaceManagedOriginCapabilityFile,
 } from '../src/core/managed-origin-capability.js';
 import {
+  __setDarwinLibprocProviderForTest,
+  darwinReadParentPid,
+  darwinReadProcessLstart,
+  formatDarwinProcessLstart,
+} from '../src/utils/darwin-libproc.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import {
   findCompletedAntigravityTurnIdsPaired,
   hashAntigravitySubmittedText,
 } from '../src/services/antigravity-transcript.js';
@@ -463,5 +470,98 @@ describe('markerBelongsToLiveProcess()', () => {
 
   it('rejects an unstamped marker when the live birth time is unreadable too', () => {
     expect(markerBelongsToLiveProcess(marker({}), { sessionId: 'sid', procStart: undefined })).toBe(false);
+  });
+});
+
+describe('Darwin libproc lstart formatting and ancestor walk (#5290)', () => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+
+  afterEach(() => {
+    __setDarwinLibprocProviderForTest(null);
+    Object.defineProperty(process, 'platform', originalPlatform);
+  });
+
+  it('formats XNU startTvsec to match POSIX LANG=C ps -o lstart= layout', () => {
+    // 2026-12-08T07:27:50Z (single-digit day must be space-padded)
+    expect(formatDarwinProcessLstart(BigInt(Date.UTC(2026, 11, 8, 7, 27, 50) / 1000), 'UTC0'))
+      .toBe('Tue Dec  8 07:27:50 2026');
+    // 2026-11-27T19:32:34Z (double-digit day)
+    expect(formatDarwinProcessLstart(BigInt(Date.UTC(2026, 10, 27, 19, 32, 34) / 1000), 'UTC0'))
+      .toBe('Fri Nov 27 19:32:34 2026');
+    expect(formatDarwinProcessLstart(BigInt(Date.UTC(2026, 11, 8, 7, 27, 50) / 1000), 'America/Los_Angeles'))
+      .toBe('Mon Dec  7 23:27:50 2026');
+    expect(formatDarwinProcessLstart(BigInt(Date.UTC(2026, 11, 8, 8, 0, 0) / 1000), 'America/Los_Angeles'))
+      .toBe('Tue Dec  8 00:00:00 2026');
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps marker identity stable across writer and reader TZ in the libproc walk', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-marker-tz-'));
+    const runProbe = (mode: 'write' | 'read', timeZone: string) => {
+      const source = `
+        import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+        import { join } from 'node:path';
+        Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+        const libproc = await import('./src/utils/darwin-libproc.js');
+        const processIdentity = await import('./src/utils/process-identity.js');
+        const marker = await import('./src/core/session-marker.js');
+        const dir = ${JSON.stringify(dir)};
+        const startTvsec = BigInt(Date.UTC(2026, 11, 8, 7, 27, 50) / 1000);
+        const info = (pid, ppid) => ({
+          pid, ppid, uid: 501, status: 2, comm: 'probe', name: 'probe', startTvsec, startTvusec: 123456n,
+        });
+        libproc.__setDarwinLibprocProviderForTest({
+          readProcessBsdInfo(pid) {
+            if (pid === 2000000001) return info(pid, 1);
+            if (pid === 2000000002) return info(pid, 2000000001);
+            return undefined;
+          },
+        });
+        const markersDir = join(dir, '.botmux-cli-pids');
+        const markerPath = join(markersDir, '2000000001');
+        if (${JSON.stringify(mode)} === 'write') {
+          mkdirSync(markersDir, { recursive: true });
+          const procStart = processIdentity.readProcessStartIdentity(2000000001);
+          writeFileSync(markerPath, JSON.stringify({ sessionId: 'sid', turnId: 'turn-1', procStart }));
+          console.log(JSON.stringify({ procStart }));
+        } else {
+          const stored = JSON.parse(readFileSync(markerPath, 'utf8'));
+          const liveStart = processIdentity.readProcessStartIdentity(2000000001);
+          const ctx = marker.findAncestorSessionMarkerContext(dir, 2000000002, 'sid');
+          console.log(JSON.stringify({ stored: stored.procStart, liveStart, ctx }));
+        }
+      `;
+      return spawnSyncTsEvalWithRepoImports(source, {
+        cwd: process.cwd(),
+        env: { ...process.env, TZ: timeZone },
+        encoding: 'utf8',
+        timeout: 20_000,
+      });
+    };
+
+    try {
+      const writer = runProbe('write', 'America/Los_Angeles');
+      expect(writer.status, writer.stderr).toBe(0);
+      const written = JSON.parse(writer.stdout.trim());
+      expect(written.procStart).toBeTruthy();
+
+      const reader = runProbe('read', 'Asia/Tokyo');
+      expect(reader.status, reader.stderr).toBe(0);
+      const resolved = JSON.parse(reader.stdout.trim());
+      expect(resolved.liveStart).toBe(written.procStart);
+      expect(resolved.ctx).toMatchObject({ sessionId: 'sid', turnId: 'turn-1', markerPid: 2_000_000_001 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed instead of throwing when a Darwin provider read fails', () => {
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    __setDarwinLibprocProviderForTest({
+      readProcessBsdInfo: () => { throw new Error('injected libproc failure'); },
+    } as any);
+    expect(() => darwinReadProcessLstart(2_000_000_001)).not.toThrow();
+    expect(darwinReadProcessLstart(2_000_000_001)).toBeUndefined();
+    expect(() => darwinReadParentPid(2_000_000_001)).not.toThrow();
+    expect(darwinReadParentPid(2_000_000_001)).toBeUndefined();
   });
 });

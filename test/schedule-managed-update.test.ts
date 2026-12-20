@@ -90,7 +90,7 @@ describe('managed schedule frequency update', () => {
     expect(result).toMatchObject({ ok: true, task: { schedule: '30 */4 * * *', enabled: true, calendar: 'cn' } });
     const after = getTask(before.id, APP_ID)!;
     expect(after.parsed).toMatchObject({ kind: 'cron', expr: '30 */4 * * *' });
-    expect(withoutFrequency(after as never)).toEqual(withoutFrequency(before as never));
+    expect(withoutFrequency(after as never)).toEqual({ ...withoutFrequency(before as never), nextRunTimeZone: scheduleTimeZone() });
     expect(resolveSchedulePrecondition(after, APP_ID)).toEqual({
       kind: 'configured', enabled: true, source: { kind: 'inline', script: 'printf 1' },
     });

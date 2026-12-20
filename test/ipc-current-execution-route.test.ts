@@ -1,4 +1,6 @@
 import { createProtectedLoopbackProxyAttestation, PROTECTED_LOOPBACK_ATTESTATION_HEADER } from '../src/core/protected-loopback-attestation.js';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetTriggerTurns, rememberTriggerTurn } from '../src/core/turn-origin.js';
 import { startIpcServer, setIpcAuthSecret, setLarkAppId, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
@@ -7,10 +9,10 @@ import * as workerPool from '../src/core/worker-pool.js';
 import { spawnTsEvalWithRepoImports, spawnTsScript } from './helpers/ts-runner.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
 import { loopbackFetchImpl } from '../src/core/loopback-fetch.js';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { publishActiveTurn, writeSessionIdentity, recallProvenIdentityContent } from '../src/core/cli-identity.js';
+import { publishActiveTurn, writeSessionIdentity, recallProvenIdentityContent, sessionIdentityBinDir, sessionIdentityPath } from '../src/core/cli-identity.js';
 import { config } from '../src/config.js';
 import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platform/credential-grant-client.js';
 import { trackTurnIdentityPublication } from '../src/core/turn-cli-identity.js';
@@ -47,7 +49,7 @@ async function startProvenPlatformTurn() {
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
   const attestation = await import('../src/core/current-actor-attestation.js');
   vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
-    ok: true, peer: { pid: process.pid, procStart: '1' },
+    ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
   });
   const attest = vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockImplementation(() => ({
     ds, turnId: ds.managedTurnOrigin.turnId, generation: ds.workerGeneration,
@@ -243,7 +245,7 @@ describe('POST /api/current-execution', () => {
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
     const attestation = await import('../src/core/current-actor-attestation.js');
     vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
-      ok: true, peer: { pid: process.pid, procStart: '1' },
+      ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
     });
     const proven = vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockReturnValue({
       ds, turnId: ds.managedTurnOrigin.turnId, generation: ds.workerGeneration,
@@ -309,7 +311,9 @@ describe('POST /api/current-execution', () => {
       expect(verified.env).toContain(tool === 'codebase' ? 'current.code.token' : token);
       expect(verified.env).not.toContain('stored.user.token');
       expect(allow).not.toHaveBeenCalled();
-      expect((await fetchIdentity({ as: 'ou_else' })).status).toBe(403);
+      const named = await fetchIdentity({ as: 'ou_else' });
+      expect(named.status).toBe(403);
+      expect(JSON.stringify(await named.json())).not.toMatch(/current\.code\.token|signature/);
       allow.mockReturnValue(false);
       expect((await (await fetchIdentity()).json()).env).toBe(verified.env);
       expect(allow).not.toHaveBeenCalled();
@@ -499,9 +503,9 @@ describe('POST /api/current-execution', () => {
     try {
       await publishTurnCliIdentity({ botConfig, sessionDataDir: dataDir, sessionId: 's-execution',
         senderOpenId: 'ou_boundowner', turnId, storageModel: 'proven' });
-      const switched = await requestExecutionIdentity(ds, { as: 'ou_boundowner' });
-      expect(switched.status).toBe(403);
-      expect(JSON.stringify(await switched.json())).not.toContain(cloudJwt);
+      const named = await requestExecutionIdentity(ds, { as: 'ou_boundowner' });
+      expect(named.status).toBe(403);
+      expect(JSON.stringify(await named.json())).not.toContain(cloudJwt);
       const response = await requestExecutionIdentity(ds, { region: 'cn' });
       expect(response.status).toBe(200);
       expect(JSON.stringify(await response.json())).toContain(cloudJwt);
@@ -642,7 +646,7 @@ describe('POST /api/current-execution', () => {
     vi.spyOn(workerPool, 'identityModelRefusalReason').mockReturnValue(undefined);
     const attestation = await import('../src/core/current-actor-attestation.js');
     vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
-      ok: true, peer: { pid: process.pid, procStart: '1' },
+      ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
     });
     let twoRegionalCallersReady!: () => void;
     const twoRegionalCallers = new Promise<void>(resolve => { twoRegionalCallersReady = resolve; });
@@ -802,7 +806,7 @@ describe('POST /api/current-execution', () => {
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
     const attestation = await import('../src/core/current-actor-attestation.js');
     vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
-      ok: true, peer: { pid: process.pid, procStart: '1' },
+      ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
     });
     const attest = vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockImplementation(() => ({
       ds, turnId: ds.managedTurnOrigin.turnId, generation: ds.workerGeneration,
@@ -1592,7 +1596,7 @@ describe('POST /api/current-execution', () => {
     expect(refusals()).toHaveLength(3);
   });
 
-  it.skipIf(process.platform !== 'linux')('the wrapper runner tells a proven caller which step refused, and prints no identity', async () => {
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('the wrapper runner tells a proven caller which step refused, and prints no identity', async () => {
     const ds = session(); delete ds.reportedIdentityModel;
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
     vi.spyOn(await import('../src/bot-registry.js'), 'getBot').mockReturnValue({ config: {
@@ -1631,6 +1635,86 @@ describe('POST /api/current-execution', () => {
       expect(served.stdout).toBe(recallProvenIdentityContent(dataDir, 's-execution', 'trigger-current', 'bytedcli'));
     } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });
+
+  it.skipIf(process.platform !== 'darwin')('serves the new Darwin turn through the installed wrapper and refuses an old shell', async () => {
+    const ds = session();
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === ds.session.sessionId ? ds : undefined);
+    vi.spyOn(await import('../src/bot-registry.js'), 'getBot').mockReturnValue({ config: {
+      larkAppId: ds.larkAppId, larkToolBinding: true, backendType: 'pty',
+    } } as any);
+    ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-darwin-credential-'));
+    previousDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
+    const fakeBin = join(dataDir, 'bin');
+    mkdirSync(fakeBin);
+    writeFileSync(join(fakeBin, 'bytedcli'), '#!/bin/sh\nprintf "%s\\n" "$BYTEDCLI_USER_CLOUD_JWT"\n', { mode: 0o755 });
+    const publish = (turnId: string, user: string, model: 'single' | 'proven') => writeSessionIdentity(dataDir, ds.session.sessionId, {
+      tool: 'bytedcli', cloudJwt: `test-jwt-${user}`, turnId, openId: user,
+    }, model);
+    const wrapper = join(sessionIdentityBinDir(dataDir, ds.session.sessionId), 'bytedcli');
+    const invoke = (file: string) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn(file, ['userinfo'], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', data => { stdout += data; });
+      child.stderr.on('data', data => { stderr += data; });
+      child.once('error', reject);
+      child.once('close', code => resolve({ code, stdout, stderr }));
+    });
+    // Keep this real process alive across the new turn. The tool it starts
+    // after the transition has a new PID, but descends from this old shell.
+    const oldShell = spawn('/bin/sh', ['-c', 'printf "ready\\n"; read -r run; exec "$1" userinfo', 'old-shell', wrapper],
+      { stdio: ['pipe', 'pipe', 'pipe'] });
+    let oldStdout = '', oldStderr = '';
+    oldShell.stderr.on('data', data => { oldStderr += data; });
+    const oldExit = once(oldShell, 'close');
+    try {
+      expect(String((await once(oldShell.stdout, 'data'))[0]).trim()).toBe('ready');
+      oldShell.stdout.on('data', data => { oldStdout += data; });
+      const oldBirth = readAttestedProcessStartIdentity(oldShell.pid!);
+      expect(oldBirth).toBeTruthy();
+      publish('om_turn_a', 'ou_alice', 'single');
+      expect(existsSync(sessionIdentityPath(dataDir, ds.session.sessionId, 'bytedcli'))).toBe(true);
+
+      const installerPath = join(dataDir, 'install-wrapper.mts');
+      writeFileSync(installerPath, `
+        import { prepareTriggerUserCliEnv } from ${JSON.stringify(new URL('../src/core/cli-identity.ts', import.meta.url).href)};
+        import { resolveIdentityStorageModel } from ${JSON.stringify(new URL('../src/core/lark-tool-binding.ts', import.meta.url).href)};
+        const model = resolveIdentityStorageModel({ platform: process.platform, backendType: 'pty',
+          binding: true, sandboxEngaged: false, loopbackShared: true });
+        prepareTriggerUserCliEnv({ PATH: ${JSON.stringify(`${fakeBin}:/usr/bin:/bin`)} },
+          ${JSON.stringify(dataDir)}, ${JSON.stringify(ds.session.sessionId)}, { enabled: true, tools: ['bytedcli'] },
+          console.error, model, { appId: ${JSON.stringify(ds.larkAppId)}, ipcPort: ${ipc.port} });
+      `);
+      const installer = spawnTsScript(installerPath, [], { stdio: ['ignore', 'ignore', 'pipe'] });
+      let installLog = '';
+      installer.stderr!.on('data', data => { installLog += data; });
+      expect((await once(installer, 'close'))[0], installLog).toBe(0);
+      expect(existsSync(wrapper), installLog).toBe(true);
+      expect(existsSync(sessionIdentityPath(dataDir, ds.session.sessionId, 'bytedcli'))).toBe(false);
+
+      ds.managedTurnOrigin = { ...ds.managedTurnOrigin, turnId: 'om_turn_b', callerOpenId: 'ou_bob',
+        preexistingProcessIdentities: [...ds.managedTurnOrigin.preexistingProcessIdentities, `${oldShell.pid}:${oldBirth}`] };
+      publish('om_turn_b', 'ou_bob', 'proven');
+      const current = await invoke(wrapper);
+      expect(current.code, current.stderr).toBe(0);
+      expect(current.stdout.trim()).toBe('test-jwt-ou_bob');
+
+      oldShell.stdin.end('run\n');
+      expect((await oldExit)[0]).toBe(77);
+      expect(oldStderr).toContain('current_execution_unverified');
+      expect(oldStdout).toBe('');
+
+      ds.workerGeneration++;
+      const stale = await invoke(wrapper);
+      expect(stale.code).toBe(77);
+      expect(stale.stdout).toBe('');
+    } finally {
+      if (oldShell.exitCode === null && oldShell.signalCode === null) oldShell.kill();
+      await oldExit;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 20_000);
 
   it('does not let a valid host HMAC bypass current process attestation', async () => {
     const secret = 'current-execution-test-secret'; setIpcAuthSecret(secret);

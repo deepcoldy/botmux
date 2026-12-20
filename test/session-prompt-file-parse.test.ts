@@ -7,14 +7,14 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import { parseSessionCommandForTest } from '../src/cli/session-command.js';
 
-// 本文件使用 vi.mock 工厂 + importOriginal，属于 bun 腿自动 deferred 的
-// 模块注册表语义；Node/vitest 门禁（CI 的 test shards）执行本文件。
+// Keep the real filesystem and spy on reads so the parser cannot hide a stdin
+// read behind an in-memory fixture. Both runners execute the same regression.
 // 守的行为：`session start --prompt-file <path>` 的参数解析不得再读取 stdin。
 // 旧实现无条件执行 `one(rest, '--prompt') ?? stdinText()`，而 stdinText() 会
 // 同步 readFileSync(0)；在 Bun 下 stdin 是保持打开的管道时该调用永久阻塞
 // （真实子进程形状的双引擎回归见 session-start-prompt-file.test.ts）。
-vi.mock('node:fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs')>();
+vi.mock('node:fs', () => {
+  const actual = require('node:fs') as typeof import('node:fs');
   return {
     ...actual,
     readFileSync: vi.fn(actual.readFileSync),

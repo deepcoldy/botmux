@@ -1,6 +1,7 @@
 import { SKILL_API_OPERATIONS } from './bytedcli-skill-api.js';
 import packagedCatalog from './bytedcli-operation-catalog.json' with { type: 'json' };
 import { BYTEDCLI_BUSINESS_COMMAND_CATALOG } from './bytedcli-business-command-catalog.js';
+import { currentBytedcliRegistry } from './bytedcli-registry-context.js';
 
 export const BYTEDCLI_AUDITED_RELEASE = '0.199.0' as const;
 export const BYTEDCLI_OPERATION_CATALOG_VERSION = '2026-11-27.2' as const;
@@ -39,8 +40,8 @@ export interface BytedcliGrammarEntry {
 }
 interface BytedcliOperationGrammar {
   readonly schema: 'botmux.bytedcli-operation-catalog.v1';
-  readonly cliVersion: typeof BYTEDCLI_AUDITED_RELEASE;
-  readonly catalogVersion: typeof BYTEDCLI_OPERATION_CATALOG_VERSION;
+  readonly cliVersion: string;
+  readonly catalogVersion: string;
   readonly validators: Readonly<Record<string, BytedcliFlagValidator>>;
   readonly commonFlags: readonly BytedcliGrammarFlag[];
   readonly entries: readonly BytedcliGrammarEntry[];
@@ -56,10 +57,11 @@ export interface BytedcliOperationCatalogEntry {
   readonly aliases: readonly (readonly string[])[];
   readonly effect: BytedcliOperationEffect;
   readonly allowedFlags: readonly string[];
-  readonly cliVersion: typeof BYTEDCLI_AUDITED_RELEASE;
+  readonly cliVersion: string;
   readonly execution: BytedcliOperationExecution;
   readonly condition?: string;
   readonly inputFlags?: readonly string[];
+  readonly readRequiresCatalogProof?: true;
   readonly requiredRuntime?: 'db-cli';
 }
 
@@ -130,11 +132,11 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 /** Only the packaged, reviewed data is accepted; there is no runtime catalog loader. */
-function validateCatalog(raw: unknown): BytedcliOperationGrammar {
+export function validateBytedcliOperationGrammar(raw: unknown,cliVersion:string=BYTEDCLI_AUDITED_RELEASE,catalogVersion:string=BYTEDCLI_OPERATION_CATALOG_VERSION): BytedcliOperationGrammar {
   const rec = object(raw, ['schema', 'cliVersion', 'catalogVersion', 'validators', 'commonFlags', 'entries',
     'positionalValidators', 'resourceSelectors', 'resources', 'exclusiveFlags', 'helpGroups']);
-  if (rec.schema !== 'botmux.bytedcli-operation-catalog.v1' || rec.cliVersion !== BYTEDCLI_AUDITED_RELEASE
-    || rec.catalogVersion !== BYTEDCLI_OPERATION_CATALOG_VERSION) invalid();
+  if (rec.schema !== 'botmux.bytedcli-operation-catalog.v1' || rec.cliVersion !== cliVersion
+    || rec.catalogVersion !== catalogVersion) invalid();
   if (!rec.validators || typeof rec.validators !== 'object' || Array.isArray(rec.validators)) invalid();
   const validators = rec.validators as Record<string, unknown>;
   if (Object.keys(validators).length === 0 || Object.keys(validators).length > 128
@@ -150,7 +152,7 @@ function validateCatalog(raw: unknown): BytedcliOperationGrammar {
       || typeof entry.effect !== 'string' || !['read', 'write', 'auth', 'help'].includes(entry.effect)) invalid();
     ids.add(entry.id);
     const canonical = strings(entry.path, word);
-    if (canonical.join('.') !== entry.id || !Array.isArray(entry.aliases) || entry.aliases.length > 16) invalid();
+    if (!Array.isArray(entry.aliases) || entry.aliases.length > 16) invalid();
     for (const path of [canonical, ...entry.aliases.map(alias => strings(alias, word))]) {
       const key = path.join('.'); if (paths.has(key)) invalid(); paths.add(key);
     }
@@ -186,7 +188,7 @@ function validateCatalog(raw: unknown): BytedcliOperationGrammar {
   return deepFreeze(raw as BytedcliOperationGrammar);
 }
 
-export const BYTEDCLI_OPERATION_GRAMMAR = validateCatalog(packagedCatalog);
+export const BYTEDCLI_OPERATION_GRAMMAR = validateBytedcliOperationGrammar(packagedCatalog);
 /** Informational support catalog, derived from the parser's validated grammar. */
 export const BYTEDCLI_OPERATION_CATALOG: readonly BytedcliOperationCatalogEntry[] = deepFreeze(
   [{ id: 'git.push', path: ['git', 'push'], aliases: [['botmux-git', 'push']], effect: 'write' as const,
@@ -197,5 +199,27 @@ export const BYTEDCLI_OPERATION_CATALOG: readonly BytedcliOperationCatalogEntry[
   ...BYTEDCLI_BUSINESS_COMMAND_CATALOG.map(entry => ({ id: entry.id, path: entry.path, aliases: entry.aliases,
     effect: entry.effect, allowedFlags: [...Object.keys(entry.flags), '--json', '--site', '--no-auto-upgrade'],
     cliVersion: BYTEDCLI_AUDITED_RELEASE, execution: entry.execution, condition: entry.condition, inputFlags: entry.inputFlags,
+    ...(entry.readRequiresCatalogProof ? { readRequiresCatalogProof: true as const } : {}),
     ...(entry.requiredRuntime ? { requiredRuntime: entry.requiredRuntime } : {}) }))],
 );
+
+/** Runtime consumers use the host snapshot; exports above are migration compatibility data. */
+export function getBytedcliOperationGrammar(): typeof BYTEDCLI_OPERATION_GRAMMAR {
+  return (currentBytedcliRegistry()?.grammar ?? BYTEDCLI_OPERATION_GRAMMAR) as unknown as typeof BYTEDCLI_OPERATION_GRAMMAR;
+}
+export function getBytedcliOperationCatalog(): readonly BytedcliOperationCatalogEntry[] {
+  const registry=currentBytedcliRegistry();if(!registry)return BYTEDCLI_OPERATION_CATALOG;
+  const grammar=getBytedcliOperationGrammar();
+  return Object.freeze([
+    // Git is a protocol adapter, with its declaration supplied by the migrated grammar.
+    ...grammar.entries.map(e=>({id:e.id,path:e.path,aliases:e.aliases,effect:e.effect,allowedFlags:e.flags.map(f=>f.name),
+      cliVersion:registry.cliVersion,execution:e.effect==='auth'||e.effect==='help'?'host-api':'audited-native'})),
+    ...registry.business.map(e=>({id:e.id,path:e.path,aliases:e.aliases,effect:e.effect,allowedFlags:Object.keys(e.flags),
+      cliVersion:registry.cliVersion,execution:e.execution,condition:e.condition,inputFlags:e.inputFlags,requiredRuntime:e.requiredRuntime,
+      ...(e.effect === 'read' && (e.readRequiresCatalogProof ?? (e.match !== undefined || e.validate !== undefined)) ? {readRequiresCatalogProof:true as const}: {})})),
+    ...registry.apis.filter(e=>!registry.business.some(b=>b.id===e.id)).map(e=>({id:e.id,path:e.invocations[0]?.path??['skill-api',e.id.replace(/^skill-api\./,'')],
+      aliases:e.invocations.flatMap(i=>[i.path,...i.aliases??[]]).slice(1),effect:e.effect,
+      allowedFlags:[...new Set(e.invocations.flatMap(i=>Object.keys(i.flags)))],cliVersion:registry.cliVersion,execution:'host-api'})),
+    ...((registry.grammar as any).adapters??[]),
+  ]) as readonly BytedcliOperationCatalogEntry[];
+}

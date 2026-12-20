@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
+import { BytedcliBrokerError } from '../src/core/bytedcli-broker-process.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
 import { parseBytedcliExecResponse } from '../src/cli/bytedcli-exec-protocol.js';
@@ -38,6 +39,21 @@ const machinePolicy = () => Object.freeze({ globalRevision: 'explicit', botPolic
 }) });
 const machineAuthority = (authority: any) => ({ ...authority, actor: undefined, executionIdentity: 'machine', operationPolicy: machinePolicy() });
 describe('bounded host business execution', () => {
+  it.each(['machine', 'actor'])('records the actual %s lease account, session and result, without tokens', async kind => {
+    const s = setup({ lease: { accountUsername: 'verified.account', accountEmail: 'verified@example.test', source: kind === 'machine' ? 'machine' : 'platform' } });
+    const response = await s.executor.execute(s.request(read(), 'audit-account', { authority: { ...s.authority, executionIdentity: kind } }));
+    expect(response.outcome).toBe('completed');
+    expect(s.audit.at(-1)).toMatchObject({ sessionId: 'session', executionMode: 'mixed', executionIdentity: kind,
+      accountUsername: 'verified.account', accountEmail: 'verified@example.test', success: true, dispatched: true });
+    expect(s.audit.at(-1).actorOpenId).toBe(kind === 'actor' ? 'ou_person' : undefined);
+    expect(JSON.stringify(s.audit)).not.toContain('active-secret'); await s.executor.close();
+  });
+  it('records credential acquisition failures without claiming that an account was used', async () => {
+    const s = setup({ dependencies: { leases: { machine: async () => { throw new BytedcliBrokerError('machine_auth_required'); }, actor: async () => { throw new Error('unexpected'); } } } });
+    expect((await s.executor.execute(s.request())).errorCode).toBe('machine_auth_required');
+    expect(s.audit.at(-1)).toMatchObject({ executionIdentity: 'none', success: false, dispatched: false, errorCode: 'machine_auth_required' });
+    expect(s.dispatches).toHaveLength(0); await s.executor.close();
+  });
   it.each(['credentials', 'execution', 'output_validation'] as const)('reports safe timing when %s exhausts the request deadline', async stage => {
     vi.useFakeTimers(); const warning = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     let release!: () => void; const gate = new Promise<void>(resolve => release = resolve);
@@ -305,6 +321,20 @@ describe('bounded host business execution', () => {
     expect((await s.executor.execute(s.request(write()))).outcome).toBe('completed'); revoked = true;
     const result = await s.executor.execute(s.request(write()));
     expect(result.outcome).toBe('write_outcome_unknown'); expect(result.stdoutBase64).toBe(''); expect(s.dispatches).toHaveLength(1);
+  });
+  it('keeps the settled upstream diagnostics when a replay revalidate fails', async () => {
+    let revoked = false;
+    const upstream = { httpStatus: 403, businessCode: 'ACCESS_DENIED', logId: 'replay-log' };
+    const s = setup({
+      lease: { stillCurrent: async () => revoked ? 'binding_changed' : undefined },
+      run: async () => { throw new BytedcliBrokerError('upstream_failed', upstream); },
+    });
+    const first = parseBytedcliExecResponse(await s.executor.execute(s.request(write())));
+    expect(first).toMatchObject({ outcome: 'write_outcome_unknown', failureCode: 'upstream_failed', upstream });
+    revoked = true;
+    const replay = parseBytedcliExecResponse(await s.executor.execute(s.request(write())));
+    expect(replay).toMatchObject({ outcome: 'write_outcome_unknown', failureCode: 'binding_changed', upstream });
+    expect(s.dispatches).toHaveLength(1);
   });
   it('treats a nonzero generic write exit as uncertain rather than proving no remote mutation', async () => {
     const s = setup({ run: () => ({ stdout: Buffer.alloc(0), stderr: Buffer.from('failed after send'), exitCode: 1 }) });

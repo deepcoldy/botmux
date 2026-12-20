@@ -7,19 +7,19 @@
  *   2. `docs_only=true|false`: whether a pull request touches ONLY pure
  *      documentation/static media assets and may use the docs-only fast-path.
  *   3. `bun_mode=full|targeted|skip`: how `bun-test-shards` and `bun-test` run.
- *      - `full`: all 3 Bun shards covering 100% of non-allowlist unit tests +
+ *      - `full`: all 12 Bun shards covering 100% of non-allowlist unit tests +
  *        full timing artifact verification. ALWAYS used on `push` to master,
  *        diff errors, binary/Bun-triggering PRs, and ANY PR where Vitest falls
  *        back to `full` (because Vitest now runs allowlist-only, so Bun must
  *        cover the full non-allowlist suite with zero gap).
  *      - `targeted`: localized PRs eligible for reverse-dependency targeting.
- *        `bun-test (1/3)` runs `test:bun:self-check` plus every non-allowlist
+ *        `bun-test (1/12)` runs `test:bun:self-check` plus every non-allowlist
  *        reverse-dependency affected test, non-allowlist PR-changed unit test,
  *        `VITEST_CORE_CANARY_TESTS`, and `BUN_RUNTIME_CANARY_TESTS` (including
  *        `test/vitest-only-allowlist.test.ts`); the remaining shards exit fast.
  *      - `skip`: pure docs PRs (`docs_only=true`), where doc consistency tests
- *        run in `test (1/1)`.
- *   4. `vitest_mode=full|targeted|targeted-empty|skip`: how `test (1/1)` runs.
+ *        run in `test (1/2)`.
+ *   4. `vitest_mode=full|targeted|targeted-empty|skip`: how `test (1/2)` runs.
  *      - `full`: runs the full checked-in `test/vitest-only-allowlist.json`
  *        slice (`BOTMUX_VITEST_ALLOWLIST_ONLY=1`). ALWAYS used on `push` to
  *        master, diff errors, missing outputs, core/infra/unknown-dir changes,
@@ -34,7 +34,7 @@
  *        (100% of affected tests + canaries run in `bun-test`). Vitest skips
  *        install/build/tests and fast-passes in ~5s.
  *      - `skip`: pure docs PRs (`docs_only=true`), preserving the existing
- *        docs-only fast-path in `test (1/1)`.
+ *        docs-only fast-path in `test (1/2)`.
  *   5. `vitest_partition=allowlist`: marker proving the base classifier uses
  *      split-engine partitioning (so an older base classifier without this
  *      marker automatically fails safe to full Bun + full Vitest allowlist).
@@ -205,7 +205,7 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
 /**
  * Unit tests that read real repository documentation files (`README*.md`,
  * `docs-site/docs/{en,zh}/slash-commands.md`). Even on a docs-only PR,
- * `test (1/3)` still executes all of these (and `build` still executes
+ * `test (1/2)` still executes all of these (and `build` still executes
  * `scripts/audit-public-domains.mjs`) so doc regressions never slip through.
  */
 export const DOCS_CONSISTENCY_TESTS = Object.freeze([
@@ -217,7 +217,7 @@ export const DOCS_CONSISTENCY_TESTS = Object.freeze([
  * Paths that directly affect Bun runtime semantics, Bun test execution, or
  * sandbox/filesystem/fetch primitives where Node (Vitest) and Bun diverge.
  * Changing any of these (or any BINARY_TRIGGER_RULES path) forces `bun_mode=full`
- * so both full Bun shards execute on the PR.
+ * so all full Bun shards execute on the PR.
  */
 export const BUN_FULL_TRIGGER_RULES = Object.freeze([
   Object.freeze({
@@ -284,18 +284,21 @@ export const BUN_RUNTIME_CANARY_TESTS = Object.freeze([
 
 /**
  * Maximum number of changed files allowed for `vitest_mode=targeted`.
- * Larger diffs always fail-closed to all 3 full Vitest shards.
+ * Larger diffs always fail-closed to both full Vitest shards.
  */
 export const VITEST_MAX_TARGETED_CHANGED_FILES = 20;
 
 /**
  * Maximum total targeted Vitest files allowed before automatically falling back
- * to `vitest_mode=full` (high fan-out guard).
+ * to `vitest_mode=full` (high fan-out guard). Calibrated against the real
+ * reverse-dependency graph for representative dashboard pages; the count grows
+ * as dashboard/history tests are added, so this is raised with headroom rather
+ * than letting a single new reachable test flip a leaf-page change to full.
  */
-export const VITEST_MAX_TARGETED_TESTS = 120;
+export const VITEST_MAX_TARGETED_TESTS = 140;
 
 /**
- * Conservative full-suite trigger rules for Vitest (`test (1..3/3)`).
+ * Conservative full-suite trigger rules for Vitest (`test (1..2/2)`).
  * Any file matching `BINARY_TRIGGER_RULES`, `BUN_FULL_TRIGGER_RULES`, or any
  * rule below unconditionally forces `vitest_mode=full`.
  */
@@ -1217,7 +1220,7 @@ export function classifyVitestTestMode(files, {
   if (docsOnly) {
     return {
       vitestMode: 'skip',
-      vitestReason: 'docs-only PR preserves docs-only fast-path (doc consistency tests run in test 1/1)',
+      vitestReason: 'docs-only PR preserves docs-only fast-path (doc consistency tests run in test 1/2)',
       vitestFallbackReason: null,
       vitestFullMatched: [],
       vitestDisallowedFiles: [],
@@ -1731,7 +1734,7 @@ export function decideCiGates({
   let bunReason;
 
   if (docs.docsOnly) {
-    bunReason = 'docs-only PR skips Bun shards (doc consistency tests run in test 1/1)';
+    bunReason = 'docs-only PR skips Bun shards (doc consistency tests run in test 1/2)';
   } else if (
     bun.bunMode === 'full'
     || vitest.vitestMode === 'full'

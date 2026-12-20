@@ -59,7 +59,8 @@ describe('CLI UI locale is convenience, not capacity admission', () => {
     const result = run(path);
     expect(result.child.status, result.stderr).toBe(0);
     expect(result.observed).toEqual({ locale: 'en', normalRefused: true, strictRefused: true });
-    expect(result.stderr).toContain('executionConcurrency candidate refused');
+    expect(result.stderr).toContain('candidate refused');
+    expect(result.stderr).toContain('invalid executionConcurrency');
     expect(readFileSync(path)).toEqual(before);
   });
   it('explicit lang still overrides a valid configured locale', () => {

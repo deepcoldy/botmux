@@ -1,12 +1,8 @@
 /** Trusted-host-only group dismissal IPC: authentication, options and outcomes. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const h = vi.hoisted(() => ({
-  dismiss: vi.fn(),
-  cleanup: vi.fn(),
-}));
-vi.mock('../src/core/dismiss-command.js', () => ({ dismissSessionGroup: h.dismiss }));
-vi.mock('../src/core/worktree-cleanup-run.js', () => ({ cleanupDismissWorktrees: h.cleanup }));
+vi.mock('../src/core/dismiss-command.js', () => ({ dismissSessionGroup: vi.fn() }));
+vi.mock('../src/core/worktree-cleanup-run.js', () => ({ cleanupDismissWorktrees: vi.fn() }));
 
 import {
   setIpcAuthSecret,
@@ -16,6 +12,13 @@ import {
 } from '../src/core/dashboard-ipc-server.js';
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
 import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import { dismissSessionGroup } from '../src/core/dismiss-command.js';
+import { cleanupDismissWorktrees } from '../src/core/worktree-cleanup-run.js';
+
+const h = {
+  dismiss: vi.mocked(dismissSessionGroup),
+  cleanup: vi.mocked(cleanupDismissWorktrees),
+};
 
 const HOST_SECRET = 'test-group-dismiss-host-secret';
 const CHAT = 'oc_dismiss';

@@ -202,14 +202,22 @@ export class CodexAppServerProbe {
     detached = false,
     registerForceClose?: (forceClose: () => void) => (() => void),
     prefixArgs: readonly string[] = [],
+    seccompFilter?: Buffer,
   ) {
     this.useProcessGroup = detached && process.platform !== 'win32';
     this.child = spawn(codexBin, [...prefixArgs, 'app-server', '--listen', 'stdio://'], {
       cwd,
       env,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      // fd 3 carries the bwrap seccomp filter when the caller uses a direct
+      // seccomp launch (`--seccomp 3`); fds 0-2 remain the RPC pipes.
+      stdio: seccompFilter ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
       detached: this.useProcessGroup,
     });
+    if (seccompFilter) {
+      const filterFd = this.child.stdio[3] as NodeJS.WritableStream | undefined;
+      filterFd?.on('error', () => {});
+      filterFd?.end(seccompFilter);
+    }
     this.unregisterForceClose = registerForceClose?.(() => this.forceClose());
     this.child.stdout.setEncoding('utf8');
     this.child.stdout.on('data', chunk => this.rpc.push(chunk));

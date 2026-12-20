@@ -500,7 +500,8 @@ export function restartNoteMayPrefix(item: PendingCliInput): boolean {
     && !item.vcMeetingImTurnOrigin
     && !item.codexAppInput
     && !item.codexAppDispatchId
-    && !item.taskContinuation;
+    && !item.taskContinuation
+    && !item.trustedCaller?.taskContinuation;
 }
 
 /** `item` with the note in front of what the CLI receives. The logical

@@ -23,6 +23,9 @@ export interface MessageListenerCreator {
 /** A listener's authority belongs to its exact input, never the whole session. */
 export interface MessageListenerExecution {
   turnId: string;
+  /** Exact chat that admitted this input. Optional only for pre-chat-binding
+   * persisted rows; automatic continuation must reject a missing value. */
+  chatId?: string;
   revision: string;
   groupRevision?: string;
 }
@@ -105,8 +108,9 @@ export function messageListenerExecutionRevision(listener: MessageListenerConfig
   }))).digest('hex');
 }
 
-export function bindMessageListenerExecution(turnId: string, listener: MessageListenerConfig, groupRevision?: string): MessageListenerExecution {
-  return { turnId, revision: messageListenerExecutionRevision(listener), ...(groupRevision ? { groupRevision } : {}) };
+export function bindMessageListenerExecution(turnId: string, listener: MessageListenerConfig, groupRevision?: string, chatId?: string): MessageListenerExecution {
+  return { turnId, revision: messageListenerExecutionRevision(listener),
+    ...(chatId ? { chatId } : {}), ...(groupRevision ? { groupRevision } : {}) };
 }
 
 export function resolveMessageListenerExecution(input: {

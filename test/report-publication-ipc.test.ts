@@ -280,11 +280,13 @@ describe('source reply IPC', () => {
     expect(journals()).toEqual([]);
   });
   it('posts once at the original root, stores context durably, and never triggers a model', async () => {
+    getBot(APP).config.replyFooterSession = true;
     const body = request();
     expect(await reply(body)).toMatchObject({ status: 200, body: { delivery: 'reply', publishedMessageId: 'om_reply' } });
     expect((await reply(body)).status).toBe(200);
     expect(mocks.reply).toHaveBeenCalledTimes(1);
     expect(mocks.reply.mock.calls[0].slice(0, 2)).toEqual([APP, 'om_dispatch']);
+    expect(mocks.reply.mock.calls[0][2]).toContain('sid: source');
     expect(mocks.fetch).not.toHaveBeenCalled();
     sessionStore.init(APP);
     const persisted = sessionStore.getSession('source');
@@ -409,6 +411,14 @@ describe('source reply IPC', () => {
 });
 
 describe('report publication IPC', () => {
+  it.each(['publish', 'relay'] as const)('uses the publishing session footer for %s including offline fallback', async delivery => {
+    getBot(APP).config.replyFooterSession = true;
+    mocks.online.mockReturnValue(undefined);
+    const result = await report(delivery === 'relay' ? { delivery, relayFallback: 'publish', explicitDispatchRoot: true } : {});
+    expect(result.status).toBe(200);
+    expect(mocks.reply.mock.calls[0][2]).toContain('sid: source');
+  });
+
   it.each(['thread', 'chat'] as const)('publishes to the dispatch thread from %s scope', async scope => {
     sessions.clear(); ds.scope = scope; ds.session.scope = scope;
     if (scope === 'chat') {

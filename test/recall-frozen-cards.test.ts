@@ -82,11 +82,12 @@ vi.mock('../src/core/turn-reply-card.js', async importOriginal => {
   };
 });
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', cliId: 'claude-code' },
   })),
   getAllBots: vi.fn(() => []),
+  getBotBrand: vi.fn(() => 'feishu'),
   // Streaming-card usage gate reads this; 'streaming' lets the snapshot flow
   // (the reader then finds no transcript → empty snapshot, asserted below).
   resolveUsageDisplay: vi.fn(() => 'streaming'),
@@ -101,6 +102,9 @@ vi.mock('../src/config.js', () => ({
 
 vi.mock('../src/global-config.js', () => ({
   isRemoteAccessEnabled: vi.fn(() => false),
+  // substituteCardControlFor resolves the machine-wide personal-substitute
+  // snapshot; an empty document keeps the legacy per-bot path in these tests.
+  readGlobalConfig: vi.fn(() => ({})),
 }));
 
 vi.mock('../src/platform/binding.js', () => ({
@@ -110,6 +114,8 @@ vi.mock('../src/platform/binding.js', () => ({
 
 vi.mock('../src/services/session-store.js', () => ({
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
+  getSession: vi.fn(),
+  readSessionsByRoots: vi.fn(() => []),
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
@@ -1772,6 +1778,185 @@ describe('usageRefreshShouldRun (arm/clear predicate)', () => {
     ds.session.cliId = 'claude-code';
     return ds;
   }
+
+  function liveCommentary(cliId: 'codex-app' | 'codex' | 'antigravity') {
+    const config = { larkAppId: APP_ID, cliId, followUpReply: true, taskProgressInCard: true };
+    getBotMock.mockReturnValue({ config } as any);
+    const ds = workingDs();
+    const worker = Object.assign(new EventEmitter(), {
+      connected: true, killed: false, pid: 123, send: vi.fn(), kill: vi.fn(),
+      stdout: new EventEmitter(), stderr: new EventEmitter(),
+    }) as any;
+    ds.session.cliId = cliId;
+    ds.worker = worker;
+    ds.workerGeneration = ds.session.workerGeneration = 3;
+    ds.currentTurnId = 'om_current';
+    activate(ds);
+    const sessionReply = vi.fn();
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => replyCardTestDir, getActiveCount: () => 1, closeSession: vi.fn() } as any);
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 3);
+    ds.replyExecutionStarts = new Map([[JSON.stringify([ds.currentTurnId, null]), { workerGeneration: 3, startedAtMs: Date.now() }]]);
+    return { config, ds, worker, sessionReply };
+  }
+
+  it.each(['codex-app', 'codex', 'antigravity', 'antigravity-preview'] as const)('patches the current card for %s commentary without sending a reply', async mode => {
+    const cliId = mode === 'antigravity-preview' ? 'antigravity' : mode;
+    const { ds, worker, sessionReply } = liveCommentary(cliId);
+    try {
+      const update = { type: 'codex_commentary', turnId: ds.currentTurnId, text: 'Found the missing batch' };
+      const event = cliId === 'codex-app' ? update : {
+        type: 'absorbed_reply', turnId: update.turnId, answer: update.text, replyUuid: 'preview',
+        source: 'text', progress: true, antigravityProgress: mode === 'antigravity', backgroundProgress: mode === 'antigravity-preview',
+      };
+      worker.emit('message', event);
+      worker.emit('message', event);
+      await vi.waitFor(() => expect(buildStreamingCardMock.mock.calls.at(-1)?.[16]?.commentary).toEqual([update.text]));
+      if (cliId === 'antigravity') expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply_skipped', replyUuid: 'preview',
+      }));
+      await vi.waitFor(() => expect(updateMessageMock.mock.calls.map(call => call[1])).toContain('om_live'));
+      expect(sessionReply).not.toHaveBeenCalled();
+    } finally {
+      worker.removeAllListeners();
+    }
+  });
+
+  it.each(['codex', 'antigravity'] as const)('cancels stale %s retries when switching to card updates', async cliId => {
+    vi.useFakeTimers();
+    const { ds, worker, config, sessionReply } = liveCommentary(cliId);
+    try {
+      sessionReply.mockRejectedValueOnce(new Error('network')).mockResolvedValue('om_sent');
+      const event = { type: 'absorbed_reply', turnId: ds.currentTurnId, source: 'text', progress: true, antigravityProgress: cliId === 'antigravity' };
+      config.taskProgressInCard = false;
+      worker.emit('message', { ...event, answer: 'Earlier', replyUuid: 'old' });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+      config.taskProgressInCard = true;
+      worker.emit('message', { ...event, answer: 'New finding', replyUuid: 'new' });
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(buildStreamingCardMock.mock.calls.some(call => call[16]?.commentary?.includes('New finding'))).toBe(true);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      worker.removeAllListeners();
+    }
+  });
+
+  it.each(['codex', 'antigravity'] as const)('does not let an empty cleaned progress cancel the older %s retry', async cliId => {
+    vi.useFakeTimers();
+    const { ds, worker, config, sessionReply } = liveCommentary(cliId);
+    try {
+      sessionReply.mockRejectedValueOnce(new Error('network')).mockResolvedValue('om_sent');
+      const event = { type: 'absorbed_reply', turnId: ds.currentTurnId, source: 'text', progress: true, antigravityProgress: cliId === 'antigravity' };
+      // First meaningful progress goes through the standalone retry path and
+      // its first POST fails; the backoff retry must stay current.
+      config.taskProgressInCard = false;
+      worker.emit('message', { ...event, answer: 'Earlier meaningful', replyUuid: 'old' });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+      // Card mode is on, but the new event is only a bridge sentinel that
+      // cleans to empty. It must not bump the delivery epoch (which would
+      // cancel the old retry) nor store an empty note.
+      config.taskProgressInCard = true;
+      worker.emit('message', { ...event, answer: 'BOTMUX_NOTHING_TO_SEND', replyUuid: 'empty' });
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(sessionReply).toHaveBeenCalledTimes(2);
+      expect(sessionReply.mock.calls[1]?.[1]).toContain('Earlier meaningful');
+      expect(buildStreamingCardMock.mock.calls.some(call => call[16]?.commentary?.length)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      worker.removeAllListeners();
+    }
+  });
+
+  it('repaints an accepted Codex commentary note while the card is stalled', async () => {
+    const { ds, worker } = liveCommentary('codex-app');
+    try {
+      // liveUsagePublicationShouldRun only allows working; stalled otherwise
+      // makes usageRefreshShouldRun false, yet the builder renders commentary
+      // for stalled too, so the accepted note must still trigger a stateChange
+      // repaint rather than waiting for a later working transition.
+      ds.lastScreenStatus = 'stalled';
+      worker.emit('message', { type: 'codex_commentary', turnId: ds.currentTurnId, text: 'Still finding' });
+      await vi.waitFor(() => expect(buildStreamingCardMock.mock.calls.at(-1)?.[16]?.commentary)
+        .toEqual(['Still finding']));
+      await vi.waitFor(() => expect(updateMessageMock.mock.calls.map(call => call[1])).toContain('om_live'));
+    } finally {
+      worker.removeAllListeners();
+    }
+  });
+
+  it('delivers the held Antigravity final after failed preview PATCH and disabling follow-ups', async () => {
+    vi.useFakeTimers();
+    const { ds, worker, config, sessionReply } = liveCommentary('antigravity');
+    try {
+      sessionReply.mockResolvedValue('om_sent');
+      updateMessageMock.mockRejectedValueOnce(new Error('patch failed'));
+      const event = { type: 'absorbed_reply', turnId: ds.currentTurnId, source: 'text', progress: true,
+        answer: 'Held result', replyUuid: 'held', backgroundProgress: true };
+      worker.emit('message', event);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(updateMessageMock).toHaveBeenCalled();
+      expect(sessionReply).not.toHaveBeenCalled();
+      config.followUpReply = false;
+      worker.emit('message', { ...event, antigravityPreservedFinal: true });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered', replyUuid: 'held' }));
+    } finally {
+      vi.useRealTimers();
+      worker.removeAllListeners();
+    }
+  });
+
+  it('never folds a preserved Antigravity final into the card while follow-up replies stay on', async () => {
+    vi.useFakeTimers();
+    const { ds, worker, sessionReply } = liveCommentary('antigravity');
+    try {
+      sessionReply.mockResolvedValue('om_sent');
+      // Real worker tags background loss-prevention carriers with
+      // antigravityPreservedFinal even when followUpReply is still on. Such a
+      // carrier must keep its normal POST/ACK path, not become card-only prose.
+      const event = { type: 'absorbed_reply', turnId: ds.currentTurnId, source: 'text', progress: true,
+        answer: 'Authoritative held answer', replyUuid: 'held-live', backgroundProgress: true,
+        antigravityPreservedFinal: true };
+      worker.emit('message', event);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply_delivered', replyUuid: 'held-live',
+      }));
+      expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply_skipped', replyUuid: 'held-live',
+      }));
+    } finally {
+      vi.useRealTimers();
+      worker.removeAllListeners();
+    }
+  });
+
+  it('removes the card note once the same background conclusion is delivered as a standalone carrier', async () => {
+    const { ds, worker, sessionReply } = liveCommentary('antigravity');
+    try {
+      sessionReply.mockResolvedValue('om_sent');
+      const preview = { type: 'absorbed_reply', turnId: ds.currentTurnId, source: 'text', progress: true,
+        answer: 'Same substantive conclusion', replyUuid: 'dup-conclusion', backgroundProgress: true };
+      worker.emit('message', preview);
+      await vi.waitFor(() => expect(buildStreamingCardMock.mock.calls.at(-1)?.[16]?.commentary)
+        .toEqual(['Same substantive conclusion']));
+      // The transcript's loss-prevention carrier reopens the skipped uuid and
+      // is POSTed as its own card. The card note must then be retired to avoid
+      // showing the identical conclusion twice.
+      worker.emit('message', { ...preview, antigravityPreservedFinal: true });
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => {
+        const commentary = buildStreamingCardMock.mock.calls.at(-1)?.[16]?.commentary ?? [];
+        expect(commentary).not.toContain('Same substantive conclusion');
+      });
+    } finally {
+      worker.removeAllListeners();
+    }
+  });
 
   it('is true for a working, initialized, streaming, native-usage session even with no worker port (ZMX port=0)', () => {
     const ds = workingDs();

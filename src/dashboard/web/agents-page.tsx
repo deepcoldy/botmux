@@ -71,6 +71,7 @@ import {
 } from './agents-api.js';
 import { DEFAULT_AGENT_GRAPH_METRICS, agentPortOffset, edgePath, layoutAgentGraph } from './agents-graph-layout.js';
 import { hashQueryParam } from './dashboard-routes.js';
+import { SessionPromptInjectionBulk } from './session-prompt-injection.js';
 
 type Translate = ReturnType<typeof useT>;
 type View = 'graph' | 'list';
@@ -997,6 +998,17 @@ function AgentEditor(props: {
               onChange={checked => patch('promptInjection', { mode: checked ? 'none' : 'default' })}
             />
             <p className="bd-section-note">{tr('agents.promptInjectionNote')}</p>
+            <SessionPromptInjectionBulk
+              bots={linkedBots}
+              scope={{ agentId: agent.id }}
+              scopeName={agent.name}
+              mode={agent.promptInjection?.mode ?? 'default'}
+              disabled={disabled || dirty || !agent.promptInjection || linkedBots.some(bot => (bot.promptInjection ?? 'default') !== agent.promptInjection?.mode)}
+              disabledReason={dirty ? tr('sessionInjection.saveFirst')
+                : !agent.promptInjection ? tr('sessionInjection.enableAgentFirst')
+                : linkedBots.some(bot => (bot.promptInjection ?? 'default') !== agent.promptInjection?.mode) ? tr('sessionInjection.syncFirst')
+                : !linkedBots.length ? tr('sessionInjection.noLinkedBots') : undefined}
+            />
           </EditorSection>
         </section>
 

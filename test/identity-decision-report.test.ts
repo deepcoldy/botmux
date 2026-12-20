@@ -57,6 +57,7 @@ afterEach(() => {
 
 describe('identityStorageModelForDaemonSession follows the worker report', () => {
   it('withholds credentials when actual native spawn no longer matches the bot mode', () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
     const cfg = { larkAppId: 'cli_decision', apiOnly: false, backendType: 'pty', larkToolBinding: false };
     vi.mocked(botRegistry.getBot).mockReturnValue({ config: cfg } as any);
     const ds = sessionFixture();
@@ -158,6 +159,7 @@ describe('fail-closed on impossible or malformed reports', () => {
   });
 
   it('honors a proven report from a verified headless session, whose worker runs the binding without chat transport', () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
     const ds = sessionFixture({
       chatId: headlessChatId('hl_decision01'),
       sessionExtra: { headless: { id: 'hl_decision01', source: 'cli', createdAt: '2026-11-08T00:00:00.000Z' } },
@@ -167,6 +169,17 @@ describe('fail-closed on impossible or malformed reports', () => {
     });
     expect(identityDecisionConflict(ds)).toBeUndefined();
     expect(identityStorageModelForDaemonSession(ds)).toBe('proven');
+  });
+
+  it('refuses a Darwin proven report from a headless session', () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    const ds = sessionFixture({
+      chatId: headlessChatId('hl_decision01'),
+      sessionExtra: { headless: { id: 'hl_decision01', source: 'cli', createdAt: '2026-11-08T00:00:00.000Z' } },
+    });
+    recordWorkerIdentityDecision(ds, worker, 9, { model: 'proven', sandboxEngaged: false, loopbackShared: true });
+    expect(identityDecisionConflict(ds)).toMatch(/structurally cannot run proven/);
+    expect(identityStorageModelForDaemonSession(ds)).toBe('single');
   });
 
   it('refuses a proven report when the headless record does not own the session chat', () => {

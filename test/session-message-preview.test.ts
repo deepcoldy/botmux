@@ -40,6 +40,61 @@ afterEach(() => {
 });
 
 describe('buildSessionMessagePreview', () => {
+  it('accepts interactive other/fork sessions but ignores the same chat queue for dedicated consumers', () => {
+    writeJsonl('queues/oc_chat.jsonl', [{ senderType: 'user', content: '查询本周成本', createTime: '1500' }]);
+    const chat = session({ scope: 'chat', creationSource: 'other' });
+    expect(buildSessionMessagePreview(chat).previewTaskTitle).toBe('查询本周成本');
+    expect(buildSessionMessagePreview({ ...chat, creationSource: 'fork' }).previewTaskTitle).toBe('查询本周成本');
+    const vcMeetingReceiver = { listenerAppId: 'app', meetingId: 'meet', memberId: 'user', memberEpoch: 1 };
+    expect(buildSessionMessagePreview({ ...chat, vcMeetingReceiver }).previewTaskTitle).toBeNull();
+    expect(buildSessionMessagePreview({ ...chat, chatId: 'doc:file', currentTurnTitle: '文档评论内容' }).previewTaskTitle).toBeNull();
+  });
+
+  it('does not promote requests from before a native session change, even on cached reads', () => {
+    const prior = session({ currentTurnTitle: '过去的任务' });
+    const next = { ...prior, dashboardTaskSinceMs: 2200 };
+    expect(buildSessionMessagePreview(next).previewTaskTitle).toBeNull();
+    const rows = [
+      { senderType: 'user', content: '排查历史故障', createTime: '2200' },
+      { senderType: 'user', content: '好的', createTime: '2300' },
+    ];
+    writeJsonl('queues/om_root.jsonl', rows);
+    expect(buildSessionMessagePreview(prior).previewTaskTitle).toBe('排查历史故障');
+    expect(buildSessionMessagePreview(next).previewTaskTitle).toBeNull();
+    writeJsonl('queues/om_root.jsonl', [...rows, { senderType: 'user', content: '检查本周账单', createTime: '2500' }]);
+    expect(buildSessionMessagePreview(next).previewTaskTitle).toBe('检查本周账单');
+  });
+
+  it('keeps the most recent meaningful request across acknowledgments and never reuses an earlier chat session', () => {
+    const chat = session({ title: '@助手', scope: 'chat', chatType: 'group', creationSource: 'ordinary-feishu' });
+    const rows = [
+      { senderType: 'user', content: '之前会话的任务内容', createTime: '800' },
+      { senderType: 'user', content: '@助手', createTime: '1200' },
+    ];
+    const append = (content: string, senderType = 'user') => {
+      rows.push({ senderType, content, createTime: String(1500 + rows.length) });
+      writeJsonl('queues/oc_chat.jsonl', rows);
+      return buildSessionMessagePreview(chat);
+    };
+    expect(append('好的').previewTaskTitle).toBeFalsy();
+    expect(append('@助手 排查 [测试网关](https://example.com/?token=secret) 超时').previewTaskTitle).toBe('排查 测试网关 超时');
+    append('/status');
+    append('机器人来了一条新通知', 'app');
+    const next = append('继续');
+    expect(next.previewUserText).toBe('继续');
+    expect(next.previewTaskTitle).toBe('排查 测试网关 超时');
+    expect(append('换个任务，查一下存储账单').previewTaskTitle).toContain('存储账单');
+    expect(append('好的').previewTaskTitle).toContain('存储账单');
+    expect(append('@助手\n你好！\n帮我定位渲染闪烁').previewTaskTitle).toBe('定位渲染闪烁');
+    for (const followup of ['Sounds good!', '再看一下', '按这个来', '继续处理吧', '好的，继续', '进展怎么样了？']) {
+      expect(append(followup).previewTaskTitle).toBe('定位渲染闪烁');
+    }
+    expect(buildSessionMessagePreview({ ...chat, status: 'closed' }).previewTaskTitle).toBeFalsy();
+    expect(buildSessionMessagePreview({ ...chat, titleSource: 'user' }).previewTaskTitle).toBeFalsy();
+    expect(buildSessionMessagePreview({ ...chat, creationSource: 'schedule' }).previewTaskTitle).toBeFalsy();
+    expect(append('/clear').previewTaskTitle).toBeFalsy();
+  });
+
   it('returns the latest user message and bot marker as a replied exchange', () => {
     writeJsonl('queues/om_root.jsonl', [
       { senderType: 'user', content: 'old question', createTime: '1500' },
@@ -54,6 +109,7 @@ describe('buildSessionMessagePreview', () => {
     // Full text keeps the newline (overlay renders Markdown); the compact card
     // summary flattens it to a single line.
     expect(buildSessionMessagePreview(session())).toEqual({
+      previewTaskTitle: 'latest user',
       previewUserText: 'latest user question',
       previewBotText: 'latest bot answer',
       previewUserFullText: 'latest user\nquestion',
@@ -140,6 +196,7 @@ describe('buildSessionMessagePreview', () => {
       lastMessageAt: new Date(7_000).toISOString(),
       closedAt: new Date(7_500).toISOString(),
     }))).toEqual({
+      previewTaskTitle: null,
       previewUserText: null,
       previewBotText: null,
       previewUserFullText: null,
@@ -164,6 +221,7 @@ describe('buildSessionMessagePreview', () => {
       lastMessageAt: new Date(8_000).toISOString(),
       closedAt: new Date(8_300).toISOString(),
     }))).toEqual({
+      previewTaskTitle: null,
       previewUserText: null,
       previewBotText: null,
       previewUserFullText: null,

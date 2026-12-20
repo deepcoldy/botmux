@@ -7,7 +7,7 @@ import { t } from '../src/dashboard/web/ui.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-const mount = vi.hoisted(() => ({ node: null as React.ReactNode }));
+const mount = { node: null as React.ReactNode };
 vi.mock('../src/dashboard/web/react-mount.js', () => ({
   mountReactPage: (_root: HTMLElement, node: React.ReactNode) => { mount.node = node; return () => {}; },
 }));
@@ -22,9 +22,9 @@ const APP = 'cli_one';
 const A = 'oc_alpha';
 const B = 'oc_beta';
 
-function mockApi(initialMode = 'replace') {
+function mockApi(initialMode = 'replace', injectMode = 'every') {
   const makeRole = (content: string) => ({
-    content, compositionMode: initialMode, injectMode: 'every', dispatchCompletionEnabled: false,
+    content, compositionMode: initialMode, injectMode, dispatchCompletionEnabled: false,
   });
   const roles = { [A]: makeRole('alpha'), [B]: makeRole('beta') };
   const memberBots = [{ larkAppId: APP, botName: 'Bot', hasRole: true, inChat: true }];
@@ -103,6 +103,20 @@ afterEach(async () => {
 });
 
 describe('role editor', () => {
+  it('edits a group role in compact mode without resetting its frequency', async () => {
+    const api = mockApi('append', 'compact');
+    await loadPage();
+    const frequency = () => renderer.root.findAllByType(DropdownMenu).find(node => node.props.id === 'roles-editor-inject-mode')!;
+    expect(frequency().props.value).toBe('compact');
+    expect(frequency().props.options.map((option: any) => option.value)).toContain('compact');
+    await act(async () => { editor().props.onChange({ target: { value: 'revised' } }); });
+    await save();
+    expect(api.puts[0]?.body).toMatchObject({ content: 'revised', injectMode: 'compact' });
+    await act(async () => { frequency().props.onChange('once'); });
+    await act(async () => { frequency().props.onChange('compact'); });
+    expect(api.puts.at(-1)).toEqual({ chatId: A, body: { injectMode: 'compact' } });
+  });
+
   it('confirms a pure mode change and keeps the edited draft when detail readback fails', async () => {
     const api = mockApi();
     await loadPage();

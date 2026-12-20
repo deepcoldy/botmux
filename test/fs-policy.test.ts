@@ -724,6 +724,10 @@ describe('buildFsPolicy', () => {
     const p = buildFsPolicy(ctx());
     expect(accessForPath(p.rules, '/System/Library/Frameworks/x').access).toBe('readOnly');
     expect(accessForPath(p.rules, '/usr/bin/env').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Applications/Xcode.app/Contents/Developer/usr/lib/libxcrun.dylib').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Applications/Xcode.app/Contents/SharedFrameworks/DVTFoundation.framework').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Applications/OtherApp.app/Contents/MacOS/OtherApp').access).toBe('none');
+    expect(accessForPath(p.rules, '/Applications').access).toBe('none');
     expect(accessForPath(p.rules, '/private/var/folders/ab/T/x').access).toBe('readWrite');
     expect(accessForPath(p.rules, '/Users/u/.ssh/id_rsa').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/Library/Application Support/lark-cli/appsecret.enc').access).toBe('deny');
@@ -735,28 +739,55 @@ describe('buildFsPolicy', () => {
     expect(accessForPath(p.rules, '/Users/u/other-project/secret').access).toBe('none');
   });
 
-  it('readonlyRoots (traex/coco migration markers) expose the marker READ-ONLY without making sibling ~/.trae code writable', () => {
-    // Regression for the traex/coco goal-mode wedge: the first-run migration
-    // prompt is silenced by making ~/.trae/.coco-rollouts-migrated visible, but
-    // via the readOnly channel — NOT by widening authPaths to the whole ~/.trae
-    // (that root holds hooks/plugins/skills/traecli.toml, which authPaths would
-    // bind readWrite and let a chat-driven sandbox mutate code other bots run).
+  it.each(['darwin', 'linux'] as const)('traex/coco readonlyRoots expose the plugin cache READ-ONLY without opening sibling TRAE code on %s', platform => {
+    // Traex 0.210+ reads <TRAE_HOME>/plugins during startup. The cache shares
+    // its parent with executable hooks/skills and traecli.toml, so this grant
+    // must stay at plugins/ and must not flow through readWrite authPaths.
+    const homeDir = platform === 'darwin' ? '/Users/u' : '/home/u';
+    const root = join(homeDir, '.trae');
+    const plugins = join(root, 'plugins');
+    const hooks = join(root, 'hooks');
     const p = buildFsPolicy(ctx({
-      platform: 'linux', homeDir: '/home/u', botHome: '/home/u/.botmux/bots/cli_self',
-      botmuxHome: '/home/u/.botmux', sessionDataDir: '/home/u/.botmux/data', workingDir: '/home/u/proj',
-      authPaths: ['/home/u/.trae/cli'],
-      readonlyRoots: ['/home/u/.trae/.coco-rollouts-migrated', '/home/u/.trae/.coco-migrated'],
+      platform, homeDir, botHome: join(homeDir, '.botmux/bots/cli_self'),
+      botmuxHome: join(homeDir, '.botmux'), sessionDataDir: join(homeDir, '.botmux/data'),
+      workingDir: join(homeDir, 'proj'),
+      authPaths: [join(root, 'cli')],
+      readonlyRoots: [
+        join(root, 'traecli.toml'), plugins,
+        join(root, '.coco-rollouts-migrated'), join(root, '.coco-migrated'),
+      ],
     }));
-    // markers visible read-only (mere existence gates the traecli prompt)
-    expect(accessForPath(p.rules, '/home/u/.trae/.coco-rollouts-migrated').access).toBe('readOnly');
-    expect(accessForPath(p.rules, '/home/u/.trae/.coco-migrated').access).toBe('readOnly');
-    // cli/ stays readWrite (SQLite state/log DBs)
-    expect(accessForPath(p.rules, '/home/u/.trae/cli/state_x.sqlite').access).toBe('readWrite');
-    // sibling executable/config surface stays UNwritable (deny-by-default 'none')
-    expect(accessForPath(p.rules, '/home/u/.trae/hooks/hooks.json').access).toBe('none');
-    expect(accessForPath(p.rules, '/home/u/.trae/plugins/p/hooks.json').access).toBe('none');
-    expect(accessForPath(p.rules, '/home/u/.trae/skills/s/skill.md').access).toBe('none');
-    expect(accessForPath(p.rules, '/home/u/.trae/traecli.toml').access).toBe('none');
+    expect(accessForPath(p.rules, join(plugins, 'core-plugins/store.rs')).access).toBe('readOnly');
+    expect(accessForPath(p.rules, join(root, '.coco-rollouts-migrated')).access).toBe('readOnly');
+    expect(accessForPath(p.rules, join(root, '.coco-migrated')).access).toBe('readOnly');
+    expect(accessForPath(p.rules, join(root, 'traecli.toml')).access).toBe('readOnly');
+    expect(accessForPath(p.rules, join(root, 'cli/state_x.sqlite')).access).toBe('readWrite');
+    expect(accessForPath(p.rules, root).access).toBe('none');
+    expect(accessForPath(p.rules, join(hooks, 'hooks.json')).access).toBe('none');
+    expect(accessForPath(p.rules, join(root, 'skills/s/skill.md')).access).toBe('none');
+
+    if (platform === 'darwin') {
+      const profile = compileToSeatbelt(p);
+      expect(profile).toContain(`(allow file-read* (subpath "${plugins}"))`);
+      expect(profile).toContain(`(deny file-write* (subpath "${plugins}"))`);
+      expect(profile).not.toContain(`(allow file-write* (subpath "${plugins}"))`);
+      // A subpath grant does not itself authorize realpath/stat of its parent.
+      // The compiler adds literal metadata-only traversal, not a root subpath
+      // read grant, so plugin discovery cannot enumerate or read TRAE siblings.
+      expect(profile).toContain(`(allow file-read-metadata (literal "${root}"))`);
+      expect(profile).not.toContain(`(allow file-read* (subpath "${root}"))`);
+      expect(profile).not.toContain(`(allow file-read* (subpath "${hooks}"))`);
+      expect(profile).not.toContain(`(allow file-write* (subpath "${hooks}"))`);
+    } else {
+      const { args } = compileToBwrap(p, {
+        emptyDir: '/sbx/empty', emptiesDir: '/sbx/empties', chdir: join(homeDir, 'proj'),
+      });
+      const source = args.indexOf(plugins);
+      expect(source).toBeGreaterThan(0);
+      expect(args.slice(source - 1, source + 2)).toEqual(['--ro-bind', plugins, plugins]);
+      expect(args).not.toContain(hooks);
+      expect(args).not.toContain(root);
+    }
   });
 
   it('language toolchains under $HOME are readable so python/perl/rust/go/etc. run; their credential files stay denied', () => {
@@ -1362,6 +1393,19 @@ describe('buildFsPolicy (baseline + net)', () => {
     expect(accessForPath(p.rules, '/usr/lib/x.so').access).toBe('readOnly');
     expect(accessForPath(p.rules, '/etc/ssl/certs/ca.pem').access).toBe('readOnly');
     expect(p.rules.some(r => r.path.startsWith('/System'))).toBe(false);
+    expect(p.rules.some(r => r.path.startsWith('/Applications'))).toBe(false);
+  });
+
+  it('darwin Seatbelt exposes /Applications/Xcode.app read-only without exposing /Applications, and honors user deny override', () => {
+    const p = buildFsPolicy(ctx());
+    const sb = compileToSeatbelt(p);
+    expect(sb).toContain('(allow file-read* (subpath "/Applications/Xcode.app"))');
+    expect(sb).toContain('(deny file-write* (subpath "/Applications/Xcode.app"))');
+    expect(sb).toContain('(allow file-read-metadata (literal "/Applications"))');
+    expect(sb).not.toContain('(allow file-read* (subpath "/Applications"))');
+
+    const denied = buildFsPolicy(ctx({ userPaths: { deny: ['/Applications/Xcode.app'] } }));
+    expect(accessForPath(denied.rules, '/Applications/Xcode.app/Contents/Developer/usr/lib/libxcrun.dylib').access).toBe('deny');
   });
 
   it('net defaults true; false only when explicitly disabled', () => {

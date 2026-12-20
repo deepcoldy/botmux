@@ -1,15 +1,18 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { __testOnly_resetHerdrExecutable, herdrExecutable } from '../src/utils/herdr-executable.js';
 
 const originalPath = process.env.PATH;
 const roots: string[] = [];
 
+beforeEach(() => __testOnly_resetHerdrExecutable());
+
 afterEach(() => {
   process.env.PATH = originalPath;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-  vi.resetModules();
+  __testOnly_resetHerdrExecutable();
 });
 
 function fixture(): { empty: string; withHerdr: string } {
@@ -26,26 +29,23 @@ function fixture(): { empty: string; withHerdr: string } {
 }
 
 describe('herdrExecutable', () => {
-  it('resolves herdr to the first executable file on PATH, so spawns skip the per-entry posix_spawn attempts', async () => {
+  it('resolves herdr to the first executable file on PATH, so spawns skip the per-entry posix_spawn attempts', () => {
     const { empty, withHerdr } = fixture();
     process.env.PATH = [empty, withHerdr].join(delimiter);
-    const { herdrExecutable } = await import('../src/utils/herdr-executable.js');
     expect(herdrExecutable()).toBe(join(withHerdr, 'herdr'));
   });
 
-  it('resolves once per process', async () => {
+  it('resolves once per process', () => {
     const { empty, withHerdr } = fixture();
     process.env.PATH = [empty, withHerdr].join(delimiter);
-    const { herdrExecutable } = await import('../src/utils/herdr-executable.js');
     const first = herdrExecutable();
     process.env.PATH = empty;
     expect(herdrExecutable()).toBe(first);
   });
 
-  it('falls back to the bare name when herdr is not on PATH', async () => {
+  it('falls back to the bare name when herdr is not on PATH', () => {
     const { empty } = fixture();
     process.env.PATH = empty;
-    const { herdrExecutable } = await import('../src/utils/herdr-executable.js');
     expect(herdrExecutable()).toBe('herdr');
   });
 });

@@ -172,6 +172,19 @@ export interface FsPolicyContext {
    *  sessionDataDir, with a segment equal to this session's id). Never put
    *  user-configured paths here — those belong in userPaths. */
   sessionOwnedReadonlyRoots?: readonly string[];
+  /** User-configured Compiled Wiki read-only roots. Gated against every covering
+   *  or covered deny boundary (baseline, botmux home/data, authority roots,
+   *  host-only roots, assistant-protected roots, lark-cli keystores, host
+   *  bytedcli masks, mandatory/user denies, extra effective wiki deny roots, and
+   *  deny regexes) and emitted as readOnly with source 'user' (never 'internal'
+   *  / sessionOwnedReadonlyRoots). */
+  wikiReadonlyRoots?: readonly string[];
+  /** Additional host/session deny roots from the worker's single shared
+   *  effective wiki deny snapshot (botmux home/data, loaded bots config,
+   *  session denies, protected MCP files, and custom CLI/keystore env roots).
+   *  Merged into `wikiDenyRoots` alongside all built-in defense-in-depth roots
+   *  so host pointer loading and sandbox policy share identical deny gates. */
+  wikiExtraDenyRoots?: readonly string[];
   /** The botmux install/checkout root (dir containing dist/ + node_modules).
    *  Exposed readOnly so the agent's `botmux` CLI and the claude hooks (which
    *  exec `node <checkout>/dist/cli.js …`) can load — without this a sandboxed
@@ -525,6 +538,10 @@ function commonHomeBaseline(h: string): FsRule[] {
     deny(`${h}/.config/gcloud`), deny(`${h}/.config/op`), deny(`${h}/.config/1Password`),
     deny(`${h}/.1password`), deny(`${h}/.password-store`), deny(`${h}/.git-credentials`),
     deny(`${h}/.npmrc`), deny(`${h}/.pypirc`), deny(`${h}/.docker/config.json`), deny(`${h}/.kube`),
+    // Claude-fork credential roots are cross-CLI secrets: the owning adapter may
+    // re-open its exact auth/data paths at a deeper rule, but a Compiled Wiki or
+    // another CLI must never inherit the whole host root.
+    deny(`${h}/.relay`), deny(`${h}/.seed`), deny(`${h}/.claude-runtime`),
     deny(`${h}/.lark-cli`),
   ];
 }
@@ -537,6 +554,12 @@ function darwinBaseline(h: string): FsRule[] {
     ...commonHomeBaseline(h),
     // System: dyld/frameworks/toolchain — broad readOnly + surgical deny holes.
     ro('/System'), ro('/usr'), ro('/bin'), ro('/sbin'), ro('/Library'), ro('/opt'),
+    // Apple Xcode bundle: on Macs where xcode-select points at Xcode instead of
+    // CommandLineTools, /usr/bin/{git,python3,clang,xcrun} shims load libraries
+    // under Contents/Developer and Contents/SharedFrameworks (e.g. libxcrun.dylib).
+    // Existence-filtered by the worker when Xcode is absent; /Applications itself
+    // receives only literal traversal metadata so sibling apps stay hidden.
+    ro('/Applications/Xcode.app'),
     ro('/private/etc'),
     ro('/private/var/select'),   // /var/select/sh
     ro('/private/var/db/timezone'),
@@ -1609,6 +1632,97 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     return assistantProtectedRoots.some(root => coversPath(root, p) || coversPath(p, root))
       || assistantProtectedFiles.some(file => coversPath(file, p) || coversPath(p, file));
   };
+  // User-configured Compiled Wiki read-only roots. Never route these through
+  // sessionOwnedReadonlyRoots (rank 'internal'): reject any candidate covered
+  // by OR ancestor of ANY deny boundary, then emit remaining safe roots strictly
+  // as readOnly at source 'user' so a wiki root can never re-open or outrank
+  // any deny rule.
+  const normalizedHomeForWiki = normalizeFsPath(ctx.homeDir);
+  const normalizedWorkdirForWiki = normalizeFsPath(ctx.workingDir);
+  const resolveNearestWikiRealPath = (absPath: string): string | null => {
+    if (!ctx.resolveRealPath) return null;
+    const direct = ctx.resolveRealPath(absPath);
+    if (direct) return normalizeFsPath(direct);
+    // Non-existent leaf: walk up parent directories until the deepest existing
+    // ancestor resolves via resolveRealPath, then re-attach trailing segments.
+    const trailing: string[] = [];
+    let cursor = absPath;
+    while (cursor !== '/') {
+      const slash = cursor.lastIndexOf('/');
+      const parent = slash <= 0 ? '/' : cursor.slice(0, slash);
+      const seg = cursor.slice(slash + 1);
+      if (seg) trailing.unshift(seg);
+      if (parent === cursor) break;
+      cursor = parent;
+      const resolvedAncestor = ctx.resolveRealPath(cursor);
+      if (resolvedAncestor) {
+        const normAncestor = normalizeFsPath(resolvedAncestor);
+        if (!normAncestor) return null;
+        const base = normAncestor === '/' ? '' : normAncestor;
+        return normalizeFsPath(`${base}/${trailing.join('/')}`);
+      }
+    }
+    return null;
+  };
+  const expandWikiExtraDeny = (raw: string): string[] => {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    let expanded: string | null;
+    if (trimmed === '~') {
+      expanded = normalizedHomeForWiki;
+    } else if (trimmed.startsWith('~/')) {
+      expanded = normalizedHomeForWiki
+        ? cleanPosixAbsPath(`${normalizedHomeForWiki}/${trimmed.slice(2)}`)
+        : null;
+    } else if (trimmed.startsWith('/')) {
+      expanded = cleanPosixAbsPath(trimmed);
+    } else {
+      // Relative path: resolve lexically against ctx.workingDir instead of dropping.
+      expanded = normalizedWorkdirForWiki
+        ? cleanPosixAbsPath(`${normalizedWorkdirForWiki}/${trimmed}`)
+        : null;
+    }
+    if (!expanded) return [];
+    const normalizedReal = resolveNearestWikiRealPath(expanded);
+    return normalizedReal && normalizedReal !== expanded ? [expanded, normalizedReal] : [expanded];
+  };
+  const wikiDenyRoots = [
+    ...baseline.filter(r => r.access === 'deny').map(r => r.path),
+    ...botmuxRoots,
+    ...narrowedBotmuxDenies,
+    ...(configuredIsHome && configuredHome ? [configuredHome] : []),
+    ...(defaultHome ? [defaultHome] : []),
+    normalizeFsPath(ctx.sessionDataDir),
+    `${ctx.sessionDataDir}/schedule-result-routes`,
+    ...authorityRoots,
+    ...hostOnlyRoots,
+    ...assistantProtectedRoots,
+    ...assistantProtectedFiles,
+    ...withheldLarkStores,
+    ...(ctx.platform === 'linux'
+      ? [...linuxLarkCliStores(ctx)]
+      : [`${ctx.homeDir}/Library/Application Support/lark-cli`]),
+    `${ctx.homeDir}/.lark-cli-bots`,
+    ...maskedHostBytedcliRoots,
+    ...(ctx.mandatoryDenyPaths ?? []),
+    ...(resolvedUserPaths?.deny ?? []),
+    ...(ctx.protectedDenyPaths ?? []),
+    ...(ctx.loadedBotsConfigPath ? [ctx.loadedBotsConfigPath] : []),
+    ...(ctx.botmuxInstallRootMaskPaths ?? []),
+    ...(ctx.wikiExtraDenyRoots ?? []).flatMap(expandWikiExtraDeny),
+  ]
+    .map(d => (d ? normalizeFsPath(d) : null))
+    .filter((d): d is string => d !== null);
+  const safeWikiReadonlyRoots = (ctx.wikiReadonlyRoots ?? []).filter(raw => {
+    const p = normalizeFsPath(raw);
+    if (!p || p === '/' || (normalizedHomeForWiki && p === normalizedHomeForWiki)) return false;
+    if (wikiDenyRoots.some(d => coversPath(d, p) || coversPath(p, d))) return false;
+    for (const rx of ctx.mandatoryDenyRegexes ?? []) {
+      try { if (new RegExp(rx).test(p)) return false; } catch { /* unusable regex */ }
+    }
+    return true;
+  });
+  push(safeWikiReadonlyRoots, 'readOnly', 'user');
   const finalReadOnlyPaths = [...new Set([
     ...serviceCredentialReadOnlyPaths,
     ...(ctx.protectedResults === true ? [`${ctx.sessionDataDir}/protected-results-v1`] : []),
@@ -1731,10 +1845,27 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ? effectiveRouteRenamePinPaths.filter(path => !candidatePaths.has(path))
       .map(path => ({ path, access: 'readWrite' as const, source: 'internal' as const }))
     : [];
-  const rules = mergeFsRules([...transformedCandidateRules, ...routeMountPins]).filter(rule =>
+  const mergedRules = mergeFsRules([...transformedCandidateRules, ...routeMountPins]).filter(rule =>
     rule.access === 'deny'
     || ![...withheldLarkStores, ...hostOnlyRoots, ...maskedHostBytedcliRoots].some(root =>
       coversPath(root, rule.path) && !nativeHostBytedcliPathSet.has(rule.path)));
+  // Compiled Wiki roots are a read-only CEILING for managed sessions: a deeper
+  // readWrite grant (auto workingDir, explicit sandboxPaths.readWrite) that
+  // happens to land inside a wiki root must not make curated formal pages
+  // writable. Deepest-prefix precedence would otherwise let that child RW rule
+  // beat the shallower wiki readOnly rule (and the bwrap shallow->deep emit would
+  // bind the RW child last). Downgrade such grants to readOnly; the host
+  // compiler/writer remains the sole writer. This only affects sessions that
+  // configured compiledWiki, so default policies are unchanged.
+  const rules = mergedRules.map((rule) => {
+    if (
+      rule.access === 'readWrite'
+      && safeWikiReadonlyRoots.some((wikiRoot) => coversPath(wikiRoot, rule.path))
+    ) {
+      return { ...rule, access: 'readOnly' as FsAccess };
+    }
+    return rule;
+  });
 
   // Post-merge self-check for the loaded bots-config (codex P1). Being inside a
   // frozen authority root is necessary but NOT sufficient: this is a white-in-black
@@ -1767,8 +1898,26 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     }
   }
 
+  // On Seatbelt there are no bind-mount points, so a sandbox that can write a
+  // wiki root's ANCESTOR can rename that ancestor/root and swap in a writable
+  // directory (pinning only the root is insufficient). Pin the wiki root and
+  // every lexical ancestor up to (not including) '/' against literal unlink/
+  // rename; `literal` pins only the dir itself, not child-file writes.
+  const wikiRenameAncestorPins: string[] = [];
+  if (ctx.platform === 'darwin') {
+    for (const wikiRoot of safeWikiReadonlyRoots) {
+      let cur = normalizeFsPath(wikiRoot) ?? wikiRoot;
+      while (cur && cur !== '/') {
+        wikiRenameAncestorPins.push(cur);
+        const parent = cur.slice(0, cur.lastIndexOf('/')) || '/';
+        if (parent === cur) break;
+        cur = parent;
+      }
+    }
+  }
   const pinnedDirs = [...new Set([
     ...(ctx.platform === 'darwin' ? effectiveRouteRenamePinPaths : []),
+    ...wikiRenameAncestorPins,
     ...(ctx.withholdSendCredential ? [ctx.botHome, ...(ctx.outbox ? [ctx.outbox] : [])] : []),
   ])].map(path => normalizeFsPath(path)).filter((path): path is string => !!path);
 
@@ -2059,10 +2208,16 @@ export function canonicalizeUserAllowRules(
 export interface CompileBwrapOpts {
   /** 仅在启动器通过 seccomp 封堵嵌套 userns 时关闭原生选项。 */
   disableUserns?: boolean;
+  /** Whether to emit `--unshare-user`. Defaults to true. Set false for
+   * setuid-root bwrap, where forcing a user namespace can fail uid-map setup. */
+  unshareUser?: boolean;
   /** Private directory views for missing strict masks. The worker enumerates
    * existing children, without reading file contents; no host mountpoint is
    * needed for a missing descendant. Only read-only rules may project. */
   directoryProjections?: ReadonlyMap<string, readonly { name: string; symlinkTarget?: string }[]>;
+  /** Replace this exact readOnly rule's path source with an already-opened fd.
+   * The final launcher validates the fd identity before exec'ing bwrap. */
+  pinnedReadOnlyDirectory?: { path: string; fd: number };
   /** Top-level symlinks to replicate inside the tmpfs root (usrmerge /bin →
    *  usr/bin etc.). Resolved by the worker (impure readlink). */
   symlinks?: readonly { path: string; target: string }[];
@@ -2206,7 +2361,12 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
       continue;
     }
     const projection = opts.directoryProjections?.get(r.path);
-    if (projection) {
+    const pinned = opts.pinnedReadOnlyDirectory?.path === r.path ? opts.pinnedReadOnlyDirectory : undefined;
+    if (pinned && projection) throw new Error('pinned read-only directory cannot use a directory projection');
+    if (pinned) {
+      if (r.access !== 'readOnly') throw new Error('pinned bwrap source requires a readOnly rule');
+      a.push('--ro-bind-fd', String(pinned.fd), r.path);
+    } else if (projection) {
       if (r.access !== 'readOnly') throw new Error('private deny projection requires a read-only parent');
       a.push('--tmpfs', r.path);
       for (const child of projection) {
@@ -2234,7 +2394,8 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
   // fine WITHOUT a new pid ns. skipPidNamespace is gated (sandbox.coreOnly
   // PidNamespaceDegrade) to core-only, where no sibling worker holds a secret
   // in env → dropping pid isolation exposes no /proc/<pid>/environ secret.
-  const unshares = ['--unshare-user'];
+  const unshares: string[] = [];
+  if (opts.unshareUser !== false) unshares.push('--unshare-user');
   if (!opts.skipPidNamespace) unshares.push('--unshare-pid');
   unshares.push('--unshare-ipc', '--unshare-uts', '--unshare-cgroup-try');
   a.push(...unshares);

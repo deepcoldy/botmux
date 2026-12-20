@@ -3,12 +3,17 @@
  * boundary (launch args / thread config).
  */
 import { describe, it, expect, vi } from 'vitest';
+import { partialOriginalModule } from './helpers/partial-original-module.js';
 
 // codex-app buildArgs resolves the codex binary via resolveCommand; return the
 // path as-is so we can assert the emitted flags without shelling out.
-vi.mock('../src/adapters/cli/registry.js', async (orig) => {
-  const actual = await orig<typeof import('../src/adapters/cli/registry.js')>();
-  return { ...actual, resolveCommand: (bin: string) => bin };
+vi.mock('../src/adapters/cli/registry.js', function () {
+  type Registry = typeof import('../src/adapters/cli/registry.js');
+  return partialOriginalModule(
+    arguments[0],
+    () => require('../src/adapters/cli/registry.js') as Registry,
+    { resolveCommand: (bin: string) => bin },
+  );
 });
 
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
@@ -107,6 +112,54 @@ describe('codex-app adapter buildArgs — runner flags', () => {
     expect(i).toBeGreaterThan(0);
     expect(args[i + 1]).toBe('priority');
   });
+
+  it('emits --resume-pin model/effort only for a non-fork resume with an explicit pin and model', () => {
+    for (const pin of ['model', 'model-effort'] as const) {
+      const args = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+        ...BASE, resume: true, resumeSessionId: 'thread-existing-1',
+        model: 'gpt-5.6-terra', codexAppResumePin: pin,
+      });
+      const i = args.indexOf('--resume-pin');
+      expect(i).toBeGreaterThan(0);
+      expect(args[i + 1]).toBe(pin);
+    }
+  });
+
+  it('forwards the structured gate verdict only alongside an emitted resume-pin', () => {
+    const gateDrop = { effort: 'ultra', model: 'gpt-5.5', supported: ['low', 'medium', 'high', 'xhigh'], catalog: false };
+    const args = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, resume: true, resumeSessionId: 'thread-existing-1',
+      model: 'gpt-5.5', codexAppResumePin: 'model', codexAppResumePinGateDrop: gateDrop,
+    });
+    const i = args.indexOf('--resume-pin-gate-drop');
+    expect(i).toBeGreaterThan(0);
+    expect(JSON.parse(args[i + 1])).toEqual(gateDrop);
+    // Never on a fresh launch or fork (the resume-pin gate itself is absent).
+    const fresh = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, model: 'gpt-5.5', codexAppResumePinGateDrop: gateDrop,
+    });
+    expect(fresh).not.toContain('--resume-pin-gate-drop');
+    const fork = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, resume: true, resumeSessionId: 't', forkSession: true,
+      model: 'gpt-5.5', codexAppResumePin: 'model', codexAppResumePinGateDrop: gateDrop,
+    });
+    expect(fork).not.toContain('--resume-pin');
+    expect(fork).not.toContain('--resume-pin-gate-drop');
+  });
+
+  it.each([
+    { label: 'fresh launch', patch: { resume: false, resumeSessionId: undefined } },
+    { label: 'fork', patch: { forkSession: true } },
+    { label: 'missing pin marker', patch: { codexAppResumePin: undefined } },
+    { label: 'missing model', patch: { model: undefined } },
+    { label: 'missing resume thread id', patch: { resumeSessionId: undefined } },
+  ])('omits --resume-pin for $label', ({ patch }) => {
+    const args = createCodexAppAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, resume: true, resumeSessionId: 'thread-existing-1',
+      model: 'gpt-5.6-terra', codexAppResumePin: 'model', ...patch,
+    } as Parameters<ReturnType<typeof createCodexAppAdapter>['buildArgs']>[0]);
+    expect(args).not.toContain('--resume-pin');
+  });
 });
 
 describe('Codex profile argv', () => {
@@ -129,5 +182,44 @@ describe('Codex profile argv', () => {
   });
   it('does not add an explicit profile for the default selection', () => {
     expect(createCodexAdapter('/usr/bin/codex').buildArgs(BASE)).not.toContain('--profile');
+  });
+});
+
+describe('codex adapter buildArgs — shared-thread first remote resume defaults', () => {
+  const remote = { remoteWsUrl: 'unix:///tmp/shared.sock', remoteThreadId: 'thread-1' } as const;
+
+  it('places the captured model and effort before the resume subcommand', () => {
+    const args = createCodexAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, ...remote,
+      sharedThreadDefaults: { model: 'gpt-5.3-codex', reasoningEffort: 'high' },
+    });
+    const resumeIndex = args.indexOf('resume');
+    expect(resumeIndex).toBeGreaterThan(0);
+    const modelIndex = args.indexOf('--model');
+    expect(modelIndex).toBeGreaterThan(-1);
+    expect(args[modelIndex + 1]).toBe('gpt-5.3-codex');
+    expect(modelIndex).toBeLessThan(resumeIndex);
+    const effortIndex = args.indexOf('model_reasoning_effort="high"');
+    expect(effortIndex).toBeGreaterThan(-1);
+    expect(args[effortIndex - 1]).toBe('-c');
+    expect(effortIndex).toBeLessThan(resumeIndex);
+  });
+
+  it('applies each captured field independently and omits them without a snapshot', () => {
+    const modelOnly = createCodexAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, ...remote, sharedThreadDefaults: { model: 'gpt-5.4' },
+    });
+    expect(modelOnly).toContain('gpt-5.4');
+    expect(modelOnly.join(' ')).not.toContain('model_reasoning_effort');
+
+    const effortOnly = createCodexAdapter('/usr/bin/codex').buildArgs({
+      ...BASE, ...remote, sharedThreadDefaults: { reasoningEffort: 'medium' },
+    });
+    expect(effortOnly).toContain('model_reasoning_effort="medium"');
+    expect(effortOnly).not.toContain('--model');
+
+    const none = createCodexAdapter('/usr/bin/codex').buildArgs({ ...BASE, ...remote });
+    expect(none).not.toContain('--model');
+    expect(none.join(' ')).not.toContain('model_reasoning_effort');
   });
 });

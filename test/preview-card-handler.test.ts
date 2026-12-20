@@ -38,15 +38,15 @@ vi.mock('../src/services/bot-config-store.js', () => ({
   getConfigCardData: vi.fn(),
 }));
 
-const { TMP } = vi.hoisted(() => {
+vi.mock('../src/config.js', () => {
   const fs = require('node:fs');
   const os = require('node:os');
   const path = require('node:path');
-  return { TMP: fs.mkdtempSync(path.join(os.tmpdir(), 'preview-card-handler-')) };
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'preview-card-handler-'));
+  return {
+    config: { web: {}, session: { dataDir }, daemon: { backendType: 'pty' } },
+  };
 });
-vi.mock('../src/config.js', () => ({
-  config: { web: {}, session: { dataDir: TMP }, daemon: { backendType: 'pty' } },
-}));
 vi.mock('../src/services/session-store.js', () => ({
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
   cleanupSessionBridgeSendMarkers: vi.fn(),
@@ -81,11 +81,13 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 vi.mock('../src/global-config.js', () => ({ readGlobalConfig: vi.fn(() => ({})) }));
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { config } from '../src/config.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import { parsePreviewActions } from '../src/features/preview-card/card.js';
 import { previewCardPath, upsertPreviewCard } from '../src/features/preview-card/store.js';
 
+const TMP = config.session.dataDir;
 const APP = 'cli_app_1';
 const SID = 'sess-preview-1';
 const ROOT = 'om_root_preview';

@@ -40,6 +40,7 @@ import type {
 import type { ChatTaskKind, ChatTaskState, TaskHint, TaskHintKind } from '../../core/decision-board/chat-task.js';
 import type { NeedsYouReason } from '../../core/session-task-status.js';
 import type { BoardCardConfig } from '../../core/decision-board/task-board-config.js';
+import { normalizeOwnerSendSignature } from '../../core/owner-send-signature.js';
 
 export type { ChatTaskKind, ChatTaskState, TaskHint, TaskHintKind };
 export type { BoardWaitingOn, ChildStats, OverviewGroup };
@@ -908,6 +909,7 @@ export interface StewardForm {
   workerBot?: string;
   guideMode: StewardGuideMode;
   guideText: string;
+  ownerSendSignature?: string;
   taskBoardCard?: boolean;
   boardCard?: BoardCardConfig;
   vars?: Record<string, string>;
@@ -933,6 +935,7 @@ export function stewardFormFrom(cfg: StewardConfig | null | undefined): StewardF
     workerBot: cfg?.workerBot ?? '',
     guideMode: cfg?.guideMode === 'replace' ? 'replace' : 'append',
     guideText: cfg?.guideText ?? '',
+    ownerSendSignature: cfg?.ownerSendSignature ?? '',
     taskBoardCard: cfg?.taskBoardCard === true,
     boardCard: cfg?.boardCard && Object.keys(cfg.boardCard).length ? cfg.boardCard : undefined,
     vars: cfg?.vars ?? {},
@@ -953,6 +956,7 @@ export function stewardFormFrom(cfg: StewardConfig | null | undefined): StewardF
 export function stewardPayload(form: StewardForm): StewardConfig | null {
   const chatId = form.chatId.trim();
   const guideText = form.guideText.replace(/\r\n/g, '\n').trim();
+  const ownerSendSignature = normalizeOwnerSendSignature(form.ownerSendSignature ?? '');
   const value: StewardConfig = {
     enabled: form.enabled,
     ...(chatId ? { chatId } : {}),
@@ -960,6 +964,7 @@ export function stewardPayload(form: StewardForm): StewardConfig | null {
     ...(form.workerBot?.trim() ? { workerBot: form.workerBot.trim() } : {}),
     ...(form.guideMode === 'replace' ? { guideMode: 'replace' as const } : {}),
     ...(guideText ? { guideText } : {}),
+    ...(ownerSendSignature ? { ownerSendSignature } : {}),
     ...(form.taskBoardCard ? { taskBoardCard: true } : {}),
     ...(form.boardCard && Object.keys(form.boardCard).length ? { boardCard: form.boardCard } : {}),
     ...(form.vars && Object.keys(form.vars).length ? { vars: form.vars } : {}),
@@ -971,6 +976,7 @@ export function stewardPayload(form: StewardForm): StewardConfig | null {
     ...(form.boardSyncHook ? { boardSyncHook: true } : {}),
   };
   if (!value.enabled && !value.chatId && !value.dispatchChatId && !value.workerBot && !value.guideMode && !value.guideText
+    && !value.ownerSendSignature
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
     && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true
     && value.boardSyncHook !== true && !value.boardCard && !value.vars) return null;

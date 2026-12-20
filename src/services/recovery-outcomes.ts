@@ -172,7 +172,7 @@ export class RecoveryOutcomeStore {
     if (!Number.isFinite(at) || at < 0) return;
     this.evidence(ref, value => { if (!value.execution) value.startedAt ??= at; }, true);
   }
-  terminal(ref: RecoveryResultRef, execution: TurnResult['execution'], empty = false): void {
+  terminal(ref: RecoveryResultRef, execution: TurnResult['execution'], empty = false, beforeAdmission = false): void {
     this.evidence(ref, value => {
       if (value.execution) return;
       value.execution = { ...execution }; if (empty) value.output = 'empty';
@@ -180,7 +180,7 @@ export class RecoveryOutcomeStore {
       if ((empty || value.silent) && !value.fullyDelivered && value.reply.messageIds.length === 0
         && value.attachments.messageIds.length === 0 && value.reply.status === 'pending'
         && value.attachments.status === 'not_requested') value.reply.status = 'suppressed';
-    });
+    }, beforeAdmission);
   }
   delivery(ref: RecoveryResultRef, output: TurnResult['output'], receipt: TurnDeliveryReceipt): void {
     if (!Number.isSafeInteger(ref.workerGeneration) || ref.workerGeneration <= 0) return;

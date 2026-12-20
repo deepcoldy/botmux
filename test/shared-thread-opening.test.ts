@@ -23,8 +23,85 @@ function fixture() {
 }
 
 describe('new shared thread binding', () => {
+  it('captures creation defaults before a concurrent configuration change', async () => {
+    const f = fixture();
+    const defaults = { model: 'provider-a/model-a', reasoningEffort: 'medium' as const };
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const request = vi.fn(async (method: string, params: unknown) => {
+      if (method === 'thread/start') await pending;
+      return { thread: { id: 'native-thread', name: 'New topic' } };
+    });
+    const opening = openSharedThread(f.mutate, { request }, defaults);
+    expect(request).toHaveBeenCalledWith('thread/start', {
+      cwd: '/tmp/project', ephemeral: false, model: 'provider-a/model-a',
+      config: { model_reasoning_effort: 'medium' },
+    });
+    f.row().model = 'provider-b/model-b';
+    f.row().reasoningEffort = 'high';
+    release();
+    await opening;
+    await openSharedThread(f.mutate, { request }, { model: 'provider-b/model-b', reasoningEffort: 'high' });
+    expect(request.mock.calls.filter(([method]) => method === 'thread/start')).toHaveLength(1);
+    expect(f.row().cliSessionId).toBe('native-thread');
+  });
+
+  it('uses effective launch settings instead of stale session metadata', async () => {
+    const f = fixture();
+    f.row().model = 'stale-recorded-model';
+    f.row().reasoningEffort = 'low';
+    const request = vi.fn(f.remote.request);
+    await openSharedThread(f.mutate, { request }, { model: 'effective-model', reasoningEffort: 'high' });
+    expect(request).toHaveBeenCalledWith('thread/start', {
+      cwd: '/tmp/project', ephemeral: false, model: 'effective-model',
+      config: { model_reasoning_effort: 'high' },
+    });
+  });
+
+  it('inherits server defaults when the launch resolver omits recorded values', async () => {
+    const f = fixture();
+    f.row().model = 'stale-recorded-model';
+    f.row().reasoningEffort = 'high';
+    const request = vi.fn(f.remote.request);
+    await openSharedThread(f.mutate, { request }, {});
+    expect(request).toHaveBeenCalledWith('thread/start', { cwd: '/tmp/project', ephemeral: false });
+  });
+
+  it.each([
+    { model: 'provider-a/model-a', reasoningEffort: 'medium', expected: {
+      model: 'provider-a/model-a', config: { model_reasoning_effort: 'medium' },
+    } },
+    { model: 'provider-b/model-b', reasoningEffort: undefined, expected: { model: 'provider-b/model-b' } },
+    { model: undefined, reasoningEffort: 'high', expected: { config: { model_reasoning_effort: 'high' } } },
+    { model: undefined, reasoningEffort: undefined, expected: {} },
+  ] as const)('applies only configured defaults when creating a thread: $model / $reasoningEffort', async defaults => {
+    const f = fixture();
+    f.row().model = defaults.model;
+    f.row().reasoningEffort = defaults.reasoningEffort;
+    const request = vi.fn(f.remote.request);
+    await openSharedThread(f.mutate, { request });
+    expect(request).toHaveBeenCalledWith('thread/start', {
+      cwd: '/tmp/project', ephemeral: false, ...defaults.expected,
+    });
+  });
+
+  it('keeps the selected defaults on an existing thread after session settings change', async () => {
+    const f = fixture();
+    f.row().model = 'provider-a/model-a';
+    f.row().reasoningEffort = 'medium';
+    const request = vi.fn(f.remote.request);
+    await openSharedThread(f.mutate, { request });
+    f.row().model = 'provider-b/model-b';
+    f.row().reasoningEffort = 'high';
+    await openSharedThread(f.mutate, { request });
+    expect(request.mock.calls.filter(([method]) => method === 'thread/start')).toHaveLength(1);
+    expect(request.mock.calls.every(([method]) => !['thread/resume', 'turn/start'].includes(method))).toBe(true);
+  });
+
   it('forks the source on the shared server and retains the child receipt for retries', async () => {
     const f = fixture();
+    f.row().model = 'different-from-source';
+    f.row().reasoningEffort = 'high';
     f.row().sharedThreadOpening!.sourceThreadId = 'source-thread';
     f.row().sharedThreadOpening!.sourceLastTurnId = 'settled-turn';
     const request = vi.fn(async (method: string, params: any) => {
@@ -84,12 +161,16 @@ describe('new shared thread binding', () => {
 
   it('retries preparation after a crash with the already persisted ID', async () => {
     const f = fixture();
+    f.row().model = 'provider-a/model-a';
+    f.row().reasoningEffort = 'medium';
     f.remote.request = async method => {
       if (method === 'thread/read') throw new Error('disconnected');
       return { thread: { id: 'native-thread' } };
     };
     await expect(f.run()).rejects.toThrow('disconnected');
     expect(f.row().sharedThreadOpening).toMatchObject({ phase: 'created', threadId: 'native-thread' });
+    f.row().model = 'provider-b/model-b';
+    f.row().reasoningEffort = 'high';
     f.remote.request = async method => {
       expect(method).not.toBe('thread/start');
       return { thread: { id: 'native-thread' } };

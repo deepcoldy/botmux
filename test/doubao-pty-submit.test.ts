@@ -11,10 +11,10 @@
  * screen captures. A virtual clock keeps the poll budgets instant.
  */
 import { describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createDoubaoAdapter } from '../src/adapters/cli/doubao.js';
+import { createDoubaoAdapter, expandDoubaoTabsToSpaces } from '../src/adapters/cli/doubao.js';
 import { wrapBracketedPaste } from '../src/adapters/cli/tui-input.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 
@@ -30,13 +30,18 @@ const FOUR_LINES = [
   '样例第二行',
   '样例第三行',
 ].join('\n');
-const FOUR_LINES_TAB = [
+// Tab is expanded to spaces by the 2.41.1 fix before the control-char gate, so
+// tab-only text no longer reaches the bracketed-paste path. The #4562 chip
+// guard still has to cover any OTHER control-bearing paste; this byte (SOH)
+// remains in the gate's control range and forces one framed paste.
+const PASTE_CTRL = '\u0001';
+const FOUR_LINES_CTRL = [
   '第一行内容',
   '第二行内容',
-  '第三行\t行内 Tab',
+  `第三行${PASTE_CTRL}行内控制符`,
   '第四行内容',
 ].join('\n');
-const THREE_LINES_TAB = ['line one', 'line two\twith tab', 'line three'].join('\n');
+const THREE_LINES_CTRL = [`line one`, `line two${PASTE_CTRL}with ctrl`, 'line three'].join('\n');
 
 function virtualClock() {
   let t = 0;
@@ -163,13 +168,13 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     // with the matching count. The chip hides the text and exposes no ownership
     // proof, so count + stability must not authorize the submit key (#4550
     // acceptance: never key off suffix/line count alone).
-    const harness = rawHarness(chipComposer(FOUR_LINES_TAB), HINT_ENTER);
+    const harness = rawHarness(chipComposer(FOUR_LINES_CTRL), HINT_ENTER);
     const adapter = createBoundAdapter();
 
-    const result = await adapter.writeInput(harness.pty, FOUR_LINES_TAB);
+    const result = await adapter.writeInput(harness.pty, FOUR_LINES_CTRL);
 
-    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_TAB)]);
-    expect(harness.log[0]).toContain('\t');
+    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_CTRL)]);
+    expect(harness.log[0]).toContain(PASTE_CTRL);
     expect(result).toMatchObject({ submitted: false });
     expect(typeof recheckOf(result)).toBe('function');
   });
@@ -181,13 +186,13 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     // — same line count, same stable signature across polls, different content
     // and paste number. Count + two-observation stability would otherwise
     // authorize Enter and submit B. The opaque chip must never send the key.
-    const harness = rawHarness(chipComposer(FOUR_LINES_TAB, { fixedNumber: 2 }), HINT_ENTER);
+    const harness = rawHarness(chipComposer(FOUR_LINES_CTRL, { fixedNumber: 2 }), HINT_ENTER);
     const adapter = createBoundAdapter();
 
-    const result = await adapter.writeInput(harness.pty, FOUR_LINES_TAB);
+    const result = await adapter.writeInput(harness.pty, FOUR_LINES_CTRL);
 
-    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_TAB)]);
-    expect(harness.log[0]).toContain('\t');
+    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_CTRL)]);
+    expect(harness.log[0]).toContain(PASTE_CTRL);
     expect(harness.log.join('')).not.toContain('\r');
     expect(harness.log.join('')).not.toContain('\x13');
     expect(result).toMatchObject({ submitted: false });
@@ -200,14 +205,14 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     // `#2 +3` chip. Grading full-text equality before chip classification
     // would return `full` and send CR for the opaque chip row; chip-first
     // classification must park it and withhold the key.
-    const chipShaped = '[Pasted\ntext\n#2 +3\nlines]\t';
+    const chipShaped = `[Pasted\ntext\n#2 +3\nlines]${PASTE_CTRL}`;
     const harness = rawHarness(chipComposer(chipShaped, { fixedNumber: 2, hiddenLines: 3 }), HINT_ENTER);
     const adapter = createBoundAdapter();
 
     const result = await adapter.writeInput(harness.pty, chipShaped);
 
     expect(harness.log).toEqual([pasteFrameFor(chipShaped)]);
-    expect(harness.log[0]).toContain('\t');
+    expect(harness.log[0]).toContain(PASTE_CTRL);
     expect(result).toMatchObject({ submitted: false });
     expect(typeof recheckOf(result)).toBe('function');
   });
@@ -217,7 +222,7 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     // (`[Pasted text #2 +3`) and an indented continuation (`lines]`); the
     // composer reconstruction rejoins them. The chip-marker veto in the
     // evidence grader must park the draft instead of reading it as `full`.
-    const chipShaped = '[Pasted\ntext\n#2 +3\nlines]\t';
+    const chipShaped = `[Pasted\ntext\n#2 +3\nlines]${PASTE_CTRL}`;
     const wrappedChipComposer: ComposerFor = (log) => {
       if (keyAlreadySent(log)) return EMPTY_ROWS;
       if (!log.includes(pasteFrameFor(chipShaped))) return EMPTY_ROWS;
@@ -237,7 +242,7 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     // R5 end-to-end: the marker splits mid-token (`... +3 li` / `  nes]`);
     // the whitespace-tolerant marker check misses the broken `lines`, but the
     // compact-marker veto must still park the draft and withhold the key.
-    const splitToken = '[Pasted\ntext\n#2 +3 li\nnes]\t';
+    const splitToken = `[Pasted\ntext\n#2 +3 li\nnes]${PASTE_CTRL}`;
     const splitWrapComposer: ComposerFor = (log) => {
       if (keyAlreadySent(log)) return EMPTY_ROWS;
       if (!log.includes(pasteFrameFor(splitToken))) return EMPTY_ROWS;
@@ -253,24 +258,24 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     expect(typeof recheckOf(result)).toBe('function');
   });
 
-  it('sends Enter for a 3-line Tab paste once the full draft is visible (control case)', async () => {
-    const harness = rawHarness(fullPasteDraftComposer(THREE_LINES_TAB), HINT_ENTER);
+  it('sends Enter for a 3-line control-bearing paste once the full draft is visible (control case)', async () => {
+    const harness = rawHarness(fullPasteDraftComposer(THREE_LINES_CTRL), HINT_ENTER);
     const adapter = createBoundAdapter();
 
-    await adapter.writeInput(harness.pty, THREE_LINES_TAB);
+    await adapter.writeInput(harness.pty, THREE_LINES_CTRL);
 
-    // The control content contains a Tab, so it takes the bracketed-paste
-    // frame; the fully visible 3-line draft then authorizes Enter immediately.
-    expect(harness.log).toEqual([pasteFrameFor(THREE_LINES_TAB), '\r']);
+    // A remaining non-Tab control byte still takes the bracketed-paste frame;
+    // the fully visible 3-line draft then authorizes Enter immediately.
+    expect(harness.log).toEqual([pasteFrameFor(THREE_LINES_CTRL), '\r']);
   });
 
   it('withholds the key when a >=4-line paste is followed by a replaced visible draft', async () => {
     const harness = rawHarness(replacedDraftComposer('这是人工替换后的另一段草稿'), HINT_ENTER);
     const adapter = createBoundAdapter();
 
-    const result = await adapter.writeInput(harness.pty, FOUR_LINES_TAB);
+    const result = await adapter.writeInput(harness.pty, FOUR_LINES_CTRL);
 
-    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_TAB)]);
+    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_CTRL)]);
     expect(result).toMatchObject({ submitted: false });
     expect(typeof recheckOf(result)).toBe('function');
   });
@@ -278,24 +283,24 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
   it('withholds the key when the collapse chip line count disagrees with the paste', async () => {
     // Our 4-line paste expects `+3 lines`; the screen shows `+2` — a different
     // draft or a corrupted render.
-    const harness = rawHarness(chipComposer(FOUR_LINES_TAB, { hiddenLines: 2 }), HINT_ENTER);
+    const harness = rawHarness(chipComposer(FOUR_LINES_CTRL, { hiddenLines: 2 }), HINT_ENTER);
     const adapter = createBoundAdapter();
 
-    const result = await adapter.writeInput(harness.pty, FOUR_LINES_TAB);
+    const result = await adapter.writeInput(harness.pty, FOUR_LINES_CTRL);
 
-    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_TAB)]);
+    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_CTRL)]);
     expect(result).toMatchObject({ submitted: false });
     expect(typeof recheckOf(result)).toBe('function');
   });
 
   it('withholds the key when the chip never stays stable (redrawing replacement)', async () => {
-    const harness = rawHarness(chipComposer(FOUR_LINES_TAB, { varyingNumber: true }), HINT_ENTER);
+    const harness = rawHarness(chipComposer(FOUR_LINES_CTRL, { varyingNumber: true }), HINT_ENTER);
     const adapter = createBoundAdapter();
 
-    const result = await adapter.writeInput(harness.pty, FOUR_LINES_TAB);
+    const result = await adapter.writeInput(harness.pty, FOUR_LINES_CTRL);
 
     expect(harness.log).toHaveLength(1);
-    expect(harness.log[0]).toBe(pasteFrameFor(FOUR_LINES_TAB));
+    expect(harness.log[0]).toBe(pasteFrameFor(FOUR_LINES_CTRL));
     expect(result).toMatchObject({ submitted: false });
     expect(typeof recheckOf(result)).toBe('function');
   });
@@ -305,9 +310,9 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     const harness = rawHarness(() => EMPTY_ROWS, HINT_ENTER);
     const adapter = createBoundAdapter();
 
-    const result = await adapter.writeInput(harness.pty, FOUR_LINES_TAB);
+    const result = await adapter.writeInput(harness.pty, FOUR_LINES_CTRL);
 
-    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_TAB)]);
+    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_CTRL)]);
     expect(result).toMatchObject({ submitted: false });
     expect(typeof recheckOf(result)).toBe('function');
   });
@@ -338,6 +343,210 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
 
       expect(harness.log).toEqual([FOUR_LINES, '\r']);
       expect(result).toEqual({ submitted: true, cliSessionId: SID, ownershipProven: true });
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+      if (oldXdg === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = oldXdg;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('doubao 2.41.1 Tab indentation normalization', () => {
+  it('expands tabs to 4-column stops and resets the column on LF', () => {
+    expect(expandDoubaoTabsToSpaces('no tabs here')).toBe('no tabs here');
+    expect(expandDoubaoTabsToSpaces('\tfoo')).toBe('    foo');
+    expect(expandDoubaoTabsToSpaces('\t\tfmt.Println')).toBe('        fmt.Println');
+    // Two spaces then a tab advances to the next 4-column stop (4 spaces total).
+    expect(expandDoubaoTabsToSpaces('  \tfoo')).toBe('    foo');
+    expect(expandDoubaoTabsToSpaces('\tx\n\ty')).toBe('    x\n    y');
+    // A tab after column 4 advances to column 8.
+    expect(expandDoubaoTabsToSpaces('abcd\tX')).toBe('abcd    X');
+  });
+
+  const GO_WITH_TABS = [
+    'package main',
+    '',
+    'import "fmt"',
+    '',
+    'func main() {',
+    '\tfmt.Println("hi")',
+    '\tx := 1',
+    '}',
+  ].join('\n');
+  const GO_EXPANDED = expandDoubaoTabsToSpaces(GO_WITH_TABS);
+
+  it('sends a >=4-line tab-indented block through the literal path, not a paste chip', async () => {
+    // Raw PTY handle (write + capture only), Enter-send layout. The old gate
+    // routed on Tab and the 2.41.1 TUI folded the paste into an opaque chip;
+    // after normalization the body is spaces and goes as one raw write + CR.
+    const harness = rawHarness(fullDraftComposer(GO_EXPANDED), HINT_ENTER);
+    const adapter = createBoundAdapter();
+
+    const result = await adapter.writeInput(harness.pty, GO_WITH_TABS);
+
+    expect(harness.log).toEqual([GO_EXPANDED, '\r']);
+    expect(harness.log[0]).not.toContain('\t');
+    expect(harness.log[0]).not.toContain('\x1b[200~');
+    expect(harness.log[0]).toContain('    fmt.Println("hi")');
+    // No receipt source in this harness: the post-key wait ends unverified.
+    expect(result).toBeUndefined();
+  });
+
+  it('hands the expanded body to the tmux unbracketed transport with the send key', async () => {
+    const rule = '─'.repeat(60);
+    const log: string[] = [];
+    const pty: PtyHandle = {
+      submitUnbracketedText: (text, key) => { log.push(`submit:${text}:${key}`); return true; },
+      captureViewportAsync: async () => [rule, '❯ Ask Doubao to do anything', rule, HINT_ENTER].join('\n'),
+    };
+    const adapter = createBoundAdapter();
+
+    await adapter.writeInput(pty, GO_WITH_TABS);
+
+    expect(log).toEqual([`submit:${GO_EXPANDED}:Enter`]);
+  });
+
+  it('confirms the normalized tab block from the bound session assignment receipt', async () => {
+    // The native record stores the space-expanded bytes; receipt matching is
+    // whitespace-normalised, so the tab-bearing logical input still proves
+    // ownership and the turn is confirmed instead of quarantined.
+    const home = mkdtempSync(join(tmpdir(), 'doubao-tab-receipt-'));
+    const oldHome = process.env.HOME;
+    const oldXdg = process.env.XDG_DATA_HOME;
+    process.env.HOME = home;
+    process.env.XDG_DATA_HOME = join(home, '.local', 'share');
+    const systemDir = join(home, '.local', 'share', 'doubao_cli', 'agent_mode', '100',
+      'workspace', '.sessions', SID, 'agents', 'main', 'system');
+    mkdirSync(systemDir, { recursive: true });
+    const assignment = join(systemDir, 'assignment.md');
+    writeFileSync(assignment, '# Assignment\n- Role: main\n\n');
+    try {
+      const harness = rawHarness(fullDraftComposer(GO_EXPANDED), HINT_ENTER, (data) => {
+        if (data === '\r') {
+          writeFileSync(assignment, `## [2026-12-18T00:00:00Z] 需求\n${GO_EXPANDED}\n\n`, { flag: 'a' });
+        }
+      });
+      const adapter = createBoundAdapter();
+
+      const result = await adapter.writeInput(harness.pty, GO_WITH_TABS);
+
+      expect(harness.log).toEqual([GO_EXPANDED, '\r']);
+      expect(result).toEqual({ submitted: true, cliSessionId: SID, ownershipProven: true });
+      const stored = readFileSync(assignment, 'utf8');
+      expect(stored).toContain('    fmt.Println("hi")');
+      expect(stored).not.toContain('\t');
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+      if (oldXdg === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = oldXdg;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('captures the native session id for a fresh zero-envelope inline-Tab submit', async () => {
+    // A fresh (non-resume) launch has a capture receipt but no envelope marker,
+    // so correlation falls back to the last-line fingerprint. The inline Tab is
+    // expanded to spaces in delivery and stored that way in assignment.md; the
+    // whitespace-normalised match must still resolve the SID (the raw Tab
+    // fingerprint used to miss and leave the first transcript unbound).
+    const home = mkdtempSync(join(tmpdir(), 'doubao-tab-fresh-'));
+    const oldHome = process.env.HOME;
+    const oldXdg = process.env.XDG_DATA_HOME;
+    process.env.HOME = home;
+    process.env.XDG_DATA_HOME = join(home, '.local', 'share');
+    const systemDir = join(home, '.local', 'share', 'doubao_cli', 'agent_mode', '100',
+      'workspace', '.sessions', SID, 'agents', 'main', 'system');
+    mkdirSync(systemDir, { recursive: true });
+    const assignment = join(systemDir, 'assignment.md');
+    writeFileSync(assignment, '# Assignment\n- Role: main\n\n');
+    const inlineTab = 'plain\tfresh';
+    const expanded = expandDoubaoTabsToSpaces(inlineTab);
+    try {
+      const harness = rawHarness(fullDraftComposer(expanded), HINT_ENTER, (data) => {
+        if (data === '\r') {
+          writeFileSync(assignment, `## [2026-12-18T00:00:00Z] 需求\n${expanded}\n\n`, { flag: 'a' });
+        }
+      });
+      const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: virtualClock() });
+      adapter.buildArgs({});
+
+      const result = await adapter.writeInput(harness.pty, inlineTab);
+
+      expect(harness.log).toEqual([expanded, '\r']);
+      expect(result).toEqual({ submitted: true, cliSessionId: SID, ownershipProven: true });
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+      if (oldXdg === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = oldXdg;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('never binds a peer session whose prompt only matches across line boundaries', async () => {
+    // A peer assignment containing "foo\nbar" must not satisfy a new
+    // single-line "foo bar" fingerprint after newline-preserving normalisation.
+    const PEER = '38450922917357571';
+    const home = mkdtempSync(join(tmpdir(), 'doubao-crossline-peer-'));
+    const oldHome = process.env.HOME;
+    const oldXdg = process.env.XDG_DATA_HOME;
+    process.env.HOME = home;
+    process.env.XDG_DATA_HOME = join(home, '.local', 'share');
+    const peerDir = join(home, '.local', 'share', 'doubao_cli', 'agent_mode', '100',
+      'workspace', '.sessions', PEER, 'agents', 'main', 'system');
+    mkdirSync(peerDir, { recursive: true });
+    writeFileSync(join(peerDir, 'assignment.md'), '## [2026-12-18T00:00:00Z] 需求\nfoo\nbar\n');
+    try {
+      const harness = rawHarness(() => EMPTY_ROWS, HINT_ENTER);
+      const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: virtualClock() });
+      adapter.buildArgs({});
+
+      const result = await adapter.writeInput(harness.pty, 'foo bar');
+
+      // Engine-safe negation (Bun's expect rejects .not.toMatchObject on null):
+      // the peer must never be claimed as a confirmed, ownership-proven submit.
+      expect(result?.submitted === true).toBe(false);
+      expect(result?.ownershipProven === true).toBe(false);
+      expect(result?.cliSessionId).not.toBe(PEER);
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+      if (oldXdg === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = oldXdg;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['an undelivered raw-Tab candidate', 'plain\tfresh', 'plain\tfresh'],
+    ['a mid-line substring that is not at line end', 'plain\tfresh', 'not plain   fresh at all'],
+  ])('never binds a peer via %s', async (_label, input, peerPrompt) => {
+    // Fresh zero-envelope submit: the literal path delivers Tab-expanded bytes.
+    // A peer whose assignment only matches the raw-Tab form (never delivered) or
+    // the candidate mid-line must not be claimed before the own assignment lands.
+    const PEER = '38450922917357571';
+    const home = mkdtempSync(join(tmpdir(), 'doubao-sid-peer-'));
+    const oldHome = process.env.HOME;
+    const oldXdg = process.env.XDG_DATA_HOME;
+    process.env.HOME = home;
+    process.env.XDG_DATA_HOME = join(home, '.local', 'share');
+    const peerDir = join(home, '.local', 'share', 'doubao_cli', 'agent_mode', '100',
+      'workspace', '.sessions', PEER, 'agents', 'main', 'system');
+    mkdirSync(peerDir, { recursive: true });
+    writeFileSync(join(peerDir, 'assignment.md'), `## [2026-12-18T00:00:00Z] 需求\n${peerPrompt}\n`);
+    try {
+      const harness = rawHarness(() => EMPTY_ROWS, HINT_ENTER);
+      const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: virtualClock() });
+      adapter.buildArgs({});
+
+      const result = await adapter.writeInput(harness.pty, input);
+
+      expect(result?.submitted === true).toBe(false);
+      expect(result?.ownershipProven === true).toBe(false);
+      expect(result?.cliSessionId).not.toBe(PEER);
     } finally {
       if (oldHome === undefined) delete process.env.HOME;
       else process.env.HOME = oldHome;

@@ -7,6 +7,7 @@ import {
   type RefObject,
 } from 'react';
 import { Cron } from 'croner';
+import { nextCronAfter } from '../../utils/cron-time.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from '../../core/schedule-result-targets.js';
 import { parseChineseCronStep } from '../../core/schedule-cron-step.js';
 import { scheduleSupportLines } from '../../core/schedule-followup.js';
@@ -32,6 +33,8 @@ import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import { BotSearchPicker } from './bot-search-picker.js';
 import type { BotSearchOption } from './bot-search-model.js';
+import type { WecomScheduleBot } from '../../im/wecom/contract/gateway-control.js';
+import { postWecomSchedule, useWecomSchedules, wecomScheduleError, type WecomScheduleDefinition } from './wecom-schedules.js';
 import {
   buildExpressionFromVisual,
   cloneScheduleName,
@@ -43,17 +46,21 @@ import {
   planCloneForwardConfig,
   previewNextScheduleRuns,
   reconcileBotSwitchChats,
+  scheduleBotKey,
   summarizeBatchOutcome,
   summarizeSchedulePrompt,
   type ScheduleBuilderMode,
   type ScheduleBuilderState,
   type ScheduleFilters,
+  type ScheduleRowBase,
   type ScheduleSortKey,
   type ScheduleStatusFilter,
   type CloneForwardPlan,
 } from './schedules-helpers.js';
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
 import { fetchWorkCalendars, type WorkCalendarOption } from './work-calendars-api.js';
+import { projectScheduleRunSessions, scheduleRunSessionLocation } from '../../services/schedule-run-sessions.js';
+import type { ScheduleRunSession } from '../../services/schedule-run-log-store.js';
 
 export {
   buildExpressionFromVisual,
@@ -77,6 +84,7 @@ export {
 
 type ScheduleRow = Record<string, any> & {
   id: string;
+  wecom?: ScheduleRowBase['wecom'];
   chatId?: string;
   chatIds?: string[];
   resultDelivery?: ScheduleResultDelivery;
@@ -85,7 +93,7 @@ type ScheduleRow = Record<string, any> & {
   preconditionSource?: 'inline' | 'file';
   preconditionScript?: string;
   preconditionFilePath?: string;
-  lastStatus?: 'running' | 'ok' | 'error' | 'skipped';
+  lastStatus?: ScheduleRowBase['lastStatus'];
   model?: string;
   reasoningEffort?: string;
 };
@@ -102,19 +110,54 @@ type ScheduleBotOption = {
 type ScheduleAction = 'run' | 'pause' | 'resume';
 type ActionFeedback = 'success' | 'error' | 'unconfirmed';
 
+function changeSchedule(s: ScheduleRow, action: ScheduleAction | 'delete', confirmRunId?: string): Promise<Response> {
+  if (s.wecom) return postWecomSchedule(s.wecom.connectionId, {
+    action, id: s.wecom.taskId,
+    ...(action === 'pause' ? {} : { expectedRevision: s.wecom.revision }),
+    ...(action === 'run' ? { expectedLastRunId: s.wecom.lastRunId ?? null, confirmRunId } : {}),
+  });
+  const path = `/api/schedules/${encodeURIComponent(s.id)}`;
+  return action === 'delete' ? fetch(path, { method: 'DELETE' }) : fetch(`${path}/${action}`, { method: 'POST' });
+}
+
+// A background refresh may change the recipient of a selected (even
+// filtered-out) WeCom row. Require selecting the new definition explicitly.
+function selectionKey(s: ScheduleRow): string {
+  return s.wecom ? `${s.id}:${s.wecom.revision}` : s.id;
+}
+
+function readScheduleLogs(s: ScheduleRow, limit: number, offset: number, signal: AbortSignal): Promise<Response> {
+  if (s.wecom) return postWecomSchedule(s.wecom.connectionId, { action: 'logs', id: s.wecom.taskId, limit, offset }, signal);
+  return fetch(`/api/schedules/${encodeURIComponent(s.id)}/logs?limit=${limit}&offset=${offset}`, { signal });
+}
+
+function wecomOnceFinished(s: ScheduleRow): boolean {
+  return Boolean(s.wecom && s.parsed?.kind === 'once' && (s.onceFinished || isOnceScheduleExpired(s)));
+}
+
 type ScheduleMutationReceipt =
   | { kind: 'confirmed'; task?: ScheduleRow }
   | { kind: 'rejected'; error: string }
   | { kind: 'unconfirmed' };
 
-async function readScheduleMutationReceipt(response: Response): Promise<ScheduleMutationReceipt> {
+async function readScheduleMutationReceipt(response: Response, wecomCreate = false): Promise<ScheduleMutationReceipt> {
   const body: { ok?: unknown; error?: unknown; task?: unknown } | null = await response.json().catch(() => null);
+  if (body?.error === 'wecom_schedule_uncertain') return { kind: 'unconfirmed' };
+  // Only a definite rejection may unlock the bot picker for this draft.
+  if (wecomCreate) {
+    const refused = (response.status === 400 || response.status === 409) && body?.ok === false
+      && typeof body.error === 'string' && /^wecom_schedule_[a-z_]+$/.test(body.error);
+    const forbidden = response.status === 403
+      && (body?.error === 'wecom_host_admin_required' || body?.error === 'control_csrf_invalid');
+    if (!refused && !forbidden && !(response.status === 200 && body?.ok === true)) return { kind: 'unconfirmed' };
+  }
   if (!response.ok || body?.ok === false) {
     return { kind: 'rejected', error: typeof body?.error === 'string' ? body.error : `HTTP ${response.status}` };
   }
   if (body?.ok !== true) return { kind: 'unconfirmed' };
   const task = body.task && typeof body.task === 'object' && !Array.isArray(body.task)
     && typeof (body.task as { id?: unknown }).id === 'string' ? body.task as ScheduleRow : undefined;
+  if (wecomCreate && !task?.id) return { kind: 'unconfirmed' };
   return { kind: 'confirmed', ...(task ? { task } : {}) };
 }
 type ScheduleRunOutcome = 'model_dispatched' | 'precondition_skipped' | 'calendar_skipped' | 'error';
@@ -138,6 +181,7 @@ type ScheduleRunLogEntry = {
   errorCode?: string;
   error?: string;
   targetResults?: ScheduleTargetRunResult[];
+  sessions?: ScheduleRunSession[];
 };
 type ScheduleRunHistoryPreview = {
   logs: ScheduleRunLogEntry[];
@@ -676,13 +720,10 @@ function isScheduleRunListEntry(value: unknown): value is ScheduleRunLogEntry {
 }
 
 async function fetchScheduleRunHistoryPreview(
-  taskId: string,
+  schedule: ScheduleRow,
   signal: AbortSignal,
 ): Promise<ScheduleRunHistoryPreview> {
-  const response = await fetch(
-    `/api/schedules/${encodeURIComponent(taskId)}/logs?limit=${SCHEDULE_RUN_HISTORY_PREVIEW_LIMIT}&offset=0`,
-    { signal },
-  );
+  const response = await readScheduleLogs(schedule, SCHEDULE_RUN_HISTORY_PREVIEW_LIMIT, 0, signal);
   let body: unknown;
   try {
     body = await response.json();
@@ -792,13 +833,11 @@ function ScheduleRunLogDialog(props: {
     if (mode === 'more') setLoadingMore(true);
 
     try {
-      const response = await fetch(
-        `/api/schedules/${encodeURIComponent(schedule.id)}/logs?limit=${SCHEDULE_RUN_LOG_PAGE_SIZE}&offset=${offset}`,
-        { signal: controller.signal },
-      );
+      const response = await readScheduleLogs(schedule, SCHEDULE_RUN_LOG_PAGE_SIZE, offset, controller.signal);
       const body = await response.json().catch(() => null) as (ScheduleRunLogPage & { error?: string }) | null;
       if (!response.ok) {
-        throw new Error(body?.error || `HTTP ${response.status}`);
+        const message = body?.error || `HTTP ${response.status}`;
+        throw new Error(schedule.wecom ? wecomScheduleError(message) : message);
       }
       if (!body || !Array.isArray(body.logs) || !body.logs.every(isScheduleRunListEntry)) {
         throw new Error(tr('schedules.logs.invalidResponse'));
@@ -854,12 +893,13 @@ function ScheduleRunLogDialog(props: {
 
   const selected = logs.find(entry => entry.id === selectedId) ?? logs[0] ?? null;
   const selectedTargetResults = scheduleRunTargetResults(selected);
+  const selectedSessions = projectScheduleRunSessions(selected?.sessions) ?? [];
   const dispatchedTargetCount = selectedTargetResults.filter(
     result => result.outcome === 'model_dispatched',
   ).length;
 
   function outcomeLabel(outcome: ScheduleRunLogEntry['outcome']): string {
-    if (outcome === 'model_dispatched') return tr('schedules.logs.outcomeDispatched');
+    if (outcome === 'model_dispatched') return tr(schedule?.wecom ? 'schedules.wecom.delivered' : 'schedules.logs.outcomeDispatched');
     if (outcome === 'calendar_skipped') return tr('schedules.logs.outcomeCalendarSkipped');
     if (outcome === 'precondition_skipped') return tr('schedules.logs.outcomeSkipped');
     return tr('schedules.logs.outcomeError');
@@ -895,7 +935,7 @@ function ScheduleRunLogDialog(props: {
             <h2 id="schedule-run-log-title">
               {tr('schedules.logs.title')} · <span>{schedule?.name ?? schedule?.id ?? '—'}</span>
             </h2>
-            <p id="schedule-run-log-intro">{tr('schedules.logs.intro')}</p>
+            <p id="schedule-run-log-intro">{tr(schedule?.wecom ? 'schedules.wecom.logs' : 'schedules.logs.intro')}</p>
           </div>
           <div className="schedule-run-log-header-actions">
             <RefreshIconButton
@@ -1006,7 +1046,7 @@ function ScheduleRunLogDialog(props: {
                             : tr('schedules.logs.triggerScheduler')}</dd>
                       </div>
                       <div>
-                        <dt>{tr('schedules.logs.duration')}</dt>
+                        <dt>{tr(schedule?.wecom ? 'schedules.wecom.duration' : 'schedules.logs.duration')}</dt>
                         <dd>{formatScheduleRunDuration(selected.durationMs)}</dd>
                       </div>
                       <div>
@@ -1017,6 +1057,7 @@ function ScheduleRunLogDialog(props: {
                         <dt>{tr('schedules.logs.finishedAt')}</dt>
                         <dd><time dateTime={selected.finishedAt}>{fmtScheduleDate(selected.finishedAt, scheduleTimeZone)}</time></dd>
                       </div>
+                      {!schedule?.wecom && <>
                       <div>
                         <dt>{tr('schedules.logs.precondition')}</dt>
                         <dd>{preconditionLabel(selected.precondition)}</dd>
@@ -1045,7 +1086,29 @@ function ScheduleRunLogDialog(props: {
                           ? tr('schedules.logs.yes')
                           : tr('schedules.logs.no')}</dd>
                       </div>
+                      </>}
                     </dl>
+                    {!schedule?.wecom ? (
+                      <section className="schedule-run-log-sessions" aria-labelledby="schedule-run-log-sessions-title">
+                        <h3 id="schedule-run-log-sessions-title">{tr('schedules.logs.sessions')}</h3>
+                        {selectedSessions.length ? <ul>
+                          {selectedSessions.map(session => {
+                            const location = scheduleRunSessionLocation(session);
+                            const title = chatDisplayTitle({ chatId: session.chatId }) ?? session.chatId;
+                            return <li key={session.sessionId}>
+                              <a href={`#/sessions?session=${encodeURIComponent(session.sessionId)}`} onClick={closeDialog}>
+                                <span>{tr('schedules.logs.sessionId')}</span> <code>{session.sessionId}</code>
+                              </a>
+                              <span>{tr(`schedules.logs.location.${location.kind}`)}{location.kind !== 'background' ? ` · ${title}` : ''}</span>
+                              {location.kind === 'thread' && session.rootMessageId ? <code>{session.rootMessageId}</code> : null}
+                              {location.href ? <a className="schedule-run-log-session-jump" href={location.href} target="_blank" rel="noopener noreferrer">
+                                {tr(location.kind === 'thread' ? 'schedules.logs.openTopic' : 'schedules.logs.openChat')}
+                              </a> : null}
+                            </li>;
+                          })}
+                        </ul> : <p>{tr('schedules.logs.sessionsUnavailable')}</p>}
+                      </section>
+                    ) : null}
                     {selectedTargetResults.length > 0 ? (
                       <section className="schedule-run-log-targets" aria-labelledby="schedule-run-log-targets-title">
                         <h3 id="schedule-run-log-targets-title">{tr('schedules.logs.targetResults')}</h3>
@@ -1074,7 +1137,7 @@ function ScheduleRunLogDialog(props: {
                           <p><span>{tr('schedules.logs.errorCode')}</span><code>{selected.errorCode}</code></p>
                         ) : null}
                         {selected.error ? (
-                          <p><span>{tr('schedules.logs.errorMessage')}</span><strong>{selected.error}</strong></p>
+                          <p><span>{tr('schedules.logs.errorMessage')}</span><strong>{schedule?.wecom ? wecomScheduleError(selected.error) : selected.error}</strong></p>
                         ) : null}
                       </div>
                     ) : null}
@@ -1212,7 +1275,8 @@ export function checkSchedule(
 
   const checkCronExpr = (expr: string): ScheduleCheck => {
     try {
-      const next = new Cron(expr, timeZone ? { timezone: timeZone } : undefined).nextRun();
+      const cron = new Cron(expr, timeZone ? { timezone: timeZone } : undefined);
+      const next = nextCronAfter(cron, Date.now());
       if (!next) return { ok: false, error: tr('schedules.form.errCron') };
       return { ok: true, preview: fmtScheduleDate(next.toISOString(), timeZone) };
     } catch {
@@ -1285,12 +1349,13 @@ export function canSubmitSchedule(
 function scheduleRunHistoryLabel(
   preview: ScheduleRunHistoryPreview | null,
   tr: ReturnType<typeof useT>,
+  wecom: boolean,
 ): string | undefined {
   if (!preview) return undefined;
   const displayed = scheduleRunHistoryForBackdrop(preview.logs);
   if (displayed.length === 0) return tr('schedules.logs.emptyTitle');
   const counts = countScheduleRunHistory(displayed);
-  return tr('schedules.logs.backgroundSummary', {
+  return tr(wecom ? 'schedules.wecom.backgroundSummary' : 'schedules.logs.backgroundSummary', {
     shown: displayed.length,
     total: preview.total,
     dispatched: counts.model_dispatched,
@@ -1303,6 +1368,9 @@ function scheduleChatPresentation(
   schedule: ScheduleRow,
   tr: ReturnType<typeof useT>,
 ): { summary: string; title: string } | null {
+  if (schedule.wecom && schedule.chatId) {
+    return { summary: schedule.chatDisplayName || schedule.chatId, title: schedule.chatId };
+  }
   if (isSchedulePrivateDelivery(schedule.resultDelivery)) {
     const users = schedule.resultDelivery!.users;
     return { summary: tr('schedules.personalSummary', { count: users.length }), title: users.join('\n') };
@@ -1338,7 +1406,7 @@ function ScheduleRowCard(props: {
   batchBusy?: boolean;
   tr: ReturnType<typeof useT>;
   onToggleSelect?(id: string, checked: boolean): void;
-  onAction(id: string, op: ScheduleAction): void;
+  onAction(schedule: ScheduleRow, op: ScheduleAction): void;
   onOpenLogs(schedule: ScheduleRow, trigger: HTMLButtonElement): void;
   onClone(schedule: ScheduleRow): void;
   onEdit(schedule: ScheduleRow): void;
@@ -1354,6 +1422,7 @@ function ScheduleRowCard(props: {
   const repeat = formatScheduleRepeat(s.repeat);
   const promptSummary = summarizeSchedulePrompt(s.prompt);
   const hasError = s.lastStatus === 'error';
+  const finished = wecomOnceFinished(s);
   const nextFull = fmtScheduleDate(s.nextRunAt, scheduleTimeZone);
   const lastFull = fmtScheduleDate(s.lastRunAt, scheduleTimeZone);
   // Pausing keeps the task's last computed nextRunAt (the scheduler does not
@@ -1380,7 +1449,7 @@ function ScheduleRowCard(props: {
   const displayedRunHistory = runHistory
     ? scheduleRunHistoryForBackdrop(runHistory.logs)
     : [];
-  const runHistoryLabel = scheduleRunHistoryLabel(runHistory, tr);
+  const runHistoryLabel = scheduleRunHistoryLabel(runHistory, tr, Boolean(s.wecom));
   const openLogsLabel = runHistoryLabel
     ? `${tr('schedules.logs.open')} · ${runHistoryLabel}`
     : tr('schedules.logs.open');
@@ -1392,30 +1461,44 @@ function ScheduleRowCard(props: {
     }
     let activeController: AbortController | null = null;
     let disposed = false;
+    let retryTimer: number | undefined;
+    let retryDelay = 10_000;
     const loadHistory = async (): Promise<void> => {
       activeController?.abort();
       const controller = new AbortController();
       activeController = controller;
       try {
-        const preview = await fetchScheduleRunHistoryPreview(s.id, controller.signal);
+        const preview = await fetchScheduleRunHistoryPreview(s, controller.signal);
         if (!disposed && !controller.signal.aborted) setRunHistory(preview);
       } catch (error) {
         if (disposed || controller.signal.aborted) return;
-        console.warn(
-          `[schedule-run-history] Failed to load task ${s.id}: ${error instanceof Error ? error.message : String(error)}`,
-        );
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[schedule-run-history] Failed to load task ${s.id}: ${message}`);
+        const permanent = [
+          'wecom_schedule_not_found', 'wecom_schedule_connection_not_found',
+          'wecom_schedule_invalid_request', 'wecom_host_admin_required', 'control_csrf_invalid',
+        ].includes(message);
+        // Only transient failures retry, with per-card capped backoff and jitter.
+        // A permanent refusal or a deleted row must not poll forever.
+        if (s.wecom && !permanent) {
+          const base = retryDelay;
+          retryDelay = Math.min(120_000, retryDelay * 2);
+          retryTimer = window.setTimeout(() => { void loadHistory(); },
+            Math.round(base * (0.8 + Math.random() * 0.4)));
+        }
       }
     };
     void loadHistory();
-    const unsubscribe = store.onScheduleRunLogsChanged(taskId => {
+    const unsubscribe = s.wecom ? undefined : store.onScheduleRunLogsChanged(taskId => {
       if (taskId === undefined || taskId === s.id) void loadHistory();
     });
     return () => {
       disposed = true;
       activeController?.abort();
-      unsubscribe();
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      unsubscribe?.();
     };
-  }, [s.id]);
+  }, [s.id, s.wecom && s.lastRunAt, s.wecom && s.lastStatus]);
 
   return (
     <OverviewListItem
@@ -1440,14 +1523,15 @@ function ScheduleRowCard(props: {
                 checked={Boolean(props.selected)}
                 disabled={props.batchBusy}
                 aria-label={tr('schedules.batch.selectRowNamed', { name: s.name ?? s.id })}
-                onChange={event => props.onToggleSelect?.(s.id, event.currentTarget.checked)}
+                onChange={event => props.onToggleSelect?.(selectionKey(s), event.currentTarget.checked)}
               />
             </label>
           ) : null}
           <b>{s.name ?? s.id}</b>
           <span className={`schedule-state ${s.enabled ? 'enabled' : 'paused'}`}>
-            {s.enabled ? tr('schedules.enabled') : tr('schedules.paused')}
+            {finished && !s.enabled ? tr('schedules.wecom.finished') : s.enabled ? tr('schedules.enabled') : tr('schedules.paused')}
           </span>
+          {s.wecom && s.lastStatus === 'ok' && <span className="schedule-state enabled">{tr('schedules.wecom.delivered')}</span>}
           {hasError ? (
             <span className="schedule-state error" title={typeof s.lastError === 'string' ? s.lastError : undefined}>
               {tr('schedules.statusError')}
@@ -1455,11 +1539,11 @@ function ScheduleRowCard(props: {
           ) : null}
         </div>
         <div className="schedule-row-meta">
-          <span>{botNameForAppId(s.larkAppId) ?? s.botName ?? s.larkAppId ?? '-'}</span>
+          <span>{s.wecom ? s.botName : botNameForAppId(s.larkAppId) ?? s.botName ?? s.larkAppId ?? '-'}</span>
           <span>·</span>
           <code>{s.parsed?.display ?? '?'}</code>
           <span>·</span>
-          <span title={`${tr('schedules.next')}: ${nextFull}`}>{tr('schedules.next')}: {nextRel}</span>
+          <span title={`${tr('schedules.next')}: ${nextFull}`}>{tr('schedules.next')}: {s.wecom ? nextFull : nextRel}</span>
           <span>·</span>
           <span title={`${tr('schedules.last')}: ${lastFull}`}>{tr('schedules.last')}: {lastRel}</span>
         </div>
@@ -1476,7 +1560,7 @@ function ScheduleRowCard(props: {
             onClick={event => props.onOpenLogs(s, event.currentTarget)}
           >
             <span aria-hidden="true">⚠</span>
-            <span>{s.lastError.trim()}</span>
+            <span>{s.wecom ? wecomScheduleError(s.lastError) : s.lastError.trim()}</span>
           </button>
         ) : null}
         <div className="schedule-chip-strip">
@@ -1489,7 +1573,7 @@ function ScheduleRowCard(props: {
               {tr(isSchedulePrivateDelivery(s.resultDelivery) ? 'schedules.form.resultUsers' : 'schedules.form.chat')}: {chatPresentation.summary}
             </span>
           ) : null}
-          <span>{tr('schedules.delivery')}: {placementLabel(s, tr)}</span>
+          {!s.wecom && <span>{tr('schedules.delivery')}: {placementLabel(s, tr)}</span>}
           {s.silent ? <span>🔇 {tr('schedules.silent')}</span> : null}
           {s.model || s.reasoningEffort ? (
             <span title={tr('schedules.modelChipHelp')}>
@@ -1509,7 +1593,7 @@ function ScheduleRowCard(props: {
               📅 {calendarLabel} · {calendarDayLabel}
             </span>
           ) : null}
-          {scheduleSupportLines(s, locale).slice(1).map(line => <span key={line} className="schedule-support-detail">{line}</span>)}
+          {!s.wecom && scheduleSupportLines(s, locale).slice(1).map(line => <span key={line} className="schedule-support-detail">{line}</span>)}
           {repeat !== null ? <span>{tr('schedules.repeat')}: {repeat}</span> : null}
         </div>
       </OverviewListMain>
@@ -1520,9 +1604,10 @@ function ScheduleRowCard(props: {
               op="run"
               label={s.lastStatus === 'running' ? tr('schedules.running') : tr('schedules.runNow')}
               pending={props.pending === runKey}
-              disabled={s.lastStatus === 'running' || props.batchBusy}
+              disabled={s.lastStatus === 'running' || props.batchBusy || finished}
+              successLabel={s.wecom ? tr('schedules.wecom.accepted') : undefined}
               feedback={props.feedback[runKey] ?? null}
-              onClick={() => props.onAction(s.id, 'run')}
+              onClick={() => props.onAction(s, 'run')}
             />
             <button
               type="button"
@@ -1535,13 +1620,13 @@ function ScheduleRowCard(props: {
             >
               <span className="schedule-action-label">{tr('schedules.logs.open')}</span>
             </button>
-            <ScheduleEnabledSwitch
+            {!(finished && !s.enabled) && <ScheduleEnabledSwitch
               checked={Boolean(s.enabled)}
               pending={props.pending === toggleKey}
               feedback={props.feedback[toggleKey] ?? null}
               tr={tr}
-              onClick={() => props.onAction(s.id, toggleOp)}
-            />
+              onClick={() => props.onAction(s, toggleOp)}
+            />}
           </div>
           <div className="schedule-actions-group schedule-actions-secondary">
             <button
@@ -1582,11 +1667,22 @@ function ScheduleRowCard(props: {
 
 export function SchedulesPage() {
   const tr = useT();
-  const { scheduleRows, scheduleTimeZone, schedulesReady } = useStoreSelector(snapshot => ({
+  const { scheduleRows: larkRows, scheduleTimeZone, schedulesReady } = useStoreSelector(snapshot => ({
     scheduleRows: [...snapshot.schedules.values()] as ScheduleRow[],
     scheduleTimeZone: snapshot.scheduleTimeZone,
     schedulesReady: snapshot.schedulesReady,
   }));
+  const wecom = useWecomSchedules();
+  const scheduleRows = useMemo<ScheduleRow[]>(() => [
+    ...larkRows,
+    ...wecom.bots.flatMap(bot => bot.tasks.map(({ revision, lastRunId, ...task }) => ({
+      ...task,
+      id: `wecom:${bot.connectionId}:${task.id}`,
+      wecom: { connectionId: bot.connectionId, taskId: task.id, timeZone: bot.timeZone, revision, lastRunId },
+      botName: `${tr('provider.wecom')} · ${bot.name}`,
+      chatDisplayName: bot.groups.find(group => group.chatId === task.chatId)?.name,
+    }))),
+  ], [larkRows, wecom.bots, tr]);
   const [filters, setFilters] = useState<ScheduleFilters>({
     q: '',
     kind: '',
@@ -1606,6 +1702,8 @@ export function SchedulesPage() {
   // 每次打开表单时递增，强制 ScheduleFormModal 重挂载以重置全部表单状态
   const [formNonce, setFormNonce] = useState(0);
   const formGeneration = useRef(0);
+  const wecomCreateRequestId = useRef('');
+  const [unconfirmedCreateBot, setUnconfirmedCreateBot] = useState<string>();
   const savesInFlight = useRef(new Set<string | null>());
   const [savingScheduleIds, setSavingScheduleIds] = useState<ReadonlySet<string | null>>(new Set());
   const [bots, setBots] = useState<ScheduleBotOption[]>([]);
@@ -1633,6 +1731,9 @@ export function SchedulesPage() {
     for (const bot of bots) {
       map.set(bot.larkAppId, bot.botName || botNameForAppId(bot.larkAppId) || bot.larkAppId);
     }
+    for (const bot of wecom.bots) {
+      map.set(`wecom:${bot.connectionId}`, `${tr('provider.wecom')} · ${bot.name}`);
+    }
     for (const row of scheduleRows) {
       if (row.larkAppId && !map.has(row.larkAppId)) {
         map.set(row.larkAppId, botNameForAppId(row.larkAppId) || row.botName || row.larkAppId);
@@ -1644,7 +1745,7 @@ export function SchedulesPage() {
         .sort((a, b) => a[1].localeCompare(b[1], 'zh-CN'))
         .map(([value, label]) => ({ value, label })),
     ];
-  }, [bots, scheduleRows, nameMapsVersion, tr]);
+  }, [bots, wecom.bots, scheduleRows, nameMapsVersion, tr]);
 
   const errorCount = useMemo(
     () => scheduleRows.filter(s => s.lastStatus === 'error').length,
@@ -1681,7 +1782,7 @@ export function SchedulesPage() {
   useEffect(() => {
     setSelectedIds(current => {
       if (current.size === 0) return current;
-      const liveIds = new Set(scheduleRows.map(s => s.id));
+      const liveIds = new Set(scheduleRows.map(selectionKey));
       let changed = false;
       const next = new Set<string>();
       for (const id of current) {
@@ -1713,15 +1814,37 @@ export function SchedulesPage() {
     feedbackTimers.current.set(key, timer);
   }
 
-  async function runAction(id: string, op: ScheduleAction): Promise<void> {
-    const key = `${id}:${op}`;
+  async function runAction(s: ScheduleRow, op: ScheduleAction): Promise<void> {
+    let confirmRunId: string | undefined;
+    if (s.wecom && op === 'run' && s.lastError === 'wecom_schedule_delivery_uncertain') {
+      if (!s.wecom.lastRunId) {
+        toast(tr('schedules.wecom.delivery_uncertain'), { kind: 'warning' });
+        void wecom.refresh();
+        return;
+      }
+      const accepted = await confirm({
+        title: `${tr('schedules.runNow')} · ${s.name}`,
+        message: tr('schedules.wecom.delivery_uncertain'),
+        confirmLabel: tr('schedules.runNow'),
+        cancelLabel: tr('schedules.form.cancel'),
+        danger: true,
+      });
+      if (!accepted) return;
+      // A later uncertain run needs a new confirmation, even if the page
+      // refreshed while the dialog was open.
+      confirmRunId = s.wecom.lastRunId;
+    }
+    const key = `${s.id}:${op}`;
     const startedAt = performance.now();
     let nextFeedback: ActionFeedback = 'success';
     setPending(key);
     try {
-      const r = await fetch(`/api/schedules/${encodeURIComponent(id)}/${op}`, { method: 'POST' });
+      const r = await changeSchedule(s, op, confirmRunId);
       const receipt = await readScheduleMutationReceipt(r);
-      if (receipt.kind === 'rejected') nextFeedback = 'error';
+      if (receipt.kind === 'rejected') {
+        nextFeedback = 'error';
+        if (s.wecom) toast(wecomScheduleError(receipt.error), { kind: 'error' });
+      }
       if (receipt.kind === 'unconfirmed') {
         nextFeedback = 'unconfirmed';
         toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
@@ -1730,6 +1853,7 @@ export function SchedulesPage() {
       nextFeedback = 'unconfirmed';
       toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
     } finally {
+      if (s.wecom) void wecom.refresh();
       if (op === 'run') {
         const remaining = RUN_ACTION_MIN_PENDING_MS - (performance.now() - startedAt);
         if (remaining > 0) await delay(remaining);
@@ -1748,19 +1872,19 @@ export function SchedulesPage() {
     });
   }
 
-  const visibleSelectedCount = rows.filter(r => selectedIds.has(r.id)).length;
+  const visibleSelectedCount = rows.filter(r => selectedIds.has(selectionKey(r))).length;
   const allVisibleSelected = rows.length > 0 && visibleSelectedCount === rows.length;
-  const selectedRows = scheduleRows.filter(s => selectedIds.has(s.id));
-  const selectedPausedCount = selectedRows.filter(s => !s.enabled).length;
+  const selectedRows = scheduleRows.filter(s => selectedIds.has(selectionKey(s)));
+  const selectedPausedCount = selectedRows.filter(s => !s.enabled && !wecomOnceFinished(s)).length;
   const selectedEnabledCount = selectedRows.filter(s => Boolean(s.enabled)).length;
 
   function toggleSelectAllVisible(): void {
     setSelectedIds(current => {
       const next = new Set(current);
       if (allVisibleSelected) {
-        for (const r of rows) next.delete(r.id);
+        for (const r of rows) next.delete(selectionKey(r));
       } else {
-        for (const r of rows) next.add(r.id);
+        for (const r of rows) next.add(selectionKey(r));
       }
       return next;
     });
@@ -1769,7 +1893,7 @@ export function SchedulesPage() {
   async function handleBatchAction(op: 'resume' | 'pause' | 'delete'): Promise<void> {
     if (batchBusy) return;
     const targets = op === 'resume'
-      ? selectedRows.filter(s => !s.enabled)
+      ? selectedRows.filter(s => !s.enabled && !wecomOnceFinished(s))
       : op === 'pause'
         ? selectedRows.filter(s => Boolean(s.enabled))
         : selectedRows;
@@ -1789,13 +1913,11 @@ export function SchedulesPage() {
     try {
       const settled = await Promise.all(targets.map(async s => {
         try {
-          const response = op === 'delete'
-            ? await fetch(`/api/schedules/${encodeURIComponent(s.id)}`, { method: 'DELETE' })
-            : await fetch(`/api/schedules/${encodeURIComponent(s.id)}/${op}`, { method: 'POST' });
+          const response = await changeSchedule(s, op);
           const receipt = await readScheduleMutationReceipt(response);
-          return { id: s.id, kind: receipt.kind };
+          return { id: selectionKey(s), kind: receipt.kind };
         } catch {
-          return { id: s.id, kind: 'unconfirmed' as const };
+          return { id: selectionKey(s), kind: 'unconfirmed' as const };
         }
       }));
       const summary = summarizeBatchOutcome(settled);
@@ -1816,6 +1938,7 @@ export function SchedulesPage() {
         });
       }
     } finally {
+      if (targets.some(s => s.wecom)) void wecom.refresh();
       setBatchBusy(false);
     }
   }
@@ -1833,6 +1956,8 @@ export function SchedulesPage() {
   }
 
   function openForm(mode: 'create' | 'edit' | 'clone', row: ScheduleRow | null): void {
+    wecomCreateRequestId.current = '';
+    setUnconfirmedCreateBot(undefined);
     setFormMode(mode);
     setEditing(mode === 'edit' ? row : null);
     setCloning(mode === 'clone' ? row : null);
@@ -1862,7 +1987,7 @@ export function SchedulesPage() {
     const key = `${s.id}:delete`;
     setPending(key);
     try {
-      const r = await fetch(`/api/schedules/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
+      const r = await changeSchedule(s, 'delete');
       const receipt = await readScheduleMutationReceipt(r);
       if (receipt.kind === 'rejected') {
         toast(tr('schedules.deleteFailed'), { kind: 'error' });
@@ -1876,6 +2001,7 @@ export function SchedulesPage() {
     } catch {
       toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
     } finally {
+      if (s.wecom) void wecom.refresh();
       setPending(cur => cur === key ? null : cur);
     }
   }
@@ -1886,32 +2012,39 @@ export function SchedulesPage() {
       ? `clone:${cloning.id}`
       : null;
 
-  async function handleSubmit(data: {
-    name: string; schedule: string; prompt: string;
-    preconditionEnabled?: boolean;
-    preconditionScript?: string | null;
-    preconditionFilePath?: string;
-    silent: boolean;
-    resultDelivery?: ScheduleResultDelivery | null;
-    executionPosition: 'top-level' | 'topic' | 'new-topic' | 'task';
-    rootMessageId: string;
-    topicTitle: string;
-    updateExecutionPosition: boolean;
-    chatIds: string[]; larkAppId: string;
-    model: string; reasoningEffort: string; calendar: string; calendarDayType: 'workday' | 'restday';
-    workingDir?: string;
-    followActive?: boolean;
-  }): Promise<void> {
+  async function handleSubmit(data: ScheduleFormData | WecomScheduleDefinition): Promise<void> {
+    if (!('connectionId' in data) && !schedulesReady) return;
     const generation = formGeneration.current;
     const isEditSubmit = formMode === 'edit' && editing !== null;
     const isCloneSubmit = formMode === 'clone';
+    const createBot = !isEditSubmit && 'connectionId' in data ? data.connectionId : undefined;
+    // Gateways deduplicate per connection. After a lost reply, the same draft
+    // cannot be submitted to a different bot (including a Lark bot).
+    if (unconfirmedCreateBot && createBot !== unconfirmedCreateBot) return;
     const responseVersion = isEditSubmit ? store.scheduleVersion(editing.id) : 0;
     const saveKey = activeSaveKey;
     if (!formOpen || savesInFlight.current.has(saveKey)) return;
     savesInFlight.current.add(saveKey);
     setSavingScheduleIds(new Set(savesInFlight.current));
     setFormError(null);
-    try {
+
+    function submitSchedule(): Promise<Response> {
+      if ('connectionId' in data) {
+        const { connectionId, ...fields } = data;
+        if (!isEditSubmit) {
+          // One key per create or clone draft. An edit after a lost reply must
+          // let the gateway detect a conflict instead of issuing a second key.
+          wecomCreateRequestId.current ||= Array.from(crypto.getRandomValues(new Uint8Array(16)),
+            byte => byte.toString(16).padStart(2, '0')).join('');
+          return postWecomSchedule(connectionId, {
+            action: 'create', createRequestId: wecomCreateRequestId.current, ...fields,
+          });
+        }
+        if (editing.wecom?.connectionId !== connectionId) throw new Error('wecom_schedule_connection_not_found');
+        return postWecomSchedule(connectionId, {
+          action: 'update', id: editing.wecom.taskId, expectedRevision: editing.wecom.revision, ...fields,
+        });
+      }
       const url = isEditSubmit ? `/api/schedules/${encodeURIComponent(editing.id)}` : '/api/schedules';
       const method = isEditSubmit ? 'PATCH' : 'POST';
       // The owning bot remains immutable after creation. Target groups are
@@ -1976,25 +2109,36 @@ export function SchedulesPage() {
             model: data.model,
             reasoningEffort: data.reasoningEffort,
           };
-      const r = await fetch(url, {
+      return fetch(url, {
         method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const receipt = await readScheduleMutationReceipt(r);
+    }
+
+    function showUnconfirmed(): void {
+      if (generation !== formGeneration.current) {
+        toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
+        return;
+      }
+      if (createBot) setUnconfirmedCreateBot(createBot);
+      setFormError(tr(createBot ? 'schedules.wecom.createUnconfirmed' : 'schedules.form.saveUnconfirmed'));
+    }
+
+    try {
+      const r = await submitSchedule();
+      const receipt = await readScheduleMutationReceipt(r, Boolean(createBot));
       // 代际守卫只阻止旧回执写入「当前」表单（关闭后重开的新草稿）；
       // 请求并未被取消，旧操作自身的全局结果反馈仍要发出——用户取消的只是表单。
       const isCurrentGeneration = generation === formGeneration.current;
       if (receipt.kind === 'unconfirmed') {
-        if (isCurrentGeneration) {
-          setFormError(tr('schedules.form.saveUnconfirmed'));
-        } else {
-          toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
-        }
+        showUnconfirmed();
         return;
       }
       if (receipt.kind === 'rejected') {
-        const error = receipt.error;
+        const error = createBot && receipt.error === 'wecom_schedule_stale'
+          ? tr('schedules.wecom.createStale')
+          : 'connectionId' in data ? wecomScheduleError(receipt.error) : receipt.error;
         const formMessage = error === 'too_many_target_chats'
           ? tr('schedules.form.errTooManyChats', { limit: MAX_SCHEDULE_TARGET_CHATS })
           : error === 'multiple_chats_task_unsupported'
@@ -2010,7 +2154,10 @@ export function SchedulesPage() {
       // Install the server's composed row before reopening the editor. In
       // particular, definition edits invalidate consent and change its taskKey;
       // keeping the pre-save row would strand the next panel in a stale state.
-      if (receipt.task) store.upsertSchedule(receipt.task, responseVersion);
+      if (receipt.task) {
+        if ('connectionId' in data) wecom.applySave(data.connectionId, receipt.task, editing?.wecom);
+        else store.upsertSchedule(receipt.task, responseVersion);
+      }
       if (isCurrentGeneration) closeForm();
       toast(
         isEditSubmit
@@ -2021,12 +2168,9 @@ export function SchedulesPage() {
         { kind: 'success' },
       );
     } catch {
-      if (generation === formGeneration.current) {
-        setFormError(tr('schedules.form.saveUnconfirmed'));
-      } else {
-        toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
-      }
+      showUnconfirmed();
     } finally {
+      if ('connectionId' in data) void wecom.refresh();
       savesInFlight.current.delete(saveKey);
       setSavingScheduleIds(new Set(savesInFlight.current));
     }
@@ -2049,7 +2193,7 @@ export function SchedulesPage() {
           <p className="eyebrow">{tr('nav.schedules')}</p>
           <h1>{tr('schedules.title')}</h1>
         </div>
-        <CreateActionButton data-action="create-schedule" onClick={openCreate} disabled={!schedulesReady || bots.length === 0}>{tr('schedules.create')}</CreateActionButton>
+        <CreateActionButton data-action="create-schedule" onClick={openCreate} disabled={!wecom.bots.length && (!schedulesReady || bots.length === 0)}>{tr('schedules.create')}</CreateActionButton>
       </div>
       <form id="sched-filters" className="filters dashboard-toolbar" onSubmit={e => e.preventDefault()}>
         <input
@@ -2120,6 +2264,12 @@ export function SchedulesPage() {
         <span className="schedules-toolbar-count">{rows.length}/{scheduleRows.length}</span>
       </form>
       <section className="overview-block schedules-list-section">
+        {wecom.unavailable && (
+          <p role="status" className="schedule-form-notice is-warning">
+            {tr('schedules.wecom.partial')}{' '}
+            <button type="button" className="schedule-action-button" onClick={() => void wecom.refresh()}>{tr('schedules.form.chatReload')}</button>
+          </p>
+        )}
         {selectedIds.size > 0 ? (
           <div className="schedules-batch-bar" role="region" aria-label={tr('schedules.batch.barLabel')}>
             <label className="schedules-batch-select-all">
@@ -2171,7 +2321,7 @@ export function SchedulesPage() {
           </div>
         ) : null}
         <div className="schedules-list-wrap">
-          {!schedulesReady ? (
+          {(!schedulesReady && !wecom.bots.length) || (wecom.loading && !scheduleRows.length) ? (
             <div id="schedules-tbody" className="empty schedules-list-empty" role="status">{tr('common.loading')}</div>
           ) : rows.length === 0 ? (
             <div id="schedules-tbody" className="empty schedules-list-empty">{tr('schedules.empty')}</div>
@@ -2181,14 +2331,14 @@ export function SchedulesPage() {
                 <ScheduleRowCard
                   key={s.id}
                   schedule={s}
-                  scheduleTimeZone={scheduleTimeZone}
+                  scheduleTimeZone={s.wecom?.timeZone ?? scheduleTimeZone}
                   pending={pending}
                   feedback={feedback}
-                  selected={selectedIds.has(s.id)}
+                  selected={selectedIds.has(selectionKey(s))}
                   batchBusy={batchBusy}
                   tr={tr}
                   onToggleSelect={toggleRowSelect}
-                  onAction={(id, op) => void runAction(id, op)}
+                  onAction={(row, op) => void runAction(row, op)}
                   onOpenLogs={openLogs}
                   onClone={openClone}
                   onEdit={openEdit}
@@ -2202,7 +2352,7 @@ export function SchedulesPage() {
       <ScheduleRunLogDialog
         open={logSchedule !== null}
         schedule={logSchedule}
-        scheduleTimeZone={scheduleTimeZone}
+        scheduleTimeZone={logSchedule?.wecom?.timeZone ?? scheduleTimeZone}
         tr={tr}
         returnFocusRef={logTriggerRef}
         onClose={() => setLogSchedule(null)}
@@ -2214,8 +2364,11 @@ export function SchedulesPage() {
         editing={editing}
         cloning={cloning}
         saving={savingScheduleIds.has(activeSaveKey)}
+        botLocked={Boolean(unconfirmedCreateBot)}
         error={formError}
-        bots={bots}
+        bots={schedulesReady ? bots : []}
+        wecomBots={wecom.bots}
+        onReloadWecom={() => void wecom.refresh()}
         scheduleTimeZone={scheduleTimeZone}
         tr={tr}
         onClose={closeForm}
@@ -2242,6 +2395,7 @@ function actionLabel(
 function ActionButton(props: {
   op: ScheduleAction;
   label: string;
+  successLabel?: string;
   pending: boolean;
   disabled?: boolean;
   feedback: ActionFeedback | null;
@@ -2257,7 +2411,9 @@ function ActionButton(props: {
       disabled={props.pending || props.disabled}
       onClick={props.onClick}
     >
-      <span className="schedule-action-label">{actionLabel(props.op, props.label, props.pending, props.feedback, tr)}</span>
+      <span className="schedule-action-label">{props.successLabel && !props.pending && props.feedback === 'success'
+        ? props.successLabel
+        : actionLabel(props.op, props.label, props.pending, props.feedback, tr)}</span>
     </button>
   );
 }
@@ -2447,14 +2603,17 @@ export function ScheduleFormModal(props: {
   editing: ScheduleRow | null;
   cloning?: ScheduleRow | null;
   saving?: boolean;
+  botLocked?: boolean;
   error: string | null;
   bots: ScheduleBotOption[];
+  wecomBots?: WecomScheduleBot[];
+  onReloadWecom?(): void;
   scheduleTimeZone?: string;
   tr: ReturnType<typeof useT>;
   onClose(): void;
-  onSubmit(data: ScheduleFormData): void;
+  onSubmit(data: ScheduleFormData | WecomScheduleDefinition): void;
 }) {
-  const { editing, cloning, tr, bots, open, scheduleTimeZone } = props;
+  const { editing, cloning, tr, bots, open, wecomBots = [] } = props;
   const effectiveMode: 'create' | 'edit' | 'clone' = props.mode
     ?? (cloning ? 'clone' : editing ? 'edit' : 'create');
   const isEdit = effectiveMode === 'edit';
@@ -2546,11 +2705,31 @@ export function ScheduleFormModal(props: {
     : '';
   const initialRootMessageId = clonedFromLocal || initialDeliveryTarget !== 'group' ? '' : (source?.rootMessageId ?? '');
   const initialTopicTitle = source?.topicTitle ?? source?.resultDelivery?.topicTitle ?? '';
-  const initialLarkAppId = source?.larkAppId ?? bots[0]?.larkAppId ?? '';
+  // A clone stays on the same platform so it cannot silently lose a Lark
+  // precondition, personal route or execution position.
+  const botSearchOptions: BotSearchOption[] = useMemo(() => [
+    ...(source?.wecom ? [] : bots.map(b => ({ larkAppId: b.larkAppId, name: b.botName ?? b.larkAppId }))),
+    ...(source && !source.wecom ? [] : wecomBots.map(bot => ({
+      larkAppId: `wecom:${bot.connectionId}`, name: `${tr('provider.wecom')} · ${bot.name}`,
+    }))),
+  ], [bots, wecomBots, source, tr]);
+  const initialBotKey = (source && scheduleBotKey(source)) ?? botSearchOptions[0]?.larkAppId ?? '';
   const [rootMessageId, setRootMessageId] = useState(initialRootMessageId);
   const [topicTitle, setTopicTitle] = useState(initialTopicTitle);
   const [chatIds, setChatIds] = useState(initialChatIds);
-  const [larkAppId, setLarkAppId] = useState(initialLarkAppId);
+  const [botKey, setBotKey] = useState(initialBotKey);
+  // Keep the provider explicit after a connection disappears. A stale draft
+  // must never fall back to another bot or to the Lark submit path.
+  const isWecom = botKey.startsWith('wecom:');
+  const larkAppId = isWecom ? '' : botKey;
+  const wecomBot = isWecom ? wecomBots.find(bot => `wecom:${bot.connectionId}` === botKey) : undefined;
+  // A refresh may invalidate a selection, but only the user can accept a
+  // replacement grant. Editing and cloning start with the displayed group.
+  const [pickedGrant, setPickedGrant] = useState(() => wecomBot?.groups.find(group => group.chatId === chatIds[0])?.revision);
+  const wecomGroup = pickedGrant
+    ? wecomBot?.groups.find(group => group.chatId === chatIds[0] && group.revision === pickedGrant)
+    : undefined;
+  const scheduleTimeZone = isWecom ? wecomBot?.timeZone : props.scheduleTimeZone;
   const [droppedChatsOnBotSwitch, setDroppedChatsOnBotSwitch] = useState<string[]>([]);
   const [groups, setGroups] = useState<GroupChat[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(true);
@@ -2578,7 +2757,7 @@ export function ScheduleFormModal(props: {
     name: initialName,
     schedule: initialSchedule,
     prompt: initialPrompt,
-    larkAppId: initialLarkAppId,
+    botKey: initialBotKey,
     chatIds: initialChatIds,
     executionPosition: initialPosition,
     rootMessageId: initialRootMessageId,
@@ -2601,7 +2780,7 @@ export function ScheduleFormModal(props: {
     name !== initialSnapshotRef.current.name
     || schedule !== initialSnapshotRef.current.schedule
     || prompt !== initialSnapshotRef.current.prompt
-    || larkAppId !== initialSnapshotRef.current.larkAppId
+    || botKey !== initialSnapshotRef.current.botKey
     || executionPosition !== initialSnapshotRef.current.executionPosition
     || rootMessageId !== initialSnapshotRef.current.rootMessageId
     || topicTitle !== initialSnapshotRef.current.topicTitle
@@ -2685,7 +2864,7 @@ export function ScheduleFormModal(props: {
   // 创建、复制和编辑都拉取群列表（30s 缓存，与 Groups 等入口共享），这样编辑时
   // 可以改选同一 Bot 已加入的其它群；创建和复制时可自由切换执行 Bot。
   useEffect(() => {
-    if (!open || localDelivery) return;
+    if (!open || localDelivery || isWecom) return;
     let cancelled = false;
     setGroupsLoading(true);
     fetchGroupsSnapshot({ cacheMs: 30_000, ...(groupsReloadNonce > 0 ? { force: true } : {}) })
@@ -2697,35 +2876,32 @@ export function ScheduleFormModal(props: {
       .catch(() => { if (!cancelled) setGroupsLoadError(true); })
       .finally(() => { if (!cancelled) setGroupsLoading(false); });
     return () => { cancelled = true; };
-  }, [open, localDelivery, groupsReloadNonce]);
+  }, [open, localDelivery, groupsReloadNonce, isWecom]);
 
   // If the modal opened before /api/bots resolved, default to the first bot
   // once it arrives so the submit button doesn't stay permanently disabled.
   useEffect(() => {
-    if (!isEdit && !larkAppId && bots.length > 0) {
-      const firstId = bots[0].larkAppId;
-      setLarkAppId(firstId);
-      if (!initialSnapshotRef.current.larkAppId) {
-        initialSnapshotRef.current.larkAppId = firstId;
+    if (!isEdit && !botKey && botSearchOptions.length > 0) {
+      const firstId = botSearchOptions[0].larkAppId;
+      setBotKey(firstId);
+      if (!initialSnapshotRef.current.botKey) {
+        initialSnapshotRef.current.botKey = firstId;
       }
     }
-  }, [isEdit, larkAppId, bots]);
+  }, [isEdit, botKey, botSearchOptions]);
 
-  const check = useMemo(
-    () => checkSchedule(schedule, tr, scheduleTimeZone),
-    [schedule, tr, scheduleTimeZone],
-  );
+  const check = useMemo<ScheduleCheck>(() => {
+    if (isWecom && /^\d{4}-\d{2}-\d{2}/.test(schedule.trim()) && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(schedule.trim())) {
+      return { ok: false, error: tr('schedules.wecom.offset') };
+    }
+    return checkSchedule(schedule, tr, scheduleTimeZone);
+  }, [schedule, tr, scheduleTimeZone, isWecom]);
 
   const upcomingRuns = useMemo(
     () => (check.ok && !check.usesHostClock
       ? previewNextScheduleRuns(schedule, 5, scheduleTimeZone, undefined, scheduleInputHasInstant)
       : []),
     [schedule, check.ok, check.ok ? check.usesHostClock : false, scheduleTimeZone],
-  );
-
-  const botSearchOptions: BotSearchOption[] = useMemo(
-    () => bots.map(b => ({ larkAppId: b.larkAppId, name: b.botName ?? b.larkAppId })),
-    [bots],
   );
 
   // 只列出选中 Bot 已加入的群；编辑任务里不在当前 roster 的既有目标会在
@@ -3054,8 +3230,17 @@ export function ScheduleFormModal(props: {
     setTouched(true);
     setScheduleTouched(true);
     // 必填内联校验：不静默 return，每个缺字段都有可见红提示
-    if (!isEdit && !larkAppId) return;
     if (!name.trim() || !prompt.trim()) return;
+    if (isWecom) {
+      if (!wecomBot || !wecomGroup || !check.ok) return;
+      props.onSubmit({
+        connectionId: wecomBot.connectionId, chatId: wecomGroup.chatId,
+        expectedGroupRevision: wecomGroup.revision,
+        name: name.trim(), schedule: schedule.trim(), prompt,
+      });
+      return;
+    }
+    if (!isEdit && !larkAppId) return;
     if (groupDelivery && chatIds.length === 0) return;
     if (chatCountInvalid) return;
     if (groupDelivery && executionPosition === 'topic' && chatIds.length !== 1) return;
@@ -3210,14 +3395,16 @@ export function ScheduleFormModal(props: {
               id="schedule-form-bot-picker"
               label={tr('schedules.form.bot')}
               options={botSearchOptions}
-              value={larkAppId}
+              value={botKey}
+              disabled={props.botLocked || (isWecom && props.saving)}
               valueLabel={bots.find(b => b.larkAppId === larkAppId)?.botName ?? source?.botName ?? larkAppId}
               placeholder={tr('schedules.form.botSelectPlaceholder')}
               searchPlaceholder={tr('schedules.form.botSearchPlaceholder')}
               emptyLabel={tr('schedules.form.botNoMatch')}
               onChange={nextAppId => {
                 setDroppedChatsOnBotSwitch([]);
-                setLarkAppId(nextAppId);
+                if (isWecom || nextAppId.startsWith('wecom:')) setChatIds([]);
+                setBotKey(nextAppId);
               }}
             />
           </div>
@@ -3228,7 +3415,7 @@ export function ScheduleFormModal(props: {
               <strong>{bots.find(bot => bot.larkAppId === larkAppId)?.botName
                 ?? editing?.botName
                 ?? larkAppId}</strong>
-              <code>{larkAppId}</code>
+              {!isWecom && <code>{larkAppId}</code>}
             </div>
             <small className="schedule-form-help">{tr('schedules.form.botImmutableHelp')}</small>
           </div>
@@ -3240,6 +3427,7 @@ export function ScheduleFormModal(props: {
           <input
             type="text"
             name="name"
+            maxLength={isWecom ? 100 : undefined}
             value={name}
             onChange={e => setName(e.target.value)}
             required
@@ -3253,6 +3441,7 @@ export function ScheduleFormModal(props: {
         <div className="schedule-form-field">
           <label className="schedule-form-label" htmlFor={scheduleInputId}>
             {tr('schedules.form.schedule')} <i className="req" aria-hidden="true">*</i>
+            {wecomBot && <span className="schedule-form-help"> · {wecomBot.timeZone}</span>}
           </label>
           <div className="schedule-templates" role="group" aria-label={tr('schedules.form.templates')}>
             {CRON_TEMPLATES.map(t => (
@@ -3281,8 +3470,11 @@ export function ScheduleFormModal(props: {
               onChange={handleVisualBuilderChange}
             />
           ) : null}
+          {isWecom && builderOpen && builderState.mode === 'once' &&
+            <small className="schedule-form-help">{tr('schedules.wecom.onceZone', { zone: Intl.DateTimeFormat().resolvedOptions().timeZone })}</small>}
           <input
             id={scheduleInputId}
+            maxLength={isWecom ? 128 : undefined}
             type="text"
             value={schedule}
             aria-describedby={scheduleDescriptionId}
@@ -3334,6 +3526,7 @@ export function ScheduleFormModal(props: {
           <textarea
             id={`${scheduleInputId}-prompt`}
             className={`schedule-prompt-textarea${promptExpanded ? ' is-expanded' : ''}`}
+            maxLength={isWecom ? 8000 : undefined}
             value={prompt}
             onChange={e => setPrompt(e.target.value)}
             rows={4}
@@ -3343,9 +3536,42 @@ export function ScheduleFormModal(props: {
           {promptMissing ? (
             <small className="schedule-form-error-inline">{tr('schedules.form.errPromptRequired')}</small>
           ) : (
-            <small className="schedule-form-help">{tr('schedules.form.promptHelp')}</small>
+            <small className="schedule-form-help">{tr(isWecom ? 'schedules.wecom.prompt' : 'schedules.form.promptHelp')}</small>
           )}
         </div>
+        {isWecom ? (
+          <div className="schedule-form-field">
+            <label className="schedule-form-label" htmlFor={`${scheduleInputId}-wecom-group`}>
+              {tr('schedules.form.chat')} <i className="req" aria-hidden="true">*</i>
+            </label>
+            <select
+              id={`${scheduleInputId}-wecom-group`}
+              name="wecomChatId"
+              value={wecomGroup?.chatId ?? ''}
+              onChange={e => {
+                const chatId = e.target.value;
+                setChatIds(chatId ? [chatId] : []);
+                setPickedGrant(wecomBot?.groups.find(group => group.chatId === chatId)?.revision);
+              }}
+              required
+              disabled={!wecomBot?.groups.length}
+            >
+              <option value="">{tr(wecomBot?.groups.length ? 'schedules.form.chatSelectPlaceholder' : 'schedules.form.chatEmpty')}</option>
+              {wecomBot?.groups.map(group => <option key={group.chatId} value={group.chatId}>
+                {group.name && group.name !== group.chatId ? `${group.name} · ${group.chatId}` : group.chatId}
+              </option>)}
+            </select>
+            {(!wecomBot || (!wecomGroup && (chatIds.length > 0 || touched))) && (
+              <small role="alert" className="schedule-form-error-inline">
+                {tr(!wecomBot ? 'schedules.wecom.unavailable' : chatIds.length ? 'schedules.wecom.group_unavailable' : 'schedules.form.errChatRequired')}
+              </small>
+            )}
+            <small className="schedule-form-help">
+              {tr('schedules.wecom.groups')}{' '}
+              <button type="button" className="schedule-action-button" onClick={props.onReloadWecom}>{tr('schedules.form.chatReload')}</button>
+            </small>
+          </div>
+        ) : <>
         {!localDelivery && <div className="schedule-form-field">
           <span className="schedule-form-label">{tr('schedules.form.deliveryTarget')}</span>
           <div className="schedule-form-radio-group">
@@ -4020,6 +4246,7 @@ export function ScheduleFormModal(props: {
         ) : null}
           </div>
         </details>
+        </>}
         </div>
 
         <div className="schedule-form-footer">
@@ -4033,7 +4260,7 @@ export function ScheduleFormModal(props: {
           <button
             type="submit"
             className="schedule-form-submit"
-            disabled={props.saving || authorizationPending}
+            disabled={props.saving || authorizationPending || (isWecom && !wecomGroup)}
           >
             {submitLabel}
           </button>

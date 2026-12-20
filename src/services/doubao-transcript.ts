@@ -24,7 +24,7 @@
  * last drain (trajectory is always >= assignment in write activity). Per-file
  * byte frontiers live in the drainer state.
  */
-import { constants, existsSync, fstatSync, openSync, closeSync, readFileSync, readdirSync, readSync, statSync } from 'node:fs';
+import { constants, existsSync, fstatSync, openSync, closeSync, readFileSync, readdirSync, readSync, statSync, type Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readJsonlWindow } from './jsonl-cursor.js';
@@ -38,10 +38,241 @@ import {
   DoubaoQueryHistory,
   isDoubaoExportSnapshot,
 } from './doubao-export-json.js';
+import type { DoubaoExportJournalCall, DoubaoExportJournalState } from './bridge-turn-journal.js';
 
 const SESSION_ID_RE = /^\d{10,24}$/;
 const ASSIGNMENT_FILE = 'assignment.md';
 const TRAJECTORY_FILE = 'trajectory.jsonl';
+
+// The native interaction.ask dialog can leave an apparently idle composer
+// visible for 120s. Allow for delivery of the result, but don't hold an
+// abandoned tool forever if the CLI never writes the matching row.
+const DOUBAO_QUESTION_HOLD_MS = 150_000;
+
+class DoubaoToolState {
+  // A legacy checkpoint can include several possible openings of the same
+  // request. Deduplicate within each occurrence and across all live replays.
+  private readonly seen = new Map<string, number>();
+  readonly questions = new Map<string, number>();
+  liveCount = 0;
+  /** Ordered export calls for the current native occurrence. The id set makes
+   *  checkpoint-restored metadata idempotent when later drain rows arrive. */
+  private exportCalls: DoubaoExportJournalCall[] = [];
+  private exportCallIds = new Set<string>();
+  get totalCount(): number { return this.exportCalls.length; }
+
+  record(entries: readonly CodexCotEntry[], restoredDeadline?: number, occurrence = 0): void {
+    for (const entry of entries) {
+      if (entry?.kind === 'tool_result') {
+        // The bounded recovery window can contain a result without its call.
+        if (restoredDeadline !== undefined) this.seen.set(entry.id, occurrence);
+        this.questions.delete(entry.id);
+        continue;
+      }
+      if (entry?.kind !== 'tool_call' || typeof entry.id !== 'string' || !entry.id) continue;
+      const prior = this.seen.get(entry.id);
+      if (prior !== undefined && (restoredDeadline === undefined || prior === occurrence)) continue;
+      this.seen.set(entry.id, occurrence);
+      // Historical calls suppress replays and are excluded from the live count
+      // used by progress/question logic, but they still occupy an export
+      // paragraph and therefore count toward the strip total.
+      if (restoredDeadline === undefined) this.liveCount++;
+      if (!this.exportCallIds.has(entry.id)) {
+        this.exportCallIds.add(entry.id);
+        const description = normaliseDoubaoToolDescription(entry.toolDescription);
+        this.exportCalls.push({ id: entry.id, ...(description ? { description } : {}) });
+      }
+      if (entry.name === 'interaction.ask') {
+        this.questions.set(entry.id, restoredDeadline ?? Date.now() + DOUBAO_QUESTION_HOLD_MS);
+      }
+    }
+  }
+
+  /** Ordered observed descriptions (copy). Restored (post-restart) states also
+   *  carry them so export stripping can use exact anchors even though the live
+   *  count is not replayed. */
+  getDescriptions(): readonly string[] {
+    return this.exportCalls.flatMap(call => call.description ? [call.description] : []);
+  }
+
+  getExportCalls(): DoubaoExportJournalCall[] {
+    return this.exportCalls.map(call => ({ ...call }));
+  }
+
+  /** Replace only export-scoped state with the durable whole-turn snapshot.
+   *  Questions and the replay map retain the bounded scan's established semantics. */
+  replaceExportCalls(calls: readonly DoubaoExportJournalCall[]): void {
+    const next: DoubaoExportJournalCall[] = [];
+    const ids = new Set<string>();
+    for (const call of calls) {
+      if (typeof call?.id !== 'string' || !call.id || ids.has(call.id)) continue;
+      ids.add(call.id);
+      const description = normaliseDoubaoToolDescription(call.description);
+      next.push({ id: call.id, ...(description ? { description } : {}) });
+    }
+    this.exportCalls = next;
+    this.exportCallIds = ids;
+  }
+
+  /** Drop export-scoped accumulation for a finished/earlier turn. The question
+   *  wait map and id dedupe are intentionally untouched: those keep their own
+   *  cross-occurrence replay semantics, while the export strip bound must count
+   *  only the target occurrence's status paragraphs. */
+  resetExportAccumulation(): void {
+    this.exportCalls = [];
+    this.exportCallIds.clear();
+  }
+}
+
+/** The live CLI can keep appending while we recover. Only publish a complete
+ *  checkpoint window from one regular file. On growth compare the same bytes
+ *  once, without consuming the new tail or retrying until the writer stops. */
+function scanQuestionWindow(path: string, from: number, frontier: number, initial: Stats,
+  onLine: (line: string, offset: number) => void): boolean {
+  const unchangedOrGrown = (before: Stats, after: Stats) => before.dev === after.dev && before.ino === after.ino
+    && (after.size > before.size || (after.size === before.size
+      && after.mtimeMs === before.mtimeMs && after.ctimeMs === before.ctimeMs));
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || !unchangedOrGrown(initial, opened)) return false;
+    const readWindow = () => {
+      const bytes = Buffer.alloc(frontier - from);
+      return readSync(fd, bytes, 0, bytes.length, from) === bytes.length ? bytes : undefined;
+    };
+    const bytes = readWindow();
+    if (!bytes || bytes.at(-1) !== 0x0a) return false;
+    let cursor = 0;
+    while (cursor < bytes.length) {
+      const end = bytes.indexOf(0x0a, cursor);
+      onLine(bytes.toString('utf8', cursor, end), from + cursor);
+      cursor = end + 1;
+    }
+    const after = statSync(path);
+    if (!unchangedOrGrown(opened, after)) return false;
+    if (after.size === initial.size) return true;
+    return readWindow()?.equals(bytes) === true && unchangedOrGrown(after, statSync(path));
+  } finally { closeSync(fd); }
+}
+
+/** Only observe calls attributed by the queue. No question text or answers
+ *  are needed. Scope by turn object so a stop or retry cannot inherit a wait. */
+export class DoubaoTurnTools {
+  private readonly states = new WeakMap<CodexPendingTurn, DoubaoToolState>();
+
+  observe(turn: CodexPendingTurn, entries: readonly CodexCotEntry[]): void {
+    let state = this.states.get(turn);
+    if (!state) this.states.set(turn, state = new DoubaoToolState());
+    state.record(entries);
+  }
+
+  count(turn: CodexPendingTurn): number {
+    return this.states.get(turn)?.liveCount ?? 0;
+  }
+
+  /** Total distinct tool calls for this turn, including checkpoint-restored
+   *  calls. This is the number of leading status paragraphs a 2.41.1 export
+   *  writes for the whole turn, so export stripping bounds by it rather than by
+   *  the live-only {@link count}. */
+  totalCount(turn: CodexPendingTurn): number {
+    return this.states.get(turn)?.totalCount ?? 0;
+  }
+
+  /** Capture all export calls through the exact frontier being journaled. An
+   *  empty snapshot is authoritative: a started turn need not have tool calls. */
+  exportCheckpoint(turn: CodexPendingTurn, trajectoryOffset: number): DoubaoExportJournalState | undefined {
+    if (!Number.isSafeInteger(trajectoryOffset) || trajectoryOffset < 0) return undefined;
+    return { trajectoryOffset, calls: this.states.get(turn)?.getExportCalls() ?? [] };
+  }
+
+  /** Restore full export metadata independently of the bounded question scan.
+   *  A mismatched frontier is not evidence and leaves the legacy fallback intact. */
+  restoreExport(turn: CodexPendingTurn, checkpoint: DoubaoExportJournalState | undefined,
+    recoveredOffset: number): void {
+    if (!checkpoint || checkpoint.trajectoryOffset !== recoveredOffset || !Array.isArray(checkpoint.calls)) return;
+    let state = this.states.get(turn);
+    if (!state) this.states.set(turn, state = new DoubaoToolState());
+    state.replaceExportCalls(checkpoint.calls);
+  }
+
+  /** Ordered tool-call `description`s observed for this turn, in call order
+   *  with call-id dedup. Used as exact anchors for the 2.41.1 export status
+   *  paragraphs; empty when the turn was never observed in this worker. */
+  descriptions(turn: CodexPendingTurn): readonly string[] {
+    return this.states.get(turn)?.getDescriptions() ?? [];
+  }
+
+  /** Only called after doubaoLiveUser proved the surviving execution. The
+   *  checkpoint has already consumed these rows. Restore the wait without
+   *  replaying progress or changing the export status count. Native rows lack
+   *  timestamps. Neither a reattach nor a post-checkpoint append can date
+   *  a question that was already observed at the saved frontier. */
+  restoreQuestions(turn: CodexPendingTurn, path: string, mark: number, frontier: number,
+    journalPath?: string, exportOnly = false): void {
+    if (this.states.has(turn) || !Number.isSafeInteger(mark) || !Number.isSafeInteger(frontier)
+      || mark < 0 || mark >= frontier) return;
+    try {
+      const stat = statSync(path);
+      const checkpointTime = journalPath ? statSync(journalPath).mtimeMs : stat.mtimeMs;
+      const lastWrite = Math.min(stat.mtimeMs, checkpointTime);
+      if (stat.size < frontier || Math.floor(lastWrite) > Date.now()) return;
+      const deadline = lastWrite + DOUBAO_QUESTION_HOLD_MS;
+      let state = new DoubaoToolState();
+      const start = Math.max(mark, frontier - 1024 * 1024);
+      // An old submit cursor may precede several matching rows or even
+      // start on a tool, just like a new pinned cursor. A cropped prefix
+      // can already contain progress from the current turn.
+      const request = turn.nativeInputText;
+      let opening = start === mark ? undefined : start;
+      // Offset of the last matching request row, used to tell a genuinely later
+      // user occurrence from an `opening` pre-set by a native proof cot row.
+      let userOpening: number | undefined;
+      // Probe one delimiter byte so a complete row exactly at the window
+      // boundary is not discarded as a partial line.
+      const complete = scanQuestionWindow(path, start === mark ? start : start - 1, frontier, stat,
+        (line, offset) => {
+          if (offset < start) return;
+          const event = parseTrajectoryLine(path, line, offset);
+          if (!event) return;
+          if ('userRow' in event) {
+            // A match can be an echo in a later poll. Preserve any already
+            // attributed waits, but let a reused ID start a new question.
+            if (request && userRowOpens(event.userRow, request)) {
+              if (userOpening === undefined && opening === undefined) {
+                // First matching request: discard calls that precede it.
+                state = new DoubaoToolState();
+              } else if (userOpening !== undefined) {
+                // A later submitted occurrence of the same request: isolate the
+                // export strip to this occurrence; the previous turn's calls
+                // must not inflate the bound. Question waits are preserved.
+                state.resetExportAccumulation();
+              }
+              userOpening = offset;
+              opening = offset;
+            }
+            return;
+          }
+          if (event.kind === 'cot' && turn.nativeUserProof) opening ??= offset;
+          if (event.kind === 'assistant_final') {
+            // Terminal boundary: an earlier finalized turn's status paragraphs
+            // belong to that turn only.
+            state.resetExportAccumulation();
+            if (!exportOnly) state.questions.clear();
+          } else if (event.cotEntries) state.record(event.cotEntries, deadline, opening);
+        });
+      // Keep seen IDs even for answered or expired asks replayed past the cursor.
+      if (complete) this.states.set(turn, state);
+    } catch { /* Missing evidence cannot block the normal idle recovery. */ }
+  }
+
+  waiting(turn: CodexPendingTurn): boolean {
+    const pending = this.states.get(turn)?.questions;
+    if (!pending || !turn.started || turn.finalText !== undefined) return false;
+    const now = Date.now();
+    for (const deadline of pending.values()) if (now < deadline) return true;
+    return false;
+  }
+}
 
 /** A turn heading: `## [2026-11-02T05:40:07.661657173Z] 需求`. */
 const SECTION_HEADING_RE = /^## \[([^\]]+)\]\s*需求\s*$/;
@@ -343,7 +574,8 @@ export interface DoubaoExportFrontier {
  * plus the exact attributed section can prove an occurrence (including repeats).
  * Read the history in bounded chunks and retain only its rolling digest, never
  * every historical prompt. */
-export function doubaoExportFrontier(path: string, turn: CodexPendingTurn): DoubaoExportFrontier | undefined {
+export function doubaoExportFrontier(path: string, turn: CodexPendingTurn,
+  onQuery?: (text: string) => void): DoubaoExportFrontier | undefined {
   // Local turns are synthesized from an admitted assignment user event. Its
   // UUID is retained in the turn ID, and its full text/time remain on the turn.
   const localInput = turn.isLocal && turn.turnId.startsWith('codex-local-')
@@ -353,9 +585,14 @@ export function doubaoExportFrontier(path: string, turn: CodexPendingTurn): Doub
     hash: createHash('sha256').update(turn.userText!).digest('hex'),
     timestampMs: turn.transcriptStartTimeMs!,
   } : undefined);
-  const inputHash = turn.wholeInputHash ?? (localInput ? wholeInputHash(turn.userText!) : undefined);
+  const markHash = turn.wholeInputHash ?? (localInput ? wholeInputHash(turn.userText!) : undefined);
   const sessionId = /[/\\]\.sessions[/\\](\d{10,24})[/\\]agents[/\\]/.exec(path)?.[1];
-  if (!sessionId || !proof || !inputHash) return;
+  if (!sessionId || !proof || !markHash) return;
+  // A deferred catalog can change what the worker writes after the logical
+  // prompt is marked. When available, require the entire submitted input so
+  // a stale copy of the unwrapped prompt cannot claim this reply.
+  const inputHash = !turn.isLocal && turn.submittedInputText
+    ? wholeInputHash(turn.submittedInputText) : markHash;
   const assignment = join(dirname(path), ASSIGNMENT_FILE);
   let fd: number | undefined;
   try {
@@ -378,6 +615,7 @@ export function doubaoExportFrontier(path: string, turn: CodexPendingTurn): Doub
       if (!text.trim()) invalid = true;
       else {
         const entry = history.add(text);
+        onQuery?.(text);
         const uuid = `${assignment}:${current.start}`;
         if (uuid === proof.uuid) {
           if (target) invalid = true;
@@ -512,20 +750,76 @@ function statusParagraphEndsLikeSentence(paragraph: string): boolean {
   return tail === undefined || !DOT_DIRECTORY_TAIL_RE.test(tail);
 }
 
+/** Normalise the caller-supplied observed descriptions into a bounded,
+ *  de-duplicated-by-value anchor set for whole-paragraph membership, plus the
+ *  number of valid entries. The count keeps multiplicity: distinct call ids may
+ *  carry the same description and the export writes one paragraph per call, so
+ *  the restart fallback (count unknown) must bound the strip by that count rather
+ *  than the size of the value set. */
+function normaliseExportDescriptions(descriptions: readonly string[] | undefined): {
+  anchors: Set<string>;
+  count: number;
+} {
+  const anchors = new Set<string>();
+  let count = 0;
+  if (!descriptions) return { anchors, count };
+  for (const candidate of descriptions) {
+    const description = normaliseDoubaoToolDescription(candidate);
+    if (description) {
+      anchors.add(description);
+      count++;
+    }
+  }
+  return { anchors, count };
+}
+
+/** Whether a leading paragraph is exactly one observed tool description. The
+ *  match is whole-paragraph after trimming (never a prefix/substring), so a
+ *  real answer paragraph that merely starts with the same text is not accepted
+ *  unless it is the whole paragraph. The sentence-end heuristic deliberately
+ *  does NOT apply: the description was observed verbatim in the trajectory. */
+function paragraphMatchesObservedDescription(paragraph: string, anchors: ReadonlySet<string>): boolean {
+  if (anchors.size === 0) return false;
+  const trimmed = paragraph.trim();
+  return trimmed.length > 0 && trimmed.length <= DOUBAO_TOOL_DESCRIPTION_MAX_CHARS && anchors.has(trimmed);
+}
+
 /** Doubao CLI 2.39/2.40 `--export` joins one status paragraph per tool call of
  *  the turn in front of the final answer, separated by blank lines (#5225).
- *  Remove exactly `toolCalls` leading paragraphs, the number of tool calls the
- *  trajectory attributed to this turn. Every removed paragraph must look like a
- *  status line and the answer after them must be non-empty; otherwise the
- *  response is returned unchanged, so an unknown format or a CLI version that
- *  no longer writes these lines never loses answer text. */
-export function stripDoubaoExportToolStatus(response: string, toolCalls: number): string {
-  if (!Number.isSafeInteger(toolCalls) || toolCalls <= 0) return response;
+ *  2.41.1 instead writes each tool call's `arguments.description` verbatim as
+ *  the paragraph. Remove exactly the leading status paragraphs the turn
+ *  accounts for, where each paragraph is proven either by an exact observed
+ *  description or by one of the fixed 2.39/2.40 status shapes. Every removed
+ *  paragraph must validate and the answer after them must be non-empty;
+ *  otherwise the response is returned unchanged, so an unknown format or a CLI
+ *  version that no longer writes these lines never loses answer text.
+ *
+ *  `toolCalls` keeps the legacy contract (0/non-integer → no stripping unless
+ *  `descriptions` are supplied). `descriptions` optionally carries the turn's
+ *  ordered observed tool descriptions (DoubaoTurnTools.descriptions). */
+export function stripDoubaoExportToolStatus(
+  response: string,
+  toolCalls: number,
+  descriptions?: readonly string[],
+): string {
+  const { anchors, count: descriptionCount } = normaliseExportDescriptions(descriptions);
+  const hasCount = Number.isSafeInteger(toolCalls) && toolCalls > 0;
+  if (!hasCount && descriptionCount === 0) return response;
+  // With a live count, strip exactly that many paragraphs (the legacy all-or-
+  // nothing contract). After a worker restart only restored descriptions exist
+  // and the count is 0, so their per-call number bounds the strip (equal
+  // descriptions from distinct calls still count separately).
+  const paragraphsToCheck = hasCount ? toolCalls : descriptionCount;
+  if (paragraphsToCheck <= 0) return response;
   let rest = response;
-  for (let i = 0; i < toolCalls; i++) {
+  for (let i = 0; i < paragraphsToCheck; i++) {
     const cut = rest.indexOf('\n\n');
-    const paragraph = rest.slice(0, cut);
-    if (cut < 0 || !DOUBAO_EXPORT_TOOL_STATUS_RE.test(paragraph) || statusParagraphEndsLikeSentence(paragraph)) return response;
+    const paragraph = cut < 0 ? rest : rest.slice(0, cut);
+    const exactDescription = paragraphMatchesObservedDescription(paragraph, anchors);
+    const legacyStatus = cut >= 0
+      && DOUBAO_EXPORT_TOOL_STATUS_RE.test(paragraph)
+      && !statusParagraphEndsLikeSentence(paragraph);
+    if (cut < 0 || (!exactDescription && !legacyStatus)) return response;
     rest = rest.slice(cut + 2).replace(/^\n+/, '');
   }
   return rest.trim() ? rest : response;
@@ -549,6 +843,34 @@ const STARTED_REQUESTS_KEPT = 32;
 const requestDigest = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 32);
 
 const normaliseRequestText = (text: string): string => text.replace(/\s+/g, ' ').trim();
+
+/** Upper bound for a recorded tool-call `description`. Doubao 2.41.1 writes
+ *  the field verbatim into an export status paragraph; a bounded value keeps the
+ *  exact-match anchor and the in-memory state bounded. Longer descriptions are
+ *  not used for stripping (the strip then fails closed). */
+export const DOUBAO_TOOL_DESCRIPTION_MAX_CHARS = 2_000;
+
+/** Validate a raw `tool_calls[].function.arguments.description` value: a
+ *  non-empty string after trimming, within the length cap. Returns the trimmed
+ *  description, or undefined when the value cannot be an exact anchor. */
+export function normaliseDoubaoToolDescription(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const description = value.trim();
+  if (!description || description.length > DOUBAO_TOOL_DESCRIPTION_MAX_CHARS) return undefined;
+  return description;
+}
+
+/** Read `description` from a tool call's `function.arguments`, which the
+ *  trajectory stores as a JSON string (occasionally already an object). The
+ *  2.41.1 export status paragraph is this exact string. */
+function extractDoubaoToolDescription(argumentsValue: unknown): string | undefined {
+  let parsed: unknown = argumentsValue;
+  if (typeof argumentsValue === 'string') {
+    try { parsed = JSON.parse(argumentsValue); } catch { return undefined; }
+  }
+  if (!parsed || typeof parsed !== 'object') return undefined;
+  return normaliseDoubaoToolDescription((parsed as { description?: unknown }).description);
+}
 
 function userRowText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -608,10 +930,14 @@ function parseTrajectoryLine(path: string, line: string, lineStart: number): Cod
       const args = typeof input === 'string' ? input
         : input && typeof input === 'object' ? JSON.stringify(input) : '';
       const subject = boundSubjectForTransport(subjectFromArgsString(args));
+      // Extract from the FULL arguments before the 600-char CoT truncation:
+      // description often trails the (long) command field.
+      const toolDescription = extractDoubaoToolDescription(input);
       cotEntries.push({
         kind: 'tool_call', id: call.id, name: call.function.name,
         args: args.length > 600 ? `${args.slice(0, 600)}…` : args,
         ...(subject ? { subject } : {}),
+        ...(toolDescription ? { toolDescription } : {}),
       });
     }
     return cotEntries.length ? { ...base, kind: 'cot', progressCursor: { jsonlPath: path, offset: lineStart }, cotEntries } : null;

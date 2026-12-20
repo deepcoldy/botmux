@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { holdTerminalWakeForHandshake, recordTerminalViewerPresence } from '../src/core/terminal-viewer-presence.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -41,11 +44,15 @@ import {
 } from '../src/core/bot-turn-mutation-gate.js';
 import { controllerForSession } from '../src/core/session-controller.js';
 import { registerSessionContractPrimary } from '../src/core/session-contract-primary.js';
-import { updateSession } from '../src/services/session-store.js';
+import { updateSession, updateSessionPid } from '../src/services/session-store.js';
 import { persistentBackendTargetForSession } from '../src/core/persistent-backend.js';
 import { __testOnly_setSuspendBackingVerifier, hasPendingPrimarySuspendForBot, suspendWorkerAsync } from '../src/core/worker-pool.js';
 import { AutoCompactCoordinator } from '../src/core/auto-compact.js';
 import { syncIdleAutoCompactDefault } from '../src/core/idle-auto-compact.js';
+import { config } from '../src/config.js';
+import { lookupStrict, recordPending, recordTerminalFailureStrict } from '../src/services/async-trigger-store.js';
+import { CODEX_RATE_LIMIT_ERROR_CODE } from '../src/services/codex-transcript.js';
+import { structuredCodexLimitState } from '../src/utils/cli-usage-limit.js';
 
 function ds(sessionId: string, backendType: string, lastMessageAt: number, worker = {}) {
   return {
@@ -851,6 +858,377 @@ describe('sweepIdleWorkers (per-bot count cap)', () => {
     releaseAdmission();
     await admission;
     await expect(withBotTurnAdmission(appId, async () => 'open')).resolves.toBe('open');
+  });
+});
+
+describe('live-worker cap for rate-limited Codex HTTP sessions', () => {
+  let dataDir: string;
+  let previousDataDir: string;
+  const failedAt = now - 60 * 60_000;
+  const turnId = 'trg_limited';
+
+  beforeEach(() => {
+    __testOnly_resetBotTurnMutationGates();
+    dataDir = mkdtempSync(join(tmpdir(), 'botmux-limited-cap-'));
+    previousDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
+  });
+  afterEach(() => {
+    config.session.dataDir = previousDataDir;
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  function limited(sessionId = 'limited', backendType = 'tmux') {
+    const session = ds(sessionId, backendType, failedAt - 1_000);
+    session.chatId = session.session.chatId = `http_async_${sessionId}`;
+    session.session.cliId = session.initConfig.cliId = 'codex';
+    session.session.cliSessionId = 'native-session';
+    session.session.lastCliInputTurnId = turnId;
+    session.lastScreenStatus = 'limited';
+    session.usageLimit = {
+      ...structuredCodexLimitState('429 Too Many Requests', 'rate', new Date(failedAt)),
+      retryReady: true,
+    };
+    return session;
+  }
+
+  function finishFailure(session: ReturnType<typeof limited>) {
+    recordTerminalFailureStrict(session.session.sessionId, turnId, failedAt, session.larkAppId, CODEX_RATE_LIMIT_ERROR_CODE);
+  }
+
+  function sweep(sessions: ReturnType<typeof limited>[], time = now) {
+    return sweepIdleWorkersAfterTurnDrain('cli_test',
+      new Map(sessions.map(session => [session.session.sessionId, session])),
+      { maxLiveWorkers: 1, now: time });
+  }
+
+  function bindWorkerContract(target: ReturnType<typeof limited>) {
+    const controller = controllerForSession(target, true)!;
+    const bootstrap = controller.bindWorker(1);
+    target.initConfig.sessionContract = bootstrap;
+    controller.bindRuntime('native', bootstrap.worker, {
+      backend: 'tmux', physicalId: '1234:5', nativeSessionId: 'native-session', proof: 'process_start',
+    });
+    controller.store.apply(controller.ref, { type: 'worker_online', worker: bootstrap.worker });
+    return controller;
+  }
+
+  it('suspends oldest settled 429 sessions, retaining the conversation and its failed result', async () => {
+    const old = limited('old');
+    const second = limited('second');
+    second.lastMessageAt += 500;
+    second.session.lastMessageAt = new Date(second.lastMessageAt).toISOString();
+    const recent = ds('recent', 'tmux', now - 1_000);
+    finishFailure(old);
+    finishFailure(second);
+    // A retry-ready presentation write may fail while the trigger terminal
+    // is already durable.
+    old.usageLimitPersistPending = true;
+
+    await expect(sweep([recent, old, second])).resolves.toEqual([
+      { sessionId: 'old', reason: 'live_worker_cap' },
+      { sessionId: 'second', reason: 'live_worker_cap' },
+    ]);
+    expect(old.worker).toBeNull();
+    expect(old.session).toMatchObject({ status: 'active', suspendedColdResume: true, cliSessionId: 'native-session' });
+    expect(lookupStrict('old', turnId)?.result).toMatchObject({
+      status: 'failed', terminalErrorCode: CODEX_RATE_LIMIT_ERROR_CODE,
+    });
+    expect(recent.worker).not.toBeNull();
+  });
+
+  it('waits for the retry window and a durable terminal, even when memory reports failure', async () => {
+    const target = limited();
+    const recent = { ...ds('recent', 'tmux', now - 1_000), lastScreenStatus: 'working' };
+    target.latestAsyncTriggerId = turnId;
+    target.asyncTriggerResults = new Map([[turnId, { status: 'failed', createdAt: target.lastMessageAt }]]);
+    recordPending('limited', turnId, target.lastMessageAt, target.larkAppId);
+
+    await expect(sweep([target, recent])).resolves.toEqual([]);
+    finishFailure(target);
+    await expect(sweep([target, recent], target.usageLimit.retryAtMs - 1)).resolves.toEqual([]);
+    target.usageLimit.retryReady = false;
+    await expect(sweep([target, recent], target.usageLimit.retryAtMs)).resolves.toEqual([]);
+    expect(target.worker).not.toBeNull();
+    target.usageLimit.retryReady = true;
+    await expect(sweep([target, recent], target.usageLimit.retryAtMs)).resolves.toEqual([
+      { sessionId: 'limited', reason: 'live_worker_cap' },
+    ]);
+  });
+
+  it('rechecks a candidate after yielding when a new or older pending trigger can still own work', async () => {
+    const target = limited();
+    const recent = { ...ds('recent', 'tmux', now - 1_000), lastScreenStatus: 'working' };
+    const sessions = new Map([['limited', target], ['recent', recent]]);
+    const predecessor = 'trg_predecessor';
+    recordPending('limited', predecessor, target.lastMessageAt, target.larkAppId);
+    recordPending('limited', turnId, target.lastMessageAt, target.larkAppId);
+    finishFailure(target);
+    await expect(sweep([target, recent])).resolves.toEqual([]);
+    recordTerminalFailureStrict('limited', predecessor, failedAt, target.larkAppId, CODEX_RATE_LIMIT_ERROR_CODE);
+
+    const newer = 'trg_newer';
+    await expect(sweepIdleWorkersAsync(sessions, { maxLiveWorkers: 1, now }, async () => {
+      recordPending('limited', newer, now, target.larkAppId);
+    })).resolves.toEqual([]);
+    expect(target.worker).not.toBeNull();
+    expect(lookupStrict('limited', newer)?.result.status).toBe('pending');
+  });
+
+  it.each(['session lock', 'raised cap', 'terminal viewer', 'local write failure'] as const)('settles primary suspend across a %s', async intervention => {
+    const appId = `cli_limited_primary_${intervention.replaceAll(' ', '_')}`;
+    const target = limited();
+    target.larkAppId = target.session.larkAppId = appId;
+    target.session.scope = 'chat';
+    const recent = { ...ds('recent', 'tmux', now - 1_000), lastScreenStatus: 'working' };
+    const sessions = new Map([['limited', target], ['recent', recent]]);
+    finishFailure(target);
+
+    let row: { value: unknown } = { value: { type: 'botmux.session.primary', session: { ...target.session } } };
+    let pauseNextWrite: (() => Promise<void>) | undefined;
+    registerSessionContractPrimary(appId, {
+      async writeExactFromCurrent(_key: string, write: (current: unknown) => unknown) {
+        const pause = pauseNextWrite;
+        pauseNextWrite = undefined;
+        await pause?.();
+        row = { value: write(row) };
+        return { kind: 'written' };
+      },
+    } as never, vi.fn());
+    const controller = bindWorkerContract(target);
+    try {
+      await controller.flushPrimary();
+
+      let releaseWrite!: () => void;
+      const entered = new Promise<void>(resolve => {
+        pauseNextWrite = () => new Promise<void>(release => { releaseWrite = release; resolve(); });
+      });
+      let cap = 1;
+      const opts = { get maxLiveWorkers() { return cap; }, now };
+      const pending = sweepIdleWorkersAfterTurnDrain(appId, sessions, opts);
+      await entered;
+      if (intervention === 'session lock') target.session.locked = true;
+      if (intervention === 'raised cap') cap = 2;
+      if (intervention === 'terminal viewer') recordTerminalViewerPresence(target.worker, true);
+      if (intervention === 'local write failure') {
+        vi.mocked(updateSessionPid).mockImplementationOnce(() => { throw new Error('injected disk write failure'); });
+      }
+      releaseWrite();
+      await expect(pending).resolves.toEqual([]);
+      if (intervention === 'local write failure') {
+        expect(target.worker).toBeNull();
+        expect(controller.store.read(controller.ref)?.lifecycle).toBe('suspended');
+        expect(row.value).toMatchObject({
+          session: { sessionRuntimeContract: { session: { lifecycle: 'suspended' } } },
+        });
+        return;
+      }
+      expect(target.worker).not.toBeNull();
+      expect(controller.store.read(controller.ref)?.lifecycle).toBe('active');
+
+      target.session.locked = false;
+      if (intervention === 'terminal viewer') recordTerminalViewerPresence(target.worker, false);
+      cap = 1;
+      __testOnly_setSuspendBackingVerifier(() => false);
+      await expect(sweepIdleWorkersAfterTurnDrain(appId, sessions, opts)).resolves.toEqual([]);
+      expect(target.worker).not.toBeNull();
+      expect(controller.operation()?.phase).toBe('uncertain');
+
+      __testOnly_setSuspendBackingVerifier(() => true);
+      cap = 2;
+      await expect(sweepIdleWorkersAfterTurnDrain(appId, sessions, opts)).resolves.toEqual([
+        { sessionId: 'limited', reason: 'live_worker_cap' },
+      ]);
+      expect(target.worker).toBeNull();
+      expect(controller.store.read(controller.ref)?.lifecycle).toBe('suspended');
+    } finally {
+      controller.store.close();
+    }
+  });
+
+  it('releases bot admissions when a primary suspend checkpoint stalls', async () => {
+    // Real timers: the sweep's bounded effect wait is a 1s setTimeout, and
+    // vitest fake-timer advancement does not flush the promise/gate chain the
+    // same way under Bun's runner. A bounded poll keeps this deterministic on
+    // both Node/vitest and Bun while still proving the gate is released.
+    const appId = 'cli_limited_primary_stalled';
+    const target = limited();
+    target.larkAppId = appId;
+    const recent = { ...ds('recent', 'tmux', now - 1_000), lastScreenStatus: 'working' };
+    const sessions = new Map([['limited', target], ['recent', recent]]);
+    finishFailure(target);
+    registerSessionContractPrimary(appId, {} as never, vi.fn());
+    const controller = bindWorkerContract(target);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const settled = Promise.withResolvers<void>();
+    const flush = vi.spyOn(controller, 'flushPrimary')
+      .mockImplementationOnce(() => { entered.resolve(); return release.promise; })
+      .mockImplementationOnce(async () => { settled.resolve(); });
+    const pending = sweepIdleWorkersAfterTurnDrain(appId, sessions, { maxLiveWorkers: 1, now });
+    try {
+      await entered.promise;
+      const operationId = controller.operation()?.operationId;
+      const onAdmitted = vi.fn();
+      const admission = withBotTurnAdmission(appId, onAdmitted);
+      // Wait for the 1s effect timeout to return the sweep and release the
+      // bot-turn mutation gate so the queued admission runs.
+      const deadline = Date.now() + 8_000;
+      while (onAdmitted.mock.calls.length === 0 && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      expect(onAdmitted).toHaveBeenCalledTimes(1);
+      await expect(pending).resolves.toEqual([]);
+      await admission;
+
+      release.resolve();
+      await settled.promise;
+      expect(controller.operation(operationId)?.phase).toBe('failed_before_effect');
+      expect(target.worker).not.toBeNull();
+    } finally {
+      release.resolve();
+      await pending;
+      flush.mockRestore();
+      controller.store.close();
+    }
+  }, 20_000);
+
+  it('retries its own unverified local teardown using the original control operation', async () => {
+    const target = limited();
+    const recent = { ...ds('recent', 'tmux', now - 1_000), lastScreenStatus: 'working' };
+    finishFailure(target);
+    const controller = bindWorkerContract(target);
+    try {
+      __testOnly_setSuspendBackingVerifier(() => false);
+      await expect(sweep([target, recent])).resolves.toEqual([]);
+      const operation = controller.operation();
+      expect(operation?.phase).toBe('uncertain');
+      expect(target.worker).not.toBeNull();
+
+      __testOnly_setSuspendBackingVerifier(() => true);
+      await expect(sweep([target, recent])).resolves.toEqual([
+        { sessionId: 'limited', reason: 'live_worker_cap' },
+      ]);
+      expect(controller.operation(operation?.operationId)?.phase).toBe('confirmed');
+      expect(target.worker).toBeNull();
+    } finally {
+      controller.store.close();
+    }
+  });
+
+  it.each([
+    ['background task', (session: any) => { session.backgroundTaskCount = 1; }],
+    ['in-flight reply', (session: any) => { session.finalOutputDeliveriesInFlight = new Set([Promise.resolve()]); }],
+    ['accepted input', (session: any) => { session.acceptedInputOverflow = true; }],
+    ['queued input', (session: any) => { session.pendingRawInput = 'next prompt'; }],
+    ['authorization continuation', (session: any) => { session.authorizationContinuationUntil = now + 1_000; }],
+    ['newer terminal input', (session: any) => { session.lastDirectTerminalInputAt = failedAt + 1; }],
+    ['mismatched failed turn', (session: any) => { session.lastCliInputTurnId = 'newer-cli-turn'; }],
+    ['adopted runtime', (session: any) => { session.initConfig.adoptMode = true; }],
+    ['another CLI', (session: any) => { session.initConfig.cliId = 'claude-code'; }],
+    ['PTY runtime', (session: any) => { session.initConfig.backendType = 'pty'; }],
+    ['chat session', (session: any) => { session.chatId = session.session.chatId = 'oc_chat'; }],
+    ['account quota', (session: any) => { session.usageLimit.kind = 'usage'; }],
+  ])('retains a limited worker with %s', async (_reason, change) => {
+    const target = limited();
+    const recent = { ...ds('recent', 'tmux', now - 1_000), lastScreenStatus: 'working' };
+    finishFailure(target);
+    change(target);
+
+    await expect(sweep([target, recent])).resolves.toEqual([]);
+    expect(target.worker).not.toBeNull();
+  });
+
+  it('keeps settled limited workers at the cap even if a stale idle timestamp expired', async () => {
+    const target = limited();
+    target.idleSinceAt = failedAt;
+    finishFailure(target);
+    const sessions = new Map([['limited', target]]);
+    const opts = { maxLiveWorkers: 1, idleTtlMs: 60_000, now };
+
+    expect(sweepIdleWorkers(sessions, opts)).toEqual([]);
+    await expect(sweepIdleWorkersAfterTurnDrain('cli_test', sessions, opts)).resolves.toEqual([]);
+    expect(reclaimIdleWorkersForAdmission(sessions)).toEqual([]);
+    expect(target.worker).not.toBeNull();
+
+    const idle = ds('idle', 'tmux', failedAt + 60_000);
+    idle.idleSinceAt = idle.lastMessageAt;
+    sessions.set('idle', idle);
+    await expect(sweepIdleWorkersAfterTurnDrain('cli_test', sessions, opts)).resolves.toEqual([
+      { sessionId: 'limited', reason: 'live_worker_cap' },
+      { sessionId: 'idle', reason: 'idle_ttl' },
+    ]);
+  });
+
+  it('joins an in-flight primary suspend instead of re-entering teardown on a later sweep', async () => {
+    // Regression: the first sweep reaches `uncertain` and its final primary
+    // checkpoint stalls. The 1s sweep timeout returns while the chain is still
+    // in flight; a second sweep must join that chain, not call suspendWorker
+    // again and tear the worker down inline (which let the stuck chain's
+    // captured snapshot overwrite the newer confirmed contract).
+    const appId = 'cli_limited_reentry';
+    const target = limited();
+    target.larkAppId = target.session.larkAppId = appId;
+    const recent = { ...ds('recent', 'tmux', now - 1_000), lastScreenStatus: 'working' };
+    const sessions = new Map([['limited', target], ['recent', recent]]);
+    finishFailure(target);
+    registerSessionContractPrimary(appId, {} as never, vi.fn());
+    const controller = bindWorkerContract(target);
+    const releaseFinal = Promise.withResolvers<void>();
+    const flush = vi.spyOn(controller, 'flushPrimary').mockImplementation(async () => {});
+    flush.mockImplementationOnce(async () => {}).mockImplementationOnce(() => releaseFinal.promise);
+    try {
+      __testOnly_setSuspendBackingVerifier(() => false);
+      await expect(sweepIdleWorkersAfterTurnDrain(appId, sessions, { maxLiveWorkers: 1, now })).resolves.toEqual([]);
+      expect(target.worker).not.toBeNull();
+      expect(controller.operation()?.phase).toBe('uncertain');
+
+      __testOnly_setSuspendBackingVerifier(() => true);
+      await expect(sweepIdleWorkersAfterTurnDrain(appId, sessions, { maxLiveWorkers: 1, now })).resolves.toEqual([]);
+      // The second sweep joined the stuck chain; it must not have torn down.
+      expect(target.worker).not.toBeNull();
+      expect(controller.operation()?.phase).toBe('uncertain');
+
+      releaseFinal.resolve();
+      await new Promise(resolve => setTimeout(resolve, 30));
+    } finally {
+      releaseFinal.resolve();
+      __testOnly_setSuspendBackingVerifier();
+      controller.store.close();
+    }
+  }, 20_000);
+
+  it('revokes an uncertain claim retry when maxLiveWorkers becomes 0 without faking failure', async () => {
+    const appId = 'cli_limited_cap_zero';
+    const target = limited();
+    target.larkAppId = target.session.larkAppId = appId;
+    const recent = { ...ds('recent', 'tmux', now - 1_000), lastScreenStatus: 'working' };
+    const sessions = new Map([['limited', target], ['recent', recent]]);
+    finishFailure(target);
+    registerSessionContractPrimary(appId, {} as never, vi.fn());
+    const controller = bindWorkerContract(target);
+    vi.spyOn(controller, 'flushPrimary').mockResolvedValue(undefined);
+    try {
+      __testOnly_setSuspendBackingVerifier(() => false);
+      await expect(sweepIdleWorkersAfterTurnDrain(appId, sessions, { maxLiveWorkers: 1, now })).resolves.toEqual([]);
+      // Wait for the primary chain to settle at `uncertain` (the sweep returns on
+      // the settled result well before its timeout).
+      await vi.waitFor(() => expect(controller.operation()?.phase).toBe('uncertain'));
+      expect(target.worker).not.toBeNull();
+
+      __testOnly_setSuspendBackingVerifier(() => true);
+      // cap=0 is the documented never-count-suspend escape hatch: the async
+      // sweep and the sync selector must both decline the pending retry.
+      await expect(sweepIdleWorkersAfterTurnDrain(appId, sessions, { maxLiveWorkers: 0, now })).resolves.toEqual([]);
+      expect(sweepIdleWorkers(sessions, { maxLiveWorkers: 0, now })).toEqual([]);
+      expect(target.worker).not.toBeNull();
+      // The effect is undetermined (backing was not proven); keep `uncertain`,
+      // never fabricate failed_before_effect.
+      expect(controller.operation()?.phase).toBe('uncertain');
+    } finally {
+      __testOnly_setSuspendBackingVerifier();
+      controller.store.close();
+    }
   });
 });
 

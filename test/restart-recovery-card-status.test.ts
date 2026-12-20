@@ -73,6 +73,7 @@ vi.mock('../src/services/session-store.js', () => ({
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
   updateSession: vi.fn(),
+  listSessionsStrict: vi.fn(() => []),
 }));
 
 vi.mock('../src/services/frozen-card-store.js', () => ({

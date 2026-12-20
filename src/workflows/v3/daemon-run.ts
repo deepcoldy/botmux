@@ -1093,7 +1093,7 @@ function handoffAcceptTimeoutMs(): number {
 function defaultMakeRunNode(
   resolveLarkAppSecret: (larkAppId: string) => string | undefined,
 ): V3RuntimeDeps['runNode'] {
-  const { runNode } = createEphemeralPool({ resolveLarkAppSecret });
+  const { runNode } = createEphemeralPool({ resolveLarkAppSecret, daemonManagedLarkIdentity: true });
   return runNode;
 }
 

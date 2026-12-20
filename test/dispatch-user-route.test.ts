@@ -218,6 +218,11 @@ function screenReady(queue: CodexBridgeQueue, cliId = 'traex', quotaPending: unk
     // it at the top of markPromptReady; undefined keeps the `hold && ...` guard
     // false and short-circuits before the retain helper is referenced.
     antigravityFoldedBackgroundHold: undefined,
+    // Shared-thread attach ACK/retry state (worker.ts module-level let).
+    // markPromptReady reads it unconditionally at the top; this fixture never
+    // sets sharedThreadDefaults, so the retry block stays inert, but the
+    // identifier must exist in the bare `with(scope)` sandbox.
+    sharedThreadAttachConfirmationPending: undefined,
     stopBusyPatternIdleProbe: vi.fn(), readyGate: { shouldHold: () => false },
     // markPromptReady consults the Pi submit-ready gate; this harness drives
     // TRAE/Codex lifecycle boundaries and never arms the Pi gate, so the hold

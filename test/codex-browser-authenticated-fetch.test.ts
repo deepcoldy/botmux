@@ -8,9 +8,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { handleRpc } from '../src/services/codex-browser-fetch-service.js';
 
-const mock = vi.hoisted(() => ({
+const mock = {
   callTool: vi.fn(), connect: vi.fn(), close: vi.fn(), transport: vi.fn(),
-}));
+};
 vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
   Client: class {
     callTool = mock.callTool;

@@ -112,6 +112,15 @@ describe('closed-session keyword search (view=closed&q=)', () => {
     expect(page).toMatchObject({ closedTotal: 1, closedCursor: null });
   });
 
+  it('finds private summary and runtime fields beyond page one only for authenticated searches', () => {
+    const rows = searchable({ previewCliTitle: '存储账单分摊', previewRuntime: { model: 'sample-model', reasoningEffort: 'high' } });
+    for (const q of ['账单', 'sample-model', 'high']) {
+      const params = new URLSearchParams({ view: 'closed', q });
+      expect(selectSessionPage(rows, params).closedTotal).toBe(0);
+      expect(selectSessionPage(rows, params, { includePrivateTitles: true }).sessions.map(row => row.sessionId)).toEqual(['closed-0007']);
+    }
+  });
+
   it('matches every field the palette and workbench show, requires all words, and never the app id', () => {
     const fields: Array<[Record<string, unknown>, string]> = [
       [{ chatDisplayName: 'Release war room' }, 'war room'],

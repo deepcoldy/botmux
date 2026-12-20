@@ -7,11 +7,9 @@
  *    order, all of it) and the final answer closes the card;
  *  - otherwise every message is one of its own (an auxiliary one always is).
  *
- * Messages of their own are rate limited — never the final answer: at most
- * WECOM_MODEL_SEND_SEPARATE_MAX per turn, at least
- * WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS apart. Card frames are written at most
- * every WECOM_MODEL_SEND_CARD_INTERVAL_MS; what arrives in between goes into
- * the next frame.
+ * Separate messages go straight to the platform. Card frames are written at
+ * most every WECOM_MODEL_SEND_CARD_INTERVAL_MS; what arrives in between goes
+ * into the next frame.
  *
  * Every message is recorded (`attempted`) before the platform is asked and is
  * never asked twice: a message whose send may have reached the platform is
@@ -31,14 +29,13 @@ import type { NativeGatewaySendOutcome, NativeGatewaySendSnapshot } from '../../
 import type { WecomBridge } from '../bridge.js';
 import type { ModelSends, Task } from './types.js';
 
-/** Messages of their own (progress, auxiliary) one turn may send. */
-export const WECOM_MODEL_SEND_SEPARATE_MAX = 20;
-/** The least time between two of them. */
-export const WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS = 10_000;
 /** The least time between two card frames written for model progress. */
 export const WECOM_MODEL_SEND_CARD_INTERVAL_MS = 2_000;
 /** The stream card's per-frame UTF-8 byte bound (the platform limit). */
 export const WECOM_CARD_FRAME_MAX_BYTES = 20_000;
+/** Bound one task's separate platform calls in one tick; the rest stays pending
+ *  for the next tick. This is not a per-turn cap or a cooldown. */
+const WECOM_MODEL_SEND_SEPARATE_PER_TICK_MAX = 20;
 /** Keep the persisted model-card cache within this many bytes of newest text
  *  (room left for the gateway progress line inside one 20KB frame). */
 const MODEL_CARD_CACHE_MAX_BYTES = 16_000;
@@ -159,6 +156,51 @@ function renderFinal(bridge: WecomBridge, task: Task, text: string): string {
 /** Reserve for the `[i/n]\n` part marker added by splitWecomText on multi-part messages. */
 const PART_MARKER_RESERVE_BYTES = 16;
 
+interface SeparateTickBudget {
+  remaining: number;
+}
+
+interface SeparateContinuation {
+  head: string;
+  parts: string[];
+  nextPart: number;
+}
+
+/**
+ * Process-only progress of a partially sent message held between ticks by a
+ * speculative stop or the per-tick send budget. The durable record stays
+ * `attempted`: a restart drops this continuation and reports the message
+ * uncertain rather than risking a duplicate part.
+ */
+const separateContinuations = new WeakMap<Task, Map<string, SeparateContinuation>>();
+
+function separateContinuation(task: Task, id: string): SeparateContinuation | undefined {
+  return separateContinuations.get(task)?.get(id);
+}
+
+function holdSeparateContinuation(task: Task, id: string, continuation: SeparateContinuation): void {
+  let continuations = separateContinuations.get(task);
+  if (!continuations) {
+    continuations = new Map();
+    separateContinuations.set(task, continuations);
+  }
+  continuations.set(id, continuation);
+}
+
+function dropSeparateContinuation(task: Task, id: string): void {
+  const continuations = separateContinuations.get(task);
+  continuations?.delete(id);
+  if (continuations?.size === 0) separateContinuations.delete(task);
+}
+
+/** A pending /stop can still be denied. Leave unsent messages in the queue
+ *  until the stop is confirmed or rolled back. */
+function sendAccess(bridge: WecomBridge, task: Task): 'allow' | 'defer' | 'deny' {
+  if (bridge.halted) return 'defer';
+  if (task.revoked || !bridge.taskAllowed(task) || bridge.isTaskStopAuthoritative(task)) return 'deny';
+  return bridge.isTaskStopPending(task) ? 'defer' : 'allow';
+}
+
 /**
  * One message of its own, in platform-sized parts. A failure before the first
  * part reached the platform is a plain failure; one after it, or an
@@ -166,46 +208,100 @@ const PART_MARKER_RESERVE_BYTES = 16;
  * group final attribution head and the `[i/n]` marker, so every actual
  * transport message stays within the proactive byte budget.
  */
-async function sendSeparate(bridge: WecomBridge, task: Task, send: NativeGatewaySendSnapshot): Promise<Entry['state']> {
-  const text = send.kind === 'final' ? renderFinal(bridge, task, send.text) : bridge.sanitize(send.text, bridge.policy());
-  // The final answer keeps the head a proactive answer has in a group (a
-  // handed-over task's names the peer it answers); progress has none.
-  const head = send.kind === 'final' && task.message.chatType === 'group'
-    ? `${wecomGroupAnswerHead(task)}\n`
-    : '';
-  const chunkBudget = Math.max(
-    200,
-    WECOM_PROACTIVE_MESSAGE_MAX_BYTES - Buffer.byteLength(head, 'utf8') - PART_MARKER_RESERVE_BYTES,
-  );
-  const parts = splitWecomText(text, chunkBudget);
-  for (let index = 0; index < parts.length; index++) {
+async function sendSeparate(
+  bridge: WecomBridge,
+  task: Task,
+  send: NativeGatewaySendSnapshot,
+  budget: SeparateTickBudget,
+): Promise<Entry['state'] | 'defer'> {
+  const continuation = separateContinuation(task, send.id);
+  let head: string;
+  let parts: string[];
+  if (continuation) {
+    // Resume the exact rendering already partly delivered. Re-rendering could
+    // change the footer, privacy policy or chunk boundaries between parts.
+    head = continuation.head;
+    parts = continuation.parts;
+  } else {
+    const text = send.kind === 'final' ? renderFinal(bridge, task, send.text) : bridge.sanitize(send.text, bridge.policy());
+    // The final answer keeps the head a proactive answer has in a group (a
+    // handed-over task's names the peer it answers); progress has none.
+    head = send.kind === 'final' && task.message.chatType === 'group'
+      ? `${wecomGroupAnswerHead(task)}\n`
+      : '';
+    const chunkBudget = Math.max(
+      200,
+      WECOM_PROACTIVE_MESSAGE_MAX_BYTES - Buffer.byteLength(head, 'utf8') - PART_MARKER_RESERVE_BYTES,
+    );
+    parts = splitWecomText(text, chunkBudget);
+  }
+  for (let index = continuation?.nextPart ?? 0; index < parts.length; index++) {
+    if (index > 0) {
+      const access = sendAccess(bridge, task);
+      if (access === 'defer') {
+        // The stop may still be denied. Keep the core entry pending and resume
+        // this exact suffix on a later tick; a restart intentionally loses it.
+        holdSeparateContinuation(task, send.id, { head, parts, nextPart: index });
+        return 'defer';
+      }
+      // A partial delivery cannot safely be retried as a whole.
+      if (access === 'deny') {
+        dropSeparateContinuation(task, send.id);
+        return 'uncertain';
+      }
+    }
+    if (budget.remaining === 0) {
+      // Leave this message and everything after it for the next tick. If a
+      // prefix is already out, retain the exact suffix just as for a stop defer.
+      holdSeparateContinuation(task, send.id, { head, parts, nextPart: index });
+      return 'defer';
+    }
+    budget.remaining--;
     try {
       await bridge.sendToTask(task, `${head}${parts[index]}`);
     } catch (error) {
+      dropSeparateContinuation(task, send.id);
       return index === 0 && !(error instanceof WecomDeliveryUncertainError) ? 'rejected' : 'uncertain';
     }
   }
+  dropSeparateContinuation(task, send.id);
   return 'delivered';
 }
 
-/** Deliver one message as one of its own, rate limited unless it is the final answer. */
-async function deliverSeparate(bridge: WecomBridge, task: Task, send: NativeGatewaySendSnapshot): Promise<void> {
+/** Persist the attempt before sending so a restart cannot duplicate it. */
+async function deliverSeparate(
+  bridge: WecomBridge,
+  task: Task,
+  send: NativeGatewaySendSnapshot,
+  budget: SeparateTickBudget,
+): Promise<'done' | 'defer'> {
+  // A card request or the previous fallback message may have been in flight
+  // when the task stopped or lost access. Check each message before recording it.
+  const continuation = separateContinuation(task, send.id);
+  const access = sendAccess(bridge, task);
+  if (access === 'defer') return 'defer';
+  // With no continuation this message never reached the platform and can be
+  // refused outright. A held continuation already delivered a prefix, so an
+  // authoritative stop must preserve the partial-delivery outcome instead.
+  if (access === 'deny' && !continuation) {
+    await refuse(bridge, task, send, 'not_allowed');
+    return 'done';
+  }
+  if (access !== 'deny' && budget.remaining === 0) return 'defer';
   const sends = record(task);
-  const now = Date.now();
-  if (send.kind !== 'final') {
-    const last = sends.separate.at(-1);
-    if (sends.separate.length >= WECOM_MODEL_SEND_SEPARATE_MAX
-      || (last !== undefined && now - last < WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS)) {
-      await refuse(bridge, task, send, 'rate_limited');
-      return;
-    }
+  if (!continuation) {
+    sends.settled[send.id] = { kind: send.kind, state: 'attempted', via: 'message' };
+    bridge.save();
   }
-  sends.settled[send.id] = { kind: send.kind, state: 'attempted', via: 'message' };
-  if (send.kind !== 'final') {
-    sends.separate.push(now);
+  let state: Entry['state'] | 'defer';
+  if (access === 'deny') {
+    dropSeparateContinuation(task, send.id);
+    state = 'uncertain';
+  } else {
+    state = await sendSeparate(bridge, task, send, budget);
   }
-  bridge.save();
-  const state = await sendSeparate(bridge, task, send);
+  // Stop/budget deferral leaves the durable attempt and the core send unsettled.
+  if (state === 'defer') return 'defer';
   const entry = sends.settled[send.id];
   entry.state = state;
   if (state === 'rejected') {
@@ -221,6 +317,7 @@ async function deliverSeparate(bridge: WecomBridge, task: Task, send: NativeGate
   }
   bridge.save();
   await report(bridge, task, send.id, outcomeOf(entry));
+  return 'done';
 }
 
 /**
@@ -314,7 +411,8 @@ async function deliverFinalOverflow(
   bridge: WecomBridge,
   task: Task,
   send: NativeGatewaySendSnapshot,
-): Promise<void> {
+  budget: SeparateTickBudget,
+): Promise<'done' | 'defer'> {
   const sends = record(task);
   try {
     await bridge.replyTask(task, composeStreamFrame(bridge, task), {
@@ -332,7 +430,7 @@ async function deliverFinalOverflow(
   }
   sends.cardClosed = true;
   bridge.save();
-  await deliverSeparate(bridge, task, send);
+  return deliverSeparate(bridge, task, send, budget);
 }
 
 /**
@@ -426,20 +524,38 @@ async function deliverTopicPost(
  * new ones delivered in order. Progress for the open card waits, in order, for
  * the card's next frame time; nothing after it goes out before it.
  */
-export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promise<boolean> {
+export async function dispatchModelSends(
+  bridge: WecomBridge,
+  task: Task,
+): Promise<{ cardFrameWritten: boolean; deferred: boolean }> {
   const core = bridge.options.core;
   if (!core.sends || !core.settleSend || task.peer || !task.sessionId || !task.triggerId) {
-    return false;
+    return { cardFrameWritten: false, deferred: false };
   }
+  const budget: SeparateTickBudget = { remaining: WECOM_MODEL_SEND_SEPARATE_PER_TICK_MAX };
   const pending = await core.sends(task.sessionId, task.triggerId);
   let batch: NativeGatewaySendSnapshot[] = [];
   // Whether a card frame was successfully written this tick; the gateway
   // progress writer suppresses its own frame in the same tick when true, since
   // the model frame already composes the freshest progress text.
   let cardFrameWritten = false;
-  /** Write the waiting card progress; false when it must wait for the next frame time. */
+  // A stop/budget deferral also blocks this tick's automatic progress: it must
+  // not overtake an earlier model message that has only partly been delivered.
+  let deferred = false;
+  const result = () => ({ cardFrameWritten, deferred });
+  /** Write the waiting card progress; false when it must stay queued. */
   const flush = async (): Promise<boolean> => {
     if (!batch.length) {
+      return true;
+    }
+    const access = sendAccess(bridge, task);
+    if (access === 'defer') {
+      deferred = true;
+      return false;
+    }
+    if (access === 'deny') {
+      for (const send of batch) await refuse(bridge, task, send, 'not_allowed');
+      batch = [];
       return true;
     }
     if (!modelCardFrameDue(task)) {
@@ -451,59 +567,72 @@ export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promi
       cardFrameWritten = true;
     } else {
       for (const send of taken) {
-        await deliverSeparate(bridge, task, send);
+        if (await deliverSeparate(bridge, task, send, budget) === 'defer') {
+          deferred = true;
+          return false;
+        }
       }
     }
     return true;
   };
   for (const send of pending) {
     if (bridge.halted) {
-      return cardFrameWritten;
+      deferred = true;
+      return result();
     }
     const prior = task.modelSends?.settled[send.id];
     if (prior) {
-      await report(bridge, task, send.id, outcomeOf(prior));
-      continue;
-    }
-    if (task.revoked || !bridge.taskAllowed(task)) {
-      await refuse(bridge, task, send, 'not_allowed');
-      continue;
-    }
-    if (bridge.isTaskStopAuthoritative(task)) {
-      // A lane-confirmed/host stop: settle the send as not_allowed.
-      await refuse(bridge, task, send, 'not_allowed');
-      continue;
-    }
-    if (bridge.isTaskStopPending(task)) {
-      // The off-lane /stop is still awaiting lane confirmation. Refusing here is
-      // a permanent settlement that a later denial cannot undo, so leave the send
-      // unsettled: a later tick delivers it after rollback, or the committed stop
-      // settles it as not_allowed.
+      if (prior.state === 'attempted' && prior.via === 'message' && separateContinuation(task, send.id)) {
+        // This process holds the exact unsent suffix of a stop/budget deferral.
+        // All other prior attempts keep the at-most-once behavior.
+        if (await deliverSeparate(bridge, task, send, budget) === 'defer') {
+          deferred = true;
+          return result();
+        }
+      } else {
+        await report(bridge, task, send.id, outcomeOf(prior));
+      }
       continue;
     }
     if (send.kind === 'progress' && modelStreamCardOpen(task)) {
       batch.push(send);
       continue;
     }
-    if (!await flush()) {
+    if (batch.length && !await flush()) {
       // Order holds: nothing goes out before the progress waiting for the card.
-      return cardFrameWritten;
+      return result();
+    }
+    const finalInCard = send.kind === 'final' && modelStreamCardOpen(task);
+    if (send.kind === 'topic_post' || finalInCard) {
+      const access = sendAccess(bridge, task);
+      if (access === 'defer') {
+        deferred = true;
+        return result();
+      }
+      if (access === 'deny') {
+        await refuse(bridge, task, send, 'not_allowed');
+        continue;
+      }
     }
     // 频道发新帖：不是发给本会话的消息，而是新建一个任务容器。
     if (send.kind === 'topic_post') {
       await deliverTopicPost(bridge, task, send);
       continue;
     }
-    if (send.kind === 'final' && modelStreamCardOpen(task)) {
+    if (finalInCard) {
       if (!modelCardFrameDue(task)) {
-        return cardFrameWritten;
+        return result();
       }
       // A final whose rendered form exceeds the card frame budget must not be
       // clipped into a "delivered" card frame: close the card on progress and
       // send the full answer as chunked separate messages.
       if (Buffer.byteLength(renderFinal(bridge, task, send.text), 'utf8') > WECOM_CARD_FRAME_MAX_BYTES) {
-        await deliverFinalOverflow(bridge, task, send);
+        const overflow = await deliverFinalOverflow(bridge, task, send, budget);
         cardFrameWritten = true;
+        if (overflow === 'defer') {
+          deferred = true;
+          return result();
+        }
         continue;
       }
       if (await writeCard(bridge, task, [], send)) {
@@ -511,8 +640,11 @@ export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promi
         continue;
       }
     }
-    await deliverSeparate(bridge, task, send);
+    if (await deliverSeparate(bridge, task, send, budget) === 'defer') {
+      deferred = true;
+      return result();
+    }
   }
   await flush();
-  return cardFrameWritten;
+  return result();
 }

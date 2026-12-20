@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SessionController } from '../src/core/session-controller.js';
@@ -9,7 +9,7 @@ import { RestoredObserverGrantWait } from '../src/services/restored-observer-gra
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { sameWorker, type WorkerRef } from '../src/services/session-contract.js';
-import { RestartCoordinator } from '../src/core/restart-coordinator.js';
+import { RestartCoordinator, prepareWorkerStartWithRestartReconciliation } from '../src/core/restart-coordinator.js';
 import { decideAutoRestart } from '../src/core/restart-policy.js';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -49,14 +49,25 @@ function inputScope(controller: SessionController) {
     afterWorkerIpcBootstrap: (_worker: unknown, send: () => void) => { send(); return true; },
   };
 }
-function restartHarness(s: ReturnType<typeof fixture>, opts: { deferredBootstrap?: boolean } = {}) {
-  const worker = { killed: false, send: vi.fn((_message: any) => true) }; s.ds.worker = worker as any;
+function restartHarness(s: ReturnType<typeof fixture>, opts: {
+  deferredBootstrap?: boolean;
+  workerless?: boolean;
+  primary?: boolean;
+  onForkWorker?: (restartAttemptId?: string) => void;
+} = {}) {
+  const worker = { killed: false, send: vi.fn((_message: any) => true) };
+  if (opts.workerless) s.ds.worker = null;
+  else s.ds.worker = worker as any;
   let deferredDispatch: (() => void) | undefined;
   const restartAborted = vi.fn();
+  const forkWorker = vi.fn((_ds: DaemonSession, _prompt: string, options: { restartAttemptId?: string }) => {
+    opts.onForkWorker?.(options.restartAttemptId);
+    return true;
+  });
   const scope: any = { RestartCoordinator, findActiveBySessionId: () => s.ds, controllerForSession: () => s.controller,
-    isSessionTransferring: () => false, sessionContractPrimary: () => false, isSessionRestartInFlight: () => false,
+    isSessionTransferring: () => false, sessionContractPrimary: () => opts.primary ? {} : false, isSessionRestartInFlight: () => false,
     isSessionLaunchModelBlockedError: () => false,
-    callbacks: { onSessionRestartAborted: restartAborted, sessionReply: vi.fn(async () => undefined) },
+    callbacks: { onSessionRestartAborted: restartAborted, sessionReply: vi.fn(async () => undefined), getSessionWorkingDir: () => '/tmp' },
     // The restart dispatch now orders behind the IPC-bootstrap FIFO. Default to
     // synchronous dispatch; the deferred mode captures the flush callback so a
     // test can exercise a send throw that happens later outside execute()'s stack.
@@ -70,11 +81,11 @@ function restartHarness(s: ReturnType<typeof fixture>, opts: { deferredBootstrap
     latestQoderPermissionModeForRespawn: () => undefined, latestDisableCliBypassForRespawn: () => undefined,
     latestTriggerUserAuthForRespawn: () => undefined,
     latestPinEffortForRespawn: () => ({}), latestLaunchCommandsForRespawn: () => ({}), latestClaudeAdvisorForRespawn: () => ({}),
-    destroyLivePaneBeforeRestart: vi.fn(), forkWorker: vi.fn(), logger: { warn: vi.fn(), info: vi.fn() }, tag: () => 'test' };
+    destroyLivePaneBeforeRestart: vi.fn(), existsSync, forkWorker, logger: { warn: vi.fn(), info: vi.fn() }, tag: () => 'test' };
   scope.restartCoordinator = loadWorkerPoolClosure('restartCoordinator', scope);
   const restart = loadWorkerPoolFunction<(ds: DaemonSession, observer: any) => { attemptId: string; joined: boolean }>('requestSessionRestart', scope);
   const restartIpc = () => worker.send.mock.calls.map(([message]) => message).filter(message => message?.type === 'restart').map(message => message.attemptId);
-  return { worker, coordinator: scope.restartCoordinator as RestartCoordinator, restart, restartIpc, restartAborted, flushBootstrap: () => deferredDispatch?.(true) };
+  return { worker, coordinator: scope.restartCoordinator as RestartCoordinator, restart, restartIpc, restartAborted, forkWorker, flushBootstrap: () => deferredDispatch?.(true) };
 }
 /** Real worker spawnCli/receipt handlers wired to the real host handler. */
 function workerHostPair(s: ReturnType<typeof fixture>, spawnCliBody: () => Promise<void> = vi.fn(async () => {})) {
@@ -340,6 +351,151 @@ describe('restart outcomes', () => {
     await host(workerScope.run(binding, () => metadata({ type: 'runtime_binding_started', bindingId: binding.bindingId, operationId: attempt })));
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'runtime_contract_reserved', bindingId: binding.bindingId, mayStart: true }));
     expect(s.controller.operation(old.operationId)).toMatchObject({ phase: 'uncertain', error: 'superseded_by_restart' });
+  });
+  function suspendedFixture() {
+    const s = fixture();
+    const suspend = s.controller.beginControl('suspend').operation; s.controller.controlStarted(suspend.operationId);
+    s.controller.controlResult(suspend.operationId, 'confirmed');
+    return s;
+  }
+  /** A restart that started on a suspended session and timed out leaves
+   * `lifecycle: suspended` with an uncertain restart as the active operation. */
+  function uncertainRestartOnSuspended(phase: 'uncertain' | 'applying' = 'uncertain') {
+    const s = suspendedFixture();
+    const restart = s.controller.beginControl('restart').operation; s.controller.controlStarted(restart.operationId);
+    if (phase === 'uncertain') s.controller.controlResult(restart.operationId, 'uncertain');
+    expect(s.store.read(s.ref)).toMatchObject({ lifecycle: 'suspended', activeOperationId: restart.operationId });
+    return { s, restart };
+  }
+  async function restartWorkerlessAcrossTimeout(
+    s: ReturnType<typeof fixture>,
+    onWorker: (h: ReturnType<typeof restartHarness>, requested?: string) => void,
+  ) {
+    let releasePrimary!: () => void;
+    const primaryGate = new Promise<void>(resolve => { releasePrimary = resolve; });
+    vi.spyOn(s.controller, 'flushPrimary').mockReturnValue(primaryGate);
+    const h = restartHarness(s, { workerless: true, primary: true, onForkWorker: requested => onWorker(h, requested) });
+    const notify = vi.fn();
+    const first = h.restart(s.ds, { source: 'cli_crash', notify });
+    expect(h.forkWorker).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(40_001);
+    expect(s.controller.operation(first.attemptId)).toMatchObject({ kind: 'restart', phase: 'uncertain' });
+    releasePrimary();
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    expect(h.forkWorker).toHaveBeenCalledOnce();
+    return { h, first, notify };
+  }
+  it('binds a delayed requested restart to its superseding resume after the 40s timeout', async () => {
+    vi.useFakeTimers();
+    const s = suspendedFixture();
+    let attempt: string | undefined;
+    let boundPhase: string | undefined;
+    const { h, first, notify } = await restartWorkerlessAcrossTimeout(s, (h, requested) => {
+      attempt = prepareWorkerStartWithRestartReconciliation(s.ref.sessionId, h.coordinator, s.controller, requested);
+      const next = s.controller.bindWorker(2).worker;
+      s.controller.reserveBinding('delayed-requested-restart', next);
+      boundPhase = s.controller.bindRuntime('delayed-requested-restart', next, identity, attempt).phase;
+    });
+    try {
+      expect(attempt).not.toBe(first.attemptId);
+      expect(s.controller.operation()).toMatchObject({ operationId: attempt, kind: 'resume', phase: 'applying' });
+      expect(s.controller.operation(first.attemptId)).toMatchObject({ kind: 'restart', error: 'superseded_by_resume' });
+      expect(boundPhase).toBe('starting');
+      expect(h.coordinator.activeAttemptId(s.ref.sessionId)).toBeUndefined();
+      expect(notify.mock.calls.map(([status]) => status)).toEqual(['in_progress', 'timed_out', 'cancelled']);
+    } finally { h.coordinator.reset(); }
+  });
+  it('starts a fresh restart after a same-daemon resume retires the timed-out attempt', async () => {
+    vi.useFakeTimers();
+    const s = suspendedFixture();
+    let resumeId: string | undefined;
+    let firstWorker = true;
+    const { h, first } = await restartWorkerlessAcrossTimeout(s, (h, requested) => {
+      if (!firstWorker) return;
+      firstWorker = false;
+      resumeId = prepareWorkerStartWithRestartReconciliation(s.ref.sessionId, h.coordinator, s.controller, requested);
+    });
+    try {
+      expect(s.controller.operation()).toMatchObject({ operationId: resumeId, kind: 'resume' });
+      s.controller.controlResult(resumeId!, 'confirmed');
+      expect(s.store.read(s.ref)?.lifecycle).toBe('active');
+      expect(s.store.read(s.ref)?.activeOperationId).toBeUndefined();
+      expect(h.coordinator.activeAttemptId(s.ref.sessionId)).toBeUndefined();
+
+      const second = h.restart(s.ds, { source: 'slash', notify: vi.fn() });
+      expect(second.joined).toBe(false);
+      expect(second.attemptId).not.toBe(first.attemptId);
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      expect(h.forkWorker).toHaveBeenCalledTimes(2);
+      expect(h.forkWorker.mock.calls[1]?.[2].restartAttemptId).toBe(second.attemptId);
+      expect(h.coordinator.activeAttemptId(s.ref.sessionId)).toBe(second.attemptId);
+
+      // A late cleanup for the retired R must not cancel the newer attempt.
+      expect(h.coordinator.cancelAttempt(s.ref.sessionId, first.attemptId)).toBe(false);
+      expect(h.coordinator.activeAttemptId(s.ref.sessionId)).toBe(second.attemptId);
+    } finally { h.coordinator.reset(); }
+  });
+  it('does not join a retired restart after a resume request commits but its start fails', async () => {
+    vi.useFakeTimers();
+    const s = suspendedFixture(); const h = restartHarness(s);
+    try {
+      const notify = vi.fn();
+      const first = h.restart(s.ds, { source: 'cli_crash', notify });
+      await vi.advanceTimersByTimeAsync(40_001);
+      const controlStarted = s.controller.controlStarted.bind(s.controller);
+      vi.spyOn(s.controller, 'controlStarted').mockImplementation(operationId => {
+        if (operationId !== first.attemptId) throw new Error('resume_start_write_failed');
+        return controlStarted(operationId);
+      });
+      expect(() => prepareWorkerStartWithRestartReconciliation(
+        s.ref.sessionId, h.coordinator, s.controller, first.attemptId)).toThrow('resume_start_write_failed');
+      expect(s.controller.operation()).toMatchObject({ kind: 'resume', phase: 'planned' });
+      expect(s.controller.operation(first.attemptId)).toMatchObject({ kind: 'restart', error: 'superseded_by_resume' });
+
+      expect(h.coordinator.activeAttemptId(s.ref.sessionId)).toBeUndefined();
+      expect(() => h.restart(s.ds, { source: 'slash', notify: vi.fn() })).toThrow('control_operation_in_progress');
+      expect(h.restartIpc()).toEqual([first.attemptId]);
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      expect(notify.mock.calls.map(([status]) => status)).toEqual(['in_progress', 'timed_out', 'cancelled']);
+    } finally { h.coordinator.reset(); }
+  });
+  it('lets a new worker resume a suspended session over a timed-out restart, also after the store is reopened', async () => {
+    const { s, restart } = uncertainRestartOnSuspended();
+    // A daemon restart reloads the same contract row; nothing in it changes.
+    const store = new SessionContractStore(s.data, s.appId); handles.push(store);
+    const controller = new SessionController(s.ds, store);
+    const attempt = controller.prepareWorkerStart();
+    expect(controller.operation()).toMatchObject({ operationId: attempt, kind: 'resume' });
+    expect(controller.operation(restart.operationId)).toMatchObject({ phase: 'uncertain', error: 'superseded_by_resume' });
+    expect(store.read(s.ref)).toMatchObject({ lifecycle: 'resuming', activeOperationId: attempt });
+    const next = controller.bindWorker(2).worker;
+    const workerScope = new WorkerSessionEventScope(s.ref, next); const binding = workerScope.beginRuntime(attempt);
+    const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: workerScope });
+    const worker = { send: vi.fn() }; s.ds.worker = worker as any;
+    const host = loadWorkerPoolClosure<(message: any) => Promise<void>>('handleWorkerMessage', { sessionController: controller, contractWorker: next, ds: s.ds, worker, sameWorker,
+      logger: { warn: vi.fn(), debug: vi.fn() }, t: 'test', handleLegacyWorkerMessage: vi.fn() });
+    await host(workerScope.run(binding, () => metadata({ type: 'runtime_binding_started', bindingId: binding.bindingId, operationId: attempt })));
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'runtime_contract_reserved', bindingId: binding.bindingId, mayStart: true }));
+    controller.controlResult(attempt!, 'confirmed');
+    expect(store.read(s.ref)).toMatchObject({ lifecycle: 'active' });
+    expect(store.read(s.ref)!.activeOperationId).toBeUndefined();
+    // The superseded restart's late outcome cannot take the session back.
+    controller.controlResult(restart.operationId, 'confirmed');
+    expect(store.read(s.ref)).toMatchObject({ lifecycle: 'active' });
+    expect(store.read(s.ref)!.activeOperationId).toBeUndefined();
+  });
+  it('keeps refusing a resume while the restart on a suspended session is still applying', () => {
+    const { s, restart } = uncertainRestartOnSuspended('applying');
+    expect(() => s.controller.prepareWorkerStart()).toThrow('control_operation_in_progress');
+    expect(s.controller.operation()).toMatchObject({ operationId: restart.operationId, kind: 'restart', phase: 'applying' });
+    expect(s.store.read(s.ref)).toMatchObject({ lifecycle: 'suspended', activeOperationId: restart.operationId });
+  });
+  it('still joins an uncertain restart on an active session instead of resuming over it', () => {
+    const s = fixture();
+    const restart = s.controller.beginControl('restart').operation; s.controller.controlStarted(restart.operationId);
+    s.controller.controlResult(restart.operationId, 'uncertain');
+    expect(s.controller.prepareWorkerStart()).toBe(restart.operationId);
+    expect(s.controller.operation()).toMatchObject({ operationId: restart.operationId, kind: 'restart', phase: 'uncertain' });
   });
 });
 

@@ -87,6 +87,10 @@ describe('native skill discovery reaches every CLI that ships skills', () => {
       codebuddy: 'global',
       // Qoder CLI discovers user skills under ~/.qoder/skills.
       qodercli: 'global',
+      // OnlyLoops is driven via generic ACP v1 without a native global skills dir.
+      onlyloops: 'none',
+      // Linbo is driven via print/json runner without a Botmux-managed global skills dir.
+      linbo: 'none',
     };
     // Two-way key equality. `Record<CliId, …>` looks like tsc enforces
     // exhaustiveness, but this file lives in test/ and tsconfig only includes

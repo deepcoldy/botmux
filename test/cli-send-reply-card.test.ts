@@ -28,6 +28,36 @@ const key = { larkAppId: 'cli_test', sessionId: 'sid_reply', turnId: 'om_turn' }
 const presentation = { showProcess: true, showToolResults: true, canStop: true };
 
 describe('real CLI send into a running reply card', () => {
+  it.each(['codex', 'codex-app', 'traex'])('retains a visible %s progress summary across direct progress sends', async cliId => {
+    const root = mkdtempSync(join(tmpdir(), 'codex-direct-summary-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId, replyCardMode: 'unified', taskProgressInCard: true,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId, chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      for (const text of ['isolated the issue', 'running checks']) {
+        const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'progress', text], {
+          cwd: fileURLToPath(new URL('..', import.meta.url)),
+          env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+            BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+          timeout: 30_000,
+        });
+        expect(result.status, String(result.stderr)).toBe(0);
+      }
+      const card = JSON.parse(store.read(key)!.lastCard!);
+      const visible = card.body.elements.filter((e: any) => e.expanded !== false);
+      expect(JSON.stringify(visible)).toMatch(/running checks.*isolated the issue/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 75_000);
+
   it.concurrent.each([
     { cliId: 'traex', timing: 'first', unified: true },
     { cliId: 'traex', timing: 'final', unified: true },
@@ -482,13 +512,13 @@ describe('real CLI send into a running reply card', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 60_000);
 
-  it('applies modelDisplayNames on the no-daemon send fallback footer', async () => {
+  it('applies modelDisplayNames and the short session ID on the no-daemon send fallback footer', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-footer-display-name-'));
     const dataDir = join(root, 'data');
     try {
       writeFileSync(join(root, 'bots.json'), JSON.stringify([{
         larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: 'codex',
-        modelDisplayNames: { 'selected-model': 'Readable Model' },
+        modelDisplayNames: { 'selected-model': 'Readable Model' }, replyFooterSession: true,
       }]));
       seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
         sessionId: key.sessionId, status: 'active', cliId: 'codex', cliSessionId: 'native_reply',
@@ -507,7 +537,7 @@ describe('real CLI send into a running reply card', () => {
       expect(captured).toHaveLength(1);
       const card = JSON.parse(captured[0].body.content);
       const footer = card.body.elements.find((e: any) => e.element_id === 'botmux_reply_footer');
-      expect(footer, 'reply footer should be rendered with the default footer policy').toBeDefined();
+      expect(footer.content).toContain(`sid: ${key.sessionId.slice(0, 8)}`);
       const footerText = String(footer.content).replace(/ /g, ' ');
       expect(footerText).toContain('**Readable Model**');
       expect(footerText).not.toContain('**selected-model**');
@@ -1111,7 +1141,8 @@ describe('normal CLI send reply rendering snapshot', () => {
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
           BOTMUX_DAEMON_IPC_PORT: '7951', BOTMUX_TEST_REPLY_RENDER_SNAPSHOT: JSON.stringify({
-            usage: { context: null, tokens: null }, footerPreferences: { replyFooterEnabled: !hidden },
+            usage: { context: null, tokens: null }, footerPreferences: { replyFooterEnabled: !hidden, replyFooterSession: true },
+            shortSessionId: key.sessionId.slice(0, 8),
             consoleUrl: 'https://m-example.botmux.example/',
             timing: { executionDurationMs: 5000, waitingDurationMs: 2000, executionInProgress: true },
           }) }, timeout: 30_000,
@@ -1127,6 +1158,7 @@ describe('normal CLI send reply rendering snapshot', () => {
       expect(card.includes('等待 2.0')).toBe(!hidden);
       expect(card.includes('执行至回复')).toBe(!hidden);
       expect(card.includes('botmux_reply_footer')).toBe(!hidden);
+      expect(card.includes(`sid: ${key.sessionId.slice(0, 8)}`)).toBe(!hidden);
       expect(card.includes('](https://m-example.botmux.example/)')).toBe(!hidden);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });

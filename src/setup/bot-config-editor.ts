@@ -66,6 +66,8 @@ export const CLI_ID_CHOICES: Record<string, CliId> = {
   '37': 'atomcode',
   '38': 'codebuddy',
   '39': 'qodercli',
+  '40': 'onlyloops',
+  '41': 'linbo',
 };
 
 const VALID_CLI_IDS: ReadonlySet<string> = new Set(Object.values(CLI_ID_CHOICES));
@@ -464,6 +466,7 @@ export function parseBotSelection(
  */
 export const CLONE_EXCLUDED_KEYS = [
   'apiOnly',
+  'disabled',
   'localIdentity',
   'name',
   'displayName',

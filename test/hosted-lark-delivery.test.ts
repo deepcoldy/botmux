@@ -161,6 +161,7 @@ describe('hosted connection close fencing', () => {
     }) => void;
     const connection = startHostedLarkConnection({
       appId: fixture.envelope.appId,
+      platformUrl: 'https://platform.test',
       eventDispatcher,
       hostedBotId: fixture.envelope.hostedBotId,
       credentialProvider: () => new Promise(resolve => { finishCredential = resolve; }),

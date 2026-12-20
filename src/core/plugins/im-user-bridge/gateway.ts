@@ -108,6 +108,9 @@ export type ImUserBridgeSendOutcome =
       message: string;
       pluginId?: string;
       candidates?: string[];
+      /** True only after the upstream /send request has started. False or absent
+       * on preflight/deadline failures proves no provider effect was attempted. */
+      providerAttempted?: boolean;
     };
 
 export type ImUserBridgeReactOutcome =
@@ -845,6 +848,9 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       bridgePluginId?: string;
       signal?: AbortSignal;
       timeoutMs?: number;
+      /** Last authority fence after status selection and immediately before the
+       * upstream plugin /send request. Throwing proves no send was started. */
+      beforeSend?: () => void | Promise<void>;
     },
   ): Promise<ImUserBridgeSendOutcome> => {
     const hasAttachments = (payload.attachments?.length ?? 0) > 0;
@@ -1018,6 +1024,9 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
+    // Candidate probing and the authority fence can both consume the deadline.
+    // Re-read the clock after the fence; an expired budget must never reach /send.
+    if (opts.beforeSend) await opts.beforeSend();
     const sendBudgetMs = remainingMs();
     if (opts.signal?.aborted || sendBudgetMs <= 0) {
       return {
@@ -1026,6 +1035,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         code: 'plugin_im_user_bridge_timeout',
         message: '桥接插件发送消息超时',
         pluginId,
+        providerAttempted: false,
       };
     }
 
@@ -1053,6 +1063,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
           code: 'plugin_im_user_bridge_timeout',
           message: '桥接插件发送消息超时',
           pluginId,
+          providerAttempted: true,
         };
       }
 
@@ -1064,6 +1075,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
           code: 'plugin_im_user_bridge_redirect',
           message: '桥接插件返回了非法重定向响应',
           pluginId,
+          providerAttempted: true,
         };
       }
 
@@ -1075,6 +1087,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
           code: 'plugin_im_user_bridge_timeout',
           message: '桥接插件发送消息超时',
           pluginId,
+          providerAttempted: true,
         };
       }
       let parsedJson: unknown;
@@ -1089,6 +1102,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
             : `plugin_im_user_bridge_http_status:${response.status}`,
           message: '桥接插件返回了无法解析的响应',
           pluginId,
+          providerAttempted: true,
         };
       }
 
@@ -1105,6 +1119,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
           code: errBody.code,
           message: errBody.message,
           pluginId,
+          providerAttempted: true,
         };
       }
 
@@ -1127,6 +1142,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         code,
         message: timedOut ? '桥接插件发送消息超时' : '调用桥接插件发送消息失败',
         pluginId,
+        providerAttempted: true,
       };
     } finally {
       cleanup();

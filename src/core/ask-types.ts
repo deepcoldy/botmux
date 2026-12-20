@@ -132,6 +132,12 @@ export type AskResult =
       by: null;
       comment: null;
       timedOut: true;
+      /** Set only when the caller preset `--timeout-default <key>` and the deadline
+       *  passed with no answer: the broker applied that key on the caller's behalf.
+       *  `kind` stays `timedOut` — nobody chose it, so it must never read as an answer. */
+      defaultApplied?: true;
+      /** With `defaultApplied`: `[[key]]`, the preset option, shaped like `answered.answers`. */
+      answers?: ReadonlyArray<ReadonlyArray<string>>;
     }
   | {
       kind: 'invalidated';
@@ -149,7 +155,7 @@ export type AskResult =
        *  worker or turn that asked changed before the answer was returned, so
        *  the answer is not applied. */
       failureCode?: 'card_delivery_failed' | 'claimant_gone' | 'answer_undelivered' | 'cli_resolved' | 'execution_ended'
-        | 'permission_origin_changed' | 'click_only_card_not_interactive';
+        | 'permission_origin_changed' | 'click_only_card_not_interactive' | 'user_cancelled';
       cliOutcome?: CliPermissionOutcome;
       selected: null;
       by: null;
@@ -159,7 +165,7 @@ export type AskResult =
 
 const ASK_FAILURE_CODES: ReadonlySet<string> = new Set([
   'card_delivery_failed', 'claimant_gone', 'answer_undelivered', 'cli_resolved', 'execution_ended',
-  'permission_origin_changed', 'click_only_card_not_interactive',
+  'permission_origin_changed', 'click_only_card_not_interactive', 'user_cancelled',
 ]);
 function askNullableStringArray(value: unknown, questionCount?: number): boolean {
   return value === undefined || (Array.isArray(value) && value.every(item => item === null || typeof item === 'string')
@@ -182,7 +188,12 @@ export function isAskResult(value: unknown, questionCount?: number): value is As
       && (result.locale === undefined || result.locale === 'zh' || result.locale === 'en');
   }
   if (result.kind === 'timedOut') {
-    return result.selected === null && result.by === null && result.comment === null && result.timedOut === true;
+    const defaultApplied = result.defaultApplied === undefined
+      ? result.answers === undefined
+      : result.defaultApplied === true && Array.isArray(result.answers) && result.answers.length === 1
+        && Array.isArray(result.answers[0]) && result.answers[0].length === 1 && typeof result.answers[0][0] === 'string'
+        && (questionCount === undefined || questionCount === 1);
+    return result.selected === null && result.by === null && result.comment === null && result.timedOut === true && defaultApplied;
   }
   if (result.kind === 'invalidated') {
     return typeof result.reason === 'string'
@@ -212,6 +223,55 @@ export interface AskJsonOutput {
   /** 自定义回复原文；按钮选择 / 超时 / 失效时为 null。 */
   comment: string | null;
   timedOut: boolean;
+  /** Present only for `--timeout-default`: true when nobody answered and the preset key was
+   *  applied (then `timedOut` is also true and the exit code is 125). */
+  defaultApplied?: boolean;
+  /** Present when the user cancelled a dropdown form. No answer was submitted. */
+  cancelled?: true;
+}
+
+/** Feishu card header colours accepted by `--template`. */
+export const ASK_CARD_TEMPLATES = [
+  'blue', 'wathet', 'turquoise', 'green', 'yellow', 'orange', 'red', 'carmine', 'violet', 'purple', 'indigo', 'grey',
+] as const;
+export type AskCardTemplate = typeof ASK_CARD_TEMPLATES[number];
+
+export function isAskCardTemplate(value: unknown): value is AskCardTemplate {
+  return typeof value === 'string' && (ASK_CARD_TEMPLATES as readonly string[]).includes(value);
+}
+
+/** `--title` cap, in code points. */
+export const ASK_TITLE_MAX_CHARS = 60;
+/** `--body-file` cap, in UTF-8 bytes. */
+export const MAX_ASK_BODY_MARKDOWN_BYTES = 8 * 1024;
+
+/** Caller-chosen look of an explicit Ask card (`--title`, `--template`, `--body-file`,
+ *  `--layout row`) plus the timeout policy `--timeout-default`. Every field is optional;
+ *  an Ask without any of them renders exactly as before. Explicit asks only. */
+export interface AskCardShell {
+  /** Replaces the pending header title; kept after settlement (only the colour changes). */
+  title?: string;
+  /** Pending header colour (settled cards still turn green / grey). */
+  template?: AskCardTemplate;
+  /** Caller Markdown shown above the question, `<at>` tags already removed. */
+  bodyMarkdown?: string;
+  /** `row` answers on click; `dropdown` renders choices and inputs in one cancellable form. */
+  layout?: 'row' | 'dropdown';
+  /** Option key applied when the deadline passes with no answer (result stays `timedOut`). */
+  timeoutDefaultKey?: string;
+}
+
+export const ASK_CARD_SHELL_FIELDS = ['title', 'template', 'bodyMarkdown', 'layout', 'timeoutDefaultKey'] as const;
+
+/** The shell fields that are set, and nothing else (keeps objects without a shell byte-identical). */
+export function pickAskCardShell(source: AskCardShell): AskCardShell {
+  const out: Record<string, unknown> = {};
+  for (const key of ASK_CARD_SHELL_FIELDS) if (source[key] !== undefined) out[key] = source[key];
+  return out as AskCardShell;
+}
+
+export function hasAskCardShell(source: AskCardShell): boolean {
+  return ASK_CARD_SHELL_FIELDS.some(key => source[key] !== undefined);
 }
 
 /** The exact turn execution a native gateway dispatched and can see. */
@@ -226,7 +286,7 @@ export interface NativeGatewayAskTurnOrigin {
  *  authorization is the bot's canTalk gate, injected via `setCanTalkChecker`.
  *
  *  v0.1.8 变更：`options`/`prompt` 字段替换为 `questions: ReadonlyArray<AskQuestion>`。 */
-export interface CreateAskInput {
+export interface CreateAskInput extends AskCardShell {
   /** Host-only exact-intent presentation: literal text, no shortened card or attachment fallback. Never parsed from CLI JSON. */
   literalPrompt?: true;
   /** Daemon-bound for a native gateway core: the ask is shown to, and answered
@@ -304,7 +364,7 @@ export interface CreateAskInput {
  *  the CLI side only sees `AskResult`.
  *
  *  v0.1.8 变更：`options`/`prompt` 替换为 `questions`。 */
-export interface PendingAsk {
+export interface PendingAsk extends AskCardShell {
   literalPrompt?: true;
   nativeGatewayOrigin?: NativeGatewayAskTurnOrigin;
   deliveryTarget?: AskDeliveryTarget;

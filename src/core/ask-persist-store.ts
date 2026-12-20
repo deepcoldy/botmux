@@ -38,7 +38,7 @@ import {
   humanDecisionDispatchUuidForKey,
   humanDecisionKeyFor,
 } from './human-decision-store.js';
-import type { AskQuestion, AskResult, CreateAskInput } from './ask-types.js';
+import { hasAskCardShell, type AskCardShell, type AskQuestion, type AskResult, type CreateAskInput } from './ask-types.js';
 
 /** Sentinel file marking a directory as a botmux ask store. teardown/reset only
  *  ever touches a directory that contains this file — a guard against a missing
@@ -51,19 +51,35 @@ export const ASK_STORE_SENTINEL = '.botmux-ask-store';
  * A build older than the diff feature only accepts `v === 2` and reaps any other
  * record on restore, so stamping diff reviews at 3 makes a downgraded daemon
  * drop the record instead of reviving a control-bearing card that omits the
- * patch (which would let someone approve an unseen diff). Ordinary asks stay 2. */
-export type PersistedAskVersion = 2 | 3;
+ * patch (which would let someone approve an unseen diff). Ordinary asks stay 2.
+ * - 4: carries any `AskCardShell` field (title / template / bodyMarkdown / layout /
+ *   timeoutDefaultKey), with or without a diff. A build that reads only 2 and 3
+ *   would restore such a record without the caller's body and turn
+ *   `timeoutDefaultKey` into a plain timeout, so it must reap the record instead.
+ * - 5: dropdown form with name-based submit/cancel callbacks and a user cancellation outcome.
+ *   Older builds must not resurrect a pending card whose controls they cannot handle. */
+export type PersistedAskVersion = 2 | 3 | 4 | 5;
 export const ASK_PERSIST_VERSION: PersistedAskVersion = 2;
 export const ASK_PERSIST_VERSION_WITH_DIFF: PersistedAskVersion = 3;
+export const ASK_PERSIST_VERSION_WITH_SHELL: PersistedAskVersion = 4;
+const ASK_PERSIST_VERSION_WITH_DROPDOWN: PersistedAskVersion = 5;
+const READABLE_ASK_PERSIST_VERSIONS: ReadonlySet<unknown> = new Set<PersistedAskVersion>([2, 3, 4, 5]);
 
-export function askPersistVersionForQuestions(questions: ReadonlyArray<AskQuestion>): PersistedAskVersion {
+export function askPersistVersionForQuestions(
+  questions: ReadonlyArray<AskQuestion>,
+  shell: AskCardShell = {},
+): PersistedAskVersion {
+  if (shell.layout === 'dropdown') return ASK_PERSIST_VERSION_WITH_DROPDOWN;
+  if (hasAskCardShell(shell)) return ASK_PERSIST_VERSION_WITH_SHELL;
   return questions.some(q => q.diff !== undefined) ? ASK_PERSIST_VERSION_WITH_DIFF : ASK_PERSIST_VERSION;
 }
 
 /** Persisted shape — everything needed to re-hydrate a dormant ask, re-render or
  *  re-send its card, and hand off an answer that arrived before the hook
- *  reconnected. Excludes runtime-only fields (resolve fn, timers). */
-export interface PersistedAsk {
+ *  reconnected. Excludes runtime-only fields (resolve fn, timers). The explicit card shell
+ *  (`AskCardShell`) is kept so a restored card looks the same and a restored deadline still
+ *  applies the caller's `timeoutDefaultKey`. */
+export interface PersistedAsk extends AskCardShell {
   /** Schema version so a future field change can migrate/skip cleanly. */
   v: PersistedAskVersion;
   /** Stable cross-restart identity = `${originKind}.${requestId}` (see module doc). */
@@ -248,9 +264,9 @@ export function createAskPersistStore(dir: string): AskPersistStore {
       const out: PersistedAsk[] = [];
       for (const raw of decisions.list()) {
         const parsed = raw as unknown as PersistedAsk;
-        // 2 = baseline, 3 = diff review (still readable by this build). Any
-        // other version is from a newer/older incompatible format and is reaped.
-        if (!parsed || (parsed.v !== 2 && parsed.v !== 3) || !parsed.askKey || !parsed.requestId || !Array.isArray(parsed.questions)
+        // 2 = baseline, 3 = diff review, 4 = card shell (all readable by this
+        // build). Any other version is from an incompatible format and is reaped.
+        if (!parsed || !READABLE_ASK_PERSIST_VERSIONS.has(parsed.v) || !parsed.askKey || !parsed.requestId || !Array.isArray(parsed.questions)
           || (parsed.permissionRequest !== undefined && typeof parsed.permissionRequest !== 'boolean')) {
           if (parsed?.askKey) decisions.remove(parsed.askKey);
           continue;

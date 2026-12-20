@@ -44,7 +44,7 @@ import { resolveLocalSandboxMode } from '../adapters/backend/sandbox.js';
 import { buildEffectiveMojoConfig, normalizeMojoConfig } from '../adapters/backend/mojo-types.js';
 import type { BackendType } from '../adapters/backend/types.js';
 import type { Session } from '../types.js';
-import { createRepoWorktree, createRepoWorktreeAndCommit, isGitWorkTree, pushWorktreeBranch, type WorktreeCreation } from './git-worktree.js';
+import { createRepoWorktree, createRepoWorktreeAndCommit, isGitWorkTree, probeGitWorkTree, pushWorktreeBranch, GitWorktreeCommandError, type WorktreeCreation } from './git-worktree.js';
 import { recordCreatedWorktree } from './botmux-worktree-store.js';
 import { worktreeSlugFromContextAI } from './worktree-slug-ai.js';
 import { attachedWorktreePaths, scrubWorktreeNoticeText } from './worktree-notice-privacy.js';
@@ -52,22 +52,95 @@ import { t } from '../i18n/index.js';
 import type { Locale } from '../i18n/types.js';
 import { logger } from '../utils/logger.js';
 
+export type AutoWorktreeFailClosedCause = 'bot_config' | 'sandbox' | 'unknown';
+export type AutoWorktreeFailureStage = 'precheck' | 'fetch' | 'branch' | 'worktree_add' | 'checkout_hook' | 'push' | 'unknown';
+export type AutoWorktreeFailureReasonCode =
+  | 'not_git'
+  | 'fetch_failed'
+  | 'branch_conflict'
+  | 'worktree_exists'
+  | 'permission_denied'
+  | 'checkout_hook_failed'
+  | 'git_failed'
+  | 'execution_failed';
+
+export interface AutoWorktreeFailureDetails {
+  cause: AutoWorktreeFailClosedCause;
+  stage: AutoWorktreeFailureStage;
+  reasonCode: AutoWorktreeFailureReasonCode;
+  /** Bounded raw stderr (or the thrown message for non-git errors). */
+  stderrSummary: string;
+}
+
+const MAX_STDERR_SUMMARY_CHARS = 1_200;
+
+function summarizeWorktreeStderr(error: unknown): string {
+  const raw = error instanceof GitWorktreeCommandError && error.stderr
+    ? error.stderr
+    : error instanceof Error ? error.message : String(error);
+  const trimmed = raw.trim();
+  return trimmed.length > MAX_STDERR_SUMMARY_CHARS
+    ? `${trimmed.slice(0, MAX_STDERR_SUMMARY_CHARS)}…`
+    : trimmed;
+}
+
+/** Map a git argv + stderr to a stable failure stage/reason without relying on
+ * localized git output. Unknown shapes stay `unknown`/`execution_failed`. */
+export function classifyAutoWorktreeFailure(error: unknown): Omit<AutoWorktreeFailureDetails, 'cause'> {
+  const message = error instanceof Error ? error.message : String(error);
+  const args = error instanceof GitWorktreeCommandError ? error.args : [];
+  const argv = args.join(' ');
+  const text = `${message}\n${argv}`.toLowerCase();
+  let stage: AutoWorktreeFailureStage = 'unknown';
+  if (args[0] === 'fetch') stage = 'fetch';
+  else if (args[0] === 'push') stage = 'push';
+  // The new branch is created (`git branch`) just before its `worktree add`.
+  else if (args[0] === 'worktree' || args[0] === 'branch') stage = 'worktree_add';
+  else if (args[0] === 'rev-parse' || args[0] === 'status' || args[0] === 'ls-files') stage = 'precheck';
+
+  let reasonCode: AutoWorktreeFailureReasonCode = args.length ? 'git_failed' : 'execution_failed';
+  if (/permission denied|operation not permitted|\beacces\b|\beperm\b|read-only file system/.test(text)) {
+    reasonCode = 'permission_denied';
+  } else if (/post-checkout|checkout hook|hook (?:failed|exited)|hook/.test(text)) {
+    stage = 'checkout_hook';
+    reasonCode = 'checkout_hook_failed';
+  } else if (/already checked out|already used by worktree|branch .*already exists|conflict/.test(text)) {
+    if (stage === 'worktree_add') reasonCode = 'branch_conflict';
+  } else if (/worktree target already exists|target .*already exists|path .*already exists/.test(text)) {
+    stage = 'worktree_add';
+    reasonCode = 'worktree_exists';
+  } else if (stage === 'fetch') {
+    reasonCode = 'fetch_failed';
+  } else if (stage === 'precheck' && /not a git repository|not a work tree|no such file or directory|cannot change to/.test(text)) {
+    reasonCode = 'not_git';
+  }
+  return { stage, reasonCode, stderrSummary: summarizeWorktreeStderr(error) };
+}
+
 /**
- * Raised when the auto-worktree cannot be created AND the spawn would run under
- * the LOCAL `oncall` file sandbox. That sandbox (bwrap/Seatbelt DIRECT mode)
- * binds `workingDir` read-write to the REAL host directory — the auto-worktree
- * is the only thing keeping a session's writes out of the real project.
- * Degrading to the base dir would silently defeat that isolation (a sandbox
- * escape), so the spawn is refused instead. The caller
- * (`runAutoWorktreeCommit`, im/lark/card-handler.ts) closes the pending session
- * and surfaces `reason` to the chat.
+ * Raised when auto-worktree creation must not degrade to `baseDir`: either the
+ * local oncall sandbox requires isolation (the historical rule), or the bot
+ * explicitly opts into `defaultWorkingDirAutoWorktreeFailClosed`. The structured
+ * fields let the caller show WHERE it failed and what the operator can do.
  */
 export class AutoWorktreeFailClosedError extends Error {
   readonly worktreePaths: string[];
-  constructor(public readonly reason: string, worktreePaths: string | readonly string[] = []) {
+  readonly cause: AutoWorktreeFailClosedCause;
+  readonly stage: AutoWorktreeFailureStage;
+  readonly reasonCode: AutoWorktreeFailureReasonCode;
+  readonly stderrSummary: string;
+  constructor(
+    public readonly reason: string,
+    worktreePaths: string | readonly string[] = [],
+    details: Partial<AutoWorktreeFailureDetails> = {},
+  ) {
     super(reason);
     this.name = 'AutoWorktreeFailClosedError';
     this.worktreePaths = [...new Set((Array.isArray(worktreePaths) ? worktreePaths : [worktreePaths]).filter(Boolean))];
+    this.cause = details.cause ?? 'sandbox';
+    this.stage = details.stage ?? 'unknown';
+    this.reasonCode = details.reasonCode ?? 'execution_failed';
+    this.stderrSummary = details.stderrSummary ?? reason;
   }
   get worktreePath(): string | undefined {
     return this.worktreePaths[0];
@@ -88,19 +161,28 @@ export interface AutoWorktreeSandboxSnapshot {
 }
 
 /**
- * Whether a failed auto-worktree must fail CLOSED for this spawn, i.e. whether
- * the worker will run it under the LOCAL `oncall` sandbox. Mirrors worker.ts's
- * `sandboxMode` resolution through the shared resolveLocalSandboxMode.
- * Any resolution error (invalid sandbox value / BOTMUX_SANDBOX, bot gone)
- * answers `true`: the worker would refuse such a spawn anyway, and an unknown
- * decision must never permit the real-dir fallback.
+ * Why a failed auto-worktree must refuse the real-dir fallback:
+ *  - `bot_config`: the bot explicitly set
+ *    `defaultWorkingDirAutoWorktreeFailClosed: true` (for example because the
+ *    shared default checkout must never run topic work);
+ *  - `sandbox`: the worker will run under the LOCAL `oncall` sandbox, whose
+ *    read-write bind would make the fallback a isolation escape;
+ *  - `unknown`: bot/sandbox resolution failed. The worker would refuse such a
+ *    spawn anyway, so an unknown decision must never permit the fallback.
+ * `undefined` means ordinary backward-compatible degradation is allowed.
  */
-export function autoWorktreeMustFailClosed(
+export function autoWorktreeFailClosedCause(
   larkAppId: string,
   snapshot?: AutoWorktreeSandboxSnapshot,
-): boolean {
+): AutoWorktreeFailClosedCause | undefined {
+  let c;
   try {
-    const c = getBot(larkAppId).config;
+    c = getBot(larkAppId).config;
+  } catch {
+    return 'unknown';
+  }
+  if (c.defaultWorkingDirAutoWorktreeFailClosed === true) return 'bot_config';
+  try {
     const effectiveBackend = resolvePairedSpawnBackendType(
       snapshot?.cliId ?? c.cliId, snapshot?.backendType, c.backendType, config.daemon.backendType,
     );
@@ -129,10 +211,18 @@ export function autoWorktreeMustFailClosed(
       readIsolation: c.readIsolation === true,
       envValue: process.env.BOTMUX_SANDBOX,
     });
-    return mode === 'oncall';
+    return mode === 'oncall' ? 'sandbox' : undefined;
   } catch {
-    return true;
+    return 'unknown';
   }
+}
+
+/** Backward-compatible boolean view of {@link autoWorktreeFailClosedCause}. */
+export function autoWorktreeMustFailClosed(
+  larkAppId: string,
+  snapshot?: AutoWorktreeSandboxSnapshot,
+): boolean {
+  return autoWorktreeFailClosedCause(larkAppId, snapshot) !== undefined;
 }
 
 export interface AutoWorktreeResult {
@@ -143,6 +233,8 @@ export interface AutoWorktreeResult {
 
 export interface MaybeCreateWorktreeCtx {
   isBotDefaultDir: boolean;
+  /** A caller-supplied seed for independent jobs that share a title. */
+  slug?: string;
   title?: string;
   prompt?: string;
   locale: Locale;
@@ -151,6 +243,12 @@ export interface MaybeCreateWorktreeCtx {
   /** Explicit user command (for example `/tw`) requested a worktree even when
    *  the bot's default auto-worktree toggle is off. */
   force?: boolean;
+  /** Caller already renders "preparing worktree" on the unified turn card;
+   * suppress the redundant plain-text creating notice when true. */
+  suppressCreatingNotice?: boolean;
+  /** The same card will carry the failure, so the service must not also post a
+   * separate raw error message (explicit /tw included). */
+  suppressFailureNotice?: boolean;
   /** Deterministic worktree target for sharing one /tw topic across multiple bots. */
   worktreePath?: string;
   /** Deterministic branch for `worktreePath`. */
@@ -208,11 +306,17 @@ export async function maybeCreateDefaultWorktree(
   if (!ctx.force && (!ctx.isBotDefaultDir || !botAutoWorktreeEnabled(larkAppId))) {
     return { dir: baseDir };
   }
-  // Decided ONCE, before any await, from the session's frozen snapshot.
-  const failClosed = !ctx.force && autoWorktreeMustFailClosed(larkAppId, ctx.sandboxSnapshot);
+  // Decided ONCE, before any await, from the session's frozen snapshot and the
+  // bot's explicit fail-closed policy.
+  const failClosedCause = !ctx.force ? autoWorktreeFailClosedCause(larkAppId, ctx.sandboxSnapshot) : undefined;
+  const failClosed = failClosedCause !== undefined;
   // Freeze the presentation preference before any await. Explicit commands keep
   // their feedback; only normal automatic progress/success notices are optional.
-  const notifyProgress = ctx.force || getBot(larkAppId).config.defaultWorkingDirAutoWorktreeNotify !== false;
+  let notifyProgress = ctx.force;
+  if (!notifyProgress) {
+    try { notifyProgress = getBot(larkAppId).config.defaultWorkingDirAutoWorktreeNotify !== false; }
+    catch { /* the fail-closed decision below refuses an unresolvable bot */ }
+  }
   // #4961: redaction is an audience decision supplied by the caller (it knows the
   // chat type / operator). When on, error text is scrubbed through the shared
   // local-address policy plus an absolute-path backstop; template choices below
@@ -229,16 +333,26 @@ export async function maybeCreateDefaultWorktree(
   // Cheap, network-free precheck: a non-git default dir fails instantly. Post the
   // fallback directly WITHOUT a preceding "creating…" (which would be misleading),
   // and skip the doomed createRepoWorktree call entirely.
-  if (!(await isGitWorkTree(baseDir))) {
+  const isWorkTree = await isGitWorkTree(baseDir);
+  const gitProbeError = !isWorkTree && failClosed
+    ? (await probeGitWorkTree(baseDir)).error
+    : undefined;
+  if (!isWorkTree) {
     const error = t('worktree.err_not_git', undefined, ctx.locale);
     if (ctx.force) {
       logger.warn(`[auto-worktree:${larkAppId}] explicit worktree refused: ${baseDir} is not a git work tree`);
-      await notify(scrubError(error));
+      if (!ctx.suppressFailureNotice) await notify(scrubError(error));
       throw new Error(error);
     }
     if (failClosed) {
-      logger.warn(`[auto-worktree:${larkAppId}] default dir is not a git work tree (oncall sandbox → fail-closed, refusing base dir): ${baseDir}`);
-      throw new AutoWorktreeFailClosedError(error);
+      const probeFailure = gitProbeError ? classifyAutoWorktreeFailure(gitProbeError) : undefined;
+      logger.warn(`[auto-worktree:${larkAppId}] default dir is not a usable git work tree (${failClosedCause} → fail-closed, stage=precheck, reason=${probeFailure?.reasonCode ?? 'not_git'}): ${baseDir}`);
+      throw new AutoWorktreeFailClosedError(error, [], {
+        cause: failClosedCause,
+        stage: 'precheck',
+        reasonCode: probeFailure?.reasonCode === 'permission_denied' ? 'permission_denied' : 'not_git',
+        stderrSummary: probeFailure?.stderrSummary ?? error,
+      });
     }
     logger.warn(`[auto-worktree:${larkAppId}] default dir is not a git work tree, using it as-is: ${baseDir}`);
     await notify(redactPaths
@@ -247,14 +361,15 @@ export async function maybeCreateDefaultWorktree(
     return { dir: baseDir };
   }
 
-  if (notifyProgress) await notify(t('worktree.auto_creating', undefined, ctx.locale));
+  if (notifyProgress && !ctx.suppressCreatingNotice) await notify(t('worktree.auto_creating', undefined, ctx.locale));
   try {
-    const slug = ctx.branch ? undefined : await worktreeSlugFromContextAI(ctx.title, ctx.prompt);
+    const slug = ctx.branch ? undefined : ctx.slug ?? await worktreeSlugFromContextAI(ctx.title, ctx.prompt);
     const createOpts = {
       slug,
       branch: ctx.branch,
       worktreePath: ctx.worktreePath,
       reuseExisting: ctx.reuseExisting,
+      strictFetch: failClosedCause === 'bot_config',
     };
     const committed = ctx.commitCreated
       ? await createRepoWorktreeAndCommit(baseDir, createOpts, async creation => {
@@ -265,7 +380,8 @@ export async function maybeCreateDefaultWorktree(
     logger.info(`[auto-worktree:${larkAppId}] ${baseDir} → ${creation.path} (branch ${creation.branch} from ${creation.baseRef})`);
     await recordCreatedWorktree(larkAppId, creation);
     // riff：远程沙箱从 origin 克隆，本地新分支必须先推送才能被任务钉住。
-    // 推送失败不阻塞（会话仍可用，riff 侧回退默认分支并在卡片注入告警）。
+    // fail-open 时推送失败仅告警（riff 侧回退默认分支并在卡片注入告警）；
+    // fail-closed 时上浮给外层，以 stage=push 拒绝启动。
     const botCfg = getBot(larkAppId).config;
     if (resolvePairedSpawnBackendType(
       botCfg.cliId,
@@ -277,6 +393,10 @@ export async function maybeCreateDefaultWorktree(
         await pushWorktreeBranch(creation.path, creation.branch);
       } catch (pe) {
         const perr = pe instanceof Error ? pe.message : String(pe);
+        if (failClosed) {
+          if (pe instanceof GitWorktreeCommandError) throw pe;
+          throw new GitWorktreeCommandError(perr, ['push'], perr);
+        }
         logger.warn(`[auto-worktree:${larkAppId}] riff branch push failed (${creation.branch}): ${perr}`);
         await notify(t('card.repo.riff_worktree_push_failed', {
           branch: creation.branch, error: scrubError(perr, creation.path, ...attachedWorktreePaths(pe)),
@@ -296,12 +416,16 @@ export async function maybeCreateDefaultWorktree(
     const errPaths = attachedWorktreePaths(e);
     if (ctx.force) {
       logger.warn(`[auto-worktree:${larkAppId}] explicit worktree creation failed for ${baseDir}: ${error}`);
-      await notify(scrubError(error, ...errPaths));
+      if (!ctx.suppressFailureNotice) await notify(scrubError(error, ...errPaths));
       throw e;
     }
     if (failClosed) {
-      logger.warn(`[auto-worktree:${larkAppId}] failed for ${baseDir} (oncall sandbox → fail-closed, refusing base dir): ${error}`);
-      throw new AutoWorktreeFailClosedError(error, errPaths);
+      const failure = classifyAutoWorktreeFailure(e);
+      logger.warn(`[auto-worktree:${larkAppId}] failed for ${baseDir} (${failClosedCause} → fail-closed, stage=${failure.stage}, reason=${failure.reasonCode}): ${error}`);
+      throw new AutoWorktreeFailClosedError(error, errPaths, {
+        cause: failClosedCause,
+        ...failure,
+      });
     }
     logger.warn(`[auto-worktree:${larkAppId}] failed for ${baseDir}, falling back to base dir: ${error}`);
     await notify(redactPaths

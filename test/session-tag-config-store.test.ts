@@ -1,11 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const getBotMock = vi.hoisted(() => vi.fn());
-const rmwBotEntryMock = vi.hoisted(() => vi.fn());
-vi.mock('../src/bot-registry.js', () => ({ getBot: getBotMock }));
-vi.mock('../src/services/config-store.js', () => ({ rmwBotEntry: rmwBotEntryMock }));
+vi.mock('../src/bot-registry.js', () => ({ getBot: vi.fn() }));
+vi.mock('../src/services/config-store.js', () => ({ rmwBotEntry: vi.fn() }));
 
+import { getBot } from '../src/bot-registry.js';
+import { rmwBotEntry } from '../src/services/config-store.js';
 import { updateSessionTagConfig } from '../src/services/session-tag-config-store.js';
+
+const getBotMock = vi.mocked(getBot);
+const rmwBotEntryMock = vi.mocked(rmwBotEntry);
 
 describe('updateSessionTagConfig', () => {
   const bot = { config: {} as { sessionTag?: unknown } };

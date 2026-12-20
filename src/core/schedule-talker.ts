@@ -125,12 +125,14 @@ export function countLiveTalkerTasks(
 }
 
 export interface TalkerScheduleRunDependencies {
+  appId: string;
+  knownPerson: (openId: string) => { appId: string; unionId: string } | undefined;
   /** Read live on every admission check, including again after network waits. */
   policy: () => TalkerSchedulePolicy;
   /** evaluateTalk for this bot: may `openId` (union `unionId`) talk in `chatId`? */
   canTalk: (chatId: string, openId: string, unionId: string, chatType: 'group' | 'p2p') => boolean;
   resolveTargetOpenId: (unionId: string) => Promise<string | undefined>;
-  listChatMemberOpenIds: (chatId: string) => Promise<readonly string[]>;
+  isChatMember: (chatId: string, openId: string) => Promise<boolean>;
 }
 
 export interface AuthorizedTalkerScheduleRun {
@@ -144,10 +146,50 @@ export function talkerScheduleChatType(task: Pick<ScheduledTask, 'chatType'>): '
 }
 
 /**
+ * Pure structural authorization invariants a talker direct record must keep.
+ * These are exactly the identity/delegation checks {@link authorizeTalkerScheduleRun}
+ * performs before its network admission. The management route re-runs this on a
+ * freshly re-read authority snapshot after an admission await so a concurrent
+ * rewrite cannot be adopted with a swapped creator union, a claim marker, or
+ * delegated authority. Deliberately excludes live policy/talk/membership and
+ * the mutable `enabled`/`state` fields (a pause must remain observable, not
+ * reject the snapshot).
+ */
+export function talkerAuthorityIdentityIntact(
+  task: Pick<ScheduledTask, 'ownerOpenId' | 'ownerUnionId' | 'runAsClaim'>,
+  authority: ScheduleAuthorityRecord,
+): boolean {
+  if (authority.kind !== 'direct' || !isTalkerScheduledTask(authority.task)) return false;
+  const openId = authority.controlOpenId;
+  const unionId = authority.controlUnionId;
+  if (!openId || !unionId) return false;
+  if (authority.task.ownerOpenId !== openId || authority.task.ownerUnionId !== unionId) return false;
+  if (task.ownerOpenId !== openId || task.ownerUnionId !== unionId) return false;
+  if (authority.task.runAsClaim !== undefined || task.runAsClaim !== undefined) return false;
+  if (authority.runScopes.length > 0 || authority.selfManage) return false;
+  return true;
+}
+
+/** The host turn that bound a human to this app and this one group.
+ * Recompute on fresh authority snapshots after asynchronous admission. */
+export function originalTalkerGroupTurn(
+  authority: ScheduleAuthorityRecord, appId: string | undefined, chatId: string,
+): string | undefined {
+  const stored = authority.task;
+  if (!appId || !chatId || authority.kind !== 'direct' || !isTalkerScheduledTask(stored)
+    || authority.runtimeRootRepairProvenance !== 'authority'
+    || (stored.chatType !== 'group' && stored.chatType !== 'topic_group')
+    || stored.creatorLarkAppId !== appId || stored.larkAppId !== appId
+    || stored.creatorChatId !== chatId || stored.chatId !== chatId
+    || stored.chatIds || stored.resultDelivery) return undefined;
+  return authority.targetTurnId;
+}
+
+/**
  * Re-admit a talker task at a daemon-controlled boundary: before it enters a
  * worker queue, and again when its scheduled turn's identity is published.
- * Throws (fail-closed) when the bot-level switch is off, the recorded creator
- * no longer resolves to the same open_id, can no longer talk in the target
+ * Throws (fail-closed) when the bot-level switch is off, the creator binding
+ * cannot be verified, the creator can no longer talk in the target
  * chat, or has left the group. No claim card is ever offered for these tasks:
  * the only identity they may run as is their creator's.
  */
@@ -178,15 +220,28 @@ export async function authorizeTalkerScheduleRun(
   if (authority.runScopes.length > 0 || authority.selfManage) {
     throw new Error('talker schedule carries unexpected delegated authority');
   }
-  if (await deps.resolveTargetOpenId(unionId) !== openId) {
+  // A direct human turn already bound both IDs in the host authority. In
+  // that app and group, the live member list speaks the very same open_id.
+  // Never infer a pair from two independent member lists (or display names).
+  const originalGroup = target.chatType === 'group' && task.id === authority.task.id
+    && task.larkAppId === deps.appId && task.chatId === target.chatId
+    && originalTalkerGroupTurn(authority, deps.appId, target.chatId);
+  if (!originalGroup && await deps.resolveTargetOpenId(unionId) !== openId) {
     throw new Error('talker schedule creator identity is no longer resolvable');
   }
   if (!deps.canTalk(target.chatId, openId, unionId, target.chatType)) {
     throw new Error('talker schedule creator can no longer talk in the target chat');
   }
-  if (target.chatType === 'group'
-    && !(await deps.listChatMemberOpenIds(target.chatId)).includes(openId)) {
+  if (target.chatType === 'group' && !await deps.isChatMember(target.chatId, openId)) {
     throw new Error('talker schedule creator is no longer a target chat member');
+  }
+  if (originalGroup) {
+    // Read after the last await: a first binding can land during paging.
+    // The directory may veto a conflict, never grant membership.
+    const known = deps.knownPerson(openId);
+    if (known && (known.appId !== deps.appId || known.unionId !== unionId)) {
+      throw new Error('talker schedule creator identity is inconsistent with the recorded person');
+    }
   }
   // The policy is a live getter, not a snapshot captured before contact /
   // membership APIs. Re-admit after those waits so a switch or grant revoked

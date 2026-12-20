@@ -1,11 +1,14 @@
 import { createServer } from 'node:http';
+import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
 import { systemBwrapPath } from '../src/core/system-bwrap.js';
 import { analyzerFor, supportsCurrentBotCli } from '../src/services/oncall-improvement/analyzer.js';
+import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const config = { kind: 'bot-cli', scope: 'current-bot' } as const;
 const help = ['--print', '--tools', '--strict-mcp-config', '--mcp-config', '--setting-sources', '--settings', '--model',
@@ -295,3 +298,80 @@ it.skipIf(process.platform !== 'darwin' || !process.env.BOTMUX_ONCALL_NATIVE_CLA
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   }, 15_000);
+
+function p5443ProcessTree(rootPid: number): number[] {
+  const out = execFileSync('ps', ['-eo', 'pid=,ppid='], { encoding: 'utf8' });
+  const children = new Map<number, number[]>();
+  for (const line of out.split('\n')) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 2) continue;
+    const pid = Number(parts[0]);
+    const ppid = Number(parts[1]);
+    if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
+    const list = children.get(ppid) ?? [];
+    list.push(pid);
+    children.set(ppid, list);
+  }
+  const result: number[] = [];
+  const stack = [rootPid];
+  while (stack.length) {
+    const current = stack.pop()!;
+    result.push(current);
+    for (const child of children.get(current) ?? []) stack.push(child);
+  }
+  return result;
+}
+
+function p5443Alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
+}
+
+it.skipIf(process.platform !== 'linux' || !systemBwrapPath())(
+  'direct bwrap launch tears down its whole tree when the spawning parent is SIGKILLed',
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'p5443-parent-death-')));
+    const victim = join(root, 'victim.sh');
+    const pidFile = join(root, 'parent.json');
+    let snapshot: number[] = [];
+    let parent: ReturnType<typeof spawn> | undefined;
+    try {
+      writeFileSync(victim, '#!/bin/sh\nexec sleep 300\n', { mode: 0o755 });
+      const bwrapPath = systemBwrapPath()!;
+      const isolationModule = fileURLToPath(new URL('../src/core/linux-isolation.ts', import.meta.url));
+      const snippet = `
+        import { spawn } from 'node:child_process';
+        import { writeFileSync } from 'node:fs';
+        import { linuxIsolationSeccompLaunch } from ${JSON.stringify(isolationModule)};
+        const root = ${JSON.stringify(root)};
+        const bwrapPath = ${JSON.stringify(bwrapPath)};
+        const inner = ['--die-with-parent','--new-session','--unshare-pid','--proc','/proc','--dev','/dev',
+          '--ro-bind','/usr','/usr','--ro-bind','/bin','/bin','--ro-bind','/lib','/lib','--ro-bind','/lib64','/lib64',
+          '--bind', root, root, '--chdir', root, '--', root + '/victim.sh'];
+        const launch = linuxIsolationSeccompLaunch(bwrapPath, inner, { blockUserns: true });
+        const child = spawn(launch.bin, launch.args, { stdio: ['ignore','pipe','pipe','pipe'] });
+        child.stdio[3]?.end(launch.seccompFilter);
+        child.stderr?.on('data', () => {});
+        writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ parent: process.pid, bwrap: child.pid }));
+        setTimeout(() => {}, 300_000);
+      `;
+      parent = spawnTsEvalWithRepoImports(snippet, { stdio: ['ignore', 'pipe', 'pipe'] });
+      parent.stderr?.on('data', () => {});
+      await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000 });
+      const { parent: parentPid, bwrap: bwrapPid } = JSON.parse(readFileSync(pidFile, 'utf8')) as { parent: number; bwrap: number };
+      await vi.waitFor(() => {
+        snapshot = p5443ProcessTree(bwrapPid);
+        expect(snapshot.length).toBeGreaterThanOrEqual(3);
+      }, { timeout: 10_000 });
+      snapshot = p5443ProcessTree(bwrapPid);
+      process.kill(parentPid, 'SIGKILL');
+      await vi.waitFor(() => {
+        expect(snapshot.every(pid => !p5443Alive(pid))).toBe(true);
+      }, { timeout: 8_000 });
+    } finally {
+      // Scoped cleanup: only PIDs discovered under this test's own bwrap tree.
+      for (const pid of snapshot) { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } }
+      if (parent?.pid) { try { process.kill(parent.pid, 'SIGKILL'); } catch { /* gone */ } }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);

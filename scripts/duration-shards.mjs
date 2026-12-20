@@ -27,6 +27,26 @@ export const VITEST_ONLY_ALLOWLIST_PATH = join(dirname(fileURLToPath(import.meta
 export const VITEST_ONLY_ALLOWLIST_ENV = 'BOTMUX_VITEST_ALLOWLIST_ONLY';
 
 /**
+ * Groups of Vitest-only files that each spawn many real receiver/PTY/child
+ * processes and are sensitive to concurrent startup contention under the
+ * self-hosted pool (#5402 family: `receiver fixture start bound` timeouts).
+ * Duration weights alone let the greedy planner cluster a whole correlated
+ * group into one shard (the refreshed 2026-12-17 table put all five
+ * `execution-capacity-v3-startup-races*` files in shard 1). `planShards`
+ * spreads each group across shards so one worker pool never bursts the whole
+ * group at once. Extend this list when a new real-process race family appears.
+ */
+export const VITEST_RESOURCE_SPREAD_GROUPS = Object.freeze([
+  Object.freeze([
+    'test/execution-capacity-v3-startup-races.test.ts',
+    'test/execution-capacity-v3-startup-races-pool.test.ts',
+    'test/execution-capacity-v3-startup-races-restore.test.ts',
+    'test/execution-capacity-v3-startup-races-loop.test.ts',
+    'test/execution-capacity-v3-startup-races-progress.test.ts',
+  ]),
+]);
+
+/**
  * Explicit opt-in switch for Vitest CI allowlist-only sharding.
  * Local `bun run test` / `npx vitest run <file>` leaves this unset and keeps
  * full unit-project discovery untouched.
@@ -153,28 +173,80 @@ function median(values) {
 }
 
 /**
+ * Return the exact per-file weight used by the shard planner, including the
+ * shared median fallback for new files and the configured per-file overhead.
+ * The Bun batcher uses this same function so batching cannot drift to a second
+ * interpretation of missing/stale timings.
+ *
+ * @param {readonly string[]} files files being planned
+ * @param {{ perFileOverhead?: number; files?: Record<string, number> }} table timing table
+ * @returns {(file: string) => number} positive duration weight in seconds
+ */
+export function createDurationWeigher(files, table) {
+  const { perFileOverhead, files: recorded } = normalizeTimings(table);
+  const unique = [...new Set(files)];
+  const fallback = median(unique.map(file => recorded[file]).filter(isPositive));
+  return file => (recorded[file] ?? fallback) + perFileOverhead;
+}
+
+/**
  * Split `files` into `count` shards balanced by duration.
  *
  * @param {readonly string[]} files repo-relative posix paths vitest collected
  * @param {{ perFileOverhead?: number; files?: Record<string, number> }} table see loadShardTimings
  * @param {number} count number of shards (>= 1)
+ * @param {{ serialAfterFiles?: ReadonlySet<string>; parallelism?: number }} [options]
+ *   Optional serial-tail model: a serial-after file weighs its measured seconds
+ *   times parallelism ONLY during planning. Since the other files in that shard
+ *   run in parallel before the serial tail, `load / parallelism` then estimates
+ *   the shard's actual critical path. The timing table and execution stay real.
  * @returns {{ files: string[]; load: number }[]} one entry per shard, in shard order
  */
-export function planShards(files, table, count) {
+export function planShards(files, table, count, options = {}) {
   if (!Number.isInteger(count) || count < 1) throw new Error(`invalid shard count: ${count}`);
-  const { perFileOverhead, files: recorded } = normalizeTimings(table);
+  const serialAfterFiles = options.serialAfterFiles ?? new Set();
+  const parallelism = options.parallelism ?? 1;
+  if (!Number.isSafeInteger(parallelism) || parallelism < 1) throw new Error(`invalid shard parallelism: ${parallelism}`);
+  // Correlated resource-heavy groups (real receiver/PTY process probes) must not
+  // all land in one shard: a single vitest worker pool then bursts their child
+  // processes together and blows the startup windows under self-hosted load.
+  // Members of a group are assigned to the shard with the fewest group members
+  // (ties broken by total load); files outside a group keep plain least-load
+  // greedy balancing.
+  const spreadGroups = options.spreadGroups ?? [];
+  const fileToGroup = new Map();
+  for (const group of spreadGroups) {
+    for (const file of group) {
+      if (fileToGroup.has(file)) throw new Error(`file ${file} belongs to more than one spread group`);
+      fileToGroup.set(file, group);
+    }
+  }
   const unique = [...new Set(files)];
-  const fallback = median(unique.map(file => recorded[file]).filter(isPositive));
+  const measuredWeight = createDurationWeigher(unique, table);
+  const weightOf = file => measuredWeight(file) * (serialAfterFiles.has(file) ? parallelism : 1);
   const weighed = unique
-    .map(file => ({ file, weight: (recorded[file] ?? fallback) + perFileOverhead }))
+    .map(file => ({ file, weight: weightOf(file) }))
     // Heaviest first; equal weights in path order, so the plan never depends
     // on the order vitest happened to list the files in.
     .sort((a, b) => b.weight - a.weight || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
   const shards = Array.from({ length: count }, () => ({ files: [], load: 0 }));
+  const groupCount = Array.from({ length: count }, () => new Map());
   for (const { file, weight } of weighed) {
+    const group = fileToGroup.get(file);
     let target = 0;
-    for (let i = 1; i < count; i += 1) {
-      if (shards[i].load < shards[target].load) target = i;
+    if (group) {
+      // Spread correlated members as evenly as possible: fewest group members
+      // first, then least total load to keep duration balance.
+      for (let i = 1; i < count; i += 1) {
+        const ci = groupCount[i].get(group) ?? 0;
+        const cb = groupCount[target].get(group) ?? 0;
+        if (ci < cb || (ci === cb && shards[i].load < shards[target].load)) target = i;
+      }
+      groupCount[target].set(group, (groupCount[target].get(group) ?? 0) + 1);
+    } else {
+      for (let i = 1; i < count; i += 1) {
+        if (shards[i].load < shards[target].load) target = i;
+      }
     }
     shards[target].files.push(file);
     shards[target].load += weight;
@@ -197,7 +269,7 @@ export function planShards(files, table, count) {
  * @param {readonly Spec[]} specs
  * @param {{ root: string; shard: { index: number; count: number } }} config
  * @param {{ perFileOverhead?: number; files?: Record<string, number> }} [table]
- * @param {{ allowlistOnly?: boolean; allowlist?: readonly string[]; allowlistPath?: string; requireComplete?: boolean }} [options]
+ * @param {{ allowlistOnly?: boolean; allowlist?: readonly string[]; allowlistPath?: string; requireComplete?: boolean; spreadGroups?: readonly (readonly string[])[] }} [options]
  * @returns {Spec[]}
  */
 export function selectShard(specs, { root, shard }, table = loadShardTimings(), options = {}) {
@@ -218,7 +290,7 @@ export function selectShard(specs, { root, shard }, table = loadShardTimings(), 
     if (group) group.push(spec);
     else byFile.set(file, [spec]);
   }
-  return planShards([...byFile.keys()], table, count)[index - 1].files.flatMap(file => byFile.get(file));
+  return planShards([...byFile.keys()], table, count, { spreadGroups: options.spreadGroups })[index - 1].files.flatMap(file => byFile.get(file));
 }
 
 /**

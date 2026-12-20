@@ -1,3 +1,4 @@
+import { codexAppExecutionLine } from './stream-card-activity.js';
 import { attachOncallGroupButton, prepareNativeOncallCard, recordOncallGroupDelivery } from '../im/lark/oncall-group.js';
 import { oncallSourceEnabled, OncallGroupStore } from '../services/oncall-group-store.js';
 import { join } from 'node:path';
@@ -10,12 +11,15 @@ import { sandboxEnabled } from '../adapters/backend/sandbox.js';
 import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { getBot } from '../bot-registry.js';
 import { cotMessageCarriesTurn, handleCotThinkingUpdate, finalizeCotMessage, hasCotMessageForTurn, prepareCotMessageBeforeReply } from '../im/lark/cot-message.js';
-import { normalizeUsageDisplay } from '../bot-registry.js';
+import { normalizeCostDisplay, normalizeUsageDisplay } from '../bot-registry.js';
 import { getSessionUsageSnapshot } from './cost-calculator.js';
 import { sessionTraexHome } from '../services/transcript-resolver.js';
 import { withCardRuntimeIdentity } from './card-runtime-identity.js';
 import { controllerForSession } from './session-controller.js';
-import { resolvePricingConfig } from '../services/model-pricing.js';
+import { estimateRemoteTokensCostUsd, resolveCardCost, resolveCardPricingConfig, resolvePricingConfig } from '../services/model-pricing.js';
+import { mergeStatuslineAndCostIntoCardUsage } from '../services/card-statusline-merge.js';
+import { normalizeRemoteRunnerBackendState, normalizeRemoteRunnerUsageReport } from '../adapters/backend/remote-runner-protocol.js';
+import type { CliId } from '../adapters/cli/types.js';
 import { withModelDisplayName } from '../services/model-display-name.js';
 import { localeForBot, t as tr } from '../i18n/index.js';
 import { LocalAddressOutboundError, prepareLocalAddressContent, sanitizeLocalAddressText } from '../im/lark/local-address-policy.js';
@@ -34,10 +38,11 @@ import { isRemoteBackendSession } from './persistent-backend.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
 import { isSupersededByNewerInputFailure } from '../services/turn-failure-notice.js';
 import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools, replyCardPresentation } from '../im/lark/turn-reply-card.js';
-import { readRenderableSessionTaskProgress } from './task-progress-display.js';
+import { supportsTaskSummary } from '../services/task-progress-activity.js';
+import { codexPlanStart, isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
 import {
   normalizeReplyCardMode, replyCardIsTerminal, supportsUnifiedReplyCardCli, TurnReplyCardStore,
-  type TurnReplyCardMode, type TurnReplyCardEvent, type TurnReplyCardKey,
+  type ReplyCardStage, type TurnReplyCardMode, type TurnReplyCardEvent, type TurnReplyCardKey, type TurnReplyCardRecord,
 } from '../services/turn-reply-card.js';
 import type { OutputSink } from '../services/output-delivery-journal.js';
 import {
@@ -45,6 +50,10 @@ import {
   type SettledReplyCardProcessAction,
 } from '../services/settled-reply-card-process.js';
 import { isSubstituteTurn, resolveReplyCardTargetMessageId } from './reply-target.js';
+import { hasProgressBridgeReplyMarker } from '../services/bridge-reply-marker.js';
+import { finalBridgeSendMarkerCoversOwnThread } from '../services/bridge-fallback-gate.js';
+import { TurnSendLedger, type TurnSendLedgerRecord } from '../services/turn-send-ledger.js';
+import { turnInactivityStageLabel } from '../i18n/turn-inactivity.js';
 import { isSilentScheduledTurn } from './silent-schedule-turns.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { isHumanReplyCardTriggerTurn } from './turn-origin.js';
@@ -285,18 +294,81 @@ export async function updateTurnReplyCard(
     nativeSessionId: session.cliSessionId, cliId: session.cliLaunchSnapshot?.cliId ?? session.cliId ?? cfg.cliId,
     workerGeneration: session.workerGeneration,
   }) : undefined;
-  let usage;
-  if (normalizeUsageDisplay(cfg) === 'streaming') {
+  const showLiveUsage = normalizeUsageDisplay(cfg) === 'streaming';
+  const costDisplay = normalizeCostDisplay(cfg);
+  let usage: import('../im/lark/md-card.js').CardUsageSnapshot | undefined;
+  if (showLiveUsage || costDisplay !== 'off') {
     try {
-      usage = getSessionUsageSnapshot({
-        cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId, sessionId: ds.session.sessionId,
-        cliSessionId: ds.session.cliSessionId, cwd: ds.workingDir ?? ds.session.workingDir,
-        larkAppId: ds.larkAppId, fresh: event.kind === 'final' || event.kind === 'terminal',
-        ...((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId) === 'traex'
-          ? { traeHome: sessionTraexHome(ds.session.sessionId, ds.larkAppId, ds.workingDir ?? ds.session.workingDir) }
-          : {}),
-        pricing: resolvePricingConfig(cfg.pricing),
-      });
+      const backendType = ds.initConfig?.backendType ?? ds.session.backendType;
+      if (backendType === 'remote-runner') {
+        const remoteUsage = normalizeRemoteRunnerUsageReport(ds.session.remoteRunnerUsage);
+        const remoteState = normalizeRemoteRunnerBackendState(ds.session.remoteBackendState);
+        if (remoteUsage && remoteState && remoteUsage.generation === remoteState.generation) {
+          const estimatedUsd = costDisplay !== 'off'
+            ? estimateRemoteTokensCostUsd(
+                remoteUsage.snapshot.tokens,
+                remoteUsage.snapshot.model ?? ds.activeModel ?? ds.session.model,
+                resolveCardPricingConfig(cfg.pricing),
+                { modelAttributionIncomplete: remoteUsage.snapshot.modelAttributionIncomplete },
+              )
+            : null;
+          const cost = resolveCardCost({
+            costDisplay,
+            pricing: cfg.pricing,
+            snapshot: estimatedUsd !== null ? { costUsd: estimatedUsd } : undefined,
+          });
+          usage = showLiveUsage
+            ? { ...remoteUsage.snapshot, ...(cost ? { cost } : {}) }
+            : { context: null, tokens: null, ...(cost ? { cost } : {}) };
+        }
+      } else {
+        const resolvedCliId = (ds.session.cliLaunchSnapshot?.cliId
+          ?? ds.session.cliId
+          ?? ds.session.adoptedFrom?.cliId
+          ?? ds.adoptedFrom?.cliId
+          ?? cfg.cliId) as CliId;
+        const cliSessionId = ds.session.cliSessionId
+          ?? ds.session.adoptedFrom?.sessionId
+          ?? ds.adoptedFrom?.sessionId;
+        const cwd = ds.workingDir
+          ?? ds.session.workingDir
+          ?? ds.session.adoptedFrom?.cwd
+          ?? ds.adoptedFrom?.cwd;
+        const rawSnapshot = getSessionUsageSnapshot({
+          cliId: resolvedCliId, sessionId: ds.session.sessionId,
+          cliSessionId, cwd,
+          larkAppId: ds.larkAppId, fresh: event.kind === 'final' || event.kind === 'terminal',
+          ...(resolvedCliId === 'traex'
+            ? { traeHome: sessionTraexHome(ds.session.sessionId, ds.larkAppId, cwd) }
+            : {}),
+          pricing: costDisplay !== 'off'
+            ? resolveCardPricingConfig(cfg.pricing)
+            : resolvePricingConfig(cfg.pricing),
+        });
+        const expectedModel = (!ds.statuslineActiveModelStale && !ds.activeModelFromSeed
+          ? ds.activeModel?.trim()
+          : undefined) || rawSnapshot.tokens?.model?.trim() || ds.session.model;
+        const merged = mergeStatuslineAndCostIntoCardUsage({
+          snapshot: rawSnapshot,
+          cliId: resolvedCliId,
+          dataDir: config.session.dataDir,
+          sessionId: ds.session.sessionId,
+          cliSessionId,
+          cwd,
+          larkAppId: ds.larkAppId,
+          expectedModel,
+          notBefore: ds.statuslineNotBeforeMs,
+          launchGen: ds.statuslineLaunchGen,
+          includeQuota: false,
+          includeRateLimits: false,
+          costDisplay,
+          pricing: cfg.pricing,
+          preferTranscriptCost: event.kind === 'final' || event.kind === 'terminal',
+        });
+        usage = showLiveUsage
+          ? merged
+          : { context: null, tokens: null, ...(merged.cost ? { cost: merged.cost } : {}) };
+      }
     } catch { /* missing native usage is omitted */ }
   }
   const transport = {
@@ -331,6 +403,9 @@ export async function updateTurnReplyCard(
       const cfg = getBot(ds.larkAppId).config;
       const presentation = replyCardPresentation(cfg, ds.chatId);
       const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId;
+      const planSinceMs = codexPlanStart(ds, cli, key);
+      const execution = typeof planSinceMs === 'number' && !ds.session.headless && !ds.adoptedFrom && !ds.session.adoptedFrom
+        ? ds.replyExecutionStarts?.get(JSON.stringify([turnId, key.dispatchAttempt ?? null])) : undefined;
       const taskProgress = readRenderableSessionTaskProgress({
         larkAppId: ds.larkAppId,
         sessionId: ds.session.sessionId,
@@ -338,13 +413,20 @@ export async function updateTurnReplyCard(
         cliSessionId: ds.session.cliSessionId,
         cwd: ds.workingDir ?? ds.session.workingDir,
         fresh: event.kind === 'final' || event.kind === 'terminal',
-        codexTurnReceivedAtMs: ds.turnReceivedAtMs?.get(turnId),
+        turnReceivedAtMs: ds.turnReceivedAtMs?.get(turnId),
+        planSinceMs,
       });
+      const locale = localeForBot(ds.larkAppId);
       const raw = buildTurnReplyCard(record, {
-        ...presentation, locale: localeForBot(ds.larkAppId), workingDir: ds.workingDir,
+        ...presentation, locale, workingDir: ds.workingDir,
+        executionLine: cli === 'codex-app' && record.phase === 'working' && !record.finalCard
+          ? codexAppExecutionLine(ds, locale, record) : undefined,
         showProcess: options.forceVisible || ds.cotForced || presentation.showProcess,
         showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
         canStop: presentation.canStop && ds.initConfig?.codexRpcInput !== true,
+        toolActivity: execution?.completed ? undefined : execution?.toolActivity,
+        codexSummary: supportsTaskSummary(cli) && isBotTaskProgressEnabled(ds.larkAppId)
+          && !ds.session.hiddenThinkingTurns?.includes(turnId),
         ...(taskProgress ? { taskProgress } : {}),
       });
       // A failed final can be published before its ordered terminal has recorded
@@ -413,6 +495,68 @@ export async function updateTurnReplyCard(
       await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 800 : 2000));
       beforeEffect();
     }
+  }
+}
+
+/** Publish a preparation sub-stage (worktree / CLI startup) to the exact
+ * turn's unified card. Cosmetic and best-effort: a missing/legacy card or a
+ * Lark error must never block the actual spawn. Returns whether a card update
+ * was visibly delivered, so callers can suppress a redundant text notice. */
+export async function updateTurnReplyPreparationStage(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  stage: ReplyCardStage,
+  anchor: string,
+): Promise<boolean> {
+  if (!turnId) return false;
+  try {
+    const replyAnchor = anchor.startsWith('om_') ? anchor : sessionAnchorId(ds);
+    const send: ReplyCardSender = async (content, msgType, uuid, beforeWrite) => {
+      if (replyAnchor.startsWith('om_')) {
+        return replyMessage(ds.larkAppId, replyAnchor, content, msgType, true, uuid, undefined, { beforeWrite });
+      }
+      return sendMessage(ds.larkAppId, ds.chatId || anchor, content, msgType, uuid, undefined, { beforeWrite });
+    };
+    const delivered = await updateTurnReplyCard(ds, turnId, { kind: 'stage', stage }, send, {
+      dispatchAttempt: replyCardDispatchAttempt(ds, turnId),
+    });
+    return delivered?.delivered === true;
+  } catch (error) {
+    logger.debug(`[reply-card] preparation stage ${stage} skipped: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+}
+
+/** Terminalize a preparation-stage card when session startup is refused before
+ *  any worker exists (for example an auto-worktree fail-closed policy). Without
+ *  this the card stays visually "preparing" forever because no worker terminal
+ *  will ever arrive. Best-effort; returns whether the card was updated. */
+export async function settleTurnReplyPreparationStage(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  anchor: string,
+  notice: string,
+  options: { phase?: 'failed' | 'ambiguous'; owns?: () => boolean } = {},
+): Promise<boolean> {
+  if (!turnId || !notice.trim()) return false;
+  try {
+    const replyAnchor = anchor.startsWith('om_') ? anchor : sessionAnchorId(ds);
+    const send: ReplyCardSender = async (content, msgType, uuid, beforeWrite) => {
+      if (replyAnchor.startsWith('om_')) {
+        return replyMessage(ds.larkAppId, replyAnchor, content, msgType, true, uuid, undefined, { beforeWrite });
+      }
+      return sendMessage(ds.larkAppId, ds.chatId || anchor, content, msgType, uuid, undefined, { beforeWrite });
+    };
+    const delivered = await updateTurnReplyCard(ds, turnId, {
+      kind: 'terminal', phase: options.phase ?? 'failed', notice,
+    }, send, {
+      dispatchAttempt: replyCardDispatchAttempt(ds, turnId),
+      owns: options.owns,
+    });
+    return delivered?.delivered === true;
+  } catch (error) {
+    logger.debug(`[reply-card] preparation stage terminal skipped: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
   }
 }
 
@@ -517,7 +661,13 @@ export async function flushTurnReplyTools(ds: DaemonSession, turnId: string, dis
       && ds.cotHeldForBackground.dispatchAttempt === dispatchAttempt);
   const work = updateTurnReplyCard(ds, turnId, {
     kind: 'tools', tools: visible ? publicReplyCardTools(next.msg.entries, cfg.thinkingCardToolResult !== false) : [],
-    activity: visible ? publicReplyCardActivity(next.msg.entries) : [],
+    activity: visible
+      ? publicReplyCardActivity(
+          next.msg.entries,
+          cfg.cotShowThinking !== false,
+          !ds.session.adoptedFrom && !ds.initConfig?.adoptMode,
+        )
+      : [],
     ...(allowWhileTerminal ? { allowWhileTerminal: true } : {}),
   }, next.send, { dispatchAttempt, owns: next.owns }).then(() => undefined);
   let running = toolFlushes.get(ds);
@@ -601,13 +751,36 @@ export function cardTerminalForHistoricalReply<
 export async function settleTurnReplyCardTerminal(
   ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; status: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; errorCode?: string; durationMs?: number; completedAtMs?: number;
     outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
-    unprocessedQueuedCount?: number },
+    unprocessedQueuedCount?: number;
+    inactivity?: { idleMs: number; lastStage?: string } },
   send: ReplyCardSender, owns: () => boolean,
 ): Promise<void> {
   if (!owns() || replyCardModeFor(ds, msg.turnId) === 'legacy') return;
   await flushTurnReplyTools(ds, msg.turnId, msg.dispatchAttempt).catch(error => {
     logger.warn(`[reply-card] terminal tool flush: ${error.message}`);
   });
+  const store = new TurnReplyCardStore(config.session.dataDir);
+  // Progress evidence is attempt-specific. Never borrow the unattempted card:
+  // doing so would mark a retry with no output as having delivered progress.
+  const prior = store.read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
+  let progressDelivered = prior?.progress.some(text => text.trim().length > 0) === true;
+  if (!progressDelivered) {
+    try {
+      progressDelivered = hasProgressBridgeReplyMarker({
+        dataDir: config.session.dataDir,
+        sessionId: ds.session.sessionId,
+        turnId: msg.turnId,
+        ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+      });
+    } catch { /* unreadable journal = no positive progress evidence */ }
+  }
+  const locale = localeForBot(ds.larkAppId);
+  const inactivityNotice = msg.errorCode === 'turn_inactivity_timeout'
+    ? tr('worker.turn_inactivity.terminal_notice', {
+        secs: String(Math.max(1, Math.round((msg.inactivity?.idleMs ?? 0) / 1000))),
+        stage: turnInactivityStageLabel(msg.inactivity?.lastStage, locale),
+      }, locale)
+    : undefined;
   // Display-only mapping: an ambiguous terminal superseded by newer input
   // renders as superseded instead of an unconfirmed interruption, while
   // native/durable turn state keeps its original `ambiguous` status.
@@ -617,6 +790,8 @@ export async function settleTurnReplyCardTerminal(
   }) ? 'superseded' : msg.status;
   await updateTurnReplyCard(ds, msg.turnId, {
     kind: 'terminal', phase, durationMs: msg.durationMs, completedAtMs: msg.completedAtMs,
+    progressDelivered,
+    ...(inactivityNotice && phase !== 'superseded' ? { notice: inactivityNotice } : {}),
     ...(msg.outputDisposition === 'nothing_to_send' ? { silent: true } : {}),
     ...(phase !== 'superseded' && msg.unprocessedQueuedCount && msg.unprocessedQueuedCount > 0
       ? { unprocessedQueuedCount: msg.unprocessedQueuedCount } : {}),
@@ -710,14 +885,51 @@ export async function settleTurnReplyCards(ds: DaemonSession): Promise<void> {
   ds.replyCardRunningTurnId = undefined;
 }
 
+/** Classify durable final evidence for recovery without crossing conversation
+ * or card identity. A detoured final cannot complete the source thread, and a
+ * separate final message cannot acknowledge an uncertain final on this card. */
+export function recoveryFinalDeliveryForRecord(
+  record: Pick<TurnReplyCardRecord, 'finalCard' | 'messageId' | 'sessionId' | 'chatId' | 'rootId'>,
+  final: TurnSendLedgerRecord['final'],
+): 'card' | 'external' | undefined {
+  if (!final) return undefined;
+  if (final.marker) {
+    const marker = {
+      ...final.marker,
+      messageId: final.messageId,
+      sentAtMs: final.sentAtMs ?? final.deliveredAtMs,
+      // The ledger row itself is already a final; older marker snapshots may
+      // omit responseKind without downgrading that durable fact.
+      responseKind: final.marker.responseKind ?? 'final' as const,
+    };
+    if (!finalBridgeSendMarkerCoversOwnThread({
+      sessionId: record.sessionId, chatId: record.chatId, rootMessageId: record.rootId,
+    }, marker)) return undefined;
+  }
+  if (record.finalCard) {
+    return final.messageId === record.messageId ? 'card' : undefined;
+  }
+  return 'external';
+}
+
 async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: import('../services/turn-reply-card.js').TurnReplyCardRecord, beforeMs?: number, workingDir?: string): Promise<void> {
   const beforeEffect = () => {
     if (getBot(record.larkAppId).config.apiOnly) throw new Error('Reply-card transport disabled');
   };
   // The record keeps the agent's raw text; a re-render is model output entering again.
   const localContext = localAddressContextForBot(record.larkAppId, workingDir);
+  let finalDelivery: 'card' | 'external' | undefined;
+  try {
+    const final = new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
+      larkAppId: record.larkAppId,
+      sessionId: record.sessionId,
+      turnId: record.turnId,
+      ...(record.dispatchAttempt !== undefined ? { dispatchAttempt: record.dispatchAttempt } : {}),
+    });
+    finalDelivery = recoveryFinalDeliveryForRecord(record, final);
+  } catch { /* unreadable ledger leaves the interrupted state unchanged */ }
   // The accepted model card keeps its link fields on re-render (see updateTurnReplyCard).
-  await replayVettedBody([record.finalCard], 'interactive', () => store.update(record, { kind: 'recover', beforeMs }, {
+  await replayVettedBody([record.finalCard], 'interactive', () => store.update(record, { kind: 'recover', beforeMs, ...(finalDelivery ? { finalDelivery } : {}) }, {
     beforeEffect,
     getLiveAsk: getAskSnapshot,
     getDurableAskResult: (ask, messageId) => readExplicitAskCardResult(join(config.session.dataDir, 'explicit-ask-receipts'), ask, messageId),

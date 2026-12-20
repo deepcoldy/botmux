@@ -653,7 +653,7 @@ describe('SQLite durable coordination contract', () => {
     const migrated = openDatabaseSyncOrThrow(path);
     expect(migrated.prepare(
       'SELECT schema_version FROM durable_coordination_meta WHERE singleton = 1',
-    ).get()).toEqual({ schema_version: 5 });
+    ).get()).toEqual({ schema_version: 6 });
     migrated.close();
   });
 
@@ -848,7 +848,7 @@ describe('SQLite durable coordination contract', () => {
       .toEqual({ fifo_lane: 'main' });
     expect(migrated.prepare(
       'SELECT schema_version FROM durable_coordination_meta WHERE singleton = 1',
-    ).get()).toEqual({ schema_version: 5 });
+    ).get()).toEqual({ schema_version: 6 });
     migrated.close();
   });
 
@@ -1123,6 +1123,111 @@ describe('SQLite durable coordination contract', () => {
     expect(await store.completeOutboxAttempt({
       attempt: nextAttempt.attempt, receipt: { platformMessageId: 'om_delayed' },
     })).toMatchObject({ kind: 'applied', record: { state: 'delivered' } });
+    await store.close();
+  });
+
+  it('atomically commits canonical control state, permanent proof and idempotent outbox', async () => {
+    let now = 10;
+    const store = makeStore(() => now);
+    const lease = acquired(await store.acquireSessionLease({
+      sessionKey: 'session-atomic', ownerId: 'worker-a', leaseDurationMs: 100,
+    }));
+    await store.writeSession({ lease, expectedRevision: null, value: { status: 'active' } });
+    const operation = {
+      operationId: 'control-atomic', sessionKey: 'session-atomic', payload: { action: 'close' }, createdAt: 1,
+    } as const;
+    await store.enqueueControlOperation({ lease, operation });
+    const begun = await store.beginControlOperationAttempt({ lease, operationId: operation.operationId });
+    if (begun.kind !== 'applied') throw new Error('expected control attempt');
+    await store.completeControlOperationAttempt({ attempt: begun.attempt, result: { status: 'closed' } });
+    await store.enqueueOutbox({
+      lease,
+      message: {
+        messageId: 'control_update_atomic', sessionKey: 'session-atomic', payload: { content: 'original' },
+        visibleAt: 10, createdAt: 1,
+      },
+    });
+
+    expect(await store.commitControlOperationCanonical({
+      lease,
+      operationId: operation.operationId,
+      expectedRevision: 1,
+      value: { status: 'closed' },
+      outbox: [{
+        messageId: 'control_update_atomic', sessionKey: 'session-atomic', payload: { content: 'conflict' },
+        visibleAt: 10, createdAt: 1,
+      }],
+    })).toEqual({ kind: 'outbox_conflict', messageId: 'control_update_atomic' });
+    expect(await store.readSession('session-atomic')).toMatchObject({ revision: 1, value: { status: 'active' } });
+    expect((await store.readControlOperation(operation.operationId))?.reconciliation).toBeUndefined();
+    expect(await store.readOutbox('control_update_atomic')).toMatchObject({ payload: { content: 'original' } });
+    expect(await store.readOutbox('control_notice_atomic')).toBeUndefined();
+
+    expect(await store.commitControlOperationCanonical({
+      lease,
+      operationId: operation.operationId,
+      expectedRevision: 1,
+      value: { status: 'closed' },
+      outbox: [
+        { messageId: 'batch-duplicate', sessionKey: 'session-atomic', payload: { content: 'one' }, visibleAt: 10, createdAt: 1 },
+        { messageId: 'batch-duplicate', sessionKey: 'session-atomic', payload: { content: 'two' }, visibleAt: 10, createdAt: 1 },
+      ],
+    })).toEqual({ kind: 'outbox_conflict', messageId: 'batch-duplicate' });
+    expect(await store.readSession('session-atomic')).toMatchObject({ revision: 1, value: { status: 'active' } });
+    expect((await store.readControlOperation(operation.operationId))?.reconciliation).toBeUndefined();
+    expect(await store.readOutbox('batch-duplicate')).toBeUndefined();
+
+    expect(await store.commitControlOperationCanonical({
+      lease,
+      operationId: operation.operationId,
+      expectedRevision: 1,
+      value: { status: 'closed' },
+      outbox: [
+        {
+          messageId: 'control_notice_atomic', sessionKey: 'session-atomic', payload: { content: 'closed' },
+          visibleAt: 10, createdAt: 1,
+        },
+        {
+          messageId: 'control_update_atomic', sessionKey: 'session-atomic', payload: { content: 'original' },
+          visibleAt: 10, createdAt: 1,
+        },
+      ],
+    })).toMatchObject({ kind: 'written', record: { revision: 2, value: { status: 'closed' } } });
+    expect((await store.readControlOperation(operation.operationId))?.reconciliation)
+      .toMatchObject({ kind: 'canonical_commit', canonicalRevision: 2 });
+    expect(await store.readOutbox('control_notice_atomic')).toMatchObject({ payload: { content: 'closed' } });
+    expect(await store.readOutbox('control_update_atomic')).toMatchObject({ payload: { content: 'original' } });
+
+    const committedRecord = await store.readSession('session-atomic');
+    const committedOperation = await store.readControlOperation(operation.operationId);
+    expect(await store.commitControlOperationCanonical({
+      lease,
+      operationId: operation.operationId,
+      expectedRevision: 2,
+      value: { status: 'closed' },
+      outbox: [
+        {
+          messageId: 'control_notice_atomic', sessionKey: 'session-atomic', payload: { content: 'closed' },
+          visibleAt: 10, createdAt: 1,
+        },
+        {
+          messageId: 'control_update_atomic', sessionKey: 'session-atomic', payload: { content: 'original' },
+          visibleAt: 10, createdAt: 1,
+        },
+      ],
+    })).toEqual({ kind: 'written', record: committedRecord });
+    expect(await store.readSession('session-atomic')).toEqual(committedRecord);
+    expect(await store.readControlOperation(operation.operationId)).toEqual(committedOperation);
+
+    now = 111;
+    expect(await store.commitControlOperationCanonical({
+      lease,
+      operationId: operation.operationId,
+      expectedRevision: 2,
+      value: { status: 'active' },
+      outbox: [],
+    })).toEqual({ kind: 'stale_lease' });
+    expect(await store.readSession('session-atomic')).toMatchObject({ revision: 2, value: { status: 'closed' } });
     await store.close();
   });
 
@@ -1590,6 +1695,65 @@ describe('SQLite durable coordination contract', () => {
     expect(await store.deleteAuxiliaryState({ lease: lease2, expectedRevision: 2 }))
       .toMatchObject({ kind: 'conflict', current: { stateKey: key, revision: 3, value: { v: 'recreated' } } });
     expect(await store.readAuxiliaryState(key)).toMatchObject({ revision: 3, value: { v: 'recreated' } });
+    await store.close();
+  });
+
+  it('reports inbox row lifecycle states accurately via readInboxStatus (#4070)', async () => {
+    let now = 1_000;
+    const store = makeStore(() => now);
+    const eventId = 'evt-status-1';
+
+    expect(await store.readInboxStatus(eventId)).toBeUndefined();
+
+    expect(await store.enqueueInbox({
+      eventId,
+      partitionKey: 'part-1',
+      payload: { msg: 'hi' },
+      visibleAt: now,
+      createdAt: now,
+    })).toEqual({ kind: 'inserted' });
+    expect(await store.readInboxStatus(eventId)).toEqual({
+      eventId,
+      state: 'queued',
+      updatedAt: 1_000,
+    });
+
+    now = 2_000;
+    const claim = await store.claimNextInbox({
+      workerId: 'w1',
+      partitionKeys: ['part-1'],
+      leaseDurationMs: 10_000,
+    });
+    expect(claim?.event.eventId).toBe(eventId);
+    expect(await store.readInboxStatus(eventId)).toEqual({
+      eventId,
+      state: 'claimed',
+      updatedAt: 2_000,
+    });
+
+    now = 3_000;
+    expect(await store.retryInboxClaim({ claim: claim!, visibleAt: 3_500 })).toEqual({ kind: 'applied' });
+    expect(await store.readInboxStatus(eventId)).toEqual({
+      eventId,
+      state: 'queued',
+      updatedAt: 3_000,
+    });
+
+    now = 4_000;
+    const claim2 = await store.claimNextInbox({
+      workerId: 'w2',
+      partitionKeys: ['part-1'],
+      leaseDurationMs: 10_000,
+    });
+    now = 5_000;
+    expect(await store.completeInboxClaim(claim2!)).toEqual({ kind: 'applied' });
+    expect(await store.readInboxStatus(eventId)).toEqual({
+      eventId,
+      state: 'completed',
+      updatedAt: 5_000,
+      completedAt: 5_000,
+    });
+
     await store.close();
   });
 });

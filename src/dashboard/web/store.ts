@@ -1,5 +1,6 @@
 // Reactive client cache + SSE consumer for the botmux dashboard SPA.
 import { isWecomSource } from './providers/registry.js';
+import { DEFAULT_SESSION_TITLE_MODE, isSessionTitleMode, type SessionTitleMode } from '../../core/session-title-mode.js';
 
 type Session = Record<string, any> & { sessionId: string; status: string };
 type Schedule = Record<string, any> & { id: string };
@@ -21,6 +22,7 @@ interface SessionPageResponse {
 }
 
 export interface StoreSnapshot {
+  sessionTitleMode: SessionTitleMode;
   sessions: ReadonlyMap<string, Session>;
   schedules: ReadonlyMap<string, Schedule>;
   online: boolean;
@@ -111,6 +113,8 @@ export class Store {
   sessions = new Map<string, Session>();
   schedules = new Map<string, Schedule>();
   online = true;
+  private sessionTitleMode: SessionTitleMode = DEFAULT_SESSION_TITLE_MODE;
+  private titleModeRevision = 0;
   scheduleTimeZone = '';
   schedulesAvailable = true;
   private schedulesReady = false;
@@ -134,6 +138,7 @@ export class Store {
   private contentSearch = new Map<string, ContentSearchSnapshot>();
   private version = 0;
   private snapshot: StoreSnapshot = {
+    sessionTitleMode: this.sessionTitleMode,
     sessions: this.sessions,
     schedules: this.schedules,
     online: this.online,
@@ -201,7 +206,11 @@ export class Store {
     }
   }
   /** Commit the critical session list without waiting for optional schedules. */
-  replaceSessionsSnapshot(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
+  replaceSessionsSnapshot(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[]; sessionTitleMode?: unknown }) {
+    if (isSessionTitleMode(history?.sessionTitleMode)) {
+      this.sessionTitleMode = history.sessionTitleMode;
+      this.titleModeRevision++;
+    }
     this.replaceSessionRows(rows, history);
     this.bootstrapped = true;
     this.emit();
@@ -466,6 +475,9 @@ export class Store {
         for (const fn of this.scheduleRunLogListeners) fn(body.id);
       }
       return; // history lives behind the task-scoped log endpoint
+    } else if (type === 'dashboard.sessionTitleMode') {
+      this.acceptTitleMode(body?.mode);
+      return;
     } else if (type === 'schedule.timezone') {
       // Effective schedule timezone changed (settings save → daemon realign) —
       // re-render all schedule times in the new zone without a page reload.
@@ -540,11 +552,21 @@ export class Store {
   setOnline(v: boolean) {
     if (this.online !== v) { this.online = v; this.emit(); }
   }
+  /** A delayed settings response must not undo a newer change from another device. */
+  get sessionTitleModeRevision() { return this.titleModeRevision; }
+  acceptTitleMode(mode: unknown, expectedRevision = this.titleModeRevision) {
+    if (expectedRevision !== this.titleModeRevision || !isSessionTitleMode(mode)) return;
+    this.titleModeRevision++;
+    if (this.sessionTitleMode === mode) return;
+    this.sessionTitleMode = mode;
+    this.emit();
+  }
   on(fn: () => void) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   getSnapshot(): StoreSnapshot { return this.snapshot; }
   private emit() {
     this.version += 1;
     this.snapshot = {
+      sessionTitleMode: this.sessionTitleMode,
       sessions: this.sessions,
       schedules: this.schedules,
       online: this.online,
@@ -647,7 +669,7 @@ export const SSE_HIDDEN_SUSPEND_MS = 60_000;
 /** `EventSource.OPEN`。不读静态常量，测试替身不必实现它。 */
 const EVENT_SOURCE_OPEN = 1;
 
-export async function bootstrap(options: DashboardBootstrapOptions = {}) {
+export async function bootstrap(options: DashboardBootstrapOptions = {}, targetStore: Store = store) {
   const canReadSchedules = options.canReadSchedules ?? (() => true);
   // Establish SSE before fetching snapshots, then buffer events while each
   // authoritative snapshot is installed.
@@ -655,7 +677,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
   let snapshotReady = false;
   let sessionsReady = false;
   const types = [
-    'session.spawned', 'session.update', 'session.exited',
+    'session.spawned', 'session.update', 'session.exited', 'dashboard.sessionTitleMode',
     'schedule.created', 'schedule.updated', 'schedule.deleted',
     'schedule.fired', 'schedule.timezone', 'bots.changed', 'bots.roster', 'heartbeat',
     WECOM_SESSIONS_HINT,
@@ -684,7 +706,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           const response = await sessions;
           if (!response.ok) throw new Error('session_snapshot_unavailable');
           const s = await response.json();
-          store.replaceSessionsSnapshot(s.sessions ?? [], s);
+          targetStore.replaceSessionsSnapshot(s.sessions ?? [], s);
           options.onBoardSnapshot?.(s);
           options.onSessionSnapshot?.(s);
           sessionsReady = true;
@@ -694,17 +716,17 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           const scheduleEvents = [];
           for (const event of buffered.splice(0)) {
             if (event.type.startsWith('schedule.')) scheduleEvents.push(event);
-            else store.applySse(event.type, event.body);
+            else targetStore.applySse(event.type, event.body);
           }
           buffered.push(...scheduleEvents);
           const sch = await schedules;
-          store.replaceSchedulesSnapshot(sch?.schedules ?? null, sch?.timezone);
+          targetStore.replaceSchedulesSnapshot(sch?.schedules ?? null, sch?.timezone);
           completedReconcile = generation;
         } finally {
           snapshotReady = true;
           sessionsReady = true;
           for (const event of buffered.splice(0)) {
-            store.applySse(event.type, event.body);
+            targetStore.applySse(event.type, event.body);
           }
         }
       }
@@ -734,7 +756,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           const body = await response.json();
           if (!canRead() || !Array.isArray(body?.sessions)) continue;
           const providerIds = Array.isArray(body.wecomSessionIds) ? body.wecomSessionIds : undefined;
-          store.replaceProviderRows(body.sessions, providerIds);
+          targetStore.replaceProviderRows(body.sessions, providerIds);
           options.onSessionSnapshot?.(body);
         } catch {
           // 下一次提示或对齐会再读。
@@ -768,7 +790,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
   let rosterDigest: string | null = null;
 
   const deliver = (type: string, body: any): void => {
-    if (snapshotReady || (sessionsReady && !type.startsWith('schedule.'))) store.applySse(type, body);
+    if (snapshotReady || (sessionsReady && !type.startsWith('schedule.'))) targetStore.applySse(type, body);
     else buffered.push({ type, body });
   };
 
@@ -822,7 +844,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
       });
     }
     source.onerror = () => {
-      if (live === stream) store.setOnline(false);
+      if (live === stream) targetStore.setOnline(false);
     };
     source.onopen = () => {
       if (live !== stream) return;
@@ -833,7 +855,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
       stream.realtime = false;
       stream.lastHeartbeat = null;
       stream.lastFrameAt = Date.now();
-      store.setOnline(true);
+      targetStore.setOnline(true);
       // Reconcile on EVERY open, first one included. Constructing an EventSource
       // does not mean the server-side listener exists yet, so a snapshot taken
       // before this point can miss whatever happened in that window; a reconnect
@@ -868,7 +890,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
     if (Date.now() - stream.lastFrameAt < SSE_STALE_MS) return;
     // close() 会中止那条挂死的请求、把连接还给浏览器。
     disconnect();
-    store.setOnline(false);
+    targetStore.setOnline(false);
     reconnect();
   }, SSE_WATCHDOG_TICK_MS);
 

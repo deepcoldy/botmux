@@ -39,14 +39,14 @@ function deferred<T>() {
 
 async function boot(options: { canReadProviderSessions?: () => boolean; onSessionSnapshot?: (body: Record<string, unknown>) => void } = {}) {
   const mod = await import('../src/dashboard/web/store.js');
-  await mod.bootstrap({ canReadProviderSessions: () => true, ...options });
-  return mod;
+  const store = new mod.Store();
+  await mod.bootstrap({ canReadProviderSessions: () => true, ...options }, store);
+  return { ...mod, store };
 }
 
 const hint = () => FakeEventSource.instance!.emit(WECOM_SESSIONS_HINT_EVENT, {});
 
 beforeEach(() => {
-  vi.resetModules();
   vi.useFakeTimers();
   boardCalls = 0;
   wecomCalls = 0;
@@ -141,9 +141,7 @@ describe('provider session refresh', () => {
 
     wecom = () => json({ sessions: [{ ...wecomRow, title: 'latest' }], wecomSessionIds: [wecomRow.sessionId], wecomConnectionCount: 1 });
     first.resolve(json({ sessions: [{ ...wecomRow, title: 'older' }], wecomSessionIds: [wecomRow.sessionId], wecomConnectionCount: 1 }));
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(wecomCalls).toBe(2);
+    await vi.waitFor(() => expect(wecomCalls).toBe(2));
     expect(store.sessions.get(wecomRow.sessionId)?.title).toBe('latest');
     await vi.advanceTimersByTimeAsync(60_000);
     expect(wecomCalls).toBe(2);
@@ -173,9 +171,7 @@ describe('provider session refresh', () => {
 
     // The board was asked before the hint; its WeCom row is older than the hint's.
     snapshot.resolve(json({ sessions: [larkRow, { ...wecomRow, title: 'from the board' }], wecomSessionIds: [wecomRow.sessionId], wecomConnectionCount: 1 }));
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(wecomCalls).toBe(1);
+    await vi.waitFor(() => expect(wecomCalls).toBe(1));
     expect(store.sessions.get(wecomRow.sessionId)?.title).toBe('from the hint');
   });
 

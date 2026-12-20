@@ -5,7 +5,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { once } from 'node:events';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
-import { startDingtalkManagedCore, DingtalkManagedCoreSettingsError, type DingtalkManagedCoreOptions } from '../src/im/dingtalk/gateway/managed-core.js';
+import { startDingtalkManagedCore, DingtalkManagedCoreSettingsError, resolveDingtalkCoreEntry, type DingtalkManagedCoreOptions } from '../src/im/dingtalk/gateway/managed-core.js';
+import { isBunRuntime } from './helpers/ts-runner.js';
+
+const BUN_CORE_BOUNDARY_ARGS = ['--no-env-file', `--config=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`];
 import { spawnTsEval, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { releaseDingtalkCorePorts, reserveDingtalkCorePort } from './helpers/dingtalk-core-port.js';
 
@@ -22,6 +25,12 @@ function childFactory(source:string, observed?:{child?:ChildProcess;options?:Spa
 }
 const ready=`console.log('[core-only] listening on 127.0.0.1:'+process.env.BOTMUX_API_PORT+' (bot '+process.env.BOTMUX_API_ONLY_BOT+', cli '+process.env.BOTMUX_CORE_CLI+')'); setInterval(()=>{},1000);`;
 describe('DingTalk managed core ownership',()=>{
+ it('preserves Bun dotenv/bunfig isolation flags on the source core entry',()=>{
+  const entry=resolveDingtalkCoreEntry();
+  expect(entry.args.at(-1)).toBe(resolve('src/index-core-only.ts'));
+  if(isBunRuntime()) expect(entry.args.slice(0,BUN_CORE_BOUNDARY_ARGS.length)).toEqual(BUN_CORE_BOUNDARY_ARGS);
+  else expect(entry.args).not.toContain('--no-env-file');
+ });
  it('waits for owned stdout readiness and closes only its child with idempotent stop',async()=>{
   const cfg=await config(), observed:{child?:ChildProcess}={},onExit=vi.fn();
   const handle=await startDingtalkManagedCore(cfg,{spawn:childFactory(ready,observed),onExit,shutdownTimeoutMs:500});handles.push(handle);

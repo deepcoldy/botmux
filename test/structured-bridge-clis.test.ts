@@ -21,15 +21,15 @@ import {
 import { resolveFileBridgePath } from '../src/services/file-bridge-path.js';
 
 describe('structured-bridge-clis', () => {
-  it('limits the OpenCode 2 bridge to ordinary owned sessions', () => {
-    expect(isStructuredBridgeFallbackActive('opencode2')).toBe(true);
-    expect(isStructuredBridgeFallbackActive('opencode2', true)).toBe(false);
-    expect(isStructuredBridgeFallbackActive('opencode2', false, true)).toBe(false);
-    expect(isStructuredBridgeSpawnOnlyCli('opencode2')).toBe(true);
+  it.each(['opencode', 'opencode2'])('limits the %s bridge to ordinary owned sessions', cliId => {
+    expect(isStructuredBridgeFallbackActive(cliId)).toBe(true);
+    expect(isStructuredBridgeFallbackActive(cliId, true)).toBe(false);
+    expect(isStructuredBridgeFallbackActive(cliId, false, true)).toBe(false);
+    expect(isStructuredBridgeSpawnOnlyCli(cliId)).toBe(true);
     expect(isStructuredBridgeSpawnOnlyCli('codex')).toBe(false);
-    expect(supportsTranscriptReplyDelivery('opencode2')).toBe(true);
-    expect(supportsZeroPromptStructuredBridge('opencode2')).toBe(false);
-    expect(isStructuredBridgeAdoptCli('opencode2')).toBe(false);
+    expect(supportsTranscriptReplyDelivery(cliId)).toBe(true);
+    expect(supportsZeroPromptStructuredBridge(cliId)).toBe(false);
+    expect(isStructuredBridgeAdoptCli(cliId)).toBe(false);
   });
   it('always-on includes OMP without widening adopt forwarding', () => {
     expect(STRUCTURED_BRIDGE_ALWAYS_CLI_IDS).toContain('grok');

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../src/im/lark/identity-cache.js', () => ({
+  getIdentity: vi.fn(() => undefined),
   resolveVerifiedUserIdentity: vi.fn(async (_app: string, openId: string) => ({
     openId, type: 'user', email: 'current.user@example.com',
   })),

@@ -511,7 +511,8 @@ export default {
 }
 ```
 
-- `actions`（精确匹配）和 `actionPrefixes`（前缀匹配）至少写一个；不能和 Botmux 自己的按钮 action 重叠；
+- `actions`（精确匹配）、`actionPrefixes`（前缀匹配）与 `"microFeedback": true` 至少声明一个；selector 不能和 Botmux 自己的按钮 action 或保留的 `botmux.micro_feedback.` 命名空间重叠；
+- 只需标准「接受 / 稍后提醒 / 不再提示 / 纠正」人机微反馈回流的主动型插件，可以只声明 `"microFeedback": true` 而不写自定义 selector；点击按卡片发送来源（provenance）路由回该插件，多个同类插件可在同一 Bot 共存；
 - 按钮的 action 名取自按钮 `value.action`，没有时取按钮的 `name`；
 - 在会话里发带插件按钮的卡片：`botmux send --plugin-card-action my-plugin --card-file card.json`（只能和 `--card-file` / `--card-json` 一起用）。
 

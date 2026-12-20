@@ -12,7 +12,7 @@ import { assertCodexInstanceConfigWrite } from '../services/codex-instance-confi
 import { assertQuotaFallbackGraphAcyclic } from '../services/quota-fallback.js';
 import { assertChangedBotConfigInvariants } from '../services/bot-config-invariants.js';
 import { assertDurableConfigMutationAllowed } from '../services/durable-config-mutation.js';
-import { assertNextBotsGenerationContent } from '../services/config-store.js';
+import { assertNextBotsGenerationContent, currentBotConfigInvariantContext } from '../services/config-store.js';
 import { validateBotConfigEntries } from './bots-config-validation.js';
 
 export interface BotsJsonMutation<T> {
@@ -89,7 +89,7 @@ export function mutateBotsJsonAtomic<T>(
       throw new Error(`bots.json mutation must return a JSON array: ${botsJsonPath}`);
     }
     assertCodexInstanceConfigWrite(previous, bots);
-    assertChangedBotConfigInvariants(previous, bots);
+    assertChangedBotConfigInvariants(previous, bots, currentBotConfigInvariantContext());
     assertQuotaFallbackGraphAcyclic(bots);
     // Same loader-level gate as the daemon's writeRawConfigAtomic: never persist
     // a changed entry parseBotConfigsFromText would reject on the next startup.

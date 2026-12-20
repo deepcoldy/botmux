@@ -225,6 +225,45 @@ afterEach(async () => {
 });
 
 describe('Background preview handoff', () => {
+  it('freezes the recovered background card during final retries', async () => {
+    const ds = agyDs();
+    const bot = getBot('app_test');
+    bot.config.replyFooterSession = true;
+    const sessionReply = vi.fn().mockRejectedValueOnce(new Error('transient')).mockResolvedValue('om_card');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { type: 'final_output', sessionId: ds.session.sessionId, turnId: identity.turnId,
+      lastUuid: 'retry-final', content: identity.text, antigravityBackgroundReplyUuid: originalUuid }, 'retry', 0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    bot.config.replyFooterEnabled = false;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    const [first, retry] = sessionReply.mock.calls;
+    expect(first[1]).toContain('sid: sid-fina');
+    expect(retry[5].uuid).toBe(first[5].uuid);
+    expect(retry[1]).toBe(first[1]);
+  });
+
+  it('does not replace a valid reply effort target with an auxiliary background carrier',async()=>{
+    const ds=agyDs();
+    const bot=getBot('app_test');
+    bot.config.model='gemini-4-neon-medium';
+    ds.activeModel='gemini-4-neon-medium';ds.activeReasoningEffort='medium';ds.workerReady=true;
+    ds.workerGeneration=7;ds.session.workerGeneration=7;ds.session.cliSessionId='native-current';
+    const previous={messageId:'om_previous',nonce:'still-valid',workerGeneration:7,nativeId:'native-current'};
+    ds.replyEffortTarget=previous;
+    const sessionReply=vi.fn(async()=> 'om_background');
+    initWorkerPool({sessionReply,getSessionWorkingDir:()=>'/tmp',getActiveCount:()=>1,closeSession:vi.fn()});
+    const {__testOnly_deliverFinalOutput:deliver}=await import('../src/core/worker-pool.js');
+    deliver(ds,{type:'final_output',sessionId:ds.session.sessionId,turnId:identity.turnId,
+      lastUuid:'background-final',content:identity.text,antigravityBackgroundReplyUuid:originalUuid},'probe',0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(sessionReply.mock.calls[0][1]).not.toContain('reply_effort_nonce');
+    expect(ds.replyEffortTarget).toEqual(previous);
+  });
+
   it('does not recreate a cleaned delivery journal from a late suppressed preview after close',async()=>{
     const ds=agyDs();
     vi.mocked(getBot).mockReturnValue({...getBot('app_test'),config:{...getBot('app_test').config,cliId:'antigravity',apiOnly:true}} as any);

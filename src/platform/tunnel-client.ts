@@ -2,6 +2,7 @@
 // 对中心化平台保持一条出站控制 WebSocket；平台需要展示本机 dashboard 时，
 // 下发 open-stream，本端拨一条数据连接回去、裸桥接到本地 dashboard 端口。
 import net from 'node:net';
+import { randomUUID } from 'node:crypto';
 import { hostname, networkInterfaces } from 'node:os';
 import { WebSocket, type RawData } from 'ws';
 import { setPlatformTeams, removePlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
@@ -13,6 +14,10 @@ import {
   hostedLoopbackHttpAllowed,
   normalizeHostedPlatformUrl,
 } from '../im/lark/hosted/transport-config.js';
+import type {
+  HostedTunnelControlState,
+  HostedTunnelStateSnapshot,
+} from '../im/lark/hosted/tunnel-state.js';
 import { TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { capabilityOfTool, policyFromConfig } from '../core/identity-policy.js';
 
@@ -107,6 +112,8 @@ export interface TunnelClientOptions {
   onTeamSync?: (payload: PlatformTeamSyncMessage) => void;
   /** Remote unbound is scoped to this exact binding identity (URL + machine + token). */
   onUnbound?: (binding: PlatformBinding) => void;
+  /** Versioned control/data health for hosted daemons on this exact platform origin. */
+  onConnectionStateChange?: (snapshot: HostedTunnelStateSnapshot) => void;
   /** Only the primary tunnel applies process-wide platform client defaults. */
   applyClientDefaults?: boolean;
   log: (msg: string, extra?: Record<string, unknown>) => void;
@@ -128,6 +135,10 @@ const DATA_DIAL_PARALLEL = 3;
 const DATA_DIAL_MAX_WAVES = 2;
 const DATA_DIAL_WAVE_BACKOFF_MS = 150;
 const DATA_DIAL_OVERALL_DEADLINE_MS = 8_000;
+// 平台对无法投递的托管入站只保留有限时间。孤立的数据流失败不改动健康状态；
+// 至少两次整流失败横跨该窗口，才把数据面记为断流，避免偶发 Dashboard 反代
+// 失败触发补扫风暴。恢复快照携带首次失败时刻供 daemon 限定补扫窗口。
+const DATA_OUTAGE_MIN_MS = 5 * 60_000;
 
 // 桥接的 WebSocket 侧背压水位：本地 dashboard 读得比平台链路发得快时（下载、长日志），
 // 未确认送达的字节超过这个水位就暂停 TCP 读取，等确认后继续。`pipe()` 原来替我们管背压，
@@ -196,6 +207,96 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
 
   const base = wsBase(opts.binding.platformUrl);
   const tokenQ = encodeURIComponent(opts.binding.machineToken);
+
+  const tunnelId = randomUUID();
+  const platformUrl = new URL(opts.binding.platformUrl).origin;
+  let revision = 0;
+  let controlState: HostedTunnelControlState = 'connecting';
+  // Dashboard-recorded start of the current control-plane disconnect episode.
+  // Emitted on reconnecting and on the recovery snapshot so a delayed/lost health
+  // IPC still gives the daemon an ordering-immune precise boundary.
+  let controlFailureSince: number | undefined;
+  let recoveredControlOutageSince: number | undefined;
+  let dataFailureSince: number | undefined;
+  let dataFailureCount = 0;
+  let dataFailureReported = false;
+  let recoveredDataOutageSince: number | undefined;
+
+  const emitSnapshot = (): void => {
+    if (stopped) return;
+    const controlSince = controlFailureSince ?? recoveredControlOutageSince;
+    const snapshot: HostedTunnelStateSnapshot = {
+      v: 1,
+      platformUrl,
+      tunnelId,
+      revision: ++revision,
+      state: controlState,
+      dataState: dataFailureReported ? 'reconnecting' : 'connected',
+      ...((dataFailureReported ? dataFailureSince : recoveredDataOutageSince) !== undefined
+        ? { dataOutageSince: (dataFailureReported ? dataFailureSince : recoveredDataOutageSince)! }
+        : {}),
+      ...(controlSince !== undefined ? { controlOutageSince: controlSince } : {}),
+    };
+    // Only the recovery snapshot carries the just-closed outage. A later
+    // unrelated control transition must not reinterpret that old window.
+    recoveredDataOutageSince = undefined;
+    recoveredControlOutageSince = undefined;
+    try { opts.onConnectionStateChange?.(snapshot); } catch { /* observer must not break the tunnel */ }
+  };
+  const setControlState = (next: HostedTunnelControlState): void => {
+    if (stopped || controlState === next) return;
+    controlState = next;
+    if (next === 'reconnecting') {
+      // Record the real disconnect instant once per episode (set synchronously
+      // from the close/error event that triggered the reconnect).
+      controlFailureSince ??= Date.now();
+    } else if (next === 'connected') {
+      // Carry the closed control outage on this recovery snapshot, then clear.
+      recoveredControlOutageSince = controlFailureSince;
+      controlFailureSince = undefined;
+    }
+    emitSnapshot();
+  };
+  const noteDataFailure = (): void => {
+    if (stopped) return;
+    const now = Date.now();
+    dataFailureSince ??= now;
+    dataFailureCount += 1;
+    if (!dataFailureReported && dataFailureCount >= 2
+        && now - dataFailureSince >= DATA_OUTAGE_MIN_MS) {
+      dataFailureReported = true;
+      emitSnapshot();
+    }
+  };
+  const noteDataSuccess = (): void => {
+    if (stopped || dataFailureSince === undefined) return;
+    const since = dataFailureSince;
+    const sustained = dataFailureReported
+      || (dataFailureCount >= 2 && Date.now() - since >= DATA_OUTAGE_MIN_MS);
+    if (!sustained) {
+      dataFailureSince = undefined;
+      dataFailureCount = 0;
+      return;
+    }
+    // If the last failed attempt crossed the window but no later failure arrived
+    // before this success, emit the missed edge first; recovery still carries the
+    // original start so short/isolated failures never create a wide scan window.
+    if (!dataFailureReported) {
+      dataFailureReported = true;
+      emitSnapshot();
+    }
+    dataFailureSince = undefined;
+    dataFailureCount = 0;
+    dataFailureReported = false;
+    recoveredDataOutageSince = since;
+    emitSnapshot();
+  };
+  const resetDataOutage = (): void => {
+    dataFailureSince = undefined;
+    dataFailureCount = 0;
+    dataFailureReported = false;
+    recoveredDataOutageSince = undefined;
+  };
 
   // 控制连接并行拨号（happy-eyeballs）。入口 VIP 对「新建连接」丢包很高（实测 ~35%，TLS 握手黑洞、
   // 非 SYN 层），单发+退避会反复撞黑洞、迟迟连不上 → 用户以为「连不上要 restart」。改成一轮并行拨
@@ -298,6 +399,10 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
 
   function adoptControl(sock: WebSocket): void {
     ws = sock;
+    // A fresh control generation must not inherit an older data-plane outage:
+    // otherwise `registered` could never complete recovery until another data
+    // stream happened to arrive. Sustained failures re-arm on the new generation.
+    resetDataOutage();
     dataEncoding = 'binary';
     registerWebhookUserKey(sock, opts.binding.machineId, undefined);
     clearHostedLarkIdentityKey(sock);
@@ -334,6 +439,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       // late frame uniformly, not just registered/unbound.
       if (stopped || ws !== sock) return;
       if (msg.type === 'registered' && msg.machineId === opts.binding.machineId) {
+        setControlState('connected');
         registerWebhookUserKey(sock, opts.binding.machineId, msg.webhookIdentityKey);
         registerHostedLarkIdentityKey(sock, {
           machineId: opts.binding.machineId,
@@ -395,6 +501,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
 
   function scheduleReconnect(): void {
     if (stopped || reconnectTimer) return;
+    setControlState('reconnecting');
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       connect();
@@ -457,6 +564,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     clearWebhookUserKey(sock);
     clearHostedLarkIdentityKey(sock);
     opts.log('平台已解绑本机，清除本地绑定并停止隧道');
+    setControlState('disconnected');
     stopped = true; // 必须先置位：下面 close 会触发 scheduleReconnect，stopped 让它早退、不再重连
     cleanupSock();
     if (reconnectTimer) {
@@ -498,6 +606,20 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     let won = false;               // 本 stream 是否已有连接胜出并桥接
     let wave = 0;
     const inflight = new Set<WebSocket>(); // 当前在拨/在等的连接（胜出后除胜者外全 terminate）
+    const reasons = new Map<string, number>();
+    const recordReason = (reason: string): void => {
+      reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+    };
+    const recordError = (error: unknown): void => {
+      const code = error && typeof error === 'object'
+        ? (error as { code?: unknown }).code
+        : undefined;
+      // Error messages and arbitrary code strings may echo URLs/credentials.
+      // Only conventional machine error codes cross the log boundary.
+      recordReason(typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code)
+        ? `code_${code}`
+        : 'error');
+    };
 
     // 胜者：桥接到本地 dashboard，并把本 stream 其余在拨的连接全部关掉（用完即弃）。
     const bridge = (winner: WebSocket): void => {
@@ -514,23 +636,38 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         machineId: opts.binding.machineId,
         platformUrl: opts.binding.platformUrl,
         onClosed: () => activeDataBridges.delete(bridgeHandle),
+        // 平台 WS open 只证明平台这段通；本地 Dashboard TCP 真正 connect 才算数据面恢复，
+        // 避免本地端口拒连时提前解除断流、清掉补扫断点。
+        onLocalConnect: () => noteDataSuccess(),
+        onLocalConnectError: (error) => {
+          const code = error && typeof error === 'object'
+            ? (error as { code?: unknown }).code
+            : undefined;
+          const reason = typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code)
+            ? `code_${code}`
+            : 'error';
+          opts.log('数据桥本地连接失败', { reason });
+          noteDataFailure();
+        },
       });
       activeDataBridges.add(bridgeHandle);
     };
 
     // 每波并行拨 DATA_DIAL_PARALLEL 条，谁先 open 谁胜出；一波全黑洞/失败才进下一波（有界）。
     const dialWave = (): void => {
-      if (won) return;
+      if (won || stopped) return;
       wave++;
       let pending = DATA_DIAL_PARALLEL;
       const onFail = (): void => {
-        if (won) return;
+        if (won || stopped) return;
         if (--pending > 0) return; // 本波还有在拨的，等它们
         // 本波全军覆没：预算内进下一波，否则放弃。
         if (wave < DATA_DIAL_MAX_WAVES && Date.now() - startedAt < DATA_DIAL_OVERALL_DEADLINE_MS) {
           setTimeout(dialWave, DATA_DIAL_WAVE_BACKOFF_MS);
         } else {
-          opts.log('数据连接失败', { waves: wave, parallel: DATA_DIAL_PARALLEL });
+          const summary = Object.fromEntries([...reasons].sort(([left], [right]) => left.localeCompare(right)));
+          opts.log('数据连接失败', { waves: wave, parallel: DATA_DIAL_PARALLEL, reasons: summary });
+          noteDataFailure();
         }
       };
       for (let k = 0; k < DATA_DIAL_PARALLEL; k++) {
@@ -540,6 +677,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         const timer = setTimeout(() => {
           if (done) return;
           done = true;
+          recordReason('timeout');
           inflight.delete(data);
           try { data.terminate(); } catch { /* ignore */ }
           onFail();
@@ -549,13 +687,36 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
           done = true;
           clearTimeout(timer);
           inflight.delete(data);
-          if (won) { try { data.terminate(); } catch { /* ignore */ } return; } // 已有胜者 → 弃掉
+          if (won || stopped) { try { data.terminate(); } catch { /* ignore */ } return; } // 已有胜者或隧道已停止 → 弃掉
           bridge(data);
         });
-        data.on('error', () => {
+        data.on('unexpected-response', (_req, res) => {
           if (done) return;
           done = true;
           clearTimeout(timer);
+          const status = res.statusCode;
+          recordReason(typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599
+            ? `http_${status}`
+            : 'http_unknown');
+          inflight.delete(data);
+          try { data.terminate(); } catch { /* ignore */ }
+          onFail();
+        });
+        data.on('error', (error) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          recordError(error);
+          inflight.delete(data);
+          onFail();
+        });
+        data.on('close', (code) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          recordReason(typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 65_535
+            ? `close_${code}`
+            : 'close_unknown');
           inflight.delete(data);
           onFail();
         });
@@ -565,10 +726,12 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     dialWave();
   }
 
+  emitSnapshot();
   connect();
 
   return {
     stop(): void {
+      setControlState('disconnected');
       stopped = true;
       cleanupSock();
       if (reconnectTimer) {
@@ -640,6 +803,10 @@ export function bridgeDataChannel(
     platformUrl?: string;
     /** Called once when the bridge reaches its hard teardown (natural or forced). */
     onClosed?: () => void;
+    /** Called once when the local Dashboard TCP connection is established. */
+    onLocalConnect?: () => void;
+    /** Called at most once when the local TCP fails before 'connect'. */
+    onLocalConnectError?: (error: unknown) => void;
   },
 ): PlatformDataBridgeHandle {
   const textBase64 = options?.encoding === 'base64';
@@ -647,7 +814,14 @@ export function bridgeDataChannel(
   // Lets the dashboard recognise requests that really came through the
   // platform (and only those) as carrying platform-injected identity headers.
   let forgetBridge = (): void => {};
+  let localConnected = false;
+  let localConnectSettled = false;
   tcp.on('connect', () => {
+    localConnected = true;
+    if (!localConnectSettled) {
+      localConnectSettled = true;
+      try { options?.onLocalConnect?.(); } catch { /* observer must not break the bridge */ }
+    }
     forgetBridge = registerPlatformTunnelBridge(tcp.localPort, {
       textFrames: textBase64,
       machineId: options?.machineId,
@@ -655,6 +829,14 @@ export function bridgeDataChannel(
     });
   });
   tcp.on('close', () => forgetBridge());
+  // Shared once-fence for "the data path never became locally ready": either the
+  // local TCP failed before connect OR the platform WS closed/errored first. Both
+  // count as one stream failure so they cannot double-count or mask an outage.
+  const notifyPreConnectFailure = (error: unknown): void => {
+    if (localConnected || localConnectSettled) return;
+    localConnectSettled = true;
+    try { options?.onLocalConnectError?.(error); } catch { /* observer must not break teardown */ }
+  };
   // 交互式终端关 Nagle：终端输出常被拆成「回显字符 + 光标/颜色控制序列」这类分帧小包，
   // Nagle 会把紧随其后的小包扣到对端 delayed-ACK(~40ms)才发出。网页终端经平台隧道中转时
   // 这条桥接 socket 串在链路中间，用户就感到每隔一下卡 ~40ms；本机直连不经隧道故不卡。
@@ -807,13 +989,25 @@ export function bridgeDataChannel(
     }
   });
 
-  winner.on('close', kill);
-  winner.on('error', kill);
+  winner.on('close', (code: number) => {
+    // A platform WS that closes before the local TCP is ready never delivered
+    // locally; count it through the shared once-fence (normal close after connect
+    // is a completed stream and is ignored because localConnected is true).
+    notifyPreConnectFailure({ code: typeof code === 'number' ? `WS_CLOSE_${code}` : 'WS_CLOSE' });
+    kill();
+  });
+  winner.on('error', (error: unknown) => {
+    notifyPreConnectFailure(error);
+    kill();
+  });
   // ⚠️ 不要在 tcp 'close' 上直接 kill：'end'（对端 FIN）之后紧跟就是 'close'，
   // 那会立刻 terminate 掉正在刷出的 WebSocket，把 finish() 的排空又变回截断。
   // 本地 socket 关掉后由 finish()/winner 的 close 事件负责收尾。
   tcp.on('close', () => { if (!ending) kill(); });
-  tcp.on('error', kill);
+  tcp.on('error', (error) => {
+    notifyPreConnectFailure(error);
+    kill();
+  });
   // 本地 dashboard 读完即关：半关会让隧道另一头一直等，所以收尾。走 finish() 而非 kill()，
   // 否则 Bun 内部队列里未发出的尾部会被丢掉（见 finish() 上的实测数据）。
   tcp.on('end', finish);

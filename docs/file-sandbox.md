@@ -250,6 +250,8 @@ worker spawnCli
 
 两件明确不在射程内、也不该只为这条规则加固的：**TOCTOU**（校验后到 spawn/bind 前把目录换成链接）与**挂载点**（末段是 bind/FUSE 挂载点仍算真目录）。两者都需要宿主级写权限，而拿到宿主级写权限的人本来就能改 `bots.json` 关掉沙盒；且策略里每条路径规则（`workingDir`、`botHome`、`cliDataPaths`…）都在同一时点做一次性检查，同样成立。
 
+**TRAE plugins 缓存是单独加强的例外**：traex/coco 经 `sandboxPinnedReadonlyPath` 声明 `<TRAE_HOME>/plugins`，worker 用 bigint dev/inode 比较 `lstat → realpath → stat` 的目录身份，且不再把结果交给第二次 realpath。Linux 的最终 `/bin/sh` 启动器（PTY 与 tmux/HC 的 args-file 形态相同）调用 Botmux 自身的隐藏 helper，以 `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK` 打开目录、fstat 复核身份，再把该 fd 作为 bwrap 的 fd 6 执行 `--ro-bind-fd`；helper 等待 bwrap 并转发终止信号，不引入 Python/Perl 依赖。prepare 后到 exec 前换成外部 symlink 或 FIFO 都会有界拒绝启动，mount source 仍是已打开的目录。macOS Seatbelt 只有路径规则、没有 fd mount 等价物：生成策略前会拒绝 canonicalization 期间的身份变化，但**生成后到实际 spawn 之间仍存在同用户写入者可利用的替换窗口**；默认沙盒内 agent 对 TRAE 根没有写权限，不能自行换链，而同用户宿主进程本来就能读这些文件。这一残余边界不宣称已闭合，也不改变上一段对其它通用路径规则的说明。
+
 ## botmux send 中转（关键）
 
 `botmux send` 原本**直连飞书**（读 `bots.json` 拿密钥）。沙盒里没有 `bots.json`，所以：

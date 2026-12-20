@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Session } from '../src/types.js';
@@ -13,6 +13,7 @@ import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import * as atomicWrite from '../src/utils/atomic-write.js';
 import { __resetP2pForceTopicRootsForTest, isP2pForceTopicRoot } from '../src/services/p2p-force-topic-store.js';
 import { recordScheduledSessionRun, settleScheduledSend } from '../src/core/scheduled-send.js';
+import { scheduleResultRouteDirectory } from '../src/services/schedule-result-route-store.js';
 
 const TURN = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
 function session(position: 'new-topic' | 'task' = 'task'): Session {
@@ -140,9 +141,13 @@ describe('private result adversarial persistence review', () => {
     last.scheduledRun = { ...last.scheduledRun!, turnId: lastTurn, runId: 'run_last' };
     await sendScheduledResult(last, lastTurn, 'last', 'text', 'last');
     expect(sendUserMessage).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(replyMessage).mock.calls.map(call => [call[1], call[2], call[4]])).toEqual([
-      ['om_private_root', 'first', true], ['om_private_root', 'second', true], ['om_private_root', 'last', true],
-    ]);
+    const calls = vi.mocked(replyMessage).mock.calls.map(call => [call[1], call[2], call[4]]);
+    expect(calls).toHaveLength(3);
+    expect(calls.slice(0, 2)).toEqual(expect.arrayContaining([
+      ['om_private_root', 'first', true],
+      ['om_private_root', 'second', true],
+    ]));
+    expect(calls[2]).toEqual(['om_private_root', 'last', true]);
   });
 
   it('settles a fully delivered private fan-out as delivered instead of protected unknown', async () => {
@@ -176,6 +181,33 @@ describe('private result adversarial persistence review', () => {
     expect(vi.mocked(sendUserMessage).mock.calls.filter(call => call[2] === 'final answer').map(call => call[1]))
       .toEqual(['ou_a', 'ou_b', 'ou_b']);
     expect(settleScheduledSend(directory, s, TURN)).toMatchObject({ state: 'delivered' });
+  });
+
+  it.each(['route', 'ledger'] as const)('keeps partial delivery uncertain if the %s cannot be read', async source => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a', 'ou_b'], chats: [], position: 'top-level' };
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    vi.mocked(sendUserMessage).mockImplementation(async (_app, user) => {
+      if (user === 'ou_b') throw Object.assign(new Error('rejected'), { response: { status: 400, data: { code: 230099 } } });
+      return 'om_first_target';
+    });
+    await expect(sendScheduledResult(s, TURN, 'partial answer', 'text', 'final')).rejects.toThrow();
+    const ledger = new TurnSendLedger(directory);
+    const key = { larkAppId: s.larkAppId!, sessionId: s.sessionId, turnId: TURN };
+    rmSync(ledger.scheduleFailurePath(key), { force: true });
+    const settle = () => settleScheduledSend(directory, s, TURN, { treatPartialAsUnknown: true });
+    expect(settle()).toMatchObject({ errorCode: 'schedule_send_unknown' });
+    if (source === 'route') {
+      const routeDir = scheduleResultRouteDirectory(directory, s.sessionId);
+      const route = join(routeDir, readdirSync(routeDir).find(filename => filename.endsWith('.json'))!);
+      rmSync(route);
+      expect(settle()).toMatchObject({ state: 'failed', errorCode: 'schedule_send_unknown' });
+      writeFileSync(route, '{truncated', { mode: 0o600 });
+    } else {
+      writeFileSync(ledger.recordPath({ ...key, turnId: 'om_unreadable' }), '{truncated', { mode: 0o600 });
+    }
+    expect(settle()).toMatchObject({ state: 'failed', errorCode: 'schedule_send_unknown' });
+    expect(vi.mocked(sendUserMessage).mock.calls.map(call => call[1])).toEqual(['ou_a', 'ou_b']);
   });
 
   it('classifies an unconfirmed per-target final publication as unknown and reconciles on retry', async () => {

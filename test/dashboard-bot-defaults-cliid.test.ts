@@ -52,23 +52,51 @@ function stubAgentAuxiliaryReads(): void {
 }
 
 describe('bot defaults task tabs', () => {
-  it('renders six accessible categories and supports pointer selection', () => {
+  it('renders seven in-page config categories plus a separate Oncall workbench entry', () => {
     const onChange = vi.fn();
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
       renderer = TestRenderer.create(React.createElement(BotDefaultsTabs, {
-        active: 'common' satisfies BotDefaultsTab,
+        active: 'overview' satisfies BotDefaultsTab,
         onChange,
       }));
     });
 
-    const tabs = renderer.root.findAllByProps({ role: 'tab' });
-    expect(tabs).toHaveLength(6);
+    const tablist = renderer.root.findByProps({ role: 'tablist' });
+    const tabs = tablist.findAllByProps({ role: 'tab' });
+    expect(tabs).toHaveLength(7);
+    expect(tabs.map(tab => tab.props.id)).toEqual([
+      'bd-tab-overview', 'bd-tab-common', 'bd-tab-memory', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
+    ]);
     expect(tabs[0]!.props['aria-selected']).toBe(true);
     expect(tabs[1]!.props.tabIndex).toBe(-1);
 
-    act(() => tabs[3]!.props.onClick());
-    expect(onChange).toHaveBeenCalledWith('security');
+    // Oncall 已移出 tablist：仍是带原 id 的动作入口，但不再是 role="tab"。
+    const oncallEntry = renderer.root.findByProps({ id: 'bd-tab-oncall' });
+    expect(oncallEntry.props.role).toBeUndefined();
+    expect(oncallEntry.props['aria-current']).toBeUndefined();
+    expect(tablist.findAll(node => node === oncallEntry)).toHaveLength(0);
+    act(() => oncallEntry.props.onClick());
+    expect(onChange).toHaveBeenCalledWith('oncall');
+
+    act(() => tabs[4]!.props.onClick());
+    expect(onChange).toHaveBeenLastCalledWith('security');
+  });
+
+  it('marks the Oncall entry current while the workbench route is active', () => {
+    const onChange = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(BotDefaultsTabs, {
+        active: 'oncall' satisfies BotDefaultsTab,
+        oncallStatus: { tone: 'ready', value: 'Ready' },
+        onChange,
+      }));
+    });
+    const entry = renderer.root.findByProps({ id: 'bd-tab-oncall' });
+    expect(entry.props['aria-current']).toBe('page');
+    expect(entry.findByType('i').props.className).toBe('oncall-v2-dot is-ready');
+    expect(renderer.root.findAllByProps({ role: 'tab' }).every(tab => tab.props['aria-selected'] === false)).toBe(true);
   });
 
   it('wraps arrow-key navigation and supports Home / End', () => {
@@ -86,9 +114,9 @@ describe('bot defaults task tabs', () => {
     act(() => tabs[0]!.props.onKeyDown(event('ArrowLeft')));
     expect(onChange).toHaveBeenLastCalledWith('advanced');
     act(() => tabs.at(-1)!.props.onKeyDown(event('ArrowRight')));
-    expect(onChange).toHaveBeenLastCalledWith('common');
+    expect(onChange).toHaveBeenLastCalledWith('overview');
     act(() => tabs[2]!.props.onKeyDown(event('Home')));
-    expect(onChange).toHaveBeenLastCalledWith('common');
+    expect(onChange).toHaveBeenLastCalledWith('overview');
     act(() => tabs[2]!.props.onKeyDown(event('End')));
     expect(onChange).toHaveBeenLastCalledWith('advanced');
   });
@@ -3322,6 +3350,17 @@ describe('reply footer parent response synchronization', () => {
 });
 
 describe('Codex CLI runtime no-progress notice (3.2 dashboard switch)', () => {
+  it.each(['codex-app', 'codex'])('shows the default first reminder at 300s for Lark %s', cliId => {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(CodexAppDisplaySection, {
+        bot: { larkAppId: 'cli_codex', cliId }, putCardPref: vi.fn(), patchBot: vi.fn(),
+      }));
+    });
+    expect(renderer.root.findByProps({ 'data-input': 'no-progress-timeout-sec' }).props.placeholder).toBe('300');
+    act(() => renderer.unmount());
+  });
+
   it('shows the CLI opt-in (not App-only controls) and PUTs cliEnabled while preserving enabled', async () => {
     const patchBot = vi.fn();
     const fetches: Array<{ url: string; body: unknown }> = [];

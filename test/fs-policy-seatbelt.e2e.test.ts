@@ -10,7 +10,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { buildFsPolicy, compileToSeatbelt } from '../src/adapters/cli/fs-policy.js';
@@ -81,6 +81,14 @@ d('Seatbelt three-tier enforcement (real sandbox-exec)', () => {
   it('processes bootstrap under deny-read-default (bsd.sb base): node runs + writes rw', () => {
     expect(allowed('node', '-e', 'process.exit(0)')).toBe(true);
     expect(allowed('node', '-e', `require('fs').writeFileSync(${JSON.stringify(join(S, 'proj/n.txt'))},'ok')`)).toBe(true);
+  });
+
+  const xcodeIt = darwin && existsSync('/Applications/Xcode.app') ? it : it.skip;
+  xcodeIt('Xcode shims (/usr/bin/git, /usr/bin/python3) work read-only while /Applications stays unlisted', () => {
+    expect(allowed('/usr/bin/git', '--version')).toBe(true);
+    expect(allowed('/usr/bin/python3', '--version')).toBe(true);
+    expect(allowed('/bin/ls', '/Applications')).toBe(false);
+    expect(allowed('/usr/bin/touch', '/Applications/Xcode.app/.botmux-ro-probe')).toBe(false);
   });
 
   /**

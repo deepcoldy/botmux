@@ -161,13 +161,15 @@ export function parseDebugModelsJson(stdout: string): string[] {
 /**
  * 执行 `<bin> <args>` 枚举模型：仅 dashboard 在用户选中该 CLI 时按需调用，不在 daemon / worker 启动路径上；
  * 任何异常（spawn 失败 / 超时 / 输出非法或为空）一律 fail-soft 返回 null，picker 回退到适配器的 modelChoices。
- * 整包目录可达数百 KB，故 maxBuffer 给到 16MB、8s 超时兜底。
+ * 整包目录可达数百 KB，故 maxBuffer 给到 16MB、默认 8s 超时兜底；冷启动需要现场拉取目录的 CLI
+ * （如 omp 首次 `models --json` 实测约 12s）可显式放宽 timeoutMs。
  */
 export async function detectModelsViaExec(
   bin: string,
   args: readonly string[],
   parse: (stdout: string) => string[],
   env?: NodeJS.ProcessEnv,
+  timeoutMs = 8000,
 ): Promise<readonly string[] | null> {
   try {
     // lazy promisify：顶层 promisify(execFile) 会在部分 mock child_process
@@ -176,7 +178,7 @@ export async function detectModelsViaExec(
     const execFileAsync = promisify(execFile);
     const { stdout } = await execFileAsync(bin, [...args], {
       ...(env ? { env } : {}),
-      timeout: 8000,
+      timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
       windowsHide: true,
     });

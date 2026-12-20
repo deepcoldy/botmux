@@ -1,13 +1,15 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { PersistentBackendTarget } from '../adapters/backend/types.js';
 import { terminalViewerHoldsWorker } from './terminal-viewer-presence.js';
-import type { DaemonSession } from './types.js';
+import { isHttpVirtualSession, type DaemonSession } from './types.js';
 import {
   cliReportsTurnTerminals,
   hasPendingOrdinaryImInput,
   hasUnacceptedCliInput,
   hasUnsettledAcceptedInput,
+  isSessionEffortChangeInFlight,
   isSessionTransferring,
+  isWorkerReadyForSuspend,
   latestUnsettledAcceptedInput,
   protectedMcpCallHoldUntil,
   suspendWorker,
@@ -26,6 +28,10 @@ import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.j
 import { logger } from '../utils/logger.js';
 import { hasDurableIngressWaiting } from './durable-ingress-wait.js';
 import { authorizationContinuationHolds } from './external-authorization-lifecycle.js';
+import { hasPendingSessionTurns } from './session-turn-queue.js';
+import { isSharedAdoptSession } from './shared-adopt.js';
+import { lookupLatestSettledResultStrict } from '../services/async-trigger-store.js';
+import { CODEX_RATE_LIMIT_ERROR_CODE } from '../services/codex-transcript.js';
 
 /**
  * Default per-bot live-session cap applied when a bot has no explicit
@@ -37,6 +43,7 @@ import { authorizationContinuationHolds } from './external-authorization-lifecyc
  */
 export const DEFAULT_MAX_LIVE_WORKERS = 30;
 export const IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS = 1_000;
+const RATE_LIMITED_CAP_EFFECT_TIMEOUT_MS = 1_000;
 /** Maximum confirmed idle suspends in one bot's marginal admission reclaim. */
 export const ADMISSION_RECLAIM_MAX_SUSPEND = 4;
 /** Bound the extra durable confirmation wait ahead of the existing retry delay. */
@@ -240,15 +247,18 @@ function conservativeIdleActivityAt(ds: DaemonSession): number | undefined {
  * Strict "this generation owns no unsettled work" predicate shared by the
  * operator age sweep and the CPU-driven idle-spin / host-pressure reclaims.
  *
- * This is deliberately stronger than `suspendableIdleCandidates` (the cap/TTL
- * fast path): an idle screen can coexist with a turn the worker has accepted
+ * An idle screen can coexist with a turn the worker has accepted
  * but not submitted, a scheduled run whose settlement is pending, a dashboard
  * activation tail, or a prompt-cache keep-alive / idle auto-compact turn. Any
  * of those would be destroyed by a suspend, so unknown or pending state fails
- * closed here. New guards must be added HERE, not only to the automatic
- * selector, so operator and automatic reclaims never drift apart.
+ * closed here. The rate-limited cap path shares the work guards and separately
+ * verifies the limit and terminal receipt.
  */
 export function hasUnsettledIdleSuspendState(ds: DaemonSession, now: number = Date.now()): boolean {
+  return !!ds.usageLimit || hasUnsettledSuspendWork(ds, now);
+}
+
+function hasUnsettledSuspendWork(ds: DaemonSession, now: number): boolean {
   return hasProtectedSessionMutationOwnership(ds)
     || authorizationContinuationHolds(ds, now)
     || isSessionTransferring(ds)
@@ -264,7 +274,6 @@ export function hasUnsettledIdleSuspendState(ds: DaemonSession, now: number = Da
     || (ds.tuiPromptOptions?.length ?? 0) > 0
     || !!ds.tuiPromptProcessing
     || !!ds.agentAttention
-    || !!ds.usageLimit
     // A turn the worker accepted is not the same as a turn the CLI started;
     // the screen can still show a cached idle.
     || hasPendingOrdinaryImInput(ds)
@@ -732,6 +741,68 @@ function holdsReclaimForUnsettledTurn(ds: DaemonSession, now: number): boolean {
   return !expired;
 }
 
+// A sweep can retry a teardown it could not verify, using the same worker and
+// exact control operation. A different control still owns its own recovery.
+const rateLimitedSuspends = new WeakMap<DaemonSession, { worker: LiveWorkerTarget['worker']; operationId: string }>();
+
+function canReclaimRateLimitedWorker(ds: DaemonSession, now: number, suspendOperationId?: string): boolean {
+  const limit = ds.usageLimit;
+  // The persisted retry-ready display may lag the in-memory clock. The
+  // teardown separately requires a durable trigger result.
+  return ds.lastScreenStatus === 'limited'
+    && ds.session.status === 'active'
+    && ds.session.locked !== true
+    && !isSharedAdoptSession(ds)
+    && isSuspendableBackendType(ds.initConfig?.backendType)
+    && (ds.initConfig?.cliId ?? ds.session.cliId) === 'codex'
+    && !!ds.session.cliSessionId
+    && isHttpVirtualSession(ds.chatId)
+    && isWorkerReadyForSuspend(ds, suspendOperationId)
+    && limit?.kind === 'rate'
+    && limit.retryReady === true
+    && limit.retryAtMs <= now
+    && !ds.activeInteractiveTurn
+    && !ds.preparingInteractiveTurn
+    && !ds.quotaFallbackChainSwitching
+    && !ds.quotaFallbackChainRetries?.timer
+    && !ds.quotaFallbackChainRetries?.inFlight
+    && !ds.pendingWaitPromises?.size
+    && !ds.idempotentAsyncTurns?.size
+    && ![...(ds.asyncTriggerResults?.values() ?? [])].some(result => result.status === 'pending')
+    && !isSessionEffortChangeInFlight(ds)
+    && !hasPendingSessionTurns(ds.session.sessionId)
+    && !hasDurableIngressWaiting(ds, now)
+    && !hasUnsettledSuspendWork(ds, now)
+    && !hasUnacceptedCliInput(ds)
+    && !holdsReclaimForUnsettledTurn(ds, now);
+}
+
+function rateLimitedSuspendOperationId(ds: DaemonSession): string | undefined {
+  const claim = rateLimitedSuspends.get(ds);
+  return claim && claim.worker === ds.worker && ds.lastScreenStatus === 'limited' && !ds.workerReady
+    ? claim.operationId : undefined;
+}
+
+function hasSettledRateLimitedTrigger(ds: DaemonSession): boolean {
+  // A live failure projection can exist even when its durable write failed.
+  // Require the disk receipt so the caller can still retrieve it after suspend.
+  try {
+    const hit = lookupLatestSettledResultStrict(ds.session.sessionId, ds.larkAppId);
+    const lastInputTurn = ds.lastCliInputTurnId ?? ds.session.lastCliInputTurnId;
+    return hit?.result.status === 'failed'
+      && hit.result.terminalErrorCode === CODEX_RATE_LIMIT_ERROR_CODE
+      && hit.result.failedAt !== undefined
+      && hit.triggerId === lastInputTurn
+      && (ds.latestAsyncTriggerId === undefined || hit.triggerId === ds.latestAsyncTriggerId)
+      && (ds.currentTurnId === undefined || hit.triggerId === ds.currentTurnId)
+      && (ds.lastDirectTerminalInputAt ?? 0) <= hit.result.failedAt
+      && ds.lastMessageAt <= hit.result.failedAt;
+  } catch (error) {
+    logger.debug(`[idle-worker-sweeper] rate-limited trigger receipt unavailable for ${ds.session.sessionId}: ${String(error)}`);
+    return false;
+  }
+}
+
 /**
  * Shared candidate guards for every reclaim policy (count cap, idle TTL,
  * admission rescue). A live worker is eligible only when:
@@ -739,7 +810,7 @@ function holdsReclaimForUnsettledTurn(ds: DaemonSession, now: number): boolean {
  *    observe/bridge session into a normal botmux session on resume), and
  *  - its backend survives a kill + cold resume (tmux/herdr/zellij/zmx only;
  *    pty/riff/mojo are skipped), and
- *  - it is currently idle (never cut off an in-flight reply), and
+ *  - it is currently idle, or eligible for the count cap's rate-limit path, and
  *  - no background task it launched is still running, and
  *  - no input delivered to it is still waiting for its CLI to take it, and
  *  - no answer of its last turn is still on its way to the group (bounded,
@@ -764,11 +835,13 @@ function canReclaimIdleWorker(ds: DaemonSession, now: number): boolean {
 function suspendableIdleCandidates(
   activeSessions: Map<string, DaemonSession>,
   now: number = Date.now(),
+  includeRateLimited = false,
 ): LiveWorkerTarget[] {
   const ranked: Array<{ target: LiveWorkerTarget; activity: number; lastMessage: number }> = [];
   for (const [key, ds] of activeSessions) {
     const target = liveWorkerTarget(key, ds);
-    if (!target || !canReclaimIdleWorker(ds, now)) continue;
+    if (!target || !(canReclaimIdleWorker(ds, now)
+      || (includeRateLimited && canReclaimRateLimitedWorker(ds, now, rateLimitedSuspendOperationId(ds))))) continue;
     ranked.push({ target, activity: conservativeIdleActivityAt(ds) ?? 0, lastMessage: ds.lastMessageAt || 0 });
   }
   return ranked.sort((a, b) => a.activity - b.activity || a.lastMessage - b.lastMessage)
@@ -783,8 +856,36 @@ function exceedsLiveWorkerCap(activeSessions: Map<string, DaemonSession>, cap: n
   return false;
 }
 
+function ownsRateLimitedCapCandidate(
+  activeSessions: Map<string, DaemonSession>,
+  target: LiveWorkerTarget,
+  cap: number,
+  now: number,
+  suspendOperationId?: string,
+): boolean {
+  const { ds, worker } = target;
+  const claim = rateLimitedSuspends.get(ds);
+  const retryingOwnTeardown = claim?.worker === worker && claim.operationId === suspendOperationId;
+  // A positive cap lets an already-claimed teardown converge even if the live
+  // count has since returned to the cap (the operation was authorized while
+  // over cap). cap <= 0 is the documented "never count-suspend" escape hatch:
+  // it revokes even a pending retry's permission, leaving an undetermined
+  // operation as 'uncertain' rather than fabricating a failed result.
+  const capAllows = cap > 0 && (retryingOwnTeardown || exceedsLiveWorkerCap(activeSessions, cap));
+  const owns = stillOwnsLiveWorker(activeSessions, target)
+    && capAllows
+    && !terminalViewerHoldsWorker(worker, now)
+    && canReclaimRateLimitedWorker(ds, now, suspendOperationId)
+    && hasSettledRateLimitedTrigger(ds);
+  if (owns && suspendOperationId !== undefined) {
+    rateLimitedSuspends.set(ds, { worker, operationId: suspendOperationId });
+  }
+  return owns;
+}
+
 function idleTtlExpiredNow(ds: DaemonSession, opts: IdleWorkerSweepOptions): boolean {
-  return opts.idleTtlMs !== undefined
+  return ds.lastScreenStatus === 'idle'
+    && opts.idleTtlMs !== undefined
     && ds.idleSinceAt !== undefined
     && ds.idleSinceAt + opts.idleTtlMs <= (opts.now ?? Date.now());
 }
@@ -824,46 +925,43 @@ function suspendAutomaticCandidate(
  * while under the cap. The two policies take the UNION of the same ordered,
  * guarded candidate list in one pass and reuse the same suspendWorker path.
  *
- * The count policy deliberately has NO idle-time threshold: while resources
- * allow, an old session is never timed out by the cap. A session mid-turn
- * (`lastScreenStatus !== 'idle'`), or one whose background tasks still run, is
- * never suspended. If every over-cap session is busy, none are count-suspended
- * this round and the next sweep retries.
+ * The count policy has no idle-time threshold and can also suspend Codex HTTP
+ * sessions with a settled rate-limit failure after the retry window. Busy
+ * sessions stay live and the next sweep rechecks eligibility.
  */
 export function sweepIdleWorkers(
   activeSessions: Map<string, DaemonSession>,
   opts: IdleWorkerSweepOptions = {},
 ): IdleWorkerSweepResult[] {
   const cap = opts.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-  const ttlEnabled = opts.idleTtlMs !== undefined;
   const running = liveWorkers(activeSessions);
-  const overCap = cap > 0 ? Math.max(0, running.length - cap) : 0;
-  if (!ttlEnabled && (cap <= 0 || overCap === 0)) return [];
-
+  const overCap = cap > 0 && running.length > cap;
   const now = opts.now ?? Date.now();
-  const ttlExpired = new Set<string>();
-  if (ttlEnabled) {
-    for (const ds of running) {
-      // Sessions without a stamped idle edge (e.g. restored mid-idle after a
-      // daemon restart) are NOT TTL-suspended until the next real idle edge.
-      if (ds.idleSinceAt !== undefined && ds.idleSinceAt + (opts.idleTtlMs as number) <= now) {
-        ttlExpired.add(ds.session.sessionId);
-      }
-    }
-    if (overCap === 0 && ttlExpired.size === 0) return [];
-  }
+  const sweepOpts = { ...opts, now };
+  const retryingTeardown = running.some(ds => rateLimitedSuspendOperationId(ds) !== undefined);
+  if (!overCap && !retryingTeardown && !running.some(ds => idleTtlExpiredNow(ds, sweepOpts))) return [];
 
   const suspended: IdleWorkerSweepResult[] = [];
   let liveCount = running.length;
-  for (const { ds } of suspendableIdleCandidates(activeSessions, now)) {
-    const isTtl = ttlExpired.has(ds.session.sessionId);
+  for (const target of suspendableIdleCandidates(activeSessions, now, overCap || retryingTeardown)) {
+    const { ds } = target;
+    const isTtl = idleTtlExpiredNow(ds, sweepOpts);
     // TTL victims suspend regardless of the cap; a non-TTL candidate only
     // fills the count backfill while still over cap (TTL suspensions lower
     // liveCount too, so the cap may be reached early). `continue` (not break):
     // later TTL-due entries must still be visited.
-    if (!isTtl && (cap <= 0 || liveCount <= cap || terminalViewerHoldsWorker(ds.worker, now))) continue;
+    const retryOperationId = rateLimitedSuspendOperationId(ds);
+    if (!isTtl && (terminalViewerHoldsWorker(ds.worker, now)
+      || ((cap <= 0 || liveCount <= cap) && retryOperationId === undefined))) continue;
     const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
-    if (!suspendWorker(ds, reason)) continue;
+    if (ds.lastScreenStatus === 'limited') {
+      if (!suspendWorker(ds, reason, operationId =>
+        ownsRateLimitedCapCandidate(activeSessions, target, cap, opts.now ?? Date.now(), operationId),
+      retryOperationId)) continue;
+      rateLimitedSuspends.delete(ds);
+    } else if (!suspendWorker(ds, reason)) {
+      continue;
+    }
     suspended.push({ sessionId: ds.session.sessionId, reason });
     liveCount--;
   }
@@ -881,43 +979,75 @@ export async function sweepIdleWorkersAsync(
   opts: IdleWorkerSweepOptions = {},
   yieldBetweenCandidates: () => Promise<void> = yieldToEventLoop,
 ): Promise<IdleWorkerSweepResult[]> {
-  const cap = opts.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-  const ttlEnabled = opts.idleTtlMs !== undefined;
+  const initialCap = opts.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
   const initialRunning = liveWorkers(activeSessions);
-  const initiallyOverCap = cap > 0 ? initialRunning.length > cap : false;
-  const initiallyTtlDue = ttlEnabled && initialRunning.some(ds => idleTtlExpiredNow(ds, opts));
-  if (!initiallyOverCap && !initiallyTtlDue) return [];
+  const initiallyOverCap = initialCap > 0 && initialRunning.length > initialCap;
+  const initiallyTtlDue = initialRunning.some(ds => idleTtlExpiredNow(ds, opts));
+  const retryingTeardown = initialRunning.some(ds => rateLimitedSuspendOperationId(ds) !== undefined);
+  if (!initiallyOverCap && !initiallyTtlDue && !retryingTeardown) return [];
 
-  const candidates = suspendableIdleCandidates(activeSessions, opts.now ?? Date.now());
+  const candidates = suspendableIdleCandidates(activeSessions, opts.now ?? Date.now(), initiallyOverCap || retryingTeardown);
   const suspended: IdleWorkerSweepResult[] = [];
-  for (const target of candidates) {
-    await yieldBetweenCandidates();
-    const candidate = target.ds;
-    if (!stillOwnsLiveWorker(activeSessions, target)
-      || !canReclaimIdleWorker(candidate, opts.now ?? Date.now())) continue;
-    const isTtl = idleTtlExpiredNow(candidate, opts);
-    if (!isTtl && (cap <= 0 || !exceedsLiveWorkerCap(activeSessions, cap) || terminalViewerHoldsWorker(candidate.worker, opts.now ?? Date.now()))) continue;
-    const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
-    // Capture the generation BEFORE the kill: the worker exit fence may advance
-    // ds.workerGeneration asynchronously, and the result must identify the
-    // generation this sweep actually suspended.
-    const suspendedWorkerGeneration = candidate.workerGeneration;
-    if (!suspendAutomaticCandidate(candidate, reason, 'cap_ttl')) continue;
-    suspended.push({
-      sessionId: candidate.session.sessionId,
-      reason,
-      workerGeneration: suspendedWorkerGeneration,
-    });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let deadline = Infinity;
+  let open = true;
+  let timedOut: Promise<false> | undefined;
+  const hasTime = () => open && performance.now() < deadline;
+  try {
+    for (const target of candidates) {
+      await yieldBetweenCandidates();
+      const candidate = target.ds;
+      if (!stillOwnsLiveWorker(activeSessions, target)) continue;
+
+      const now = opts.now ?? Date.now();
+      const cap = opts.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+      const isTtl = idleTtlExpiredNow(candidate, { ...opts, now });
+      const retryOperationId = rateLimitedSuspendOperationId(candidate);
+      if (!isTtl && (terminalViewerHoldsWorker(target.worker, now)
+        || (retryOperationId === undefined && (cap <= 0 || !exceedsLiveWorkerCap(activeSessions, cap))))) continue;
+
+      const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
+      if (candidate.lastScreenStatus === 'limited') {
+        if (!hasTime() || !canReclaimRateLimitedWorker(candidate, now, retryOperationId)) continue;
+        // A slow primary checkpoint must not hold this bot's admission gate
+        // or let a late callback destroy a worker after the sweep has returned.
+        if (!timedOut) {
+          deadline = performance.now() + RATE_LIMITED_CAP_EFFECT_TIMEOUT_MS;
+          timedOut = new Promise<false>(resolve => {
+            timer = setTimeout(() => { open = false; resolve(false); }, RATE_LIMITED_CAP_EFFECT_TIMEOUT_MS);
+            timer.unref?.();
+          });
+        }
+        try {
+          const result = suspendWorkerAsync(candidate, reason, operationId =>
+            hasTime() && ownsRateLimitedCapCandidate(activeSessions, target,
+              opts.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS, opts.now ?? Date.now(), operationId)
+            && hasTime(), retryOperationId);
+          if (!await Promise.race([result, timedOut])) continue;
+        } catch (error) {
+          logger.error(`[idle-worker-sweeper] rate-limited suspend failed for ${target.sessionId}: ${String(error)}`);
+          continue;
+        } finally {
+          if (candidate.worker !== target.worker) rateLimitedSuspends.delete(candidate);
+        }
+      } else if (!canReclaimIdleWorker(candidate, now) || !suspendAutomaticCandidate(candidate, reason, 'cap_ttl')) {
+        continue;
+      }
+      suspended.push({ sessionId: target.sessionId, reason, workerGeneration: target.generation });
+    }
+  } finally {
+    open = false;
+    if (timer) clearTimeout(timer);
   }
   return suspended;
 }
 
 /**
  * Reclaim idle workers to rescue a fork that was rejected in the marginal
- * memory band (available memory below reserve by ≤10%). Same candidate guards
- * as {@link sweepIdleWorkers}, but the count cap is IGNORED: admission rescue is
- * itself the memory-protection action. At most `maxSuspend` LRU sessions are
- * suspended. Returns the sessions actually suspended ('admission_memory').
+ * memory band (available memory below reserve by ≤10%). Admission rescue
+ * selects idle sessions independently of the count cap. Returns up to
+ * `maxSuspend` sessions actually suspended ('admission_memory'), least recently
+ * used first.
  */
 export function reclaimIdleWorkersForAdmission(
   activeSessions: Map<string, DaemonSession>,

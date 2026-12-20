@@ -198,6 +198,32 @@ describe('repairOpenPlatformRedirects', () => {
     expect(clientCalls).toBe(0);
   });
 
+  it('读取 Bot 配置抛错 → load_failed，且不准备会话/不碰 console（不得折叠成空成功）', async () => {
+    let sessionCalls = 0;
+    let clientCalls = 0;
+    const out = await repairOpenPlatformRedirects({
+      prepareSession: async () => { sessionCalls += 1; return okSession(); },
+      clientFactory: async () => { clientCalls += 1; throw new Error('unreachable'); },
+      loadBots: () => { throw Object.assign(new Error('EACCES: bots.json unreadable'), { code: 'EACCES' }); },
+      collectWanted: () => WANTED,
+    });
+
+    expect(out).toMatchObject({ ok: false, reason: 'load_failed' });
+    expect(out.ok === false && out.message).toContain('Bot 配置');
+    expect(sessionCalls).toBe(0);
+    expect(clientCalls).toBe(0);
+  });
+
+  it('成功读到 Bot 但没有可修复目标 → ok 空结果（与 load_failed 区分，不报错）', async () => {
+    const out = await repairOpenPlatformRedirects({
+      prepareSession: async () => { throw new Error('must not prepare session without targets'); },
+      loadBots: () => [],
+      collectWanted: () => WANTED,
+    });
+
+    expect(out).toEqual({ ok: true, results: [], wanted: [] });
+  });
+
   it('cookie 还在但开放平台侧已失效（missing_csrf）同样归到 login_required', async () => {
     const out = await repairOpenPlatformRedirects({
       prepareSession: okSession,

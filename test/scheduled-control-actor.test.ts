@@ -45,6 +45,15 @@ describe('native scheduled control actor', () => {
     expect(authorityChecks.at(-1)!).toBeGreaterThan(members.mock.invocationCallOrder[0]!);
   });
 
+  it('never runs a bot-turn follow-up with its controller as the native actor', async () => {
+    const { input } = fixture();
+    input.authority.grantId = 'bot-turn:workers:worker-session:om_report';
+    await expect(resolveNativeScheduledControlActor(input)).rejects.toThrow('bot-turn follow-up');
+    // Other delegated authority keeps its native controller proof.
+    input.authority.grantId = 'dispatch:delivery-1:cli_a';
+    expect(await resolveNativeScheduledControlActor(input)).toEqual({ openId: 'ou_controller', unionId: 'on_controller' });
+  });
+
   it.each(['turn', 'app', 'chat', 'managed'] as const)('does not publish an actor for mismatched %s', async kind => {
     const { input } = fixture();
     if (kind === 'turn') input.turnId = input.turnId.replace('abcd1234', '1234abcd');

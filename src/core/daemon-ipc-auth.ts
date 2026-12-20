@@ -6,6 +6,8 @@ import {
   signCliAuth,
 } from '../dashboard/auth.js';
 import { loopbackFetch, type LoopbackFetchInit } from './loopback-fetch.js';
+import { daemonIpcReadCache } from './daemon-read-cache.js';
+
 import {
   CONFIG_ACTOR_HEADER,
   currentConfigActor,
@@ -67,8 +69,8 @@ export async function fetchDaemonIpc(
   secret?: string,
 ): Promise<Response> {
   const resolvedSecret = secret ?? loadDaemonIpcSecret();
-  const method = init.method ?? 'GET';
-  return loopbackFetch(`http://127.0.0.1:${port}${path}`, {
+  const method = (init.method ?? 'GET').toUpperCase();
+  const request = loopbackFetch(`http://127.0.0.1:${port}${path}`, {
     method,
     body: init.body as LoopbackFetchInit['body'],
     signal: init.signal ?? undefined,
@@ -80,4 +82,12 @@ export async function fetchDaemonIpc(
       headers: init.headers,
     }),
   });
+  if (method === 'GET' || method === 'HEAD') return request;
+  try {
+    return await request;
+  } finally {
+    // A rejected/timed-out mutation may already have committed. Invalidate before
+    // the caller can issue its next read rather than returning a stale cached body.
+    daemonIpcReadCache.invalidatePort(port);
+  }
 }

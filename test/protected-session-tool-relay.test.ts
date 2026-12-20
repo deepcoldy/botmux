@@ -101,7 +101,7 @@ function completed(result: Awaited<ReturnType<typeof run>>) {
   return result;
 }
 
-async function runInsideRealBwrap(args: string[], options: { targetType?: string; userText?: string; deleteMarker?: boolean } = {}) {
+async function runInsideRealBwrap(args: string[], options: { targetType?: string; userText?: string; deleteMarker?: boolean; dropReadIsolationMarker?: boolean } = {}) {
   const home = join(root, 'home'), workspace = join(home, 'project');
   const botHome = join(root, 'bots', APP), outbox = join(dataDir, 'sandboxes', SID, 'outbox');
   mkdirSync(workspace, { recursive: true });
@@ -133,7 +133,7 @@ async function runInsideRealBwrap(args: string[], options: { targetType?: string
       : { ok: false, error: 'synthetic stale capability' },
     ...relayOptions });
   const child = spawn(sandboxPlan!.bin, sandboxPlan!.args, { env: { ...baseEnv, ...sandboxPlan!.env,
-    BOTMUX_SESSION_ID: SID, BOTMUX_TURN_ID: TURN, BOTMUX_ORIGIN_CHANNEL_ID: CHANNEL } });
+    BOTMUX_READ_ISOLATION: options.dropReadIsolationMarker ? '' : '1', BOTMUX_SESSION_ID: SID, BOTMUX_TURN_ID: TURN, BOTMUX_ORIGIN_CHANNEL_ID: CHANNEL } });
   let stdout = '', stderr = '';
   child.stdout.on('data', chunk => { stdout += String(chunk); });
   child.stderr.on('data', chunk => { stderr += String(chunk); });
@@ -320,6 +320,14 @@ describe.skipIf(process.platform !== 'linux')('protectedResults-only relay insid
   it('fails closed through the read-only index even if the pane deletes the relay marker', async () => {
     const result = await runInsideRealBwrap(['quoted', 'om_protected', '--no-download', '--session-id', SID],
       { deleteMarker: true });
+    expect(result.stderr).not.toContain('CAPTURE_READ_MODE=host-protected');
+    expect(result.stdout).toContain(PROTECTED_RESULT_PLACEHOLDER);
+    expect(result.stdout).not.toContain(SECRET);
+  }, 40_000);
+
+  it('keeps the direct private-cred channel when a real sandboxed child loses the env marker', async () => {
+    const result = await runInsideRealBwrap(['quoted', 'om_protected', '--no-download', '--session-id', SID],
+      { deleteMarker: true, dropReadIsolationMarker: true });
     expect(result.stderr).not.toContain('CAPTURE_READ_MODE=host-protected');
     expect(result.stdout).toContain(PROTECTED_RESULT_PLACEHOLDER);
     expect(result.stdout).not.toContain(SECRET);

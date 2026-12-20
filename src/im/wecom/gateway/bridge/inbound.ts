@@ -18,6 +18,7 @@ import { WECOM_DEFAULT_TALK_COMMANDS } from '../../config/native-core-config.js'
 import {
   nativeRequestGrant,
   nativeApproveRequest,
+  nativeCapability,
   nativeCanApprove,
   nativeScope,
   nativeGrant,
@@ -39,6 +40,7 @@ import {
   commandTriggerArgs,
 } from '../../../../services/command-trigger.js';
 import { turnRepository, wecomTurnEnvelope, wecomTurnRequest } from './turn-request.js';
+import { observeScheduleGroup } from './schedules.js';
 import { saveWecomAttachments, discardWecomAttachments, WecomMediaError, WECOM_MEDIA_MAX_BYTES, WECOM_MEDIA_MAX_ITEMS, type WecomLocalAttachment } from '../media.js';
 import { taskCardActionsExpired } from './card-events.js';
 import {
@@ -108,6 +110,12 @@ interface InboundCommand {
 const GRANT_COMMAND = /^\/(grant|revoke|grant-approve)(?:\s+([\s\S]+))?$/;
 const FEEDBACK_COMMENT = /^\/feedback ([a-f0-9]{64}-final) ([\s\S]+)$/;
 
+/** Only an empty argument or the exact "all" alias targets the group.
+ * A userid with an explicit right (including "all operate") stays personal. */
+function targetsWholeGroup(message: WecomInboundMessage, target: string): boolean {
+  return message.chatType === 'group' && !!message.conversationId && (!target || target.toLowerCase() === 'all');
+}
+
 /** The task key of a message: its msgid under this bot. A group hand-over's task (bridge/peer.ts) is keyed by its request id the same way. */
 export function messageKey(bridge: WecomBridge, message: WecomInboundMessage): string {
   return createHash('sha256').update(JSON.stringify([bridge.options.botId, message.messageId])).digest('hex');
@@ -176,6 +184,9 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       // post in this group, which a peer's group hand-over needs (bridge/peer.ts).
       // Saved with the first save of this message's handling.
       (this.state.native!.seenGroups ??= {})[message.conversationId] = Date.now();
+      // Some commands (including /help) do not emit an admission event.
+      // Publish before replying so a peer needn't wait for the next heartbeat.
+      this.options.onGroupInput?.();
     }
     const capability = this.capability(message, false);
     if (capability === 'denied') {
@@ -202,6 +213,9 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
     if (!ctx) {
       return;
     }
+    // The much broader seenGroups table is also refreshed by denied input.
+    // Remember an allowed user's own group input only after ACL and dedupe.
+    observeScheduleGroup(this, message);
     // 频道 Super-Agent：先过一遍工单路由（关闭时零行为）。命令不走路由。
     // 直通会把消息改投到工单帖的会话，并带上一段 Worker / Router 上下文块。
     if (message.chatType === 'topic') snapshotTopicRoute.call(this);
@@ -332,6 +346,21 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
   const settled = admission
     ? queued.finally(() => { this.mediaAdmissions.delete(admission); })
     : queued;
+  // Publish the pending decision synchronously, before receive() yields.
+  // ACL and deduplication still belong to the lane. A duplicate or denied
+  // revoke can delay a schedule but cannot permanently cancel a one-shot.
+  if (!message.syntheticWorker && message.chatType === 'group') {
+    const grant = GRANT_COMMAND.exec(message.text.trim());
+    if (grant?.[1] === 'revoke' && targetsWholeGroup(message, grant[2]?.trim() ?? '')) {
+      const chat = message.conversationId;
+      const done = new AbortController();
+      this.pendingGroupRevocations.set(chat, done.signal);
+      return settled.finally(() => {
+        if (this.pendingGroupRevocations.get(chat) === done.signal) this.pendingGroupRevocations.delete(chat);
+        done.abort();
+      });
+    }
+  }
   // The lane's /stop command consumes these receipts for its reply; any other
   // outcome (denied, talk-permission refusal, other-member guard, halted,
   // poisoned, duplicate) must still clear them so keys never leak in memory.
@@ -933,41 +962,58 @@ const INBOUND_COMMANDS: readonly InboundCommand[] = [
 
 async function grantCommand(this: WecomBridge, ctx: InboundContext, operation: string, args: string): Promise<void> {
   const { message } = ctx;
-  try {
-    if (operation === 'grant-approve') {
-      if (!nativeApproveRequest(this.state.native!, this.policy(), args.trim(), message.userId, Date.now())) {
-        throw new Error();
-      }
-    } else {
-      const [userId, rights = 'talk'] = args.trim().split(/\s+/);
-      if (!userId
-        || !['talk', 'operate'].includes(rights)
-        || !nativeCanApprove(this.policy(), message.userId)) {
-        throw new Error();
-      }
-      if (operation === 'grant') {
-        nativeGrant(
-          this.state.native!,
-          this.policy(),
-          message.userId,
-          userId,
-          nativeScope(message),
-          rights as 'talk' | 'operate',
-          Date.now(),
-        );
-      } else {
-        const g = this.state.native!.grants[nativeGrantKey(userId, nativeScope(message))];
-        if (g) {
-          g.revoked = true;
-          g.revision++;
-          this.state.native!.epoch++;
-        }
-      }
-    }
-    await saveThenReply.call(this, ctx, '权限变更已保存。');
-  } catch {
-    await saveThenReply.call(this, ctx, '权限变更被拒绝或申请已过期。');
+  const policy = this.policy();
+  const state = this.state.native!;
+  if (!nativeCanApprove(policy, message.userId)) {
+    return saveThenReply.call(this, ctx, '只有机器人的允许用户可以变更权限。');
   }
+  if (operation === 'grant-approve') {
+    const approved = nativeApproveRequest(state, policy, args.trim(), message.userId, Date.now());
+    return saveThenReply.call(this, ctx, approved ? '权限变更已保存。' : '申请不存在、已处理或已过期。');
+  }
+
+  const target = args.trim();
+  const scope = nativeScope(message);
+  if (targetsWholeGroup(message, target)) {
+    const groups = state.openGroups ??= {};
+    if (operation === 'grant') {
+      groups[scope] ??= state.epoch;
+      return saveThenReply.call(this, ctx, [
+        '✅ Botmux 已开放本群对话，不限时、不限次数。',
+        '⚠️ 群成员还需在企微机器人的「可使用的成员」名单中。',
+        '发送 /revoke 可关闭本群授权。',
+      ].join('\n'));
+    }
+    if (Object.hasOwn(groups, scope)) {
+      delete groups[scope];
+      state.epoch++;
+    }
+    delete this.state.scheduleGroups?.[scope];
+    for (const pending of this.pendingScheduleAdmissions.values()) {
+      if (pending.chatId === message.conversationId) pending.controller.abort('revoke');
+    }
+    return saveThenReply.call(this, ctx, '已关闭本群对话授权，单独授予的权限不变。');
+  }
+  const [userId, rights = 'talk', extra] = target.split(/\s+/);
+  if (!userId) {
+    return saveThenReply.call(this, ctx, `仅群聊可省略成员 ID。请使用 /${operation} <userid>。`);
+  }
+  if (extra || (rights !== 'talk' && rights !== 'operate')) {
+    return saveThenReply.call(this, ctx, '请使用 /grant <userid> [talk|operate] 或 /revoke <userid>。');
+  }
+  if (operation === 'grant') {
+    nativeGrant(state, policy, message.userId, userId, scope, rights, Date.now());
+  } else {
+    const grant = state.grants[nativeGrantKey(userId, scope)];
+    if (grant) {
+      grant.revoked = true;
+      grant.revision++;
+      state.epoch++;
+    }
+  }
+  // A failed save or reply is not a refusal. Do not send a contradictory
+  // second response for a change that may already have been persisted.
+  return saveThenReply.call(this, ctx, '成员权限变更已保存。');
 }
 
 async function repoCommand(this: WecomBridge, ctx: InboundContext): Promise<void> {
@@ -1219,7 +1265,17 @@ async function admitTask(
     await saveThenReply.call(this, ctx, repository.refusal);
     return;
   }
-  if (!nativeReserve(this.state.native!, policy, message, key, Date.now())) {
+  // Do not use a stale ACL or silently downgrade an operator's request to
+  // group talk after waiting for a peer directory lookup.
+  const currentPolicy = this.policy();
+  const now = Date.now();
+  const current = nativeCapability(this.state.native!, currentPolicy, message, now, false);
+  if (current === 'denied' || (ctx.capability === 'operate' && current !== 'operate')) {
+    if (attachments?.length) discardWecomAttachments(attachments);
+    await saveThenReply.call(this, ctx, '对话权限已变化，请重新确认权限。');
+    return;
+  }
+  if (!nativeReserve(this.state.native!, currentPolicy, message, key, now)) {
     if (attachments?.length) discardWecomAttachments(attachments);
     await saveThenReply.call(this, ctx, '当前对话额度已用完。');
     return;

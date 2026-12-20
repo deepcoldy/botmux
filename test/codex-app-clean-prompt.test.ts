@@ -1,10 +1,15 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it, vi } from 'vitest';
+import { partialOriginalModule } from './helpers/partial-original-module.js';
 
-vi.mock('../src/services/session-store.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../src/services/session-store.js')>()),
-  updateSession: vi.fn(),
-}));
+vi.mock('../src/services/session-store.js', function () {
+  type SessionStore = typeof import('../src/services/session-store.js');
+  return partialOriginalModule(
+    arguments[0],
+    () => require('../src/services/session-store.js') as SessionStore,
+    { updateSession: vi.fn() },
+  );
+});
 
 import {
   buildFollowUpCliInput,
@@ -601,6 +606,28 @@ describe('Codex App clean prompt sidecar', () => {
 
     expect(ds.lastCodexAppInput?.text).toBe('visible');
     expect(ds.session.lastCodexAppInput?.text).toBe('visible');
+  });
+
+  it('persists a Codex RPC structured sidecar for hidden-context retry', () => {
+    registerBot({
+      larkAppId: 'clean-persist-codex-rpc',
+      larkAppSecret: 's',
+      cliId: 'codex',
+      codexRpcInput: true,
+    });
+    const ds: any = {
+      larkAppId: 'clean-persist-codex-rpc',
+      session: { sessionId: 'sid-codex-rpc', cliId: 'codex', backendType: 'tmux' },
+    };
+    const payload = buildFollowUpCliInput('rpc hidden retry', 'sid-codex-rpc', {
+      cliId: 'codex', larkAppId: 'clean-persist-codex-rpc', sessionBackendType: 'tmux',
+    });
+
+    rememberLastCliInput(ds, 'rpc hidden retry', payload, 'om_rpc_retry');
+
+    expect(payload.codexAppInput?.text).toBe('rpc hidden retry');
+    expect(ds.lastCodexAppInput?.text).toBe('rpc hidden retry');
+    expect(ds.session.lastCodexAppInput?.text).toBe('rpc hidden retry');
   });
 
   it('persists input ownership with the payload and clears it for an uncorrelated input', () => {

@@ -51,7 +51,7 @@ const CODE_SUFFIXES = ['.js', '.js.map', '.d.ts', '.d.ts.map', '.mjs', '.cjs'];
 const EMBED_MECHANISMS = [
   {
     id: 'bytedcli-operation-catalog-json-import',
-    covers: (rel) => rel === 'core/bytedcli-operation-catalog.json',
+    covers: (rel) => ['core/bytedcli-operation-catalog.json', 'core/bytedcli-business-command-seed.json', 'core/bytedcli-api-command-seed.json'].includes(rel),
     proof: 'core/bytedcli-operation-catalog.ts statically imports with { type: "json" }; operation-policy.ts and operation-policy-config.ts reach it, and test/bytedcli-operation-catalog-embedded.test.ts executes their compiled graph after deleting every source/JSON fixture',
   },
   {

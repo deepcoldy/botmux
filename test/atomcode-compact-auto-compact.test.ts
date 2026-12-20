@@ -189,7 +189,7 @@ describe('AtomCode chat /compact routing & framed bare delivery', () => {
     expect(cliSupportsCompactAction('atomcode')).toBe(true);
     expect(narrowFramedPassthroughCommands('atomcode')).toEqual(['/compact']);
     expect(narrowFramedPassthroughCommands('minimax')).toEqual([]);
-    expect(narrowFramedPassthroughCommands('codex-app')).toEqual([]);
+    expect(narrowFramedPassthroughCommands('codex-app')).toEqual(['/compact']);
     expect(narrowFramedPassthroughCommands('dsh')).toEqual([]);
     expect(narrowFramedPassthroughCommands('riff')).toEqual([]);
 
@@ -205,7 +205,7 @@ describe('AtomCode chat /compact routing & framed bare delivery', () => {
 
     // Other no-raw CLIs without narrow framed passthrough remain empty.
     expect(resolvePassthroughCommands(APP_ID, 'minimax').size).toBe(0);
-    expect(resolvePassthroughCommands(APP_ID, 'codex-app').size).toBe(0);
+    expect([...resolvePassthroughCommands(APP_ID, 'codex-app')]).toEqual(['/compact']);
   });
 
   it('routes chat /compact (with or without focus instructions) as passthrough while keeping non-compact slash commands off passthrough', () => {
@@ -428,7 +428,7 @@ describe('AtomCode threshold & idle auto-compact support (with real .index usage
     expect(supportsNativeAutoCompact('claude-code')).toBe(true);
     expect(supportsNativeAutoCompact('codex')).toBe(true);
     expect(supportsNativeAutoCompact('minimax')).toBe(false);
-    expect(supportsNativeAutoCompact('codex-app')).toBe(false);
+    expect(supportsNativeAutoCompact('codex-app')).toBe(true);
 
     for (const backendType of ['pty', 'tmux', 'hc', 'zmx', undefined]) {
       expect(supportsNativeAutoCompactRuntime('atomcode', backendType, false)).toBe(true);

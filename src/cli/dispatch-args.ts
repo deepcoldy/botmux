@@ -47,6 +47,41 @@ export function dispatchRelayTimeoutMs(args: DispatchArgs): number {
   return count * 120_000;
 }
 
+/**
+ * The only new-topic shape that can keep working with multi-topic orchestration
+ * off. Every richer option still hits the feature gate rather than being
+ * silently discarded by the legacy two-message publish flow.
+ */
+export function shouldUseLegacyPublishFallback(args: DispatchArgs, multiTopicEnabled: boolean): boolean {
+  const hasBriefFile = args.briefFile !== undefined;
+  const hasBriefBase64 = args.briefBase64 !== undefined;
+  return !multiTopicEnabled
+    && args.into === undefined
+    && args.botApps.length === 1
+    && args.bots.length === 0
+    && !!args.title?.trim()
+    && hasBriefFile !== hasBriefBase64
+    && (args.briefFile === undefined || !!args.briefFile.trim())
+    && (args.briefBase64 === undefined || !!args.briefBase64)
+    && args.brief === undefined
+    && args.resultDelivery === 'publish'
+    && args.sharedThread === undefined
+    && args.repo === undefined
+    && args.startIn === undefined
+    && args.model === undefined
+    && args.reasoningEffort === undefined
+    && args.sessionMode === undefined
+    && !args.standby
+    && !args.steer
+    && !args.apply
+    && args.continueBinding === undefined
+    && args.taskId === undefined
+    && args.taskUrl === undefined
+    && args.kind === undefined
+    && args.delegates === undefined
+    && args.noDelegates === undefined;
+}
+
 export type DispatchArgsErrorCode =
   | 'UNKNOWN_OPTION'
   | 'UNEXPECTED_ARGUMENT'

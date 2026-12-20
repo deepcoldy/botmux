@@ -2,6 +2,8 @@ import { getBot, type SubstituteModeConfig, type SubstituteTarget } from '../bot
 import { rmwBotEntry } from './config-store.js';
 import { normalizeSubstituteMode } from './substitute-mode-normalize.js';
 import { isValidPluginId } from '../core/plugins/ids.js';
+import { OWNER_SEND_SIGNATURE_MAX, normalizeOwnerSendSignature } from '../core/owner-send-signature.js';
+import { substituteReadOnlySupportReason } from '../core/substitute-mode-policy.js';
 
 export { normalizeSubstituteMode };
 
@@ -33,6 +35,17 @@ export async function updateBotSubstituteMode(
   });
   if (rec.enabled === true && (!Array.isArray(rec.targets) || rec.targets.length === 0 || !normalized)) {
     return { ok: false, reason: 'targets_required' };
+  }
+  if (normalized?.readOnlyTools) {
+    const unsupported = substituteReadOnlySupportReason(bot.config);
+    if (unsupported) return { ok: false, reason: `read_only_${unsupported}` };
+  }
+  if (rec.ownerSendSignature !== undefined && typeof rec.ownerSendSignature !== 'string') {
+    return { ok: false, reason: 'invalid_owner_send_signature' };
+  }
+  if (typeof rec.ownerSendSignature === 'string'
+    && normalizeOwnerSendSignature(rec.ownerSendSignature).length > OWNER_SEND_SIGNATURE_MAX) {
+    return { ok: false, reason: 'owner_send_signature_too_long' };
   }
 
   // 意图判定插件选择：缺省/空串表示不接插件（清回默认）；非空必须通过与

@@ -56,7 +56,13 @@ vi.mock('../src/core/dashboard-rows.js', () => ({
   // the named export is absent (Vitest tolerates the missing binding).
   setDashboardRestoreFailure: vi.fn(),
 }));
-vi.mock('../src/core/session-message-preview.js', () => ({ buildSessionMessagePreview: vi.fn(() => undefined) }));
+vi.mock('../src/core/session-message-preview.js', () => ({
+  buildSessionMessagePreview: vi.fn(() => undefined),
+  // session-activity.ts statically imports the shared cleared-preview object;
+  // the Bun leg links mock factories strictly and fails at module load when
+  // the named export is absent (Vitest tolerates the missing binding).
+  CLEARED_SESSION_MESSAGE_PREVIEW: {},
+}));
 
 const {
   isTopicOpen,

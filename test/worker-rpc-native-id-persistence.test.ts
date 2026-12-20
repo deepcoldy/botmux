@@ -13,7 +13,7 @@ import type { WorkerToDaemon } from '../src/types.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 
-const fixtureConfig = vi.hoisted(() => ({ dataDir: '' }));
+const fixtureConfig = { dataDir: '' };
 vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return fixtureConfig.dataDir; } } } }));
 const resources: Array<{ data: string; store: SessionContractStore }> = [];
 afterEach(() => {

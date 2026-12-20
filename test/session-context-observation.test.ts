@@ -6,6 +6,7 @@
  * Real files, real incremental cache; only the transcript path lookup is stubbed.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { partialOriginalModule } from './helpers/partial-original-module.js';
 import { appendFileSync, mkdtempSync, rmSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,10 +15,14 @@ vi.mock('../src/utils/logger.js', () => ({
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
 }));
 
-vi.mock('../src/services/transcript-resolver.js', async importOriginal => ({
-  ...(await importOriginal<typeof import('../src/services/transcript-resolver.js')>()),
-  resolveSessionTranscriptPath: vi.fn(),
-}));
+vi.mock('../src/services/transcript-resolver.js', function () {
+  type TranscriptResolver = typeof import('../src/services/transcript-resolver.js');
+  return partialOriginalModule(
+    arguments[0],
+    () => require('../src/services/transcript-resolver.js') as TranscriptResolver,
+    { resolveSessionTranscriptPath: vi.fn() },
+  );
+});
 
 import {
   MAX_USAGE_TRANSCRIPT_BYTES,

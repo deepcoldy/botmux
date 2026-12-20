@@ -64,6 +64,16 @@ it('keeps the reviewed HTTP proxy allowlist identical at startup and child invoc
  const layout=bytedcliTrustedHostLayout();const env=bytedcliMinimalEnv('/tmp','/tmp','/usr/bin:/bin',layout.networkEnv);
  expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:9');expect(env.NO_PROXY).toBe('example.test');
 });
+it('freezes host API routes separately from native CLI networking', () => {
+ vi.stubEnv('BOTMUX_BYTEDCLI_API_PROXY_ROUTES', '[{"hostname":"service.example.test","proxy":"http://private:secret@127.0.0.1:9476"}]');
+ const layout = bytedcliTrustedHostLayout();
+ expect(layout.apiProxyRoutes).toEqual([{ hostname: 'service.example.test', proxy: 'http://private:secret@127.0.0.1:9476' }]);
+ expect(layout.networkEnv).not.toHaveProperty('BOTMUX_BYTEDCLI_API_PROXY_ROUTES');
+ expect(bytedcliMinimalEnv('/tmp', '/tmp', '/usr/bin:/bin', layout.networkEnv)).not.toHaveProperty('BOTMUX_BYTEDCLI_API_PROXY_ROUTES');
+ vi.stubEnv('BOTMUX_BYTEDCLI_API_PROXY_ROUTES', 'invalid-private-value');
+ expect(layout.apiProxyRoutes).toHaveLength(1);
+ expect(bytedcliTrustedHostLayout().unavailableReason).toBe('invalid host API proxy routes');
+});
 it.each(['target-write','alias-replace'])('invalidates frozen certificate authority after %s',mode=>{
  const root=mkdtempSync(join(tmpdir(),'broker-cert-'));roots.push(root);
  const target=join(root,'certificate'),alias=join(root,'alias');writeFileSync(target,'original');symlinkSync(target,alias);
@@ -146,4 +156,22 @@ it('never publishes a DB executable when copying fails after a partial write',()
  expect(()=>snapshotBytedcliDbCodeCopy(binary,cache,fd=>{writeSync(fd,'partial');throw new Error('simulated copy interruption');})).toThrow('simulated copy interruption');
  expect(existsSync(target)).toBe(false);
  expect(bytedcliTrustedHostLayout().dbRuntime?.stillCurrent()).toBe(true);expect(readFileSync(target,'utf8')).toBe(code);
+});
+it.each(['missing','untrusted-doas'])('protects configured GDPR cache/identity dirs even when DoAs is %s',mode=>{
+ const root=mkdtempSync(join(tmpdir(),'broker-gdpr-dirs-'));roots.push(root);vi.stubEnv('HOME',root);
+ const machineFile=join(root,'gdpr.jwt');writeFileSync(machineFile,'e30.x.y',{mode:0o600});
+ const doasTmp=join(root,'doastmp');const uid=process.getuid?.()??'unknown';
+ const cache=join(doasTmp,`doas-${uid}`);const identity=join(root,'identity');
+ mkdirSync(cache,{recursive:true,mode:0o700});mkdirSync(identity,{recursive:true,mode:0o700});
+ vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_MACHINE_FILE',machineFile);
+ vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR',doasTmp);
+ vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR',identity);
+ if(mode==='missing') vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_BIN',join(root,'no-doas'));
+ else { const bin=join(root,'doas');writeFileSync(bin,'#!/bin/sh\n',{mode:0o700});chmodSync(bin,0o777);vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_BIN',bin); }
+ const layout=bytedcliTrustedHostLayout();
+ expect(layout.gdprDoas).toBeUndefined();
+ expect(layout.credentialRoots).toContain(cache);
+ expect(layout.credentialRoots).toContain(identity);
+ expect(layout.protectedRoots).toContain(cache);
+ expect(layout.protectedRoots).toContain(identity);
 });

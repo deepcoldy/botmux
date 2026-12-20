@@ -36,6 +36,8 @@ vi.mock('../src/bot-registry.js', () => ({
   getAllBots: vi.fn(() => []),
   getOwnerOpenId: vi.fn(() => 'ou_owner'),
   getBotClient: vi.fn(),
+  normalizeCostDisplay: vi.fn(() => 'off'),
+  normalizeUsageDisplay: vi.fn(() => 'off'),
 }));
 
 vi.mock('../src/services/bot-config-store.js', () => ({
@@ -45,6 +47,10 @@ vi.mock('../src/services/bot-config-store.js', () => ({
   applyConfigField: vi.fn(async () => ({ ok: true, newText: 'on' })),
   coerceConfigValue: vi.fn(),
   getConfigCardData: vi.fn(),
+}));
+
+vi.mock('../src/core/cost-calculator.js', () => ({
+  getSessionUsageSnapshot: vi.fn(() => ({ context: null, tokens: null })),
 }));
 
 vi.mock('../src/config.js', () => ({
@@ -597,6 +603,34 @@ describe('repo select card — plain switch', () => {
     expect(forkWorker).toHaveBeenCalledWith(ds, '', false);
     expect(ds.pendingRawInput).toBe('/goal 发布 onboarding');
     expect(ds.session.initialUserTurnPending).toBeUndefined();
+  });
+
+  it('keeps the raw display text on the buffered follow-up stashed for a raw cold start', async () => {
+    // Regression: the builder's displayText (original user text for OnlyLoops's
+    // [user] echo) was dropped while staging pendingFollowUpInput at the card
+    // commit, so the model received the follow-up but the terminal replay did
+    // not show the original text.
+    const ds = makeDs({
+      pendingRepo: true,
+      pendingPrompt: '',
+      pendingRawInput: '/goal 发布 onboarding',
+      pendingRawTurnId: 'om_goal_first',
+      pendingFollowUps: ['顺手看下 CI'],
+      worker: null,
+    });
+    const { deps } = makeDeps(ds);
+    vi.mocked(buildNewTopicCliInput).mockReturnValueOnce({
+      content: 'mock-prompt',
+      displayText: '顺手看下 CI',
+    } as any);
+
+    await handleCardAction(makeSelectEvent('repo_switch', '/repos/alpha'), deps, APP_ID);
+
+    expect(forkWorker).toHaveBeenCalledWith(ds, '', false);
+    expect(ds.pendingFollowUpInput).toMatchObject({
+      cliInput: 'mock-prompt',
+      displayText: '顺手看下 CI',
+    });
   });
 
   it('mid-session card switch empty-starts the replacement CLI and marks its first turn pending', async () => {
@@ -3060,5 +3094,89 @@ describe('repo select card — working-directory recovery', () => {
     expect(cardJson).not.toContain('skip_repo');
     expect(ds.repoCardMessageId).toBe('om_card_2');
     expect(ds.workingDirRecovery?.cardMessageId).toBe('om_card_2');
+  });
+});
+
+describe('preparation-stage failure and ownership', () => {
+  async function fixture(turnId: string) {
+    const ds = makeDs({ pendingRepo: true, pendingPrompt: 'hi', worker: null, pendingTurnId: turnId });
+    const { deps } = makeDeps(ds);
+    const unifiedBot = () => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', replyCardMode: 'unified' },
+      resolvedAllowedUsers: [], botName: 'testbot', botOpenId: 'ou_bot',
+    }) as any;
+    vi.mocked(getBot).mockImplementation(unifiedBot);
+    const client = await import('../src/im/lark/client.js');
+    vi.mocked(client.replyMessage).mockResolvedValue(`om_card_${turnId}`);
+    vi.mocked(client.updateMessage).mockResolvedValue(undefined);
+    const { config: mockedConfig } = await import('../src/config.js');
+    const dataDir = mkdtempSync(join(tmpdir(), 'preparation-stage-test-'));
+    mockedConfig.session.dataDir = dataDir;
+    const { TurnReplyCardStore } = await import('../src/services/turn-reply-card.js');
+    const store = new TurnReplyCardStore(dataDir);
+    const key = { larkAppId: APP_ID, sessionId: ds.session.sessionId, turnId };
+    await store.prepare(key, { mode: 'unified', chatId: CHAT_ID, rootId: ROOT_ID });
+    return { ds, deps, client, store, key, dataDir, unifiedBot };
+  }
+
+  it('settles the visible preparation stage on a forced worktree failure', async () => {
+    const { ds, deps, store, key, dataDir } = await fixture('om_forced_preparation_failure');
+    const notify = vi.fn();
+    try {
+      vi.mocked(maybeCreateDefaultWorktree).mockRejectedValueOnce(new Error('forced worktree add failed'));
+      await runAutoWorktreeCommit({
+        ds, anchor: ROOT_ID, larkAppId: APP_ID, baseDir: '/repos/alpha', activeSessions: deps.activeSessions,
+        notify, force: true,
+      });
+      expect(store.read(key)).toMatchObject({ phase: 'ambiguous', messageId: `om_card_${key.turnId}` });
+      expect(store.read(key)?.stage).toBeUndefined();
+      expect(vi.mocked(maybeCreateDefaultWorktree).mock.calls[0]?.[2]).toMatchObject({
+        suppressCreatingNotice: true, suppressFailureNotice: true,
+      });
+      // The card carries the failure; only the recovery instruction needs text.
+      expect(notify).toHaveBeenCalledTimes(1);
+    } finally { rmSync(dataDir, { recursive: true, force: true }); }
+  });
+
+  it('does not fail the preparation card after ownership is lost during its lock wait', async () => {
+    const { ds, deps, client, store, key, dataDir, unifiedBot } = await fixture('om_takeover_preparation');
+    const notify = vi.fn();
+    try {
+      const worktree = deferred<never>();
+      vi.mocked(maybeCreateDefaultWorktree).mockReturnValueOnce(
+        worktree.promise.then(() => { throw new AutoWorktreeFailClosedError('policy fetch failed'); }) as any,
+      );
+      const run = runAutoWorktreeCommit({
+        ds, anchor: ROOT_ID, larkAppId: APP_ID, baseDir: '/repos/alpha', activeSessions: deps.activeSessions,
+        notify,
+      });
+      await vi.waitFor(() => expect(client.replyMessage).toHaveBeenCalledTimes(1));
+      expect(store.read(key)?.stage).toBe('worktree_preparing');
+
+      const { withFileLock } = await import('../src/utils/file-lock.js');
+      const lockEntered = deferred<void>();
+      const unlock = deferred<void>();
+      const holder = withFileLock((store as any).path(key), async () => {
+        lockEntered.resolve();
+        await unlock.promise;
+      });
+      await lockEntered.promise;
+      const settlementStarted = deferred<void>();
+      let signalled = false;
+      vi.mocked(getBot).mockImplementation(() => {
+        if (!signalled) { signalled = true; settlementStarted.resolve(); }
+        return unifiedBot();
+      });
+      worktree.resolve(undefined as never);
+      await settlementStarted.promise;
+      ds.pendingRepo = false;
+      unlock.resolve();
+      await holder;
+      await run;
+
+      expect(closeSession).not.toHaveBeenCalled();
+      expect(notify).not.toHaveBeenCalled();
+      expect(store.read(key)).toMatchObject({ phase: 'working', stage: 'worktree_preparing' });
+    } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });
 });

@@ -249,6 +249,7 @@ interface SubagentRecord {
    *  Deterministic structured spawn errors and structured `status` failures
    *  leave this false and stay pinned. */
   spawnRejection?: boolean;
+  agySettledByMs?: number;
   codexSettlement?: { turnId?: string; atMs?: number };
   /** Timestamp lower bound for the current launch/resume generation. */
   generationStartedAtMs?: number;
@@ -377,6 +378,16 @@ function resumeClaudeAgents(state: NativeSubagentFoldState, entry: any): void {
     item.generation = (item.generation ?? 1) + 1;
     item.generationStartedAtMs = eventTimeMs(entry) ?? item.lastSettledAtMs;
   }
+}
+
+function settleAntigravityChild(item: SubagentRecord, status: 'closed' | 'reported', entry: { created_at?: string }): void {
+  if (item.state !== 'running') return;
+  item.state = status;
+  const raw = entry.created_at;
+  if (typeof raw !== 'string') return;
+  const ms = Date.parse(raw);
+  // A whole-second timestamp can still belong to a turn admitted later in that second.
+  if (Number.isFinite(ms)) item.agySettledByMs = ms + (/\.\d+/.test(raw) ? 0 : 999);
 }
 
 function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
@@ -598,6 +609,13 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
 
   // Antigravity
   const type = entry?.type;
+  if (type === 'USER_INPUT' && (entry.source === 'USER_EXPLICIT' || entry.source === undefined)) {
+    // Background children may report across turns. SYSTEM inputs are reports, not new turns.
+    for (const [id, item] of state.items) {
+      if (item.state !== 'running') state.items.delete(id);
+    }
+    return;
+  }
   if (type === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
     for (let idx = 0; idx < entry.tool_calls.length; idx++) {
       const call = entry.tool_calls[idx];
@@ -618,13 +636,13 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         const ids = decodeMaybeJson(args?.ConversationIds);
         if (action === 'kill_all') {
           for (const item of state.items.values()) {
-            if (item.state === 'running') item.state = 'closed';
+            settleAntigravityChild(item, 'closed', entry);
           }
         } else if (action === 'kill' && Array.isArray(ids)) {
           for (const id of ids) {
             if (typeof id === 'string' && state.items.has(id.toLowerCase())) {
               const item = state.items.get(id.toLowerCase())!;
-              if (item.state === 'running') item.state = 'closed';
+              settleAntigravityChild(item, 'closed', entry);
             }
           }
         }
@@ -660,18 +678,22 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
   if (systemRecord && typeof entry.content === 'string') {
     const { sender } = parseAntigravitySystemMessage(entry.content);
     const item = sender ? state.items.get(sender.toLowerCase()) : undefined;
-    if (item?.state === 'running') item.state = 'reported';
+    if (item) settleAntigravityChild(item, 'reported', entry);
   }
 }
 
-function finalizeSubagentFold(state: NativeSubagentFoldState, codexTurnReceivedAtMs?: number): TaskProgressChildItem[] {
+function finalizeSubagentFold(state: NativeSubagentFoldState, turnReceivedAtMs?: number): TaskProgressChildItem[] {
   const list = [...state.items.values()].filter(item => {
-    if (state.kind !== 'codex' || item.state === 'running') return true;
+    if (item.state === 'running') return true;
+    // A new Feishu card can precede the native turn boundary in the transcript.
+    if (state.kind === 'antigravity') {
+      return turnReceivedAtMs === undefined || item.agySettledByMs === undefined || item.agySettledByMs >= turnReceivedAtMs;
+    }
+    if (state.kind !== 'codex') return true;
     const settled = item.codexSettlement;
     if (state.codexTurnId !== undefined && settled?.turnId !== state.codexTurnId) return false;
-    // The new status card may be posted before Codex writes its turn boundary.
-    return codexTurnReceivedAtMs === undefined || settled?.atMs === undefined
-      || settled.atMs >= codexTurnReceivedAtMs;
+    return turnReceivedAtMs === undefined || settled?.atMs === undefined
+      || settled.atMs >= turnReceivedAtMs;
   });
   return list.slice(-MAX_DISPLAY_SUBAGENTS).map(item => ({
     kind: 'subagent' as const,
@@ -778,7 +800,7 @@ export function readSessionNativeSubagents(q: {
   cwd?: string;
   larkAppId?: string;
   fresh?: boolean;
-  codexTurnReceivedAtMs?: number;
+  turnReceivedAtMs?: number;
 }): TaskProgressChildItem[] {
   if (q.cliId === 'qodercli') return [];
   const resolved = resolveTodoSessionTranscript(q);
@@ -807,17 +829,17 @@ export function readSessionNativeSubagents(q: {
       });
       if (!cursor || scanError) {
         subagentFileCache.delete(path);
-        return readColdSubagents(path, st, kind, q.codexTurnReceivedAtMs);
+        return readColdSubagents(path, st, kind, q.turnReceivedAtMs);
       }
       cached.offset = cursor.newOffset;
     }
-    return enrichNativeSubagentTodos(path, kind, finalizeSubagentFold(cached.fold, q.codexTurnReceivedAtMs));
+    return enrichNativeSubagentTodos(path, kind, finalizeSubagentFold(cached.fold, q.turnReceivedAtMs));
   }
 
-  return enrichNativeSubagentTodos(path, kind, readColdSubagents(path, st, kind, q.codexTurnReceivedAtMs));
+  return enrichNativeSubagentTodos(path, kind, readColdSubagents(path, st, kind, q.turnReceivedAtMs));
 }
 
-function readColdSubagents(path: string, st: Stats, kind: TodoDialect, codexTurnReceivedAtMs?: number): TaskProgressChildItem[] {
+function readColdSubagents(path: string, st: Stats, kind: TodoDialect, turnReceivedAtMs?: number): TaskProgressChildItem[] {
   const fold = newSubagentFoldState(kind);
   let scanError = false;
   const cursor = scanJsonlFromOffset(path, 0, {
@@ -834,7 +856,7 @@ function readColdSubagents(path: string, st: Stats, kind: TodoDialect, codexTurn
     if (oldest !== undefined) subagentFileCache.delete(oldest);
   }
   subagentFileCache.set(path, { dev: st.dev, ino: st.ino, offset: cursor.newOffset, fold });
-  return finalizeSubagentFold(fold, codexTurnReceivedAtMs);
+  return finalizeSubagentFold(fold, turnReceivedAtMs);
 }
 
 function foldSubagentJsonLine(fold: NativeSubagentFoldState, line: string): void {
@@ -971,16 +993,17 @@ export function readSessionTaskProgress(opts: {
   botDisplayName?: (larkAppId: string) => string | undefined;
   brand?: Brand;
   fresh?: boolean;
-  codexTurnReceivedAtMs?: number;
+  turnReceivedAtMs?: number;
+  planSinceMs?: number | null;
 }): SessionTaskProgressSnapshot {
-  const todos = readSessionOpenTodos({
+  const todos = opts.planSinceMs === null ? null : readSessionOpenTodos({
     cliId: opts.cliId,
     sessionId: opts.sessionId,
     cliSessionId: opts.cliSessionId,
     cwd: opts.cwd,
     larkAppId: opts.larkAppId,
     fresh: opts.fresh,
-  });
+  }, opts.planSinceMs);
 
   const subtopics = opts.dataDir && opts.localAppIds
     ? collectDispatchedSubtopicProgress({
@@ -1000,7 +1023,7 @@ export function readSessionTaskProgress(opts: {
     cwd: opts.cwd,
     larkAppId: opts.larkAppId,
     fresh: opts.fresh,
-    codexTurnReceivedAtMs: opts.codexTurnReceivedAtMs,
+    turnReceivedAtMs: opts.turnReceivedAtMs,
   });
 
   return {

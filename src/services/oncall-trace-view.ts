@@ -1,10 +1,14 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, realpathSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
-import type { BotConfig } from '../bot-registry.js';
+import { findOncallChat, type BotConfig } from '../bot-registry.js';
 import type { Session } from '../types.js';
 import { readBoundedFileSync } from '../utils/bounded-file.js';
+import {
+  hasExplicitOncallMetaMarker, hasTraceRecordingConfigured, resolveStoredTraceMode, type TraceDisplayMode,
+} from '../utils/trace-group-regex.js';
+import { reverseTraceEvents } from './oncall-trace-events.js';
 import { maxArtifactBytes, traceLabel } from './oncall-trace-artifact.js';
 import { parseBytedcliTrace } from './oncall-trace-bytedcli.js';
 import { hasManualSessionTitle } from '../core/session-title-content.js';
@@ -16,7 +20,11 @@ import type { ProtectedResultStore } from './protected-result-store.js';
 export interface TraceRow {
   sessionId: string;
   chatId: string;
+  chatType?: 'group' | 'p2p';
   chatName: string;
+  traceMode?: TraceDisplayMode;
+  status?: 'active' | 'closed' | 'unknown';
+  skills?: string[];
   topic?: string;
   signal?: string;
   problem?: string;
@@ -48,6 +56,7 @@ type Stored = Parameters<typeof withStoredOncallTrace>[1] & Pick<Session, 'larkA
 type Location = { dir: string; path: string };
 
 const managed = {
+  followups: /^[a-f0-9]{64}\.json$/,
   changes: /^[a-f0-9]{64}\.json$/,
   bytedcli: /^[a-f0-9]{32}-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.json$/,
   inputs: /^[\w-]{1,80}\.json$/,
@@ -172,10 +181,11 @@ export async function readOncallTraces(
 ): Promise<TraceList | TraceDetail | undefined> {
   const list: TraceList = { rows: [], partial: false, bytes: 0, sizePartial: false };
   const settings = bot.defaultOncall;
-  if (!settings?.enabled || !settings.traceDir) return target ? undefined : list;
+  if (!hasTraceRecordingConfigured(settings)) return target ? undefined : list;
   const root = validateOncallTraceDir(settings.traceDir);
   if (!root.ok) throw new Error(root.error);
-  const candidates = sessions.filter(s => s.oncallTraceDir && s.chatType === 'group' && (!s.larkAppId || s.larkAppId === bot.larkAppId)
+  const candidates = sessions.filter(s => s.oncallTraceDir && (s.chatType === 'group' || s.chatType === 'p2p')
+    && (!s.larkAppId || s.larkAppId === bot.larkAppId)
     && (!target || target === s.sessionId) && dirname(dirname(s.oncallTraceDir)) === root.resolvedPath)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   let fileLimit = 10000;
@@ -186,9 +196,22 @@ export async function readOncallTraces(
       const detail = withStoredOncallTrace(bot, session, root.resolvedPath, (files, meta) => {
         if (meta.expired) return;
         const hidden = bot.protectedResults || session.protectedResults || protection.sessionHasProtection(bot.larkAppId, session.sessionId);
+        const traceMode: TraceDisplayMode = resolveStoredTraceMode({
+          traceMode: meta.traceMode,
+          mode: (meta as { mode?: unknown }).mode,
+          chatType: meta.chatType ?? session.chatType,
+          scope: meta.scope ?? session.scope,
+          isBoundOncallChat: (meta.chatType ?? session.chatType) === 'group' && !!findOncallChat(bot.larkAppId, session.chatId),
+          hasExplicitOncallMarker: hasExplicitOncallMetaMarker(meta as unknown as Record<string, unknown>),
+        });
+        const skills = hidden ? undefined : Array.from(new Set(skillVersions(meta.loadedSkills).map(item => item.name))).slice(0, 64);
         const row: TraceRow = {
           sessionId: session.sessionId, chatId: session.chatId,
+          chatType: meta.chatType === 'p2p' || meta.chatType === 'group' ? meta.chatType : session.chatType,
           chatName: label(meta.chatName || session.chatDisplayName) || session.chatId,
+          traceMode,
+          status: meta.status === 'closed' ? 'closed' : meta.status === 'active' ? 'active' : 'unknown',
+          ...(skills?.length ? { skills } : {}),
           topic: hidden ? undefined : topicName(session), createdAt: meta.createdAt,
           restricted: hidden, turnCount: meta.turnCount,
         };
@@ -226,10 +249,12 @@ export async function readOncallTraces(
   if (target) return;
   // An earlier row can become protected while the scan yields for later sessions.
   for (const row of list.rows) {
-    if (!row.restricted && (row.signal || row.problem || row.topic) && (bot.protectedResults || protection.sessionHasProtection(bot.larkAppId, row.sessionId))) {
+    if (!row.restricted && (row.signal || row.problem || row.topic || row.skills?.length)
+      && (bot.protectedResults || protection.sessionHasProtection(bot.larkAppId, row.sessionId))) {
       delete row.signal;
       delete row.problem;
       delete row.topic;
+      delete row.skills;
       row.restricted = true;
     }
   }
@@ -245,7 +270,7 @@ function isTraceArtifact(files: Location, name: string): boolean {
     if (!bytes) return false;
     const [group, leaf] = name.split('/');
     const digest = createHash('sha256').update(bytes).digest('hex');
-    if (group === 'skills' || group === 'changes') return leaf === digest + '.json';
+    if (group === 'skills' || group === 'changes' || group === 'followups') return leaf === digest + '.json';
     if (group === 'versions' && leaf === digest.slice(0, 32) + '.json') return true;
     let data;
     try { data = JSON.parse(bytes.toString()); } catch { return false; }
@@ -267,12 +292,11 @@ function isTraceArtifact(files: Location, name: string): boolean {
 function matchingClose(files: Location, closedAt: string) {
   const fd = openFile(files, 'events.jsonl');
   try {
-    const size = fstatSync(fd).size;
-    const tail = Buffer.alloc(Math.min(size, 64 * 1024 + 1));
-    if (!size || readSync(fd, tail, 0, tail.length, size - tail.length) !== tail.length || tail.at(-1) !== 10) return false;
-    const line = tail.lastIndexOf(10, tail.length - 2) + 1;
-    const event = JSON.parse(tail.subarray(line).toString());
-    return event?.type === 'session_closed' && event.at === closedAt;
+    for (const event of reverseTraceEvents(fd)) {
+      if (event?.type === 'feedback' || event?.type === 'thread_followup' || event?.type === 'chat_followup') continue;
+      return event?.type === 'session_closed' && event.at === closedAt;
+    }
+    return false;
   } finally { closeSync(fd); }
 }
 
@@ -283,7 +307,7 @@ export async function expireOncallTraces(
 ) {
   const settings = bot.defaultOncall;
   const days = settings?.traceRetentionDays;
-  if (!settings?.enabled || !settings.traceDir || !days || ![7, 30, 90].includes(days)) return;
+  if (!hasTraceRecordingConfigured(settings) || !days || ![7, 30, 90].includes(days)) return;
   const root = validateOncallTraceDir(settings.traceDir);
   if (!root.ok) return;
   const configuredDir = settings.traceDir;
@@ -291,9 +315,10 @@ export async function expireOncallTraces(
   const closed = (s?: Stored) => s?.status === 'closed' && s.closedAt && Date.parse(s.closedAt) <= cutoff;
   for (const session of sessions) {
     if (!closed(session) || !session.oncallTraceDir || dirname(dirname(session.oncallTraceDir)) !== root.resolvedPath ||
-        session.chatType !== 'group' || session.larkAppId && session.larkAppId !== bot.larkAppId) continue;
+        (session.chatType !== 'group' && session.chatType !== 'p2p') || session.larkAppId && session.larkAppId !== bot.larkAppId) continue;
     await yieldTurn();
-    if (settings !== bot.defaultOncall || !settings.enabled || settings.traceDir !== configuredDir || settings.traceRetentionDays !== days) break;
+    if (settings !== bot.defaultOncall || !hasTraceRecordingConfigured(settings)
+      || settings.traceDir !== configuredDir || settings.traceRetentionDays !== days) break;
     try {
       withStoredOncallTrace(bot, session, root.resolvedPath, (files, meta) => {
         if (meta.expired || meta.status !== 'closed' || !meta.closedAt || !(Date.parse(meta.closedAt) <= cutoff)) return false;

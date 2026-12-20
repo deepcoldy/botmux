@@ -82,7 +82,10 @@ export function requestAgentSessionRename(
       cliId,
       ds.initConfig?.cliPathOverride ?? ds.session.cliPathOverride,
     );
-    if (!adapter.buildSessionRenameCommand) {
+    if (adapter.buildSessionRenameFrame && (ds.initConfig?.adoptMode || ds.adoptedFrom || ds.session.adoptedFrom)) {
+      return { status: 'unsupported', cliId };
+    }
+    if (!adapter.buildSessionRenameCommand && !adapter.buildSessionRenameFrame) {
       return { status: 'unsupported', cliId };
     }
     worker.send({ type: 'rename_session', title } as DaemonToWorker);

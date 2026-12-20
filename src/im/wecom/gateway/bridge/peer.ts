@@ -14,6 +14,7 @@
  * (the class in ../bridge.ts forwards to them), so they share its state and lane.
  */
 import { type NativePeerRequest, peerRequestHash, requestNativePeer, wecomPeerControl } from '../native-peers.js';
+import { recentGroupInput } from './prune.js';
 import {
   readLocalWecomConnection,
   readLocalWecomConnections,
@@ -23,6 +24,7 @@ import {
 } from '../../config/peer-trust.js';
 import { wecomRoot } from '../../config/discovery.js';
 import { nativeTaskAllowed, nativeReserve, type NativeCoreState } from '../native-core.js';
+import { CoreRejectedError, isTurnSessionGone } from '../core-client.js';
 import { WECOM_MENTION_CHAIN_BUDGET, WECOM_MENTION_TEXT_MAX, type WecomMentionRejection } from '../mention-relay.js';
 import { messageKey } from './inbound.js';
 import { turnRepository, wecomTurnEnvelope, wecomTurnRequest } from './turn-request.js';
@@ -82,9 +84,9 @@ export function peerAccepted(this: WecomBridge, peerId: string, operation: Wecom
  * towards a peer that is stopped: the turn goes on and its limit result reaches
  * the user as usual.
  */
-export function peerOnline(this: WecomBridge, peerId: string): boolean {
+export function peerOnline(this: WecomBridge, peerId: string, groupId?: string): boolean {
   try {
-    wecomPeerControl(peerId, root(this));
+    wecomPeerControl(peerId, root(this), groupId);
     return true;
   } catch {
     return false;
@@ -109,12 +111,9 @@ export function selfDisplayName(this: WecomBridge): string | undefined {
   }
 }
 
-/**
- * The peers a group reply of this connection may mention now: the mention
- * targets (below) whose gateway is running. A turn's instruction names these.
- */
-export function mentionablePeers(this: WecomBridge): Array<{ id: string; name: string }> {
-  return this.mentionTargets().filter(peer => this.peerOnline(peer.id));
+/** Only name running peers with a recent input from this exact group. */
+export function mentionablePeers(this: WecomBridge, groupId: string): Array<{ id: string; name: string }> {
+  return this.mentionTargets().filter(peer => this.peerOnline(peer.id, groupId));
 }
 
 /**
@@ -153,7 +152,9 @@ export function mentionTargets(this: WecomBridge): Array<{ id: string; name: str
 
 /** Send one request to a peer connection of this host. */
 export function sendPeer(this: WecomBridge, peerId: string, body: NativePeerRequest): Promise<Record<string, unknown>> {
-  return (this.options.peerRequest ?? requestNativePeer)(peerId, body, root(this));
+  const peerRoot = root(this);
+  const control = body.operation === 'mention' ? wecomPeerControl(peerId, peerRoot, body.sourceChat) : undefined;
+  return (this.options.peerRequest ?? requestNativePeer)(peerId, body, peerRoot, control);
 }
 
 export function peerBody(
@@ -203,6 +204,7 @@ function sourceAccepted(bridge: WecomBridge, sourceId: string, sourceBotId: stri
   const source = readLocalWecomConnection(sourceId, root(bridge));
   return !!source
     && source.botId === sourceBotId
+    && (operation !== 'fallback' || source.native?.trustSameOwnerBots !== false)
     && wecomPeerAccepts({
       target: bridge.policy(),
       source: wecomPeerSide(source),
@@ -276,12 +278,22 @@ export async function receivePeer(this: WecomBridge, input: NativePeerRequest): 
       : { replyContext: { requestId: input.requestId } }),
     attachments: [],
   };
+  const prior = this.state.native!.peerReceipts?.[input.requestId];
+  if (input.operation === 'result' && prior?.status === 'revoked' && matchesFallback(input, prior)) {
+    return { ok: false, error: 'wecom_peer_authority_changed' };
+  }
   const receiptMode = input.operation === 'result'
     || input.operation === 'interrupt'
-    || !!this.state.native!.peerReceipts?.[input.requestId];
+    || !!prior;
   if (receiptMode
     ? !nativeTaskAllowed(this.state.native!, p, message, `peer:${input.requestId}`, Date.now())
     : this.capability(message) === 'denied') {
+    // Release the source's conversation without returning any content, even
+    // when it polls before the target's next cleanup tick.
+    if (input.operation === 'result' && prior?.status === 'accepted' && matchesFallback(input, prior)) {
+      revokeFallback(this, prior);
+      return { ok: false, error: 'wecom_peer_authority_changed' };
+    }
     throw new Error('wecom_peer_target_acl');
   }
   if (input.operation === 'directory') {
@@ -291,11 +303,21 @@ export async function receivePeer(this: WecomBridge, input: NativePeerRequest): 
   }
   const request: TrustedPeerRequest = { input, me, policy: p, message };
   const receipts = this.state.native!.peerReceipts ??= {};
-  const prior = receipts[input.requestId];
   if (input.operation === 'result' || input.operation === 'interrupt') {
     return answerFromReceipt(this, request, prior);
   }
   return acceptFallback(this, request, receipts, prior);
+}
+
+function sameFallbackSource(input: NativePeerRequest, prior: PeerReceipt): boolean {
+  const scope = prior.fallback;
+  return !prior.operation && prior.sourceId === input.sourceId && prior.sourceUser === input.sourceUser
+    && (!scope || (scope.sourceBotId === input.sourceBotId && scope.chatType === input.chatType && scope.sourceChat === input.sourceChat));
+}
+
+function matchesFallback(input: NativePeerRequest, prior: PeerReceipt): prior is PeerReceipt & { sessionId: string; triggerId: string } {
+  return sameFallbackSource(input, prior) && !!prior.sessionId && !!prior.triggerId
+    && input.sessionId === prior.sessionId && input.triggerId === prior.triggerId;
 }
 
 /** `result` / `interrupt`: the turn of the source's accepted hand-over, named exactly as its receipt has it. */
@@ -304,28 +326,123 @@ async function answerFromReceipt(
   { input, message }: TrustedPeerRequest,
   prior: PeerReceipt | undefined,
 ): Promise<Record<string, unknown>> {
-  if (!prior
-    || prior.sourceId !== input.sourceId
-    || prior.sourceUser !== input.sourceUser
-    || prior.status !== 'accepted'
-    || !prior.sessionId
-    || !prior.triggerId
-    || input.sessionId !== prior.sessionId
-    || input.triggerId !== prior.triggerId) {
+  if (!prior || prior.status !== 'accepted' || !matchesFallback(input, prior)) {
     throw new Error('wecom_peer_receipt_mismatch');
   }
   if (input.operation === 'interrupt') {
-    await bridge.options.core.interrupt(prior.sessionId, prior.triggerId);
+    // A source revoking its own grant will not poll or ask a second time.
+    // Keep result access for an ordinary /stop while retrying its interrupt.
+    await beginFallbackInterrupt(bridge, prior, 'requested');
     return { ok: true };
   }
   const response = await bridge.options.core.result(prior.sessionId, prior.triggerId);
   // The result call can take long: judge again under the configuration as it is now.
-  if (!sourceAccepted(bridge, input.sourceId, input.sourceBotId, 'result')
-    || !nativeTaskAllowed(bridge.state.native!, bridge.policy(), message, `peer:${input.requestId}`, Date.now())
-    || bridge.state.native!.peerReceipts?.[input.requestId] !== prior) {
-    throw new Error('wecom_peer_authority_changed');
+  if (bridge.state.native!.peerReceipts?.[input.requestId] !== prior || prior.status !== 'accepted') {
+    throw new WecomPeerAuthorityChangedError();
   }
+  const finished = response.state && response.state !== 'running' && !prior.finished;
+  if (finished) {
+    delete prior.interruptPending;
+    prior.finished = true;
+  }
+  let allowed = false;
+  try {
+    allowed = sourceAccepted(bridge, input.sourceId, input.sourceBotId, 'result')
+      && nativeTaskAllowed(bridge.state.native!, bridge.policy(), message, `peer:${input.requestId}`, Date.now());
+  } catch { /* an unreadable policy denies access */ }
+  if (!allowed) {
+    // A temporary loss observed now must survive a policy restore before
+    // the source's next poll, even if this result was already terminal.
+    revokeFallback(bridge, prior);
+    throw new WecomPeerAuthorityChangedError();
+  }
+  if (finished) bridge.save();
   return response as unknown as Record<string, unknown>;
+}
+
+function revokeFallback(bridge: WecomBridge, receipt: PeerReceipt): void {
+  receipt.status = 'revoked';
+  if (!receipt.finished) receipt.interruptPending = true;
+  bridge.save();
+}
+
+function fallbackAllowed(bridge: WecomBridge, id: string, receipt: PeerReceipt): boolean {
+  const state = bridge.state.native!;
+  const key = `peer:${id}`;
+  const scope = receipt.fallback;
+  if (!scope) {
+    // Older receipts lack chat metadata. Their group grant still names the
+    // exact scope and generation, so a close is detectable after an upgrade.
+    const admission = state.receipts[key];
+    return !admission?.grant.startsWith('group:') || state.openGroups?.[admission.grant] === admission.revision;
+  }
+  try {
+    return sourceAccepted(bridge, receipt.sourceId, scope.sourceBotId, 'fallback')
+      && nativeTaskAllowed(state, bridge.policy(), {
+        userId: receipt.sourceUser, chatType: scope.chatType, conversationId: scope.sourceChat,
+      }, key, Date.now());
+  } catch {
+    return false;
+  }
+}
+
+// receivePeer runs outside the tick lane. Keep an in-flight interrupt exclusive
+// and back off transient failures without delaying a new gateway after restart.
+const interruptAfter = new WeakMap<PeerReceipt, number>();
+
+/** Persist the retry first, but never let a failed write strand a known live turn. */
+async function beginFallbackInterrupt(bridge: WecomBridge, receipt: PeerReceipt, mode: 'cleanup' | 'requested'): Promise<void> {
+  try {
+    if (!receipt.finished) {
+      receipt.interruptPending = true;
+      bridge.save();
+    }
+  } finally {
+    await interruptFallback(bridge, receipt, mode);
+  }
+}
+
+async function interruptFallback(bridge: WecomBridge, receipt: PeerReceipt, mode: 'cleanup' | 'requested' = 'cleanup'): Promise<void> {
+  if (!receipt.sessionId || !receipt.triggerId) return;
+  if ((interruptAfter.get(receipt) ?? 0) > Date.now()) {
+    if (mode === 'requested') throw new Error('wecom_peer_interrupt_pending');
+    return;
+  }
+  interruptAfter.set(receipt, Infinity);
+  try {
+    await bridge.options.core.interrupt(receipt.sessionId, receipt.triggerId);
+  } catch (error) {
+    // A transfer may also return 409. Only a confirmed terminal or missing
+    // turn ends cleanup. Never substitute a session-wide interrupt.
+    const gone = isTurnSessionGone(error) || (error instanceof CoreRejectedError &&
+      ((error.status === 404 && error.errorCode === 'bad_request')
+        || (error.status === 409 && (error.error === 'async trigger is already terminal'
+          || error.error === 'async trigger completed before interrupt was recorded'))));
+    if (mode === 'requested' || !gone) {
+      interruptAfter.set(receipt, Date.now() + 5000);
+      // The first intent write may have failed just before this attempt.
+      if (bridge.poisoned) bridge.save();
+      if (mode === 'requested') throw error;
+      return;
+    }
+  }
+  interruptAfter.delete(receipt);
+  delete receipt.interruptPending;
+  receipt.finished = true;
+  bridge.save();
+}
+
+/** A target owns cleanup even if the source disappeared or can no longer call it. */
+export async function cleanupFallbacks(bridge: WecomBridge): Promise<void> {
+  const state = bridge.state.native!;
+  for (const [id, receipt] of Object.entries(state.peerReceipts ?? {})) {
+    if (bridge.halted) return;
+    if (receipt.operation || receipt.finished) continue;
+    if (receipt.status === 'accepted' && !fallbackAllowed(bridge, id, receipt)) {
+      revokeFallback(bridge, receipt);
+    }
+    if (receipt.interruptPending) await interruptFallback(bridge, receipt);
+  }
 }
 
 /**
@@ -345,7 +462,7 @@ async function acceptFallback(
   const raw = input.request as TriggerRequest;
   const hash = peerRequestHash(input.request);
   if (prior) {
-    if (prior.hash !== hash || prior.sourceUser !== input.sourceUser) {
+    if (prior.hash !== hash || !sameFallbackSource(input, prior)) {
       throw new Error('wecom_peer_request_conflict');
     }
     if (prior.status === 'accepted') {
@@ -372,29 +489,40 @@ async function acceptFallback(
     hash,
     sourceId: input.sourceId,
     sourceUser: input.sourceUser,
+    fallback: { sourceBotId: input.sourceBotId, chatType: input.chatType, sourceChat: input.sourceChat },
     status: 'pending',
     request,
   };
   bridge.state.native!.peerReceipts = receipts;
   bridge.save();
+  let response: TriggerResponse;
   try {
-    const response = await bridge.options.core.trigger(request);
+    response = await bridge.options.core.trigger(request);
     if (!response.ok || !response.target?.sessionId || !response.triggerId) {
       throw new Error();
     }
-    receipts[input.requestId] = {
-      ...receipts[input.requestId],
-      sessionId: response.target.sessionId,
-      triggerId: response.triggerId,
-      status: 'accepted',
-    };
-    bridge.save();
-    return response as unknown as Record<string, unknown>;
   } catch {
     receipts[input.requestId].status = 'uncertain';
     bridge.save();
     throw new Error('wecom_peer_dispatch_uncertain');
   }
+  const receipt = receipts[input.requestId];
+  receipt.sessionId = response.target.sessionId;
+  receipt.triggerId = response.triggerId;
+  // A /revoke and even a new /grant can run while trigger is outstanding.
+  // Check the original admission, not just whether this user could start now.
+  try {
+    if (bridge.halted || bridge.poisoned || !fallbackAllowed(bridge, input.requestId, receipt)) {
+      throw new WecomPeerAuthorityChangedError();
+    }
+    receipt.status = 'accepted';
+    bridge.save();
+  } catch (error) {
+    receipt.status = 'cancelled';
+    await beginFallbackInterrupt(bridge, receipt, 'cleanup');
+    throw error;
+  }
+  return response as unknown as Record<string, unknown>;
 }
 
 /** A refusal of a group hand-over: definite, told in the group by the source. */
@@ -465,7 +593,7 @@ async function acceptMention(bridge: WecomBridge, input: NativePeerRequest): Pro
   const sessionId = bridge.state.routes[route];
   /** What refuses the hand-over now, judged again after every await. */
   const refusal = (): WecomMentionRejection | undefined => {
-    if (!bridge.state.native!.seenGroups?.[input.sourceChat]) {
+    if (!recentGroupInput(bridge.state.native!.seenGroups?.[input.sourceChat], Date.now())) {
       return 'not_in_group';
     }
     if (bridge.capability(message) === 'denied') {
@@ -603,7 +731,7 @@ export async function peerCall(
     sessionId: peer.sessionId,
     triggerId: peer.triggerId,
   }) as unknown as TriggerResponse;
-  if (!this.peerAccepted(peer.id, operation)) {
+  if (!this.peerAccepted(peer.id, operation) || (!response.ok && response.error === 'wecom_peer_authority_changed')) {
     throw new WecomPeerAuthorityChangedError();
   }
   if (task.revoked || !this.taskAllowed(task)) {

@@ -419,6 +419,22 @@ describe('antigravity-cot', () => {
     expect(pending.length).toBe(0);
   });
 
+  it('omits closing content on a tool-less PLANNER_RESPONSE while preserving its thinking', () => {
+    const pending: Array<{ id: string; name: string }> = [];
+    const res = extractAntigravityCotEntriesFromRecord(
+      {
+        step_index: 5,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        thinking: 'Synthesize final answer',
+        content: 'Here is the final answer delivered on the reply card.',
+      },
+      pending,
+    );
+    expect(res).toEqual([{ kind: 'thinking', text: 'Synthesize final answer' }]);
+    expect(pending).toEqual([]);
+  });
+
   describe('transcript_full.jsonl vs the compact transcript.jsonl', () => {
     const CID = '00000000-0000-4000-8000-0000000000c0';
 
@@ -430,15 +446,35 @@ describe('antigravity-cot', () => {
       }
     }
 
-    const finalTextOf = (entries: readonly AntigravityCotEntry[]): string | undefined =>
-      entries.filter(e => e.kind === 'text').at(-1)?.text;
+    const closingThinkingSeen = (entries: readonly AntigravityCotEntry[]): boolean =>
+      entries.some(e => e.kind === 'thinking' && e.text === '合成的收尾思考');
 
-    it('streams the untruncated final text and thinking from the full log', async () => {
+    it('streams untruncated mid-turn narration and thinking from the full log without duplicating the closing answer', async () => {
       const logs = writeAntigravityTwoLogs(tmpDir, CID);
+      // Add a long mid-turn narration with a tool call so compact vs full differ on an emitted CoT entry.
+      const longNarration = `中间旁白开头：${'甲'.repeat(2500)}MIDDLE-NARRATION${'乙'.repeat(2500)}结尾`;
+      const midStepCompact = {
+        step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+        thinking: '合成思考 1',
+        content: `${longNarration.slice(0, 100)}\n<truncated 4000 bytes>\n${longNarration.slice(-100)}`,
+        truncated_fields: ['content'],
+        tool_calls: [{ id: 'call-1', name: 'run_command', args: { CommandLine: 'echo synthetic-1' } }],
+      };
+      const midStepFull = {
+        step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+        thinking: '合成思考 1',
+        content: longNarration,
+        tool_calls: [{ id: 'call-1', name: 'run_command', args: { CommandLine: 'echo synthetic-1' } }],
+      };
+      const compactRecords = logs.compactRecords.map((r, i) => (i === 1 ? midStepCompact : r));
+      const fullRecords = logs.fullRecords.map((r, i) => (i === 1 ? midStepFull : r));
+      writeFileSync(logs.compactPath, jsonl(compactRecords));
+      writeFileSync(logs.fullPath, jsonl(fullRecords));
+
       const received: AntigravityCotEntry[] = [];
       startAntigravityCot(CID, entries => { received.push(...entries); }, { brainDir: tmpDir, mode: 'fresh', pollIntervalMs: 50 });
-      await waitFor(() => finalTextOf(received) !== undefined);
-      expect(finalTextOf(received)).toBe(logs.finalText);
+      await waitFor(() => closingThinkingSeen(received));
+      expect(received.filter(e => e.kind === 'text').map(e => e.text)).toEqual([longNarration]);
       expect(received.filter(e => e.kind === 'thinking').map(e => e.text)).toEqual(['合成思考 1', '合成思考 23', '合成的收尾思考']);
     });
 
@@ -455,8 +491,8 @@ describe('antigravity-cot', () => {
       expect(received).toEqual([]);
       appendFileSync(logs.compactPath, jsonl(logs.compactRecords.slice(12)));
       appendFileSync(logs.fullPath, jsonl(logs.fullRecords.slice(12)));
-      await waitFor(() => finalTextOf(received) !== undefined);
-      expect(finalTextOf(received)).toBe(logs.finalText);
+      await waitFor(() => closingThinkingSeen(received));
+      expect(received.filter(e => e.kind === 'text')).toEqual([]);
       // Records 12–25: tool calls on odd steps 13–23, results on even 12–24.
       expect(received.filter(e => e.kind === 'tool_call').map(e => (e as { id: string }).id))
         .toEqual(['call-13', 'call-15', 'call-17', 'call-19', 'call-21', 'call-23']);
@@ -467,13 +503,12 @@ describe('antigravity-cot', () => {
       const logs = writeAntigravityTwoLogs(tmpDir, CID, { withFull: false });
       const received: AntigravityCotEntry[] = [];
       startAntigravityCot(CID, entries => { received.push(...entries); }, { brainDir: tmpDir, mode: 'fresh', pollIntervalMs: 50 });
-      await waitFor(() => finalTextOf(received) !== undefined);
-      expect(finalTextOf(received)).toBe(logs.compactRecords[25].content);
+      await waitFor(() => closingThinkingSeen(received));
+      expect(received.filter(e => e.kind === 'thinking').map(e => e.text)).toEqual(['合成思考 1', '合成思考 23', '合成的收尾思考']);
+      expect(received.filter(e => e.kind === 'text')).toEqual([]);
     });
 
     it('tags every entry batch with its USER_INPUT boundary and unwraps the submit envelope', async () => {
-      const logsDir = join(tmpDir, CID, '.system_generated', 'logs');
-      const fullPath = join(logsDir, 'transcript_full.jsonl');
       const boundary = (text: string, createdAt: string) => JSON.stringify({
         step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: createdAt,
         content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nx\n</ADDITIONAL_METADATA>`,
@@ -481,6 +516,7 @@ describe('antigravity-cot', () => {
       const planner = (text: string, createdAt: string) => JSON.stringify({
         step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
         created_at: createdAt, content: text,
+        tool_calls: [{ id: `call-${createdAt}`, name: 'run_command', args: { CommandLine: 'pwd' } }],
       });
       const batches: Array<{ text: string; input?: string }> = [];
       const cid = 'cot-boundary-conv';
@@ -488,22 +524,25 @@ describe('antigravity-cot', () => {
       const boundaryFullPath = join(boundaryLogsDir, 'transcript_full.jsonl');
       mkdirSync(boundaryLogsDir, { recursive: true });
       startAntigravityCot(cid, (entries, turnInput) => {
-        batches.push({ text: entries.map(e => e.text ?? '').join('|'), input: turnInput?.text });
+        batches.push({
+          text: entries.filter(e => e.kind === 'text').map(e => e.text).join('|'),
+          input: turnInput?.text,
+        });
       }, { brainDir: tmpDir, mode: 'fresh', pollIntervalMs: 50 });
 
       writeFileSync(boundaryFullPath, [
         boundary('First Lark prompt', '2026-11-18T01:00:00Z'),
-        planner('First answer', '2026-11-18T01:00:01Z'),
+        planner('First progress', '2026-11-18T01:00:01Z'),
       ].join('\n') + '\n');
       await waitFor(() => batches.some(b => b.input === 'First Lark prompt'));
-      expect(batches.at(-1)).toEqual({ text: 'First answer', input: 'First Lark prompt' });
+      expect(batches.at(-1)).toEqual({ text: 'First progress', input: 'First Lark prompt' });
 
       appendFileSync(boundaryFullPath, [
         boundary('Local terminal prompt', '2026-11-18T01:00:02Z'),
-        planner('Local answer', '2026-11-18T01:00:03Z'),
+        planner('Local progress', '2026-11-18T01:00:03Z'),
       ].join('\n') + '\n');
       await waitFor(() => batches.some(b => b.input === 'Local terminal prompt'));
-      expect(batches.at(-1)).toEqual({ text: 'Local answer', input: 'Local terminal prompt' });
+      expect(batches.at(-1)).toEqual({ text: 'Local progress', input: 'Local terminal prompt' });
       // No batch ever carries the raw envelope.
       expect(batches.every(b => !b.input?.includes('USER_REQUEST'))).toBe(true);
     });

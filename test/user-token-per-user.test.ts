@@ -47,8 +47,18 @@ vi.mock('node:fs', async (importOriginal) => {
   const orig = await importOriginal<typeof import('node:fs')>();
   return {
     ...orig,
-    existsSync: vi.fn(() => true),
+    existsSync: vi.fn((p: string) => files.has(p)
+      || p === DIR || p === join(DIR, 'oauth-pending') || p === join(DIR, 'oauth-cancelled')),
     mkdirSync: vi.fn(),
+    renameSync: vi.fn((from: string, to: string) => {
+      const value = files.get(from);
+      if (value === undefined) {
+        const err: any = new Error('ENOENT'); err.code = 'ENOENT'; throw err;
+      }
+      files.delete(from);
+      files.set(to, value);
+    }),
+    unlinkSync: vi.fn((path: string) => { files.delete(path); }),
     writeFileSync: vi.fn((p: string, data: string) => { files.set(p, data); }),
     readdirSync: vi.fn(() => [...files.keys()]
       .filter(p => p.startsWith(`${DIR}/`))

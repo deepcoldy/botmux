@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { partialOriginalModule } from './helpers/partial-original-module.js';
 
 /**
  * P2-1: the host-selected console entry must enter the snapshot at BOTH
@@ -8,10 +9,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
  * remote/bound selection is covered in dashboard-url.test.ts — here we only
  * pin the wiring, so removing its line from the snapshot builder must bite.
  */
-vi.mock('../src/core/dashboard-url.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/core/dashboard-url.js')>(),
-  buildReplyConsoleUrl: vi.fn(() => undefined),
-}));
+vi.mock('../src/core/dashboard-url.js', function () {
+  type DashboardUrl = typeof import('../src/core/dashboard-url.js');
+  return partialOriginalModule(
+    arguments[0],
+    () => require('../src/core/dashboard-url.js') as DashboardUrl,
+    { buildReplyConsoleUrl: vi.fn(() => undefined) },
+  );
+});
 
 import { getDaemonReplyCardRenderSnapshot } from '../src/core/worker-pool.js';
 import { buildReplyConsoleUrl } from '../src/core/dashboard-url.js';

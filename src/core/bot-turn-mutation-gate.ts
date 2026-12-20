@@ -291,6 +291,9 @@ export async function withBotTurnMutation<T>(
   return runBotTurnMutation(larkAppId, state, inheritedAdmission, action);
 }
 
+// Release the bot-wide admission gate promptly if an in-flight turn still needs preparation.
+export const SESSION_CLOSE_ADMISSION_TIMEOUT_MS = 1_000;
+
 export type BoundedBotTurnMutationResult<T> =
   | { acquired: true; value: T }
   | { acquired: false; reason: 'timeout' | 'upgrade_conflict' };

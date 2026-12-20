@@ -39,6 +39,7 @@ import { FLEET_DAEMON_EXIT_SLACK_MS, FLEET_SUCCESSOR_SETTLE_MS } from './shutdow
 import type { FleetProcState, FleetState } from './fleet-supervisor-policy.js';
 import { FLEET_GRACEFUL_EXIT_CODE } from './fleet-supervisor-policy.js';
 import { botProcessName, parseBotConfigsJson } from '../setup/bot-config-editor.js';
+import { isBotEntryDisabled } from './bot-entry-disabled.js';
 import { resolveDaemonEnv } from '../cli/daemon-lifecycle-env.js';
 import { scrubDetachedRestartEnvRefresh } from './restart-env-refresh.js';
 import type { RestartEnvFallback } from './restart-env-refresh.js';
@@ -318,9 +319,18 @@ export function resolveFleetBots(): FleetBotSpec[] {
 }
 
 /** Pure projection used by startup and regression tests. Cyclic handoff members
- * are intentionally absent; the dashboard is appended separately by
- * resolveFleetMembers(), so operators retain a recovery surface. */
-export function resolveFleetBotsFromEntries(list: readonly unknown[]): FleetBotSpec[] {
+ *  and explicitly disabled rows are intentionally absent; the dashboard is
+ *  appended separately by resolveFleetMembers(), so operators retain a
+ *  recovery surface. Raw array indexes are always preserved: a middle entry
+ *  being skipped must not shift later bots' BOTMUX_BOT_INDEX / process names.
+ *
+ *  `includeDisabled` is the raw-slot projection for stop-bot cleanup: it keeps
+ *  EVERY slot (including cyclic/retired rows), because a stop must be able to
+ *  address a process left over from before the row was disabled or retired. */
+export function resolveFleetBotsFromEntries(
+  list: readonly unknown[],
+  options: { includeDisabled?: boolean } = {},
+): FleetBotSpec[] {
   const cyclicAppIds = new Set(findQuotaFallbackCycles(list as any[]).flat());
   // Rows on a removed CLI (gemini) are not started either: their daemon would
   // only exit on the same notice in a restart loop (see retired-cli.ts).
@@ -335,7 +345,10 @@ export function resolveFleetBotsFromEntries(list: readonly unknown[]): FleetBotS
       appId: typeof bot.larkAppId === 'string' ? bot.larkAppId : '',
       botIndex: index,
     };
-  }).filter(spec => !cyclicAppIds.has(spec.appId) && !retiredIndexes.has(spec.botIndex));
+  }).filter(spec => options.includeDisabled
+    || (!isBotEntryDisabled(list[spec.botIndex])
+      && !cyclicAppIds.has(spec.appId)
+      && !retiredIndexes.has(spec.botIndex)));
 }
 
 const LOG_DIR = join(CONFIG_DIR, 'logs');
@@ -830,9 +843,23 @@ export function wecomFleetMemberNames(): string[] {
   }
 }
 
-/** Resolve one bot's fleet spec by larkAppId (null if not in bots.json). */
-export function resolveFleetBotByAppId(appId: string): FleetBotSpec | null {
-  return resolveFleetBots().find((b) => b.appId === appId) ?? null;
+/** Resolve one bot's fleet spec by larkAppId (null if not in bots.json).
+ *  Stop routing opts into disabled rows so a process left over from before the
+ *  operator set `disabled: true` can still be stopped by its stable slot. */
+export function resolveFleetBotByAppId(
+  appId: string,
+  options: { includeDisabled?: boolean } = {},
+): FleetBotSpec | null {
+  const bots = options.includeDisabled
+    ? resolveFleetBotsFromEntries(readRawFleetBotEntries(), { includeDisabled: true })
+    : resolveFleetBots();
+  return bots.find((b) => b.appId === appId) ?? null;
+}
+
+function readRawFleetBotEntries(): readonly unknown[] {
+  const botsJson = join(CONFIG_DIR, 'bots.json');
+  if (!existsSync(botsJson)) return [];
+  return parseBotConfigsJson(readFileSync(botsJson, 'utf-8'), botsJson);
 }
 
 export type StartBotSupervisorResult =
@@ -930,7 +957,7 @@ export function stopBotViaSupervisor(
   nowIso: () => string,
   timeoutMs = 15_000,
 ): StopBotSupervisorResult {
-  const spec = resolveFleetBotByAppId(appId);
+  const spec = resolveFleetBotByAppId(appId, { includeDisabled: true });
   if (!spec) return { ok: false, reason: 'not_found', message: `appId ${appId} 不在 bots.json 中` };
   const makeCommand = (): FleetCommand => ({
     id: idFactory(), op: 'stop-bot', name: spec.name, appId: spec.appId, botIndex: spec.botIndex, at: nowIso(),

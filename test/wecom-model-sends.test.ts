@@ -18,11 +18,7 @@ import {
   settleNativeGatewaySend,
 } from '../src/core/native-gateway-sends.js';
 import { WECOM_MODEL_SENT_CLOSE } from '../src/im/wecom/gateway/bridge/answer-delivery.js';
-import {
-  WECOM_MODEL_SEND_CARD_INTERVAL_MS,
-  WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS,
-  WECOM_MODEL_SEND_SEPARATE_MAX,
-} from '../src/im/wecom/gateway/bridge/model-sends.js';
+import { WECOM_MODEL_SEND_CARD_INTERVAL_MS } from '../src/im/wecom/gateway/bridge/model-sends.js';
 import type { NativeGatewaySendKind } from '../src/core/native-gateway-contract.js';
 import type { TriggerResponse } from '../src/services/trigger-types.js';
 
@@ -151,10 +147,117 @@ describe('with the turn\'s stream card open', () => {
     const h = harness(CARD);
     await h.start();
     h.transport.reply.mockRejectedValueOnce(new Error('stream expired'));
-    const one = h.model('progress', '进度');
+    const one = h.model('progress', '进度一');
+    const two = h.model('progress', '进度二');
     await h.bridge.tick();
     await expect(one.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
-    expect(h.sends()).toEqual([{ kind: 'send', to: 'room', text: '进度' }]);
+    await expect(two.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    expect(h.sends().map(send => send.text)).toEqual(['进度一', '进度二']);
+  });
+
+  it('stops a fallback batch and the following auxiliary message on access loss', async () => {
+    const policy = { ...CARD, allowedUsers: ['alice'] };
+    const h = harness(policy);
+    await h.start();
+    h.transport.reply.mockRejectedValueOnce(new Error('stream expired'));
+    h.transport.send.mockImplementationOnce(async () => { policy.allowedUsers = ['bob']; });
+    const first = h.model('progress', '进度一');
+    const second = h.model('progress', '进度二');
+    const extra = h.model('auxiliary', '补充');
+    await h.bridge.tick();
+    await expect(first.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    await expect(second.outcome()).resolves.toEqual({ status: 'rejected', reason: 'not_allowed' });
+    await expect(extra.outcome()).resolves.toEqual({ status: 'rejected', reason: 'not_allowed' });
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps unsent progress queued when a stop is pending during fallback', async () => {
+    const h = harness(CARD);
+    await h.start();
+    h.transport.reply.mockRejectedValueOnce(new Error('stream expired'));
+    let stop: Promise<void> | undefined;
+    h.transport.send.mockImplementationOnce(async () => {
+      stop = h.bridge.receive({ messageId: 'stop', userId: 'alice', conversationId: 'room', chatType: 'group',
+        text: '/stop', attachments: [], replyContext: { requestId: 'stop' } });
+    });
+    h.model('progress', '进度一');
+    const second = h.model('progress', '进度二');
+    await h.bridge.tick();
+    await stop;
+    expect(pendingNativeGatewaySends('sid', 'turn').map(send => send.id)).toEqual([second.id]);
+    await h.bridge.tick();
+    await expect(second.outcome()).resolves.toEqual({ status: 'rejected', reason: 'not_allowed' });
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks access before closing the card after an in-flight progress update', async () => {
+    const policy = { ...CARD, allowedUsers: ['alice'] };
+    const h = harness(policy);
+    await h.start();
+    h.transport.reply.mockImplementationOnce(async () => { policy.allowedUsers = ['bob']; });
+    h.model('progress', '进度');
+    const final = h.model('final', '答复');
+    await h.bridge.tick();
+    await expect(final.outcome()).resolves.toEqual({ status: 'rejected', reason: 'not_allowed' });
+    expect(h.sends()).toEqual([]);
+  });
+
+  // Mutation: dropping the flush entry access check lets a card batch through
+  // after an earlier standalone send revoked the user mid-flight.
+  it('blocks a queued card batch when access is lost during an earlier standalone send', async () => {
+    const policy = { ...CARD, allowedUsers: ['alice'] };
+    const h = harness(policy);
+    await h.start();
+    h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
+    h.transport.send.mockImplementationOnce(async () => { policy.allowedUsers = ['bob']; });
+    const auxiliary = h.model('auxiliary', '补充');
+    const progress = h.model('progress', '撤权后的卡片进度');
+    await h.bridge.tick();
+    await expect(auxiliary.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    await expect(progress.outcome()).resolves.toEqual({ status: 'rejected', reason: 'not_allowed' });
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
+    expect(h.frames().some(frame => frame.text.includes('撤权后的卡片进度'))).toBe(false);
+  });
+
+  it('does not let later card progress overtake a budget-deferred auxiliary message', async () => {
+    const h = harness(CARD);
+    await h.start();
+    h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
+    (h.core as any).progress = vi.fn(async () => ({
+      turnId: 'turn', workerGeneration: 2, entries: [{ kind: 'text', text: 'AUTO_PROGRESS_AFTER_DEFERRED_AUXILIARY' }],
+    }));
+    const tail = 'UNIQUE_AUXILIARY_TAIL_BEFORE_CARD';
+    const auxiliary = h.model('auxiliary', `${'补'.repeat(19_900)}${tail}`);
+    const progress = h.model('progress', 'PROGRESS_AFTER_DEFERRED_AUXILIARY');
+    await h.bridge.tick();
+    expect(pendingNativeGatewaySends('sid', 'turn').map(send => send.id)).toEqual([auxiliary.id, progress.id]);
+    expect(h.frames().some(frame => frame.text.includes('PROGRESS_AFTER_DEFERRED_AUXILIARY'))).toBe(false);
+    expect(h.frames().some(frame => frame.text.includes('AUTO_PROGRESS_AFTER_DEFERRED_AUXILIARY'))).toBe(false);
+
+    await h.bridge.tick();
+    await expect(auxiliary.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    await expect(progress.outcome()).resolves.toEqual({ status: 'delivered', via: 'card' });
+    expect(h.sends().map(send => send.text).join('')).toContain(tail);
+    expect(h.frames().some(frame => frame.text.includes('PROGRESS_AFTER_DEFERRED_AUXILIARY'))).toBe(true);
+    expect(h.frames().some(frame => frame.text.includes('AUTO_PROGRESS_AFTER_DEFERRED_AUXILIARY'))).toBe(true);
+  });
+
+  it.each(['unified', 'legacy'] as const)('holds %s automatic progress behind a deferred message and retries it next tick', async mode => {
+    const h = harness({ disableStreamingCard: false, replyCardMode: mode });
+    await h.start();
+    const auto = `AUTO_${mode.toUpperCase()}_AFTER_DEFER`;
+    (h.core as any).progress = vi.fn(async () => ({
+      turnId: 'turn', workerGeneration: 2, entries: [{ kind: 'text', text: auto }],
+    }));
+    const auxiliary = h.model('auxiliary', '补'.repeat(19_900));
+    await h.bridge.tick();
+    expect(pendingNativeGatewaySends('sid', 'turn').map(send => send.id)).toEqual([auxiliary.id]);
+    const visibleText = () => [...h.frames(), ...h.sends()].map(frame => frame.text).join('\n');
+    expect(visibleText()).not.toContain(auto);
+
+    await h.bridge.tick();
+    await expect(auxiliary.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    expect(visibleText()).toContain(auto);
   });
 });
 
@@ -173,28 +276,117 @@ describe('without a stream card', () => {
     expect(answer.text).toContain('最终答复');
   });
 
-  // Mutation: dropping the interval check, or the per-turn cap, turns this red.
-  it('limits messages of their own by interval and per turn, never the final answer', async () => {
+  it('delivers consecutive progress and auxiliary messages in order without a cooldown', async () => {
     const h = harness(NO_CARD);
     await h.start();
-    h.model('progress', 'p0');
+    const one = h.model('progress', '进度');
+    const two = h.model('auxiliary', '补充');
     await h.bridge.tick();
-    const tooSoon = h.model('progress', 'p1');
-    await h.bridge.tick();
-    await expect(tooSoon.outcome()).resolves.toEqual({ status: 'rejected', reason: 'rate_limited' });
-    for (let index = 1; index < WECOM_MODEL_SEND_SEPARATE_MAX; index++) {
-      h.later(WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS);
-      h.model('progress', `p${index + 1}`);
+    await expect(one.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    await expect(two.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    expect(h.sends().map(send => send.text)).toEqual(['进度', '补充']);
+  });
+
+  it('keeps delivering beyond 20 and 100 messages in a single long turn', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    const texts = Array.from({ length: 101 }, (_, index) => `p${index}`);
+    for (const text of texts) {
+      h.later(11_000);
+      const progress = h.model('progress', text);
       await h.bridge.tick();
+      await expect(progress.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
     }
-    h.later(WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS);
-    const overCap = h.model('auxiliary', 'one too many');
-    await h.bridge.tick();
-    await expect(overCap.outcome()).resolves.toEqual({ status: 'rejected', reason: 'rate_limited' });
+    expect(h.sends().map(send => send.text)).toEqual(texts);
     const final = h.model('final', '答复');
     await h.bridge.tick();
     await expect(final.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
-    expect(h.sends()).toHaveLength(WECOM_MODEL_SEND_SEPARATE_MAX + 1);
+    expect(h.sends()).toHaveLength(texts.length + 1);
+  });
+
+  it('bounds separate platform calls per tick and resumes the remainder on the next tick', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    const messages = Array.from({ length: 25 }, (_, index) => h.model('progress', `p${index}`));
+    await h.bridge.tick();
+    const firstTickCalls = h.transport.send.mock.calls.length;
+    expect(firstTickCalls).toBeGreaterThan(0);
+    expect(firstTickCalls).toBeLessThan(messages.length);
+    expect(pendingNativeGatewaySends('sid', 'turn').map(send => send.id))
+      .toEqual(messages.slice(firstTickCalls).map(send => send.id));
+
+    await h.bridge.tick();
+    expect(h.transport.send).toHaveBeenCalledTimes(messages.length);
+    for (const message of messages) {
+      await expect(message.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    }
+  });
+
+  it('continues a multipart final on the next tick when its send budget runs out', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    const tail = 'UNIQUE_TAIL_AFTER_TICK_BUDGET';
+    const send = h.model('final', `${'界'.repeat(19_900)}${tail}`);
+    await h.bridge.tick();
+    expect(pendingNativeGatewaySends('sid', 'turn').map(item => item.id)).toEqual([send.id]);
+    const firstTickCalls = h.transport.send.mock.calls.length;
+    expect(firstTickCalls).toBeGreaterThan(0);
+
+    await h.bridge.tick();
+    await expect(send.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    const texts = h.transport.send.mock.calls.map(call => call[1] as string);
+    expect(texts.join('')).toContain(tail);
+    const markers = texts.map(text => text.match(/\[(\d+)\/\d+\]/)?.[1]);
+    expect(markers).toEqual(Array.from({ length: texts.length }, (_, index) => String(index + 1)));
+  });
+
+  it('shares the tick budget between card fallback and later standalone messages', async () => {
+    const h = harness(CARD);
+    await h.start();
+    h.transport.reply.mockRejectedValueOnce(new Error('stream expired'));
+    const progress = Array.from({ length: 15 }, (_, index) => h.model('progress', `p${index}`));
+    const auxiliary = Array.from({ length: 10 }, (_, index) => h.model('auxiliary', `a${index}`));
+    const messages = [...progress, ...auxiliary];
+    await h.bridge.tick();
+    const firstTickCalls = h.transport.send.mock.calls.length;
+    expect(firstTickCalls).toBeGreaterThan(0);
+    expect(firstTickCalls).toBeLessThan(messages.length);
+    expect(pendingNativeGatewaySends('sid', 'turn').map(send => send.id))
+      .toEqual(messages.slice(firstTickCalls).map(send => send.id));
+
+    await h.bridge.tick();
+    expect(h.transport.send).toHaveBeenCalledTimes(messages.length);
+    expect(h.sends().map(send => send.text)).toEqual(messages.map((_, index) => index < 15 ? `p${index}` : `a${index - 15}`));
+    for (const message of messages) {
+      await expect(message.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    }
+  });
+
+  it('ignores the timestamps saved by an older gateway after restart', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    h.model('progress', '升级前');
+    await h.bridge.tick();
+    const task = Object.values(h.bridge.state.tasks)[0];
+    task.modelSends!.separate = Array(20).fill(Date.now());
+    h.bridge.save();
+    h.bridge.halt();
+    const resumed = harness(NO_CARD, h.file);
+    const next = resumed.model('auxiliary', '升级后');
+    await resumed.bridge.tick();
+    await expect(next.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    expect(resumed.sends().map(send => send.text)).toEqual(['升级后']);
+  });
+
+  it('reports a platform refusal as a failed send without retrying', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    h.transport.send.mockRejectedValueOnce(new Error('platform rate limit'));
+    const send = h.model('progress', '进度');
+    await h.bridge.tick();
+    await expect(send.outcome()).resolves.toEqual({ status: 'rejected', reason: 'send_failed' });
+    await h.bridge.tick();
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
   });
 
   it('reports a send the platform did not confirm as uncertain', async () => {
@@ -204,6 +396,88 @@ describe('without a stream card', () => {
     const one = h.model('progress', '进度');
     await h.bridge.tick();
     await expect(one.outcome()).resolves.toEqual({ status: 'uncertain' });
+  });
+
+  it('stops sending chunks on revocation and reports a partial delivery as uncertain', async () => {
+    const policy = { ...NO_CARD, allowedUsers: ['alice'] };
+    const h = harness(policy);
+    await h.start();
+    h.transport.send.mockImplementationOnce(async () => { policy.allowedUsers = ['bob']; });
+    const send = h.model('progress', '进度'.repeat(1000));
+    await h.bridge.tick();
+    await expect(send.outcome()).resolves.toEqual({ status: 'uncertain' });
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('resumes unsent chunks after a pending stop is rolled back', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    let stop: Promise<void> | undefined;
+    h.transport.send.mockImplementationOnce(async () => {
+      stop = h.bridge.receive({ messageId: 'stop-defer', userId: 'alice', conversationId: 'room', chatType: 'group',
+        text: '/stop', attachments: [], replyContext: { requestId: 'stop-defer' } });
+    });
+    const tail = 'UNIQUE_TAIL_AFTER_STOP_ROLLBACK';
+    const send = h.model('final', `${'答案正文段落。'.repeat(800)}${tail}`);
+    await h.bridge.tick();
+    await stop;
+    // The first part may have arrived, but a speculative stop must not settle
+    // the whole message: the lane can still deny /stop and roll its mark back.
+    expect(pendingNativeGatewaySends('sid', 'turn').map(item => item.id)).toEqual([send.id]);
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
+    const task = Object.values(h.bridge.state.tasks)[0];
+    task.stopRequested = false;
+    h.bridge.pendingTaskStops.delete(task.streamId);
+    h.bridge.save();
+
+    await h.bridge.tick();
+    await expect(send.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    const texts = h.transport.send.mock.calls.map(call => call[1] as string);
+    expect(texts.join('')).toContain(tail);
+    const markers = texts.map(text => text.match(/\[(\d+)\/\d+\]/)?.[1]);
+    expect(markers).toEqual(Array.from({ length: texts.length }, (_, index) => String(index + 1)));
+  });
+
+  it('settles a deferred partial send as uncertain when the stop becomes authoritative', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    let stop: Promise<void> | undefined;
+    h.transport.send.mockImplementationOnce(async () => {
+      stop = h.bridge.receive({ messageId: 'stop-commit', userId: 'alice', conversationId: 'room', chatType: 'group',
+        text: '/stop', attachments: [], replyContext: { requestId: 'stop-commit' } });
+    });
+    const send = h.model('final', '答复'.repeat(3000));
+    await h.bridge.tick();
+    await stop;
+    expect(pendingNativeGatewaySends('sid', 'turn').map(item => item.id)).toEqual([send.id]);
+
+    await h.bridge.tick();
+    await expect(send.outcome()).resolves.toEqual({ status: 'uncertain' });
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not resume a deferred partial send after a restart', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    let stop: Promise<void> | undefined;
+    h.transport.send.mockImplementationOnce(async () => {
+      stop = h.bridge.receive({ messageId: 'stop-restart', userId: 'alice', conversationId: 'room', chatType: 'group',
+        text: '/stop', attachments: [], replyContext: { requestId: 'stop-restart' } });
+    });
+    const send = h.model('final', '答复'.repeat(3000));
+    await h.bridge.tick();
+    await stop;
+    expect(pendingNativeGatewaySends('sid', 'turn').map(item => item.id)).toEqual([send.id]);
+    const task = Object.values(h.bridge.state.tasks)[0];
+    task.stopRequested = false;
+    h.bridge.pendingTaskStops.delete(task.streamId);
+    h.bridge.save();
+    h.bridge.halt();
+
+    const resumed = harness(NO_CARD, h.file);
+    await resumed.bridge.tick();
+    await expect(send.outcome()).resolves.toEqual({ status: 'uncertain' });
+    expect(resumed.transport.send).not.toHaveBeenCalled();
   });
 });
 

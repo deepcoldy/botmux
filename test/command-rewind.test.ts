@@ -190,6 +190,7 @@ vi.mock('../src/utils/user-token.js', () => ({
   generateAuthUrl: vi.fn(),
   getTokenStatus: vi.fn(),
   resolveUserToken: vi.fn(),
+  resolveUserTokenWithScopes: vi.fn(async () => null),
   DOC_COMMENT_OAUTH_SCOPES: [],
   FEED_GROUP_OAUTH_SCOPES: [],
 }));
@@ -222,6 +223,7 @@ vi.mock('../src/services/oncall-store.js', () => ({
   bindOncall: vi.fn(),
   unbindOncall: vi.fn(),
   getOncallStatus: vi.fn(),
+  registerOncallTraceSettingsCoordinator: vi.fn(),
 }));
 vi.mock('../src/services/bot-config-store.js', () => ({
   CONFIG_FIELDS: [],

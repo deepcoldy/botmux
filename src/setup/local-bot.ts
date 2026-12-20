@@ -8,6 +8,7 @@ import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { parseLarkTransportConfig } from '../im/lark/hosted/transport-config.js';
 import { assertHostedCredentialFileReady } from '../im/lark/hosted/hosted-credential.js';
 import type { BotConfig } from '../bot-registry.js';
+import { isBotEntryDisabled } from '../core/bot-entry-disabled.js';
 
 /**
  * Persisted local bots: a fleet entry with no Feishu app.
@@ -122,6 +123,7 @@ export interface FleetCredentialBot {
   larkAppId?: string;
   larkAppSecret?: string;
   apiOnly?: boolean;
+  disabled?: boolean;
   /** 单 Bot 自定义 OpenAPI 基址；启动预检必须与运行时走同一域，否则私有网关
    *  独有的应用会被官方域误判为凭证无效而中止 fleet 启动。 */
   openApiBaseUrl?: string;
@@ -156,6 +158,9 @@ export async function findInvalidFleetCredentials(
       invalid.push({ appId: '(无效条目)', reason: 'bots.json 条目必须是对象' });
       continue;
     }
+    // Disabled rows are reserved array slots, not launch candidates: never
+    // validate their old credentials or let them block a fleet start.
+    if (isBotEntryDisabled(bot)) continue;
     const rawAppId = typeof bot.larkAppId === 'string' ? bot.larkAppId : '';
     const rawAppSecret = typeof bot.larkAppSecret === 'string' ? bot.larkAppSecret : '';
     if (rawAppId && opts.blockedBotIds?.has(rawAppId)) continue;

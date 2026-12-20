@@ -48,7 +48,9 @@
     "test/transient-snapshot.test.ts",
     "test/vc-agent-polling-source.test.ts",
     "test/helpers/mock-llm-server/**/*",
-    "test/mock-llm-server.test.ts"
+    "test/mock-llm-server.test.ts",
+    "test/e2e-daemon-env.test.ts",
+    "test/feishu-unread-cleanup.test.ts"
   ],
   "exclude": ["node_modules", "dist"]
 }

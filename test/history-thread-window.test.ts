@@ -24,54 +24,7 @@
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { decorateCliLinkRefResult } from '../src/core/link-ref-ipc.js';
-
-const hoisted = vi.hoisted(() => {
-  const state = {
-    /** Whether message.get resolves a thread_id (fast path) or not (fallback). */
-    threadIdResolvable: true,
-    /** Every message in the synthetic thread, oldest -> newest. */
-    thread: [] as any[],
-    /** Requested sort_type per messages.list call, for the pagination assertions. */
-    listCalls: [] as Array<{ container: string; sort: string; pageSize: number }>,
-  };
-
-  const ROOT = 'om_root';
-
-  class MockClient {
-    async request({ url, params }: { url: string; params?: any }) {
-      // message.get — used by resolveThreadId
-      if (/\/open-apis\/im\/v1\/messages\/[^/]+$/.test(url)) {
-        return {
-          code: 0,
-          data: { items: [{ message_id: ROOT, thread_id: state.threadIdResolvable ? 'omt_x' : undefined }] },
-        };
-      }
-      // messages.list — thread container or chat container
-      if (url === '/open-apis/im/v1/messages') {
-        const sort = params?.sort_type ?? 'ByCreateTimeAsc';
-        const pageSize = Number(params?.page_size ?? 50);
-        state.listCalls.push({ container: params?.container_id_type, sort, pageSize });
-        const ordered = sort === 'ByCreateTimeDesc'
-          ? [...state.thread].reverse()
-          : [...state.thread];
-        const offset = params?.page_token ? Number(params.page_token) : 0;
-        const items = ordered.slice(offset, offset + pageSize);
-        const next = offset + pageSize;
-        return {
-          code: 0,
-          data: {
-            items,
-            page_token: next < ordered.length ? String(next) : undefined,
-          },
-        };
-      }
-      throw new Error(`unexpected url in mock: ${url}`);
-    }
-  }
-
-  return { state, MockClient, ROOT };
-});
-const { state, MockClient, ROOT } = hoisted;
+import { state, MockClient, ROOT } from './helpers/history-thread-window-client.js';
 
 vi.mock('../src/config.js', () => ({
   config: { session: { get dataDir() { return '/tmp/botmux-test'; } } },
@@ -79,10 +32,17 @@ vi.mock('../src/config.js', () => ({
 vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
-vi.mock('../src/utils/user-token.js', () => ({ resolveUserToken: vi.fn() }));
+vi.mock('../src/utils/user-token.js', () => ({ resolveUserToken: vi.fn(), resolveUserTokenWithScopes: vi.fn() }));
 vi.mock('../src/bot-registry.js', () => ({
   loadBotConfigs: vi.fn(() => []),
+  LARK_REQUEST_TIMEOUT_MS: 15_000,
   getBotClient: vi.fn(() => new MockClient()),
+  getBotUploadClient: vi.fn(() => new MockClient()),
+  createDetachedLarkClient: vi.fn(() => new MockClient()),
+  getAllBots: vi.fn(() => []),
+  getBot: vi.fn(),
+  formatLarkError: vi.fn(() => ''),
+  LarkTransportDisabledError: class LarkTransportDisabledError extends Error {},
 }));
 vi.mock('@larksuiteoapi/node-sdk', () => ({ LoggerLevel: { error: 4 }, Client: MockClient }));
 

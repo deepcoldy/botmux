@@ -128,6 +128,9 @@ function entriesFromBlob(blob: any): CursorCotEntry[] {
   if (blob.role !== 'assistant' && blob.role !== 'tool') return [];
   const content = blob.content;
   if (!Array.isArray(content)) return [];
+  // Only include `text` blocks from assistant steps that also invoke tools
+  // (mid-turn narration); a tool-less assistant blob is the closing answer.
+  const hasToolCall = content.some(block => block && typeof block === 'object' && block.type === 'tool-call');
   const entries: CursorCotEntry[] = [];
   for (const block of content) {
     if (!block || typeof block !== 'object') continue;
@@ -138,7 +141,7 @@ function entriesFromBlob(blob: any): CursorCotEntry[] {
         }
         break;
       case 'text':
-        if (typeof block.text === 'string' && block.text.trim().length > 0) {
+        if (hasToolCall && typeof block.text === 'string' && block.text.trim().length > 0) {
           entries.push({ kind: 'text', text: block.text });
         }
         break;

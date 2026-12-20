@@ -15,6 +15,7 @@ import {
   readPersistedBotNameMap,
 } from '../src/services/bot-display-name.js';
 import { __resetBotsInfoCacheForTest } from '../src/services/bots-info-cache.js';
+import { __testOnly_resetGroupsSnapshotCache } from '../src/dashboard/web/groups-api.js';
 import { upsertBotInfoEntries } from '../src/services/bots-info-store.js';
 import { buildResourceMonitorDaemonSeeds } from '../src/dashboard/resource-monitor-service.js';
 import { noteSelfMentionNames, setSelfMentionNameObserver } from '../src/im/lark/event-dispatcher.js';
@@ -108,8 +109,8 @@ describe('self-mention rename hint', () => {
 
 describe('dashboard store relabels cached rows after a rename', () => {
   it('rewrites botName of cached session/schedule rows by appId and bumps the version', async () => {
-    vi.resetModules();
-    const { store } = await import('../src/dashboard/web/store.js');
+    const { Store } = await import('../src/dashboard/web/store.js');
+    const store = new Store();
     store.replaceSnapshot(
       [{ sessionId: 's1', status: 'idle', larkAppId: 'cli_a', botName: '旧名Bot' }, { sessionId: 's2', status: 'idle', larkAppId: 'cli_b', botName: 'B' }],
       [{ id: 't1', larkAppId: 'cli_a', botName: '旧名Bot' }],
@@ -128,7 +129,6 @@ describe('dashboard store relabels cached rows after a rename', () => {
 
 describe('dashboard name maps follow bots.changed', () => {
   it('reloadNameMaps refetches past the page-lifetime memo', async () => {
-    vi.resetModules();
     let name = '旧名Bot';
     const fetchMock = vi.fn(async () => ({
       ok: true,
@@ -138,6 +138,8 @@ describe('dashboard name maps follow bots.changed', () => {
     vi.stubGlobal('fetch', fetchMock);
     try {
       const ui = await import('../src/dashboard/web/ui.js');
+      __testOnly_resetGroupsSnapshotCache();
+      ui.__testOnly_resetNameMaps();
       await ui.loadNameMaps();
       expect(ui.botDisplayName({ larkAppId: 'cli_a', botName: '存档旧名' })).toBe('旧名Bot');
 
@@ -154,12 +156,13 @@ describe('dashboard name maps follow bots.changed', () => {
   });
 
   it('a cached (localStorage) name the server no longer confirms does not beat the row name', async () => {
-    vi.resetModules();
     const storage = new Map<string, string>([['botmux.avatarCache.v1', JSON.stringify({ nameByAppId: { cli_off: '下线前旧名' } })]]);
     vi.stubGlobal('window', { localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v) } });
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ chats: [], bots: [] }) }) as unknown as Response));
     try {
       const ui = await import('../src/dashboard/web/ui.js');
+      __testOnly_resetGroupsSnapshotCache();
+      ui.__testOnly_resetNameMaps();
       expect(ui.botNameForAppId('cli_off')).toBe('下线前旧名'); // first paint placeholder
       await ui.loadNameMaps();
       expect(ui.botNameForAppId('cli_off')).toBeUndefined();

@@ -5,6 +5,7 @@ import { resolveDashboardH5AuthConfig } from '../src/dashboard/h5-auth.js';
 import { resolveWorktreeCreateTimeoutMs } from '../src/config.js';
 import { BOT_LOOP_BREAKER_DEFAULT_LIMIT, resolveBotLoopLimit } from '../src/core/bot-loop-breaker-config.js';
 import { runtimePluginSetting } from '../src/core/runtime-plugin-setting.js';
+import { parseLarkToolProxyPorts } from '../src/core/lark-tool-proxy.js';
 
 it('carries the runtime plugin through a session-origin restart and clears a removed one to off', () => {
   // The session's CLI never sees the plugin (the worker deletes it), so the
@@ -16,6 +17,20 @@ it('carries the runtime plugin through a session-origin restart and clears a rem
   expect(runtimePluginSetting(removed)).toBeUndefined();
   // A shell start keeps an explicitly exported value.
   expect(runtimePluginSetting(resolveDaemonEnv({ BOTMUX_RUNTIME_PLUGIN: '/opt/shell.mjs' }, ''))).toBe('/opt/shell.mjs');
+});
+
+it('reloads the hosted-proxy port range on a session-origin restart and clears a removed value', () => {
+  const inherited = {
+    BOTMUX_SESSION_ID: 'session-1',
+    BOTMUX_LARK_TOOL_PROXY_PORTS: '30000-30019',
+  };
+  const edited = resolveDaemonEnv(inherited, 'BOTMUX_LARK_TOOL_PROXY_PORTS=31000-31003');
+  expect(edited).toMatchObject({ BOTMUX_LARK_TOOL_PROXY_PORTS: '31000-31003' });
+  expect(parseLarkToolProxyPorts(edited.BOTMUX_LARK_TOOL_PROXY_PORTS)).toEqual([31000, 31001, 31002, 31003]);
+
+  const removed = resolveDaemonEnv(inherited, 'WEB_HOST=0.0.0.0');
+  expect(removed).toMatchObject({ BOTMUX_LARK_TOOL_PROXY_PORTS: '' });
+  expect(parseLarkToolProxyPorts(removed.BOTMUX_LARK_TOOL_PROXY_PORTS)).toBeUndefined();
 });
 
 it('reloads final-output handoff and clears a removed switch on managed restart', () => {

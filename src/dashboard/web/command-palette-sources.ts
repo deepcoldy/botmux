@@ -19,7 +19,7 @@ import {
   chatDisplayTitle,
   knownBots,
   relTime,
-  stripMentionPrefix,
+  sessionDisplayTitle,
   t,
   ui,
 } from './ui.js';
@@ -181,7 +181,7 @@ function buildSessionItem(s: Record<string, any>, now: number): PaletteItem {
   const closed = s.status === 'closed';
   const location = chatDisplayTitle(s) ?? (s.chatType === 'p2p' ? t('sessions.directChat') : '');
   const repo = compact(s.workspace?.displayName, 40) || basename(s.workingDir);
-  const title = compact(stripMentionPrefix(s.title), 120) || location || id;
+  const title = compact(sessionDisplayTitle(s), 120) || location || id;
   const lastActive = sessionLastActive(s);
   const ageDays = lastActive ? Math.max(0, (now - lastActive) / 86_400_000) : 30;
   const recency = Math.max(0, 1 - ageDays / 30);
@@ -195,6 +195,10 @@ function buildSessionItem(s: Record<string, any>, now: number): PaletteItem {
       id,
       s.chatId,
       s.title,
+      s.previewCliTitle,
+      s.previewTaskTitle,
+      s.previewRuntime?.model,
+      s.previewRuntime?.reasoningEffort,
       s.workingDir,
       s.workspace?.rootPath,
       s.workspace?.branch,
@@ -293,7 +297,7 @@ export function buildBotDefaultsTabItems(): PaletteItem[] {
     kind: 'setting' as const,
     // 带上父页面名：「常用」「会话」「高级」单独做标题会全等命中，抢掉「会话控制」等主页面的首条。
     title: `${botConfig} › ${t(BOT_DEFAULTS_TAB_LABEL_KEYS[tab])}`,
-    keywords: [...bilingualPath({ label: botConfig, labelKey: 'nav.botDefaults' }, BOT_DEFAULTS_TAB_LABEL_KEYS[tab]), ...BOT_DEFAULTS_ALIASES],
+    keywords: [...(tab === 'memory' ? bilingual(BOT_DEFAULTS_TAB_LABEL_KEYS[tab]) : []), ...bilingualPath({ label: botConfig, labelKey: 'nav.botDefaults' }, BOT_DEFAULTS_TAB_LABEL_KEYS[tab]), ...BOT_DEFAULTS_ALIASES],
     // 同分时让「Bot 配置」整页排在分类前面（只搜「机器人配置」时首条应是页面本身）。
     boost: -0.05,
     iconId: 'bot',

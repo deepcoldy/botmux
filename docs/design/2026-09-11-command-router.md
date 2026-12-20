@@ -210,6 +210,8 @@ type SessionPhase =
 
 ## 9. 兼容性
 
+Codex App 仅放行已有会话的 `/compact`，由认证控制通道调用原生压缩，带参数时拒绝。分类规则不变，不开放 PTY 文本透传。
+
 **严格扩宽**（R10）。按构造保留的老行为，及各自今天的测试锚点：
 
 | 行为 | 今天的测试锚点 |
@@ -244,6 +246,8 @@ type SessionPhase =
 | Codex CLI 会话内 `/effort <档位>` | 原样透传，CLI 不识别 `/effort` | schema 匹配 `codex`，操作原生 `/model` 菜单；按新增的原生设置记录确认后保存会话设置 | 仅后续轮次生效；不创建或中断模型轮次，其它 CLI 继续透传 | 本次变更 |
 | Codex CLI/App `/effort <档位> [任务]` | 同行任务被当成档位拒绝，多行任务当讨论文字 | 有效档位后剩余文字为字面任务，支持同行/多行；原生强度确认后走接纳输入流程 | 不创建新会话；失败或会话变代时不投递任务并显示原任务；其它 CLI 解析行为保留 | #2370 后续 |
 | AtomCode 会话内 `/effort <high\|max> [任务]` | schema 的 `/effort` cliId 门控只有 codex-app/codex，atomcode 下不命中 cliCommand，按透传集或未知命令转发；oracle 差分无 atomcode 轴 | schema 把 `atomcode` 加入 `/effort` 的 cliId，路由为 existingOnly daemon 命令；经 ACP `session/set_config_option` 温连接热切、busy 排队、冷态重放，非法档位返回可选 `[high, max]`；飞书原生命令面板 `buildAppSlashCommandCatalog` 按 cliId 选用 AtomCode 专用文案；oracle 差分新增 atomcode 轴并由 INTENTIONAL 登记本变化 | AtomCode ACP 会话需要不重启 CLI、不丢上下文地切换推理强度；AtomCode 仅支持 high/max 两档 | #4273 |
+| OnlyLoops 会话内 `/effort <low\|medium\|high> [任务]` | onlyloops 无 raw 透传面，未登记时 `/effort` 按 unknown_slash 当普通正文；oracle 差分无 onlyloops 轴 | schema 把 `onlyloops` 加入 `/effort` 的 cliId，路由为 existingOnly daemon 命令，经 ACP `session/set_config_option` 热切 `reasoning_effort`（`low\|medium\|high`）；原生命令面板与 `/help` 使用 OnlyLoops 专用文案；oracle 差分新增 onlyloops 轴并由 INTENTIONAL 登记本变化 | OnlyLoops ACP 会话需要零重启调整推理强度（`low\|medium\|high`），并在忙碌态或初始化期间安全排队至下一轮应用 | feat/onlyloops-adapter |
+| OnlyLoops 会话内 `/new`（别名 `/clear`）、`/model [模型] [强度]` | onlyloops 无 raw 透传面，三个 token 按 unknown_slash/forward 当普通正文进模型，`/new`、`/clear` 清不掉上下文，下一轮仍能复述旧标记；`/model` 也不切模 | schema 以 `cliId: onlyloops` 登记为 existingOnly daemon 命令（`/new` 带别名 `/clear`）；`/new`/`/clear` 复用同锚点替换事务，空闲本地会话才重置，保留目录/标题/模型固定/推理强度/启动快照，新行用 `createSessionWithOwnedMutation` 一次写全；`/model` 裸开当前会话选模卡（不编辑机器人默认），带参复用 `/modelpin` 校验、ACP 热切与失败回滚；其它 CLI 的原生 `/new`/`/clear`/`/model` 路由逐字不变；oracle 差分由 INTENTIONAL 登记本变化 | OnlyLoops ACP 没有通用终端斜杠透传，需要真正清空上下文的重置与话题级选模 | #5374 |
 | Qoder 会话内 `/effort <auto\|none\|low\|medium\|high\|xhigh\|max\|ultracode> [任务]` | qodercli 无 raw 透传面，未登记时 `/effort` 按 unknown_slash 当普通正文；oracle 差分无 qodercli 轴 | schema 把 `qodercli` 加入 `/effort` 的 cliId，路由为 existingOnly daemon 命令；多行负载头与 `parseEffortTaskCommand` 仅在 `cliId === 'qodercli'` 时放行 Qoder 额外档位（`auto\|none\|ultracode`，其余 CLI 严格维持 `low\|medium\|high\|xhigh\|max\|ultra`）；经 ACP 热切，future_only 仅表示保存意图，冷态首轮前或 busy 轮次后仍回传最终应用/拒绝结果；原生命令面板与 `/help` 使用 Qoder 专用文案，错误 choices 与 Qoder 命令文法对齐；oracle 差分新增 qodercli 轴并由 INTENTIONAL 登记本变化 | Qoder ACP 会话需要零重启调整推理强度（含 `auto`/`none`/`ultracode` 完整档位），且延迟应用不能静默丢失或让持久 pin 与运行态分叉 | #4358 + 后续 |
 | 头部 `/repo wt <目标> [分支]` | 拒（`repo_worktree_unsupported`） | 可用 | 直接动因 | PR-1 |
 | `/repo wt` 用法串与帮助行不一致（zh/en） | 两条互相矛盾 | 由 schema 生成一条 | 自相矛盾的东西修好必然改掉一条 | PR-2 |

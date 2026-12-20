@@ -2,6 +2,7 @@
 import type { ScheduleDelegationGlobalConfig, ScheduleBotGrant } from '../global-config.js';
 import type { DispatchUserAuthority } from './dispatch-user-delegation.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
+import { assertScheduleBotTurnFollowUpGrantActive, isScheduleBotTurnFollowUpRecord } from './schedule-bot-turn-follow-up.js';
 
 /** Per-field rules of one bot grant, exported so the Dashboard editor can say
  *  which field is wrong without restating them. */
@@ -68,10 +69,17 @@ export function botScheduleAuthority(input: {
   };
 }
 
-/** Grant provenance survives in the existing host-only authority record. */
+/** Grant provenance survives in the existing host-only authority record. Both
+ *  host service grants (cross-bot `bot-policy:` and same-bot `bot-turn:`
+ *  follow-ups) are rechecked here, so every admission and self-management
+ *  path that already consults this validator covers both. */
 export function assertScheduleBotGrantActive(
   record: ScheduleAuthorityRecord, policy: ScheduleDelegationGlobalConfig | undefined,
 ): void {
+  if (isScheduleBotTurnFollowUpRecord(record)) {
+    assertScheduleBotTurnFollowUpGrantActive(record, policy);
+    return;
+  }
   if (!record.grantId?.startsWith('bot-policy:')) return;
   const [, sourceAppId, grantId] = record.grantId.split(':');
   const grant = matchingScheduleBotGrant(policy, sourceAppId, [record.task.larkAppId ?? ''], record.task.chatId);

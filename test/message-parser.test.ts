@@ -9,9 +9,11 @@
 import { describe, it, expect } from 'vitest';
 import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, isFooterOnlyBotCardMention, steerDirectiveMentionNames, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, resolveEventCard, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
 import { parseBotSteerDirective } from '../src/core/bot-steer-directive.js';
+import { replyFooterPresentation } from '../src/services/reply-card-render.js';
 import { buildMarkdownCard, buildReplyCardFooter, buildCanonicalFinalReplyCard, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
+import { markGroupContextCardPurpose } from '../src/im/lark/group-context-card.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -1050,6 +1052,21 @@ describe('Interactive card routing: footer-only bot mentions', () => {
     expect(isFooterOnlyBotCardMention(message(card))).toBe(true);
   });
 
+  it('recognizes a footer-only mention when the signature spans adjacent text nodes', () => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: 'Task complete' }],
+        [
+          { tag: 'text', text: 'botmux ·' },
+          ...[...REPLY_CARD_FOOTER_MARKER].map(text => ({ tag: 'text', text })),
+          { tag: 'text', text: ' Sent to: ' },
+          { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' },
+        ],
+      ],
+    };
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(true);
+  });
+
   it.each([
     ['Format A simplified API', {
       ...footerOnlyFormatA,
@@ -1160,6 +1177,26 @@ describe('Interactive card routing: footer-only bot mentions', () => {
     expect(isFooterOnlyBotCardMention(prefixKey)).toBe(true);
   });
 
+  it.each(['zh', 'en'] as const)('recognizes unbranded session footers in both formats without swallowing body mentions (%s)', locale => {
+    const card = JSON.parse(buildCanonicalFinalReplyCard({
+      markdown: 'Done', recipientOpenId: 'ou_sender_scoped', brand: '', locale,
+      presentation: replyFooterPresentation({ replyFooterSession: true }, 'a1b2c3d4-5678'),
+    }));
+    const footer = card.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    expect(footer.content).toContain('sid: a1b2c3d4');
+    const [before, after] = footer.content.replace(/^<font[^>]*>|<\/font>$/g, '').split('<at id=ou_sender_scoped></at>');
+    const at = { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' };
+    const simplified = [{ tag: 'text', text: before }, at, { tag: 'text', text: after }];
+    const body = { tag: 'text', text: 'Done' };
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(true);
+    expect(isFooterOnlyBotCardMention(message({ elements: [[body], simplified] }))).toBe(true);
+    card.body.elements[0].content = '<at id=ou_sender_scoped></at> review';
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(false);
+    expect(isFooterOnlyBotCardMention(message({ elements: [[at, body], simplified] }))).toBe(false);
+    expect(isFooterOnlyBotCardMention(message({ elements: [[body], [...simplified, { tag: 'text', text: REPLY_CARD_FOOTER_MARKER }]] }))).toBe(false);
+    expect(isFooterOnlyBotCardMention(message({ elements: [[{ tag: 'text', text: 'sid: a1b2c3d4 ' }, at]] }))).toBe(false);
+  });
+
   it('recognizes the recipient-only signed footer when the marker trails the @ (brand empty, review R2 #4)', () => {
     // brandLabel='' yields a recipient-only footer: `Sent to: <at …>` followed
     // by the invisible marker (marker AFTER the recipient mention).
@@ -1267,6 +1304,63 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
       ],
     };
     expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('正文内容');
+  });
+
+  it('strips a no-footer message purpose carrier split across trailing inline nodes', () => {
+    const marked = markGroupContextCardPurpose({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: '第一段正文\n\n末段正文' }] },
+    }, 'message');
+    const content = marked.body.elements[0].content as string;
+    const marker = '\u2063'.repeat(13);
+    expect(content.endsWith(marker)).toBe(true);
+    const [first, lastWithMarker] = content.split('\n\n');
+    const last = lastWithMarker.slice(0, -marker.length);
+    const card = {
+      elements: [
+        [{ tag: 'text', text: first }],
+        [
+          { tag: 'text', text: last },
+          // Lark may split one Markdown text run at inline-node boundaries. No
+          // individual node contains the four-character footer signature, but
+          // the joined paragraph still ends in the reserved purpose carrier.
+          ...[...marker].map(text => ({ tag: 'text', text })),
+        ],
+      ],
+    };
+
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
+  });
+
+  it('keeps stripping a signed Format A footer after guarding trailing purpose carriers', () => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '第一段正文' }],
+        [{ tag: 'text', text: '末段正文' }],
+        [
+          { tag: 'text', text: `Acme ·${REPLY_CARD_FOOTER_MARKER} 发送给：` },
+          { tag: 'at', user_name: 'Owner' },
+        ],
+      ],
+    };
+
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
+  });
+
+  it('strips a signed footer whose four-character marker is split across text nodes', () => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '正文' }],
+        [
+          { tag: 'text', text: 'Acme ·' },
+          ...[...REPLY_CARD_FOOTER_MARKER].map(text => ({ tag: 'text', text })),
+          { tag: 'text', text: ' 发送给：' },
+          { tag: 'at', user_name: 'Owner' },
+        ],
+      ],
+    };
+
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('正文');
   });
 
   it('keeps Format A body text containing only one U+2063 separator', () => {

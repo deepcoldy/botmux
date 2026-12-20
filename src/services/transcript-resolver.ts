@@ -867,8 +867,8 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
     }
     case 'pi': {
       const nativeDir = piPreviousTranscriptDir(config.session.dataDir, q.sessionId);
-      const path = cachedTranscriptPathLookup(`pi:${sid}:${q.cwd ?? ''}:${nativeDir ?? ''}`, null,
-        () => foundWrap(findPiTranscriptBySessionId(sid, q.cwd, undefined, nativeDir), v), { retryMiss: q.fresh });
+      const path = cachedTranscriptPathLookup(`pi:${q.sessionId}:${sid}:${q.cwd ?? ''}:${nativeDir ?? ''}`, null,
+        () => foundWrap(findPiTranscriptBySessionId(sid, q.cwd, undefined, nativeDir, q.sessionId), v), { retryMiss: q.fresh });
       return withWritableRoot(path, 'pi');
     }
     case 'antigravity': {

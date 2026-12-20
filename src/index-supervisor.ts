@@ -22,6 +22,7 @@ import {
 } from './utils/child-env.js';
 import { scrubDetachedRestartEnvRefresh } from './core/restart-env-refresh.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
+import { runSupervisorBugfixRestart } from './core/supervisor-bugfix-restart.js';
 
 installStdioEpipeGuard();
 
@@ -232,22 +233,26 @@ async function main(): Promise<void> {
             timer = setTimeout(() => reject(new Error('restart timed out after 120s')), 120_000);
           };
         });
-        const run = exclusive(async () => {
-          // This is deliberately inside the exclusive callback: an `auto off`
-          // while waiting behind another fleet operation must veto the restart.
-          assertAutoAllowed();
-          const bot = resolveFleetBots().find(candidate => candidate.appId === appId);
-          if (!bot) throw new Error(`bot ${appId} is not in the fleet`);
-          const at = new Date().toISOString();
-          const base = { name: bot.name, appId: bot.appId, botIndex: bot.botIndex, at };
-          logger.info(`[supervisor] [bugfix-bot] restarting stalled ${bot.name}`);
-          const commands = [
-            { ...base, id: `bugfix-stop-${Date.now()}`, op: 'stop-bot' },
-            { ...base, id: `bugfix-start-${Date.now()}`, op: 'start-bot' },
-          ] as const;
-          const draining = supervisor.drainCommands(commands);
-          armTimeout();
-          await draining;
+        const run = runSupervisorBugfixRestart({
+          fleetLockTarget: join(configDir, 'pm2-fleet-mutation'),
+          exclusive,
+          restart: async () => {
+            // This stays inside the exclusive callback: an `auto off` while
+            // waiting behind another fleet operation must veto the restart.
+            assertAutoAllowed();
+            const bot = resolveFleetBots().find(candidate => candidate.appId === appId);
+            if (!bot) throw new Error(`bot ${appId} is not in the fleet`);
+            const at = new Date().toISOString();
+            const base = { name: bot.name, appId: bot.appId, botIndex: bot.botIndex, at };
+            logger.info(`[supervisor] [bugfix-bot] restarting stalled ${bot.name}`);
+            const commands = [
+              { ...base, id: `bugfix-stop-${Date.now()}`, op: 'stop-bot' },
+              { ...base, id: `bugfix-start-${Date.now()}`, op: 'start-bot' },
+            ] as const;
+            const draining = supervisor.drainCommands(commands);
+            armTimeout();
+            await draining;
+          },
         });
         try {
           // Bound only the caller's wait after the real drain starts. `run`

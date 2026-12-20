@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   ANTIGRAVITY_TRUNCATED_REPLY_NOTICE,
   ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
+  recoverAntigravityFinal,
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
   clearAntigravityTranscriptTurnState,
@@ -2551,6 +2552,33 @@ describe('paired stat-bounded Antigravity transcript proofs', () => {
     });
     expect(singleRaced.ok).toBe(false);
     if (!singleRaced.ok) expect(singleRaced.reason).toBe('unstable-concurrent-write');
+  });
+
+  it('recovers only a matching paired final after the current write', () => {
+    const full = join(dir, 'transcript_full.jsonl');
+    const compact = join(dir, 'transcript.jsonl');
+    const old = line(userRec(1, '继续')) + line(answerRec(2, 'old'));
+    const current = old + line(userRec(3, '继续'));
+    const recover = () => recoverAntigravityFinal(full, '继续', {
+      sampledTranscriptPath: full, minByteOffset: Buffer.byteLength(old),
+    });
+    for (const path of [full, compact]) writeFileSync(path, old);
+    expect(recover()).toBeUndefined();
+    writeFileSync(full, current + line(answerRec(4, 'new')));
+    writeFileSync(compact, current + line(answerRec(4, 'different')));
+    expect(recover()).toBeUndefined();
+    writeFileSync(compact, current + line(answerRec(4, 'new')));
+    expect(recover()).toBe('new');
+    const duplicate = current + line(answerRec(4, 'new')) + line(userRec(5, '继续')) + line(answerRec(6, 'other'));
+    for (const path of [full, compact]) writeFileSync(path, duplicate);
+    expect(recover()).toBeUndefined();
+    expect(recoverAntigravityFinal(full, '继续', {
+      sampledTranscriptPath: full, minByteOffset: Buffer.byteLength(old), skipPriorMatches: 1,
+    })).toBe('other');
+    for (const path of [full, compact]) writeFileSync(path, current + line({
+      ...answerRec(4, 'preface'), tool_calls: [{ name: 'run_command' }],
+    }));
+    expect(recover()).toBeUndefined();
   });
 
   it('detects paired answered turn strictly anchored to pre-write boundary and post-refusal timestamp without confusing tool-then-quota or older repeated prompts', () => {

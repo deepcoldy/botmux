@@ -86,6 +86,7 @@ Two bots, one on Claude Code and one on Codex:
 | Remind the owner when a session keeps waiting on a person | `sessionOwnerReminder` (see [Waiting and no-progress reminders](#reminders)) |
 | Use international Lark | `brand: "lark"` |
 | Route only this Bot through a custom OpenAPI gateway | `openApiBaseUrl` |
+| Temporarily disable a Bot while preserving its array slot | `disabled: true` (see [Disabling one Bot](#disabling-one-bot)) |
 
 ## Required
 
@@ -97,6 +98,14 @@ Two bots, one on Claude Code and one on Codex:
 The optional `brand` says which platform the app belongs to: `feishu` (default, Feishu in China) or `lark` (international Lark). API hosts and authorization links follow it. `botmux setup` detects it and writes it for you. A bot is bound to one tenant; to switch platforms, set up another bot.
 
 The optional `openApiBaseUrl` overrides OpenAPI and WS handshake origins for this Bot only, for example `"openApiBaseUrl": "https://open-api.example.com"`. It takes precedence over brand environment variables, user global settings, and platform defaults without affecting other Bots or the official console host. Use `/botconfig set openApiBaseUrl https://open-api.example.com` to set it and `/botconfig unset openApiBaseUrl` to clear it. Saving hot-switches Client/WSClient immediately without restarting or interrupting sessions; manual `bots.json` edits are picked up by the daemon's 30-second reconciliation. See [Global settings](/en/global-settings#custom-openapi-base-urls) for full precedence and URL validation.
+
+## Disabling one Bot
+
+Add `"disabled": true` to the entry and run `botmux restart`. The supervisor's start, restart and watchdog paths will not launch that Bot, and `botmux start-bot` cannot override the flag. Remove the field or set it to `false`, then restart to enable it again.
+
+Disabling affects process launch only: the entry and its credentials stay in place. It keeps its original array index, so later Bots keep the same `BOTMUX_BOT_INDEX`, default process name (`botmux-<index>`) and log filenames. A disabled row with stale credentials or a removed CLI also does not block startup preflight for the other Bots.
+
+This is different from `apiOnly`: `apiOnly: true` still starts a core-only daemon and serves its HTTP control API, but does not connect to Feishu; `disabled: true` starts no Bot daemon at all.
 
 ## CLI and model
 
@@ -131,6 +140,7 @@ The optional `openApiBaseUrl` overrides OpenAPI and WS handshake origins for thi
 | `quotaFallbackBot` | Hand the session to another bot when CLI quota runs out. Off by default. See [Quota handoff](#quota-fallback) below |
 | `codexCapacityRecovery` | Codex / Codex App only: automatically continue after an explicit model-capacity error. Off by default; at most two recovery inputs per task. Ordinary rate limits and exhausted quota don't count |
 | `codexTransientRecovery` | Codex / Codex App only: automatically continue after a model-gateway/upstream 5xx (such as 503) or a dropped connection, after 15/30/60/120/240 seconds — at most five times. Off by default; at most five recovery inputs per task. Authentication, invalid-request, rate-limit and exhausted-quota errors don't count |
+| `codexListenerTransientRecovery` | Bot-sent automatic listener messages on Codex CLI only: continue after a model-gateway/upstream 5xx (including a native terminal with only `internal_server_error`) or a dropped connection, preserving the original message's app, chat and sender-bot identity, after 15/30/60/120/240 seconds — at most five times. Off by default; ordinary inputs, Codex App and scheduled tasks gain no recovery from this switch. Authentication, invalid-request, rate-limit and exhausted-quota errors don't count |
 | `suppressDeliveredFinalFailureNotice` | Experimental, off by default. Once a turn's final answer has been delivered, a later model-service error no longer posts a "model connection failed" notice |
 | `turnTimeoutMs` | dsh / MiniMax only: per-turn time limit (ms, positive integer). Unset by default, meaning no limit. dsh: an idle watchdog that ends the turn after this long with no new events, plus a hard cap of 4x this value; MiniMax: total execution time for the turn, not reset by model output or tool progress, and time spent waiting for a human doesn't count. Other CLIs ignore it |
 | `codexRpcInput` | Experimental, Codex / TraeX only: send input over app-server JSON-RPC instead of typing into the terminal. `true` on, `false` off; if unset it follows the Dashboard global switch. `/stop` (use `/close` instead) and `/fast` are not supported in this mode. Can't be combined with `existingAppServer` |
@@ -621,7 +631,9 @@ The footer is the small line at the bottom of an answer card: signature, model, 
 | `replyFooterModel` | on | Model name, reasoning effort and backend tier in final reply footers and the progress summary of unified Feishu cards |
 | `replyFooterUsage` | on | Usage in the footer; only shows with `usageDisplay: "footer"` |
 | `replyFooterRecipients` | on | "Sent to" and its @ notification; @-mentions in the body are unaffected |
+| `replyFooterSession` | off | First 8 characters of the session ID, e.g. `sid: a1b2c3d4`. Omitted when no session ID is available |
 | `replyFooterVoice` | on | The "voice summary" button when a voice service is configured |
+| `replyFooterCompact` | off | Compact footer: shorter branding and durations, keeps @-mentions, and omits the routine completion status. When timing is enabled, waits are shown only after 5 seconds. Authorization waits, silent turns and error handling are unaffected |
 | `showReplyTiming` | off | Wait and run time; omitted when no reliable timing is available |
 
 - Turning the master switch off doesn't clear the individual settings; turning it back on restores them. If every part is off or empty, the footer and divider are left out entirely.
@@ -758,7 +770,14 @@ To turn it on:
 1. Dashboard: enable "Zero injection" in "Bot Config → Advanced".
 2. `bots.json`: set `"promptInjection": "none"` on the bot; set `"default"` or remove the field to go back.
 
-For existing sessions, use "Update prompt mode for existing sessions" on the Dashboard's Bot Config page. It targets all bots by default, or multiple selected bots. Running sessions cold-update after their tasks and replies settle, then resume the same native conversation. Dormant and closed sessions save the new mode; manually paused sessions stay paused. Results are shown per session, failed launches retry, and pending updates survive daemon restarts. The change applies to future input and keeps native conversation history. New sessions use the bot's defaults.
+There are two entry points for existing sessions; the target mode is listed in a confirmation dialog before submission:
+
+- **One bot**: in Bot Config → Advanced → Zero injection, use "Apply to existing sessions" to update that bot's sessions to its saved mode.
+- **Agent scope**: when an agent manages zero injection, save and sync it in Agent Config → Zero injection, then use the same button to update every linked and synced bot.
+
+For the one-bot and agent entries, the server re-derives the scope from the latest saved configuration and compares it with the confirmed snapshot, asking for re-confirmation if the mode or linked bots changed. Running sessions cold-update after their tasks and replies settle, then resume the same native conversation. Dormant and closed sessions save the new mode; manually paused sessions stay paused. Results are shown per bot and session; one offline bot or a bot removed during the update is reported as a per-bot failure without blocking the others. Pending updates are persisted and survive daemon restarts. The change applies to future input and keeps native conversation history. New sessions use the bot's defaults.
+
+> **Upgrade migration**: the former global/multi-bot batch entry at the top of the Bot Config page (which allowed choosing a one-off mode without changing the default for new sessions), together with the `{mode}` / `{mode,botIds}` request shapes, has been removed. Old Dashboard tabs or custom callers sending those requests now receive HTTP 400. To update existing sessions in bulk, first save the target mode on each Bot (or on the Agent that manages zero injection), then use the per-Bot / Agent entry above to apply it to existing sessions. That mode also becomes the default for new sessions of those Bots; the one-off mode that applied only to existing sessions is no longer supported.
 
 What happens:
 

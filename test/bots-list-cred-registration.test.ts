@@ -91,6 +91,7 @@ describe('botmux bots list under read isolation', () => {
       HOME: home,
       SESSION_DATA_DIR: dataDir,
       BOTMUX_LARK_APP_ID: APP_ID,
+      BOTMUX_READ_ISOLATION: '1',
       // Pin the members/bots discovery path ON. Without this the child inherits
       // the flag from the parent/CI env; if it happens to be 'false', the code
       // skips listChatBotsViaMembersBots() entirely — so the pre-fix version

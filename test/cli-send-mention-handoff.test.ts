@@ -52,6 +52,8 @@ async function send(
     memberMode?: 'success' | 'fail' | 'success-failure' | 'failure-success';
     userMemberMode?: 'success' | 'empty' | 'fail';
     coordinator?: boolean;
+    stewardEnabled?: boolean;
+    ownerEmail?: boolean;
     dispatchBinding?: boolean;
     dispatchReplySenderOpenId?: string;
   } = {},
@@ -60,7 +62,8 @@ async function send(
   mkdirSync(dataDir, { recursive: true });
   const botsPath = join(dir, 'bots.json');
   writeFileSync(botsPath, JSON.stringify([
-    { larkAppId: 'cli_test', larkAppSecret: 'test', cliId: 'claude-code', allowedUsers: [], workingDir: dir },
+    { larkAppId: 'cli_test', larkAppSecret: 'test', cliId: 'claude-code', allowedUsers: options.stewardEnabled === undefined ? [] : [options.ownerEmail ? 'owner@example.test' : 'ou_323704099e07e1f3291c92166ee5a9a8'], workingDir: dir,
+      ...(options.stewardEnabled === undefined ? {} : { steward: { enabled: options.stewardEnabled } }) },
   ]));
   // This machine's bots, and the open_id this app sees the peer bot as.
   writeFileSync(join(dataDir, 'bots-info.json'), JSON.stringify([
@@ -332,6 +335,15 @@ describe('botmux send --mention handoff', () => {
     expect(footer?.content ?? '').toContain(`<at id=${human}></at>`);
   });
 
+  it('resolves the steward owner from an email allowlist in the one-shot CLI', async () => {
+    const owner = 'ou_323704099e07e1f3291c92166ee5a9a8';
+    const result = await send(['send', '--mention', `${owner}:Owner`, 'Please look'], { coordinator: true, stewardEnabled: true, ownerEmail: true });
+    expect(result.code, result.err + result.out).toBe(0);
+    const raw = result.out.match(/^CAPTURE_MESSAGE=(.+)$/m)?.[1];
+    expect(raw).toBeDefined();
+    expect(JSON.stringify(JSON.parse(JSON.parse(raw!).content))).toContain(`<at id=${owner}>`);
+  });
+
   it.each(['empty', 'fail'] as const)(
     'still fails closed in a verified dispatch topic when the target is not confirmed as a human chat member (user roster: %s)', async userMemberMode => {
       const unknown = 'ou_323704099e07e1f3291c92166ee5a9a8';
@@ -371,6 +383,18 @@ describe('botmux send --mention handoff', () => {
     const card = JSON.parse(JSON.parse(raw!).content);
     expect(JSON.stringify(card)).not.toContain(`<at id=${human}>`);
     expect(result.err).toContain('已去掉这些 @');
+  });
+
+  it.each([
+    [true, 'ou_323704099e07e1f3291c92166ee5a9a8', true],
+    [false, 'ou_323704099e07e1f3291c92166ee5a9a8', false],
+    [true, 'ou_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', false],
+  ])('only keeps the configured steward owner (enabled=%s, target=%s)', async (stewardEnabled, target, kept) => {
+    const result = await send(['send', '--mention', `${target}:Person`, 'Please look'], { coordinator: true, stewardEnabled });
+    expect(result.code, result.err + result.out).toBe(0);
+    const raw = result.out.match(/^CAPTURE_MESSAGE=(.+)$/m)?.[1];
+    expect(raw).toBeDefined();
+    expect(JSON.stringify(JSON.parse(JSON.parse(raw!).content)).includes(`<at id=${target}>`)).toBe(kept);
   });
 
   it('a bot woken by an @ written in the text is a handoff target too', async () => {

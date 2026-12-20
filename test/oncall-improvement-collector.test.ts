@@ -151,6 +151,44 @@ it('sends all active expansion groups to the model and only reads full evidence 
   expect(coverage.expansionDirectory).toEqual({ active: 32, shown: 32, selected: 1 });
 });
 
+it('skips an unjoined expansion group without a legacy user grant and keeps bound evidence', async () => {
+  const botRead = vi.fn<ReadLark>(async (_resource, params) => params.get('container_id') === 'oc_outside'
+    ? { code: 230002 } : page([message(params.get('container_id')!, 'om_bound', 'Bound feedback')]));
+  const readChats: ReadLark = async () => page([{ chat_id: 'oc_outside', name: 'Outside' }]);
+  const { evidence, coverage } = await collectImprovementEvidence({ ...input, groups: ['oc_bound'], expansion: all,
+    read: botRead, readChats, selectExpansionChats: async () => ['oc_outside'] });
+  expect(evidence.map(entry => entry.text)).toEqual(['Bound feedback']);
+  expect(coverage.chatsSkipped).toContainEqual({ chatId: 'oc_outside', name: 'Outside', reason: 'bot_not_in_chat' });
+});
+
+it('uses an existing legacy grant only as a persistent per-chat fallback for an unjoined expansion group', async () => {
+  const botRead = vi.fn<ReadLark>(async () => ({ code: 230002 }));
+  const readChats: ReadLark = async () => page([{ chat_id: 'oc_legacy', name: 'Legacy' }]);
+  const readFallback = vi.fn<ReadLark>(async (_resource, params) =>
+    page([message('oc_legacy', `om_${readFallback.mock.calls.length}`, 'Legacy fallback', {
+      thread_id: readFallback.mock.calls.length === 1 ? 'omt_legacy' : undefined,
+    })]));
+  const { evidence, coverage } = await collectImprovementEvidence({ ...input, groups: [], expansion: all,
+    read: botRead, readChats, readFallback, selectExpansionChats: async () => ['oc_legacy'] });
+  expect(evidence.map(entry => entry.text)).toEqual(['Legacy fallback']);
+  expect(botRead).toHaveBeenCalledTimes(1);
+  expect(readFallback.mock.calls.map(([resource, params]) => [resource, params.get('container_id_type')])).toEqual([
+    ['messages', 'chat'], ['messages', 'thread'], ['messages', 'chat'],
+  ]);
+  expect(coverage.chatsSkipped).toEqual([]);
+});
+
+it('never uses the legacy expansion fallback for a bound Oncall group', async () => {
+  const botRead: ReadLark = async () => ({ code: 230002 });
+  const readChats: ReadLark = async () => page([]);
+  const readFallback = vi.fn<ReadLark>(async () => page([message('oc_bound', 'om_user', 'Should not be read')]));
+  const { evidence, coverage } = await collectImprovementEvidence({ ...input, groups: ['oc_bound'], expansion: all,
+    read: botRead, readChats, readFallback, selectExpansionChats: async () => [] });
+  expect(evidence).toEqual([]);
+  expect(readFallback).not.toHaveBeenCalled();
+  expect(coverage.chatsSkipped).toEqual([{ chatId: 'oc_bound', reason: 'bot_not_in_chat' }]);
+});
+
 it('packs an oversized directory by Bot participation and rejects groups outside the model-visible prefix', async () => {
   const chats = Array.from({ length: 420 }, (_, index) => `oc_big_${index}`);
   const engaged = chats.at(-1)!;

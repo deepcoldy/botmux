@@ -1,6 +1,6 @@
 /** Execute the real CLI command and message.get wrappers without booting the CLI
  * entry point. Only transport, session storage and daemon IPC are substituted. */
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
@@ -9,7 +9,7 @@ import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { pickTurnReplyTarget } from '../src/core/reply-target.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../src/core/message-listener-silence.js';
-import { decodeDispatchBriefBase64, parseDispatchArgs, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
 import { readMessageWithinContext } from '../src/im/lark/message-read-context.js';
 import { LarkCallTimeoutError, withLarkCallTimeout } from '../src/im/lark/lark-get.js';
 import { buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
@@ -21,6 +21,10 @@ import { isTrustedVcMeetingHostRelayParent } from '../src/services/vc-meeting-se
 import { resolveReportRelayFallbackTarget } from '../src/core/report-session-relay.js';
 import { isDutyTurn } from '../src/utils/duty-turn.js';
 import { buildDispatchHandoffRequest } from '../src/core/dispatch-handoff.js';
+import { selectDispatchKickoffContent } from '../src/core/dispatch-turn-protocol.js';
+import { persistDispatchLifecycle as persistLifecycleOnDisk } from '../src/core/dispatch-lifecycle.js';
+import { tmpdir } from 'node:os';
+import { join as joinPath } from 'node:path';
 
 function extract(path: string, names: string[]): string {
   const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
@@ -74,6 +78,9 @@ function harness(mode: Mode, options: {
   briefFile?: { path: string; content: string };
   briefBase64?: string;
   resolveBotApps?: (receiver: string, chatId: string, appIds: string[]) => Promise<unknown>;
+  multiTopicEnabled?: boolean;
+  grantFailure?: string;
+  realDataDir?: string;
 } = {}) {
   const root = mode === 'into' ? 'om_existing' : 'om_seed';
   const stdout: string[] = [];
@@ -114,7 +121,10 @@ function harness(mode: Mode, options: {
     if (input.path === '/api/dispatch-user/deliver') {
       if (options.consentPending) return { ok: false, json: async () => ({ ok: false, error: 'task_consent_pending' }) };
       if (options.consentDenied) return { ok: false, json: async () => ({ ok: false, error: 'task_consent_denied' }) };
-      const messageId = await replyMessage('cli_source', input.body.rootId, input.body.content, 'post', true);
+      const content = options.multiTopicEnabled === false
+        ? selectDispatchKickoffContent(input.body, false).content
+        : input.body.content;
+      const messageId = await replyMessage('cli_source', input.body.rootId, content, 'post', true);
       return { ok: true, json: async () => ({ ok: true, messageId }) };
     }
     steps.push('seed');
@@ -124,9 +134,9 @@ function harness(mode: Mode, options: {
     ok: true,
     json: async () => ({ ok: true, sessionId: 'owner', turnId: body.turnId }),
   }));
-  const persistDispatchLifecycle = vi.fn(async (input: Record<string, unknown>) => ({
-    transportState: input.transportState, acceptanceState: input.acceptanceState, errorCode: input.errorCode,
-  }));
+  const persistDispatchLifecycle = vi.fn(async (input: Record<string, unknown>) => options.realDataDir
+    ? persistLifecycleOnDisk({ ...input, dataDir: options.realDataDir! } as Parameters<typeof persistLifecycleOnDisk>[0])
+    : { transportState: input.transportState, acceptanceState: input.acceptanceState, errorCode: input.errorCode });
   const timeoutSignals: AbortController[] = [];
   const timeout = vi.fn((ms: number) => {
     expect([2_000, 15_000]).toContain(ms);
@@ -139,7 +149,7 @@ function harness(mode: Mode, options: {
     randomUUID, createHash, buildDispatchHandoffRequest, decodeDispatchBriefBase64,
     SHARED_ROUTE, sharedKey, sharedSpec, authoritativeSharedFailures, computeInputHash,
     findDaemon: () => ({ sharedDispatchProtocol: 'v1' }),
-    parseDispatchArgs, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
+    parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,
     isSilentMessageListenerSession, messageListenerSendBlocked, isDutyTurn,
     isTrustedVcMeetingHostRelayParent, resolveReportRelayFallbackTarget,
@@ -162,7 +172,7 @@ function harness(mode: Mode, options: {
     // Extracted cmdDispatch calls the machine-wide multi-topic gate; the gate's
     // own refusal path is covered by multi-topic-feature-gate.test.ts, so this
     // receipt/thread-id harness keeps the default-enabled behavior.
-    isMultiTopicOrchestrationEnabled: () => true,
+    isMultiTopicOrchestrationEnabled: () => options.multiTopicEnabled ?? true,
     // Extracted cmdDispatch calls the machine-wide task-tree card gate;
     // default-OFF in this harness so the receipt/thread-id tests keep the
     // pre-card shape (no attemptAt, no /dispatch-tree IPC). An explicit
@@ -190,8 +200,8 @@ function harness(mode: Mode, options: {
     }),
     envPinnedRiffBot: undefined,
     assertProjectDispatchPolicy: vi.fn(async () => {}),
-    ensureLocalBotCollaboration: vi.fn(async () => {}),
-    resolveDataDir: () => '/isolated/data', join: (...parts: string[]) => parts.join('/'),
+    ensureLocalBotCollaboration: vi.fn(async () => { if (options.grantFailure) throw new Error(options.grantFailure); }),
+    resolveDataDir: () => options.realDataDir ?? '/isolated/data', join: (...parts: string[]) => parts.join('/'),
     existsSync: (path: string) => path === options.briefFile?.path,
     // Host-shaped caller: no isolation channel/relay, so no origin claim to freeze.
     readManagedOriginCapability: () => null,
@@ -237,7 +247,12 @@ function harness(mode: Mode, options: {
     else if (options.briefFile) args.push('--brief-file', options.briefFile.path);
     else args.push('--brief', '完成任务');
   } else if (mode === 'standby') args.push('--title', '任务', '--repo', '/repo', '--standby');
-  else args.push('--title', '任务', '--brief', '完成任务');
+  else {
+    args.push('--title', '任务');
+    if (options.briefBase64 !== undefined) args.push('--brief-base64', options.briefBase64);
+    else if (options.briefFile) args.push('--brief-file', options.briefFile.path);
+    else args.push('--brief', '完成任务');
+  }
   if (options.resultDelivery) args.push('--result-delivery', options.resultDelivery);
   return { run: () => command(args), command, root, stdout, stderr, state, steps, request,
     replyMessage, postCurrentSessionDaemonRoute, postSessionCliIpc, persistDispatchLifecycle, timeout, timeoutSignals };
@@ -284,6 +299,76 @@ for (const chatMode of ['normal', 'topic'] as const) {
     }
   });
 }
+
+describe('multi-topic-off legacy publish fallback', () => {
+  const briefFile = { path: './legacy-task.md', content: '原始需求\n逐字第二行' };
+  it('keeps the registered full-dispatch path when the gate is open', async () => {
+    const h = harness('dispatch', { multiTopicEnabled: true, acceptance: 'accepted', resultDelivery: 'publish', briefFile });
+    await h.run();
+    expect(JSON.parse(h.stdout[0]!)).toMatchObject({ mode: 'dispatch', threadRootId: h.root, threadId: THREAD });
+    expect(h.postCurrentSessionDaemonRoute.mock.calls.map(call => call[0]!.path)).toContain('/dispatch-report/register');
+    expect(h.postCurrentSessionDaemonRoute.mock.calls[0]![0]!.body).not.toHaveProperty('legacyPublishFallback');
+  });
+  it('uses a top-level seed and existing-topic kickoff when the gate is closed', async () => {
+    const h = harness('dispatch', { multiTopicEnabled: false, acceptance: 'accepted', resultDelivery: 'publish', briefFile });
+    await h.run();
+    expect(JSON.parse(h.stdout[0]!)).toMatchObject({
+      success: true, mode: 'legacy-fallback', taskSent: true,
+      seedMessageId: h.root, threadRootId: h.root, threadId: THREAD,
+      kickoffMessageId: 'om_kickoff', transportState: 'dispatched', acceptanceState: 'accepted',
+    });
+    expect(h.steps).toEqual(['seed', 'reply', 'lookup']);
+    expect(h.postCurrentSessionDaemonRoute.mock.calls.map(call => call[0]!.path))
+      .toEqual(['/dispatch-report/register', '/api/dispatch-user/deliver']);
+    expect(h.postCurrentSessionDaemonRoute.mock.calls[0]![0]!.body).toMatchObject({
+      legacyPublishFallback: true, resultDelivery: 'publish', acceptanceRequested: true,
+    });
+    expect(h.state.ensureLocalBotCollaboration).toHaveBeenCalledExactlyOnceWith('oc_chat', ['cli_source', 'cli_target']);
+    expect(h.persistDispatchLifecycle).not.toHaveBeenCalled();
+    const kickoffContent = h.replyMessage.mock.calls[0]![2];
+    expect(kickoffContent).toContain('原始需求');
+    expect(kickoffContent).not.toContain('botmux report');
+  });
+  it('supports the canonical brief-base64 replay used by sandbox host watchers', async () => {
+    const h = harness('dispatch', { multiTopicEnabled: false, acceptance: 'accepted', resultDelivery: 'publish',
+      briefBase64: Buffer.from(briefFile.content, 'utf8').toString('base64') });
+    await h.run();
+    expect(JSON.parse(h.stdout[0]!)).toMatchObject({ mode: 'legacy-fallback', threadRootId: h.root, threadId: THREAD });
+    expect(h.replyMessage.mock.calls[0]![2]).toContain('逐字第二行');
+  });
+  it('does not silently drop richer options through the legacy path', async () => {
+    const h = harness('dispatch', { multiTopicEnabled: false, acceptance: 'accepted' });
+    await expect(h.run()).rejects.toThrow('exit:2');
+    expect(h.stderr.join('\n')).toContain('multi_topic_disabled');
+    expect(h.replyMessage).not.toHaveBeenCalled();
+    expect(h.state.ensureLocalBotCollaboration).not.toHaveBeenCalled();
+    expect(h.postCurrentSessionDaemonRoute).not.toHaveBeenCalled();
+  });
+  it('fails closed before either message when collaboration grants fail', async () => {
+    const h = harness('dispatch', { multiTopicEnabled: false, acceptance: 'accepted', resultDelivery: 'publish', briefFile, grantFailure: 'grant denied' });
+    await expect(h.run()).rejects.toThrow('exit:1');
+    expect(h.stderr.join('\n')).toContain('grant denied');
+    expect(h.replyMessage).not.toHaveBeenCalled();
+    expect(h.postCurrentSessionDaemonRoute).not.toHaveBeenCalled();
+  });
+  it('does not touch lifecycle registry state when the kickoff fails after the seed', async () => {
+    const h = harness('dispatch', { multiTopicEnabled: false, acceptance: 'accepted', resultDelivery: 'publish', briefFile, failure: 'send' });
+    await expect(h.run()).rejects.toThrow('exit:1');
+    expect(JSON.parse(h.stderr.at(-1)!)).toMatchObject({ threadRootId: h.root, transportState: 'failed' });
+    expect(h.persistDispatchLifecycle).not.toHaveBeenCalled();
+  });
+  it.each([{ failure: undefined }, { failure: 'send' as const }])('leaves no empty registry on disk after seed outcome: %j', async ({ failure }) => {
+    const realDataDir = mkdtempSync(joinPath(tmpdir(), 'dispatch-legacy-registry-'));
+    try {
+      const h = harness('dispatch', { multiTopicEnabled: false, acceptance: 'accepted', resultDelivery: 'publish', briefFile, realDataDir, ...(failure ? { failure } : {}) });
+      if (failure) await expect(h.run()).rejects.toThrow('exit:1');
+      else await h.run();
+      expect(existsSync(joinPath(realDataDir, 'orchestrate-dispatch.json'))).toBe(false);
+    } finally {
+      rmSync(realDataDir, { recursive: true, force: true });
+    }
+  });
+});
 
 for (const mode of ['dispatch', 'standby', 'into'] as const) {
   describe(mode + ' task-tree card gate', () => {

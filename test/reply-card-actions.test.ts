@@ -159,3 +159,27 @@ describe('durable-primary coordination hides the close menu item', () => {
     vi.unstubAllEnvs();
   });
 });
+
+it.each(['codex-app', 'antigravity'] as const)('shows one borderless effort selector beside the %s footer model', cli => {
+  const options = {
+    markdown: 'Answer', recipientOpenId: 'ou_recipient', executionDurationMs: 1000,
+    usage: { context: null, tokens: null, model: 'gpt-6.3-astra', reasoningEffort: 'medium' },
+    effortMenu: { ...binding, nonce: 'nonce', control: { inline: { cli, model: 'gpt-6.3-astra' },
+      selected: 'medium', pending: false, choices: ['low', 'medium', 'high'] as const } },
+  };
+  const elements = JSON.parse(buildCanonicalFinalReplyCard(options)).body.elements;
+  const cols = elements.at(-1).columns;
+  expect(cols[0].elements[0].content).toContain('ou_recipient');
+  expect(cols[1].elements[0]).toMatchObject({ tag: 'markdown', text_size: 'notation' });
+  expect(cols[1].elements[0].content).toContain(options.usage.model);
+  expect(cols[1].elements[0].content).not.toContain('medium');
+  expect(cols[2].elements[0]).toMatchObject({
+    tag: 'select_static', type: 'text', placeholder: { content: 'medium' },
+    behaviors: [{ type: 'callback', value: {
+      action: 'set_reasoning_effort', session_id: binding.sessionId, cli_id: cli,
+      expected_model: options.usage.model, expected_effort: 'medium', reply_effort_nonce: 'nonce',
+    } }],
+  });
+  expect(cols[2].elements[0].options.map((o: any) => o.value)).toEqual(['low','medium','high']);
+  expect(buildCanonicalFinalReplyCard({ ...options, usage: { ...options.usage, model: 'other' } })).not.toContain('reply_effort_nonce');
+});

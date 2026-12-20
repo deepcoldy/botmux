@@ -10,10 +10,13 @@ import type { OncallSelfImprovementConfig } from '../src/services/oncall-improve
 // 变更围栏必须覆盖 defaultOncall 的启停与工作目录。用 mock 的 repair 模块复刻真实
 // repairOncallPermissions 的围栏契约（每次写前调 current()，失效即抛 configuration_changed），
 // 围栏本身在 runtime 的 draftAuthority/current 闭包里，是本测试要钉住的行为。
-const { repairMock } = vi.hoisted(() => ({ repairMock: vi.fn() }));
 vi.mock('../src/services/oncall-improvement/permission-repair.js', () => ({
-  repairOncallPermissions: repairMock,
+  repairOncallPermissions: vi.fn(),
 }));
+
+import { repairOncallPermissions } from '../src/services/oncall-improvement/permission-repair.js';
+
+const repairMock = vi.mocked(repairOncallPermissions);
 
 const appId = 'cli_fence';
 const owner = 'ou_owner';
@@ -44,6 +47,7 @@ function createRuntime(
     ...(exchangeCallback ? { exchangeCallback } : {}),
     diagnostics: async () => ({
       appPermissions: { status: 'granted', scopes: [] },
+      userPermissions: { status: 'granted', scopes: [] },
       redirect: { status: 'configured', url: 'http://127.0.0.1:9768/callback', settingsUrl: null },
       publication: { status: 'published' },
     }),

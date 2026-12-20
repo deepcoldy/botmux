@@ -2,6 +2,14 @@ import { createHash } from 'node:crypto';
 import { verifyDispatchReportBinding } from './dispatch-report-binding.js';
 import { deliverPublishedReport, type ReportDeliveryResponse } from './report-publication.js';
 import { buildMarkdownCard } from '../im/lark/md-card.js';
+import { replyFooterPresentation } from '../services/reply-card-render.js';
+import { normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
+
+/** 报告保留无品牌、无收件人的布局，短 ID 归属实际发卡会话。 */
+export function buildReportCard(content: string, sessionId: string, preferences: ReplyFooterPreferences): string {
+  return buildMarkdownCard(content, undefined, '', undefined, undefined, 'filesystem', undefined,
+    replyFooterPresentation(normalizeReplyFooter(preferences), sessionId));
+}
 
 export const REPORT_SOURCE_REPLY_ROUTE = '/api/report-source-reply';
 export interface ReportReplyReference { messageId: string; dispatchRoot: string }
@@ -17,8 +25,9 @@ interface ReplyDependencies {
   dataDir: string;
   secret: string;
   selfLarkAppId: string;
+  footerPreferences: ReplyFooterPreferences;
   session(id: string): SourceSession | undefined;
-  publish(content: string, target: { sessionId: string; chatId: string; rootMessageId: string; uuid: string; beforeWrite(): void }): Promise<string>;
+  publish(cardJson: string, target: { sessionId: string; chatId: string; rootMessageId: string; uuid: string; beforeWrite(): void }): Promise<string>;
   remember(reference: ReportReplyReference, sessionId: string): Promise<void>;
 }
 
@@ -55,11 +64,13 @@ export async function deliverReportSourceReply(raw: unknown, deps: ReplyDependen
     }
   };
   try {
+    // 预检和实际投递复用同一份 JSON，避免等待期间偏好变化导致大小不一致。
+    const cardJson = buildReportCard(content, binding.targetSessionId, deps.footerPreferences);
     const delivered = await deliverPublishedReport({
-      dataDir: deps.dataDir, key, cardJson: buildMarkdownCard(content, undefined, ''),
+      dataDir: deps.dataDir, key, cardJson,
       chatId: binding.targetChatId!, delivery: 'publish', validate: () => {},
       beforeFirstPublication: beforeWrite,
-      publish: uuid => deps.publish(content, { sessionId: binding.targetSessionId,
+      publish: uuid => deps.publish(cardJson, { sessionId: binding.targetSessionId,
         chatId: binding.targetChatId!, rootMessageId: reply.rootMessageId, uuid, beforeWrite }),
       relay: async () => { throw new Error('source reply must not start a model turn'); },
       syncProject: async messageId => {

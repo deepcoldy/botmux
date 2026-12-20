@@ -73,4 +73,10 @@ describe('generateAuthUrl — 按需申请权限', () => {
     const { authUrl } = generateAuthUrl('cli_app', 'secret', 'feishu', DOC_COMMENT_OAUTH_SCOPES, 'ou_alice');
     expect(new URL(authUrl).searchParams.get('scope')?.split(' ')).toEqual([...baseScopes, ...DOC_COMMENT_OAUTH_SCOPES]);
   });
+
+  it('专项授权可去掉默认消息权限，只保留显式 scope', () => {
+    const { authUrl } = generateAuthUrl('cli_oncall_scopes', 'secret', 'feishu', ['im:chat:read', 'offline_access'],
+      'ou_oncall_owner', undefined, undefined, { includeDefaultScopes: false });
+    expect(new URL(authUrl).searchParams.get('scope')?.split(' ')).toEqual(['im:chat:read', 'offline_access']);
+  });
 });

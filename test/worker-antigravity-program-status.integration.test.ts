@@ -40,7 +40,14 @@ interface RunHandle {
 interface WorkerFixtureOptions {
   backendType: 'pty' | 'tmux';
   cliVersion: string;
-  mode: 'approval' | 'artifact-review' | 'artifact-review-with-child-block' | 'cold-start-delayed-transcript' | 'simple';
+  mode:
+    | 'approval'
+    | 'artifact-review'
+    | 'artifact-review-with-child-block'
+    | 'cold-start-delayed-transcript'
+    | 'working-without-busy-marker'
+    | 'working-without-busy-marker-cancel'
+    | 'simple';
   delayedTranscriptMs?: number;
   promptInjection?: 'default' | 'none';
   botEnv?: Record<string, string>;
@@ -170,6 +177,24 @@ process.stdin.on('data', chunk => {
           draw('turn-1-done', (emitOsc ? OSC.done : '') + READY);
         }, 300);
       }, delayedTranscriptMs);
+    } else if ((mode === 'working-without-busy-marker' || mode === 'working-without-busy-marker-cancel') && turn === 1) {
+      // Mirrors a /clear or interim-step turn where agy emits OSC 7501 working
+      // while the screen stays on READY (no 'esc to cancel') and transcript
+      // holds no open step (e.g. interim text or delayed log). The 3.5s
+      // post-submit idle probe must NOT declare prompt_ready or release turn
+      // authority until the closing OSC done/idle report arrives.
+      writeStreamLog();
+      appendTranscript({ source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\n' + payload + '\\n</USER_REQUEST>' });
+      appendTranscript({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'interim working note' });
+      draw('turn-1-working-no-marker', (emitOsc ? OSC.working : '') + READY);
+      globalThis.finishFirst = () => {
+        if (mode === 'working-without-busy-marker-cancel') {
+          draw('turn-1-cancelled', (emitOsc ? OSC.idle : '') + '\\x1b[2J\\x1b[H\\r\\n⎿  Interrupted · What should Antigravity CLI do instead?\\r\\n────────\\r\\n>\\r\\n────────\\r\\n? for shortcuts\\r\\n');
+        } else {
+          appendTranscript({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'late final after working ' + turn });
+          draw('turn-1-done', (emitOsc ? OSC.done : '') + READY);
+        }
+      };
     } else if (mode === 'artifact-review') {
       // Mirrors agy 1.5.x after creating an artifact with RequestFeedback: true:
       // emits OSC working, writes the final reply + idle composer with
@@ -492,6 +517,126 @@ describe('Antigravity OSC 7501 worker integration', () => {
           await h.waitFor(
             () => h.messages.some(m => m.type === 'final_output' && m.turnId === 'om_second' && m.content.includes('followup reply 2')),
             'follow-up turn delivered after child permission gate cleared',
+            EVENT_TIMEOUT_MS,
+          );
+          expect(h.pastesTotal()).toBe(2);
+        });
+      },
+      CASE_TIMEOUT_MS,
+    );
+
+    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
+      `antigravity ${backendType}: holds post-submit idle probe and turn authority while OSC 7501 working is active without a busy marker, then finishes on done`,
+      async () => {
+        await withAntigravityWorker({
+          backendType,
+          cliVersion: '1.5.27',
+          mode: 'working-without-busy-marker',
+          promptInjection: 'none',
+        }, async h => {
+          await h.waitFor(
+            () => h.pastesAt('turn-1-working-no-marker') !== undefined,
+            'turn 1 emitted OSC working without busy marker',
+            WORKER_BOOT_TIMEOUT_MS,
+          );
+          await h.waitFor(
+            () => h.logs().includes('[program-status] status received (state=working)'),
+            'worker accepted OSC 7501 working',
+            EVENT_TIMEOUT_MS,
+          );
+          await h.waitFor(
+            () => h.messages.some(m => m.type === 'prompt_ready'),
+            'initial prompt-ready IPC observed',
+            EVENT_TIMEOUT_MS,
+          );
+          const readyBefore = h.messages.filter(m => m.type === 'prompt_ready').length;
+          expect(readyBefore).toBe(1);
+          const logOffsetAfterSubmit = h.logs().length;
+
+          // Wait across the real 3.5s post-submit probe without sending type-ahead
+          // input: native OSC `working` must keep prompt_ready and turn authority held.
+          await new Promise(r => setTimeout(r, 4_500));
+
+          const postSubmitLogs = h.logs().slice(logOffsetAfterSubmit);
+          expect(h.messages.filter(m => m.type === 'prompt_ready').length).toBe(readyBefore);
+          expect(h.messages.some(m => m.type === 'final_output' && m.turnId === 'om_first')).toBe(false);
+          expect(postSubmitLogs).toContain('Antigravity post-submit idle probe skipped: program status authoritatively reports working');
+          expect(postSubmitLogs).not.toContain('Antigravity post-submit idle probe: busy marker absent, marking prompt ready');
+          expect(postSubmitLogs).not.toContain('Released active turn authority om_first (prompt_ready)');
+
+          // Emit OSC done -> Turn 1 releases readiness, delivers final_output, and accepts Turn 2.
+          h.signal();
+          await h.waitFor(
+            () => h.messages.filter(m => m.type === 'prompt_ready').length > readyBefore,
+            'turn 1 prompt_ready published on OSC done',
+            EVENT_TIMEOUT_MS,
+          );
+          await h.waitFor(
+            () => h.messages.some(m => m.type === 'final_output' && m.turnId === 'om_first' && m.content.includes('late final after working 1')),
+            'turn 1 final_output delivered on OSC done',
+            EVENT_TIMEOUT_MS,
+          );
+          h.send({ type: 'message', content: 'second-prompt', turnId: 'om_second' });
+          await h.waitFor(
+            () => h.messages.some(m => m.type === 'final_output' && m.turnId === 'om_second' && m.content.includes('reply 2')),
+            'turn 2 delivered and completed after turn 1 done',
+            EVENT_TIMEOUT_MS,
+          );
+          expect(h.pastesTotal()).toBe(2);
+        });
+      },
+      CASE_TIMEOUT_MS,
+    );
+
+    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
+      `antigravity ${backendType}: releases held working cleanly on cancel (OSC idle) and delivers the next turn`,
+      async () => {
+        await withAntigravityWorker({
+          backendType,
+          cliVersion: '1.5.27',
+          mode: 'working-without-busy-marker-cancel',
+          promptInjection: 'none',
+        }, async h => {
+          await h.waitFor(
+            () => h.pastesAt('turn-1-working-no-marker') !== undefined,
+            'turn 1 emitted OSC working without busy marker',
+            WORKER_BOOT_TIMEOUT_MS,
+          );
+          await h.waitFor(
+            () => h.logs().includes('[program-status] status received (state=working)'),
+            'worker accepted OSC 7501 working',
+            EVENT_TIMEOUT_MS,
+          );
+          await h.waitFor(
+            () => h.messages.some(m => m.type === 'prompt_ready'),
+            'initial prompt-ready IPC observed',
+            EVENT_TIMEOUT_MS,
+          );
+          const readyBefore = h.messages.filter(m => m.type === 'prompt_ready').length;
+          const logOffsetAfterSubmit = h.logs().length;
+
+          await new Promise(r => setTimeout(r, 4_500));
+          expect(h.messages.filter(m => m.type === 'prompt_ready').length).toBe(readyBefore);
+          expect(h.logs().slice(logOffsetAfterSubmit)).toContain(
+            'Antigravity post-submit idle probe skipped: program status authoritatively reports working',
+          );
+
+          // Cancel Turn 1 (OSC idle + interrupted screen) -> releases readiness and accepts Turn 2.
+          h.signal();
+          await h.waitFor(
+            () => h.pastesAt('turn-1-cancelled') !== undefined,
+            'turn 1 cancelled screen rendered',
+            EVENT_TIMEOUT_MS,
+          );
+          await h.waitFor(
+            () => h.messages.filter(m => m.type === 'prompt_ready').length > readyBefore,
+            'turn 1 prompt_ready published on OSC idle cancel',
+            EVENT_TIMEOUT_MS,
+          );
+          h.send({ type: 'message', content: 'second-prompt', turnId: 'om_second' });
+          await h.waitFor(
+            () => h.messages.some(m => m.type === 'final_output' && m.turnId === 'om_second' && m.content.includes('reply 2')),
+            'turn 2 delivered and completed after turn 1 cancel',
             EVENT_TIMEOUT_MS,
           );
           expect(h.pastesTotal()).toBe(2);

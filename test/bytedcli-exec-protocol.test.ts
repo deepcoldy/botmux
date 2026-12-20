@@ -6,6 +6,43 @@ const response = { schema: 'botmux.bytedcli-exec.v1', requestId: 'request-1', op
   effectiveIdentity: { kind: 'machine' }, outcome: 'completed', stdoutBase64: 'b2sK', stderrBase64: '', exitCode: 0 };
 
 describe('ByteCloud broker wire validation', () => {
+  it.each(['codebase.repo.get','skill-api.selfdo.auth.me'])('accepts frozen command declarations for known business operation %s',operationId=>{
+    const path=operationId.startsWith('skill-api.')?['skill-api','selfdo.auth.me']:['codebase','repo','get'];
+    const data={...response,operationId,operationEffect:'read',commandDeclarations:[{path,rule:'actor',parameters:{flags:[],positionals:[]},effect:'read'}]};
+    expect(protocol.parseBytedcliExecResponse(data)).toMatchObject({operationId,commandDeclarations:data.commandDeclarations});
+    expect(()=>protocol.parseBytedcliExecResponse({...data,operationId:'unparsed'})).toThrow();
+  });
+  it('preserves closed upstream metadata without changing uncertain-write semantics', () => {
+    const failed = { ...response, operationEffect: 'write', effectiveIdentity: { kind: 'actor' }, outcome: 'write_outcome_unknown',
+      exitCode: 77, errorCode: 'write_outcome_unknown', failureCode: 'upstream_failed',
+      upstream: { httpStatus: 200, businessCode: 'RESOURCE_FORBIDDEN', logId: 'upstream-request-123' } };
+    expect(protocol.parseBytedcliExecResponse(JSON.stringify(failed))).toEqual(failed);
+    // Dotted provider codes are legitimate; only JWT-shaped tokens are rejected.
+    expect(protocol.parseBytedcliUpstreamDiagnostics({ businessCode: 'Invalid.Parameter' }))
+      .toEqual({ businessCode: 'Invalid.Parameter' });
+    // Prefix-glued / empty-segment / whitespace-header JWS and other token shapes.
+    const jwtHeader = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
+    const whitespaceHeader = Buffer.from(' {"alg":"none"}').toString('base64url');
+    for (const businessCode of [
+      `ERR_${jwtHeader}.eyJzdWIiOiJ4In0.c2ln`,
+      `ERR_${jwtHeader}..c2ln`,
+      `ERR_${whitespaceHeader}.eyJzdWIiOiJ4In0.sig`,
+      'ERR_ghp_12345678',
+      'xoxb-123456789012-abcdefghij',
+    ]) {
+      expect(() => protocol.parseBytedcliUpstreamDiagnostics({ businessCode })).toThrow();
+    }
+    for (const upstream of [{ httpStatus: 99 }, { httpStatus: 600 }, { httpStatus: '200' }, { businessCode: 'x'.repeat(129) },
+      { businessCode: 'Bearer secret' }, { businessCode: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdef' },
+      { businessCode: `ERR_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwcm9iZSJ9.c2ln` },
+      { businessCode: 'prefix-eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig' },
+      { logId: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig' },
+      { logId: 'https://unsafe.invalid' }, { logId: 'bad\nheader' },
+      { httpStatus: 200, message: 'secret' }, { httpStatus: 200, headers: { cookie: 'secret' } }]) {
+      expect(() => protocol.parseBytedcliExecResponse({ ...failed, upstream })).toThrow();
+    }
+    expect(() => protocol.parseBytedcliExecResponse({ ...failed, failureCode: 'arbitrary-secret' })).toThrow();
+  });
   it('accepts legacy effect omission and projects only valid host effects and identities', () => {
     expect(protocol.parseBytedcliExecResponse(response)).not.toHaveProperty('operationEffect');
     expect(protocol.parseBytedcliExecResponse({ ...response, operationEffect: 'read' }).operationEffect).toBe('read');

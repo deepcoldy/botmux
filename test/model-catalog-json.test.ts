@@ -4,7 +4,11 @@
  * 三个适配器的 detectModels 都复用它，过滤/容错行为在这里统一覆盖。
  */
 import { describe, it, expect } from 'vitest';
-import { parseDebugModelCapabilitiesJson, parseDebugModelsJson } from '../src/adapters/cli/model-catalog-json.js';
+import {
+  detectModelsViaExec,
+  parseDebugModelCapabilitiesJson,
+  parseDebugModelsJson,
+} from '../src/adapters/cli/model-catalog-json.js';
 
 const REAL_SHAPE = (models: unknown[]) => JSON.stringify({ models });
 const modelEntry = (slug: string, visibility: string = 'list') => ({
@@ -130,5 +134,30 @@ describe('parseDebugModelCapabilitiesJson', () => {
       reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
       defaultReasoningEffort: 'medium',
     }]);
+  });
+});
+
+describe('detectModelsViaExec timeout', () => {
+  it('honors a caller-supplied timeout and fails soft to null', async () => {
+    // A 1s sleep cannot finish within 60ms; the helper must kill it and return null.
+    const result = await detectModelsViaExec(
+      '/bin/sh',
+      ['-c', 'sleep 1'],
+      () => ['should-not-parse'],
+      undefined,
+      60,
+    );
+    expect(result).toBeNull();
+  });
+
+  it('returns parsed models for a fast command within the timeout', async () => {
+    const result = await detectModelsViaExec(
+      '/bin/sh',
+      ['-c', 'printf ok'],
+      stdout => (stdout.trim() === 'ok' ? ['m1'] : []),
+      undefined,
+      5000,
+    );
+    expect(result).toEqual(['m1']);
   });
 });

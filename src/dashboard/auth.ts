@@ -1,4 +1,4 @@
-import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import { dirname } from 'node:path';
 
 import { WORKBENCH_DOCK_IMMERSIVE_ENTRY, WORKBENCH_IMMERSIVE_ENTRY } from '../core/workbench-shell.js';
@@ -13,7 +13,15 @@ import { isLoopbackPeer } from '../utils/loopback-peers.js';
 const NONCE_TTL_MS = 60_000;
 const TS_WINDOW_S = 30;
 
+const MAX_NONCE_LEN = 128;
+
 const seenNonces = new Map<string, number>();   // nonce → expiresAt
+
+function timingSafeTokenEqual(a: string, b: string): boolean {
+  const hashA = createHash('sha256').update(a, 'utf8').digest();
+  const hashB = createHash('sha256').update(b, 'utf8').digest();
+  return timingSafeEqual(hashA, hashB);
+}
 
 export interface HmacAttempt { ts: string; nonce: string; sig: string; }
 
@@ -65,8 +73,20 @@ export function verifyHmac(
   if (!isLoopbackPeer(remoteAddr)) {
     return { ok: false, reason: 'remote_not_loopback' };
   }
+  if (!secretB64Url) return { ok: false, reason: 'bad_secret' };
+  if (typeof attempt.ts !== 'string' || !/^\d+$/.test(attempt.ts)) {
+    return { ok: false, reason: 'bad_ts' };
+  }
   const tsNum = Number(attempt.ts);
-  if (!Number.isFinite(tsNum)) return { ok: false, reason: 'bad_ts' };
+  if (!Number.isSafeInteger(tsNum)) return { ok: false, reason: 'bad_ts' };
+  if (
+    typeof attempt.nonce !== 'string'
+    || !attempt.nonce
+    || attempt.nonce.length > MAX_NONCE_LEN
+    || /[:\s\x00-\x1f\x7f]/.test(attempt.nonce)
+  ) {
+    return { ok: false, reason: 'bad_nonce' };
+  }
   const nowS = Math.floor(Date.now() / 1000);
   if (Math.abs(nowS - tsNum) > TS_WINDOW_S) return { ok: false, reason: 'ts_window' };
 
@@ -83,7 +103,9 @@ export function verifyHmac(
   if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
     return { ok: false, reason: 'sig_mismatch' };
   }
-  seenNonces.set(attempt.nonce, now + NONCE_TTL_MS);
+  // Retain the nonce at least until tsNum can no longer satisfy |nowS - tsNum| <= TS_WINDOW_S.
+  const nonceExpiry = Math.max(now + NONCE_TTL_MS, (tsNum + TS_WINDOW_S + 1) * 1000);
+  seenNonces.set(attempt.nonce, nonceExpiry);
   return { ok: true };
 }
 
@@ -105,10 +127,17 @@ export function generateToken(): string {
  * can replace the credential directory, letting them forge CLI HMAC headers
  * and mint dashboard tokens.
  */
-export function loadDashboardSecret(secretPath: string): string | null {
-  const secret = readSecureHostFileSync(secretPath, 256)?.trim();
-  return secret ? secret : null;
+export function createDashboardSecretLoader(io: {
+  read?: (secretPath: string) => string | null;
+} = {}): (secretPath: string) => string | null {
+  const read = io.read ?? (path => readSecureHostFileSync(path, 256));
+  // The secret is at most 256 bytes. Metadata stamps cannot prove content
+  // identity on filesystems whose mtime/ctime granularity hides fast in-place
+  // rewrites, so every authentication reads the strictly validated bytes.
+  return secretPath => read(secretPath)?.trim() || null;
 }
+
+export const loadDashboardSecret = createDashboardSecretLoader();
 
 /**
  * Load the dashboard HMAC secret, creating a fresh 0600 secret when absent or
@@ -274,8 +303,11 @@ export function describeDashboardTokenError(
 export function parseCookie(header: string | undefined): string | undefined {
   if (!header) return undefined;
   for (const part of header.split(';')) {
-    const [k, v] = part.trim().split('=');
-    if (k === 'botmux_dashboard_token') return v;
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf('=');
+    if (eq < 0) continue;
+    const k = trimmed.slice(0, eq).trim();
+    if (k === 'botmux_dashboard_token') return trimmed.slice(eq + 1);
   }
   return undefined;
 }
@@ -503,7 +535,7 @@ export function decideDashboardAuth(opts: {
     (method === 'GET' || method === 'HEAD') &&
     PUBLIC_READ_PATHS.has(pathname);
 
-  const authed = !!presentedToken && presentedToken === activeToken;
+  const authed = !!presentedToken && !!activeToken && timingSafeTokenEqual(presentedToken, activeToken);
 
   if (!authed && !isWorkflowReadOnly && !isStaticShell && !isPublicRead && !isTicketRedemption) {
     return { kind: 'deny401' };

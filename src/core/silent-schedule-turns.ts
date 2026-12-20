@@ -1,5 +1,42 @@
 import type { DaemonSession } from './types.js';
 
+// Whole-row writers can replay a snapshot taken several replies ago.
+const MAX_REVOKED_REPLIES = 256;
+
+export function retireSilentNextStep(session: DaemonSession['session'], reply = session.silentScheduleNextStep?.replyTurnId): boolean {
+  if (!reply) return false;
+  if (session.silentScheduleNextStep?.replyTurnId === reply) delete session.silentScheduleNextStep;
+  const prior = session.nextStepRevocations;
+  if (prior?.replyIds.includes(reply)) return false;
+  session.nextStepRevocations = {
+    revision: (prior?.revision ?? 0) + 1,
+    replyIds: [reply, ...(prior?.replyIds ?? [])].slice(0, MAX_REVOKED_REPLIES),
+  };
+  return true;
+}
+
+export function reapplySilentNextStepRevocation(
+  session: DaemonSession['session'],
+  inherited?: DaemonSession['session']['nextStepRevocations'],
+): boolean {
+  const prior = session.nextStepRevocations;
+  if (!prior) {
+    if (!inherited) return false;
+    session.nextStepRevocations = inherited;
+  } else if (inherited && inherited !== prior) {
+    // A stale snapshot or failure marker must not evict newer revocations.
+    const [newer, older] = inherited.revision > prior.revision ? [inherited, prior] : [prior, inherited];
+    session.nextStepRevocations = {
+      revision: newer.revision,
+      replyIds: [...new Set([...newer.replyIds, ...older.replyIds])].slice(0, MAX_REVOKED_REPLIES),
+    };
+  }
+  const held = session.silentScheduleNextStep;
+  if (!held || !session.nextStepRevocations!.replyIds.includes(held.replyTurnId)) return false;
+  delete session.silentScheduleNextStep;
+  return true;
+}
+
 // Silent schedule turn ids are intentionally retained past turn_terminal: a
 // worker can still emit a trailing idle/screenshot event after its terminal
 // receipt. Unique ids make retention safe, while TTL + size bounds prevent a

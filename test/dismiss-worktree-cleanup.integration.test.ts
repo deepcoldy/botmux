@@ -5,13 +5,15 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const h = vi.hoisted(() => ({ active: vi.fn((_dir: string) => [] as object[]) }));
 vi.mock('../src/services/session-store.js', () => ({
-  findActiveSessionsByWorkingDirStrict: h.active,
+  findActiveSessionsByWorkingDirStrict: vi.fn(),
 }));
 
 import { cleanupDismissWorktrees } from '../src/core/worktree-cleanup-run.js';
 import { createRepoWorktree, worktreeSafetyStatus } from '../src/services/git-worktree.js';
+import { findActiveSessionsByWorkingDirStrict } from '../src/services/session-store.js';
+
+const h = { active: vi.mocked(findActiveSessionsByWorkingDirStrict) };
 
 let tempRoot: string;
 

@@ -90,8 +90,22 @@ function isolationFilter(blockUserns: boolean): Buffer {
   return bytes;
 }
 
+export interface LinuxPinnedDirectory {
+  /** Canonical directory to open in the FINAL shell (not the worker, whose fds
+   * do not cross a persistent terminal server). */
+  source: string;
+  device: string;
+  inode: string;
+  /** Reserved launcher descriptor passed to bwrap --ro-bind-fd. */
+  fd: 6;
+}
+
 export interface LinuxIsolationLaunchOptions {
   blockUserns?: boolean;
+  pinnedDirectory?: LinuxPinnedDirectory;
+  /** Botmux entry that performs non-blocking O_DIRECTORY open + fstat and
+   * passes the pinned fd to bwrap. Exactly one script/token leading arg. */
+  pinnedLauncher?: { command: string; args: readonly string[] };
 }
 
 /** Feed bwrap a private anonymous filter pipe without consuming PTY stdin.
@@ -100,7 +114,57 @@ export interface LinuxIsolationLaunchOptions {
  * POSIX shell adapter works with both PTY and persistent terminal backends.
  * bwrap must install the filter before exec; failure never runs the CLI bare.
  */
+export interface LinuxIsolationSeccompLaunch {
+  /** The bwrap executable itself (never an intermediate shell). */
+  bin: string;
+  /** bwrap argv, with `--seccomp 3` prepended. */
+  args: string[];
+  /** BPF program to write to the child's fd 3; the spawner writes it and ends
+   * the stream so bwrap reaches EOF after reading the filter. */
+  seccompFilter: Buffer;
+}
+
+/**
+ * Direct bwrap launch for one-shot, pipe-driven callers. Unlike
+ * {@link linuxIsolationLaunch} (which keeps a `/bin/sh` adapter alive to feed
+ * the filter through a printf pipe), this keeps bwrap a DIRECT child of the
+ * spawning process and hands the filter over fd 3 from the parent.
+ *
+ * The intermediate shell broke two guarantees on the oncall review paths:
+ * bwrap's `--die-with-parent` watched the shell instead of the botmux process
+ * (so a SIGKILL of the daemon left `shell → bwrap → CLI` orphaned), and a
+ * missing bwrap surfaced as shell exit 127 (`isolated_cli_failed`) instead of
+ * a spawn ENOENT (`isolated_cli_unavailable`).
+ *
+ * The caller MUST spawn with fd 3 as a pipe and write+end `seccompFilter` on
+ * `child.stdio[3]`.
+ */
+export function linuxIsolationSeccompLaunch(
+  bin: string,
+  args: readonly string[],
+  opts?: { blockUserns?: boolean },
+): LinuxIsolationSeccompLaunch {
+  return {
+    bin,
+    args: ['--seccomp', '3', ...args],
+    seccompFilter: isolationFilter(opts?.blockUserns === true),
+  };
+}
+
 export function linuxIsolationLaunch(bin: string, args: string[], opts?: LinuxIsolationLaunchOptions): { bin: string; args: string[] } {
+  const pin = opts?.pinnedDirectory;
+  if (pin) {
+    assertPinnedDirectory(pin);
+    const launcher = pinnedLauncherPrefix(opts);
+    return {
+      bin: '/bin/sh',
+      args: [
+        '-c', inlineLauncherScript(opts?.blockUserns), 'botmux-isolation-pinned',
+        ...launcher, pin.source, pin.device, pin.inode,
+        bin, '--seccomp', '3', ...args,
+      ],
+    };
+  }
   return {
     bin: '/bin/sh',
     args: [
@@ -125,6 +189,43 @@ function isolationFilterOctal(blockUserns: boolean): string {
 function inlineLauncherScript(blockUserns = false): string {
   const octal = isolationFilterOctal(blockUserns);
   return `exec 4<&0 || exit; printf '${octal}' | { exec "$@" 3<&0 0<&4 4<&-; }`;
+}
+
+function assertPinnedDirectory(pin: LinuxPinnedDirectory): void {
+  if (!pin.source.startsWith('/') || !/^\d+$/.test(pin.device) || !/^\d+$/.test(pin.inode) || pin.fd !== 6) {
+    throw new Error('invalid pinned Linux sandbox directory');
+  }
+}
+
+/** Whether the final bwrap argv reads its input from descriptor 5. Two
+ * mutually exclusive production shapes use fd 5: the tmux/hc args file
+ * (`--args 5`) and the network-policy stacked seccomp filter
+ * (`--add-seccomp-fd 5`, fed by sandbox-network-runner). The mount launcher
+ * must preserve parent fd 5 in both; otherwise the network filter is replaced
+ * by /dev/null and bwrap fails with "Can't read seccomp data".
+ *
+ * Only bwrap's own options BEFORE the first `--` are inspected. Everything
+ * after `--` is the CLI argv: a business argument such as `--seccomp 5` must
+ * not make the helper pin an unrelated runtime descriptor (e.g. an eventfd)
+ * into the sandbox. */
+export function pinnedLauncherRequiresFd5(commandArgs: readonly string[]): boolean {
+  const separator = commandArgs.indexOf('--');
+  const options = separator === -1 ? commandArgs : commandArgs.slice(0, separator);
+  return options.some((arg, index) =>
+    (arg === '--args' || arg === '--add-seccomp-fd' || arg === '--seccomp')
+    && options[index + 1] === '5');
+}
+
+function pinnedLauncherPrefix(opts: LinuxIsolationLaunchOptions | undefined): string[] {
+  const launcher = opts?.pinnedLauncher;
+  if (!launcher?.command.startsWith('/') || launcher.args.length !== 1) {
+    throw new Error('pinned Linux sandbox requires the Botmux mount-launcher entry');
+  }
+  const entry = launcher.args[0]!;
+  if (entry !== '__sandbox-mount-launcher' && !entry.endsWith('/sandbox-mount-launcher.js')) {
+    throw new Error('invalid pinned Linux sandbox launcher entry');
+  }
+  return [launcher.command, entry];
 }
 
 function argsFileLauncherScript(blockUserns = false): string {
@@ -161,9 +262,16 @@ export function linuxIsolationLaunchViaArgsFile(
     try { unlinkSync(argsFile); } catch { /* preserve the chmod error */ }
     throw error;
   }
+  const pin = opts?.pinnedDirectory;
+  const launcher = pin ? pinnedLauncherPrefix(opts) : undefined;
+  if (pin) assertPinnedDirectory(pin);
   return {
     bin: '/bin/sh',
-    args: [
+    args: pin ? [
+      '-c', argsFileLauncherScript(opts?.blockUserns), 'botmux-isolation-args-file-pinned',
+      argsFile, ...launcher!, pin.source, pin.device, pin.inode,
+      bin, '--seccomp', '3', '--args', '5', '--', ...command,
+    ] : [
       '-c',
       argsFileLauncherScript(opts?.blockUserns),
       'botmux-isolation-args-file',
@@ -188,6 +296,33 @@ export function linuxIsolationLaunchViaArgsFile(
  */
 export function isLinuxIsolationLauncher(commandLine: readonly string[]): boolean {
   if (commandLine[0] !== '/bin/sh' || commandLine[1] !== '-c') return false;
+  const validPin = (source: string | undefined, device: string | undefined, inode: string | undefined) =>
+    !!source?.startsWith('/') && !!device && /^\d+$/.test(device)
+    && !!inode && /^\d+$/.test(inode);
+  const validHelper = (command: string | undefined, entry: string | undefined) =>
+    !!command?.startsWith('/') && (entry === '__sandbox-mount-launcher'
+      || !!entry?.endsWith('/sandbox-mount-launcher.js'));
+  if (commandLine[3] === 'botmux-isolation-pinned') {
+    return (commandLine[2] === inlineLauncherScript() || commandLine[2] === inlineLauncherScript(true))
+      && validHelper(commandLine[4], commandLine[5])
+      && validPin(commandLine[6], commandLine[7], commandLine[8])
+      && !!commandLine[9]
+      && commandLine[10] === '--seccomp'
+      && commandLine[11] === '3';
+  }
+  if (commandLine[3] === 'botmux-isolation-args-file-pinned') {
+    return (commandLine[2] === argsFileLauncherScript() || commandLine[2] === argsFileLauncherScript(true))
+      && !!commandLine[4]
+      && validHelper(commandLine[5], commandLine[6])
+      && validPin(commandLine[7], commandLine[8], commandLine[9])
+      && !!commandLine[10]
+      && commandLine[11] === '--seccomp'
+      && commandLine[12] === '3'
+      && commandLine[13] === '--args'
+      && commandLine[14] === '5'
+      && commandLine[15] === '--'
+      && !!commandLine[16];
+  }
   if (commandLine[3] === 'botmux-isolation') {
     return (commandLine[2] === inlineLauncherScript() || commandLine[2] === inlineLauncherScript(true))
       && !!commandLine[4]

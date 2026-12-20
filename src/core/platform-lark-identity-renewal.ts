@@ -5,7 +5,7 @@ import type { BotConfig } from '../bot-registry.js';
 import { recallProvenIdentitySnapshot, writeSessionIdentity, type LarkCliIdentity, type ProvenIdentitySnapshot } from './cli-identity.js';
 import { policyFromConfig } from './identity-policy.js';
 import { getLarkToolDelegation } from './lark-tool-delegation.js';
-import { activePlatformCredentialBindingKey, resolvePlatformIdentity, type PlatformIdentityResolution } from './platform-credential-source.js';
+import { activePlatformCredentialBindingKey, platformBindingUrlForTransport, resolvePlatformIdentity, type PlatformIdentityResolution } from './platform-credential-source.js';
 import { allowsPersonalIdentityForTurn } from './workflow-event-turn.js';
 
 type PlatformLarkAuthority = Pick<Extract<PlatformIdentityResolution, { state: 'granted' }>, 'bindingKey' | 'unionId' | 'expiresAt'>;
@@ -68,7 +68,7 @@ function larkPublicationStillAllowed(entry: LarkPublication, args: LarkRenewalCo
     if (args.speakerOpenId !== entry.senderOpenId || currentPublication(args) !== entry
       || getLarkToolDelegation(sessionDataDir, sessionId, turnId)
       || readCliAuthEpoch(entry.senderOpenId) !== entry.authEpoch
-      || activePlatformCredentialBindingKey() !== entry.bindingKey
+      || activePlatformCredentialBindingKey(platformBindingUrlForTransport(entry.botConfig.larkTransport)) !== entry.bindingKey
       || entry.validateBeforeWrite?.() === false || !args.executionStillCurrent()) return false;
     const policy = args.currentPolicy();
     const effective = policyFromConfig(policy);

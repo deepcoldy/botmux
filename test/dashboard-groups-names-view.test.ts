@@ -22,6 +22,7 @@ import {
   groupsNamesMatrix,
   type GroupsMatrix,
 } from '../src/dashboard/groups-matrix-snapshot.js';
+import { __testOnly_resetGroupsSnapshotCache } from '../src/dashboard/web/groups-api.js';
 
 function matrix(): GroupsMatrix {
   return {
@@ -120,9 +121,10 @@ describe('启动链调用方走轻量视图', () => {
         }),
       } as Response;
     }));
-    vi.resetModules();
     const ui = await import('../src/dashboard/web/ui.js');
     const overview = await import('../src/dashboard/web/overview.js');
+    __testOnly_resetGroupsSnapshotCache();
+    ui.__testOnly_resetNameMaps();
 
     await Promise.all([ui.loadNameMaps(), overview.loadGroupsSnapshot()]);
 

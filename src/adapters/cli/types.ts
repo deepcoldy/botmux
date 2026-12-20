@@ -110,6 +110,8 @@ export type RunnerSubmissionDisposition =
  * ignore it; runner-based adapters use the immutable botmux/Lark turn id to
  * keep protocol ids separate from reply-routing ids. */
 export interface WriteInputContext {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   turnId?: string;
   /** Commit worker-side turn/write state after the adapter's pre-write input
    * checks, immediately before the actual paste. A pre-write refusal therefore
@@ -129,6 +131,8 @@ export interface WriteInputContext {
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;
+  /** A recovered busy runner may only steer this input, never start it. */
+  upgradeSteerToken?: string;
   /** Optional local image file paths for runner adapters that load and encode
    *  vision attachments directly at the runner boundary (avoiding base64 over tmux). */
   localImages?: readonly string[];
@@ -178,12 +182,15 @@ export interface SkillDeliveryCapability {
   readonly nativeKind: 'claude-plugin' | 'skill-root';
   readonly supportsScopedSession: boolean;
   readonly supportsExclusive: boolean;
+  /** The adapter accepts skillSystemPrompt in buildArgs and delivers it through
+   *  its native system-context channel. Absence selects a visible resume fallback. */
+  readonly supportsHistoricalCatalogSystemPrompt?: true;
 }
 
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json' | 'onlyloops-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -234,6 +241,7 @@ export interface CliLaunchResolution {
 
 /** Options for {@link CliAdapter.detectModels}. */
 export interface CliModelDetectionOptions {
+  readonly dshProfile?: string;
   /** Effective process environment after inheritance and configured overlays. */
   env?: NodeJS.ProcessEnv;
   /** Botmux-owned global/Bot overlay promoted through Claude's --settings. */
@@ -373,10 +381,16 @@ export interface CliAdapter {
      *  block. When strict, the adapter emits `--strict-mcp-config` and an
      *  `--mcp-config` allowlist. Absent = today's launch, unchanged. */
     claudeCodeIsolation?: import('../../services/claude-mcp-isolation-policy.js').ClaudeCodeMcpIsolationConfig;
+    /** Effective Claude Code .claude.json used for strict MCP config. Existing
+     * BOT_HOME redirects point at their own gateway, not the previous global copy. */
+    claudeStateJsonPath?: string;
     /** transcript-only: this session is a solo chat (owner + this bot). Drops
      *  the identity routing_rules (no other bot to route to). Ignored for
      *  'send'. */
     solo?: boolean;
+    /** Dedicated substitute read-only session. Adapters that cannot hard-enforce
+     * the policy reject it at admission; no adapter may silently ignore it. */
+    substituteReadOnly?: boolean;
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
      *  file/web/agent tools, mount the dedicated lead-only guard plugin dir, append the lead-only prompt. */
     leadOnly?: boolean;
@@ -409,6 +423,18 @@ export interface CliAdapter {
     /** Qoder only: true when an inherited preference may be omitted on an
      * incompatible model; explicit topic pin effort must fail observably. */
     reasoningEffortOptional?: boolean;
+    codexAppResumePin?: 'model' | 'model-effort';
+    /** Codex App only: the worker's authoritative live-gate verdict for the
+     *  rejected pin effort. Serialized to the runner so its fallback gate never
+     *  re-adjudicates (and reverses an `unconfirmed` drop) and notices keep the
+     *  right reason. */
+    codexAppResumePinGateDrop?: {
+      effort: string;
+      model?: string;
+      supported: readonly string[];
+      catalog: boolean;
+      unconfirmed?: boolean;
+    };
     /** Claude Code only: this session's live-card Advisor choice
      *  (services/claude-advisor-session.ts). Other adapters ignore it. */
     claudeAdvisor?: import('../../services/claude-advisor-session.js').ClaudeAdvisorLaunch;
@@ -460,11 +486,19 @@ export interface CliAdapter {
     hideRateLimitModelNudge?: boolean;
     /** Optional session-scoped skill plugin/root prepared by botmux. */
     skillPluginDir?: string;
+    /** Claude-family native resume: system-level revocation of historical
+     * text Skill catalogs, including sessions upgraded without a ledger. */
+    skillSystemPrompt?: string;
+    /** Claude Code only: latest Compiled Wiki block appended to the system prompt,
+     * never to the visible PTY user turn. Recomputed on every spawn/resume. */
+    wikiSystemPrompt?: string;
     /** Exact per-session transcript dir the worker re-opened read-write inside
      *  the oncall file sandbox (the shared sessions tree around it is masked).
      *  Set only for adapters declaring `sandboxSessionDir` and only when that
      *  sandbox is on; the adapter must point its CLI at it. */
     sandboxSessionDir?: string;
+    /** True when this launch runs inside the throwaway COW scratch sandbox. */
+    scratchMode?: boolean;
     /** True when this session runs under per-bot read isolation (the worker
      *  wraps the whole CLI process in a Seatbelt sandbox). Adapters use it for
      *  isolation-specific spawn tweaks only (e.g. Codex forwards its env to
@@ -477,6 +511,7 @@ export interface CliAdapter {
      *  instead of a drop-prone tmux paste. Both are set together or neither. */
     remoteWsUrl?: string;
     remoteThreadId?: string;
+    sharedThreadDefaults?: { model?: string; reasoningEffort?: string };
     /** TraeCode only: process-scoped PreToolUse command for native spawn_agent.
      *  The worker supplies this for every managed model-owning Trae process. */
     nativeSubagentRuntimeHookCommand?: string;
@@ -715,6 +750,12 @@ export interface CliAdapter {
    * hook. Adapters without this capability retain the legacy beforeWrite path. */
   readonly writeInputDefersPreparation?: true;
 
+  /** Immediate submit evidence may come from a history shared by sibling
+   *  conversations. Workers must require positive native ownership before using
+   *  it as durable prompt-catalog delivery proof. Transports with their own
+   *  direct/RPC acknowledgement leave this marker unset. */
+  readonly sharedHistorySubmitEvidence?: true;
+
   /** Write user input to PTY. May fire writes asynchronously (e.g. Aiden delayed Enter).
    *  Resolves when all writes are complete.
    *
@@ -849,7 +890,7 @@ export interface CliAdapter {
     /** 待写入的配置文件路径（~ 由 installer 展开）。 */
     readonly configPath: string;
     /** 写入格式：决定 installer 如何合并进既有配置。 */
-    readonly format: 'claude-settings' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks' | 'antigravity-hooks';
+    readonly format: 'claude-settings' | 'codex-hooks' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks' | 'antigravity-hooks';
     /** 可选：SessionStart「真就绪」hook 命令。
      *  - claude-settings：写进全局 settings.json（兼进程级 --settings）
      *  - grok-hooks：写进 `~/.grok/hooks/*.json` 的 SessionStart
@@ -1097,13 +1138,11 @@ export interface CliAdapter {
   readonly preemptsOnNewMessage?: boolean;
 
   /** True when this CLI supports a UserPromptSubmit hook whose additionalContext
-   *  is injected as an INVISIBLE system-reminder (not rendered into the visible
-   *  transcript). Enabled by default on local loopback-capable backends when
-   *  non-zero prompt injection is active and the hook is installed: the daemon
-   *  moves per-turn metadata blocks out of user turn text into a sidecar that
-   *  `botmux user-prompt-hook` claims via IPC. Only set for CLIs verified
-   *  end-to-end; codex renders hook context as a visible developer message and
-   *  must NOT set this. */
+   *  is injected outside the visible user prompt. Enabled by default on local
+   *  loopback-capable backends when the version/config/trust gates pass and the
+   *  hook is installed: the daemon moves per-turn metadata blocks out of user
+   *  turn text into a sidecar that `botmux user-prompt-hook` claims via IPC.
+   *  Only set for CLIs verified end-to-end (currently Claude Code and Codex). */
   readonly supportsInvisiblePromptHook?: boolean;
 
   /** The adapter exposes a transcript-backed end-of-turn boundary that the
@@ -1397,13 +1436,23 @@ export interface CliAdapter {
   /** Absolute paths (files or dirs) this adapter needs visible READ-ONLY inside
    *  the file sandbox — distinct from `authPaths`, which are bound READ-WRITE.
    *  Use this for host state the CLI only READS (e.g. traex/coco's first-run
-   *  migration done-markers at the ~/.trae root): exposing them read-only lets
+   *  migration done-markers at the TRAE root): exposing them read-only lets
    *  the CLI see them without widening the writable surface to sibling
    *  hook/plugin/skill code. Wired into the fs-policy `readonlyRoots` channel
    *  (→ readOnly rule). `~`-expanded + existence-filtered by the worker, so
    *  listing a path absent on this host is a no-op. Missing/empty → nothing extra
    *  exposed. Return ONLY paths safe to reveal read-only (never credentials). */
   sandboxReadonlyPaths?(env?: NodeJS.ProcessEnv): readonly string[];
+
+  /** One read-only DIRECTORY whose canonical identity must be revalidated after
+   *  realpath. Linux additionally opens that exact identity in the final launch
+   *  helper with O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and gives bwrap `--ro-bind-fd`, closing the check→exec replacement
+   *  window for PTY and persistent backends alike. macOS Seatbelt remains a
+   *  path policy: generation-side identity checks reject replacement during
+   *  canonicalization, but a same-user writer can still race the later spawn.
+   *  Missing → no grant; symlinks/non-directories and identity changes fail
+   *  closed. Keep this out of the ordinary realpath-based readonlyRoots channel. */
+  sandboxPinnedReadonlyPath?(env?: NodeJS.ProcessEnv): string | undefined;
 
   /** Single FILES (never directories) the CLI must be able to open read-write
    *  inside the oncall file sandbox even though their parent dir stays hidden
@@ -1525,6 +1574,8 @@ export interface CliAdapter {
    *  by the daemon. Undefined means this adapter has no proven native rename
    *  command and must never receive a best-guess slash command. */
   buildSessionRenameCommand?(title: string): string;
+  /** Runner control frame (including delimiter). Never type as a TUI command. */
+  buildSessionRenameFrame?(title: string, sessionId: string, requestId: string): string;
 
   /** Where the native rename typed by `buildSessionRenameCommand` stands, read
    *  from the backend's current viewport (and cursor when the backend reports
@@ -1684,7 +1735,7 @@ export interface StructuredBridgeSpec {
   readonly stateCommit?: 'drain' | 'ingest';
   /** Transcript discovery. Lookups by session id are tried before pid. */
   readonly locate: {
-    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string): string | undefined;
+    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string, adapterSessionId?: string): string | undefined;
     /** Absent for drivers addressed only by id (oh-my-pi, ebsd). */
     byPid?(pid: number, nativeSessionDir?: string): string | undefined;
   };
@@ -1721,7 +1772,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops' | 'linbo';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

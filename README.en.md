@@ -73,10 +73,9 @@ The bot updates its card as it works and posts the result when finished. You can
 
 ## More capabilities and docs
 
-- [TMates Managed Agent](docs/tmates.md) supports multi-turn cloud tasks from Feishu and Lark. The setup guide is in Chinese.
 - **New-user path**: [Documentation home](https://deepcoldy.github.io/botmux/en/) · [Quickstart](https://deepcoldy.github.io/botmux/en/quickstart) · [FAQ](https://deepcoldy.github.io/botmux/en/faq)
 - **More ways to collaborate**: [Parallel topics](https://deepcoldy.github.io/botmux/en/multi-topic) · [Roles and teams](https://deepcoldy.github.io/botmux/en/roles) · [Separate sessions per person](https://deepcoldy.github.io/botmux/en/global-settings#xpi) · [Voice summaries](https://deepcoldy.github.io/botmux/en/voice)
-- **Supported AI tools**: 30+ CLI / agent adapters, including local NCA, AtomCode, CodeBuddy Code, and Qoder CLI. [See the full list and configuration](https://deepcoldy.github.io/botmux/en/adapters).
+- **Supported AI tools**: 30+ CLI / agent adapters, including local NCA, AtomCode, CodeBuddy Code, Qoder CLI, OnlyLoops, and Linbo. [See the full list and configuration](https://deepcoldy.github.io/botmux/en/adapters).
 - **Go deeper when needed**: [Command reference](https://deepcoldy.github.io/botmux/en/cli-commands) · [bots.json configuration](https://deepcoldy.github.io/botmux/en/bots-json) · [Zero prompt injection](https://deepcoldy.github.io/botmux/en/bots-json#zero-prompt-injection) · [Best practices](https://deepcoldy.github.io/botmux/en/best-practices) · [Architecture](https://deepcoldy.github.io/botmux/en/architecture)
 - **Multiple machines and teams**: self-host the open-source [Central Platform](https://deepcoldy.github.io/botmux/en/platform); a single machine doesn't need it.
 - **Multi-replica cluster operations**: replica pools, graceful drain/rolling updates, signed peer trigger forwarding, and Prometheus cluster observability; see the [Multi-Replica Operations Guide](docs/replicas.md) (not needed for single-host setups).
@@ -86,7 +85,7 @@ The bot updates its card as it works and posts the result when finished. You can
 
 - 🎬 **Video introduction**: [Watch the demo](https://deepcoldy.github.io/botmux/img/video-promo-en.mp4)
 - 💬 **Community groups**: the [About & Resources](https://deepcoldy.github.io/botmux/en/about) page has QR codes for internal and external groups; internal users can join an internal group first.
-- 🤝 **Contribute**: [Issues](https://github.com/deepcoldy/botmux/issues) and PRs are welcome. To add an adapter, see [CLI Adapters](https://deepcoldy.github.io/botmux/en/adapters).
+- 🤝 **Contribute**: [Issues](https://github.com/deepcoldy/botmux/issues) and PRs are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) (coding agents with frontier models encouraged). To add an adapter, see [CLI Adapters](https://deepcoldy.github.io/botmux/en/adapters).
 - 📄 **License**: [MIT](LICENSE)
 
 ## Contributors

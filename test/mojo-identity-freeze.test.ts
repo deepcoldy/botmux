@@ -23,14 +23,8 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   class FakeClient {
     constructor(public opts: Record<string, unknown>) {}
   }
-  return { Client: FakeClient };
+  return { Client: FakeClient, withUserAccessToken: vi.fn() };
 });
-
-vi.mock('../src/im/lark/client.js', () => ({
-  resolveAllowedUsersWithMap: async (_appId: string, raw: string[]) => ({
-    resolved: raw, map: new Map<string, string>(), entryStatus: new Map<string, string>(),
-  }),
-}));
 
 import type { MojoConfig } from '../src/adapters/backend/mojo-types.js';
 import type { Session } from '../src/types.js';
@@ -38,9 +32,8 @@ import type { Session } from '../src/types.js';
 const APP_ID = 'app_freeze';
 let dir: string;
 
-/** Fresh module graph bound to an isolated data dir + bots.json. */
+/** Fresh registry/session store bound to an isolated data dir + bots.json. */
 async function boot(mojo?: MojoConfig) {
-  vi.resetModules();
   writeFileSync(join(dir, 'bots.json'), JSON.stringify([{
     larkAppId: APP_ID,
     larkAppSecret: 'secret',
@@ -50,6 +43,7 @@ async function boot(mojo?: MojoConfig) {
   }]), 'utf-8');
 
   const registry = await import('../src/bot-registry.js');
+  registry.__testOnly_resetBotRegistry();
   registry.loadBotConfigs().forEach((c: never) => registry.registerBot(c));
   const store = await import('../src/services/session-store.js');
   store.init(APP_ID);

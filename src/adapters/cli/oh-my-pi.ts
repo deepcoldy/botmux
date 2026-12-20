@@ -14,6 +14,7 @@ import { findLatestJsonl } from '../../services/claude-transcript.js';
 import { drainOmpTranscript, type OmpTranscriptState } from '../../services/omp-transcript.js';
 import { delay } from '../../utils/timing.js';
 import { wrapBracketedPaste } from './tui-input.js';
+import { detectModelsViaExec } from './model-catalog-json.js';
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
 import { builtinSkillsOffered, nativeGatewayAskHintBlock } from '../../skills/injection-mode.js';
 
@@ -51,6 +52,59 @@ export function ompSessionDir(sessionId: string): string {
 export function ompTranscriptPath(sessionId: string): string | null {
   return findLatestJsonl(ompSessionDir(sessionId));
 }
+
+/**
+ * Extract launchable model identifiers from OMP's `models --json` response.
+ *
+ * OMP currently returns `{ models: [...] }`; keep this deliberately narrow at
+ * the top level so a diagnostic JSON response cannot become a picker entry.
+ * Entries have been strings in some releases and records in others.  Current
+ * records carry a bare `id` plus the canonical qualified `selector`
+ * (`provider/id`, which is also OMP's own model identity and the documented
+ * `--model` form); prefer `selector` so two providers sharing a bare id cannot
+ * resolve ambiguously. Older releases used `id`/`model`/`slug` as the launch
+ * value, so those remain fallbacks. Display names are never used as IDs.
+ */
+export function parseOmpModelsJson(stdout: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return [];
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return [];
+  const entries = (parsed as { models?: unknown }).models;
+  if (!Array.isArray(entries)) return [];
+
+  const seen = new Set<string>();
+  const models: string[] = [];
+  const add = (value: unknown): void => {
+    if (typeof value !== 'string') return;
+    const model = value.trim();
+    if (!model || seen.has(model)) return;
+    seen.add(model);
+    models.push(model);
+  };
+  for (const entry of entries) {
+    if (typeof entry === 'string') {
+      add(entry);
+    } else if (typeof entry === 'object' && entry !== null && !Array.isArray(entry)) {
+      const record = entry as { selector?: unknown; id?: unknown; model?: unknown; slug?: unknown };
+      // Prefer the qualified selector, then the native identifier, then older
+      // machine-readable shapes without ever treating a human name as an ID.
+      const launchValue = [record.selector, record.id, record.model, record.slug]
+        .find((value): value is string => typeof value === 'string' && value.trim().length > 0);
+      add(launchValue);
+    }
+  }
+  return models;
+}
+
+// A cold `omp models --json` (no ~/.omp/models.db yet) fetches the catalog and
+// measured ~12s on a first run; the shared 8s exec cap kills it before the
+// fetch finishes and the cache is never warmed, so the picker stays empty on
+// every retry. Give OMP enough headroom for that one-time refresh.
+const OMP_MODEL_CATALOG_TIMEOUT_MS = 30_000;
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -183,6 +237,15 @@ export function createOhMyPiAdapter(
     bridgeSpec: ompBridgeSpec,
     authPaths: ['~/.omp/agent'],
     resolvedBin: bin,
+    async detectModels(options) {
+      return detectModelsViaExec(
+        bin,
+        ['models', '--json'],
+        parseOmpModelsJson,
+        options?.env ?? process.env,
+        OMP_MODEL_CATALOG_TIMEOUT_MS,
+      );
+    },
 
     // oh-my-pi has no --session-id. Keep each Botmux session in its own OMP
     // directory and resume only an exact transcript from that directory.
@@ -207,6 +270,7 @@ export function createOhMyPiAdapter(
       attentionSendSupported,
       solo,
       skillPluginDir,
+      skillSystemPrompt,
       env,
       promptInjection,
     }) {
@@ -228,7 +292,7 @@ export function createOhMyPiAdapter(
         if (skillPluginDir) args.push('--plugin-dir', skillPluginDir);
       }
       const effectiveReplyDelivery = process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery;
-      const botmuxAppendPrompt = promptInjection === 'none' ? '' : buildBotmuxSystemPromptText({
+      const botmuxBasePrompt = promptInjection === 'none' ? '' : buildBotmuxSystemPromptText({
         locale,
         botName,
         botOpenId,
@@ -244,6 +308,9 @@ export function createOhMyPiAdapter(
         builtinSkillBlock: builtinSkillsOffered() ? undefined : nativeGatewayAskHintBlock(locale),
         cliId: 'oh-my-pi',
       });
+      const botmuxAppendPrompt = promptInjection === 'none'
+        ? ''
+        : [botmuxBasePrompt, skillSystemPrompt].filter(Boolean).join('\n\n');
 
       // Inject the Botmux routing prompt into the process environment so that
       // the extension can append it during `before_agent_start`.
@@ -271,7 +338,7 @@ export function createOhMyPiAdapter(
 
     injectsSessionContext: true,
     pluginDir: OMP_PLUGIN_DIR,
-    skillDelivery: { nativeKind: 'claude-plugin', supportsScopedSession: true, supportsExclusive: false },
+    skillDelivery: { nativeKind: 'claude-plugin', supportsScopedSession: true, supportsExclusive: false, supportsHistoricalCatalogSystemPrompt: true },
 
     // OMP positional prompts are not an auto-submit channel; stdin injection is
     // the reliable path.

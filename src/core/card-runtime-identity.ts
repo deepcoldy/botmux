@@ -54,7 +54,7 @@ export function withCardRuntimeIdentity(
   // observation channel, so without an ACP reading it keeps showing the
   // configured launch effort). AtomCode is ACP-only, matching the other
   // strict-observation CLIs so restarts never resurrect a stale launch default.
-  const strictEffort = ['claude-code', 'codex', 'traex', 'grok', 'pi', 'atomcode', 'qodercli'].includes(effectiveCliId ?? '')
+  const strictEffort = ['claude-code', 'codex', 'traex', 'grok', 'pi', 'atomcode', 'qodercli', 'onlyloops'].includes(effectiveCliId ?? '')
     || (effectiveCliId === 'antigravity' && candidate?.cliId === 'antigravity');
   // CLI-local settings can change independently of the frozen launch preference.
   // Suppress the saved default where it doesn't represent the live effort.

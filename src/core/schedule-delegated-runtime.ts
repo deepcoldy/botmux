@@ -7,6 +7,7 @@ import { isAutoCompletedSchedule } from '../services/schedule-until-done.js';
 import { delegatedCliExecutionAllowed, configuredCliExecutionMode, type CliExecutionConfig } from './cli-execution-mode.js';
 import { isSchedulePrivateDelivery } from './schedule-result-targets.js';
 import { scheduledTaskExecutionChatMatches, type ScheduleExecutionSession } from './schedule-execution-target.js';
+import { isScheduleBotTurnFollowUpRecord } from './schedule-bot-turn-follow-up.js';
 
 export interface DelegatedScheduleRuntimeDependencies {
   manualRunId?: string;
@@ -95,7 +96,9 @@ function assertBotGrantStillActive(
   authority: ScheduleAuthorityRecord,
   validateBotGrant: ((record: ScheduleAuthorityRecord) => void) | undefined,
 ): void {
-  if (!authority.grantId?.startsWith('bot-policy:')) return;
+  // A bot-turn follow-up exists only by a host grant too; without a validator
+  // it must not run on the strength of its stored controller alone.
+  if (!authority.grantId?.startsWith('bot-policy:') && !isScheduleBotTurnFollowUpRecord(authority)) return;
   if (!validateBotGrant) throw new Error('schedule bot grant validator unavailable');
   validateBotGrant(authority);
 }

@@ -27,6 +27,26 @@ export const RUN_AS_PATTERN = /^(ou_[A-Za-z0-9_-]{1,160}|[^\s@]{1,128}@[^\s@]{1,
 /** A tenant-stable Lark `union_id`: `actorUnionId` and the bot's `ownerUnionId`. */
 export const LARK_UNION_ID_PATTERN = /^on_[A-Za-z0-9_-]{1,128}$/;
 
+/** Dashboard→daemon header marking `options.workingDir` as a directory the
+ *  webhook route resolved inside its connector's `target.workingDirRoot`. The
+ *  daemon honours it only on a trusted-host request: the directory is then
+ *  admitted on every webhook route, and a request for an existing session that
+ *  runs in another directory is refused. */
+export const WEBHOOK_WORKING_DIR_HEADER = 'x-botmux-daemon-webhook-working-dir';
+
+export interface DeferredWebhookWorkingDir {
+  deferred: true;
+  /** Current connector root; absent preserves the no-root/event-data behavior on a lease miss. */
+  root?: string;
+  /** Out-of-band raw value for a pre-root lease whose options must stay legacy-shaped. */
+  candidate?: unknown;
+}
+
+/** Trusted Dashboard→daemon directory authority. `true` means the edge already
+ * resolved the directory; the object form asks the daemon to validate the raw
+ * absolute candidate only after its durable idempotency lookup. */
+export type WebhookWorkingDirAuthority = boolean | DeferredWebhookWorkingDir;
+
 export interface TriggerRequest {
   actor?: 'owner';
   /** With `actor: "owner"` only: the caller's tenant-stable `union_id`. The
@@ -169,7 +189,8 @@ export interface TriggerRequest {
      *  fresh-spawn-only semantics as `model`: a request that lands in an
      *  existing session keeps that session's directory. The daemon accepts it
      *  only from trusted-host callers, never on the unauthenticated core-only
-     *  loopback route. */
+     *  loopback route. A webhook directory (WEBHOOK_WORKING_DIR_HEADER) is
+     *  refused for an existing session that runs in another directory. */
     workingDir?: string;
     /** Environment overrides for a local harness launch submitted by a trusted host. */
     env?: Record<string, string>;
@@ -348,8 +369,7 @@ export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false
   }
   if (verifiedUserWebhook && (source.type !== 'webhook' || typeof source.connectorId !== 'string' || !source.connectorId ||
     typeof raw.runAs !== 'string' || hasTriggerActor(raw) || target.kind !== 'turn' || !(target.chatId || target.sessionId) ||
-    envelope.format !== 'botmux.webhook.v1' || envelope.trusted !== false || raw.payloadTrusted !== undefined ||
-    (isRecord(raw.options) && raw.options.workingDir !== undefined))) {
+    envelope.format !== 'botmux.webhook.v1' || envelope.trusted !== false || raw.payloadTrusted !== undefined)) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'expected a user-bound webhook event for an existing chat or session' } };
   }
   if (hasTriggerActor(raw)) {

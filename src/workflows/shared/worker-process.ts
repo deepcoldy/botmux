@@ -10,7 +10,10 @@ import type { WorkerToDaemon } from '../../types.js';
 type WindowsForkOptions = ForkOptions & { windowsHide?: boolean };
 
 export interface WorkerHandle {
-  send(msg: unknown): void;
+  /** The optional callback receives IPC write failures (e.g. EPIPE /
+   * ERR_IPC_CHANNEL_CLOSED) instead of letting them escape as an uncaught
+   * error or unhandled rejection. */
+  send(msg: unknown, callback?: (error?: Error | null) => void): void;
   on(event: 'message', cb: (msg: WorkerToDaemon) => void): void;
   on(event: 'exit', cb: (code: number | null) => void): void;
   /** ChildProcess `close` is the outer-process resource fence. Unlike `exit`,
@@ -21,6 +24,26 @@ export interface WorkerHandle {
   readonly pid?: number;
   readonly stdout?: NodeJS.ReadableStream | null;
   readonly stderr?: NodeJS.ReadableStream | null;
+  /** Whether the IPC channel is still open. Best effort: the child can exit
+   * between this read and `send`, so callers still need try/catch + callback. */
+  readonly connected?: boolean;
+}
+
+/**
+ * Best-effort IPC send for teardown/race control messages (`close`, contract
+ * replies). A worker can exit while an abort or a binding reply is in flight;
+ * the write then fails synchronously, via the send callback, or as an internal
+ * rejected promise when no callback is supplied. The outer worker `close` event
+ * remains the settlement fence, so a broken-channel failure here is benign and
+ * must never throw into an abort/message listener or crash the process.
+ */
+export function sendWorkerControlMessage(worker: WorkerHandle, message: unknown): void {
+  if (worker.connected === false) return;
+  try {
+    worker.send(message, () => { /* worker exited before the message flushed; close settles the attempt */ });
+  } catch {
+    /* channel closed between the connected check and the write */
+  }
 }
 
 export interface WorkerProcessFactory {
@@ -43,7 +66,7 @@ export const forkWorkerJsFactory: WorkerProcessFactory = {
       env: opts.env,
     } as WindowsForkOptions);
     return {
-      send: (message) => child.send(message as never),
+      send: (message, callback) => child.send(message as never, callback as never),
       on: (event: string, cb: (...args: unknown[]) => void) => {
         child.on(event as never, cb);
       },
@@ -61,6 +84,9 @@ export const forkWorkerJsFactory: WorkerProcessFactory = {
       },
       get stderr() {
         return child.stderr;
+      },
+      get connected() {
+        return child.connected;
       },
     } as WorkerHandle;
   },

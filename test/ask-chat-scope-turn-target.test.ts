@@ -48,7 +48,7 @@ import { codexAsyncAnswerNeedsRawInput, codexAsyncAskOriginEligible } from '../s
 import * as sessionControllers from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import type { DaemonSession } from '../src/core/types.js';
-import { NATIVE_STANDALONE_ASK_ORIGIN } from '../src/core/ask-types.js';
+import { NATIVE_STANDALONE_ASK_ORIGIN, pickAskCardShell } from '../src/core/ask-types.js';
 import { isHookPermissionAsk } from '../src/core/ask-hook/types.js';
 import { getHookAdapter } from '../src/core/ask-hook/registry.js';
 
@@ -117,6 +117,7 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
       jsonRes: (_res: unknown, status: number, payload: unknown) => { responses.push({ status, payload }); },
       parseAskBody,
       NATIVE_STANDALONE_ASK_ORIGIN,
+      pickAskCardShell,
       isHookPermissionAsk, getHookAdapter,
       findActiveBySessionId: (id: string) => id === ds.session.sessionId ? ds : undefined,
       shouldReturnAskStartupNotReady: () => false,

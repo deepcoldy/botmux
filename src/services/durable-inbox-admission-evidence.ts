@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type {
+  DurableAuxiliaryStateRecord,
   DurableAuxiliaryStateStore,
   DurableJson,
   DurableSessionLeaseStore,
@@ -8,11 +9,59 @@ import type {
 export type DurableInboxAdmissionEvidenceStore = DurableSessionLeaseStore & DurableAuxiliaryStateStore;
 export type DurableInboxAdmissionEvidence = 'present' | 'absent' | 'unknown';
 
+export const DURABLE_INBOX_ADMISSION_EVIDENCE_PREFIX = 'auxiliary::inbox-worker-accepted::' as const;
+export const DURABLE_INBOX_ADMISSION_EVIDENCE_TTL_MS = 7 * 24 * 60 * 60_000;
+
 const DISPATCH_STARTED = 'botmux.inbox.dispatch-started';
 const WORKER_ACCEPTED = 'botmux.inbox.worker-accepted';
 
+export interface ParsedDurableInboxAdmissionEvidence {
+  type: typeof DISPATCH_STARTED | typeof WORKER_ACCEPTED;
+  eventId: string;
+  /** `acceptedAt` for `worker-accepted`, `startedAt` for `dispatch-started`. */
+  timestamp: number;
+}
+
+export function durableInboxAdmissionEvidenceStateKey(eventId: string): string {
+  return `${DURABLE_INBOX_ADMISSION_EVIDENCE_PREFIX}${createHash('sha256').update(eventId).digest('hex')}`;
+}
+
 function stateKey(eventId: string): string {
-  return `auxiliary::inbox-worker-accepted::${createHash('sha256').update(eventId).digest('hex')}`;
+  return durableInboxAdmissionEvidenceStateKey(eventId);
+}
+
+/**
+ * Strictly validates both the canonical payload envelope and the SHA-256 key
+ * identity of a persisted admission-evidence auxiliary record. Returns
+ * `undefined` for any malformed, mismatched, or unknown record so GC fails
+ * closed and never turns an `'unknown'` evidence state into `'absent'`.
+ */
+export function parseDurableInboxAdmissionEvidence(
+  record: DurableAuxiliaryStateRecord,
+): ParsedDurableInboxAdmissionEvidence | undefined {
+  if (!record.stateKey.startsWith(DURABLE_INBOX_ADMISSION_EVIDENCE_PREFIX)) return undefined;
+  if (typeof record.updatedAt !== 'number' || !Number.isSafeInteger(record.updatedAt) || record.updatedAt < 0) {
+    return undefined;
+  }
+  const raw = record.value;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  if (value.version !== 1) return undefined;
+  if (typeof value.eventId !== 'string' || !value.eventId.trim()) return undefined;
+  if (record.stateKey !== durableInboxAdmissionEvidenceStateKey(value.eventId)) return undefined;
+  if (value.type === WORKER_ACCEPTED) {
+    if (typeof value.acceptedAt !== 'number' || !Number.isSafeInteger(value.acceptedAt) || value.acceptedAt < 0) {
+      return undefined;
+    }
+    return { type: WORKER_ACCEPTED, eventId: value.eventId, timestamp: value.acceptedAt };
+  }
+  if (value.type === DISPATCH_STARTED) {
+    if (typeof value.startedAt !== 'number' || !Number.isSafeInteger(value.startedAt) || value.startedAt < 0) {
+      return undefined;
+    }
+    return { type: DISPATCH_STARTED, eventId: value.eventId, timestamp: value.startedAt };
+  }
+  return undefined;
 }
 
 export async function readDurableInboxWorkerAccepted(

@@ -156,6 +156,10 @@ botmux auth wait --request-id <返回的请求ID> --json
 
 授权链接（设备码、OAuth 授权页）只发给发起人本人：谁打开谁确认，身份就授给谁。所以在群聊（含话题群）里，`/login` 的授权链接、`botmux auth request` 生成的链接都由 botmux 私聊发给本轮发起人，群里只回一句「已私聊你授权链接」，`auth request` 的结果里也不含 `authUrl`（返回 `delivery: "dm"`）；私聊发不出去时提示对方先私聊机器人发 `/login`，链接不会出现在群里。群聊里命令被拒时，拒绝文案也不再附设备码链接，而是提示发 `/login`。只有和发起人的单聊会直接回复链接。
 
+如果 `/login` 授权卡里有「粘贴回调链接」输入框，且浏览器授权后停在打不开的 `127.0.0.1` 页面，请复制地址栏里的完整链接，粘贴到原授权卡并点击「提交回调链接」。输入框最多接受 1000 个字符。请勿截断链接或将它发到群里。
+
+<img src="assets/oauth-loopback-card.png" width="420" alt="本机回调模式下的飞书授权卡示意图，底部为回调链接输入框和提交按钮">
+
 显式申请的用户态权限名也会与当前机器人配置的 `extraScopesFile` 用户权限清单核对。清单只用于校验名称，实际授权取决于所选应用已发布的权限和用户的应用可用范围。
 
 bot 读取失败后，agent 可根据任务与错误尝试 user。包装器不会自动重放业务命令；写入超时或部分成功时，应先确认结果，避免重复创建或发送。
@@ -165,16 +169,20 @@ bot 读取失败后，agent 可根据任务与错误尝试 user。包装器不�
 - 默认开启（未配置或显式开启）。已接入的会话恢复或重启时重新评估配置。
 - 当关闭该配置并重启（`/restart`）或恢复时，自动清理会话目录下的 `lark-tool-binding.json`、`lark-config/` 及托管包装脚本 `binDir/lark-cli`，且不会误伤 `triggerUserAuth` 包装脚本（如 `bytedcli` 或 trigger-user `lark-cli`）或其它文件。
 - 绑定入口与 `triggerUserAuth` 包装脚本共用同一个 `binDir`，绑定会话不论是否开启按触发人鉴权都会把它放到 PATH 最前面。因此 `triggerUserAuth` 关闭（或不再覆盖某个工具）时，该工具的 trigger-user 包装脚本必须移除，否则它会继续拦截调用，而 daemon 已不再发布身份，每次调用都被拒绝：worker 每次 spawn 时按当时的配置移除，只移除带 trigger-user 包装脚本标记的文件。与 `triggerUserAuth` 的「下个会话生效」一致，关闭或重新开启都只对之后 spawn 的 worker 生效（新会话、`/restart`、daemon 重启）；运行中的 worker 保持它启动时的包装，不在运行中删除，避免运行中再打开时包装已经不在、工具静默以本机登录态执行。
-- 远端后端、adopt、外部 app-server、workflow 和无飞书通道的会话不使用应用绑定。
-- Linux 本机受管会话的 user 调用须通过当前执行的进程证明，覆盖标准 PTY/Tmux 与托管 RPC（如 Codex）。macOS 保留应用绑定和当前用户解析，不提供旧后台进程跨轮隔离保证。
+- 远端后端、adopt、外部 app-server、普通 workflow 和无飞书通道的会话不使用应用绑定。daemon 启动的 v3 ephemeral 节点是下述唯一例外。
+- daemon 启动的 v3 ephemeral attempt 在 Bot 未显式关闭 `larkToolBinding` 且非 `apiOnly` 时安装同一受管入口。它的合成 sessionId 只进入 daemon 内存中的 attempt 专用身份注册表，不进入聊天 sessionStore；结束、取消或 worker 退出时注销并清理会话身份目录。`--as user` 只认 run 创建时认证冻结的 `chatBinding.ownerOpenId`，工作流来源不明或没有合法发起人时 fail-closed，不因 `larkUserOwnerFallback` 借用主人或宿主机身份；未授权或缺 scope 时，由原飞书会话中的发起人 `/login` 后重试该节点。
+- Linux 本机受管会话的 user 调用须通过当前执行的进程证明，覆盖标准 PTY/Tmux、daemon 注册的 v3 ephemeral attempt 与托管 RPC（如 Codex）。macOS 保留应用绑定和当前用户解析，不提供旧后台进程跨轮隔离保证。
+- Bot 开启 `sessionKeyProof`（默认关闭，`/config set sessionKeyProof on`，即时生效）后，内核追溯不到会话进程的调用（nohup/setsid 后台任务、被改挂父进程的 Codex 子线程、进程扫描超时）凭本会话绑定文件里的访问密钥，按会话主体取 `lark-cli --as user`、`bytedcli`/codebase/git 凭据和 git 提交作者。同一 UID 的进程都能读取或替换任一会话的绑定文件，所以开启后同 UID 即同一信任域：任一会话里的进程都能以另一会话的当前主体取凭据。密钥随会话存活，跨 worker 代次和主体更换沿用，取到的始终是请求当时的会话主体；只有在途请求遇到代次变化时会被拒绝。`BOTMUX_AS` 指定他人仍须通过当前回合的进程证明，精确定时回合的 actor 查询也不接受密钥。
 
 ## 实现
 
-新会话启动时生成自己的工具入口和配置，记录当前 App ID、品牌与真实 lark-cli 路径。botmux 用已有执行权威确定当前请求者，并查询该用户在同一应用下的授权。会话入口的访问密钥绑定应用；Linux user 调用同时复用 `execution current` 的 socket 进程血缘检查，并在异步取得 token 后复核 turn、attempt 和 worker generation 等执行状态。旧轮后台进程及其新建子进程无法取得新轮用户凭证。机器触发的执行可在没有真人 actor 时使用该轮明确许可的工具委托身份。
+新会话启动时生成自己的工具入口和配置，记录当前 App ID、品牌与真实 lark-cli 路径。botmux 用已有执行权威确定当前请求者，并查询该用户在同一应用下的授权。会话入口的访问密钥绑定应用；Linux user 调用同时复用 `execution current` 的 socket 进程血缘检查，并在异步取得 token 后复核 turn、attempt 和 worker generation 等执行状态。旧轮后台进程及其新建子进程无法取得新轮用户凭证；开启 `sessionKeyProof` 的 bot 例外，持有会话密钥的进程按上文以会话主体取凭据。机器触发的执行可在没有真人 actor 时使用该轮明确许可的工具委托身份。
 
 工具启动前清除继承的旧应用/用户凭证变量，再注入本次 App ID、品牌及 bot 或 user 凭证。用户 token 不得跨应用使用；有发起人但无法核验的回合不会借用 owner 或机器默认账户，只有确认没有发起人的回合才按 `larkUserOwnerFallback` 使用 owner 自己的授权（见上文）。CLI 原有 stdout、stderr、退出码和工作目录保持。
 
 bot 调用从当前应用的 SDK 获取 tenant access token，复用其缓存和到期刷新，再通过 `LARKSUITE_CLI_TENANT_ACCESS_TOKEN` 交给工具；不向工具传递 App Secret，也不在会话启动时固定 token。凭证获取失败时拒绝执行。
+
+平台托管的机器人执行 bot 调用时，包装器在本次调用内起两个只监听 `127.0.0.1` 的本机端口（一个给 lark-cli 的 CONNECT 代理，一个内部 TLS 端点），请求经 daemon 转给托管通道，调用结束即关闭。默认用随机端口；会话外层套了按端口放行本机连接的沙箱（如自定义 macOS `sandbox-exec` 配置）时，可在 bot 的 `env` 配置或会话启动环境里设 `BOTMUX_LARK_TOOL_PROXY_PORTS=30000-30019` 这样的端口段（避开系统自动分配的临时端口区间，也不要分给别的服务：macOS 上别的服务监听 `0.0.0.0` 的同号端口时不会被识别为占用），两个端口都从段内按顺序取第一个空闲的，再在沙箱里只放行这一段。每次调用占两个端口，段的大小按「同时跑的 lark-cli 调用数 × 2」留；段内没有空闲端口时报 `lark_tool_hosted_proxy_ports_exhausted`，格式不对时调用前直接报错，不会退回随机端口。bot `env`、全局 `sessionEnv` 与 Dashboard 会话环境变量走同一条 per-pane 传递链，默认 tmux 后端也会送达；写入 `~/.botmux/.env` 的机器级值在会话内触发的 restart 中也会重新读取。`envPolicy.mode=strict` 时 bot/global 配置层照常生效，只放在 daemon 进程环境里的值则须把这一精确键名加入该 bot 的 `envPolicy.inherit`。
 
 工具路径按合并后的 bot `env.PATH` 解析。参数取值类型和 `--as` 支持情况取自该 lark-cli 二进制的本地 `--help`，包括快捷命令和原生 API 命令；无法识别的参数在执行前报错，不能靠猜测删除业务参数。若显式指定 `--profile <profile>` 且 profile 不等于当前 Bot 的 App ID，则直接透传宿主原生环境和对应 profile 执行（使用宿主环境，不受当前 bot 凭证及按触发人鉴权约束）；若等于当前 Bot 的 App ID，则归一化为托管 Bot 身份。`event list/schema`、`doctor --offline` 等本地命令不取凭证，也不追加 `--as`。
 

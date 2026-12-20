@@ -2,6 +2,10 @@
  * team-bot-directory：平台团队名册 + 联邦（本地托管 + spoke→hub HTTP）三源合并目录。
  * Run: pnpm vitest run test/team-bot-directory.test.ts
  */
+// The beforeEach below removes the process-global platform binding leaves, so
+// fail fast unless the bun/vitest home+data-dir fence is active (same guard as
+// the other platform-binding suites) — never delete a real ~/.botmux state.
+import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,9 +16,35 @@ import {
 } from '../src/services/team-bot-directory.js';
 import { buildFederatedRoster } from '../src/services/federation-roster.js';
 import { applyPlatformTeamSync } from '../src/services/platform-team-store.js';
+import {
+  PLATFORM_BINDING_PATH,
+  PLATFORM_BINDING_REVISION_PATH,
+} from '../src/platform/binding.js';
 
 let dir: string;
-beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'team-bot-dir-')); });
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'team-bot-dir-'));
+  // These fixtures write OWNERLESS legacy snapshots via applyPlatformTeamSync
+  // (no owner argument). platform-team-store gates such snapshots on the
+  // process-global primary-binding generation: a machine that has never bound
+  // (revision 0) accepts them, while any bind/unbind tombstone makes
+  // currentPrimaryOwner() resolve to null and the snapshot is revoked.
+  //
+  // Under the Bun batch runner every co-batched file shares ONE fenced HOME,
+  // and binding-store siblings (platform-multi-binding /
+  // hosted-credential-platform-binding / …) persist that monotonic revision
+  // tombstone even after their own afterEach cleanup. When such a writer runs
+  // before this file in the shared process the tombstone is already present,
+  // so all three platform-source assertions fail only in a shared batch
+  // (issue #5471; each file passes alone). Reset the generation leaves to the
+  // never-bound precondition this file assumes; doing it per test makes the
+  // result independent of sibling ordering. This stays inside the disposable
+  // test fence HOME and keeps exercising the real gate; the owner-matching
+  // security semantics are covered by platform-team-store /
+  // platform-team-owner suites.
+  rmSync(PLATFORM_BINDING_PATH, { force: true });
+  rmSync(PLATFORM_BINDING_REVISION_PATH, { force: true });
+});
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
 function writePlatformSync(teams: any[]) {

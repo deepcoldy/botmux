@@ -35,6 +35,7 @@ async function waitUntil(check: () => boolean, logs: string[], timeoutMs = 20_00
 
 function bootWorker(fastTimeout = false) {
   root = mkdtempSync(join(tmpdir(), 'botmux-pi-submit-ready-'));
+  mkdirSync(join(root, '.botmux'), { mode: 0o700 });
   const dataDir = join(root, 'data');
   mkdirSync(dataDir, { recursive: true });
   const cliSessionId = 'feedbeef-1234-4678-9abc-def01234567b';
@@ -138,6 +139,9 @@ describe('Pi cold startup: real worker input delivery', () => {
   it('notifies once at the hard cap without submitting, and preserves the queue for a late native proof', async () => {
     const h = bootWorker(true);
     const notices = () => h.messages.filter(msg => msg.type === 'user_notify');
+    // Worker ready follows CLI spawn and initial enqueue. It does not imply
+    // Pi session_start, which the fixture still withholds until release.
+    await waitUntil(() => h.messages.some(msg => msg.type === 'ready'), h.logs);
     await waitUntil(() => notices().length > 0, h.logs, 4_000);
     expect(notices()).toHaveLength(1);
     expect(notices()[0]).toMatchObject({ turnId: 'om_first', dispatchAttempt: 1 });

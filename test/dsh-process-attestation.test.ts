@@ -6,8 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { captureDshProcessIdentity } from '../src/services/dsh-process-attestation.js';
 import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
 
-vi.mock('node:fs', async original => {
-  const actual = await original<typeof import('node:fs')>();
+vi.mock('node:fs', () => {
+  const actual = require('node:fs') as typeof import('node:fs');
   return { ...actual, readFileSync: vi.fn(actual.readFileSync), statSync: vi.fn(actual.statSync) };
 });
 const roots: string[] = [];

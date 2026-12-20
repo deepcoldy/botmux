@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { SessionContractStore, SessionContractConflict, sessionContractStore } from '../src/services/session-contract-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
-import { contractReadiness, reduceSessionContract, type ContractTransitionInput, type RuntimeIdentity } from '../src/services/session-contract.js';
+import { canSupersedeControlOperation, contractReadiness, reduceSessionContract, type ContractTransitionInput, type RuntimeIdentity } from '../src/services/session-contract.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 const ref = { appId: 'cli_contract_test', sessionId: 'session_test' };
 const worker = { workerId: 'worker_one', generation: 1 };
@@ -251,6 +251,17 @@ describe('session identity and state contract', () => {
     store.apply(ref, { type: 'execution_output', execution: execution.ref, output: { availability: 'available', content: 'partial answer', completeness: 'partial' } });
     store.apply(ref, { type: 'execution_terminal', runtime: runtime.ref, execution: execution.ref, status: 'failed', evidence: 'native_terminal', errorCode: 'provider_failed' });
     expect(store.execution(ref, execution.ref.executionId)).toMatchObject({ phase: 'failed', output: { content: 'partial answer' } });
+  });
+  it('lets only a resume or close replace an uncertain restart; a restart still joins it', () => {
+    const op = (kind: 'restart' | 'suspend' | 'cancel', phase: 'applying' | 'uncertain') => ({ operationId: `${kind}-${phase}`, kind, phase, expectedRevision: 0 });
+    expect(canSupersedeControlOperation(op('restart', 'uncertain'), 'resume')).toBe(true);
+    expect(canSupersedeControlOperation(op('restart', 'uncertain'), 'close')).toBe(true);
+    expect(canSupersedeControlOperation(op('restart', 'uncertain'), 'restart')).toBe(false);
+    expect(canSupersedeControlOperation(op('restart', 'uncertain'), 'suspend')).toBe(false);
+    expect(canSupersedeControlOperation(op('restart', 'uncertain'), 'cancel')).toBe(false);
+    expect(canSupersedeControlOperation(op('restart', 'applying'), 'resume')).toBe(false);
+    expect(canSupersedeControlOperation(op('suspend', 'uncertain'), 'resume')).toBe(false);
+    expect(canSupersedeControlOperation(op('cancel', 'uncertain'), 'resume')).toBe(false);
   });
   it('keeps uncertain restart and permits close to supersede without late revival', () => {
     const store = open(); const runtime = bind(store); const first = store.beginOperation(ref, 'restart'); store.apply(ref, { type: 'control_started', operationId: first.operation.operationId });

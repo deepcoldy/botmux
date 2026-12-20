@@ -1,3 +1,4 @@
+import { isCodexReasoningEffort } from '../src/services/codex-reasoning-effort.js';
 import { describe, expect, it, vi } from 'vitest';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import { resolvePtyInputPolicy } from '../src/utils/pty-input-policy.js';
@@ -138,4 +139,17 @@ describe('Codex App input waits for signed connection readiness', () => {
     expect(flushPending).toHaveBeenCalled();
     expect(h.takeNormal).toHaveBeenCalledOnce();
   });
+});
+
+it('only publishes Codex App runtime identity from the bound thread', async () => {
+  const publishActiveRuntime = vi.fn();
+  const handle = loadWorkerFunction('handleTrustedCodexAppMarker', {
+    lastInitConfig: { cliId: 'codex-app' }, inputDeliveryObservedCliSessionId: 'current',
+    isCodexReasoningEffort, publishActiveRuntime,
+  });
+  const runtime = { model: 'gpt-6.2-sol', reasoningEffort: 'high' };
+  expect(await handle('runtime', { threadId: 'other', ...runtime })).toBe(false);
+  expect(publishActiveRuntime).not.toHaveBeenCalled();
+  expect(await handle('runtime', { threadId: 'current', ...runtime })).toBe(true);
+  expect(publishActiveRuntime).toHaveBeenCalledWith(runtime);
 });

@@ -4,14 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 
-const mocks = vi.hoisted(() => ({
+const mocks = {
   request: vi.fn(),
   create: vi.fn(),
   reply: vi.fn(),
   patch: vi.fn(),
   delete: vi.fn(),
   upload: vi.fn(),
-}));
+};
 vi.mock('@larksuiteoapi/node-sdk', () => ({
   Client: class {
     request = mocks.request;

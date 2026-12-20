@@ -9,6 +9,8 @@ let userMemberCalls = 0;
   let data;
   if (url.includes('/auth/')) {
     data = { code: 0, tenant_access_token: 'test-token', expire: 7200 };
+  } else if (url.includes('/contact/v3/users/batch_get_id')) {
+    data = { code: 0, data: { user_list: [{ email: 'owner@example.test', user_id: 'ou_323704099e07e1f3291c92166ee5a9a8' }] } };
   } else if (url.endsWith('/im/v1/messages') || /\/im\/v1\/messages\/[^/]+\/reply$/.test(url)) {
     console.log('CAPTURE_MESSAGE=' + config.data);
     data = { code: 0, data: { message_id: 'om_handoff_sent' } };

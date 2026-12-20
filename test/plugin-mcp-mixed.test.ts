@@ -17,6 +17,8 @@ import { loadBotConfigs } from '../src/bot-registry.js';
 import { globalConfigPath, readGlobalConfig } from '../src/global-config.js';
 import { resolveEffectivePluginIds } from '../src/core/plugins/effective.js';
 import { readSessionMcpRuntimeManifest } from '../src/core/plugins/mcp/session-runtime.js';
+import { startSessionProtectedHttpEgressHost } from '../src/core/protected-http-egress-host.js';
+import { normalizeProtectedHttpEgressPolicy, protectedHttpEgressPolicyDigest } from '../src/core/protected-http-egress.js';
 
 describe('restricted mixed MCP connections', () => {
   let home: string, dataDir: string, identity: GatewayTrustedTurnIdentity;
@@ -81,6 +83,47 @@ describe('restricted mixed MCP connections', () => {
     await expect(c.callTool({ name: 'sibling' })).rejects.toThrow();
     authorized = false; await expect(c.callTool({ name: 'echo' })).rejects.toThrow();
     await expect(c.callTool({ name: 'actor_update' })).resolves.toHaveProperty('content');
+  });
+
+  it('admits a fixed host task alongside guarded tools with its own current-turn capability', async () => {
+    const source=join(home,'daily');mkdirSync(join(source,'dist/mcp'),{recursive:true});
+    writeFileSync(join(source,'package.json'),JSON.stringify({name:'@botmux-ai/plugin-daily',version:'0.1.0',keywords:['botmux-plugin'],botmux:{schemaVersion:1,id:'daily'}}));
+    writeFileSync(join(source,'dist/mcp/index.json'),JSON.stringify({transport:'stdio',
+      command:[process.execPath,resolve('test/fixtures/plugin-mcp-read-only-server.mjs'),home],protectedCapability:'fixture.daily.v1'}));
+    installLocalPlugin(source);
+    const policy:ProtectedMcpWorkerPolicy={...protectedMcpPolicy,capabilities:[...protectedMcpPolicy.capabilities,
+      {id:'fixture.daily.v1',allowedPluginIds:['daily'],containmentProfile:'local-stdio-host-task-v1'}]};
+    refreshSessionMcpRuntimeManifest({sessionId:'mixed',pluginIds:['reader','actor','daily'],hostMcpEnabled:false,
+      hostReadOnlyMcpTools:tools,protectedMcpPolicy:policy,dataDir});
+    identity.protectedMcpContainmentActiveCapabilityIds!.push('fixture.daily.v1');
+    const c=await connect({protectedMcpPolicy:policy});
+    const listed=(await c.listTools()).tools.map(tool=>tool.name);
+    expect(listed).toContain('daily__echo');expect(listed).toContain('actor_update');
+    const result=await c.callTool({name:'daily__echo',_meta:{botmuxGrantedCapabilities:['forged']}});
+    const observed=JSON.parse((result.content as any)[0].text);
+    expect(observed.meta.botmuxGrantedCapabilities).toEqual(['fixture.daily.v1']);
+    identity.protectedMcpContainmentActiveCapabilityIds=['fixture.actor-write.v1'];
+    await expect(c.callTool({name:'daily__echo'})).rejects.toThrow(/protected_current_turn_required/);
+  });
+
+  it('the worker revokes cached host-task authority when its real guard closes or changes digest', async () => {
+    const policy=normalizeProtectedHttpEgressPolicy(egress)!;
+    const guard=await startSessionProtectedHttpEgressHost({policy,policyDigest:protectedHttpEgressPolicyDigest(policy),
+      socketDir:join(home,'live-guard'),forward:async()=>({status:200,headers:{},body:Buffer.alloc(0)})});
+    const expected=guard.policyDigest;
+    const current=loadWorkerFunction('currentGatewayTrustedTurnIdentity',{
+      activeTurnAuthority:{identity:()=>identity},workerSessionEventScope:undefined,currentBotmuxTurnId:identity.turnId,
+      currentBotmuxLinkRefMode:undefined,localProtectedMcpContainmentActiveCapabilityIds:['fixture.daily.v1'],
+      lastInitConfig:{protectedHttpEgressPolicy:{policyDigest:expected}},sessionProtectedHttpEgressHost:guard,
+      workerHasInternalTaskExecution:()=>false,currentInternalTaskAuthority:undefined,
+    });
+    try{
+      expect(current().protectedMcpContainmentActiveCapabilityIds).toEqual(['fixture.daily.v1']);
+      guard.policyDigest='changed';expect(current().protectedMcpContainmentActiveCapabilityIds).toEqual([]);
+      guard.policyDigest=expected;expect(current().protectedMcpContainmentActiveCapabilityIds).toEqual(['fixture.daily.v1']);
+      const closing=guard.close();expect(current().protectedMcpContainmentActiveCapabilityIds).toEqual([]);await closing;
+      expect(current().protectedMcpContainmentActiveCapabilityIds).toEqual([]);
+    }finally{await guard.close();}
   });
   it('passes the configured protected policy through CLI generation', () => {
     prepareCliPluginGeneration({ sessionId: 'mixed', bot: { larkAppId: 'cli_fixture', plugins: ['reader', 'actor'] }, dataDir, cliId: 'codex', adapter: { id: 'codex' } as any,
@@ -161,7 +204,7 @@ describe('restricted mixed MCP connections', () => {
     await loadWorkerFunction<any>('startAndRecordSessionMcpGatewayHost', {
       lastInitConfig: { larkAppId: 'cli_fixture', bytedcliContainment: { hostReadOnlyMcpTools: tools }, protectedMcpPolicy }, config: { session: { dataDir } },
       workerSessionEventScope: scope, isCurrentReadOnlyMcpExecution, readSessionMcpRuntimeManifest, assertHostRestrictedMcpRuntime,
-      approvedReadOnlyTools, loadBotConfigs, resolveEffectivePluginIds, readGlobalConfig, currentGatewayTrustedTurnIdentity: () => identity, refreshGatewayInternalTaskIdentity: async () => identity,
+      approvedReadOnlyTools, readOnlyMcpToolsForInit: (cfg: any, global: any) => global.bytedcliBroker?.hostReadOnlyMcpTools ?? cfg.bytedcliContainment?.hostReadOnlyMcpTools, loadBotConfigs, resolveEffectivePluginIds, readGlobalConfig, currentGatewayTrustedTurnIdentity: () => identity, refreshGatewayInternalTaskIdentity: async () => identity,
       deliverPluginResultThroughHost: () => {}, log: () => {}, writeMcpGatewayLaunchRecord: () => {},
       startSessionMcpGatewayHost: async (opts: any) => { captured = opts; return { socketPath: 'fixture' }; },
     })('mixed');

@@ -21,6 +21,7 @@ import {
   workbenchListItemHeight,
   workbenchPreviewHref,
   workbenchSessionKind,
+  workbenchSessionTitle,
   workbenchTerminalHref,
   type WorkbenchGroupDimension,
   type WorkbenchListItem,
@@ -40,6 +41,59 @@ function session(index: number, patch: Partial<WorkbenchSessionRow> = {}): Workb
 }
 
 describe('Agent Workbench pure model', () => {
+  it('hides automatic oncall prompts in every mode, including fixed sessions and missing names', () => {
+    const prompt = '你是本群的 oncall 协同助手。\n入群后先阅读群内可见的最近消息、卡片和转发内容';
+    for (const titleMode of ['original', 'summary', 'task'] as const) {
+      const row = session(1, { titleMode, title: prompt, creationSource: 'other', chatDisplayName: '值班群' });
+      expect(workbenchSessionTitle(row)).toBe('值班群');
+      expect(workbenchSessionTitle({ ...row, creationSource: 'schedule' })).toBe('值班群');
+      expect(workbenchSessionTitle({ ...row, chatDisplayName: undefined })).toBe(row.sessionId);
+      expect(workbenchSessionTitle({ ...row, previewCliTitle: prompt })).toBe('值班群');
+      expect(workbenchSessionTitle({ ...row, titleSource: 'dashboard' })).toBe(prompt);
+    }
+  });
+
+  it('follows interactive joins, dashboard sessions and forks while preserving fixed titles', () => {
+    for (const creationSource of ['other', 'fork', 'ordinary-feishu']) {
+      const row = session(1, { creationSource, title: '@Reviewer 项目介绍', titleMode: 'summary' });
+      expect(workbenchSessionTitle(row)).toBe('项目介绍');
+      expect(workbenchSessionTitle({ ...row, titleMode: 'original' })).toBe(row.title);
+      expect(workbenchSessionTitle({ ...row, previewCliTitle: '架构概览' })).toBe('架构概览');
+      expect(workbenchSessionTitle({ ...row, titleMode: 'task', previewTaskTitle: '定位通知链接' })).toBe('定位通知链接');
+    }
+    for (const creationSource of ['schedule', 'workflow', 'external', 'http']) {
+      const row = session(2, { creationSource, previewCliTitle: '自动摘要', previewTaskTitle: '最近一轮内容' });
+      expect(workbenchSessionTitle(row)).toBe(row.title);
+    }
+  });
+
+  it('follows the task while keeping manual names, opening summaries and historical search intact', () => {
+    const row = session(1, {
+      title: '@Reviewer 项目介绍', previewCliTitle: '服务概览', previewTaskTitle: '排查重试超时',
+      chatDisplayName: '支付值班群', previewRuntime: { model: 'test-model', reasoningEffort: 'high', source: 'observed' },
+    });
+    expect(workbenchSessionTitle(row)).toBe('排查重试超时');
+    expect(workbenchSessionTitle({ ...row, titleMode: 'summary' })).toBe('服务概览');
+    expect(workbenchSessionTitle({ ...row, titleMode: 'original' })).toBe(row.title);
+    expect(workbenchSessionTitle({ ...row, previewTaskTitle: '项目介绍' })).toBe('服务概览');
+    expect(workbenchSessionTitle({ ...row, status: 'closed' })).toBe('服务概览');
+    for (const patch of [{ titleSource: 'dashboard' }, { nativeSessionTitleUserDefined: true }, { adopt: true }, { creationSource: 'schedule' }]) {
+      expect(workbenchSessionTitle({ ...row, ...patch })).toBe(row.title);
+    }
+    for (const query of ['项目介绍', '服务概览', '排查重试', '支付值班群', 'test-model', 'high']) {
+      expect(groupWorkbenchSessions([row], query).active).toEqual([row]);
+    }
+  });
+
+  it('uses only a current delivered result to fill a bare mention', () => {
+    const row = session(1, { title: '@Reviewer', chatDisplayName: '支付群', lastMessageAt: 100,
+      lastTurn: { outcome: 'delivered', summary: '已修复网关重试', at: 120 } });
+    expect(workbenchSessionTitle(row)).toBe('已修复网关重试');
+    expect(workbenchSessionTitle({ ...row, lastMessageAt: 125 })).toBe('支付群');
+    expect(workbenchSessionTitle({ ...row, previewTaskSince: 125 })).toBe('支付群');
+    expect(workbenchSessionTitle({ ...row, status: 'closed' })).toBe('支付群');
+  });
+
   it('builds and parses independent main/Dock routes without catching malformed ids', () => {
     expect(buildWorkbenchHash('main', 'a/b c')).toBe('#/agent-workbench/a%2Fb%20c');
     expect(buildWorkbenchHash('dock', 'a/b c')).toBe('#/agent-workbench-dock/a%2Fb%20c');

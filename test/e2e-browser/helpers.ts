@@ -287,8 +287,11 @@ export function createAgent(page: Page): PlaywrightAgent {
 
 // Concurrent lanes log in the same account. Keep cold Messenger boots serial,
 // but bound both the queue wait and each load so one stalled page cannot hold
-// every lane until its 30-minute case timeout.
-const messengerLoadQueue = new BoundedSerialQueue(100_000, 120_000);
+// every lane until its 30-minute case timeout. The execution bound must exceed
+// loadMessenger's own worst case (generous cold wait + in-context reload +
+// classification, ~110s) so a real classified result wins over the queue
+// backstop; the wait bound stays above one full execution.
+const messengerLoadQueue = new BoundedSerialQueue(200_000, 160_000);
 
 /**
  * A loaded shell has real, uncovered controls or feed rows — never a Bot name
@@ -349,61 +352,277 @@ export async function closePageContextBounded(page: Page, timeoutMs = 5_000): Pr
   }
 }
 
-/** Navigate to Messenger with bounded queueing and two short recovery attempts. */
+/**
+ * Thrown when Messenger cannot become ready within the bounded load budget.
+ * `contextDiscarded` says whether the shared lane context is poisoned and was
+ * closed (or must be retired). A slow-but-alive cold sync reports false so the
+ * warm context — cookies + IndexedDB — survives for the next case instead of
+ * forcing every following case into a full cold re-sync (the run 50034833484
+ * avalanche: one timeout destroyed the lane context and 7–11 later cases all
+ * timed out cold).
+ */
+export class MessengerNavigationError extends Error {
+  readonly contextDiscarded: boolean;
+  constructor(
+    message: string,
+    options: { cause?: unknown; contextDiscarded: boolean },
+  ) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'MessengerNavigationError';
+    this.contextDiscarded = options.contextDiscarded;
+  }
+}
+
+/**
+ * Login/passport redirects mean the saved storage state expired; reloading in
+ * place can never recover, and rebuilding the context from the same state
+ * still lands here, so the lane must be retired with a clear diagnosis.
+ */
+export function isFeishuLoginUrl(url: string | undefined | null): boolean {
+  if (!url) return false;
+  let host = '';
+  let pathname = '';
+  try {
+    const parsed = new URL(url);
+    host = parsed.hostname.toLowerCase();
+    pathname = parsed.pathname.toLowerCase();
+  } catch {
+    return /(accounts|passport|sso)[./]|\/login(\/|$)/i.test(url);
+  }
+  return /(^|\.)(accounts|passport)\./.test(host)
+    || /(^|\.)sso\./.test(host)
+    || /\/(accounts|passport|login|sso)(\/|$)/.test(pathname);
+}
+
+/**
+ * Whether `currentUrl` is already the same Messenger document as `targetUrl`
+ * (same origin + path). A failed first goto can leave the page on the previous
+ * chat URL, where reloading would reload the OLD chat instead of the target.
+ * Trailing-slash differences are ignored.
+ */
+export function isOnMessengerTarget(
+  currentUrl: string | undefined | null,
+  targetUrl: string,
+): boolean {
+  if (!currentUrl) return false;
+  try {
+    const current = new URL(currentUrl);
+    const target = new URL(targetUrl);
+    const normalize = (pathname: string) => pathname.replace(/\/+$/, '') || '/';
+    return current.origin === target.origin && normalize(current.pathname) === normalize(target.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Hard white/error screen: no visible controls, no text and no loading chrome.
+ * A skeleton/shimmer still counts as active loading and must NOT be treated as
+ * a dead context — that is the slow cold-sync case the unread cleanup targets.
+ * Serialized into the page, so keep it self-contained with inline arrows only.
+ */
+export function messengerWhiteScreen(): boolean {
+  const bodyText = (document.body?.innerText ?? '').replace(/\s+/g, '');
+  // Only VISIBLE loading chrome counts as "still syncing". A skeleton node left
+  // in the DOM but hidden (display:none / zero box / visibility:hidden) must
+  // not keep a genuinely blank page classified as alive. Inline arrows only:
+  // this function is serialized into the page and tsx keepNames would inject
+  // __name for named nested functions.
+  const hasLoadingChrome = [...document.querySelectorAll(
+    '[class*="skeleton" i],[class*="shimmer" i],[class*="loading" i],[data-loading="true"]',
+  )].some((el) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (typeof getComputedStyle === 'function') {
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+        return false;
+      }
+    }
+    return true;
+  });
+  const hasVisibleControl = [...document.querySelectorAll(
+    'input,textarea,button,a,[role="button"],[contenteditable="true"]',
+  )].some((el) => {
+    // Same visibility test as loading chrome: a visibility:hidden / opacity:0
+    // control with a non-zero box must not count as a rendered control.
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (typeof getComputedStyle === 'function') {
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+        return false;
+      }
+    }
+    return true;
+  });
+  return !hasLoadingChrome && !hasVisibleControl && bodyText.length < 8;
+}
+
+/** Navigate to Messenger with bounded queueing and context-preserving recovery. */
 export async function navigateToMessenger(page: Page, url = getMessengerUrl()): Promise<void> {
   const signal = scenarioSignal();
   signal?.throwIfAborted();
   try {
     await messengerLoadQueue.push(() => { signal?.throwIfAborted(); return loadMessenger(page, url, signal); });
   } catch (error) {
-    // Includes a browser-level hang that ignored Playwright's own timeouts.
-    // A fresh queue generation lets the next case proceed even if close hangs.
+    // A slow-but-alive cold load keeps the warm lane context. The lane layer
+    // also keys off MessengerNavigationError.contextDiscarded to retain the lane.
+    if (error instanceof MessengerNavigationError && !error.contextDiscarded) {
+      throw error;
+    }
+    // Includes a browser-level hang that ignored Playwright's own timeouts and
+    // confirmed-poisoned loads. A fresh queue generation lets the next case
+    // proceed even if close hangs.
     await closePageContextBounded(page);
     throw error;
   }
 }
 
-const MESSENGER_LOAD_ATTEMPTS = 2;
-const MESSENGER_LOAD_WAIT_MS = 30_000;
+// First cold boot gets a deliberately generous window: the tenant account
+// accumulates thousands of unread topics and the first sync is the expensive
+// one. The second attempt reloads inside the SAME context so its IndexedDB
+// cache is retained. Worst case (two bounded navigations + classification) is
+// ~110s, under the queue's 160s execution bound above.
+const MESSENGER_FIRST_LOAD_WAIT_MS = 45_000;
+const MESSENGER_RELOAD_WAIT_MS = 30_000;
 const MESSENGER_GOTO_TIMEOUT_MS = 15_000;
+const MESSENGER_RELOAD_TIMEOUT_MS = 15_000;
+const MESSENGER_CLASSIFY_TIMEOUT_MS = 5_000;
+
+function isPredicateEvaluationError(error: unknown): boolean {
+  // Playwright wraps page exceptions in Error, retaining their JS type in
+  // the message. A broken predicate must not masquerade as a loading timeout.
+  const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  return /\b(?:ReferenceError|TypeError|SyntaxError):/.test(message);
+}
+
+async function waitForMessengerShell(
+  page: Page,
+  url: string,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<'ready' | 'timeout'> {
+  signal?.throwIfAborted();
+  try {
+    await page.waitForFunction(
+      messengerShellReady,
+      { requireChatList: url === getMessengerUrl() },
+      { timeout: timeoutMs, polling: 1_000 },
+    );
+    return 'ready';
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (page.isClosed?.()) {
+      throw new MessengerNavigationError('Feishu page closed while loading Messenger', {
+        cause: error,
+        contextDiscarded: true,
+      });
+    }
+    if (isPredicateEvaluationError(error)) {
+      const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      throw new MessengerNavigationError(`Feishu Messenger readiness evaluation failed: ${message}`, {
+        cause: error,
+        contextDiscarded: true,
+      });
+    }
+    return 'timeout';
+  }
+}
+
+async function classifyStuckMessenger(page: Page): Promise<{ closed: boolean; whiteScreen: boolean }> {
+  if (page.isClosed?.()) return { closed: true, whiteScreen: false };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const whiteScreen = await Promise.race([
+      page.evaluate(messengerWhiteScreen),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), MESSENGER_CLASSIFY_TIMEOUT_MS);
+      }),
+    ]);
+    return { closed: false, whiteScreen: Boolean(whiteScreen) };
+  } catch {
+    // A classification failure is not proof the context is dead. Retain it and
+    // let the next attempt / the queue hang backstop escalate if needed.
+    return { closed: false, whiteScreen: false };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 async function loadMessenger(page: Page, url: string, signal?: AbortSignal): Promise<void> {
-  // The saved account can render either English or Chinese. A deep link may
-  // open a view without the chat list, so only Messenger home requires a feed.
-  for (let attempt = 1; attempt <= MESSENGER_LOAD_ATTEMPTS; attempt++) {
-    signal?.throwIfAborted();
-    if (page.isClosed?.()) throw new Error('Feishu page closed while loading Messenger');
+  signal?.throwIfAborted();
+  if (page.isClosed?.()) {
+    throw new MessengerNavigationError('Feishu page closed before loading Messenger', { contextDiscarded: true });
+  }
+
+  // Attempt 1: full navigation with the generous cold-start window.
+  await page.goto(url, {
+    waitUntil: 'domcontentloaded',
+    timeout: MESSENGER_GOTO_TIMEOUT_MS,
+  }).catch((error: Error) => {
+    console.warn(`[e2e] Opening Feishu Messenger failed: ${error.message.split('\n')[0]}`);
+  });
+  if ((await waitForMessengerShell(page, url, signal, MESSENGER_FIRST_LOAD_WAIT_MS)) === 'ready') return;
+  console.warn('[e2e] Feishu Messenger chat list not loaded on first cold wait; reloading inside the same context');
+
+  // Attempt 2: in-context reload. Never destroy the context here — that would
+  // discard IndexedDB and force every later lane case to cold-sync again.
+  signal?.throwIfAborted();
+  if (page.isClosed?.()) {
+    throw new MessengerNavigationError('Feishu page closed while reloading Messenger', { contextDiscarded: true });
+  }
+  const currentUrl = page.url?.() ?? '';
+  // Reload only when the first navigation actually committed the target
+  // Messenger document. If it failed before commit the page is still on the
+  // previous chat URL; reloading there would refresh the old chat, so navigate
+  // to the requested target instead.
+  if (isOnMessengerTarget(currentUrl, url) && !isFeishuLoginUrl(currentUrl)) {
+    await page.reload({
+      waitUntil: 'domcontentloaded',
+      timeout: MESSENGER_RELOAD_TIMEOUT_MS,
+    }).catch((error: Error) => {
+      console.warn(`[e2e] Reloading Feishu Messenger failed: ${error.message.split('\n')[0]}`);
+    });
+  } else {
     await page.goto(url, {
       waitUntil: 'domcontentloaded',
       timeout: MESSENGER_GOTO_TIMEOUT_MS,
     }).catch((error: Error) => {
-      console.warn(`[e2e] Opening Feishu Messenger failed: ${error.message.split('\n')[0]}`);
+      console.warn(`[e2e] Re-opening Feishu Messenger failed: ${error.message.split('\n')[0]}`);
     });
-    try {
-      await page.waitForFunction(
-        messengerShellReady,
-        { requireChatList: url === getMessengerUrl() },
-        { timeout: MESSENGER_LOAD_WAIT_MS, polling: 1_000 },
-      );
-      return;
-    } catch (error) {
-      signal?.throwIfAborted();
-      if (page.isClosed?.()) throw new Error('Feishu page closed while loading Messenger');
-      // Playwright wraps page exceptions in Error, retaining their JS type in
-      // the message. A broken predicate must not masquerade as a loading timeout.
-      const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-      if (/\b(?:ReferenceError|TypeError|SyntaxError):/.test(message)) {
-        throw new Error(`Feishu Messenger readiness evaluation failed: ${message}`, { cause: error });
-      }
-      console.warn(`[e2e] Feishu Messenger chat list not loaded (attempt ${attempt}/${MESSENGER_LOAD_ATTEMPTS}); reopening`);
-    }
   }
+  if ((await waitForMessengerShell(page, url, signal, MESSENGER_RELOAD_WAIT_MS)) === 'ready') return;
+
+  // Terminal classification: destroy/rebuild ONLY for a dead page, a login
+  // redirect, or a confirmed hard white screen. A skeleton/loading state means
+  // the account is still syncing — keep the warm context for the next case.
+  const classification = await classifyStuckMessenger(page);
   const title = await page.title().catch(() => '(page closed)');
-  // navigateToMessenger closes the poisoned context on every load failure. The
-  // case cannot swap its agent to another page; its retry/next case rebuilds.
-  throw new Error(
-    `Feishu Messenger chat list did not load after ${MESSENGER_LOAD_ATTEMPTS} attempts (URL: ${page.url()}, title: ${title}). ` +
-      'The lane context was closed so the next attempt rebuilds it; a login redirect means the saved storage state expired.',
+  const finalUrl = page.url?.() ?? '(unknown)';
+  const diagnosis = `URL: ${finalUrl}, title: ${title}`;
+  if (classification.closed || page.isClosed?.()) {
+    throw new MessengerNavigationError(
+      `Feishu Messenger page/context was closed after reload (${diagnosis}); the lane context was discarded`,
+      { contextDiscarded: true },
+    );
+  }
+  if (isFeishuLoginUrl(finalUrl)) {
+    throw new MessengerNavigationError(
+      `Feishu Messenger redirected to login after reload (${diagnosis}); the saved storage state likely expired and the lane context was discarded`,
+      { contextDiscarded: true },
+    );
+  }
+  if (classification.whiteScreen) {
+    throw new MessengerNavigationError(
+      `Feishu Messenger stayed on a blank white screen after reload (${diagnosis}); the lane context was closed so the next attempt rebuilds it`,
+      { contextDiscarded: true },
+    );
+  }
+  throw new MessengerNavigationError(
+    `Feishu Messenger chat list did not load after the cold wait and an in-context reload (${diagnosis}); `
+      + 'the lane context is kept warm for the next case instead of being destroyed',
+    { contextDiscarded: false },
   );
 }
 
@@ -2594,6 +2813,17 @@ export function replyAfterCommand(text: string, command: string, pattern: RegExp
   return text.slice(last.index! + last[0].length).match(pattern);
 }
 
+/**
+ * Playwright errors that mean the page/context/browser the wait loop reads
+ * from is gone. A reopen() whose navigation closed the lane context fails with
+ * one of these; swallowing it and continuing only makes the next read throw
+ * the same "Target ... has been closed", masking the original navigation cause.
+ */
+export function isClosedTargetError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /Target page, context or browser has been closed|Target closed|Browser (?:has been )?closed|Page (?:has been )?closed|page crashed|context or browser has been closed/i.test(message);
+}
+
 /** What awaitCommandReply needs from the page; injected so it can be tested. */
 export interface CommandReplyDeps {
   /** The rendered page text. */
@@ -2602,6 +2832,8 @@ export interface CommandReplyDeps {
   nudge: () => Promise<void>;
   /** Load Messenger afresh and open the chat again. Without it the view is never reopened. */
   reopen?: () => Promise<void>;
+  /** Whether the underlying page/context is already gone; lets a failed reopen stop immediately. */
+  isPageClosed?: () => boolean;
   now: () => number;
   sleep: (ms: number) => Promise<void>;
   log: (message: string) => void;
@@ -2634,6 +2866,19 @@ export async function awaitCommandReply(
         await deps.reopen();
       } catch (error) {
         deps.log(`Re-opening the view failed: ${(error as Error).message.split('\n')[0]}`);
+        // reopen() -> navigateToMessenger() may have destroyed the whole lane
+        // context. Continuing would only make the next read fail with a
+        // confusing closed-target error (or return stale text and yield null),
+        // masking the navigation root cause. A discarded-context navigation error
+        // is definitive even if page.isClosed() has not flipped yet (the bounded
+        // close may still be racing), so surface it immediately.
+        if (
+          deps.isPageClosed?.()
+          || isClosedTargetError(error)
+          || (error instanceof MessengerNavigationError && error.contextDiscarded)
+        ) {
+          throw error;
+        }
       }
       continue;
     }
@@ -2641,6 +2886,11 @@ export async function awaitCommandReply(
     await deps.sleep(2_000);
   }
   if (!reopened) return null;
+  // The reopen may have consumed the whole budget; check the closed state
+  // before the final read so a destroyed context reports the real condition.
+  if (deps.isPageClosed?.()) {
+    throw new Error(`Feishu page or context was closed while waiting for "${command}"`);
+  }
   await deps.nudge();
   return replyAfterCommand(await deps.read(), command, pattern);
 }
@@ -2660,6 +2910,7 @@ export async function sendAndAwaitReply(
       read: () => page.locator('body').innerText(),
       nudge: () => scrollConversation(page),
       reopen,
+      isPageClosed: () => page.isClosed(),
       now: () => Date.now(),
       sleep: (ms) => page.waitForTimeout(ms),
       log: (message) => console.warn(`[e2e] ${message}`),

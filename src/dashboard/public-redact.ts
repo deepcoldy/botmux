@@ -387,11 +387,14 @@ export function redactSettingsForPublic(settings: unknown): unknown {
   // httpProxy may embed `user:pass@` credentials.
   const {
     codexNotifier: _privateNotifier, hostOverloadAlert: _privateOverload, httpProxy: _privateProxy,
+    personalSubstitute: _privatePersonalSubstitute,
     bugfixBot: _privateBugfixBot,
     larkOpenApiBaseUrls: _privateOpenApiBaseUrls,
     scheduleBotGrants: _privateScheduleGrants, taskRouting: _privateTaskRouting,
     // Per-initiator execution limits contain app-scoped user/bot identities.
-    executionConcurrency: _privateExecutionConcurrency, ...publicSettings
+    executionConcurrency: _privateExecutionConcurrency,
+    // Compiled Wiki configuration embeds host filesystem paths.
+    compiledWiki: _privateCompiledWiki, ...publicSettings
   } = source;
   return publicSettings;
 }

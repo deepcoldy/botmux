@@ -29,14 +29,13 @@ describe('hosted credential platform selection', () => {
           : { status: 200, json: { ok: true, status: 'ready' } };
       },
     };
-    const hostedSource = { turnGrantId: 'grant-hosted-0001', requestDigest: 'digest-hosted-0001' };
     expect(await requestCredentialGrant({
       tool: 'lark-cli', unionId: 'on_alice', appId: 'cli_bot', sessionId: 'sess-hosted',
-      turnId: 'om_hosted', platformUrl: HOSTED, hostedTurn: hostedSource,
+      turnId: 'om_hosted', platformUrl: HOSTED,
     }, { http })).toMatchObject({ ok: true });
     expect(await requestCredentialAuthorization({
       unionId: 'on_alice', appId: 'cli_bot', tools: ['lark-cli'], sessionId: 'sess-hosted',
-      turnId: 'om_hosted', platformUrl: HOSTED, hostedTurn: hostedSource,
+      turnId: 'om_hosted', platformUrl: HOSTED,
     }, { http })).toMatchObject({ ok: true, status: 'ready' });
     expect(calls.map(call => [call.url, call.token, call.body.machineId])).toEqual([
       [`${HOSTED}/v1/machine/credential-grant`, 'Bearer hosted-machine-token', 'machine-hosted-00001'],

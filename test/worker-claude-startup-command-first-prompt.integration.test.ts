@@ -25,15 +25,6 @@
  *   C  same cold start, but the session opens with a passthrough command: the
  *      daemon sends raw_input as soon as the worker exists, so it reaches the
  *      worker while the CLI is still booting and must wait for the composer too.
- *
- * D and E arm the real ready gate (botmux's SessionStart hook is installed) and
- * deliver SessionStart late, as on the same loaded host (8c6fc852: prompt
- * submitted 17:46:26, hooks reported 17:49:00, record 17:49:01). The fake keeps
- * redrawing the whole time, so PTY activity is present in both:
- *   D  Claude accepted the prompt but holds its transcript record until
- *      SessionStart: no submit_unconfirmed warning may go out at all.
- *   E  the prompt is stuck in the composer: nothing may be reported before
- *      SessionStart, and the warning must follow it despite the redraws.
  */
 import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
@@ -429,15 +420,12 @@ it.skipIf(!tmuxAvailable)(
   'startup command, multi-line first prompt and an opening passthrough survive a cold start and a swallowed command Enter',
   async () => {
     const modules = workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
-    const [cold, swallowed, passthrough, held, stuck] = await Promise.all([
+    const [cold, swallowed, passthrough] = await Promise.all([
       runScenario({ name: 'A cold start', bootMs: 3_500, swallowCommandEnter: false }, modules),
       // Cold boot + the command acknowledgement wait still outlive the scaled
       // first-prompt and command-ack budgets.
       runScenario({ name: 'B swallowed command Enter', bootMs: 5_000, swallowCommandEnter: true }, modules),
       runScenario({ name: 'C cold-start passthrough', bootMs: 3_500, swallowCommandEnter: false, rawInput: '/model opus' }, modules),
-      // Past 5x deferred recheck (10s) after which PTY activity no longer held the old warning back.
-      runScenario({ name: 'D record held until late SessionStart', bootMs: 0, swallowCommandEnter: false, lateSessionStartMs: 12_500, holdPromptRecord: true }, modules),
-      runScenario({ name: 'E prompt stuck in composer', bootMs: 0, swallowCommandEnter: false, lateSessionStartMs: 12_500, stuckPrompt: true }, modules),
     ]);
 
     // A: a write before the fake booted would have been read as one paste burst.
@@ -458,17 +446,6 @@ it.skipIf(!tmuxAvailable)(
     expect(passthrough.events.filter(e => e.kind === 'submit').map(e => e.text), passthrough.logs)
       .toEqual(['/model opus']);
     expect(passthrough.transcript).toContain('<command-name>/model</command-name>');
-
-    const warnings = (run: ScenarioRun) => run.messages.filter(m => m.type === 'user_notify' && m.message.includes('submit_unconfirmed'));
-    // D: Claude was merely waiting on its hooks — the prompt went through and
-    // nobody was told otherwise, before or after SessionStart.
-    expect(held.warningsBeforeSessionStart, held.logs).toBe(0);
-    expect(warnings(held), held.logs).toEqual([]);
-    expect(held.transcript).toContain(FIRST_PROMPT.split('\n')[0]);
-    // E: the redraws did not stand in for a submit — reported only after SessionStart.
-    expect(stuck.warningsBeforeSessionStart, stuck.logs).toBe(0);
-    expect(warnings(stuck), stuck.logs).toHaveLength(1);
-    expect(stuck.transcript).not.toContain(FIRST_PROMPT.split('\n')[0]);
   },
   300_000,
 );

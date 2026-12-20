@@ -17,8 +17,8 @@ import {
 
 // Pass-through spies: every process the availability check could start (the
 // login-shell `command -v` probe, `forge doctor`) goes through these.
-vi.mock('node:child_process', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:child_process')>();
+vi.mock('node:child_process', () => {
+  const actual = require('node:child_process') as typeof import('node:child_process');
   return {
     ...actual,
     spawnSync: vi.fn(actual.spawnSync),

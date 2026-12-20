@@ -165,10 +165,13 @@ export function sameExecution(left?: ExecutionRef, right?: ExecutionRef): boolea
   return !!left && !!right && left.executionId === right.executionId && left.turnId === right.turnId && left.dispatchAttempt === right.dispatchAttempt;
 }
 /** Restart replaces the uncertain executor instead of asserting that an old
- * teardown/interrupt had no effect. Other in-flight controls remain exclusive. */
+ * teardown/interrupt had no effect. A resume likewise starts a fresh worker over
+ * a restart whose outcome stayed unknown (e.g. one that timed out on a suspended session),
+ * while a new restart keeps joining it. Other in-flight controls remain exclusive. */
 export function canSupersedeControlOperation(operation: ControlOperation | undefined, kind: ControlKind): boolean {
   return kind === 'close' || (kind === 'restart' && operation?.phase === 'uncertain'
-    && (operation.kind === 'suspend' || operation.kind === 'cancel'));
+    && (operation.kind === 'suspend' || operation.kind === 'cancel'))
+    || (kind === 'resume' && operation?.phase === 'uncertain' && operation.kind === 'restart');
 }
 export function reusableRuntimeIdentity(left?: RuntimeIdentity, right?: RuntimeIdentity): boolean {
   return !!left && !!right && left.proof !== 'opaque' && left.proof === right.proof

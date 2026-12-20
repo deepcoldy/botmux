@@ -5,29 +5,34 @@ import type { DaemonSession } from '../src/core/types.js';
 import type { SessionGroupEntry } from '../src/services/session-groups-store.js';
 import type { CloseSessionResult } from '../src/core/worker-pool.js';
 
-const h = vi.hoisted(() => ({
-  entry: undefined as SessionGroupEntry | undefined,
-  rows: [] as Session[],
-  close: vi.fn<(id: string, opts?: unknown) => Promise<CloseSessionResult>>(),
-  remove: vi.fn(),
-  probe: vi.fn<(app: string, chat: string) => Promise<'disbanded' | 'bot_removed' | undefined>>(),
-  ipc: vi.fn(),
-}));
 vi.mock('../src/services/session-groups-store.js', () => ({
   getSessionGroup: () => h.entry,
-  removeSessionGroup: h.remove,
+  removeSessionGroup: vi.fn(),
 }));
 vi.mock('../src/services/session-store.js', () => ({
   listSessionsStrict: () => h.rows,
   findActiveSessionsByChatStrict: () => h.rows.filter(s => s.status === 'active'),
 }));
-vi.mock('../src/core/worker-pool.js', () => ({ closeSession: h.close }));
-vi.mock('../src/services/groups-store.js', () => ({ disbandChat: vi.fn(), probeChatGone: h.probe }));
+vi.mock('../src/core/worker-pool.js', () => ({ closeSession: vi.fn() }));
+vi.mock('../src/services/groups-store.js', () => ({ disbandChat: vi.fn(), probeChatGone: vi.fn() }));
 vi.mock('../src/utils/logger.js', () => ({ logger: { warn: vi.fn(), info: vi.fn() } }));
 vi.mock('../src/utils/daemon-discovery.js', () => ({ findOnlineDaemon: () => ({ ipcPort: 4100 }) }));
-vi.mock('../src/core/daemon-ipc-auth.js', () => ({ fetchDaemonIpc: h.ipc }));
+vi.mock('../src/core/daemon-ipc-auth.js', () => ({ fetchDaemonIpc: vi.fn() }));
+import { closeSession } from '../src/core/worker-pool.js';
+import { removeSessionGroup } from '../src/services/session-groups-store.js';
+import { probeChatGone } from '../src/services/groups-store.js';
+import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
 import { closeSessionsInGoneChat, closeSessionsInGoneChatsOnStartup } from '../src/core/dismiss-command.js';
 import { withBotTurnAdmission, __testOnly_resetBotTurnMutationGates } from '../src/core/bot-turn-mutation-gate.js';
+
+const h = {
+  entry: undefined as SessionGroupEntry | undefined,
+  rows: [] as Session[],
+  close: vi.mocked(closeSession),
+  remove: vi.mocked(removeSessionGroup),
+  probe: vi.mocked(probeChatGone),
+  ipc: vi.mocked(fetchDaemonIpc),
+};
 
 const APP = 'cli_self';
 const PEER = 'cli_peer';

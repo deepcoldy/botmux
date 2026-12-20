@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react';
@@ -16,7 +17,6 @@ import {
   groupWorkbenchSessionsForDimension,
   isWorkbenchGroupDimension,
   sessionActivityAt,
-  workbenchListItemHeight,
   workbenchSessionKind,
   workbenchSessionTitle,
   workbenchWorkspaceBucket,
@@ -33,7 +33,8 @@ import {
   type WorkbenchStorage,
 } from './agent-workbench-storage.js';
 import { buildChatAppLink } from './agent-workbench-chat.js';
-import { botDisplayName, t } from './ui.js';
+import { botDisplayName, chatDisplayTitle, nameMapsVersion, sessionRuntimeLabel, sessionTitleTooltip, subscribeNameMaps, t } from './ui.js';
+import { useStoreSelector } from './react-hooks.js';
 import { useClosedHistorySearch } from './closed-history-search.js';
 import { useDashboardStore } from './react-hooks.js';
 import { contentMatchesForQuery, contentSearchForQuery, store } from './store.js';
@@ -176,19 +177,34 @@ export interface WorkbenchSessionListProps {
   onOpenAppearance?(): void;
 }
 
-function useViewportHeight(ref: React.RefObject<HTMLElement | null>): number {
-  const [height, setHeight] = useState(560);
+// Both views keep the original store rows untouched, including their searchable titles.
+export function useWorkbenchRows(sessions: readonly WorkbenchSessionRow[]) {
+  const titleMode = useStoreSelector(snapshot => snapshot.sessionTitleMode);
+  const names = useSyncExternalStore(subscribeNameMaps, nameMapsVersion, nameMapsVersion);
+  return useMemo(() => sessions.map(session => ({
+    ...session,
+    titleMode,
+    chatDisplayName: chatDisplayTitle(session) || undefined,
+  })), [sessions, titleMode, names]);
+}
+
+function useListViewport(ref: React.RefObject<HTMLElement | null>, collapsed?: boolean) {
+  const [viewport, setViewport] = useState({ height: 560, stacked: false });
   useEffect(() => {
     const node = ref.current;
     if (!node) return undefined;
-    const update = () => setHeight(Math.max(120, node.clientHeight || 560));
+    const update = () => {
+      const height = Math.max(120, node.clientHeight || 560);
+      const stacked = node.clientWidth > 0 && node.clientWidth < 500;
+      setViewport(prev => prev.height === height && prev.stacked === stacked ? prev : { height, stacked });
+    };
     update();
     if (typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver(update);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [ref]);
-  return height;
+  }, [ref, collapsed]);
+  return viewport;
 }
 
 function sessionOptionId(sessionId: string): string {
@@ -200,10 +216,14 @@ function sessionOptionId(sessionId: string): string {
   return `wb-session-${(hash >>> 0).toString(36)}`;
 }
 
-function sessionSecondary(session: WorkbenchSessionRow): string {
+function sessionSecondary(session: WorkbenchSessionRow) {
   // Bot 名按 larkAppId 现查（会话行里的 botName 是快照，可能是改名前的旧名）。
   const bot = session.botName || session.larkAppId ? botDisplayName(session) : '';
-  return [bot, session.cliId, session.repoName].filter(Boolean).join(' · ') || session.sessionId;
+  const agent = [bot, session.cliId, session.repoName].filter(Boolean).join(' · ');
+  const runtime = sessionRuntimeLabel(session);
+  const chat = session.chatDisplayName;
+  const details = [chat, agent, runtime.text].filter(Boolean).join(' · ') || session.sessionId;
+  return { chat, agent, runtime, details };
 }
 
 /** Mirrors the 620px breakpoint the stylesheet uses for taller touch rows, so
@@ -234,7 +254,7 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
   const [scrollTop, setScrollTop] = useState(0);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledSelectionRef = useRef<string | null>(props.linkedSessionId ? null : props.selectedSessionId);
-  const viewportHeight = useViewportHeight(scrollerRef);
+  const { height: viewportHeight, stacked } = useListViewport(scrollerRef, props.collapsed);
   // 冷却状态挂在列表上而不是按钮上：行是虚拟滚动的，按钮滚出视口就卸载，
   // 状态放按钮里会被一次滚动清空，用户就能连点绕过 30s 限流。
   const locatePending = useRef(new Set<string>());
@@ -257,8 +277,8 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
   );
   const items = useMemo(() => flattenWorkbenchGroups(groups, collapsedGroups), [collapsedGroups, groups]);
   const visible = useMemo(
-    () => computeVirtualWindow(items, scrollTop, viewportHeight, 240, touchRows),
-    [items, scrollTop, touchRows, viewportHeight],
+    () => computeVirtualWindow(items, scrollTop, viewportHeight, 240, touchRows, stacked),
+    [items, scrollTop, touchRows, viewportHeight, stacked],
   );
   // 折叠掉的会话不在 items 里，j/k 于是自动跳过它们——这正是我们要的。
   const sessionItems = useMemo(
@@ -299,7 +319,7 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
     if (index < 0 || !node?.clientHeight) return;
     lastScrolledSelectionRef.current = props.selectedSessionId;
     const top = visible.positions[index] ?? 0;
-    const bottom = top + workbenchListItemHeight(items[index], touchRows);
+    const bottom = visible.positions[index + 1];
     if (top >= node.scrollTop && bottom <= node.scrollTop + node.clientHeight) return;
     node.scrollTop = Math.max(0, top - Math.round(node.clientHeight / 3));
     setScrollTop(node.scrollTop);
@@ -511,7 +531,7 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
         <div className="wb-session-list-space" style={{ height: visible.totalHeight }}>
           {items.slice(visible.start, visible.end).map((item, sliceIndex) => {
             const index = visible.start + sliceIndex;
-            const style = { top: visible.positions[index], height: workbenchListItemHeight(item, touchRows) };
+            const style = { top: visible.positions[index], height: visible.positions[index + 1] - visible.positions[index] };
             if (item.kind === 'header') {
               const groupCollapsed = item.collapsed === true;
               return (
@@ -533,6 +553,14 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
             }
             const session = item.session;
             const title = workbenchSessionTitle(session);
+            const { chat, runtime, agent, details } = sessionSecondary(session);
+            const workspace = dimension === 'worktree' ? workbenchWorkspaceBucket(session).label : '';
+            const identity = (
+              <>
+                {agent && <span className="wb-session-agent">{agent}</span>}
+                {runtime.text && <span className="wb-session-runtime" title={runtime.hint}>{runtime.text}</span>}
+              </>
+            );
             const unread = unreadIds.has(session.sessionId);
             // attention 理由优先——它说的是「卡住了」，比「有新回复」重要得多。
             const reason = attentionSummary(session) ?? (unread ? UNREAD_REASON : null);
@@ -553,6 +581,7 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
                   tabIndex={-1}
                   aria-selected={selected}
                   aria-label={`${title}. ${statusText}${reason ? `. ${reason}` : ''}`}
+                  aria-description={details}
                   style={style}
                   onClick={() => props.onSelect(session.sessionId)}
                 >
@@ -560,19 +589,27 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
                   {(() => {
                     const copy = (
                       <>
-                        <span className="wb-session-title" title={title}>{title}</span>
-                        <span className="wb-session-meta" title={sessionSecondary(session)}>
+                        <span className="wb-session-title" title={sessionTitleTooltip(session, title)}>{title}</span>
+                        <span className="wb-session-meta" title={details}>
                           {kind ? (
                             <span className={`wb-session-kind is-${kind}`} title={KIND_COPY[kind].title}>
                               {KIND_COPY[kind].label}
                             </span>
                           ) : null}
-                          {reason ? <span className="wb-session-reason" title={dimension === 'worktree' ? workbenchWorkspaceDetail(session) : undefined}>{dimension === 'worktree' ? `${workbenchWorkspaceBucket(session).label} · ${reason}` : reason}</span> : <span title={dimension === 'worktree' ? workbenchWorkspaceDetail(session) : undefined}>{dimension === 'worktree' ? `${sessionSecondary(session)} · ${workbenchWorkspaceBucket(session).label}` : sessionSecondary(session)}</span>}
+                          {reason && <span className="wb-session-reason" title={reason}>{reason}</span>}
+                          {(chat || workspace) && (
+                            <span className="wb-session-chat" title={workspace ? workbenchWorkspaceDetail(session) : chat}>
+                              {[workspace, chat].filter(Boolean).join(' · ')}
+                            </span>
+                          )}
+                          {!stacked && identity}
+                          {!chat && !workspace && !agent && !runtime.text && !reason && <span>{session.sessionId}</span>}
                           {unread ? <span className="wb-unread-dot" role="img" aria-label={UNREAD_REASON} /> : null}
                           <time dateTime={new Date(sessionActivityAt(session)).toISOString()}>
                             {formatWorkbenchRelativeTime(sessionActivityAt(session), props.now, props.locale)}
                           </time>
                         </span>
+                        {stacked && <span className="wb-session-meta wb-session-extra" title={details}>{identity}</span>}
                       </>
                     );
                     if (!props.chatFollowNavigates || !chatHref) {

@@ -11,7 +11,7 @@ vi.mock('node:fs', () => {
   return { ...original, readSync: vi.fn(original.readSync) };
 });
 
-const paths = vi.hoisted(() => ({ rollout: '', segments: [] as string[] }));
+const paths = { rollout: '', segments: [] as string[] };
 vi.mock('../src/services/transcript-resolver.js', () => ({
   resolveSessionTranscriptPath: () => ({ path: paths.rollout }),
   resolveSessionTranscriptPaths: () => paths.segments.length ? paths.segments : [paths.rollout],

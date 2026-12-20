@@ -46,6 +46,7 @@
  * Nothing in this module runs on macOS (the kernel has no COW primitive).
  */
 import { writeCliNameLink } from '../../core/sandbox-wrapper-launch.js';
+import { existingBytedcliAuditSandboxRoots } from '../../core/bytedcli-invocation-audit.js';
 import {
   mkdirSync,
   existsSync,
@@ -869,7 +870,8 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
   // Real-host passthrough carve-outs layered AFTER deny masks (later mount
   // wins). The outbox MUST stay host-real: the daemon watcher reads it without
   // any merged-tree awareness.
-  const carveTargets = new Set<string>([outbox]);
+  const auditRoots = existingBytedcliAuditSandboxRoots(opts.dataDir, opts.sessionId);
+  const carveTargets = new Set<string>([outbox, ...auditRoots]);
 
   // ── bwrap argv ───────────────────────────────────────────────────────────
   const args: string[] = [];
@@ -1046,6 +1048,7 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
 
   // Outbox real-host passthrough (daemon watcher reads THIS dir).
   args.push('--bind', outbox, outbox);
+  for (const root of auditRoots) args.push('--bind', root, root);
   // Re-seal the deny dirs that host a nested carve AFTER the carve binds.
   for (const p of remountRo) args.push('--remount-ro', p);
 

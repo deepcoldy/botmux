@@ -13,3 +13,8 @@ let resolved: string | undefined;
 export function herdrExecutable(): string {
   return resolved ??= locateExecutable('herdr') ?? 'herdr';
 }
+
+/** Reset only the memoized lookup; the next call resolves against the current PATH. */
+export function __testOnly_resetHerdrExecutable(): void {
+  resolved = undefined;
+}

@@ -1,32 +1,40 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({
-  reply: vi.fn(),
-  get: vi.fn(),
-  request: vi.fn(),
-  emitHookEvent: vi.fn(),
-  getBot: vi.fn(),
-}));
-
 vi.mock('../src/services/group-context-settings-store.js', () => ({ getGroupContextSettings: () => ({ enabled: false }) }));
-vi.mock('../src/bot-registry.js', () => ({
-  getBotClient: () => ({
-    im: { v1: { message: { reply: mocks.reply, get: mocks.get } } },
-    request: mocks.request,
-  }),
-  getAllBots: () => [],
-  getBot: mocks.getBot,
-  formatLarkError: (value: unknown) => String(value),
-  loadBotConfigs: () => [],
-  durableImRepliesEnabled: () => false,
-}));
+vi.mock('../src/bot-registry.js', () => {
+  const reply = vi.fn();
+  const get = vi.fn();
+  const request = vi.fn();
+  return {
+    getBotClient: () => ({
+      im: { v1: { message: { reply, get } } },
+      request,
+    }),
+    getAllBots: () => [],
+    getBot: vi.fn(),
+    formatLarkError: (value: unknown) => String(value),
+    loadBotConfigs: () => [],
+    durableImRepliesEnabled: () => false,
+  };
+});
 vi.mock('../src/services/hook-runner.js', () => ({
-  emitHookEvent: mocks.emitHookEvent,
+  emitHookEvent: vi.fn(),
 }));
 
+import { getBot, getBotClient } from '../src/bot-registry.js';
+import { emitHookEvent } from '../src/services/hook-runner.js';
 import { replyMessage } from '../src/im/lark/client.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { clearVisibleThreadMessages, getVisibleThreadMessage, rememberVisibleThreadMessage, seedVisibleThreadMessagesFromSession } from '../src/im/lark/visible-thread-fallback.js';
+
+const client = getBotClient('app_1') as any;
+const mocks = {
+  reply: client.im.v1.message.reply,
+  get: client.im.v1.message.get,
+  request: client.request,
+  emitHookEvent: vi.mocked(emitHookEvent),
+  getBot: vi.mocked(getBot),
+};
 
 describe('replyMessage invisible pre-join thread root fallback (Feishu 230050)', () => {
   beforeEach(() => {

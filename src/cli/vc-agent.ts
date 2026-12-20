@@ -17,7 +17,7 @@ import {
   fetchRealtimeVoiceEndpoint,
   RealtimeVoiceSession,
 } from '../vc-agent/realtime/index.js';
-import { loadBotConfigs, registerBot } from '../bot-registry.js';
+import { loadBotConfigs, registerBotConfigs } from '../bot-registry.js';
 import { config } from '../config.js';
 import { listVcMeetingRuntimeSessions } from '../services/vc-meeting-runtime-store.js';
 import { latestVcMeetingDeliveryForSession } from '../services/vc-meeting-delivery-store.js';
@@ -76,7 +76,7 @@ let botRegistryLoaded = false;
 
 function ensureBotRegistryLoaded(): void {
   if (botRegistryLoaded) return;
-  for (const cfg of loadBotConfigs()) registerBot(cfg);
+  registerBotConfigs(loadBotConfigs());
   botRegistryLoaded = true;
 }
 

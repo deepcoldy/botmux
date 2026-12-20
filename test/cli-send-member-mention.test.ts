@@ -95,6 +95,7 @@ async function isolatedSend(permission: boolean | undefined, opts: {
   scenario?: 'unique' | 'duplicate' | 'missing' | 'outsider';
   scheduled?: boolean; revokeAfter?: number; failMessage?: boolean;
   privateReply?: boolean; revokeOnMessage?: boolean;
+  transportEnabled?: boolean; revokeTransportOnRevalidation?: boolean; captureProviderEvents?: boolean;
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-isolated-mention-'));
   const dataDir = join(dir, 'data');
@@ -128,6 +129,8 @@ async function isolatedSend(permission: boolean | undefined, opts: {
         domain: MANAGED_ORIGIN_PROOF_DOMAIN, version: 1, nonce: request.nonce,
         channelId, sessionId: 'test-member-mention', turnId,
         larkAppId: opts.shiftAppOnRevalidation && challenges > 1 ? 'cli_other' : (opts.proofAppId ?? 'cli_test'),
+        larkTransportEnabled: (opts.transportEnabled ?? true)
+          && !(opts.revokeTransportOnRevalidation && challenges > 1),
         // A revalidation proof from an older daemon (or one that lost the
         // field mid-turn) must keep default-deny, not silently allow.
         ...(opts.omitPermissionOnRevalidation && challenges > 1
@@ -183,7 +186,8 @@ async function isolatedSend(permission: boolean | undefined, opts: {
       BOTMUX_ORIGIN_CHANNEL_ID: channelId,
       BOTMUX_CHAT_ID: 'oc_test', BOTMUX_SESSION_SCOPE: opts.privateReply ? 'thread' : 'chat', TEST_MEMBER_SCENARIO: opts.scenario ?? 'unique',
       ...(opts.revokeOnMessage ? { TEST_MESSAGE_STARTED_PORT: String((server.address() as AddressInfo).port) } : {}),
-      ...(opts.failMessage ? { TEST_MESSAGE_FAILURE: '1' } : {}) },
+      ...(opts.failMessage ? { TEST_MESSAGE_FAILURE: '1' } : {}),
+      ...(opts.captureProviderEvents ? { TEST_CAPTURE_PROVIDER_EVENTS: '1' } : {}) },
       stdio: ['ignore', 'pipe', 'pipe'] });
     return await new Promise<{ status: number | null; stdout: string; stderr: string; challenges: number;
       settlement: ReturnType<typeof settleScheduledSend>; receipt: ReturnType<TurnSendLedger['read']> }>((resolve, reject) => {
@@ -221,6 +225,22 @@ describe.skipIf(process.getuid?.() === 0 || process.platform === 'win32')('cmdSe
     const result = await isolatedSend(true, { proofAppId: 'cli_other' });
     expect(result.status, result.stderr).toBe(2);
     expect(result.stdout).not.toContain('CAPTURE_MESSAGE=');
+  }, 40_000);
+
+  it('refuses marker-less direct cred when the host proof says transport is disabled', async () => {
+    const result = await isolatedSend(true, { transportEnabled: false });
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.stdout).not.toContain('CAPTURE_MESSAGE=');
+    expect(result.stdout).not.toContain('CONTACT_LOOKUP=');
+  }, 40_000);
+
+  it('refuses when transport is revoked between registration and provider effect', async () => {
+    const result = await isolatedSend(true, { revokeTransportOnRevalidation: true, captureProviderEvents: true });
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain('managed origin changed before provider effect');
+    expect(result.stdout).not.toContain('PROVIDER_EVENT=');
+    expect(result.stdout).not.toContain('CAPTURE_MESSAGE=');
+    expect(result.challenges).toBeGreaterThan(1);
   }, 40_000);
 
   it('refuses a same-turn permission revocation before the provider sends', async () => {
@@ -280,10 +300,13 @@ describe.skipIf(process.getuid?.() === 0 || process.platform === 'win32')('cmdSe
   }, 40_000);
 
   it('preserves unknown delivery when scheduled permission is revoked after a lost provider response', async () => {
-    const result = await isolatedSend(true, { scheduled: true, revokeAfter: 4, failMessage: true });
+    // The pre-read transport fence adds one attestation. Shift this fixture's
+    // threshold by one so revocation still lands AFTER the lost provider
+    // response, preserving the unknown-delivery scenario rather than weakening it.
+    const result = await isolatedSend(true, { scheduled: true, revokeAfter: 5, failMessage: true });
     expect(result.status, result.stderr).toBe(1);
     expect(result.stdout.match(/CAPTURE_MESSAGE=/g)).toHaveLength(1);
-    expect(result.challenges).toBeGreaterThan(4);
+    expect(result.challenges).toBeGreaterThan(5);
     expect(result.receipt?.publication).toBeDefined();
     expect(result.settlement).toMatchObject({ state: 'failed', runId: 'run-1', errorCode: 'schedule_send_unknown' });
   }, 40_000);

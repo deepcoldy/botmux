@@ -50,6 +50,7 @@ import {
 import { homedir } from 'node:os';
 import { nativeGoalFromEvent, type NativeGoalState } from './native-goal-state.js';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
+import { boundedPublicCommentary } from './codex-app-cot.js';
 import { isTraexQuotaError, TRAEX_QUOTA_ERROR_CODE } from './traex-quota.js';
 import { isTraexModelAccessError, TRAEX_MODEL_ACCESS_ERROR_CODE } from './traex-model-access.js';
 import { isTraexToolImageUploadError, TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE } from './traex-tool-image-recovery.js';
@@ -743,7 +744,34 @@ export function traexRolloutUserInputs(
 
 const TRAEX_COT_PATHS_MAX = 128;
 const TRAEX_COT_ITEMS_PER_PATH_MAX = 4096;
-const traexCotProgress = new Map<string, { offset: number; seen: Set<string> }>();
+const traexCotProgress = new Map<string, { offset: number; seen: Set<string>; outcomes: Map<string, number> }>();
+
+// Diagnostic completions precede the model-visible results, sometimes by a poll.
+// A code-mode subcommand can prove a failure, but cannot certify its parent.
+function rememberTraexOutcome(outcomes: Map<string, number>, turnId: string, item: any): void {
+  if (!item || typeof item.id !== 'string' || !item.id
+    || !['CommandExecution', 'FileChange', 'McpToolCall'].includes(item.type)) return;
+  const code = Number.isSafeInteger(item.exit_code) ? item.exit_code
+    : item.status === 'failed' ? 1 : item.status === 'completed' ? 0 : undefined;
+  if (code === undefined) return;
+  const parent = /^code-mode-[^:]+:[^:]+:([^:]+):exec-.+$/.exec(item.id)?.[1];
+  if (parent && code === 0) return;
+  const key = JSON.stringify([turnId, parent ?? item.id]);
+  if (!outcomes.get(key)) outcomes.set(key, code);
+  if (outcomes.size > TRAEX_COT_ITEMS_PER_PATH_MAX) outcomes.delete(outcomes.keys().next().value!);
+}
+
+function traexCotStatus(entries: CodexCotEntry[], turnId: string | undefined, outcomes: Map<string, number>) {
+  const pairs: [string, number][] = [];
+  for (const entry of entries) {
+    if (entry.kind !== 'tool_result' || !turnId) continue;
+    const key = JSON.stringify([turnId, entry.id]);
+    const code = outcomes.get(key);
+    if (code !== undefined) pairs.push([entry.id, code]);
+    outcomes.delete(key);
+  }
+  return pairs.length ? { cotExitCode: Object.fromEntries(pairs) } : {};
+}
 
 function traexCotItemEntries(item: any, turnId: string | undefined, seen: Set<string>): CodexCotEntry[] {
   if (!item || typeof item !== 'object') return [];
@@ -974,6 +1002,14 @@ function recoverTraexEmptyFinal(
  * rollout on attach just to surface advisory runtime identity. */
 const TRAEX_RUNTIME_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 
+// Missing timestamps are tolerated for recovery, but cannot prove a public
+// update belongs to this worker lifetime.
+function publicUpdate(item: { phase?: unknown; delivery?: unknown; questions?: unknown }, timestamp: unknown, text: string): string | undefined {
+  if (item.phase !== 'commentary' || item.delivery === 'async' || item.questions != null
+    || typeof timestamp !== 'string' || !Number.isFinite(Date.parse(timestamp))) return;
+  return boundedPublicCommentary(text);
+}
+
 function eventTimestampMs(value: unknown): number {
   const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
   return Number.isFinite(parsed) ? parsed : Date.now();
@@ -1044,6 +1080,7 @@ export function drainTraexRollout(
   const collectCot = !probe || opts?.includeHistoryCot === true;
   const priorCot = probe ? undefined : traexCotProgress.get(path);
   const seenCot = priorCot?.offset === start ? priorCot.seen : new Set<string>();
+  const outcomes = priorCot?.offset === start ? priorCot.outcomes : new Map<string, number>();
   const seenUserTurns = new Set<string>();
   const freshUserItems = (): TraexSeenUserItems => ({ messages: new Map(), turnCounts: new Map() });
   const seenUserItems = probe ? freshUserItems()
@@ -1105,6 +1142,10 @@ export function drainTraexRollout(
     const sourceTurnId = typeof payload.turn_id === 'string' && payload.turn_id.length > 0
       ? payload.turn_id
       : undefined;
+    if (collectCot && sourceTurnId && obj.type === 'event_msg' && payload.type === 'item_completed'
+      && (!sourceSessionId || !payload.thread_id || payload.thread_id === sourceSessionId)) {
+      rememberTraexOutcome(outcomes, sourceTurnId, payload.item);
+    }
     // A cold or MCP-heavy first turn can persist task_started long before the
     // UserMessage display completion (observed gaps of 90-117s). Surface the
     // native lifecycle edge so the queue holds a provisional claim instead of
@@ -1162,7 +1203,8 @@ export function drainTraexRollout(
       const cotEntries = traexHistoryCotEntries(payload, sourceSessionId, sourceTurnId, seenCot);
       if (cotEntries.length > 0) {
         if (!probe && sourceTurnId) bindPreservedLegacyPredecessor(sourceTurnId, base);
-        events.push({ ...base, kind: 'cot', text: '', cotEntries, ...(sourceTurnId ? { sourceTurnId } : {}) });
+        events.push({ ...base, kind: 'cot', text: '', cotEntries, ...traexCotStatus(cotEntries, sourceTurnId, outcomes),
+          ...(sourceTurnId ? { sourceTurnId } : {}) });
       }
       continue;
     }
@@ -1174,7 +1216,7 @@ export function drainTraexRollout(
       if (typeof turnId === 'string' && turnId) {
         const cotEntries = traexCotItemEntries(payload, turnId, seenCot);
         if (cotEntries.length > 0) {
-          events.push({ ...base, kind: 'cot', text: '', cotEntries, sourceTurnId: turnId });
+          events.push({ ...base, kind: 'cot', text: '', cotEntries, ...traexCotStatus(cotEntries, turnId, outcomes), sourceTurnId: turnId });
         }
       }
       continue;
@@ -1301,6 +1343,8 @@ export function drainTraexRollout(
         if (agentText) {
           const pending = traexPendingAgentState(path, sourceTurnId);
           rememberTraexAgentItem(pending, payload.item, agentText, displayIndex !== undefined, base.uuid);
+          const publicCommentary = displayIndex !== undefined && publicUpdate(payload.item, obj.timestamp, agentText);
+          if (sourceTurnId && publicCommentary) events.push({ ...base, kind: 'cot', text: '', sourceTurnId, publicCommentary });
         }
       }
       continue;
@@ -1319,6 +1363,8 @@ export function drainTraexRollout(
       && typeof payload.message === 'string'
       && payload.message.length > 0) {
       const pending = traexPendingAgentState(path, sourceTurnId);
+      const publicCommentary = publicUpdate(payload, obj.timestamp, payload.message);
+      if (sourceTurnId && publicCommentary) events.push({ ...base, kind: 'cot', text: '', sourceTurnId, publicCommentary });
       if (payload.phase === 'final_answer') pending.lastFinalAnswer = payload.message;
       else if (typeof payload.phase !== 'string' || payload.phase.length === 0) {
         pending.lastAgentMessageNoPhase = payload.message;
@@ -1446,8 +1492,8 @@ export function drainTraexRollout(
   if (!probe) {
     rememberTraexUserMirrors(path, pendingUserMirrors.map(({ eventIndex: _eventIndex, ...candidate }) => candidate));
     traexCotProgress.delete(path);
-    if (seenCot.size > 0) {
-      traexCotProgress.set(path, { offset: newOffset, seen: seenCot });
+    if (seenCot.size > 0 || outcomes.size > 0) {
+      traexCotProgress.set(path, { offset: newOffset, seen: seenCot, outcomes });
       if (traexCotProgress.size > TRAEX_COT_PATHS_MAX) {
         traexCotProgress.delete(traexCotProgress.keys().next().value!);
       }

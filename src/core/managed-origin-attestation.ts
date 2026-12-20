@@ -93,6 +93,10 @@ export interface ManagedOriginAttestation {
   linkRefMode?: 'observe' | 'enabled';
   /** Owning bot's live host policy. Missing on old proofs means disabled. */
   allowArbitraryMention?: boolean;
+  /** Daemon-derived CURRENT transport verdict for this exact session/bot.
+   * Missing on old proofs; marker-less direct credential registration requires
+   * an explicit true, never an absent/truthy compatibility fallback. */
+  larkTransportEnabled?: boolean;
   requiresCodexAppLedger: boolean;
   /** Missing on old daemons; see ManagedOriginSessionLocation. */
   session?: ManagedOriginSessionLocation;
@@ -255,6 +259,7 @@ function validateProof(input: {
       && proof.linkRefMode !== 'observe'
       && proof.linkRefMode !== 'enabled')
     || (proof.allowArbitraryMention !== undefined && typeof proof.allowArbitraryMention !== 'boolean')
+    || (proof.larkTransportEnabled !== undefined && typeof proof.larkTransportEnabled !== 'boolean')
     || (proof.session !== undefined && !isManagedOriginSessionLocation(proof.session))
     || typeof proof.issuedAtMs !== 'number' || !Number.isFinite(proof.issuedAtMs)
     || proof.issuedAtMs > input.nowMs + 1_000
@@ -284,6 +289,9 @@ function validateProof(input: {
       : {}),
     ...(typeof proof.allowArbitraryMention === 'boolean'
       ? { allowArbitraryMention: proof.allowArbitraryMention }
+      : {}),
+    ...(typeof proof.larkTransportEnabled === 'boolean'
+      ? { larkTransportEnabled: proof.larkTransportEnabled }
       : {}),
     requiresCodexAppLedger: proof.requiresCodexAppLedger,
     ...(isManagedOriginSessionLocation(proof.session) ? { session: proof.session } : {}),

@@ -355,10 +355,11 @@ export class IdleDetector {
     //  arrives (consistent with idleToBusy/completionPattern split-chunk
     //  handling).
     // CLEAR: explicit composer evidence (staticBusyClearPattern) in the
-    //  CURRENT chunk. The broad readyPattern includes `\d+% left` (status
-    //  bar), which the queue screen itself carries — using it to clear
-    //  would re-open the false-idle bug when queue and status bar arrive
-    //  in separate chunks.
+    //  CURRENT chunk. The broad readyPattern includes the context meter
+    //  (`\d+% left|unused` for TraeX; `used` is intentionally absent from
+    //  that unanchored arm), which the queue screen itself carries — using
+    //  it to clear would re-open the false-idle bug when queue and status
+    //  bar arrive in separate chunks.
     // ORDER: within a single chunk, whichever evidence appears LAST wins —
     //  a submitted user message (`› text`) followed by a fresh queue line
     //  must NOT clear the latch (the queue is fresher), while a queue line

@@ -40,7 +40,7 @@ const WECOM_PROFILE_SECTIONS = [
 const WECOM_CARD_FIELDS: readonly CardBehaviorField[] = [
   'goalStatusCard', 'disableStreamingCard', 'replyCardMode', 'showReplyTiming', 'usageDisplay',
   'replyFooterEnabled', 'replyFooterBrand', 'replyFooterModel', 'replyFooterUsage',
-  'replyFooterRecipients', 'replyCardActions', 'cotEnabled', 'replyCardShowTools',
+  'replyFooterRecipients', 'replyCardActions', 'cotEnabled', 'cotShowThinking', 'replyCardShowTools',
 ];
 
 /** 逐个列出而不是「全部」：飞书以后新增的按钮不会自动出现在企业微信页上。企业微信卡片没有代答按钮。 */
@@ -112,6 +112,8 @@ export const wecomProvider: ProviderDescriptor = {
       'session-mode': { only: ['botDefaults.groupP2p', 'botDefaults.groupRegular'] },
       'slash-commands': { only: ['botDefaults.customPassthrough'] },
       'sender-tag': { hidden: ['botDefaults.senderTagHideEmail'] },
+      // 「原话题被撤回或失效时」策略是飞书话题语义，企微配置页不渲染该行。
+      'reply-delivery': { hidden: ['botDefaults.topicUnavailablePolicy'] },
       role: { hidden: ['botDefaults.profileRoles'] },
     },
     ownFormSections: ['session-mode'],

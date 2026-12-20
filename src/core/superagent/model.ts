@@ -12,6 +12,10 @@
  * 本模块纯函数、零 I/O，daemon / CLI / 单测共用。
  */
 
+import MarkdownIt from 'markdown-it';
+
+const cardMarkdownParser = new MarkdownIt();
+
 export const SUPERAGENT_TICKET_STATUSES = ['open', 'running', 'waiting', 'done', 'closed'] as const;
 export type SuperAgentTicketStatus = typeof SUPERAGENT_TICKET_STATUSES[number];
 
@@ -45,6 +49,8 @@ export const SUPERAGENT_LIMITS = {
   maxStickyWindowMs: 86_400_000,
   maxTitleChars: 120,
   maxSummaryChars: 500,
+  /** 回传卡片正文的字符预上限；最终还要按飞书 30KB 请求体字节预算再收紧（见 fitMarkdownToCardWire）。 */
+  maxRelayContentChars: 20_000,
   maxReasonChars: 600,
   /** 入站认领只覆盖“交接给 Worker/Router”这一小段；启动时上一轮租约立即到期。 */
   routingEventLeaseMs: 120_000,
@@ -643,4 +649,207 @@ export function truncateField(text: string | undefined, max: number): string {
   const clean = (text ?? '').replace(/\s+/g, ' ').trim();
   if (clean.length <= max) return clean;
   return `${clean.slice(0, Math.max(0, max - 1))}…`;
+}
+
+/** 去掉首尾空行与末尾行尾空白，保留段落、缩进和代码块结构。 */
+function trimOuterBlankLines(text: string): string {
+  return text
+    .replace(/^(?:[ \t]*\n)+/, '')
+    // 末尾可能是「最后一行的空格 + 若干空白行」，一次性剥到最后一个非空白字符，保证幂等。
+    .replace(/[ \t\n]+$/, '');
+}
+
+/** 归一化卡片 Markdown：统一 LF，去掉首尾空行/行尾空白，但保留段落、缩进和代码块。 */
+export function normalizeCardMarkdown(text: string | undefined): string {
+  return trimOuterBlankLines((text ?? '').replace(/\r\n?/g, '\n'));
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+/** 若切点把一个高/低代理对分到两侧，回退到该代理对之前，避免输出孤立代理项。 */
+function surrogateAwareCut(text: string, cut: number): number {
+  if (cut > 0 && cut < text.length) {
+    const high = text.charCodeAt(cut - 1);
+    const low = text.charCodeAt(cut);
+    if (isHighSurrogate(high) && isLowSurrogate(low)) return cut - 1;
+  }
+  return cut;
+}
+
+/** 返回不超过 max 个 UTF-16 码元、且不切开代理对的前缀。 */
+function safePrefix(text: string, max: number): string {
+  const cut = surrogateAwareCut(text, Math.max(0, Math.min(max, text.length)));
+  return text.slice(0, cut);
+}
+
+const CARD_TRUNCATE_SUFFIX = '\n\n…';
+
+/** 在预算内优先选段落/换行/空格边界；都不满足时退回硬切点。 */
+function chooseMarkdownBoundaryCut(text: string, budget: number): number {
+  let cut = budget;
+  const minCut = Math.floor(budget * 0.5);
+  const paragraphBreak = text.lastIndexOf('\n\n', cut);
+  if (paragraphBreak >= minCut) return paragraphBreak;
+  const lineBreak = text.lastIndexOf('\n', cut);
+  if (lineBreak >= minCut) return lineBreak;
+  const space = text.lastIndexOf(' ', cut);
+  if (space >= minCut) return space;
+  return cut;
+}
+
+interface LineIndex {
+  starts: number[];
+}
+
+function buildLineIndex(text: string): LineIndex {
+  const starts = [0];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '\n') starts.push(i + 1);
+  }
+  return { starts };
+}
+
+function lineEndOffset(text: string, index: LineIndex, line: number): number {
+  const nextStart = index.starts[line + 1];
+  // 不含行尾的 \n
+  return nextStart === undefined ? text.length : nextStart - 1;
+}
+
+/** 本次追加的省略号标记（后缀 `\n\n…` 的最后一个码元）。 */
+const TRUNCATE_MARK = '…';
+
+/**
+ * 本次追加的后缀是否已是「最终块」的独立段落。
+ *
+ * 必须命中 token 流末尾的 `paragraph_open / inline('…') / paragraph_close`
+ * 序列：只向前找最近的 inline `…` 会误用源文更早的同名段落（例如开头就有一个
+ * `…` 段落、而本次后缀其实被吞进了未闭合代码块）。
+ */
+function appendedSuffixIsSeparateParagraph(src: string): boolean {
+  const tokens = cardMarkdownParser.parse(src, {});
+  const n = tokens.length;
+  if (n < 3) return false;
+  return tokens[n - 1]!.type === 'paragraph_close'
+    && tokens[n - 2]!.type === 'inline'
+    && tokens[n - 2]!.content === TRUNCATE_MARK
+    && tokens[n - 3]!.type === 'paragraph_open';
+}
+
+/** 若 src 的最后一个 token 是 fence（说明新增后缀被吞进未闭合代码块），返回该 fence 开围栏行起始偏移。 */
+function trailingFenceOpenOffset(src: string): number | undefined {
+  const lineIndex = buildLineIndex(src);
+  const tokens = cardMarkdownParser.parse(src, {});
+  const last = tokens[tokens.length - 1];
+  if (last?.type === 'fence' && last.map) {
+    return lineIndex.starts[last.map[0]!] ?? 0;
+  }
+  return undefined;
+}
+
+interface OpenFenceInfo {
+  /** 开围栏行在 prefix 中的起始偏移（用于保守回退）。 */
+  openOffset: number;
+  /** 可直接追加的闭合围栏（复制开围栏缩进与标记长度）。 */
+  closeSuffix: string;
+  /** 标记长度极端（远超合法围栏），不构造巨大闭合串，直接保守丢弃该围栏。 */
+  oversized?: boolean;
+}
+
+/** 合法围栏标记通常只有 3~几十个反引号；超过此值视为病态输入，避免同步路径上的高成本处理。 */
+const MAX_SANE_FENCE_MARKER = 10_000;
+
+/**
+ * 若 prefix 结尾停在一个未闭合围栏里，返回开围栏位置与一个候选闭合串。
+ * 用 markdown-it 的 block token + 行映射判定，容器（列表/引用）缩进规则交给解析器。
+ *
+ * 注意 token.map = [开围栏行, 独占端行]：闭合 fence 的 map[1] 是关闭行的下一行，
+ * 因此实际最后一行下标是 map[1] - 1；单行未闭合围栏的最后一行就是开围栏行本身
+ * （其内容恰为一串标记，不能据此误判成关闭），故还要求关闭行严格晚于开围栏行。
+ */
+function openFenceAtEnd(prefix: string): OpenFenceInfo | undefined {
+  const lineIndex = buildLineIndex(prefix);
+  const tokens = cardMarkdownParser.parse(prefix, {});
+  for (let ti = tokens.length - 1; ti >= 0; ti -= 1) {
+    const token = tokens[ti]!;
+    if (token.type !== 'fence' || !token.map) continue;
+    const [openLine, exclusiveEndLine] = token.map;
+    const lastLine = exclusiveEndLine - 1;
+    const lastLineStart = lineIndex.starts[lastLine] ?? 0;
+    const lastLineEnd = lineEndOffset(prefix, lineIndex, lastLine);
+    const lastLineSrc = prefix.slice(lastLineStart, lastLineEnd);
+    const closeMarkerRe = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
+    const closed = lastLine > openLine && closeMarkerRe.test(lastLineSrc);
+    if (closed) return undefined;
+    const openStart = lineIndex.starts[openLine] ?? 0;
+    const openEnd = lineEndOffset(prefix, lineIndex, openLine);
+    const openLineSrc = prefix.slice(openStart, openEnd);
+    const openMatch = /^([ \t]*)(`{3,}|~{3,})/.exec(openLineSrc);
+    if (!openMatch) return undefined;
+    const indent = openMatch[1]!;
+    const marker = token.markup && token.markup.length >= openMatch[2]!.length ? token.markup : openMatch[2]!;
+    if (marker.length > MAX_SANE_FENCE_MARKER) {
+      return { openOffset: openStart, closeSuffix: '', oversized: true };
+    }
+    return { openOffset: openStart, closeSuffix: `\n${indent}${marker}` };
+  }
+  return undefined;
+}
+
+/**
+ * 卡片 Markdown 截断：保留换行、段落、列表层级、缩进和代码块；超长时优先在段落/换行边界截断。
+ *
+ * 结构安全策略（不再逐例补内联标记）：
+ * - 后缀是独立段落（`\n\n…`），因此上一段未闭合的 `**`/反引号无法跨过空行影响省略号；
+ *   切在块中间时，源文未配对的行内标记按 CommonMark 作为字面量保留，不追加可能错位的闭合符。
+ * - 唯一会吞掉后缀的是未闭合围栏：用 markdown-it 权威判定，优先复制开围栏缩进补闭合符；
+ *   若补闭合后解析器仍认为省略号在代码块内（复杂列表容器等），保守把切点回退到开围栏行首。
+ * - 长度（含后缀与闭合符）一定 ≤ max，且不含孤立代理项；cut 每轮严格减小，必然收敛。
+ */
+export function truncateMarkdown(text: string | undefined, max: number): string {
+  const normalized = normalizeCardMarkdown(text);
+  if (max <= 0) return '';
+  if (normalized.length <= max) return normalized;
+  if (max <= CARD_TRUNCATE_SUFFIX.length) return safePrefix(normalized, max);
+
+  const headBudget = max - CARD_TRUNCATE_SUFFIX.length;
+  let cut = surrogateAwareCut(normalized, chooseMarkdownBoundaryCut(normalized, headBudget));
+
+  for (let iter = 0; iter < 100_000; iter += 1) {
+    const head = normalized.slice(0, cut).replace(/[ \t\n]+$/, '');
+    const openFence = openFenceAtEnd(head);
+
+    // 病态超长标记：不构造等长闭合串，直接回退到开围栏行之前。
+    if (openFence?.oversized) {
+      cut = surrogateAwareCut(normalized, openFence.openOffset);
+      continue;
+    }
+
+    // 最佳努力：若末尾是未闭合围栏，复制其缩进/标记补一个闭合符以保留代码正文。
+    const base = openFence ? head + openFence.closeSuffix : head;
+    const result = `${base}${CARD_TRUNCATE_SUFFIX}`;
+
+    if (result.length > max) {
+      const overflow = result.length - max;
+      // cut 每轮严格减小；长围栏闭合符也会随 cut 回退而消失，不存在不动点。
+      cut = surrogateAwareCut(normalized, Math.max(0, cut - overflow));
+      continue;
+    }
+    if (appendedSuffixIsSeparateParagraph(result)) return result;
+
+    // 后缀仍被吞在代码块里（常见于列表容器缩进导致补的闭合符不被承认）：
+    // 直接把切点跳到末尾 fence 的开围栏行首，整段丢弃，保证一次大跳而非逐字符收缩。
+    const fenceOffset = trailingFenceOpenOffset(result);
+    if (fenceOffset !== undefined && fenceOffset < cut) {
+      cut = surrogateAwareCut(normalized, fenceOffset);
+      continue;
+    }
+    cut = surrogateAwareCut(normalized, Math.max(0, cut - 1));
+  }
+  return safePrefix(normalized, max);
 }

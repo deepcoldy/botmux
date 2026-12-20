@@ -28,6 +28,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 import { config } from '../src/config.js';
+import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot } from '../src/bot-registry.js';
 import {
   setIpcAuthSecret,
@@ -242,13 +243,13 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     expect(native.status).toBe(0);
     expect(native.stdout).toBe('');
     expect(send).toHaveBeenCalledTimes(1);
-    expect(send.mock.calls[0]?.[0]).toMatchObject({ type: 'prompt_submitted', nativeWake: { turnId, taskIds: ['fixture-task'] } });
+    expect(send.mock.calls[0]?.[0]).toMatchObject({ type: 'prompt_submitted', at: expect.any(Number), nativeWake: { turnId, taskIds: ['fixture-task'] } });
 
     const ordinary = await runUserPromptHook({ ...hook, promptId: 'c57ae40e-bce7-40a0-9548-dabe5b697c14' });
     expect(ordinary.status).toBe(0);
     expect(JSON.parse(ordinary.stdout).hookSpecificOutput.additionalContext).toBe('IM context');
     expect(send).toHaveBeenCalledTimes(2);
-    expect(send.mock.calls[1]?.[0]).toEqual({ type: 'prompt_submitted', fingerprint: fingerprintPromptText(prompt), prefix: prefixOf(prompt) });
+    expect(send.mock.calls[1]?.[0]).toEqual({ type: 'prompt_submitted', at: expect.any(Number), fingerprint: fingerprintPromptText(prompt), prefix: prefixOf(prompt) });
   });
 
   it.each([200, 400, 403, 404, 500, 503])('blocks a recognized native wake after an unconfirmed daemon HTTP %s', async (status) => {
@@ -401,6 +402,11 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     mkdirSync(skillDir, { recursive: true });
     writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: deploy-helper\ndescription: Deploy checks\n---\nCheck logs.\n');
     installLocalSkill(skillDir, { link: false });
+    // This e2e covers the visible prompt-channel catalog and its sidecar rekey
+    // through the real hook. Claude auto/native now delivers via --plugin-dir
+    // only, so pin the preserved explicit prompt delivery for this assertion.
+    writeFileSync(globalConfigPath, JSON.stringify({ skills: { delivery: 'prompt' } }));
+    invalidateGlobalConfigCache();
     const generation = prepareCliPluginGeneration({
       sessionId,
       bot: {
@@ -627,7 +633,7 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     expect(out.hookSpecificOutput.hookEventName).toBe('UserPromptSubmit');
     expect(out.hookSpecificOutput.additionalContext).toBe(envelope);
     expect(send.mock.calls[0]?.[0]).toEqual({
-      type: 'prompt_submitted',
+      type: 'prompt_submitted', at: expect.any(Number),
       fingerprint: fingerprintPromptText(wrapped),
       prefix: prefixOf(wrapped),
       keyCandidates: [

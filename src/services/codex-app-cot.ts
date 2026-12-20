@@ -1,3 +1,4 @@
+import { containsMemoryCitationTag, stripTrailingMemoryCitationAndSentinel } from './bridge-fallback-gate.js';
 import type { CotEntry } from '../types.js';
 import { CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES } from '../utils/codex-app-control.js';
 
@@ -15,8 +16,12 @@ function bounded(value: unknown, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string {
-  const text = bounded(value, maxChars);
+function boundedRaw(value: unknown, max: number): string {
+  const text = typeof value === 'string' ? value : '';
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function capUtf8(text: string, maxBytes: number): string {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
   const ellipsis = '…';
   let result = '';
@@ -28,6 +33,25 @@ function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string
     bytes += characterBytes;
   }
   return `${result}${ellipsis}`;
+}
+
+function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string {
+  return capUtf8(bounded(value, maxChars), maxBytes);
+}
+
+function boundedUtf8Raw(value: unknown, maxChars: number, maxBytes: number): string {
+  return capUtf8(boundedRaw(value, maxChars), maxBytes);
+}
+
+// Authoritative completed text shares the stream's leading-trimmed coordinates
+// (leading whitespace stripped before capping; internal and trailing whitespace
+// preserved until emission) so `startsWith` and `emitted` stay aligned while
+// over-long leading whitespace runs can never fill the head cap with "…" and
+// drop the real tail (or shadow `item.text` fallback).
+function boundedAuthoritative(value: unknown, maxChars: number, maxBytes: number): string {
+  const text = typeof value === 'string' ? value.trimStart() : '';
+  if (!text) return '';
+  return capUtf8(boundedRaw(text, maxChars), maxBytes);
 }
 
 function appendBounded(current: string, delta: string, max: number): string {
@@ -139,18 +163,38 @@ function toolResult(item: Record<string, unknown>): CotEntry | undefined {
   };
 }
 
+function reasoningSummaryBlocks(item: Record<string, unknown>): string[] {
+  const rawBlocks: unknown[] = Array.isArray(item.summary) ? item.summary : [];
+  return rawBlocks
+    .map(block => typeof block === 'string'
+      ? block
+      : block && typeof block === 'object'
+        ? (block as Record<string, unknown>).text
+        : '')
+    .filter((text): text is string => typeof text === 'string');
+}
+
 function completedReasoningText(item: Record<string, unknown>): string {
-  const summary = Array.isArray(item.summary)
-    ? item.summary
-        .map(block => typeof block === 'string'
-          ? bounded(block, THINKING_MAX_CHARS)
-          : block && typeof block === 'object'
-            ? bounded((block as Record<string, unknown>).text, THINKING_MAX_CHARS)
-            : '')
-        .filter(Boolean)
-        .join('\n\n')
-    : '';
-  return boundedUtf8(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+  // Strip leading whitespace on each block before capping so neither a
+  // whitespace-only block nor an over-long leading whitespace prefix can cap
+  // into "…" and hide real text or the `item.text` fallback. Internal and
+  // trailing whitespace stay raw until emission to match `state.full`.
+  const blocks = reasoningSummaryBlocks(item)
+    .map(text => text.trimStart())
+    .filter(text => text.length > 0)
+    .map(text => boundedRaw(text, THINKING_MAX_CHARS));
+  const summary = blocks.join('\n\n');
+  return boundedAuthoritative(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+}
+
+// Raw block join preserves every block's text. The stream only trims the single
+// global leading run (later blocks' leading spaces are internal separators it
+// keeps), so this is normalized to that same global-trim coordinate for the
+// `startsWith` alignment in completeStream; the per-block-trimmed
+// completedReasoningText stays the cap-safe output candidate.
+function rawReasoningText(item: Record<string, unknown>): string {
+  const summary = reasoningSummaryBlocks(item).filter(text => text.length > 0).join('\n\n');
+  return summary || (typeof item.text === 'string' ? item.text : '');
 }
 
 interface TextStreamState {
@@ -158,16 +202,33 @@ interface TextStreamState {
   emitted: number;
 }
 
-function readyTextBoundary(text: string): number {
+function readyTextBoundary(text: string, trailingWhitespace: boolean): number {
   const paragraph = text.lastIndexOf('\n');
   if (paragraph >= 0) return paragraph + 1;
   for (let index = text.length - 1; index >= 0; index--) {
     if ('。！？!?'.includes(text[index])) return index + 1;
-    if (text[index] === '.' && (index + 1 === text.length || /\s/.test(text[index + 1]))) return index + 1;
+    if (text[index] !== '.') continue;
+    // A delta ending in "3." may continue with "79.0". Wait for more text
+    // or item completion, unless the delta already supplied a word break.
+    if (index + 1 === text.length && !trailingWhitespace && /\d/.test(text[index - 1])) continue;
+    if (index + 1 === text.length || /\s/.test(text[index + 1])) return index + 1;
   }
   if (text.length < STREAM_CHUNK_TARGET_CHARS) return 0;
   const space = text.lastIndexOf(' ', STREAM_CHUNK_TARGET_CHARS);
-  return space > STREAM_CHUNK_TARGET_CHARS / 2 ? space + 1 : STREAM_CHUNK_TARGET_CHARS;
+  if (space > STREAM_CHUNK_TARGET_CHARS / 2) return space + 1;
+  // At a delta boundary the same character can start a version or end a
+  // token such as 120V or C++. Keep the whole token when it fits.
+  const chunk = text.slice(0, STREAM_CHUNK_TARGET_CHARS);
+  const tokenStart = chunk.search(/[\w.+-]+$/);
+  if (tokenStart > 0) return tokenStart;
+  // For an overlong identifier, confirm a possible numeric prefix before
+  // splitting it off. Otherwise keep advancing even on a run of digits.
+  if (tokenStart === 0 && /[vV+-]$/.test(chunk)) {
+    if (text.length === chunk.length && !trailingWhitespace) return 0;
+    if (/\d/.test(text.charAt(chunk.length))) return chunk.length - 1;
+  }
+  const numberStart = chunk.search(/[vV+-]?\d[\d.]*$/);
+  return numberStart > 0 ? numberStart : STREAM_CHUNK_TARGET_CHARS;
 }
 
 /**
@@ -185,45 +246,80 @@ export class CodexAppCotCollector {
   }
 
   private appendStream(key: string, delta: string): TextStreamState {
-    const state = this.streams.get(key) ?? { full: '', emitted: 0 };
-    state.full = boundedUtf8(appendBounded(state.full, delta, THINKING_MAX_CHARS), THINKING_MAX_CHARS, THINKING_MAX_BYTES);
-    this.streams.set(key, state);
+    const existing = this.streams.get(key);
+    const state = existing ?? { full: '', emitted: 0 };
+    // Strip leading whitespace before the first non-whitespace character enters
+    // the stream so leading padding shares coordinates with boundedAuthoritative
+    // and never consumes the head cap; once non-empty, keep deltas raw so
+    // whitespace-only separator deltas remain intact.
+    const nextDelta = state.full.length === 0 ? delta.trimStart() : delta;
+    if (!nextDelta) return state;
+    state.full = boundedUtf8Raw(appendBounded(state.full, nextDelta, THINKING_MAX_CHARS), THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    if (!existing) this.streams.set(key, state);
     return state;
   }
 
-  private completeStream(key: string, authoritativeText = ''): CotEntry[] {
+  private completeStream(
+    key: string,
+    kind: 'thinking' | 'text',
+    authoritativeText = '',
+    rawAuthoritative?: string,
+  ): CotEntry[] {
     const state = this.streams.get(key) ?? { full: '', emitted: 0 };
-    if (authoritativeText && authoritativeText.startsWith(state.full)) {
-      state.full = boundedUtf8(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
-    } else if (!state.full) {
-      state.full = boundedUtf8(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    // Cap-safe, per-block-trimmed candidate for output and for a stream that
+    // only differs by edge normalization.
+    const normalized = boundedAuthoritative(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    // The delta stream trims only the single global leading run (later blocks'
+    // leading spaces are internal separators it preserves), so the matching
+    // authoritative candidate must share that global-trim-only coordinate.
+    const aligned = rawAuthoritative !== undefined
+      ? boundedAuthoritative(rawAuthoritative, THINKING_MAX_CHARS, THINKING_MAX_BYTES)
+      : normalized;
+    if (state.full) {
+      // Prefer the cap-safe per-block-trimmed candidate whenever it shares the
+      // stream prefix: it cannot be poisoned by a later block's over-long
+      // leading whitespace that never entered the stream. Only when that
+      // coordinate differs (the stream preserved a later block's leading
+      // spaces as internal separators) fall back to the global-trim
+      // stream-coordinate candidate. If neither aligns, keep the streamed prefix
+      // rather than drop its separators or completion-only tail.
+      if (normalized && normalized.startsWith(state.full)) {
+        state.full = normalized;
+      } else if (aligned && aligned.startsWith(state.full)) {
+        state.full = aligned;
+      }
+    } else {
+      // No stream: the cap-safe trimmed candidate is the whole answer; the raw
+      // candidate must not be used here because a whitespace-only raw block can
+      // cap into a visible "…".
+      state.full = normalized;
     }
     this.streams.delete(key);
     const text = state.full.slice(state.emitted).trim();
-    return text ? [{ kind: 'thinking', text }] : [];
+    return text ? [{ kind, text }] : [];
   }
 
-  private streamReady(key: string, delta: string): CotEntry[] {
+  private streamReady(key: string, kind: 'thinking' | 'text', delta: string): CotEntry[] {
     const state = this.appendStream(key, delta);
     const pending = state.full.slice(state.emitted);
-    const boundary = readyTextBoundary(pending);
+    const boundary = readyTextBoundary(pending, /\s$/.test(delta));
     if (boundary === 0) return [];
     const text = pending.slice(0, boundary).trim();
     state.emitted += boundary;
-    return text ? [{ kind: 'thinking', text }] : [];
+    return text ? [{ kind, text }] : [];
   }
 
   observe(method: string, params: Record<string, unknown>): CotEntry[] {
     if (method === 'item/reasoning/summaryTextDelta') {
       const id = typeof params.itemId === 'string' ? params.itemId : '';
       const delta = typeof params.delta === 'string' ? params.delta : '';
-      return id && delta ? this.streamReady(`reasoning:${id}`, delta) : [];
+      return id && delta ? this.streamReady(`reasoning:${id}`, 'thinking', delta) : [];
     }
     if (method === 'item/agentMessage/delta') {
       const id = typeof params.itemId === 'string' ? params.itemId : '';
       const delta = typeof params.delta === 'string' ? params.delta : '';
       return id && delta && this.messagePhases.get(id) === 'commentary'
-        ? this.streamReady(`message:${id}`, delta)
+        ? this.streamReady(`message:${id}`, 'text', delta)
         : [];
     }
 
@@ -242,7 +338,12 @@ export class CodexAppCotCollector {
 
     if (record.type === 'reasoning') {
       const id = itemId(record);
-      return this.completeStream(`reasoning:${id}`, completedReasoningText(record));
+      return this.completeStream(
+        `reasoning:${id}`,
+        'thinking',
+        completedReasoningText(record),
+        rawReasoningText(record),
+      );
     }
     if (record.type === 'agentMessage') {
       const id = itemId(record);
@@ -251,7 +352,8 @@ export class CodexAppCotCollector {
       if (publicText) {
         return this.completeStream(
           `message:${id}`,
-          boundedUtf8(record.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES),
+          'text',
+          boundedAuthoritative(record.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES),
         );
       }
       this.streams.delete(`message:${id}`);
@@ -260,6 +362,28 @@ export class CodexAppCotCollector {
     const result = toolResult(record);
     return result ? [result] : [];
   }
+}
+
+// Only the authoritative completed item is a card update. The CoT stream can
+// contain partial sentences, tool data, summaries and asynchronous notices.
+export function prepareCodexCommentaryMarker(turnId: string, method: string, item: unknown): CodexAppCotMarker | undefined {
+  if (method !== 'item/completed' || !item || typeof item !== 'object') return;
+  const message = item as Record<string, unknown>;
+  if (message.type !== 'agentMessage' || message.phase !== 'commentary' || message.delivery === 'async'
+    || message.questions != null || typeof message.text !== 'string') return;
+  const text = boundedPublicCommentary(message.text);
+  if (text) return prepareCodexAppCotMarker(turnId, [{ kind: 'text', text }]);
+}
+
+export function boundedPublicCommentary(input: string): string | undefined {
+  const prose = stripTrailingMemoryCitationAndSentinel(input.trim());
+  // Residual envelope (inline/malformed/cross-family/orphan open or close tag)
+  // must never reach the public CoT card. Covers both Codex <oai-mem-citation>
+  // and TRAE 0.223.0+ <trae-mem-citation>.
+  if (containsMemoryCitationTag(prose)) return;
+  // Cap by code point before the byte budget so a surrogate pair stays intact.
+  const prefix = Array.from(prose.trim().slice(0, 802));
+  return boundedUtf8(prefix.length > 400 ? prefix.slice(0, 399).join('') + '…' : prefix.join(''), 800, 1200);
 }
 
 export interface CodexAppCotMarker {
@@ -311,7 +435,7 @@ export function prepareCodexAppCotMarker(turnId: string, entries: CotEntry[]): C
   if (payloadBytes(payload) > CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES) {
     for (let index = payload.entries.length - 1; index >= 0; index--) {
       const entry = payload.entries[index];
-      const key = entry.kind === 'thinking' ? 'text' : entry.kind === 'tool_call' ? 'args' : 'result';
+      const key = (entry.kind === 'thinking' || entry.kind === 'text') ? 'text' : entry.kind === 'tool_call' ? 'args' : 'result';
       fitEntryTextToPayload(payload, entry, key);
       if (payloadBytes(payload) <= CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES) break;
     }
@@ -331,11 +455,11 @@ export function normalizeCodexAppCotMarker(payload: unknown): CodexAppCotMarker 
   for (const entry of record.entries) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined;
     const value = entry as Record<string, unknown>;
-    if (value.kind === 'thinking') {
+    if (value.kind === 'thinking' || value.kind === 'text') {
       if (typeof value.text !== 'string' || !value.text || value.text.length > THINKING_MAX_CHARS
           || Buffer.byteLength(value.text, 'utf8') > THINKING_MAX_BYTES
           || Object.keys(value).some(key => key !== 'kind' && key !== 'text')) return undefined;
-      entries.push({ kind: 'thinking', text: value.text });
+      entries.push({ kind: value.kind, text: value.text });
       continue;
     }
     if (value.kind === 'tool_call') {

@@ -1,11 +1,8 @@
 /**
  * Machine-auth client for scheduled tasks of a platform-hosted Bot.
  *
- * A hosted Bot's credential grant needs a platform TurnAuth for the turn. A
- * scheduled fire has no inbound event to carry one, so the daemon registers the
- * task once with the TurnAuth of the person's own turn (`register`), asks the
- * platform for a fresh TurnAuth on every fire (`turn`), and drops the
- * registration when the task is removed (`revoke`).
+ * The daemon registers a task once with the TurnAuth of the person's own turn
+ * (`register`) and drops the registration when the task is removed (`revoke`).
  *
  * Shape mirrors `credential-request-client.ts`: binding + http are injectable
  * and no call throws.
@@ -14,7 +11,6 @@ import { postJson } from './platform-http.js';
 import { readPlatformBindingByUrl } from './binding.js';
 import { withHardTimeout } from './credential-grant-client.js';
 
-export const HOSTED_SCHEDULE_FIRE_EVENT_TYPE = 'botmux.schedule.fire';
 const HOSTED_SCHEDULES_PATH = '/v1/machine/hosted-schedules';
 const REQUEST_TIMEOUT_MS = 10_000;
 
@@ -29,20 +25,11 @@ export type HostedScheduleFailure =
   | { ok: false; reason: 'unbound' }
   /** The platform does not have the endpoint (any 404). */
   | { ok: false; reason: 'not_deployed' }
-  /** The task is not registered to run as this person (never, or revoked). */
-  | { ok: false; reason: 'unregistered' }
   | { ok: false; reason: 'failed'; detail: string };
-
-export interface HostedScheduleTurn {
-  turnProof: string;
-  turnGrantId: string;
-  expiresAt: number;
-}
 
 /** Register and revoke are one ordered stream per task. In particular, a
  * deletion revoke invoked while a card registration is in flight must reach
- * the platform after that registration, never before it. Turn acquisition is
- * deliberately outside this queue and remains fail-closed on its own. */
+ * the platform after that registration, never before it. */
 const mutationChains = new Map<string, Promise<void>>();
 function serializedMutation<T>(
   req: { appId: string; scheduleId: string },
@@ -60,7 +47,7 @@ function serializedMutation<T>(
 }
 
 async function post(
-  action: 'register' | 'turn' | 'revoke',
+  action: 'register' | 'revoke',
   body: Record<string, unknown>,
   opts: HostedScheduleClientOptions,
 ): Promise<{ ok: true; json: Record<string, unknown> } | HostedScheduleFailure> {
@@ -76,7 +63,6 @@ async function post(
     }), timeoutMs);
     const rec = (json && typeof json === 'object' ? json : {}) as Record<string, unknown>;
     if (status === 404) return { ok: false, reason: 'not_deployed' };
-    if (status === 403 && rec.error === 'hosted_schedule_unregistered') return { ok: false, reason: 'unregistered' };
     if (status < 200 || status >= 300) {
       return { ok: false, reason: 'failed', detail: `http ${status}${typeof rec.error === 'string' ? ` ${rec.error}` : ''}` };
     }
@@ -104,24 +90,6 @@ export async function registerHostedSchedule(
     return { ok: false, reason: 'failed', detail: 'invalid register response' };
   }
   return { ok: true };
-}
-
-/** Obtain the platform TurnAuth of one fire. A retry of the same fire returns the same TurnAuth. */
-export async function acquireHostedScheduleTurn(
-  req: { appId: string; scheduleId: string; fireId: string; unionId: string },
-  opts: HostedScheduleClientOptions,
-): Promise<({ ok: true } & HostedScheduleTurn) | HostedScheduleFailure> {
-  const result = await post('turn', {
-    appId: req.appId, scheduleId: req.scheduleId, fireId: req.fireId, unionId: req.unionId,
-  }, opts);
-  if (!result.ok) return result;
-  const { turnProof, turnGrantId, expiresAt } = result.json;
-  if (typeof turnProof !== 'string' || turnProof.length === 0 || turnProof.length > 16 * 1024
-    || typeof turnGrantId !== 'string' || !/^[A-Za-z0-9_-]{16,200}$/.test(turnGrantId)
-    || typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0) {
-    return { ok: false, reason: 'failed', detail: 'invalid turn response' };
-  }
-  return { ok: true, turnProof, turnGrantId, expiresAt };
 }
 
 /** Drop the task's registration. Removing an unknown task succeeds. */

@@ -27,6 +27,25 @@ const gitProcessSnapshots = new WeakMap<DaemonSession, {
 }>();
 const compactJwt = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
+/**
+ * The tool-credential lease must not outlive the JWT itself. The platform's
+ * `expiresAt` can lag the token's own `exp` (or describe a token that is
+ * already expired), and the wrapper disables bytedcli's client-side expiry skew
+ * for the export command, so the daemon must enforce the hard expiry here.
+ * Clamp to `min(platform lease, JWT exp)`; a JWT without a parseable `exp`
+ * keeps the platform lease.
+ */
+export function effectiveWebhookCredentialExpiryMs(platformExpiresAtMs: number, jwt: string): number {
+  const exp = jwtClaims(jwt)?.exp;
+  // Any finite numeric exp is a hard expiry claim, including 0 or negative
+  // (already expired). Only a missing / non-numeric / non-finite exp keeps the
+  // platform lease.
+  if (typeof exp === 'number' && Number.isFinite(exp)) {
+    return Math.min(platformExpiresAtMs, exp * 1000);
+  }
+  return platformExpiresAtMs;
+}
+
 export function rememberWebhookGitPreDispatchProcesses(ds: DaemonSession, turnId: string, procRoot?: string): void {
   const generation = ds.workerGeneration;
   if (generation === undefined) return;
@@ -77,9 +96,13 @@ export async function bindWebhookToolCredential(
     if (typeof username !== 'string' || !/^[^\s@\x00]{1,128}$/.test(username)
       || typeof jwt !== 'string' || jwt.length > 16384 || !compactJwt.test(jwt)
       || typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() || credentials.has(turnId)) return false;
-    const timer = setTimeout(() => clearWebhookToolCredential(turnId), Math.min(2147483647, expiresAt - Date.now()));
+    // Never lease a credential beyond the JWT's own exp, even if the platform
+    // reports a later expiresAt (or an already-expired token).
+    const effectiveExpiresAt = effectiveWebhookCredentialExpiryMs(expiresAt, jwt);
+    if (effectiveExpiresAt <= Date.now()) return false;
+    const timer = setTimeout(() => clearWebhookToolCredential(turnId), Math.min(2147483647, effectiveExpiresAt - Date.now()));
     timer.unref();
-    credentials.set(turnId, { appId, openId, unionId, jwt, username, expiresAt, timer });
+    credentials.set(turnId, { appId, openId, unionId, jwt, username, expiresAt: effectiveExpiresAt, timer });
     return true;
   } catch {
     return false;

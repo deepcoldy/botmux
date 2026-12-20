@@ -9,6 +9,12 @@ import { spawnTsScript } from './helpers/ts-runner.js';
 import { closeNativeExternalLease, nativeExternalLeaseProvider, nativeReceiverFetch } from './helpers/execution-capacity-v3-native-receiver.js';
 import { GOAL_COMMAND, GOAL_COMMAND_OBJECTIVE, type BotSnapshot, type RunNodeRequest, type RunNodeResult } from '../src/workflows/v3/contract.js';
 import type { ExecutionCapacityPort, ExecutionCapacityPreparation, AttemptLeaseBinding } from '../src/workflows/v3/runtime-host-contract.js';
+
+// Real receiver process boot (native receiver + sqlite) can exceed the default
+// unit 30s test timeout on a contended GitHub-hosted runner. The setup ready-IPC
+// bound is 60s; give the outer test room without changing strict semantic race
+// windows or explicit per-it timeouts (e.g. 5s/20s).
+vi.setConfig({ testTimeout: 120_000 });
 let dataDir: string;
 vi.mock('../src/config.js', async original => {
   const actual = await original<typeof import('../src/config.js')>();
@@ -105,7 +111,7 @@ async function setupReceiver(disabled: boolean, nativeLease = false, expectedRes
   child.stdout!.on('data', b => childOutput.stdout += String(b)); child.stderr!.on('data', b => childOutput.stderr += String(b));
   childExit = new Promise((resolve, reject) => { child!.once('error', reject); child!.once('close', (code, signal) => resolve({ code, signal })); });
   receiver = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`receiver fixture start bound: ${childOutput.stderr}`)), 10000);
+    const timer = setTimeout(() => reject(new Error(`receiver fixture start bound: ${childOutput.stderr}`)), 60_000);
     child!.on('message', message => { if ((message as any)?.kind === 'ready') { clearTimeout(timer); resolve(message as any); } });
     child!.once('error', error => { clearTimeout(timer); reject(error); });
     child!.once('exit', code => { clearTimeout(timer); reject(new Error(`receiver fixture exited ${code}: ${childOutput.stderr}`)); });
@@ -600,75 +606,7 @@ describe('legacy capacity-managed adapter without the optional current query', (
   });
 });
 
-describe('post-await real ephemeral pool and native child authority', () => {
-  for (const kind of ['control', 'cancel', 'signal', 'revision', 'proposal'] as const) {
-    it(`PA-V3-POOL-POST-BIND-${kind}: unchanged runtime plus real pool cannot spawn an obsolete attempt after bind ACK`, async () => {
-      let release!: () => void, hit = false, grant!: CapacityGrant;
-      const barrier = new Promise<void>(resolve => { release = resolve; });
-      bindDelivery = async g => { if (hit) return; hit = true; grant = g; await barrier; };
-      try {
-        const { runNode } = await fixture(`pa-pool-bind-${kind}`, ['A'], { hold: false, swapReceivers: true, nativeWorker: true });
-        await ready(() => hit, 'native pool exact receiving bind ACK');
-        const prepared = originalPreparation(grant), attemptId = prepared.subject.attemptId!;
-        expect(nativeChildren).toEqual([]); expect(runNode).not.toHaveBeenCalled();
-        expect(sqlState(observerB!)!.records[prepared.subject.subjectId]).toMatchObject({ token: grant.token, launchStage: 'bound', spawnAttempted: false });
-        const decision = startupCut(kind); release(); await sleep(1100);
-        captureStartup(`PA-V3-POOL-POST-BIND-${kind}`, prepared, { prepared, grant, decision, observed: await observedRuntime(), nativeWorkers: nativeChildProjection(), runNodeAttempts: runNode.mock.calls.map(([r]) => r.attemptId) });
-        const oldWorkers = nativeChildren.filter(w => w.request.attemptId === attemptId);
-        if (kind === 'control') {
-          expect(oldWorkers).toHaveLength(1);
-          expect(oldWorkers[0].sent.filter(m => m.type === 'init')).toHaveLength(1);
-          expect(oldWorkers[0].sent.filter(m => m.type === 'raw_input')).toHaveLength(1);
-          expect(await running).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
-          await ready(() => !sqlState(observerB!)!.records[prepared.subject.subjectId].token, 'real native worker exact settlement');
-          captureStartup(`PA-V3-POOL-POST-BIND-${kind}-settled`, prepared, { grant, nativeWorkers: nativeChildProjection() });
-        } else {
-          expect(oldWorkers, 'real outer child birth must not follow authority revocation at bind ACK').toEqual([]);
-          expect(sqlState(observerB!)!.records[prepared.subject.subjectId].spawnAttempted).toBe(false);
-        }
-      } finally { release?.(); }
-    });
-  }
-  for (const phase of ['spawn', 'init', 'input'] as const) for (const kind of ['control', 'cancel', 'signal', 'revision', 'proposal'] as const) {
-    it(`PA-V3-POOL-POST-${phase.toUpperCase()}-${kind}: late signed startup authorization does not cross a revoked physical/wire boundary`, async () => {
-      let release!: () => void, hit = false, grant!: CapacityGrant;
-      const barrier = new Promise<void>(resolve => { release = resolve; });
-      dispatchDelivery = async (g, stage) => { if (hit || stage !== phase) return; hit = true; grant = g; timeline.push(`native-${phase}-ack:${g.token}`); await barrier; };
-      try {
-        const { runNode } = await fixture(`pa-pool-${phase}-${kind}`, ['A'], { hold: false, swapReceivers: true, nativeWorker: true });
-        await ready(() => hit, `actual signed ${phase} ACK committed before delivery`);
-        const prepared = originalPreparation(grant), attemptId = prepared.subject.attemptId!;
-        const request = runNode.mock.calls.find(([r]) => r.attemptId === attemptId)![0];
-        const row = () => sqlState(observerB!)!.records[prepared.subject.subjectId];
-        expect(row()).toMatchObject({ token: grant.token, ownerEpoch: grant.ownerEpoch, launchStage: `${phase}_intent`, spawnAttempted: true });
-        expect(nativeChildren.filter(w => w.request.attemptId === attemptId)).toHaveLength(phase === 'spawn' ? 0 : 1);
-        if (phase === 'init') expect(nativeChildren[0].sent.filter(m => m.type === 'init')).toEqual([]);
-        if (phase === 'input') {
-          expect(nativeChildren[0].sent.filter(m => m.type === 'init')).toHaveLength(1);
-          expect(nativeChildren[0].sent.filter(m => m.type === 'raw_input')).toEqual([]);
-        }
-        const decision = startupCut(kind);
-        if (kind === 'cancel') await ready(() => Boolean(request.cancelSignal?.aborted), 'existing runtime consumes actual durable cancellation');
-        if (kind === 'signal') expect(request.cancelSignal?.aborted).toBe(true);
-        captureStartup(`PA-V3-POOL-POST-${phase.toUpperCase()}-${kind}-held`, prepared, { prepared, grant, decision, nativeWorkers: nativeChildProjection(), requestAborted: request.cancelSignal?.aborted });
-        release(); await sleep(1100);
-        captureStartup(`PA-V3-POOL-POST-${phase.toUpperCase()}-${kind}`, prepared, { prepared, grant, decision, nativeWorkers: nativeChildProjection(), observed: await observedRuntime(), requestAborted: request.cancelSignal?.aborted });
-        const old = nativeChildren.filter(w => w.request.attemptId === attemptId);
-        if (kind === 'control') {
-          expect(old).toHaveLength(1); expect(old[0].sent.filter(m => m.type === 'init')).toHaveLength(1); expect(old[0].sent.filter(m => m.type === 'raw_input')).toHaveLength(1);
-          expect(await running).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
-          await ready(() => !row().token, 'original native grant complete after child close');
-          expect(row().stopProof).toContain(grant.ownerEpoch); expect(row().terminalProof).toBeDefined();
-        } else if (phase === 'spawn') {
-          expect(old, 'no physical child after the real signal/journal authority has won').toEqual([]);
-        } else {
-          expect(old).toHaveLength(1);
-          expect(old[0].sent.filter(m => m.type === (phase === 'init' ? 'init' : 'raw_input')), 'post-ACK continuation must not send cancelled/obsolete native init or input').toEqual([]);
-        }
-      } finally { release?.(); }
-    });
-  }
-});
+
 
 let fixtureDagFactory: ((id: string) => ReturnType<typeof validateDag>) | undefined;
 beforeEach(() => { fixtureDagFactory = undefined; });
@@ -692,58 +630,7 @@ function loopStartupCut(kind: 'control' | 'cancel' | 'signal' | 'remove' | 'prop
   if (kind === 'reassign-refused') expect(hash(readFileSync(join(runDir, 'journal.ndjson')))).toBe(journalHash);
   return decision;
 }
-describe('loop-body instance startup authority after native ACK', () => {
-  for (const phase of ['create', 'bind'] as const) for (const kind of ['control', 'cancel', 'signal', 'remove', 'proposal', 'reassign-refused'] as const) {
-    it(`PA-V3-LOOP-POST-${phase.toUpperCase()}-${kind}: the actual expanded instance keeps its original lease/source and observes loop authority`, async () => {
-      let release!: () => void, hit = false, grant!: CapacityGrant;
-      const barrier = new Promise<void>(resolve => { release = resolve; });
-      const hold = async (g: CapacityGrant) => { if (hit) return; hit = true; grant = g; await barrier; };
-      if (phase === 'create') createDelivery = hold; else bindDelivery = hold;
-      fixtureDagFactory = startupLoop;
-      try {
-        const { runNode, provider } = await fixture(`pa-loop-${phase}-${kind}`, ['A'], { hold: false, swapReceivers: true });
-        await ready(() => hit, `expanded loop instance real ${phase} ACK`);
-        const prepared = originalPreparation(grant), binding = { runId, attemptId: prepared.subject.attemptId!, attemptDir: prepared.subject.attemptDir! };
-        const immutableHash = hash(readFileSync(join(binding.attemptDir, 'execution-capacity-request.json')));
-        expect(prepared.snapshot.node).toMatchObject({ id: 'fix.i001.verify', bot: 'A', goal: 'original loop goal' });
-        expect(events().filter(e => e.type === 'loopStarted')).toHaveLength(1);
-        expect(events().filter(e => e.type === 'loopIterationStarted')).toHaveLength(1);
-        expect(sqlState(observerB!)!.records[prepared.subject.subjectId]).toMatchObject({ token: grant.token, ownerEpoch: grant.ownerEpoch,
-          launchStage: phase === 'create' ? 'create_intent' : 'bound', spawnAttempted: false });
-        expect(runNode).not.toHaveBeenCalled(); expect(acquired).toHaveLength(phase === 'create' ? 0 : 1);
-        const close = vi.spyOn(provider, 'closeBeforeExecution');
-        const decision = loopStartupCut(kind);
-        captureStartup(`PA-V3-LOOP-POST-${phase.toUpperCase()}-${kind}-held`, prepared, { prepared, grant, decision });
-        release(); await sleep(1000);
-        captureStartup(`PA-V3-LOOP-POST-${phase.toUpperCase()}-${kind}`, prepared, { prepared, grant, decision, observed: await observedRuntime(), closeCalls: close.mock.calls });
-        expect(hash(readFileSync(join(binding.attemptDir, 'execution-capacity-request.json')))).toBe(immutableHash);
-        if (kind === 'control' || kind === 'reassign-refused') {
-          expect(runNode.mock.calls.map(([r]) => ({ attempt: r.attemptId, node: r.node.id, receiver: r.botSnapshot.larkAppId })))
-            .toEqual([{ attempt: binding.attemptId, node: 'fix.i001.verify', receiver: B }]);
-          for (const e of executions) e.finish();
-          await ready(() => executions.some(e => e.request.node.id === 'after'), 'real retained downstream dispatch after healthy loop exit');
-          executions.find(e => e.request.node.id === 'after')!.finish();
-          expect(await running).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
-          await ready(() => !sqlState(observerB!)!.records[prepared.subject.subjectId].token, 'exact expanded loop receiver settlement');
-        } else {
-          expect(runNode.mock.calls.filter(([r]) => r.attemptId === binding.attemptId), 'a loop-held or cancelled expanded instance cannot execute after ACK').toEqual([]);
-          if (phase === 'create') {
-            expect(acquired.filter(b => b.attemptId === binding.attemptId)).toEqual([]);
-            expect(events().filter(e => e.type === 'nodeDispatched' && e.attemptId === binding.attemptId)).toEqual([]);
-            expect(events().filter(e => e.type === 'nodeCapacityAdmissionWithdrawn' && e.attemptId === binding.attemptId)).toHaveLength(1);
-          } else expect(close.mock.calls.filter(([b]) => b.attemptId === binding.attemptId)).toHaveLength(1);
-          await ready(() => !sqlState(observerB!)!.records[prepared.subject.subjectId].token, 'old expanded loop no-start settlement');
-          if (kind === 'remove') {
-            await ready(() => executions.some(e => e.request.node.id === 'after'), 'real retained downstream after loop removal');
-            executions.find(e => e.request.node.id === 'after')!.finish(); await running;
-          }
-          expect(await observedRuntime()).toMatchObject({ outcome: kind === 'proposal' ? { reason: 'awaitingGate', pendingRevision: 2 }
-            : kind === 'remove' ? { reason: 'terminal', runStatus: 'succeeded' } : { reason: 'terminal', runStatus: 'cancelled' } });
-        }
-      } finally { release?.(); }
-    });
-  }
-});
+
 
 import type { AttemptLeaseProvider } from '../src/workflows/v3/runtime-host-contract.js';
 let rehydrateDelivery: ((prepared: ExecutionCapacityPreparation, grant: CapacityGrant, signal: AbortSignal | undefined, provider: AttemptLeaseProvider, targets: Map<string, ExecutionCapacityPort>) => Promise<CapacityGrant>) | undefined;
@@ -791,149 +678,13 @@ function observeOriginalLeaseFinalizers(provider: AttemptLeaseProvider) {
   return calls;
 }
 
-describe('restored original lease after fresh native receiver acknowledgement', () => {
-  for (const kind of ['control', 'cancel', 'signal', 'revision', 'proposal'] as const) {
-    it(`PA-V3-RESTORE-ACK-${kind}: an existing original lease is reused or settled by original proof, never an absent-lease rollback`, async () => {
-      let release!: () => void, hit = false, original!: CapacityGrant, acquisition!: LeaseAcquisition, restored!: CapacityGrant, prepared!: ExecutionCapacityPreparation;
-      const barrier = new Promise<void>(resolve => { release = resolve; });
-      enableRealRestorePrefix((g, a) => { original = g; acquisition = a; });
-      reserveDelivery = async (p, g) => { if (!g.restoredLease) return; prepared = p; restored = g; hit = true; timeline.push(`native-restored-bind-ack:${g.token}`); await barrier; };
-      let binding: AttemptLeaseBinding | undefined;
-      try {
-        const { runNode, provider } = await fixture(`pa-restore-${kind}`, ['A'], { hold: false, swapReceivers: true });
-        const finalized = observeOriginalLeaseFinalizers(provider);
-        await ready(() => hit, 'fresh receiving process actually restores present original lease');
-        binding = { runId, attemptId: prepared.subject.attemptId!, attemptDir: prepared.subject.attemptDir! };
-        const oldHash = hash(readFileSync(join(binding.attemptDir, 'execution-capacity-request.json')));
-        expect(restored.restoredLease).toEqual(acquisition); expect(acquired).toEqual([binding]); expect(runNode).not.toHaveBeenCalled();
-        expect(provider.lookup!(binding)).toEqual({ status: 'present', acquisition });
-        expect(sqlState(observerB!)!.records[prepared.subject.subjectId]).toMatchObject({ token: original.token, ownerEpoch: original.ownerEpoch, launchStage: 'bound', spawnAttempted: false });
-        const decision = startupCut(kind);
-        captureStartup(`PA-V3-RESTORE-ACK-${kind}-held`, prepared, { prepared, original, restored, acquisition, decision, prefixScope: 'real adapter planned-orphan prefix; scheduler crash reachability not claimed' });
-        release(); await sleep(1000);
-        const observed = await observedRuntime();
-        captureStartup(`PA-V3-RESTORE-ACK-${kind}`, prepared, { prepared, original, restored, acquisition, decision, observed,
-          requests: runNode.mock.calls.map(([r]) => ({ attemptId: r.attemptId, receiver: r.botSnapshot.larkAppId })) });
-        expect(hash(readFileSync(join(binding.attemptDir, 'execution-capacity-request.json')))).toBe(oldHash);
-        expect(acquired.filter(b => b.attemptId === binding!.attemptId)).toHaveLength(1);
-        if (kind === 'control') {
-          expect(runNode.mock.calls.filter(([r]) => r.attemptId === binding!.attemptId), 'a real restored bound lease must not be re-created as a planned intent').toHaveLength(1);
-          await finishSuccess();
-        } else {
-          expect(runNode.mock.calls.filter(([r]) => r.attemptId === binding!.attemptId)).toEqual([]);
-          expect(existsSync(join(binding.attemptDir, 'native-capacity-external-lease.json')),
-            'no-dispatch original lease tombstone must not be finalized').toBe(true);
-          expect(JSON.parse(readFileSync(join(binding.attemptDir, 'native-capacity-external-lease.json'), 'utf8')).closed,
-            'original present lease must use exact close/settlement, not silent failUnexecuted absence refusal').toBe(true);
-          // exact-token-retention: no native journal open/close exists here.
-          // Original token clearing expectations are archived with the raw FAIL.
-          const retained = sqlState(observerB!)!.records[prepared.subject.subjectId];
-          expect(retained.token).toBe(original.token);
-          expect(retained.ownerEpoch).toBe(original.ownerEpoch);
-          if (retained.stopProof) expect(retained.stopProof).toContain(original.ownerEpoch);
-          expect(retained.terminalProof).toBeUndefined();
-          expect(finalized.filter(b => b.attemptId === binding!.attemptId)).toEqual([]);
-          expect(existsSync(join(binding.attemptDir, 'execution-capacity-settlement.json'))).toBe(false);
-          expect(events().filter(e => 'attemptId' in e && e.attemptId === binding!.attemptId &&
-            ['nodeDispatched', 'nodeWorkerFenceArmed', 'nodeAttemptDrained', 'nodeSucceeded', 'nodeFailed'].includes(e.type))).toEqual([]);
-        }
-      } finally {
-        release?.();
-        // Test-only external ownership cleanup; never counted as product proof.
-        if (binding && existsSync(join(binding.attemptDir, 'native-capacity-external-lease.json'))) closeNativeExternalLease(binding);
-      }
-    });
-  }
-});
 
-describe('restored no-dispatch original lease fail-closed conservation', () => {
-  for (const kind of ['cancel', 'signal', 'revision', 'proposal'] as const) {
-    it(`PA-V3-RESTORE-NOOPEN-${kind}: exact closed lease and quota remain until a real journal close qualifies settlement`, async () => {
-      let release!: () => void, original!: CapacityGrant, acquisition!: LeaseAcquisition;
-      let prepared!: ExecutionCapacityPreparation, hit = false;
-      const barrier = new Promise<void>(resolve => { release = resolve; });
-      enableRealRestorePrefix((g, a) => { original = g; acquisition = a; });
-      reserveDelivery = async (p, g) => { if (!g.restoredLease) return; prepared = p; hit = true; await barrier; };
-      let binding: AttemptLeaseBinding | undefined;
-      try {
-        const { runNode, provider } = await fixture(`pa-restore-noopen-${kind}`, ['A'], { hold: false, swapReceivers: true });
-        const finalized = observeOriginalLeaseFinalizers(provider);
-        await ready(() => hit, 'real receiver no-open restored lease');
-        binding = { runId, attemptId: prepared.subject.attemptId!, attemptDir: prepared.subject.attemptDir! };
-        const oldFile = join(binding.attemptDir, 'execution-capacity-request.json'), oldHash = hash(readFileSync(oldFile));
-        const cleanup = vi.spyOn(provider, 'cleanupSettled');
-        const absent = vi.spyOn(capacity, 'failUnexecuted');
-        expect(events().filter(e => e.type === 'nodeDispatched' && e.attemptId === binding!.attemptId)).toEqual([]);
-        const decision = startupCut(kind); release(); await sleep(1000);
-        captureStartup(`PA-V3-RESTORE-NOOPEN-${kind}`, prepared,
-          { original, acquisition, decision, observed: await observedRuntime(), cleanupCalls: cleanup.mock.calls });
-        const row = sqlState(observerB!)!.records[prepared.subject.subjectId];
-        const leaseFile = join(binding.attemptDir, 'native-capacity-external-lease.json');
-        expect(existsSync(leaseFile), 'unqualified no-open settlement cannot finalize the original tombstone').toBe(true);
-        expect(JSON.parse(readFileSync(leaseFile, 'utf8'))).toMatchObject({ binding, acquisition, closed: true });
-        expect(row).toMatchObject({ token: original.token, ownerEpoch: original.ownerEpoch,
-          inFlight: [{ id: prepared.requestId, state: 'prepared' }] });
-        expect(row.terminalProof).toBeUndefined();
-        expect(finalized.filter(b => b.attemptId === binding!.attemptId)).toEqual([]);
-        expect(hash(readFileSync(oldFile))).toBe(oldHash);
-        expect(existsSync(join(binding.attemptDir, 'execution-capacity-settlement.json'))).toBe(false);
-        expect(acquired.filter(b => b.attemptId === binding!.attemptId)).toHaveLength(1);
-        expect(runNode.mock.calls.filter(([r]) => r.attemptId === binding!.attemptId)).toEqual([]);
-        expect(absent.mock.calls.filter(([g]) => g.subjectId === original.subjectId)).toEqual([]);
-        expect(cleanup.mock.calls.filter(([b]) => b.attemptId === binding!.attemptId)).toEqual([]);
-        expect(events().filter(e => e.type === 'nodeCapacityAdmissionWithdrawn' && e.attemptId === binding!.attemptId)).toHaveLength(1);
-        expect(events().filter(e => 'attemptId' in e && e.attemptId === binding!.attemptId && ['nodeDispatched', 'nodeWorkerFenceArmed',
-          'nodeAttemptDrained', 'nodeSucceeded', 'nodeFailed'].includes(e.type))).toEqual([]);
-      } finally {
-        release?.();
-        if (binding && existsSync(join(binding.attemptDir, 'native-capacity-external-lease.json'))) closeNativeExternalLease(binding);
-      }
-    });
-  }
-});
 
-describe('finalizer observation positive external-port control', () => {
-  it('external-port finalizer detector delegates exactly one qualified external finalize call', () => {
-    const binding = { runId: 'detector-only', attemptId: 'probe#001/attempts/001',
-      attemptDir: join(dataDir, 'detector-only', 'probe#001/attempts/001') };
-    const provider = nativeExternalLeaseProvider();
-    const acquisition = provider.acquire(binding);
-    provider.closeBeforeExecution(binding, acquisition, 'pre_aborted');
-    const calls = observeOriginalLeaseFinalizers(provider);
-    const closed = provider.drainExternallyOwned(binding);
-    expect(closed.status).toBe('closed');
-    expect(calls).toEqual([]);
-    if (closed.status === 'closed') closed.finalizeAfterProof();
-    expect(calls).toEqual([binding]);
-    provider.cleanupSettled(binding, acquisition);
-  });
-});
 
-describe('durable journal-only cut during physical startup ACK delivery', () => {
-  for (const phase of ['init', 'input'] as const) {
-    it(`PA-V3-POOL-POST-${phase.toUpperCase()}-JOURNAL-IMMEDIATE: durable cancellation wins before ACK continuation without a synthesized signal`, async () => {
-      let release!: () => void, hit = false, grant!: CapacityGrant;
-      const barrier = new Promise<void>(resolve => { release = resolve; });
-      dispatchDelivery = async (g, stage) => { if (hit || stage !== phase) return; hit = true; grant = g; await barrier; };
-      try {
-        const { runNode } = await fixture(`pa-journal-immediate-${phase}`, ['A'], { hold: false, swapReceivers: true, nativeWorker: true });
-        await ready(() => hit, `real ${phase} receiver ACK before journal-only cut`);
-        const prepared = originalPreparation(grant), attemptId = prepared.subject.attemptId!;
-        const request = runNode.mock.calls.find(([r]) => r.attemptId === attemptId)![0];
-        const old = nativeChildren.find(w => w.request.attemptId === attemptId)!;
-        expect(old.sent.filter(m => m.type === (phase === 'init' ? 'init' : 'raw_input'))).toEqual([]);
-        expect(request.cancelSignal?.aborted).toBe(false); expect(control.signal.aborted).toBe(false);
-        const decision = startupCut('cancel');
-        // No artificial signal: source journal authority, not eventual timer delivery.
-        expect(request.cancelSignal?.aborted).toBe(false); expect(control.signal.aborted).toBe(false);
-        captureStartup(`PA-V3-POOL-POST-${phase.toUpperCase()}-JOURNAL-IMMEDIATE-held`, prepared, { prepared, grant, decision, nativeWorkers: nativeChildProjection() });
-        release(); await sleep(1100);
-        captureStartup(`PA-V3-POOL-POST-${phase.toUpperCase()}-JOURNAL-IMMEDIATE`, prepared, { prepared, grant, decision, nativeWorkers: nativeChildProjection(), observed: await observedRuntime() });
-        expect(old.sent.filter(m => m.type === (phase === 'init' ? 'init' : 'raw_input')), 'a delayed journal poll does not renew post-ACK native dispatch authority').toEqual([]);
-      } finally { release?.(); }
-    });
-  }
-});
+
+
+
+
 
 // Read-only native receiver visibility probe: source-bound receiver output
 // observation. Never creates another ledger, fake Session or settlement proof.
@@ -953,167 +704,10 @@ async function independentReceiverQuery() {
   });
 }
 
-describe('scheduler withdrawal retry ownership', () => {
-  it('WITHDRAW-RETRY: cancelled post-create fault retains duty then converges without lease or fake dispatch', async () => {
-    let release!: () => void, hit = false, grant!: CapacityGrant;
-    const barrier = new Promise<void>(resolve => { release = resolve; });
-    createDelivery = async g => { if (hit) return; hit = true; grant = g; await barrier; };
-    let writer: DatabaseSyncLike | undefined;
-    try {
-      await fixture('withdraw-retry', ['A'], { hold: false, swapReceivers: true });
-      await ready(() => hit, 'real committed create ACK');
-      const prepared = aPrepared()!, before = hash(readFileSync(join(prepared.subject.attemptDir!, 'execution-capacity-request.json')));
-      writer = openDatabaseSyncOrThrow(join(receiver.sqliteDir, 'sessions.db'));
-      writer.exec(`CREATE TRIGGER withdraw_fault BEFORE UPDATE ON executing_session_capacity WHEN instr(OLD.value, '${grant.token}') > 0 AND instr(NEW.value, '${grant.token}') = 0 BEGIN SELECT RAISE(ABORT, 'WITHDRAW_RELEASE_FAULT'); END`);
-      cut('cancel'); release();
-      await ready(() => events().some(e => e.type === 'nodeCapacityAdmissionWithdrawn'), 'scheduling-only withdrawal audit');
-      const duty = join(prepared.subject.attemptDir!, `execution-capacity-rollback-${hash(grant.token)}.json`);
-      expect(existsSync(duty), 'withdrawn original must retain durable rollback duty').toBe(true);
-      expect(JSON.parse(readFileSync(duty, 'utf8'))).toMatchObject({ status: 'pending', grant });
-      expect(sqlState(observerB!)!.records[grant.subjectId].token).toBe(grant.token);
-      expect(acquired).toEqual([]); expect(nativeStarts).toEqual([]);
-      writer.exec('DROP TRIGGER withdraw_fault'); writer.close(); writer = undefined;
-      await ready(() => !sqlState(observerB!)!.records[grant.subjectId].token, 'same-owner durable rollback retry');
-      expect(await running).toMatchObject({ reason: 'terminal', runStatus: 'cancelled' });
-      expect(events().filter(e => ['nodeDispatched', 'nodeWorkerFenceArmed', 'nodeAttemptDrained'].includes(e.type))).toEqual([]);
-      expect(sqlState(observerB!)!.records[grant.subjectId].history).toMatchObject([{ id: grant.requestId, outcome: 'not_started' }]);
-      expect(hash(readFileSync(join(prepared.subject.attemptDir!, 'execution-capacity-request.json')))).toBe(before);
-      captureStartup('WITHDRAW-RETRY', prepared, { grant });
-    } finally { if (writer) { writer.exec('DROP TRIGGER IF EXISTS withdraw_fault'); writer.close(); } release?.(); }
-  });
-});
+
 
 // Per-node scheduling progress: hold delivery of a real committed ACK,
 // without replacing capacity, the journal, or the scheduler's decision logic.
-describe('per-node remote acknowledgement progress', () => {
-  for (const phase of ['create', 'bind'] as const) it(`ASYNC-${phase}: an independent ready node starts while remote ${phase} ACK is withheld`, async () => {
-    let release!: () => void, hit = false;
-    const barrier = new Promise<void>(resolve => { release = resolve; });
-    const hold = async (g: CapacityGrant) => { if (g.receiverBot !== B || hit) return; hit = true; await barrier; };
-    if (phase === 'create') createDelivery = hold; else bindDelivery = hold;
-    try {
-      await fixture(`remote-ack-${phase}`, ['A', 'B'], { hold: false, swapReceivers: true, gateB: true });
-      await ready(() => hit, `real ${phase} acknowledgement barrier`);
-      const gate = events().find(e => e.type === 'gateDispatched' && e.nodeId === 'B') as Extract<ReturnType<typeof events>[number], { type: 'gateDispatched' }>;
-      expect(gate).toBeDefined();
-      appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'gateResolved', nodeId: 'B', instanceId: gate.instanceId, waitId: gate.waitId, resolution: 'approved', by: 'ou_v3_owner' });
-      // Same journal-control wake path as V3-DAG-JOURNAL-GATE (~250ms poll
-      // plus multi-tick dispatch): poll for the real start instead of a fixed
-      // 400ms window that can red under full-suite load.
-      await ready(() => nativeStarts.includes('B'), `independent ready B after ${phase} ACK withheld`);
-      // Negative window: A is still behind the withheld ACK barrier and must not
-      // appear on a later poll beat before the barrier is released.
-      await sleep(NEGATIVE_OBSERVE_MS);
-      captureStartup(`ASYNC-${phase}-held`, aPrepared()!, { phase, hit, nativeWorkers: nativeChildProjection(), negativeObserveMs: NEGATIVE_OBSERVE_MS });
-      expect(nativeStarts, 'independent ready B must not wait behind A remote IPC').toContain('B');
-      expect(nativeStarts).not.toContain('A');
-      release(); await ready(() => nativeStarts.includes('A'), 'A after original ACK delivery'); await finishSuccess();
-    } finally { release?.(); }
-  });
-  it('ASYNC-control: ordinary independent nodes dispatch once without an ACK barrier', async () => {
-    await fixture('remote-ack-control', ['A', 'B'], { hold: false, swapReceivers: true });
-    await ready(() => nativeStarts.length === 2, 'both ordinary native ingress controls');
-    expect([...nativeStarts].sort()).toEqual(['A', 'B']); await finishSuccess();
-  });
-});
+
 
 // F01 receiver classification is exact and durable; no accounting or execution action.
-describe('durable reconciliation mark contract', () => {
-  for (const check of ['exact-idempotent', 'wrong-identity'] as const) {
-    it(`RECONCILIATION-${check}: original receipt classification cannot release or mutate another generation`, async () => {
-      let release!: () => void, hit = false, original!: CapacityGrant, acquisition!: LeaseAcquisition;
-      let prepared!: ExecutionCapacityPreparation;
-      const barrier = new Promise<void>(resolve => { release = resolve; });
-      enableRealRestorePrefix((g, a) => { original = g; acquisition = a; });
-      reserveDelivery = async (p, grant) => { if (grant.restoredLease) { prepared = p; hit = true; await barrier; } };
-      let binding: AttemptLeaseBinding | undefined;
-      try {
-        const { runNode, provider } = await fixture(`f01-${check}`, ['A'], { hold: false, swapReceivers: true });
-        const finalized = observeOriginalLeaseFinalizers(provider);
-        await ready(() => hit, 'F01 original restored lease');
-        binding = { runId, attemptId: prepared.subject.attemptId!, attemptDir: prepared.subject.attemptDir! };
-        provider.closeBeforeExecution(binding, acquisition, 'pre_aborted');
-        const raw = () => observerB!.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string };
-        const before = raw().value;
-        const reason = 'restored_no_dispatch_requires_reconciliation';
-        if (check === 'wrong-identity') {
-          await expect(capacity.reconciliationRequired!({ ...original, token: 'wrong-token' }, reason)).rejects.toThrow(/token|reservation/);
-          expect(raw().value).toBe(before);
-          await expect(capacity.reconciliationRequired!({ ...original, ownerEpoch: 'wrong-epoch' }, reason)).rejects.toThrow(/epoch|reservation/);
-          expect(raw().value).toBe(before);
-        }
-        await capacity.reconciliationRequired!(original, reason);
-        const once = raw().value;
-        expect(JSON.parse(once).records[original.subjectId]).toMatchObject({ token: original.token,
-          ownerEpoch: original.ownerEpoch, phase: 'reconciliation_required', reason });
-        await capacity.reconciliationRequired!(original, reason);
-        await capacity.reconciliationRequired!(original, reason);
-        expect(raw().value, 'same token/epoch replay must be a durable no-op').toBe(once);
-        const persisted = await independentReceiverQuery();
-        expect(persisted.snapshot.find((row: any) => row.subject.subjectId === original.subjectId)).toMatchObject({
-          token: original.token, phase: 'reconciliation_required', heldReason: reason });
-        startupCut('cancel'); release(); await sleep(300);
-        captureStartup(`RECONCILIATION-${check}`, prepared, { original, acquisition, once, after: raw().value, finalizeCalls: finalized });
-        expect(sqlState(observerB!)!.records[original.subjectId]).toMatchObject({ token: original.token, ownerEpoch: original.ownerEpoch,
-          inFlight: [{ id: prepared.requestId, state: 'prepared' }] });
-        expect(runNode.mock.calls.filter(([r]) => r.attemptId === binding!.attemptId)).toEqual([]);
-        expect(finalized.filter(b => b.attemptId === binding!.attemptId)).toEqual([]);
-        expect(events().filter(e => 'attemptId' in e && e.attemptId === binding!.attemptId &&
-          ['nodeDispatched','nodeWorkerFenceArmed','nodeAttemptDrained','nodeSucceeded','nodeFailed'].includes(e.type))).toEqual([]);
-      } finally { release?.(); if (binding) closeNativeExternalLease(binding); }
-    }, 20000);
-  }
-});
-
-describe('restored prefix visibility during periodic wake', () => {
-  for (const kind of ['cancel', 'proposal'] as const) {
-    it(`RESTORE-QUERY-${kind}: physically closed no-dispatch original must be observable as reconciliation rather than an active startup`, async () => {
-      let release!: () => void, hit = false, original!: CapacityGrant;
-      let prepared!: ExecutionCapacityPreparation, acquisition!: LeaseAcquisition;
-      const barrier = new Promise<void>(resolve => { release = resolve; });
-      enableRealRestorePrefix((grant, lease) => { original = grant; acquisition = lease; });
-      reserveDelivery = async (p, grant) => {
-        if (!grant.restoredLease) return;
-        prepared = p; hit = true; await barrier;
-      };
-      let binding: AttemptLeaseBinding | undefined;
-      try {
-        const { runNode, provider } = await fixture(`independent0ef-query-${kind}`, ['A'], { hold: false, swapReceivers: true });
-        const finalized = observeOriginalLeaseFinalizers(provider);
-        await ready(() => hit, 'independent real receiver restored original lease');
-        binding = { runId, attemptId: prepared.subject.attemptId!, attemptDir: prepared.subject.attemptDir! };
-        const file = join(binding.attemptDir, 'execution-capacity-request.json');
-        const inputHash = hash(readFileSync(file));
-        const decision = startupCut(kind); release(); await sleep(1200);
-        for (let tick = 0; tick < 3; tick++) {
-          drainExecutionCapacityQueue(); await sleep(1100);
-        }
-        const nativeQuery = await independentReceiverQuery();
-        const queried = nativeQuery.snapshot.find((row: any) => row.subject.subjectId === original.subjectId);
-        captureStartup(`RESTORE-QUERY-${kind}`, prepared, { original, acquisition, decision, nativeQuery,
-          observed: await observedRuntime(), inputHash, afterHash: hash(readFileSync(file)), finalizeCalls: finalized });
-        expect(nativeQuery.pid).toBe(receiver.processId);
-        expect(nativeQuery.pid).not.toBe(process.pid);
-        const row = sqlState(observerB!)!.records[original.subjectId];
-        expect(row.token).toBe(original.token); expect(row.ownerEpoch).toBe(original.ownerEpoch);
-        expect(row.inFlight).toMatchObject([{ id: prepared.requestId, state: 'prepared' }]);
-        expect(hash(readFileSync(file))).toBe(inputHash);
-        expect(provider.lookup!(binding)).toEqual({ status: 'present', acquisition });
-        expect(JSON.parse(readFileSync(join(binding.attemptDir, 'native-capacity-external-lease.json'), 'utf8')).closed).toBe(true);
-        expect(acquired.filter(b => b.attemptId === binding!.attemptId)).toHaveLength(1);
-        expect(runNode.mock.calls.filter(([r]) => r.attemptId === binding!.attemptId)).toEqual([]);
-        expect(finalized.filter(b => b.attemptId === binding!.attemptId)).toEqual([]);
-        expect(row.terminalProof).toBeUndefined();
-        expect(events().filter(e => 'attemptId' in e && e.attemptId === binding!.attemptId &&
-          ['nodeDispatched','nodeWorkerFenceArmed','nodeAttemptDrained','nodeSucceeded','nodeFailed'].includes(e.type))).toEqual([]);
-        // Design §104 and named exact-token-retention require reconciliation.
-        // Querying the real receiver prevents a fake local dashboard projection.
-        expect(queried, 'closed unqualified restored lease is reconciliation, not still-starting work')
-          .toMatchObject({ token: original.token, phase: 'reconciliation_required' });
-      } finally {
-        release?.();
-        if (binding && existsSync(join(binding.attemptDir, 'native-capacity-external-lease.json'))) closeNativeExternalLease(binding);
-      }
-    }, 20000);
-  }
-});

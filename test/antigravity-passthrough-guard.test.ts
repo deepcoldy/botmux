@@ -413,9 +413,9 @@ describe('Antigravity passthrough modal guard & bot-level disable', () => {
     },
   );
 
-  it('suppresses adapter modal rules for CLIs with no raw passthrough surface such as riff or codex-app', () => {
+  it('suppresses adapter modal rules for CLIs with no raw passthrough surface such as riff', () => {
     setupBot({ cliId: 'antigravity' });
-    for (const cliId of ['codex-app', 'riff', 'mira', 'mir', 'dsh', 'ebsd', 'minimax']) {
+    for (const cliId of ['riff', 'mira', 'mir', 'dsh', 'ebsd', 'minimax']) {
       expect(resolvePassthroughCommands(APP_ID, cliId).size).toBe(0);
       // With no bot blacklist configured, adapter-specific exclusion / bare-arg
       // rules stay suppressed on framed/structured runners.
@@ -423,8 +423,9 @@ describe('Antigravity passthrough modal guard & bot-level disable', () => {
       expect(classifyPassthroughRequiresArgs('/model', '/model', APP_ID, cliId)).toBeUndefined();
     }
     // Framed ACP CLIs with narrow `/compact` passthrough still suppress
-    // adapter-specific TUI modal rules.
-    for (const cliId of ['atomcode', 'qodercli']) {
+    // adapter-specific TUI modal rules. Codex App gained the same narrow
+    // framed compact action in PR #5370.
+    for (const cliId of ['codex-app', 'atomcode', 'qodercli']) {
       expect([...resolvePassthroughCommands(APP_ID, cliId)]).toEqual(['/compact']);
       expect(classifyBlockedPassthroughCommand('/usage', APP_ID, cliId)).toBeUndefined();
       expect(classifyPassthroughRequiresArgs('/model', '/model', APP_ID, cliId)).toBeUndefined();

@@ -148,6 +148,7 @@ Run one migrated Botmux Feishu browser scenario
         "bot-ohmypi-basic",
         "bot-kimi-basic",
         "bot-antigravity-basic",
+        "bot-antigravity-multiturn",
         "bot-grok-basic",
         "bot-reply-smoke",
         "bot-collaboration",

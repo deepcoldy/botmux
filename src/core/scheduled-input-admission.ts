@@ -1,8 +1,14 @@
 import type { ScheduledTask, Session } from '../types.js';
+import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 import { isManualScheduledTurn, parseScheduledTurnId } from './scheduled-turn-provenance.js';
-import { scheduledSessionRun, type ScheduledRunTriggerEvidence } from './scheduled-send.js';
+import { assertScheduledReplayAuthority, scheduledSessionRun, type ScheduledRunTriggerEvidence } from './scheduled-send.js';
 
 export type ScheduledInputAdmission = 'allow' | 'reject' | 'retain';
+
+interface ScheduledReplayInputChecks {
+  loadAuthority?: (appId: string, taskId: string) => ScheduleAuthorityRecord | undefined;
+  canStart: () => boolean;
+}
 
 /** The host ledger binds a queued turn; the authority store decides whether it may still start. */
 export function admitScheduledInput(
@@ -11,22 +17,47 @@ export function admitScheduledInput(
   turnId: string,
   loadTask: ((appId: string, taskId: string) => ScheduledTask | undefined) | undefined,
   loadTrigger?: ScheduledRunTriggerEvidence,
+  replayChecks?: ScheduledReplayInputChecks,
 ): ScheduledInputAdmission {
   const taskId = parseScheduledTurnId(turnId);
   const run = scheduledSessionRun(session, turnId);
   if (!taskId || !run || run.taskId !== taskId || run.turnId !== turnId) return 'reject';
-  if (!loadTask) return 'retain';
-  const task = loadTask(larkAppId, taskId);
-  if (!task) return 'reject';
+  const recovery = session.failedTurnRecovery;
+  const hostReplay = recovery?.scheduleReplay && recovery.turnId === turnId ? recovery : undefined;
+  if (hostReplay ? !replayChecks?.loadAuthority : !loadTask) return 'retain';
+  const authority = hostReplay ? replayChecks?.loadAuthority?.(larkAppId, taskId) : undefined;
+  const task = hostReplay ? authority?.task : loadTask?.(larkAppId, taskId);
+  if (!task || authority?.state === 'revoked') return 'reject';
   const recoveryOfTurnId = run.recoveryOfTurnId;
-  if (recoveryOfTurnId) {
-    const recovery = session.ordinaryTurnRecovery;
+  if (recoveryOfTurnId || hostReplay) {
+    if (!recoveryOfTurnId || parseScheduledTurnId(recoveryOfTurnId) !== taskId) return 'reject';
+    const ordinary = session.ordinaryTurnRecovery;
+    const liveContinuation = (logicalTurnId: string) => ordinary && ordinary.logicalTurnId === logicalTurnId
+      && ordinary.currentTurnId === turnId && ['dispatching', 'running'].includes(ordinary.status);
     // A run marked as recovery can never fall back to the ordinary dashboard or
     // scheduler exemptions after its owner settles, moves, or is cancelled.
-    if (parseScheduledTurnId(recoveryOfTurnId) !== taskId
-      || recovery?.logicalTurnId !== recoveryOfTurnId
-      || recovery.currentTurnId !== turnId
-      || !['dispatching', 'running'].includes(recovery.status)) return 'reject';
+    if (hostReplay) {
+      const original = scheduledSessionRun(session, hostReplay.originalTurnId);
+      if (hostReplay.originalTurnId !== recoveryOfTurnId || !session.scheduledRunOutstanding?.[turnId]
+        || !original || original.runId !== run.runId
+        || run.replayAuthorityKey !== original.replayAuthorityKey) return 'reject';
+      try { assertScheduledReplayAuthority(session, turnId, authority); }
+      catch { return 'reject'; }
+      const firstReplayTurn = hostReplay.recoveryLogicalTurnId ?? turnId;
+      if (firstReplayTurn === turnId) {
+        const failure = session.lastFailedTurn;
+        const claim = failure?.recovery;
+        if ((failure?.originalTurnId ?? failure?.turnId) !== recoveryOfTurnId
+          || !hostReplay.resultId || claim?.resultId !== hostReplay.resultId
+          || claim.mode !== 'retry' || claim.state !== 'accepted'
+          || claim.turnId !== turnId || claim.sessionId !== session.sessionId) return 'reject';
+      } else if (!liveContinuation(firstReplayTurn)) {
+        return 'reject';
+      }
+      if (!replayChecks?.canStart()) return 'reject';
+    } else if (!liveContinuation(recoveryOfTurnId)) {
+      return 'reject';
+    }
   }
   const trigger = run.trigger ?? loadTrigger?.(taskId, run.runId)
     ?? (isManualScheduledTurn(task, turnId) ? 'dashboard' : undefined);

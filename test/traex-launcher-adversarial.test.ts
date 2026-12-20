@@ -134,6 +134,12 @@ function makeWorkerFixture(options: {
     claudeDataDir: undefined,
     sandboxRequested: false,
     credentialOnlyBwrap: false,
+    // The sliced launcher wiring references the runtime-plugin leaf gate. This
+    // TRAE fixture never enables it (and attestSandboxedCliLeaf early-returns
+    // for traex), but the bare identifier must exist in the VM scope.
+    runtimePluginLeafActive: false,
+    runtimePluginRewrittenLaunch: undefined,
+    currentBotmuxTurnId: undefined,
     scopePayloadLauncherActive: false,
     programStatusRelayLaunched: false,
     effectiveBackendType: 'tmux',

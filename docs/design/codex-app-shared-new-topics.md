@@ -15,7 +15,33 @@ behavior; forks, HTTP launches, schedules and workflows are not enrolled.
 }
 ```
 
-The existing server remains responsible for model configuration and thread
+Before creating a new thread, BotMux resolves execution settings through the
+same Agent/Bot launch resolver used by ordinary workers. Agent templates are
+materialized into Bot configuration through the existing per-field API; this
+path uses that configuration rather than reading `agents.json` at runtime.
+The resolved model and reasoning effort, including group defaults and per-turn
+overrides, are captured once for both thread creation and the first remote TUI
+resume. Omitting them on resume lets the TUI reset the thread to server defaults.
+The creation receipt keeps these values until the worker confirms a prompt for
+that thread and the daemon persists their removal. If an unconfirmed forced-ready
+edge wins first, the first later evidence-bearing prompt re-entry sends a
+dedicated attach receipt without replaying readiness or turn settlement. Later
+ready re-entries retry until a matching-generation ACK; only that ACK discards
+the worker's snapshot, and duplicate receipts are ACKed idempotently. Launch
+failures can retry with the same values. Later restarts resume without
+reapplying them, preserving terminal model changes.
+Each configured field overrides the server default independently;
+unset fields inherit the server configuration. Different bots can therefore
+use different defaults on the same server. Forks and already-created threads
+retain their existing selection during binding and retries.
+
+Workspace routing supplies the thread's working directory. Backend selection,
+startup commands and prompt-injection mode continue through worker launch.
+The shared-server path retains its existing restrictions on file sandboxing,
+read isolation and wrappers; provider credentials and process environment
+belong to the already-running server.
+
+The existing server remains responsible for provider configuration and thread
 ownership. BotMux does not start, stop or replace it. After binding, BotMux
 uses the existing remote TUI worker, bridge and shared-adopt cleanup behavior.
 

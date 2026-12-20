@@ -1,0 +1,53 @@
+# Substitute mode: owner-identity replies and read-only tools
+
+Both features are opt-in. With no configuration change, triggering, tools and reply identity remain unchanged.
+
+> For new setups, use Dashboard **Global Settings → Personal substitute**. Its machine-wide single-Bot authority provides cross-Bot exclusion, trigger/duty/presence rules and custom prompts. See [Personal substitute](./personal-substitute.en.md). The per-Bot `replyAsOwner` shape below remains for legacy configurations that have not migrated.
+
+## Configuration
+
+The legacy per-Bot shape remains readable under Dashboard → Bot configuration → Substitute mode; migrate owner-identity replies to the global single-Bot entry when possible. `bots.json` example:
+
+```json
+{
+  "substituteMode": {
+    "enabled": true,
+    "targets": [{ "openId": "ou_owner" }],
+    "replyAsOwner": true,
+    "ownerSendSignature": "— authorized owner reply",
+    "readOnlyTools": true,
+    "replyMode": "thread"
+  }
+}
+```
+
+- `replyAsOwner` sends the final answer as the authenticated owner through any enabled, ready and authenticated `im-user-bridge` plugin. Discovery is capability-based; no plugin ID is hard-coded. `replyMode: thread | quote` and `disclosure` retain their meanings.
+- `ownerSendSignature` is optional and limited to 500 characters. Empty inherits `steward.ownerSendSignature`; a non-empty value is the substitute-specific signature. A matching trailing signature is never duplicated.
+- `readOnlyTools` is one hard-enforced policy, not prompt-only guidance. Dashboard recommends it when owner-identity replies are enabled.
+
+A missing/unauthenticated bridge or send failure never falls back to a Bot message pretending to be the owner. Botmux logs the failure, uses the existing retry/undelivered-reply retention flow, and posts an explicit auxiliary Bot notice. Oversized MiniMax/AtomCode/Qoder answers reuse the sanitized `reply.md` bytes as an owner-bridge attachment instead of dropping the file fallback.
+
+Owner identity and reply style are frozen per turn. Configuration changes affect new triggers only; disabling owner delivery before an already-frozen turn sends produces an explicit failure, not a Bot-identity switch. Missing/pruned policy evidence in a dedicated owner session also fails closed. Existing non-owner sessions cannot be upgraded retroactively; start a new substitute topic/session.
+
+## Read-only boundary
+
+Restricted substitute sessions freeze transcript final delivery: once Bash is denied, the model cannot be asked to run `botmux send`.
+
+Allowed: administrator-approved reads in `bytedcliBroker.hostReadOnlyMcpTools`, `WebSearch`/`WebFetch`, and `Read`/`Grep`/`Glob` inside the existing sandbox. File writes, Bash/shell, write execution and unapproved MCP servers are denied.
+
+Claude Code uses `--disallowed-tools` plus strict MCP configuration containing only the Botmux gateway. **Read-only mode currently supports only Claude Code.** Codex is rejected consistently at save, admission and worker launch because unified_exec and other execution surfaces cannot be disabled reliably in current releases; a read-only filesystem sandbox alone is not enough.
+
+Each restricted session uses process-level `--settings` containing only audited Botmux hooks. An empty `--setting-sources` list excludes user/project/local hooks. The worker merges provider env into the child environment instead of argv or extra settings files. RPC viewers, remote backends, wrappers/profiles, scratch and other runtimes that cannot prove enforcement are rejected rather than silently running with full permissions.
+
+An existing unrestricted session cannot be retroactively labelled read-only: its CLI argv and MCP snapshot already exist. The turn is rejected explicitly; start a new substitute topic/session. In regular groups, the existing `substituteTopicSessions` option can provide a separate session for each substitute question.
+
+## External-chat leak protection
+
+The read-only turn reads `external` through `im.chat.get`, with a bounded in-memory TTL cache:
+
+- `external === false`: the full read-only policy above;
+- external chat/contact, lookup failure or unknown fields: treat as external and remove Lark bridge / `open_lark_*` cross-session tools, including private-message, internal-document and contact reads. The current inbound message remains in context; read-only web and file reads remain.
+
+A failed refresh never reuses expired internal proof. If an internal-snapshot session later becomes external/unknown, the turn is rejected instead of using its broader stale snapshot. An external/unknown session may continue with its smaller grant set.
+
+Ordinary turns in the same internal session are checked too, and worker dequeue revalidates after long queue waits. Cold start, refork and recovery re-prove trust before generating the MCP manifest: external/unknown results downgrade that launch to the cropped snapshot before the gateway starts, never reusing persisted internal proof.

@@ -16,6 +16,7 @@ vi.mock('../src/dashboard/web/groups-api.js', () => ({
 }));
 
 import { SessionsPage } from '../src/dashboard/web/sessions-page.js';
+import { workbenchSessionTitle } from '../src/dashboard/web/agent-workbench-model.js';
 import { publishProviderRoster } from '../src/dashboard/web/provider-roster.js';
 import { store } from '../src/dashboard/web/store.js';
 import { t } from '../src/dashboard/web/ui.js';
@@ -29,6 +30,7 @@ let renderer: TestRenderer.ReactTestRenderer | undefined;
 afterEach(async () => {
   if (renderer) await act(async () => renderer!.unmount());
   renderer = undefined;
+  store.acceptTitleMode('task');
   kanbanRenders.length = 0;
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -63,6 +65,22 @@ function stubBrowser(): void {
 }
 
 describe('sessions page wiring', () => {
+  it('shares the title choice with the workbench and never renames a session on mode changes', async () => {
+    stubBrowser();
+    const row = { sessionId: 'task', status: 'working', workerPid: 101, cliId: 'codex',
+      title: '@助手 介绍', previewCliTitle: '项目导览', previewTaskTitle: '定位通知链接' };
+    store.replaceSnapshot([row], null);
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SessionsPage)); });
+    await act(async () => { renderer!.root.findByProps({ 'data-view': 'table' }).props.onClick(); });
+    for (const [mode, expected] of [['summary', '项目导览'], ['original', '@助手 介绍'], ['task', '定位通知链接']]) {
+      await act(async () => { store.applySse('dashboard.sessionTitleMode', { mode }); });
+      const titleMode = store.getSnapshot().sessionTitleMode;
+      expect(workbenchSessionTitle({ ...row, titleMode })).toBe(expected);
+      expect(renderer!.root.findByProps({ className: 'sessions-table-text-cell' }).props.title).toBe(expected);
+      expect(row.title).toBe('@助手 介绍');
+    }
+  });
+
   it('queries closed history only when the scope and task filter can include closed rows', async () => {
     stubBrowser();
     vi.useFakeTimers();

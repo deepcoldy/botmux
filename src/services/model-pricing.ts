@@ -34,7 +34,24 @@ export interface ResolvedModelPricing {
   overrides?: PricingOverrides;
 }
 
-/** estimateCostCny 的输入（与 SessionTokenUsage 结构兼容）。 */
+export type CardCostCurrency = 'usd' | 'cny';
+export type CostDisplayMode = 'off' | CardCostCurrency;
+export const DEFAULT_COST_DISPLAY: CostDisplayMode = 'off';
+
+export function isCardCostCurrency(value: unknown): value is CardCostCurrency {
+  return value === 'usd' || value === 'cny';
+}
+
+export function isCostDisplayMode(value: unknown): value is CostDisplayMode {
+  return value === 'off' || isCardCostCurrency(value);
+}
+
+export interface CardCostSnapshot {
+  amount: number;
+  currency: CardCostCurrency;
+}
+
+/** estimateCostUsd / estimateCostCny 的输入（与 SessionTokenUsage 结构兼容）。 */
 export interface TokenUsagePricingInput {
   inputTokens: number;
   outputTokens: number;
@@ -42,6 +59,8 @@ export interface TokenUsagePricingInput {
   cacheCreateTokens: number;
   model: string;
   models?: import('./model-token-usage.js').ModelTokenUsage[];
+  /** Cumulative history cannot be attributed to its execution models. */
+  modelAttributionIncomplete?: boolean;
 }
 
 export const DEFAULT_USD_CNY = 7.2;
@@ -64,13 +83,32 @@ export function resolvePricingConfig(pricing?: PricingOverrides): ResolvedModelP
 }
 
 /**
+ * 卡片费用展示用的定价解析：始终启用内置价格表 + 默认汇率（即使 bots.json 未显式配置
+ * `pricing` 块），同时在配置了 `pricing` 时合并 `pricing.models` / `pricing.usdCny` 覆盖。
+ *
+ * Usage Ledger 与 Budget Tracker 必须继续使用严格门控的 {@link resolvePricingConfig}，
+ * 避免无 `pricing` 配置的 bot 突然开始记账或触发预算告警。
+ */
+export function resolveCardPricingConfig(pricing?: PricingOverrides): ResolvedModelPricing {
+  return resolvePricingConfig(pricing) ?? { usdCny: DEFAULT_USD_CNY };
+}
+
+/**
  * 内置价格表，键用模型族前缀（resolveModelPrice 做精确 + 最长前缀匹配）。
  * 每项为 [input, output, cacheRead?, cacheWrite?]，单位 USD/1M token；
  * cacheWrite 缺省 = input。
  */
 export const BUILT_IN_MODEL_PRICES: Record<string, ModelPrice> = {
-  // ── Claude（anthropic.com/pricing）──
+  // ── Claude（anthropic.com/pricing，2026-12-16 复核）──
+  // Opus 4.5–4.8 已降到 $5/$25 档；必须显式成行，否则最长前缀会错误继承
+  // `claude-opus-4` 的 $15/$75（旧代高价）。cacheRead=0.1x、cacheWrite=1.25x。
+  'claude-opus-4-8': { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+  'claude-opus-4-7': { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+  'claude-opus-4-6': { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+  'claude-opus-4-5': { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
   'claude-opus-4': { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
+  // Sonnet 5 为 $2/$10 新档；Sonnet 4.5/4.6 仍与 sonnet-4 同价（$3/$15），前缀行已覆盖。
+  'claude-sonnet-5': { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
   'claude-sonnet-4': { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
   'claude-haiku-4': { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 },
   'claude-3-5-sonnet': { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
@@ -190,19 +228,18 @@ export function resolveModelPrice(modelId: string, overrides?: PricingOverrides)
 // ─── 金额估算 ─────────────────────────────────────────────────────────────────
 
 /**
- * 按四桶 token × 单价估算人民币金额：
- *   (input*p.input + output*p.output + cacheRead*p.cacheRead + cacheWrite*p.cacheWrite)
- *   / 1e6 * usdCny
+ * 按四桶 token × 单价估算美元金额：
+ *   (input*p.input + output*p.output + cacheRead*p.cacheRead + cacheWrite*p.cacheWrite) / 1e6
  * cacheRead/cacheWrite 缺省回退 input 价。无 pricing 或模型未定价 → null
  * （调用方省略金额字段，绝不错报）。
  */
-export function estimateCostCny(usage: TokenUsagePricingInput, pricing?: ResolvedModelPricing): number | null {
-  if (!pricing) return null;
+export function estimateCostUsd(usage: TokenUsagePricingInput, pricing?: ResolvedModelPricing): number | null {
+  if (!pricing || usage.modelAttributionIncomplete === true) return null;
   if (usage.models) {
     let total = 0;
     for (const model of usage.models) {
       if (model.inputTokens === 0 && model.outputTokens === 0 && model.cacheReadTokens === 0 && model.cacheCreateTokens === 0) continue;
-      const cost = estimateCostCny(model, pricing);
+      const cost = estimateCostUsd(model, pricing);
       if (cost === null) return null;
       total += cost;
     }
@@ -212,11 +249,85 @@ export function estimateCostCny(usage: TokenUsagePricingInput, pricing?: Resolve
   if (!price) return null;
   const cacheRead = price.cacheRead ?? price.input;
   const cacheWrite = price.cacheWrite ?? price.input;
-  const usd = (
+  return (
     usage.inputTokens * price.input
     + usage.outputTokens * price.output
     + usage.cacheReadTokens * cacheRead
     + usage.cacheCreateTokens * cacheWrite
   ) / 1e6;
-  return usd * pricing.usdCny;
+}
+
+/**
+ * 按四桶 token × 单价估算人民币金额：复用 {@link estimateCostUsd} 并乘以汇率 `pricing.usdCny`。
+ * 无 pricing 或模型未定价 → null（调用方省略金额字段，绝不错报）。
+ */
+export function estimateCostCny(usage: TokenUsagePricingInput, pricing?: ResolvedModelPricing): number | null {
+  const usd = estimateCostUsd(usage, pricing);
+  if (usd === null) return null;
+  return usd * pricing!.usdCny;
+}
+
+/**
+ * 从 Remote Runner 的缓存包含式 token 计数估算美元金额（`in` 包含 `cacheReadTokens`
+ * 与 `cacheCreateTokens`）。无 token、无模型或模型未定价时返回 null。
+ */
+export function estimateRemoteTokensCostUsd(
+  tokens: { in: number; out: number; cacheReadTokens?: number; cacheCreateTokens?: number } | null | undefined,
+  model: string | undefined,
+  pricing?: ResolvedModelPricing,
+  attribution?: { modelAttributionIncomplete?: boolean },
+): number | null {
+  if (!tokens || !model || !pricing || attribution?.modelAttributionIncomplete === true) return null;
+  const cacheReadTokens = tokens.cacheReadTokens ?? 0;
+  const cacheCreateTokens = tokens.cacheCreateTokens ?? 0;
+  // cache read / write 是 `in` 内两个互斥子集；二者之和超过 `in` 说明计数
+  // 自相矛盾（正常 provider 不可能），此时无法还原未缓存输入，宁可省略费用，
+  // 也不要把 uncached 钳成 0 后仍对 cache 桶计价造出一个看似合理的金额。
+  if (cacheReadTokens + cacheCreateTokens > tokens.in) return null;
+  const inputTokens = Math.max(0, tokens.in - cacheReadTokens - cacheCreateTokens);
+  return estimateCostUsd(
+    { inputTokens, outputTokens: tokens.out, cacheReadTokens, cacheCreateTokens, model },
+    pricing,
+  );
+}
+
+function positiveFiniteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * 统一解析卡片展示用的会话累计费用：
+ *   - `costDisplay === 'off'` → `undefined`
+ *   - 优先采用 Claude Code statusline 原生 `cost.total_cost_usd`（`statuslineCostUsd`），
+ *     其次采用会话快照里的估算 `costUsd`（或由 `costCny` 反推），最后按 `costDisplay`
+ *     与生效汇率输出 `{ amount, currency }`。
+ *   - 不可用或 `<= 0` 时返回 `undefined`（卡片省略）。
+ */
+export function resolveCardCost(input: {
+  costDisplay: CostDisplayMode;
+  pricing?: PricingOverrides;
+  snapshot?: { costUsd?: number; costCny?: number } | null;
+  statuslineCostUsd?: number;
+}): CardCostSnapshot | undefined {
+  if (input.costDisplay === 'off') return undefined;
+  const effectivePricing = resolveCardPricingConfig(input.pricing);
+  const nativeUsd = positiveFiniteNumber(input.statuslineCostUsd);
+  const snapshotUsd = positiveFiniteNumber(input.snapshot?.costUsd);
+  const snapshotCny = positiveFiniteNumber(input.snapshot?.costCny);
+
+  let amount: number | undefined;
+  if (input.costDisplay === 'usd') {
+    amount = nativeUsd
+      ?? snapshotUsd
+      ?? (snapshotCny !== undefined ? snapshotCny / effectivePricing.usdCny : undefined);
+  } else {
+    amount = nativeUsd !== undefined
+      ? nativeUsd * effectivePricing.usdCny
+      : snapshotUsd !== undefined
+        ? snapshotUsd * effectivePricing.usdCny
+        : snapshotCny;
+  }
+  const validAmount = positiveFiniteNumber(amount);
+  if (validAmount === undefined) return undefined;
+  return { amount: validAmount, currency: input.costDisplay };
 }

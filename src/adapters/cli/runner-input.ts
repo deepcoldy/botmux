@@ -80,15 +80,19 @@ export function encodeRunnerInput(
   content: string,
   codexAppInput?: CodexAppTurnInput,
   replyTurnId?: string,
-  codexAppSteerable?: boolean,
+  codexAppSteerable?: boolean | { upgradeSteerToken: string },
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
   localImages?: readonly string[],
+  displayText?: string,
 ): string {
   const normalizedLocalImages = normalizeRunnerLocalImages(localImages);
   const payload = {
-    type: 'message' as const,
+    ...(typeof codexAppSteerable === 'object' && codexAppSteerable
+      ? { type: 'upgrade_steer', upgradeSteerToken: codexAppSteerable.upgradeSteerToken }
+      : { type: 'message' }),
     content,
+    ...(displayText ? { displayText } : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
     ...(replyTurnId ? { replyTurnId } : {}),
     ...(replyDispatchAttempt !== undefined ? { replyDispatchAttempt } : {}),
@@ -136,13 +140,14 @@ export async function writeRunnerInput(
   content: string,
   codexAppInput?: CodexAppTurnInput,
   replyTurnId?: string,
-  codexAppSteerable?: boolean,
+  codexAppSteerable?: boolean | { upgradeSteerToken: string },
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
   maxLineBytes?: number,
   localImages?: readonly string[],
+  displayText?: string,
 ): Promise<{ submitted: boolean; submissionDisposition: RunnerSubmissionDisposition }> {
-  const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt, localImages)}`;
+  const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt, localImages, displayText)}`;
 
   // Reject an over-cap frame at the write boundary, where the turn identity is
   // known, before the pre-flush Enter or any chunk reaches the runner. Returning

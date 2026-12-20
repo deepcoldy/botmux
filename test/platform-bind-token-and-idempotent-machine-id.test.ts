@@ -135,6 +135,7 @@ function deps(overrides: BindCommandDependencies = {}): BindCommandDependencies 
     callDashboard: async () => ({ ok: false, reason: 'not-running' }),
     readGlobalConfig: () => ({ remoteAccess: true }),
     mergeGlobalConfig: vi.fn(),
+    repairOpenPlatformRedirects: async () => ({ ok: true as const, results: [], wanted: [] }),
     ...overrides,
   };
 }
@@ -206,8 +207,11 @@ describe('botmux bind --token-file & --token-stdin', () => {
     const blob = makeBlob(serverA.url, 'secret-one-time-code-1');
     const tokenFile = join(scratchDir, 'bind-blob.txt');
     writeFileSync(tokenFile, `  ${blob}\r\n\n`, { mode: 0o600 });
+    const repair = vi.fn(async () => ({ ok: true as const, results: [], wanted: [] }));
 
-    await cmdBind(['--token-file', tokenFile, '--name', 'from-file-host'], deps());
+    await cmdBind(['--token-file', tokenFile, '--name', 'from-file-host'], deps({ repairOpenPlatformRedirects: repair }));
+
+    expect(repair).toHaveBeenCalledExactlyOnceWith();
 
     expect(process.exitCode).toBe(0);
     expect(serverA.requests).toHaveLength(1);

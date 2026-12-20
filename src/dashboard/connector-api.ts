@@ -1,7 +1,9 @@
 import { parseAgentAliases } from '../core/agent-template-selector.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isAbsolute } from 'node:path';
 import { parseEntryAgent } from '../core/entry-agent.js';
 import { validateEntryAgent } from '../core/resolve-entry-agent.js';
+import { validateWorkingDir } from '../core/working-dir.js';
 import {
   deleteConnector,
   getConnector,
@@ -320,6 +322,18 @@ function normalizeConnectorInput(
       return { ok: false, error: error instanceof Error ? error.message : 'invalid_entry_agent' };
     }
   }
+  let workingDirRoot = prior?.target.workingDirRoot;
+  if (targetProvided && hasOwn(target, 'workingDirRoot')) {
+    const root = target.workingDirRoot;
+    if (root === null || root === '') {
+      workingDirRoot = undefined;
+    } else {
+      const validated = typeof root === 'string' && isAbsolute(root) ? validateWorkingDir(root) : undefined;
+      if (!validated?.ok) return { ok: false, error: 'working_dir_root_invalid' };
+      if (targetKind !== 'turn') return { ok: false, error: 'working_dir_root_requires_turn_target' };
+      workingDirRoot = validated.resolvedPath;
+    }
+  }
   let agentAliases = prior?.target.agentAliases;
   let agentAliasPath = prior?.target.agentAliasPath;
   try {
@@ -411,6 +425,7 @@ function normalizeConnectorInput(
         ? { allowChats: hasOwn(target, 'allowChats') ? stringList(target.allowChats) : (prior?.target.allowChats ?? []) }
         : {}),
       ...(workflowId ? { workflowId } : {}),
+      ...(workingDirRoot && targetKind === 'turn' ? { workingDirRoot } : {}),
     },
     promptEnvelope: {
       sourceName: typeof promptEnvelope.sourceName === 'string' && promptEnvelope.sourceName.trim()

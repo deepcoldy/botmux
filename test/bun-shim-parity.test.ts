@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import osDefault from 'node:os';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fenceHomeRootedEnv } from './helpers/fence-home-env.js';
 import { homedir, userInfo } from 'node:os';
 
@@ -684,6 +684,22 @@ describe('exact-path env overrides are cleared by the shared fence', () => {
       expect(env.CODEX_HOME).toBe(join(fencedHome, '.codex'));
       // The live environment was not touched at all.
       expect(process.env.CODEX_HOME).toBe(before);
+    } finally {
+      rmSync(fencedHome, { recursive: true, force: true });
+    }
+  });
+
+  it('drops a session identity wrapper from PATH and the shell hooks that restore it', () => {
+    const bin = '/root/.botmux/data/cli-identity/session.bin';
+    const env: NodeJS.ProcessEnv = {
+      BOTMUX_IDENTITY_BIN: bin, BOTMUX_IDENTITY_ORIG_SHELL: '/usr/bin/bash',
+      PATH: [bin, '/usr/bin', '/bin'].join(delimiter),
+      BASH_ENV: join(bin, 'shell', 'bash_env.sh'), ZDOTDIR: join(bin, 'shell'), SHELL: join(bin, 'shell', 'bash'),
+    };
+    const fencedHome = mkdtempSync(join(tmpdir(), 'fence-env-identity-'));
+    try {
+      fenceHomeRootedEnv(fencedHome, env);
+      expect(env).toEqual({ PATH: ['/usr/bin', '/bin'].join(delimiter), SHELL: '/usr/bin/bash' });
     } finally {
       rmSync(fencedHome, { recursive: true, force: true });
     }

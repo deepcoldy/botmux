@@ -441,11 +441,20 @@ describe('resolveSessionTagName（标签名回落链）', () => {
     expect(resolveSessionTagName({ configuredName: '', botDisplayName: '   ' })).toBe('Botmux群会话');
   });
 
-  it('bot 名过长按码点截到 12（侧边栏只显示前几个字）', () => {
-    // 20 个中文字 → 取前 12 个再拼「会话」。
-    expect(resolveSessionTagName({ botDisplayName: '机'.repeat(20) })).toBe(`${'机'.repeat(12)}会话`);
-    // emoji 是单个码点，不能被 slice 成半个代理对。
-    expect(resolveSessionTagName({ botDisplayName: '🤖'.repeat(20) })).toBe(`${'🤖'.repeat(12)}会话`);
+  it('bot 默认名为后缀保留预算，总长不超过飞书 60 码点上限', () => {
+    expect(resolveSessionTagName({ botDisplayName: '机'.repeat(80) })).toBe(`${'机'.repeat(58)}会话`);
+    expect(resolveSessionTagName({ botDisplayName: '🤖'.repeat(80) })).toBe(`${'🤖'.repeat(58)}会话`);
+    expect(resolveSessionTagName({ botDisplayName: 'x'.repeat(80), locale: 'en' })).toBe(`${'x'.repeat(54)} chats`);
+    for (const botDisplayName of ['机'.repeat(80), '🤖'.repeat(80), 'x'.repeat(80)]) {
+      const out = resolveSessionTagName({ botDisplayName, locale: botDisplayName === 'x'.repeat(80) ? 'en' : 'zh' });
+      expect(Array.from(out)).toHaveLength(MAX_SESSION_TAG_NAME_CODEPOINTS);
+    }
+  });
+
+  it('正常 bot 显示名不再按旧版 12 码点截断', () => {
+    const botDisplayName = '机器人显示名称需要完整保留';
+    expect(Array.from(botDisplayName).length).toBeGreaterThan(12);
+    expect(resolveSessionTagName({ botDisplayName })).toBe(`${botDisplayName}会话`);
   });
 
   it('自定义名超长按码点保守截断（飞书分组名有长度限制）', () => {

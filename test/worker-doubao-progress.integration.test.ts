@@ -25,7 +25,7 @@ const defaultRequest = async (req: CotRequest) => req.method === 'POST'
   ? { code: 0, data: { cot_id: 'cot_doubao', message_id: 'om_doubao_progress' } }
   : { code: 0, data: {} };
 const request = vi.fn(defaultRequest);
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: () => ({ config: { cotEnabled: true, cliId: 'doubao', replyCardMode: 'unified', replyCardNativeCot: true } }),
   getBotClient: () => ({ request }),
   normalizeUsageDisplay: () => 'off',

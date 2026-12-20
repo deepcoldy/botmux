@@ -47,6 +47,18 @@ const topicDetailMock = vi.fn(async () => ({ items: [{ message_id: 'om_root', de
 const settleCodexAppBtwQuotaMock = vi.hoisted(() => vi.fn(async () => true));
 vi.mock('../src/services/codex-app-btw-quota.js', () => ({ settleCodexAppBtwQuota: settleCodexAppBtwQuotaMock }));
 const updateMessageMock = vi.fn(async () => {});
+const substituteOwnerMocks = vi.hoisted(() => {
+  class SubstituteOwnerSendError extends Error {
+    code: string;
+    constructor(code: string) { super(`substitute_owner_send_failed:${code}`); this.code = code; }
+  }
+  return { send: vi.fn(), SubstituteOwnerSendError };
+});
+vi.mock('../src/core/substitute-owner-reply.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/core/substitute-owner-reply.js')>(),
+  sendSubstituteOwnerFinal: substituteOwnerMocks.send,
+  SubstituteOwnerSendError: substituteOwnerMocks.SubstituteOwnerSendError,
+}));
 const uploadReplyFile = vi.fn(async (_appId: string, _file: { name: string; bytes: Buffer }) => 'file_reply');
 const uploadImageMock = vi.fn(async (_appId: string, _image: string | Buffer) => 'img_v3_uploaded_preview');
 const addReactionMock = vi.fn(async () => 'reaction_id');
@@ -93,7 +105,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   getCliDisplayName: vi.fn(() => 'Claude'),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code' },
     resolvedAllowedUsers: [],
@@ -364,7 +376,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     // positive usage-render tests see footer usage (individual tests override).
     vi.mocked(resolveUsageDisplay).mockReturnValue('footer');
     rmSync(config.session.dataDir, { recursive: true, force: true });
-    mkdirSync(config.session.dataDir, { recursive: true });
+    mkdirSync(config.session.dataDir, { recursive: true, mode: 0o700 });
   });
 
   afterEach(async () => {
@@ -383,6 +395,144 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     clearMessageListenerRunPreviewStore();
     linkRefRuntime.current = undefined;
     vi.useRealTimers();
+  });
+
+  it('routes a substitute final through the owner bridge without a duplicate Bot card', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.larkAppId = 'app_test';
+    ds.session.replyTargets = {
+      'turn-1': { rootMessageId: 'om_root', quoteOnly: true, substitute: true, substituteOwnerDelivery: true, substituteOwnerQuote: true, updatedAt: new Date().toISOString() },
+    };
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', substituteMode: { replyAsOwner: true, replyMode: 'quote' } },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    substituteOwnerMocks.send.mockResolvedValue({ messageId: 'om_owner', pluginId: 'generic_bridge' });
+    const sessionReply = vi.fn(async () => 'om_bot_should_not_exist');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, finalOutputMsg(), 'tag', 0, complete);
+    await vi.runAllTimersAsync();
+    expect(substituteOwnerMocks.send).toHaveBeenCalledWith(expect.objectContaining({
+      text: 'final answer',
+      target: { mode: 'quote', rootMessageId: 'om_root' },
+    }));
+    expect(sessionReply).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner'));
+  });
+
+  it('applies the local-address outbound policy to substitute owner text', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.larkAppId = 'app_test';
+    ds.session.replyTargets = {
+      'turn-1': { rootMessageId: 'om_root', substitute: true, substituteOwnerDelivery: true, updatedAt: new Date().toISOString() },
+    };
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', hideLocalAddresses: true, substituteMode: { replyAsOwner: true } },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    substituteOwnerMocks.send.mockResolvedValue({ messageId: 'om_owner', pluginId: 'generic_bridge' });
+    initWorkerPool({ sessionReply: vi.fn(async () => 'om_bot_should_not_exist'), getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), content: 'local http://localhost:3000/report public https://example.com/report' }, 'tag', 0, complete);
+    await vi.runAllTimersAsync();
+    const text = substituteOwnerMocks.send.mock.calls[0]?.[0]?.text as string;
+    expect(text).not.toContain('localhost:3000');
+    expect(text).toContain('https://example.com/report');
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner'));
+  });
+
+  it.each(['minimax', 'claude-code'])('delivers an oversized substitute owner final as a reply.md attachment without a Bot upload (%s)', async cliId => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.larkAppId = 'app_test';
+    ds.session.cliId = cliId;
+    ds.session.replyTargets = {
+      'turn-1': { rootMessageId: 'om_root', substitute: true, substituteOwnerDelivery: true, updatedAt: new Date().toISOString() },
+    };
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId, substituteMode: { replyAsOwner: true } },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    substituteOwnerMocks.send.mockResolvedValue({ messageId: 'om_owner_file', pluginId: 'generic_bridge' });
+    const sessionReply = vi.fn(async () => 'om_bot_should_not_exist');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), content: 'x'.repeat(140_000) }, 'tag', 0, complete);
+    await vi.runAllTimersAsync();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalled());
+
+    const input = substituteOwnerMocks.send.mock.calls[0]?.[0];
+    expect(input.text).toBe('reply.md');
+    expect(input.attachments).toHaveLength(1);
+    const attachment = input.attachments[0];
+    expect(attachment).toMatchObject({ kind: 'file', name: 'reply.md', mimeType: 'text/markdown', size: 140_000 });
+    expect(Buffer.from(attachment.dataBase64, 'base64').toString()).toHaveLength(140_000);
+    expect(uploadReplyFile).not.toHaveBeenCalled();
+    expect(sessionReply).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner_file'));
+  });
+
+  it('surfaces owner-bridge failure as an explicit auxiliary Bot notice without delivering the answer as a Bot final', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.larkAppId = 'app_test';
+    ds.session.replyTargets = {
+      'turn-1': { rootMessageId: 'om_root', substitute: true, substituteOwnerDelivery: true, updatedAt: new Date().toISOString() },
+    };
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', substituteMode: { replyAsOwner: true } },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    substituteOwnerMocks.send.mockRejectedValue(new substituteOwnerMocks.SubstituteOwnerSendError('bridge_not_ready'));
+    const sessionReply = vi.fn(async () => 'om_owner_failure_notice');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    // Start at the last attempt: retry scheduling is covered extensively above;
+    // this case isolates the terminal degradation contract.
+    deliver(ds, finalOutputMsg(), 'tag', 2, complete);
+    await vi.runAllTimersAsync();
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(sessionReply.mock.calls[0][1]).toContain('bridge_not_ready');
+    expect(sessionReply.mock.calls[0][5]).toMatchObject({ responseKind: 'auxiliary' });
+    expect(sessionReply.mock.calls[0][1]).not.toContain('final answer');
+    expect(complete).toHaveBeenCalledWith(false);
+  });
+
+  it('fails closed when an owner session has lost the exact turn policy', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.larkAppId = 'app_test';
+    ds.session.substituteOwnerSession = true;
+    ds.session.replyTargets = {};
+    const sessionReply = vi.fn(async () => 'om_policy_notice');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, finalOutputMsg(), 'tag', 2, complete);
+    await vi.runAllTimersAsync();
+    expect(substituteOwnerMocks.send).not.toHaveBeenCalled();
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(sessionReply.mock.calls[0][1]).toContain('turn_policy_unavailable');
+    expect(sessionReply.mock.calls[0][1]).not.toContain('final answer');
+    expect(sessionReply.mock.calls[0][5]).toMatchObject({ responseKind: 'auxiliary' });
+    expect(complete).toHaveBeenCalledWith(false);
   });
 
   it.each(['final', 'failure', 'live failure'])('persists a private %s before acknowledging worker delivery', async outcome => {
@@ -568,6 +718,160 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).not.toHaveBeenCalled();
     expect(complete).toHaveBeenCalledExactlyOnceWith(false);
     expect(ds.lastBridgeEmittedUuid).toBeUndefined();
+  });
+
+  it('binds the effort menu to the delivered final even before the Codex App dispatch settles', async () => {
+    const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    ds.session.codexAppDispatchLedger = [{ turnId: 'om_request' } as any];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_request' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_reply', nonce: expect.any(String) });
+    expect(sessionReply.mock.calls[0][1]).toContain(ds.replyEffortTarget!.nonce);
+  });
+
+  it('keeps signed recovered timing beside the footer selector only for the matching dispatch', async () => {
+    getBot('app_test').config.showReplyTiming = true;
+    const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    const turnId = 'om_request';
+    ds.session.codexAppDispatchLedger = [{ turnId, state: 'prepared', dispatchId: 'exact', enqueuedAt: 1000, content: 'q' }];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    for (const dispatchId of ['exact', 'different']) {
+      deliver(ds, { ...finalOutputMsg(), turnId, executionStartedAtMs: 4900,
+        codexAppSettlement: { requestId: 'req', generation: 'gen', seq: 1, dispatchId, completedAtMs: 139300 } }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    const card = sessionReply.mock.calls[0][1];
+    expect(card).toContain('reply_effort_nonce');
+    expect(card).toContain('等待 3.9 秒');
+    expect(card).toContain('执行耗时 2 分 14.4 秒');
+    expect(sessionReply.mock.calls[1][1]).not.toContain('执行耗时');
+    expect(sessionReply.mock.calls[1][1]).not.toContain('等待 3.9 秒');
+  });
+
+  it('keeps the posted effort nonce stable when an ambiguous delivery retry recovers the same message', async () => {
+    const posted: string[] = [];
+    const sessionReply = vi.fn()
+      .mockImplementationOnce(async (_anchor: string, card: string) => { posted.push(card); throw new Error('response lost after post'); })
+      .mockImplementationOnce(async (_anchor: string, card: string) => { posted.push(card); return 'om_same'; });
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    ds.session.codexAppDispatchLedger = [{ turnId: 'om_request' } as any];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_request' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(posted).toHaveLength(2);
+    const nonce = (card: string) => /"reply_effort_nonce":"([^"]+)"/.exec(card)?.[1];
+    expect(nonce(posted[0])).toEqual(expect.any(String));
+    expect(nonce(posted[1])).toBe(nonce(posted[0]));
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_same', nonce: nonce(posted[0]) });
+  });
+
+  it('does not let an older reply card overwrite the target after a newer card completes first', async () => {
+    const pending = new Map<string, { card: string; resolve: (messageId: string) => void }>();
+    const sessionReply = vi.fn((_anchor: string, card: string) =>
+      new Promise<string>(resolve => {
+        const turnId = card.includes('old answer') ? 'om_old' : 'om_new';
+        pending.set(turnId, { card, resolve });
+      }));
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'antigravity';
+    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon-medium' });
+    ds.activeModel = 'gemini-4-neon-medium';
+    ds.activeReasoningEffort = 'medium';
+    ds.workerReady = true;
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const oldComplete = vi.fn();
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_old', lastUuid: 'uuid-old', content: 'old answer' }, 'tag', 0, oldComplete);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_new', lastUuid: 'uuid-new', content: 'new answer' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect([...pending.keys()]).toEqual(['om_old', 'om_new']);
+    expect(pending.get('om_old')!.card).toContain('reply_effort_nonce');
+    expect(pending.get('om_new')!.card).toContain('reply_effort_nonce');
+    pending.get('om_new')!.resolve('om_new');
+    await vi.waitFor(() => expect(ds.replyEffortTarget?.messageId).toBe('om_new'));
+    pending.get('om_old')!.resolve('om_old');
+    await vi.waitFor(() => expect(oldComplete).toHaveBeenCalled());
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_new' });
+  });
+
+  it.each(['provider', 'prepare'] as const)('preserves the first delivery sequence across a LinkRef %s retry', async retryKind => {
+    const oldAttempts: Array<{ card: string; resolve: (id: string) => void; reject: (error: Error) => void }> = [];
+    let resolveNew!: (id: string) => void;
+    const sessionReply = vi.fn((_anchor: string, card: string) => new Promise<string>((resolve, reject) => {
+      if (card.includes('new answer')) resolveNew = resolve;
+      else oldAttempts.push({ card, resolve, reject });
+    }));
+    let prepareCalls = 0;
+    linkRefRuntime.current = {
+      prepareFinalDraft: vi.fn(() => {
+        if (retryKind === 'prepare' && prepareCalls++ === 0) throw new Error('transient LinkRef prepare failure');
+        return { content: 'expanded old answer', draftPending: false };
+      }),
+      clearPendingDraft: vi.fn(),
+    };
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'antigravity';
+    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon-medium' });
+    ds.activeModel = 'gemini-4-neon-medium';
+    ds.activeReasoningEffort = 'medium';
+    ds.workerReady = true;
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const oldComplete = vi.fn();
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_old', lastUuid: 'uuid-old', content: 'old answer', linkRefMode: 'enabled' }, 'tag', 0, oldComplete);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_new', lastUuid: 'uuid-new', content: 'new answer' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(oldAttempts).toHaveLength(retryKind === 'provider' ? 1 : 0);
+    resolveNew('om_new');
+    await vi.waitFor(() => expect(ds.replyEffortTarget?.messageId).toBe('om_new'));
+    if (retryKind === 'provider') oldAttempts[0].reject(new Error('response lost after LinkRef expansion'));
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.waitFor(() => expect(oldAttempts).toHaveLength(retryKind === 'provider' ? 2 : 1));
+    oldAttempts.at(-1)!.resolve('om_old');
+    await vi.waitFor(() => expect(oldComplete).toHaveBeenCalled());
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_new' });
+  });
+
+  it('restores waiting time from the matching prepared ledger entry for a numbered dispatch', async () => {
+    getBot('app_test').config.showReplyTiming = true;
+    const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    ds.session.codexAppDispatchLedger = [{ turnId: 'om_request', state: 'prepared', dispatchId: 'exact', dispatchAttempt: 1, enqueuedAt: 1000, content: 'q' }];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_request', dispatchAttempt: 1, executionStartedAtMs: 4900,
+      codexAppSettlement: { requestId: 'req', generation: 'gen', seq: 1, dispatchId: 'exact', completedAtMs: 139300 } }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sessionReply.mock.calls[0][1]).toContain('等待 3.9 秒');
+    expect(sessionReply.mock.calls[0][1]).toContain('执行耗时 2 分 14.4 秒');
   });
 
   it('expands LinkRefs before markdown card rendering and keeps the worker IPC immutable', async () => {
@@ -1404,11 +1708,17 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         cotEntries: [{ kind: 'tool_call' as const, id: 'read1', name: 'Read', args: '{}', subject: 'README.md' }] }] : []),
       { uuid: 'user2', timestampMs: 10_002, kind: 'user', text: 'second input' },
     ]);
-    await vi.waitFor(() => expect(store.read(key)?.phase).toBe('superseded'), { timeout: 3000 });
+    // Wait for the whole superseded-card publication to settle: phase is
+    // persisted before the card PATCH and tools land in a later write, so
+    // reading lastCard/tools immediately after phase can race under shard load.
+    await vi.waitFor(() => {
+      const settled = store.read(key);
+      expect(settled?.phase).toBe('superseded');
+      expect(settled?.lastCard).toContain('已由后续消息接续');
+      expect(settled?.tools).toHaveLength(activity ? 1 : 0);
+    }, { timeout: 5000 });
     const first = store.read(key)!;
-    expect(first.lastCard).toContain('已由后续消息接续');
     expect(first.lastCard).not.toContain('stop_turn');
-    expect(first.tools).toHaveLength(activity ? 1 : 0);
     expect(store.read({ ...key, turnId: 'om_second' })).toEqual(secondBefore);
     expect(ds.replyCardRunningTurnId).toBe('om_second');
     expect(ds.worker!.send).not.toHaveBeenCalled();
@@ -1424,7 +1734,10 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     ds.worker!.emit('message', { type: 'final_output', sessionId: ds.session.sessionId, turnId: final.turnId,
       kind: 'bridge', content: final.finalText, lastUuid: 'merged-final' });
     ds.worker!.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: final.turnId, status: 'completed' });
-    await vi.waitFor(() => expect(store.read({ ...key, turnId: 'om_second' })).toMatchObject({ phase: 'completed', finalText: 'Merged answer.' }));
+    await vi.waitFor(
+      () => expect(store.read({ ...key, turnId: 'om_second' })).toMatchObject({ phase: 'completed', finalText: 'Merged answer.' }),
+      { timeout: 5_000, interval: 50 },
+    );
     expect(store.read(key)?.phase).toBe('superseded');
     expect(sessionReply).toHaveBeenCalledTimes(2);
   });
@@ -4816,6 +5129,41 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       expect(onZeroPromptFinal).not.toHaveBeenCalled();
     });
 
+    it('zero-prompt owner delivery keeps the HTTP return path when no card carries the body @', async () => {
+      const botOpenId = 'ou_zero_owner_bot';
+      const onZeroPromptFinal = vi.fn(async () => {});
+      initWorkerPool({ sessionReply: vi.fn(async () => 'om_bot_should_not_exist'), onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.session.promptInjection = 'none';
+      ds.session.replyTargets = { 'turn-1': {
+        updatedAt: new Date().toISOString(), senderOpenId: botOpenId, substituteOwnerDelivery: true,
+        participants: [{ openId: botOpenId, isBot: true }],
+      } };
+      vi.mocked(getBot).mockReturnValue({
+        config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', substituteMode: { replyAsOwner: true } },
+        resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+      } as any);
+      substituteOwnerMocks.send.mockResolvedValue({ messageId: 'om_owner', pluginId: 'generic_bridge' });
+      const control = {
+        record: { sink: { kind: 'im', context: { target, requesterOpenId: botOpenId, requesterIsBot: true }, chatId: ds.chatId, chatType: ds.chatType } },
+        owns: () => true,
+        freezeTransport: (_key: string, proposed: unknown) => proposed,
+        effect: (_key: string, dispatch: (hooks: any) => unknown) => dispatch({
+          beforeProviderEffect: vi.fn(), providerRequestStarted: vi.fn(), providerRequestNotDelivered: vi.fn(),
+        }),
+      };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0, undefined, control.owns, target,
+        undefined, undefined, undefined, undefined, control);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(substituteOwnerMocks.send).toHaveBeenCalledOnce();
+      expect(onZeroPromptFinal).toHaveBeenCalledWith(ds, {
+        turnId: 'turn-1', content: 'final answer', dispatchRoot: 'om_root',
+      });
+    });
+
     it('zero-prompt handoff to a bot actor keeps the body @ via the real handoff host (review R1 #1)', async () => {
       const actorOpenId = 'ou_zero_handoff_bot';
       const onZeroPromptFinal = vi.fn(async () => {});
@@ -7028,8 +7376,9 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(getDaemonReplyCardRenderSnapshot(ds, { turnId: 'turn-observed' }).timing).toBeUndefined();
   });
 
-  it('freezes timing and its display setting across final reply retries', async () => {
+  it('freezes timing and the short session ID across final reply retries', async () => {
     const bot = getBot('app_test'); bot.config.showReplyTiming = true;
+    bot.config.replyFooterSession = true;
     vi.mocked(getBot).mockReturnValue(bot);
     const sessionReply = vi.fn().mockRejectedValueOnce(new Error('transient')).mockResolvedValue('om_reply');
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
@@ -7040,8 +7389,11 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     __testOnly_deliverFinalOutput(ds, msg, 'tag', 0);
     await vi.advanceTimersByTimeAsync(0);
     bot.config.showReplyTiming = false;
+    bot.config.replyFooterSession = false;
+    bot.config.replyFooterEnabled = false;
     await vi.advanceTimersByTimeAsync(5000);
     expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(sessionReply.mock.calls[0][1]).toContain(`sid: ${ds.session.sessionId.slice(0, 8)}`);
     expect(sessionReply.mock.calls[0][1]).toContain('5.0');
     expect(sessionReply.mock.calls[0][1]).toContain('2.0');
     expect(sessionReply.mock.calls[1][1]).toBe(sessionReply.mock.calls[0][1]);

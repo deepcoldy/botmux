@@ -4,12 +4,22 @@
  * which expired pre-start heads get the "reply cannot be collected" notice in
  * the thread, and which are already covered by something else.
  */
-import { describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { planBridgeTurnRecovery, readBridgeTurnJournal, selectRestorableBridgeTurns } from '../src/services/bridge-turn-journal.js';
+import { checkpointCodexAdoptTurns, restoreCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
+import { baselineJsonlCursor } from '../src/services/jsonl-cursor.js';
+import { shouldSynthesizeJournalInterruption } from '../src/services/restart-interruption.js';
 import { createCursorAdapter } from '../src/adapters/cli/cursor.js';
-import { CodexBridgeQueue, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, STRUCTURED_SUBMIT_START_GRACE_MS, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
+import { CodexBridgeQueue, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, STRUCTURED_SUBMIT_START_GRACE_MS, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from '../src/services/structured-uncollected-notice.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evidence.js';
+import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
+import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
+import { DirectSubmitBindingTracker } from '../src/services/direct-submit-binding.js';
 
 /** CLI readiness as the worker tracks it. Default: the CLI did come up. */
 interface Readiness {
@@ -110,6 +120,316 @@ function harness(
   const prune = loadWorkerFunction<(source: string) => boolean>('pruneExpiredStructuredHeadsAndEmit', scope);
   return { scope, prune };
 }
+
+describe('structured journal retirement with output handoff v2', () => {
+  let dir: string;
+  let now: number;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'structured-expiry-'));
+    writeFileSync(join(dir, 'transcript.jsonl'), '');
+    now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function attach(cliId = 'antigravity') {
+    const adoptMode = cliId === 'codex';
+    const base = join(dir, 'session.json');
+    const journal = base + (adoptMode ? '.codex-adopt' : '.structured');
+    const persisted = () => readBridgeTurnJournal(journal).map(entry => entry.turnId);
+    const notices: Array<{ turnId: string; pending: string[] }> = [];
+    const queue = new CodexBridgeQueue(() => now);
+    const { scope, prune } = harness([], undefined, {
+      codexBridgeQueue: queue, pruneExpiredPreStartHeadsAndEmit,
+      lastInitConfig: { cliId, adoptMode, finalOutputHandoff: { version: 2 } },
+      universalOutputHandoff: {}, structuredBridgeIs: (id: string) => id === cliId,
+      bridgeTurnJournalFilePath: () => base, codexBridgeFallbackActive: () => true,
+      structuredBridgeRecoveryCursorAtMark: () => undefined,
+      checkpointCodexAdoptTurns, restoreCodexAdoptTurns, selectRestorableBridgeTurns,
+      readBridgeTurnJournal, planBridgeTurnRecovery, baselineJsonlCursor, shouldSynthesizeJournalInterruption,
+      selectStaleRestoredJournalTurns, codexBridgeIngest: vi.fn(),
+      existsSync, statSync, fsWatch: vi.fn(), codexBridgeStartTimer: vi.fn(),
+      nativeSessionForkPending: () => false, scanRestartInterruption: vi.fn(),
+      antigravityRecoveryAttachPath: (path: string) => path, antigravityScheduledEntriesForAttach: () => [],
+      reconcileAntigravityDaemonStateAfterAttach: vi.fn(),
+      structuredBridgeIngestPath: () => ({ events: [], newOffset: 0, pendingTail: '' }),
+      codexSubagentLimitTracker: { clear: vi.fn(), observe: vi.fn(), poll: vi.fn() },
+      codexServiceTierTracker: { bind: vi.fn(), observe: vi.fn() }, OrcaBackend: class {},
+      maybeEmitCodexAdoptPreamble: vi.fn(), maybeEmitCodexStructuredRateLimit: vi.fn(), publishActiveRuntime: vi.fn(),
+      bridgeQueue: { dropPendingTurn: () => null },
+      send: (message: { type: string; kind?: string; turnId: string }) => {
+        if (message.type === 'user_notify' && message.kind === 'structured_turn_not_collected') {
+          notices.push({ turnId: message.turnId, pending: persisted() });
+        }
+      },
+    });
+    scope.pruneExpiredStructuredHeadsAndEmit = prune;
+    scope.emitReadyCodexTurns = loadWorkerFunction('emitReadyCodexTurns', scope);
+    loadWorkerFunction('codexBridgeAttach', scope)(join(dir, 'transcript.jsonl'), adoptMode ? 'split-live' : 'baseline-existing');
+    const mark = loadWorkerFunction('codexBridgeMarkPendingTurn', scope);
+    return { queue, prune, scope, notices, persisted, mark: (id: string) => mark('question ' + id, id) };
+  }
+
+  it('persists each expiry before notifying and restores no expired marks on a fresh baseline', () => {
+    const worker = attach();
+    worker.mark('om_T1');
+    worker.queue.confirmPendingTurn('om_T1', now);
+    now += 1_000;
+    worker.mark('om_T2');
+    worker.queue.confirmPendingTurn('om_T2', now);
+    expect(worker.persisted()).toEqual(['om_T1', 'om_T2']);
+    now += STRUCTURED_SUBMIT_START_GRACE_MS;
+    worker.prune('tick');
+    expect(worker.persisted()).toEqual(['om_T2']);
+    now += 1_000;
+    worker.prune('tick');
+    expect(worker.queue.peek()).toEqual([]);
+    expect(worker.persisted()).toEqual([]);
+    expect(worker.notices).toEqual([{ turnId: 'om_T1', pending: ['om_T2'] }, { turnId: 'om_T2', pending: [] }]);
+    const restarted = attach();
+    expect(restarted.queue.peek()).toEqual([]);
+    expect(restarted.prune('restart')).toBe(false);
+    expect(restarted.notices).toEqual([]);
+  });
+
+  it.each(['antigravity', 'codex'])('expires restored %s marks once, after reading the previous journal', cliId => {
+    const worker = attach(cliId);
+    worker.mark('om_prior');
+    expect(worker.persisted()).toEqual(['om_prior']);
+    now += 60_000;
+    const restored = attach(cliId);
+    restored.prune('first tick');
+    expect(restored.notices).toEqual([{ turnId: 'om_prior', pending: [] }]);
+    expect(restored.persisted()).toEqual([]);
+    const restarted = attach(cliId);
+    expect(restarted.queue.peek()).toEqual([]);
+    expect(restarted.notices).toEqual([]);
+  });
+
+  it('removes a failed submit even without a successor to emit', () => {
+    const worker = attach();
+    worker.mark('om_failed');
+    expect(worker.persisted()).toEqual(['om_failed']);
+    loadWorkerFunction('dropFailedBridgeMark', worker.scope)('om_failed');
+    expect(worker.persisted()).toEqual([]);
+    expect(attach().queue.peek()).toEqual([]);
+  });
+
+  it('retires an interrupted Doubao turn while busy and preserves the queued successor', () => {
+    const worker = attach('doubao');
+    worker.scope.isPromptReady = false;
+    worker.mark('om_stop');
+    worker.mark('om_next');
+    expect(worker.persisted()).toEqual(['om_stop', 'om_next']);
+    expect(loadWorkerFunction('retireDoubaoBridgeTurnOnInterrupt', worker.scope)('om_stop')).toBe(true);
+    expect(worker.persisted()).toEqual(['om_next']);
+  });
+
+  it('persists expiry even if successor replay is interrupted before the drain', () => {
+    const worker = attach();
+    worker.mark('om_old');
+    now += 60_000;
+    worker.mark('om_next');
+    worker.scope.emitReadyCodexTurns = () => { throw new Error('replay interrupted'); };
+    expect(() => worker.prune('tick')).toThrow('replay interrupted');
+    expect(attach().queue.peek().map(turn => turn.turnId)).toEqual(['om_next']);
+  });
+
+  it('notifies an expired turn before a replayed successor handoff fails', () => {
+    const worker = attach();
+    worker.mark('om_old');
+    worker.queue.confirmPendingTurn('om_old', now);
+    now += 60_000;
+    worker.mark('om_next');
+    worker.queue.ingest([
+      { uuid: 'u-next', kind: 'user', text: 'question om_next', timestampMs: now + 1 },
+      { uuid: 'a-next', kind: 'assistant_final', text: 'next answer', timestampMs: now + 2 },
+    ]);
+    Object.assign(worker.scope, {
+      structuredFallbackKind: () => 'final', recoverTraexQuotaTurn: () => false,
+      bridgeGateInputForTurn: (_sid: unknown, _turn: unknown, gate: unknown) => gate,
+      zeroPromptTerminalSync: () => false, isExistingAppServerSharedBridge: () => false,
+      readSendMarkers: () => [], armPostTerminalInputFence: vi.fn(),
+      replyDeliveryMode: () => 'explicit', frozenImReplyTurn: () => false,
+      bridgeTurnOutcome: () => 'completed', notifyExplicitRepliesObserved: vi.fn(),
+      attributableExplicitReplyMarkersForTurnWindow: () => [], attributableBridgeReplyMarkers: () => [],
+      usageLimitTracker: { noteTurnCompleted: vi.fn() },
+      releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+      retireRpcLifecycleFromStructuredTerminal: vi.fn(),
+      shouldSuppressStructuredFallback: () => false, bridgePostText: (text: string) => text,
+      deliveredFinalFailureNoticeSuppressed: () => false,
+    });
+    worker.scope.send = (message: { type: string; kind?: string; turnId?: string }) => {
+      if (message.type === 'final_output' && message.turnId === 'om_next') {
+        throw new Error('successor handoff failed');
+      }
+      if (message.type === 'user_notify' && message.kind === 'structured_turn_not_collected') {
+        worker.notices.push({ turnId: message.turnId!, pending: worker.persisted() });
+      }
+    };
+    expect(() => worker.prune('tick')).toThrow('successor handoff failed');
+    expect(worker.notices).toEqual([{ turnId: 'om_old', pending: ['om_next'] }]);
+    expect(worker.persisted()).toEqual(['om_next']);
+    expect(worker.prune('next tick')).toBe(false);
+    expect(worker.notices).toEqual([{ turnId: 'om_old', pending: ['om_next'] }]);
+  });
+
+  it('replays a ready successor even when the expiry notice IPC fails', () => {
+    const worker = attach();
+    worker.mark('om_old');
+    worker.queue.confirmPendingTurn('om_old', now);
+    now += 60_000;
+    worker.mark('om_next');
+    worker.queue.ingest([
+      { uuid: 'u-next', kind: 'user', text: 'question om_next', timestampMs: now + 1 },
+      { uuid: 'a-next', kind: 'assistant_final', text: 'next answer', timestampMs: now + 2 },
+    ]);
+    Object.assign(worker.scope, {
+      structuredFallbackKind: () => 'final', recoverTraexQuotaTurn: () => false,
+      bridgeGateInputForTurn: (_sid: unknown, _turn: unknown, gate: unknown) => gate,
+      zeroPromptTerminalSync: () => false, isExistingAppServerSharedBridge: () => false,
+      readSendMarkers: () => [], armPostTerminalInputFence: vi.fn(),
+      replyDeliveryMode: () => 'explicit', frozenImReplyTurn: () => false,
+      bridgeTurnOutcome: () => 'completed', notifyExplicitRepliesObserved: vi.fn(),
+      attributableExplicitReplyMarkersForTurnWindow: () => [], attributableBridgeReplyMarkers: () => [],
+      usageLimitTracker: { noteTurnCompleted: vi.fn() },
+      releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+      retireRpcLifecycleFromStructuredTerminal: vi.fn(),
+      shouldSuppressStructuredFallback: () => false, bridgePostText: (text: string) => text,
+      deliveredFinalFailureNoticeSuppressed: () => false,
+    });
+    const finals: string[] = [];
+    worker.scope.send = (message: { type: string; kind?: string; turnId?: string; content?: string }) => {
+      if (message.type === 'user_notify' && message.kind === 'structured_turn_not_collected') {
+        worker.notices.push({ turnId: message.turnId!, pending: worker.persisted() });
+        throw new Error('expiry notice IPC failed');
+      }
+      if (message.type === 'final_output' && message.turnId === 'om_next') finals.push(message.content!);
+    };
+    expect(() => worker.prune('tick')).toThrow('expiry notice IPC failed');
+    expect(finals).toEqual(['next answer']);
+    expect(worker.queue.peek()).toEqual([]);
+    expect(worker.persisted()).toEqual([]);
+    expect(worker.prune('next tick')).toBe(false);
+    expect(finals).toEqual(['next answer']);
+  });
+
+  it('retries a failed terminal without losing its journal until IPC succeeds', () => {
+    const worker = attach();
+    worker.mark('om_terminal');
+    Object.assign(worker.scope, {
+      sessionId: 'sid', currentBotmuxTurnId: 'om_terminal', currentBotmuxDispatchAttempt: undefined,
+      kimiActivityObserver: undefined, thinkingTurn: undefined,
+      traexQuotaPending: undefined, traexModelAccessSwitchNotice: undefined,
+      submitFailureChains: new Map(), cliSpawnGeneration: 3,
+      cancelSubmitFailureChainForTerminal: vi.fn(),
+      emittedTurnTerminals: new TurnTerminalDeduper(),
+      lastTurnFailureSurfacedAtMs: undefined, traexAutoModelController: undefined,
+      turnExecutionClock: { settle: () => undefined, forget: vi.fn() },
+      queuedTypeAheadTurns: [], backgroundTaskTracker: { backgroundWait: () => 0 },
+      captureTurnFailureDiagnostics: false, turnFailedWithoutOutput: () => false,
+      directSubmitBindingTracker: { takeForTerminal: () => undefined },
+      releaseActiveTurnAuthority: () => true,
+      scheduleConsumedQueuedTurnAdvance: vi.fn(), retireTerminatedQueuedTurn: vi.fn(),
+      terminalReleasesDurableTurn: () => false, remoteRunnerRecoveredTurnInFlight: false,
+      sandboxRelayCapability: null, completeManagedTurnOriginRevocation: vi.fn(),
+      flushPending: vi.fn(), queueMicrotask: (fn: () => void) => fn(),
+    });
+    worker.scope.send = vi.fn((message: { type: string }) => {
+      if (message.type === 'turn_terminal') throw new Error('terminal IPC failed');
+    });
+    const emit = loadWorkerFunction('emitTurnTerminal', worker.scope);
+    expect(() => emit('om_terminal', 'failed', 'ipc_failure')).toThrow('terminal IPC failed');
+    expect(worker.persisted()).toEqual(['om_terminal']);
+    expect(worker.queue.peek().map(turn => turn.turnId)).toEqual(['om_terminal']);
+    expect(worker.scope.emittedTurnTerminals.statusOf('sid', 'om_terminal', undefined)).toBeUndefined();
+
+    worker.scope.send = vi.fn();
+    emit('om_terminal', 'failed', 'ipc_failure');
+    expect(worker.scope.send).toHaveBeenCalledOnce();
+    expect(worker.persisted()).toEqual([]);
+    expect(worker.queue.peek()).toEqual([]);
+  });
+
+  it('restores a drained terminal and retries the identical wire payload', () => {
+    const worker = attach();
+    worker.mark('om_terminal');
+    worker.queue.ingest([
+      { uuid: 'u-terminal', kind: 'user', text: 'question om_terminal', timestampMs: now - 1 },
+      { uuid: 'a-terminal', kind: 'assistant_final', text: '', timestampMs: now,
+        terminalStatus: 'failed', terminalErrorCode: 'provider_failed', terminalErrorSummary: 'provider failed' },
+    ]);
+    const turnExecutionClock = new TurnExecutionClock();
+    turnExecutionClock.start('om_terminal', undefined, now - 2_500);
+    const directSubmitBindingTracker = new DirectSubmitBindingTracker();
+    directSubmitBindingTracker.noteSubmission('submit-1', now - 3_000);
+    directSubmitBindingTracker.bindLocalTurn('om_terminal', now - 2_500, true);
+    const emittedTurnTerminals = new TurnTerminalDeduper();
+    Object.assign(worker.scope, {
+      sessionId: 'sid', currentBotmuxTurnId: 'om_terminal', currentBotmuxDispatchAttempt: undefined,
+      kimiActivityObserver: undefined, thinkingTurn: undefined,
+      traexQuotaPending: undefined, traexModelAccessSwitchNotice: undefined,
+      submitFailureChains: new Map(), cliSpawnGeneration: 3,
+      cancelSubmitFailureChainForTerminal: vi.fn(), emittedTurnTerminals,
+      lastTurnFailureSurfacedAtMs: undefined, traexAutoModelController: undefined,
+      turnExecutionClock, directSubmitBindingTracker,
+      queuedTypeAheadTurns: [], backgroundTaskTracker: { backgroundWait: () => 0 },
+      captureTurnFailureDiagnostics: false, turnFailedWithoutOutput: () => false,
+      releaseActiveTurnAuthority: () => true,
+      scheduleConsumedQueuedTurnAdvance: vi.fn(), retireTerminatedQueuedTurn: vi.fn(),
+      terminalReleasesDurableTurn: () => false, remoteRunnerRecoveredTurnInFlight: false,
+      sandboxRelayCapability: null, completeManagedTurnOriginRevocation: vi.fn(),
+      flushPending: vi.fn(), queueMicrotask: (fn: () => void) => fn(),
+      structuredFallbackKind: () => 'none', recoverTraexQuotaTurn: () => false,
+      bridgeGateInputForTurn: (_sid: unknown, _turn: unknown, gate: unknown) => gate,
+      zeroPromptTerminalSync: () => false, isExistingAppServerSharedBridge: () => false,
+      readSendMarkers: () => [], armPostTerminalInputFence: vi.fn(),
+      replyDeliveryMode: () => 'explicit', frozenImReplyTurn: () => false,
+      bridgeTurnOutcome: () => 'failed', notifyExplicitRepliesObserved: vi.fn(),
+      attributableExplicitReplyMarkersForTurnWindow: () => [], attributableBridgeReplyMarkers: () => [],
+      usageLimitTracker: { noteTurnCompleted: vi.fn() },
+      releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+      retireRpcLifecycleFromStructuredTerminal: vi.fn(),
+      shouldSuppressStructuredFallback: () => false, bridgePostText: (text: string) => text,
+      deliveredFinalFailureNoticeSuppressed: () => false,
+    });
+    const terminals: Array<Record<string, unknown>> = [];
+    worker.scope.emitTurnTerminal = loadWorkerFunction('emitTurnTerminal', worker.scope);
+    worker.scope.send = vi.fn((message: Record<string, unknown>) => {
+      if (message.type !== 'turn_terminal') return;
+      terminals.push(structuredClone(message));
+      if (terminals.length === 1) throw new Error('drained terminal IPC failed');
+    });
+    const emit = worker.scope.emitReadyCodexTurns as () => void;
+    expect(emit).toThrow('drained terminal IPC failed');
+    expect(worker.queue.peek().map(turn => turn.turnId)).toEqual(['om_terminal']);
+    expect(worker.persisted()).toEqual(['om_terminal']);
+    expect(emittedTurnTerminals.statusOf('sid', 'om_terminal', undefined)).toBeUndefined();
+    expect(terminals[0]).toMatchObject({ directSubmitId: 'submit-1', durationMs: 2_500 });
+
+    const restarted = attach();
+    expect(restarted.queue.peek().map(turn => turn.turnId)).toEqual(['om_terminal']);
+
+    now += 5_000;
+    emit();
+    expect(terminals).toHaveLength(2);
+    expect(terminals[1]).toEqual(terminals[0]);
+    expect(worker.queue.peek()).toEqual([]);
+    expect(worker.persisted()).toEqual([]);
+  });
+
+  it('checkpoints an empty drain after a queue-only removal', () => {
+    const worker = attach();
+    worker.mark('om_removed');
+    expect(worker.persisted()).toEqual(['om_removed']);
+    worker.queue.dropPendingTurn('om_removed');
+    worker.scope.emitReadyCodexTurns();
+    expect(worker.persisted()).toEqual([]);
+  });
+});
 
 describe('worker: live submit write versus pre-start expiry', () => {
   it('keeps the exact write alive through its quarantine handoff, then expires normally after release', () => {

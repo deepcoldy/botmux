@@ -142,6 +142,18 @@ describe('Aiden Codex shell-config file', () => {
     ]);
   });
 
+  it('preserves an inline cwd-trust table verbatim through the shim', () => {
+    const trust = 'projects={"/repo with \\"quotes\\"/work"={trust_level="trusted"}}';
+    const result = setupShim({ configs: [trust], args: ['-C', '/repo with "quotes"/work'] });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim().split('\n')).toEqual([
+      'argv[0]=<-c>',
+      `argv[1]=<${trust}>`,
+      'argv[2]=<-C>',
+      'argv[3]=</repo with "quotes"/work>',
+    ]);
+  });
+
   it('combines configs with a reasoning level in the same launch', () => {
     const result = setupShim({
       configs: ['shell_environment_policy.set.ZDOTDIR="/d/x"'],

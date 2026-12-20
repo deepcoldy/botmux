@@ -25,6 +25,7 @@ export const DURABLE_COORDINATION_PROVIDER_METHODS = [
   'completeInboxClaim',
   'retryInboxClaim',
   'readInboxOrderingKey',
+  'readInboxStatus',
   'enqueueOutbox',
   'reserveNextOutbox',
   'beginOutboxAttempt',
@@ -42,6 +43,9 @@ export const DURABLE_COORDINATION_PROVIDER_METHODS = [
   'markControlOperationAmbiguous',
   'reconcileControlOperation',
   'readControlOperation',
+  'commitControlOperationCanonical',
+  'readCoordinationQueueStats',
+  'pruneTerminalCoordinationRecords',
   'close',
 ] as const;
 
@@ -363,6 +367,15 @@ export function validateDurableCoordinationProviderResult(
         && (item.orderingKey === null || typeof item.orderingKey === 'string'));
       break;
     }
+    case 'readInboxStatus': {
+      const item = record(value);
+      valid = value === null || (!!item
+        && nonempty(item.eventId)
+        && (item.state === 'queued' || item.state === 'claimed' || item.state === 'completed')
+        && integer(item.updatedAt)
+        && (item.completedAt === undefined || (item.state === 'completed' && integer(item.completedAt))));
+      break;
+    }
     case 'readOutbox':
       valid = value === null || outboxRecord(value);
       break;
@@ -393,6 +406,62 @@ export function validateDurableCoordinationProviderResult(
     case 'readControlOperation':
       valid = value === null || controlOperationRecord(value);
       break;
+    case 'commitControlOperationCanonical': {
+      const item = oneOfKinds(value, ['written', 'conflict', 'stale_lease', 'outbox_conflict']);
+      valid = !!item && (item.kind === 'written'
+        ? sessionRecord(item.record)
+        : item.kind === 'conflict'
+          ? item.current === undefined || sessionRecord(item.current)
+          : item.kind === 'outbox_conflict'
+            ? nonempty(item.messageId)
+            : true);
+      break;
+    }
+    case 'readCoordinationQueueStats': {
+      const item = record(value);
+      const inbox = record(item?.inbox);
+      const outbox = record(item?.outbox);
+      const controlOps = record(item?.controlOperations);
+      valid = !!item
+        && integer(item.sampledAt)
+        && !!inbox
+        && integer(inbox.queued)
+        && integer(inbox.claimed)
+        && integer(inbox.expiredClaims)
+        && integer(inbox.completed)
+        && (inbox.oldestQueuedAt === undefined || integer(inbox.oldestQueuedAt))
+        && !!outbox
+        && integer(outbox.pending)
+        && integer(outbox.reserved)
+        && integer(outbox.attempting)
+        && integer(outbox.ambiguous)
+        && integer(outbox.delivered)
+        && (outbox.oldestPendingAt === undefined || integer(outbox.oldestPendingAt))
+        && (outbox.oldestAmbiguousAt === undefined || integer(outbox.oldestAmbiguousAt))
+        // The expired derivations are mandatory for this capability so an
+        // old-shape provider cannot be projected as a healthy zero.
+        && integer(outbox.expiredReserved)
+        && integer(outbox.expiredAttempting)
+        && (outbox.oldestExpiredAttemptingAt === undefined || integer(outbox.oldestExpiredAttemptingAt))
+        // Expired counts are subsets of the raw state counts; an impossible
+        // shape must fail closed rather than fabricate a critical alert.
+        && outbox.expiredReserved <= outbox.reserved
+        && outbox.expiredAttempting <= outbox.attempting
+        && !!controlOps
+        && integer(controlOps.pending)
+        && integer(controlOps.attempting)
+        && integer(controlOps.ambiguous)
+        && integer(controlOps.completed)
+        && (controlOps.oldestAmbiguousAt === undefined || integer(controlOps.oldestAmbiguousAt));
+      break;
+    }
+    case 'pruneTerminalCoordinationRecords': {
+      const item = oneOfKinds(value, ['pruned', 'stale_lease']);
+      valid = !!item && (item.kind === 'stale_lease'
+        || (integer(item.inboxDeleted)
+          && typeof item.hasMore === 'boolean'));
+      break;
+    }
     case 'close':
       valid = value === null;
       break;

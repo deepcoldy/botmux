@@ -3,7 +3,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const APP = 'cli_device_test';
 const USER = 'ou_requester';
@@ -24,17 +24,27 @@ describe('user authorization device flow', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
   let requestUserAuthorization: typeof import('../src/utils/user-token.js').requestUserAuthorization;
   let resolveUserToken: typeof import('../src/utils/user-token.js').resolveUserToken;
+  let tokenModule: typeof import('../src/utils/user-token.js');
 
-  beforeEach(async () => {
+  beforeAll(() => {
     root = mkdtempSync(join(tmpdir(), 'botmux-user-device-'));
-    tokenDir = join(root, '.botmux', 'data');
-    mkdirSync(tokenDir, { recursive: true });
     vi.stubEnv('HOME', root);
     vi.stubEnv('USERPROFILE', root);
+  });
+
+  afterAll(() => {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  beforeEach(async () => {
+    tokenDir = join(root, '.botmux', 'data');
+    mkdirSync(tokenDir, { recursive: true });
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-19T00:00:00Z'));
-    vi.resetModules();
-    ({ requestUserAuthorization, resolveUserToken } = await import('../src/utils/user-token.js'));
+    tokenModule = await import('../src/utils/user-token.js');
+    tokenModule.__testOnly_setUserTokenHome(root);
+    ({ requestUserAuthorization, resolveUserToken } = tokenModule);
     current = true;
     device = {
       device_code: DEVICE_CODE,
@@ -62,9 +72,9 @@ describe('user authorization device flow', () => {
   });
 
   afterEach(() => {
+    tokenModule.__testOnly_setUserTokenHome(null);
     vi.useRealTimers();
     vi.unstubAllGlobals();
-    vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -393,7 +403,9 @@ describe('user authorization device flow', () => {
     });
 
     it('keeps the version lookup inside the poll deadline so `auth wait` never times out on it', async () => {
-      device.expires_in = 30;
+      vi.useRealTimers();
+      device.interval = 1;
+      device.expires_in = 3;
       const auth = await requestUserAuthorization(APP, 'secret', 'feishu', REVIEW_SCOPES, USER, () => current);
       tokenBody.scope = auth.scopes.filter(scope => !REVIEW_SCOPES.includes(scope)).join(' ');
       const base = fetchMock.getMockImplementation() as (url: string, init: RequestInit) => Promise<Response>;
@@ -404,15 +416,17 @@ describe('user authorization device flow', () => {
           init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
         });
       });
-      // 离授权码过期只剩 1 秒：这次 poll 的总预算就是 1 秒，版本查询不能再自带 5 秒。
-      advance(29);
+      // The real clock reaches the first provider poll with about two seconds
+      // left: the version lookup must inherit that budget, not start a fresh 5s wait.
+      await new Promise(resolve => setTimeout(resolve, 1_050));
       const started = performance.now();
       expect(await auth.poll()).toMatchObject({
         status: 'failed', error: 'authorization_scope_missing', missingScopes: REVIEW_SCOPES,
         appVersionReview: { state: 'unknown' },
       });
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/app_versions'))).toBe(true);
       expect(performance.now() - started).toBeLessThan(3_000);
-    });
+    }, 15_000);
 
     it('does not look up versions when the grant is complete', async () => {
       const auth = await requestUserAuthorization(APP, 'secret', 'feishu', REVIEW_SCOPES, USER, () => current);
@@ -451,14 +465,17 @@ describe('user authorization device flow', () => {
   });
 
   it('terminates a timed-out token request with a safe error', async () => {
+    vi.useRealTimers();
+    device.interval = 1;
+    device.expires_in = 3;
     const auth = await requestUserAuthorization(APP, 'secret', 'feishu', [], USER, () => current);
     tokenFetch = ({ signal }) => new Promise((_resolve, reject) => {
       signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
     });
-    advance(5);
+    await new Promise(resolve => setTimeout(resolve, 1_050));
     expect(await auth.poll()).toEqual({ status: 'failed', error: 'authorization_timeout' });
     expect(existsSync(join(tokenDir, `user-token-${APP}-${USER}.json`))).toBe(false);
-  });
+  }, 15_000);
 
   it('requires a complete verification link and a current requester', async () => {
     delete device.verification_uri_complete;

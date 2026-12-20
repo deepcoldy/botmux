@@ -3,6 +3,9 @@ import { defaultHttpInstance } from '@larksuiteoapi/node-sdk';
 // Exercise the real CLI, resolver, and member pagination without network sends.
 (defaultHttpInstance as any).defaults.adapter = async (config: any) => {
   const url: string = config.url;
+  if (process.env.TEST_CAPTURE_PROVIDER_EVENTS === '1') {
+    console.log('PROVIDER_EVENT=' + new URL(url, 'https://open.feishu.cn').pathname);
+  }
   let data;
   if (url.includes('/auth/')) {
     data = { code: 0, tenant_access_token: 'test-token', expire: 7200 };

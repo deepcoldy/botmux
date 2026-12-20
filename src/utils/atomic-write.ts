@@ -58,6 +58,16 @@ export interface AtomicWriteOptions {
    * directory is canonicalized, but the leaf is replaced rather than followed.
    */
   followTargetSymlink?: boolean;
+  /**
+   * Optional last-chance check invoked after the temp file is written,
+   * chmod'ed and fsynced but immediately before `rename` replaces the target.
+   * Throw to abort the commit: the temp file is removed and the existing
+   * target (e.g. an administrator's concurrent replacement) is left untouched.
+   * Because the call and rename run in the same synchronous block, no other
+   * JavaScript can interleave; only a separate process in the check→rename syscall
+   * window remains, which a cooperative lock/conditional commit would close.
+   */
+  preRename?: (targetPath: string) => void;
 }
 
 function fsyncDirectorySync(filePath: string): void {
@@ -155,6 +165,9 @@ function writeAtomicFileSync(filePath: string, data: string | Buffer, options: A
     if (options.durable) fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
+    // Final identity/existence check after the durable fsync closes the window
+    // where a concurrent operator replacement could be clobbered by the rename.
+    options.preRename?.(filePath);
     renameSync(tmp, filePath);
     if (options.durable) fsyncDirectorySync(filePath);
   } catch (err) {
@@ -192,7 +205,12 @@ export async function atomicWriteFile(
     if (options.durable) await handle.sync();
     await handle.close();
     handle = undefined;
-    await fsp.rename(tmp, filePath);
+    options.preRename?.(filePath);
+    // When a veto hook is present, commit with a synchronous rename in the same
+    // microtask so no other JS can run between the check and the rename. Without
+    // a hook keep the async rename for non-blocking callers.
+    if (options.preRename) renameSync(tmp, filePath);
+    else await fsp.rename(tmp, filePath);
     if (options.durable) await fsyncDirectory(filePath);
   } catch (err) {
     if (handle) {

@@ -8,7 +8,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { authorizeSessionScopedIpc } from '../src/core/daemon-ipc-session-auth.js';
-import { dispatchCallerFromReply, scheduleCreateCapabilities } from '../src/core/dispatch-user-delegation.js';
+import { dispatchCallerFromReply, resolveDispatchSenderUnionId, scheduleCreateCapabilities } from '../src/core/dispatch-user-delegation.js';
 import { resolveRunAs } from '../src/core/run-as.js';
 import { pickTurnReplyTarget, registryTurnMayAuthenticateHuman } from '../src/core/reply-target.js';
 import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../src/core/message-listener-silence.js';
@@ -17,6 +17,12 @@ import { SCHEDULE_DELEGATION_DEFAULT_MAX_TASKS_PER_TURN } from '../src/global-co
 import { capabilityOn, parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import { capabilityOfTool, bytecloudBrokerEnabled } from '../src/core/identity-policy.js';
 import { validateScheduleChildOneShot } from '../src/core/schedule-child-one-shot.js';
+import {
+  isBotAuthoredTurnCaller,
+  matchingScheduleBotTurnFollowUpGrant,
+  scheduleBotTurnFollowUpGrantId,
+  validateScheduleBotTurnFollowUp,
+} from '../src/core/schedule-bot-turn-follow-up.js';
 import { countLiveTalkerTasks, effectiveTalkerSchedulePolicy, talkerSchedulePolicy, talkerScheduleScopeError } from '../src/core/schedule-talker.js';
 import {
   assertScheduledAuthorityCurrent,
@@ -116,11 +122,16 @@ function harness(overrides: Record<string, unknown> = {}) {
     canOperate: (_app: string, _chat: string, openId: string) => scope.getDashboardAdminOpenIds().includes(openId),
     listChatMemberOpenIds: async () => ['ou_user_target'],
     resolveUnionIdFromOpenId: async () => 'on_user',
+    personOf: () => undefined,
+    resolveDispatchSenderUnionId, resolveMessageSenderUnionId: vi.fn(async () => null),
     // Talker policy inputs (core/schedule-talker): off unless a test enables it.
     talkerSchedulePolicy, talkerScheduleScopeError, countLiveTalkerTasks,
     evaluateTalk: vi.fn(() => ({ allowed: true, reason: 'p2pOpen' })),
     computeInputHash,
     validateScheduleChildOneShot,
+    isBotAuthoredTurnCaller, matchingScheduleBotTurnFollowUpGrant,
+    validateScheduleBotTurnFollowUp, scheduleBotTurnFollowUpGrantId,
+    logger: { info: vi.fn(), warn: vi.fn() },
     assertScheduledAuthorityCurrent,
     authorizeScheduledTurn,
     parseScheduledTurnId,
@@ -390,6 +401,274 @@ describe('delegated schedule add route', () => {
       id: 'a1b2c3d4', larkAppId: 'cli_target',
     }));
     expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+});
+
+describe('bot-turn follow-up creation (botTurnFollowUpGrants)', () => {
+  const FOLLOW_UP = {
+    botTurnFollowUpGrants: [{ id: 'workers', appIds: ['cli_target'], controllerUnionId: 'on_user' }],
+    botTurnFollowUpMaxDelayMinutes: 24 * 60,
+    botTurnFollowUpMaxTasksPerTurn: 1,
+  };
+  /** A turn an ordinary bot message opened (a report, a relay reply, a review
+   *  result): the harness's bot caller, but no signed dispatch record. */
+  function followUpHarness(policy: Record<string, unknown> = FOLLOW_UP) {
+    const h = harness();
+    h.scope.dispatchUserForTurn = vi.fn(async () => undefined);
+    h.scope.readGlobalConfig = () => ({ scheduleDelegation: policy });
+    h.body.task.schedule = '2h';
+    return h;
+  }
+
+  it('lets a bot-authored turn with no dispatch capability schedule one anonymous wake-up of its own bot', async () => {
+    const h = followUpHarness();
+    expect(await h.run()).toMatchObject({ status: 201, value: { ok: true, replay: false } });
+    expect(h.commitDelegatedTask).toHaveBeenCalledWith(expect.objectContaining({
+      grantId: 'bot-turn:workers:target-session:om_kickoff',
+      sourceMessageId: 'om_kickoff', sourceSessionId: 'target-session',
+      targetTurnId: 'om_kickoff', targetGeneration: 7,
+      maxTasksPerTurn: 1,
+      controllerBoundToolIdentity: false,
+      control: { openId: 'ou_user_target', unionId: 'on_user',
+        credentialOpenId: 'ou_user_target', runScopes: [], selfManage: false },
+      params: expect.objectContaining({ larkAppId: 'cli_target', chatId: 'oc_chat',
+        executionPosition: 'topic', rootMessageId: 'om_root', workingDir: REPO }),
+    }));
+    expect(h.scope.logger.info).toHaveBeenCalledWith(expect.stringContaining('bot-turn follow-up grant=workers'));
+  });
+
+  it('also serves the chat top level of the same conversation', async () => {
+    const h = followUpHarness();
+    h.ds.scope = h.ds.session.scope = 'chat';
+    h.ds.session.replyTargets.om_kickoff = {};
+    h.body.task.executionPosition = 'top-level';
+    delete h.body.task.rootMessageId;
+    expect((await h.run()).status).toBe(201);
+    expect(h.commitDelegatedTask).toHaveBeenCalledWith(expect.objectContaining({
+      params: expect.objectContaining({ executionPosition: 'top-level', rootMessageId: undefined }),
+    }));
+  });
+
+  it.each([
+    ['no host policy', {}, 'schedule_delegation_disabled'],
+    ['cross-bot delegation only', { createEnabled: true }, 'schedule_delegation_missing'],
+    ['a grant for another bot', { ...FOLLOW_UP, botTurnFollowUpGrants: [
+      { id: 'workers', appIds: ['cli_other'], controllerUnionId: 'on_user' }] }, 'schedule_delegation_disabled'],
+    ['the delegated-run emergency stop', { ...FOLLOW_UP, runEnabled: false }, 'schedule_delegation_disabled'],
+  ] as const)('leaves a bot turn under %s exactly as before', async (_label, policy, error) => {
+    const h = followUpHarness(policy);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error } });
+    expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
+  it('adds no dispatch lookup to a turn that has no grant', async () => {
+    const h = followUpHarness({});
+    await h.run();
+    expect(h.scope.dispatchUserForTurn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a person who is not an administrator', { senderType: 'user', requestLarkAppId: 'cli_target',
+      requestUserOpenId: 'ou_someone', requestUserUnionId: 'on_someone' }],
+    ['a turn whose sender type is unknown', { requestLarkAppId: 'cli_target', requestUserOpenId: 'ou_peer_bot' }],
+    ['a failed-turn recovery', { senderType: 'bot', source: 'failed_turn_recovery',
+      requestLarkAppId: 'cli_target', requestUserOpenId: 'ou_peer_bot' }],
+    ['a listener observation', { senderType: 'bot', observedByListener: true,
+      requestLarkAppId: 'cli_target', requestUserOpenId: 'ou_peer_bot' }],
+    ['a bot seen through another app', { senderType: 'bot', requestLarkAppId: 'cli_other',
+      requestUserOpenId: 'ou_peer_bot' }],
+  ])('never serves %s', async (_label, caller) => {
+    const h = followUpHarness();
+    h.ds.activeInteractiveTurn = { turnId: 'om_kickoff', caller };
+    const result = await h.run();
+    expect(result.status).toBe(403);
+    expect(result.value.error).not.toMatch(/bot_turn_follow_up/);
+    expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it('never serves a scheduled turn', async () => {
+    const h = followUpHarness();
+    h.ds.managedTurnOrigin.turnId = h.body.originTurnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
+    const result = await h.run();
+    expect(result.status).toBe(403);
+    expect(result.value.error).not.toMatch(/bot_turn_follow_up/);
+    expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
+  it('keeps the signed dispatch rules for a turn that carries a capability', async () => {
+    const h = followUpHarness({ ...FOLLOW_UP, createEnabled: true });
+    h.scope.dispatchUserForTurn = harness().scope.dispatchUserForTurn;
+    h.body.task.schedule = 'every 30m';
+    expect((await h.run()).status).toBe(201);
+    expect(h.commitDelegatedTask).toHaveBeenCalledWith(expect.objectContaining({
+      grantId: 'dispatch:delivery-1:cli_target',
+    }));
+  });
+
+  it.each([
+    ['a recurring schedule', (h: ReturnType<typeof harness>) => { h.body.task.schedule = 'every 30m'; },
+      'schedule_bot_turn_follow_up_requires_once'],
+    ['a time past the horizon', (h: ReturnType<typeof harness>) => { h.body.task.schedule = '25h'; },
+      'schedule_bot_turn_follow_up_horizon_exceeded'],
+    ['another chat', (h: ReturnType<typeof harness>) => { h.body.task.chatId = 'oc_other'; },
+      'schedule_bot_turn_follow_up_scope_invalid'],
+    ['another topic', (h: ReturnType<typeof harness>) => { h.body.task.rootMessageId = 'om_other'; },
+      'schedule_bot_turn_follow_up_scope_invalid'],
+    ['until-done', (h: ReturnType<typeof harness>) => { h.body.task.untilDone = { retryMinutes: 30 }; },
+      'schedule_bot_turn_follow_up_scope_invalid'],
+    ['a subdirectory of the session', (h: ReturnType<typeof harness>) => {
+      mkdirSync(join(REPO, 'follow-up-sub'), { recursive: true });
+      h.body.task.workingDir = join(REPO, 'follow-up-sub');
+    }, 'schedule_bot_turn_follow_up_scope_invalid'],
+  ] as const)('refuses %s', async (_label, mutate, error) => {
+    const h = followUpHarness();
+    mutate(h);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error } });
+    expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['no longer an administrator', (h: ReturnType<typeof harness>) => { h.scope.getDashboardAdminOpenIds = () => []; },
+      'schedule_bot_turn_follow_up_controller_denied'],
+    ['not in the chat', (h: ReturnType<typeof harness>) => { h.scope.listChatMemberOpenIds = async () => []; },
+      'schedule_bot_turn_follow_up_controller_denied'],
+    ['unresolvable in this app', (h: ReturnType<typeof harness>) => {
+      h.scope.resolveTargetAppOpenId = async () => ({ status: 'not_found' });
+    }, 'schedule_bot_turn_follow_up_identity_unresolved'],
+  ] as const)('refuses when the registered controller is %s', async (_label, mutate, error) => {
+    const h = followUpHarness();
+    mutate(h);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error } });
+    expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
+  it('commits nothing when the grant is removed or re-pointed during the identity lookups', async () => {
+    const removed = followUpHarness();
+    removed.scope.resolveTargetAppOpenId = async () => {
+      removed.scope.readGlobalConfig = () => ({ scheduleDelegation: {} });
+      return { status: 'resolved', openId: 'ou_user_target' };
+    };
+    expect(await removed.run()).toMatchObject({ status: 403, value: { error: 'schedule_bot_turn_follow_up_disabled' } });
+    expect(removed.commitDelegatedTask).not.toHaveBeenCalled();
+
+    const repointed = followUpHarness();
+    repointed.scope.listChatMemberOpenIds = async () => {
+      repointed.scope.readGlobalConfig = () => ({ scheduleDelegation: { ...FOLLOW_UP,
+        botTurnFollowUpGrants: [{ id: 'workers', appIds: ['cli_target'], controllerUnionId: 'on_other' }] } });
+      return ['ou_user_target'];
+    };
+    expect(await repointed.run()).toMatchObject({ status: 403, value: { error: 'schedule_bot_turn_follow_up_revoked' } });
+    expect(repointed.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
+  it('commits nothing when the controller stops being an administrator during the membership lookup', async () => {
+    const h = followUpHarness();
+    h.scope.listChatMemberOpenIds = async () => {
+      h.scope.getDashboardAdminOpenIds = () => [];
+      return ['ou_user_target'];
+    };
+    expect(await h.run()).toMatchObject({ status: 403,
+      value: { error: 'schedule_bot_turn_follow_up_controller_denied' } });
+    expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
+  it('is refused on a bot in full native mode, where a delegated run would carry its controller as actor', async () => {
+    const h = followUpHarness();
+    h.scope.getBot = () => ({ config: { larkToolBinding: false, triggerUserAuth: { enabled: false, tools: [] } } });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_bot_turn_follow_up_managed_only' } });
+    expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
+  // The early native check runs before the identity/membership awaits; a mode
+  // flip to full native while those lookups are in flight must still be caught
+  // at the pre-commit re-check, otherwise the task is persisted un-runnable.
+  it('re-checks native mode after the asynchronous controller and membership lookups', async () => {
+    const h = followUpHarness();
+    h.scope.listChatMemberOpenIds = async () => {
+      h.scope.getBot = () => ({ config: { larkToolBinding: false, triggerUserAuth: { enabled: false, tools: [] } } });
+      return ['ou_user_target'];
+    };
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_bot_turn_follow_up_managed_only' } });
+    expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
+  it('commits nothing when the turn changes during the identity lookups', async () => {
+    const h = followUpHarness();
+    h.scope.resolveTargetAppOpenId = async () => {
+      h.ds.managedTurnOrigin.turnId = 'om_next';
+      return { status: 'resolved', openId: 'ou_user_target' };
+    };
+    expect(await h.run()).toMatchObject({ status: 409, value: { error: 'schedule_delegation_turn_changed' } });
+    expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
+  it('requires the same identity isolation as every delegated task', async () => {
+    const h = followUpHarness();
+    h.scope.getBot = () => ({ config: { triggerUserAuth: { enabled: true, tools: ['lark-cli'] } } });
+    expect(await h.run()).toMatchObject({ status: 403,
+      value: { error: 'schedule_delegation_target_identity_isolation_required' } });
+    expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
+  it('maps the per-turn authority-store quota to the follow-up refusal', async () => {
+    const h = followUpHarness();
+    h.commitDelegatedTask.mockReturnValueOnce({ ok: false, error: 'grant_task_limit' });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_bot_turn_follow_up_task_limit' } });
+  });
+
+  it('keys the quota to the exact bot turn and gives the follow-up no descendants in the real authority store', async () => {
+    const previousDataDir = config.session.dataDir;
+    const dataDir = join(mkdtempSync(join(tmpdir(), 'botmux-sched-follow-up-')), 'data');
+    config.session.dataDir = dataDir;
+    scheduleStore.setScheduleScope('cli_target');
+    const store = ScheduleAuthorityStore.open(dataDir);
+    try {
+      store.initializeApp('cli_target', []);
+      realScheduler.setScheduleAuthorityStore(store);
+      const policy = { ...FOLLOW_UP, childOneShotEnabled: true,
+        childOneShotMaxDelayMinutes: 24 * 60, childOneShotMaxTasksPerTurn: 1 };
+      const h = followUpHarness(policy);
+      h.scope.scheduleAuthorityStore = store;
+      h.scope.scheduler = { parseSchedule, commitDelegatedTask: realScheduler.commitDelegatedTask };
+      const request = (clientId: string, prompt: string) => Object.assign(h.body.task, { id: clientId, prompt });
+
+      request('b0000001', 'check the approval');
+      const first = await h.run();
+      expect(first).toMatchObject({ status: 201, value: { ok: true, replay: false } });
+      const taskId = (first.value as { task: { id: string } }).task.id;
+      const record = store.getRecord('cli_target', taskId)!;
+      expect(record).toMatchObject({ kind: 'delegated', state: 'active', controlOpenId: 'ou_user_target',
+        controlUnionId: 'on_user', runScopes: [], selfManage: false,
+        grantId: scheduleBotTurnFollowUpGrantId('workers', 'target-session', 'om_kickoff') });
+      expect(record.task).not.toHaveProperty('ownerOpenId');
+      expect(record.task.parsed?.kind).toBe('once');
+      // The same request retried in the same turn is the same task.
+      request('b0000002', 'check the approval');
+      expect(await h.run()).toMatchObject({ status: 200, value: { replay: true, task: { id: taskId } } });
+      request('b0000003', 'another check');
+      expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_bot_turn_follow_up_task_limit' } });
+
+      // The next bot turn has its own quota.
+      h.ds.managedTurnOrigin.turnId = h.body.originTurnId = 'om_next_report';
+      h.ds.activeInteractiveTurn = { turnId: 'om_next_report', caller: {
+        senderType: 'bot', requestLarkAppId: 'cli_target', requestUserOpenId: 'ou_peer_bot' } };
+      h.ds.session.replyTargets.om_next_report = { rootMessageId: 'om_root' };
+      request('b0000004', 'another check');
+      expect((await h.run()).status).toBe(201);
+
+      // When it fires, its own scheduled turn cannot schedule a successor.
+      h.ds.managedTurnOrigin.turnId = h.body.originTurnId = `schedule:${taskId}:42345678-1234-1234-1234-123456789abc`;
+      h.ds.activeInteractiveTurn = undefined;
+      request('b0000005', 'successor');
+      expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_child_one_shot_descendant_denied' } });
+    } finally {
+      realScheduler.stopScheduler();
+      realScheduler.setScheduleAuthorityStore(null);
+      store.close();
+      config.session.dataDir = previousDataDir;
+      rmSync(join(dataDir, '..'), { recursive: true, force: true });
+    }
   });
 });
 
@@ -1516,6 +1795,29 @@ describe('talker schedule creation (scheduleCreateByTalkers)', () => {
     const h = talkerHarness();
     h.scope.getBot = () => ({ config });
     expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_delegation_operator_denied' } });
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it('recovers a group creator from the authenticated turn message without Contact access', async () => {
+    const h = talkerHarness();
+    h.ds.session.turnReplyContexts = { om_kickoff: { sourceMessageId: 'om_kickoff' } };
+    h.scope.resolveMessageSenderUnionId = vi.fn(async () => 'on_sender');
+    h.scope.resolveUnionIdFromOpenId = vi.fn(async () => null);
+    expect(await h.run()).toMatchObject({ status: 201, value: { task: {
+      owner: { kind: 'human', openId: 'ou_user_target', unionId: 'on_sender' },
+      creatorChatId: 'oc_chat', creatorLarkAppId: 'cli_target', ownerAccess: 'talk',
+    } } });
+    expect(h.scope.resolveMessageSenderUnionId).toHaveBeenCalledWith('cli_target', 'om_kickoff');
+    expect(h.scope.resolveUnionIdFromOpenId).not.toHaveBeenCalled();
+  });
+
+  it('does not commit a group task if the creator binding conflicts during the membership wait', async () => {
+    const h = talkerHarness();
+    h.scope.listChatMemberOpenIds = async () => {
+      h.scope.personOf = () => ({ appId: 'cli_target', unionId: 'on_other' });
+      return ['ou_user_target'];
+    };
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_identity_unresolved' } });
     expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
   });
 

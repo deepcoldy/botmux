@@ -22,11 +22,16 @@ export function discoverSkillMcpRuntime(packageRoot: string | undefined, node: s
 export function createSkillMcpRunner(runtime: BytedcliTrustedCli | undefined, network: Readonly<NodeJS.ProcessEnv>): BytedcliHostApiRunner {
   return async input => {
     if (!runtime || !runtime.stillCurrent() || !input.requestRoot || !input.home || !input.cwd) throw new BytedcliBrokerError('executor_unavailable');
-    if (input.descriptor.id !== 'skill-api.oncall.knowledge.search' || input.lease.realm && input.lease.realm !== 'bytecloud') throw new BytedcliBrokerError('unsupported_operation');
+    let server:string,tool:string;
+    try{const target=new URL(input.descriptor.url);server=target.hostname;tool=target.pathname.slice(1);
+      if(target.protocol!=='mcp:'||target.username||target.password||target.search||target.hash||!server||!tool
+        ||!/^[A-Za-z0-9_.-]{1,256}$/.test(server)||!/^[A-Za-z0-9_-]{1,128}$/.test(tool))throw new Error('invalid_mcp_target');
+    }catch{throw new BytedcliBrokerError('unsupported_operation');}
+    if (input.lease.realm && input.lease.realm !== 'bytecloud') throw new BytedcliBrokerError('unsupported_operation');
     const invocation = isolateBytedcliInvocation({ executable: runtime.executable, argv: runtime.prefixArgs!, cwd: input.cwd,
       env: { ...bytedcliMinimalEnv(input.home, input.cwd, runtime.path, network), USER_JWT_TOKEN: input.lease.jwt,
-        MCP_SERVER_PSM: 'bytedance.mcp.ecom_marketing_rd_platform', MCP_GATEWAY_REGION: 'CN',
-        MCP_SERVER_TOOL_ALLOW_LIST: 'ecom_marketing_rd_platform_retrieval_knowledge', MCP_REQUEST_TIMEOUT_MS: '20000', LOG_LEVEL: 'error' },
+        MCP_SERVER_PSM: server, MCP_GATEWAY_REGION: 'CN',
+        MCP_SERVER_TOOL_ALLOW_LIST: tool, MCP_REQUEST_TIMEOUT_MS: '20000', LOG_LEVEL: 'error' },
       signal: input.signal, timeoutMs: 30000, outputLimitBytes: input.outputLimitBytes }, runtime, input.requestRoot);
     return new Promise((resolve, reject) => {
       const child = spawn(invocation.executable, [...invocation.argv], { cwd: invocation.cwd, env: { ...invocation.env }, shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -51,7 +56,7 @@ export function createSkillMcpRunner(runtime: BytedcliTrustedCli | undefined, ne
             initialized = true;
             if (!runtime.stillCurrent()) { fail(new BytedcliBrokerError('executor_unavailable')); break; }
             send({ jsonrpc: '2.0', method: 'notifications/initialized' }); input.onDispatch();
-            send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'ecom_marketing_rd_platform_retrieval_knowledge', arguments: input.descriptor.body } });
+            send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: tool, arguments: input.descriptor.body } });
           } else if (message.id === 2 && initialized) {
             if (message.result?.isError) { fail(new BytedcliBrokerError('upstream_failed')); break; }
             result = message.result; kill();

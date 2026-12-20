@@ -17,6 +17,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
     WSClient: FakeWSClient,
     EventDispatcher: FakeEventDispatcher,
     LoggerLevel: { info: 2 },
+    withUserAccessToken: vi.fn(),
   };
 });
 
@@ -29,11 +30,11 @@ function tempDir(name: string): string {
 }
 
 async function loadFreshModules() {
-  vi.resetModules();
   process.env.SESSION_DATA_DIR = tempDir('sessions');
   const botRegistry = await import('../src/bot-registry.js');
   const sessionStore = await import('../src/services/session-store.js');
   const daemon = await import('../src/daemon.js');
+  botRegistry.__testOnly_resetBotRegistry();
   sessionStore.init('test-app');
   return { botRegistry, sessionStore, daemon };
 }

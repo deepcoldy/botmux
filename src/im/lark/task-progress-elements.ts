@@ -12,9 +12,11 @@ import {
   type SessionTaskProgressSnapshot,
   type TaskProgressChildItem,
 } from '../../services/session-task-progress.js';
-import type { TodoItem } from '../../services/todo-state.js';
+import { redactLocalEndpointSpans, sanitizeLocalAddressText } from './local-address-policy.js';
+import type { OpenTodos, TodoItem } from '../../services/todo-state.js';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { stripCardMarkdownImages } from './md-card.js';
+import { toolActivityLabel, type ToolActivity } from '../../services/task-progress-activity.js';
 
 import {
   TASK_PROGRESS_TURN_ELEMENT_ID,
@@ -27,6 +29,203 @@ import {
 export * from './task-progress-element-id.js';
 
 const MAX_INLINE_STEPS_BEFORE_FOLD = 6;
+
+function cleanSummaryProse(raw: string): string {
+  const prose = stripCardMarkdownImages(raw.replace(/```[\s\S]*?(?:```|$)/g, ' ')
+    .replace(/!\[[^\]\n]*\]\([^\n)]*\)/g, ' ')
+    .replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, ' ').replace(/<[^>]*>/g, ' '));
+  return sanitizeLocalAddressText(redactLocalEndpointSpans(prose, '…'))
+    .replace(/\s+/g, ' ').trim();
+}
+
+/** Plain text only. The only prose inputs are plan labels and public updates,
+ * never thinking, command arguments, tool output or the original prompt. */
+export function codexProgressSummary(todos: OpenTodos | null | undefined, notes: readonly string[], en: boolean): string | undefined {
+  const line = (raw: string) => {
+    const text = cleanSummaryProse(raw);
+    const chars = Array.from(text);
+    return chars.length > 80 ? chars.slice(0, 79).join('') + '…' : text;
+  };
+  if (todos?.total) {
+    const rows: string[] = [];
+    for (const status of ['completed', 'in_progress', 'pending'] as const) {
+      const items = todos.items.filter(item => item.status === status);
+      const chosen = status === 'completed' ? items.slice(-2) : items.slice(0, status === 'in_progress' ? 2 : 1);
+      for (const item of chosen) {
+        const label = line(item.text);
+        if (!label) continue;
+        const icon = item.failed ? '✕' : status === 'completed' ? '✓' : status === 'in_progress' ? '▶' : '○';
+        rows.push(`${icon} ${label}`);
+      }
+    }
+    if (rows.length) return [`${en ? 'Plan · completed' : '本轮计划 · 已完成'} ${todos.done}/${todos.total}`, ...rows].join('\n');
+  }
+  // A reminder may have only one public update. Live cards already have a
+  // separate latest-update view for this case.
+  if (notes.length === 1) return line(notes[0]!) || undefined;
+  const rows = summarizeUpdates(notes, en);
+  if (rows.length) return [en ? 'Task summary' : '任务总结', ...rows.map(row => `${row.label} · ${row.text}`)].join('\n');
+}
+
+/** Keep the label in a separate column so only fixed text is ever Markdown. */
+export function buildCodexSummaryElements(notes: readonly string[], en: boolean, elementId: string, tool?: ToolActivity, paused = false) {
+  const rows = summarizeUpdates(notes, en, tool, paused);
+  if (!rows.length) return [];
+  const id = `${elementId}_summary`;
+  return [
+    ...(rows.length > 1 ? [{ tag: 'markdown', element_id: id, content: en ? '**Task summary**' : '**任务总结**' }] : []),
+    ...rows.map(({ label, color, text }, index) => ({
+      tag: 'column_set', element_id: `${id}_${index}`, flex_mode: 'none', horizontal_spacing: 'small',
+      columns: [
+        { tag: 'column', width: 'auto', vertical_align: 'top', elements: [
+          { tag: 'markdown', content: `<font color='${color}'>${label}</font>` },
+        ] },
+        { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'top', elements: [
+          { tag: 'div', text: { tag: 'plain_text', content: text } },
+        ] },
+      ],
+    })),
+  ];
+}
+
+/** Extract stated outcomes across updates. Only the newest update can say
+ * what is still blocked, in progress or planned. Do not carry stale intent
+ * forward, infer completion from activity, or shorten a claim mid-sentence. */
+function summarizeUpdates(updates: readonly string[], en: boolean, tool?: ToolActivity, paused = false) {
+  const notes = updates.slice(-5).map(cleanSummaryProse);
+  const results = new Set<string>();
+  let blocker = '', current = '', next = '';
+  let waiting: { target: string; text: string } | undefined;
+  let freshResult = false;
+  for (const [index, note] of notes.entries()) {
+    const latest = index === notes.length - 1;
+    for (const sentence of note.split(/(?<=[。！？；;!?])|(?<=\.)\s+/u)) {
+      const text = sentence.trim().replace(/^[-•]\s*|[。；;！!.]$/g, '').replace(/\*\*/g, '');
+      if (!text || /[?？]|如果|假如|假设|是否|可能|也许|^若|\b(if|unless|may|might|would|could|whether)\b/i.test(text)) continue;
+      // Keep qualifiers and numbers with their subject unless a new action
+      // starts or a distinct failure follows an observed result.
+      const parts = text.split(/[，,]\s*(?=我会|我正在|接下来|下一步|随后|正在|I\b|Next\b)/i);
+      for (let part of parts.flatMap(splitTrailingFailure)) {
+        part = part.trim().replace(/^(?:我(?=已|正在)|I(?:['’]m| am| have)?\s+)/i, '')
+          .replace(/^(我会|正在|接下来我会|下一步会)?(?:使用|用|通过)\s*\x60[^\x60]+\x60\s*(?=\S)/u, '$1')
+          .trim().replace(/\s+…$/, '');
+        // Inline code can name a file, but its contents are not status signals.
+        const prose = part.replace(/\x60[^\x60]*\x60/g, ' ').trim();
+        part = part.replace(/\x60/g, '');
+        if (!part || part.includes('…')) continue;
+        // Counts and dependencies are snapshots. Never carry them into a
+        // later update that might describe a different set or resolution.
+        if (/^(?:GitHub 上)?(?:还|仍)?有\s*\d+\s*(?:个|条|项)?\s*(?:PR|请求|测试|任务|检查|用例)\s*(?:开着|未合入|未完成|排队中|在排队|待处理|在运行|进行中)$/i.test(prose)
+          || /^\d+\s+(?:PRs?|pull requests?|checks?|jobs?|tests?)\s+(?:are |remain )?(?:open|queued|pending|running)$/i.test(prose)) {
+          if (latest) {
+            freshResult = true;
+            results.add(prose.replace(/^GitHub 上/, ''));
+          }
+          continue;
+        }
+        const dependency = prose.match(/^(?:(.{1,20}?)(?:进程)?(?:也?在运行|已启动)[，,]\s*|([^，,]{1,20}?)(?=还在等|仍在等))?(?:仍|还)?(?:在等|等待|等候)\s*(.{1,32})$/u)
+          ?? prose.match(/^(?:still )?waiting for (.{1,32})$/i);
+        if (dependency && !/不再|无需|没在|已解决|已恢复/.test(prose)) {
+          if (latest) waiting = { target: dependency.at(-1)!, text: dependency.slice(1).filter(Boolean).join(' · ') };
+          continue;
+        }
+        const action = part.match(/^(?:(?:下一步|接下来|随后)(?:我?会)?|我会|I['’]ll\b|will\b|next\b)[，,:：\s]*(.+)/i);
+        if (action) {
+          if (latest && !next) next = compactAction(action[1]!);
+          continue;
+        }
+        if (Array.from(part).length > 60) continue;
+        const resolvedWait = latest && waiting && resolvesWait(prose, waiting.target);
+        if (/^(?:正在|当前正在|目前正在|running\b|checking\b|testing\b|verifying\b|reviewing\b|investigating\b)/i.test(part)) {
+          if (latest) current = part.replace(/^(?:当前|目前)?正在/, '').trim();
+        } else if (reportsBlocker(prose)) {
+          if (latest) blocker = part;
+        } else if (resolvedWait || reportsResult(prose)) {
+          if (latest) {
+            freshResult = true;
+            // A different check passing does not resolve the current failure.
+            if (blocker && resolvesBlocker(prose, blocker)) blocker = '';
+            if (resolvedWait) waiting = undefined;
+          }
+          results.add(part);
+        }
+      }
+    }
+  }
+  current = paused ? '' : toolActivityLabel(tool, en) ?? current;
+  if (!blocker && !waiting && !current && !next && !freshResult && !(paused && results.size)) return [];
+  const rows = [];
+  const facts = [...results].slice(-2);
+  if (blocker) rows.push({ label: en ? '⚠ Blocked' : '⚠ 阻碍', color: 'orange', text: blocker });
+  else if (waiting) rows.push({ label: en ? '○ Waiting' : '○ 等待', color: 'orange', text: waiting.text });
+  if (current) rows.push({ label: en ? '▶ Now' : '▶ 当前', color: 'blue', text: current });
+  if (facts.length) rows.push({ label: en ? '✓ Results' : '✓ 结果', color: 'green', text: facts.join(en ? ' / ' : '、') });
+  if (next && next !== current && !results.has(next)) rows.push({ label: en ? '○ Next' : '○ 下一步', color: 'grey', text: next });
+  return rows;
+}
+
+function compactAction(text: string): string {
+  const action = text.replace(/^(?:用|使用|通过)\s*(?:GitHub CLI|gh|命令行|终端)\s*(?=[\u4e00-\u9fff])/i, '')
+    .replace(/^(?:补查|核对|检查|查询)(?:插件|工具)(?:未|没有)(?:汇总|返回|覆盖)的/, '核对');
+  if (Array.from(action).length <= 24) return action;
+  // Keep a complete action, never a clipped sentence or part of a condition.
+  const first = action.split(/[，,]\s*(?=区分|确认|核对|再|然后|随后)/, 1)[0]!;
+  return Array.from(first).length <= 24 ? first : '';
+}
+
+// A resolved problem can precede a different, live failure. Keep the reverse
+// order intact so “首次失败，重跑已通过” does not revive the initial failure.
+function splitTrailingFailure(text: string): string[] {
+  if (text.includes('\x60') || !/[，,]/.test(text)) return [text];
+  const clauses = text.split(/[，,]\s*(?:(?:但(?:是)?|不过|然而|but\b)\s*)?/i);
+  return reportsBlocker(clauses.at(-1)!) && clauses.slice(0, -1).some(reportsResult) ? clauses : [text];
+}
+
+function reportsNoRecurrence(text: string): boolean {
+  return /超时|失败|异常|报错|错误|故障|问题/.test(text)
+    && /(?:没(?:有)?|未|不)(?:再(?:次)?)?(?:出现|复现|发生|超时|失败|报错)/.test(text);
+}
+
+function resolvesWait(text: string, target: string): boolean {
+  const normalize = (value: string) => value.trim().toLowerCase().replace(/^(?:the|an?)\s+/, '');
+  const expected = normalize(target);
+  if (/^(?:批准|审批|授权|approval)$/.test(expected) && reportsResult(text)
+    && /已(?:获(?:得)?|通过)?(?:批准|审批|授权)|\b(?:approved|approval (?:was )?(?:granted|received))\b/i.test(text)) return true;
+
+  // Keep an explicit outcome in the match: a PR passing review isn't a merge.
+  const zh = text.match(/^(.+?)\s*已(?:经)?(?:全部)?(通过|合入|完成|就绪|恢复|解决|结束)了?$/u)
+    ?? text.match(/^(.+?)\s*(通过|合入|完成|就绪|恢复|解决|结束)了$/u);
+  if (zh) {
+    const subject = normalize(zh[1]!);
+    return expected === subject || expected === subject + zh[2] || expected === subject + ' ' + zh[2];
+  }
+  const en = text.match(/^(.+?)\s+(?:(?:is|was|has|has been)\s+)?(?:completed|merged|done|passed|ready|resolved|recovered)$/i);
+  return !!en && expected === normalize(en[1]!);
+}
+
+function resolvesBlocker(text: string, blocker: string): boolean {
+  const resolved = text.match(/^(.*?)(?:已(?:全部)?(?:恢复|解决|修复|通过)|\b(?:recovered|resolved|fixed|passed|did pass)\b)/i);
+  if (!resolved) return false;
+  const subject = resolved[1]!.trim().toLowerCase().replace(/\s+(?:has|was|is|now)$/, '');
+  return !subject || /^(?:重跑|复跑|重试|rerun|retry)$/.test(subject) || blocker.toLowerCase().includes(subject);
+}
+
+function reportsBlocker(text: string): boolean {
+  const failure = /\b(?:not pass(?:ing|ed)?|failed to)\b/i.exec(text);
+  if (failure) return !/\b(?:now (?:passes|passing)|recovered|resolved|fixed|passed)\b/i.test(text.slice(failure.index + failure[0].length));
+  if (reportsNoRecurrence(text) || /排除|避免|不再|已(?:全部)?(?:解决|恢复|修复|通过)|\b(no|not|resolved|fixed|recovered|passed)\b/i.test(text)) return false;
+  if (/(?:没(?:有)?|未)(?:能|全部)?(?:解决|修复|恢复|通过)(?:$|[，,])/.test(text)) return true;
+  if (/没有|并未/.test(text)) return false;
+  return /被.*拒绝|受阻|卡在|权限不足|无权|只有读权限|需要.*授权|等待.*批准|未通过|失败|超时|\b(blocked|denied|failed|timed out|waiting for)\b/i.test(text)
+    || /(?:测试|构建|检查|流水线|任务|执行)(?:在.+)?(?:停了|停住了|中断了)$/.test(text);
+}
+
+function reportsResult(text: string): boolean {
+  if (reportsNoRecurrence(text) || /没变|未变|未发现|未复现|没有重复|没有变化/.test(text)) return true;
+  if (/未|还没|没有|无法|尚待|计划|将要|待确认|\b(not|never|pending)\b/i.test(text)) return false;
+  return /已|通过了|(?:测试|检查|用例|复跑|重跑|回归|构建)全部通过$|成功|一致|确认了|发现了/.test(text)
+    || /\b(identified|isolated|found|reproduced|resolved|recovered|approved|approval (?:was )?(?:granted|received)|did pass|fixed|implemented|built|tested|passed|verified|validated|confirmed|completed|merged|deployed)\b/i.test(text);
+}
 
 function escapeCardInline(raw: string): string {
   return stripCardMarkdownImages(raw.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]'))
@@ -189,6 +388,7 @@ function summaryMeta(
 export interface BuildTaskProgressElementsOptions {
   elementId: typeof TASK_PROGRESS_TURN_ELEMENT_ID | typeof TASK_PROGRESS_STREAM_ELEMENT_ID;
   collapsed?: boolean;
+  codexSummary?: boolean;
   includeLeadingDivider?: boolean;
   locale?: 'zh' | 'en';
   /** Card 2.0 (unified reply card) supports <text_tag> and grey-50 panel chrome;
@@ -205,7 +405,11 @@ export function buildTaskProgressElements(
   if (!hasTodos && !hasChildren) return [];
 
   const en = opts.locale === 'en';
-  const todoLines = progress.todos ? renderTodoLines(progress.todos.items, en) : [];
+  const summary = opts.codexSummary && !opts.collapsed && (progress.todos?.total ?? 0) > 5
+    ? codexProgressSummary(progress.todos, [], en) : undefined;
+  // The expanded view must still contain steps omitted by the live summary.
+  const todoLines = !progress.todos ? []
+    : summary ? progress.todos.items.map(renderTodoRow) : renderTodoLines(progress.todos.items, en);
   const childLines = progress.children.map((child, idx) =>
     renderChildRow(child, idx === progress.children.length - 1, en),
   );
@@ -213,15 +417,20 @@ export function buildTaskProgressElements(
   const { tagColor, tagText, collapsedTitle } = summaryMeta(progress, en);
 
   const isV1 = opts.schemaVersion === '1.0';
-  if (opts.collapsed) {
+  if (opts.collapsed || summary) {
+    const lead = summary ? [{ tag: 'div', element_id: opts.elementId, text: { tag: 'plain_text', content: summary } }] : [];
+    const panelId = summary ? `${opts.elementId}_details` : opts.elementId;
+    const panelTitle = !summary ? collapsedTitle : tagColor === 'red'
+      ? (en ? '✕ A step or subtask failed' : '✕ 有步骤或子任务失败')
+      : (en ? 'All steps and subtasks' : '全部步骤与子任务');
     if (isV1) {
-      return [{
+      return [...lead, {
         tag: 'collapsible_panel',
-        element_id: opts.elementId,
+        element_id: panelId,
         expanded: false,
         margin: '6px 0px 0px 0px',
         header: {
-          title: { tag: 'plain_text', content: collapsedTitle },
+          title: { tag: 'plain_text', content: panelTitle },
           icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
           icon_position: 'right',
           icon_expanded_angle: -180,
@@ -229,16 +438,16 @@ export function buildTaskProgressElements(
         elements: [{ tag: 'markdown', content: detailBody }],
       }];
     }
-    return [{
+    return [...lead, {
       tag: 'collapsible_panel',
-      element_id: opts.elementId,
+      element_id: panelId,
       expanded: false,
       background_color: 'grey-50',
       padding: '4px 12px 10px 12px',
       margin: '4px 0px 0px 0px',
       border: { color: 'grey-50', corner_radius: '8px' },
       header: {
-        title: { tag: 'plain_text', content: collapsedTitle },
+        title: { tag: 'plain_text', content: panelTitle },
         background_color: 'grey-50',
         padding: '8px 12px 8px 12px',
         icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey', size: '16px 16px' },

@@ -167,6 +167,25 @@ describe('mergeQueuedCliInput', () => {
       vcMeetingImTurnOrigin: { ...imOrigin, larkMessageId: 'im-2' },
     })).toBe(true);
   });
+  it('preserves every journal lineage and the earliest save age when two restored inputs merge', () => {
+    const trustedCaller = {
+      requestUserOpenId: 'ou_same', requestLarkAppId: 'app', senderType: 'user' as const,
+    };
+    const pending = [{
+      content: 'first', turnId: 'om_first', trustedCaller,
+      unsentInputRecovery: { ids: ['journal-first'], savedAtMs: 1_000 },
+    }];
+    const next = {
+      content: 'second', turnId: 'om_second', trustedCaller,
+      unsentInputRecovery: { ids: ['journal-second', 'journal-folded'], savedAtMs: 2_000 },
+    };
+
+    expect(mergeQueuedCliInput(pending, next)).toBe(true);
+
+    expect(pending[0]?.unsentInputRecovery).toEqual({
+      ids: ['journal-first', 'journal-second', 'journal-folded'], savedAtMs: 1_000,
+    });
+  });
 });
 
 describe('inputForcesSerialTurn', () => {

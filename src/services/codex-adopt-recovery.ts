@@ -1,6 +1,6 @@
-import { CodexBridgeQueue, codexBridgeEventRolloutOffset } from './codex-bridge-queue.js';
+import { CodexBridgeQueue, codexBridgeEventRolloutOffset, type CodexPendingTurn } from './codex-bridge-queue.js';
 import { splitCodexEventsByCutoff, type CodexBridgeEvent } from './codex-transcript.js';
-import { clearBridgeTurnJournal, readBridgeTurnJournal, selectRestorableBridgeTurns, writeBridgeTurnJournal, type BridgeTurnJournalEntry } from './bridge-turn-journal.js';
+import { clearBridgeTurnJournal, readBridgeTurnJournal, selectRestorableBridgeTurns, writeBridgeTurnJournal, type BridgeTurnJournalEntry, type DoubaoExportJournalState } from './bridge-turn-journal.js';
 
 /** Persist attribution only. Recovery never re-submits input to the CLI.
  * Durable deliveries have a separate recovery owner and are excluded. */
@@ -11,6 +11,7 @@ export function checkpointCodexAdoptTurns(
   offsetAtMark: number = 0,
   persistNativeUserProof = false,
   antigravityCursor?: BridgeTurnJournalEntry['antigravityCursor'],
+  doubaoExportForTurn?: (turn: CodexPendingTurn) => DoubaoExportJournalState | undefined,
 ): void {
   const previous = readBridgeTurnJournal(path);
   const safeOffsetAtMark = Number.isSafeInteger(offsetAtMark) && offsetAtMark >= 0
@@ -58,6 +59,26 @@ export function checkpointCodexAdoptTurns(
       ? turn.finalText !== undefined ? prior?.nativeUserProof
         : { ...turn.nativeUserProof, trajectoryOffset: safeOffsetAtMark }
       : undefined;
+    const doubaoExport = nativeUserProof
+      ? turn.finalText !== undefined ? prior?.doubaoExport : doubaoExportForTurn?.(turn)
+      : undefined;
+    const originalOffset = prior?.offsetAtMark ?? capturedOffset;
+    let offsetAtMark = turn.passedBySuccessor
+      ? safeOffsetAtMark
+      : originalOffset ?? safeOffsetAtMark;
+    if (nativeUserProof && turn.finalText === undefined && !turn.passedBySuccessor) {
+      // Only Doubao opts into native proof. Its assignment is already bound,
+      // so only attributed tool rows need recovery before trajectoryOffset.
+      // A later poll can echo the same prompt. Keep the first owned row across
+      // checkpoints and reattaches, even when a new queue sees later progress.
+      const pinned = prior?.nativeUserProof?.uuid === nativeUserProof.uuid
+        && prior.offsetAtMark < prior.nativeUserProof.trajectoryOffset;
+      if (!pinned) {
+        const first = queue.firstProgressOffset(turn, rolloutPath);
+        offsetAtMark = first !== undefined && first >= (originalOffset ?? 0) && first < safeOffsetAtMark
+          ? first : safeOffsetAtMark;
+      }
+    }
     const currentCursor = antigravityCursor?.transcriptPath === rolloutPath
       && antigravityCursor.transcriptFileIdentity
       ? antigravityCursor
@@ -67,12 +88,25 @@ export function checkpointCodexAdoptTurns(
     // a shrunk-file restore. A passed successor deliberately advances both.
     // A legacy prior without a cursor must not acquire a late one after its
     // native input was already consumed.
-    const cursor = turn.passedBySuccessor
+    const pinnedCursor = turn.passedBySuccessor
       ? currentCursor ?? prior?.antigravityCursor
       : prior ? prior.antigravityCursor : currentCursor;
+    // Released-orphan identities are monotonic provenance, not offset/replay
+    // evidence: a release may be learned after this turn's first checkpoint
+    // (summary-DB reconciliation runs on later quiet ticks). Refresh only the
+    // identity field from the authoritative current driver set so every entry
+    // in a checkpoint carries the same bounded list and the strict cursor
+    // consensus at restore stays identical.
+    const releasedIds = currentCursor?.releasedOrphanTaskIds?.length
+      ? currentCursor.releasedOrphanTaskIds
+      : pinnedCursor?.releasedOrphanTaskIds;
+    const cursor = pinnedCursor && releasedIds?.length
+      ? { ...pinnedCursor, releasedOrphanTaskIds: [...new Set(releasedIds)].slice(-256) }
+      : pinnedCursor;
     return [{ turnId: turn.turnId, markTimeMs: turn.markTimeMs,
       ...(cursor ? { antigravityCursor: { ...cursor } } : {}),
       ...(nativeUserProof ? { nativeUserProof } : {}),
+      ...(doubaoExport ? { doubaoExport } : {}),
       fingerprint: turn.contentFingerprint, jsonlPath: rolloutPath,
       ...(turn.inputTextHash ? { inputTextHash: turn.inputTextHash } : {}),
       ...(turn.wholeInputHash ? { wholeInputHash: turn.wholeInputHash } : {}),
@@ -83,9 +117,7 @@ export function checkpointCodexAdoptTurns(
         ...(turn.sourceSessionId ? { sourceSessionId: turn.sourceSessionId } : {}),
         supersededTurnIds,
       } } : {}),
-      offsetAtMark: turn.passedBySuccessor
-        ? safeOffsetAtMark
-        : prior?.offsetAtMark ?? capturedOffset ?? safeOffsetAtMark }];
+      offsetAtMark }];
   });
   if (JSON.stringify(previous) === JSON.stringify(entries)) return;
   if (entries.length === 0) clearBridgeTurnJournal(path);

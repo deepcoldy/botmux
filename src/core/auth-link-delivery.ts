@@ -49,6 +49,9 @@ export interface AuthLinkDeliveryInput {
   replyInPlace: (text: string) => Promise<unknown>;
   /** Send a direct message to `openId`. */
   sendDirect: (openId: string, text: string) => Promise<unknown>;
+  /** Optional interactive card used for DM/ephemeral delivery. Platform relay
+   *  remains text-only and still receives `text`. */
+  card?: string;
   /** Send `cardJson` to `openId` only, inside the current group. */
   sendEphemeral?: (openId: string, cardJson: string) => Promise<unknown>;
   /** Out-of-availability escalation for this bot and person, built only after a 230013 refusal. */
@@ -109,7 +112,7 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
       }
     }
     if (input.sendEphemeral) {
-      const ephemeral = await attempt(() => input.sendEphemeral!(openId, authLinkCard(input.text)));
+      const ephemeral = await attempt(() => input.sendEphemeral!(openId, input.card ?? authLinkCard(input.text)));
       if (ephemeral === 'sent') {
         await input.replyInPlace(t('auth_link.sent_ephemeral', undefined, input.locale)).catch(() => undefined);
         return 'ephemeral';

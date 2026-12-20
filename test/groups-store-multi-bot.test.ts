@@ -1,22 +1,27 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const h = vi.hoisted(() => ({
-  get: vi.fn(),
-  known: vi.fn(() => new Set<string>()),
-  online: vi.fn(() => [] as Array<{ larkAppId: string; ipcPort: number }>),
-  ipc: vi.fn(),
-}));
 vi.mock('../src/bot-registry.js', () => ({ getBotClient: () => ({}) }));
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '/test-data' } } }));
 vi.mock('../src/im/lark/client.js', () => ({
-  larkGet: h.get,
+  larkGet: vi.fn(),
   getLarkErrorCode: () => undefined,
 }));
-vi.mock('../src/services/known-bot-app-ids.js', () => ({ knownBotAppIds: h.known }));
-vi.mock('../src/utils/daemon-discovery.js', () => ({ listOnlineDaemons: h.online }));
-vi.mock('../src/core/daemon-ipc-auth.js', () => ({ fetchDaemonIpc: h.ipc }));
+vi.mock('../src/services/known-bot-app-ids.js', () => ({ knownBotAppIds: vi.fn() }));
+vi.mock('../src/utils/daemon-discovery.js', () => ({ listOnlineDaemons: vi.fn() }));
+vi.mock('../src/core/daemon-ipc-auth.js', () => ({ fetchDaemonIpc: vi.fn() }));
 
 import { proveLocalBotOnlyChat } from '../src/services/groups-store.js';
+import { larkGet } from '../src/im/lark/client.js';
+import { knownBotAppIds } from '../src/services/known-bot-app-ids.js';
+import { listOnlineDaemons } from '../src/utils/daemon-discovery.js';
+import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
+
+const h = {
+  get: vi.mocked(larkGet),
+  known: vi.mocked(knownBotAppIds),
+  online: vi.mocked(listOnlineDaemons),
+  ipc: vi.mocked(fetchDaemonIpc),
+};
 
 const APP = 'cli_current';
 const CHAT = 'oc_multi';

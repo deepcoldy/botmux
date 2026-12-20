@@ -2157,3 +2157,72 @@ it.each(['structured', 'raw'])('leaves %s adopted authority untouched after a la
   expect(scope.currentBotmuxTurnId).toBe(nextTurn);
   expect(scope.usageLimitTracker.currentTurn()).toBe(1);
 });
+
+describe('promotePendingHumanInterruption steeredBot fail-closed (#5269)', () => {
+  it('keeps FIFO when no activeTurnAuthority, !isPromptReady, and no heldBotVisibleTurnClosed evidence', () => {
+    const h = harness('claude');
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    const heldBot = {
+      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
+      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
+    };
+    const steeredBot = {
+      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
+    };
+    h.pendingMessages = [heldBot, steeredBot];
+    expect(h.promotePendingHumanInterruption()).toBe(false);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_held_bot', 'om_steer']);
+  });
+
+  it('still allows steeredBot past heldBot when activeTurnAuthority is live', () => {
+    const h = harness('claude');
+    h.isPromptReady = false;
+    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    const heldBot = {
+      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
+      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
+    };
+    const steeredBot = {
+      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
+    };
+    h.pendingMessages = [heldBot, steeredBot];
+    expect(h.promotePendingHumanInterruption()).toBe(true);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer', 'om_held_bot']);
+  });
+
+  it('does not select the @steer at the flush dequeue seam without turn evidence, then drains FIFO on ready', async () => {
+    const h = harness('claude');
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    const heldBot = {
+      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
+      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
+    };
+    const steeredBot = {
+      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
+    };
+    h.pendingMessages = [heldBot, steeredBot];
+    // Record selection at the real dequeue seam and stop the drain (no CLI write).
+    const dequeued: string[] = [];
+    h.freshnessInputQueue = {
+      takeNormal: vi.fn(() => {
+        const item = h.pendingMessages.shift();
+        if (item) dequeued.push(item.turnId);
+        return undefined;
+      }),
+    };
+    await h.flushPending();
+    expect(dequeued).toEqual([]);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_held_bot', 'om_steer']);
+
+    // The boundary arrives via prompt-ready: the earlier held bot is selected first,
+    // so the queue is not permanently stalled behind the evidence-less window.
+    h.isPromptReady = true;
+    await h.flushPending();
+    expect(dequeued).toEqual(['om_held_bot']);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer']);
+  });
+});

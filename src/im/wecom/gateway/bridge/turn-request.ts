@@ -122,7 +122,8 @@ export function wecomTurnRequest(
 ): { request: TriggerRequest; workingDirectory?: string; model?: string } {
   const { message, key, envelope, policy, sessionId, selected, relay, attachments, topicContext } = input;
   const role = wecomRoleBlock(policy.role && (policy.role.injectMode !== 'once' || !sessionId) ? policy.role.content : '');
-  const peers = message.chatType === 'group' ? this.mentionablePeers().map(peer => peer.name) : [];
+  const peers = message.chatType === 'group' && policy.botToBotMention === true
+    ? this.mentionablePeers(message.conversationId).map(peer => peer.name) : undefined;
   const request: TriggerRequest = {
     source: { type: 'webhook', connectorId: `wecom:${this.options.botId}`, requestId: message.messageId },
     target: { kind: 'turn', ...(sessionId ? { sessionId } : {}) },
@@ -135,7 +136,7 @@ export function wecomTurnRequest(
       wecomPromptLine(wecomReplyDelivery(policy) === 'send' ? 'wecom.task.delivery_self_send' : 'wecom.task.delivery_auto'),
       wecomTurnChannelInstruction(message.chatType === 'single' ? 'single' : 'group'),
       relay ? wecomMentionRelayLine(relay.sourceName, relay.kind, !relay.noReturn) : '',
-      wecomMentionPeersLine(peers),
+      peers ? wecomMentionPeersLine(peers) : '',
       attachments?.length ? `${wecomPromptLine('wecom.task.attachments')}\n${wecomAttachmentsBlock(attachments)}` : '',
       message.forwardedChatRecord ? wecomPromptLine('wecom.task.forwarded_chat') : '',
       topicContext ?? '',

@@ -8,16 +8,69 @@
  * explicit "re-sync from host" that backs the current copies up first. Both only
  * matter for NEW sessions: a running Codex already read them.
  */
-import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { botHomePath } from '../adapters/cli/read-isolation.js';
+import { parse, stringify } from 'smol-toml';
+import { botHomePath, shouldRedirectCliData } from '../adapters/cli/read-isolation.js';
 import { botConfigSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { provisionCodexAuth, secureCodexHome, type CodexAuthSyncMode } from './codex-auth-sync.js';
 
 export const CODEX_CONFIG_FILE = 'config.toml';
 export const CODEX_AGENTS_FILE = 'AGENTS.md';
+
+/**
+ * Top-level `config.toml` keys that hold the host operator's personal
+ * extensions or workspace state and must not be copied into an `oncall`
+ * sandboxed bot's isolated `CODEX_HOME`:
+ *   - `mcp_servers`: host personal MCP servers (the bot's own
+ *     `[mcp_servers.botmux]` gateway entry is installed on cold spawn by
+ *     `ensureGatewayEntry` when enabled for that bot).
+ *   - `plugins` / `marketplaces`: host personal Codex plugins and local
+ *     marketplace paths.
+ *   - `hooks`: host personal hook state/definitions referencing host paths.
+ *   - `projects`: host personal repo trust paths.
+ *   - `skills`: host personal `[[skills.config]]` paths.
+ */
+export const ONCALL_STRIPPED_HOST_CODEX_CONFIG_KEYS = [
+  'mcp_servers',
+  'plugins',
+  'marketplaces',
+  'hooks',
+  'projects',
+  'skills',
+] as const;
+
+export type SanitizeCodexConfigResult =
+  | { ok: true; body: Buffer; strippedKeys: string[] }
+  | { ok: false; error: 'host_config_invalid_toml' };
+
+export function sanitizeHostCodexConfigForOncall(raw: Buffer): SanitizeCodexConfigResult {
+  let parsed: unknown;
+  try {
+    parsed = parse(raw.toString('utf8'));
+  } catch {
+    return { ok: false, error: 'host_config_invalid_toml' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'host_config_invalid_toml' };
+  }
+  const table: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
+  const strippedKeys: string[] = [];
+  for (const key of ONCALL_STRIPPED_HOST_CODEX_CONFIG_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(table, key)) {
+      delete table[key];
+      strippedKeys.push(key);
+    }
+  }
+  if (strippedKeys.length === 0) {
+    return { ok: true, body: raw, strippedKeys };
+  }
+  const serialized = stringify(table);
+  const text = serialized === '' || serialized.endsWith('\n') ? serialized : `${serialized}\n`;
+  return { ok: true, body: Buffer.from(text, 'utf8'), strippedKeys };
+}
 
 /** The host Codex config every isolated bot is seeded from. */
 export function hostCodexConfigPath(home: string = homedir()): string {
@@ -57,6 +110,8 @@ export function seedIsolatedCodexHome(opts: {
   mode?: CodexAuthSyncMode;
   log(message: string): void;
   hostHome?: string;
+  /** Strip host personal MCP/plugin/hook/project/skill sections (oncall sandbox). */
+  stripHostExtensions?: boolean;
 }): string {
   const firstProvision = !existsSync(join(opts.botHome, 'codex'));
   const codexHome = provisionCodexAuth({
@@ -67,8 +122,33 @@ export function seedIsolatedCodexHome(opts: {
   });
   const cfgDst = join(codexHome, CODEX_CONFIG_FILE);
   const cfgSrc = hostCodexConfigPath(opts.hostHome);
-  const seedConfig = !existsSync(cfgDst) && existsSync(cfgSrc);
-  if (seedConfig) copyFileSync(cfgSrc, cfgDst);
+  let targetAbsent = false;
+  try {
+    lstatSync(cfgDst);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') targetAbsent = true;
+    else throw error;
+  }
+  let seedConfig = false;
+  if (targetAbsent) {
+    const hostConfig = readHostFile(cfgSrc);
+    if (hostConfig === 'not_file') {
+      opts.log(`[codex-config] WARN host ${cfgSrc} is not a regular file; config.toml not seeded`);
+    } else if (Buffer.isBuffer(hostConfig)) {
+      if (opts.stripHostExtensions) {
+        const sanitized = sanitizeHostCodexConfigForOncall(hostConfig);
+        if (!sanitized.ok) {
+          opts.log(`[codex-config] WARN host ${cfgSrc} is invalid TOML; config.toml not seeded for oncall isolation`);
+        } else {
+          atomicWriteFileSync(cfgDst, sanitized.body, { mode: 0o600, followTargetSymlink: false });
+          seedConfig = true;
+        }
+      } else {
+        atomicWriteFileSync(cfgDst, hostConfig, { mode: 0o600, followTargetSymlink: false });
+        seedConfig = true;
+      }
+    }
+  }
   if (firstProvision || seedConfig) seedIsolatedCodexAgents(codexHome, hostCodexAgentsPath(opts.hostHome), opts.log);
   return codexHome;
 }
@@ -138,7 +218,10 @@ export function hasReadableHostCodexAgents(path: string): boolean {
  * `willRedirectCliData` for codex, or the UI shows a path nothing reads and
  * reports a false "synced":
  *
- *   - codex only, never through a wrapper CLI;
+ *   - codex only; custom local launchers (e.g. `codex-w`) are allowed under
+ *     `sandbox: oncall` (where the OS sandbox denies host `~/.codex` fail-closed),
+ *     while managed gateways (`aiden`/`ttadk`/`cjadk`/`tmates`) and unsandboxed
+ *     wrappers stay non-redirected;
  *   - codex is a LOCAL CLI. `resolvePairedSpawnBackendType` (run before every
  *     spawn, worker-pool.ts) maps a local CLI whose configured backend is a
  *     REMOTE id (riff / mojo / remote-runner) back onto the daemon default (or
@@ -167,12 +250,19 @@ export function botUsesIsolatedCodexHome(cfg: {
   /** Normalized codex instance pool; ANY present pool (even enabled:false) wins. */
   codexInstancePool?: unknown;
 }): boolean {
-  if (cfg.cliId !== 'codex' || cfg.wrapperCli) return false;
+  if (cfg.cliId !== 'codex') return false;
   if (cfg.codexInstancePool) return false;
   let mode;
   try { mode = botConfigSandboxMode(cfg); } catch { return false; }
   if (mode === 'scratch') return false;
-  return mode === 'oncall' || cfg.codexAuthSync === 'isolated';
+  return shouldRedirectCliData({
+    cliId: cfg.cliId,
+    sandboxRequested: mode === 'oncall',
+    forcePerBotHome: cfg.codexAuthSync === 'isolated',
+    supportsReadIsolation: true,
+    wrapperCli: cfg.wrapperCli,
+    sessionDataDir: 'configured',
+  });
 }
 
 export type CodexConfigResyncResult =
@@ -184,7 +274,7 @@ export type CodexConfigResyncResult =
     agentsPath: string | null;
     agentsBackupPath: string | null;
   }
-  | { ok: false; error: 'host_config_missing' | 'host_config_not_file' | 'target_not_regular_file' | HostAgentsError }
+  | { ok: false; error: 'host_config_missing' | 'host_config_not_file' | 'host_config_invalid_toml' | 'target_not_regular_file' | HostAgentsError }
   | { ok: false; error: 'host_agents_changed'; hostAgentsExists: boolean }
   | { ok: false; error: 'agents_resync_unconfirmed'; backupPath: string | null; message: string };
 
@@ -226,10 +316,18 @@ export function resyncIsolatedCodexConfig(opts: {
   hostAgentsPath?: string;
   expectedHostAgents?: boolean;
   now?: Date;
+  /** Strip host personal MCP/plugin/hook/project/skill sections (oncall sandbox). */
+  stripHostExtensions?: boolean;
 }): CodexConfigResyncResult {
   const host = readHostFile(opts.hostConfigPath ?? hostCodexConfigPath());
   if (host === null) return { ok: false, error: 'host_config_missing' };
   if (host === 'not_file') return { ok: false, error: 'host_config_not_file' };
+  let configBody = host;
+  if (opts.stripHostExtensions) {
+    const sanitized = sanitizeHostCodexConfigForOncall(host);
+    if (!sanitized.ok) return { ok: false, error: sanitized.error };
+    configBody = sanitized.body;
+  }
   const hostAgents = withHostAgentsFile(opts.hostAgentsPath ?? hostCodexAgentsPath(), fd => readFileSync(fd));
   if (typeof hostAgents === 'string') return { ok: false, error: hostAgents };
   if (opts.expectedHostAgents !== undefined && opts.expectedHostAgents !== (hostAgents !== null)) {
@@ -252,7 +350,7 @@ export function resyncIsolatedCodexConfig(opts: {
     atomicWriteFileSync(path, body, { mode: 0o600, followTargetSymlink: false });
     return backupPath;
   };
-  const backupPath = replace(target, CODEX_CONFIG_FILE, host, current);
+  const backupPath = replace(target, CODEX_CONFIG_FILE, configBody, current);
   if (!Buffer.isBuffer(hostAgents)) return { ok: true, path: target, backupPath, agentsPath: null, agentsBackupPath: null };
   try {
     const agentsBackupPath = replace(agentsTarget, CODEX_AGENTS_FILE, hostAgents, agentsCurrent);

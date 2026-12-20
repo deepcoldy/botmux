@@ -20,7 +20,7 @@ import {
   setNativeGatewayAskLivenessChecker,
 } from '../src/core/ask-broker.js';
 import { createAskPersistStore, type PersistedAsk } from '../src/core/ask-persist-store.js';
-import { confirmNativeGatewayAskDelivered, createNativeGatewayAskDispatcher } from '../src/core/native-gateway-ask-dispatch.js';
+import { confirmNativeGatewayAskDelivered, createNativeGatewayAskDispatcher, resolveAskDeliveryRoute } from '../src/core/native-gateway-ask-dispatch.js';
 import {
   nativeGatewayAskDecision,
   nativeGatewayAskOriginIsLive,
@@ -234,23 +234,21 @@ describe('a native gateway ask is never persisted', () => {
     expect(deliver(ask!)).toBe('accepted');
     await flush();
 
-    // Restart: every module-level state is rebuilt; only the store directory survives.
-    vi.resetModules();
-    const broker = await import('../src/core/ask-broker.js');
-    const dispatch = await import('../src/core/native-gateway-ask-dispatch.js');
-    const store = await import('../src/core/ask-persist-store.js');
-    broker.setCardDispatcher(dispatch.createNativeGatewayAskDispatcher());
-    broker.setAskPersistStore(store.createAskPersistStore(dir));
+    // Restart: clear the broker's in-memory state and install fresh collaborators;
+    // only the store directory survives.
+    _resetForTest();
+    setCardDispatcher(createNativeGatewayAskDispatcher());
+    setAskPersistStore(createAskPersistStore(dir));
     try {
-      expect(broker.restorePersistedAsks(Date.now(), APP)).toBe(0);
+      expect(restorePersistedAsks(Date.now(), APP)).toBe(0);
       // The restored session has no live turn: HTTP turns do not survive a restart.
-      const route = dispatch.resolveAskDeliveryRoute({
+      const route = resolveAskDeliveryRoute({
         nativeGatewayCore: true, larkTransport: false, turnOrigin: undefined, workerGeneration: 3,
         claimedTurnId: origin.turnId,
       });
       expect(route).toMatchObject({ kind: 'ended', result: { kind: 'invalidated', failureCode: 'execution_ended' } });
     } finally {
-      broker._resetForTest();
+      _resetForTest();
     }
   });
 });

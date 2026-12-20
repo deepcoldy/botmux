@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { createTraexAdapter, TRAEX_SPINNER_LABELS } from '../src/adapters/cli/traex.js';
-import { traexActiveEmptyComposerReady, traexViewportFooterBusy } from '../src/adapters/cli/traex-footer.js';
+import { createTraexAdapter, TRAEX_SPINNER_LABELS, traexQueuedTypeAheadVisible } from '../src/adapters/cli/traex.js';
+import {
+  traexActiveEmptyComposerReady,
+  traexViewportFooterBusy,
+  traexRestoredComposerReady,
+  traexCurrentActivityRows,
+  traexComposerHoldsInput,
+} from '../src/adapters/cli/traex-footer.js';
 
 const adapter = createTraexAdapter('/bin/traex');
 /** The worker's real entry point: full authoritative viewport via getter. */
@@ -233,5 +239,146 @@ describe('TraeX 0.209 viewport footer busy evidence', () => {
     const started = performance.now();
     traexViewportFooterBusy(`${hostile}\n${RULE}\n❯ x`);
     expect(performance.now() - started).toBeLessThan(200);
+  });
+});
+
+// TraeX 0.223.0 renamed the context meter to "Context 100% unused". The
+// unrecognised word made the resolved empty-composer footer fail every
+// MODEL_CONTEXT_ROW gate, so the first queued prompt stayed parked.
+const UNUSED_BAR = '  tape-model · Context 100% unused · /tmp/w';
+const FOOTER_HINT = '  ☢ Full Access · ? for shortcuts · ← for agents';
+
+function readyViewport(contextRow: string, hintRow = FOOTER_HINT): string {
+  return [
+    ...BANNER,
+    'Good morning, engineer',
+    RULE,
+    '❯ Ask TraeCode CLI to do anything',
+    RULE,
+    contextRow,
+    hintRow,
+  ].join('\n');
+}
+
+describe('TraeX 0.223.0 Context unused meter', () => {
+  it.each([
+    ['left', '  tape-model · Context 99% left · /tmp/w'],
+    ['used', '  tape-model · Context 0% used · /tmp/w'],
+    ['unused', UNUSED_BAR],
+    ['em-dash', '  tape-model · Context —'],
+    ['en-dash', '  tape-model · Context –'],
+    ['hyphen', '  tape-model · Context -'],
+  ])('recognizes the %s context cell in the resolved empty-composer footer', (_label, contextRow) => {
+    const screen = readyViewport(contextRow);
+    expect(traexRestoredComposerReady(screen)).toBe(true);
+    expect(traexRestoredComposerReady(screen, { requireThreadReady: true })).toBe(true);
+  });
+
+  it('admits the exact 0.223.0 empty-composer surface and never calls it a draft', () => {
+    const screen = readyViewport(UNUSED_BAR);
+    expect(traexRestoredComposerReady(screen)).toBe(true);
+    expect(traexActiveEmptyComposerReady([
+      '◆ Working… (2s • esc to interrupt)', RULE,
+      '❯ Use /skills to list available skills', RULE,
+      UNUSED_BAR, FOOTER_HINT,
+    ].join('\n'))).toBe(true);
+    // An empty composer must not be claimed by the draft matcher.
+    expect(traexComposerHoldsInput(screen, 'please do the thing')).toBe(false);
+  });
+
+  it('still blocks a real draft when the footer uses unused', () => {
+    const draft = [
+      ...BANNER, RULE,
+      '❯ fix the failing unused-meter parser',
+      RULE, UNUSED_BAR, FOOTER_HINT,
+    ].join('\n');
+    expect(traexRestoredComposerReady(draft)).toBe(false);
+    expect(traexActiveEmptyComposerReady([
+      '◆ Working… (2s • esc to interrupt)', RULE,
+      '❯ fix the failing unused-meter parser', RULE,
+      UNUSED_BAR, FOOTER_HINT,
+    ].join('\n'))).toBe(false);
+    expect(traexComposerHoldsInput(draft, 'fix the failing unused-meter parser')).toBe(true);
+  });
+
+  it('rejects a Context 100% unused line quoted in transcript instead of the live footer', () => {
+    // The only unused cell is an indented transcript quote; the live footer is
+    // the provisional shortcut-only row with no initialized content above.
+    const quoted = [
+      '◆ The new footer is:',
+      '  tape-model · Context 100% unused · /tmp/w',
+      RULE,
+      '❯ Ask TraeCode CLI to do anything',
+      RULE,
+      '  ? for shortcuts',
+    ].join('\n');
+    expect(traexRestoredComposerReady(quoted, { requireThreadReady: true })).toBe(false);
+    // A mid-draft mention of the meter is draft text, not a footer cell.
+    const inDraft = [
+      ...BANNER, RULE,
+      '❯ explain what Context 100% unused means',
+      RULE, UNUSED_BAR, FOOTER_HINT,
+    ].join('\n');
+    expect(traexRestoredComposerReady(inDraft)).toBe(false);
+  });
+
+  it('recognizes the unused native footer in traexCurrentActivityRows panel geometry', () => {
+    const screen = [
+      '◆ Working… (3s • esc to interrupt)',
+      'Send after tool call · esc to interrupt and send · ↑ to edit',
+      '❯ queued user text',
+      '  continuation line',
+      '',
+      RULE,
+      '❯ Ask TraeCode CLI to do anything',
+      RULE,
+      UNUSED_BAR,
+      FOOTER_HINT,
+    ].join('\n');
+    // The verified Send-after-tool-call panel bounds activity to rows above it.
+    expect(traexCurrentActivityRows(screen)).toEqual(['◆ Working… (3s • esc to interrupt)']);
+    // Same geometry with an unrecognized meter word: nativeFooter is false and
+    // the function falls back to the plain tail (composer/footer included).
+    const bogus = screen.replace('Context 100% unused', 'Context 100% frobnicate');
+    const tail = traexCurrentActivityRows(bogus);
+    expect(tail).toContain('❯ Ask TraeCode CLI to do anything');
+    expect(tail).not.toEqual(['◆ Working… (3s • esc to interrupt)']);
+  });
+
+  it('recognizes unused in the legacy queued next-turn parking surface', () => {
+    const parked = '⠋ Any second now…\nQueued for next turn\nContext 65% unused';
+    expect(traexQueuedTypeAheadVisible(parked)).toBe(true);
+    expect(traexQueuedTypeAheadVisible('⠋ Any second now…\nQueued for next turn\n  model · Context 65% unused')).toBe(true);
+    // Existing strict geometry is unchanged: no trailing cwd cell, no dash,
+    // and no adjacent progress row means no parking admission.
+    expect(traexQueuedTypeAheadVisible('⠋ Any second now…\nQueued for next turn\nContext 65% unused · /tmp/w')).toBe(false);
+    expect(traexQueuedTypeAheadVisible('⠋ Any second now…\nQueued for next turn\nContext —')).toBe(false);
+    expect(traexQueuedTypeAheadVisible('ordinary prose\nQueued for next turn\nContext 65% unused')).toBe(false);
+    expect(traexQueuedTypeAheadVisible('⠋ Any second now…\nQueued for next turn\nContext 65% frobnicate')).toBe(false);
+  });
+
+  it('rejects malformed dash meter shapes', () => {
+    for (const bad of [
+      '  tape-model · Context --',
+      '  tape-model · Context -x',
+      '  tape-model · Context –x',
+    ]) {
+      expect(traexRestoredComposerReady(readyViewport(bad)), bad).toBe(false);
+    }
+  });
+
+  it('uses left/unused in the unanchored byte-stream ready arms but keeps used out', () => {
+    expect(adapter.readyPattern!.test('Context 100% unused')).toBe(true);
+    expect(adapter.readyPatternStrong!.test('Context 100% unused')).toBe(true);
+    expect(adapter.readyPattern!.test('Context 100% left')).toBe(true);
+    // The unanchored meter arm deliberately stays narrow: bare `N% used` is
+    // common disk/memory output, while the geometry-anchored footer predicate
+    // still accepts the used wording (covered above).
+    expect(adapter.readyPattern!.test('Context 100% used')).toBe(false);
+    expect(adapter.readyPatternStrong!.test('Context 100% used')).toBe(false);
+    // The meter alone must not clear the static-busy latch: clearing stays
+    // exclusive to a real composer glyph/rule evidence.
+    expect(adapter.staticBusyClearPattern!.test('Context 100% unused')).toBe(false);
+    expect(adapter.staticBusyClearPattern!.test('Context 100% left')).toBe(false);
   });
 });

@@ -57,6 +57,7 @@ macOS 上用 Codex / Codex App 时，如果 PATH 里找不到 `codex`，botmux �
 | `nca` | NCA | `nca` | 本地进程 | ✅ |
 | `atomcode` | AtomCode（通过 `atomcode acp` 常驻 runner 接入） | `atomcode` | 本地进程 | ✅ |
 | `codebuddy` | CodeBuddy Code（npm `@tencent-ai/codebuddy-code`） | `codebuddy` | 本地进程 | ✅ |
+| `onlyloops` | [OnlyLoops](https://github.com/onlyloops/onlyloops) | `onlyloops` | 本地进程（ACP v1） | ✅ |
 | `pi` | Pi | `pi` | 本地进程 | ✅ |
 | `oh-my-pi` | Oh My Pi（Pi 的分支） | `omp` | 本地进程 | ✅ |
 | `aiden` | Aiden（原生 agent） | `aiden` | 本地进程 | |
@@ -340,6 +341,9 @@ Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniM
 | NCA | `nca` | `nca` |
 | AtomCode | `atomcode` | `atomcode` |
 | CodeBuddy Code | `codebuddy` | `codebuddy` |
+| OnlyLoops | `onlyloops` | `onlyloops` |
+
+用 `npm install -g onlyloops` 安装 OnlyLoops，首次启动会话前请运行 `onlyloops init`。
 
 **Grok Build**：Dashboard 从探测环境的 `GROK_HOME`（默认 `~/.grok`）下的 `models_cache.json` 读取可见模型。找不到 `grok` 可执行文件或缓存不可用时，模型选择器回退到内置候选，包括 `grok-4.7` 和 `grok-4.7-build-fast`。
 

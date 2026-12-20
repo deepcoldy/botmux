@@ -5,6 +5,7 @@ interface NativeTurn {
   sessionId?: string;
   startedAtMs: number;
   closed: boolean;
+  sequence: number;
 }
 
 const sameSession = (left?: string, right?: string) => !left || !right || left === right;
@@ -17,14 +18,33 @@ export class TraexTurnCompletionTracker {
   private seen = new Set<string>();
   private open = new Set<NativeTurn>();
   private latest?: NativeTurn;
+  private nextSequence = 0;
+  private completedSequence: number | undefined;
+
+  private resetGeneration(generation: number): void {
+    if (this.generation === generation) return;
+    this.generation = generation;
+    this.seen.clear();
+    this.open.clear();
+    this.latest = undefined;
+    this.nextSequence = 0;
+    this.completedSequence = undefined;
+  }
+
+  /** Atomic generation-fenced snapshot for a concrete Botmux write. Sampling
+   * may be the first observation of a replacement CLI, before any drain. */
+  snapshot(generation: number): { sequence: number; nativeTurnOpen: boolean } {
+    this.resetGeneration(generation);
+    return { sequence: this.nextSequence, nativeTurnOpen: this.open.size > 0 };
+  }
+
+  completedTurnSequence(): number | undefined {
+    return this.completedSequence;
+  }
 
   observe(events: readonly CodexBridgeEvent[], generation: number): { started: boolean; completed: boolean } {
-    if (this.generation !== generation) {
-      this.generation = generation;
-      this.seen.clear();
-      this.open.clear();
-      this.latest = undefined;
-    }
+    this.resetGeneration(generation);
+    this.completedSequence = undefined;
     const result = { started: false, completed: false };
     for (const event of events) {
       if (event.kind !== 'user' && event.kind !== 'assistant_final' && event.kind !== 'turn_bind') continue;
@@ -93,6 +113,7 @@ export class TraexTurnCompletionTracker {
           sessionId: event.sourceSessionId,
           startedAtMs: event.timestampMs,
           closed: false,
+          sequence: ++this.nextSequence,
         };
         this.open.add(turn);
         this.latest = turn;
@@ -110,7 +131,10 @@ export class TraexTurnCompletionTracker {
       this.open.delete(turn);
       // A newer final is not terminal evidence while an older native turn is
       // still open. The delayed oldest final can complete the batch later.
-      if (this.open.size === 0 && this.latest?.closed) result.completed = true;
+      if (this.open.size === 0 && this.latest?.closed) {
+        result.completed = true;
+        this.completedSequence = this.latest.sequence;
+      }
     }
     return result;
   }

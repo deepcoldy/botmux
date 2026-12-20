@@ -1,5 +1,10 @@
 /** Safe, proposal-only card for v3 parameter distillation. */
 
+import {
+  BOTMUX_CALLBACK_MARKER_KEY,
+  isAcceptedBotmuxCallbackMarker,
+} from './callback-button-marker.js';
+
 export const V3_DISTILL_ACCEPT_ACTION = 'v3_distill_accept';
 export const V3_DISTILL_REJECT_ACTION = 'v3_distill_reject';
 
@@ -257,7 +262,13 @@ export function buildV3DistillationRejectedCard(): string {
 
 /** Strictly parse the only data that may cross the card callback boundary. */
 export function parseV3DistillationActionValue(value: unknown): V3DistillationActionValue | null {
-  if (!isRecord(value) || !hasExactKeys(value, ['action', 'nonce', 'proposalId'])) return null;
+  if (!isRecord(value)) return null;
+  // The egress callback marker is the one additive key botmux stamps onto every
+  // callback button; accept only its canonical value (1 / Feishu '1'/absent).
+  if (!isAcceptedBotmuxCallbackMarker(value[BOTMUX_CALLBACK_MARKER_KEY])) return null;
+  const keys = Object.keys(value).filter(key => key !== BOTMUX_CALLBACK_MARKER_KEY).sort();
+  const expected = ['action', 'nonce', 'proposalId'];
+  if (keys.length !== expected.length || keys.some((key, index) => key !== expected[index])) return null;
   const action = value.action;
   const proposalId = value.proposalId;
   const nonce = value.nonce;

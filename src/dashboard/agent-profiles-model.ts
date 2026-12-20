@@ -286,6 +286,7 @@ export interface AgentBotSnapshot {
   defaultBackendType?: string | null;
   startupCommands?: string;
   promptInjection?: string;
+  doubaoTransport?: 'terminal' | 'acp';
 }
 
 /** 把 Bot 当前配置投影成 Agent 分组形状。用于「从 Bot 生成 Agent」与偏差比较。 */
@@ -427,7 +428,10 @@ export function agentZeroPromptConflict(
     str(bot.defaultBackendType),
   );
   const sandbox = use('sandbox') && agent.sandbox ? agent.sandbox.mode : current.sandbox.mode;
-  return !supportsZeroPromptInjection(cliId, { backendType, sandbox });
+  return !supportsZeroPromptInjection(cliId, {
+    backendType, sandbox,
+    doubaoTransport: cliId === str(bot.cliId) ? bot.doubaoTransport : undefined,
+  });
 }
 
 export type AgentLinkState = 'synced' | 'drift' | 'offline';

@@ -1,4 +1,5 @@
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
+import { isSessionTitleMode, type SessionTitleMode } from './core/session-title-mode.js';
 import { detectSandboxContext } from './cli/sandbox-host-hint.js';
 import { parseBytedcliMachineProfile } from './core/bytedcli-broker-credentials.js';
 import { parseDeploymentValidationConfig, type DeploymentValidationConfig } from './core/deployment-validation-config.js';
@@ -6,7 +7,13 @@ import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core
 import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 import { normalizeOpenApiBaseUrl, type LarkOpenApiBaseUrls, type OpenApiBaseUrlBrand } from './im/lark/open-api-base-url.js';
-import { isValidSessionTmpIdleMaxDays, normalizeSessionTmpRoot } from './core/session-temp-config.js';
+import { normalizeSessionTmpRoot, isValidSessionTmpIdleMaxDays } from './core/session-temp-config.js';
+import {
+  normalizePersonalSubstituteConfig,
+  PERSONAL_SUBSTITUTE_CONFIG_KEYS,
+  type PersonalSubstituteGlobalConfig,
+} from './core/personal-substitute-config.js';
+export type { PersonalSubstituteGlobalConfig } from './core/personal-substitute-config.js';
 export type { LarkOpenApiBaseUrls } from './im/lark/open-api-base-url.js';
 /**
  * Global botmux configuration stored at `~/.botmux/config.json`.
@@ -33,17 +40,20 @@ import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import type { VcMeetingConsumerProfileConfig } from './types.js';
 import { normalizePluginIdList } from './core/plugins/ids.js';
+import { normalizeCompiledWikiConfig, type CompiledWikiConfig } from './core/wiki/index.js';
 import { assertDurableConfigMutationAllowed } from './services/durable-config-mutation.js';
 import { withFileLockSync } from './utils/file-lock.js';
 import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js';
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
 import { applyEnvOps, envLayerWithinBudget, globalEnvLayer, isEmptyEnvLayer, type EnvLayer, type EnvOp } from './core/session-env.js';
+import { globalSessionEnvChangeError, type ZeroPromptCandidateEntry } from './services/bot-config-invariants.js';
 import { readPromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
 import { readIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
 import { normalizeMcpGatewayMaxToolTimeoutMs } from './core/plugins/mcp/runtime-options.js';
 import { canonicalScheduleBotGrant, isScheduleBotGrant } from './core/schedule-bot-grant.js';
+import { canonicalScheduleBotTurnFollowUpGrant, isScheduleBotTurnFollowUpGrant } from './core/schedule-bot-turn-follow-up.js';
 import {
   normalizeProtectedMcpCapabilities,
   protectedMcpConfiguredEnvKeys,
@@ -336,6 +346,23 @@ export interface ScheduleBotGrant {
   controllerUnionId: string;
 }
 
+/** Host service authority letting a bot schedule a bounded one-shot follow-up
+ * for ITSELF from a turn another bot opened (a report, a relay reply, a review
+ * result). Nothing is handed to another bot, so no dispatch capability exists
+ * to carry it: the grant is matched on the bot alone, and the task may only
+ * wake the same bot in the same chat, conversation position and working
+ * directory. It conveys scheduling only: no personal tool credentials, no
+ * persistent run scopes, no self-management, no descendants. */
+export interface ScheduleBotTurnFollowUpGrant {
+  /** Stable host-managed grant id; never supplied by a worker. */
+  id: string;
+  /** Bots that may wake themselves under this grant. */
+  appIds: string[];
+  /** Accountable administrator, resolved in each app. Creation and every run
+   *  require them to still be a bot administrator and a member of the chat. */
+  controllerUnionId: string;
+}
+
 /** Host policy for delegating creation of persistent scheduled work across bots.
  * Creation is opt-in and independent from triggerUserAuth.  Disabling execution
  * is a separate emergency revocation switch so stopping new grants does not
@@ -375,6 +402,13 @@ export interface ScheduleDelegationGlobalConfig {
   childOneShotMaxDelayMinutes?: number;
   /** Distinct child tasks one scheduled turn may commit. Default 1, capped at 16. */
   childOneShotMaxTasksPerTurn?: number;
+  /** Bot-turn follow-up grants. Default empty (off). Independent from the
+   *  cross-bot `createEnabled`; `runEnabled=false` stops creation and runs. */
+  botTurnFollowUpGrants?: ScheduleBotTurnFollowUpGrant[];
+  /** Latest allowed follow-up fire time relative to creation. Default 24h, capped at 7d. */
+  botTurnFollowUpMaxDelayMinutes?: number;
+  /** Distinct follow-ups one bot turn may commit. Default 1, capped at 16. */
+  botTurnFollowUpMaxTasksPerTurn?: number;
 }
 
 export const SCHEDULE_DELEGATION_DEFAULT_MAX_TASKS_PER_TURN = 64;
@@ -382,6 +416,10 @@ export const SCHEDULE_CHILD_ONE_SHOT_DEFAULT_MAX_DELAY_MINUTES = 24 * 60;
 export const SCHEDULE_CHILD_ONE_SHOT_MAX_DELAY_MINUTES = 7 * 24 * 60;
 export const SCHEDULE_CHILD_ONE_SHOT_DEFAULT_MAX_TASKS_PER_TURN = 1;
 export const SCHEDULE_CHILD_ONE_SHOT_MAX_TASKS_PER_TURN = 16;
+export const SCHEDULE_BOT_TURN_FOLLOW_UP_DEFAULT_MAX_DELAY_MINUTES = 24 * 60;
+export const SCHEDULE_BOT_TURN_FOLLOW_UP_MAX_DELAY_MINUTES = 7 * 24 * 60;
+export const SCHEDULE_BOT_TURN_FOLLOW_UP_DEFAULT_MAX_TASKS_PER_TURN = 1;
+export const SCHEDULE_BOT_TURN_FOLLOW_UP_MAX_TASKS_PER_TURN = 16;
 
 /** Invalid host identity selection must never silently become the default account. */
 export interface BytedcliBrokerConfig {
@@ -469,6 +507,9 @@ export interface GlobalConfig {
   codexNotifier?: CodexNotifierGlobalConfig;
   /** 机器过载告警。机器级、默认关闭，由 Dashboard 管理;走所选「通知 Bot」发送。 */
   hostOverloadAlert?: HostOverloadAlertGlobalConfig;
+  /** 个人替身（以本人身份代答）。机器级唯一目标 Bot，默认关闭；开启后压制其它
+   *  Bot 遗留的 replyAsOwner，Bot 自身身份代答仍走原 per-bot substituteMode。 */
+  personalSubstitute?: PersonalSubstituteGlobalConfig;
   /** 后端异常日志修复 Bot。机器级、默认关闭；supervisor 监听、所选 Bot 通知与诊断。 */
   bugfixBot?: BugfixBotGlobalConfig;
   /** 定时自动清理空闲会话。机器级、默认关闭，由 Dashboard 管理。开启后由 dashboard
@@ -515,16 +556,21 @@ export interface GlobalConfig {
    *  the manager's own proxy settings. Form: `http://host:port` or
    *  `http://user:pass@host:port`. */
   httpProxy?: string;
-  /** OAuth redirect base for user authorization (/login). When set (e.g.
-   *  `http://10.1.2.3:7891`, typically this host's dashboard origin), auth
-   *  links redirect to `<base>/oauth/callback`, which the dashboard receives
-   *  and completes automatically — the zero-copy-paste flow for daemons that
-   *  do NOT run on the user's own machine. Missing → the legacy
-   *  `http://127.0.0.1:9768/callback` paste-back flow. */
-  oauthRedirectBase?: string;
+  /** OAuth redirect base for user authorization (/login). A non-empty value
+   *  redirects to `<base>/oauth/callback`. Undefined means never configured and
+   *  may derive the bound platform's machine Dashboard origin while remote
+   *  access is enabled. Null (or a legacy empty string) is an explicit loopback
+   *  choice and must survive upgrades, restarts and later bind operations. */
+  oauthRedirectBase?: string | null;
+  /** Internal provenance for a value written by `botmux bind`. Absent on every
+   *  user-saved value; manual Dashboard writes clear this marker. */
+  oauthRedirectBaseSource?: 'platform_auto';
   /** Machine-wide user skill registry policy. Skill package storage itself lives under
    *  ~/.botmux/skills and is managed by services/skill-registry-store.ts. */
   skills?: GlobalSkillConfig;
+  /** Machine-wide Compiled Wiki fallback configuration. Per-bot `compiledWiki`
+   *  in `bots.json` overrides this when configured. */
+  compiledWiki?: CompiledWikiConfig;
   /** Plugin ids enabled for every bot. Per-bot plugin ids are additive. */
   plugins?: string[];
   /** Operator-owned bindings for optional protected local MCP capabilities. */
@@ -614,14 +660,6 @@ export interface MaintenanceToggle {
   enabled?: boolean;
 }
 
-export interface HerdrTraexPluginConfig {
-  enabled?: boolean;
-  /** herdr plugin source: `owner/repo[/subdir]` passed to `herdr plugin install`. */
-  source?: string;
-  /** Optional git ref (tag / branch / commit SHA) → `--ref`. Prefer a pinned SHA. */
-  ref?: string;
-}
-
 export interface DashboardGlobalConfig {
   /** When true, dashboard GET/HEAD pages and JSON APIs are public read-only;
    *  mutations still require the active dashboard token. */
@@ -663,6 +701,8 @@ export interface DashboardGlobalConfig {
    *  exact attach target is available. 'resume' keeps the prior direct CLI
    *  resume behavior for supported CLIs. */
   localCliOpenMode?: LocalCliOpenMode;
+  /** Shared across Dashboard views and clients, independent of per-session manual names. */
+  sessionTitleMode?: SessionTitleMode;
   /** Experimental current-chat bot discovery via Lark `/members/bots`. Default
    *  ON (absent ⇒ enabled); set false to disable from the dashboard. Read live
    *  by the daemon — see config.ts `resolveChatBotDiscoveryConfig`. */
@@ -670,8 +710,6 @@ export interface DashboardGlobalConfig {
   /** Installed plugin Dashboard pages pinned into the main sidebar. This is a
    *  machine-wide display preference and does not enable the plugin for a Bot. */
   pinnedPlugins?: string[];
-  /** Opt-in TraeX herdr plugin bootstrap. Default OFF; source/ref are operator-supplied. */
-  herdrTraexPlugin?: HerdrTraexPluginConfig;
   /** Experimental: globally enable RPC input mode for RPC-capable codex-family
    *  bots (codex / traex) — user input goes via the app-server JSON-RPC channel
    *  instead of a tmux paste, bypassing codex's terminal paste-drop. Default OFF
@@ -921,16 +959,6 @@ function readLocalCliOpenMode(raw: unknown): LocalCliOpenMode | undefined {
   return raw === 'attach' || raw === 'resume' ? raw : undefined;
 }
 
-function readHerdrTraexPlugin(raw: unknown): HerdrTraexPluginConfig | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const r = raw as Record<string, unknown>;
-  const out: HerdrTraexPluginConfig = {};
-  if (typeof r.enabled === 'boolean') out.enabled = r.enabled;
-  if (typeof r.source === 'string' && r.source.trim()) out.source = r.source.trim();
-  if (typeof r.ref === 'string' && r.ref.trim()) out.ref = r.ref.trim();
-  return Object.keys(out).length > 0 ? out : undefined;
-}
-
 function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const d = raw as Record<string, unknown>;
@@ -947,11 +975,10 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   if (typeof d.enableLocalCliOpen === 'boolean') out.enableLocalCliOpen = d.enableLocalCliOpen;
   const localCliOpenMode = readLocalCliOpenMode(d.localCliOpenMode);
   if (localCliOpenMode) out.localCliOpenMode = localCliOpenMode;
+  if (isSessionTitleMode(d.sessionTitleMode)) out.sessionTitleMode = d.sessionTitleMode;
   if (typeof d.chatBotDiscovery === 'boolean') out.chatBotDiscovery = d.chatBotDiscovery;
   const pinnedPlugins = normalizePluginIdList(d.pinnedPlugins);
   if (pinnedPlugins) out.pinnedPlugins = pinnedPlugins;
-  const herdrTraexPlugin = readHerdrTraexPlugin(d.herdrTraexPlugin);
-  if (herdrTraexPlugin) out.herdrTraexPlugin = herdrTraexPlugin;
   if (typeof d.codexRpcInput === 'boolean') out.codexRpcInput = d.codexRpcInput;
   if (typeof d.autoUpgradeCodexSessions === 'boolean') out.autoUpgradeCodexSessions = d.autoUpgradeCodexSessions;
   if (typeof d.terminalEffortWriteback === 'boolean') out.terminalEffortWriteback = d.terminalEffortWriteback;
@@ -1059,6 +1086,25 @@ function readScheduleDelegation(raw: unknown): ScheduleDelegationGlobalConfig | 
     // Ambiguous grant ids fail closed, rather than choosing an arbitrary scope.
     out.botGrants = grants.filter(g => grants.filter(other => other.id === g.id).length === 1)
       .map(canonicalScheduleBotGrant);
+  }
+  if (Array.isArray(value.botTurnFollowUpGrants)) {
+    const grants = value.botTurnFollowUpGrants.filter(isScheduleBotTurnFollowUpGrant);
+    // Same fail-closed rule as bot grants: an ambiguous id grants nothing.
+    const unique = grants.filter(g => grants.filter(other => other.id === g.id).length === 1)
+      .map(canonicalScheduleBotTurnFollowUpGrant);
+    if (unique.length > 0) {
+      out.botTurnFollowUpGrants = unique;
+      out.botTurnFollowUpMaxDelayMinutes = Math.min(
+        readPositiveInteger(value.botTurnFollowUpMaxDelayMinutes)
+          ?? SCHEDULE_BOT_TURN_FOLLOW_UP_DEFAULT_MAX_DELAY_MINUTES,
+        SCHEDULE_BOT_TURN_FOLLOW_UP_MAX_DELAY_MINUTES,
+      );
+      out.botTurnFollowUpMaxTasksPerTurn = Math.min(
+        readPositiveInteger(value.botTurnFollowUpMaxTasksPerTurn)
+          ?? SCHEDULE_BOT_TURN_FOLLOW_UP_DEFAULT_MAX_TASKS_PER_TURN,
+        SCHEDULE_BOT_TURN_FOLLOW_UP_MAX_TASKS_PER_TURN,
+      );
+    }
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -1514,6 +1560,8 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (codexNotifier) out.codexNotifier = codexNotifier;
   const hostOverloadAlert = readHostOverloadAlert(raw.hostOverloadAlert);
   if (hostOverloadAlert) out.hostOverloadAlert = hostOverloadAlert;
+  const personalSubstitute = normalizePersonalSubstituteConfig(raw.personalSubstitute);
+  if (personalSubstitute) out.personalSubstitute = personalSubstitute;
   const bugfixBot = readBugfixBot(raw.bugfixBot);
   if (bugfixBot) out.bugfixBot = bugfixBot;
   const sessionCleanup = readSessionCleanup(raw.sessionCleanup);
@@ -1535,12 +1583,19 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   const taskRouting = readGlobalTaskRoutingConfigFromRaw(raw.taskRouting);
   if (taskRouting) out.taskRouting = taskRouting;
   if (typeof raw.httpProxy === 'string' && raw.httpProxy.trim()) out.httpProxy = raw.httpProxy.trim();
-  // Lenient http(s) origin check; resolveOAuthRedirectUri re-validates shape.
-  if (typeof raw.oauthRedirectBase === 'string' && /^https?:\/\//.test(raw.oauthRedirectBase.trim())) {
+  // Keep an explicit null/empty value: unlike an absent key, it opts out of
+  // platform auto derivation and pins the loopback paste-back flow.
+  if (raw.oauthRedirectBase === null
+    || (typeof raw.oauthRedirectBase === 'string' && !raw.oauthRedirectBase.trim())) {
+    out.oauthRedirectBase = null;
+  } else if (typeof raw.oauthRedirectBase === 'string' && /^https?:\/\//.test(raw.oauthRedirectBase.trim())) {
     out.oauthRedirectBase = raw.oauthRedirectBase.trim();
   }
+  if (raw.oauthRedirectBaseSource === 'platform_auto') out.oauthRedirectBaseSource = 'platform_auto';
   const skills = readGlobalSkills(raw.skills);
   if (skills) out.skills = skills;
+  const compiledWiki = normalizeCompiledWikiConfig(raw.compiledWiki);
+  if (compiledWiki) out.compiledWiki = compiledWiki;
   const plugins = normalizePluginIdList(raw.plugins);
   if (plugins) out.plugins = plugins;
   const protectedMcpCapabilities = normalizeProtectedMcpCapabilities(raw.protectedMcpCapabilities);
@@ -1630,7 +1685,7 @@ export function readGlobalConfig(opts: { fresh?: boolean; strict?: boolean } = {
   } catch (error) {
     // Invalid explicit capacity (or any projection validation) keeps the last
     // complete valid snapshot on ordinary hot reads; strict startup rethrows.
-    console.warn(`[botmux] Invalid global config ${path}; executionConcurrency candidate refused: ${String(error)}`);
+    console.warn(`[botmux] Invalid global config ${path}; candidate refused: ${String(error)}`);
     const lastValid = lastValidGlobalConfig.get(path);
     if (!opts.strict && lastValid) {
       const value = structuredClone(lastValid);
@@ -2021,7 +2076,8 @@ export function repoPickerScanOptions(): ProjectScanOptions {
 
 /** Merge a patch into the on-disk config, preserving unknown keys. Creates
  *  the file (and parent dir) on first write. Use `null` to explicitly delete
- *  a known key from the file. */
+ *  a known key from the file. Exception: `oauthRedirectBase:null` is persisted
+ *  as an explicit loopback choice, distinct from a never-configured absent key. */
 export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>): void {
   assertDurableConfigMutationAllowed('global');
   if (Object.hasOwn(patch, 'executionConcurrency')) normalizeExecutionConcurrencyConfig(patch.executionConcurrency);
@@ -2029,6 +2085,11 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   const path = globalConfigPath();
   const dir = dirname(path);
   const current = readRawConfig(true);
+  // A normal settings write is manual by definition. bind passes the source
+  // explicitly, so its auto-derived value remains distinguishable after reload.
+  if (Object.hasOwn(patch, 'oauthRedirectBase') && !Object.hasOwn(patch, 'oauthRedirectBaseSource')) {
+    delete current.oauthRedirectBaseSource;
+  }
   if (Object.hasOwn(patch, 'sessionTmpRoot')) {
     const previousRoot = normalizeSessionTmpRoot(current.sessionTmpRoot);
     const nextRoot = normalizeSessionTmpRoot(patch.sessionTmpRoot);
@@ -2040,7 +2101,11 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
     if (history.size > 0) current.sessionTmpRootHistory = [...history];
   }
   for (const [k, v] of Object.entries(patch)) {
-    if (v === null || v === undefined) delete current[k];
+    // Most nulls delete a key. oauthRedirectBase is deliberately tri-state:
+    // persisted null means "explicit loopback", while absent means "never
+    // configured" and therefore eligible for platform auto derivation.
+    if (k === 'oauthRedirectBase' && v === null) current[k] = null;
+    else if (v === null || v === undefined) delete current[k];
     else current[k] = v;
   }
   normalizeExecutionConcurrencyConfig(current.executionConcurrency);
@@ -2072,14 +2137,44 @@ export function readRawGlobalSessionEnv(): unknown {
   return readRawConfig().sessionEnv;
 }
 
+/** Bot context is mandatory for an actual Doubao transport change. */
+export interface GlobalSessionEnvWriteContext {
+  /** The same file lock every bots.json writer already uses. */
+  botsPath: string;
+  /** Read the latest registry while holding botsPath's cross-process lock. */
+  loadBots: () => readonly ZeroPromptCandidateEntry[];
+  daemonBackendType: string;
+}
+
 /** Apply validated ops to the global session-env layer; an empty result
  *  removes the key so an untouched install keeps no trace of the feature. */
-export function applyGlobalSessionEnvOps(ops: readonly EnvOp[]): { ok: true; layer: EnvLayer } | { ok: false; error: 'layer_too_large' } {
-  const prev = globalEnvLayer(readRawConfig().sessionEnv);
-  const next = applyEnvOps(prev, ops);
-  if (!envLayerWithinBudget(prev, next)) return { ok: false, error: 'layer_too_large' };
-  mergeGlobalConfig({ sessionEnv: isEmptyEnvLayer(next) ? null : next });
-  return { ok: true, layer: next };
+export function applyGlobalSessionEnvOps(
+  ops: readonly EnvOp[],
+  context?: GlobalSessionEnvWriteContext,
+): { ok: true; layer: EnvLayer } | { ok: false; error: 'layer_too_large' | 'zero_prompt_unsupported' | 'bot_context_required' } {
+  const touchesTransport = ops.some(op => op.key === 'DOUBAO_BOTMUX_TRANSPORT');
+  const apply = (): { ok: true; layer: EnvLayer } | { ok: false; error: 'layer_too_large' | 'zero_prompt_unsupported' | 'bot_context_required' } => {
+    const prev = globalEnvLayer(readRawConfig().sessionEnv);
+    const next = applyEnvOps(prev, ops);
+    if (!envLayerWithinBudget(prev, next)) return { ok: false, error: 'layer_too_large' };
+    const transportChanged = touchesTransport && JSON.stringify(prev) !== JSON.stringify(next);
+    if (transportChanged && !context) return { ok: false, error: 'bot_context_required' };
+    if (transportChanged && context) {
+      // This callback runs while holding the SAME bots.json lock as Bot writers.
+      // Never validate the stale snapshot a Dashboard request happened to carry.
+      const error = globalSessionEnvChangeError(prev, next, context.loadBots(), context.daemonBackendType);
+      if (error) return { ok: false, error };
+    }
+    mergeGlobalConfig({ sessionEnv: isEmptyEnvLayer(next) ? null : next });
+    return { ok: true, layer: next };
+  };
+  if (touchesTransport && context) {
+    mkdirSync(dirname(context.botsPath), { recursive: true });
+    // Fixed nesting order: bots → global. Bot writers never take the global lock,
+    // and unrelated global writers never take the bots lock, so this cannot cycle.
+    return withFileLockSync(context.botsPath, () => withGlobalConfigFileLock(apply));
+  }
+  return withGlobalConfigFileLock(apply);
 }
 
 /** Merge only the dashboard sub-config, preserving unknown keys inside that
@@ -2123,6 +2218,40 @@ export function clearWorkerConfig(): WorkerConfig {
   delete remaining.sessionMemoryMaxBytes;
   mergeGlobalConfig({ worker: Object.keys(remaining).length > 0 ? remaining as WorkerConfig : null });
   return readGlobalConfig().worker ?? {};
+}
+
+/** 写入个人替身的完整已知配置，同时保留配置块内的未来字段。严格校验在
+ *  获取文件锁后、写入前完成；开启时必须显式选择唯一目标 Bot。 */
+function writePersonalSubstituteConfigUnlocked(
+  config: PersonalSubstituteGlobalConfig,
+  migration: boolean,
+): PersonalSubstituteGlobalConfig {
+  const normalized = normalizePersonalSubstituteConfig(config, { strict: true })!;
+  const raw = readRawConfig(true);
+  if (migration) {
+    const current = normalizePersonalSubstituteConfig(raw.personalSubstitute);
+    if (current?.enabled === true && current.targetBotAppId
+        && current.targetBotAppId !== normalized.targetBotAppId) {
+      throw new Error('personalSubstitute_target_conflict');
+    }
+  }
+  const existing = raw.personalSubstitute && typeof raw.personalSubstitute === 'object' && !Array.isArray(raw.personalSubstitute)
+    ? { ...raw.personalSubstitute as Record<string, unknown> }
+    : {};
+  for (const key of PERSONAL_SUBSTITUTE_CONFIG_KEYS) delete existing[key];
+  mergeGlobalConfig({ personalSubstitute: { ...existing, ...normalized } });
+  return readGlobalConfig().personalSubstitute ?? { enabled: false };
+}
+
+export function writePersonalSubstituteConfig(config: PersonalSubstituteGlobalConfig): PersonalSubstituteGlobalConfig {
+  return withGlobalConfigFileLock(() => writePersonalSubstituteConfigUnlocked(config, false));
+}
+
+/** Migration retry may continue the same target, never replace a different
+ * active target observed only before the lock. Ordinary Settings writes use the
+ * unrestricted function above because an explicit operator edit may switch it. */
+export function writePersonalSubstituteMigrationConfig(config: PersonalSubstituteGlobalConfig): PersonalSubstituteGlobalConfig {
+  return withGlobalConfigFileLock(() => writePersonalSubstituteConfigUnlocked(config, true));
 }
 
 /** 写入 notifier 的完整已知配置，同时保留配置块内的未来字段。 */

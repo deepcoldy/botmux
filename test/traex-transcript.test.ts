@@ -675,6 +675,17 @@ describe('drainTraexRollout', () => {
     expect(drainTraexRollout(path, 0).events).toEqual([]);
   });
 
+  it('bounds public commentary and excludes undated replays, private blocks and final candidates', () => {
+    const display = (phase: string, text: string, time?: string) => canonicalCompletion({
+      type: 'AgentMessage', phase, id: text,
+      content: [{ type: 'Reasoning', text: 'hidden' }, { type: 'Text', text }],
+    }, time);
+    writeFileSync(path, line(user('work')) + line(display('commentary', 'replayed', ''))
+      + line(display('commentary', 'x'.repeat(1200))) + line(display('final_answer', 'answer')));
+    const notes = drainTraexRollout(path, 0).events.flatMap(e => e.publicCommentary ?? []);
+    expect(notes).toEqual(['x'.repeat(399) + '…']);
+  });
+
   it('recovers a canonical final without treating commentary as completion', () => {
     const display = (text: string, phase: string) => canonicalCompletion({
       type: 'AgentMessage', id: `agent-${phase}`, phase,
@@ -682,6 +693,9 @@ describe('drainTraexRollout', () => {
     }, '2000-01-01T00:00:02.000Z');
     writeFileSync(path, line(user('work')) + line(display('still working', 'commentary')));
     const first = drainTraexRollout(path, 0);
+    expect(first.events.filter(e => e.publicCommentary)).toMatchObject([{
+      kind: 'cot', sourceTurnId: '00000000-0000-7000-8000-000000000010', publicCommentary: 'still working',
+    }]);
     expect(first.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
     appendFileSync(path, line(display('finished result', 'final_answer')) + line(taskComplete()));
     expect(drainTraexRollout(path, first.newOffset).events).toEqual([
@@ -1064,6 +1078,37 @@ describe('drainTraexRollout', () => {
         ['cot', nextTurnId, ['thinking']],
         ['cot', nextTurnId, ['tool_call']],
       ]);
+  });
+
+  it('pairs TraeX statuses by turn and call across reads without adding diagnostic timeline entries', () => {
+    const turn = historyAppend([]).payload.turn_id;
+    const done = (id: string, code: number, turn_id = turn) => line({ type: 'event_msg', payload: {
+      type: 'item_completed', turn_id, item: { type: 'CommandExecution', id, exit_code: code },
+    } });
+    writeFileSync(path, done('test', 1) + done('ok', 0) + done('other', 1, 'foreign')
+      + done('code-mode-1:0:wrap:exec-1', 2) + done('code-mode-1:1:wrap:exec-2', 0));
+    const first = drainTraexRollout(path, 0);
+    expect(first.events).toEqual([]);
+    const results = ['ok', 'test', 'other', 'wrap'].map(call_id => ({ type: 'function_call_output', call_id,
+      output: [{ type: 'input_text', text: 'output' }] }));
+    appendFileSync(path, line(historyAppend(results)) + line(historyAppend(results)));
+    const second = drainTraexRollout(path, first.newOffset);
+    expect(second.events).toHaveLength(1);
+    expect(second.events[0].cotExitCode).toEqual({ ok: 0, test: 1, wrap: 2 });
+    expect(second.events[0].cotEntries).toEqual(results.map(r => ({ kind: 'tool_result', id: r.call_id, result: 'output' })));
+  });
+
+  it('keeps a failed edit attached to its response item even with empty output', () => {
+    const turn_id = historyAppend([]).payload.turn_id;
+    writeFileSync(path, line({ type: 'event_msg', payload: {
+      type: 'item_completed', turn_id, item: { type: 'FileChange', id: 'edit', status: 'failed' },
+    } }) + line({ type: 'response_item', payload: {
+      type: 'function_call_output', call_id: 'edit', output: [],
+      internal_chat_message_metadata_passthrough: { turn_id },
+    } }));
+    expect(drainTraexRollout(path, 0).events).toMatchObject([{
+      cotEntries: [{ kind: 'tool_result', id: 'edit', result: '' }], cotExitCode: { edit: 1 },
+    }]);
   });
 
   it('emits TraeX reasoning and tool calls/results as ordered CoT events', () => {

@@ -186,8 +186,16 @@ export class DeferredTopicClaimRegistry {
       || facts.createdAtMs < runStartedAt - DEFERRED_TOPIC_ROOT_CLOCK_SKEW_MS) {
       return { ok: false, status: 409, error: 'root_predates_run' };
     }
-    // The lookup awaited the provider: re-check nothing moved underneath us.
+    // The lookup awaited the provider: re-check the lease, the live capability
+    // and the current run owner. A recovery handoff may have replaced the run
+    // object while this request was waiting; the captured pre-await object is
+    // not proof that the old turn may still bind a root.
     if (this.leases.get(sessionId)?.leaseId !== req.leaseId) return { ok: false, status: 409, error: 'lease_lost' };
+    const currentRun = ds.session.deferredScheduleRun;
+    if (ds.managedTurnOrigin?.turnId !== held.turnId
+      || !currentRun || currentRun.turnId !== held.turnId) {
+      return { ok: false, status: 409, error: 'turn_mismatch' };
+    }
     const raced = this.deps.readBinding(sessionId);
     if (raced) {
       return raced.rootMessageId === req.rootMessageId
@@ -196,10 +204,10 @@ export class DeferredTopicClaimRegistry {
     }
     const binding: DeferredTopicBinding = {
       sessionId,
-      turnId: run.turnId,
+      turnId: currentRun.turnId,
       chatId: ds.chatId,
       larkAppId: ds.larkAppId,
-      routingAnchor: run.routingAnchor,
+      routingAnchor: currentRun.routingAnchor,
       rootMessageId: req.rootMessageId,
       createdAt: new Date(this.now()).toISOString(),
     };

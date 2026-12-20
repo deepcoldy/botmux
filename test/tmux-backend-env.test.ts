@@ -49,6 +49,15 @@ import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 type ShellKindUnderTest = 'bash' | 'zsh' | 'sh' | 'fish';
 
+describe('per-spawn capability hints reach tmux/zellij panes', () => {
+  it('forwards the Antigravity commentary hint through the injection whitelist', () => {
+    const assignments = buildBotmuxEnvAssignments({
+      BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED: '1',
+    });
+    expect(assignments).toContain('BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED=1');
+  });
+});
+
 describe('host session scope reaches the pane', () => {
   it.each(['thread', 'chat', undefined])('passes host scope %s and rejects inherited or configured replacements', (scope) => {
     const dir = mkdtempSync(join(tmpdir(), 'session-scope-pane-'));

@@ -232,8 +232,12 @@ export function createBotmuxExecutionCapacityPort(receiverBot: string, options: 
         snapshot: structuredClone(prepared.snapshot), state: 'prepared' as const, admittedAt: prepared.submittedAt,
         ...(birth.kind === 'connector/service' && birth.stableId === 'botmux:scheduler' && birth.provenance.source === 'service'
           && birth.provenance.evidenceId.startsWith('schedule:') ? { executionKind: 'scheduled' as const } : {}) };
+      const executionPolicy = policy(receiverBot);
       const admission = admitExecutionCapacity({ botId: receiverBot, sessionId: id, subject: prepared.subject, creatorBirth: birth,
-        request: input, policy: policy(receiverBot), bootId: `v3:${process.pid}` });
+        request: input, policy: executionPolicy, bootId: `v3:${process.pid}`,
+        // Every newly queued v3 attempt is a cold execution. Restored leases
+        // return above and never pay the cold-start pacing budget.
+        forceQueue: executionPolicy.enabled && Number.isFinite(executionPolicy.maxColdStartsPerDrain) });
       if (admission.kind === 'rejected') throw new Error(admission.reason);
       if (admission.kind === 'dispatch') return grantFor(receiverBot, recordFor(id)!);
       return await new Promise<ExecutionCapacityGrant>((resolve, reject) => {

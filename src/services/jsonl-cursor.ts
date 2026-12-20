@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import {
   closeSync,
   constants,
@@ -18,6 +19,8 @@ export interface JsonlScanOptions {
   endOffset?: number;
   chunkSize?: number;
   expectedStat?: Stats;
+  /** Reject malformed complete lines before decoding. A pending tail may end mid-codepoint. */
+  strictUtf8?: boolean;
   onLine?: (line: string, lineStart: number) => void;
   onError?: (error: unknown) => void;
 }
@@ -54,6 +57,7 @@ function scanJsonlFromOpenFd(fd: number, fromOffset: number, opts: JsonlScanOpti
         const line = lineBuffers.length === 1
           ? lineBuffers[0]
           : Buffer.concat(lineBuffers, lineBytes);
+        if (opts.strictUtf8 && !isUtf8(line)) throw new Error(`Invalid UTF-8 in JSONL line at byte ${lineStartOffset}`);
         opts.onLine?.(line.toString('utf8'), lineStartOffset);
         searchFrom = nl + 1;
         lineStartOffset += lineBytes + 1;

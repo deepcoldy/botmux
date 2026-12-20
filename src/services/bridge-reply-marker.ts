@@ -216,3 +216,31 @@ export function hasBridgeReplyMarker(input: {
   } catch { /* an unreadable journal cannot prove prior publication */ }
   return false;
 }
+
+/**
+ * Whether this exact turn already had a user-visible PROGRESS delivery. The
+ * send ledger itself only persists finals and uncertain multi-step publishes;
+ * the per-session bridge journal retains responseKind for ordinary progress
+ * sends. An unreadable/absent journal returns false (no positive evidence).
+ */
+export function hasProgressBridgeReplyMarker(input: {
+  dataDir: string;
+  sessionId: string;
+  turnId: string;
+  dispatchAttempt?: number;
+}): boolean {
+  const path = join(input.dataDir, 'turn-sends', `${input.sessionId}.jsonl`);
+  if (!input.turnId || !existsSync(path)) return false;
+  try {
+    for (const line of readFileSync(path, 'utf-8').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const marker = JSON.parse(line) as BridgeSendMarker;
+        if (marker.turnId !== input.turnId) continue;
+        if (marker.dispatchAttempt !== input.dispatchAttempt) continue;
+        if (marker.responseKind === 'progress' || marker.replyCardResponseKind === 'progress') return true;
+      } catch { /* skip malformed rows */ }
+    }
+  } catch { /* no positive evidence */ }
+  return false;
+}

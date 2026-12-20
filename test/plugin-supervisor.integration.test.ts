@@ -34,7 +34,7 @@ const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function until(
   check: () => boolean,
   label: string,
-  timeout = 12_000,
+  timeout = 30_000,
   diagnostics?: () => string,
 ): Promise<void> {
   const deadline = Date.now() + timeout;
@@ -186,10 +186,12 @@ describe('plugin services on the built-in supervisor', () => {
     try { return JSON.parse(readFileSync(marker, 'utf8')).pid as number; }
     catch { return undefined; }
   };
+  // ready() passes diagnostics as the 4th arg, so the 3rd-arg deadline is
+  // explicit: raising the until() default alone does not extend this wait (#5005).
   const ready = (id: string) => until(() => {
     const markerPid = readyPid(id);
     return markerPid !== undefined && markerPid === proc(id)?.pid;
-  }, `${id} ready`, 12_000, () => supervisorDiagnostics(id));
+  }, `${id} ready`, 30_000, () => supervisorDiagnostics(id));
   const startSuccessfully = async (ids: string[]) => {
     const reports = await startPluginServices(ids);
     expect(
@@ -485,7 +487,7 @@ describe('plugin services on the built-in supervisor', () => {
     }
   }, 30_000);
 
-  it.skipIf(process.platform !== 'linux')('does not treat a real zombie host result as alive', async () => {
+  async function withZombie(check: (pid: number, processStart: string) => Promise<void>) {
     // A direct Bun child can be reaped independently of this test's blocked JS
     // thread. Give the observed process a separate fixture parent instead: that
     // parent publishes the child PID, then blocks without waitpid, keeping a real
@@ -514,12 +516,42 @@ describe('plugin services on the built-in supervisor', () => {
       const processStart = readFleetDurableProcessIdentity(zombiePid);
       expect(processStart).toBeTruthy();
       await until(() => isLinuxZombie(zombiePid), 'real fixture zombie', 5_000);
-      expect(pluginSupervisorAlive({ revision: 'stopped', pid: zombiePid, processStart: processStart! })).toBe(false);
+      await check(zombiePid, processStart!);
     } finally {
       if (fixtureParent.exitCode === null && fixtureParent.signalCode === null) fixtureParent.kill('SIGKILL');
       await parentExited;
     }
+  }
+
+  it.skipIf(process.platform !== 'linux')('does not treat a real zombie host result as alive', async () => {
+    await withZombie(async (pid, processStart) => {
+      expect(pluginSupervisorAlive({ revision: 'stopped', pid, processStart })).toBe(false);
+    });
   });
+
+  it.skipIf(process.platform !== 'linux')('recovers stop --all while an orphan is still a zombie', async () => {
+    const id = 'zombie-orphan';
+    const { record } = fixture(id, { envInheritance: 'system' });
+    const spec = resolvePluginServiceSpec(record, (await loadPluginServiceDefinition(record))!);
+    await withZombie(async (pid, processStart) => {
+      mkdirSync(pluginSupervisorDir(), { recursive: true });
+      writeFileSync(pluginSupervisorDesiredPath(), JSON.stringify({
+        revision: 'before-crash', target: id, services: { [id]: { spec, running: true } },
+      }));
+      const startedAt = new Date().toISOString();
+      writeFileSync(pluginSupervisorStatePath(), JSON.stringify({
+        supervisorPid: 0, supervisorStartedAt: startedAt,
+        procs: [{ name: spec.name, appId: '', pid, processStart, generation: 1, status: 'online',
+          restarts: 0, lastExitCode: null, startedAt }],
+      }));
+
+      await stopPluginServices(undefined, { shutdownSupervisor: true });
+      expect(isLinuxZombie(pid)).toBe(true);
+      expect(readPluginSupervisorDesired().services[id].running).toBe(false);
+      expect(readFleetState(pluginSupervisorStatePath())!.procs.some(p => p.pid > 1)).toBe(false);
+      expect(readyPid(id)).toBeUndefined();
+    });
+  }, 30_000);
 
   it('recovers stop --all after a live supervisor loses its result', async () => {
     fixture('stop-missing-result', { envInheritance: 'system' });
@@ -567,7 +599,12 @@ describe('plugin services on the built-in supervisor', () => {
 
     await startPluginServices(['stale-empty-owner']);
     await ready('stale-empty-owner');
-  }, 45_000);
+    // The outer budget must cover the WHOLE body, not just the ready() wait.
+    // In the #5005 CI failure the pre-ready recovery had already used ~31.7s of
+    // the old 45s case budget before the 12s ready deadline fired at 43.66s; with
+    // ready() now allowed 30s, a 45s outer cap would still preempt it. 90s fits
+    // the observed ~32s pre-ready + 30s ready worst case with headroom.
+  }, 90_000);
 
   it('atomically stops every desired member during stale recovery without starting any entry', async () => {
     mkdirSync(pluginSupervisorDir(), { recursive: true });

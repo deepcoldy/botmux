@@ -71,12 +71,15 @@ const normalizeContribution = (raw: unknown): PluginCardActionsContribution | un
   const actions = normalizeSelectors(raw.actions, 'action');
   const actionPrefixes = normalizeSelectors(raw.actionPrefixes, 'prefix');
   const endpoint = normalizeEndpoint(raw.endpoint);
+  if (raw.microFeedback !== undefined && raw.microFeedback !== true) return undefined;
+  const microFeedback = raw.microFeedback === true ? true : undefined;
   if (actions === null || actionPrefixes === null || !endpoint) return undefined;
-  if (!actions && !actionPrefixes) return undefined;
+  if (!actions && !actionPrefixes && !microFeedback) return undefined;
   return {
     schemaVersion: 1,
     ...(actions ? { actions } : {}),
     ...(actionPrefixes ? { actionPrefixes } : {}),
+    ...(microFeedback ? { microFeedback: true } : {}),
     endpoint,
   };
 };

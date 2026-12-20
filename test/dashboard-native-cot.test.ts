@@ -34,3 +34,23 @@ it('saves native CoT independently, rolls back a failed save, and keeps the choi
     expect(patchCardPrefsFromBody({ ...bot, replyCardNativeCot: true }, { replyCardNativeCot: false }).replyCardNativeCot).toBe(false);
   } finally { await act(async () => renderer.unmount()); }
 });
+
+it('toggles cotShowThinking with rollback on failure and patches from response body', async () => {
+  let fail = false;
+  const putCardPref = vi.fn(async () => ({ ok: !fail, status: fail ? 503 : 200, body: {} }));
+  const bot: BotDefaultsRow = { larkAppId: 'cli_think_ui', replyCardMode: 'legacy', cotEnabled: true };
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => { renderer = TestRenderer.create(React.createElement(CardBehaviorSection, { bot, putCardPref })); });
+  const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-cot-show-thinking' });
+  try {
+    expect(toggle().props.checked).toBe(true);
+    await act(async () => toggle().props.onChange({ currentTarget: { checked: false } }));
+    expect(putCardPref).toHaveBeenLastCalledWith({ cotShowThinking: false });
+    expect(toggle().props.checked).toBe(false);
+
+    fail = true;
+    await act(async () => toggle().props.onChange({ currentTarget: { checked: true } }));
+    expect(toggle().props.checked).toBe(false);
+    expect(patchCardPrefsFromBody({ ...bot, cotShowThinking: true }, { cotShowThinking: false }).cotShowThinking).toBe(false);
+  } finally { await act(async () => renderer.unmount()); }
+});

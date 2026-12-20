@@ -31,9 +31,9 @@ export interface OverloadThresholds {
   enterLoadRatio: number;
   /** Leave overload only when load15 <= cpuCount * this. Default 1.0. Must be <= enterLoadRatio. */
   exitLoadRatio: number;
-  /** Enter overload when used memory fraction (0..1) >= this. Default 0.92. */
+  /** Enter memory overload at this used fraction (0..1), with PSI confirmation when sampled. Default 0.92. */
   enterMemUsedFrac: number;
-  /** Leave overload only when used memory fraction <= this. Default 0.85. */
+  /** Clear memory overload at this used fraction (0..1) or when PSI has subsided. Default 0.85. */
   exitMemUsedFrac: number;
   /** Enter overload when swap-used fraction (0..1) >= this. Default 0.5. 0 disables. */
   enterSwapUsedFrac: number;
@@ -201,6 +201,16 @@ export function computeOverloadThresholds(inputs: OverloadThresholdInputs): Over
   };
 }
 
+/** Linux host memory PSI, in percent of time stalled over the avg60 window. */
+export interface MemoryPsi {
+  someAvg60: number;
+  fullAvg60: number;
+}
+
+// Full stalls all non-idle tasks, so its thresholds are lower than some.
+const MEMORY_PSI_ENTER = { someAvg60: 5, fullAvg60: 1 };
+const MEMORY_PSI_EXIT = { someAvg60: 2.5, fullAvg60: 0.5 };
+
 /** A single sampled reading of host pressure. */
 export interface HostReading {
   /** 15-minute load average (os.loadavg()[2]). */
@@ -212,6 +222,8 @@ export interface HostReading {
   /** Free + reclaimable memory, using the resource monitor's platform metric.
    * When supplied, both alert decisions and displayed usage use this value. */
   memAvailableBytes?: number;
+  /** Supplied by the alert watcher on Linux when both PSI counters are readable. */
+  memoryPsi?: MemoryPsi;
   /**
    * Swap total/used in bytes, if known. macOS/Node has no built-in swap read;
    * pass undefined to skip the swap dimension entirely.
@@ -230,6 +242,36 @@ export interface OverloadState {
   overloaded: boolean;
   /** ms timestamp of the last "entered" alert we emitted (0 = never). */
   lastEnteredAlertAt: number;
+  /** The preceding healthy sample satisfied both memory entry conditions. */
+  memoryPressurePending?: boolean;
+  /**
+   * The `enterMemUsedFrac` under which {@link memoryPressurePending} was armed.
+   * Thresholds are re-read every tick and can change live (Dashboard/env), so a
+   * pending confirmation must not be stitched across two different thresholds:
+   * a raised enter line would otherwise let one sample under the old line count
+   * as the first of two samples under the new line.
+   */
+  pendingEnterMemFrac?: number;
+  /** A single missed read after valid PSI should not flip to usage-only alerting. */
+  hadMemoryPsi?: boolean;
+  /**
+   * Whether the current overloaded episode's entered edge actually produced an
+   * alert action. A rate-suppressed re-entry starts silent; while it persists
+   * past the re-alert window the machine re-emits an entered alert (cross-window
+   * renotify) and flips this to true. Its recovery is announced only when the
+   * episode was announced, so a burst of short suppressed cycles cannot emit one
+   * "recovered" DM per burst. Absent on states built before this field existed ⇒
+   * treat as announced to preserve the always-announce-recovery contract.
+   */
+  enterAnnounced?: boolean;
+  /**
+   * The dimensions confirmed at this episode's enter edge. The cross-window
+   * renotify re-alerts the same episode, so it must label the dimensions that
+   * were actually confirmed at entry — not a fresh recomputation from the
+   * current reading, which can be empty in the enter/exit hysteresis band or
+   * admit a not-yet-confirmed transient dimension (e.g. one high-PSI tick).
+   */
+  episodeReasons?: OverloadReason[];
 }
 
 export const INITIAL_OVERLOAD_STATE: OverloadState = { overloaded: false, lastEnteredAlertAt: 0 };
@@ -245,6 +287,7 @@ export interface OverloadAlertAction {
     cpuCount: number;
     memUsedFrac: number;
     swapUsedFrac: number | undefined;
+    memoryPsi?: MemoryPsi;
     cpuPct?: number;
   };
 }
@@ -261,6 +304,13 @@ function memUsedFrac(reading: HostReading): number {
   return Math.max(0, Math.min(1, used / reading.memTotalBytes));
 }
 
+/** Current PSI pressure whether either stall metric clears the enter bar. */
+function psiPressureHigh(reading: HostReading): boolean {
+  const psi = reading.memoryPsi;
+  return psi !== undefined
+    && (psi.someAvg60 >= MEMORY_PSI_ENTER.someAvg60 || psi.fullAvg60 >= MEMORY_PSI_ENTER.fullAvg60);
+}
+
 function swapUsedFrac(reading: HostReading): number | undefined {
   if (reading.swapTotalBytes === undefined || reading.swapUsedBytes === undefined) return undefined;
   if (reading.swapTotalBytes <= 0) return 0;
@@ -271,10 +321,10 @@ function swapUsedFrac(reading: HostReading): number | undefined {
  * Which dimensions are over their ENTER thresholds right now. Non-empty ⇒ the
  * reading looks overloaded (used to trip a healthy→overloaded transition).
  */
-function enterReasons(reading: HostReading, t: OverloadThresholds): OverloadReason[] {
+function enterReasons(reading: HostReading, t: OverloadThresholds, memoryOverloaded: boolean): OverloadReason[] {
   const reasons: OverloadReason[] = [];
   if (t.cpuCount > 0 && reading.load15 > t.cpuCount * t.enterLoadRatio) reasons.push('load');
-  if (memUsedFrac(reading) >= t.enterMemUsedFrac) reasons.push('memory');
+  if (memoryOverloaded) reasons.push('memory');
   const swap = swapUsedFrac(reading);
   if (t.enterSwapUsedFrac > 0 && swap !== undefined && swap >= t.enterSwapUsedFrac) reasons.push('swap');
   if (t.enterCpuPct !== undefined && reading.cpuPct !== undefined && reading.cpuPct >= t.enterCpuPct) {
@@ -283,21 +333,34 @@ function enterReasons(reading: HostReading, t: OverloadThresholds): OverloadReas
   return reasons;
 }
 
+/** Per-dimension EXIT status; `allOk` is the hysteresis recovery conjunction. */
+interface RecoveryFlags {
+  loadOk: boolean;
+  memOk: boolean;
+  swapOk: boolean;
+  cpuOk: boolean;
+  allOk: boolean;
+}
+
 /**
- * True when EVERY dimension has fallen back under its EXIT threshold — i.e. the
- * host is comfortably healthy again. Requiring all dimensions to clear (with a
- * lower exit bar than the enter bar) is the hysteresis that prevents flapping.
+ * Which dimensions have fallen back under their EXIT threshold. Requiring all
+ * dimensions to clear (with a lower exit bar than the enter bar) is the
+ * hysteresis that prevents flapping.
  */
-function fullyRecovered(reading: HostReading, t: OverloadThresholds): boolean {
+function recoveryFlags(reading: HostReading, t: OverloadThresholds): RecoveryFlags {
   const loadOk = t.cpuCount <= 0 || reading.load15 <= t.cpuCount * t.exitLoadRatio;
-  const memOk = memUsedFrac(reading) <= t.exitMemUsedFrac;
+  const psi = reading.memoryPsi;
+  const stallsCleared = psi !== undefined
+    && psi.someAvg60 <= MEMORY_PSI_EXIT.someAvg60
+    && psi.fullAvg60 <= MEMORY_PSI_EXIT.fullAvg60;
+  const memOk = memUsedFrac(reading) <= t.exitMemUsedFrac || stallsCleared;
   const swap = swapUsedFrac(reading);
   const swapOk = t.enterSwapUsedFrac <= 0 || swap === undefined || swap <= t.exitSwapUsedFrac;
   const cpuOk = t.enterCpuPct === undefined
     || reading.cpuPct === undefined
     || t.exitCpuPct === undefined
     || reading.cpuPct <= t.exitCpuPct;
-  return loadOk && memOk && swapOk && cpuOk;
+  return { loadOk, memOk, swapOk, cpuOk, allOk: loadOk && memOk && swapOk && cpuOk };
 }
 
 function metricsFor(reading: HostReading, t: OverloadThresholds): OverloadAlertAction['metrics'] {
@@ -307,6 +370,7 @@ function metricsFor(reading: HostReading, t: OverloadThresholds): OverloadAlertA
     cpuCount: t.cpuCount,
     memUsedFrac: memUsedFrac(reading),
     swapUsedFrac: swapUsedFrac(reading),
+    ...(reading.memoryPsi !== undefined ? { memoryPsi: reading.memoryPsi } : {}),
     ...(reading.cpuPct !== undefined ? { cpuPct: reading.cpuPct } : {}),
   };
 }
@@ -318,9 +382,13 @@ function metricsFor(reading: HostReading, t: OverloadThresholds): OverloadAlertA
  *
  * Transitions:
  *  - healthy → overloaded: any enter reason trips. Emit `entered` UNLESS a prior
- *    entered-alert fired within `minReAlertMs` (then flip state silently).
- *  - overloaded → healthy: only once `fullyRecovered` (all dims under exit bar).
- *    Always emit `recovered`.
+ *    entered-alert fired within `minReAlertMs` (then flip state silently and
+ *    mark the episode unannounced). A silent episode that stays overloaded past
+ *    the window gets one cross-window `entered` renotify.
+ *  - overloaded → healthy: only once every dimension clears its exit bar
+ *    (`recoveryFlags().allOk`).
+ *    Emit `recovered` only when the episode was announced; a short suppressed
+ *    cycle that never crossed the window clears silently (paired edges).
  *  - no change: no action.
  */
 export function evaluateOverload(
@@ -329,15 +397,51 @@ export function evaluateOverload(
   thresholds: OverloadThresholds,
   now: number,
 ): OverloadEvaluation {
-  const reasons = enterReasons(reading, thresholds);
-
   if (!prev.overloaded) {
-    if (reasons.length === 0) return { nextState: prev };
+    const psi = reading.memoryPsi;
+    const memoryHigh = memUsedFrac(reading) >= thresholds.enterMemUsedFrac;
+    const pressureHigh = memoryHigh && psi !== undefined && psiPressureHigh(reading);
+    // Confirm sustained stalls across two watcher ticks. Without PSI, keep the
+    // usage-only behavior used on other platforms and older kernels. A pending
+    // armed under a different live enter threshold is invalidated so the two
+    // samples can't be stitched across a threshold change.
+    const pendingMatchesThreshold = prev.memoryPressurePending === true
+      && prev.pendingEnterMemFrac === thresholds.enterMemUsedFrac;
+    const memoryOverloaded = psi === undefined
+      ? memoryHigh && !prev.hadMemoryPsi
+      : pressureHigh && pendingMatchesThreshold;
+    const reasons = enterReasons(reading, thresholds, memoryOverloaded);
+    if (reasons.length === 0) {
+      const hadMemoryPsi = psi !== undefined;
+      const pending = pressureHigh;
+      const pendingFrac = pressureHigh ? thresholds.enterMemUsedFrac : undefined;
+      if (pending === !!prev.memoryPressurePending
+        && pendingFrac === prev.pendingEnterMemFrac
+        && hadMemoryPsi === !!prev.hadMemoryPsi) {
+        return { nextState: prev };
+      }
+      return {
+        nextState: {
+          ...prev,
+          memoryPressurePending: pending,
+          pendingEnterMemFrac: pendingFrac,
+          hadMemoryPsi,
+        },
+      };
+    }
     // healthy → overloaded edge.
     const suppressed = now - prev.lastEnteredAlertAt < thresholds.minReAlertMs && prev.lastEnteredAlertAt > 0;
     const nextState: OverloadState = {
       overloaded: true,
       lastEnteredAlertAt: suppressed ? prev.lastEnteredAlertAt : now,
+      // A suppressed enter sends no DM; its recovery must not announce one.
+      enterAnnounced: !suppressed,
+      // Keep the confirmed dimensions for a possible cross-window renotify.
+      episodeReasons: reasons,
+      // Carry the PSI latch from this sample: a silent enter on a valid-PSI
+      // reading must not reset it, otherwise the very next gap is wrongly
+      // treated as "never had PSI" and falls back to usage-only alerting.
+      hadMemoryPsi: reading.memoryPsi !== undefined,
     };
     if (suppressed) return { nextState };
     return {
@@ -346,11 +450,98 @@ export function evaluateOverload(
     };
   }
 
-  // Currently overloaded: stay until fully recovered.
-  if (!fullyRecovered(reading, thresholds)) return { nextState: prev };
-  // overloaded → healthy edge; always announce recovery.
+  // Currently overloaded: stay until every dimension clears its exit bar.
+  const flags = recoveryFlags(reading, thresholds);
+  if (!flags.allOk) {
+    const windowDue = prev.enterAnnounced === false && prev.lastEnteredAlertAt > 0
+      && now - prev.lastEnteredAlertAt >= thresholds.minReAlertMs;
+    const savedReasons = prev.episodeReasons ?? [];
+    const psi = reading.memoryPsi;
+    const memBlocking = !flags.memOk;
+
+    // The single set that decides BOTH renotify eligibility and the card label:
+    // dimensions still blocking their exit bar AND confirmation-eligible.
+    // load/swap/cpu are immediate (no two-sample gate). PSI memory is gated:
+    //  - valid PSI sample counts only once confirmed at entry (in episodeReasons);
+    //  - a missing sample defers on the first gap after a valid one (the
+    //    hadMemoryPsi latch) and falls back to usage-only after a sustained gap.
+    const activeReasons: OverloadReason[] = [];
+    if (!flags.loadOk) activeReasons.push('load');
+    let memoryEligible = false;
+    if (memBlocking) {
+      if (psi !== undefined) {
+        memoryEligible = savedReasons.includes('memory');
+      } else {
+        memoryEligible = !prev.hadMemoryPsi;
+      }
+    }
+    if (memoryEligible) activeReasons.push('memory');
+    if (!flags.swapOk) activeReasons.push('swap');
+    if (!flags.cpuOk) activeReasons.push('cpu');
+    const hadPsi = psi !== undefined;
+
+    // A suppressed (silent) re-entry whose confirmed episode persists past the
+    // re-alert window gets exactly one fresh "entered" alert, labeled with the
+    // same currently-active confirmed set that made it eligible. The anchor is
+    // the last ANNOUNCED enter (preserved across suppression); after renotify
+    // enterAnnounced flips true, so this fires at most once per episode.
+    if (windowDue && activeReasons.length > 0) {
+      const nextState: OverloadState = {
+        ...prev,
+        enterAnnounced: true,
+        lastEnteredAlertAt: now,
+        hadMemoryPsi: hadPsi,
+      };
+      return {
+        nextState,
+        action: { kind: 'entered', reasons: activeReasons, reading, metrics: metricsFor(reading, thresholds) },
+      };
+    }
+
+    // The silent episode's immediate dimensions have all cleared, while a NEW
+    // PSI-gated memory dimension blocks on its first high-pressure sample. Close
+    // the old episode WITHOUT an action (so this tick matches the low-PSI and
+    // single-gap controls) and arm memory confirmation: the next consecutive
+    // high sample enters through the normal two-sample path. The first tick must
+    // not set enterAnnounced, otherwise it would invalidate that confirmation.
+    const memoryHigh = memUsedFrac(reading) >= thresholds.enterMemUsedFrac;
+    if (prev.enterAnnounced === false
+      && psi !== undefined
+      && memBlocking
+      && !savedReasons.includes('memory')
+      && flags.loadOk && flags.swapOk && flags.cpuOk
+      && memoryHigh && psiPressureHigh(reading)) {
+      return {
+        nextState: {
+          overloaded: false,
+          lastEnteredAlertAt: prev.lastEnteredAlertAt,
+          memoryPressurePending: true,
+          pendingEnterMemFrac: thresholds.enterMemUsedFrac,
+          hadMemoryPsi: true,
+        },
+      };
+    }
+
+    // Advance the PSI-gap latch so a sustained missing sample falls back on the
+    // next tick while a single gap stays deferred.
+    if (hadPsi === !!prev.hadMemoryPsi) return { nextState: prev };
+    return { nextState: { ...prev, hadMemoryPsi: hadPsi } };
+  }
+  // An enter that was rate-suppressed never notified the owner; pairing the
+  // recovery edge with the enter edge keeps a bursty host from sending a
+  // "recovered" DM for every suppressed re-entry within the re-alert window.
+  if (prev.enterAnnounced === false) {
+    return {
+      nextState: {
+        overloaded: false,
+        lastEnteredAlertAt: prev.lastEnteredAlertAt,
+        ...(reading.memoryPsi ? { hadMemoryPsi: true } : {}),
+      },
+    };
+  }
+  // overloaded → healthy edge; always announce recovery for an announced enter.
   return {
-    nextState: { overloaded: false, lastEnteredAlertAt: prev.lastEnteredAlertAt },
+    nextState: { overloaded: false, lastEnteredAlertAt: prev.lastEnteredAlertAt, ...(reading.memoryPsi ? { hadMemoryPsi: true } : {}) },
     action: {
       kind: 'recovered',
       // On recovery the reasons list is whatever was still elevated at the last
@@ -371,19 +562,16 @@ const REASON_LABEL: Record<OverloadReason, string> = {
 
 /** Build the Feishu text body for an alert action. Kept here so it's testable. */
 export function formatOverloadAlert(action: OverloadAlertAction, hostLabel?: string): string {
-  const m = action.metrics;
   const host = hostLabel ? `（${hostLabel}）` : '';
-  const load = `load15 ${m.load15.toFixed(1)} / ${m.cpuCount} 核 = 每核 ${m.loadPerCpu.toFixed(2)}`;
-  const mem = `内存已用 ${(m.memUsedFrac * 100).toFixed(0)}%`;
-  const swap = m.swapUsedFrac === undefined ? '' : ` · Swap ${(m.swapUsedFrac * 100).toFixed(0)}%`;
+  const metrics = metricsLine(action.metrics);
   if (action.kind === 'recovered') {
-    return `✅ 机器负载已恢复${host}\n${load} · ${mem}${swap}\n（botmux 会话可以正常冷启动了）`;
+    return `✅ 机器负载已恢复${host}\n${metrics}\n（botmux 会话可以正常冷启动了）`;
   }
   const why = action.reasons.map(r => REASON_LABEL[r]).join(' + ') || '资源';
   return (
     `⚠️ 机器过载告警${host}\n` +
     `触发维度：${why}\n` +
-    `${load} · ${mem}${swap}\n` +
+    `${metrics}\n` +
     `此时 botmux 会话冷启动可能超时假死。建议：\`botmux delete stopped\` 清僵尸、挂起闲置会话、或调低各 bot 的 maxLiveWorkers。`
   );
 }
@@ -400,12 +588,17 @@ export const OVERLOAD_ACTION_RESTART_BROWSER = 'overload_restart_browser';
  *  suppress disabled callbacks just get a harmless toast, no side effect. */
 export const OVERLOAD_ACTION_NOOP = 'overload_noop';
 
+function formatMemoryPsi(psi?: MemoryPsi): string {
+  if (!psi || !Number.isFinite(psi.someAvg60) || !Number.isFinite(psi.fullAvg60)) return '';
+  return ` · 内存 PSI avg60 some ${psi.someAvg60.toFixed(2)}% / full ${psi.fullAvg60.toFixed(2)}%`;
+}
+
 /** One-line metrics summary reused by both the text and card renderers. */
 function metricsLine(m: OverloadAlertAction['metrics']): string {
   const load = `load15 ${m.load15.toFixed(1)} / ${m.cpuCount} 核 = 每核 ${m.loadPerCpu.toFixed(2)}`;
   const mem = `内存已用 ${(m.memUsedFrac * 100).toFixed(0)}%`;
   const swap = m.swapUsedFrac === undefined ? '' : ` · Swap ${(m.swapUsedFrac * 100).toFixed(0)}%`;
-  return `${load} · ${mem}${swap}`;
+  return `${load} · ${mem}${swap}${formatMemoryPsi(m.memoryPsi)}`;
 }
 
 /**
@@ -420,6 +613,7 @@ export interface OverloadCardState {
   load15: number;
   cpu: number;
   mem: number; // used fraction 0..1
+  memoryPsi?: MemoryPsi;
   swap?: number; // used fraction 0..1, optional
   reasons: OverloadReason[];
   /** machine-wide candidate counts (refreshed on every rebuild). */
@@ -450,7 +644,7 @@ function stateMetricsLine(st: OverloadCardState): string {
   const load = `load15 ${st.load15.toFixed(1)} / ${st.cpu} 核 = 每核 ${(st.cpu > 0 ? st.load15 / st.cpu : 0).toFixed(2)}`;
   const mem = `内存已用 ${(st.mem * 100).toFixed(0)}%`;
   const swap = st.swap === undefined ? '' : ` · Swap ${(st.swap * 100).toFixed(0)}%`;
-  return `${load} · ${mem}${swap}`;
+  return `${load} · ${mem}${swap}${formatMemoryPsi(st.memoryPsi)}`;
 }
 
 /** Seed initial card state from an `entered` action + counts + nonce. */
@@ -465,6 +659,7 @@ export function initialOverloadCardState(
     load15: action.metrics.load15,
     cpu: action.metrics.cpuCount,
     mem: action.metrics.memUsedFrac,
+    ...(action.metrics.memoryPsi === undefined ? {} : { memoryPsi: action.metrics.memoryPsi }),
     ...(action.metrics.swapUsedFrac === undefined ? {} : { swap: action.metrics.swapUsedFrac }),
     reasons: action.reasons,
     stopped: counts.stopped,

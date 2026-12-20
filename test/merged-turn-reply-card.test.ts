@@ -71,7 +71,7 @@ vi.mock('../src/config.js', () => ({
     dashboard: { externalHost: 'localhost', port: 7891 },
   },
 }));
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(),
   registerBot: vi.fn(),
   normalizeUsageDisplay: () => 'off',

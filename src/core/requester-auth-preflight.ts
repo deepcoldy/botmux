@@ -8,6 +8,7 @@ import { modelCredentialHealthStore } from './credential-recovery.js';
 import { sendUserMessage } from '../im/lark/client.js';
 import { t, localeForBot } from '../i18n/index.js';
 import { BoundedMap } from '../utils/bounded-map.js';
+import { executionDisplayTurnId } from './session-execution-activity.js';
 
 const checked = new BoundedMap<string, number>(256);
 /** An advisory read for the exact admitted requester, never a login/refresh or an admission gate. */
@@ -43,7 +44,7 @@ export async function preflightRequesterAuth(ds: DaemonSession, seams: {
     const live = ds.activeInteractiveTurn;
     return ds.larkAppId === appId && ds.chatId === chatId && ds.session.status === 'active'
       && ds.initConfig === init && ds.workerGeneration === generation
-      && (ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId) === turnId
+      && executionDisplayTurnId(ds) === turnId
       && (live ? live.turnId === turnId && sameCaller(live.caller) : sameCaller(init?.trustedCaller));
   };
   if (!current()) return;

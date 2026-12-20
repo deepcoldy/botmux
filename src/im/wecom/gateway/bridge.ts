@@ -6,13 +6,15 @@
  * methods forward to the modules under ./bridge/, which run with `this` bound to the
  * bridge. ./bridge/types.ts holds the transport / core ports and the state shape.
  */
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { AsyncSerialQueue } from '../../../utils/async-serial-queue.js';
 import type { TerminalMintClient } from './bridge/terminal-mint.js';
 import type { requestNativePeer, NativePeerRequest } from './native-peers.js';
 import type { WecomPeerOperation } from '../config/peer-trust.js';
 import type { WecomRepository } from './native-repos.js';
-import { emptyNativeCoreState } from './native-core.js';
+import { emptyNativeCoreState, nativeCanApprove } from './native-core.js';
+import { WECOM_ONBOARDING_TIPS } from './presentation.js';
 import { wecomRouteForMessage } from '../config/session-mode.js';
 import type { TriggerResponse } from '../../../services/trigger-types.js';
 import { WecomReminderController } from './reminders.js';
@@ -41,6 +43,7 @@ import * as sessionControl from './bridge/session-control.js';
 import * as inbound from './bridge/inbound.js';
 import * as results from './bridge/results.js';
 import * as tickLoop from './bridge/tick.js';
+import * as schedules from './bridge/schedules.js';
 import { recoverTopicWorkerIntents } from './bridge/topic-agent.js';
 
 export type {
@@ -119,6 +122,7 @@ export class WecomBridge {
   readonly stopCancelledMentions = new Set<string>();
   poisoned = false;
   halted = false;
+  private onboardingTipsAttempted = false;
   /** The lane network-bound work runs on, one task at a time (bridge/state-store.ts enqueue). */
   readonly serial = new AsyncSerialQueue();
   /** A failed CLI-ask dispatch was logged and no tick has dispatched asks cleanly since (set in bridge/running-turn.ts, reset in bridge/tick.ts). Memory only. */
@@ -141,6 +145,11 @@ export class WecomBridge {
   readonly pendingStopMarks = new Map<string, WecomPendingStopMarks>();
   /** Tasks (`streamId`) currently marked `stopRequested` only by pending off-lane `/stop` fast paths. Memory only. */
   readonly pendingTaskStops = new Map<string, WecomPendingTaskStop>();
+  /** Last queued whole-group /revoke per chat. The serial lane decides every
+   * earlier one first. Schedules run off the lane and must not overtake it. */
+  readonly pendingGroupRevocations = new Map<string, AbortSignal>();
+  /** Only outstanding schedule POSTs, by run id. Recovery requests stay independent. */
+  readonly pendingScheduleAdmissions = new Map<string, { chatId: string; controller: AbortController }>();
   /** Deterministic synthetic Worker message ids whose `receive` admission is
    *  still queued/running. The tick retry sweep must not enqueue a second
    *  admission for the same durable `pendingWorker` intent. Memory only. */
@@ -160,6 +169,7 @@ export class WecomBridge {
     allowedUsers: string[];
     policy?: () => WecomBridgePolicy;
     onAdmission?: (event: WecomAdmissionEvent) => void | Promise<void>;
+    onGroupInput?: () => void;
     coreIdentity?: string;
     stateFile: string;
     transport: BridgeTransport;
@@ -226,7 +236,7 @@ export class WecomBridge {
           return {};
         }
       },
-      allowed: user => this.allowed(user),
+      allowed: (user, task) => access.allowed.call(this, user, task.message),
       current: task => {
         try {
           return !!task.sessionId
@@ -288,6 +298,14 @@ export class WecomBridge {
     return tickLoop.tick.call(this);
   }
 
+  scheduleGroups(): schedules.ScheduleGroup[] {
+    return schedules.scheduleGroups(this);
+  }
+
+  executeSchedule(input: schedules.ScheduleExecution): Promise<void> {
+    return schedules.executeSchedule(this, input);
+  }
+
   receiveCardEvent(event: WecomCardEvent): Promise<void> {
     return cardEvents.receiveCardEvent.call(this, event);
   }
@@ -322,6 +340,20 @@ export class WecomBridge {
 
   halt(): void {
     this.halted = true;
+    for (const pending of this.pendingScheduleAdmissions.values()) pending.controller.abort();
+  }
+
+  /** The signed request can confirm the paired owner, never pick a chat or supply content. */
+  async sendOnboardingTips(ownerHash: string): Promise<boolean> {
+    if (this.onboardingTipsAttempted || this.halted || this.poisoned) return false;
+    const policy = this.policy();
+    const [owner] = policy.allowedUsers;
+    if (policy.allowedUsers.length !== 1 || !owner || owner === '*' || !nativeCanApprove(policy, owner)
+      || createHash('sha256').update(owner).digest('hex') !== ownerHash) return false;
+    // An ACK can be lost after delivery. Claim the one attempt before sending.
+    this.onboardingTipsAttempted = true;
+    await this.options.transport.send(owner, WECOM_ONBOARDING_TIPS);
+    return true;
   }
 
   // Shared by the ./bridge/ modules through `this`; not used outside the gateway bridge.
@@ -418,8 +450,8 @@ export class WecomBridge {
     return peer.peerAccepted.call(this, peerId, operation);
   }
 
-  peerOnline(peerId: string): boolean {
-    return peer.peerOnline.call(this, peerId);
+  peerOnline(peerId: string, groupId?: string): boolean {
+    return peer.peerOnline.call(this, peerId, groupId);
   }
 
   localPeerIds(): string[] {
@@ -430,8 +462,8 @@ export class WecomBridge {
     return peer.selfDisplayName.call(this);
   }
 
-  mentionablePeers(): Array<{ id: string; name: string }> {
-    return peer.mentionablePeers.call(this);
+  mentionablePeers(groupId: string): Array<{ id: string; name: string }> {
+    return peer.mentionablePeers.call(this, groupId);
   }
 
   mentionTargets(): Array<{ id: string; name: string }> {

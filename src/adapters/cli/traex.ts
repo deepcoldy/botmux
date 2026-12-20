@@ -12,7 +12,7 @@ import {
   traexTerminalIdentityGeneration,
   traexTerminalInputBlocked,
 } from '../../services/traex-terminal-session.js';
-import { traeCliStatePath, traeConfigPath, traeHome, traeHomeFor, traeInstallationIdPath, traeSessionsRoot, traeHistoryPath } from '../../services/traex-paths.js';
+import { traeCliStatePath, traeConfigPath, traeHome, traeHomeFor, traeInstallationIdPath, traeSandboxPluginsPath, traeSessionsRoot, traeHistoryPath } from '../../services/traex-paths.js';
 import { watchNativeSessionIndex } from '../../services/native-session-index.js';
 import {
   resolveTraexResumeSessionId,
@@ -42,9 +42,12 @@ import {
   traexCapacityQueueVisible,
   TRAEX_SPINNER_FRAMES,
   TRAEX_SPINNER_LABELS,
+  TRAEX_CONTEXT_PERCENT_SOURCE,
+  TRAEX_CONTEXT_READY_METER_SOURCE,
 } from './traex-footer.js';
 export { TRAEX_SPINNER_LABELS, traexCapacityQueueVisible } from './traex-footer.js';
 import { probeTraexHookTrustSupport, TRAEX_HOOK_TRUST_FLAG, TRAEX_HOOK_TRUST_MIN_VERSION, TRAEX_PROGRAM_STATUS_MIN_VERSION } from './traex-version.js';
+import { codexCwdTrustOverrideArgs } from './codex-family-trust.js';
 
 /**
  * TRAE CLI (a.k.a. traex / traecli) adapter.
@@ -207,6 +210,14 @@ export function traexModelProgressVisible(screen: string): boolean {
   return traexCurrentFooterState(screen) === 'progress';
 }
 
+/** The context row of the legacy next-turn parking surface. Deliberately
+ *  numeric-only and end-anchored with NO trailing ` · <cwd>` cell: the
+ *  parking geometry recorded for this predicate carries just the meter, and
+ *  accepting a trailing cell or the dash marker would loosen the boundary. */
+const TRAEX_QUEUED_CONTEXT_ROW = new RegExp(
+  `^[ \\t]*(?:[^\\r\\n]* · )?Context ${TRAEX_CONTEXT_PERCENT_SOURCE}[ \\t]*$`,
+);
+
 /** Legacy TraeX can show current work immediately above next-turn parking.
  * Parking alone is not capacity pressure or work evidence. Preserve that
  * input surface only with its adjacent live spinner and native context footer;
@@ -218,8 +229,7 @@ export function traexQueuedTypeAheadVisible(screen: string): boolean {
     if (!/^[ \t]*Queued for next turn[ \t]*$/.test(rows[index]!)) continue;
     if (index === 0 || !traexModelProgressVisible(rows[index - 1]!)) return false;
     const footer = rows.slice(index + 1).filter(row => row.trim());
-    return footer.length <= 1 && footer.every(row =>
-      /^[ \t]*(?:[^\r\n]* · )?Context \d+% (?:left|used)[ \t]*$/.test(row));
+    return footer.length <= 1 && footer.every(row => TRAEX_QUEUED_CONTEXT_ROW.test(row));
   }
   return false;
 }
@@ -358,9 +368,12 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     // Resolved at read time: TRAE_HOME may move it off ~/.trae (the worker pins
     // a sandboxed session's per-bot TRAE_HOME before building the policy).
     get authPaths(): string[] { return [traeCliStatePath()]; },
-    // The CLI must read the Gateway entry even when ~/.trae is not exposed.
-    // Keep the shared config read-only; hooks/plugins must not become writable.
+    // The CLI must read the Gateway entry, its 0.210+ plugin cache, and the
+    // migration markers even when ~/.trae is not exposed. Keep all three
+    // read-only; the cache uses the identity-pinned channel below, while
+    // plugins/hooks/skills must never enter authPaths or writable files.
     sandboxReadonlyPaths: env => [traeConfigPath(env), ...traeMigrationDoneMarkers(env)],
+    sandboxPinnedReadonlyPath: env => traeSandboxPluginsPath(env),
     // The embedded app server opens <TRAE_HOME>/installation_id read-write on every
     // start and aborts on EROFS (e.g. when the TRAE root sits under a read-only
     // bind such as a relocated /opt -> /data00 baseline). Only that one file.
@@ -444,16 +457,22 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       if (nativeSubagentRuntimeHookCommand) {
         baseArgs.push('-c', traexNativeSubagentHookConfig(nativeSubagentRuntimeHookCommand));
       }
-      if (workingDir) baseArgs.push('-C', workingDir);
-      if (!resume) return baseArgs;
+      // Match Codex's launch boundary: fresh starts (including a missing-resume
+      // fallback) pre-trust the pinned cwd; native resume/fork reuses the trust
+      // already chosen for that thread. Keep -C itself unchanged for TraeX.
+      const freshArgs = workingDir
+        ? [...baseArgs, ...codexCwdTrustOverrideArgs(workingDir, { configPath: traeConfigPath() }), '-C', workingDir]
+        : baseArgs;
+      if (!resume) return freshArgs;
 
       const traeSessionId = resolveTraexResumeSessionId(sessionId, resumeSessionId);
-      if (!traeSessionId) return baseArgs;
+      if (!traeSessionId) return freshArgs;
       // Session fork: TraeX exposes the same native subcommand shape as Codex
       // (`traecli fork <id>`). It mints a new thread while leaving the source
       // untouched. The worker sets forkSession only for a fork child's first
       // spawn; later restarts use ordinary resume against the child's new id.
-      return [forkSession ? 'fork' : 'resume', ...baseArgs, traeSessionId];
+      const resumeArgs = workingDir ? [...baseArgs, '-C', workingDir] : baseArgs;
+      return [forkSession ? 'fork' : 'resume', ...resumeArgs, traeSessionId];
     },
 
     buildResumeCommand({ sessionId, cliSessionId }) {
@@ -482,6 +501,7 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     },
 
     writeInputDefersPreparation: true,
+    sharedHistorySubmitEvidence: true,
 
     async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
       if (traexTerminalInputBlocked(pty)) return {
@@ -716,26 +736,39 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     // Clear the static-busy latch only on real composer evidence (line-start
     // or cursor-addressed rule followed by ›/❯, excluding numbered selector
     // rows). The broad readyPattern also
-    // matches `\d+% left` (status bar), which the queue screen itself
-    // carries — using it to clear the latch would re-open the ZMX false-idle
-    // bug when queue and status bar arrive in separate chunks.
+    // matches the context meter (`\d+% left|unused`), which the queue screen
+    // itself carries — using it to clear the latch would re-open the ZMX
+    // false-idle bug when queue and status bar arrive in separate chunks.
     staticBusyClearPattern: /(?:^|[\n\r]|(?<![─━])[─━]{3,})\s*[›❯](?!\s*\d+\.)/,
     // TRAE has shipped both the Codex-style `›` prompt and the Claude-style
-    // `❯` prompt; v0.200.7 also renders a "Context 100% left" status bar.
-    // Startup advisory / picker screens also use `❯ 1.` as a menu cursor, so
-    // exclude numbered selector rows; otherwise botmux flushes the first prompt
-    // into the advisory instead of TRAE's real composer.
+    // `❯` prompt; v0.200.7 also renders a "Context 100% left" status bar and
+    // 0.223.0 renames the meter to "Context 100% unused" (see
+    // TRAEX_CONTEXT_READY_METER_SOURCE). Startup advisory / picker screens also
+    // use `❯ 1.` as a menu cursor, so exclude numbered selector rows;
+    // otherwise botmux flushes the first prompt into the advisory instead of
+    // TRAE's real composer.
     // v0.211.1 uses cursor movement between the rule and composer; stripping
     // ANSI joins them without a newline, so accept the preceding rule too.
     // Anchor to the start of each rule run to avoid quadratic retries on
     // long near-miss chunks. Keep its glyphs aligned with the clear guard
     // in IdleDetector.
-    readyPattern: /(?:^|[\n\r]|(?<![─━])[─━]{3,})\s*[›❯](?!\s*\d+\.)|\d+% left/,
+    // The meter arm is intentionally broad and unanchored (no Context prefix):
+    // it only sets readySeen / strong evidence. It never clears
+    // staticBusyLatch (that stays exclusive to staticBusyClearPattern above),
+    // so the queue-screen meter text — present for every wording — cannot
+    // re-open the ZMX false idle. It deliberately keeps the historical
+    // left|unused vocabulary rather than the anchored footer's used word:
+    // bare `N% used` is common disk/memory output.
+    readyPattern: new RegExp(
+      `(?:^|[\\n\\r]|(?<![─━])[─━]{3,})\\s*[›❯](?!\\s*\\d+\\.)|${TRAEX_CONTEXT_READY_METER_SOURCE}`,
+    ),
     // Pre-#2247 shape of readyPattern: without the cursor-addressed rule arm.
     // A match that only exists through the rule arm is tagged weak so the
     // worker can demand the rendered composer predicate during first-prompt
     // admission (a rule-joined ❯ can be a still-loading cell or a draft).
-    readyPatternStrong: /(?:^|[\n\r])\s*[›❯](?!\s*\d+\.)|\d+% left/,
+    readyPatternStrong: new RegExp(
+      `(?:^|[\\n\\r])\\s*[›❯](?!\\s*\\d+\\.)|${TRAEX_CONTEXT_READY_METER_SOURCE}`,
+    ),
     // Skeleton composer gate, same cells and regexes as Codex (fork). Real
     // PTY samples from traex 0.205.1-alpha.3 (node-pty + xterm-headless):
     // the 0.6s frame already draws the `❯ Ask TraeCode CLI …` line and the

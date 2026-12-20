@@ -714,6 +714,76 @@ function evaluatePressureReasons(
   return [...evaluateAvailableReason(pressure, policy), ...evaluatePsiReason(pressure, policy)];
 }
 
+/**
+ * Process-env knobs for the worker pressure policy. The global config file is
+ * the supported configuration surface for real deployments; these exist for
+ * ephemeral harnesses (the Midscene Feishu E2E runner) where the production
+ * default reserve falsely blocks lightweight mock-LLM workers on a CI runner
+ * already running Chromium and a dozen test daemons. Unset variables change
+ * nothing, so production defaults stay byte-for-byte identical.
+ */
+export const WORKER_MEMORY_ADMISSION_ENABLED_ENV = 'BOTMUX_WORKER_MEMORY_ADMISSION_ENABLED';
+export const WORKER_MIN_AVAILABLE_MEMORY_MIB_ENV = 'BOTMUX_WORKER_MIN_AVAILABLE_MEMORY_MIB';
+
+const TRUTHY_ENV = new Set(['1', 'true', 'yes', 'on']);
+const FALSY_ENV = new Set(['0', 'false', 'no', 'off']);
+
+/**
+ * Read the env-only worker admission overrides. An explicitly set but invalid
+ * value is a configuration error and throws rather than silently falling back
+ * to a reserve the operator believed they had changed.
+ */
+export function parseWorkerAdmissionEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): WorkerConfig {
+  const overrides: WorkerConfig = {};
+  const enabledRaw = env[WORKER_MEMORY_ADMISSION_ENABLED_ENV]?.trim().toLowerCase();
+  if (enabledRaw !== undefined && enabledRaw !== '') {
+    if (TRUTHY_ENV.has(enabledRaw)) overrides.memoryAdmissionEnabled = true;
+    else if (FALSY_ENV.has(enabledRaw)) overrides.memoryAdmissionEnabled = false;
+    else {
+      throw new Error(
+        `Invalid ${WORKER_MEMORY_ADMISSION_ENABLED_ENV}=${env[WORKER_MEMORY_ADMISSION_ENABLED_ENV]}: `
+        + 'expected one of true/false/1/0/yes/no/on/off',
+      );
+    }
+  }
+  const mibRaw = env[WORKER_MIN_AVAILABLE_MEMORY_MIB_ENV]?.trim();
+  if (mibRaw !== undefined && mibRaw !== '') {
+    const mib = Number(mibRaw);
+    if (!Number.isSafeInteger(mib) || mib <= 0) {
+      throw new Error(
+        `Invalid ${WORKER_MIN_AVAILABLE_MEMORY_MIB_ENV}=${env[WORKER_MIN_AVAILABLE_MEMORY_MIB_ENV]}: `
+        + 'expected a positive integer number of MiB',
+      );
+    }
+    const bytes = mib * 1024 * 1024;
+    // The MiB integer itself may be safe while its byte product is not
+    // (e.g. 8589934592 MiB === 2^53 bytes), which would silently lose precision.
+    if (!Number.isSafeInteger(bytes)) {
+      throw new Error(
+        `Invalid ${WORKER_MIN_AVAILABLE_MEMORY_MIB_ENV}=${env[WORKER_MIN_AVAILABLE_MEMORY_MIB_ENV]}: `
+        + 'value is too large when converted to bytes',
+      );
+    }
+    overrides.minAvailableMemoryBytes = bytes;
+  }
+  return overrides;
+}
+
+/**
+ * Layer process-env overrides on top of the file config. Env wins per key;
+ * with no env knobs set the original config reference is returned untouched.
+ */
+export function resolveWorkerAdmissionConfig(
+  config: WorkerConfig | undefined,
+  env?: NodeJS.ProcessEnv,
+): WorkerConfig | undefined {
+  const overrides = parseWorkerAdmissionEnv(env);
+  if (Object.keys(overrides).length === 0) return config;
+  return { ...config, ...overrides };
+}
+
 export function checkWorkerAdmission(
   config?: WorkerConfig,
   options: MemoryPressureReadOptions = {},

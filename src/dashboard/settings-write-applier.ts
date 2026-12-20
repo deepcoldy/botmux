@@ -16,6 +16,17 @@ import type {
   MaintenanceConfig,
 } from '../global-config.js';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isSessionTitleMode, type SessionTitleMode } from '../core/session-title-mode.js';
+import { getLoadedConfigPath } from '../bot-registry.js';
+import { config } from '../config.js';
+import { resolveBotsConfigFile } from '../core/config-dir.js';
+import {
+  normalizeCompiledWikiConfig,
+  validateCompiledWikiHostRoot,
+  type CompiledWikiConfig,
+} from '../core/wiki/index.js';
+import { resolveDashboardCompiledWikiHostDenyRoots } from '../services/compiled-wiki-config-store.js';
 import {
   normalizeGroupNamePrefix,
   normalizeWorktreeRoot,
@@ -27,6 +38,7 @@ import {
   setGlobalLocale,
   writeCodexNotifierConfig,
   writeHostOverloadAlertConfig,
+  writePersonalSubstituteConfig,
   writeScheduleBotGrantConfig,
   writeGlobalTaskRoutingConfig,
   patchGlobalTaskRoutingConfig,
@@ -57,6 +69,7 @@ import { isLocalDevInstall } from '../utils/install-info.js';
 import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
 import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../core/session-temp-config.js';
+import { normalizePersonalSubstituteConfig } from '../core/personal-substitute-config.js';
 
 /**
  * Snapshot returned by `resolveDashboardSettings` — mirrors the existing
@@ -87,8 +100,8 @@ export interface ResolvedDashboardSettingsView {
   taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
+  sessionTitleMode: SessionTitleMode;
   chatBotDiscovery: boolean;
-  herdrTraexPlugin: { enabled: boolean; source: string; ref: string; recommendedSource: string; recommendedRef: string };
   codexRpcInput: boolean;
   autoUpgradeCodexSessions: boolean;
   terminalEffortWriteback?: boolean;
@@ -141,6 +154,18 @@ export interface ResolvedDashboardSettingsView {
      *  alert can't be delivered — the UI surfaces this). */
     targetDaemonOnline?: boolean;
   };
+  personalSubstitute?: Omit<import('../global-config.js').PersonalSubstituteGlobalConfig, 'targetBotAppId'> & {
+    targetBotAppId: string | null;
+    botOptions?: Array<{
+      larkAppId: string;
+      botName: string | null;
+      cliId: string;
+      online: boolean;
+      legacyReplyAsOwner: boolean;
+      readOnlySupported: boolean;
+    }>;
+    legacyOwnerBotAppIds?: string[];
+  };
   noVisibleOutputHint: boolean;
   crossPrincipalInterruption: boolean;
   /** Schedule delegation switches and host bot grants. */
@@ -156,6 +181,7 @@ export interface ResolvedDashboardSettingsView {
     enabled: boolean;
     larkCliVersion?: string | null;
     larkCliMeetsRequirement?: boolean;
+    larkCliProbePending?: boolean;
     larkCliMinVersion?: string;
   };
   maintenance: MaintenanceConfig;
@@ -175,6 +201,8 @@ export interface ResolvedDashboardSettingsView {
   /** Machine-wide automatic continuation after transient provider failures;
    *  null = not configured (off). Bots override it field by field. */
   providerRecovery: ProviderRecoveryConfig | null;
+  /** Machine-wide Compiled Wiki L1 index defaults; null = not configured (off). */
+  compiledWiki: CompiledWikiConfig | null;
   /** 定时自动清理空闲会话。默认关闭。olderThanHours/intervalMinutes 反映当前
    *  生效值（含默认回退），供设置页回显。 */
   sessionCleanup: {
@@ -242,6 +270,8 @@ export interface SettingsWriteApplierDeps {
   writeCodexNotifierConfig: (config: import('../global-config.js').CodexNotifierGlobalConfig) => void;
   /** Replace known host-overload-alert fields while preserving future sibling keys. */
   writeHostOverloadAlertConfig: (config: import('../global-config.js').HostOverloadAlertGlobalConfig) => void;
+  /** Replace known personal-substitute fields while preserving future keys. */
+  writePersonalSubstituteConfig: (config: import('../global-config.js').PersonalSubstituteGlobalConfig) => void;
   /** Write the bot-grant entry; defaults are removed, other scheduleDelegation keys kept. */
   writeScheduleBotGrantConfig: (patch: Parameters<typeof writeScheduleBotGrantConfig>[0]) => void;
   /** Validate and write the machine-wide task-routing block (null clears it). */
@@ -280,10 +310,22 @@ export interface SettingsWriteApplierDeps {
     appId: string,
     options?: { requireReady?: boolean },
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Validate the selected Bot, inherited targets and launch/read-only support. */
+  validatePersonalSubstituteTarget?: (
+    appId: string,
+    config: import('../global-config.js').PersonalSubstituteGlobalConfig,
+  ) => Promise<{ ok: true } | { ok: false; error: string }>;
   /** Reconcile the stable core Hook command before enabling notification. */
   installCodexNotifierHook?: () => void;
   /** locked_only currently depends on macOS IORegistry. */
   isCodexNotifierPlatformSupported?: () => boolean;
+  /** Optional host path context for validating `compiledWiki.root` deny boundaries. */
+  compiledWikiHostContext?: {
+    homeDir?: string;
+    dataDir?: string;
+    loadedBotsConfigPath?: string;
+    extraDenyRoots?: readonly string[];
+  };
 }
 
 /** Production deps wiring — call once per dashboard process. */
@@ -298,6 +340,7 @@ export function defaultSettingsWriteApplierDeps(
     mergeGlobalConfig,
     writeCodexNotifierConfig,
     writeHostOverloadAlertConfig,
+    writePersonalSubstituteConfig,
     writeScheduleBotGrantConfig,
     writeGlobalTaskRoutingConfig,
     patchGlobalTaskRoutingConfig,
@@ -342,11 +385,8 @@ export type ApplySettingsWriteError =
   | 'invalid_taskProgressMinSteps'
   | 'invalid_enableLocalCliOpen'
   | 'invalid_localCliOpenMode'
+  | 'invalid_sessionTitleMode'
   | 'invalid_chatBotDiscovery'
-  | 'invalid_herdrTraexPlugin'
-  | 'invalid_herdrTraexPlugin_enabled'
-  | 'invalid_herdrTraexPlugin_source'
-  | 'invalid_herdrTraexPlugin_ref'
   | 'invalid_codexRpcInput'
   | 'invalid_autoUpgradeCodexSessions'
   | 'invalid_terminalEffortWriteback'
@@ -359,6 +399,8 @@ export type ApplySettingsWriteError =
   | 'invalid_stuckCardInitiatorKeys'
   | 'invalid_modelQueueNotify'
   | 'invalid_codexNotifier'
+  | `personalSubstitute_${string}`
+  | 'invalid_personalSubstitute'
   | 'invalid_codexNotifier_enabled'
   | 'invalid_codexNotifier_targetBotAppId'
   | 'invalid_codexNotifier_notifyWhen'
@@ -400,6 +442,8 @@ export type ApplySettingsWriteError =
   | 'invalid_executionConcurrency'
   | 'invalid_promptCache'
   | 'invalid_providerRecovery'
+  | 'invalid_compiledWiki'
+  | 'compiled_wiki_denied_root'
   | 'invalid_sessionCleanup'
   | 'invalid_sessionCleanup_enabled'
   | 'invalid_sessionCleanup_archiveCodex'
@@ -423,14 +467,6 @@ export type ApplySettingsWriteError =
   | 'autoupdate_required'
   | 'empty_patch'
   | string;          // catch-all: parseMaintenancePatch error strings
-
-function isValidHerdrPluginSource(value: string): boolean {
-  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/.test(value);
-}
-
-function isValidHerdrPluginRef(value: string): boolean {
-  return !value.startsWith('-') && !/[\s\0]/.test(value);
-}
 
 /**
  * 归一化 OAuth 回跳基址：只接受 http(s) 的 **origin**（协议 + 主机 + 可选端口），
@@ -606,6 +642,41 @@ export async function applySettingsWrite(
     sessionTmpIdleMaxDaysPatch = obj.sessionTmpIdleMaxDays === 0 ? null : obj.sessionTmpIdleMaxDays;
   }
 
+  let compiledWikiPatch: CompiledWikiConfig | null | undefined;
+  if ('compiledWiki' in obj) {
+    if (obj.compiledWiki === null) {
+      compiledWikiPatch = null;
+    } else {
+      const next = normalizeCompiledWikiConfig(obj.compiledWiki, { strictBounds: true });
+      if (!next) {
+        return { ok: false, error: 'invalid_compiledWiki' };
+      }
+      const hostCtx = deps.compiledWikiHostContext;
+      const homeDir = hostCtx?.homeDir ?? homedir();
+      const extraDenyRoots = resolveDashboardCompiledWikiHostDenyRoots({
+        homeDir,
+        dataDir: hostCtx?.dataDir ?? config.session.dataDir,
+        loadedBotsConfigPath: hostCtx?.loadedBotsConfigPath ?? (getLoadedConfigPath() ?? resolveBotsConfigFile()),
+        protectedMcpCapabilities: deps.readGlobalConfig().protectedMcpCapabilities,
+        extraDenyRoots: hostCtx?.extraDenyRoots,
+      });
+      if (!extraDenyRoots) return { ok: false, error: 'invalid_compiledWiki' };
+      const hostCheck = validateCompiledWikiHostRoot(next.root, {
+        homeDir,
+        extraDenyRoots,
+      });
+      if (!hostCheck.ok) {
+        return {
+          ok: false,
+          error: hostCheck.reason === 'wiki_root_denied'
+            ? 'compiled_wiki_denied_root'
+            : 'invalid_compiledWiki',
+        };
+      }
+      compiledWikiPatch = next;
+    }
+  }
+
   const patch: DashboardGlobalConfig = {};
   if ('publicReadOnly' in obj) {
     if (typeof obj.publicReadOnly !== 'boolean') {
@@ -646,6 +717,10 @@ export async function applySettingsWrite(
     }
     patch.enableLocalCliOpen = obj.enableLocalCliOpen;
   }
+  if ('sessionTitleMode' in obj) {
+    if (!isSessionTitleMode(obj.sessionTitleMode)) return { ok: false, error: 'invalid_sessionTitleMode' };
+    patch.sessionTitleMode = obj.sessionTitleMode;
+  }
   if ('localCliOpenMode' in obj) {
     if (obj.localCliOpenMode !== 'attach' && obj.localCliOpenMode !== 'resume') {
       return { ok: false, error: 'invalid_localCliOpenMode' };
@@ -657,34 +732,6 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_chatBotDiscovery' };
     }
     patch.chatBotDiscovery = obj.chatBotDiscovery;
-  }
-  if ('herdrTraexPlugin' in obj) {
-    const raw = obj.herdrTraexPlugin;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      return { ok: false, error: 'invalid_herdrTraexPlugin' };
-    }
-    const h = raw as Record<string, unknown>;
-    const current = deps.readGlobalConfig().dashboard?.herdrTraexPlugin ?? {};
-    const next = { ...current };
-    if ('enabled' in h) {
-      if (typeof h.enabled !== 'boolean') return { ok: false, error: 'invalid_herdrTraexPlugin_enabled' };
-      next.enabled = h.enabled;
-    }
-    if ('source' in h) {
-      if (typeof h.source !== 'string') return { ok: false, error: 'invalid_herdrTraexPlugin_source' };
-      const source = h.source.trim();
-      if (source && !isValidHerdrPluginSource(source)) return { ok: false, error: 'invalid_herdrTraexPlugin_source' };
-      if (source) next.source = source;
-      else delete next.source;
-    }
-    if ('ref' in h) {
-      if (typeof h.ref !== 'string') return { ok: false, error: 'invalid_herdrTraexPlugin_ref' };
-      const ref = h.ref.trim();
-      if (ref && !isValidHerdrPluginRef(ref)) return { ok: false, error: 'invalid_herdrTraexPlugin_ref' };
-      if (ref) next.ref = ref;
-      else delete next.ref;
-    }
-    patch.herdrTraexPlugin = next;
   }
   if ('codexRpcInput' in obj) {
     if (typeof obj.codexRpcInput !== 'boolean') {
@@ -883,6 +930,41 @@ export async function applySettingsWrite(
     hostOverloadAlertPatch = next;
   }
 
+  let personalSubstitutePatch: import('../global-config.js').PersonalSubstituteGlobalConfig | undefined;
+  if ('personalSubstitute' in obj) {
+    const raw = obj.personalSubstitute;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, error: 'invalid_personalSubstitute' };
+    }
+    const incoming = raw as Record<string, unknown>;
+    const current = deps.readGlobalConfig().personalSubstitute ?? { enabled: false };
+    const merged: Record<string, unknown> = {
+      ...current,
+      ...incoming,
+      enabled: incoming.enabled ?? current.enabled ?? false,
+    };
+    for (const [key, value] of Object.entries(incoming)) {
+      if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
+          || key === 'customPrompt' || key === 'ownerSendSignature') && value === '')) {
+        delete merged[key];
+      }
+    }
+    if (incoming.targetBotAppId === null || incoming.targetBotAppId === '') delete merged.targetBotAppId;
+    try {
+      personalSubstitutePatch = normalizePersonalSubstituteConfig(merged, { strict: true })!;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'invalid_personalSubstitute';
+      return { ok: false, error: reason as ApplySettingsWriteError };
+    }
+    if (personalSubstitutePatch.targetBotAppId && deps.validatePersonalSubstituteTarget) {
+      const validation = await deps.validatePersonalSubstituteTarget(
+        personalSubstitutePatch.targetBotAppId,
+        personalSubstitutePatch,
+      );
+      if (!validation.ok) return { ok: false, error: validation.error as ApplySettingsWriteError };
+    }
+  }
+
   let scheduleBotGrantPatch: Parameters<typeof writeScheduleBotGrantConfig>[0] | undefined;
   if ('scheduleBotGrants' in obj) {
     const raw = obj.scheduleBotGrants;
@@ -926,10 +1008,6 @@ export async function applySettingsWrite(
   }
 
   let touched = false;
-  if (Object.keys(patch).length > 0) {
-    deps.mergeDashboardConfig(patch);
-    touched = true;
-  }
   if ('repoPickerMode' in obj) {
     const v = obj.repoPickerMode;
     if (v !== 'all' && v !== 'repos') {
@@ -1310,6 +1388,11 @@ export async function applySettingsWrite(
     touched = true;
   }
 
+  if (compiledWikiPatch !== undefined) {
+    deps.mergeGlobalConfig({ compiledWiki: compiledWikiPatch });
+    touched = true;
+  }
+
   // Hook 是 notifier 唯一的外部副作用；等整份请求完成校验后再安装和持久化，
   // 避免同一 PUT 的其他字段无效时返回失败却已经开启通知。
   if (codexNotifierPatch) {
@@ -1329,8 +1412,19 @@ export async function applySettingsWrite(
     touched = true;
   }
 
+  if (personalSubstitutePatch) {
+    deps.writePersonalSubstituteConfig(personalSubstitutePatch);
+    touched = true;
+  }
+
   if (scheduleBotGrantPatch) {
     deps.writeScheduleBotGrantConfig(scheduleBotGrantPatch);
+    touched = true;
+  }
+
+  // Commit the dashboard patch only once all other sections have validated.
+  if (Object.keys(patch).length > 0) {
+    deps.mergeDashboardConfig(patch);
     touched = true;
   }
 

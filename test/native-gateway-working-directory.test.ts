@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resolveNativeGatewayWorkingDirectory } from '../src/core/trigger-session.js';
+import { resolveNativeGatewayWorkingDirectory } from '../src/core/working-dir.js';
 
 let base: string;
 let root: string;

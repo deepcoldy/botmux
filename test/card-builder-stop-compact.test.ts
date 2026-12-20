@@ -256,7 +256,12 @@ describe('buildStreamingCard: compact button (compact_session)', () => {
     expect(findButton(headerActions(card), 'compact_session')).toBeTruthy();
   });
 
-  it('is hidden for remote CLIs and codex-app (no local input channel to receive /compact)', () => {
+  it('offers native compaction on an idle App thread', () => {
+    const card = build({ status: 'idle', cliId: 'codex-app', usage: { context: { percentUsed: 70 } } });
+    expect(findButton(headerActions(card), 'compact_session')).toBeTruthy();
+  });
+
+  it('is hidden for remote CLIs and busy codex-app', () => {
     for (const cliId of ['riff', 'mojo', 'codex-app']) {
       const card = build({ status: 'working', cliId, usage: { context: { percentUsed: 45 } } });
       expect(findButton(headerActions(card), 'compact_session'), `cliId=${cliId}`).toBeFalsy();

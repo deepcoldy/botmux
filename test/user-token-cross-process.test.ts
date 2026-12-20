@@ -1,24 +1,33 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { unlinkSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 describe('user-token pending OAuth state', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-    for (const name of ['user-token-cli_cross_process.json', 'user-token-cli_cross_process-ou_cross_process.json']) {
-      try { unlinkSync(join(homedir(), '.botmux', 'data', name)); } catch { /* absent */ }
-    }
+  let root: string;
+  let tokenModule: typeof import('../src/utils/user-token.js');
+
+  beforeEach(async () => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-user-cross-process-'));
+    tokenModule = await import('../src/utils/user-token.js');
+    tokenModule.__testOnly_setUserTokenHome(root);
   });
 
-  it('can finish a Dashboard-created flow from a fresh daemon module instance', async () => {
-    const first = await import('../src/utils/user-token.js');
+  afterEach(() => {
+    tokenModule.__testOnly_setUserTokenHome(null);
+    rmSync(root, { recursive: true, force: true });
+    vi.unstubAllGlobals();
+  });
+
+  it('can finish a Dashboard-created flow without an in-memory pending state', async () => {
+    const first = tokenModule;
     const { authUrl } = first.generateAuthUrl('cli_cross_process', 'secret', 'feishu', ['im:feed_group_v1:read']);
     const authorize = new URL(authUrl);
     const state = authorize.searchParams.get('state');
     expect(state).toMatch(/^[a-f0-9]{64}$/);
 
-    vi.resetModules();
+    // A fresh daemon has no in-memory pending entry and must use the shared file.
+    first.__testOnly_forgetPendingUserTokenLogins();
     // Two upstream calls now: the code→token exchange, then a user_info read-back
     // that establishes WHOSE token this is. The second call is what lets storage
     // be keyed per person; without it a token has no provable owner.

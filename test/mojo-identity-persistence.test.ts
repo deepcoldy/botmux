@@ -12,11 +12,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-vi.mock('../src/utils/logger.js', () => ({
-  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-}));
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   diffMojoSessionIdentity,
@@ -27,12 +23,8 @@ import type { Session } from '../src/types.js';
 
 let dir: string;
 
-/**
- * Fresh session-store module bound to the isolated data dir. A new module
- * instance with the same dir is how a daemon restart looks to the store.
- */
+/** Reinitialise the real store on the isolated data dir, closing and reopening SQLite. */
 async function freshStore() {
-  vi.resetModules();
   const store = await import('../src/services/session-store.js');
   store.init('app_persist');
   return store;
@@ -78,7 +70,7 @@ describe('mojoIdentity survives a session-store round trip', () => {
     const write = await freshStore();
     const { sessionId } = seedSession(write, { mojoIdentity: identity });
 
-    // Simulate a daemon restart: brand-new module instance, same data dir.
+    // Simulate a daemon restart: init closes the old DB and reloads from the same data dir.
     const read = await freshStore();
     const reloaded = read.listSessions().find(s => s.sessionId === sessionId);
 

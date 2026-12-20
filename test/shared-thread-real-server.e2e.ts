@@ -12,6 +12,60 @@ import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const codexBin = process.env.BOTMUX_TEST_REAL_CODEX_BIN;
 
+it.skipIf(!codexBin)('preserves independent topic defaults on one real server across clients and retries', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'botmux-shared-defaults-'));
+  const socket = join(home, 'server.sock');
+  writeFileSync(join(home, 'config.toml'), 'model = "gpt-5.4"\nmodel_reasoning_effort = "low"\n');
+  const server = spawn(codexBin!, ['app-server', '-c', 'features.plugins=false', '--listen', `unix://${socket}`], {
+    cwd: home, env: { ...process.env, CODEX_HOME: home }, stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let stderr = '';
+  server.stderr!.on('data', data => { stderr += String(data); });
+  const clients: SharedThreadClient[] = [];
+  try {
+    const deadline = Date.now() + 10000;
+    while (!existsSync(socket) && Date.now() < deadline && server.exitCode === null) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    expect(existsSync(socket), stderr).toBe(true);
+    clients.push(new SharedThreadClient(`unix://${socket}`), new SharedThreadClient(`unix://${socket}`));
+    await Promise.all(clients.map(client => client.initialize()));
+    const before = await clients[0]!.request('config/read', { includeLayers: false });
+    for (const [index, model, reasoningEffort] of [[0, 'gpt-5.4', 'medium'], [1, 'gpt-5.3-codex', 'high']] as const) {
+      let session = { status: 'active', cliId: 'codex', model, reasoningEffort, sharedThreadOpening: {
+        endpoint: `unix://${socket}`, cwd: home, title: `Topic ${index + 1}`,
+      } } as Session;
+      const mutate = <T>(change: (row: Session) => T): T => {
+        const copy = structuredClone(session);
+        const result = change(copy);
+        session = copy;
+        return result;
+      };
+      const id = await openSharedThread(mutate, clients[index]!);
+      const resumed = await clients[1 - index]!.request('thread/resume', { threadId: id, excludeTurns: true });
+      expect(resumed.model).toBe(model);
+      expect(resumed.reasoningEffort).toBe(reasoningEffort);
+      session.model = 'different-session-default';
+      session.reasoningEffort = 'low';
+      expect(await openSharedThread(mutate, clients[index]!)).toBe(id);
+      const retried = await clients[index]!.request('thread/resume', { threadId: id, excludeTurns: true });
+      expect(retried.model).toBe(model);
+      expect(retried.reasoningEffort).toBe(reasoningEffort);
+    }
+    const after = await clients[0]!.request('config/read', { includeLayers: false });
+    expect(after.config.model).toBe(before.config.model);
+    expect(after.config.model_reasoning_effort).toBe(before.config.model_reasoning_effort);
+  } finally {
+    clients.forEach(client => client.close());
+    if (server.exitCode === null) {
+      const exited = once(server, 'close');
+      server.kill();
+      await exited;
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 30000);
+
 it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and exposes its completed turn to another client', async () => {
   const home = mkdtempSync(join(tmpdir(), 'botmux-shared-worker-'));
   const socket = join(home, 'server.sock');
@@ -48,6 +102,7 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
     await waitFor(() => existsSync(socket), 'server socket');
     client = new SharedThreadClient(`unix://${socket}`);
     await client.initialize();
+    const sharedThreadDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
     let session = { status: 'active', cliId: 'codex', sharedThreadOpening: {
       endpoint: `unix://${socket}`, cwd: home, title: 'Shared worker topic',
     } } as Session;
@@ -56,18 +111,30 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
       const result = change(copy);
       session = copy;
       return result;
-    }, client);
+    }, client, sharedThreadDefaults);
+    // BotMux closes its bootstrap connection before the viewer resumes the thread.
+    client.close();
+    client = new SharedThreadClient(`unix://${socket}`);
+    await client.initialize();
     const source = spawnLoadedSourceWorker({ cwd: process.cwd(), env,
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     worker = source.child;
     worker.stdout?.on('data', data => logs.push(String(data)));
     worker.stderr?.on('data', data => logs.push(String(data)));
-    worker.on('message', message => messages.push(message as WorkerToDaemon));
+    worker.on('message', message => {
+      messages.push(message as WorkerToDaemon);
+      const attached = message.type === 'prompt_ready' ? message.sharedThreadAttached
+        : message.type === 'shared_thread_attached' ? message.threadId : undefined;
+      if (attached && typeof message.cliGeneration === 'number') {
+        worker?.send({ type: 'shared_thread_attached_ack', threadId: attached,
+          cliGeneration: message.cliGeneration } satisfies DaemonToWorker);
+      }
+    });
     await source.loaded;
     worker.send({ type: 'init', sessionId: 'shared-worker-test', chatId: 'oc_test',
       rootMessageId: 'om_test', workingDir: home, cliId: 'codex', cliPathOverride: codexBin, backendType: 'pty',
       existingAppServerEndpoint: `unix://${socket}`, cliSessionId: threadId,
-      resume: true, prompt: 'Reply with ACK-e2e-shared-worker', turnId: 'om_first',
+      sharedThreadDefaults: session.sharedThreadOpening?.pendingDefaults, resume: true, prompt: 'Reply with ACK-e2e-shared-worker', turnId: 'om_first',
       replyDelivery: 'transcript', promptInjection: 'none',
       larkAppId: 'app_test', larkAppSecret: 'test',
     } satisfies DaemonToWorker);
@@ -85,6 +152,9 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
     await client.initialize();
     const read = await client.request('thread/read', { threadId, includeTurns: true });
     expect(read.thread.id).toBe(threadId);
+    const selected = await client.request('thread/resume', { threadId, excludeTurns: true });
+    expect(selected).toMatchObject(sharedThreadDefaults);
+    expect(messages).toContainEqual(expect.objectContaining({ type: 'prompt_ready', sharedThreadAttached: threadId }));
     expect(JSON.stringify(read.thread.turns)).toContain('ACK-e2e-shared-worker');
     const latest = await client.request('thread/turns/list', {
       threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded',
@@ -133,6 +203,27 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
     expect(childCompleted).toBeDefined();
     const sourceRead = await client.request('thread/read', { threadId, includeTurns: true });
     expect(sourceRead.thread.turns).toEqual(sourceAfterBoundary.thread.turns);
+
+    // Change only this session through the real terminal picker, then restart the worker's CLI.
+    worker.send({ type: 'tui_keys', keys: [...'/model'], isFinal: false } satisfies DaemonToWorker);
+    const pause = () => new Promise(resolve => setTimeout(resolve, 650));
+    await pause();
+    for (const key of ['Enter', 'Enter', 'Down', 's']) {
+      worker.send({ type: 'tui_keys', keys: [key], isFinal: key === 's' } satisfies DaemonToWorker);
+      await pause();
+    }
+    const switched = await client.request('thread/resume', { threadId, excludeTurns: true });
+    expect(switched.model).toBeTruthy();
+    expect(switched.model).not.toBe(sharedThreadDefaults.model);
+    expect(switched.reasoningEffort).toBeTruthy();
+    expect(switched.reasoningEffort).not.toBe(sharedThreadDefaults.reasoningEffort);
+    const attemptId = 'restart-after-model-switch';
+    worker.send({ type: 'restart', attemptId, reason: 'operator' } satisfies DaemonToWorker);
+    await waitFor(() => messages.some(m => m.type === 'restart_result' && m.attemptId === attemptId
+      && m.status === 'succeeded'), 'restart after terminal switch');
+    const restored = await client.request('thread/resume', { threadId, excludeTurns: true });
+    expect(restored).toMatchObject({ model: switched.model, reasoningEffort: switched.reasoningEffort });
+    expect(messages.filter(m => m.type === 'prompt_ready' && m.sharedThreadAttached)).toHaveLength(1);
   } finally {
     if (worker?.connected) worker.send({ type: 'close' } satisfies DaemonToWorker);
     if (worker && worker.exitCode === null) {

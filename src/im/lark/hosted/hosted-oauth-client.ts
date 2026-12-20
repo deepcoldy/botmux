@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { logger } from '../../../utils/logger.js';
 import {
   createHostedFileCredentialProvider,
   assertHostedCredentialFileReady,
@@ -184,10 +185,40 @@ export function syncHostedOAuthTransport(config: HostedOAuthConfig): HostedOAuth
     });
     setHostedOAuthTransport(appId, client);
     return client;
-  } catch {
+  } catch (error) {
+    warnHostedOAuthSyncFailed(appId, error);
     setHostedOAuthTransport(appId, null);
     return null;
   }
+}
+
+/**
+ * Map a transport-sync failure to a safe machine-readable reason. Raw error
+ * text is never logged: credential/provider errors can embed local paths or
+ * provider text, and URL errors can carry configuration detail. The reason is
+ * enough to distinguish a missing credentialRef, an unreadable/non-0600 or
+ * malformed credential file, and an invalid platform URL.
+ */
+export function classifyHostedOAuthSyncError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (message.includes('credentialRef or in-memory credentialProvider is required')) {
+    return 'credential_ref_missing';
+  }
+  if (message.includes('hosted credential file is missing, unreadable, not a regular 0600 file')) {
+    return 'credential_file_not_ready';
+  }
+  if (message.includes('loopback HTTP only')) {
+    return 'platform_url_loopback_forbidden';
+  }
+  if (message.includes('OpenAPI base URL') || message.includes('Invalid URL') || message.includes('platformUrl')) {
+    return 'platform_url_invalid';
+  }
+  return 'transport_init_failed';
+}
+
+/** Log the sync failure with only appId + classification; never credential material. */
+function warnHostedOAuthSyncFailed(appId: string, error: unknown): void {
+  logger.warn(`[hosted-oauth] transport sync unavailable app=${appId} reason=${classifyHostedOAuthSyncError(error)}`);
 }
 
 export function assertHostedOAuthConfigsUnique(configs: readonly HostedOAuthConfig[]): void {

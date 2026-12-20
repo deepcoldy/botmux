@@ -600,6 +600,30 @@ describe('resolveCodexBrowserPluginRoot', () => {
     });
   });
 
+  it('finds the shared cache after an upgrade leaves Chrome client-only and latest dangling', () => {
+    withPlugins(({ cache, plugin }) => {
+      const sharedCache = join(cache, '..', 'browser');
+      const chrome = plugin(join(cache, '26.1212.1'));
+      rmSync(join(chrome, 'scripts', 'browser-service.mjs'));
+      symlinkSync(join(cache, '26.1201.1'), join(cache, 'latest'), 'junction');
+      const shared = plugin(join(sharedCache, '26.1212.1'));
+
+      expect(resolveCodexBrowserPluginRoot(undefined, [])).toBe(realpathSync(shared));
+    });
+  });
+
+  it('prefers a newer complete shared cache over an older complete Chrome cache', () => {
+    withPlugins(({ cache, plugin }) => {
+      const oldChrome = plugin(join(cache, '26.1201.1'));
+      symlinkSync(oldChrome, join(cache, 'latest'), 'junction');
+      const shared = plugin(join(cache, '..', 'browser', '26.1212.1'));
+      const partial = plugin(join(cache, '..', 'browser', '26.1215.1'));
+      rmSync(join(partial, 'scripts', 'browser-client.mjs'));
+
+      expect(resolveCodexBrowserPluginRoot(undefined, [])).toBe(realpathSync(shared));
+    });
+  });
+
   it('discovers the complete shared desktop browser bundle beside a Chrome client-only bundle', () => {
     withPlugins(({ cache, home, plugin }) => {
       const previousHome = process.env.HOME;

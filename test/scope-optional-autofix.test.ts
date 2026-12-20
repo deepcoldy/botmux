@@ -747,11 +747,28 @@ describe('ensureVcMeetingEventsSubscribed', () => {
     h.probe.mockResolvedValue({ ok: true, missingVcEvents: ['vc.bot.meeting_invited_v1'], eventModeReady: true });
     h.automate.mockResolvedValue({ ok: true, subscribedEventCount: 3, versionId: 'v1' });
     await ensureVcMeetingEventsSubscribed(APP);
-    expect(h.automate).toHaveBeenCalledWith(expect.objectContaining({ disableQrLogin: true }));
+    expect(h.automate).toHaveBeenCalledWith(expect.objectContaining({
+      disableQrLogin: true,
+      preserveExternalEventMode: true,
+    }));
     expect(h.dm).not.toHaveBeenCalled();
     h.automate.mockResolvedValue({ ok: false, reason: 'api_error', message: 'boom' });
     await ensureVcMeetingEventsSubscribed(APP);
     expect(h.dm).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not DM a migration hint when external HTTP delivery is intentionally preserved', async () => {
+    h.bot = vcBot();
+    h.probe.mockResolvedValue({ ok: true, missingVcEvents: ['vc.bot.meeting_invited_v1'], eventModeReady: false });
+    h.automate.mockResolvedValue({
+      ok: false,
+      reason: 'external_http_delivery',
+      message: '外部 HTTP 回调已保留，未切换为长连接',
+    });
+    await ensureVcMeetingEventsSubscribed(APP);
+
+    expect(h.automate).toHaveBeenCalledWith(expect.objectContaining({ preserveExternalEventMode: true }));
+    expect(h.dm).not.toHaveBeenCalled();
   });
 
   it('logs a version stuck in enterprise review as awaiting review, not published', async () => {

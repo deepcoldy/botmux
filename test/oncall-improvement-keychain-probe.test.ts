@@ -3,13 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // The keychain probe is a synchronous spawn on the Dashboard polling path.
 // This file mocks child_process so the TTL cache can be proven to avoid
 // repeated security calls.
-const mocks = vi.hoisted(() => ({ spawnSync: vi.fn() }));
-vi.mock('node:child_process', () => ({ spawnSync: mocks.spawnSync }));
+vi.mock('node:child_process', () => ({ spawnSync: vi.fn() }));
 
+import { spawnSync } from 'node:child_process';
 import {
   __resetKeychainProbeCache,
   claudeKeychainLookup,
 } from '../src/services/oncall-improvement/darwin-review.js';
+
+const mocks = { spawnSync: vi.mocked(spawnSync) };
 
 const home = '/home/tester';
 const identity = { home, user: 'tester' };

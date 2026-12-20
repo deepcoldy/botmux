@@ -7,6 +7,10 @@ import {
   isV3DistillationAction,
   parseV3DistillationActionValue,
 } from '../src/im/lark/v3-distillation-card.js';
+import {
+  BOTMUX_CALLBACK_MARKER_KEY,
+  stampBotmuxCallbackMarkers,
+} from '../src/im/lark/callback-button-marker.js';
 
 const proposalId = `dp_${'a'.repeat(32)}`;
 const nonce = 'b'.repeat(64);
@@ -93,5 +97,30 @@ describe('v3 parameter distillation proposal card', () => {
     expect(parseV3DistillationActionValue(null)).toBeNull();
     expect(isV3DistillationAction(V3_DISTILL_ACCEPT_ACTION)).toBe(true);
     expect(isV3DistillationAction('v3_distill_future')).toBe(false);
+  });
+
+  it('accepts the egress callback marker (1 and Feishu string "1") after real stamping', () => {
+    const card = buildV3DistillationProposalCard({
+      proposalId,
+      nonce,
+      parameters: [{
+        name: 'city', type: 'string' as const, required: true, hasDefault: false,
+        replacementCount: 1, fieldCategories: [{ category: 'goal' as const, ordinal: 1 }],
+      }],
+    });
+    const stamped = JSON.parse(stampBotmuxCallbackMarkers(card)) as any;
+    const acceptValue = stamped.elements
+      .find((el: any) => el.tag === 'action')
+      .actions.find((b: any) => b.value?.action === V3_DISTILL_ACCEPT_ACTION).value;
+
+    expect(acceptValue[BOTMUX_CALLBACK_MARKER_KEY]).toBe(1);
+    expect(parseV3DistillationActionValue(acceptValue)).toMatchObject({
+      action: V3_DISTILL_ACCEPT_ACTION, proposalId, nonce,
+    });
+    expect(parseV3DistillationActionValue({ ...acceptValue, [BOTMUX_CALLBACK_MARKER_KEY]: '1' }))
+      .toMatchObject({ action: V3_DISTILL_ACCEPT_ACTION });
+    expect(parseV3DistillationActionValue({ ...acceptValue, [BOTMUX_CALLBACK_MARKER_KEY]: 2 })).toBeNull();
+    expect(parseV3DistillationActionValue({ ...acceptValue, [BOTMUX_CALLBACK_MARKER_KEY]: '0' })).toBeNull();
+    expect(parseV3DistillationActionValue({ ...acceptValue, forged: true })).toBeNull();
   });
 });

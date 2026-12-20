@@ -205,6 +205,7 @@ describe('startup circuit stops the exact failed input batch', () => {
     // retry stop in this generation or roll back the commit-unknown claim.
     for (const turnId of ['first', 'second', 'third']) {
       expect(h.scope.emittedTurnTerminals.statusOf('startup-test', turnId)).toBe('failed');
+      expect(h.scope.emittedTurnTerminals.retryPayload('startup-test', turnId, undefined, 'failed')).toBeUndefined();
     }
     expect(h.scope.inflightInputs.takeCarryOver()).toEqual([]);
     expect(h.scope.inflightInputs.takeStartedCarryOver()).toEqual([]);
@@ -415,6 +416,7 @@ function exitHarness(cliId = 'pi') {
   const h = harness(cliId);
   Object.assign(h.scope, {
     backend: {}, actuallyReattachedPersistent: false,
+    onlyloopsRunnerState: {},
     spawnStartedAtMs: Date.now(), startupNativeInputSeen: false,
     // The quiet screen was heuristically accepted as ready, but has not
     // produced a single native user/final record.
@@ -438,6 +440,10 @@ function exitHarness(cliId = 'pi') {
   });
   h.scope.observedBackend = h.scope.backend;
   h.scope.freshCliNeverReady = loadWorkerFunction('freshCliNeverReady', h.scope);
+  // The extracted backend-exit callback resets the runner-final receiver through
+  // this predicate (PR #5578 unified the cliId gate); bind the real pure helper
+  // so the slice eval resolves it like the worker module scope.
+  h.scope.hasMinimaxFinalControl = loadWorkerFunction('hasMinimaxFinalControl', h.scope);
   const transcript = loadWorkerFunction<(events: { kind: string }[]) => void>('noteSpawnArgvTurnStartTranscriptEvidence', h.scope);
   const consumed = loadWorkerFunction<(turnId: string, proof: string) => void>('acknowledgeNativeInputConsumed', h.scope);
   const onExit = loadBackendExit(h.scope);

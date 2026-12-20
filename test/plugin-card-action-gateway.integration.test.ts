@@ -3,7 +3,19 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createPluginCardActionGateway } from '../src/core/plugins/card-actions/gateway.js';
+import { normalizeInteractiveCardInput } from '../src/core/interactive-card-input.js';
+import { SqliteCardActionProvenanceStore } from '../src/core/plugins/card-action-provenance.js';
+import {
+  buildPluginCardActionCapabilitiesSnapshot,
+  parsePluginCardActionCapabilitiesSnapshot,
+  pluginCardActionCapabilityRecords,
+  serializePluginCardActionCapabilitiesSnapshot,
+} from '../src/core/plugins/card-actions/capabilities.js';
+import {
+  createPluginCardActionGateway,
+  createPluginCardCallbackPolicy,
+} from '../src/core/plugins/card-actions/gateway.js';
+import { derivePluginMicroFeedbackIdempotencyKey } from '../src/core/plugins/card-actions/protocol.js';
 import type { InstalledPluginRecord, PluginRegistryFile } from '../src/core/plugins/types.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
@@ -234,5 +246,169 @@ describe('plugin card action gateway loopback integration', () => {
     await expect(gateway.dispatch({ ...event, event_id: 'evt-after-reconnect' }, 'cli_current'))
       .resolves.toMatchObject({ toast: { type: 'success' } });
     expect(requestsFrom(fixture.logPath)).toHaveLength(1);
+  });
+
+  it('端到端验证 microFeedback 发卡策略、SQLite provenance、回环投递与替换卡刷新', async () => {
+    const fixture = await startFixture('micro-feedback-card', { token: 'mf-plugin-secret' });
+    const nowIso = new Date(0).toISOString();
+    const record: InstalledPluginRecord = {
+      id: 'cognition-feedback',
+      packageName: '@botmux-ai/plugin-cognition-feedback',
+      version: '1.0.0',
+      source: { type: 'local', spec: '/plugins/cognition-feedback' },
+      manifest: { schemaVersion: 1, id: 'cognition-feedback', service: { mode: 'auto' } },
+      contributions: {
+        service: { entry: 'service/index.js', mode: 'auto' },
+        cardActions: {
+          schemaVersion: 1,
+          microFeedback: true,
+          endpoint: '/botmux/card-actions/v1',
+        },
+      },
+      installedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const registry = registryFor(record);
+
+    // 1. Send-time CLI policy check via serialized capability snapshot
+    const snapshot = parsePluginCardActionCapabilitiesSnapshot(
+      serializePluginCardActionCapabilitiesSnapshot(
+        buildPluginCardActionCapabilitiesSnapshot([record.id], registry),
+      ),
+    );
+    expect(snapshot).toBeDefined();
+    const sendPolicy = createPluginCardCallbackPolicy(
+      pluginCardActionCapabilityRecords(snapshot!),
+      record.id,
+    );
+    const correctionCard = {
+      schema: '2.0',
+      body: {
+        elements: [
+          {
+            tag: 'form',
+            name: 'mf_correction_form',
+            elements: [
+              { tag: 'input', name: 'correction_text', input_type: 'multiline_text' },
+              {
+                tag: 'button',
+                name: 'submit_mf_correction',
+                form_action_type: 'submit',
+                behaviors: [
+                  {
+                    type: 'callback',
+                    value: {
+                      action: 'botmux.micro_feedback.corrected',
+                      target_id: 'loop:2026/alpha-1',
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    };
+    expect(normalizeInteractiveCardInput(JSON.stringify(correctionCard), { callbackPolicy: sendPolicy }).ok).toBe(true);
+    const badActionCard = {
+      schema: '2.0',
+      body: {
+        elements: [{
+          tag: 'button',
+          behaviors: [{ type: 'callback', value: { action: 'botmux.micro_feedback.evil', target_id: 'loop:1' } }],
+        }],
+      },
+    };
+    expect(normalizeInteractiveCardInput(JSON.stringify(badActionCard), { callbackPolicy: sendPolicy }).ok).toBe(false);
+
+    // 2. Record card-sender provenance in real SQLite store (simulating `botmux send --plugin-card-action`)
+    const dbRoot = mkdtempSync(join(tmpdir(), 'botmux-mf-provenance-'));
+    tempRoots.add(dbRoot);
+    const provenanceStore = SqliteCardActionProvenanceStore.open(join(dbRoot, 'provenance.sqlite'));
+    try {
+      provenanceStore.record({
+        messageId: 'om_mf_card_1',
+        larkAppId: 'cli_current',
+        pluginId: record.id,
+        source: 'cli-send',
+        createdAt: Date.now() - 10_000,
+      });
+      const initialCreatedAt = provenanceStore.get('om_mf_card_1')!.createdAt;
+
+      const gateway = createPluginCardActionGateway({
+        resolvePluginIds: appId => appId === 'cli_current' ? [record.id] : [],
+        readRegistry: () => registry,
+        readServiceState: () => ({
+          pluginId: record.id,
+          updatedAt: new Date().toISOString(),
+          status: 'online',
+          port: fixture.port,
+        }),
+        readToken: () => fixture.token,
+        readProvenance: messageId => provenanceStore.get(messageId),
+        recordProvenance: input => provenanceStore.record(input),
+      });
+
+      const ack = await gateway.dispatch({
+        event_id: 'evt-mf-1',
+        operator: { open_id: 'ou_human_1', union_id: 'on_human_1' },
+        context: { open_message_id: 'om_mf_card_1' },
+        action: {
+          name: 'submit_mf_correction',
+          value: {
+            action: 'botmux.micro_feedback.corrected',
+            target_id: 'loop:2026/alpha-1',
+          },
+          form_value: {
+            correction_text: '  Move deadline\x00\x1b to Friday\nnext week  ',
+          },
+        },
+      }, 'cli_current');
+
+      expect(ack).toMatchObject({
+        toast: { type: 'success', content: 'feedback recorded' },
+        card: { type: 'raw', data: { schema: '2.0' } },
+      });
+
+      const expectedKey = derivePluginMicroFeedbackIdempotencyKey({
+        larkAppId: 'cli_current',
+        openMessageId: 'om_mf_card_1',
+        operatorId: 'open:ou_human_1',
+        eventId: 'evt-mf-1',
+      });
+      expect(requestsFrom(fixture.logPath)).toEqual([expect.objectContaining({
+        method: 'POST',
+        url: '/botmux/card-actions/v1',
+        authorization: 'Bearer mf-plugin-secret',
+        contentType: 'application/json',
+        body: expect.objectContaining({
+          schemaVersion: 1,
+          eventId: 'evt-mf-1',
+          larkAppId: 'cli_current',
+          operator: { open_id: 'ou_human_1', union_id: 'on_human_1' },
+          context: { open_message_id: 'om_mf_card_1' },
+          actionName: 'botmux.micro_feedback.corrected',
+          microFeedback: {
+            schemaVersion: 1,
+            verdict: 'corrected',
+            targetId: 'loop:2026/alpha-1',
+            correctionText: 'Move deadline to Friday next week',
+            idempotencyKey: expectedKey,
+          },
+        }),
+      })]);
+
+      // 3. Same-owner provenance refreshed after validated replacement card
+      const refreshed = provenanceStore.get('om_mf_card_1');
+      expect(refreshed).toMatchObject({
+        messageId: 'om_mf_card_1',
+        larkAppId: 'cli_current',
+        pluginId: record.id,
+        source: 'plugin-card-response',
+      });
+      expect(refreshed!.createdAt).toBeGreaterThanOrEqual(initialCreatedAt);
+    } finally {
+      provenanceStore.close();
+    }
   });
 });

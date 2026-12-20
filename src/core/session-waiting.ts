@@ -1,5 +1,5 @@
 import type { DaemonSession } from './types.js';
-import { sessionExecutionActivity } from './session-execution-activity.js';
+import { executionDisplayTurnId, sessionExecutionActivity } from './session-execution-activity.js';
 import type { SessionWaitReason, SessionWaiting } from './session-wait-state.js';
 import { classifyPreviousTurnDispatch } from './wait-dispatch.js';
 import { liveTypeAheadTurnIds } from './type-ahead-prompt-queue.js';
@@ -28,7 +28,7 @@ export function sessionWaiting(ds: DaemonSession, nowMs = Date.now()): SessionWa
     return undefined;
   }
   const target = ds.streamCardDisplayTarget;
-  const turnId = (target?.mode === 'waiting-exact-turn' ? target.turnId : undefined) ?? ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId;
+  const turnId = (target?.mode === 'waiting-exact-turn' ? target.turnId : undefined) ?? executionDisplayTurnId(ds);
   const highWater = ds.turnDispatchAttemptHighWater;
   const scope = JSON.stringify([turnId, ds.workerGeneration, highWater && highWater.turnId === turnId ? highWater.dispatchAttempt : null]);
   const blocked = memory.get(ds);

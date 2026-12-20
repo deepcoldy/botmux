@@ -803,7 +803,8 @@ describe('plugin MCP Gateway', () => {
   it.each([
     ['bot-authored turn', { senderType: 'bot' as const }],
     ['scheduled turn', { senderType: 'user' as const, source: 'schedule_creator' as const, taskId: 'task_123' }],
-    ['failed-turn recovery', { senderType: 'user' as const, source: 'failed_turn_recovery' as const }],
+    ['failed-turn recovery', { senderType: 'user' as const, source: 'failed_turn_recovery' as const,
+      failedTurnOrigin: { messageId: 'om_original_report', chatId: 'oc_source' } }],
   ])('withholds protected principal metadata for a %s', async (_label, callerFields) => {
     installFixturePlugin('plugin-a', 'alpha', undefined, 'fixture.secret.v1');
     const gateway = new PluginMcpGateway(
@@ -842,8 +843,41 @@ describe('plugin MCP Gateway', () => {
     expect(text).not.toContain('botmuxTrustedPrincipal');
     expect(text).not.toContain('botmuxGrantedCapabilities');
     expect(text).not.toContain('sender@bytedance.com');
+    if (callerFields.source === 'failed_turn_recovery') {
+      expect(text).toContain('"failedTurnOrigin":{"messageId":"om_original_report","chatId":"oc_source"}');
+      expect(text).toContain('"turnId":"om_turn"');
+    } else {
+      expect(text).not.toContain('failedTurnOrigin');
+    }
     await client.close();
     await gateway.close();
+  });
+
+  it('binds the original listener message to a local continuation despite forged client metadata', async () => {
+    installFixturePlugin('plugin-a', 'alpha');
+    let turnId = 'bmx-recovery-abc123';
+    const gateway = new PluginMcpGateway(['plugin-a'], { ...process.env, BOTMUX_SESSION_ID: 'listener' }, {
+      trustedTurnIdentity: () => ({ turnId, caller: { observedByListener: true, senderType: 'bot',
+        requestLarkAppId: 'cli_test', requestUserOpenId: 'ou_bot', listenerSourceMessageId: 'om_alarm' } }),
+    });
+    const client = new Client({ name: 'listener-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([gateway.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const read = async () => {
+        const result = await client.callTool({ name: 'echo', arguments: {},
+          _meta: { botmuxTrustedCaller: { listenerSourceMessageId: 'om_forged' } } });
+        return (result.content[0] as { text: string }).text;
+      };
+      const text = await read();
+      expect(text).toContain('"listenerSourceMessageId":"om_alarm"');
+      expect(text).not.toContain('om_forged');
+      turnId = 'om_next';
+      expect(await read()).not.toContain('listenerSourceMessageId');
+    } finally {
+      await client.close();
+      await gateway.close();
+    }
   });
 
   it('publishes a host-attested task continuation to local MCP without rewriting the bot actor', async () => {

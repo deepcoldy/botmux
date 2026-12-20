@@ -21,7 +21,7 @@ import type { Readable, Writable } from 'node:stream';
  *   with exit 142 (`SIGALRM`) and killing healthy long-lived sessions.
  * - `command` bypasses exported `BASH_FUNC_*` functions, and `PATH` places
  *   `/usr/bin:/bin` before any caller `PATH` entry when invoking `sleep 1`. */
-const OWNER_GUARD = `
+export const OWNER_GUARD = `
 exec 4<&0
 (
   set +eu

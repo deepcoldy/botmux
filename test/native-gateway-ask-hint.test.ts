@@ -46,10 +46,8 @@ beforeAll(() => { codexHome = mkdtempSync(join(tmpdir(), 'botmux-ask-hint-codex-
 afterAll(() => rmSync(codexHome, { recursive: true, force: true }));
 afterEach(() => vi.unstubAllEnvs());
 
-/** A fresh module graph, as a fresh core process has: the spawn path installs
- *  the ask skill once per CLI per process (worker-pool's once-gate). */
+/** Reset the per-process skill gate, as a fresh core process would. */
 async function freshCore() {
-  vi.resetModules();
   const [sm, inj, registry, pool, bots, store] = await Promise.all([
     import('../src/core/session-manager.js'),
     import('../src/skills/injection-mode.js'),
@@ -58,6 +56,8 @@ async function freshCore() {
     import('../src/bot-registry.js'),
     import('../src/services/session-store.js'),
   ]);
+  pool.__testOnly_resetCliSkillInstallations();
+  bots.__testOnly_resetBotRegistry();
   enter('native', 'codex');
   for (const cfg of bots.loadBotConfigs()) bots.registerBot(cfg);
   store.init(APP);

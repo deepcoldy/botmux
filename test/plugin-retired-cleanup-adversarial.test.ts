@@ -16,11 +16,11 @@ import { withPluginServiceLock, withPluginServiceLockSync } from '../src/core/pl
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 // Forward to the real filesystem; spies inject faults at individual I/O boundaries.
-vi.mock('node:fs', async original => ({
-  ...await original<typeof import('node:fs')>(),
+vi.mock('node:fs', () => ({
+  ...require('node:fs') as typeof import('node:fs'),
 }));
-vi.mock('node:child_process', async original => ({
-  ...await original<typeof import('node:child_process')>(),
+vi.mock('node:child_process', () => ({
+  ...require('node:child_process') as typeof import('node:child_process'),
 }));
 
 let home: string;

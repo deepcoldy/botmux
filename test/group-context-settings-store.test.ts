@@ -19,6 +19,7 @@ import { createDurableConfigCoordinator } from '../src/services/durable-config-c
 import { setDurableConfigCoordinator } from '../src/services/durable-config-mutation.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { logger } from '../src/utils/logger.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const roots: string[] = [];
 
@@ -87,9 +88,17 @@ describe('group context settings store', () => {
     });
     expect(statSync(path).mode & 0o777).toBe(0o600);
 
-    vi.resetModules();
-    const fresh = await import('../src/services/group-context-settings-store.js');
-    expect(fresh.getGroupContextSettings('app_three', 'oc_group', dir).enabled).toBe(true);
+    const child = spawnSyncTsEvalWithRepoImports(`
+      import { getGroupContextSettings } from './src/services/group-context-settings-store.js';
+      const dir = process.env.GROUP_CONTEXT_TEST_DIR;
+      process.stdout.write(JSON.stringify(getGroupContextSettings('app_three', 'oc_group', dir)));
+    `, {
+      cwd: process.cwd(),
+      env: { ...process.env, GROUP_CONTEXT_TEST_DIR: dir },
+      encoding: 'utf8',
+    });
+    expect(child.status, String(child.stderr)).toBe(0);
+    expect(JSON.parse(child.stdout).enabled).toBe(true);
   });
 
   it('uses an explicitly configured shared canonical file across data directories', async () => {

@@ -2,7 +2,7 @@
 
 [中文](doubao.md) · [Back to README](../README.en.md)
 
-Botmux's `cliId: "doubao"` bridges the local **interactive Doubao CLI TUI**. It does not call a model API directly or use `-p` for ordinary sessions. Doubao owns its models, tools, authentication, and native conversations; Botmux handles input, terminal display, final-answer collection, and exact session resume.
+Botmux's `cliId: "doubao"` bridges the local **interactive Doubao CLI TUI** by default and also offers an explicitly opt-in ACP protocol mode. It does not turn ordinary sessions into direct model API calls or use `-p` as their entrypoint. Doubao owns its models, tools, authentication, and native conversations; Botmux handles input, terminal display, final-answer collection, and exact session resume. Except for the differences described under “Optional ACP transport,” this document describes the default `terminal` mode.
 
 > Use a Botmux build that includes this adapter. If setup does not list Doubao or `/cli doubao` reports an unknown CLI, install a build containing this change first. Installing Doubao alone does not add an adapter to an older Botmux. Native acceptance testing used Doubao CLI 2.31.0 on macOS; untested versions are not guaranteed compatible.
 
@@ -70,6 +70,41 @@ botmux restart
 
 Restart affects the Bots in that deployment. Updated configuration need not rewrite the arguments of an already-running CLI; create a new session to verify a new CLI/model. For source checkouts, follow the [repository runtime rules](../AGENTS.md) instead of assuming a global `botmux` command points to that checkout.
 
+## 2.1 Optional ACP transport (off by default)
+
+Doubao CLI **2.38.4 or later** includes an ACP v1 stdio server. This adapter and the boundaries below were validated against **2.41.1**. Check `doubao --version`, then explicitly enable ACP in the target Bot's `env`:
+
+```json
+{
+  "cliId": "doubao",
+  "env": {
+    "DOUBAO_BOTMUX_TRANSPORT": "acp"
+  }
+}
+```
+
+The only valid values are `terminal` (the default) and `acp`. Empty or other values fail explicitly rather than silently falling back. This is **not a recommended global default**: bots without the setting retain the original TUI and dual-file transcript behavior unchanged.
+
+**Opt in when creating a topic, before its first turn.** Botmux persists the transport per session. A session with a native ID, a surviving pane, or a saved transport marker must keep that transport across cold restarts and warm reattachment. Terminal and ACP share Doubao's native decimal conversations, so `doubao --resume <decimal-id>` still works manually on the host, but a live TUI cannot be reattached as an ACP runner or accept framed input in the other direction. Start a new topic to switch instead of editing this variable under an existing session.
+
+How ACP mode works:
+
+- A persistent `doubao-runner` accepts bounded frames correlated by turn ID. It starts one owned `doubao acp serve` child per turn and reaps it afterward. The next turn uses `session/load` with the exact saved decimal ID. A child crash never triggers a “latest conversation” guess or silently downgrades recovery to `session/new`.
+- `initialize` carries a non-empty `clientInfo.name`. The decimal ID returned by the first `session/new` is immediately authoritative and persisted by Botmux; no `assignment.md` scan or `botmux_input_id` suffix is involved.
+- `agent_message_chunk` produces the final reply directly, with a new message segment after tool activity replacing interim narration. `agent_thought_chunk`, `tool_call`, `tool_call_update`, and `plan` feed the CoT/execution timeline and observe progress events. Final replies no longer wait for `--export`, and tool-status lines are not appended to the answer.
+- Only `end_turn` is success. `cancelled` settles as cancellation; `max_tokens`, `refusal`, and unknown stop reasons settle as failures. The card ⏹ button, `/stop`, and runner ^C send `session/cancel`, allow a bounded native cancellation response, and then reap the turn's child.
+- `model` and `reasoningEffort` pass through native `--model` and `--effort`; the existing model catalog probes are reused. `DOUBAO_CLI_NO_UPDATE_CHECK=1` is injected as before.
+- ACP launches with `--permission-mode bypass_permissions`, **without adding `-y`**. If 2.41.1 still sends `session/request_permission`, the headless runner selects only an explicitly advertised `allow_once` option ID (then `allow_always` as fallback); without an allow option it returns cancelled instead of guessing from a localized label. `disableCliBypass: true` is incompatible with ACP and fails before launch. Use terminal transport for interactive permissions.
+
+`replyDelivery` still defaults to `transcript`, but the runner final is authoritative instead of `trajectory.jsonl`; the legacy disk bridge is not started for that ACP session. Oncall sandbox behavior is unchanged. Because the runner final uses control frames rather than host-readable files, **ACP + `sandbox: "scratch"` can retain transcript delivery and also supports zero injection**. This intentionally differs from terminal + scratch, which still falls back to `send`. Remote backends, custom wrappers, and `startupCommands` are unsupported with ACP, and ACP does not relax host-image sandbox restrictions.
+
+Current 2.41.1 boundaries:
+
+- `promptCapabilities.image` is false, so prompts contain text blocks only. `RichMediaCard` / `MediaCard` and Markdown images in final text still use the existing `normalizeDoubaoReplyImages` and upload path, with the same directory, count, size, and sandbox restrictions.
+- Botmux does not send `systemPrompt` in `session/new`. Its append-versus-override semantics in 2.41.1 are unverified; until overriding Doubao's built-in system prompt is proven safe, ordinary first-turn context is used instead.
+- ACP stdio `mcpServers` can describe local subprocess servers, but the Doubao adapter has no verified Botmux stdio MCP gateway configuration to reuse. It sends an explicit empty list rather than guessing a mapping, and does not enable HTTP/SSE MCP.
+- `session/fork` and `usage_update` are unavailable, and `interaction.ask` has no separate ACP callback. Do not assume native permission/question flows become Lark choice cards.
+
 ## 3. Chat, interrupt, and resume
 
 - DM the Bot or @ it in a configured group/topic. Follow up in the same session to retain context.
@@ -87,6 +122,10 @@ Restart affects the Bots in that deployment. Updated configuration need not rewr
 ### Final-answer collection
 
 Final text is harvested from local native logs: user sections in `assignment.md` and terminal assistant rows in `trajectory.jsonl`. Tool results and intermediate narration with `tool_calls` are not final answers. **The model need not run `botmux send` to deliver its final result.** HTTP wait mode uses the same bridge and returns `output.content`.
+
+After an interruption, a session can switch to relying on `--export` to keep late replies from reaching the next turn. If a legacy CLI explicitly rejects that option, Botmux checks both complete logs (up to 16 MiB each). It forwards only the current reply, and only if all earlier turns ended, the current request starts at the recorded submit position, neither the request nor the reply repeats an earlier one, and every tool call has a result. The export-only safeguard stays in place.
+
+If Botmux cannot verify the reply, check the Web terminal before repeating the task. Start a new topic to continue.
 
 Tool calls and results also feed Botmux's existing execution timeline while a task runs, including file reads, code searches, and shell commands. Updates follow the native log writes; these cosmetic events never complete a turn or replace its final reply, and private model reasoning fields are not read.
 
@@ -173,6 +212,8 @@ Use the Bun version pinned in `package.json`, in a checkout whose dependencies a
 bun run test -- test/doubao-adapter.test.ts test/doubao-transcript.test.ts \
   test/structured-bridge-clis.test.ts test/structured-bridge-spec.test.ts \
   test/cli-id-roster-derivation.test.ts test/local-cli-opener.test.ts
+bun run test -- test/doubao-acp.test.ts test/doubao-transport.test.ts \
+  test/doubao-runner.test.ts test/worker-doubao-acp.integration.test.ts
 bun run build
 BOTMUX_DOUBAO_E2E=1 bun run test:e2e -- \
   test/doubao-input.e2e.ts test/doubao-worker.e2e.ts

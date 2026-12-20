@@ -15,12 +15,12 @@ let dataDir: string, skills: string[], store: ImprovementStore;
 const options = () => ({ appId, dataDir, store, current: () => true, allowedSkills: () => new Set(skills) });
 const owner = 'ou_owner';
 
-function seedProposal(): ImprovementProposal {
+function seedProposal(newMode: 'once' | 'compact' = 'once'): ImprovementProposal {
   const proposal: ImprovementProposal = { id: 'test', version: 'version', nonce: 'nonce', epoch: 1, owner,
     createdAt: Date.now(), state: 'approved', coverage: { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
     evidence: [], notification: { state: 'pending' }, edits: [
       { targetId: 'team-role', content: 'Revised role', rationale: 'Context', diff: '', evidenceIds: [],
-        target: { kind: 'role', oldRole: 'Original role', oldMode: 'every', newMode: 'once' } },
+        target: { kind: 'role', oldRole: 'Original role', oldMode: 'every', newMode } },
       ...skills.map((path, n) => ({ targetId: String(n), content: 'Revised skill', rationale: 'Context', diff: '',
         evidenceIds: [], target: { kind: 'skill' as const, path, oldSha256: sha256('Original skill') } })),
     ] };
@@ -140,11 +140,11 @@ it('discovers canonical user-level skills when includeUserSkills is enabled and 
   }
 });
 
-it('applies a complete batch then reverse-CAS preserves post-approval human edits', () => {
-  const p = seedProposal();
+it.each(['once', 'compact'] as const)('applies a complete %s batch then reverse-CAS preserves post-approval human edits', mode => {
+  const p = seedProposal(mode);
   const originalMode = statSync(teamRolePaths(appId, dataDir).role).mode & 0o777;
   applyImprovement(options(), p.id);
-  expect(readTeamRoleStrict(appId, dataDir)).toEqual({ role: 'Revised role', injectMode: 'once' });
+  expect(readTeamRoleStrict(appId, dataDir)).toEqual({ role: 'Revised role', injectMode: mode });
   expect(store.readProposal(p.id)?.snapshots?.map(s => s.before?.mode)).toEqual([originalMode, undefined, 0o640, 0o640]);
   writeFileSync(skills[1]!, 'Later human edit');
   expect(rollbackImprovement({ ...options(), current: () => false }, p.id, owner, p.version)).toBe(true);

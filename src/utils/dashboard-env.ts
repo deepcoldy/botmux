@@ -6,10 +6,10 @@
 // wants). index-dashboard.ts used to dotenv-load that file WHOLESALE into
 // process.env, and the dashboard process is the worst place in the fleet for
 // that: it forks `botmux start-bot/stop-bot` children, a global npm/pnpm/bun
-// install (whose lifecycle scripts run with the inherited env), herdr plugin
-// installs, and it starts plugin PM2 services — every one of
-// those inherited the whole file. A secret that has no consumer in the
-// dashboard must therefore never enter its process.env at all.
+// install (whose lifecycle scripts run with the inherited env), and it starts
+// plugin PM2 services — every one of those inherited the whole file. A secret
+// that has no consumer in the dashboard must therefore never enter its
+// process.env at all.
 //
 // So the entry loads the file into a side object and copies over ONLY the keys
 // the dashboard actually consumes (this module's allowlist). Everything else —
@@ -67,6 +67,14 @@ export const DASHBOARD_ENV_ALLOWLIST = [
   'BOTMUX_DURABLE_SESSION_CORRUPT_RETENTION_DAYS',
   'BOTMUX_DURABLE_SESSION_CAPACITY_LIMIT',
   'BOTMUX_DURABLE_SESSION_GC_INTERVAL_MS',
+  // Terminal coordination queue retention GC (durable-queue-retention.ts),
+  // started by dashboard.ts in primary coordination mode. Without these here
+  // an operator's ~/.botmux/.env knobs — including the ENABLED=false rollback
+  // switch — would be silently dropped by the allowlisted entry loader.
+  'BOTMUX_DURABLE_QUEUE_GC_ENABLED',
+  'BOTMUX_DURABLE_INBOX_RETENTION_DAYS',
+  'BOTMUX_DURABLE_QUEUE_GC_INTERVAL_MINUTES',
+  'BOTMUX_DURABLE_QUEUE_GC_BATCH_LIMIT',
   'http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY',
   'no_proxy', 'NO_PROXY', 'all_proxy', 'ALL_PROXY',
 ] as const;

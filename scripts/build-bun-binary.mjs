@@ -304,7 +304,20 @@ async function buildOne({ target, out, nativeStatusRelayPath, splitting }) {
   if (!/^[a-f0-9]{64}$/.test(runtimeBuildId)) throw new Error('Invalid runtime build id; run bun run build first');
   const result = await Bun.build({
     entrypoints: [entry],
-    compile: { outfile, ...(target ? { target } : {}) },
+    compile: {
+      outfile,
+      ...(target ? { target } : {}),
+      // Disable project bunfig/preload autoload: a preload executes code before
+      // the dedicated core scrubs its per-launch credential and could read it.
+      // Dotenv autoload is intentionally NOT disabled here: the plugin
+      // supervisor is spawned with cwd=~/.botmux and relies on Bun loading that
+      // directory's .env to propagate operator variables to plugin services
+      // (guarded by scripts/smoke-bun-binary.mjs). Dotenv executes no code and
+      // never overrides an existing variable, so it cannot replace the
+      // host-set core credential; the core launch additionally passes
+      // --no-env-file/--config=/dev/null as a per-launch fence.
+      autoloadBunfig: false,
+    },
     minify: true,
     // Keep the bulk of the CLI in deferred chunks so leaf commands such as
     // statusline avoid parsing it on every invocation. Bun embeds the chunks

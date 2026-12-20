@@ -14,6 +14,9 @@ import * as workerPool from '../src/core/worker-pool.js';
 import * as bots from '../src/bot-registry.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { controllerForSession } from '../src/core/session-controller.js';
+import { recoverAsyncCompletion } from '../src/core/async-completion-recovery.js';
+import { NATIVE_GATEWAY_MERGED_TURNS_ENV } from '../src/core/runtime-mode.js';
+import * as triggers from '../src/services/async-trigger-store.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { admitSessionCommand } from '../src/services/session-command-gateway.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
@@ -233,6 +236,43 @@ async function startWorker({ opening = true, cliPid = process.ppid, restart = fa
     /** A live screen callback: it runs under the binding current at the time. */
     inCurrentBinding: (work: () => void) => scope.run(scope.currentBinding()!, async () => { work(); await drain(); }) };
 }
+
+it('recovers a gateway group when both IPC events commit before either delivery resumes', async () => {
+  const { ds, controller, scope, binding, bridge } = await startWorker({ opening: false });
+  const member = 'trg_member', host = 'trg_host';
+  ds.session.larkAppId = APP;
+  ds.session.cliId = 'codex';
+  ds.session.chatId = ds.chatId = 'http_async_recovery';
+  ds.asyncTriggerResults = new Map([member, host].map(id => [id, { status: 'pending', createdAt: Date.now() }]));
+  for (const id of [member, host]) {
+    triggers.recordPending(SESSION, id, Date.now(), APP);
+    scope.rememberExecution(controller.admitInput(id), binding);
+  }
+  vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+  vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+  vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, '1');
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const flush = vi.spyOn(controller, 'flushPrimary').mockImplementation(() => blocked);
+  const pending = Promise.all([
+    bridge({ type: 'final_output', sessionId: SESSION, turnId: host, content: 'answer', lastUuid: host, gatewayMergedTurnIds: [member] }),
+    bridge({ type: 'turn_terminal', sessionId: SESSION, turnId: host, status: 'completed', absorbedTurnIds: [member] }),
+  ]);
+  try {
+    expect(controller.store.executions(controller.ref, host)[0]).toMatchObject({
+      terminal: { status: 'succeeded' }, output: { content: 'answer' },
+    });
+    expect(triggers.lookupStrict(SESSION, host)?.result.status).toBe('pending');
+    recoverAsyncCompletion(SESSION, APP, triggers.lookupStrict(SESSION, host), () => ds.session);
+    expect(triggers.lookupGatewayAbsorption(SESSION, APP, member)?.output.content).toBe('answer');
+  } finally {
+    flush.mockRestore();
+    release();
+    try { await pending; } finally { vi.unstubAllEnvs(); }
+  }
+  expect(ds.asyncTriggerResults.get(host)).toMatchObject({ status: 'completed', content: 'answer' });
+  expect(ds.asyncTriggerResults.get(member)).toMatchObject({ status: 'completed', content: '' });
+});
 
 const answers = (...turnIds: string[]) => turnIds.map(turnId => expect.stringContaining(`answer for ${turnId}`));
 const lostTurnWarnings = (warn: ReturnType<typeof vi.spyOn>) => warn.mock.calls.map(([line]) => String(line))

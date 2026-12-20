@@ -546,6 +546,74 @@ export function isPureCardUpgradeFallback(content: string): boolean {
   return stripped.startsWith(CARD_UPGRADE_FALLBACK);
 }
 
+/** A line that is only a bare media placeholder (no alt text), e.g. `[图片 1]`. */
+const BARE_MEDIA_PLACEHOLDER_LINE_RE = /^\[(?:图片|文件|视频|语音)(?:\s+\d+)?\]$/;
+
+/**
+ * The fixed Lark upgrade-notice template. Beyond the bare marker the platform
+ * also emits the established suffix `，以查看内容` (and an optional trailing
+ * sentence punctuation). This is an allowlist of the exact known templates —
+ * NOT a prefix match — so a real sentence that merely begins with the marker
+ * (e.g. "请升级…后，可在历史页查看审批详情") is still treated as authored
+ * content. Mirrors the canonical guard in services/group-context-content.ts.
+ */
+const CANONICAL_UPGRADE_NOTICE_RE = /^请升级至最新版本客户端(?:[，,]以查看内容)?[。.!！]?$/;
+
+/**
+ * Strict match for one rendered notice line: strip leading media placeholders
+ * (`[图片]`, `[文件 1]`, …) then require the remainder to be one of the fixed
+ * upgrade templates.
+ */
+function isCanonicalUpgradeNoticeLine(line: string): boolean {
+  const rest = line.replace(/^(?:\s*\[(?:图片|文件|视频|语音)(?:\s+\d+)?\])+/, '').trim();
+  return CANONICAL_UPGRADE_NOTICE_RE.test(rest);
+}
+
+/**
+ * Structural test for Lark's "upgrade your client" placeholder card, covering
+ * the JSON Schema 2.0 / Format A B-face that {@link isPureCardUpgradeFallback}
+ * misses because the payload starts with `{`.
+ *
+ * The placeholder renders to nothing but the fixed notice line(s) (plus optional
+ * bare media placeholders from alt-less images). A real card that quotes the
+ * notice — even on the same line with additional authored text — has other
+ * substantive content and is NOT classified as fallback.
+ */
+/** Decode literal `\uXXXX` escapes so an escaped marker still matches. */
+function decodeUnicodeEscapes(s: string): string {
+  return s.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
+}
+
+export function isUpgradeFallbackCardContent(content: string): boolean {
+  if (typeof content !== 'string') return false;
+  // The raw substring check misses markers encoded as `\u8bf7`; test both the
+  // literal and a unicode-unescaped view before doing structural work.
+  if (!content.includes(CARD_UPGRADE_FALLBACK) && !decodeUnicodeEscapes(content).includes(CARD_UPGRADE_FALLBACK)) {
+    return false;
+  }
+  // user_dsl wraps the real card JSON one level deep; classify the inner payload
+  // (tryParseCardJson unwraps the same way) so a wrapped placeholder is detected.
+  const candidate = unwrapUserDslContent(content) ?? content;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch {
+    return isCanonicalUpgradeNoticeLine(decodeUnicodeEscapes(candidate).trim());
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return isCanonicalUpgradeNoticeLine(decodeUnicodeEscapes(candidate).trim());
+  }
+  const lines = extractCardContent(candidate)
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+    // Alt-less media in the placeholder renders as a bare `[图片]` line; it is
+    // zero-information and must not defeat the "only the notice" test.
+    .filter(line => !BARE_MEDIA_PLACEHOLDER_LINE_RE.test(line));
+  if (lines.length === 0) return isCanonicalUpgradeNoticeLine(decodeUnicodeEscapes(candidate).trim());
+  return lines.every(line => isCanonicalUpgradeNoticeLine(decodeUnicodeEscapes(line)));
+}
+
 export interface MessageResource {
   type: 'image' | 'file' | 'video';
   key: string;
@@ -1520,6 +1588,39 @@ function hasCurrentFooterMarker(value: unknown): value is string {
   return typeof value === 'string' && value.includes(REPLY_CARD_FOOTER_MARKER);
 }
 
+/** Lark may split the four-character signature across adjacent inline text
+ * nodes. Coalesce only a run that proves a signature OUTSIDE any trailing
+ * 12–17 character purpose carrier. A purpose-only run must stay uncoalesced:
+ * otherwise its embedded four-character substring would masquerade as a signed
+ * footer before the paragraph-level purpose cleanup can remove it. */
+function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
+  const out: any[] = [];
+  for (let index = 0; index < paragraph.length;) {
+    const node = paragraph[index];
+    if (node?.tag !== 'text' || typeof node.text !== 'string') {
+      out.push(node);
+      index++;
+      continue;
+    }
+    let end = index + 1;
+    while (end < paragraph.length
+      && paragraph[end]?.tag === 'text' && typeof paragraph[end].text === 'string') end++;
+    const run = paragraph.slice(index, end);
+    if (run.length > 1 && !run.some(item => hasCurrentFooterMarker(item.text))) {
+      const text = run.map(item => item.text).join('');
+      if (hasCurrentFooterMarker(stripTrailingGroupContextCardPurposeMarker(text))) {
+        out.push({ ...run[0], text });
+      } else {
+        out.push(...run);
+      }
+    } else {
+      out.push(...run);
+    }
+    index = end;
+  }
+  return out;
+}
+
 function isSignedFormatBFooterLine(line: string): boolean {
   const inner = greyFontInner(line);
   return inner !== null && (hasCurrentFooterMarker(inner) || hasExactMarkerMarkdown(inner));
@@ -1739,11 +1840,12 @@ export function isFooterOnlyBotCardMention(message: {
       }
     }
     for (let paragraphIndex = 0; paragraphIndex < rootElements.length; paragraphIndex++) {
-      const paragraph = rootElements[paragraphIndex];
-      if (!Array.isArray(paragraph)) {
-        visit(paragraph);
+      const rawParagraph = rootElements[paragraphIndex];
+      if (!Array.isArray(rawParagraph)) {
+        visit(rawParagraph);
         continue;
       }
+      const paragraph = coalesceSplitFormatAFooterMarkers(rawParagraph);
       // Multiple reserved markers make the paragraph's signed span ambiguous.
       // Fail open for the WHOLE paragraph; otherwise the legacy scan below can
       // re-sign a trailing at even after the strict recognizer rejected it.
@@ -1871,8 +1973,9 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
           }
         }
         for (let paragraphIndex = 0; paragraphIndex < rootElements.length; paragraphIndex++) {
-          const paragraph = rootElements[paragraphIndex];
-          if (!Array.isArray(paragraph)) continue;
+          const rawParagraph = rootElements[paragraphIndex];
+          if (!Array.isArray(rawParagraph)) continue;
+          const paragraph = coalesceSplitFormatAFooterMarkers(rawParagraph);
           if (
             paragraphIndex === lastMeaningfulParagraphIndex
             && isLegacyFormatAFooterParagraph(paragraph)
@@ -1954,7 +2057,12 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
               buttons.push(opts.length ? `${head} | 选项: ${opts.join(' / ')}]` : `${head}]`);
             }
           }
-          const line = textNodes.join('').trim();
+          // Lark can split one trailing purpose carrier across several inline
+          // text nodes. In that shape no individual node contains the four-char
+          // footer signature, so the node-level checks above cannot see it.
+          // Strip once more after joining; signed footers have already latched
+          // `inSignedFooter` and never reach the ordinary body append below.
+          const line = stripTrailingGroupContextCardPurposeMarker(textNodes.join('')).trim();
           if (line) {
             if (inSignedFooter) {
               const lastBreak = line.lastIndexOf('\n');
@@ -2312,7 +2420,7 @@ const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
   'retry_last_task', 'takeover', 'term_action', 'toggle_display',
   'toggle_stream', 'toggle_keys_panel', 'pin_more_actions',
   'tui_keys', 'tui_text_input', 'voice_summary',
-  'reply_card_menu', 'reply_model_pick', 'session_model_pick', 'session_effort_pick', 'session_effort_apply', 'models_default_pick', 'models_default_effort_pick', 'reply_menu_cancel',
+  'set_reasoning_effort', 'reply_card_menu', 'reply_model_pick', 'session_model_pick', 'session_effort_pick', 'session_effort_apply', 'models_default_pick', 'models_default_effort_pick', 'reply_menu_cancel',
   // pendingRepo gates
   'repo_manual_submit', 'repo_worktree_submit', 'skip_repo',
   'worktree_toggle_mode', 'repo_rebuild_worktree',

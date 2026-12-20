@@ -4,8 +4,8 @@ import { webhookCredentialProofHeader, webhookChatScopeHeader } from '../platfor
 import type { ConnectorAgent } from '../core/agent-template-selector.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
-import { hasTriggerHostOption, hasTriggerIdentityClaim, validateTriggerRequest } from '../services/trigger-types.js';
+import type { TriggerRequest, TriggerResponse, WebhookWorkingDirAuthority } from '../services/trigger-types.js';
+import { hasTriggerHostOption, hasTriggerIdentityClaim, validateTriggerRequest, WEBHOOK_WORKING_DIR_HEADER } from '../services/trigger-types.js';
 import {
   appendTriggerLog,
   type TriggerLogRequest,
@@ -116,6 +116,7 @@ export async function dispatchTriggerRequest(
   logContext?: TriggerDispatchLogContext,
   webhookUser?: VerifiedWebhookUser,
   connectorAgent?: ConnectorAgent,
+  webhookWorkingDir: WebhookWorkingDirAuthority = false,
 ): Promise<{ status: number; body: TriggerResponse }> {
   // Both turn and workflow are proxied by botId to the owning daemon. Requests
   // carrying host-only fields use /api/trigger/host, and requests carrying
@@ -132,13 +133,21 @@ export async function dispatchTriggerRequest(
   const hasEnv = body.options?.env !== undefined;
   const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined || hasEnv;
   const ownerUnion = body.actorUnionId !== undefined;
+  const webhookWorkingDirMarked = webhookWorkingDir === true || typeof webhookWorkingDir === 'object';
+  const deferredWebhookWorkingDir = typeof webhookWorkingDir === 'object' ? webhookWorkingDir : undefined;
+  // This route is deliberately new: an older daemon must 404 instead of
+  // accepting a webhook directory through the pre-existing generic host route
+  // and silently dropping the existing-session conflict check.
+  const webhookWorkingDirRoute = !webhookUser && !ownerUnion && body.actor !== 'owner'
+    && (deferredWebhookWorkingDir !== undefined || (webhookWorkingDirMarked && !connectorAgent));
   let daemonPath = '/api/trigger';
   if (webhookUser) daemonPath = '/api/trigger/webhook-user';
   else if (ownerUnion) daemonPath = '/api/trigger/owner-union';
+  else if (webhookWorkingDirRoute) daemonPath = '/api/trigger/webhook-working-dir';
   else if (hostFields) daemonPath = '/api/trigger/host';
   else if (body.actor === 'owner') daemonPath = '/api/trigger/owner';
-  if (connectorAgent) daemonPath = webhookUser ? '/api/trigger/webhook-user-agent' : '/api/trigger/webhook-agent';
-  if (requiresTemplateProtocol(connectorAgent)) daemonPath = webhookUser ? '/api/trigger/webhook-user-template' : '/api/trigger/webhook-template';
+  if (connectorAgent && !webhookWorkingDirRoute) daemonPath = webhookUser ? '/api/trigger/webhook-user-agent' : '/api/trigger/webhook-agent';
+  if (requiresTemplateProtocol(connectorAgent) && !webhookWorkingDirRoute) daemonPath = webhookUser ? '/api/trigger/webhook-user-template' : '/api/trigger/webhook-template';
   const trigger = webhookUser ? { ...body, runAs: webhookUser.email, payloadTrusted: undefined } : body;
   let upstream: Response;
   try {
@@ -148,9 +157,15 @@ export async function dispatchTriggerRequest(
         'content-type': 'application/json',
         ...(webhookUser?.chatScope !== undefined ? { [webhookChatScopeHeader]: JSON.stringify(webhookUser.chatScope) } : {}),
         ...(webhookUser?.credentialProof ? { [webhookCredentialProofHeader]: webhookUser.credentialProof } : {}),
+        ...(webhookWorkingDirMarked ? { [WEBHOOK_WORKING_DIR_HEADER]: '1' } : {}),
       },
-      // Connector configuration travels outside the public request and its durable retry hash.
-      body: JSON.stringify(connectorAgent ? { trigger, agent: connectorAgent } : trigger),
+      // Connector configuration and deferred directory authority travel outside
+      // the public request and its durable retry hash.
+      body: JSON.stringify(connectorAgent
+        ? { trigger, agent: connectorAgent, ...(deferredWebhookWorkingDir ? { webhookWorkingDir: deferredWebhookWorkingDir } : {}) }
+        : webhookWorkingDirRoute
+          ? { trigger, ...(deferredWebhookWorkingDir ? { webhookWorkingDir: deferredWebhookWorkingDir } : {}) }
+          : trigger),
     });
   } catch (error: any) {
     upstream = new Response(JSON.stringify({

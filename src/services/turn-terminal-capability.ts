@@ -16,20 +16,23 @@ export interface TurnTerminalCapabilityOptions {
   readonly scratch?: boolean;
 }
 
-/** Mira/Mir/headless dsh/MiniMax/AtomCode/Qoder CLI emit runner control records through terminal OSC. */
-export const APP_RUNNER_OSC_CLI_IDS: ReadonlySet<string> = new Set(['mira', 'mir', 'dsh', 'minimax', 'atomcode', 'qodercli']);
+/** Mira/Mir/headless dsh/MiniMax/AtomCode/Qoder CLI/OnlyLoops/Linbo emit runner control records through terminal OSC. */
+export const APP_RUNNER_OSC_CLI_IDS: ReadonlySet<string> = new Set(['mira', 'mir', 'dsh', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo']);
 
 /** Exact worker OSC-decoder gate. Codex App is deliberately absent: its trusted
- * control records arrive over a signed Unix socket, not terminal output. */
+ * control records arrive over a signed Unix socket, not terminal output.
+ * Antigravity/Doubao are conditional because their default native TUI must keep
+ * the legacy byte stream unchanged. */
 export function hasAppRunnerOscControlChannel(cliId: string | undefined, adapter?: TurnTerminalAdapter | null): boolean {
   return APP_RUNNER_OSC_CLI_IDS.has(cliId ?? '')
-    || (cliId === 'antigravity' && adapter?.runnerFramedInput === true);
+    || ((cliId === 'antigravity' || cliId === 'doubao') && adapter?.runnerFramedInput === true);
 }
 
 /** Keep worker bridge activation and daemon idle-UI decisions in lockstep.
  * ACP frames provide their own terminal. A scratch COW sandbox hides local
  * transcript mirrors from the host reader. */
 export function hasStructuredBridgeTurnTerminal(opts: TurnTerminalCapabilityOptions): boolean {
+  if (opts.cliId === 'doubao' && opts.adapter?.runnerFramedInput === true) return false;
   if (opts.cliId === 'antigravity') {
     if (opts.adapter?.runnerFramedInput === true) return false;
     if (opts.adoptMode === true) return true;
@@ -41,10 +44,10 @@ export function hasStructuredBridgeTurnTerminal(opts: TurnTerminalCapabilityOpti
     if (opts.backendType !== undefined) return !isRemoteBackendId(opts.backendType);
   }
   if (opts.cliId === 'cursor' && opts.adoptMode !== true && opts.scratch === true) return false;
-  // opencode2 的 SQLite 桥接读真实宿主数据根；scratch 全根 COW 覆盖层下写入落在
+  // OpenCode 两代的 SQLite 桥接读真实宿主数据根；scratch 全根 COW 覆盖层下写入落在
   // 宿主读不到的 merged upper（回复投递也按能力矩阵回落 send），该泳道仍以屏幕
   // idle 为 CoT/回合收尾边界，不能判成结构化 turn-terminal。
-  if (opts.cliId === 'opencode2' && opts.scratch === true) return false;
+  if ((opts.cliId === 'opencode' || opts.cliId === 'opencode2') && opts.scratch === true) return false;
   return isStructuredBridgeFallbackActive(opts.cliId, opts.adoptMode, opts.zeroPrompt);
 }
 

@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerBot, type BotConfig } from '../src/bot-registry.js';
 import { evaluateCandidates } from '../src/core/task-routing/selector.js';
 import { runBotOneShotMatcher } from '../src/core/task-routing/bot-matcher.js';
@@ -570,7 +570,10 @@ if (mode === 'timeout') {
       logTag: 'e2e-fail-opencode2',
       retryDelayMs: 20,
     })).rejects.toThrow(/opencode2 upstream gateway unavailable/);
-    expect(readFileSync(opencodeAttempts, 'utf8').trim().split('\n')).toHaveLength(2);
+    await vi.waitFor(
+      () => expect(readFileSync(opencodeAttempts, 'utf8').trim().split('\n')).toHaveLength(2),
+      { timeout: 2_000, interval: 25 },
+    );
 
     // 2. codebuddy timeout rejects cleanly after retry.
     registerBot({
@@ -690,7 +693,10 @@ if (mode === 'timeout') {
 
     // Two attempts prove the first failure entered the retry path (the old
     // `err && !out` guard resolved the stdout on the first attempt and never retried).
-    expect(readFileSync(attempts, 'utf8').trim().split('\n')).toHaveLength(2);
+    await vi.waitFor(
+      () => expect(readFileSync(attempts, 'utf8').trim().split('\n')).toHaveLength(2),
+      { timeout: 2_000, interval: 25 },
+    );
   });
 
   it('rejects partial stdout produced before a timeout instead of using the fragment as a title', async () => {
@@ -710,11 +716,16 @@ if (mode === 'timeout') {
       userText: 'test timeout with partial stdout',
       maxLen: 20,
       logTag: 'e2e-partial-timeout',
-      timeoutMs: 150,
+      // Leave enough time for the real Node shim to start on loaded CI hosts.
+      // The shim still hangs for 30s, so both attempts must end by timeout.
+      timeoutMs: 1_000,
       retryDelayMs: 20,
     })).rejects.toThrow();
 
-    expect(readFileSync(attempts, 'utf8').trim().split('\n')).toHaveLength(2);
+    await vi.waitFor(
+      () => expect(readFileSync(attempts, 'utf8').trim().split('\n')).toHaveLength(2),
+      { timeout: 2_000, interval: 25 },
+    );
   });
 
   it('refuses one-shot titles and matcher routing for codex/codex-app bots bound to an existing app-server endpoint', async () => {

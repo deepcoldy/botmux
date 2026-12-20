@@ -446,7 +446,14 @@ if (!STAGE) describe('TICK_COST real-SQL periodic tick-cost', () => {
       sessions.delete(activeSessionKey(a)); exited(w); await microtasks();
       await vi.advanceTimersByTimeAsync(1000);
       expect(record(a).token).toBe(token); expect(b.worker).toBeNull(); expect(c.worker).toBeNull();
-      expect(__testOnly_executionCapacityRuntimeMetadata().observations.find(owner => owner.sessionId === a.session.sessionId)?.tokens).toEqual(responsibility.tokens);
+      // PR #5462 adds one post-ready exit-reconciliation observation on top of
+      // the SQL-failed terminal/idle retry entries. It must stay the exact old
+      // token (idempotent, no successor) and the ordered retry queue is not
+      // pruned by registry removal/exit.
+      const afterExitTokens = __testOnly_executionCapacityRuntimeMetadata().observations.find(owner => owner.sessionId === a.session.sessionId)?.tokens ?? [];
+      expect(afterExitTokens).toHaveLength(responsibility.tokens.length + 1);
+      expect(afterExitTokens.slice(0, responsibility.tokens.length)).toEqual(responsibility.tokens);
+      expect(afterExitTokens.every(t => t === token)).toBe(true);
       fault.exec('DROP TRIGGER tick_cost_terminal_fault');
       meter.begin('ordered-retry-and-real-successor-IPC', 'native-barrier'); await vi.advanceTimersByTimeAsync(1000); const recovered = meter.end();
       expect(record(a).token).toBeUndefined(); expect(record(a).history).toHaveLength(1);

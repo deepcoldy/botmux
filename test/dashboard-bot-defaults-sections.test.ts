@@ -5,15 +5,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BOT_PROFILE_SHARED_PARTS,
   BotAgentSection,
+  CardBehaviorSection,
   LarkToolBindingSection,
   LocalAddressSection,
-  OncallChatCounts,
+  OncallProfileChip,
+  HostedTransportChip,
   SenderTagSection,
   SessionGroupTagRow,
   SharedBotSandboxAdvice,
   TaskRoutingSection,
 } from '../src/dashboard/web/bot-defaults-page.js';
-import { fetchCliOptions, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
+import { fetchCliOptions, fmtSince, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import { createDashboardTranslator, type DashboardLocale } from '../src/dashboard/web/i18n.js';
 import { botProfileCapabilities, botProfileSectionProps } from '../src/dashboard/web/providers/profile.js';
 import { ui } from '../src/dashboard/web/ui.js';
@@ -29,6 +31,52 @@ afterEach(async () => {
   act(() => { ui.setLocale(originalLocale); });
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe('WorkingDirSection trace shortcut', () => {
+  it.each([undefined, '/repo'])('opens recording settings without changing the ordinary directory mode (%s)', async defaultWorkingDir => {
+    const onOpenTraces = vi.fn();
+    const onOpenMemory = vi.fn();
+    const onOpenOncall = vi.fn();
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { larkAppId: 'app_trace', defaultWorkingDir }, onOpenTraces, onOpenMemory, onOpenOncall, patchBot, putCardPref: vi.fn(),
+      }));
+    });
+    activeRenderers.push(renderer);
+    await act(async () => renderer.root.findByProps({ 'data-action': 'open-traces' }).props.onClick());
+    expect(onOpenTraces).toHaveBeenCalledOnce();
+    await act(async () => renderer.root.findByProps({ 'data-action': 'open-memory' }).props.onClick());
+    expect(onOpenMemory).toHaveBeenCalledOnce();
+    expect(onOpenOncall).not.toHaveBeenCalled();
+    expect(patchBot).not.toHaveBeenCalled();
+    expect(renderer.root.findAllByProps({ 'data-input': 'oncallTraceDir' })).toHaveLength(0);
+  });
+
+  it('keeps the long-term memory shortcut outside the inert workspace AgentManagedLock container', async () => {
+    const onOpenMemory = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { larkAppId: 'app_agent_locked', defaultWorkingDir: '/repo' },
+        lock: { id: 'agent-1', name: 'Ops Agent', sections: ['workspace'] },
+        onOpenTraces: vi.fn(),
+        onOpenMemory,
+        onOpenOncall: vi.fn(),
+        patchBot: vi.fn(),
+        putCardPref: vi.fn(),
+      }));
+    });
+    activeRenderers.push(renderer);
+    const lockBody = renderer.root.findByProps({ className: 'bd-agent-lock-body' });
+    expect(lockBody.props.inert).toBe(true);
+    expect(lockBody.findAllByProps({ 'data-action': 'open-memory' })).toHaveLength(0);
+    const memoryButton = renderer.root.findByProps({ 'data-action': 'open-memory' });
+    await act(async () => memoryButton.props.onClick());
+    expect(onOpenMemory).toHaveBeenCalledOnce();
+  });
 });
 
 describe('WorkingDirSection automatic worktree notices', () => {
@@ -83,12 +131,35 @@ describe('WorkingDirSection automatic worktree notices', () => {
     await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
     expect(request).toHaveBeenCalledWith('PUT', '/api/bots/app_worktree/working-dir-mode', {
       mode: 'default', workingDir: '/repo', autoWorktree: true, autoWorktreeNotify: false,
+      autoWorktreeFailClosed: false,
     });
     expect(patchBot).toHaveBeenCalledWith('app_worktree', expect.objectContaining({ defaultWorkingDirAutoWorktreeNotify: false }));
     await act(async () => renderer.update(element({ ...bot, defaultWorkingDirAutoWorktreeNotify: false })));
     expect(notice().props.checked).toBe(false);
     await act(async () => renderer.update(element({ ...bot, defaultWorkingDirAutoWorktreeNotify: true })));
     expect(notice().props.checked).toBe(true);
+  });
+  it('rejects an unconfirmed fail-closed change from an older daemon', async () => {
+    const request = vi.fn(async (_method: string, _url: string, body: any) => ({ ok: true, status: 200, body: {
+      ok: true, defaultWorkingDir: body.workingDir, defaultWorkingDirAutoWorktree: body.autoWorktree,
+      defaultWorkingDirAutoWorktreeNotify: body.autoWorktreeNotify,
+      // Older daemon: no defaultWorkingDirAutoWorktreeFailClosed response field.
+    } }));
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { larkAppId: 'app_old_fail_closed', defaultWorkingDir: '/repo', defaultWorkingDirAutoWorktree: true },
+        patchBot, putCardPref: vi.fn(), capabilities: { autoStart: false } as any,
+      })));
+    });
+    activeRenderers.push(renderer);
+    await act(async () => renderer.root.findByProps({ 'data-input': 'autoWorktreeFailClosed' }).props.onChange({ currentTarget: { checked: true } }));
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    expect(patchBot).not.toHaveBeenCalled();
+    const status = renderer.root.findAll(node => node.props.attr?.['data-status'] !== undefined)[0];
+    expect(status.props.status?.ok).not.toBe(true);
+    expect(status.props.status?.text).toBeTruthy();
   });
 });
 
@@ -280,6 +351,20 @@ describe('SessionGroupTagRow closed tag settings', () => {
     expect(bodies.at(-1)).toEqual({ closedName: '' });
   });
 
+  it('closed tag input accepts 60 emoji and clamps the 61st Unicode code point', async () => {
+    const row = await renderRow();
+    const input = () => row.root.findByProps({ 'data-input': 'sessionGroupClosedTagName' });
+    const expected = '🗂'.repeat(60);
+
+    await act(async () => input().props.onChange({ currentTarget: { value: `${expected}🗂` } }));
+
+    expect(input().props.value).toBe(expected);
+    expect(input().props.maxLength).toBeGreaterThanOrEqual(expected.length);
+    expect(Array.from(input().props.value)).toHaveLength(60);
+    await act(async () => input().props.onBlur());
+    expect(bodies.at(-1)).toEqual({ closedName: expected });
+  });
+
   it.each(['off', 'chat-tag'])('does not expose unsupported closed tagging in %s mode', async value => {
     mode = value;
     const row = await renderRow();
@@ -357,7 +442,7 @@ describe('LarkToolBindingSection owner-fallback & TaskRoutingSection switches', 
   });
 });
 
-describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
+describe('SharedBotSandboxAdvice, RoleSection help, & OncallProfileChip', () => {
   it('SharedBotSandboxAdvice renders accurately across browser/CLI/sandbox/wrapper/remote states', () => {
     const shared = {
       larkAppId: 'cli_demo', cliId: 'claude-code', sandboxMode: 'off',
@@ -461,30 +546,65 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
     expect(wecom.injectMode).not.toBe(wecom.tr('roles.injectModeHint'));
   });
 
-  it('OncallChatCounts keeps bound vs autobound counts separate and follows locale switching', () => {
+  it('OncallProfileChip merges counts and last-enabled time into one compact chip with full detail in the tip', () => {
     const zh = createDashboardTranslator('zh');
     const en = createDashboardTranslator('en');
-    const render = (bot: { autoboundChatCount?: number; oncallChatCount?: number | null }) => {
+    const since = Date.UTC(2026, 6, 3, 8, 14, 44);
+    const render = (bot: Record<string, unknown>) => {
       let r!: TestRenderer.ReactTestRenderer;
-      act(() => { r = TestRenderer.create(createElement(OncallChatCounts, { bot })); });
+      act(() => { r = TestRenderer.create(createElement(OncallProfileChip, { bot: bot as BotDefaultsRow })); });
       activeRenderers.push(r);
       return r;
     };
-    const chipText = (r: TestRenderer.ReactTestRenderer) =>
-      r.root.findByProps({ 'data-oncall-chat-counts': true }).children.filter((c): c is string => typeof c === 'string').join('');
-    const helpText = (r: TestRenderer.ReactTestRenderer) =>
+    const chip = (r: TestRenderer.ReactTestRenderer) => r.root.findByProps({ 'data-oncall-profile-chip': true });
+    const label = (r: TestRenderer.ReactTestRenderer) =>
+      chip(r).findByProps({ className: 'bd-meta-chip-label' }).props.children as string;
+    // InfoTip 触发器的 aria-label 承载完整明细（关闭的 Popup 不进测试树）。
+    const tipText = (r: TestRenderer.ReactTestRenderer) =>
       String(r.root.find(n => typeof n.props.className === 'string' && n.props.className.split(' ').includes('ui-info-tip')).props['aria-label'] ?? '');
 
+    // bound=0（新 daemon 明确报 0）+ 名单 1052：主文案让位给名单，明细里仍保留绑定 0。
     const r1 = render({ autoboundChatCount: 1052, oncallChatCount: 0 });
-    expect(chipText(r1)).toBe(`${zh('botDefaults.oncallBound', { count: 0 })} · ${zh('botDefaults.autobound', { count: 1052 })}`);
-    expect(helpText(r1)).toBe(zh('botDefaults.autoboundHelp'));
-    expect(chipText(render({ autoboundChatCount: 3, oncallChatCount: 2 }))).toBe(`${zh('botDefaults.oncallBound', { count: 2 })} · ${zh('botDefaults.autobound', { count: 3 })}`);
+    expect(label(r1)).toBe(zh('botDefaults.oncallChipAuto', { count: 1052 }));
+    expect(tipText(r1)).toBe([
+      zh('botDefaults.oncallTipBound', { count: 0 }),
+      zh('botDefaults.oncallTipAuto', { count: 1052 }),
+      zh('botDefaults.autoboundHelp'),
+    ].join('\n'));
+
+    // 有当前绑定数时主文案只说「值班 N 群」，两段长文案收进 tip。
+    const r2 = render({ autoboundChatCount: 3, oncallChatCount: 2 });
+    expect(label(r2)).toBe(zh('botDefaults.oncallChipBound', { count: 2 }));
+    expect(tipText(r2)).toContain(zh('botDefaults.oncallTipBound', { count: 2 }));
+    expect(tipText(r2)).toContain(zh('botDefaults.oncallTipAuto', { count: 3 }));
+
+    // 旧 daemon 不报 oncallChatCount（null/undefined）：主文案用名单，tip 省略绑定行。
     for (const oncallChatCount of [null, undefined]) {
-      expect(chipText(render({ autoboundChatCount: 7, oncallChatCount }))).toBe(zh('botDefaults.autobound', { count: 7 }));
+      const r = render({ autoboundChatCount: 7, oncallChatCount });
+      expect(label(r)).toBe(zh('botDefaults.oncallChipAuto', { count: 7 }));
+      expect(tipText(r)).not.toContain('oncallTipBound');
+      expect(tipText(r)).not.toContain(zh('botDefaults.oncallTipBound', { count: 0 }));
     }
+
+    // 只有当前绑定数：主文案 + 绑定明细，不出现名单行/帮助。
     const manualOnly = render({ autoboundChatCount: 0, oncallChatCount: 25 });
-    expect(chipText(manualOnly)).toBe(zh('botDefaults.oncallBound', { count: 25 }));
-    expect(manualOnly.root.findAll(n => typeof n.props.className === 'string' && n.props.className.split(' ').includes('ui-info-tip'))).toHaveLength(0);
+    expect(label(manualOnly)).toBe(zh('botDefaults.oncallChipBound', { count: 25 }));
+    expect(tipText(manualOnly)).toBe(zh('botDefaults.oncallTipBound', { count: 25 }));
+
+    // 仅 since>0、两计数皆无（旧 daemon 不报绑定数）：显示「自动值班已启用」，
+    // tip 只给带歧义消除前缀的启用时间。
+    const sinceOnly = render({ autoboundChatCount: 0, oncallChatCount: null, defaultOncall: { enabled: true, since } });
+    expect(label(sinceOnly)).toBe(zh('botDefaults.oncallChipEnabled'));
+    expect(tipText(sinceOnly)).toBe(zh('botDefaults.oncallTipSince', { time: fmtSince(since) }));
+
+    // since 在关闭 oncall 后仍保留（开关往返会保留上次启用时间）：enabled=false
+    // 时不能声称「已启用」，主文案改为「值班已关闭」，tip 仍保留上次启用时间。
+    const sinceDisabled = render({ autoboundChatCount: 0, oncallChatCount: null, defaultOncall: { enabled: false, since } });
+    expect(label(sinceDisabled)).toBe(zh('botDefaults.oncallChipOff'));
+    expect(label(sinceDisabled)).not.toBe(zh('botDefaults.oncallChipEnabled'));
+    expect(tipText(sinceDisabled)).toBe(zh('botDefaults.oncallTipSince', { time: fmtSince(since) }));
+
+    // 没有任何可展示信息时不渲染胶囊。
     expect(render({ autoboundChatCount: 0, oncallChatCount: 0 }).toJSON()).toBeNull();
     expect(render({ autoboundChatCount: 0, oncallChatCount: null }).toJSON()).toBeNull();
     expect(render({}).toJSON()).toBeNull();
@@ -493,9 +613,107 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
     vi.stubGlobal('window', { localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k) } });
     vi.stubGlobal('document', { documentElement: { lang: '', dataset: {} } });
     act(() => { ui.setLocale('en'); });
-    const rEn = render({ autoboundChatCount: 1052, oncallChatCount: 0 });
-    const enText = `${chipText(rEn)}\n${helpText(rEn)}`;
-    expect(enText).toBe(`${en('botDefaults.oncallBound', { count: 0 })} · ${en('botDefaults.autobound', { count: 1052 })}\n${en('botDefaults.autoboundHelp')}`);
+    const rEn = render({ autoboundChatCount: 1052, oncallChatCount: 0, defaultOncall: { since } });
+    const enText = `${label(rEn)}\n${tipText(rEn)}`;
+    expect(enText).toContain(en('botDefaults.oncallChipAuto', { count: 1052 }));
+    expect(enText).toContain(en('botDefaults.oncallTipBound', { count: 0 }));
+    expect(enText).toContain(en('botDefaults.oncallTipAuto', { count: 1052 }));
+    expect(enText).toContain(en('botDefaults.oncallTipSince', { time: fmtSince(since) }));
     expect(enText).not.toMatch(/[一-鿿]/);
+  });
+
+  it('HostedTransportChip renders the compact hosted/pending capsule and gates the action', () => {
+    const zh = createDashboardTranslator('zh');
+    const render = (bot: Record<string, unknown>, onRevertDirect?: () => void) => {
+      let r!: TestRenderer.ReactTestRenderer;
+      act(() => { r = TestRenderer.create(createElement(HostedTransportChip, { bot: bot as BotDefaultsRow, onRevertDirect })); });
+      activeRenderers.push(r);
+      return r;
+    };
+    const action = (r: TestRenderer.ReactTestRenderer) =>
+      r.root.findAllByProps({ 'data-action': 'open-revert-direct' });
+    const tipLabel = (r: TestRenderer.ReactTestRenderer) =>
+      String(r.root.find(n => typeof n.props.className === 'string' && n.props.className.split(' ').includes('ui-info-tip')).props['aria-label'] ?? '');
+
+    const hosted = render({ transportMode: 'hosted' }, () => {});
+    expect(hosted.root.findByProps({ 'data-hosted-transport': 'hosted' })).toBeDefined();
+    expect(hosted.root.findByProps({ className: 'bd-meta-chip-label' }).props.children).toBe(zh('revertDirect.hostedChip'));
+    expect(action(hosted)).toHaveLength(1);
+    expect(action(hosted)[0]!.props.children).toBe(zh('revertDirect.chipRevert'));
+    // 说明文字也要进无障碍名，不能只剩标题。
+    expect(tipLabel(hosted)).toContain(zh('revertDirect.hostedTitle'));
+    expect(tipLabel(hosted)).toContain(zh('revertDirect.hostedDescription'));
+
+    const pending = render({ transportMode: 'direct', revertDirectPending: true }, () => {});
+    expect(pending.root.findByProps({ 'data-hosted-transport': 'pending' })).toBeDefined();
+    expect(pending.root.findByProps({ className: 'bd-meta-chip-label' }).props.children).toBe(zh('revertDirect.pendingChip'));
+    expect(action(pending)[0]!.props.children).toBe(zh('revertDirect.chipResume'));
+
+    // 无 host 权限：只读状态胶囊仍在，但不渲染动作按钮。
+    const readOnly = render({ transportMode: 'hosted' });
+    expect(readOnly.root.findByProps({ 'data-hosted-transport': 'hosted' })).toBeDefined();
+    expect(action(readOnly)).toHaveLength(0);
+
+    // 直连且无 pending：不渲染。
+    expect(render({ transportMode: 'direct' }, () => {}).toJSON()).toBeNull();
+  });
+
+  it('CardBehaviorSection shows and saves costDisplay for Feishu bots and hides it when supportedFields narrows to WeCom', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
+    let feishuRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      feishuRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_feishu_cost', usageSupported: true, costDisplay: 'off', costDisplaySupported: true } as any,
+        putCardPref: putCardPref as any,
+      }));
+    });
+    activeRenderers.push(feishuRenderer);
+    const dropdown = feishuRenderer.root.findAll(n => n.props.dataInput === 'costDisplay')[0];
+    expect(dropdown).toBeDefined();
+    expect(dropdown!.props.value).toBe('off');
+    await act(async () => { dropdown!.props.onChange('usd'); });
+    expect(putCardPref).toHaveBeenCalledWith({ costDisplay: 'usd' });
+
+    let wecomRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      wecomRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
+        bot: { larkAppId: '', provider: 'wecom', providerBotId: 'wc_cost', usageSupported: true } as any,
+        supportedFields: ['usageDisplay'],
+        putCardPref: putCardPref as any,
+      }));
+    });
+    activeRenderers.push(wecomRenderer);
+    expect(wecomRenderer.root.findAll(n => n.props.dataInput === 'usageDisplay')).toHaveLength(1);
+    expect(wecomRenderer.root.findAll(n => n.props.dataInput === 'costDisplay')).toHaveLength(0);
+  });
+
+  it('shows costDisplay for remote-runner even without native usage support, and hides it when the daemon omits the capability (version skew)', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
+
+    // remote-runner: usageSupported=false hides usageDisplay, but cost is still computed → standalone cost row
+    let remoteRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      remoteRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_remote_cost', cliId: 'remote-runner', usageSupported: false, costDisplay: 'usd', costDisplaySupported: true } as any,
+        putCardPref: putCardPref as any,
+      }));
+    });
+    activeRenderers.push(remoteRenderer);
+    expect(remoteRenderer.root.findAll(n => n.props.dataInput === 'usageDisplay')).toHaveLength(0);
+    const remoteCost = remoteRenderer.root.findAll(n => n.props.dataInput === 'costDisplay');
+    expect(remoteCost).toHaveLength(1);
+    expect(remoteCost[0].props.value).toBe('usd');
+
+    // Old daemon in the "restart later" window: new bundle but payload lacks costDisplaySupported.
+    // The control must not appear (saving would 400 on the old daemon).
+    let oldDaemonRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      oldDaemonRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_old_daemon', usageSupported: true, costDisplay: 'off' } as any,
+        putCardPref: putCardPref as any,
+      }));
+    });
+    activeRenderers.push(oldDaemonRenderer);
+    expect(oldDaemonRenderer.root.findAll(n => n.props.dataInput === 'costDisplay')).toHaveLength(0);
   });
 });

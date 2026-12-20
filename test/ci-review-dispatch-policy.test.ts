@@ -15,12 +15,14 @@ import {
   GITHUB_COMPARE_FILE_CAP,
   HOSTED_RUNNER,
   SELF_HOSTED_LABELS,
+  cancelSupersededDispatchRuns,
   classifySensitiveFiles,
   computeFinalStatusPayloadsFromJobs,
   computePendingStatusPayloads,
   createDispatchGeneration,
   evaluateDispatchGates,
   evaluatePreApiGate,
+  extractDispatchRunIdsFromReceipts,
   formatDispatchReceiptComment,
   formatGateRejectionComment,
   isDispatchSuperseded,
@@ -32,6 +34,7 @@ import {
   runDispatchGate,
   runReportStatuses,
   withCommitStatusLock,
+  STATUS_LOCK_EMPTY_TREE_SHA,
 } from '../scripts/ci-review-dispatch-policy.mjs';
 import { synthesizePrTestMerge } from '../scripts/ci-checkout-pr-merge.mjs';
 import { resolvePullRequestChangedFiles } from '../scripts/ci-binary-trigger.mjs';
@@ -49,6 +52,7 @@ const BASE_SHA = '1111111111111111111111111111111111111111';
 const HEAD_SHA = 'abcdef0123456789abcdef0123456789abcdef01';
 const OTHER_SHA = '9999999999999999999999999999999999999999';
 const REPO = 'deepcoldy/botmux';
+const GIT_EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const immediateLock = async ({ run }: { run: () => Promise<unknown> }) => run();
 
 const GIT_ENV: NodeJS.ProcessEnv = {
@@ -1089,10 +1093,14 @@ describe('Commit Status finalization freshness and partial failures', () => {
   });
 
   function createRefLockBackend() {
-    const commits = new Map<string, { message: string; parents: string[] }>();
+    const commits = new Map<string, { message: string; parents: string[]; tree: string }>();
+    const commitBodies: Array<{ message: string; parents: string[]; tree: string }> = [];
+    let headTreeLookups = 0;
     let lock: { commitSha: string } | null = null;
     let nextCommit = 0;
     let createRefCalls = 0;
+    let deleteCalls = 0;
+    const refWrites: Array<{ method: string; body: Record<string, unknown> }> = [];
     let ambiguousCreate = false;
     let patchBarrier: { arrivals: number; promise: Promise<void>; release: () => void } | null = null;
     const reply = (status: number, data: unknown) => ({
@@ -1109,6 +1117,7 @@ describe('Commit Status finalization freshness and partial failures', () => {
             : reply(404, { message: 'Not Found' });
         }
         if (method === 'DELETE' && url.includes(`/git/refs/ci-dispatch-locks/${HEAD_SHA}`)) {
+          deleteCalls += 1;
           if (!lock) return reply(404, { message: 'Not Found' });
           lock = null;
           return reply(204, '');
@@ -1121,7 +1130,16 @@ describe('Commit Status finalization freshness and partial failures', () => {
             await barrier.promise;
           }
           const body = JSON.parse(init!.body!) as { sha: string; force: boolean };
+          refWrites.push({ method: 'PATCH', body });
           const parents = commits.get(body.sha)?.parents ?? [];
+          // This models the *intended* strict fast-forward CAS (a successor
+          // whose sole parent is not the observed tip -> 422). Real GitHub
+          // does NOT enforce FF on the custom refs/ci-dispatch-locks/*
+          // namespace even with force:false: sibling PATCHes both succeed and
+          // last-writer-wins (verified 2026-12-18; only refs/heads/* returns
+          // 422). This backend therefore proves the client's 409/422 and retry
+          // branching against an ideal CAS, not platform mutual exclusion; the
+          // platform gap is tracked as a separate follow-up.
           if (!lock || body.force || !parents.includes(lock.commitSha)) {
             return reply(422, { message: 'Reference is not a fast-forward' });
           }
@@ -1130,7 +1148,8 @@ describe('Commit Status finalization freshness and partial failures', () => {
         }
         if (method === 'POST' && url.endsWith('/git/refs')) {
           createRefCalls += 1;
-          const body = JSON.parse(init!.body!) as { sha: string };
+          const body = JSON.parse(init!.body!) as { sha: string; ref?: string };
+          refWrites.push({ method: 'POST', body });
           if (lock) return reply(422, { message: 'Reference already exists' });
           lock = { commitSha: body.sha };
           if (ambiguousCreate) {
@@ -1140,14 +1159,19 @@ describe('Commit Status finalization freshness and partial failures', () => {
           return reply(201, { object: { sha: body.sha } });
         }
         if (method === 'POST' && url.endsWith('/git/commits')) {
-          const body = JSON.parse(init!.body!) as { message: string; parents: string[] };
+          const body = JSON.parse(init!.body!) as { message: string; parents: string[]; tree: string };
           const sha = (++nextCommit).toString(16).padStart(40, '0');
-          commits.set(sha, { message: body.message, parents: body.parents });
+          const record = { message: body.message, parents: body.parents ?? [], tree: body.tree };
+          commits.set(sha, record);
+          commitBodies.push(record);
           return reply(201, { sha });
         }
         if (method === 'GET' && url.includes('/git/commits/')) {
           const sha = url.slice(url.lastIndexOf('/') + 1);
-          if (sha === HEAD_SHA) return reply(200, { tree: { sha: BASE_SHA } });
+          if (sha === HEAD_SHA) {
+            headTreeLookups += 1;
+            return reply(200, { tree: { sha: BASE_SHA } });
+          }
           const commit = commits.get(sha);
           return commit ? reply(200, { message: commit.message }) : reply(404, { message: 'Not Found' });
         }
@@ -1157,7 +1181,50 @@ describe('Commit Status finalization freshness and partial failures', () => {
       wrap,
       ownerGeneration: () => lock ? JSON.parse(commits.get(lock.commitSha)!.message).dispatchGeneration : null,
       ownerAcquisitionId: () => lock ? JSON.parse(commits.get(lock.commitSha)!.message).acquisitionId : null,
+      commitBodies: () => commitBodies.map((body) => ({ ...body, parents: [...body.parents] })),
+      headTreeLookups: () => headTreeLookups,
       createRefCalls: () => createRefCalls,
+      deleteCalls: () => deleteCalls,
+      refWrites: () => refWrites.map((write) => ({ method: write.method, body: { ...write.body } })),
+      currentTip: () => lock?.commitSha ?? null,
+      // Seed a lock commit directly, optionally in the OLD pre-fix shape
+      // (head tree + head parent) to exercise legacy-lock compatibility.
+      seedLock: (opts: {
+        createdAt: string;
+        acquisitionId?: string;
+        generation?: string;
+        tree?: string;
+        parents?: string[];
+      }) => {
+        const sha = (++nextCommit).toString(16).padStart(40, '0');
+        commits.set(sha, {
+          message: JSON.stringify({
+            dispatchGeneration: opts.generation ?? '100.1',
+            createdAt: opts.createdAt,
+            acquisitionId: opts.acquisitionId ?? 'legacy-owner',
+          }),
+          tree: opts.tree ?? BASE_SHA,
+          parents: opts.parents ?? [HEAD_SHA],
+        });
+        lock = { commitSha: sha };
+        return sha;
+      },
+      // Simulate another writer moving the ref to an unrelated commit while a
+      // lock holder is inside its critical section.
+      takeOverTip: () => {
+        const sha = (++nextCommit).toString(16).padStart(40, '0');
+        commits.set(sha, {
+          message: JSON.stringify({
+            dispatchGeneration: '999.1',
+            createdAt: new Date().toISOString(),
+            acquisitionId: 'intruder',
+          }),
+          tree: STATUS_LOCK_EMPTY_TREE_SHA,
+          parents: [],
+        });
+        lock = { commitSha: sha };
+        return sha;
+      },
       loseFirstCreateResponse: () => { ambiguousCreate = true; },
       blockPatchesUntilTwo: () => {
         let release!: () => void;
@@ -1377,6 +1444,158 @@ describe('Commit Status finalization freshness and partial failures', () => {
     expect(entered).toBe(true);
     expect(backend.createRefCalls()).toBe(2);
     expect(backend.ownerGeneration()).toBeNull();
+  });
+
+  it('builds the first lock commit on the content-free empty tree with no head parent', async () => {
+    const backend = createRefLockBackend();
+    const fetchImpl = backend.wrap(async () => { throw new Error('unexpected non-lock API call'); });
+    await withCommitStatusLock({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 'test-token',
+      repository: REPO,
+      headSha: HEAD_SHA,
+      dispatchGeneration: '100.1',
+      acquisitionId: 'first-shape',
+      nowImpl: () => 0,
+      retryDelayMs: 0,
+      maxAttempts: 1,
+      run: async () => {},
+    });
+    // The head commit tree must never be resolved for the lock payload.
+    expect(backend.headTreeLookups()).toBe(0);
+    const bodies = backend.commitBodies();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].tree).toBe(GIT_EMPTY_TREE_SHA);
+    expect(bodies[0].tree).not.toBe(BASE_SHA);
+    expect(bodies[0].parents).toEqual([]);
+    const createWrite = backend.refWrites().find((write) => write.method === 'POST');
+    expect(createWrite?.body.ref).toBe(`refs/ci-dispatch-locks/${HEAD_SHA}`);
+    expect(createWrite?.body.sha).toMatch(/^[0-9a-f]{40}$/);
+    // Happy-path release deletes the ref exactly once.
+    expect(backend.deleteCalls()).toBe(1);
+    expect(backend.currentTip()).toBeNull();
+  });
+
+  it('takes over an expired legacy lock with an empty-tree successor parented only to the observed lock', async () => {
+    const fixedNow = 1_700_000_000_000;
+    const backend = createRefLockBackend();
+    // Old-format lock: PR/head tree + head parent (the shape that 403s for
+    // workflow-touching fork PRs when a NEW ref is created).
+    const legacySha = backend.seedLock({
+      createdAt: new Date(fixedNow - 16 * 60 * 1000).toISOString(),
+      acquisitionId: 'legacy-owner',
+      generation: '1.1',
+      tree: BASE_SHA,
+      parents: [HEAD_SHA],
+    });
+    const fetchImpl = backend.wrap(async () => { throw new Error('unexpected non-lock API call'); });
+    await withCommitStatusLock({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 'test-token',
+      repository: REPO,
+      headSha: HEAD_SHA,
+      dispatchGeneration: '200.1',
+      acquisitionId: 'stealer',
+      nowImpl: () => fixedNow,
+      retryDelayMs: 0,
+      maxAttempts: 1,
+      run: async () => {},
+    });
+    const bodies = backend.commitBodies();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].tree).toBe(GIT_EMPTY_TREE_SHA);
+    expect(bodies[0].tree).not.toBe(BASE_SHA);
+    expect(bodies[0].parents).toEqual([legacySha]);
+    const patchWrite = backend.refWrites().find((write) => write.method === 'PATCH');
+    expect(patchWrite?.body.force).toBe(false);
+    expect(patchWrite?.body.sha).toMatch(/^[0-9a-f]{40}$/);
+    // The successor is owned and released.
+    expect(backend.currentTip()).toBeNull();
+    expect(backend.deleteCalls()).toBe(1);
+  });
+
+  it('does not delete a lock ref another writer has since moved', async () => {
+    const backend = createRefLockBackend();
+    const fetchImpl = backend.wrap(async () => { throw new Error('unexpected non-lock API call'); });
+    let intruderSha = '';
+    await withCommitStatusLock({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 'test-token',
+      repository: REPO,
+      headSha: HEAD_SHA,
+      dispatchGeneration: '100.1',
+      acquisitionId: 'owner-a',
+      nowImpl: () => 0,
+      retryDelayMs: 0,
+      maxAttempts: 1,
+      run: async () => {
+        intruderSha = backend.takeOverTip();
+      },
+    });
+    expect(intruderSha).toMatch(/^[0-9a-f]{40}$/);
+    // Our release must compare commit SHAs and skip the unconditional DELETE.
+    expect(backend.deleteCalls()).toBe(0);
+    expect(backend.currentTip()).toBe(intruderSha);
+  });
+
+  it('retries after a 422 create conflict and acquires once the contender clears the ref', async () => {
+    const lockRefPath = `/repos/${REPO}/git/ref/ci-dispatch-locks/${HEAD_SHA}`;
+    const lockRefsPath = `/repos/${REPO}/git/refs/ci-dispatch-locks/${HEAD_SHA}`;
+    let refGetCount = 0;
+    const OUR_SHA = 'b'.repeat(40);
+    const CONTENDER_SHA = 'c'.repeat(40);
+    const reply = (status: number, data: unknown) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      text: async () => JSON.stringify(data),
+    });
+    const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(init.body) as { sha?: string } : {};
+      if (method === 'POST' && url.endsWith('/git/commits')) {
+        return reply(201, { sha: OUR_SHA });
+      }
+      if (method === 'POST' && url.endsWith('/git/refs')) {
+        // First create races a contender (422); the retry after the contender
+        // releases succeeds.
+        return refGetCount <= 2 ? reply(422, { message: 'Reference already exists' }) : reply(201, { sha: body.sha });
+      }
+      if (method === 'GET' && url.includes(lockRefPath)) {
+        refGetCount += 1;
+        // 1st read: absent; post-422 re-read: fresh contender; 2nd attempt read: absent;
+        // release read: our own commit.
+        if (refGetCount === 1 || refGetCount === 3) return reply(404, { message: 'Not Found' });
+        if (refGetCount === 2) return reply(200, { object: { sha: CONTENDER_SHA } });
+        return reply(200, { object: { sha: OUR_SHA } });
+      }
+      if (method === 'GET' && url.includes('/git/commits/')) {
+        const sha = url.slice(url.lastIndexOf('/') + 1);
+        if (sha === CONTENDER_SHA) {
+          return reply(200, { message: JSON.stringify({ dispatchGeneration: '7.1', createdAt: new Date().toISOString(), acquisitionId: 'contender' }) });
+        }
+        return reply(200, { message: JSON.stringify({ dispatchGeneration: '100.1', createdAt: '1970-01-01T00:00:00.000Z', acquisitionId: 'retry-owner' }) });
+      }
+      if (method === 'DELETE' && url.includes(lockRefsPath)) return reply(204, '');
+      throw new Error(`unexpected call ${method} ${url}`);
+    };
+    let entered = false;
+    await withCommitStatusLock({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 'test-token',
+      repository: REPO,
+      headSha: HEAD_SHA,
+      dispatchGeneration: '100.1',
+      acquisitionId: 'retry-owner',
+      nowImpl: () => 0,
+      retryDelayMs: 0,
+      maxAttempts: 3,
+      run: async () => { entered = true; },
+    });
+    expect(entered).toBe(true);
   });
 
   it('attempts every final context and aggregates an isolated Status API failure', async () => {
@@ -1627,6 +1846,341 @@ describe('scripts/ci-checkout-pr-merge.mjs — verified synthetic 2-parent merge
 });
 
 // 源码结构护栏(K4)：核对 ci-dispatch.yml 与 ci.yml 的权限边界、触发条件、无硬编码敏感标识及零写权自建池不变量。
+describe('Superseded /ci dispatch cancellation', () => {
+  const receipt = (runId: number) => formatDispatchReceiptComment({
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    useSelfHosted: false,
+    routingReason: 'same-repo-pr',
+    runUrl: `https://github.com/${REPO}/actions/runs/${runId}`,
+  });
+  const botReceipt = (runId: number) => ({ user: { login: 'github-actions[bot]' }, body: receipt(runId) });
+  const dispatchRunJson = (runId: number, status = 'in_progress', path = '.github/workflows/ci-dispatch.yml') => ({
+    id: runId, status, path,
+  });
+
+  it('extracts run ids only from bot-authored approved-dispatch receipts, deduped and sorted', () => {
+    const ids = extractDispatchRunIdsFromReceipts([
+      botReceipt(5002),
+      botReceipt(5001),
+      botReceipt(5002),
+      // A raw /ci command or a maintainer-pasted arbitrary run link is not a
+      // receipt and must never be treated as a cancellation target.
+      { user: { login: 'deepcoldy' }, body: `/ci ${HEAD_SHA}` },
+      { user: { login: 'deepcoldy' }, body: `look at https://github.com/${REPO}/actions/runs/9999` },
+      // Injection attempt: anyone can post the receipt marker with a run URL,
+      // but a non-bot author must be ignored.
+      { user: { login: 'attacker' }, body: `CI dispatched for \`x\` https://github.com/${REPO}/actions/runs/8888` },
+      // Rejection comments belong to gates that never start CI.
+      { user: { login: 'github-actions[bot]' }, body: formatGateRejectionComment({ reason: 'superseded-dispatch', runUrl: `https://github.com/${REPO}/actions/runs/5003` }) },
+      { user: { login: 'github-actions[bot]' }, body: 'no run link here' },
+      { body: null },
+    ]);
+    expect(ids).toEqual([5001, 5002]);
+    expect(extractDispatchRunIdsFromReceipts(null)).toEqual([]);
+    expect(extractDispatchRunIdsFromReceipts({})).toEqual([]);
+  });
+
+  it('ignores run ids smuggled through PR-controlled receipt fields such as sensitive file paths', () => {
+    // External-fork PRs echo attacker-controlled Compare filenames on the
+    // "Sensitive paths matched" line. A path containing an /actions/runs/<id>
+    // fragment must not become a cancellation target; only the canonical
+    // Workflow run line is trusted.
+    const poisoned = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: false,
+      routingReason: 'external-fork-sensitive-paths',
+      sensitiveFiles: [
+        { file: '.github/actions/runs/88888888888/step.sh' },
+        { file: 'scripts/ci-foo/actions/runs/77777777777/bar.mjs' },
+      ],
+      runUrl: `https://github.com/${REPO}/actions/runs/5002`,
+    });
+    expect(poisoned).toContain('/actions/runs/88888888888');
+    const ids = extractDispatchRunIdsFromReceipts([
+      { user: { login: 'github-actions[bot]' }, body: poisoned },
+    ]);
+    // Positive control: the genuine run line is still extracted.
+    expect(ids).toEqual([5002]);
+
+    // A forged bot-shaped line inside a file path on another line is ignored.
+    const crlf = poisoned.replace(/\n/g, '\r\n');
+    expect(extractDispatchRunIdsFromReceipts([
+      { user: { login: 'github-actions[bot]' }, body: crlf },
+    ])).toEqual([5002]);
+
+    // A non-bot user can forge the whole receipt shape, including a canonical
+    // "Workflow run" line; the bot-author gate is what rejects that.
+    const forgedByUser = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: false,
+      routingReason: 'same-repo-pr',
+      runUrl: `https://github.com/${REPO}/actions/runs/99999999999`,
+    });
+    expect(extractDispatchRunIdsFromReceipts([
+      { user: { login: 'attacker' }, body: forgedByUser },
+      { user: { login: 'github-actions[bot]' }, body: poisoned },
+    ])).toEqual([5002]);
+
+    // The label must be anchored to the START of the structural run line, and
+    // the anchor is what rejects a filename that embeds the *full structural
+    // label* (`**Workflow run**:`) mid-line. A plain substring fixture cannot
+    // kill a mutation that only drops the leading/trailing anchors while keeping
+    // the bold-label shape, so the filename below carries the exact label.
+    const labelInFilename = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: false,
+      routingReason: 'external-fork-sensitive-paths',
+      sensitiveFiles: [
+        { file: '.github/**Workflow run**:/actions/runs/66666666666/step.sh' },
+      ],
+      runUrl: `https://github.com/${REPO}/actions/runs/5002`,
+    });
+    expect(labelInFilename).toContain('**Workflow run**:');
+    expect(extractDispatchRunIdsFromReceipts([
+      { user: { login: 'github-actions[bot]' }, body: labelInFilename },
+    ])).toEqual([5002]);
+
+    // The non-structural wording alone is also ignored (no bold/colon shape).
+    const plainLabelInFilename = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: false,
+      routingReason: 'external-fork-sensitive-paths',
+      sensitiveFiles: [
+        { file: '.github/Workflow run/actions/runs/66666666666/step.sh' },
+      ],
+      runUrl: `https://github.com/${REPO}/actions/runs/5002`,
+    });
+    expect(extractDispatchRunIdsFromReceipts([
+      { user: { login: 'github-actions[bot]' }, body: plainLabelInFilename },
+    ])).toEqual([5002]);
+  });
+
+  it('cancels only receipt run ids strictly older than the current run after workflow-path verification', async () => {
+    const cancelCalls: string[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('/issues/4242/comments')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify([botReceipt(100), botReceipt(101), botReceipt(200), botReceipt(150)]),
+        };
+      }
+      const runMatch = url.match(/\/actions\/runs\/(\d+)(?:\/cancel)?/);
+      if (method === 'GET' && runMatch) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(Number(runMatch[1]))) };
+      }
+      if (method === 'POST' && url.includes('/actions/runs/')) {
+        const runId = url.match(/\/runs\/(\d+)\/cancel/)?.[1];
+        cancelCalls.push(runId!);
+        return { ok: true, status: 202, text: async () => '' };
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    };
+
+    const result = await cancelSupersededDispatchRuns({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      apiBase: 'https://api.github.com',
+      token: 't',
+      repository: REPO,
+      prNumber: 4242,
+      currentRunId: 150,
+    });
+
+    expect(result.candidates).toEqual([100, 101]);
+    expect(result.canceled).toEqual([100, 101]);
+    expect(cancelCalls.sort()).toEqual(['100', '101']);
+    expect(result.errors).toHaveLength(0);
+  });
+
+  it('refuses to cancel a run whose workflow path is not ci-dispatch.yml', async () => {
+    const cancelCalls: string[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('/issues/4242/comments')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify([botReceipt(100)]) };
+      }
+      if (method === 'GET' && url.includes('/actions/runs/100')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(100, 'in_progress', '.github/workflows/release.yml')) };
+      }
+      if (method === 'POST') cancelCalls.push(url);
+      return { ok: true, status: 202, text: async () => '' };
+    };
+
+    const result = await cancelSupersededDispatchRuns({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 't',
+      repository: REPO,
+      prNumber: 4242,
+      currentRunId: 200,
+    });
+
+    expect(result.canceled).toEqual([]);
+    expect(cancelCalls).toEqual([]);
+    expect(result.skipped).toHaveLength(1);
+    expect(result.skipped[0]).toMatchObject({ runId: 100 });
+  });
+
+  it('skips runs already completed and classifies cancel races/forbidden errors', async () => {
+    const fetchImpl = async (url: string, init?: { method?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('/issues/4242/comments')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify([botReceipt(100), botReceipt(101), botReceipt(102)]) };
+      }
+      if (method === 'GET' && url.includes('/actions/runs/100')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(100, 'completed')) };
+      }
+      if (method === 'GET' && url.includes('/actions/runs/101')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(101, 'in_progress')) };
+      }
+      if (method === 'GET' && url.includes('/actions/runs/102')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(102, 'in_progress')) };
+      }
+      if (method === 'POST' && url.includes('/actions/runs/101/cancel')) {
+        return { ok: false, status: 409, text: async () => JSON.stringify({ message: 'Cannot cancel a completed run' }) };
+      }
+      if (method === 'POST' && url.includes('/actions/runs/102/cancel')) {
+        return { ok: false, status: 403, text: async () => JSON.stringify({ message: 'forbidden' }) };
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    };
+
+    const result = await cancelSupersededDispatchRuns({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 't',
+      repository: REPO,
+      prNumber: 4242,
+      currentRunId: 200,
+    });
+
+    expect(result.alreadyFinished).toEqual([100, 101]);
+    expect(result.canceled).toEqual([]);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toMatchObject({ stage: 'cancel-run', runId: 102 });
+  });
+
+  it('does not cancel anything when the comments API is unavailable or non-array', async () => {
+    const fetchImpl = async () => ({ ok: false, status: 500, text: async () => '{}' });
+    const result = await cancelSupersededDispatchRuns({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 't',
+      repository: REPO,
+      prNumber: 4242,
+      currentRunId: 200,
+    });
+    expect(result.receiptScanFailed).toBe(true);
+    expect(result.candidates).toEqual([]);
+    expect(result.canceled).toEqual([]);
+  });
+
+  it('paginates receipt comments and aborts safely at the page cap', async () => {
+    let page = 0;
+    const fetchImpl = async (url: string, init?: { method?: string }) => {
+      const method = init?.method ?? 'GET';
+      const runMatch = url.match(/\/actions\/runs\/(\d+)(?:\/cancel)?/);
+      if (method === 'GET' && runMatch) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(Number(runMatch[1]))) };
+      }
+      if (method === 'POST' && url.includes('/actions/runs/')) {
+        return { ok: true, status: 202, text: async () => '' };
+      }
+      if (!url.includes('/issues/4242/comments')) throw new Error(`unexpected ${method} ${url}`);
+      page += 1;
+      if (page === 1) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(Array.from({ length: 100 }, (_, i) => botReceipt(1000 + i))) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify([botReceipt(9999)]) };
+    };
+    const result = await cancelSupersededDispatchRuns({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 't',
+      repository: REPO,
+      prNumber: 4242,
+      currentRunId: 10000,
+    });
+    expect(page).toBe(2);
+    expect(result.candidates).toContain(9999);
+    expect(result.candidates).toHaveLength(101);
+    expect(result.canceled).toHaveLength(101);
+  });
+
+  it('runs the sweep end-to-end inside the approved gate without blocking on cancel errors', async () => {
+    const cancelCalls: number[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/statuses`)) {
+        return { ok: true, status: 200, text: async () => '[]' };
+      }
+      if (method === 'GET' && url.endsWith('/pulls/4242')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(makePr()) };
+      }
+      if (method === 'GET' && url.includes(`/compare/${BASE_SHA}...master`)) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'ahead' }) };
+      }
+      if (method === 'GET' && url.includes(`/compare/${BASE_SHA}...${HEAD_SHA}`)) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'ahead', files: [{ filename: 'src/cli.ts' }] }) };
+      }
+      if (method === 'GET' && url.includes('/issues/4242/comments')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify([
+            botReceipt(987600),
+            botReceipt(987654),
+            botReceipt(987700),
+          ]),
+        };
+      }
+      const runMatch = url.match(/\/actions\/runs\/(\d+)(?:\/cancel)?/);
+      if (method === 'GET' && runMatch) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(Number(runMatch[1]))) };
+      }
+      if (method === 'POST' && url.includes('/actions/runs/')) {
+        const runId = Number(url.match(/\/runs\/(\d+)\/cancel/)?.[1]);
+        cancelCalls.push(runId);
+        return { ok: false, status: 403, text: async () => JSON.stringify({ message: 'missing actions:write' }) };
+      }
+      return { ok: true, status: 201, text: async () => JSON.stringify({ id: 1 }) };
+    };
+
+    const res = await runDispatchGate({
+      env: {
+        GITHUB_REPOSITORY: REPO,
+        GITHUB_TOKEN: 'test-token',
+        GITHUB_SERVER_URL: 'https://github.com',
+        GITHUB_API_URL: 'https://api.github.com',
+        GITHUB_RUN_ID: '987654',
+        DEFAULT_BRANCH: 'master',
+        SELF_HOSTED_TEST_RUNNERS: 'true',
+      },
+      eventPayload: {
+        issue: { number: 4242, pull_request: {} },
+        comment: { body: `/ci ${HEAD_SHA}`, user: { login: 'deepcoldy' } },
+      },
+      withLockImpl: immediateLock,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      writeOutput: () => {},
+      log: () => {},
+    });
+
+    expect(res.approved).toBe(true);
+    // Only the strictly older run is targeted; current and newer runs are safe.
+    expect(cancelCalls).toEqual([987600]);
+    expect(res.supersededCancellation?.errors).toHaveLength(1);
+  });
+});
+
 describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', () => {
   const dispatchRaw = readFileSync(DISPATCH_YML_PATH, 'utf8');
   const dispatch = parseYaml(dispatchRaw) as {
@@ -1670,7 +2224,12 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
     // Lock refs are writable only in trusted hosted gate/report jobs. The
     // reusable CI that executes PR code remains read-only.
     expect(dispatch.jobs.gate?.permissions?.contents).toBe('write');
+    expect(dispatch.jobs.gate?.permissions?.actions).toBe('write');
     expect(dispatch.jobs['report-status']?.permissions?.contents).toBe('write');
+    // The extra Actions write scope must stay confined to the trusted gate; the
+    // workflow-level token and the untrusted CI job stay minimal/read-only.
+    expect(dispatch.permissions).not.toHaveProperty('actions');
+    expect(dispatch.jobs.ci?.permissions).toEqual({ contents: 'read' });
     expect(ci.permissions).toEqual({ contents: 'read' });
 
     // Gate and report-status only check out trusted master policy.

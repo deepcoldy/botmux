@@ -15,6 +15,7 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   createOpenCodeAdapter,
   detectOpenCodeSubmit,
+  findOpenCodeOpeningSession,
   isOpenCodeInitialPromptComplete,
   snapPartBaseline,
 } from '../src/adapters/cli/opencode.js';
@@ -99,6 +100,65 @@ afterEach(() => {
   if (savedXdg === undefined) delete process.env.XDG_DATA_HOME;
   else process.env.XDG_DATA_HOME = savedXdg;
   rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+function prepareOpeningPrompt(initialPrompt: string, sessionId = BOTMUX_SESSION_ID): string {
+  return createOpenCodeAdapter().prepareInitialPromptArg!({ initialPrompt, sessionId }).initialPrompt;
+}
+
+it('binds a fresh opening only to a unique new session with the full prompt', () => {
+  const db = openDb();
+  const rawPrompt = `<session_id>${BOTMUX_SESSION_ID}</session_id>\n\nfirst prompt`;
+  const prompt = prepareOpeningPrompt(rawPrompt);
+  const previousGeneration = prepareOpeningPrompt(rawPrompt);
+  expect(previousGeneration).not.toBe(prompt);
+  try {
+    // Raw text and another spawn's marker are never opening evidence for this generation.
+    seedSession(db, { id: 'ses_unmarked', timeUpdated: 201 });
+    seedUserPart(db, 'ses_unmarked', rawPrompt, 201);
+    expect(findOpenCodeOpeningSession(200, rawPrompt, tmpRoot, BOTMUX_SESSION_ID)).toBeUndefined();
+    seedSession(db, { id: 'ses_previous', timeUpdated: 201 });
+    seedUserPart(db, 'ses_previous', previousGeneration, 201);
+    expect(findOpenCodeOpeningSession(200, prompt, tmpRoot, BOTMUX_SESSION_ID)).toBeUndefined();
+    seedSession(db, { id: 'ses_old', timeUpdated: 100 });
+    seedUserPart(db, 'ses_old', prompt, 201);
+    expect(findOpenCodeOpeningSession(200, prompt, tmpRoot, BOTMUX_SESSION_ID)).toBeUndefined();
+    seedSession(db, { id: 'ses_other', timeUpdated: 202 });
+    seedUserPart(db, 'ses_other', 'first', 203);
+    seedUserPart(db, 'ses_other', prompt, 204);
+    expect(findOpenCodeOpeningSession(200, prompt, tmpRoot, BOTMUX_SESSION_ID)).toBeUndefined();
+
+    seedSession(db, { id: 'ses_foreign', directory: join(tmpRoot, 'other'), timeUpdated: 202 });
+    seedUserPart(db, 'ses_foreign', prompt, 203);
+    expect(findOpenCodeOpeningSession(200, prompt, tmpRoot, BOTMUX_SESSION_ID)).toBeUndefined();
+    seedSession(db, { id: 'ses_own', timeUpdated: 205 });
+    seedUserPart(db, 'ses_own', '[Directory Context: /tmp/AGENTS.md]\n\n' + prompt, 206);
+    expect(findOpenCodeOpeningSession(200, prompt, tmpRoot, BOTMUX_SESSION_ID)).toBe('ses_own');
+
+    seedSession(db, { id: 'ses_duplicate', timeUpdated: 207 });
+    seedUserPart(db, 'ses_duplicate', prompt, 208);
+    expect(findOpenCodeOpeningSession(200, prompt, tmpRoot, BOTMUX_SESSION_ID)).toBeUndefined();
+  } finally {
+    db.close();
+  }
+});
+
+it('counts distinct sessions, not text parts, when one opening message has several matches', () => {
+  const db = openDb();
+  const prompt = prepareOpeningPrompt(`<session_id>${BOTMUX_SESSION_ID}</session_id>\n\nmulti part prompt`);
+  try {
+    seedSession(db, { id: 'ses_multi', timeUpdated: 301 });
+    const mid = 'msg_multi_1';
+    db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
+      .run(mid, 'ses_multi', 301, JSON.stringify({ role: 'user' }));
+    db.prepare('INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?,?,?,?,?)')
+      .run('prt_multi_1', mid, 'ses_multi', 301, JSON.stringify({ type: 'text', text: prompt }));
+    db.prepare('INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?,?,?,?,?)')
+      .run('prt_multi_2', mid, 'ses_multi', 301, JSON.stringify({ type: 'text', text: prompt }));
+    expect(findOpenCodeOpeningSession(300, prompt, tmpRoot, BOTMUX_SESSION_ID)).toBe('ses_multi');
+  } finally {
+    db.close();
+  }
 });
 
 describe('opencode buildArgs resume', () => {

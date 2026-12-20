@@ -22,6 +22,7 @@ import {
   sessionActivityAt,
   validWorkbenchSessionId,
   workbenchPreviewHref,
+  workbenchSessionTitle,
   type WorkbenchGroupDimension,
   type WorkbenchLayoutState,
   type WorkbenchSessionRow,
@@ -48,7 +49,7 @@ import {
 } from './agent-workbench-appearance-menu.js';
 import { createWorkbenchApi, type WorkbenchApi } from './agent-workbench-api.js';
 import type { WorkbenchCapabilities } from './agent-workbench-capabilities.js';
-import { WorkbenchSessionList } from './agent-workbench-session-list.js';
+import { WorkbenchSessionList, useWorkbenchRows } from './agent-workbench-session-list.js';
 import { WorkbenchLinkedSessionNotice, type WorkbenchLinkedSession } from './agent-workbench-linked-session.js';
 import {
   TerminalPane,
@@ -185,6 +186,8 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
   const location = props.location === undefined ? browserLocation() : props.location;
   const now = props.now ?? Date.now();
   const viewportWidth = useViewportWidth(props.viewportWidth);
+  const appearanceTermStyle = useWorkbenchAppearanceRoot().appearance.termStyle;
+  const rows = useWorkbenchRows(props.sessions);
   const initial = props.initialSessionId ?? preferredSessionId(props.sessions);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(initial);
   const [layoutEnvelope, setLayoutEnvelope] = useState(() => {
@@ -260,14 +263,15 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
 
   // Drop the pane if its session vanished during snapshot reconciliation.
   const terminalSession = useMemo(
-    () => props.sessions.find(row => row.sessionId === terminalSessionId) ?? null,
-    [props.sessions, terminalSessionId],
+    () => rows.find(row => row.sessionId === terminalSessionId) ?? null,
+    [rows, terminalSessionId],
   );
 
   const selected = useMemo(
-    () => props.sessions.find(session => session.sessionId === selectedSessionId) ?? null,
-    [props.sessions, selectedSessionId],
+    () => rows.find(session => session.sessionId === selectedSessionId) ?? null,
+    [rows, selectedSessionId],
   );
+  const selectedTitle = selected ? workbenchSessionTitle(selected) : '';
   const selectedHasPreview = !!selected && workbenchPreviewHref(selected) !== null;
   // Web only appears once the session has registered a dev-server port; an
   // always-present tab that opens an empty pane is worse than no tab.
@@ -279,7 +283,6 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
 
   const layout = layoutEnvelope.layout;
   // 外观（配色 / 明暗 / 终端渲染）挂载期间落到文档根上，离开工作台原样还回全站机制。
-  const appearanceTermStyle = useWorkbenchAppearanceRoot().appearance.termStyle;
   const [appearanceSheetOpen, setAppearanceSheetOpen] = useState(false);
   const responsive = deriveResponsiveWorkbenchLayout(viewportWidth, layout);
   const forcedRailCollapsed = responsive.railCollapsed;
@@ -524,7 +527,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
 
   const sessionList = (
     <WorkbenchSessionList
-      sessions={props.sessions}
+      sessions={rows}
       selectedSessionId={selectedSessionId}
       linkedSessionId={props.linkedSession?.id}
       collapsed={railCollapsed}
@@ -575,11 +578,11 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
   );
 
   const workspace = selected ? (
-    <section className="wb-workspace" aria-label={`工作台 — ${selected.title || selected.sessionId}`}>
+    <section className="wb-workspace" aria-label={`工作台 — ${selectedTitle}`}>
       <header className="wb-workspace-header">
         <div className="wb-workspace-title">
           <span>
-            <strong title={String(selected.title || selected.sessionId)}>{String(selected.title || selected.sessionId)}</strong>
+            <strong title={selectedTitle}>{selectedTitle}</strong>
             <small>{selected.botName || selected.larkAppId ? botDisplayName(selected) : 'Bot'} · {selected.cliId || '未知'} · {selected.repoName || '无仓库'}</small>
           </span>
         </div>
@@ -659,8 +662,8 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
               <div className="wb-mobile-detail-bar">
                 <button type="button" className="wb-mobile-back" onClick={() => setMobilePage('sessions')}>‹ 会话列表</button>
                 {selected ? (
-                  <span className="wb-mobile-detail-title" title={String(selected.title || selected.sessionId)}>
-                    {String(selected.title || selected.sessionId)}
+                  <span className="wb-mobile-detail-title" title={selectedTitle}>
+                    {selectedTitle}
                   </span>
                 ) : null}
                 <span className="wb-mobile-detail-seg">

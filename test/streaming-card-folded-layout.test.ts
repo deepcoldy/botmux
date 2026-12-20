@@ -18,7 +18,7 @@ afterEach(() => {
 
 function build(options: {
   folded?: boolean;
-  cli?: 'codex' | 'claude-code' | 'traex' | 'mojo';
+  cli?: 'codex-app' | 'antigravity' | 'onlyloops' | 'codex' | 'claude-code' | 'traex' | 'mojo';
   mode?: 'hidden' | 'screenshot';
   status?: 'working' | 'idle' | 'limited';
   adopt?: boolean;
@@ -160,6 +160,43 @@ describe('streaming-card folded layout', () => {
     expect(actions(card)).not.toContain('terminal');
     expect(actions(card)).not.toContain('get_write_link');
     expect(card.elements.some((element: any) => element.tag === 'collapsible_panel')).toBe(false);
+  });
+
+  it('offers OnlyLoops model selection and shows the pending session effort instead of the previous turn', () => {
+    const usage = reasoningUsage({ choices: ['low', 'medium', 'high'], selected: 'medium', pending: true, nextTurn: true, onlyloops: { modelPicker: true, currentModel: 'group/astra', models: ['group/astra', 'group/neon'] } });
+    const panel = moreActionsPanel(build({ cli: 'onlyloops', usage }));
+    const select = reasoningSelect(panel);
+    expect(select.initial_option).toBe('medium');
+    expect(select.options.map((o: any) => o.value)).toEqual(['low', 'medium', 'high']);
+    expect(select.value).toMatchObject({ expected_effort: 'medium', cli_id: 'onlyloops', card_nonce: 'nonce' });
+    const picker = panel.elements.find((e: any) => e.value?.action === 'session_model_pick');
+    expect(picker).toMatchObject({ tag: 'select_static', initial_option: 'group/astra', value: { expected_model: 'group/astra', card_nonce: 'nonce' } });
+    expect(picker.options.map((o: any) => o.value)).toEqual(['group/astra', 'group/neon']);
+    expect(walk(build({ cli: 'onlyloops', usage, adopt: true })).some(e => e.value?.action === 'session_model_pick')).toBe(false);
+  });
+
+  it.each([true, false])('shows OnlyLoops default or the observed effort with no session override (folded=%s)', folded => {
+    const usage = reasoningUsage({ selected: undefined, onlyloops: { modelPicker: true, currentModel: 'm', models: ['m', 'n'] } });
+    const render = () => build({ cli: 'onlyloops', folded, usage });
+    expect(reasoningSelect(render()).initial_option).toBe('high');
+    usage.reasoningEffort = undefined;
+    const card = render();
+    expect(reasoningSelect(card).placeholder.content).toContain('默认');
+    expect(reasoningSelect(card).initial_option).toBeUndefined();
+    expect(walk(card).filter(e => e.value?.action === 'session_model_pick')).toHaveLength(1);
+  });
+
+  it.each(['codex-app', 'antigravity'] as const)('omits the separate %s effort row in both layouts', cli => {
+    for (const folded of [true, false]) {
+      const usage = reasoningUsage({ selected: 'low', inline: { cli, model: 'm' } });
+      usage.model = 'provider/m';
+      usage.modelDisplayName = 'Alias';
+      usage.modelDisplayNameModel = usage.model;
+      const card = build({ cli, folded, usage });
+      expect(card.elements.some((e: any) => e.content?.includes('Alias'))).toBe(false);
+      expect(walk(card).filter(e => e.value?.action === 'set_reasoning_effort')).toHaveLength(0);
+      expect(reasoningSelect(build({ cli, folded, usage, adopt: true }))).toBeUndefined();
+    }
   });
 
   it('nests the reasoning selector and its scope note inside More Actions using native panel elements', () => {

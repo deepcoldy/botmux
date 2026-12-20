@@ -38,8 +38,8 @@ installStdioEpipeGuard();
 // ALLOWLISTED, not wholesale (see utils/dashboard-env.ts): that same file
 // commonly holds credentials with no dashboard consumer — legacy
 // LARK_APP_SECRET, GITHUB_TOKEN, model API keys — and this process forks debug
-// shells, start/stop-bot children, a global npm/pnpm/bun install and herdr
-// plugin installs, all of which inherit process.env. Only the keys the
+// shells, start/stop-bot children and a global npm/pnpm/bun install, all of
+// which inherit process.env. Only the keys the
 // dashboard actually reads are merged in; the rest never enters the process.
 const globalEnv = join(homedir(), '.botmux', '.env');
 loadDashboardEnvFile(existsSync(globalEnv) ? globalEnv : '.env');
@@ -106,6 +106,7 @@ process.env.TERM = 'xterm-256color';
 //    dashboard.ts" cannot work: dashboard.ts's own static imports (config.ts
 //    included) run before its first statement.
 try {
+  (await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
   await import('./dashboard.js');
 } catch (err) {
   console.error(`Fatal error: ${err}`);

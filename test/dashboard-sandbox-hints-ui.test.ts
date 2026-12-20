@@ -260,7 +260,11 @@ describe('PromptInjectionSection — reason-specific unsupported note', () => {
     const texts = (['opencode', 'cursor', 'antigravity'] as const).map((cliId, i) => {
       const over = [{}, { sandboxMode: 'scratch' as const }, { backendType: 'zmx' }][i];
       const view = mount(React.createElement(PromptInjectionSection, { bot: bot({ cliId, promptInjection: 'default', ...over }), patchBot: vi.fn() }));
-      return JSON.stringify(view.root.findByProps({ className: 'bd-section-note' }).props.children);
+      // The section now also contains the scoped update entry's own helper notes,
+      // so locate the reason-specific unsupported sentence via its data hook.
+      const note = view.root.findAll(node => typeof node.type === 'string'
+        && node.props['data-zero-prompt-unsupported'] !== undefined)[0];
+      return JSON.stringify(note.props.children);
     });
     expect(new Set(texts).size).toBe(3);
     const ok = mount(React.createElement(PromptInjectionSection, { bot: bot({ cliId: 'claude-code', promptInjection: 'default' }), patchBot: vi.fn() }));

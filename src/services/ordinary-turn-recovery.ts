@@ -1,5 +1,6 @@
 import type { TrustedCaller } from '../types.js';
 import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from './provider-retry-hint.js';
+import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
 
 export const ORDINARY_TURN_RECOVERY_PROMPT = [
   '[BOTMUX_RECOVERY]',
@@ -44,6 +45,8 @@ export const RECOVERY_SUPERSEDED_BY_SCHEDULE = 'recovery_superseded_by_schedule'
  *  continuation is switched off (`continuationsEnabled`): it settles at once
  *  and raises the failure notice. */
 export const RECOVERY_OFF = 'recovery_off';
+/** Asynchronous identity preparation exceeded the existing end-to-end grant budget. */
+export const RECOVERY_PREPARE_TIMEOUT = 'recovery_prepare_timeout';
 
 /** Why a window-paced recovery stopped continuing (status `exhausted`). */
 export type OrdinaryTurnRecoveryStopReason =
@@ -537,6 +540,9 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   private state: OrdinaryTurnRecoveryState | undefined;
   private timer: TTimer | undefined;
   private idleTimer: TTimer | undefined;
+  private prepareTimer: TTimer | undefined;
+  /** Invalidates late preparation callbacks without cancelling their external work. */
+  private prepareGeneration = 0;
   private restoredRunningWithoutRecoveryAuthority = false;
   /** Window-paced: the due continuation saw the CLI busy and owes one more
    *  look once it is quiet (process-local; a restart starts afresh). */
@@ -606,6 +612,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     }
     const wasBackoff = this.state?.status === 'backoff';
     this.cancelTimer();
+    this.cancelPreparation();
     try {
       const begun = this.commit({
         logicalTurnId,
@@ -964,6 +971,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     }
     const wasBackoff = current.status === 'backoff';
     this.cancelTimer();
+    this.cancelPreparation();
     try {
       return this.commit({
         ...current,
@@ -972,8 +980,10 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         cancelledByTurnId: turnId,
       });
     } catch (err) {
-      if (this.deps.supersedeOnUserInput) {
+      if (this.deps.supersedeOnUserInput || current.status === 'dispatching') {
         // The stop/new input is real even if its storage outcome is unknown.
+        // A dispatching prepare has already been invalidated on every policy:
+        // rolling it back would leave a timerless owner that captures successors.
         // Retain the cancellation locally and still let the host send Ctrl+C.
         const cancelled = {
           ...current, status: 'cancelled' as const, nextAttemptAt: undefined,
@@ -1048,21 +1058,34 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         }
         this.commit({ ...current, status: 'running' });
       };
-      const failPreparation = (): void => {
+      const failPreparation = (errorCode = 'recovery_enqueue_failed'): void => {
         const current = this.state;
         if (!current || current.status !== 'dispatching' || current.currentTurnId !== turnId) return;
         const failed = this.commit({
           ...current,
           status: 'attention_required',
           nextAttemptAt: undefined,
-          lastErrorCode: 'recovery_enqueue_failed',
+          lastErrorCode: errorCode,
         });
         this.warnOnce(failed);
       };
+      this.cancelPreparation();
       try {
         const preparation = this.deps.prepare?.(dispatch);
         if (preparation && typeof (preparation as Promise<void>).then === 'function') {
-          void Promise.resolve(preparation).then(finish, failPreparation).catch(error => {
+          const generation = this.prepareGeneration;
+          const settle = (outcome: 'ready' | 'failed' | 'timeout'): void => {
+            const current = this.state;
+            if (generation !== this.prepareGeneration || !current
+              || current.status !== 'dispatching' || current.currentTurnId !== turnId) return;
+            this.cancelPreparation();
+            if (outcome === 'ready') finish();
+            else failPreparation(outcome === 'timeout' ? RECOVERY_PREPARE_TIMEOUT : 'recovery_enqueue_failed');
+          };
+          // The identity route already budgets grant + union lookup + route work.
+          // Reuse its whole 40s cap instead of inventing a second recovery budget.
+          this.prepareTimer = this.deps.schedule(GRANT_ROUTE_CLIENT_TIMEOUT_MS, () => settle('timeout'));
+          void Promise.resolve(preparation).then(() => settle('ready'), () => settle('failed')).catch(error => {
             // The input may already have been accepted. Keep the exact durable
             // dispatching identity; the host stops recovery and raises attention.
             try { this.deps.onError?.(error); } catch { /* reporting must not reject */ }
@@ -1071,6 +1094,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
           finish();
         }
       } catch {
+        this.cancelPreparation();
         failPreparation();
       }
     });
@@ -1140,12 +1164,22 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     this.timer = undefined;
   }
 
+  private cancelPreparation(): void {
+    this.prepareGeneration += 1;
+    if (this.prepareTimer !== undefined) this.deps.cancel(this.prepareTimer);
+    this.prepareTimer = undefined;
+  }
+
   private cancelIdleTimer(): void {
     if (this.idleTimer !== undefined) this.deps.cancel(this.idleTimer);
     this.idleTimer = undefined;
   }
 
   dispose(): void {
+    // Invalidate pending prepare callbacks without touching the durable
+    // snapshot that a replacement coordinator must reconcile.
+    this.state = undefined;
+    this.cancelPreparation();
     this.cancelTimer();
     this.cancelIdleTimer();
   }

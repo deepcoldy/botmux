@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -445,12 +445,14 @@ import * as cliRegistry from '../src/adapters/cli/registry.js';
 import { config } from '../src/config.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { __testOnly_activeSessions, __vcMeetingAgentTest } from '../src/daemon.js';
+import { setChatReplyMode } from '../src/services/chat-reply-mode-store.js';
 import {
   acceptVcMeetingDelivery,
   applyVcMeetingMemberProjection,
   completeVcMeetingDelivery,
   findVcMeetingDeliveryByKey,
   getVcMeetingMemberProjection,
+  listVcMeetingMemberProjections,
   markVcMeetingDeliveryDispatched,
   reconcileVcMeetingDeliveriesOnBoot,
 } from '../src/services/vc-meeting-delivery-store.js';
@@ -4291,6 +4293,896 @@ describe('VC meeting daemon session lifecycle', () => {
       .toEqual({ ok: true, injected: 0 });
     expect(triggerSessionCalls).toHaveLength(0);
     expect(__vcMeetingAgentTest.consumerPendingCount(APP_ID, meetingId)).toBe(1);
+  });
+
+  it('keeps a removal-pending late-disabled agent failed across restart even when its hub member is still active', async () => {
+    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Removal Pending Profile' });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: 'removal_pending_profile',
+            agentAppId: AGENT_APP_ID,
+            role: 'removal_pending_profile',
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: 'evt_invite_profile_removal_pending_window',
+      meeting: {
+        id: 'm_profile_removal_pending_window',
+        meetingNo: '242424261',
+        topic: 'Removal pending restore',
+      },
+      raw: {
+        event: {
+          meeting: { id: 'm_profile_removal_pending_window', meeting_no: '242424261' },
+        },
+      },
+    });
+    expect((await selectConsumerProfilesViaCard(['removal_pending_profile']))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+    const meetingId = 'm_joined_242424261';
+    const hubBefore = listVcMeetingHubMembers(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+    }).find(member => member.memberId === 'removal_pending_profile')!;
+    expect(hubBefore.status).toBe('active');
+
+    // Crash/restart point after the late-disabled retirement failed: the durable
+    // runtime row was settled failed + removalPending while the hub member is
+    // still active (the member removal never completed).
+    const runtime = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!;
+    expect(runtime.selectedAgents?.[0]).toMatchObject({
+      profileId: 'removal_pending_profile',
+      status: 'active',
+    });
+    runtime.selectedAgents = runtime.selectedAgents?.map(selected => ({
+      ...selected,
+      status: 'failed',
+      activationError: 'profile 的 App 在激活后被停用',
+      removalPending: true,
+      retirementError: 'hub removal rejected: boom',
+    }));
+
+    __vcMeetingAgentTest.reset();
+    __vcMeetingAgentTest.setGlobalVcMeetingAgentEnabledForTest(true);
+    __vcMeetingAgentTest.setGlobalVcMeetingListenerBotAppIdForTest(null);
+    __vcMeetingAgentTest.setCrossAppLocalReceiverForTest(true);
+    __vcMeetingAgentTest.setSelfDaemonLarkAppIdForTest(APP_ID);
+    sentMessages.length = 0;
+    triggerSessionCalls.length = 0;
+
+    __vcMeetingAgentTest.restoreRuntimeSessions(APP_ID);
+    for (let i = 0; i < 20; i += 1) {
+      const restored = runtimeStoreRecords.find(record => record.meeting.id === meetingId);
+      if (restored?.selectedAgents?.[0]?.status === 'failed') break;
+      await Promise.resolve();
+    }
+    const restoredRuntime = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!;
+    expect(restoredRuntime.selectedAgents).toEqual([
+      expect.objectContaining({
+        profileId: 'removal_pending_profile',
+        status: 'failed',
+        removalPending: true,
+        retirementError: 'hub removal rejected: boom',
+      }),
+    ]);
+    // The still-active hub member must not have caused an active resurrection.
+    expect(restoredRuntime.selectedAgents?.some(selected => selected.status === 'active')).toBe(false);
+    // No re-activation fan-out for the abandoned epoch.
+    expect(triggerSessionCalls).toHaveLength(0);
+  });
+
+  it('does not resurrect a plain active profile on restart when its App is disabled-only (no pending marker)', async () => {
+    const profileId = 'plain_active_disabled';
+    const meetingId = 'm_joined_242424271';
+    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Plain Active Disabled' });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: profileId,
+            agentAppId: AGENT_APP_ID,
+            role: profileId,
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: 'evt_invite_plain_active_disabled',
+      meeting: { id: 'm_plain_active_disabled_window', meetingNo: '242424271', topic: 'Plain active disabled' },
+      raw: { event: { meeting: { id: 'm_plain_active_disabled_window', meeting_no: '242424271' } } },
+    });
+    expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+    const hubBefore = listVcMeetingHubMembers(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+    }).find(member => member.memberId === profileId)!;
+    expect(hubBefore.status).toBe('active');
+
+    // Flip the on-disk authority to disabled-only AFTER activation, then restart.
+    const cfgDir = mkdtempSync(join(tmpdir(), 'p5477-bots-'));
+    const botsPath = join(cfgDir, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: AGENT_APP_ID, disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+    ]));
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsPath;
+    try {
+      __vcMeetingAgentTest.reset();
+      __vcMeetingAgentTest.setGlobalVcMeetingAgentEnabledForTest(true);
+      __vcMeetingAgentTest.setGlobalVcMeetingListenerBotAppIdForTest(null);
+      __vcMeetingAgentTest.setCrossAppLocalReceiverForTest(true);
+      __vcMeetingAgentTest.setSelfDaemonLarkAppIdForTest(APP_ID);
+      sentMessages.length = 0;
+      triggerSessionCalls.length = 0;
+
+      __vcMeetingAgentTest.restoreRuntimeSessions(APP_ID);
+      for (let i = 0; i < 20; i += 1) {
+        const restored = runtimeStoreRecords.find(record => record.meeting.id === meetingId);
+        if (restored?.selectedAgents?.[0]?.status === 'failed') break;
+        await Promise.resolve();
+      }
+      const restoredRuntime = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!;
+      expect(restoredRuntime.selectedAgents).toEqual([
+        expect.objectContaining({ profileId, status: 'failed' }),
+      ]);
+      expect(restoredRuntime.selectedAgents?.some(selected => selected.status === 'active')).toBe(false);
+      // A plain disabled row must not be stamped removalPending merely by reconcile.
+      expect(restoredRuntime.selectedAgents?.[0]).not.toHaveProperty('removalPending');
+      expect(triggerSessionCalls).toHaveLength(0);
+    } finally {
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
+      rmSync(cfgDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retires an orphan active projection when a rejected new profile is late-disabled (not marked retired blind)', async () => {
+    const profileId = 'orphan_rejected_disabled';
+    const meetingId = 'm_joined_242424272';
+    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Orphan Rejected' });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: profileId,
+            agentAppId: AGENT_APP_ID,
+            role: profileId,
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: 'evt_invite_orphan_rejected',
+      meeting: { id: 'm_orphan_rejected_window', meetingNo: '242424272', topic: 'Orphan rejected' },
+      raw: { event: { meeting: { id: 'm_orphan_rejected_window', meeting_no: '242424272' } } },
+    });
+    expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+    const memberBefore = listVcMeetingHubMembers(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+    }).find(member => member.memberId === profileId)!;
+    expect(memberBefore.status).toBe('active');
+
+    // Simulate a brand-new profile with no runtime row but a surviving durable
+    // projection (e.g. prior attempt committed the projection then crashed).
+    expect(__vcMeetingAgentTest.forgetSelectedAgentForTest(APP_ID, meetingId, profileId)).toBe(true);
+
+    const cfgDir = mkdtempSync(join(tmpdir(), 'p5477-orphan-'));
+    const botsPath = join(cfgDir, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: AGENT_APP_ID, disabled: false, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+    ]));
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsPath;
+    try {
+      // Flip to disabled exactly while activation is in flight (pin step), and
+      // reject activation before a fresh projection is written.
+      vi.mocked(setChatReplyMode).mockImplementationOnce(async () => {
+        writeFileSync(botsPath, JSON.stringify([
+          { larkAppId: AGENT_APP_ID, disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+        ]));
+        return { ok: false as const, reason: 'injected pin failure' };
+      });
+
+      const result = await __vcMeetingAgentTest.reapplyConsumerProfilesForTest(APP_ID, meetingId, [profileId]);
+      expect(result).toBeTruthy();
+
+      const memberAfter = listVcMeetingHubMembers(config.session.dataDir, {
+        listenerAppId: APP_ID,
+        meetingId,
+      }).filter(member => member.memberId === profileId)
+        .sort((a, b) => b.memberEpoch - a.memberEpoch)[0];
+      // The orphan must be retired, not left active while the row is called retired.
+      expect(memberAfter?.status).toBe('removed');
+    } finally {
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
+      rmSync(cfgDir, { recursive: true, force: true });
+    }
+  });
+
+  it('marks a receiver-only orphan removal-pending instead of claiming retired', async () => {
+    const profileId = 'orphan_receiver_only';
+    const meetingId = 'm_joined_242424273';
+    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Orphan Receiver Only' });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: profileId,
+            agentAppId: AGENT_APP_ID,
+            role: profileId,
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: 'evt_invite_orphan_receiver_only',
+      meeting: { id: 'm_orphan_receiver_only_window', meetingNo: '242424273', topic: 'Orphan receiver only' },
+      raw: { event: { meeting: { id: 'm_orphan_receiver_only_window', meeting_no: '242424273' } } },
+    });
+    expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+
+    const hubActiveBefore = listVcMeetingHubMembers(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+    }).find(member => member.memberId === profileId)!;
+    expect(hubActiveBefore.status).toBe('active');
+    // Receiver registration commits before the hub projection. Reproduce the
+    // crash window where the hub record is already removed but the receiver
+    // projection is still active: retire the hub epoch locally without touching
+    // the receiver side.
+    const hubRemoved = applyVcMeetingHubMemberProjection(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+      memberId: profileId,
+      memberEpoch: hubActiveBefore.memberEpoch,
+      ownerBootId: hubActiveBefore.ownerBootId,
+      ownerEpoch: hubActiveBefore.ownerEpoch,
+      agentAppId: hubActiveBefore.agentAppId,
+      role: hubActiveBefore.role,
+      ...(hubActiveBefore.instructions ? { instructions: hubActiveBefore.instructions } : {}),
+      deliveryProfileHash: hubActiveBefore.deliveryProfileHash,
+      membershipGeneration: hubActiveBefore.membershipGeneration + 1,
+      status: 'removed',
+      responseMode: hubActiveBefore.responseMode,
+      outputPlacement: hubActiveBefore.outputPlacement ?? 'auto',
+      ...(hubActiveBefore.filter ? { filter: hubActiveBefore.filter } : {}),
+      capabilities: hubActiveBefore.capabilities,
+      ownedSinks: hubActiveBefore.ownedSinks,
+      sinkOwnerGeneration: hubActiveBefore.sinkOwnerGeneration,
+      joinedAtIngestSeq: hubActiveBefore.joinedAtIngestSeq,
+      receiverSessionId: hubActiveBefore.receiverSessionId,
+      outputChatId: hubActiveBefore.outputChatId,
+    });
+    expect(hubRemoved).toMatchObject({ ok: true });
+    expect(__vcMeetingAgentTest.forgetSelectedAgentForTest(APP_ID, meetingId, profileId)).toBe(true);
+
+    const cfgDir = mkdtempSync(join(tmpdir(), 'p5477-recv-'));
+    const botsPath = join(cfgDir, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: AGENT_APP_ID, disabled: false, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+    ]));
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsPath;
+    try {
+      // Flip to disabled while activation is in flight (pin step) and reject it.
+      vi.mocked(setChatReplyMode).mockImplementationOnce(async () => {
+        writeFileSync(botsPath, JSON.stringify([
+          { larkAppId: AGENT_APP_ID, disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+        ]));
+        return { ok: false as const, reason: 'injected pin failure' };
+      });
+
+      const result = await __vcMeetingAgentTest.reapplyConsumerProfilesForTest(APP_ID, meetingId, [profileId]);
+      expect(result?.ok).toBe(true);
+      expect(result && 'error' in result ? result.error : undefined).toBeTruthy();
+
+      const restoredRuntime = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!;
+      const row = restoredRuntime.selectedAgents?.find(selected => selected.profileId === profileId);
+      expect(row).toMatchObject({ status: 'failed', removalPending: true });
+      expect(row?.retirementError).toBeTruthy();
+
+      // The receiver-only projection is not force-removed by this PR; the
+      // transactional compensation stays tracked in #5463. It must remain
+      // observable rather than being silently claimed retired.
+      const receiverLatest = listVcMeetingMemberProjections(config.session.dataDir, {
+        listenerAppId: APP_ID,
+        meetingId,
+      })
+        .filter(member => member.memberId === profileId)
+        .sort((a, b) => b.memberEpoch - a.memberEpoch || b.membershipGeneration - a.membershipGeneration)[0];
+      expect(receiverLatest?.status).toBe('active');
+    } finally {
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
+      rmSync(cfgDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a disabled-only frozen member in a durable close session instead of deleting the record', async () => {
+    const profileId = 'disabled_close_survives';
+    const meetingId = 'm_joined_242424274';
+    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Disabled Close' });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: profileId,
+            agentAppId: AGENT_APP_ID,
+            role: profileId,
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: 'evt_invite_disabled_close',
+      meeting: { id: 'm_disabled_close_window', meetingNo: '242424274', topic: 'Disabled close' },
+      raw: { event: { meeting: { id: 'm_disabled_close_window', meeting_no: '242424274' } } },
+    });
+    expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+    expect(__vcMeetingAgentTest.beginCloseIntentForTest(APP_ID, meetingId)).toBeTruthy();
+
+    const cfgDir = mkdtempSync(join(tmpdir(), 'p5477-close-'));
+    const botsPath = join(cfgDir, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: AGENT_APP_ID, disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+    ]));
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsPath;
+    try {
+      __vcMeetingAgentTest.reset();
+      __vcMeetingAgentTest.setGlobalVcMeetingAgentEnabledForTest(true);
+      __vcMeetingAgentTest.setGlobalVcMeetingListenerBotAppIdForTest(null);
+      __vcMeetingAgentTest.setCrossAppLocalReceiverForTest(true);
+      __vcMeetingAgentTest.setSelfDaemonLarkAppIdForTest(APP_ID);
+      triggerSessionCalls.length = 0;
+
+      __vcMeetingAgentTest.restoreRuntimeSessions(APP_ID);
+      for (let i = 0; i < 20; i += 1) {
+        if (__vcMeetingAgentTest.closingConsumerCount() === 1) break;
+        await Promise.resolve();
+      }
+      // The durable close record must survive the disabled freeze so the close
+      // pump can settle/timeout-retire the member (not be classified invalid).
+      expect(__vcMeetingAgentTest.closingConsumerCount()).toBe(1);
+      const restored = runtimeStoreRecords.find(record => record.meeting.id === meetingId);
+      expect(restored).toBeTruthy();
+      expect(restored?.selectedAgents?.some(selected => selected.profileId === profileId)).toBe(true);
+      // No delivery fan-out to the disabled App during close.
+      expect(triggerSessionCalls).toHaveLength(0);
+    } finally {
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
+      rmSync(cfgDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves a paused profile intent when its App becomes disabled-only on restart', async () => {
+    const profileId = 'disabled_paused_kept';
+    const meetingId = 'm_joined_242424275';
+    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Disabled Paused' });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: profileId,
+            agentAppId: AGENT_APP_ID,
+            role: profileId,
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: 'evt_invite_disabled_paused',
+      meeting: { id: 'm_disabled_paused_window', meetingNo: '242424275', topic: 'Disabled paused' },
+      raw: { event: { meeting: { id: 'm_disabled_paused_window', meeting_no: '242424275' } } },
+    });
+    expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+    // Simulate the persisted operator/backpressure pause intent.
+    const activeRecord = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!;
+    const pausedRow = activeRecord.selectedAgents!.find(selected => selected.profileId === profileId)!;
+    pausedRow.status = 'paused';
+
+    const cfgDir = mkdtempSync(join(tmpdir(), 'p5477-paused-'));
+    const botsPath = join(cfgDir, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: AGENT_APP_ID, disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+    ]));
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsPath;
+    try {
+      __vcMeetingAgentTest.reset();
+      __vcMeetingAgentTest.setGlobalVcMeetingAgentEnabledForTest(true);
+      __vcMeetingAgentTest.setGlobalVcMeetingListenerBotAppIdForTest(null);
+      __vcMeetingAgentTest.setCrossAppLocalReceiverForTest(true);
+      __vcMeetingAgentTest.setSelfDaemonLarkAppIdForTest(APP_ID);
+
+      __vcMeetingAgentTest.restoreRuntimeSessions(APP_ID);
+      for (let i = 0; i < 20; i += 1) {
+        const restored = runtimeStoreRecords.find(record => record.meeting.id === meetingId);
+        if (restored?.selectedAgents?.[0]?.status === 'paused') break;
+        await Promise.resolve();
+      }
+      const restoredRuntime = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!;
+      expect(restoredRuntime.selectedAgents?.[0]).toMatchObject({ profileId, status: 'paused' });
+      expect(restoredRuntime.selectedAgents?.some(selected => selected.status === 'active')).toBe(false);
+    } finally {
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
+      rmSync(cfgDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps an existing-runtime receiver-only orphan pending and survives a second disabled apply', async () => {
+    const profileId = 'orphan_existing_reapply';
+    const meetingId = 'm_joined_242424276';
+    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Orphan Existing Reapply' });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: profileId,
+            agentAppId: AGENT_APP_ID,
+            role: profileId,
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: 'evt_invite_orphan_existing_reapply',
+      meeting: { id: 'm_orphan_existing_window', meetingNo: '242424276', topic: 'Orphan existing reapply' },
+      raw: { event: { meeting: { id: 'm_orphan_existing_window', meeting_no: '242424276' } } },
+    });
+    expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+
+    // Hub epoch removed but receiver projection stays active; keep the runtime
+    // row (do NOT forget it) so the settlement takes the existing-runtime branch.
+    const hubActiveBefore = listVcMeetingHubMembers(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+    }).find(member => member.memberId === profileId)!;
+    expect(hubActiveBefore.status).toBe('active');
+    expect(applyVcMeetingHubMemberProjection(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+      memberId: profileId,
+      memberEpoch: hubActiveBefore.memberEpoch,
+      ownerBootId: hubActiveBefore.ownerBootId,
+      ownerEpoch: hubActiveBefore.ownerEpoch,
+      agentAppId: hubActiveBefore.agentAppId,
+      role: hubActiveBefore.role,
+      ...(hubActiveBefore.instructions ? { instructions: hubActiveBefore.instructions } : {}),
+      deliveryProfileHash: hubActiveBefore.deliveryProfileHash,
+      membershipGeneration: hubActiveBefore.membershipGeneration + 1,
+      status: 'removed',
+      responseMode: hubActiveBefore.responseMode,
+      outputPlacement: hubActiveBefore.outputPlacement ?? 'auto',
+      ...(hubActiveBefore.filter ? { filter: hubActiveBefore.filter } : {}),
+      capabilities: hubActiveBefore.capabilities,
+      ownedSinks: hubActiveBefore.ownedSinks,
+      sinkOwnerGeneration: hubActiveBefore.sinkOwnerGeneration,
+      joinedAtIngestSeq: hubActiveBefore.joinedAtIngestSeq,
+      receiverSessionId: hubActiveBefore.receiverSessionId,
+      outputChatId: hubActiveBefore.outputChatId,
+    })).toMatchObject({ ok: true });
+
+    const cfgDir = mkdtempSync(join(tmpdir(), 'p5477-reapply-'));
+    const botsPath = join(cfgDir, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: AGENT_APP_ID, disabled: false, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+    ]));
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsPath;
+    try {
+      vi.mocked(setChatReplyMode).mockImplementationOnce(async () => {
+        writeFileSync(botsPath, JSON.stringify([
+          { larkAppId: AGENT_APP_ID, disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+        ]));
+        return { ok: false as const, reason: 'injected pin failure' };
+      });
+
+      // First apply: existing runtime row + receiver-only orphan must stay pending
+      // (the old code retired it blind via the hub no-op).
+      const first = await __vcMeetingAgentTest.reapplyConsumerProfilesForTest(APP_ID, meetingId, [profileId]);
+      expect(first?.ok).toBe(true);
+      let row = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!
+        .selectedAgents?.find(selected => selected.profileId === profileId);
+      expect(row).toMatchObject({ status: 'failed', removalPending: true });
+      expect(row?.retirementError).toBeTruthy();
+
+      // Second apply with the same still-disabled selection must not clear the
+      // pending row / commit listen-only while the receiver orphan is alive.
+      const second = await __vcMeetingAgentTest.reapplyConsumerProfilesForTest(APP_ID, meetingId, [profileId]);
+      expect(second?.ok).toBe(false);
+      row = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!
+        .selectedAgents?.find(selected => selected.profileId === profileId);
+      expect(row).toMatchObject({ status: 'failed', removalPending: true });
+      expect(runtimeStoreRecords.find(record => record.meeting.id === meetingId)?.selectedAgents)
+        .toHaveLength(1);
+      const receiverLatest = listVcMeetingMemberProjections(config.session.dataDir, {
+        listenerAppId: APP_ID,
+        meetingId,
+      })
+        .filter(member => member.memberId === profileId)
+        .sort((a, b) => b.memberEpoch - a.memberEpoch || b.membershipGeneration - a.membershipGeneration)[0];
+      expect(receiverLatest?.status).toBe('active');
+    } finally {
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
+      rmSync(cfgDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { label: 'invalid JSON', meetingNo: '242424277', profileId: 'orphan_malformed_receiver', corrupt: '{not-valid-json' },
+    {
+      label: 'legal JSON but wrong schema (members is an array)',
+      meetingNo: '242424278',
+      profileId: 'orphan_bad_schema_receiver',
+      corrupt: JSON.stringify({ schemaVersion: 1, members: [] }),
+    },
+    {
+      label: 'projection lacks identity fields',
+      meetingNo: '242424279',
+      profileId: 'orphan_empty_projection',
+      corrupt: JSON.stringify({
+        schemaVersion: 1,
+        members: { orphan_empty_projection: { projections: { '1': {} } } },
+      }),
+    },
+  ])('fails closed when the receiver store is $label during late-disabled settlement', async ({ meetingNo, profileId, corrupt }) => {
+    const meetingId = `m_joined_${meetingNo}`;
+    registerConsumerAgentBot(AGENT_APP_ID, { name: `Orphan Corrupt Receiver ${meetingNo}` });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: profileId,
+            agentAppId: AGENT_APP_ID,
+            role: profileId,
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: `evt_invite_orphan_corrupt_${meetingNo}`,
+      meeting: { id: `m_orphan_corrupt_window_${meetingNo}`, meetingNo, topic: 'Orphan corrupt' },
+      raw: { event: { meeting: { id: `m_orphan_corrupt_window_${meetingNo}`, meeting_no: meetingNo } } },
+    });
+    expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+    const hubActiveBefore = listVcMeetingHubMembers(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+    }).find(member => member.memberId === profileId)!;
+    expect(applyVcMeetingHubMemberProjection(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+      memberId: profileId,
+      memberEpoch: hubActiveBefore.memberEpoch,
+      ownerBootId: hubActiveBefore.ownerBootId,
+      ownerEpoch: hubActiveBefore.ownerEpoch,
+      agentAppId: hubActiveBefore.agentAppId,
+      role: hubActiveBefore.role,
+      ...(hubActiveBefore.instructions ? { instructions: hubActiveBefore.instructions } : {}),
+      deliveryProfileHash: hubActiveBefore.deliveryProfileHash,
+      membershipGeneration: hubActiveBefore.membershipGeneration + 1,
+      status: 'removed',
+      responseMode: hubActiveBefore.responseMode,
+      outputPlacement: hubActiveBefore.outputPlacement ?? 'auto',
+      ...(hubActiveBefore.filter ? { filter: hubActiveBefore.filter } : {}),
+      capabilities: hubActiveBefore.capabilities,
+      ownedSinks: hubActiveBefore.ownedSinks,
+      sinkOwnerGeneration: hubActiveBefore.sinkOwnerGeneration,
+      joinedAtIngestSeq: hubActiveBefore.joinedAtIngestSeq,
+      receiverSessionId: hubActiveBefore.receiverSessionId,
+      outputChatId: hubActiveBefore.outputChatId,
+    })).toMatchObject({ ok: true });
+    expect(__vcMeetingAgentTest.forgetSelectedAgentForTest(APP_ID, meetingId, profileId)).toBe(true);
+
+    // Locate the receiver delivery state file for this meeting.
+    const deliveryDir = join(config.session.dataDir, 'vc-meeting-delivery');
+    const receiverFile = readdirSync(deliveryDir)
+      .find(name => name.includes(meetingNo) && name.endsWith('.json'));
+    expect(receiverFile).toBeTruthy();
+    const receiverPath = join(deliveryDir, receiverFile!);
+
+    const cfgDir = mkdtempSync(join(tmpdir(), `p5477-corrupt-${meetingNo}-`));
+    const botsPath = join(cfgDir, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: AGENT_APP_ID, disabled: false, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+    ]));
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsPath;
+    try {
+      vi.mocked(setChatReplyMode).mockImplementationOnce(async () => {
+        writeFileSync(receiverPath, corrupt, 'utf-8');
+        writeFileSync(botsPath, JSON.stringify([
+          { larkAppId: AGENT_APP_ID, disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+        ]));
+        return { ok: false as const, reason: 'injected pin failure' };
+      });
+
+      const result = await __vcMeetingAgentTest.reapplyConsumerProfilesForTest(APP_ID, meetingId, [profileId]);
+      expect(result?.ok).toBe(true);
+      const row = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!
+        .selectedAgents?.find(selected => selected.profileId === profileId);
+      // An unreadable / schema-invalid receiver store must NOT be read as "no
+      // projection" and claimed retired; the row stays removal-pending with an
+      // explicit error.
+      expect(row).toMatchObject({ status: 'failed', removalPending: true });
+      expect(row?.retirementError).toBeTruthy();
+    } finally {
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
+      rmSync(cfgDir, { recursive: true, force: true });
+    }
+  });
+
+  it('re-selecting a removal-pending profile retires the abandoned epoch and mints a new one', async () => {
+    const profileId = 'rp_reselect_ok';
+    const meetingId = 'm_joined_242424262';
+    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Reselect Ok Profile' });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: profileId,
+            agentAppId: AGENT_APP_ID,
+            role: profileId,
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: 'evt_invite_rp_reselect_ok',
+      meeting: { id: 'm_rp_reselect_ok_window', meetingNo: '242424262', topic: 'Reselect ok' },
+      raw: { event: { meeting: { id: 'm_rp_reselect_ok_window', meeting_no: '242424262' } } },
+    });
+    expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+    const epochMembers = () => listVcMeetingHubMembers(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+    }).filter(member => member.memberId === profileId);
+    expect(epochMembers().some(member => member.memberEpoch === 1 && member.status === 'active')).toBe(true);
+
+    // Simulate the durable state left by a failed late-disabled retirement:
+    // runtime failed + removalPending while the epoch-1 member is still active.
+    expect(__vcMeetingAgentTest.markRemovalPendingForTest(APP_ID, meetingId, profileId)).toBe(true);
+
+    const result = await __vcMeetingAgentTest.reapplyConsumerProfilesForTest(APP_ID, meetingId, [profileId]);
+    expect(result.ok).toBe(true);
+
+    const members = epochMembers().sort((a, b) => b.memberEpoch - a.memberEpoch);
+    expect(members[0]!.memberEpoch).toBeGreaterThan(1);
+    expect(members[0]!.status).toBe('active');
+    expect(members.some(member => member.memberEpoch === 1 && member.status === 'removed')).toBe(true);
+
+    const runtime = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!;
+    expect(runtime.selectedAgents).toEqual([
+      expect.objectContaining({ profileId, status: 'active' }),
+    ]);
+    expect(runtime.selectedAgents?.[0]).not.toHaveProperty('removalPending');
+  });
+
+  it('keeps removalPending when the re-select retirement retry fails and never reuses the epoch', async () => {
+    const profileId = 'rp_reselect_fail';
+    const meetingId = 'm_joined_242424263';
+    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Reselect Fail Profile' });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: profileId,
+            agentAppId: AGENT_APP_ID,
+            role: profileId,
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: 'evt_invite_rp_reselect_fail',
+      meeting: { id: 'm_rp_reselect_fail_window', meetingNo: '242424263', topic: 'Reselect fail' },
+      raw: { event: { meeting: { id: 'm_rp_reselect_fail_window', meeting_no: '242424263' } } },
+    });
+    expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+
+    expect(__vcMeetingAgentTest.markRemovalPendingForTest(APP_ID, meetingId, profileId)).toBe(true);
+    __vcMeetingAgentTest.forceRemoveMemberFailureForTest(profileId, 'injected hub removal rejected');
+
+    const result = await __vcMeetingAgentTest.reapplyConsumerProfilesForTest(APP_ID, meetingId, [profileId]);
+    expect(result.ok).toBe(true);
+    expect(result.error).toContain('injected hub removal rejected');
+
+    const runtime = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!;
+    expect(runtime.selectedAgents).toEqual([
+      expect.objectContaining({
+        profileId,
+        status: 'failed',
+        removalPending: true,
+        retirementError: 'injected hub removal rejected',
+      }),
+    ]);
+
+    const members = listVcMeetingHubMembers(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+    }).filter(member => member.memberId === profileId);
+    expect(members.some(member => member.memberEpoch === 1 && member.status === 'active')).toBe(true);
+    expect(members.every(member => member.memberEpoch === 1)).toBe(true);
   });
 
   it('restores an activating profile with canonical filter order and preserves its from-now epoch backlog', async () => {

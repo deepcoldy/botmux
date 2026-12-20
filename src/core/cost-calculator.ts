@@ -1,3 +1,4 @@
+import { readOnlyLoopsCardUsage } from '../services/onlyloops-usage.js';
 /**
  * Session cost calculator — computes token usage from JSONL logs.
  */
@@ -18,13 +19,14 @@ import {
   sessionTranscriptViewPath,
 } from '../services/transcript-resolver.js';
 import { scanJsonlBackward, scanJsonlFromFd, scanJsonlFromOffset, type JsonlCursor } from '../services/jsonl-cursor.js';
-import { estimateCostCny, type ResolvedModelPricing } from '../services/model-pricing.js';
+import { estimateCostUsd, type ResolvedModelPricing, type TokenUsagePricingInput } from '../services/model-pricing.js';
 import {
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
   type TranscriptEvent,
 } from '../services/claude-transcript.js';
-import { __resetCodexCompactionCountForTest, readCodexCompactionCount } from '../services/codex-compaction-count.js';
+import { __resetCodexCompactionCountForTest, readCodexCompactionCount, readCodexCompactionObservation } from '../services/codex-compaction-count.js';
+import { hashFilePrefix } from '../services/file-prefix-hash.js';
 import { readAntigravityTokenUsage } from '../services/antigravity-usage.js';
 import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { persistedScratchMappings, scratchViewPath } from '../services/scratch-host-view.js';
@@ -40,7 +42,7 @@ import { cursorConfigDirForBot } from '../services/cursor-paths.js';
 import { getBot } from '../bot-registry.js';
 import { botOneShotEnv } from './session-env-resolve.js';
 import { config } from '../config.js';
-import type { ModelTokenUsage } from '../services/model-token-usage.js';
+import { normalizeModelTokenUsage, type ModelTokenUsage } from '../services/model-token-usage.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -58,6 +60,9 @@ export interface SessionTokenUsage extends SessionCost, SessionTokenUsageSnapsho
   out: number;
   /** Cumulative native execution-model attribution (when the CLI exposes it). */
   models?: ModelTokenUsage[];
+  /** Cumulative tokens are known to span executions whose model attribution
+   * cannot be reconstructed. Card cost estimation must fail closed. */
+  modelAttributionIncomplete?: boolean;
   nativeCheckpoint?: string;
   /** Internal byte provenance for bounded ledger recovery; never serialized. */
   nativeOffset?: number;
@@ -94,7 +99,11 @@ export interface SessionUsageSnapshot {
   turnTokens: { in: number; out: number } | null;
   model?: string;
   reasoningEffort?: string;
+  costUsd?: number;
   costCny?: number;
+  /** Internal non-enumerable observation time for the latest positive token
+   * usage. Used only to reject an older statusline cost overlay. */
+  usageObservedAtMs?: number;
   /** Cumulative provider credit consumption (e.g. Qoder hosted subscription models). */
   credits?: number;
   /**
@@ -141,6 +150,9 @@ export interface SessionTokenUsageQuery {
   /** Bypass the reparse throttle (stat short-circuit and incremental folding
    *  still apply). Use at low-frequency exact points like ledger/card snapshots. */
   fresh?: boolean;
+  /** Verify rewrite identity for compaction-boundary decisions. Unlike fresh,
+   * this also rejects same-size rewrites when reusing an incremental cursor. */
+  verifyContent?: boolean;
   /** Optional pricing for CNY cost estimation. When supplied (and the session
    *  model is priced), getSessionUsageSnapshot fills `costCny` on the
    *  cumulative token totals — distinct from the ledger's per-delta cost. */
@@ -304,6 +316,13 @@ interface TokenUsageAggregate {
   cacheReadTokens: number;
   cacheCreateTokens: number;
   model: string;
+  /** Claude's exact cumulative four-bucket totals per execution model. */
+  modelTotals: Map<string, ModelTokenUsage>;
+  /** Codex cumulative snapshots cannot reconstruct mixed-model history. */
+  codexUsageModel: string;
+  modelAttributionIncomplete: boolean;
+  /** Timestamp of the latest positive token usage (null ⇒ use transcript mtime). */
+  latestUsageAtMs: number | null;
   turns: number;
   latestCodexUsage: SessionTokenUsage | null;
   latestContextUsage: SessionContextUsage | null;
@@ -317,6 +336,9 @@ interface TokenUsageAggregate {
   /** `system/compact_boundary` entries seen (Claude Code). Codex compactions are
    *  counted separately — see services/codex-compaction-count.ts. */
   compactions: number;
+  /** Native uuid/id/timestamp for each compact boundary; undefined means that
+   * this record cannot prove transcript continuity across a reset. */
+  compactionBoundaries: Array<string | undefined>;
   /** Monotonic fold ordinal of every Claude entry line (order within one read). */
   lineOrdinal: number;
   /** Fold ordinal of the latest `system/compact_boundary` marker (0 = none). */
@@ -396,6 +418,10 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     cacheReadTokens: 0,
     cacheCreateTokens: 0,
     model: '',
+    modelTotals: new Map(),
+    codexUsageModel: '',
+    modelAttributionIncomplete: false,
+    latestUsageAtMs: null,
     turns: 0,
     latestCodexUsage: null,
     latestContextUsage: null,
@@ -403,6 +429,7 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     latestContextModelId: '',
     latestContextProvider: '',
     compactions: 0,
+    compactionBoundaries: [],
     lineOrdinal: 0,
     lastCompactBoundaryOrdinal: 0,
     lastContextUsageOrdinal: 0,
@@ -427,6 +454,12 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
   // session identity, but the last usage is pre-compact) from a live session.
   if (entry?.type === 'system' && entry?.subtype === 'compact_boundary') {
     agg.compactions++;
+    let boundary: string | undefined;
+    for (const key of ['uuid', 'id', 'timestamp'] as const) {
+      const value = entry[key];
+      if (typeof value === 'string' && value.trim()) { boundary = value; break; }
+    }
+    agg.compactionBoundaries.push(boundary);
     agg.lastCompactBoundaryOrdinal = agg.lineOrdinal;
     return;
   }
@@ -460,14 +493,33 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
     if (seenMessageIds.has(messageId)) return;
     seenMessageIds.add(messageId);
   }
-  agg.inputTokens += num(u.input_tokens);
-  agg.outputTokens += num(u.output_tokens);
-  agg.cacheReadTokens += num(u.cache_read_input_tokens);
-  agg.cacheCreateTokens += num(u.cache_creation_input_tokens);
-  const contextTokens =
-    num(u.input_tokens)
-    + num(u.cache_read_input_tokens)
-    + num(u.cache_creation_input_tokens);
+  const inputTokens = num(u.input_tokens);
+  const outputTokens = num(u.output_tokens);
+  const cacheReadTokens = num(u.cache_read_input_tokens);
+  const cacheCreateTokens = num(u.cache_creation_input_tokens);
+  agg.inputTokens += inputTokens;
+  agg.outputTokens += outputTokens;
+  agg.cacheReadTokens += cacheReadTokens;
+  agg.cacheCreateTokens += cacheCreateTokens;
+  const hasPositiveUsage = inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreateTokens > 0;
+  if (hasPositiveUsage) {
+    agg.latestUsageAtMs = entryTimestampMs(entry);
+    const entryModel = typeof msg.model === 'string' ? msg.model.trim() : '';
+    if (entryModel) {
+      const previous = agg.modelTotals.get(entryModel);
+      agg.modelTotals.set(entryModel, {
+        model: entryModel,
+        inputTokens: (previous?.inputTokens ?? 0) + inputTokens,
+        outputTokens: (previous?.outputTokens ?? 0) + outputTokens,
+        cacheReadTokens: (previous?.cacheReadTokens ?? 0) + cacheReadTokens,
+        cacheCreateTokens: (previous?.cacheCreateTokens ?? 0) + cacheCreateTokens,
+      });
+    } else {
+      // Do not let a later model line retroactively claim unattributed tokens.
+      agg.modelAttributionIncomplete = true;
+    }
+  }
+  const contextTokens = inputTokens + cacheReadTokens + cacheCreateTokens;
   // Per-turn delta: prompt side (input, excluding cache_read which just re-reads
   // the existing context) + output for every assistant step since the last user
   // message. This matches the small "↑N ↓M this turn" the CLI's own TUI shows.
@@ -503,6 +555,24 @@ function foldCodexLine(agg: TokenUsageAggregate, entry: any, getSource: UsageSou
 
   const codexUsage = extractCodexTokenCountUsage(entry);
   if (codexUsage) {
+    const previous = agg.latestCodexUsage;
+    const hasPositiveDelta = previous
+      ? codexUsage.inputTokens > previous.inputTokens
+        || codexUsage.outputTokens > previous.outputTokens
+        || codexUsage.cacheReadTokens > previous.cacheReadTokens
+        || codexUsage.cacheCreateTokens > previous.cacheCreateTokens
+      : codexUsage.inputTokens > 0 || codexUsage.outputTokens > 0
+        || codexUsage.cacheReadTokens > 0 || codexUsage.cacheCreateTokens > 0;
+    if (hasPositiveDelta) {
+      const activeModel = agg.model.trim();
+      if (!activeModel || (agg.codexUsageModel && agg.codexUsageModel !== activeModel)) {
+        // A cumulative snapshot plus its latest model cannot re-price earlier
+        // history. Keep token reporting, but suppress card cost estimation.
+        agg.modelAttributionIncomplete = true;
+      }
+      if (activeModel) agg.codexUsageModel = activeModel;
+      agg.latestUsageAtMs = entryTimestampMs(entry);
+    }
     agg.latestCodexUsage = codexUsage;
     agg.latestCodexUsageSource = sourceForTrackedMetric();
     return;
@@ -859,9 +929,17 @@ function readTokenUsageAggregate(path: string, kind: UsageKind): TokenUsageAggre
 
 function finalizeTokenUsage(aggregate: TokenUsageAggregate): SessionTokenUsage | null {
   const { inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens, model, turns, latestCodexUsage } = aggregate;
-  if (latestCodexUsage) return { ...latestCodexUsage, model: model || latestCodexUsage.model };
+  if (latestCodexUsage) {
+    const modelAttributionIncomplete = aggregate.modelAttributionIncomplete
+      || !!(aggregate.codexUsageModel && model && aggregate.codexUsageModel !== model);
+    return {
+      ...latestCodexUsage,
+      model: model || latestCodexUsage.model,
+      ...(modelAttributionIncomplete ? { modelAttributionIncomplete: true } : {}),
+    };
+  }
   if (turns === 0) return null;
-  return {
+  const result: SessionTokenUsage = {
     in: inputTokens + cacheReadTokens + cacheCreateTokens,
     out: outputTokens,
     inputTokens,
@@ -870,7 +948,14 @@ function finalizeTokenUsage(aggregate: TokenUsageAggregate): SessionTokenUsage |
     cacheCreateTokens,
     model,
     turns,
+    ...(aggregate.modelAttributionIncomplete ? { modelAttributionIncomplete: true } : {}),
   };
+  if (aggregate.modelTotals.size > 1) {
+    const models = normalizeModelTokenUsage([...aggregate.modelTotals.values()], result);
+    if (models) result.models = models;
+    else result.modelAttributionIncomplete = true;
+  }
+  return result;
 }
 
 function setInternalUsageField(
@@ -902,6 +987,9 @@ interface UsageFileCacheEntry {
   /** Durable parse frontier: byte offset just past the last complete line.
    *  <= 0 ⇒ the next change forces a full reparse. */
   offset: number;
+  /** SHA-256 of the exact consumed prefix, present only after a boundary-
+   * identity read. Other usage readers need not pay the verification I/O. */
+  contentPrefixHash?: string;
   state: TokenUsageAggregate;
   seenMessageIds: Set<string>;
   previewAgg: TokenUsageAggregate;
@@ -952,7 +1040,7 @@ export function __resetSessionUsageCachesForTest(): void {
 }
 
 function cloneAggregate(agg: TokenUsageAggregate): TokenUsageAggregate {
-  return { ...agg };
+  return { ...agg, modelTotals: new Map(agg.modelTotals), compactionBoundaries: [...agg.compactionBoundaries] };
 }
 
 function foldUsageText(kind: UsageKind, agg: TokenUsageAggregate, seenMessageIds: Set<string>, text: string): void {
@@ -1019,6 +1107,8 @@ function aggregateHasAllCodexMetrics(agg: TokenUsageAggregate): boolean {
 
 interface UsageReadResult {
   agg: TokenUsageAggregate;
+  /** A skipped scan is not evidence that the thread had zero compactions. */
+  compactionCountUnavailable?: true;
   result: SessionTokenUsage | null;
   /** Resolved transcript the numbers came from (file-backed CLIs only). */
   transcriptPath?: string;
@@ -1212,6 +1302,13 @@ function readCodexTokenAggregateCached(
       return null;
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
+    if (previousAgg?.modelAttributionIncomplete === true) {
+      // The tracked window intentionally starts near the latest source lines;
+      // it cannot rederive older mixed-model history. Preserve a prior positive
+      // determination across verified append-only replays.
+      state.modelAttributionIncomplete = true;
+      previewAgg.modelAttributionIncomplete = true;
+    }
   } else if (!oversized) {
     baseOffset = 0;
     const win = scanFromWindow(baseOffset, true);
@@ -1360,7 +1457,7 @@ function sameFileGrew(before: Stats, after: Stats | null): boolean {
 }
 
 function readSessionTokenAggregateCached(
-  path: string, kind: CachedUsageKind, opts?: { fresh?: boolean }, retryAfter?: Stats,
+  path: string, kind: CachedUsageKind, opts?: { fresh?: boolean; verifyContent?: boolean }, retryAfter?: Stats,
 ): UsageReadResult | null {
   const key = `${kind}:${path}`;
   let st: Stats | null = null;
@@ -1389,8 +1486,10 @@ function readSessionTokenAggregateCached(
   const cached = usageFileCache.get(key);
   if (cached && cached.dev === st.dev && cached.ino === st.ino) {
     const unchanged = cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size;
+    // Boundary-identity callers must not accept a same-size rewrite hidden by
+    // coarse timestamps. Ordinary fresh usage reads keep the stat short-circuit.
     const throttled = !opts?.fresh && now - cached.parsedAtMs < USAGE_REPARSE_MIN_INTERVAL_MS;
-    if (unchanged || throttled) {
+    if ((unchanged && !opts?.verifyContent) || throttled) {
       const recoveryPending = cached.modelRecoveryIncomplete === true;
       // A degraded model-recovery entry retries immediately for fresh callers
       // (turn-boundary ledger writes) and after the bounded reparse interval.
@@ -1407,7 +1506,14 @@ function readSessionTokenAggregateCached(
     return readCodexTokenAggregateCached(key, path, st, cached, now);
   }
 
-  const incremental = cached && cached.offset > 0 && canReuseUsageCache(cached, st) ? cached : undefined;
+  const cachedPrefixVerified = !opts?.verifyContent || !cached || cached.offset <= 0 || !canReuseUsageCache(cached, st)
+    ? true
+    : hashFilePrefix(path, cached.offset, cached) === cached.contentPrefixHash;
+  const incremental = cached && cachedPrefixVerified && cached.offset > 0 && canReuseUsageCache(cached, st)
+    && (!opts?.verifyContent || st.size > cached.offset
+      || (cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size))
+    ? cached
+    : undefined;
   const oversizedClaude = kind === 'claude' && st.size > MAX_USAGE_TRANSCRIPT_BYTES;
   const scanBytes = st.size - (oversizedClaude ? incremental?.offset ?? 0 : 0);
   if (scanBytes > MAX_USAGE_TRANSCRIPT_BYTES) {
@@ -1420,9 +1526,11 @@ function readSessionTokenAggregateCached(
         `(${scanBytes} bytes > ${MAX_USAGE_TRANSCRIPT_BYTES} bytes)`,
       );
     }
-    if (cached && (!oversizedClaude || incremental)) return { agg: cached.previewAgg, result: cached.result };
+    if (cached && (!oversizedClaude || incremental)) {
+      return { agg: cached.previewAgg, result: cached.result, compactionCountUnavailable: true };
+    }
     if (oversizedClaude) usageFileCache.delete(key);
-    return { agg: newTokenUsageAggregate(), result: null };
+    return { agg: newTokenUsageAggregate(), result: null, compactionCountUnavailable: true };
   }
 
   if (kind === 'aiden') {
@@ -1468,7 +1576,9 @@ function readSessionTokenAggregateCached(
     if (oversizedClaude && !scanError && incremental) {
       if (!retryAfter) return readSessionTokenAggregateCached(path, kind, { fresh: true }, st);
       try {
-        if (sameFileGrew(st, statSync(path))) return { agg: incremental.previewAgg, result: incremental.result };
+        if (sameFileGrew(st, statSync(path))) {
+          return { agg: incremental.previewAgg, result: incremental.result, compactionCountUnavailable: true };
+        }
       } catch { return null; }
     }
     return null;
@@ -1487,8 +1597,14 @@ function readSessionTokenAggregateCached(
   }
 
   const result = finalizeTokenUsage(previewAgg);
+  const contentPrefixHash = opts?.verifyContent ? hashFilePrefix(path, baseOffset + completeBytes, st) : undefined;
+  if (opts?.verifyContent && contentPrefixHash === null) {
+    usageFileCache.delete(key);
+    return null;
+  }
   cacheUsageRead(key, st, {
     offset: baseOffset + completeBytes,
+    ...(contentPrefixHash ? { contentPrefixHash } : {}),
     state,
     seenMessageIds,
     previewAgg,
@@ -1562,7 +1678,7 @@ function readTokenUsageFromAidenCheckpoint(path: string): SessionTokenUsage | nu
 
 /** The same inheritance policy, global/bot overlay and removals as the CLI
  *  child. Unknown/unregistered bot falls back to ambient: a read must not throw. */
-function resolveZcodeUsageEnv(larkAppId?: string): NodeJS.ProcessEnv {
+function resolveUsageEnv(larkAppId?: string): NodeJS.ProcessEnv {
   if (!larkAppId) return process.env;
   try {
     const bot = getBot(larkAppId);
@@ -1589,7 +1705,7 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
     // through the ambient env alone would then find the session at spawn but
     // show no tokens or model on the card, silently. Resolve both the path and
     // the context-window config from the same per-bot env the worker uses.
-    const zcodeEnv = resolveZcodeUsageEnv(q.larkAppId);
+    const zcodeEnv = resolveUsageEnv(q.larkAppId);
     const usage = readZcodeUsage(native, zcodeSessionDbPath(zcodeEnv), zcodeEnv);
     if (!usage) return null;
     const agg = newTokenUsageAggregate();
@@ -1644,7 +1760,7 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
   }
   const resolved = resolveSessionTranscriptPath(q);
   if (!resolved || !existsSync(resolved.path)) return null;
-  const cached = readSessionTokenAggregateCached(resolved.path, usageKindForCli(q.cliId), { fresh: q.fresh });
+  const cached = readSessionTokenAggregateCached(resolved.path, usageKindForCli(q.cliId), { fresh: q.fresh, verifyContent: q.verifyContent });
   const read = cached ? { ...cached, transcriptPath: resolved.path } : cached;
   if (q.cliId === 'pi' && read) {
     const profile = piCodingAgentDir(sessionCliEnv(q.sessionId, q.larkAppId), q.cwd);
@@ -1995,6 +2111,7 @@ export function getSessionTokenUsage(q: SessionTokenUsageQuery, includeCheckpoin
         }
       : snapshot.tokens;
   }
+  if (q.cliId === 'onlyloops') return readOnlyLoopsCardUsage(q.cliSessionId, resolveUsageEnv(q.larkAppId), true).tokens;
   if (q.cliId === 'minimax' || q.cliId === 'cursor') return getSessionUsageSnapshot(q).tokens;
   const read = readSessionUsage(q);
   if (!read?.result) return null;
@@ -2039,7 +2156,7 @@ function observeContext(q: SessionTokenUsageQuery, read: UsageReadResult): Sessi
   if (measuredAtMs === null || !Number.isFinite(measuredAtMs) || measuredAtMs <= 0) return undefined;
   const roundedMeasuredAtMs = Math.round(measuredAtMs);
   if (q.cliId === 'claude-code') {
-    return { measuredAtMs: roundedMeasuredAtMs, compactions: agg.compactions, source: 'claude-transcript' };
+    return { measuredAtMs: roundedMeasuredAtMs, compactions: read.compactionCountUnavailable ? null : agg.compactions, source: 'claude-transcript' };
   }
   if (q.cliId === 'codex') {
     const compactions = read.transcriptPath
@@ -2072,6 +2189,20 @@ function sqliteDataMtimeUpperBoundMs(dbPath: string): number | null {
   return newest;
 }
 
+function estimateSnapshotCosts(
+  usage: TokenUsagePricingInput | null | undefined,
+  pricing?: ResolvedModelPricing,
+): { costUsd?: number; costCny?: number } {
+  if (!usage || !pricing) return {};
+  const costUsd = estimateCostUsd(usage, pricing);
+  if (costUsd === null || !Number.isFinite(costUsd)) return {};
+  const costCny = costUsd * pricing.usdCny;
+  return {
+    costUsd,
+    ...(Number.isFinite(costCny) ? { costCny } : {}),
+  };
+}
+
 function readMinimaxSessionUsage(q: SessionTokenUsageQuery): {
   snapshot: SessionUsageSnapshot;
   measuredAtMs?: number;
@@ -2081,7 +2212,7 @@ function readMinimaxSessionUsage(q: SessionTokenUsageQuery): {
     ? readMinimaxUsageWithObservation(resolved.path, q.cliSessionId || q.sessionId, q.fresh)
     : null;
   const snapshot = result?.snapshot ?? null;
-  const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+  const costs = estimateSnapshotCosts(snapshot?.tokens, q.pricing);
   let measuredAtMs = result?.latestContextAtMs ?? null;
   if (measuredAtMs === null && resolved && snapshot?.context && snapshot.context.usedTokens > 0) {
     measuredAtMs = sqliteDataMtimeUpperBoundMs(resolved.path);
@@ -2089,7 +2220,7 @@ function readMinimaxSessionUsage(q: SessionTokenUsageQuery): {
   return {
     snapshot: {
       ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
-      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+      ...costs,
     },
     ...(measuredAtMs !== null && Number.isFinite(measuredAtMs) && measuredAtMs > 0
       ? { measuredAtMs }
@@ -2107,11 +2238,11 @@ function readAtomcodeSessionUsage(q: SessionTokenUsageQuery): {
     ? readAtomcodeUsageWithMtime(resolved.path, q.cliSessionId, q.fresh, resolved.writableTreeRoot)
     : null;
   const snapshot = result?.snapshot ?? null;
-  const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+  const costs = estimateSnapshotCosts(snapshot?.tokens, q.pricing);
   return {
     snapshot: {
       ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
-      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+      ...costs,
     },
     ...(resolved ? { transcriptPath: resolved.path } : {}),
     ...(result?.mtimeMs !== null && result?.mtimeMs !== undefined && Number.isFinite(result.mtimeMs) && result.mtimeMs > 0
@@ -2133,12 +2264,12 @@ function readQoderSessionUsage(q: SessionTokenUsageQuery): {
     })
     : null;
   const snapshot = result?.snapshot ?? null;
-  const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+  const costs = estimateSnapshotCosts(snapshot?.tokens, q.pricing);
   const transcriptPath = result && resolved?.path.trim() ? resolve(resolved.path) : undefined;
   return {
     snapshot: {
       ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
-      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+      ...costs,
     },
     ...(transcriptPath ? { transcriptPath } : {}),
     ...(result?.measuredAtMs !== undefined ? { measuredAtMs: result.measuredAtMs } : {}),
@@ -2146,6 +2277,7 @@ function readQoderSessionUsage(q: SessionTokenUsageQuery): {
 }
 
 export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsageSnapshot {
+  if (q.cliId === 'onlyloops') return readOnlyLoopsCardUsage(q.cliSessionId, resolveUsageEnv(q.larkAppId));
   if (q.cliId === 'cursor') {
     return readCursorUsage(cursorConfigDirForBot(q.larkAppId), config.session.dataDir,
       q.sessionId, q.cliSessionId || q.sessionId, q.fresh, q.pricing);
@@ -2154,6 +2286,35 @@ export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsage
   if (q.cliId === 'atomcode') return readAtomcodeSessionUsage(q).snapshot;
   if (q.cliId === 'qodercli') return readQoderSessionUsage(q).snapshot;
   return usageSnapshotFromRead(q, readSessionUsage(q));
+}
+
+export interface SessionCompactionObservation {
+  count: number;
+  boundaries: Array<string | undefined>;
+}
+
+/** A boundary can precede the first usage sample after a compact. Do not
+ * require a token count, or infer compaction from a shrinking token gauge. */
+export function getSessionCompactionObservation(q: SessionTokenUsageQuery): SessionCompactionObservation | null {
+  if (q.cliId === 'codex') {
+    const transcript = resolveSessionTranscriptPath(q);
+    return transcript
+      ? readCodexCompactionObservation(transcript.path, { maxColdScanBytes: MAX_USAGE_TRANSCRIPT_BYTES, fresh: true })
+      : null;
+  }
+  if (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay') {
+    const read = readSessionUsage({ ...q, verifyContent: true });
+    return read?.compactionCountUnavailable
+      ? null
+      : read
+        ? { count: read.agg.compactions, boundaries: [...read.agg.compactionBoundaries] }
+        : null;
+  }
+  return null;
+}
+
+export function getSessionCompactionCount(q: SessionTokenUsageQuery): number | null {
+  return getSessionCompactionObservation(q)?.count ?? null;
 }
 
 /** One native read feeding BOTH the cumulative token totals and the context
@@ -2203,7 +2364,7 @@ export function getSessionUsageWithContext(q: SessionTokenUsageQuery): {
     }
     return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
   }
-  if (q.cliId === 'cursor') return { snapshot: getSessionUsageSnapshot(q) };
+  if (q.cliId === 'onlyloops' || q.cliId === 'cursor') return { snapshot: getSessionUsageSnapshot(q) };
   const read = readSessionUsage(q);
   const contextObservation = read ? observeContext(q, read) : undefined;
   return {
@@ -2222,9 +2383,9 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
     ? { in: agg.turnInputTokens, out: agg.turnOutputTokens }
     : null;
   // 累计口径金额（区别于 ledger 的 delta 口径）：无 pricing 或模型未定价时
-  // estimateCostCny 返回 null，字段缺省而非报错。
-  const costCny = read?.result ? estimateCostCny(read.result, q.pricing) : null;
-  return {
+  // estimateCostUsd 返回 null，字段缺省而非报错。
+  const costs = estimateSnapshotCosts(read?.result, q.pricing);
+  const snapshot: SessionUsageSnapshot = {
     context: agg?.latestContextUsage ?? null,
     tokens: read?.result ?? null,
     turnTokens,
@@ -2239,6 +2400,16 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
     // be internal routing codes and intentionally never surface on cards.
     ...((q.cliId === 'grok' || q.cliId === 'zcode' || q.cliId === 'kimi') && agg?.model ? { model: agg.model } : {}),
     ...((q.cliId === 'grok' || q.cliId === 'zcode' || q.cliId === 'kimi') && agg?.reasoningEffort ? { reasoningEffort: agg.reasoningEffort } : {}),
-    ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+    ...costs,
   };
+  let usageObservedAtMs = agg?.latestUsageAtMs ?? null;
+  if (usageObservedAtMs === null && read?.result && read.transcriptPath) {
+    try { usageObservedAtMs = statSync(read.transcriptPath).mtimeMs; } catch { /* unknown */ }
+  }
+  if (usageObservedAtMs !== null && Number.isFinite(usageObservedAtMs) && usageObservedAtMs > 0) {
+    Object.defineProperty(snapshot, 'usageObservedAtMs', {
+      value: Math.ceil(usageObservedAtMs), enumerable: false, configurable: true,
+    });
+  }
+  return snapshot;
 }

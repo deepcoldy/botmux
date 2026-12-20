@@ -7,6 +7,8 @@ function terminalKey(sessionId: string, turnId: string, dispatchAttempt?: number
 export class TurnTerminalDeduper {
   /** Claimed terminal → the status it was claimed with. */
   private readonly emitted = new Map<string, string>();
+  /** First constructed wire payload for a terminal whose direct IPC failed. */
+  private readonly retryPayloads = new Map<string, { status: string; payload: unknown }>();
 
   constructor(private readonly maxEntries = 4_096) {
     if (!Number.isInteger(maxEntries) || maxEntries < 1) {
@@ -45,6 +47,32 @@ export class TurnTerminalDeduper {
     if (!sessionId || !turnId) return;
     const key = terminalKey(sessionId, turnId, dispatchAttempt);
     if (this.emitted.get(key) === status) this.emitted.delete(key);
+  }
+
+  /** Return only the same terminal status's first failed wire payload. A newer
+   * contradictory status must construct its own payload instead of replaying
+   * stale failure semantics. */
+  retryPayload<T>(sessionId: string, turnId: string, dispatchAttempt: number | undefined, status: string): T | undefined {
+    const entry = this.retryPayloads.get(terminalKey(sessionId, turnId, dispatchAttempt));
+    return entry?.status === status ? entry.payload as T : undefined;
+  }
+
+  rememberRetryPayload(
+    sessionId: string, turnId: string, dispatchAttempt: number | undefined,
+    status: string, payload: unknown,
+  ): void {
+    const key = terminalKey(sessionId, turnId, dispatchAttempt);
+    this.retryPayloads.delete(key);
+    this.retryPayloads.set(key, { status, payload });
+    while (this.retryPayloads.size > this.maxEntries) {
+      const oldest = this.retryPayloads.keys().next().value;
+      if (oldest === undefined) break;
+      this.retryPayloads.delete(oldest);
+    }
+  }
+
+  clearRetryPayload(sessionId: string, turnId: string, dispatchAttempt: number | undefined): void {
+    this.retryPayloads.delete(terminalKey(sessionId, turnId, dispatchAttempt));
   }
 
   size(): number {

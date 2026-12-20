@@ -11,7 +11,7 @@ import { DingtalkBotDefaultsCard, dingtalkConfigPatch, dingtalkConnectionLabel, 
 import { useDingtalkConnections } from '../src/dashboard/web/dingtalk-connections-section.js';
 import { DashboardRequestError } from '../src/dashboard/web/dashboard-api.js';
 import { BotDefaultsCard, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
-import { BotRosterRow } from '../src/dashboard/web/bot-profile-ui.js';
+import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { MateCard, OverviewPage } from '../src/dashboard/web/overview-page.js';
 import { SessionsPage } from '../src/dashboard/web/sessions-page.js';
 import { buildBotCards, __setGroupsSnapshotForTest } from '../src/dashboard/web/overview.js';
@@ -244,14 +244,18 @@ describe('DingTalk overview and page integration', () => {
   });
 
   it('renders the custom config card for a pure DingTalk deployment without model or session probes', async () => {
+    window.location.hash = `#/bot-defaults?provider=dingtalk&bot=${row.id}`;
     const urls = stubFetch();
     publishProviderRosters({ lark: 0, wecom: 0, dingtalk: 1 });
     dingtalkStore.setAccess(true, 1);
     const page = await mount(React.createElement(BotDefaultsPage));
     expect(page.root.findAllByType(DingtalkBotDefaultsCard)).toHaveLength(1);
     expect(page.root.findAllByType(BotDefaultsCard)).toHaveLength(0);
-    const rosterRow = page.root.findByType(BotRosterRow);
-    expect(rosterRow.props.id).toBe(`dingtalk:${row.id}`);
+    const selector = page.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
+    expect(selector.props.value).toBe(`dingtalk:${row.id}`);
+    const dingtalkOption = selector.props.options.find((option: { value: string }) => option.value === `dingtalk:${row.id}`);
+    expect(dingtalkOption?.leading).toBeTruthy();
+    expect(renderToStaticMarkup(dingtalkOption.leading)).toContain('orb-avatar orb-avatar-sm');
     expect(urls.filter(url => /models|terminal|\/api\/sessions\/|\/api\/wecom\//.test(url))).toEqual([]);
   });
 
@@ -263,8 +267,8 @@ describe('DingTalk overview and page integration', () => {
     const page = await mount(React.createElement(BotDefaultsPage));
     expect(page.root.findAllByType(DingtalkBotDefaultsCard)).toHaveLength(1);
     expect(page.root.findAllByType(BotDefaultsCard)).toHaveLength(0);
-    const larkRow = page.root.findAllByType(BotRosterRow).find(item => item.props.id === 'cli_lark')!;
-    await act(async () => larkRow.props.onSelect());
+    const selector = page.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
+    await act(async () => selector.props.onChange('lark:cli_lark'));
     expect(page.root.findAllByType(DingtalkBotDefaultsCard)).toHaveLength(0);
     expect(page.root.findAllByType(BotDefaultsCard)).toHaveLength(1);
   });
@@ -285,7 +289,8 @@ describe('DingTalk overview and page integration', () => {
     });
     expect(page.root.findAllByType(DingtalkBotDefaultsCard)).toHaveLength(0);
     expect(page.root.findAllByType(BotDefaultsCard)).toHaveLength(1);
-    expect(page.root.findAllByType(BotRosterRow).find(item => item.props.id === 'cli_lark')?.props.selected).toBe(true);
+    const selector = page.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
+    expect(selector.props.value).toBe('lark:cli_lark');
   });
 
   it('preserves a registry warning and known roster rather than showing an empty deployment', async () => {
@@ -421,17 +426,6 @@ describe('DingTalk overview and page integration', () => {
       const cardText = JSON.stringify(cardPage.toJSON());
       expect(cardText).toContain(enTr('dingtalk.invalidLabel'));
       expect(cardText).not.toContain('钉钉配置不可读');
-
-      const rosterHtml = renderToStaticMarkup(React.createElement(BotRosterRow, {
-        id: `dingtalk:${invalidRow.id}`,
-        name: dingtalkConnectionLabel(invalidRow, enTr),
-        subtitle: `${enTr('provider.dingtalk')} · ${enTr('dingtalk.connection.unknown')}`,
-        avatar: null,
-        selected: true,
-        onSelect: () => {},
-      }));
-      expect(rosterHtml).toContain(enTr('dingtalk.invalidLabel'));
-      expect(rosterHtml).not.toContain('钉钉配置不可读');
 
       // Exercise the real BotDefaultsPage roster + detail card in English.
       vi.stubGlobal('fetch', vi.fn(async (input: string) => {

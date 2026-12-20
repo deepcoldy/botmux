@@ -54,6 +54,12 @@ describe('multi-topic orchestration feature gate', () => {
     ], { env, encoding: 'utf-8' });
     const appendOutput = `${append.stdout ?? ''}${append.stderr ?? ''}`;
     expect(appendOutput).not.toContain('multi_topic_disabled');
+
+    const emptyInto = spawnSync(command, [...prefixArgs, cli,
+      'dispatch', '--into', '', '--bot-app', 'cli_worker', '--brief', 'continue',
+    ], { env: { ...process.env, BOTMUX_MULTI_TOPIC_ENABLED: 'true' }, encoding: 'utf-8' });
+    expect(emptyInto.status).toBe(2);
+    expect(`${emptyInto.stdout ?? ''}${emptyInto.stderr ?? ''}`).toContain('INVALID_INTO_ROOT');
   });
 });
 

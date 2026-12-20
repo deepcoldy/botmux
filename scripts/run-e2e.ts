@@ -7,6 +7,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { sweepOrphanSchedTasks } from '../test/e2e-browser/schedule-cleanup.js';
+import { e2eWorkerAdmissionEnv } from '../test/e2e-browser/e2e-daemon-env.js';
 
 const groupUrl = process.env.FEISHU_TEST_GROUP_URL;
 if (groupUrl) {
@@ -160,9 +161,10 @@ function mockCliEnv(cliId: string, baseUrl: string): Record<string, string> | nu
     case 'antigravity':
       // With the workflow's settings.json (modelProvider "gemini") agy talks
       // to the Gemini API at GOOGLE_GEMINI_BASE_URL with this key, no Google
-      // sign-in. agy compares this var to the literal string "true" (verified
-      // against 1.4.12): "1" still spawns its background updater, which would
-      // swap the pinned binary mid-run.
+      // sign-in. agy compares this var to the literal string "true" (the
+      // "1"/"TRUE" forms spawned its background updater on 1.4.12); the
+      // literal "true" keeps the pinned binary untouched on 1.5.32/1.6.0,
+      // re-verified against the MockLlmServer with a real PTY two-turn run.
       return {
         GEMINI_API_KEY: 'mock-test-key',
         GOOGLE_GEMINI_BASE_URL: baseUrl,
@@ -304,6 +306,25 @@ if (startDaemon) {
         console.warn(`[run-e2e] historical group cleanup skipped: ${(error as Error).message}`);
       }
     }
+
+    // Clear the shared test account's unread backlog BEFORE spawning the daemon
+    // fleet and Midscene. A 2,500+ unread backlog makes the Messenger shell
+    // skeleton-load for minutes and cascades into lane timeouts. Pure Playwright
+    // DOM work (no vision model); bounded, idempotent and fail-soft. The
+    // standalone module also self-skips without storageState/URL.
+    const unreadCleanupDisabled =
+      process.env.BOTMUX_E2E_UNREAD_CLEANUP === '0'
+      || process.env.BOTMUX_E2E_UNREAD_CLEANUP === 'false';
+    if (!unreadCleanupDisabled) {
+      try {
+        const { runFeishuUnreadCleanup } = await import('../test/e2e-browser/feishu-unread-cleanup.js');
+        await runFeishuUnreadCleanup();
+      } catch (error) {
+        // runFeishuUnreadCleanup already fail-softs; keep this as a last guard.
+        console.warn(`[run-e2e] unread cleanup skipped: ${(error as Error).message}`);
+      }
+    }
+
     const dataDir =
       process.env.BOTMUX_DATA_DIR ?? join(homedir(), '.botmux', 'data');
     if (!existsSync(dataDir)) {
@@ -317,6 +338,9 @@ if (startDaemon) {
       const proc = spawn(bunBin, ['src/index-daemon.ts'], {
         env: {
           ...process.env,
+          // The E2E runner shares RAM with Chromium + the mock LLM; the
+          // production reserve gate must not block these test-only workers.
+          ...e2eWorkerAdmissionEnv(process.env),
           BOTMUX_BOT_INDEX: String(i),
           BOTMUX_DAEMON_IPC_BASE_PORT:
             process.env.BOTMUX_DAEMON_IPC_BASE_PORT ?? '17950',

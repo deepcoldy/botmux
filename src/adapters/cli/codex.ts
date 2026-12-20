@@ -1,7 +1,9 @@
-import { existsSync, statSync, openSync, readSync, closeSync } from 'node:fs';
+import { existsSync, statSync, openSync, readSync, closeSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { parse as parseToml } from 'smol-toml';
 import { randomBytes } from 'node:crypto';
 import { assertNoGlobalBotmuxSkills } from '../../skills/zero-injection.js';
-import { join, resolve } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
 import { normalizeCliConfigDir } from '../../core/cli-config-dir.js';
 import { expandHomePath } from '../../utils/working-dir.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
@@ -25,49 +27,74 @@ import { bindCodexSessionFromCorrelatedInput, CODEX_ACTIVE_BUSY_PATTERN, codexCo
 import { discoverRolloutSessions } from '../../services/resumable-session-discovery.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInputBox } from '../../services/codex-transcript-input.js';
+import { codexCwdTrustOverrideArgs } from './codex-family-trust.js';
+import { userPromptHookCommand } from '../hook-command.js';
+import { codexVersionAtLeast, parseCodexVersion } from './codex-app-turn.js';
 
 /** First codex-cli release that emits OSC 7501 program status (see the
  *  adapter's supportsProgramStatus note). */
 export const CODEX_PROGRAM_STATUS_MIN_VERSION = '0.163.0';
-const CODEX_STARTUP_READY_PATTERN = /│[ \t]+model:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│[ \t\r\n]*│[ \t]+directory:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│/;
-const CODEX_CONTEXT_FOOTER_PATTERN = /^\s*\S[^\r\n]* · Context \d+% (?:left|used)(?: · [^\r\n]*)?$/;
+/** First release whose UserPromptSubmit additionalContext was verified end-to-end
+ * against the native hook protocol by Botmux. Older/unknown versions stay inline. */
+export const CODEX_INVISIBLE_PROMPT_HOOK_MIN_VERSION = '0.177.4';
 
-/**
- * Pre-trust the session cwd so Codex's startup folder-trust screen never
- * renders (its option wording has already changed once upstream — "Yes,
- * continue" → "Trust and continue" (npm 0.156-alpha.1; source first at
- * 0.155-alpha.4, see #1519) — and may change again; matching the text is
- * inherently reactive, while the persisted decision makes the dialog
- * structurally unreachable).
- *
- * Codex stores folder trust in config.toml's `projects` table; the TUI skips
- * the onboarding trust step when `active_project.trust_level == "trusted"`.
- * We inject it as a PROCESS-LEVEL `-c` override (never written to the user's
- * config), expressed as an inline TOML table. Inline-table form is mandatory:
- * the dotted-key spelling `projects."/a/b".trust_level=…` does NOT take effect
- * via `-c` on standalone codex 0.153/0.157 at all — verified to leave the
- * project untrusted even for dot-free paths, so it is not just the quoted-key
- * dotted-segmentation corner case; the quoted table key in
- * `projects={"<cwd>"={trust_level="trusted"}}` is the reliably-accepted form
- * for any path spelling. TOML tables deep-merge with the loaded config, so
- * existing trusted projects are preserved. Trust becoming effective is
- * observable on every tested version as the `codex exec` sandbox default
- * moving read-only → workspace-write (standalone codex 0.144.6 / 0.153.4 /
- * 0.157-alpha); note the interactive TUI trust screen itself only exists on
- * ≥0.156 in current builds, so dialog-suppression is directly demonstrated
- * there.
- *
- * Plain owned TUI fresh launches only (the caller attaches the result to `-C`
- * args): `--remote` viewers run against an app-server whose trust is decided
- * host-side and never reach this helper; adopt panes are user-owned and are not
- * spawned through this path; real resume/fork reuse the original session's
- * already-persisted trust decision.
- */
-function codexCwdTrustOverrideArgs(workingDir?: string): string[] {
-  if (!workingDir) return [];
-  return ['-c', `projects={${JSON.stringify(workingDir)}={trust_level="trusted"}}`];
+const invisiblePromptHookVersionCache = new Map<string, {
+  at: number;
+  supported: boolean;
+  path: string;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}>();
+export function invalidateCodexInvisiblePromptHookVersionCache(): void {
+  invisiblePromptHookVersionCache.clear();
 }
 
+export function codexInvisiblePromptHookVersionSupported(output: string): boolean {
+  const version = parseCodexVersion(output);
+  const minimum = parseCodexVersion(CODEX_INVISIBLE_PROMPT_HOOK_MIN_VERSION)!;
+  return !!version && codexVersionAtLeast(version, minimum.major, minimum.minor, minimum.patch);
+}
+
+type CodexTomlTable = Record<string, unknown>;
+function codexTomlTable(value: unknown): CodexTomlTable | undefined {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+    ? value as CodexTomlTable : undefined;
+}
+function readCodexToml(path: string): CodexTomlTable | undefined | null {
+  try { return codexTomlTable(parseToml(readFileSync(path, 'utf8'))) ?? null; }
+  catch (error) { return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? undefined : null; }
+}
+function codexHooksFeature(config: CodexTomlTable | undefined): boolean | undefined {
+  const enabled = codexTomlTable(config?.features)?.hooks;
+  return typeof enabled === 'boolean' ? enabled : undefined;
+}
+
+/** hooks are stable and default-on in the verified Codex release, but an explicit
+ * base/profile opt-out must force inline. Unreadable config is inconclusive and
+ * therefore also fails closed. */
+export function codexPromptHookConfigEnabled(configPath: string, profile?: string): boolean {
+  const base = readCodexToml(configPath);
+  if (base === null) return false;
+  let enabled = codexHooksFeature(base);
+  const selectedProfile = profile ?? (typeof base?.profile === 'string' ? base.profile : undefined);
+  if (selectedProfile) {
+    const legacy = codexTomlTable(base?.profiles)?.[selectedProfile];
+    const legacyEnabled = codexHooksFeature(codexTomlTable(legacy));
+    if (legacyEnabled !== undefined) enabled = legacyEnabled;
+    if (/^[A-Za-z0-9_-]{1,128}$/.test(selectedProfile)) {
+      const layered = readCodexToml(join(dirname(configPath), `${selectedProfile}.config.toml`));
+      if (layered === null) return false;
+      const layeredEnabled = codexHooksFeature(layered);
+      if (layeredEnabled !== undefined) enabled = layeredEnabled;
+    }
+  }
+  return enabled !== false;
+}
+
+const CODEX_STARTUP_READY_PATTERN = /│[ \t]+model:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│[ \t\r\n]*│[ \t]+directory:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│/;
+const CODEX_CONTEXT_FOOTER_PATTERN = /^\s*\S[^\r\n]* · Context \d+% (?:left|used)(?: · [^\r\n]*)?$/;
 
 /** ZMX resume can replace the entire banner with restored history; warm worker
  * reattach can leave the original loaded banner far above the viewport. Either
@@ -269,6 +296,43 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
   // is a spawn-time concern.
   const rawBin = pathOverride ?? 'codex';
   let cachedBin: string | undefined;
+  let invisiblePromptHookSupported: boolean | undefined;
+  const supportsInvisiblePromptHook = (): boolean => {
+    if (invisiblePromptHookSupported !== undefined) return invisiblePromptHookSupported;
+    const cacheKey = `${rawBin}\0${dataHome()}\0${process.env.PATH ?? ''}`;
+    const cached = invisiblePromptHookVersionCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < (cached.supported ? 60_000 : 5_000)) {
+      try {
+        const stat = statSync(cached.path);
+        if (stat.ino === cached.ino && stat.size === cached.size
+          && stat.mtimeMs === cached.mtimeMs && stat.ctimeMs === cached.ctimeMs) {
+          invisiblePromptHookSupported = cached.supported;
+          return cached.supported;
+        }
+      } catch { /* replaced/unreadable binaries are never cached as supported */ }
+      invisiblePromptHookVersionCache.delete(cacheKey);
+    }
+    let supported = false;
+    try {
+      const output = execFileSync((cachedBin ??= resolveCommand(rawBin)), ['--version'], {
+        encoding: 'utf8', timeout: 2_000, stdio: ['ignore', 'pipe', 'ignore'],
+        env: explicitHome ? { ...process.env, CODEX_HOME: explicitHome } : process.env,
+      });
+      supported = codexInvisiblePromptHookVersionSupported(output);
+    } catch { /* unknown versions fail closed */ }
+    invisiblePromptHookSupported = supported;
+    try {
+      const path = cachedBin ??= resolveCommand(rawBin);
+      const stat = statSync(path);
+      invisiblePromptHookVersionCache.set(cacheKey, {
+        at: Date.now(), supported, path,
+        ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs,
+      });
+    } catch {
+      invisiblePromptHookVersionCache.delete(cacheKey);
+    }
+    return supported;
+  };
   const detectModelCapabilities = async (
     options?: { env?: NodeJS.ProcessEnv },
   ): Promise<readonly DebugModelCapabilities[] | null> => {
@@ -318,8 +382,19 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
     // the host ~/.codex would only leak history/sessions it never touches.
     authPaths: [explicitHome ?? '~/.codex'],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
+    get supportsInvisiblePromptHook(): boolean { return supportsInvisiblePromptHook(); },
+    get hookInstall() {
+      // Declarative config access must stay side-effect free: invalid launches
+      // are rejected before any CLI probe. Version gating lives solely in the
+      // supportsInvisiblePromptHook decision above.
+      return {
+        configPath: join(dataHome(), 'hooks.json'),
+        format: 'codex-hooks' as const,
+        userPromptSubmitCommand: userPromptHookCommand(),
+      };
+    },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, shellSubprocessEnv, promptInjection }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, sharedThreadDefaults, shellSubprocessEnv, promptInjection }) {
       if (promptInjection === 'none') {
         assertNoGlobalBotmuxSkills(join(dataHome(), 'skills'));
       }
@@ -358,6 +433,9 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
         // prepend its own -c, which Codex 0.156 can lose if another -c follows
         // `resume`; --no-alt-screen retains its original subcommand scope.
         return ['--remote', remoteWsUrl,
+          ...(sharedThreadDefaults?.model ? ['--model', sharedThreadDefaults.model] : []),
+          ...(sharedThreadDefaults?.reasoningEffort
+            ? ['-c', `model_reasoning_effort=${JSON.stringify(sharedThreadDefaults.reasoningEffort)}`] : []),
           '-c', 'check_for_update_on_startup=false',
           ...providerBaseUrlArgs,
           ...modelNudgeArgs,
@@ -464,7 +542,10 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       // persisted when that session first started — injecting trust for a cwd we
       // are not pinning would be meaningless; the worker's text-matching Enter
       // stays the fail-safe for any untrusted resume cwd.
-      const cwdTrustArgs = codexCwdTrustOverrideArgs(workingDir);
+      const cwdTrustArgs = codexCwdTrustOverrideArgs(workingDir, {
+        configPath: join(dataHome(), 'config.toml'),
+        profile: codexProfile,
+      });
       const freshArgs = workingDir
         ? [...baseArgs, ...cwdTrustArgs, '-C', workingDir]
         : baseArgs;
@@ -513,6 +594,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
     },
 
     writeInputDefersPreparation: true,
+    sharedHistorySubmitEvidence: true,
 
     async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
       const blocked = await prepareCodexTranscriptInput(pty);

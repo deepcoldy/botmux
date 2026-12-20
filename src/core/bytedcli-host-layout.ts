@@ -1,3 +1,4 @@
+import { discoverBytedcliGdprDoas, deriveBytedcliGdprDoasPaths } from './bytedcli-gdpr-lease.js';
 import { discoverSkillMcpRuntime } from './bytedcli-skill-mcp.js';
 import { readGlobalConfig, parseBytedcliBrokerConfig, type BytedcliBrokerConfig } from '../global-config.js';
 import { existsSync, realpathSync } from 'node:fs';
@@ -6,8 +7,10 @@ import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { parseBytedcliMachineProfile } from './bytedcli-broker-credentials.js';
 import { snapshotBytedcliRuntimeTrees, snapshotBytedcliTrustedFiles } from './bytedcli-runtime-integrity.js';
 import { bytedcliHostNetworkEnvironment } from './bytedcli-host-network.js';
+import { parseBytedcliHostApiProxyRoutes, parseBytedcliHostApiDirectRoutes } from './bytedcli-host-api-proxy.js';
 import { BYTEDCLI_TRUSTED_HELPER_DIRECTORIES, discoverBytedcliDbRuntime } from './bytedcli-broker-process.js';
 import { discoverBytedcliPythonRuntime } from './bytedcli-python-runtime.js';
+import { discoverBytedcliOfficialPackRuntime } from './bytedcli-official-pack.js';
 import { discoverGitPushRuntime } from './git-push-host.js';
 import { pluginsHome, pluginRegistryPath } from './plugins/paths.js';
 /** Frozen once at host assembly. Daemon PATH only discovers the CLI/runtime;
@@ -28,6 +31,10 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
     `db-cli-${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`);
   const dbRuntime = discoverBytedcliDbRuntime(dbBinary, join(privateRoot, 'db-code'));
   const pythonRuntime = discoverBytedcliPythonRuntime();
+  const officialPackBinary = process.env.BYTECLOUD_OFFICIAL_PACK_PATH ?? join(machineHome, '.local', 'share', 'bytedcli', 'dependency',
+    'bytecloud-official-pack', 'node_modules', '@bytedance-dev', 'bytecloud-official-pack', 'npm-bin',
+    `${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`, 'bytecloud-official-pack');
+  const officialPackRuntime = discoverBytedcliOfficialPackRuntime(officialPackBinary);
   const gitRuntime = discoverGitPushRuntime();
   // Explicit host selection is exclusive. A missing/changed dedicated install
   // cannot silently fall back to a different global CLI or dependency tree.
@@ -40,6 +47,14 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
   let networkEnv: Readonly<NodeJS.ProcessEnv> = Object.freeze({});
   try { networkEnv = bytedcliHostNetworkEnvironment(process.env); }
   catch (error) { unavailableReason = (error as Error).message; }
+  let apiProxyRoutes: ReturnType<typeof parseBytedcliHostApiProxyRoutes> = Object.freeze([]);
+  try { apiProxyRoutes = parseBytedcliHostApiProxyRoutes(process.env.BOTMUX_BYTEDCLI_API_PROXY_ROUTES); }
+  catch { unavailableReason = 'invalid host API proxy routes'; }
+  let apiDirectRoutes: ReturnType<typeof parseBytedcliHostApiDirectRoutes> = Object.freeze([]);
+  try {
+    apiDirectRoutes = parseBytedcliHostApiDirectRoutes(process.env.BOTMUX_BYTEDCLI_API_DIRECT_ROUTES);
+    if (apiDirectRoutes.some(direct => apiProxyRoutes.some(proxy => direct.hostname === proxy.hostname))) throw Error();
+  } catch { unavailableReason = 'invalid host API direct routes'; }
   const certificatePaths = ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR'].flatMap(key=>networkEnv[key]?[networkEnv[key]!]:[]);
   let certificates: ReturnType<typeof snapshotBytedcliTrustedFiles> = { protectedPaths: [], stillCurrent: () => false };
   try { certificates = snapshotBytedcliTrustedFiles(certificatePaths); }
@@ -54,7 +69,12 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
   const auditRoot=join(privateRoot,'audit');
   const gdprMachineFile = process.env.BOTMUX_BYTEDCLI_GDPR_MACHINE_FILE || undefined;
   if (gdprMachineFile && !isAbsolute(gdprMachineFile)) throw new Error('invalid GDPR machine file');
-  const credentialRoots=[pluginsHome(),pluginRegistryPath(),...(gdprMachineFile ? [gdprMachineFile] : []),join(machineHome,'.local','share','bytedcli'),join(machineHome,'.botmux','data','bytedcli-home'),
+  // Derive the cache/identity locations before executable discovery so a
+  // pre-existing custom login cache stays hidden even when DoAs is absent or
+  // fails the integrity snapshot.
+  const gdprDoasPaths = gdprMachineFile ? deriveBytedcliGdprDoasPaths(gdprMachineFile) : undefined;
+  const gdprDoas = discoverBytedcliGdprDoas(machineHome, gdprDoasPaths, networkEnv);
+  const credentialRoots=[pluginsHome(),pluginRegistryPath(),...(gdprMachineFile ? [gdprMachineFile, dirname(gdprMachineFile)] : []),...(gdprDoasPaths ? [gdprDoasPaths.identityDirectory, gdprDoasPaths.cacheDirectory] : []),join(machineHome,'.local','share','bytedcli'),join(machineHome,'.botmux','data','bytedcli-home'),
     join(machineHome,'.botmux','data','cli-auth-epoch'),join(machineHome,'.botmux','host-authority'),
     join(machineHome,'.botmux','device-auth'),join(machineHome,'.botmux','platform.json'),join(machineHome,'.git-credentials'),join(machineHome,'.gitconfig'),join(machineHome,'.netrc'),join(machineHome,'.ssh'),
     join(machineHome,'.botmux','data','meego-home'),join(machineHome,'.meegle'),
@@ -66,7 +86,7 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
     ...['BYTEDCLI_CONFIG_DIR','BYTEDCLI_HOME','BOTS_CONFIG','SSH_AUTH_SOCK','GIT_CONFIG_GLOBAL','GIT_CONFIG_SYSTEM'].flatMap(key=>process.env[key]&&isAbsolute(process.env[key]!)?[process.env[key]!]:[]),
     ...['AIME_WORKSPACE_PATH','AILY_WORKSPACE_PATH','AILY_WORKSPACE_DIR'].flatMap(key=>process.env[key]&&isAbsolute(process.env[key]!)?[process.env[key]!]:[]),
     ...(settings.protectedRoots??[])];
-  const executableReadOnlyRoots=[...(pythonRuntime?.protectedPaths ?? []),...(mcpRuntime?.protectedPaths ?? []),...installationRoots,...runtimeTrees.flatMap(tree=>tree.protectedPaths),...certificates.protectedPaths,...(dbRuntime?.protectedPaths ?? (isAbsolute(dbBinary) ? [dbBinary] : [])),
+  const executableReadOnlyRoots=[...(gdprDoas ? [gdprDoas.executable] : []),...(pythonRuntime?.protectedPaths ?? []),...(officialPackRuntime?.protectedPaths ?? (isAbsolute(officialPackBinary) ? [officialPackBinary] : [])),...(mcpRuntime?.protectedPaths ?? []),...installationRoots,...runtimeTrees.flatMap(tree=>tree.protectedPaths),...certificates.protectedPaths,...(dbRuntime?.protectedPaths ?? (isAbsolute(dbBinary) ? [dbBinary] : [])),
     ...directories.flatMap(dir=>{try{const canonical=realpathSync(dir);return BYTEDCLI_TRUSTED_HELPER_DIRECTORIES.includes(canonical)?[canonical]:[];}catch{return [];}}),
     ...directories.filter(dir=>existsSync(join(dir,'bytedcli'))),...directories.map(dir=>join(dir,'bytedcli')).filter(existsSync),
     runtimeExecutable,dirname(runtimeExecutable)];
@@ -83,9 +103,9 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
   const credentialRootAliases=canonicalAliases(credentialRoots);
   const executableRootAliases=canonicalAliases(executableReadOnlyRoots).filter(path=>existsSync(path));
   const aliases=canonicalAliases([...credentialRootAliases,...executableRootAliases]);
-  return Object.freeze({machineHome,path,gdprMachineFile,candidates:Object.freeze(candidates),runtimeExecutable,dbRuntime,pythonRuntime,mcpRuntime,gitRuntime,
+  return Object.freeze({machineHome,path,gdprMachineFile,gdprDoas,candidates:Object.freeze(candidates),runtimeExecutable,dbRuntime,pythonRuntime,officialPackRuntime,mcpRuntime,gitRuntime,
     installationRoots:Object.freeze(installationRoots),privateRoot,auditRoot,machineProfile:parseBytedcliMachineProfile(settings.machineProfile),credentialRoots:credentialRootAliases,
-    executableReadOnlyRoots:executableRootAliases,protectedRoots:aliases,networkEnv:Object.freeze(networkEnv),
+    executableReadOnlyRoots:executableRootAliases,protectedRoots:aliases,networkEnv:Object.freeze(networkEnv),apiProxyRoutes,apiDirectRoutes,
     unavailableReason,
     runtimeStillCurrent:()=>!unavailableReason && runtimeProven && runtimeTrees.every(tree=>tree.stillCurrent()) && certificates.stillCurrent()
       && (!entrySnapshot || entrySnapshot.stillCurrent())});

@@ -3,6 +3,10 @@
  * (replace-by-prefix that must never touch legacy federation entries).
  * Run: pnpm vitest run test/platform-team-store.test.ts
  */
+// The beforeEach below removes the process-global platform binding leaves, so
+// fail fast unless the bun/vitest home+data-dir fence is active (same guard as
+// the other platform-binding suites) — never delete a real ~/.botmux state.
+import './helpers/require-fenced-data-dir.js';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,9 +26,24 @@ import {
 } from '../src/services/platform-team-store.js';
 import { recordTeamGroup, listTeamGroups } from '../src/services/team-groups-store.js';
 import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
+import {
+  PLATFORM_BINDING_PATH,
+  PLATFORM_BINDING_REVISION_PATH,
+} from '../src/platform/binding.js';
 
 let dataDir: string;
-beforeEach(() => { dataDir = mkdtempSync(join(tmpdir(), 'botmux-pfteam-')); });
+beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), 'botmux-pfteam-'));
+  // Same never-bound precondition as team-bot-directory.test.ts: these fixtures
+  // write ownerless snapshots and rely on currentPrimaryOwner() resolving to
+  // undefined (revision 0). A co-batched binding-store writer leaves a
+  // monotonic revision tombstone in the shared fenced HOME, which would make
+  // the default owner null and revoke every ownerless snapshot (issue #5471).
+  // The bind/unbind owner-matching semantics themselves are covered by
+  // platform-team-owner.test.ts.
+  rmSync(PLATFORM_BINDING_PATH, { force: true });
+  rmSync(PLATFORM_BINDING_REVISION_PATH, { force: true });
+});
 
 const payload = (rev: string, teams: unknown[]) => ({ rev, teams });
 const team = (
