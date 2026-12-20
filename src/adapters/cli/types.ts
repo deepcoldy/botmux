@@ -564,6 +564,9 @@ export interface CliAdapter {
     /** Antigravity terminal only: resolved host path to the topic's authoritative
      *  state root (isolated topic dir when prepared, else shared `~/.gemini/antigravity-cli`). */
     antigravityStateDir?: string;
+    /** Antigravity terminal only: attach as a thin `--server` client to an
+     *  already-running shared CLI server (`agy server` / `agy remote-control`). */
+    antigravitySharedServer?: boolean;
   }): string[];
 
   /** Re-derive launch-dependent capabilities after the backend's ACTUAL spawn

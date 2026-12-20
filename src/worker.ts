@@ -771,7 +771,8 @@ import {
   ANTIGRAVITY_FORCE_FILE_TOKEN_ENV,
   shouldForceAntigravityFileTokenStorage,
 } from './services/antigravity-credentials.js';
-import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents, supportsAntigravityReadyFooterQuota } from './adapters/cli/antigravity.js';
+import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents, supportsAntigravityReadyFooterQuota, supportsAntigravitySharedServer } from './adapters/cli/antigravity.js';
+import { discoverAntigravityCliServer, redactDiscoveredAntigravityServer, resolveAntigravitySharedStateDir } from './services/antigravity-shared-server.js';
 import {
   ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
   antigravityPendingCommandCount,
@@ -4362,7 +4363,7 @@ function refreshCliPluginGeneration(
   }
   if (cfg.substituteReadOnly) {
     const reason = substituteReadOnlySupportReason(cfg);
-    if (reason || cfg.adoptMode || cfg.existingAppServerEndpoint || cfg.codexRpcInput) {
+    if (reason || cfg.adoptMode || cfg.existingAppServerEndpoint || cfg.sharedServer || cfg.codexRpcInput) {
       throw new Error(`substitute read-only launch refused: ${reason ?? 'runtime_unsupported'}`);
     }
   }
@@ -5214,6 +5215,10 @@ function currentAntigravityStateDir(): string | undefined {
     || isRemoteBackendType(lastInitConfig.backendType)
     || lastResolvedSandboxMode === 'scratch'
   ) return undefined;
+  if (lastInitConfig.sharedServer?.transport === 'agy-connect') {
+    const home = resolveEffectiveAntigravityHome(lastInitConfig);
+    return resolveAntigravitySharedStateDir(lastInitConfig.sharedServer.serverFile, home);
+  }
   if (antigravityTerminalActiveStateDir) return antigravityTerminalActiveStateDir;
   const home = resolveEffectiveAntigravityHome(lastInitConfig);
   const dir = antigravitySessionStateDir(lastInitConfig.sessionId, home);
@@ -15908,6 +15913,7 @@ function resolveAntigravityProofTranscriptPath(): string | undefined {
     cliAdapter?.id !== 'antigravity'
     || cliAdapter.runnerFramedInput
     || lastInitConfig?.adoptMode
+    || lastInitConfig?.sharedServer?.transport === 'agy-connect'
     || isRemoteBackendType(effectiveBackendType)
   ) {
     return undefined;
@@ -24760,7 +24766,7 @@ function codexBridgeFallbackActive(): boolean {
  * terminal `/adopt`, but is deliberately NOT `adoptMode`: BotMux still owns
  * the remote TUI and its normal Lark-input reliability rules. */
 function isExistingAppServerSharedBridge(): boolean {
-  return !!lastInitConfig?.existingAppServerEndpoint;
+  return !!lastInitConfig?.existingAppServerEndpoint || !!lastInitConfig?.sharedServer;
 }
 
 /** `/adopt`'s split-live attach is also required for the App Server share:
@@ -25130,7 +25136,9 @@ function resolveLiveAntigravityTranscriptPath(): string | undefined {
   const cid = discoveredCid
     ?? observedCid
     ?? lastSpawnEffectiveCliSessionId
-    ?? (lastInitConfig.adoptMode === true ? lastInitConfig.cliSessionId : undefined);
+    ?? (lastInitConfig.adoptMode === true || lastInitConfig.sharedServer?.transport === 'agy-connect'
+      ? lastInitConfig.cliSessionId
+      : undefined);
   // Never bypass cliAdapter.resolveActiveSessionId (or a known cid whose
   // transcript has not been created yet) by falling back to locate.byPid.
   const canonicalCid = cid?.toLowerCase();
@@ -25898,7 +25906,10 @@ function codexBridgeStartTimer(): void {
             codexBridgePendingSessionId = undefined;
             antigravityPendingRebind = false;
             codexAdoptPendingPid = undefined;
-            codexBridgeAttach(action.path, antigravityLateAttachMode(action.path));
+            codexBridgeAttach(
+              action.path,
+              codexBridgeUsesSplitLiveAttach() ? 'split-live' : antigravityLateAttachMode(action.path),
+            );
             if (boundCid && typeof persistCliSessionId === 'function') {
               persistCliSessionId(boundCid);
             }
@@ -26637,7 +26648,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           // app-server stays conservative as well.
           if (shouldSynthesizeJournalInterruption({
             scanEligible: restartInterruptionScanEligible,
-            existingAppServerEndpoint: !!lastInitConfig?.existingAppServerEndpoint,
+            existingAppServerEndpoint: !!lastInitConfig?.existingAppServerEndpoint || !!lastInitConfig?.sharedServer,
             pendingWork: pendingRestartInterruption,
             hasStaleTurn: selectStaleRestoredJournalTurns(codexBridgeQueue.peek()).length > 0,
           })) {
@@ -26877,7 +26888,7 @@ function ensureAntigravityCotReader(cliSessionId: string): void {
     // owned by a queued Lark turn may reach the card, so a local turn that
     // lands while a Lark turn is still running cannot poison its bubble.
     // Fail closed: batches without a known boundary are dropped, not guessed.
-    if (lastInitConfig?.adoptMode === true) {
+    if (lastInitConfig?.adoptMode === true || isExistingAppServerSharedBridge()) {
       if (!turnInput
         || !codexBridgeQueue.ownsTurnForNativeInput(turnInput.text, turnInput.timestampMs)) {
         return;
@@ -27001,7 +27012,9 @@ function armAntigravityCotForTurn(): void {
   const cid = discoveredCid
     ?? observedCid
     ?? lastSpawnEffectiveCliSessionId
-    ?? (lastInitConfig.adoptMode === true ? lastInitConfig.cliSessionId : undefined);
+    ?? (lastInitConfig.adoptMode === true || lastInitConfig.sharedServer?.transport === 'agy-connect'
+      ? lastInitConfig.cliSessionId
+      : undefined);
   if (!cid) return;
   // Try a synchronous non-sticky rebind if an already-started turn is already
   // present in cid's transcript, without arming a sticky pending-rebind freeze
@@ -36342,7 +36355,7 @@ function handleVisibleStartupInteraction(data: string): boolean {
   // its Hooks review menu.
   // A workflow reports an interactive trust dialog to its owner as blocked.
   // A scheduled Enter could accept it before the pool receives that notice.
-  if (lastInitConfig?.existingAppServerEndpoint || isWorkflowWorker()) return false;
+  if (lastInitConfig?.existingAppServerEndpoint || lastInitConfig?.sharedServer || isWorkflowWorker()) return false;
 
   // Checked before the trust latch: the migration picker follows the trust
   // dialog on a first launch. Observation only — the chunk is not consumed.
@@ -46371,7 +46384,7 @@ async function recoverMissingBackend(
   // Only an owned tmux target has a proven hot-reattach path. Never turn a
   // provider/adopted task or an unconfirmed write into a second CLI execution.
   const target = cfg?.persistentBackendTarget;
-  if (!cfg || cfg.adoptMode || cfg.existingAppServerEndpoint || effectiveBackendType !== 'tmux'
+  if (!cfg || cfg.adoptMode || cfg.existingAppServerEndpoint || cfg.sharedServer || effectiveBackendType !== 'tmux'
     || isWorkflowWorker() || isCodexAppCliId(cfg.cliId) || codexRpcEngine || durableTurnInFlight
     // killCli's normal restart cleanup retires a sandbox/credential view.
     // With no backend handle its surviving pane cannot be torn down first;
@@ -47107,15 +47120,16 @@ function attachStructuredBridgeAtSpawn(
   spawn: NonNullable<StructuredBridgeSpec['spawn']>,
   ids: { resume: boolean; cliSessionId: string | undefined; adapterSessionId: string; fromOffset?: number },
 ): void {
-  const sharesAppServer = spawn.appServerShare === true && !!cfg.existingAppServerEndpoint;
+  const sharesAppServer = spawn.appServerShare === true && (!!cfg.existingAppServerEndpoint || !!cfg.sharedServer);
   if (sharesAppServer) {
-    // A shared Codex App thread has two legitimate writers: the App and
-    // BotMux's official `codex --remote` client. Enable local-turn
-    // synthesis only from this share's attach boundary, so older thread
-    // history is absorbed while future App-side turns are mirrored to Lark.
+    // A shared App Server conversation has multiple legitimate clients (e.g.
+    // Codex App or Antigravity WebUI/SSH CLI/AgentView alongside BotMux's thin
+    // client). Enable local-turn synthesis only from this share's attach
+    // boundary, so older history is absorbed while future external turns are
+    // mirrored to Lark.
     codexAdoptStartMs = Date.now();
     codexBridgeQueue.setLocalTurns(true, codexAdoptStartMs);
-    log('Codex bridge enabled App Server shared-turn forwarding');
+    log(`${cfg.sharedServer ? 'Antigravity' : 'Codex'} bridge enabled shared-server turn forwarding`);
   }
   if (spawn.baseline === 'birth-aware') antigravitySpawnStartMs = Date.now();
   const sid = spawn.sessionId === 'cli'
@@ -47125,7 +47139,7 @@ function attachStructuredBridgeAtSpawn(
     ? resolveFileBridgePath(cfg.cliId, {
       sessionId: sid,
       cwd: cfg.workingDir,
-      nativeSessionDir: piBridgeSessionDir,
+      nativeSessionDir: bridgeNativeSessionDir(cfg.cliId),
       adapterSessionId: ids.adapterSessionId,
     })
     : undefined;
@@ -48851,7 +48865,7 @@ async function spawnCliBody(
     observationAttachmentAttempted = true;
   }
   const launchEnv = validatedLaunchEnv(cfg);
-  if (runtimePlugin !== undefined && (cfg.adoptMode || cfg.existingAppServerEndpoint
+  if (runtimePlugin !== undefined && (cfg.adoptMode || cfg.existingAppServerEndpoint || cfg.sharedServer
     || (cfg.backendType !== 'pty' && cfg.backendType !== 'tmux'))) {
     throw new Error('Runtime plugin requires a fresh local PTY or tmux launch');
   }
@@ -48916,7 +48930,7 @@ async function spawnCliBody(
   if (cfg.adoptMode && cfg.serviceTier) {
     throw new Error('adopted CLI sessions cannot apply an explicit serviceTier');
   }
-  if (cfg.envPolicy?.mode === 'strict' && (cfg.adoptMode || cfg.existingAppServerEndpoint || cfg.cliLaunchMode === 'forge-traex')) {
+  if (cfg.envPolicy?.mode === 'strict' && (cfg.adoptMode || cfg.existingAppServerEndpoint || cfg.sharedServer || cfg.cliLaunchMode === 'forge-traex')) {
     throw new Error('envPolicy strict cannot control an adopted process or an external App Server; create a Botmux-owned session');
   }
   // These backends currently start user shell processes before our command,
@@ -48927,7 +48941,7 @@ async function spawnCliBody(
   }
   const networkError = networkPolicySupportError({
     platform: process.platform, backendType: cfg.backendType, sandbox: cfg.sandbox,
-    adopt: cfg.adoptMode, existingEndpoint: cfg.existingAppServerEndpoint, policy: effectiveSandboxNetworkPolicy,
+    adopt: cfg.adoptMode, existingEndpoint: cfg.existingAppServerEndpoint ?? cfg.sharedServer?.serverFile, policy: effectiveSandboxNetworkPolicy,
   });
   // cfg.sandboxNetworkPolicy is the session's creation-time snapshot.
   if (networkError) throw new Error(networkError + FROZEN_NETWORK_POLICY_HINT);
@@ -49035,6 +49049,38 @@ async function spawnCliBody(
     );
     remoteThreadId = cfg.cliSessionId;
     log(`External Codex App Server attach prepared for thread ${cfg.cliSessionId.substring(0, 12)}`);
+  }
+  if (cfg.sharedServer !== undefined) {
+    if (cfg.sharedServer.transport !== 'agy-connect') {
+      throw new Error(`Unsupported shared server transport: ${String((cfg.sharedServer as { transport?: unknown }).transport)}`);
+    }
+    if (cfg.cliId !== 'antigravity') {
+      throw new Error('Antigravity shared server attachment requires cliId "antigravity"');
+    }
+    if (!cfg.cliSessionId) {
+      throw new Error('Antigravity shared server attachment requires an already-selected conversationId');
+    }
+    if (cfg.wrapperCli?.trim()) {
+      throw new Error('Antigravity shared server attachment cannot be combined with wrapperCli');
+    }
+    if (cfg.sandbox === true || cfg.sandbox === 'oncall' || cfg.sandbox === 'scratch' || cfg.readIsolation === true) {
+      throw new Error('Antigravity shared server attachment cannot run under sandbox or readIsolation');
+    }
+    if (antigravityTransport(cfg.env) === 'acp') {
+      throw new Error('Antigravity shared server attachment cannot be combined with AGY_BOTMUX_TRANSPORT=acp');
+    }
+    if (cfg.cliVersion !== undefined && cfg.cliVersion !== 'unknown' && !supportsAntigravitySharedServer(cfg.cliVersion)) {
+      throw new Error(`Antigravity shared server attachment requires agy >= 1.6.0 (found ${cfg.cliVersion})`);
+    }
+    const agyHome = resolveEffectiveAntigravityHome(cfg);
+    const discovered = discoverAntigravityCliServer({
+      serverFile: cfg.sharedServer.serverFile,
+      home: agyHome,
+    });
+    log(
+      `Antigravity shared server attach prepared for conversation ${cfg.cliSessionId.substring(0, 12)} `
+      + `(${redactDiscoveredAntigravityServer(discovered)})`,
+    );
   }
   // Prefer force-clear so a half-finished rename cannot block the new generation.
   forceClearSessionRenameInFlight();
@@ -50078,10 +50124,13 @@ async function spawnCliBody(
     readIsolation: cfg.readIsolation === true,
     envValue: process.env.BOTMUX_SANDBOX,
   });
+  if (cfg.sharedServer && sandboxMode !== 'off') {
+    throw new Error(`Antigravity shared server attachment cannot run under sandbox (${sandboxMode}) or readIsolation`);
+  }
   if (cfg.bytedcliContainment) {
     assertBytedcliLaunchSupported({ platform: process.platform, backendType: effectiveBackendType,
       cliId: cfg.cliId, sandbox: sandboxMode, adopt: cfg.adoptMode, wrapperCli: cfg.wrapperCli,
-      rpc: cfg.codexRpcInput, externalAppServer: cfg.existingAppServerEndpoint, launchMode: cfg.cliLaunchMode,
+      rpc: cfg.codexRpcInput, externalAppServer: cfg.existingAppServerEndpoint ?? cfg.sharedServer?.serverFile, launchMode: cfg.cliLaunchMode,
       sharedAuthentication: cfg.cliId === 'codex'
         ? cfg.codexAuthSync !== 'isolated' && cfg.cliInstanceBinding?.authMode !== 'isolated'
         : !cfg.credentialsSourceDir });
@@ -52295,8 +52344,31 @@ async function spawnCliBody(
   antigravityTerminalActiveStateDir = undefined;
   if (
     effectiveCliId === 'antigravity'
+    && cfg.sharedServer?.transport === 'agy-connect'
+  ) {
+    const agyHome = resolveEffectiveAntigravityHome(cfg, perBotInjectEnv);
+    antigravityStateHome = agyHome;
+    antigravityStateDir = resolveAntigravitySharedStateDir(cfg.sharedServer.serverFile, agyHome);
+    if (!supportsAntigravitySharedServer(cfg.cliVersion)) {
+      const probe = spawnSync(cliAdapter.resolvedBin, ['--version'], {
+        timeout: 3_000,
+        encoding: 'utf8',
+      });
+      const probedOutput = `${probe.stdout ?? ''} ${probe.stderr ?? ''}`.trim();
+      const probedVersion = /(\d+\.\d+\.\d+(?:\+[0-9A-Za-z.-]+)?)/.exec(probedOutput)?.[1] ?? probedOutput;
+      if (probe.status !== 0 || !supportsAntigravitySharedServer(probedVersion)) {
+        throw new Error(
+          `Antigravity shared server attachment requires agy >= 1.6.0 (client binary version: ${probedVersion || 'unknown'})`,
+        );
+      }
+      cfg.cliVersion = probedVersion;
+    }
+  }
+  if (
+    effectiveCliId === 'antigravity'
     && agyTransport === 'terminal'
     && !cfg.adoptMode
+    && cfg.sharedServer?.transport !== 'agy-connect'
     && !scratchRequested
     && !isRemoteBackendType(cfg.backendType)
     && !cfg.wrapperCli?.trim()
@@ -52476,6 +52548,7 @@ async function spawnCliBody(
     resume: effectiveResume,
     reattach: willReattachPersistent,
     scratchMode: scratchRequested,
+    ...(cfg.sharedServer?.transport === 'agy-connect' ? { antigravitySharedServer: true } : {}),
     ...(antigravityStateName ? { antigravityStateName } : {}),
     ...(antigravityStateDir ? { antigravityStateDir } : {}),
     ...(antigravityReattachCliVersion ? { reattachCliVersion: antigravityReattachCliVersion } : {}),
@@ -55906,7 +55979,7 @@ async function spawnCliBody(
     }
     let spawnedAntigravityAccountReport: { accountId: string } | undefined;
     let antigravitySpawnStoreOptions: AntigravityAccountStoreOptions | undefined;
-    if (cfg.cliId === 'antigravity' && !cfg.adoptMode && !isRemoteBackendType(effectiveBackendType)) {
+    if (cfg.cliId === 'antigravity' && !cfg.adoptMode && cfg.sharedServer?.transport !== 'agy-connect' && !isRemoteBackendType(effectiveBackendType)) {
       const effectiveChildEnv = { ...spawnEnvPlan.childEnv, ...spawnEnvPlan.injectEnv };
       if (shouldEnsureAntigravityGatewayOnSpawn({
         transport: agyTransport,
@@ -59358,7 +59431,7 @@ async function restartCliProcess(
     settleRespawn('failed');
     return;
   }
-  if (lastInitConfig?.executionCapacityObservation || lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint) {
+  if (lastInitConfig?.executionCapacityObservation || lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint || lastInitConfig?.sharedServer) {
     // Observation/adopt workers never restart in place; no restart consumes the marker.
     lastCliExitServerReplaced = false;
     log(`Restart ignored in shared-adopt mode (${reason})`);
@@ -64267,7 +64340,7 @@ function startTranscriptImagePurge(
   const plan = planPurgeRequest({
     cliId: lastInitConfig?.cliId,
     ...(toolImages ? { repairKind: 'traex_tool_images' as const } : {}),
-    localOwnedSession: !!lastInitConfig && !lastInitConfig.adoptMode && !lastInitConfig.existingAppServerEndpoint
+    localOwnedSession: !!lastInitConfig && !lastInitConfig.adoptMode && !lastInitConfig.existingAppServerEndpoint && !lastInitConfig.sharedServer
       && !isRemoteBackendType(effectiveBackendType),
     target,
     restartInProgress: cliRestartInProgress,
@@ -64422,7 +64495,7 @@ function startFailedTurnRewind(
     : failedTurnTranscriptScope();
   const requested = planFailedTurnRewindRequest({
     cliId: lastInitConfig?.cliId,
-    localOwnedSession: !!lastInitConfig && !lastInitConfig.adoptMode && !lastInitConfig.existingAppServerEndpoint
+    localOwnedSession: !!lastInitConfig && !lastInitConfig.adoptMode && !lastInitConfig.existingAppServerEndpoint && !lastInitConfig.sharedServer
       && !isRemoteBackendType(effectiveBackendType),
     target,
     restartInProgress: cliRestartInProgress,
@@ -65331,7 +65404,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         if (!msg.bytedcliContainment) throw new Error('ByteCloud broker requires a host cold-generation contract');
         assertBytedcliLaunchSupported({ platform: process.platform, backendType: msg.backendType,
           cliId: msg.cliId, sandbox: 'oncall', adopt: msg.adoptMode, wrapperCli: msg.wrapperCli,
-          rpc: msg.codexRpcInput, externalAppServer: msg.existingAppServerEndpoint, launchMode: msg.cliLaunchMode });
+          rpc: msg.codexRpcInput, externalAppServer: msg.existingAppServerEndpoint ?? msg.sharedServer?.serverFile, launchMode: msg.cliLaunchMode });
       }
       const initStartedAtMs = Date.now();
       const ordinaryImTurnId = !msg.adoptMode
@@ -68907,7 +68980,7 @@ async function shutdownWorkerForParentExitImpl(reason: string, exitCode = 0): Pr
   if (typeof traexNativeViewportRefresh !== 'undefined') traexNativeViewportRefresh.stop();
   if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   stopScreenshotLoop();
-  if (lastInitConfig?.existingAppServerEndpoint) {
+  if (lastInitConfig?.existingAppServerEndpoint || lastInitConfig?.sharedServer) {
     log(`Preserving existing-App-Server remote TUI during ${reason}`);
     // The remote TUI keeps running in its credential-only pane too, still bound
     // to its relay outbox by inode. This branch never runs killCli, so drop

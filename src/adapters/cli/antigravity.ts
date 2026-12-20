@@ -1033,7 +1033,7 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
         : undefined;
     },
   },
-  spawn: { sessionId: 'cli', baseline: 'birth-aware' },
+  spawn: { sessionId: 'cli', baseline: 'birth-aware', appServerShare: true },
 };
 
 function antigravityVersionAtLeast(
@@ -1079,6 +1079,13 @@ export function supportsAntigravityFeedbackSurveySetting(version: string | undef
   return antigravityVersionAtLeast(version, 1, 5, 12);
 }
 
+/** Antigravity 1.6.0+ introduced the shared local CLI server (`agy server` /
+ *  `agy remote-control` publishing `daemon/cli-server.json`) and `--server`
+ *  thin-client attachment. Older or unknown versions fail closed. */
+export function supportsAntigravitySharedServer(version: string | undefined): boolean {
+  return antigravityVersionAtLeast(version, 1, 6, 0);
+}
+
 /** 找回被进程级 `--settings` 遮蔽的用户 Antigravity statusLine 命令。
  *  读取 `~/.gemini/antigravity-cli/settings.json` 中的 `statusLine`：
  *  仅当未显式禁用（`enabled !== false`）、未指定非 command 类型、且 `command` 非空时返回。
@@ -1119,6 +1126,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   let cachedBin: string | undefined;
   let sessionLog: AntigravitySessionLog | undefined;
   let stateDir: string | undefined;
+  let sharedServerAttached = false;
   let awaitNativeStreamLog = false;
   let writesSinceLaunch = 0;
   let bracketedPasteSupported = false;
@@ -1181,6 +1189,14 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   } | undefined => {
     const fromLog = sessionLog?.read().currentId;
     if (fromLog) return { sessionId: fromLog.toLowerCase(), source: 'native-log' };
+    // Thin `--server` clients do NOT hold `presence/<id>.lock` fds in their own
+    // `/proc/<pid>/fd` (the shared server daemon owns the lock). Never probe
+    // procfs or workspace summaries; anchor directly on the bound conversationId.
+    if (sharedServerAttached) {
+      return knownCliSessionId
+        ? { sessionId: knownCliSessionId.toLowerCase(), source: 'native-log' }
+        : undefined;
+    }
     // On a fresh launch (`!reattach && !(resume && resumeSessionId)`), buildArgs
     // always wires a process-scoped `--log-file` and agy creates no conversation
     // until the first prompt is submitted, while startup `ListConversations` can
@@ -1243,7 +1259,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       });
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir }) {
+    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir, antigravitySharedServer }) {
       submitSeq += 1;
       pendingUnconfirmedSubmit = undefined;
       lastConfirmedSubmitAtMs = 0;
@@ -1256,13 +1272,26 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
       // A fresh process starts with an empty composer; a reattached one keeps it.
       if (!reattach) fragmentFenceWriteId = undefined;
+      sharedServerAttached = antigravitySharedServer === true;
       awaitNativeStreamLog = !reattach && !(resume && resumeSessionId);
       writesSinceLaunch = 0;
       lateLogGrace = undefined;
       stateDir = antigravityStateDir;
       submitLedger = new AntigravitySubmitLedger(stateBrainDir());
-      const args = disableCliBypass ? [] : ['--dangerously-skip-permissions'];
-      if (antigravityStateName && !reattach) {
+      if (sharedServerAttached && (!resume || !resumeSessionId)) {
+        throw new Error('Antigravity shared server attachment requires an explicit conversationId');
+      }
+      if (sharedServerAttached && cliVersion !== undefined && !supportsAntigravitySharedServer(cliVersion)) {
+        throw new Error(`Antigravity shared server attachment requires agy >= 1.6.0 (found ${cliVersion})`);
+      }
+      const args: string[] = [];
+      if (sharedServerAttached) {
+        args.push('--server');
+      }
+      if (!disableCliBypass) {
+        args.push('--dangerously-skip-permissions');
+      }
+      if (!sharedServerAttached && antigravityStateName && !reattach) {
         args.push('--app_data_dir', antigravityStateName);
       }
       sessionLog = new AntigravitySessionLog(sessionId, undefined, { startAtEnd: !reattach });

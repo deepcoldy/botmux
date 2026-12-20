@@ -10,6 +10,7 @@ import { resolveCreatorBirth, sealCreatorBirth, verifyCreatorBirth, type Creator
 import { isDeepStrictEqual } from 'node:util';
 import { config } from '../config.js';
 import { readGlobalConfig } from '../global-config.js';
+import { isCodexExistingAppServerConfig } from '../core/existing-app-server.js';
 import { resolveExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
 import { logger } from '../utils/logger.js';
 import type { EntryAgentStatsRow } from '../core/entry-agent.js';
@@ -2405,6 +2406,9 @@ function persistRow(session: Session, options: {
       session = { ...session, cliSessionId: durable.cliSessionId,
         existingAppServerEndpoint: durable.existingAppServerEndpoint };
     }
+    if (durable.sharedServer && !session.sharedServer && session.status === 'active') {
+      session = { ...session, cliSessionId: durable.cliSessionId, sharedServer: durable.sharedServer };
+    }
     // Session attribution has one dedicated transactional writer. Ordinary
     // whole-row writers may carry a stale snapshot, so they cannot create,
     // erase, or rewind either submission counter.
@@ -2819,7 +2823,8 @@ function buildNewSession(
     session.creatorBirth = creatorBirthWithinTransaction(intent.creatorFacts, intent.creatorBirth, false, intent.creatorBirthAlarm);
   }
   if (!intent.inherit && source === 'ordinary-feishu' && useBotCodex
-    && bot?.existingAppServer?.newTopics === 'create') {
+    && isCodexExistingAppServerConfig(bot?.existingAppServer)
+    && bot.existingAppServer.newTopics === 'create') {
     session.cliId = 'codex';
     session.sharedThreadOpening = { endpoint: bot.existingAppServer.endpoint };
   }

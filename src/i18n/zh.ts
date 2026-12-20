@@ -669,6 +669,9 @@ export const messages: Record<string, string> = {
   'card.codex_app_thread.subtitle': '从 Codex App 本地历史中恢复一个已有对话；botmux 会用 app-server 协议继续该 thread。',
   'card.codex_app_thread.placeholder_select': '选择 Codex App 对话',
   'card.codex_app_thread.updated_unknown': '未知时间',
+  'card.antigravity_shared_conv.title': '🔗 选择要共享接入的 Antigravity 对话',
+  'card.antigravity_shared_conv.subtitle': '从本机 Antigravity 共享 server（`agy server` / `agy remote-control`）选择一个已有对话；飞书与 CLI / WebUI / AgentView 共享同一条后端会话。',
+  'card.antigravity_shared_conv.placeholder_select': '选择 Antigravity 对话',
 
   // ─── /quote picker card（引用本群其他话题）────────────────────────────────
   'card.quote.title': '💬 选择要读取的话题',
@@ -1360,6 +1363,7 @@ export const messages: Record<string, string> = {
   'cmd.resume.fork_scratch_unsupported': 'ℹ️ 当前会话运行在 scratch 沙箱中，无法跨话题/群 fork 恢复。请到原话题/群点击「恢复会话」，或在本机运行 `botmux resume {id}`。',
   'cmd.detach.success': '⏏ 已断开，原 CLI 会话不受影响',
   'cmd.detach.existing_app_server_success': '⏏ 已断开飞书侧的 Codex 远程客户端；开发机 App Server 和 Codex App 会话仍在运行。',
+  'cmd.detach.antigravity_shared_server_success': '⏏ 已断开飞书侧的 Antigravity 共享客户端；本机 Antigravity 共享 server 与原对话仍在运行。',
   'cmd.detach.failed': '⚠️ 未能安全断开 BotMux 共享入口；原 Codex App 会话未受影响，请稍后重试。',
   'cmd.detach.residual': '⚠️ BotMux 共享入口未能确认完全断开；原 Codex App 会话未受影响，请检查会话状态后重试。',
   'cmd.detach.not_adopted': '本话题不是 /adopt 接入的会话，/detach 不适用。要结束 botmux 会话用 /close（会一并结束 CLI 进程）。',
@@ -1370,6 +1374,13 @@ export const messages: Record<string, string> = {
   'cmd.codex_app_adopt.zero_injection_unsupported': '该 Codex App 接入方式不支持零提示词注入（需要能自动回传最终回复的 CLI），接管未执行，原会话与待发送输入均未改动。请把该 Bot 的提示词注入改回默认，或配置共享 App Server endpoint 后重试；已冻结为零注入的会话请先关闭再发起接管。',
   'cmd.codex_existing_app_server_adopt.success': '🔗 已共享接入现有 Codex App 对话：{title}。飞书与 Codex App 连接同一条 thread；BotMux 不会新建或停止开发机 App Server。\n\n若远程终端首次显示 “Hooks need review”，请在 Web Terminal 中选择 “Continue without trusting”；BotMux 不会自动信任全部 Hook。',
   'cmd.codex_existing_app_server_adopt.already_attached': '本话题已共享接入一条 Codex App 对话。请先 `/detach` 断开 BotMux 侧客户端，再选择另一条 thread；请避免两端同时提交不同任务。',
+  'cmd.antigravity_shared_adopt.no_conversations': '本机 Antigravity 共享 server 上未发现可接入的对话。',
+  'cmd.antigravity_shared_adopt.conversation_not_found': '未在本机 Antigravity 共享 server 中找到对话 {conversationId}。',
+  'cmd.antigravity_shared_adopt.ambiguous_prefix': '前缀 {prefix} 匹配到多条 Antigravity 对话，请提供更长的对话 ID，或不带参数运行 `/adopt` 从卡片选择。',
+  'cmd.antigravity_shared_adopt.list_failed': '连接本机 Antigravity 共享 server 失败：{error}',
+  'cmd.antigravity_shared_adopt.already_attached': '本话题已共享接入一条 Antigravity 对话。请先 `/detach` 断开 BotMux 侧客户端，再选择另一条对话；请避免两端同时提交不同任务。',
+  'cmd.antigravity_shared_adopt.already_bound_other_topic': '该 Antigravity 对话已绑定到另一个活跃的 BotMux 会话（{sessionId}）。请先在原话题 `/detach` 断开，再从这里接入，避免重复转发和并发写冲突。',
+  'cmd.antigravity_shared_adopt.success': '🔗 已共享接入 Antigravity 对话：{title}。飞书与原生 CLI / WebUI / AgentView 共享同一条后端会话；BotMux 不会启动或停止本机共享 server。\n\n请避免从两端同时向同一对话提交不同任务；断开本话题接入请使用 `/detach`。',
   'cmd.oncall.need_group': '/oncall 需要在群聊中、以新话题方式使用。',
   'cmd.oncall.not_bound': '当前 bot 在本群尚未绑定 oncall 项目。\n\n用法：\n/oncall bind <path>     — 把当前 bot 在本群绑到某个项目目录，跳过仓库选择卡片\n/oncall unbind          — 解除当前 bot 在本群的 oncall 绑定\n/oncall status          — 查看当前 bot 的绑定状态\n\noncall 绑定按 bot 计：只影响被 @ 的那个 bot；多个 bot 一起绑用 @bot1 @bot2 /oncall bind <path>。\n绑定后：群内任何成员都可以 @ 机器人提问；仅 allowedUsers 能点卡片按钮、执行 /cd /restart /close 等命令。',
   'cmd.oncall.bound': '🟢 已绑定 oncall\n工作目录：{dir}\n\n/oncall unbind 可解除绑定；/cd <path> 切换工作目录（仍保留 oncall 模式）。',
@@ -3264,6 +3275,7 @@ export const messages: Record<string, string> = {
   'codex.upgrade_steer_rejected': '升级期间原任务已结束或拒绝了本次补充。这条消息未执行，请确认后重新发送。',
   'codex.upgrade_queue': '升级后暂时无法将这条消息插入当前任务，已排队。用 /status 查看进度，或发「/btw 怎样了」单独提问。',
   'card.codex_app_shared_turn': '🖥️ Codex App 共享对话（已同步至飞书）',
+  'card.antigravity_shared_turn': '🔗 Antigravity 共享对话（已同步至飞书）',
 
   // Scheduler announcements
   'decisionBoard.batch_banner': '📥 决策看板：收到 {count} 项决定（批次 #{id}），管家开始处理',

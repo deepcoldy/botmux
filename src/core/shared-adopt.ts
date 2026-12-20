@@ -7,24 +7,26 @@ import type { DaemonSession } from './types.js';
  *
  * - traditional `/adopt`: an external tmux / zellij / Herdr CLI pane;
  * - Codex App `/adopt`: a second official `codex --remote` client attached to
- *   an existing development-machine App Server thread.
+ *   an existing development-machine App Server thread;
+ * - Antigravity shared server `/adopt`: a thin `agy --server --conversation`
+ *   client attached to a local `agy server` / `agy remote-control` daemon.
  *
- * Both forms intentionally expose a "disconnect BotMux" action rather than a
+ * All forms intentionally expose a "disconnect BotMux" action rather than a
  * "close/restart the source session" action.
  */
 export function isSharedAdoptPersistedSession(
-  session: Pick<Session, 'adoptedFrom' | 'existingAppServerEndpoint'>,
+  session: Pick<Session, 'adoptedFrom' | 'existingAppServerEndpoint' | 'sharedServer'>,
 ): boolean {
-  return !!session.adoptedFrom || !!session.existingAppServerEndpoint;
+  return !!session.adoptedFrom || !!session.existingAppServerEndpoint || !!session.sharedServer;
 }
 
-/** True when BotMux owns a remote TUI client but does NOT own the App Server
- * behind it. Unlike a traditional adopted tmux pane, that client is safe—and
- * required—to clean up when the BotMux share is disconnected. */
+/** True when BotMux owns a remote/thin TUI client but does NOT own the shared
+ * server behind it. Unlike a traditional adopted tmux pane, that client is
+ * safe—and required—to clean up when the BotMux share is disconnected. */
 export function isExistingAppServerSharedAdoptPersistedSession(
-  session: Pick<Session, 'existingAppServerEndpoint'>,
+  session: Pick<Session, 'existingAppServerEndpoint' | 'sharedServer'>,
 ): boolean {
-  return !!session.existingAppServerEndpoint;
+  return !!session.existingAppServerEndpoint || !!session.sharedServer;
 }
 
 export function isSharedAdoptSession(
@@ -32,6 +34,7 @@ export function isSharedAdoptSession(
 ): boolean {
   return !!ds.adoptedFrom
     || ds.initConfig?.adoptMode === true
+    || !!ds.initConfig?.sharedServer
     || isSharedAdoptPersistedSession(ds.session);
 }
 
@@ -42,18 +45,20 @@ export function isSharedAdoptSession(
  * object the launch resolvers receive: its model may be either a live
  * DaemonSession (carrying the in-memory `adoptedFrom` / `initConfig.adoptMode`
  * flags) or a detached/persisted Session row (which only has the durable
- * fields). Read and write paths must agree on all four shapes, otherwise a pin
+ * fields). Read and write paths must agree on all shapes, otherwise a pin
  * could be rejected on write yet displayed as active (or vice versa).
  */
 export function isPinSuspendedForAdopt(subject: {
-  session: { adoptedFrom?: unknown; existingAppServerEndpoint?: unknown };
+  session: { adoptedFrom?: unknown; existingAppServerEndpoint?: unknown; sharedServer?: unknown };
   adoptedFrom?: unknown;
-  initConfig?: { adoptMode?: boolean };
+  initConfig?: { adoptMode?: boolean; sharedServer?: unknown };
 }): boolean {
   // Same truthiness shape as isSharedAdoptPersistedSession, but accepting the
   // slimmer (unknown-typed) launch-resolution subject.
   return !!subject.adoptedFrom
     || subject.initConfig?.adoptMode === true
+    || !!subject.initConfig?.sharedServer
     || !!subject.session.adoptedFrom
-    || !!subject.session.existingAppServerEndpoint;
+    || !!subject.session.existingAppServerEndpoint
+    || !!subject.session.sharedServer;
 }

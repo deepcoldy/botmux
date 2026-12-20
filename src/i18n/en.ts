@@ -667,6 +667,9 @@ export const messages: Record<string, string> = {
   'card.codex_app_thread.subtitle': 'Resume an existing local Codex App thread. botmux will continue it through the app-server protocol.',
   'card.codex_app_thread.placeholder_select': 'Pick a Codex App conversation',
   'card.codex_app_thread.updated_unknown': 'unknown time',
+  'card.antigravity_shared_conv.title': '🔗 Choose a shared Antigravity conversation',
+  'card.antigravity_shared_conv.subtitle': 'Attach to an existing conversation on the local Antigravity shared server (`agy server` / `agy remote-control`). Lark shares the same backend session with native CLI, WebUI, and AgentView.',
+  'card.antigravity_shared_conv.placeholder_select': 'Pick an Antigravity conversation',
 
   // ─── /quote picker card (read another topic in this chat) ───────────────
   'card.quote.title': '💬 Pick a topic to read',
@@ -1363,6 +1366,7 @@ export const messages: Record<string, string> = {
   'cmd.resume.fork_scratch_unsupported': 'ℹ️ This session runs in the scratch sandbox and cannot be forked into another topic/chat. Resume it from its original topic/chat, or run `botmux resume {id}` locally.',
   'cmd.detach.success': '⏏ Disconnected. The original CLI session is untouched.',
   'cmd.detach.existing_app_server_success': '⏏ Disconnected BotMux’s remote Codex client. The development-machine App Server and Codex App conversation are still running.',
+  'cmd.detach.antigravity_shared_server_success': '⏏ Disconnected BotMux’s Antigravity shared-server client. The local Antigravity shared server and conversation are still running.',
   'cmd.detach.failed': '⚠️ BotMux could not safely disconnect this shared entry. The original Codex App conversation is unaffected; please retry shortly.',
   'cmd.detach.residual': '⚠️ BotMux could not confirm this shared entry fully disconnected. The original Codex App conversation is unaffected; check the session and retry.',
   'cmd.detach.not_adopted': 'This topic is not an /adopt session; /detach does not apply. Use /close to end the botmux session (which also kills the CLI).',
@@ -1373,6 +1377,13 @@ export const messages: Record<string, string> = {
   'cmd.codex_app_adopt.zero_injection_unsupported': 'This Codex App transport does not support zero prompt injection (it needs a CLI that captures the final reply automatically). The takeover was not performed; the session and pending input are unchanged. Set this bot’s prompt injection back to default or configure a shared App Server endpoint, and close any session already frozen to zero injection before taking over.',
   'cmd.codex_existing_app_server_adopt.success': '🔗 Shared the existing Codex App conversation: {title}. Lark and Codex App connect to the same thread; BotMux does not start or stop the development-machine App Server.\n\nIf the remote terminal first shows “Hooks need review”, choose “Continue without trusting” in Web Terminal. BotMux never auto-trusts all hooks.',
   'cmd.codex_existing_app_server_adopt.already_attached': 'This topic is already sharing a Codex App conversation. Run `/detach` to disconnect BotMux’s client before choosing another thread, and avoid submitting different tasks from both clients at once.',
+  'cmd.antigravity_shared_adopt.no_conversations': 'No attachable conversations found on the local Antigravity shared server.',
+  'cmd.antigravity_shared_adopt.conversation_not_found': 'Antigravity conversation not found on the local shared server: {conversationId}',
+  'cmd.antigravity_shared_adopt.ambiguous_prefix': 'Prefix {prefix} matches multiple Antigravity conversations. Pass a longer conversation ID, or run `/adopt` without arguments to pick from a card.',
+  'cmd.antigravity_shared_adopt.list_failed': 'Failed to reach the local Antigravity shared server: {error}',
+  'cmd.antigravity_shared_adopt.already_attached': 'This topic is already sharing an Antigravity conversation. Run `/detach` to disconnect BotMux’s client before choosing another conversation, and avoid submitting different tasks from both sides at once.',
+  'cmd.antigravity_shared_adopt.already_bound_other_topic': 'This Antigravity conversation is already bound to another active BotMux session ({sessionId}). Run `/detach` in the original topic before attaching here to avoid duplicate forwarding and concurrent writes.',
+  'cmd.antigravity_shared_adopt.success': '🔗 Shared the Antigravity conversation: {title}. Lark shares the same backend session with native CLI, WebUI, and AgentView; BotMux does not start or stop the local shared server.\n\nAvoid submitting different tasks from both sides at once. Run `/detach` to disconnect this topic.',
   'cmd.oncall.need_group': '/oncall must be used in a group chat (as a new topic).',
   'cmd.oncall.not_bound': 'This bot is not bound to an oncall project in this group yet.\n\nUsage:\n/oncall bind <path>     — bind THIS bot to a project directory in this group, skip the repo-selection card\n/oncall unbind          — unbind THIS bot in this group\n/oncall status          — show this bot\'s binding\n\nOncall binding is per-bot: it only affects the @-mentioned bot. Bind several at once: @bot1 @bot2 /oncall bind <path>.\nOnce bound: anyone in the group can @ the bot to ask; only allowedUsers can click card buttons or run /cd /restart /close.',
   'cmd.oncall.bound': '🟢 Bound to oncall\nWorking dir: {dir}\n\nUse /oncall unbind to release; /cd <path> changes the working directory (still in oncall mode).',
@@ -3260,6 +3271,7 @@ export const messages: Record<string, string> = {
   'codex.upgrade_steer_rejected': 'The original task ended or declined your follow-up during the upgrade. The message was not executed. Check the task before resending.',
   'codex.upgrade_queue': 'After the upgrade, this message could not join the active task and is queued. Use /status for progress or /btw with a side question.',
   'card.codex_app_shared_turn': '🖥️ Codex App shared turn (synced to Lark)',
+  'card.antigravity_shared_turn': '🔗 Antigravity shared turn (synced to Lark)',
 
   // Scheduler announcements
   'decisionBoard.batch_banner': '📥 Decision board: received {count} decision(s) (batch #{id}); the steward is on it',

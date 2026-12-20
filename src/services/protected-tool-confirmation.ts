@@ -18,10 +18,11 @@ function runtimeSnapshot(ds: DaemonSession, policy: Pick<BotConfig, 'apiOnly'> |
   const workflow = !!(init.workflowNodeSession || ds.session.workflowNode || init.env?.BOTMUX_WORKFLOW === '1');
   const facts = { ...init, apiOnly: policy?.apiOnly === true || init.apiOnly, headless: ds.session.headless,
     adoptMode: !!(init.adoptMode || ds.session.adoptedFrom || ds.adoptedFrom),
-    existingAppServerEndpoint: ds.session.existingAppServerEndpoint ?? init.existingAppServerEndpoint };
+    existingAppServerEndpoint: ds.session.existingAppServerEndpoint ?? init.existingAppServerEndpoint,
+    sharedServer: ds.session.sharedServer ?? init.sharedServer };
   if (!usesLarkToolBinding(facts, undefined, workflow)) return undefined;
   return JSON.stringify([report, facts.backendType, facts.apiOnly, facts.headless, facts.adoptMode,
-    facts.existingAppServerEndpoint, facts.larkToolBinding, init.sandbox, workflow]);
+    facts.existingAppServerEndpoint, facts.sharedServer ?? null, facts.larkToolBinding, init.sandbox, workflow]);
 }
 
 export interface ProtectedToolCaller {

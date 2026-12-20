@@ -28,6 +28,7 @@ export function targetFingerprint(session: Session): string {
     session.backendType ?? null, session.persistentBackendTarget ?? null,
     session.cliSessionId ?? null, session.adoptedFrom ?? null,
     session.existingAppServerEndpoint ?? null,
+    session.sharedServer ?? null,
   ])).digest('hex');
 }
 
@@ -69,7 +70,7 @@ export function discoverWorkspaceSessions(sessions: Session[], path: string): Wo
       if (!target) continue;
       if (counts.get(session.sessionId)! > 1) {
         result.errors.push({ sessionId: session.sessionId, error: 'ambiguous_session_owner' });
-      } else if (session.adoptedFrom || session.existingAppServerEndpoint) {
+      } else if (session.adoptedFrom || session.existingAppServerEndpoint || session.sharedServer) {
         result.excluded.push({ sessionId: session.sessionId, larkAppId: session.larkAppId, reason: 'external_or_shared_session' });
       } else if (session.status === 'closed') {
         result.excluded.push({ sessionId: session.sessionId, larkAppId: session.larkAppId, reason: 'already_closed' });

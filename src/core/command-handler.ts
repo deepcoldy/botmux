@@ -77,7 +77,7 @@ import { worktreeSlugFromContextAI } from '../services/worktree-slug-ai.js';
 import { attachedHostDiagnosticPaths, attachedWorktreePaths, scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../services/worktree-notice-privacy.js';
 import { getSessionPersistentBackendType, isRemoteBackendSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, persistentBackendTargetForSession, probePersistentBackendTargetAfterKill, resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { isRemoteCliId } from './remote-cli-ids.js';
-import { buildRepoSelectCard, buildAdoptSelectCard, buildCodexAppThreadSelectCard, buildSlashListCard, getCliDisplayName, buildConfigCard, buildForkPanelCard, buildAdoptBlockedCard } from '../im/lark/card-builder.js';
+import { buildRepoSelectCard, buildAdoptSelectCard, buildCodexAppThreadSelectCard, buildAntigravitySharedConvSelectCard, buildSlashListCard, getCliDisplayName, buildConfigCard, buildForkPanelCard, buildAdoptBlockedCard } from '../im/lark/card-builder.js';
 import { TABLE_AUTO_ROW_STYLE } from '../im/lark/table-style.js';
 import { buildDismissConfirmCard, buildDismissReceiptCard } from '../im/lark/dismiss-card.js';
 import { handleDashboardCommand } from './dashboard-command/index.js';
@@ -136,6 +136,15 @@ import { validateZellijAdoptTarget } from './zellij-adopt-discovery.js';
 import { validateOrcaAdoptTarget } from './orca-adopt-discovery.js';
 import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, type LiveAdoptTarget } from './adopt-target.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
+import {
+  AgyCliServerClient,
+  antigravityConversationTitle,
+  type AntigravitySharedConversationSummary,
+} from '../services/antigravity-shared-server.js';
+import {
+  isAntigravityExistingAppServerConfig,
+  isCodexExistingAppServerConfig,
+} from './existing-app-server.js';
 import { generateAuthUrl, trackAuthorizationCodeRequest, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
 import { deliverUserAuthorizationCard, registerUserAuthorizationCardRecoveryHandler, type UserAuthorizationCardRecoveryBinding } from './user-authorization-card.js';
 import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
@@ -4429,9 +4438,11 @@ export async function handleCommand(
             await sessionReply(
               rootId,
               t(
-                ds.session.existingAppServerEndpoint
-                  ? 'cmd.detach.existing_app_server_success'
-                  : 'cmd.detach.success',
+                ds.session.sharedServer?.transport === 'agy-connect'
+                  ? 'cmd.detach.antigravity_shared_server_success'
+                  : ds.session.existingAppServerEndpoint
+                    ? 'cmd.detach.existing_app_server_success'
+                    : 'cmd.detach.success',
                 undefined,
                 loc,
               ),
@@ -4843,6 +4854,7 @@ export async function handleCommand(
           break;
         }
         const existingAppServerAdopt = !!ds.session.existingAppServerEndpoint;
+        const antigravitySharedServerAdopt = ds.session.sharedServer?.transport === 'agy-connect';
         if (!isSharedAdoptSession(ds)) {
           await sessionReply(rootId, t('cmd.detach.not_adopted', undefined, loc));
           break;
@@ -4881,15 +4893,17 @@ export async function handleCommand(
         await sessionReply(
           rootId,
           t(
-            existingAppServerAdopt
-              ? 'cmd.detach.existing_app_server_success'
-              : 'cmd.detach.success',
+            antigravitySharedServerAdopt
+              ? 'cmd.detach.antigravity_shared_server_success'
+              : existingAppServerAdopt
+                ? 'cmd.detach.existing_app_server_success'
+                : 'cmd.detach.success',
             undefined,
             loc,
           ),
         );
         logger.info(
-          `[${logTag}] Detached ${existingAppServerAdopt ? 'existing App Server' : 'terminal'} adopt by ${cmd} command`,
+          `[${logTag}] Detached ${antigravitySharedServerAdopt ? 'Antigravity shared server' : existingAppServerAdopt ? 'existing App Server' : 'terminal'} adopt by ${cmd} command`,
         );
         break;
       }
@@ -6904,6 +6918,7 @@ export async function handleCommand(
             apiOnly: botCfg2.apiOnly,
             adoptMode: !!ds.session.adoptedFrom,
             existingAppServerEndpoint: ds.session.existingAppServerEndpoint,
+            sharedServer: ds.session.sharedServer,
             backendType: ds.session.backendType ?? botCfg2.backendType ?? config.daemon.backendType,
             larkToolBinding: botCfg2.larkToolBinding,
           },
@@ -7719,6 +7734,10 @@ export async function handleCommand(
           await replyTransferInProgress(replyHere, loc);
           break;
         }
+        if (ds?.session.sharedServer?.transport === 'agy-connect') {
+          await sessionReply(rootId, t('cmd.antigravity_shared_adopt.already_attached', undefined, loc));
+          break;
+        }
         if (ds?.session.existingAppServerEndpoint) {
           await sessionReply(rootId, t('cmd.codex_existing_app_server_adopt.already_attached', undefined, loc));
           break;
@@ -7732,7 +7751,15 @@ export async function handleCommand(
           break;
         }
         const botCfgForAdopt = ds ? getBot(ds.larkAppId).config : (larkAppId ? getBot(larkAppId).config : undefined);
-        if (botCfgForAdopt?.cliId === 'codex-app' || botCfgForAdopt?.existingAppServer) {
+        if (botCfgForAdopt?.cliId === 'antigravity' && isAntigravityExistingAppServerConfig(botCfgForAdopt.existingAppServer)) {
+          if (!ds) {
+            await replyNoSession(replyHere, loc);
+            break;
+          }
+          await handleAntigravitySharedAdoptCommand(adoptArgs, rootId, ds, deps, larkAppId);
+          break;
+        }
+        if (botCfgForAdopt?.cliId === 'codex-app' || isCodexExistingAppServerConfig(botCfgForAdopt?.existingAppServer)) {
           if (!ds) {
             await replyNoSession(replyHere, loc);
             break;
@@ -9261,6 +9288,13 @@ export async function handleCommand(
         const forkChildOwnerOpenId = forkByAdminOfOthers && !forkSenderIsBot
           ? forkSenderOpenId
           : undefined;
+        // Front guards (fork needs a clean, real, idle source — same as relay).
+        // Check shared-adopt BEFORE forkCapabilityError so shared Antigravity
+        // sessions report adopt_not_forkable rather than unsupported_backend.
+        if (isSharedAdoptSession(ds) && !ds.session.existingAppServerEndpoint) {
+          await sessionReply(rootId, t('cmd.fork.adopt_not_forkable', undefined, loc));
+          break;
+        }
         // Capability gate — refuse non-forkable backends up front with a clear,
         // typed message (mirrors the design doc §4 refusal). Cheap check before
         // we create any group.
@@ -9273,13 +9307,6 @@ export async function handleCommand(
         if (forkGateError) {
           const cliName = getCliDisplayName((ds.session.cliId ?? getBot(forkAppId).config.cliId ?? 'claude-code') as CliId);
           await sessionReply(rootId, t('cmd.fork.unsupported_backend', { cli: cliName }, loc));
-          break;
-        }
-
-        // Front guards (fork needs a clean, real, idle source — same as relay).
-        // These MUST run before creating either a topic root or a new group.
-        if (isSharedAdoptSession(ds) && !ds.session.existingAppServerEndpoint) {
-          await sessionReply(rootId, t('cmd.fork.adopt_not_forkable', undefined, loc));
           break;
         }
         if (ds.pendingRepo) {
@@ -10089,7 +10116,9 @@ export async function startCodexAppThreadSession(
     deps.sessionReply(rid, content, msgType, larkAppId);
   const loc: Locale = localeForBot(ds.larkAppId ?? larkAppId);
   const botCfg = getBot(ds.larkAppId).config;
-  const existingAppServerEndpoint = botCfg.existingAppServer?.endpoint;
+  const existingAppServerEndpoint = isCodexExistingAppServerConfig(botCfg.existingAppServer)
+    ? botCfg.existingAppServer.endpoint
+    : undefined;
   // The existing App Server path uses the official Codex CLI; the Codex App
   // adapter cannot honor zero injection. Reject before changing the target,
   // including notifier adoption whose sessionReply is intentionally swallowed.
@@ -10171,6 +10200,274 @@ export async function startCodexAppThreadSession(
       { title },
       loc,
     ),
+  );
+}
+
+/**
+ * Guard against binding two active BotMux sessions to the same Antigravity
+ * shared-server conversationId. External surfaces (WebUI, native SSH CLI,
+ * AgentView) may share freely, while BotMux enforces at most one active BotMux
+ * binding per conversationId to prevent duplicate forwarding and write races.
+ */
+export function findConflictingAntigravitySharedBinding(
+  conversationId: string,
+  currentSessionId: string,
+  activeSessions: Iterable<Pick<DaemonSession, 'session'>>,
+  storedSessions: Iterable<Pick<import('../types.js').Session, 'sessionId' | 'status' | 'cliId' | 'cliSessionId' | 'sharedServer'>> = [],
+): string | undefined {
+  const target = conversationId.trim().toLowerCase();
+  if (!target) return undefined;
+  const matches = (
+    s: Pick<import('../types.js').Session, 'sessionId' | 'status' | 'cliId' | 'cliSessionId' | 'sharedServer'>,
+  ): boolean => (
+    s.sessionId !== currentSessionId
+    && s.status === 'active'
+    && s.sharedServer?.transport === 'agy-connect'
+    && typeof s.cliSessionId === 'string'
+    && s.cliSessionId.trim().toLowerCase() === target
+  );
+  for (const candidate of activeSessions) {
+    if (matches(candidate.session)) return candidate.session.sessionId;
+  }
+  for (const stored of storedSessions) {
+    if (matches(stored)) return stored.sessionId;
+  }
+  return undefined;
+}
+
+async function handleAntigravitySharedAdoptCommand(
+  args: string,
+  rootId: string,
+  ds: DaemonSession,
+  deps: CommandHandlerDeps,
+  larkAppId?: string,
+): Promise<void> {
+  const sessionReply = (rid: string, content: string, msgType?: string) =>
+    deps.sessionReply(rid, content, msgType, larkAppId);
+  const loc: Locale = localeForBot(ds.larkAppId ?? larkAppId);
+  const botCfg = getBot(ds.larkAppId).config;
+  if (!isAntigravityExistingAppServerConfig(botCfg.existingAppServer)) {
+    await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: 'Antigravity existingAppServer is not configured' }, loc));
+    return;
+  }
+  const sourceSession = ds.session;
+  const sourceActiveKey = activeSessionKey(ds);
+
+  const client = new AgyCliServerClient({
+    serverFile: botCfg.existingAppServer.serverFile,
+    home: botCfg.env?.HOME,
+  });
+
+  let conversations: AntigravitySharedConversationSummary[];
+  try {
+    conversations = await client.listConversations({ pageSize: 50 });
+  } catch (err: any) {
+    await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, loc));
+    return;
+  }
+  if (
+    ds.session !== sourceSession
+    || ds.session.status !== 'active'
+    || activeSessionKey(ds) !== sourceActiveKey
+    || deps.activeSessions.get(sourceActiveKey) !== ds
+    || isSessionTransferring(ds)
+  ) {
+    await replyTransferInProgress((content) => sessionReply(rootId, content), loc);
+    return;
+  }
+
+  const trimmedArgs = args.trim();
+  if (trimmedArgs) {
+    const needle = trimmedArgs.toLowerCase();
+    let target = conversations.find(c => c.conversationId.toLowerCase() === needle);
+    if (!target && needle.length >= 4) {
+      const prefixMatches = conversations.filter(c => c.conversationId.toLowerCase().startsWith(needle));
+      if (prefixMatches.length === 1) {
+        target = prefixMatches[0];
+      } else if (prefixMatches.length > 1) {
+        await sessionReply(rootId, t('cmd.antigravity_shared_adopt.ambiguous_prefix', { prefix: trimmedArgs }, loc));
+        return;
+      }
+    }
+    if (!target) {
+      try {
+        target = await client.getConversation(trimmedArgs);
+      } catch (err: any) {
+        await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, loc));
+        return;
+      }
+      if (
+        ds.session !== sourceSession
+        || ds.session.status !== 'active'
+        || activeSessionKey(ds) !== sourceActiveKey
+        || deps.activeSessions.get(sourceActiveKey) !== ds
+        || isSessionTransferring(ds)
+      ) {
+        await replyTransferInProgress((content) => sessionReply(rootId, content), loc);
+        return;
+      }
+    }
+    if (!target) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.conversation_not_found', { conversationId: trimmedArgs }, loc));
+      return;
+    }
+    await startAntigravitySharedConversationSession(target, ds, deps, larkAppId);
+    return;
+  }
+
+  if (conversations.length === 0) {
+    await sessionReply(rootId, t('cmd.antigravity_shared_adopt.no_conversations', undefined, loc));
+    return;
+  }
+
+  const cardJson = buildAntigravitySharedConvSelectCard(conversations, rootId, loc);
+  await sessionReply(rootId, cardJson, 'interactive');
+}
+
+export async function startAntigravitySharedConversationSession(
+  conversation: AntigravitySharedConversationSummary,
+  ds: DaemonSession,
+  deps: CommandHandlerDeps,
+  larkAppId?: string,
+): Promise<void> {
+  if (ds.session.cliInstanceBinding) {
+    throw new Error('A bound Codex instance session cannot attach to a shared Antigravity conversation; use a new session');
+  }
+  const sessionReply = (rid: string, content: string, msgType?: string) =>
+    deps.sessionReply(rid, content, msgType, larkAppId);
+  const loc: Locale = localeForBot(ds.larkAppId ?? larkAppId);
+  const botCfg = getBot(ds.larkAppId).config;
+  if (botCfg.cliId !== 'antigravity' || !isAntigravityExistingAppServerConfig(botCfg.existingAppServer)) {
+    throw new Error('Antigravity shared conversation attachment requires an antigravity bot with existingAppServer');
+  }
+  const serverFile = botCfg.existingAppServer.serverFile;
+  const title = antigravityConversationTitle(conversation);
+
+  if (isSessionTransferring(ds)) {
+    await replyTransferInProgress((content) => sessionReply(sessionAnchorId(ds), content), loc);
+    return;
+  }
+  if (await blockRiffTakeover(ds, sessionReply)) return;
+  if (await blockTakeoverWhilePendingRepo(ds, sessionReply)) return;
+
+  const targetSessionId = ds.session.sessionId;
+  const switched = await withBotTurnMutation(ds.larkAppId, async () => {
+    const current = [...deps.activeSessions.values()].find(
+      candidate => candidate.session.sessionId === targetSessionId
+        && candidate.session.status === 'active',
+    );
+    if (!current || current !== ds) return { status: 'gone' as const };
+    if (hasProtectedSessionMutationOwnership(current)) {
+      return { status: 'pending' as const, anchor: sessionAnchorId(current) };
+    }
+    if (
+      current.session.sharedServer
+      || current.session.existingAppServerEndpoint
+      || current.adoptedFrom
+      || current.session.adoptedFrom
+    ) {
+      return { status: 'already_attached' as const, anchor: sessionAnchorId(current) };
+    }
+    const conflictSessionId = findConflictingAntigravitySharedBinding(
+      conversation.conversationId,
+      current.session.sessionId,
+      deps.activeSessions.values(),
+      sessionStore.listSessions(),
+    );
+    if (conflictSessionId) {
+      return { status: 'conflict' as const, anchor: sessionAnchorId(current), conflictSessionId };
+    }
+
+    const prevSnapshot = {
+      adoptedFrom: current.adoptedFrom,
+      workingDir: current.workingDir,
+      hasHistory: current.hasHistory,
+      currentTurnTitle: current.currentTurnTitle,
+      lastScreenContent: current.lastScreenContent,
+      lastScreenStatus: current.lastScreenStatus,
+      session: structuredClone(current.session),
+    };
+    const cwd = current.workingDir ?? current.session.workingDir ?? getSessionWorkingDir(current);
+    current.adoptedFrom = undefined;
+    current.workingDir = cwd;
+    current.hasHistory = true;
+    current.currentTurnTitle = undefined;
+    current.lastScreenContent = undefined;
+    current.lastScreenStatus = undefined;
+    current.session.workingDir = cwd;
+    current.session.title = `Antigravity: ${title}`;
+    current.session.cliId = 'antigravity';
+    current.session.cliSessionId = conversation.conversationId;
+    current.session.sharedServer = {
+      transport: 'agy-connect',
+      serverFile,
+    };
+    delete current.session.existingAppServerEndpoint;
+    current.session.projectRouteRevision = (current.session.projectRouteRevision ?? 1) + 1;
+    current.session.projectImportSource = 'adopt';
+    markProjectImportPending(current.session);
+    // Do not reuse a possibly frozen runner/wrapper/model from the temporary
+    // BotMux topic shell. The shared server owns the conversation state; the
+    // serverFile itself is copied onto the session so later edits to bots.json
+    // cannot silently redirect an already-bound conversation.
+    delete current.session.cliRuntime;
+    delete current.session.cliPathOverride;
+    delete current.session.wrapperCli;
+    delete current.session.cliLaunchMode;
+    delete current.session.model;
+    delete current.session.reasoningEffort;
+    delete current.session.qoderEffortIntent;
+    delete current.session.serviceTier;
+    delete current.session.agentFrozen;
+    current.session.adoptedFrom = undefined;
+    sessionStore.updateSession(current.session);
+    try {
+      forkWorker(current, '', true);
+    } catch (err) {
+      current.adoptedFrom = prevSnapshot.adoptedFrom;
+      current.workingDir = prevSnapshot.workingDir;
+      current.hasHistory = prevSnapshot.hasHistory;
+      current.currentTurnTitle = prevSnapshot.currentTurnTitle;
+      current.lastScreenContent = prevSnapshot.lastScreenContent;
+      current.lastScreenStatus = prevSnapshot.lastScreenStatus;
+      Object.assign(current.session, prevSnapshot.session);
+      if (!prevSnapshot.session.sharedServer) delete current.session.sharedServer;
+      if (!prevSnapshot.session.cliSessionId) delete current.session.cliSessionId;
+      try { sessionStore.updateSession(current.session); } catch { /* best-effort rollback */ }
+      throw err;
+    }
+    noteProjectAssociationChanged(current.session);
+    return { status: 'switched' as const, anchor: sessionAnchorId(current) };
+  });
+
+  if (switched.status === 'gone') {
+    await replyNoSession((content) => sessionReply(sessionAnchorId(ds), content), loc);
+    return;
+  }
+  if (switched.status === 'already_attached') {
+    await sessionReply(
+      switched.anchor,
+      t('cmd.antigravity_shared_adopt.already_attached', undefined, loc),
+    );
+    return;
+  }
+  if (switched.status === 'pending') {
+    await sessionReply(
+      switched.anchor,
+      '当前会话仍有未结算消息，不能切换 Antigravity 共享对话；请等待本轮完成或先关闭会话。',
+    );
+    return;
+  }
+  if (switched.status === 'conflict') {
+    await sessionReply(
+      switched.anchor,
+      t('cmd.antigravity_shared_adopt.already_bound_other_topic', { sessionId: switched.conflictSessionId }, loc),
+    );
+    return;
+  }
+  await sessionReply(
+    switched.anchor,
+    t('cmd.antigravity_shared_adopt.success', { title }, loc),
   );
 }
 

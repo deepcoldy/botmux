@@ -1,5 +1,6 @@
 import { getBot, type BotConfig } from '../bot-registry.js';
 import { config } from '../config.js';
+import { isCodexExistingAppServerConfig } from './existing-app-server.js';
 import { resolvePairedBackendId } from './remote-cli-ids.js';
 import type { LarkAttachment } from '../types.js';
 import type { DaemonSession } from './types.js';
@@ -51,7 +52,7 @@ export class CodexAppAdoptZeroInjectionError extends Error {
 /** Check the actual App-thread transport before any takeover writes. */
 export function assertCodexAppAdoptPromptInjection(mode: PromptInjection, cfg: BotConfig): void {
   if (mode === 'none'
-    && !supportsZeroPromptInjectionForBot(cfg.existingAppServer?.endpoint ? 'codex' : 'codex-app', cfg)) {
+    && !supportsZeroPromptInjectionForBot(isCodexExistingAppServerConfig(cfg.existingAppServer) ? 'codex' : 'codex-app', cfg)) {
     throw new CodexAppAdoptZeroInjectionError();
   }
 }

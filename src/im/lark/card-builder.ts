@@ -11,6 +11,10 @@ import { adoptTargetKey, adoptTargetLabel, type AdoptableSession } from '../../c
 import type { ZellijAdoptableSession } from '../../core/zellij-adopt-discovery.js';
 import type { OrcaAdoptableSession } from '../../core/orca-adopt-discovery.js';
 import type { CodexAppThreadSummary } from '../../services/codex-app-threads.js';
+import {
+  antigravityConversationTitle,
+  type AntigravitySharedConversationSummary,
+} from '../../services/antigravity-shared-server.js';
 import type { DisplayMode, StreamStatus } from '../../types.js';
 import type { CliUsageLimitState } from '../../utils/cli-usage-limit.js';
 import { countHerdrTabGroups, herdrTabGroupKey, joinLiveTitle } from '../../utils/live-title.js';
@@ -4645,6 +4649,42 @@ export function buildCodexAppThreadSelectCard(threads: CodexAppThreadSummary[], 
             placeholder: { tag: 'plain_text', content: t('card.codex_app_thread.placeholder_select', undefined, locale) },
             options,
             value: { key: 'codex_app_thread_select', root_id: rootMessageId ?? '' },
+          },
+        ],
+      },
+    ],
+  });
+  return JSON.stringify(card);
+}
+
+export function buildAntigravitySharedConvSelectCard(
+  conversations: AntigravitySharedConversationSummary[],
+  rootMessageId?: string,
+  locale?: Locale,
+): string {
+  const options = conversations.map((conv) => {
+    const title = compactPlainText(antigravityConversationTitle(conv), 44);
+    const updated = formatThreadUpdatedAt(conv.updatedAtMs ?? conv.createdAtMs, locale);
+    const normalizedRunState = conv.runState?.replace(/^RUN_STATE_/i, '').trim();
+    const statePart = normalizedRunState ? ` · ${compactPlainText(normalizedRunState, 12)}` : '';
+    return {
+      text: { tag: 'plain_text' as const, content: `${title}${statePart} · ${updated}` },
+      value: JSON.stringify({ conversationId: conv.conversationId }),
+    };
+  });
+
+  const card = wideCard({
+    header: cardHeaderTemplateFirst('blue', t('card.antigravity_shared_conv.title', undefined, locale)),
+    elements: [
+      larkMdDiv(t('card.antigravity_shared_conv.subtitle', undefined, locale)),
+      {
+        tag: 'action',
+        actions: [
+          {
+            tag: 'select_static',
+            placeholder: { tag: 'plain_text', content: t('card.antigravity_shared_conv.placeholder_select', undefined, locale) },
+            options,
+            value: { key: 'antigravity_shared_conv_select', root_id: rootMessageId ?? '' },
           },
         ],
       },

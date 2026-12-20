@@ -358,7 +358,13 @@ import {
 import { resolveSessionEnv, sessionSkipsBotEnvSet, type ResolvedSessionEnv } from './session-env-resolve.js';
 import { applyRespawnConfigPatch } from './respawn-config-patch.js';
 import { sessionEnvFingerprint } from '../services/session-env-stamp.js';
-import { normalizeExistingAppServerEndpoint } from './existing-app-server.js';
+import {
+  isAntigravityExistingAppServerConfig,
+  isCodexExistingAppServerConfig,
+  normalizeAntigravityServerFile,
+  normalizeExistingAppServerEndpoint,
+  type SharedServerBinding,
+} from './existing-app-server.js';
 import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
 import {
   isExistingAppServerSharedAdoptPersistedSession,
@@ -3178,6 +3184,7 @@ function provenStructurallyPossible(ds: DaemonSession, botConfig?: BotConfig): b
     headless: ds.session.headless,
     adoptMode: !!ds.session.adoptedFrom && ds.session.projectImportSource !== 'resume_import',
     existingAppServerEndpoint: ds.session.existingAppServerEndpoint,
+    sharedServer: ds.session.sharedServer,
     backendType: ds.session.backendType ?? bot.backendType ?? config.daemon.backendType,
     larkToolBinding: process.platform === 'darwin' ? bot.larkToolBinding : true,
   });
@@ -12799,6 +12806,7 @@ export function resolveSessionEnvForSession(
         headless: ds.session?.headless,
         adoptMode: !!ds.session?.adoptedFrom,
         existingAppServerEndpoint: ds.session?.existingAppServerEndpoint,
+        sharedServer: ds.session?.sharedServer,
         backendType,
       }),
     },
@@ -24234,6 +24242,7 @@ export function isForkCapableSession(ds: DaemonSession): boolean {
     && !ds.session.existingAppServerEndpoint && !ds.session.pendingForkSession
     && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode && ds.session.projectImportSource !== 'adopt';
   if (cliId === 'antigravity' && isRemoteBackendSession(ds)) return false;
+  if (ds.session.sharedServer) return false;
   // agy writes its fork receipt to --log-file under ~/.gemini; the scratch
   // overlay keeps that write out of the host path the worker tails. Qoder's
   // native session/fork reads the source transcript from the source session's
@@ -30319,7 +30328,7 @@ function forkWorkerPrepared(
   }
   const entrySelection = ds.session.cliLaunchSnapshot?.entryAgent ? ds.session.cliLaunchSnapshot : undefined;
   if (
-    botCfg.existingAppServer
+    isCodexExistingAppServerConfig(botCfg.existingAppServer)
     && botCfg.cliId === 'codex'
     && (!entrySelection || (entrySelection.cliId === 'codex' && !entrySelection.wrapperCli))
     && ds.session.existingAppServerEndpoint === undefined
@@ -30327,6 +30336,17 @@ function forkWorkerPrepared(
     throw new Error(
       'this BotMux bot attaches only to an existing Codex App conversation; '
       + 'use /adopt to select the thread before sending task input',
+    );
+  }
+  if (
+    isAntigravityExistingAppServerConfig(botCfg.existingAppServer)
+    && botCfg.cliId === 'antigravity'
+    && (!entrySelection || (entrySelection.cliId === 'antigravity' && !entrySelection.wrapperCli))
+    && ds.session.sharedServer === undefined
+  ) {
+    throw new Error(
+      'this BotMux bot attaches only to an existing Antigravity shared-server conversation; '
+      + 'use /adopt to select a conversation before sending task input',
     );
   }
   let existingAppServerEndpoint: string | undefined;
@@ -30356,6 +30376,48 @@ function forkWorkerPrepared(
     // Remote TUI attach always resumes the explicitly selected remote thread.
     // Never let later cold-resume/restart policy demote it into a new local
     // Codex session.
+    resume = true;
+  }
+  let sharedServer: SharedServerBinding | undefined;
+  if (ds.session.sharedServer !== undefined) {
+    if (ds.session.sharedServer.transport !== 'agy-connect') {
+      throw new Error(
+        `session ${ds.session.sessionId} sharedServer transport is unsupported: ${String((ds.session.sharedServer as { transport?: unknown }).transport)}`,
+      );
+    }
+    const normalizedServerFile = normalizeAntigravityServerFile(
+      ds.session.sharedServer.serverFile,
+      `session ${ds.session.sessionId} sharedServer.serverFile`,
+    );
+    if (ds.session.cliId !== 'antigravity') {
+      throw new Error(
+        'Antigravity shared-server session must use cliId "antigravity"; '
+        + 'refusing to launch another CLI against this conversation',
+      );
+    }
+    if (!ds.session.cliSessionId) {
+      throw new Error(
+        'Antigravity shared-server session has no selected conversation id; '
+        + 'use /adopt to select an Antigravity conversation first',
+      );
+    }
+    if (
+      ds.session.sandbox === true
+      || ds.session.sandbox === 'oncall'
+      || ds.session.sandbox === 'scratch'
+      || botCfg.sandbox === true
+      || botCfg.sandbox === 'oncall'
+      || botCfg.sandbox === 'scratch'
+      || botCfg.readIsolation === true
+    ) {
+      throw new Error(
+        'Antigravity shared-server attachment cannot run under sandbox/readIsolation; '
+        + 'the local shared server runs outside that boundary',
+      );
+    }
+    sharedServer = { transport: 'agy-connect', serverFile: normalizedServerFile };
+    // Shared-server attach always resumes the explicitly selected conversation.
+    // Never let cold-resume/restart policy demote it into a new standalone session.
     resume = true;
   }
   // A bare /repo placeholder (and a non-Codex empty group-join setup) owns no
@@ -30676,7 +30738,7 @@ function forkWorkerPrepared(
   );
   // External launches and managed credential sources own their environment.
   if (ds.triggerEnv && (isRemoteBackendType(resolvedBackendType) || resolvedBackendType === 'orca'
-    || ds.session.adoptedFrom || existingAppServerEndpoint || agentCfg.cliLaunchMode
+    || ds.session.adoptedFrom || existingAppServerEndpoint || sharedServer || agentCfg.cliLaunchMode
     || ds.session.codexProfile || ds.session.cliInstanceBinding || botCfg.credentialsSourceDir)) {
     throw new Error('This harness cannot be launched with trigger environment overrides');
   }
@@ -31143,6 +31205,7 @@ function forkWorkerPrepared(
       sharedThreadDefaults: ds.session.sharedThreadOpening?.threadId === ds.session.cliSessionId
         ? ds.session.sharedThreadOpening?.pendingDefaults : undefined,
     } : {}),
+    ...(sharedServer ? { sharedServer } : {}),
     codexAuthSync: effectiveInstanceBinding
       ? (effectiveInstanceBinding.authMode === 'isolated' ? 'isolated' : 'shared')
       : botCfg.codexAuthSync ?? 'shared',
@@ -47240,9 +47303,11 @@ function deliverFinalOutput(
         ? `<at id=${cardRecipientOpenId}></at> ${deliveredAssistantText}` : deliveredAssistantText;
       const localTurnTitle = msg.kind === 'local-turn-headless'
         ? tr('card.local_turn_resumed', undefined, localeForBot(ds.larkAppId))
-        : isExistingAppServerSharedAdoptPersistedSession(ds.session)
-          ? tr('card.codex_app_shared_turn', undefined, localeForBot(ds.larkAppId))
-          : tr('card.local_turn', undefined, localeForBot(ds.larkAppId));
+        : ds.session.sharedServer?.transport === 'agy-connect'
+          ? tr('card.antigravity_shared_turn', undefined, localeForBot(ds.larkAppId))
+          : isExistingAppServerSharedAdoptPersistedSession(ds.session)
+            ? tr('card.codex_app_shared_turn', undefined, localeForBot(ds.larkAppId))
+            : tr('card.local_turn', undefined, localeForBot(ds.larkAppId));
       const replyCardActionBinding = (() => {
         // Managed VC receiver cards carry no callback controls (same boundary
         // that drops feedback and the on-call button). Sandboxed/read-isolated

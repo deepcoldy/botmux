@@ -242,6 +242,7 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       const existingAppServer = normalizeExistingAppServerConfig(
         entry.existingAppServer,
         `Bot config [${i}].existingAppServer`,
+        entryCliId,
       );
       parseTriggerUserAuthConfig(entry.triggerUserAuth);
       const codexBrowser = normalizeCodexBrowserConfig(
@@ -260,11 +261,17 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
         }
       }
       if (existingAppServer) {
-        if (entryCliId !== 'codex' && entryCliId !== 'codex-app') {
-          throw new Error(`Bot config [${i}]: existingAppServer is supported only for cliId "codex" or "codex-app"`);
+        if (entryCliId !== 'codex' && entryCliId !== 'codex-app' && entryCliId !== 'antigravity') {
+          throw new Error(`Bot config [${i}]: existingAppServer is supported only for cliId "codex", "codex-app", or "antigravity"`);
         }
         if (entry.codexRpcInput === true) {
           throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with codexRpcInput`);
+        }
+        const agyTransportRaw = typeof entry.env?.AGY_BOTMUX_TRANSPORT === 'string'
+          ? entry.env.AGY_BOTMUX_TRANSPORT.trim().toLowerCase()
+          : '';
+        if (entryCliId === 'antigravity' && agyTransportRaw && agyTransportRaw !== 'terminal') {
+          throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with AGY_BOTMUX_TRANSPORT=${entry.env?.AGY_BOTMUX_TRANSPORT}`);
         }
         if (typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim()) {
           throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with wrapperCli`);
