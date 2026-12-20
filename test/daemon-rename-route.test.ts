@@ -24,6 +24,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 
 const mocks = vi.hoisted(() => {
@@ -47,7 +48,9 @@ const mocks = vi.hoisted(() => {
     isHumanOpenId: vi.fn(async () => true),
     deleteMessage: vi.fn(async () => true),
     sendEphemeralCard: vi.fn(async () => 'om_ephemeral'),
-    addReaction: vi.fn(async () => 'reaction_received'),
+    addReaction: vi.fn(async (_appId: string, _messageId: string, _emoji: string) => 'reaction_received'),
+    removeReaction: vi.fn(async (_appId: string, _messageId: string, _reactionId: string) => {}),
+    maybeCreateDefaultWorktree: vi.fn(),
     getChatMode: vi.fn(async () => 'group' as 'group' | 'topic' | 'p2p'),
     getChatName: vi.fn(async () => null as string | null),
     getChatNameAndMode: vi.fn(async () => ({ name: null, mode: 'group' as const })),
@@ -133,6 +136,7 @@ vi.mock('../src/im/lark/client.js', async () => {
     deleteMessage: mocks.deleteMessage,
     sendEphemeralCard: mocks.sendEphemeralCard,
     addReaction: mocks.addReaction,
+    removeReaction: mocks.removeReaction,
     getChatMode: mocks.getChatMode,
     getChatModeStrict: mocks.getChatMode,
     getChatName: mocks.getChatName,
@@ -209,6 +213,11 @@ vi.mock('../src/services/project-scanner.js', async () => {
 });
 
 
+vi.mock('../src/services/default-worktree.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/default-worktree.js')>(),
+  maybeCreateDefaultWorktree: mocks.maybeCreateDefaultWorktree,
+}));
+
 vi.mock('../src/im/lark/card-handler.js', async () => {
   const actual = await vi.importActual<any>('../src/im/lark/card-handler.js');
   return { ...actual, runAutoWorktreeCommit: mocks.runAutoWorktreeCommit };
@@ -250,6 +259,7 @@ import {
   admitQueuedActivationTail,
   hasQueuedActivationAdmissionGate,
   reserveQueuedActivationTailAdmission,
+  __testOnly_finishTurnReactions as finishTurnReactions,
 } from '../src/core/worker-pool.js';
 import { __testOnly_resetSessionTurnQueues, runSessionTurn } from '../src/core/session-turn-queue.js';
 import { readSessionTurns, recordSessionTurnInput, stageSessionTurnInbound } from '../src/services/session-turns.js';
@@ -1135,6 +1145,7 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
   afterEach(() => {
+    mocks.addReaction.mockResolvedValue('reaction_received');
     rmSync(crossRefPath(), { force: true });
   });
 
@@ -3176,6 +3187,95 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
 
+
+  it.each(['accepted', 'deferred', 'rejected', 'pre-ready exit', 'closed', 'card on', 'silent'] as const)(
+    'adds the first DM receipt only for an admitted auto-worktree fork (%s)',
+    async outcome => {
+      const dir = makeRepoFixtureDir();
+      const bot = registerBot({
+        larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER],
+        defaultWorkingDir: dir, defaultWorkingDirAutoWorktree: true,
+        disableStreamingCard: outcome !== 'card on', silentTurnReactions: outcome === 'silent',
+      });
+      bot.resolvedAllowedUsers = [OWNER];
+      const worktreeReady = deferred();
+      mocks.maybeCreateDefaultWorktree.mockImplementationOnce(async () => {
+        await worktreeReady.promise;
+        return { dir };
+      });
+      const { runAutoWorktreeCommit } = await vi.importActual<typeof import('../src/im/lark/card-handler.js')>(
+        '../src/im/lark/card-handler.js',
+      );
+      let worktreeCommit: Promise<void> | undefined;
+      mocks.runAutoWorktreeCommit.mockImplementationOnce(async deps => {
+        worktreeCommit = runAutoWorktreeCommit(deps);
+        await worktreeCommit;
+      });
+
+      const messageId = 'om_worktree_dm_opening';
+      const data = makeEventData(messageId, 'hello');
+      data.message.chat_type = 'p2p';
+      await handleThreadReply(data, { ...makeCtx(messageId, messageId), chatType: 'p2p' });
+      const ds = activeSessions.get(sessionKey(messageId, APP))!;
+      expect(ds?.pendingRepo).toBe(true);
+      expect(worktreeCommit).toBeDefined();
+      expect(mocks.addReaction).not.toHaveBeenCalled();
+
+      const reactionReady = deferred();
+      mocks.addReaction.mockImplementation(async () => {
+        await reactionReady.promise;
+        return 'reaction_received';
+      });
+      const worker = Object.assign(new EventEmitter(), { killed: false });
+      mocks.forkWorker.mockImplementationOnce((owner, _input, _resume, opts) => {
+        if (outcome === 'deferred' || outcome === 'rejected') {
+          opts?.onAdmission?.(outcome);
+          return outcome === 'deferred';
+        }
+        owner.worker = worker;
+        opts?.onAdmission?.('accepted');
+        return true;
+      });
+      worktreeReady.resolve();
+      await worktreeCommit;
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+
+      if (outcome === 'rejected' || outcome === 'card on' || outcome === 'silent') {
+        reactionReady.resolve();
+        expect(mocks.addReaction).not.toHaveBeenCalled();
+        expect(ds.pendingRepo).toBe(outcome === 'rejected');
+        return;
+      }
+      if (outcome === 'deferred') {
+        expect(mocks.addReaction).not.toHaveBeenCalled();
+        ds.worker = worker as unknown as DaemonSession['worker'];
+        mocks.forkWorker.mock.calls[0]?.[3]?.onAdmission?.('accepted');
+      }
+      expect(mocks.addReaction.mock.calls).toEqual([[APP, messageId, 'GoGoGo']]);
+      if (outcome === 'pre-ready exit') {
+        worker.emit('close');
+        reactionReady.resolve();
+        await vi.waitFor(() => expect(mocks.removeReaction).toHaveBeenCalledWith(APP, messageId, 'reaction_received'));
+        expect(mocks.addReaction).toHaveBeenCalledTimes(1);
+        expect(ds.pendingAckReactions).toEqual([]);
+        return;
+      }
+
+      const finishing = finishTurnReactions(ds, {
+        turnId: messageId, delivered: true, owns: () => ds.session.status === 'active',
+      });
+      if (outcome === 'closed') ds.session.status = 'closed';
+      await Promise.resolve();
+      expect(mocks.removeReaction).not.toHaveBeenCalled();
+      expect(mocks.addReaction).toHaveBeenCalledTimes(1);
+      reactionReady.resolve();
+      await finishing;
+      expect(mocks.removeReaction.mock.calls).toEqual([[APP, messageId, 'reaction_received']]);
+      expect(mocks.addReaction.mock.calls).toEqual(outcome === 'closed'
+        ? [[APP, messageId, 'GoGoGo']]
+        : [[APP, messageId, 'GoGoGo'], [APP, messageId, 'DONE']]);
+    },
+  );
 
   it('`/topic here` and `/topic worktree` use the same current-directory variants', async () => {
     const currentDir = makeRepoFixtureDir();
