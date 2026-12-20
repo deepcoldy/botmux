@@ -103,4 +103,23 @@ describe('takeover unreadable queue store (P2-1)', () => {
     expect(restarted.tryHandle(data, ctx)).toBeUndefined();
     restarted.close();
   });
+
+  it('post-quarantine unsafe control: enabled:true but apps excludes this app still passes through', () => {
+    const root = mkdtempSync(join(tmpdir(), 'takeover-q-apps-'));
+    roots.push(root);
+    const appRoot = join(root, 'takeover', 'abc');
+    const first = makeIngress(root);
+    first.store.enqueue({
+      appId: 'cli_corrupt', sessionKey: JSON.stringify(['chat', 'om_root']), messageId: 'om_held', chatId: 'oc_chat', senderId: 'ou_sender',
+      replyInThread: false, receivedAtMs: 1_800_000_000_000, rawEventJson: '{}', attachments: [],
+    });
+    first.close();
+    renameSync(join(appRoot, 'queue.sqlite'), join(appRoot, 'queue.sqlite.quarantine'));
+    // Bare enabled:true is insufficient when apps does not list the receiver app.
+    writeFileSync(join(root, 'takeover.json'),
+      JSON.stringify({ version: 1, enabled: true, apps: ['cli_other'] }));
+    const restarted = makeIngress(root);
+    expect(restarted.tryHandle(data, ctx)).toBeUndefined();
+    restarted.close();
+  });
 });

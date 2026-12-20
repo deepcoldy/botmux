@@ -76,7 +76,7 @@ echo "quarantined to $q"                    # 保留目录供人工核对，不�
 
 随后：
 
-1. 确认 `<dataDir>/takeover.json` 为 `{"version":1,"enabled":true,...}`（若原本是 false，先改为 true），再启动 daemon。
+1. 确认 `<dataDir>/takeover.json` 对**当前接收 app** 真正生效：`enabled` 必须为 `true`，且 `apps` 省略（表示所有 app）或包含当前 appId（明文 app id，不是 `takeover/<sha256(appId)>/` 目录里的哈希）。仅写裸 `"enabled":true` 但 `apps:["cli_other"]` 时，该 app 仍按关闭处理，隔离后重投会进入普通入口。确认后再启动 daemon。
 2. 保持开启，直到所有「隔离前已存在」的 durable claim 都已重新入队（在新 `queue.sqlite` 中可见对应行、daemon 主消费者对这些事件不再 retry）或被明确终结（重试耗尽会走失败通知并 complete claim）。durable coordination 可能由外部 provider 支撑，没有本仓内统一的一行结清查询；这一步必须人工核对，不能只凭「重启成功」。
 3. 在上述结清得到确认前，**不得把开关切回 false**。即使结清，飞书 provider/历史回放若以新 event 重投旧消息，仍可能在无墓碑时进入普通路径。
 
