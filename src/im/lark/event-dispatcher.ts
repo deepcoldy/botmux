@@ -7984,18 +7984,16 @@ export function createLarkEventDispatcherRuntime(
       try {
         await dispatchHumanMessage(payload);
       } catch (err) {
-        // The fork boundary already published the working-dir recovery card /
-        // notice (onMissingWorkingDir fires before the throw). A missing
-        // directory is permanent until the user rebuilds it or moves the
-        // session, so keeping this durable seed would replay the same history
-        // message and re-post the recovery card on EVERY daemon restart. Retire
-        // the seed on that terminal error; transient failures (network / locks)
-        // rethrow so the persisted seed survives for a later retry.
-        const { isTerminalMissingWorkingDirError } = await import('../../core/working-dir-recovery.js');
-        if (isTerminalMissingWorkingDirError(err)) {
+        // A missing-directory refusal is terminal for this delivery, but the
+        // recovery card/notice is asynchronous. Retire the durable seed only
+        // after that publication confirms delivery. Failure, an absent promise,
+        // or timeout keeps the seed for the next restart: a duplicate recovery
+        // card is safe, whereas deleting first can lose both message and notice.
+        const { waitForMissingWorkingDirRecoveryPublication } = await import('../../core/working-dir-recovery.js');
+        if (await waitForMissingWorkingDirRecoveryPublication(err)) {
           logger.warn(
             `[forward-followup] retiring persisted seed=${seedMessageId.substring(0, 12)} `
-            + 'after terminal missing-working-dir refusal (recovery card already published)',
+            + 'after terminal missing-working-dir refusal (recovery notice published)',
           );
           removeForwardFollowup(larkAppId, seedMessageId);
           return;
