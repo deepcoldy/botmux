@@ -887,7 +887,7 @@ import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { setProjectAssociationConsumer } from '../src/core/project-session-association-events.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { LarkMessage, Session } from '../src/types.js';
-import { updateOnlyLoopsRuntimeConfig, type WorkerForkAdmission, type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateQoderEffort, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
+import { updateOnlyLoopsRuntimeConfig, type WorkerForkAdmission, type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, forkCapabilityError, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateQoderEffort, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { getOwnerOpenId } from '../src/bot-registry.js';
@@ -3383,6 +3383,24 @@ describe('handleCommand', () => {
   });
 
   describe('/fork sub-topic', () => {
+    it('answers the scratch-specific gate refusal instead of the generic CLI-unsupported copy', async () => {
+      vi.mocked(forkCapabilityError).mockReturnValue('fork_scratch_unsupported' as any);
+      onTestFinished(() => vi.mocked(forkCapabilityError).mockReturnValue(undefined));
+      const ds = makeLegacyLarkSession({ scope: 'chat', lastScreenStatus: 'idle', session: makeSession({
+        cliId: 'antigravity', scope: 'chat', rootMessageId: CHAT_ID, ownerOpenId: 'ou_sender', cliSessionId: 'agy-parent',
+      }) });
+      const deps = makeDeps(ds);
+      deps.activeSessions.set(sessionKey(CHAT_ID, LARK_APP_ID), ds);
+      const msg = makeLarkMessage('/fork 继承上下文', { messageId: 'om_fork_scratch', chatId: CHAT_ID, rootId: '' });
+      await handleCommand('/fork', CHAT_ID, msg, deps, LARK_APP_ID);
+      const replies = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(replies).toContain(t('cmd.fork.scratch_unsupported'));
+      // The generic copy enumerates Antigravity as supported and must not be used.
+      expect(replies.some(text => text.includes('已支持'))).toBe(false);
+      expect(forkSession).not.toHaveBeenCalled();
+      expect(replyMessage).not.toHaveBeenCalled();
+    });
+
     it.each(['available', 'withdrawn', 'source changed', 'source replaced'] as const)(
       'queues a dedicated-group /fork until idle with original command %s', async condition => {
         vi.mocked(isSessionGroup).mockReturnValue(true);
@@ -3452,6 +3470,17 @@ describe('handleCommand', () => {
       expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
       // The distinct server-busy code must not re-enter the local-idle queue.
       expect(isPendingForkTopic(ds, msg.messageId)).toBe(false);
+    });
+
+    it('maps a scratch refusal returned after the gate to the scratch notice', async () => {
+      const { ds, deps } = await queueDedicatedForkForTest('om_fork_scratch_late');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_scratch_unsupported' } as any);
+      ds.lastScreenStatus = 'idle';
+      await drainQueuedForks(ds);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.scratch_unsupported', undefined, 'zh'));
+      // The raw internal code must never be rendered as the generic failure.
+      expect(texts.some(text => text.includes('fork_scratch_unsupported'))).toBe(false);
     });
 
     async function queueDedicatedForkForTest(messageId = 'om_queued_fixture') {
