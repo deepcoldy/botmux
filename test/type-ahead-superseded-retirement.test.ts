@@ -1043,4 +1043,251 @@ describe('authoritative type-ahead queue retirement', () => {
     expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
     expect(liveTypeAheadTurnIds(ds) ?? []).toContain(turnId);
   });
+
+  it('restores the immediately preceding attemptless identity when numeric-2 is rejected (mixed P2-A)', async () => {
+    // numeric 1 -> attemptless -> numeric 2 all really sent; worker rejects
+    // numeric 2 before admission. Rollback must restore the *immediate*
+    // predecessor (the attemptless identity), not the older numeric 1, so a
+    // legitimate attemptless queued event is still accepted.
+    const mixedAApp = 'app_mixed_restore_attemptless';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: mixedAApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_mixed_restore_attemptless';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = mixedAApp;
+    ds.session.larkAppId = mixedAApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'redeliver' }, turnId)).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+
+    expect(deliveryAttemptCurrent(ds, turnId, 2)).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, undefined)).toBe(false);
+
+    worker.emit('message', {
+      type: 'turn_input_rejected', turnId, dispatchAttempt: 2,
+      reason: 'busy', rejectedBeforeAdmission: true,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // The immediate predecessor is the attemptless identity, not numeric 1.
+    expect(deliveryAttemptCurrent(ds, turnId, undefined)).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, 2)).toBe(false);
+    expect(deliveryAttemptCurrent(ds, turnId, 1)).toBe(false);
+
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'wAttemptless' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('wAttemptless');
+  });
+
+  it('restores numeric-2 when the newest attemptless is rejected after row aging (mixed P2-B)', async () => {
+    // numeric 1 + numeric 2 land w2, the attempt-2 row ages out, then an
+    // attemptless send is rejected before admission (no dispatchAttempt).
+    // Rolling back the attemptless identity must restore numeric 2, so a late
+    // attempt-1 empty snapshot cannot clear w2.
+    const mixedBApp = 'app_mixed_restore_numeric';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: mixedBApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_mixed_restore_numeric';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = mixedBApp;
+    ds.session.larkAppId = mixedBApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+
+    for (let i = 0; i < 8; i += 1) {
+      beginDelivery(ds, { type: 'message', turnId: `om_mixed_b_filler_${i}`, content: `f${i}` }, 'plain:oc_chat');
+    }
+    expect(deliveryRows(ds)?.some(row => row.turnId === turnId)).toBe(false);
+
+    expect(sendWorkerInput(ds, { content: 'redeliver' }, turnId)).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, undefined)).toBe(true);
+
+    worker.emit('message', {
+      type: 'turn_input_rejected', turnId,
+      reason: 'busy', rejectedBeforeAdmission: true,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(deliveryAttemptCurrent(ds, turnId, 2)).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, undefined)).toBe(false);
+
+    worker.emit('message', {
+      type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: { [turnId]: 1 },
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+    expect(liveTypeAheadTurnIds(ds) ?? []).toContain(turnId);
+  });
+
+  it('walks a continuous mixed rejection chain back to each immediate predecessor', async () => {
+    // Stack numeric1 -> numeric2 -> attemptless -> numeric3; reject from the top
+    // one identity at a time. Each rollback must expose the immediate prior
+    // identity, alternating numeric / attemptless restoration.
+    const chainApp = 'app_mixed_chain_rollback';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: chainApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_mixed_chain_rollback';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = chainApp;
+    ds.session.larkAppId = chainApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: '1' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: '2' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'a' }, turnId)).toBe(true);
+    expect(sendWorkerInput(ds, { content: '3' }, turnId, { dispatchAttempt: 3 })).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, 3)).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, undefined)).toBe(false);
+
+    // Reject numeric 3 -> attemptless restored.
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 3, reason: 'r', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryAttemptCurrent(ds, turnId, undefined)).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, 3)).toBe(false);
+
+    // Reject attemptless -> numeric 2 restored.
+    worker.emit('message', { type: 'turn_input_rejected', turnId, reason: 'r', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryAttemptCurrent(ds, turnId, 2)).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, undefined)).toBe(false);
+
+    // Reject numeric 2 -> numeric 1 restored; its stale snapshot is now current.
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 2, reason: 'r', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryAttemptCurrent(ds, turnId, 1)).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, undefined)).toBe(false);
+    // Note: the rejected attempt 2 is newer than restored HW=1, so the fence's
+    // "newer identity is a possible retry" rule still admits it; rejection only
+    // removes it from history/rows, it does not tombstone the number.
+
+    // Reject numeric 1 -> stack empty -> legacy permissive path.
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 1, reason: 'r', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryAttemptCurrent(ds, turnId, 1)).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, undefined)).toBe(true);
+  });
+
+  it('removes a rejected non-top identity without disturbing the newer current identity', async () => {
+    // numeric 1 -> 2 -> 3 current. A late rejection for the older numeric 1 must
+    // drop only that history entry; the numeric-3 top stays current, and after
+    // rejecting 3 the rollback restores 2 (proving the deeper entries survived).
+    const depthApp = 'app_mixed_depth_remove';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: depthApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_mixed_depth_remove';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = depthApp;
+    ds.session.larkAppId = depthApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: '1' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: '2' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: '3' }, turnId, { dispatchAttempt: 3 })).toBe(true);
+
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 1, reason: 'late', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryAttemptCurrent(ds, turnId, 3)).toBe(true);
+
+    worker.emit('message', { type: 'turn_input_rejected', turnId, dispatchAttempt: 3, reason: 'r', rejectedBeforeAdmission: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliveryAttemptCurrent(ds, turnId, 2)).toBe(true);
+  });
+
+  it('keeps a same-attempt retransmission identity when the first send is rejected (admission sequence)', async () => {
+    // attempt-2 is physically sent twice (first + retransmission), so the
+    // daemon-local admission history holds two distinct sequence tokens for
+    // identity 2. After the attempt-2 row ages out, the FIRST send's
+    // rejectedBeforeAdmission invalidates only that one token; the
+    // retransmission token keeps identity 2 current. Its w2 write must survive a
+    // late stale attempt-1 event. Rollback keyed only on dispatchAttempt would
+    // remove both tokens and let stale-w1 overwrite the sidecar.
+    const retransApp = 'app_retransmit_sequence';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: retransApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_retransmit_sequence';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = retransApp;
+    ds.session.larkAppId = retransApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    const sendCount = { n: 0 };
+    worker.send = () => { sendCount.n += 1; return true; };
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'two-first' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'two-retransmit' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    // All three are genuine physical sends (numeric attempts bypass pending dedup).
+    expect(sendCount.n).toBe(3);
+
+    // Age the attempt-2 display row out of the five-row window.
+    for (let i = 0; i < 6; i += 1) {
+      beginDelivery(ds, { type: 'message', turnId: `om_retrans_filler_${i}`, content: `f${i}` }, 'plain:oc_chat');
+    }
+    expect(deliveryRows(ds)?.some(row => row.turnId === turnId)).toBe(false);
+
+    // The FIRST attempt-2 send is rejected before admission.
+    worker.emit('message', {
+      type: 'turn_input_rejected', turnId, dispatchAttempt: 2,
+      reason: 'busy', rejectedBeforeAdmission: true,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // The retransmission's write lands and is accepted (identity 2 still held).
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w2-retransmission', dispatchAttempt: 2 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2-retransmission');
+
+    // A late stale attempt-1 event must not overwrite the retransmission token.
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'stale-w1', dispatchAttempt: 1 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2-retransmission');
+    expect(liveTypeAheadTurnIds(ds) ?? []).toContain(turnId);
+  });
 });

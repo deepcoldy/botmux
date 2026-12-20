@@ -37,19 +37,24 @@ interface DeliveryView {
   /** Turn → owning target, retained past row aging so a late promote for an
    *  aged-out turn only touches its own lane, never the currently viewed one. */
   turnTargets: Map<string, string>;
-  /** Turn → latest admitted attempt identity, kept independently of the five-row
-   *  display window so a stale old-attempt snapshot/drop cannot clear the newer
-   *  attempt's sidecar after its card row aged out. A numeric value is the
-   *  durable attempt; the `'attemptless'` marker records a newer attemptless
-   *  redelivery (PrincipalLane / XPI shared-CWD) that supersedes prior numeric
-   *  attempts for fencing purposes. Generation-scoped. */
-  turnAttempts: Map<string, AttemptHighWater>;
-  /** Bounded ordered history of distinct numeric attempts admitted for a turn.
-   *  Used to restore the previous valid high-water when the latest attempt is
-   *  definitively rejected before admission (possibly after its card row aged
-   *  out), so repeated rejections do not collapse the fence to the permissive
-   *  path. Generation-scoped and LRU-bounded with {@link turnAttempts}. */
-  turnAttemptHistory: Map<string, number[]>;
+  /** Per-turn ordered, bounded history of physical admissions, kept independently
+   *  of the five-row display window so a rejected newest admission can roll back
+   *  to the immediately preceding valid identity instead of falling into a
+   *  permissive void. Each genuine send gets its own daemon-local sequence token:
+   *  a same-attempt retransmission is a distinct token, so rejecting one send does
+   *  not invalidate a still-valid sibling. The last token's identity is the
+   *  current high-water. A numeric identity is a durable attempt; the
+   *  `'attemptless'` marker records an attemptless redelivery (PrincipalLane /
+   *  XPI shared-CWD). Generation scoped and LRU-bounded. */
+  turnAttempts: Map<string, AttemptAdmission[]>;
+}
+
+/** One physical admission (a real worker send) for a turn. `seq` is a
+ *  daemon-local monotonic token that distinguishes retransmissions sharing the
+ *  same {@link AttemptHighWater} identity. */
+interface AttemptAdmission {
+  seq: number;
+  identity: AttemptHighWater;
 }
 
 type Message = Extract<DaemonToWorker, { type: 'message' }>;
@@ -65,12 +70,16 @@ const DELIVERY_TARGET_LIMIT = 16;
 const DELIVERY_TURN_TARGET_LIMIT = 256;
 // Attempt high-water bindings are tiny per turn and also bounded.
 const DELIVERY_TURN_ATTEMPT_LIMIT = 512;
-// Per-turn numeric attempt history only needs to roll back a short chain of
-// recent rejections; older attempts are already fenced by the retained max.
+// Per-turn identity stack only needs to roll back a short chain of recent
+// rejections; older identities are already fenced by the retained top.
 const DELIVERY_TURN_ATTEMPT_HISTORY_LIMIT = 16;
 /** Sentinel for a latest attemptless admission (dispatchAttempt undefined). */
 const ATTEMPTLESS_HIGH_WATER = 'attemptless' as const;
 type AttemptHighWater = number | typeof ATTEMPTLESS_HIGH_WATER;
+// Daemon-local monotonic admission sequence. In-memory only: it distinguishes
+// same-attempt retransmissions within a generation view and never needs
+// persistence (the fence is a display-side, generation-scoped projection).
+let deliveryAdmissionSeq = 0;
 
 export function messageDeliveryCliSupported(cli: string | undefined): boolean {
   return isCodexAppCliId(cli) || cli === 'codex' || cli === 'traex';
@@ -121,28 +130,29 @@ function rememberTurnTarget(view: DeliveryView, turnId: string, target: string):
 }
 
 function rememberTurnAttempt(view: DeliveryView, turnId: string, attempt: number | undefined): void {
-  const known = view.turnAttempts.get(turnId);
-  if (attempt !== undefined && typeof known === 'number' && known > attempt) return;
-  // Refresh LRU position (delete + set). An explicit attemptless admission is the
-  // newest identity and supersedes a prior numeric high-water.
-  view.turnAttempts.delete(turnId);
-  view.turnAttempts.set(turnId, attempt === undefined ? ATTEMPTLESS_HIGH_WATER : attempt);
-  if (attempt !== undefined) {
-    const history = view.turnAttemptHistory.get(turnId) ?? [];
-    if (!history.includes(attempt)) {
-      history.push(attempt);
-      // Keep the most recent distinct attempts; the max remaining is what the
-      // rollback restores, so dropping the oldest entries cannot lose the
-      // immediate predecessor of a recent rejection.
-      while (history.length > DELIVERY_TURN_ATTEMPT_HISTORY_LIMIT) history.shift();
-      view.turnAttemptHistory.set(turnId, history);
-    }
+  const identity: AttemptHighWater = attempt === undefined ? ATTEMPTLESS_HIGH_WATER : attempt;
+  let history = view.turnAttempts.get(turnId);
+  if (!history) {
+    history = [];
+    view.turnAttempts.set(turnId, history);
   }
+  const top = history[history.length - 1]?.identity;
+  // Never regress to an older numeric identity after a newer numeric one was
+  // admitted (an out-of-order note from a stale callback). A same-attempt
+  // retransmission is NOT older, so it is recorded as a distinct token below.
+  if (attempt !== undefined && typeof top === 'number' && attempt < top) return;
+  // Refresh LRU position (delete + re-set) and append a distinct sequence token
+  // for this physical admission. Identical identities are intentionally not
+  // collapsed: a retransmission is a separate send that one rejection must not
+  // invalidate.
+  view.turnAttempts.delete(turnId);
+  history.push({ seq: ++deliveryAdmissionSeq, identity });
+  while (history.length > DELIVERY_TURN_ATTEMPT_HISTORY_LIMIT) history.shift();
+  view.turnAttempts.set(turnId, history);
   while (view.turnAttempts.size > DELIVERY_TURN_ATTEMPT_LIMIT) {
     const oldestTurn = view.turnAttempts.keys().next().value;
     if (typeof oldestTurn !== 'string') return;
     view.turnAttempts.delete(oldestTurn);
-    view.turnAttemptHistory.delete(oldestTurn);
   }
 }
 
@@ -158,7 +168,7 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
     || message.rerouteEnvelope || message.nativeQuestionAnswer) return false;
   let view = current(ds);
   if (!view) {
-    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(), turnAttemptHistory: new Map() };
+    view = { generation, chatId: ds.chatId, sessionId: ds.session.sessionId, lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map() };
     recent.set(ds, view);
   }
   const previous = locate(view, turnId);
@@ -319,7 +329,7 @@ export function noteDeliveryAdmissionAttempt(
   if (!view) {
     view = {
       generation, chatId: ds.chatId, sessionId: ds.session.sessionId,
-      lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(), turnAttemptHistory: new Map(),
+      lanes: new Map(), turnTargets: new Map(), turnAttempts: new Map(),
     };
     recent.set(ds, view);
   }
@@ -330,9 +340,13 @@ export function noteDeliveryAdmissionAttempt(
  *  attempt BEFORE admission (`turn_input_rejected { rejectedBeforeAdmission }`).
  *  The watermark was advanced at physical send, but the worker never admitted the
  *  attempt, so leaving it would fence the prior admitted attempt's valid events.
- *  Only the matching latest watermark is removed (a newer admission is untouched),
- *  and optimistic display rows for the rejected identity are dropped so the row
- *  fence cannot keep blocking the prior attempt. */
+ *  The rejection names only the attempt identity (not the per-send sequence), so
+ *  exactly ONE oldest matching admission token is invalidated (FIFO): a same
+ *  attempt retransmission is a distinct token and survives a single rejection,
+ *  while repeated rejections walk the chain back. Removing the top restores the
+ *  immediately preceding valid identity; removing a deeper token never touches the
+ *  newer current identity. Optimistic display rows for the rejected identity are
+ *  dropped so the row fence cannot keep blocking the prior attempt. */
 export function rollbackDeliveryAdmissionAttempt(
   ds: DaemonSession,
   turnId: string,
@@ -341,28 +355,22 @@ export function rollbackDeliveryAdmissionAttempt(
   if (!turnId?.startsWith('om_')) return;
   const view = current(ds);
   if (!view) return;
-  const highWater = view.turnAttempts.get(turnId);
-  const sameIdentity = attempt === undefined
-    ? highWater === ATTEMPTLESS_HIGH_WATER
-    : typeof highWater === 'number' && highWater === attempt;
-  if (attempt !== undefined) {
-    // Restore the highest remaining admitted attempt so a rejected latest does
-    // not collapse the fence to the permissive path (the prior card row may
-    // already have aged out).
-    const history = view.turnAttemptHistory.get(turnId);
-    if (history) {
-      const idx = history.lastIndexOf(attempt);
-      if (idx >= 0) history.splice(idx, 1);
-      if (sameIdentity) {
-        const prev = history.length ? Math.max(...history) : undefined;
-        if (prev !== undefined) view.turnAttempts.set(turnId, prev);
-        else view.turnAttempts.delete(turnId);
+  const identity: AttemptHighWater = attempt === undefined ? ATTEMPTLESS_HIGH_WATER : attempt;
+  const history = view.turnAttempts.get(turnId);
+  if (history && history.length > 0) {
+    // FIFO by daemon-local admission sequence: invalidate the oldest still-recorded
+    // admission of this identity (the first physical send's rejection before its
+    // retransmission). Same-attempt tokens carry distinct seq values.
+    let idx = -1;
+    let oldestSeq = Number.POSITIVE_INFINITY;
+    history.forEach((token, i) => {
+      if (token.identity === identity && token.seq < oldestSeq) {
+        oldestSeq = token.seq;
+        idx = i;
       }
-    } else if (sameIdentity) {
-      view.turnAttempts.delete(turnId);
-    }
-  } else if (sameIdentity) {
-    view.turnAttempts.delete(turnId);
+    });
+    if (idx >= 0) history.splice(idx, 1);
+    if (history.length === 0) view.turnAttempts.delete(turnId);
   }
   for (const lane of view.lanes.values()) {
     const kept = lane.rows.filter(row => !(row.turnId === turnId && row.dispatchAttempt === attempt));
@@ -387,7 +395,10 @@ export function rollbackDeliveryAdmissionAttempt(
 export function deliveryAttemptCurrent(ds: DaemonSession, turnId: string, dispatchAttempt: number | undefined): boolean {
   const view = current(ds);
   if (!view) return true;
-  const highWater = view.turnAttempts.get(turnId);
+  const history = view.turnAttempts.get(turnId);
+  const highWater: AttemptHighWater | undefined = history && history.length > 0
+    ? history[history.length - 1]!.identity
+    : undefined;
   const row = locate(view, turnId)?.row;
 
   if (highWater === ATTEMPTLESS_HIGH_WATER) {
