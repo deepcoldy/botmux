@@ -79,6 +79,27 @@ function stripAttachmentReferences(text: string, paths: readonly string[]): stri
   return out;
 }
 
+const CONTEXT_HASH_TOKEN = 'context-[a-f0-9]{20}(?:\\.[\\w.]+)?';
+
+/** Mode-switch discard: remove EVERY botmux background attachment rendering,
+ *  identified by its `context-<sha20>` basename. This is deliberately
+ *  hash/line based so absolute paths containing spaces or parentheses still
+ *  match (exact-path regexes cannot represent those safely). */
+function stripAllContextAttachmentLines(text: string): string {
+  let out = text;
+  // XML hint item lines (path attribute may contain spaces / parens).
+  out = out.replace(new RegExp(`^[ \\t]*<(?:image|file|video)\\b[^>]*\\bpath="[^"]*${CONTEXT_HASH_TOKEN}[^"]*"[^>]*\\/>\\r?\\n?`, 'gm'), '');
+  // Bridge/prose bullet lines: `- name (<path with context hash>)`.
+  out = out.replace(new RegExp(`^[ \\t]*-[ \\t][^\\n]*${CONTEXT_HASH_TOKEN}[^\\n]*\\r?\\n?`, 'gm'), '');
+  // Collapse now-empty attachment blocks / labels.
+  out = out.replace(/<attachments\b[^>]*>[\s\S]*?<\/attachments>/g, block =>
+    /<(?:image|file|video)\b/.test(block) ? block
+      : block.replace(/^[ \t]*<video_hint>[\s\S]*?<\/video_hint>\n?/gm, ''));
+  out = out.replace(/<attachments hint="[^"]*">\s*<\/attachments>\n?/g, '');
+  out = out.replace(/\n?\[(?:附件|Attachments)\]\s*\n(?=\n|$)/g, '');
+  return out;
+}
+
 const CONTEXT_CHUNK_KEY = /^(botmux_group_history|botmux_attachments)(?:_\d{4})?$/;
 
 /** Reassemble a chunked Codex App context value, rewrite it, and re-chunk it. */
@@ -118,7 +139,9 @@ function discardQueuedHistory(payload: GroupContextDispatchPayload, sessionId: s
     ...extractContextAttachmentPaths(payload.content),
     ...extractContextAttachmentPaths(JSON.stringify(payload.codexAppInput?.additionalContext ?? {})),
   ].filter(path => /[/\\]context-[a-f0-9]{20}(?:\.[\w.]+)?$/.test(path)));
-  const clean = (text: string) => paths.size ? stripAttachmentReferences(strip(text), [...paths]) : strip(text);
+  const clean = (text: string) => stripAllContextAttachmentLines(
+    paths.size ? stripAttachmentReferences(strip(text), [...paths]) : strip(text),
+  );
   const context = payload.codexAppInput?.additionalContext;
   if (context) {
     rewriteCodexContext(context, 'botmux_group_history', value => strip(value) === value ? undefined : '');
@@ -129,9 +152,24 @@ function discardQueuedHistory(payload: GroupContextDispatchPayload, sessionId: s
     if (payload.localImages) payload.localImages = payload.localImages.filter(path => !paths.has(path));
     if (payload.codexAppInput?.localImages) payload.codexAppInput.localImages = payload.codexAppInput.localImages.filter(item => !paths.has(item.path));
   }
+  // The user's own <user_message> body is preserved verbatim; background
+  // attachment blocks can render AFTER the closing tag (ordinary inline prompt
+  // builder), so clean the tail as well as the prefix.
   const userStart = previousPtyText.indexOf('<user_message>');
-  payload.content = userStart < 0 ? clean(previousPtyText)
-    : clean(previousPtyText.slice(0, userStart)) + previousPtyText.slice(userStart);
+  if (userStart < 0) {
+    payload.content = clean(previousPtyText);
+  } else {
+    const closeTag = '</user_message>';
+    const userEnd = previousPtyText.indexOf(closeTag, userStart);
+    if (userEnd < 0) {
+      payload.content = clean(previousPtyText.slice(0, userStart)) + previousPtyText.slice(userStart);
+    } else {
+      const userBlockEnd = userEnd + closeTag.length;
+      payload.content = clean(previousPtyText.slice(0, userStart))
+        + previousPtyText.slice(userStart, userBlockEnd)
+        + clean(previousPtyText.slice(userBlockEnd));
+    }
+  }
   if (payload.content !== previousPtyText && payload.hookEnvelope) {
     const updated = rekeyPromptContextWithFallback({ sessionId, turnId, previousPtyText, dataDir,
       nextPtyText: payload.content, hookEnvelope: payload.hookEnvelope });

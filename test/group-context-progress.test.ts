@@ -10,6 +10,7 @@ import { confirmNativeGroupContextInput, confirmNativeGroupContextTurn } from '.
 import { readGroupProgress, saveGroupCount, confirmGroupProgress } from '../src/services/group-context-progress.js';
 import { resetTransientGroupContextForTest, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { markGroupContextCardPurpose } from '../src/im/lark/group-context-card.js';
 
 const network = { list: vi.fn(), detail: vi.fn(), download: vi.fn(), thread: vi.fn() };
 vi.mock('../src/im/lark/client.js', () => ({
@@ -310,19 +311,48 @@ describe('progress-only group context', () => {
     }
   });
 
-  it('skips a pure legacy process status card instead of wedging verification', async () => {
+  it('skips a pure legacy process status card after authoritative detail rehydration', async () => {
     await establish();
-    const workingCard = {
-      ...message(1, { sender: { sender_type: 'app', id: 'cli_other' }, msg_type: 'interactive' }),
-      body: { content: JSON.stringify({ config: {}, header: {}, elements: [
-        { tag: 'markdown', content: '💭 **处理中 · 12.0s**' },
-      ] }) },
-    };
+    const processCard = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'div', element_id: 'botmux_turn_process', elements: [
+        { tag: 'markdown', content: 'PROCESS_LOG' }, { tag: 'img', img_key: 'process_img' },
+      ] },
+    ] } });
+    const workingCard = message(1, { sender: { sender_type: 'app', id: 'cli_other' }, msg_type: 'interactive',
+      body: { content: processCard } });
     network.list.mockResolvedValueOnce([message(0), workingCard, message(2)]);
-    network.detail.mockResolvedValueOnce({ items: [{ ...workingCard }] });
+    network.detail.mockImplementation(async (_app: string, _id: string, options?: { userCardContent?: boolean }) => ({
+      items: [{ update_time: String(start + 1), body: { content: options?.userCardContent ? processCard : processCard } }],
+    }));
     const turn = await prepare(2);
+    expect(network.detail).toHaveBeenCalled();
     expect(turn.context.incomplete).toBe(false);
     expect(turn.context.body).toContain('0');
+    turn.dispatch();
+    turn.confirm();
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_2');
+  });
+
+  it('counts a real reply seen only in authoritative detail, not the list status preview', async () => {
+    await establish();
+    const listStatus = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+    ] } });
+    const detailReply = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'markdown', content: 'PUBLIC_PEER_REPLY' },
+    ] } });
+    const preview = message(1, { sender: { sender_type: 'app', id: 'cli_other' }, msg_type: 'interactive',
+      body: { content: listStatus } });
+    network.list.mockResolvedValueOnce([message(0), preview, message(2)]);
+    network.detail.mockImplementation(async () => ({
+      items: [{ update_time: String(start + 1), body: { content: markGroupContextCardPurpose(detailReply, 'turn-message') } }],
+    }));
+    const turn = await prepare(2);
+    expect(network.detail).toHaveBeenCalled();
+    expect(turn.context.incomplete).toBe(false);
+    expect(turn.context.body).toContain('1');
     turn.dispatch();
     turn.confirm();
     expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_2');
@@ -345,6 +375,58 @@ describe('progress-only group context', () => {
     const afterStale = readGroupProgress(dataDir, k);
     expect(afterStale).toMatchObject({ generation: 'G1', gen_seq: 1, confirmed_id: 'om_new', counted_id: 'om_new' });
     expect(afterStale?.total).toBe(0);
+  });
+
+  it('keeps null-baseline confirmations monotonic regardless of receipt order', () => {
+    for (const order of [['om_1', 'om_2'], ['om_2', 'om_1']] as const) {
+      const dir = mkdtempSync(join(tmpdir(), 'mono-'));
+      const k = { ...room, scope: `main_${order[0]}` };
+      const t1 = start + 1, t2 = start + 2;
+      saveGroupCount(dir, k, 'G', 0, null, { id: order[0], time: order[0] === 'om_1' ? t1 : t2 }, { total: 0, earliest: null });
+      for (const id of order) {
+        confirmGroupProgress(dir, { appId: room.appId, chatId: room.chatId, turnId: id },
+          { scope: k.scope, generation: 'G', advance: true, base: null, time: id === 'om_1' ? t1 : t2 });
+      }
+      expect(readGroupProgress(dir, k)?.confirmed_id).toBe('om_2');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('counts a secret that appears only in authoritative detail as metadata', async () => {
+    await establish();
+    const listStatus = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+    ] } });
+    const secretDetail = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', content: 'http://127.0.0.1:18960/auth/callback?code=detailsecret' },
+    ] } });
+    const preview = message(1, { sender: { sender_type: 'app', id: 'cli_other' }, msg_type: 'interactive', body: { content: listStatus } });
+    network.list.mockResolvedValueOnce([message(0), preview, message(2)]);
+    network.detail.mockImplementation(async () => ({ items: [{ body: { content: secretDetail } }] }));
+    const turn = await prepare(2);
+    expect(turn.context.incomplete).toBe(false);
+    expect(turn.context.body).toContain('1');
+    expect(turn.context.body).not.toContain('detailsecret');
+    for (const entry of readdirSync(dataDir, { recursive: true, withFileTypes: true })) {
+      if (entry.isFile()) expect(readFileSync(join(entry.parentPath, entry.name)).includes('detailsecret')).toBe(false);
+    }
+  });
+
+  it('strips inline attachment blocks after </user_message> and space/paren bridge paths', () => {
+    const inline = '<user_message>question</user_message>\n<attachments hint="history">\n'
+      + '<image n="1" path="/tmp/om_old/context-0123456789abcdefabcd.png" />\n</attachments>';
+    const binding = { ...room, turnId: 'om_old', sessionId: 'session', epoch: 'epoch' };
+    const r1: any = { content: inline, localImages: [], attachments: [], codexAppInput: { localImages: [] } };
+    commitGroupContextDispatchIntoPayload(r1, binding, dataDir);
+    expect(r1.content).toContain('<user_message>question</user_message>');
+    expect(r1.content).not.toContain('context-0123456789abcdefabcd');
+    expect(r1.content).not.toContain('<attachments');
+
+    const spaced = 'question\n[附件]\n- private file (group) (C:\\group data\\om_old\\context-0123456789abcdefabcd.pdf)\n';
+    const r2: any = { content: spaced, localImages: [], attachments: [], codexAppInput: { localImages: [] } };
+    commitGroupContextDispatchIntoPayload(r2, binding, dataDir);
+    expect(r2.content).not.toContain('context-0123456789abcdefabcd');
+    expect(r2.content).toContain('question');
   });
 
   it('strips background attachment paths rendered as adopt-bridge prose', () => {

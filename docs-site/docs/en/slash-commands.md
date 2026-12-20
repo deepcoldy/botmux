@@ -402,7 +402,7 @@ The group-wide switch is off by default. Enabling it stores progress, not backgr
 
 Only a human owner/member of that bot's `allowedUsers` can inspect or change the switch; ordinary talk grants and other bots do not qualify. DMs and API virtual sessions are unsupported. Sessions configured with `promptInjection=none` explicitly do not receive automatic background.
 
-The count is unverified on first use or when history is incomplete. Progress mode blocks `history` and `quoted` reads. Only explicit `mode: "history"` retains the message cache and recall diagnostics. Upgrading does not remove old caches. See [Multi-bot collaboration](/en/multi-bot).
+The count is unverified on first use or when history is incomplete. Progress mode blocks `history` and `quoted` reads. Newly enabled groups use progress mode by default; groups already enabled before the upgrade without an explicit `mode` keep the legacy message cache, and only explicit `mode: "history"` (or such legacy records) retains the cache and recall diagnostics. Upgrading does not remove old caches. See [Multi-bot collaboration](/en/multi-bot).
 
 ## 📄 Feishu Doc Comment Entry
 

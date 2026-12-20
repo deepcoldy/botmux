@@ -410,3 +410,66 @@ export function projectGroupContextCard(
   if (final) return conversation(card, true, true);
   return { kind: 'unresolved' };
 }
+
+const DESKTOP_RUNTIME_STATUS = /^\[卡片: 🖥️ [^\r\n]*— (?:启动中…|工作中|等待输入|已处理 · 判定无需回复|已完成|正在分析…|长时间无进展|已中断|限额已达|可重试|Starting…|Working|Awaiting input|Handled · no reply needed|Completed|Analyzing…|No recent progress|Interrupted|Limit reached|Ready to retry)(?:[：:][^\r\n]*)?\](?:\s|$)/u;
+
+/** Classify one card subtree as runtime/process-only. Returns false as soon as
+ *  an authored text/media carrier is found; unknown shapes are treated as
+ *  non-runtime so callers stay fail-closed (mark unverified) rather than drop
+ *  a possible answer. */
+function subtreeIsRuntimeOnly(node: CardNode): boolean {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
+  const id = typeof node.element_id === 'string' ? node.element_id : '';
+  if (id && RUNTIME_ID.test(id)) return true;
+  if (node.tag === 'collapsible_panel' && isLegacyProcess(node)) return true;
+  if (node.tag === 'button' || node.tag === 'hr' || node.tag === 'hr_divider' || node.tag === 'note') return true;
+  if (node.tag === 'img' || node.tag === 'image' || node.tag === 'img_v2') return false;
+
+  const text = renderedText(node).trim();
+  if (typeof node.tag === 'string' && /markdown|plain_text|lark_md|text|div|span/.test(node.tag)) {
+    if (!text) return true;
+    if (LEGACY_STATUS.test(text) || DESKTOP_RUNTIME_STATUS.test(text)) return true;
+    return false;
+  }
+
+  const children: CardNode[] = [];
+  for (const key of ['elements', 'columns', 'actions', 'body']) {
+    const value = node[key];
+    if (Array.isArray(value)) children.push(...value.filter((child): child is CardNode => !!child && typeof child === 'object'));
+    else if (value && typeof value === 'object' && Array.isArray((value as CardNode).elements)) {
+      children.push(...((value as CardNode).elements as CardNode[]));
+    }
+  }
+  if (children.length) return children.every(child => subtreeIsRuntimeOnly(child));
+  // A node with no recognizable content carrier is not evidence of an answer;
+  // leave it out of the authored set.
+  return text.length === 0;
+}
+
+/** Counting-only guard for LEGACY runtime cards that predate purpose markers:
+ *  true only when every top-level body element is a status/process/control row
+ *  (no authored answer or media). Requires a runtime signal so an ordinary
+ *  unmarked card is never silently skipped. */
+export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
+  let card: CardNode;
+  try { card = JSON.parse(rawContent); } catch { return false; }
+  if (!card || typeof card !== 'object' || Array.isArray(card)) return false;
+  if (typeof card.user_dsl === 'string') {
+    try {
+      const inner = JSON.parse(card.user_dsl);
+      if (inner && typeof inner === 'object' && !Array.isArray(inner) && (inner.body || inner.elements || inner.header)) card = inner;
+    } catch { /* keep outer */ }
+  }
+  const root = elements(card);
+  if (!Array.isArray(root) || root.length === 0) return false;
+  let signal = false;
+  for (const element of root) {
+    if (!element || typeof element !== 'object') continue;
+    const id = typeof element.element_id === 'string' ? element.element_id : '';
+    if (id && RUNTIME_ID.test(id)) signal = true;
+    if (element.tag === 'collapsible_panel' && isLegacyProcess(element)) signal = true;
+    if (element.tag === 'markdown' && (LEGACY_STATUS.test(renderedText(element).trim()) || DESKTOP_RUNTIME_STATUS.test(renderedText(element).trim()))) signal = true;
+    if (!subtreeIsRuntimeOnly(element)) return false;
+  }
+  return signal;
+}

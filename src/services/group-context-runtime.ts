@@ -5,7 +5,7 @@ import { getMessageThreadId, listChatMessagesUntil, listThreadMessagesWithContex
 import { getBotOpenId } from '../bot-registry.js';
 import { readGroupProgress, saveGroupCount, type ProgressCursor } from './group-context-progress.js';
 import { parseApiMessage, createImgNumberer, extractResources, cardContentHasUpgradeFallback, resolveMergedCardContent, structuredMentionRefs, rawPlaceholderText, postMentionRefs } from '../im/lark/message-parser.js';
-import { GROUP_CONTEXT_CARD_CONTENT_VERSION } from '../im/lark/group-context-card.js';
+import { GROUP_CONTEXT_CARD_CONTENT_VERSION, isRuntimeOnlyLegacyCard } from '../im/lark/group-context-card.js';
 import { projectObservedGroupContextCard } from './group-context-card-source.js';
 import { getHostAttachmentsDir, hostAttachmentsRoot } from '../core/attachment-path.js';
 import { normalizeImageAttachment } from '../core/attachment-image-format.js';
@@ -407,15 +407,32 @@ async function countSince(request: GroupContextTurnRequest, threadId: string | u
       continue;
     }
     if (isGroupContextNoise(record)) continue;
-    // A known process-only status card (`💭 处理中 · Ns`) has no substantive
-    // reply; skip it instead of resolving forever and wedging the cursor.
-    if (isPureLegacyRuntimeStatus(record)) continue;
-    if (record.needsCardProjection || isUnavailableGroupContextCard(record) ||
-        (record.msgType === 'interactive' && cardContentHasUpgradeFallback(record.text))) {
+    // Do NOT classify a card from the list preview alone: a list row can show
+    // only a status line while the authoritative detail contains the real
+    // reply. Rehydrate first, then judge the resolved structure.
+    const cardNeedsDetail = record.needsCardProjection
+      || isUnavailableGroupContextCard(record)
+      || (record.msgType === 'interactive' && cardContentHasUpgradeFallback(record.text))
+      || isPureLegacyRuntimeStatus(record);
+    if (cardNeedsDetail) {
       const detail = await resolveMergedCardContent(appId, item.message_id, createImgNumberer(), { signal });
       if (!detail) throw new Error('Unresolved card');
+      const detailSecret = containsTraeLoginSecret({ message: {
+        content: detail.structuredContent,
+        body: { content: detail.structuredContent },
+      } });
       const resolved = normalizeHistoryMessage(appId, chatId, { ...item, body: { content: detail.structuredContent } }, 0, { source: 'count' });
-      if (!resolved || isGroupContextNoise(resolved) || isPureLegacyRuntimeStatus(resolved)) continue;
+      if (!resolved) {
+        // Authoritative detail either projects to runtime (skip) or carries a
+        // credential callback: count the latter as metadata only.
+        if (detailSecret) {
+          total++;
+          earliest = earliest === null ? time : Math.min(earliest, time);
+        }
+        continue;
+      }
+      if (isGroupContextNoise(resolved) || isPureLegacyRuntimeStatus(resolved)
+        || isRuntimeOnlyLegacyCard(detail.structuredContent)) continue;
       if (resolved.needsCardProjection || isUnavailableGroupContextCard(resolved) || cardContentHasUpgradeFallback(resolved.text)) {
         throw new Error('Unverified card');
       }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isRuntimeOnlyLegacyCard,
   markGroupContextCardPurpose,
   projectGroupContextCard,
 } from '../src/im/lark/group-context-card.js';
@@ -510,5 +511,39 @@ describe('group-context card projection', () => {
     const raw = buildTurnReplyCard(record({ progress: ['# Checking the build'], activity: [], tools: [] }), presentation);
     expect(extractCardContent(raw)).toContain('# Checking the build');
     expect(projectGroupContextCard(raw)).toEqual({ kind: 'runtime' });
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard (progress counting)', () => {
+  const card = (elements: unknown[]) => JSON.stringify({ schema: '2.0', body: { elements } });
+  it('recognizes status + process-only legacy cards', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'div', element_id: 'botmux_turn_process', elements: [
+        { tag: 'markdown', content: 'PROCESS_LOG' }, { tag: 'img', img_key: 'p' },
+      ] },
+    ]))).toBe(true);
+  });
+  it('recognizes pure desktop runtime status cards with action buttons', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', content: '[卡片: 🖥️ Codex · task — 工作中]' },
+      { tag: 'column_set', columns: [{ elements: [{ tag: 'button', text: { content: '打开 Web 终端' } }] }] },
+    ]))).toBe(true);
+  });
+  it('does not treat a status line followed by authored reply as runtime-only', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'markdown', content: 'PUBLIC_PEER_REPLY' },
+    ]))).toBe(false);
+  });
+  it('does not treat an authored image beside process as runtime-only', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'div', element_id: 'botmux_turn_process', elements: [{ tag: 'markdown', content: 'LOG' }] },
+      { tag: 'img', img_key: 'authored' },
+    ]))).toBe(false);
+  });
+  it('does not claim runtime-only for an unmarked ordinary card', () => {
+    expect(isRuntimeOnlyLegacyCard(card([{ tag: 'markdown', content: 'hello' }]))).toBe(false);
   });
 });

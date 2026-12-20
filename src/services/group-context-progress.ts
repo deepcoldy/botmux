@@ -109,11 +109,19 @@ export function saveGroupCount(dataDir: string, key: ProgressKey, generation: st
 export function confirmGroupProgress(dataDir: string, input: { appId: string; chatId: string; turnId: string }, snapshot: ProgressSnapshot): void {
   if (!snapshot.advance) return;
   withProgress(dataDir, db => {
+    const baseId = snapshot.base?.id ?? null;
+    const baseTime = snapshot.base?.time ?? null;
+    // Monotonic advance. Receipts for two turns built from the same null
+    // baseline (first enable / generation reset) can arrive in either order:
+    // a newer snapshot time wins, an older receipt never rolls the cursor back.
+    // For a non-null base, advancement stays within [base.time, snapshot.time).
     db.prepare(`UPDATE progress SET confirmed_id=?, confirmed_time=?, counted_id=?, counted_time=?,
       total=0, earliest=NULL, verified=1 WHERE app=? AND chat=? AND scope=?
-      AND generation=? AND ((confirmed_id IS ? AND confirmed_time IS ?)
-        OR (confirmed_time >= ? AND confirmed_time < ?))`)
+      AND generation=? AND (
+        (confirmed_id IS ? AND confirmed_time IS ?)
+        OR (confirmed_time IS NOT NULL AND confirmed_time < ? AND (? IS NULL OR confirmed_time >= ?))
+      )`)
       .run(input.turnId, snapshot.time, input.turnId, snapshot.time, input.appId, input.chatId, snapshot.scope,
-        snapshot.generation, snapshot.base?.id ?? null, snapshot.base?.time ?? null, snapshot.base?.time ?? null, snapshot.time);
+        snapshot.generation, baseId, baseTime, snapshot.time, baseTime, baseTime);
   });
 }

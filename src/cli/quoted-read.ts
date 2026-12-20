@@ -30,11 +30,23 @@ export async function readQuotedMessages(
     resolveMergedCard: ResolveMergedCardFn;
     downloadResources: (appId: string, messageId: string, resources: MessageResource[]) => Promise<{ attachments: LarkAttachment[]; needLogin?: boolean }>;
     decorate: (message: QuotedReadMessage) => Promise<unknown>;
-    /** Authoritative per-message policy check against the message's REAL chat.
-     *  Session selection alone cannot bound a global message id to its origin. */
+    /** Authoritative per-chat policy check. When installed, every message and
+     *  every merge-forward descendant must be allowed; a missing/unprovable
+     *  real chat id fails closed. */
     isChatBlocked?: (chatId: string | undefined) => boolean | Promise<boolean>;
   },
 ) {
+  const assertChatAllowed = async (chatId: unknown): Promise<void> => {
+    if (!deps.isChatBlocked) return;
+    // The policy is installed by the CLI. An unprovable origin chat must not
+    // be treated as an allowed non-progress group.
+    if (typeof chatId !== 'string' || !chatId) {
+      throw Object.assign(new Error('Context Sharing: 无法确认消息来源群，拒绝读取原文或附件。请用户补充必要信息。'), { exitCode: 1 });
+    }
+    if (await deps.isChatBlocked(chatId)) {
+      throw Object.assign(new Error('Context Sharing: 该消息所在群为进度模式，无法读取原文或下载附件。请用户补充必要信息。'), { exitCode: 1 });
+    }
+  };
   return withMessageReadContext(async () => {
     const results = await mapHistoryReads(options.messageIds, async messageId => {
       try {
@@ -44,11 +56,15 @@ export async function readQuotedMessages(
         if (options.currentChatId !== undefined && rawMessage.chat_id !== options.currentChatId) {
           throw Object.assign(new Error('botmux quoted refused: message is outside the current session chat'), { exitCode: 2 });
         }
-        if (deps.isChatBlocked && await deps.isChatBlocked(rawMessage.chat_id)) {
-          // Refuse on the message's true origin chat, not the --session-id
-          // target: a progress-mode group's raw text/attachments must never be
-          // returned to an unverified client via a non-blocked sibling session.
-          throw Object.assign(new Error('Context Sharing: 该消息所在群为进度模式，无法读取原文或下载附件。请用户补充必要信息。'), { exitCode: 1 });
+        // Policy must cover the parent AND every merge-forward descendant
+        // (the platform returns the whole flat descendant tree in detail.items)
+        // BEFORE rendering/expansion/download. A descendant whose origin chat
+        // cannot be proven fails closed too.
+        await assertChatAllowed(rawMessage.chat_id);
+        for (const item of Array.isArray(detail?.items) ? detail.items : []) {
+          if (item && typeof item === 'object' && (item as any).message_id) {
+            await assertChatAllowed((item as any).chat_id);
+          }
         }
         const message: QuotedReadMessage = await renderQuotedMessage(
           appId, rawMessage, deps.expandMergeForward, deps.resolveMergedCard, detail, undefined, format,
