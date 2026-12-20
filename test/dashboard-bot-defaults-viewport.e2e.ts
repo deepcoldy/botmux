@@ -716,9 +716,19 @@ describe('Bot configuration viewport', () => {
       await wdRailBtn.click();
       await expect.poll(() => wdRailBtn.getAttribute('aria-current')).toBe('location');
 
-      // Inside the lock window, jump to the bottom and settle the scroll events.
+      // Inside the lock window, jump to the bottom. Drain the scroll-triggered
+      // rAF recompute BEFORE the key so a delayed old callback cannot run after
+      // the key and mask the missing fallback (which would make this test false-green).
       await page.locator('.bd-detail').evaluate(el => { el.scrollTop = el.scrollHeight; });
-      await page.waitForTimeout(120);
+      await expect.poll(() => page.locator('.bd-detail').evaluate(
+        el => el.scrollTop + el.clientHeight >= el.scrollHeight - 4,
+      )).toBe(true);
+      await page.evaluate(() => new Promise<void>(resolve => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      }));
+      // Setup invariant: the click lock still holds the clicked item at key time.
+      expect(await wdRailBtn.getAttribute('aria-current')).toBe('location');
+
       // Focus the scroller and press ArrowDown at the boundary: no new scroll event.
       await page.locator('.bd-detail').evaluate(el => {
         el.setAttribute('tabindex', '-1');
