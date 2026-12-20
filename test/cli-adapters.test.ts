@@ -4435,6 +4435,18 @@ describe('readyPattern', () => {
     expect(adapter.readyPattern!.test('? for shortcuts')).toBe(true);
     expect(adapter.busyPattern).toBeDefined();
     expect(adapter.busyPattern!.test('esc to cancel')).toBe(true);
+    expect(adapter.busyPattern!.test('  esc to cancel · 1 task(s)')).toBe(true);
+    expect(adapter.busyPattern!.test('────────\nesc to cancel\n')).toBe(true);
+    // Prose mentioning "esc to cancel" inside a reply must not trigger busyPattern.
+    const idleReplyQuotingBusy = [
+      'Only mark idle when the footer returns to ? for shortcuts (not esc to cancel).',
+      '',
+      '────────────────────────────────────────────────────────────',
+      '>',
+      '───────────────────────────────────────────────── ctx 27% ──',
+      '? for shortcuts                         auto · Gemini Neon',
+    ].join('\n');
+    expect(adapter.busyPattern!.test(busyProbeRegion(idleReplyQuotingBusy))).toBe(false);
     expect(typeof adapter.isSessionBusy).toBe('function');
     expect(adapter.supportsTypeAhead).toBe(true);
     const bypassedPolicy = resolvePtyInputPolicy(adapter, true, false, isTypeAheadBlockedByBypass(adapter, false));

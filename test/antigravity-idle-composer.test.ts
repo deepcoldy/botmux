@@ -244,6 +244,19 @@ describe('Antigravity idle-composer viewport classifier', () => {
     ].join('\n');
     expect(isAntigravityProactiveFeedbackScreen(surveyWithCtx)).toBe(true);
   });
+
+  it('does not treat prose mentioning "esc to cancel" as a busy footer in ready-composer checks', () => {
+    const idleQuotingEsc = [
+      'Check whether the footer shows ? for shortcuts instead of esc to cancel.',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────── ctx 27% ──',
+      '? for shortcuts                                          auto · Gemini Neon · high',
+      '',
+    ].join('\n');
+    expect(isAntigravityReadyComposerScreen(idleQuotingEsc)).toBe(true);
+    expect(createAntigravityAdapter().busyPattern!.test(idleQuotingEsc)).toBe(false);
+  });
 });
 
 describe('Antigravity adapter isSessionBusy screen reconciliation', () => {

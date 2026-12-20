@@ -432,10 +432,12 @@ function isAntigravityComposerSeparatorRow(row: string): boolean {
 const ERROR_COMPOSER_TAIL_ROW = `(?:[─━ \\t]*|[─━]{2,}[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]+[─━]{2,}[ \\t]*)`;
 const ERROR_COMPOSER_PATTERN = new RegExp(`(?:^|\\n)[ \\t]*Error ID:[ \\t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \\t]*\\r?\\n[─━ \\t\\r\\n]*${EMPTY_COMPOSER_ROW.source}[ \\t]*(?:\\r?\\n${ERROR_COMPOSER_TAIL_ROW})*$`);
 
+const ANTIGRAVITY_BUSY_FOOTER_RE = /^[ \t]*esc to cancel(?:\s|$)/im;
+
 /** An agy task footer is positive work evidence; unrelated PTY/syslog output
  * alone is not proof that a native quota refusal recovered. */
 export function isAntigravityWorkingScreen(screen: string): boolean {
-  return /(?:^|\n)[ \t]*esc to cancel(?:\s|$)/i.test(stripAnsiScreenText(screen));
+  return ANTIGRAVITY_BUSY_FOOTER_RE.test(stripAnsiScreenText(screen));
 }
 
 const PROACTIVE_FEEDBACK_HEADER_RE = /^How's the CLI experience so far\?/i;
@@ -1781,7 +1783,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
 
     completionPattern: undefined,
     readyPattern: new RegExp(`\\? for shortcuts|${ERROR_COMPOSER_PATTERN.source}`),
-    busyPattern: /esc to cancel/,
+    busyPattern: ANTIGRAVITY_BUSY_FOOTER_RE,
     // agy records Enter in history.jsonl immediately while a turn is running:
     // Queue mode parks the message until turn end (Auto-flush), while
     // Queued Messages = send-immediately forwards it into the active
