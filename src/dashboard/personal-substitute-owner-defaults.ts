@@ -34,29 +34,34 @@ export function deploymentPersonalSubstituteOwnerTarget(
   return { unionId, ...(name ? { name } : {}) };
 }
 
-/** Resolve the default owner for one target Bot without combining identifiers
- * from different people. Explicit ownerOpenId/ownerUnionId are a declared pair
- * in bots.json and take priority. Otherwise use the live allowlist's first
- * resolved open_id on its own; never attach an unrelated deployment name. */
+/** Project the CURRENT effective Bot owner using the same priority as
+ * getOwnerOpenId(): an explicit open_id wins only while it remains in the
+ * daemon's resolved allowlist; otherwise the first valid resolved open_id is
+ * the current owner. A raw ownerUnionId carries no open_id mapping across the
+ * dashboard process boundary, so it is never paired with the selected openId.
+ *
+ * Offline descriptors contain no resolved allowlist and therefore cannot prove
+ * the current owner. Return null rather than resurrecting a stale declaration;
+ * the tenant-stable deployment-owner fallback remains available separately. */
 export function botPersonalSubstituteOwnerTarget(
   bot: OwnerBot,
   online: OnlineOwner | undefined,
-  deployment: Pick<DeploymentIdentity, 'ownerUnionId' | 'ownerName'>,
 ): SubstituteTarget | null {
+  if (!online) return null;
   const configuredOpenId = normalizedId(bot.ownerOpenId, 'open');
   const configuredUnionId = normalizedId(bot.ownerUnionId, 'union');
-  const resolvedOpenId = online?.resolvedAllowedUsers
-    ?.map(value => normalizedId(value, 'open'))
-    .find((value): value is string => !!value);
-  const openId = configuredOpenId ?? resolvedOpenId;
-  if (openId) {
-    const unionId = configuredOpenId ? configuredUnionId : undefined;
-    const name = displayNameForUnion(unionId, deployment);
-    return { openId, ...(unionId ? { unionId } : {}), ...(name ? { name } : {}) };
+  const resolvedOpenIds = [...new Set((online.resolvedAllowedUsers ?? [])
+    .map(value => normalizedId(value, 'open'))
+    .filter((value): value is string => !!value))];
+  if (configuredUnionId && resolvedOpenIds.length > 1) {
+    // explicitOwner() also consults rawAllowedUserResolution, which is private
+    // to the daemon. With multiple candidates, a hidden union→open mapping can
+    // change the effective owner. The only mapping-independent multi-candidate
+    // case is a configured openId that is already the first resolved owner.
+    return configuredOpenId === resolvedOpenIds[0] ? { openId: resolvedOpenIds[0] } : null;
   }
-  if (configuredUnionId) {
-    const name = displayNameForUnion(configuredUnionId, deployment);
-    return { unionId: configuredUnionId, ...(name ? { name } : {}) };
-  }
-  return null;
+  const openId = configuredOpenId && resolvedOpenIds.includes(configuredOpenId)
+    ? configuredOpenId
+    : resolvedOpenIds[0];
+  return openId ? { openId } : null;
 }

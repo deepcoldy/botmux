@@ -6,7 +6,7 @@
  * Generated once and persisted to `{dataDir}/deployment-identity.json`; the name
  * defaults to the machine hostname and can be renamed by the owner.
  */
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
@@ -32,24 +32,44 @@ function write(dataDir: string, id: DeploymentIdentity): void {
   atomicWriteFileSync(filePath(dataDir), JSON.stringify(id, null, 2) + '\n', { followTargetSymlink: false });
 }
 
+function identityFromRecord(p: Record<string, any>): DeploymentIdentity {
+  return {
+    deploymentId: p.deploymentId,
+    name: typeof p.name === 'string' && p.name ? p.name : 'botmux',
+    ownerUnionId: typeof p.ownerUnionId === 'string' ? p.ownerUnionId : undefined,
+    ownerName: typeof p.ownerName === 'string' ? p.ownerName : undefined,
+  };
+}
+
+function hasDeploymentId(value: unknown): value is Record<string, any> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+    && typeof (value as Record<string, unknown>).deploymentId === 'string'
+    && !!(value as Record<string, unknown>).deploymentId;
+}
+
+/** Read an existing identity without creating, repairing, renaming or
+ * quarantining anything. Intended for read-only projections such as GET
+ * /api/settings; missing, unreadable and malformed files all mean "no owner
+ * suggestion" and leave their original bytes and directory layout untouched. */
+export function peekDeploymentIdentity(dataDir: string): DeploymentIdentity | null {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(filePath(dataDir), 'utf8'));
+    return hasDeploymentId(parsed) ? identityFromRecord(parsed) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Load (creating + persisting on first call) this deployment's identity. */
 export function getDeploymentIdentity(dataDir: string): DeploymentIdentity {
   // 损坏 / 缺 deploymentId 的文件被隔离为 .corrupt-*（而不是被新生成的身份覆盖，
   // 连同 deploymentId 与已绑定的 owner 一并丢失），见 utils/json-file.ts。
   const p = readJsonFileSoft<Record<string, any> | null>(filePath(dataDir), {
     fallback: () => null,
-    validate: (v): v is Record<string, any> =>
-      !!v && typeof (v as Record<string, unknown>).deploymentId === 'string' && !!(v as Record<string, unknown>).deploymentId,
+    validate: hasDeploymentId,
     label: 'deployment-identity',
   });
-  if (p) {
-    return {
-      deploymentId: p.deploymentId,
-      name: typeof p.name === 'string' && p.name ? p.name : 'botmux',
-      ownerUnionId: typeof p.ownerUnionId === 'string' ? p.ownerUnionId : undefined,
-      ownerName: typeof p.ownerName === 'string' ? p.ownerName : undefined,
-    };
-  }
+  if (p) return identityFromRecord(p);
   const id: DeploymentIdentity = { deploymentId: `dep_${randomUUID().slice(0, 12)}`, name: hostname() || 'botmux' };
   write(dataDir, id);
   return id;

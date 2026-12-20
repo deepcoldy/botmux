@@ -4,6 +4,7 @@ import { createServer, type Server } from 'node:http';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium, type Browser } from 'playwright';
+import { botPersonalSubstituteOwnerTarget } from '../src/dashboard/personal-substitute-owner-defaults.js';
 
 // 非文本断言：真实 SettingsBody + 生产 CSS 在 Chromium 中渲染；只断言几何、
 // 控件状态与计算对比度，并将脱敏页面写入显式指定的截图目录。
@@ -13,11 +14,23 @@ let server: Server;
 let browser: Browser;
 let origin: string;
 
+const ownerScenarioDefaults = {
+  revoked: botPersonalSubstituteOwnerTarget(
+    { ownerOpenId: 'ou_former', ownerUnionId: 'on_former' },
+    { resolvedAllowedUsers: ['ou_current'] },
+  ),
+  conflict: botPersonalSubstituteOwnerTarget(
+    { ownerOpenId: 'ou_alice', ownerUnionId: 'on_bob' },
+    { resolvedAllowedUsers: ['ou_alice', 'ou_bob'] },
+  ),
+};
+
 beforeAll(async () => {
   const bundle = await build({
     entryPoints: ['test/fixtures/dashboard-personal-substitute-browser.tsx'],
     bundle: true, write: false, format: 'iife', platform: 'browser', jsx: 'automatic',
     loader: { '.css': 'empty' }, logLevel: 'silent',
+    define: { __PERSONAL_OWNER_TEST_DEFAULTS__: JSON.stringify(ownerScenarioDefaults) },
   });
   server = createServer((req, res) => {
     res.setHeader('content-type', req.url === '/fixture.js' ? 'application/javascript' : 'text/html');
@@ -165,6 +178,34 @@ describe('personal substitute owner defaults and identity editing', () => {
       expect(JSON.stringify(saves[1].personalSubstitute.targets)).not.toContain('on_demo_owner');
       expect(saves[1].personalSubstitute).not.toHaveProperty('botOptions');
       expect(saves[1].personalSubstitute).not.toHaveProperty('defaultOwnerTarget');
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it.each([
+    {
+      scenario: 'revoked', expected: { openId: 'ou_current' }, forbidden: ['ou_former', 'on_former'],
+    },
+    {
+      scenario: 'conflict', expected: { openId: 'ou_alice' }, forbidden: ['on_bob', 'ou_bob'],
+    },
+  ])('saves only the current verified owner projection for $scenario identities', async ({ scenario, expected, forbidden }) => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, reducedMotion: 'reduce' });
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.stack ?? error.message));
+    try {
+      await page.goto(`${origin}/?ownerScenario=${scenario}`);
+      const row = page.locator('[data-testid="personal-substitute-target-row-0"]');
+      await row.waitFor();
+      await expect.poll(() => row.getAttribute('data-auto-owner')).toBe('bot');
+      await expect.poll(() => row.locator('[data-input$=".id"]').inputValue()).toBe(expected.openId);
+      await page.locator('[data-testid="personal-substitute-save"]').click();
+      await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteSaves.length)).toBe(1);
+      const saves = await page.evaluate(() => (window as any).__personalSubstituteSaves);
+      expect(saves[0].personalSubstitute.targets).toEqual([expected]);
+      for (const stale of forbidden) expect(JSON.stringify(saves[0].personalSubstitute.targets)).not.toContain(stale);
       expect(errors).toEqual([]);
     } finally {
       await page.close();

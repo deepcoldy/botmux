@@ -13,36 +13,72 @@ describe('personal substitute owner defaults', () => {
     expect(deploymentPersonalSubstituteOwnerTarget({})).toBeNull();
   });
 
-  it('keeps the Bot’s declared open/union pair and only adopts a matching deployment name', () => {
+  it('keeps an explicit openId only while the resolved allowlist still contains that owner', () => {
     expect(botPersonalSubstituteOwnerTarget(
-      { ownerOpenId: 'ou_bot_owner', ownerUnionId: 'on_bot_owner' },
+      { ownerOpenId: 'ou_bot_owner' },
       { resolvedAllowedUsers: ['ou_other_allowlisted', 'ou_bot_owner'] },
-      { ownerUnionId: 'on_bot_owner', ownerName: 'Bot Owner' },
-    )).toEqual({ openId: 'ou_bot_owner', unionId: 'on_bot_owner', name: 'Bot Owner' });
-
-    expect(botPersonalSubstituteOwnerTarget(
-      { ownerOpenId: 'ou_bot_owner', ownerUnionId: 'on_bot_owner' },
-      undefined,
-      { ownerUnionId: 'on_someone_else', ownerName: 'Someone Else' },
-    )).toEqual({ openId: 'ou_bot_owner', unionId: 'on_bot_owner' });
+    )).toEqual({ openId: 'ou_bot_owner' });
   });
 
-  it('falls back to the first live resolved owner without attaching unrelated identities', () => {
+  it('falls back to the current allowlist owner after the configured owner was revoked', () => {
+    const target = botPersonalSubstituteOwnerTarget(
+      { ownerOpenId: 'ou_former', ownerUnionId: 'on_former' },
+      { resolvedAllowedUsers: ['ou_current'] },
+    );
+    expect(target).toEqual({ openId: 'ou_current' });
+    expect(target).not.toHaveProperty('unionId');
+    expect(JSON.stringify(target)).not.toContain('former');
+  });
+
+  it('never combines openId and unionId declarations without same-person evidence', () => {
+    const target = botPersonalSubstituteOwnerTarget(
+      { ownerOpenId: 'ou_alice', ownerUnionId: 'on_bob' },
+      { resolvedAllowedUsers: ['ou_alice', 'ou_bob'] },
+    );
+    expect(target).toEqual({ openId: 'ou_alice' });
+    expect(JSON.stringify(target)).not.toContain('on_bob');
+  });
+
+  it('fails closed when a hidden union mapping could select a different current owner', () => {
+    const resolvedAllowedUsers = ['ou_first', 'ou_second'];
     expect(botPersonalSubstituteOwnerTarget(
-      {},
-      { resolvedAllowedUsers: ['invalid', 'ou_first', 'ou_second'] },
-      { ownerUnionId: 'on_dashboard_owner', ownerName: 'Must Not Leak Onto Bot' },
+      { ownerUnionId: 'on_owner' }, { resolvedAllowedUsers },
+    )).toBeNull();
+    expect(botPersonalSubstituteOwnerTarget(
+      { ownerOpenId: 'ou_second', ownerUnionId: 'on_unverified' }, { resolvedAllowedUsers },
+    )).toBeNull();
+    // Independent of whether the raw union mapping exists, matches or conflicts,
+    // explicitOwner() resolves a configured first openId back to the first row.
+    expect(botPersonalSubstituteOwnerTarget(
+      { ownerOpenId: 'ou_first', ownerUnionId: 'on_unverified' }, { resolvedAllowedUsers },
     )).toEqual({ openId: 'ou_first' });
   });
 
-  it('supports a declared union-only owner and rejects malformed or identity-less configs', () => {
+  it('keeps the unique resolved owner even when a union declaration exists', () => {
     expect(botPersonalSubstituteOwnerTarget(
-      { ownerUnionId: 'on_union_only' }, undefined,
-      { ownerUnionId: 'on_union_only', ownerName: 'Union Owner' },
-    )).toEqual({ unionId: 'on_union_only', name: 'Union Owner' });
+      { ownerUnionId: 'on_owner' }, { resolvedAllowedUsers: ['ou_only'] },
+    )).toEqual({ openId: 'ou_only' });
     expect(botPersonalSubstituteOwnerTarget(
-      { ownerOpenId: 'not-an-open-id', ownerUnionId: 'not-a-union-id' },
-      { resolvedAllowedUsers: [] }, {},
+      { ownerOpenId: 'ou_second', ownerUnionId: 'on_unverified' },
+      { resolvedAllowedUsers: ['ou_only', 'ou_only'] },
+    )).toEqual({ openId: 'ou_only' });
+  });
+
+  it('falls back to the first valid resolved owner without attaching unrelated identities', () => {
+    expect(botPersonalSubstituteOwnerTarget(
+      { ownerOpenId: 'ou_revoked' },
+      { resolvedAllowedUsers: ['invalid', 'ou_first', 'ou_second'] },
+    )).toEqual({ openId: 'ou_first' });
+  });
+
+  it('fails closed without an online resolved allowlist, including union-only declarations', () => {
+    expect(botPersonalSubstituteOwnerTarget(
+      { ownerOpenId: 'ou_offline', ownerUnionId: 'on_offline' }, undefined,
     )).toBeNull();
+    expect(botPersonalSubstituteOwnerTarget({ ownerUnionId: 'on_union_only' }, undefined)).toBeNull();
+    expect(botPersonalSubstituteOwnerTarget(
+      { ownerOpenId: 'ou_offline', ownerUnionId: 'on_offline' }, { resolvedAllowedUsers: [] },
+    )).toBeNull();
+    expect(botPersonalSubstituteOwnerTarget({}, {})).toBeNull();
   });
 });

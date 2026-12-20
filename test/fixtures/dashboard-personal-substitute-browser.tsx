@@ -4,11 +4,23 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { SettingsPage } from '../../src/dashboard/web/settings-page.js';
 
+declare const __PERSONAL_OWNER_TEST_DEFAULTS__: Record<
+  'revoked' | 'conflict',
+  Record<string, string> | null
+>;
+
 const fixtureParams = new URLSearchParams(window.location.search);
 const emptyScenario = fixtureParams.get('scenario') === 'empty';
 const legacyEmailScenario = fixtureParams.get('scenario') === 'legacy-email';
 const controlledRefresh = fixtureParams.get('controlRefresh') === '1';
+const ownerScenarioParam = fixtureParams.get('ownerScenario');
+const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'
+  ? ownerScenarioParam
+  : null;
 const avatarUrl = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 48 48%22%3E%3Crect width=%2248%22 height=%2248%22 rx=%2224%22 fill=%22%235b6cff%22/%3E%3Ccircle cx=%2224%22 cy=%2219%22 r=%228%22 fill=%22white%22/%3E%3Cpath d=%22M9 43c2-10 8-14 15-14s13 4 15 14%22 fill=%22white%22/%3E%3C/svg%3E';
+const defaultOwnerTarget = ownerScenario
+  ? __PERSONAL_OWNER_TEST_DEFAULTS__[ownerScenario]
+  : { openId: 'ou_demo_owner', unionId: 'on_demo_owner', name: '示例机主', avatarUrl };
 const personalSubstitute = {
   enabled: !emptyScenario,
   targetBotAppId: emptyScenario ? null : 'cli_demo_target',
@@ -49,9 +61,7 @@ const personalSubstitute = {
     online: true,
     legacyReplyAsOwner: true,
     readOnlySupported: true,
-    defaultOwnerTarget: {
-      openId: 'ou_demo_owner', unionId: 'on_demo_owner', name: '示例机主', avatarUrl,
-    },
+    ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
   }, {
     larkAppId: 'cli_demo_other',
     botName: '另一 Bot',

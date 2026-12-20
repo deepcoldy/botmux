@@ -437,7 +437,7 @@ import {
   sanitizeSkillForDashboard,
 } from './dashboard/skill-pack-response.js';
 import { effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, loadBotConfigsCached, parseBotConfigsFromText, type BotConfig, type SubstituteTarget, type VcMeetingAgentConfig } from './bot-registry.js';
-import { getDeploymentIdentity } from './services/deployment-identity.js';
+import { peekDeploymentIdentity } from './services/deployment-identity.js';
 import { botPersonalSubstituteOwnerTarget, deploymentPersonalSubstituteOwnerTarget } from './dashboard/personal-substitute-owner-defaults.js';
 import { findRetiredCliBots, retiredCli } from './adapters/cli/retired-cli.js';
 import {
@@ -2080,11 +2080,10 @@ function hostOverloadAlertBotOptions(snapshot: SettingsBotSnapshot): ResolvedDas
 
 function personalSubstituteBotOptions(
   snapshot: SettingsBotSnapshot,
-  deployment: Pick<import('./services/deployment-identity.js').DeploymentIdentity, 'ownerUnionId' | 'ownerName'>,
 ): ResolvedDashboardSettings['personalSubstitute']['botOptions'] {
   const { configs, nameOf, onlineByAppId } = snapshot;
   return configs.filter(bot => bot.apiOnly !== true).map(bot => {
-    const defaultOwnerTarget = botPersonalSubstituteOwnerTarget(bot, onlineByAppId.get(bot.larkAppId), deployment);
+    const defaultOwnerTarget = botPersonalSubstituteOwnerTarget(bot, onlineByAppId.get(bot.larkAppId));
     return {
       larkAppId: bot.larkAppId,
       botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
@@ -2628,8 +2627,8 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
   const larkCli = getLarkCliVersionSnapshot();
   const personalSubstitute = global.personalSubstitute;
   const personalTarget = botSnapshot.configs.find(bot => bot.larkAppId === personalSubstitute?.targetBotAppId);
-  let deploymentIdentity: Pick<import('./services/deployment-identity.js').DeploymentIdentity, 'ownerUnionId' | 'ownerName'> = {};
-  try { deploymentIdentity = getDeploymentIdentity(config.session.dataDir); } catch { /* owner defaults are best-effort; settings stay readable */ }
+  const deploymentIdentity: Pick<import('./services/deployment-identity.js').DeploymentIdentity, 'ownerUnionId' | 'ownerName'>
+    = peekDeploymentIdentity(config.session.dataDir) ?? {};
   return {
     ...resolveGroupCreationSettings(global),
     // Default ON — only an explicit stored false disables (matches the resolver
@@ -2695,7 +2694,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       targetBotAppId: personalSubstitute?.targetBotAppId ?? null,
       ...(personalSubstitute?.targets === undefined && personalTarget?.substituteMode?.targets
         ? { targets: structuredClone(personalTarget.substituteMode.targets) } : {}),
-      botOptions: personalSubstituteBotOptions(botSnapshot, deploymentIdentity),
+      botOptions: personalSubstituteBotOptions(botSnapshot),
       defaultOwnerTarget: deploymentPersonalSubstituteOwnerTarget(deploymentIdentity),
       legacyOwnerBotAppIds: botSnapshot.configs
         .filter(bot => bot.substituteMode?.replyAsOwner === true)
