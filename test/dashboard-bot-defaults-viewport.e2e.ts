@@ -596,4 +596,112 @@ describe('Bot configuration viewport', () => {
       expect(errors).toEqual([]);
     } finally { await page.close(); }
   });
+
+  it('clears the section rail click lock on filter collapse/restore within 500ms and reconciles to actual scroll position', async () => {
+    const {page, errors} = await openPage(1600, 760, 'lark', false);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project&tab=common`);
+      await page.locator('#bd-panel-common [data-bd-section-rail]').waitFor({state: 'visible'});
+
+      const roleRailBtn = page.locator('#bd-panel-common [data-rail-target="bd-section-role"]');
+      const agentRailBtn = page.locator('#bd-panel-common [data-rail-target="bd-section-agent"]');
+      await roleRailBtn.click();
+      await expect.poll(() => roleRailBtn.getAttribute('aria-current')).toBe('location');
+
+      // Collapse the rail (<2 items) via filter, scroll back to top, and restore within 500ms.
+      const filterInput = page.locator('#bot-defaults-filter');
+      await filterInput.fill('大脑与模型');
+      await expect.poll(() => page.locator('#bd-panel-common [data-bd-rail-layout]').getAttribute('data-has-rail')).toBe('false');
+      await page.locator('.bd-detail').evaluate(el => { el.scrollTop = 0; });
+      await filterInput.fill('');
+      await expect.poll(() => page.locator('#bd-panel-common [data-bd-rail-layout]').getAttribute('data-has-rail')).toBe('true');
+
+      // Wait past the 500ms click-lock window and verify aria-current reflects the real top scroll position.
+      await page.waitForTimeout(560);
+      await expect.poll(() => agentRailBtn.getAttribute('aria-current')).toBe('location');
+      expect(await roleRailBtn.getAttribute('aria-current')).toBeNull();
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('clears the section rail click lock on keyboard End scroll and updates aria-current to the last section', async () => {
+    const {page, errors} = await openPage(1600, 680, 'lark', false);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project&tab=common`);
+      await page.locator('#bd-panel-common [data-bd-section-rail]').waitFor({state: 'visible'});
+
+      const wdRailBtn = page.locator('#bd-panel-common [data-rail-target="bd-section-working-dir"]');
+      const mentionRailBtn = page.locator('#bd-panel-common [data-rail-target="bd-section-feishu-mention"]');
+      await wdRailBtn.click();
+      await expect.poll(() => wdRailBtn.getAttribute('aria-current')).toBe('location');
+
+      // Press End immediately inside the click-lock window while focused in the scrollable pane.
+      await page.locator('.bd-detail').evaluate(el => {
+        el.setAttribute('tabindex', '-1');
+        (el as HTMLElement).focus({preventScroll: true});
+      });
+      await page.keyboard.press('End');
+
+      await expect.poll(() => page.locator('.bd-detail').evaluate(
+        el => el.scrollTop + el.clientHeight >= el.scrollHeight - 4,
+      )).toBe(true);
+      await expect.poll(() => mentionRailBtn.getAttribute('aria-current')).toBe('location');
+      expect(await wdRailBtn.getAttribute('aria-current')).toBeNull();
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('keeps search input text clear of leading magnifying glass icons on both bot directory and settings filter', async () => {
+    const {page, errors} = await openPage(1440, 900, 'lark', false);
+    try {
+      // 1) Bot config settings filter (#bot-defaults-filter)
+      await page.locator('.bd-filter-search #bot-defaults-filter').waitFor({state: 'visible'});
+      const filterMetrics = await page.evaluate(() => {
+        const box = document.querySelector<HTMLElement>('.bd-filter-search')!.getBoundingClientRect();
+        const svg = document.querySelector<SVGElement>('.bd-filter-search svg')!.getBoundingClientRect();
+        const input = document.querySelector<HTMLInputElement>('#bot-defaults-filter')!;
+        const inputRect = input.getBoundingClientRect();
+        const paddingLeft = Number.parseFloat(getComputedStyle(input).paddingLeft);
+        return {
+          svgLeftInset: svg.left - box.left,
+          gap: (inputRect.left + paddingLeft) - svg.right,
+          inputRightGap: box.right - inputRect.right,
+        };
+      });
+      expect(filterMetrics.svgLeftInset).toBeGreaterThanOrEqual(6);
+      expect(filterMetrics.gap).toBeGreaterThanOrEqual(4);
+      expect(filterMetrics.inputRightGap).toBeGreaterThanOrEqual(6);
+
+      // 2) All-bots directory search (.bd-dir-search > input)
+      await page.goto(`${origin}/#/bot-defaults`);
+      await page.locator('.bd-dir-search > input[data-input="botListSearch"]').waitFor({state: 'visible'});
+      for (const theme of ['light', 'dark']) {
+        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+        const dirMetrics = await page.evaluate(() => {
+          const svg = document.querySelector<SVGElement>('.bd-dir-search > svg')!.getBoundingClientRect();
+          const input = document.querySelector<HTMLInputElement>('.bd-dir-search > input[data-input="botListSearch"]')!;
+          const inputRect = input.getBoundingClientRect();
+          const style = getComputedStyle(input);
+          const paddingLeft = Number.parseFloat(style.paddingLeft);
+          const paddingRight = Number.parseFloat(style.paddingRight);
+          const svgRightOffset = svg.right - inputRect.left;
+          const svgCenterY = (svg.top + svg.bottom) / 2;
+          const inputCenterY = (inputRect.top + inputRect.bottom) / 2;
+          return {
+            svgWidth: svg.width,
+            svgRightOffset,
+            paddingLeft,
+            paddingRight,
+            textGap: paddingLeft - svgRightOffset,
+            verticalOffset: Math.abs(svgCenterY - inputCenterY),
+          };
+        });
+        expect(dirMetrics.svgWidth).toBeGreaterThanOrEqual(14);
+        expect(dirMetrics.paddingLeft).toBeGreaterThanOrEqual(dirMetrics.svgRightOffset + 6);
+        expect(dirMetrics.paddingRight).toBeGreaterThanOrEqual(8);
+        expect(dirMetrics.verticalOffset).toBeLessThanOrEqual(1.5);
+      }
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
 });

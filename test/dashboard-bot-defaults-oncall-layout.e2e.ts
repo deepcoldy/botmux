@@ -80,13 +80,15 @@ describe('Oncall workspace profile banners', () => {
       });
       expect(cssNet).toBe(true);
 
-      // 横幅不占位：oc-top 顶边与滚动容器顶边重合，中间没有横幅高度。
-      const topGap = await page.evaluate(() => {
+      // 横幅不占位：oc-top 顶边与滚动容器顶边重合，中间没有横幅高度；面包屑本身保留 20px 顶部呼吸留白。
+      const headerSpacing = await page.evaluate(() => {
         const detail = document.querySelector('.bd-detail')!.getBoundingClientRect();
         const top = document.querySelector('.oc-top')!.getBoundingClientRect();
-        return Math.round(top.top - detail.top);
+        const crumb = document.querySelector('.oc-crumb')!.getBoundingClientRect();
+        return { topGap: Math.round(top.top - detail.top), crumbTopInset: Math.round(crumb.top - detail.top) };
       });
-      expect(topGap).toBeLessThanOrEqual(1);
+      expect(headerSpacing.topGap).toBeLessThanOrEqual(1);
+      expect(headerSpacing.crumbTopInset).toBeGreaterThanOrEqual(18);
 
       // 经面包屑返回配置页，横幅恢复显示。
       await page.locator('.oc-crumb > button.oc-link').first().click();
@@ -100,22 +102,44 @@ describe('Oncall workspace profile banners', () => {
 });
 
 describe('Oncall workspace width parity', () => {
-  it.each([1440, 1920])('uses the same .bd-layout width as Bot config at %spx', async width => {
+  it.each([1440, 1920])('aligns .bd-body and .oc-board with Bot config 1280px centered measure at %spx', async width => {
     const { page, errors } = await openOncallPage(width, 1000);
     try {
-      const commonWidth = await page.evaluate(() => document.querySelector('.page.bot-defaults-page .bd-layout')!.getBoundingClientRect().width);
+      const configMetrics = await page.evaluate(() => {
+        const layout = document.querySelector('.page.bot-defaults-page .bd-layout')!.getBoundingClientRect();
+        const tabBar = document.querySelector('.page.bot-defaults-page .bd-tab-bar')!.getBoundingClientRect();
+        return { layoutWidth: layout.width, contentLeft: tabBar.left, contentRight: tabBar.right, contentWidth: tabBar.width };
+      });
       await enterOncall(page);
-      const oncallWidth = await page.evaluate(() => document.querySelector('.page.bot-defaults-page .bd-layout')!.getBoundingClientRect().width);
-      expect(Math.abs(oncallWidth - commonWidth)).toBeLessThanOrEqual(1);
-      // 旧的 1140px 硬收缩必须消失：宽屏下 Oncall 布局明显宽于 1140。
-      if (width >= 1920) expect(oncallWidth).toBeGreaterThan(1400);
+      const oncallMetrics = await page.evaluate(() => {
+        const layout = document.querySelector('.page.bot-defaults-page .bd-layout')!.getBoundingClientRect();
+        const detail = document.querySelector('.page.bot-defaults-page .bd-detail')!.getBoundingClientRect();
+        const body = document.querySelector('.page.bot-defaults-page .bd-body')!.getBoundingClientRect();
+        const board = document.querySelector('#bd-panel-oncall .oc-board')!.getBoundingClientRect();
+        return {
+          layoutWidth: layout.width,
+          bodyWidth: body.width,
+          boardLeft: board.left,
+          boardRight: board.right,
+          boardWidth: board.width,
+          leftInset: board.left - detail.left,
+          rightInset: detail.right - board.right,
+        };
+      });
+      expect(Math.abs(oncallMetrics.layoutWidth - configMetrics.layoutWidth)).toBeLessThanOrEqual(1);
+      expect(Math.abs(oncallMetrics.boardLeft - configMetrics.contentLeft)).toBeLessThanOrEqual(1);
+      expect(Math.abs(oncallMetrics.boardRight - configMetrics.contentRight)).toBeLessThanOrEqual(1);
+      expect(Math.abs(oncallMetrics.boardWidth - configMetrics.contentWidth)).toBeLessThanOrEqual(1);
+      expect(oncallMetrics.bodyWidth).toBeLessThanOrEqual(1281);
+      expect(oncallMetrics.leftInset).toBeGreaterThanOrEqual(35);
+      expect(oncallMetrics.rightInset).toBeGreaterThanOrEqual(35);
       expect(errors).toEqual([]);
     } finally {
       await page.close();
     }
   });
 
-  it('keeps the wide automation form to a readable measure while full-width pages stay wide', async () => {
+  it('keeps the wide automation form to a readable measure while traces fills the 1280px board width', async () => {
     const { page, errors } = await openOncallPage(1920, 1080);
     try {
       await enterOncall(page);
@@ -125,24 +149,39 @@ describe('Oncall workspace width parity', () => {
       expect(automationContent).not.toBeNull();
       expect(automationContent!.width).toBeLessThanOrEqual(1081);
 
-      // 轨迹页没有亚导航，不被表单行长上限收口，仍占满内容列。
+      // 轨迹页没有亚导航，占满居中后的 .oc-board 内容列（1280px 版心减去左右 36px 留白 = 1208px），不贴边也不撑满 1920px。
       await page.locator('nav button[data-oncall-page="traces"]').click();
       await page.waitForTimeout(200);
-      const tracesContent = await page.locator('.oc-board[data-oc-page="traces"] .oc-content').boundingBox();
-      expect(tracesContent).not.toBeNull();
-      expect(tracesContent!.width).toBeGreaterThan(1400);
+      const tracesBox = await page.evaluate(() => {
+        const board = document.querySelector('#bd-panel-oncall .oc-board')!.getBoundingClientRect();
+        const content = document.querySelector('.oc-board[data-oc-page="traces"] .oc-content')!.getBoundingClientRect();
+        return { boardWidth: board.width, contentWidth: content.width };
+      });
+      expect(Math.abs(tracesBox.contentWidth - tracesBox.boardWidth)).toBeLessThanOrEqual(1);
+      expect(tracesBox.contentWidth).toBeGreaterThan(automationContent!.width);
+      expect(tracesBox.contentWidth).toBeLessThanOrEqual(1209);
       expect(errors).toEqual([]);
     } finally {
       await page.close();
     }
   });
 
-  it('has no horizontal overflow on a 390px mobile viewport', async () => {
-    const { page, errors } = await openOncallPage(390, 844);
+  it.each([860, 390])('has no horizontal overflow on a %spx viewport', async width => {
+    const { page, errors } = await openOncallPage(width, 900);
     try {
       await enterOncall(page);
-      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
-      expect(overflow).toBeLessThanOrEqual(1);
+      const overflowHome = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      expect(overflowHome).toBeLessThanOrEqual(1);
+      if (width === 390) {
+        // 窄屏主导航保持单行：高特异性的桌面间距不能把末位标签挤到第二行形成孤项。
+        const navRowCount = await page.locator('#bd-panel-oncall .oc-top nav button[data-oncall-page]')
+          .evaluateAll(buttons => new Set(buttons.map(b => Math.round(b.getBoundingClientRect().top))).size);
+        expect(navRowCount).toBe(1);
+      }
+      await page.locator('nav button[data-oncall-page="traces"]').click();
+      await page.waitForTimeout(150);
+      const overflowTraces = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      expect(overflowTraces).toBeLessThanOrEqual(1);
       expect(await page.locator('[data-agent-linked]').count()).toBe(0);
       expect(errors).toEqual([]);
     } finally {
