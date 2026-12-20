@@ -1350,6 +1350,15 @@ interface TrackedBackgroundTask extends BackgroundTaskInfo {
  *  carries its own deadline, and {@link reset} runs when the CLI process is
  *  replaced, since its tasks die with it. State is id-keyed, not a bare counter,
  *  so a duplicate notification or a re-drained launch cannot double-count. */
+/** Main-turn state of a {@link BackgroundTaskTracker} before the worker marks
+ *  a write it may still hold back; see {@link BackgroundTaskTracker.restoreMainTurn}. */
+export interface BackgroundMainTurnSnapshot {
+  readonly seq: number;
+  readonly open: boolean;
+  readonly authoritativelyClosed: boolean;
+  readonly toolResponseId: string | undefined;
+}
+
 export class BackgroundTaskTracker {
   private readonly live = new Map<string, TrackedBackgroundTask>();
   /** Ids already seen stopping, with the stop's time when known. A rotation
@@ -1362,6 +1371,9 @@ export class BackgroundTaskTracker {
   /** Dispatch tool_use ids awaiting their launch-ack (async not yet confirmed). */
   private readonly awaitingAck = new Set<string>();
   private promptSeq = 0;
+  /** Bumped by every transcript record, main-turn note from a CLI's own
+   *  records, and reset — anything newer than a main-turn snapshot. */
+  private stateSeq = 0;
   /** Launches stamped earlier than this belong to a CLI process that is gone. */
   private liveSinceMs = 0;
   private mainTurnOpen = false;
@@ -1376,6 +1388,7 @@ export class BackgroundTaskTracker {
   private mainTurnAuthoritativelyClosed = false;
 
   observe(ev: TranscriptEvent): void {
+    this.stateSeq++;
     if (!ev || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return;
     if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       this.mainTurnOpen = false;
@@ -1538,11 +1551,34 @@ export class BackgroundTaskTracker {
   }
 
   /** Mark the main turn open or ended from a source other than a Claude
-   *  transcript: input the worker is submitting, or another CLI's turn records. */
-  noteMainTurn(open: boolean): void {
+   *  transcript: input the worker is submitting (`workerWrite`), or another
+   *  CLI's turn records. */
+  noteMainTurn(open: boolean, opts: { workerWrite?: boolean } = {}): void {
+    if (!opts.workerWrite) this.stateSeq++;
     this.mainTurnOpen = open;
     if (!open) this.toolResponseId = undefined;
     this.mainTurnAuthoritativelyClosed = !open;
+  }
+
+  mainTurnSnapshot(): BackgroundMainTurnSnapshot {
+    return {
+      seq: this.stateSeq,
+      open: this.mainTurnOpen,
+      authoritativelyClosed: this.mainTurnAuthoritativelyClosed,
+      toolResponseId: this.toolResponseId,
+    };
+  }
+
+  /** Undo the worker's own `noteMainTurn(true, { workerWrite: true })` for an
+   *  input it then held back unwritten, so the closed-main-turn evidence it
+   *  erased counts again. Any record observed since is authoritative and kept:
+   *  returns false and changes nothing. */
+  restoreMainTurn(snapshot: BackgroundMainTurnSnapshot): boolean {
+    if (snapshot.seq !== this.stateSeq) return false;
+    this.mainTurnOpen = snapshot.open;
+    this.mainTurnAuthoritativelyClosed = snapshot.authoritativelyClosed;
+    this.toolResponseId = snapshot.toolResponseId;
+    return true;
   }
 
   /** Background tasks still running after the main turn has ended; 0 while
@@ -1567,6 +1603,7 @@ export class BackgroundTaskTracker {
    *  went with it. Launches stamped before `liveSinceMs` are ignored from now
    *  on (a resumed or re-drained transcript replays them). */
   reset(liveSinceMs = 0): void {
+    this.stateSeq++;
     this.live.clear();
     this.settled.clear();
     this.ackByToolUse.clear();
