@@ -305,6 +305,32 @@ export function noteDeliveryAdmissionAttempt(
   rememberTurnAttempt(view, turnId, attempt);
 }
 
+/** Roll back optimistic admission state when the worker definitively rejects an
+ *  attempt BEFORE admission (`turn_input_rejected { rejectedBeforeAdmission }`).
+ *  The watermark was advanced at physical send, but the worker never admitted the
+ *  attempt, so leaving it would fence the prior admitted attempt's valid events.
+ *  Only the matching latest watermark is removed (a newer admission is untouched),
+ *  and optimistic display rows for the rejected identity are dropped so the row
+ *  fence cannot keep blocking the prior attempt. */
+export function rollbackDeliveryAdmissionAttempt(
+  ds: DaemonSession,
+  turnId: string,
+  attempt: number | undefined,
+): void {
+  if (!turnId?.startsWith('om_')) return;
+  const view = current(ds);
+  if (!view) return;
+  const highWater = view.turnAttempts.get(turnId);
+  const sameIdentity = attempt === undefined
+    ? highWater === ATTEMPTLESS_HIGH_WATER
+    : typeof highWater === 'number' && highWater === attempt;
+  if (sameIdentity) view.turnAttempts.delete(turnId);
+  for (const lane of view.lanes.values()) {
+    const kept = lane.rows.filter(row => !(row.turnId === turnId && row.dispatchAttempt === attempt));
+    if (kept.length !== lane.rows.length) lane.rows = kept;
+  }
+}
+
 /** Whether a physical-write observation belongs to the attempt currently tracked
  *  for this turn.
  *

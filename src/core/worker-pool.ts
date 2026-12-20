@@ -80,7 +80,7 @@ import {
   promoteTypeAheadPromptTurn,
   reconcileTypeAheadPromptTurns,
 } from './type-ahead-prompt-queue.js';
-import { beginDelivery, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation } from './message-delivery.js';
+import { beginDelivery, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from './message-delivery.js';
 import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
 import { runtimeStartRefusal } from '../services/runtime-reservation.js';
 import { observeTraexInstall, observeReattachedTraexSnapshot, verifyReattachedTraexSnapshotFresh } from '../services/traex-install-watch.js';
@@ -34858,6 +34858,12 @@ function setupWorkerHandlers(
         ) {
           logger.warn(`[${t}] Ignored turn_input_rejected from stale worker generation`);
           break;
+        }
+        // A pre-admission rejection means the named attempt never ran. Undo the
+        // optimistic send-boundary high-water / display row so the prior admitted
+        // attempt's delayed events stay accepted (never touch a newer identity).
+        if (msg.rejectedBeforeAdmission) {
+          rollbackDeliveryAdmissionAttempt(ds, msg.turnId, msg.dispatchAttempt);
         }
         try { rejectDutyWaiter(ds, msg.turnId, new Error(`Duty input rejected: ${msg.reason}`)); }
         catch (error) { logger.error(`[${t}] Failed to persist rejected private input: ${String(error)}`); }

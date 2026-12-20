@@ -36,7 +36,7 @@ import {
   noteTypeAheadPromptTurn,
 } from '../src/core/type-ahead-prompt-queue.js';
 import { sessionWaiting } from '../src/core/session-waiting.js';
-import { beginDelivery, deliveryRows, noteDeliveryAdmissionAttempt } from '../src/core/message-delivery.js';
+import { beginDelivery, deliveryAttemptCurrent, deliveryRows, noteDeliveryAdmissionAttempt } from '../src/core/message-delivery.js';
 import {
   CodexBridgeQueue,
   pruneExpiredPreStartHeadsAndEmit,
@@ -949,5 +949,43 @@ describe('authoritative type-ahead queue retirement', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
     expect(liveTypeAheadTurnIds(ds) ?? []).toContain(turnId);
+  });
+
+  it('rolls back the high-water and row when attempt 2 is rejected before admission', async () => {
+    // Pre-admission rejection P2: attempt 2 was optimistically recorded at send,
+    // but the worker rejects it before admission. The prior attempt-1 event must
+    // remain accepted instead of being fenced by the phantom attempt-2 identity.
+    const rejectApp = 'app_reject_before_admission';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: rejectApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_rejected_before_admission_hw';
+    const { worker, ds } = makeHarness(turnId);
+    ds.larkAppId = rejectApp;
+    ds.session.larkAppId = rejectApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    expect(sendWorkerInput(ds, { content: 'one' }, turnId, { dispatchAttempt: 1 })).toBe(true);
+    expect(sendWorkerInput(ds, { content: 'two' }, turnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(deliveryAttemptCurrent(ds, turnId, 1)).toBe(false); // hw=2 fences old attempt
+
+    // Worker definitively rejects attempt 2 before admitting it.
+    worker.emit('message', {
+      type: 'turn_input_rejected', turnId, dispatchAttempt: 2,
+      reason: 'busy', rejectedBeforeAdmission: true,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // The prior admitted attempt-1 queued event is accepted again.
+    worker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w1', dispatchAttempt: 1 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w1');
   });
 });
