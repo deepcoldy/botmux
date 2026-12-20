@@ -20,7 +20,8 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { config } from '../src/config.js';
 import type { ScheduleExecutionContext } from '../src/core/scheduler.js';
-import type { ScheduledTask } from '../src/types.js';
+import type { ScheduledTask, Session } from '../src/types.js';
+import * as sessionStore from '../src/services/session-store.js';
 import * as scheduler from '../src/core/scheduler.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
@@ -778,6 +779,11 @@ describe('deferred scheduled run lifecycle', () => {
     scheduler.runNow(task.id);
     await flush();
     const parked = scheduler.getRuntimeTask(task.id, APP)!.deferredRun!;
+    const executionSessions = Object.entries(parked.targetTurnIds!).map(([chatId, turnId]) => ({
+      sessionId: `session-${chatId}`, larkAppId: APP, chatId, scope: 'thread',
+      rootMessageId: `om_${chatId}`, scheduledRun: { taskId: task.id, runId: parked.runId, turnId },
+    } as Session));
+    vi.spyOn(sessionStore, 'listSessions').mockReturnValue(executionSessions);
     for (const [chatId, turnId] of Object.entries(parked.targetTurnIds!)) {
       scheduler.noteWorkerRuntimeAccepted(task.id, parked.runId, chatId, turnId, APP);
     }
@@ -791,6 +797,8 @@ describe('deferred scheduled run lifecycle', () => {
     expect(logs[0]).toMatchObject({
       outcome: 'model_dispatched', precondition: 'passed', additionalPrompt: true,
       targetResults: [{ chatId: 'oc_a', outcome: 'model_dispatched' }, { chatId: 'oc_b', outcome: 'model_dispatched' }],
+      sessions: executionSessions.map(session => ({ sessionId: session.sessionId, chatId: session.chatId,
+        scope: 'thread', rootMessageId: session.rootMessageId })),
     });
     await vi.advanceTimersByTimeAsync(30_000);
     expect(queryScheduleRunLogs(task.id, {}, APP).logs.filter(entry => entry.id === parked.runId)).toHaveLength(1);

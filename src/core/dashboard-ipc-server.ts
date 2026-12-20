@@ -220,6 +220,7 @@ import { isLoopbackPeer } from '../utils/loopback-peers.js';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleReasoningEffort } from '../services/schedule-store.js';
 import { queryScheduleRunLogs } from '../services/schedule-run-log-store.js';
+import { collectScheduleRunSessions, refreshScheduleRunSession } from '../services/schedule-run-sessions.js';
 import {
   resolveSchedulePrecondition,
   schedulePreconditionTrustedFilesRoot,
@@ -13034,6 +13035,16 @@ ipcRoute('GET', '/api/schedules/:id/logs', (req, res, p) => {
       limit: Number.isFinite(rawLimit) ? rawLimit : 50,
       offset: Number.isFinite(rawOffset) ? rawOffset : 0,
     }, appId);
+    const sessions = sessionStore.listSessions();
+    const byId = new Map(sessions.map(session => [session.sessionId, session]));
+    result.logs = result.logs.map(entry => {
+      const locations = entry.sessions ?? collectScheduleRunSessions(entry.taskId, entry.id, appId, sessions);
+      if (locations.length === 0) return entry;
+      return { ...entry, sessions: locations.map(location => ({
+        ...refreshScheduleRunSession(location, byId.get(location.sessionId), appId),
+        brand: getBotBrand(appId),
+      })) };
+    });
     return jsonRes(res, 200, result);
   } catch (err) {
     logger.error(

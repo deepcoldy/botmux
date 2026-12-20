@@ -9253,6 +9253,33 @@ describe('GET /api/schedules/:id/logs', () => {
         durationMs: 40,
         additionalPrompt: true,
       });
+      // A legacy row can be linked only by a host-recorded exact occurrence,
+      // even when task routing or the session's most recent run has changed.
+      const actual = {
+        sessionId: 'actual-run-session', larkAppId: appId, chatId: 'oc_actual_execution',
+        scope: 'thread', rootMessageId: 'om_actual_execution', larkThreadId: 'omt_actual_execution',
+        scheduledRun: { taskId: task.id, runId: 'newer-run', turnId: 'schedule:newer' },
+        scheduledRuns: { 'schedule:actual': { taskId: task.id, runId: 'run-log-2', turnId: 'schedule:actual' } },
+      } as Session;
+      const sessionSpy = vi.spyOn(sessionStore, 'listSessions').mockReturnValue([
+        actual,
+        { ...actual, sessionId: 'different-bot', larkAppId: 'cli_foreign' },
+        { ...actual, sessionId: 'same-chat-newer-run', scheduledRuns: undefined },
+      ]);
+      try {
+        const locatedResponse = await fetch(`${base}${routePath}`, {
+          headers: trustedHostHeaders('GET', routePath, handle.port),
+        });
+        expect(locatedResponse.status).toBe(200);
+        const located = await locatedResponse.json();
+        expect(located.logs[0].sessions).toEqual([{
+          sessionId: 'actual-run-session', chatId: 'oc_actual_execution', scope: 'thread',
+          rootMessageId: 'om_actual_execution', larkThreadId: 'omt_actual_execution', brand: 'feishu',
+        }]);
+        expect(located.logs[1]).not.toHaveProperty('sessions');
+      } finally {
+        sessionSpy.mockRestore();
+      }
       expect(JSON.stringify(body)).not.toContain('secret prompt');
       expect(JSON.stringify(body)).not.toContain('echo 1');
       expect(JSON.stringify(body)).not.toContain('/tmp/private');
