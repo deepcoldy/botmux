@@ -31437,7 +31437,15 @@ button.skills-issue-badge:hover {
 /* 编辑面板渲染在 `.bot-defaults-page` 作用域内，卡片 / 表单 / 模式卡片 / 下拉弹层全部
    沿用 Bot 配置页（bd-tile + BdTabGrid）。这里只补 Agent 特有的部分：头部身份、分组
    托管开关、已连接 Bot 列表、保存条。 */
-.agents-page .ag-editor { display: grid; gap: 12px; min-width: 0; }
+.agents-page .ag-editor {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  /* Agent reuses BdTabGrid outside Bot configuration's .bd-detail. Provide the
+     inline-size container here so the shared @container rule can really create
+     its two 1px-row tracks before the JS waterfall places any tiles. */
+  container-type: inline-size;
+}
 .agents-page .ag-editor .bd-tab-grid { margin: 0; }
 .agents-page .ag-editor-head {
   display: grid;
@@ -41227,52 +41235,62 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 }
 
 :root[data-theme="dark"] {
-  --p-canvas: #0b0b0c;
-  --p-page: #111113;
-  --p-surface: #161618;
-  --p-inset: #101012;
-  --p-field: #1b1b1e;
-  --p-hover: #1e1e21;
-  --p-hover-2: #252529;
-  --p-ink: #f5f5f7;
-  --p-ink-2: #a3a3ab;
-  --p-ink-3: #8e8e98;
-  --p-line: #232328;
-  --p-line-strong: #323238;
-  --p-accent: #3d9aff;
-  --p-accent-hover: #55a8ff;
+  /* Keep the focused settings UI on the same final Design Tokens as every other
+     dashboard page. These aliases resolve at :root, before the local --bg /
+     --surface mappings below, so focused-page controls inherit one coherent palette. */
+  --p-canvas: var(--bg);
+  --p-page: var(--bg);
+  --p-surface: var(--surface);
+  --p-inset: var(--surface-muted);
+  --p-field: var(--surface-raised);
+  --p-hover: var(--surface-hover);
+  --p-hover-2: var(--surface-hover);
+  --p-ink: var(--fg);
+  --p-ink-2: var(--muted);
+  /* Global --faint (#69748a) is 3.74:1 on --surface and 3.36:1 on
+     --surface-raised, below the 4.5:1 required for the 12px/400 tertiary text
+     that consumes --p-ink-3 (directory subtitles, hints). Keep a darker-than-
+     muted blue-gray that still passes AA on every dark surface. */
+  --p-ink-3: #8a94a8;
+  --p-line: var(--border-soft);
+  --p-line-strong: var(--border-strong);
+  --p-accent: var(--accent);
+  --p-accent-hover: var(--accent-strong);
   --p-primary-disabled-bg: var(--p-clean-btn-bg);
   --p-primary-disabled-ink: var(--p-clean-btn-ink);
   --p-primary-disabled-shadow: none;
-  --p-accent-ink: #7ec0ff;
-  --p-green: #4ade80;
-  --p-green-dot: #34d399;
-  --p-green-tint: #3dbb7224;
-  --p-orange: #f0a66c;
-  --p-orange-tint: #f68f3c24;
-  --p-red: #ff929a;
-  --p-switch-on: #30d158;
-  --p-switch-off: #3d3d46;
-  --p-shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.06);
-  --p-shadow-btn: 0 0 0 1px rgba(255, 255, 255, .09);
+  --p-accent-ink: var(--accent-strong);
+  --p-green: var(--success);
+  --p-green-dot: var(--success);
+  --p-green-tint: var(--success-soft);
+  --p-orange: var(--warning);
+  --p-orange-tint: var(--warning-soft);
+  --p-red: var(--danger);
+  --p-switch-on: var(--success);
+  --p-switch-off: var(--border-strong);
+  --p-shadow-card: var(--sh-sm);
+  --p-shadow-btn: var(--sh-sm);
   --p-shadow-knob: 0 2px 4px #00000066, 0 1px 1px #00000033;
-  --p-control-bg: #252528;
-  --p-control-hover: #2d2d31;
-  --p-control-border: rgba(255, 255, 255, 0.10);
-  --p-control-border-hover: rgba(255, 255, 255, 0.17);
+  --p-control-bg: var(--surface-raised);
+  --p-control-hover: var(--surface-hover);
+  --p-control-border: var(--border);
+  --p-control-border-hover: var(--border-strong);
   --p-control-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.32);
-  --p-input-bg: #121214;
+  --p-input-bg: var(--surface-raised);
   --p-input-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
-  --p-focus-ring: 0 0 0 3px rgba(61, 154, 255, 0.28);
-  --p-seg-track: #101012;
+  /* --accent-soft is a 13%-alpha fill tint: used as a 3px ring it composites to
+     ~1.2:1 against dark surfaces, far below the 3:1 focus-indicator requirement.
+     Use the solid accent (>=5.2:1) so keyboard focus stays visible. */
+  --p-focus-ring: 0 0 0 3px var(--accent);
+  --p-seg-track: var(--surface-muted);
   --p-seg-track-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
-  --p-seg-active-bg: #35353b;
+  --p-seg-active-bg: var(--surface-raised);
   --p-seg-active-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.16), 0 1px 3px rgba(0, 0, 0, 0.48), 0 0 0 0.5px rgba(255, 255, 255, 0.09);
-  --p-clean-btn-bg: #232327;
-  --p-clean-btn-hover: #2c2c31;
-  --p-clean-btn-border: rgba(255, 255, 255, 0.10);
-  --p-clean-btn-ink: #a3a3ab;
-  --p-chrome-glass: rgba(17, 17, 19, 0.80);
+  --p-clean-btn-bg: var(--surface-muted);
+  --p-clean-btn-hover: var(--surface-hover);
+  --p-clean-btn-border: var(--border);
+  --p-clean-btn-ink: var(--muted);
+  --p-chrome-glass: var(--mat-chrome-bg);
   --p-primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
 }
 
@@ -41280,13 +41298,6 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
 
 .app-shell:has(.page.bot-defaults-page) {
   background: var(--p-canvas);
-  --mat-chrome-bg: var(--p-canvas);
-  --mat-sidebar-bg: var(--p-canvas);
-  --mat-popover-bg: var(--p-surface);
-  --sidebar-control-bg: var(--p-field);
-  --sidebar-control-hover: var(--p-hover);
-  --sidebar-divider: var(--p-line);
-  --topbar-divider: var(--p-line);
 }
 
 .app-shell:has(.page.bot-defaults-page) .chrome-body {
@@ -42612,6 +42623,7 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
   justify-content: space-between;
   gap: 12px;
   margin: 0 auto 14px;
+  padding-block-end: 12px;
 }
 .page.bot-defaults-page :is(.bd-dir-title-wrap, .bd-dir-actions) {
   display: flex;
@@ -42964,6 +42976,13 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
   overflow-wrap: anywhere;
 }
 .page.bot-defaults-page .bd-page-top #bd-bot-selector { width: auto; min-width: 0; flex: none; }
+/* While renaming, the selector is a direct child of the vertical profile grid.
+   Opt out of that grid's default stretch instead of becoming a full-row bar. */
+.page.bot-defaults-page .bd-page-top .bd-profile-id > #bd-bot-selector {
+  justify-self: start;
+  width: max-content;
+  max-width: 100%;
+}
 .page.bot-defaults-page .bd-page-top #bd-bot-selector > .sect-sort-trigger {
   display: inline-flex;
   gap: 4px;
