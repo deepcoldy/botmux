@@ -78,7 +78,7 @@ describe('Bot configuration viewport', () => {
       }
       await page.locator('[data-action="overview-jump-working-dir"]').click();
       await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
-      await page.locator('.bd-common-col-right > #bd-section-working-dir').waitFor({state: 'visible'});
+      await page.locator('#bd-panel-common #bd-section-working-dir').waitFor({state: 'visible'});
       expect(errors).toEqual([]);
     } finally { await page.close(); }
   });
@@ -109,9 +109,10 @@ describe('Bot configuration viewport', () => {
   it('preserves an unsaved role draft and places deep-linked fields below the sticky navigation', async () => {
     const {page, errors} = await openPage();
     try {
-      expect(await page.locator('.bd-common-col-left > #bd-section-agent .bd-mention-group').count()).toBe(1);
-      expect(await page.locator('.bd-common-col-right > #bd-section-working-dir').count()).toBe(1);
-      expect(await page.locator('.bd-common-col-right > #bd-section-role').count()).toBe(1);
+      expect(await page.locator('#bd-panel-common .bd-tab-grid-rail > #bd-section-agent').count()).toBe(1);
+      expect(await page.locator('#bd-panel-common .bd-tab-grid-rail > #bd-section-working-dir').count()).toBe(1);
+      expect(await page.locator('#bd-panel-common .bd-tab-grid-rail > #bd-section-role').count()).toBe(1);
+      expect(await page.locator('#bd-panel-common .bd-tab-grid-rail > #bd-section-feishu-mention.bd-mention-group').count()).toBe(1);
       const role = page.locator('[data-input="teamRole"]');
       await expect.poll(() => role.isEnabled()).toBe(true);
       await role.fill('An unsaved personal assistant role');
@@ -456,6 +457,127 @@ describe('Bot configuration viewport', () => {
       expect(await page.locator('#bd-panel-common button[data-action="save-working-dir"]').getAttribute('data-state')).toBeNull();
       await page.locator('[data-input="teamRole"]').fill('Updated role');
       expect(await page.locator('#bd-panel-common button[data-action="save-role"]').getAttribute('data-state')).toBeNull();
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('renders route 1B rail + equal-width single-column stack across all five form tabs, aligns to 1280px tab bar, and scrolls cleanly on rail click', async () => {
+    const {page, errors} = await openPage(1600, 1060, 'lark', false);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project&tab=common`);
+      await page.locator('#bd-panel-common [data-bd-section-rail]').waitFor({state: 'visible'});
+
+      // Verify all five form tabs in light and dark themes
+      for (const tab of ['common', 'sessions', 'security', 'cards', 'advanced'] as const) {
+        await page.locator(`#bd-tab-${tab}`).click();
+        await page.locator(`#bd-panel-${tab}:not([hidden])`).waitFor({state: 'visible'});
+        await expect.poll(() => page.locator(`#bd-panel-${tab} [data-bd-section-rail] .bd-section-rail-item`).count()).toBeGreaterThanOrEqual(2);
+
+        const geometry = await page.evaluate(tabId => {
+          const panel = document.getElementById(`bd-panel-${tabId}`)!;
+          const tabBar = document.querySelector<HTMLElement>('.bd-tab-bar')!.getBoundingClientRect();
+          const rail = panel.querySelector<HTMLElement>('[data-bd-section-rail]')!.getBoundingClientRect();
+          const grid = panel.querySelector<HTMLElement>('.bd-tab-grid-rail')!;
+          const gridRect = grid.getBoundingClientRect();
+          const children = [...grid.children]
+            .filter((el): el is HTMLElement => el instanceof HTMLElement && !el.hidden && el.getBoundingClientRect().height > 0)
+            .map(el => {
+              const r = el.getBoundingClientRect();
+              return {id: el.id, left: Math.round(r.left), width: Math.round(r.width), top: Math.round(r.top), bottom: Math.round(r.bottom)};
+            });
+          const railLabels = [...panel.querySelectorAll<HTMLElement>('.bd-section-rail-item')].map(el => el.textContent?.trim() ?? '');
+          return {
+            railWidth: Math.round(rail.width),
+            railGap: Math.round(gridRect.left - rail.right),
+            leftAligned: Math.abs(rail.left - tabBar.left),
+            rightAligned: Math.abs(gridRect.right - tabBar.right),
+            children,
+            railLabels,
+            overflowX: document.documentElement.scrollWidth - innerWidth,
+          };
+        }, tab);
+
+        expect(geometry.railWidth, `${tab}: rail width`).toBe(188);
+        expect(geometry.railGap, `${tab}: rail-to-main gap`).toBe(32);
+        expect(geometry.leftAligned, `${tab}: rail aligns with tab bar left`).toBeLessThanOrEqual(1);
+        expect(geometry.rightAligned, `${tab}: single column aligns with tab bar right`).toBeLessThanOrEqual(1);
+        expect(geometry.overflowX, `${tab}: horizontal overflow`).toBeLessThanOrEqual(1);
+        expect(geometry.children.length, `${tab}: visible groups`).toBeGreaterThanOrEqual(2);
+
+        const firstLeft = geometry.children[0]!.left;
+        const firstWidth = geometry.children[0]!.width;
+        for (let i = 0; i < geometry.children.length; i++) {
+          const item = geometry.children[i]!;
+          expect(Math.abs(item.left - firstLeft), `${tab}: ${item.id} left`).toBeLessThanOrEqual(1);
+          expect(Math.abs(item.width - firstWidth), `${tab}: ${item.id} width`).toBeLessThanOrEqual(1);
+          if (i > 0) {
+            expect(item.top, `${tab}: ${item.id} strictly below previous`).toBeGreaterThan(geometry.children[i - 1]!.bottom - 1);
+          }
+        }
+        if (tab === 'common') {
+          expect(geometry.children.map(c => c.id)).toEqual([
+            'bd-section-agent', 'bd-section-working-dir', 'bd-section-role', 'bd-section-feishu-mention',
+          ]);
+          expect(geometry.railLabels).toEqual(['大脑与模型', '工作目录', '默认角色', '飞书话题 @ 提问']);
+        }
+      }
+
+      // Click rail item on common and verify scroll target sits below sticky chrome + highlights item
+      await page.locator('#bd-tab-common').click();
+      await page.locator('#bd-panel-common [data-bd-section-rail]').waitFor({state: 'visible'});
+      const roleRailBtn = page.locator('#bd-panel-common [data-rail-target="bd-section-role"]');
+      await roleRailBtn.click();
+      await expect.poll(() => roleRailBtn.getAttribute('aria-current')).toBe('location');
+      await expect.poll(() => page.evaluate(() => {
+        const chrome = document.querySelector<HTMLElement>('.bd-profile-chrome')!.getBoundingClientRect();
+        const role = document.getElementById('bd-section-role')!.getBoundingClientRect();
+        return role.top >= chrome.bottom - 2 && role.top < window.innerHeight;
+      })).toBe(true);
+
+      // Verify active rail pill visual distinction in both light and dark themes
+      for (const theme of ['light', 'dark'] as const) {
+        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+        const bg = await roleRailBtn.evaluate(el => getComputedStyle(el).backgroundColor);
+        expect(bg, `${theme} active rail pill background`).not.toBe('rgba(0, 0, 0, 0)');
+      }
+
+      // Filtering down to a single section hides the left rail and lets the card fill full width
+      const filterInput = page.locator('#bot-defaults-filter');
+      await filterInput.fill('默认角色');
+      await expect.poll(() => page.locator('#bd-panel-common [data-bd-rail-layout]').getAttribute('data-has-rail')).toBe('false');
+      expect(await page.locator('#bd-panel-common [data-bd-section-rail]').count()).toBe(0);
+      const singleWidthAligned = await page.evaluate(() => {
+        const tabBar = document.querySelector<HTMLElement>('.bd-tab-bar')!.getBoundingClientRect();
+        const role = document.getElementById('bd-section-role')!.getBoundingClientRect();
+        return Math.abs(role.left - tabBar.left) <= 1 && Math.abs(role.right - tabBar.right) <= 1;
+      });
+      expect(singleWidthAligned).toBe(true);
+      await filterInput.fill('');
+      await expect.poll(() => page.locator('#bd-panel-common [data-bd-rail-layout]').getAttribute('data-has-rail')).toBe('true');
+
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('automatically hides the left section rail below 900px without horizontal overflow', async () => {
+    const {page, errors} = await openPage(860, 900, 'lark', false);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project&tab=common`);
+      await page.locator('#bd-panel-common #bd-section-agent').waitFor({state: 'visible'});
+      const metrics = await page.evaluate(() => {
+        const rail = document.querySelector<HTMLElement>('#bd-panel-common [data-bd-section-rail]');
+        const railVisible = !!rail && getComputedStyle(rail).display !== 'none' && rail.getBoundingClientRect().width > 0;
+        const tabBar = document.querySelector<HTMLElement>('.bd-tab-bar')!.getBoundingClientRect();
+        const agent = document.getElementById('bd-section-agent')!.getBoundingClientRect();
+        return {
+          railVisible,
+          fullWidth: Math.abs(agent.width - tabBar.width) <= 2,
+          overflowX: document.documentElement.scrollWidth - innerWidth,
+        };
+      });
+      expect(metrics.railVisible).toBe(false);
+      expect(metrics.fullWidth).toBe(true);
+      expect(metrics.overflowX).toBeLessThanOrEqual(1);
       expect(errors).toEqual([]);
     } finally { await page.close(); }
   });
