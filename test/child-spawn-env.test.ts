@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { planChildSpawnEnv } from '../src/core/child-spawn-env.js';
 import { freezeRuntimeHostEnv } from '../src/core/agent-runtime.js';
+import {
+  antigravitySharedSpawnRequiredEnv,
+  createAntigravitySharedServerBinding,
+} from '../src/services/antigravity-shared-server.js';
 
 const scope = { resume: false, cliId: 'antigravity', willReattachPersistent: false } as const;
 const FORCE_KEY = 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE';
@@ -54,5 +58,24 @@ describe('planChildSpawnEnv requiredEnv (runtime-plugin contract)', () => {
       scope,
     });
     expect(plan.childEnv[FORCE_KEY]).toBe('1');
+  });
+
+  it.each([
+    ['drops', { PATH: '/usr/bin' }],
+    ['rewrites', { PATH: '/usr/bin', HOME: '/tmp/a-different-server-home' }],
+  ])('re-pins frozen shared-server HOME when a runtime plugin %s it', (_kind, runtimeEnv) => {
+    const binding = createAntigravitySharedServerBinding(undefined, '/tmp/frozen-agy-home');
+    const requiredEnv = antigravitySharedSpawnRequiredEnv(binding);
+    const hostEnv: NodeJS.ProcessEnv = { PATH: '/usr/bin', HOME: '/tmp/host-home' };
+    const plan = planChildSpawnEnv({
+      baseEnv: hostEnv,
+      botEnv: requiredEnv,
+      runtimeEnv: freezeRuntimeHostEnv(runtimeEnv, hostEnv),
+      requiredEnv,
+      scope,
+    });
+    // Same childEnv + injectEnv precedence as PTY and shell post-rcfile injection.
+    expect({ ...plan.childEnv, ...plan.injectEnv }.HOME).toBe('/tmp/frozen-agy-home');
+    expect(plan.injectEnv).toBeUndefined();
   });
 });

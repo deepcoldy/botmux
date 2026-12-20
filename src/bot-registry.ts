@@ -1,4 +1,5 @@
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
+import { antigravityTransport } from './services/antigravity-transport.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
 import {
   isQoderPermissionModeAllowed,
@@ -5149,6 +5150,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     const existingAppServer = normalizeExistingAppServerConfig(
       entry.existingAppServer,
       `Bot config [${i}].existingAppServer`,
+      entryCliId,
     );
     // Malformed input throws instead of degrading to off: an operator who typo'd
     // a tool name would otherwise believe a credential boundary is enforced
@@ -5177,11 +5179,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       }
     }
     if (existingAppServer) {
-      if (entryCliId !== 'codex' && entryCliId !== 'codex-app') {
-        throw new Error(`Bot config [${i}]: existingAppServer is supported only for cliId "codex" or "codex-app"`);
+      if (entryCliId !== 'codex' && entryCliId !== 'codex-app' && entryCliId !== 'antigravity') {
+        throw new Error(`Bot config [${i}]: existingAppServer is supported only for cliId "codex", "codex-app", or "antigravity"`);
       }
       if (entry.codexRpcInput === true) {
         throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with codexRpcInput`);
+      }
+      if (entryCliId === 'antigravity') {
+        // Match worker parsing byte-for-byte; no validator-only normalization.
+        const transport = antigravityTransport(entry.env);
+        if (transport !== 'terminal') {
+          throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with AGY_BOTMUX_TRANSPORT=${entry.env?.AGY_BOTMUX_TRANSPORT}`);
+        }
       }
       if (typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim()) {
         throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with wrapperCli`);

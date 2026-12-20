@@ -5023,9 +5023,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         await sessionReply(
           rootId,
           t(
-            ds.session.existingAppServerEndpoint
-              ? 'cmd.detach.existing_app_server_success'
-              : 'cmd.detach.success',
+            ds.session.sharedServer?.transport === 'agy-connect'
+              ? 'cmd.detach.antigravity_shared_server_success'
+              : ds.session.existingAppServerEndpoint
+                ? 'cmd.detach.existing_app_server_success'
+                : 'cmd.detach.success',
             undefined,
             locDs,
           ),
@@ -5289,7 +5291,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         await sessionReply(rootId, t('cmd.detach.residual', undefined, locDs));
         return;
       }
-      await sessionReply(rootId, t('card.action.disconnected', undefined, locDs));
+      await sessionReply(
+        rootId,
+        t(
+          ds.session.sharedServer?.transport === 'agy-connect'
+            ? 'cmd.detach.antigravity_shared_server_success'
+            : ds.session.existingAppServerEndpoint
+              ? 'cmd.detach.existing_app_server_success'
+              : 'card.action.disconnected',
+          undefined,
+          locDs,
+        ),
+      );
       logger.info(`[${tag(ds)}] Disconnected (adopt) via card button`);
     }
 
@@ -7387,7 +7400,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!selected.threadId) return;
 
     const botCfg = getBot(ds.larkAppId).config;
-    if (botCfg.cliId !== 'codex-app' && !botCfg.existingAppServer) return;
+    const { isCodexExistingAppServerConfig } = await import('../../core/existing-app-server.js');
+    if (botCfg.cliId !== 'codex-app' && !isCodexExistingAppServerConfig(botCfg.existingAppServer)) return;
 
     const { listCodexAppThreads } = await import('../../services/codex-app-threads.js');
     let threads: Awaited<ReturnType<typeof listCodexAppThreads>>;
@@ -7426,6 +7440,106 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'error', content: t('cmd.codex_app_adopt.zero_injection_unsupported', undefined, localeForBot(ds.larkAppId)) } };
       }
       throw err;
+    }
+    if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
+    return;
+  }
+
+  // Handle Antigravity shared-server conversation select card
+  if (action?.value?.key === 'antigravity_shared_conv_select' && option) {
+    const rootId = action?.value?.root_id;
+    if (!rootId) return;
+
+    const sKey = larkAppId ? sessionKey(rootId, larkAppId) : rootId;
+    const ds = activeSessions.get(sKey);
+    if (!ds) return;
+    const sourceSession = ds.session;
+    if (isSessionTransferring(ds)) {
+      return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
+    }
+
+    if (!canOperate(ds.larkAppId, ds.chatId, operatorOpenId)) {
+      logger.info(`antigravity_shared_conv_select blocked for non-operator user: ${operatorOpenId} (chat=${ds.chatId})`);
+      return { toast: { type: 'error', content: t('card.grant.toast_no_repo_perm', undefined, localeForBot(ds.larkAppId)) } };
+    }
+
+    if (
+      ds.session.sharedServer
+      || ds.session.existingAppServerEndpoint
+      || ds.adoptedFrom
+      || ds.session.adoptedFrom
+    ) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.already_attached', undefined, localeForBot(ds.larkAppId)));
+      if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
+      return;
+    }
+
+    let selected: { conversationId: string };
+    try { selected = JSON.parse(option); } catch { return; }
+    if (!selected.conversationId) return;
+
+    const botCfg = getBot(ds.larkAppId).config;
+    const { isAntigravityExistingAppServerConfig } = await import('../../core/existing-app-server.js');
+    if (botCfg.cliId !== 'antigravity' || !isAntigravityExistingAppServerConfig(botCfg.existingAppServer)) return;
+
+    const { antigravitySharedBindingForSession } = await import('../../core/command-handler.js');
+    let sourceBinding: ReturnType<typeof antigravitySharedBindingForSession>;
+    try {
+      sourceBinding = antigravitySharedBindingForSession(ds, botCfg);
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, localeForBot(ds.larkAppId)));
+      return;
+    }
+    const { AgyCliServerClient } = await import('../../services/antigravity-shared-server.js');
+    const client = new AgyCliServerClient({
+      serverFile: sourceBinding.serverFile,
+      home: sourceBinding.home,
+    });
+    let target: Awaited<ReturnType<typeof client.getConversation>>;
+    try {
+      target = await client.getConversation(selected.conversationId);
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, localeForBot(ds.larkAppId)));
+      return;
+    }
+    if (
+      ds.session !== sourceSession
+      || ds.session.status !== 'active'
+      || activeSessions.get(sKey) !== ds
+      || isSessionTransferring(ds)
+    ) {
+      return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
+    }
+    if (
+      ds.session.sharedServer
+      || ds.session.existingAppServerEndpoint
+      || ds.adoptedFrom
+      || ds.session.adoptedFrom
+    ) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.already_attached', undefined, localeForBot(ds.larkAppId)));
+      if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
+      return;
+    }
+    if (!target) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.conversation_not_found', { conversationId: selected.conversationId }, localeForBot(ds.larkAppId)));
+      if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
+      return;
+    }
+
+    const { startAntigravitySharedConversationSession } = await import('../../core/command-handler.js');
+    try {
+      await startAntigravitySharedConversationSession(
+        target,
+        ds,
+        { activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan },
+        larkAppId,
+        sourceBinding,
+      );
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.start_failed', {
+        error: err?.message ?? String(err),
+      }, localeForBot(ds.larkAppId)));
+      return;
     }
     if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
     return;

@@ -452,6 +452,14 @@ export interface AntigravityTranscriptState {
    *  open (cleared when the turn flushes or is reset). Lets a recurring cron
    *  wakeup distinguish an idle session from an active foreground turn. */
   hasOpenTurn?: boolean;
+  /** Shared Server only: an explicit input arrived while its predecessor was
+   *  still unresolved. Planner records have no native turn id, so subsequent
+   *  output is unattributable and must not be published as the new input's
+   *  answer. This state is rebuilt when a reconnect drains the full log. */
+  sharedTurnAttributionBlocked?: boolean;
+  /** Latest synthetic ambiguous owner, retained so an attach can surface only
+   *  the unresolved tail once instead of marking all absorbed history. */
+  sharedBlockedSourceTurnId?: string;
   /** Legacy command wait, separate from subagent waits: foreground work can
    *  clear this even when an agy build omitted the command callback. */
   hasPendingTask?: boolean;
@@ -584,6 +592,7 @@ export interface AntigravityTranscriptState {
  *  while an Antigravity turn has pending background work (or an open adopt
  *  sourceTurnId) and no unrecovered error is latched. */
 export const ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE = 'antigravity_turn_superseded';
+export const ANTIGRAVITY_SHARED_TURN_OVERLAP_ERROR_CODE = 'antigravity_shared_turn_overlap';
 
 /** Real background-task launches emit GENERIC with status RUNNING (and optional
  *  leading `Created At:` metadata before the launch header line). Completed or
@@ -666,6 +675,10 @@ export interface AntigravityDrainOptions {
   expectedTrailingFinal?: { uuid: string; offset: number };
   /** Bind replies to native inputs when a person can also type in the pane. */
   adoptMode?: boolean;
+  /** Shared Antigravity Server: track native input UUIDs, require exact queue
+   *  matching, and poison unattributable overlapping turns instead of assigning
+   *  a predecessor's late final to the newest input. */
+  sharedServerMode?: boolean;
   /** Scheduled daemon task IDs restored from the durable anchor store so a
    *  restarted worker recognizes recurring cron wakeups after baselining to EOF. */
   knownScheduledTaskIds?: ReadonlySet<string>;
@@ -687,6 +700,8 @@ function cloneState(state: AntigravityTranscriptState | undefined): AntigravityT
     ...(state?.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {}),
     ...(state?.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
     ...(state?.hasOpenTurn ? { hasOpenTurn: true } : {}),
+    ...(state?.sharedTurnAttributionBlocked ? { sharedTurnAttributionBlocked: true } : {}),
+    ...(state?.sharedBlockedSourceTurnId ? { sharedBlockedSourceTurnId: state.sharedBlockedSourceTurnId } : {}),
     ...(state?.endedWithError ? { endedWithError: true } : {}),
     ...(state?.endedWithError && !state.errorLatchMixed
       && typeof state.errorStep === 'number' && Number.isInteger(state.errorStep)
@@ -764,6 +779,8 @@ export function clearAntigravityTranscriptTurnState(
     ...ignoredDaemonTaskState(state),
     ...transcriptCursorState(state),
     ...releasedOrphanState(state),
+    ...(state?.sharedTurnAttributionBlocked ? { sharedTurnAttributionBlocked: true } : {}),
+    ...(state?.sharedBlockedSourceTurnId ? { sharedBlockedSourceTurnId: state.sharedBlockedSourceTurnId } : {}),
   };
 }
 
@@ -2480,7 +2497,9 @@ function foldRecord(
    *  taken before the drain, so without this a kill confirmed mid-drain would
    *  still be recognized as alive by a later wake in the same batch. */
   retiredScheduledIds?: Set<string>,
+  sharedServerMode = false,
 ): AntigravityTranscriptState {
+  const trackNativeTurn = adoptMode || sharedServerMode;
   const type = obj?.type;
   const step = recordStepIndex(obj);
   const location = antigravityRecordLocation(path, lineStart, eventGeneration);
@@ -2503,9 +2522,18 @@ function foldRecord(
     // completion, so discard its waiting narration and close the old owner.
     const uuid = location.uuid;
     const pending = hasAntigravityPendingTasks(state);
-    if (state.provisionalFinal && !pending) {
+    // Shared mode cannot treat even a held provisional final as settled: another
+    // content-only record from the same predecessor may still arrive later.
+    // Planner rows carry no native turn id, so once any open predecessor remains,
+    // a late higher-step final may belong to it rather than this new input.
+    const unresolvedPredecessor = !!(
+      state.sourceTurnId || state.hasOpenTurn || pending || state.endedWithError
+    );
+    const blockSharedTurn = sharedServerMode
+      && (state.sharedTurnAttributionBlocked === true || unresolvedPredecessor);
+    if (state.provisionalFinal && !pending && !blockSharedTurn) {
       events.push(state.provisionalFinal);
-    } else if (state.sourceTurnId || pending || state.endedWithError) {
+    } else if (state.sourceTurnId || pending || state.endedWithError || (sharedServerMode && state.hasOpenTurn)) {
       // 新输入可能早于 quiet tick：先保留旧正文的展示事件，再结束旧 owner。
       // 该事件不是终态，不能把仍在等待的构建/子任务当作成功完成。
       if (state.provisionalFinal && pending && !state.endedWithError) {
@@ -2526,7 +2554,10 @@ function foldRecord(
         timestampMs,
         kind: 'turn_aborted',
         text: '',
-        ...(state.endedWithError ? {} : { terminalErrorCode: ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE }),
+        ...(blockSharedTurn
+          ? { terminalErrorCode: ANTIGRAVITY_SHARED_TURN_OVERLAP_ERROR_CODE,
+              terminalErrorSummary: 'Antigravity shared-turn attribution is ambiguous; check the native conversation before retrying.' }
+          : state.endedWithError ? {} : { terminalErrorCode: ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE }),
         ...eventTurn,
       });
     }
@@ -2543,7 +2574,7 @@ function foldRecord(
       return ids?.length ? { releasedOrphanTaskIds: ids } : {};
     })();
     if (text) {
-      const nextEventTurn = adoptMode ? { sourceTurnId: uuid } : {};
+      const nextEventTurn = trackNativeTurn ? { sourceTurnId: uuid } : {};
       const nextState = {
         ...nextEventTurn,
         ...(step !== undefined ? { currentUserInputStep: step } : {}),
@@ -2551,14 +2582,47 @@ function foldRecord(
       };
       events.push({ ...location, uuid, timestampMs, kind: 'user', text, ...nextEventTurn,
         ...(step !== undefined ? { logicalStep: step } : {}),
-        ...(adoptMode ? { inputTextAliases: [] } : {}),
+        ...(trackNativeTurn ? { inputTextAliases: [] } : {}),
       });
+      if (blockSharedTurn) {
+        // Close BOTH sides as ambiguous. In particular, do not leave the new
+        // input collecting: its next planner final could be the predecessor's
+        // late answer, and even exact input matching cannot disprove that.
+        events.push({
+          ...location,
+          uuid: `${uuid}:shared-overlap-abort`,
+          timestampMs,
+          kind: 'turn_aborted',
+          text: '',
+          terminalStatus: 'ambiguous',
+          terminalErrorCode: ANTIGRAVITY_SHARED_TURN_OVERLAP_ERROR_CODE,
+          terminalErrorSummary: 'Antigravity shared-turn attribution is ambiguous; check the native conversation before retrying.',
+          ...nextEventTurn,
+        });
+        return {
+          sharedTurnAttributionBlocked: true,
+          sharedBlockedSourceTurnId: uuid,
+          ...carriedDaemonIds,
+          ...carriedReleasedIds,
+        };
+      }
       return { ...nextState, ...carriedDaemonIds, ...carriedReleasedIds };
     }
     // Empty/non-text explicit input (cancel marker, scheduled turn start, etc.)
     // still resets ordinary turn state; carry bounded released provenance too so
     // a stale callback from the prior turn cannot settle the new wait.
-    return { ...carriedDaemonIds, ...carriedReleasedIds };
+    return {
+      ...carriedDaemonIds,
+      ...carriedReleasedIds,
+      ...(state.sharedTurnAttributionBlocked ? { sharedTurnAttributionBlocked: true } : {}),
+      ...(state.sharedBlockedSourceTurnId ? { sharedBlockedSourceTurnId: state.sharedBlockedSourceTurnId } : {}),
+    };
+  }
+
+  if (sharedServerMode && state.sharedTurnAttributionBlocked) {
+    // Fail-stop this source. A reconnect drains the full transcript and rebuilds
+    // the same overlap boundary, so it cannot accidentally re-enable publication.
+    return state;
   }
 
   if (type === 'PLANNER_RESPONSE') {
@@ -2575,7 +2639,7 @@ function foldRecord(
     if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
       const progressText = typeof obj.content === 'string' ? obj.content.trim() : '';
       if (progressText && (obj.status === undefined || obj.status === 'DONE')
-        && (!adoptMode || state.sourceTurnId)
+        && (!trackNativeTurn || state.sourceTurnId)
         && !plannerContentBlockedByError(state, step)) {
         events.push({
           ...location, timestampMs, kind: 'cot', text: '', ...eventTurn,
@@ -2684,7 +2748,7 @@ function foldRecord(
       };
     }
     const text = typeof obj.content === 'string' ? obj.content : '';
-    if (!text.trim() || (adoptMode && !state.sourceTurnId)) {
+    if (!text.trim() || (trackNativeTurn && !state.sourceTurnId)) {
       // Empty content-only step: the "model output must contain either output
       // text or tool calls" ERROR precursor. Never a final; do not disturb a
       // held candidate or the pending flag.
@@ -3087,7 +3151,7 @@ function foldRecord(
             });
           }
           const fireId = step !== undefined ? `${daemonId}@step-${step}` : location.uuid;
-          const nextEventTurn = adoptMode ? { sourceTurnId: location.uuid } : {};
+          const nextEventTurn = trackNativeTurn ? { sourceTurnId: location.uuid } : {};
           events.push({
             ...location,
             uuid: location.uuid,
@@ -3334,7 +3398,7 @@ export function drainAntigravityTranscript(
     const folded = foldRecord(
       path, lineStart, obj, recordTimestampMs(obj), events, state,
       options.adoptMode === true, preamble.eventGeneration, options.knownScheduledTaskIds,
-      retiredScheduledIds,
+      retiredScheduledIds, options.sharedServerMode === true,
     );
     const next = { ...folded, ...cursor };
     const explicitUser = obj?.type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT');

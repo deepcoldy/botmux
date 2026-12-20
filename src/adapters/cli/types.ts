@@ -564,6 +564,9 @@ export interface CliAdapter {
     /** Antigravity terminal only: resolved host path to the topic's authoritative
      *  state root (isolated topic dir when prepared, else shared `~/.gemini/antigravity-cli`). */
     antigravityStateDir?: string;
+    /** Antigravity terminal only: attach as a thin `--server` client to an
+     *  already-running shared CLI server (`agy server` / `agy remote-control`). */
+    antigravitySharedServer?: boolean;
   }): string[];
 
   /** Re-derive launch-dependent capabilities after the backend's ACTUAL spawn
@@ -1664,6 +1667,9 @@ export interface StructuredBridgeDrainContext {
   /** Terminal `/adopt`: the drainer must post transcript text verbatim (no
    *  synthesised bare-sentinel). */
   adoptMode: boolean;
+  /** Antigravity shared Server: multiple external writers require exact input
+   *  matching, native user-turn identity, and fail-closed overlap handling. */
+  sharedServerMode?: boolean;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
   /** The worker may have tagged managed raw-PTY Cursor inputs. */

@@ -10,6 +10,7 @@ import { resolveCreatorBirth, sealCreatorBirth, verifyCreatorBirth, type Creator
 import { isDeepStrictEqual } from 'node:util';
 import { config } from '../config.js';
 import { readGlobalConfig } from '../global-config.js';
+import { isCodexExistingAppServerConfig } from '../core/existing-app-server.js';
 import { resolveExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
 import { logger } from '../utils/logger.js';
 import type { EntryAgentStatsRow } from '../core/entry-agent.js';
@@ -2346,6 +2347,31 @@ function serializeOwnedSessionUpdate(row: Session): string {
   return JSON.stringify(row);
 }
 
+export interface AntigravitySharedBindingTransition {
+  expectedSharedServer: Session['sharedServer'];
+  expectedCliSessionId: Session['cliSessionId'];
+  expectedLastTurn: Session['lastTurn'];
+  expectedLastHumanMessageAt: Session['lastHumanMessageAt'];
+}
+
+/** Fields changed together when an ordinary topic shell becomes an Antigravity
+ * shared attachment. A pre-adopt whole-row writer must not resurrect any part
+ * of the old launch identity while the binding itself is retained. */
+const ANTIGRAVITY_SHARED_BINDING_FIELDS = [
+  'sharedServer', 'cliSessionId', 'cliId', 'workingDir',
+  'cliRuntime', 'cliPathOverride', 'wrapperCli', 'cliLaunchMode',
+  'model', 'reasoningEffort', 'qoderEffortIntent', 'serviceTier', 'agentFrozen',
+  'adoptedFrom', 'existingAppServerEndpoint',
+  'projectRouteRevision', 'projectImportSource', 'projectImportPending',
+] as const;
+
+function preserveAntigravitySharedBinding(session: Session, durable: Session): Session {
+  const bindingFields = Object.fromEntries(
+    ANTIGRAVITY_SHARED_BINDING_FIELDS.map(key => [key, durable[key]]),
+  );
+  return { ...session, ...bindingFields };
+}
+
 /** Persist ONE changed row: a dirty-row upsert. A redundant update that leaves
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
@@ -2358,6 +2384,10 @@ function persistRow(session: Session, options: {
   initialEntryAgentHit?: SessionEntryAgentHit;
   promptInjectionWrite?: true;
   legacyCodexInstanceBindingRepair?: true;
+  antigravitySharedBindingTransition?: AntigravitySharedBindingTransition;
+  /** Only the project-import settlement writer may clear the pending marker on
+   *  a shared row; stale metadata writes otherwise retain the durable value. */
+  projectImportPendingWrite?: true;
 } = {}): string {
   const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair } = options;
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
@@ -2404,6 +2434,30 @@ function persistRow(session: Session, options: {
     if (opening?.threadId && durable.existingAppServerEndpoint && !session.existingAppServerEndpoint) {
       session = { ...session, cliSessionId: durable.cliSessionId,
         existingAppServerEndpoint: durable.existingAppServerEndpoint };
+    }
+    const sharedBindingTransition = options.antigravitySharedBindingTransition;
+    if (sharedBindingTransition) {
+      // Raw-row CAS below protects the physical write; these checks protect its
+      // meaning. A late rejection must not roll back over a close, re-adopt, or
+      // a different conversation that became current after our snapshot.
+      if (durable.status !== 'active' || session.status !== 'active'
+        || !isDeepStrictEqual(durable.sharedServer, sharedBindingTransition.expectedSharedServer)
+        || !isDeepStrictEqual(durable.cliSessionId, sharedBindingTransition.expectedCliSessionId)
+        || !isDeepStrictEqual(durable.lastTurn, sharedBindingTransition.expectedLastTurn)
+        || durable.lastHumanMessageAt !== sharedBindingTransition.expectedLastHumanMessageAt) {
+        throw new Error('Antigravity shared binding transition no longer matches the durable session');
+      }
+    } else {
+      if (!durable.sharedServer && session.sharedServer) {
+        throw new Error('Antigravity shared binding requires an explicit transition write');
+      }
+      if (durable.sharedServer) {
+        const requestedPending = session.projectImportPending;
+        session = preserveAntigravitySharedBinding(session, durable);
+        if (options.projectImportPendingWrite) {
+          session = { ...session, projectImportPending: requestedPending };
+        }
+      }
     }
     // Session attribution has one dedicated transactional writer. Ordinary
     // whole-row writers may carry a stale snapshot, so they cannot create,
@@ -2819,7 +2873,8 @@ function buildNewSession(
     session.creatorBirth = creatorBirthWithinTransaction(intent.creatorFacts, intent.creatorBirth, false, intent.creatorBirthAlarm);
   }
   if (!intent.inherit && source === 'ordinary-feishu' && useBotCodex
-    && bot?.existingAppServer?.newTopics === 'create') {
+    && isCodexExistingAppServerConfig(bot?.existingAppServer)
+    && bot.existingAppServer.newTopics === 'create') {
     session.cliId = 'codex';
     session.sharedThreadOpening = { endpoint: bot.existingAppServer.endpoint };
   }
@@ -3685,7 +3740,11 @@ function evictRemovedProtectedPolicy(session: Session, durable: Session | undefi
   if (durable.protectedResultTools === undefined) delete session.protectedResultTools;
 }
 
-export function updateSession(session: Session, options: { modelPinWrite?: true } = {}): void {
+export function updateSession(session: Session, options: {
+  modelPinWrite?: true;
+  antigravitySharedBindingTransition?: AntigravitySharedBindingTransition;
+  projectImportPendingWrite?: true;
+} = {}): void {
   try { loadForWrite(); }
   catch (error) {
     saveNextStepRevocations(session);
@@ -3716,6 +3775,13 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
   if (row.modelPin === undefined) delete session.modelPin;
   if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
   if (row.sessionTag === undefined) delete session.sessionTag;
+  if (row.sharedServer) {
+    // The committed JSON omits undefined fields. Remove their stale in-memory
+    // counterparts too (Object.assign alone would resurrect old wrappers/etc).
+    for (const key of ANTIGRAVITY_SHARED_BINDING_FIELDS) {
+      if (row[key] === undefined) delete session[key];
+    }
+  }
   evictRemovedProtectedPolicy(session, row);
   sessions.set(session.sessionId, session);
 }
