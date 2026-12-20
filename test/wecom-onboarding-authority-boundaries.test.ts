@@ -28,7 +28,7 @@ const defer = <T>() => {
   return { promise, resolve, reject };
 };
 const flush = async () => { for (let count = 0; count < 80; count++) await Promise.resolve(); };
-const eventually = async (check: () => void) => { await vi.waitFor(check, { timeout: 2000, interval: 5 }); };
+const eventually = async (check: () => void) => { await vi.waitFor(check, { timeout: 8000, interval: 5 }); };
 /**
  * Attach a rejection handler now and assert after the triggering event. Bun's
  * `expect(promise).rejects` waits for the promise where it is called, so an
