@@ -515,12 +515,24 @@ describe('authoritative type-ahead queue retirement', () => {
       type: 'message', turnId, content: 'new', dispatchAttempt: 2,
       codexAppDispatchId: 'd2', codexAppSteerable: true,
     }, 'plain:oc_chat');
+    // Give the newer row a physical write receipt so the snapshot loop reaches
+    // the attempt guard (rows without writeId are skipped before it).
+    noteTypeAheadPromptTurn(ds, turnId, 'w2');
+    noteTypeAheadDelivery(ds, turnId, 'w2', { channel: 'adapter-write' });
+    observeDelivery(ds, {
+      type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2,
+    });
+    observeDelivery(ds, {
+      type: 'type_ahead_delivered', turnId, writeId: 'w2',
+      delivery: { channel: 'adapter-write' }, dispatchAttempt: 2,
+    });
+    expect(deliveryRows(ds)?.[0]?.state).toBe('written');
     const changed = observeDelivery(ds, {
       type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: {},
       removedAttempts: { [turnId]: 1 },
     });
     expect(changed).toBe(false);
-    expect(deliveryRows(ds)?.[0]?.state).toBe('pending');
+    expect(deliveryRows(ds)?.[0]?.state).toBe('written');
   });
 
   it('keeps a newer attempt sidecar when a stale snapshot arrives after its card row aged out', async () => {
