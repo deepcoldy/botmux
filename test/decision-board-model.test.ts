@@ -43,10 +43,12 @@ describe('private entry guide compatibility', () => {
     { enabled: true, dispatchChatId: 'oc_x', workerBot: 'cli_x', guideText: 'custom {{派活群}} {{接活bot}} {{owner}}' },
     { enabled: true, dispatchChatId: 'oc_x', workerBot: 'cli_x', guideText: 'custom {{派活群}} {{接活bot}} {{owner}}', guideMode: 'replace' as const },
   ];
-  // SHA-256 snapshots captured from upstream master f9c75159 before changes.
+  // SHA-256 snapshots of the composed guide. Cases 0–2 embed the built-in preset,
+  // so their hashes moved when the decide/waiting ownership wording was clarified;
+  // case 3 is guideMode=replace with custom text and stays byte-identical.
   const hashes = {
-    zh: ['37ef4d77cf67c000824a6970cab6d5e3efaaf562ab8f84d6d1d71abc115a3470', '9c0fb0e7976b4d5908d727fac1431dcafbb32733367c60064430fe7d861d426e', '737fdae9144e7bff8d2f62858b23a44335d6ca5c81b7736892e73f2f86e83302', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
-    en: ['92d0fc60522c98a7bc8d21aa953d60bbacf6d322b57843d724e334c1ab8c5b4a', 'b56097f430e04c7cabcadbfa6a23ee87de262ccb39717c9007d3c8dba30b4149', '29111848de1da99a17dc8dc8e64f55c21c5616488f10520070ecc4ff0f6729ae', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    zh: ['2c6ba2aa45073b977e167f480cb39c301ae5545eb9aececde72a05d518e1370a', '03636545168c915d5893a8318df3f5980288f10a23a592bd0329d25f9b089488', 'c5299fcfdfe999f43606bd15ff26e397ad5123e3caac1471646b2c468ad172bf', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    en: ['fd96e4e4c1b83da5b47fcb42b3cc535da0236bda3ef2e8abddef19f36382a5ad', '64bc03f1a48e5575f058d2d34b099f55aba4b182e29bf27fe0cb83d7927ee807', '0363f90044e4b91f5faeab0b42fc34a32bc39360a901e53e9b3e2873cdb86a8a', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
   };
   it.each(['zh', 'en'] as const)('keeps inactive and custom %s guides byte-identical to master', locale => {
     for (const [i, cfg] of cases.entries()) {
@@ -91,6 +93,63 @@ describe('private entry guide compatibility', () => {
     for (const text of ['Triage:', 'dispatch → mention the owner']) expect(hint).toContain(text);
     expect(hint).not.toContain('botmux schedule list');
     expect(hint).not.toContain('create missing patrol');
+  });
+});
+
+describe('board guide decide/waiting boundary', () => {
+  const ownerBlockedZh = [
+    '要 owner 确认、拍板选方向或亲手操作的用 decide',
+    '硬边界：waiting 只用于等外部第三方或前置依赖',
+    '绝不放进 waiting',
+    '某条 waiting 实际卡在 owner 本人',
+    '建包、2FA、审批、授权',
+  ];
+  const ownerBlockedEn = [
+    'use decide (with options or a concrete action) when the owner must confirm',
+    'Hard boundary: waiting is only for external third parties or prerequisite dependencies',
+    'If a waiting item is actually blocked on the owner',
+    'creating packages, 2FA, approval, authorization',
+  ];
+
+  it.each(['zh', 'en'] as const)(
+    '%s preset routes owner-blocked items to decide and external/dependency blocks to waiting',
+    locale => {
+      const guide = stewardGuidePreset(locale);
+      for (const phrase of locale === 'zh' ? ownerBlockedZh : ownerBlockedEn) {
+        expect(guide, phrase).toContain(phrase);
+      }
+      // 旧的冲突口径必须消失：owner 的确认/拍板不再被导向 waiting。
+      expect(guide).not.toContain(locale === 'zh' ? '等人确认或拍板用 waiting' : 'for an outstanding confirmation or decision');
+      // waiting 机制本身保留：外部示例、--waiting-on 与 --depends-on 都还在。
+      expect(guide).toContain('--state waiting --waiting-on');
+      expect(guide).toContain('--depends-on');
+    },
+  );
+
+  it.each(['zh', 'en'] as const)('%s entry-flow guide stops instructing patrol to wait on the owner', locale => {
+    const guide = composeStewardGuide({ enabled: true, dispatchChatId: 'oc_d', workerBot: 'cli_w' }, locale, 'ou_owner');
+    if (locale === 'zh') {
+      expect(guide).toContain('话题卡在 owner 本人');
+      expect(guide).not.toContain('--state waiting --waiting-on owner');
+      expect(guide).not.toContain('在等 owner 的，以及');
+    } else {
+      expect(guide).toContain("blocked on the owner's own confirmation");
+      expect(guide).not.toContain('--state waiting --waiting-on owner');
+      expect(guide).not.toContain('waiting on owner or topic inactive');
+    }
+  });
+
+  it.each(['zh', 'en'] as const)('keeps the HINT_RULES afterLine anchor and inserts the close-hint bullet once (%s)', locale => {
+    const anchor = locale === 'zh' ? '一句话用 `--note` 进历史。\n' : 'add a one-line `--note` for the history.\n';
+    const insertedPrefix = locale === 'zh' ? '写清什么时候能收' : 'Say when an item can close';
+    const off = stewardGuidePreset(locale, { enabled: true, chatId: 'oc_x' });
+    const on = stewardGuidePreset(locale, { enabled: true, chatId: 'oc_x', closeHints: true });
+    expect(off).toContain(anchor);
+    expect(on).toContain(anchor);
+    expect(off).not.toContain(insertedPrefix);
+    expect(on.split(insertedPrefix).length - 1).toBe(1);
+    // 插入行必须紧跟锚点行（锚点漂移会让 closeHints 静默丢规则）。
+    expect(on.startsWith(`- ${insertedPrefix}`, on.indexOf(anchor) + anchor.length)).toBe(true);
   });
 });
 
