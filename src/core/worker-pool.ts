@@ -31579,6 +31579,13 @@ function forkWorkerPrepared(
         rollbackUndeliveredForkInit();
         throw sendError;
       }
+      // Non-tracked fork init (e.g. numeric durable dispatch) bypasses
+      // sendWorkerSessionInput; bind the high-water to this real init IPC so a
+      // replacement-generation snapshot cannot fence the new attempt's events.
+      if (typeof initMsg.turnId === 'string' && initMsg.turnId.startsWith('om_')
+        && deliveryAttemptCliSupported(ds)) {
+        noteDeliveryAdmissionAttempt(ds, initMsg.turnId, initMsg.dispatchAttempt);
+      }
       if (ds.session.oncallTraceDir) {
         rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
       }

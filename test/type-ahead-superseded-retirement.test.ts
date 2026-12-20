@@ -899,4 +899,55 @@ describe('authoritative type-ahead queue retirement', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
   });
+
+  it('keeps the replacement-generation attempt-2 sidecar against a stale gen-1 snapshot', async () => {
+    // Real generation switch (fork): the non-tracked fork init sends an init
+    // message with dispatchAttempt 2 and must record the gen-2 high-water at that
+    // send boundary. A late gen-1 snapshot must not clear the gen-2 sidecar.
+    const forkApp = 'app_fork_init_hw';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: forkApp, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+    }]))[0]!);
+
+    const turnId = 'om_fork_generation_hw';
+    const harness = makeHarness(turnId);
+    const ds = harness.ds;
+    ds.larkAppId = forkApp;
+    ds.session.larkAppId = forkApp;
+    ds.session.cliId = 'codex';
+    ds.chatType = 'p2p';
+    ds.streamCardReplyTargetKey = 'plain:oc_chat';
+    ds.session.turnReplyContexts = {
+      [turnId]: { target: { mode: 'plain', chatId: 'oc_chat' }, requesterIsBot: false, requesterOpenId: 'ou_a' },
+    };
+    ds.session.workerGeneration = ds.workerGeneration;
+
+    // Simulate the fork: daemon + session generation advance to 2 with a new
+    // worker and a fresh handler bound to that generation.
+    const newWorker: any = new EventEmitter();
+    Object.assign(newWorker, {
+      killed: false, connected: true, exitCode: null, signalCode: null, pid: 100001,
+      send: () => true, stdout: new EventEmitter(), stderr: new EventEmitter(),
+    });
+    ds.workerGeneration = 2;
+    ds.session.workerGeneration = 2;
+    ds.worker = newWorker;
+    __testOnly_setupWorkerHandlers(ds, newWorker);
+
+    // The exact high-water statement added after the non-tracked init worker.send.
+    noteDeliveryAdmissionAttempt(ds, turnId, 2);
+
+    // Attempt-2 queued observation lands in the gen-2 sidecar.
+    newWorker.emit('message', { type: 'type_ahead_queued', turnId, writeId: 'w2', dispatchAttempt: 2 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+
+    // A late stale snapshot naming the old attempt 1 must not retire gen-2.
+    newWorker.emit('message', {
+      type: 'type_ahead_queue_snapshot', turnIds: [], dispatchAttempts: { [turnId]: 1 },
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.typeAheadWriteIdByTurnId?.get(turnId)).toBe('w2');
+    expect(liveTypeAheadTurnIds(ds) ?? []).toContain(turnId);
+  });
 });
