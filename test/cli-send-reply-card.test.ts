@@ -600,7 +600,7 @@ describe('real CLI send into a running reply card', () => {
         turnReplyContexts: { [key.turnId]: { target: { mode: 'thread', rootMessageId: 'om_root' },
           replyTargetSenderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd', replyTargetSenderIsBot: senderIsBot } },
       } });
-      await setGroupContextSettings('oc_test', { enabled: true }, dataDir);
+      await setGroupContextSettings('oc_test', { enabled: true, mode: 'history' as const }, dataDir);
       const binding = { appId: key.larkAppId, chatId: 'oc_test', sessionId: key.sessionId, turnId: key.turnId, workerGeneration: 1,
         epoch: groupContextEpoch(key.sessionId, 'native_reply', cliId, key.turnId) };
       writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dataDir);

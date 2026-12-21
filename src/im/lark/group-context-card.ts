@@ -1,4 +1,6 @@
 import { REPLY_CARD_FOOTER_ELEMENT_ID, REPLY_CARD_FOOTER_MARKER } from './reply-card-footer-signature.js';
+import { messages as zhMessages } from '../../i18n/zh.js';
+import { messages as enMessages } from '../../i18n/en.js';
 
 export const GROUP_CONTEXT_CARD_CONTENT_VERSION = 1;
 export type GroupContextCardPurpose = 'runtime' | 'message' | 'turn-message';
@@ -409,4 +411,260 @@ export function projectGroupContextCard(
   }
   if (final) return conversation(card, true, true);
   return { kind: 'unresolved' };
+}
+
+const DESKTOP_BODY_STATUS = /^\[卡片: 🖥️ [^\r\n]*— (?:启动中…|工作中|等待输入|已处理 · 判定无需回复|已完成|正在分析…|长时间无进展|已中断|限额已达|可重试|Starting…|Working|Awaiting input|Handled · no reply needed|Completed|Analyzing…|No recent progress|Interrupted|Limit reached|Ready to retry)(?:[：:][^\r\n]*)?\]$/u;
+const DESKTOP_HEADER_STATUS = /^🖥️ [^\r\n]*— (?:启动中…|工作中|等待输入|已处理 · 判定无需回复|已完成|正在分析…|长时间无进展|已中断|限额已达|可重试|Starting…|Working|Awaiting input|Handled · no reply needed|Completed|Analyzing…|No recent progress|Interrupted|Limit reached|Ready to retry)(?:[：:][^\r\n]*)?$/u;
+const MEDIA_OR_DATA_TAG = /^(?:img|image|img_v2|table|chart)$/u;
+const MAX_CARD_DEPTH = 8;
+
+interface CardAnalysis {
+  /** A runtime status/control signal exists in this subtree. */
+  runtimeSignal: boolean;
+  /** Authoritative authored text/media/data exists (must never be skipped). */
+  authored: boolean;
+  /** Depth/shape could not be fully analyzed -> fail closed. */
+  uncertain: boolean;
+}
+
+const EMPTY_ANALYSIS: CardAnalysis = { runtimeSignal: false, authored: false, uncertain: false };
+
+function combineAnalysis(parts: CardAnalysis[]): CardAnalysis {
+  return {
+    runtimeSignal: parts.some(part => part.runtimeSignal),
+    authored: parts.some(part => part.authored),
+    uncertain: parts.some(part => part.uncertain),
+  };
+}
+
+// Bounded legacy runtime-status labels paired with their status icon (same
+// pairing as the projector's LEGACY_STATUS). Icon/label must match; a mismatched
+// pair such as `✅ Working` or `💭 Completed` is ordinary authored text.
+const ICON_STATUS_LABELS: Record<string, RegExp> = {
+  '⏳': /^(?:Queued|等待执行|Waiting for a response|等待响应)$/u,
+  '💭': /^(?:Working|处理中)$/u,
+  '🙋': /^(?:Waiting for your response|等待你确认)$/u,
+  '⏹': /^(?:Stopping|正在停止|Stopped|已停止)$/u,
+  '✅': /^(?:Completed|已完成)$/u,
+  '❌': /^(?:Failed|执行失败)$/u,
+  '⚠': /^(?:Interrupted|执行状态待确认)$/u,
+};
+const STATUS_ICON = /^(?:⏳|💭|🙋|⏹️?|✅|❌|⚠️?)/u;
+
+/** Recognize a single runtime status line. CardKit textStyle=bold normalizes
+ *  away the Markdown `**`, so match the bounded paired form with or without
+ *  markers; the generic form still requires its legacy icon + label pairing. */
+function isRuntimeStatusLine(raw: string): boolean {
+  const t = raw.replace(/\*\*/g, '').trim();
+  if (!t || /[\r\n]/u.test(t)) return false;
+  if (DESKTOP_BODY_STATUS.test(raw.trim()) || DESKTOP_HEADER_STATUS.test(raw.trim())) return true;
+  const withoutDuration = t.replace(/\s*·\s*\d+(?:\.\d+)?s$/u, '').trim();
+  const iconMatch = withoutDuration.match(STATUS_ICON);
+  if (!iconMatch) return false;
+  const icon = iconMatch[0].replace(/️$/u, '');
+  const label = withoutDuration.slice(iconMatch[0].length).trim();
+  return ICON_STATUS_LABELS[icon]?.test(label) ?? false;
+}
+
+/** Strip leading action/status emoji (🖥️/🔑/❌ and other pictographs),
+ *  variation selectors (VS16/ZWJ) and surrounding spaces. Labels are matched
+ *  after this normalization so locale prefixes do not hide a canonical action. */
+function normalizeActionLabel(raw: string): string {
+  return raw
+    .replace(/^[\s\uFE0F\u200D\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]+/u, '')
+    .trim();
+}
+
+/** i18n keys whose rendered labels are botmux desktop runtime controls. The
+ *  canonical set is derived from BOTH shipped dictionaries so every locale and
+ *  every writable/get-write/close variant stays covered instead of drifting as
+ *  a hand-maintained string list. */
+const DESKTOP_ACTION_I18N_KEYS = [
+  'card.btn.open_terminal',
+  'card.btn.open_writable_terminal',
+  'card.btn.get_write_link',
+  'card.btn.close_session',
+] as const;
+
+/** Canonical runtime action labels (emoji-stripped, zh + en) plus legacy bare
+ *  aliases from older cards that predate the emoji-prefixed i18n strings. */
+const DESKTOP_RUNTIME_ACTION_LABELS: ReadonlySet<string> = new Set([
+  ...DESKTOP_ACTION_I18N_KEYS.flatMap((key) => [
+    normalizeActionLabel(zhMessages[key] ?? ''),
+    normalizeActionLabel(enMessages[key] ?? ''),
+  ]).filter(Boolean),
+  // Legacy / alternate bare forms seen in older cards and the noise filter.
+  'Web terminal',
+]);
+
+/** Recursively collect only rendered display-text slots that can carry a
+ *  status line. URL / multi_url / callback `value` / `behaviors` and other
+ *  metadata are never read: a marker embedded in a link query or callback
+ *  payload must not be able to grant provenance. */
+function collectDesktopStatusText(value: unknown, out: string[], depth = 0): void {
+  if (depth > MAX_CARD_DEPTH || value == null) return;
+  if (typeof value === 'string') { out.push(value); return; }
+  if (Array.isArray(value)) {
+    for (const item of value) collectDesktopStatusText(item, out, depth + 1);
+    return;
+  }
+  if (typeof value !== 'object') return;
+  const node = value as CardNode;
+  if (typeof node.content === 'string') out.push(node.content);
+  if (typeof node.text === 'string') out.push(node.text);
+  else if (node.text && typeof node.text === 'object') collectDesktopStatusText(node.text, out, depth + 1);
+  if (node.property) collectDesktopStatusText(node.property, out, depth + 1);
+  if (node.title) collectDesktopStatusText(node.title, out, depth + 1);
+  if (node.header) collectDesktopStatusText(node.header, out, depth + 1);
+  if (node.body) collectDesktopStatusText(node.body, out, depth + 1);
+  if (node.elements) collectDesktopStatusText(node.elements, out, depth + 1);
+  if (node.columns) collectDesktopStatusText(node.columns, out, depth + 1);
+  if (node.actions) collectDesktopStatusText(node.actions, out, depth + 1);
+}
+
+/** Whether the parsed card carries trusted desktop-bridge runtime context: a
+ *  canonical desktop status line in the header title or a body status node
+ *  (`🖥️ … — <known status>` / `[卡片: 🖥️ … — <known status>]`). The match is
+ *  anchored to the whole rendered line with the same bounded vocabulary as
+ *  {@link isRuntimeStatusLine}; a desktop-shaped line with an unknown suffix is
+ *  authored text and grants nothing. Provenance is structural display text
+ *  only — never a whole-JSON regex, so marker substrings inside URL queries,
+ *  behaviors or callback values cannot trust a link. */
+function cardHasDesktopProvenance(card: CardNode): boolean {
+  const texts: string[] = [];
+  collectDesktopStatusText({ header: card.header, body: card.body, elements: elements(card) }, texts);
+  return texts.some((raw) => {
+    const text = raw.trim();
+    return DESKTOP_BODY_STATUS.test(text) || DESKTOP_HEADER_STATUS.test(text);
+  });
+}
+
+/** A button carrying an explicit destination is an author-facing link. */
+function buttonHasHref(node: CardNode): boolean {
+  const urls: unknown[] = [
+    node.url,
+    (node.multi_url as CardNode | undefined)?.url,
+    (node.multi_url as CardNode | undefined)?.default_url,
+    (node.multi_url as CardNode | undefined)?.pc_url,
+    (node.multi_url as CardNode | undefined)?.android_url,
+    (node.multi_url as CardNode | undefined)?.ios_url,
+  ];
+  if (Array.isArray(node.behaviors)) {
+    for (const behavior of node.behaviors) {
+      if (behavior && typeof behavior === 'object' && (behavior as CardNode).type === 'open_url') {
+        const b = behavior as CardNode;
+        urls.push(b.default_url, b.url, b.pc_url, b.android_url, b.ios_url);
+      }
+    }
+  }
+  return urls.some(url => typeof url === 'string' && url.trim().length > 0);
+}
+
+interface CardAnalyzeContext {
+  /** The whole card carries desktop-bridge runtime status provenance. */
+  desktop: boolean;
+}
+
+/** Recursive, shape-tolerant analysis. Arrays (including Format A's nested
+ *  `elements: [[...]]`) are flattened; wrapper chains (text/property/body/
+ *  header) are followed. Depth overflow is uncertain so callers fail closed. */
+function analyzeCardValue(value: unknown, depth: number, ctx: CardAnalyzeContext = { desktop: false }): CardAnalysis {
+  if (depth > MAX_CARD_DEPTH) return { runtimeSignal: false, authored: false, uncertain: true };
+  if (value == null) return EMPTY_ANALYSIS;
+  if (typeof value === 'string') {
+    const t = value.trim();
+    if (!t) return EMPTY_ANALYSIS;
+    return isRuntimeStatusLine(t)
+      ? { runtimeSignal: true, authored: false, uncertain: false }
+      : { runtimeSignal: false, authored: true, uncertain: false };
+  }
+  if (Array.isArray(value)) {
+    return combineAnalysis(value.map(item => analyzeCardValue(item, depth + 1, ctx)));
+  }
+  if (typeof value !== 'object') return EMPTY_ANALYSIS;
+  const node = value as CardNode;
+  const id = typeof node.element_id === 'string' ? node.element_id : '';
+  const isLinkedButton = node.tag === 'button' && buttonHasHref(node);
+  // Definitive runtime rows/controls: prune the whole subtree (process logs,
+  // button labels, usage/thinking/tools rows are not authored answers). An
+  // explicit destination on the control itself is an author-facing link, so it
+  // must fall through to the href veto instead of being laundered by the id.
+  if (id && RUNTIME_ID.test(id) && !isLinkedButton) {
+    return { runtimeSignal: true, authored: false, uncertain: false };
+  }
+  if (node.tag === 'collapsible_panel' && isLegacyProcess(node)) {
+    return { runtimeSignal: true, authored: false, uncertain: false };
+  }
+  // Generic controls/dividers are ignorable but must NOT supply runtime evidence
+  // on their own. A link button is authored content; a known desktop runtime
+  // action stays neutral; an unknown labeled action fails closed so a status
+  // sibling cannot launder it into a runtime-only skip.
+  if (node.tag === 'hr' || node.tag === 'hr_divider') return EMPTY_ANALYSIS;
+  if (node.tag === 'button') {
+    const rawLabel = renderedText(node).trim();
+    const label = normalizeActionLabel(rawLabel);
+    const knownAction = DESKTOP_RUNTIME_ACTION_LABELS.has(label);
+    // A recognized desktop runtime control stays neutral even with an
+    // open_url, but ONLY inside a card with structural desktop provenance
+    // (desktop header / legacy `[卡片: 🖥️]` body). Without it a same-label
+    // link is an authored link and keeps the href veto; a callback-only
+    // canonical control in a plain status card stays fail-closed uncertain
+    // rather than being trusted from its label alone.
+    if (knownAction && ctx.desktop) return EMPTY_ANALYSIS;
+    if (buttonHasHref(node)) return { runtimeSignal: false, authored: true, uncertain: false };
+    if (!rawLabel) return EMPTY_ANALYSIS;
+    // Unknown labeled action: cannot prove it is a runtime control -> fail closed.
+    return { runtimeSignal: false, authored: false, uncertain: true };
+  }
+  if (typeof node.tag === 'string' && MEDIA_OR_DATA_TAG.test(node.tag)) {
+    return { runtimeSignal: false, authored: true, uncertain: false };
+  }
+
+  const childValues: unknown[] = [];
+  const push = (child: unknown) => { if (child != null) childValues.push(child); };
+  // Own text slots and normalized wrapper chains.
+  push(node.content);
+  push(node.text);
+  push(node.property);
+  // Titles carry real authored text on custom nodes and headers.
+  push(node.title);
+  // Child element arrays (covers elements/columns/actions and body).
+  push(node.elements);
+  push(node.columns);
+  push(node.actions);
+  if (node.body) push(node.body);
+  if (node.header) push(node.header);
+
+  // An object with none of the recognized content/child fields may hide
+  // authored text in an unmodeled shape: fail closed instead of treating it as
+  // empty runtime content.
+  const recognizedKeys = ['content', 'text', 'property', 'title', 'elements', 'columns', 'actions', 'body', 'header'];
+  const hasRecognizedField = recognizedKeys.some(key => node[key] != null);
+  if (!hasRecognizedField) return { runtimeSignal: false, authored: false, uncertain: true };
+
+  return combineAnalysis(childValues.map(child => analyzeCardValue(child, depth + 1, ctx)));
+}
+
+/** Counting-only guard for LEGACY runtime cards that predate purpose markers.
+ *  True only when the card is fully analyzable, contains a runtime status/
+ *  control signal, and has NO authored text/media/data. Any uncertainty or
+ *  authored content makes this false so countSince stays fail-closed. */
+export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
+  let card: CardNode;
+  try { card = JSON.parse(rawContent); } catch { return false; }
+  if (!card || typeof card !== 'object' || Array.isArray(card)) return false;
+  if (typeof card.user_dsl === 'string') {
+    try {
+      const inner = JSON.parse(card.user_dsl);
+      if (inner && typeof inner === 'object' && !Array.isArray(inner) && (inner.body || inner.elements || inner.header)) card = inner;
+    } catch { /* keep outer */ }
+  }
+  const root = elements(card);
+  if (!Array.isArray(root) || root.length === 0) return false;
+  const analysis = analyzeCardValue(
+    { header: card.header, body: card.body, elements: root },
+    0,
+    { desktop: cardHasDesktopProvenance(card) },
+  );
+  return !analysis.uncertain && analysis.runtimeSignal && !analysis.authored;
 }

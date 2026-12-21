@@ -31,6 +31,7 @@ import {
 
 export interface GroupContextSettings {
   enabled: boolean;
+  mode?: 'progress' | 'history';
   maxContextChars?: number;
   retentionDays?: number;
   maxMessages?: number;
@@ -57,7 +58,9 @@ export function setGroupContextSettingsResolver(fn: GroupContextSettingsResolver
 
 /** 调用方在做任何有成本的准备（比如查群类型）之前先问一句，关着就别花这个钱。 */
 export function isGroupContextEnabled(larkAppId: string, chatId: string): boolean {
-  return !!resolveSettings(larkAppId, chatId)?.enabled;
+  const settings = resolveSettings(larkAppId, chatId);
+  // Missing mode means a released legacy record: body-cache (history) mode.
+  return !!settings?.enabled && settings.mode !== 'progress';
 }
 
 function resolveSettings(larkAppId: string, chatId: string): GroupContextSettings | undefined {
@@ -183,7 +186,7 @@ export function ingestGroupContextEvent(larkAppId: string, data: any): GroupCont
     if (!chatId || typeof message.message_id !== 'string' || !message.message_id) return 'skipped_invalid';
 
     const settings = resolveSettings(larkAppId, chatId);
-    if (!settings?.enabled) return 'disabled';
+    if (!settings?.enabled || settings.mode === 'progress') return 'disabled';
 
     const input = normalizeGroupContextEvent(larkAppId, data);
     if (!input) return data?.message?.message_type === 'interactive'
@@ -212,7 +215,7 @@ export function ingestGroupContextRecall(
     const messageId = typeof recall?.messageId === 'string' ? recall.messageId : '';
     if (!chatId || !messageId) return 'skipped_invalid';
     const settings = resolveSettings(larkAppId, chatId);
-    if (!settings?.enabled) return 'disabled';
+    if (!settings?.enabled || settings.mode === 'progress') return 'disabled';
     const deletedAt = recall.recallTime !== undefined ? Math.trunc(Number(recall.recallTime)) || Date.now() : Date.now();
     const res = markGroupContextMessageDeleted(larkAppId, chatId, messageId, { deletedAt, sourceAppId: larkAppId });
     return res.inserted ? 'stored' : 'duplicate';

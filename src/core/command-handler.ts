@@ -265,6 +265,7 @@ import { recordCreatedWorktree } from '../services/botmux-worktree-store.js';
 import { offerWorktreeCleanup, runWorktreeCleanupJob, scrubWorktreeCleanupError } from './worktree-cleanup-run.js';
 import { runProjectGroupSlashCommand } from './project-group-command.js';
 import { runGroupContextSlashCommand } from './group-context-command.js';
+import { isGroupContextProgressMode } from '../services/group-context-settings-store.js';
 
 // ─── Exported constants ──────────────────────────────────────────────────────
 
@@ -8048,6 +8049,10 @@ export async function handleCommand(
           break;
         }
 
+        if (isGroupContextProgressMode(result.settings)) {
+          await sessionReply(rootId, t(result.settings.enabled ? 'cmd.context_sharing.progress_on' : 'cmd.context_sharing.progress_off', undefined, loc));
+          break;
+        }
         if (result.kind === 'status') {
           const recallNote = t(`cmd.context_sharing.recall.${result.recall.state}`, undefined, loc)
             + (result.recall.stale ? `\n${t('cmd.context_sharing.recall.stale', undefined, loc)}` : '');

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isRuntimeOnlyLegacyCard,
   markGroupContextCardPurpose,
   projectGroupContextCard,
 } from '../src/im/lark/group-context-card.js';
@@ -7,6 +8,7 @@ import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { buildCanonicalFinalReplyCard, buildImageCardElements } from '../src/im/lark/md-card.js';
 import { extractCardContent, extractResources } from '../src/im/lark/message-parser.js';
 import { stampBotmuxCallbackMarkers } from '../src/im/lark/callback-button-marker.js';
+import { t } from '../src/i18n/index.js';
 import type { TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
 
 const presentation = { showProcess: true, showToolResults: true, canStop: true, showLiveUsage: true };
@@ -510,5 +512,413 @@ describe('group-context card projection', () => {
     const raw = buildTurnReplyCard(record({ progress: ['# Checking the build'], activity: [], tools: [] }), presentation);
     expect(extractCardContent(raw)).toContain('# Checking the build');
     expect(projectGroupContextCard(raw)).toEqual({ kind: 'runtime' });
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard (progress counting)', () => {
+  const card = (elements: unknown[]) => JSON.stringify({ schema: '2.0', body: { elements } });
+  it('recognizes status + process-only legacy cards', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'div', element_id: 'botmux_turn_process', elements: [
+        { tag: 'markdown', content: 'PROCESS_LOG' }, { tag: 'img', img_key: 'p' },
+      ] },
+    ]))).toBe(true);
+  });
+  it('recognizes pure desktop runtime status cards with action buttons', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', content: '[卡片: 🖥️ Codex · task — 工作中]' },
+      { tag: 'column_set', columns: [{ elements: [{ tag: 'button', text: { content: '打开 Web 终端' } }] }] },
+    ]))).toBe(true);
+  });
+  it('does not treat a status line followed by authored reply as runtime-only', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'markdown', content: 'PUBLIC_PEER_REPLY' },
+    ]))).toBe(false);
+  });
+  it('does not treat an authored image beside process as runtime-only', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'div', element_id: 'botmux_turn_process', elements: [{ tag: 'markdown', content: 'LOG' }] },
+      { tag: 'img', img_key: 'authored' },
+    ]))).toBe(false);
+  });
+  it('does not claim runtime-only for an unmarked ordinary card', () => {
+    expect(isRuntimeOnlyLegacyCard(card([{ tag: 'markdown', content: 'hello' }]))).toBe(false);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard authored-content matrix (round 4)', () => {
+  const card = (elements: unknown[], header?: unknown) => JSON.stringify({ schema: '2.0', header, body: { elements } });
+  const status = { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' };
+  const expectAuthored = (name: string, raw: string) => it(`${name} is not runtime-only`, () => {
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
+  });
+  expectAuthored('desktopInlineReply', card([
+    { tag: 'markdown', content: '[卡片: 🖥️ Codex · task — 工作中]\nPUBLIC_PEER_REPLY' },
+  ]));
+  expectAuthored('authoredNote', card([
+    status,
+    { tag: 'note', elements: [{ tag: 'plain_text', content: 'PUBLIC_PEER_REPLY' }] },
+  ]));
+  expectAuthored('authoredTable', card([
+    status,
+    { tag: 'table', columns: [{ name: 'c', data_type: 'text' }], rows: [{ c: 'PUBLIC_TABLE' }] },
+  ]));
+  expectAuthored('authoredChart', card([
+    status,
+    { tag: 'chart', chart_spec: '{"series":[]}', content: 'PUBLIC_CHART' },
+  ]));
+  expectAuthored('authoredUnknownWidget', card([
+    status,
+    { tag: 'custom_widget', widget_type: 'x', text: 'PUBLIC_WIDGET' },
+  ]));
+  expectAuthored('authoredDiv', card([
+    status,
+    { tag: 'div', text: { content: 'PUBLIC_DIV' } },
+  ]));
+  it('recognizes production header-title desktop card with button-only body', () => {
+    const raw = card(
+      [{ tag: 'column_set', columns: [{ elements: [{ tag: 'button', text: { content: '打开 Web 终端' } }] }] }],
+      { title: { tag: 'plain_text', content: '🖥️ Codex · task — 工作中' } },
+    );
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard unknown container own-text (round 5 correction)', () => {
+  it('does not let runtime button children hide authored text on the container', () => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'custom_widget', text: 'PUBLIC_PEER_REPLY', elements: [{ tag: 'button', text: { content: 'x' } }] },
+    ] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard own/children/property (round 6)', () => {
+  const card = (elements: unknown[], header?: unknown) => JSON.stringify({ schema: '2.0', header, body: { elements } });
+  const reply = { tag: 'markdown', content: 'PUBLIC_PEER_REPLY' };
+  const pureStatus = '💭 **处理中 · 12.0s**';
+  it('pure-status own text still vetoes when a child has a reply', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'custom_widget', text: pureStatus, elements: [reply] },
+    ]))).toBe(false);
+  });
+  it('does not return true for a textless div whose elements carry a reply', () => {
+    expect(isRuntimeOnlyLegacyCard(card([{ tag: 'div', elements: [reply] }]))).toBe(false);
+  });
+  it.each([
+    ['property.content', { tag: 'markdown', property: { content: 'PUBLIC_PROPERTY' } }],
+    ['property.elements', { tag: 'markdown', property: { elements: [reply] } }],
+    ['unknown property container', { tag: 'custom_widget', property: { content: 'PUBLIC_PC' }, elements: [{ tag: 'button' }] }],
+  ])('treats %s as authored', (_name, element) => {
+    expect(isRuntimeOnlyLegacyCard(card([element]))).toBe(false);
+  });
+  it('still skips a pure status leaf and a process-only container', () => {
+    expect(isRuntimeOnlyLegacyCard(card([{ tag: 'markdown', content: pureStatus }]))).toBe(true);
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: pureStatus },
+      { tag: 'div', element_id: 'botmux_turn_process', elements: [{ tag: 'markdown', content: 'LOG' }] },
+    ]))).toBe(true);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard property status signal (round 7)', () => {
+  const card = (elements: unknown[]) => JSON.stringify({ schema: '2.0', body: { elements } });
+  const pureStatus = '💭 **处理中 · 12.0s**';
+  it('recognizes a pure status nested under property.elements as a signal leaf', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', property: { elements: [{ tag: 'markdown', content: pureStatus }] } },
+    ]))).toBe(true);
+  });
+  it('recognizes that property status plus runtime buttons as runtime-only', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', property: { elements: [{ tag: 'markdown', content: pureStatus }] } },
+      { tag: 'button' },
+    ]))).toBe(true);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard nested text.property (round 8)', () => {
+  const card = (elements: unknown[]) => JSON.stringify({ schema: '2.0', body: { elements } });
+  const reply = { tag: 'markdown', content: 'PUBLIC_PEER_REPLY' };
+  it.each([
+    ['text.property.content', { tag: 'div', text: { tag: 'plain_text', property: { content: 'PUBLIC_NESTED' } } }],
+    ['text.property.elements', { tag: 'div', text: { tag: 'plain_text', property: { elements: [reply] } } }],
+    ['property.text.property', { tag: 'x', property: { text: { property: { content: 'PUBLIC_DEEP' } } } }],
+  ])('treats nested %s authored text as not runtime-only', (_name, element) => {
+    expect(isRuntimeOnlyLegacyCard(card([element]))).toBe(false);
+  });
+  it('recognizes a deep nested pure status as runtime signal', () => {
+    const ps = '💭 **处理中 · 12.0s**';
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'div', text: { tag: 'plain_text', property: { content: ps } } },
+    ]))).toBe(true);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard recursive normalization (round 9)', () => {
+  const card = (elements: unknown[], header?: unknown) => JSON.stringify({ schema: '2.0', header, body: { elements } });
+  const reply = { tag: 'markdown', content: 'PUBLIC_PEER_REPLY' };
+  const ps = '💭 **处理中 · 12.0s**';
+  it('flattens nested Format A element arrays and still finds authored reply', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: ps },
+      { tag: 'div', elements: [[reply]] },
+    ]))).toBe(false);
+  });
+  it('recognizes a status under div.text.property.elements', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'div', text: { tag: 'plain_text', property: { elements: [{ tag: 'markdown', content: ps }] } } },
+    ]))).toBe(true);
+  });
+  it('recognizes a bold-normalized status without ** markers', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', property: { content: '💭 处理中 · 12.0s' }, textStyle: { attributes: ['bold'] } },
+    ]))).toBe(true);
+  });
+  it('fails closed on depth beyond the limit instead of treating unknown as empty', () => {
+    let deep: unknown = { content: ps };
+    for (let i = 0; i < 12; i += 1) deep = { property: deep };
+    expect(isRuntimeOnlyLegacyCard(card([deep]))).toBe(false);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard conservative leaves (round 10)', () => {
+  const card = (elements: unknown[], header?: unknown) => JSON.stringify({ schema: '2.0', header, body: { elements } });
+  const status = { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' };
+  it.each([
+    ['authoredCustomTitle', card([status, { tag: 'custom_widget', title: 'PUBLIC_PEER_REPLY' }])],
+    ['authoredHeaderTitle', card([status], { title: 'PUBLIC_PEER_REPLY' })],
+    ['plainWorkingReply', card([{ tag: 'markdown', content: 'Working' }])],
+    ['plainCompletedReply', card([{ tag: 'markdown', content: 'Completed' }])],
+    ['unknownEmptyLeaf', card([status, { tag: 'custom_widget', widget_type: 'x' }])],
+  ])('%s is fail-closed (not runtime-only)', (_name, raw) => {
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
+  });
+  it('still recognizes an icon+bounded-label bold-normalized status', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', property: { content: '💭 处理中 · 12.0s' }, textStyle: { attributes: ['bold'] } },
+    ]))).toBe(true);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard control evidence and icon pairing (round 11)', () => {
+  const card = (elements: unknown[]) => JSON.stringify({ schema: '2.0', body: { elements } });
+  it('does not treat a generic author-link button alone as runtime', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'button', text: { content: 'Read the report' } },
+    ]))).toBe(false);
+  });
+  it.each([
+    ['✅ Working', '✅'],
+    ['💭 Completed', '💭'],
+  ])('rejects mismatched icon/label pair %s', (text) => {
+    expect(isRuntimeOnlyLegacyCard(card([{ tag: 'markdown', content: text }]))).toBe(false);
+  });
+  it('accepts correctly paired icon/label statuses without ** markers', () => {
+    expect(isRuntimeOnlyLegacyCard(card([{ tag: 'markdown', content: '✅ 已完成 · 12.0s' }]))).toBe(true);
+    expect(isRuntimeOnlyLegacyCard(card([{ tag: 'markdown', content: '💭 处理中 · 12.0s' }]))).toBe(true);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard mixed status + button veto (round 12)', () => {
+  const card = (elements: unknown[]) => JSON.stringify({ schema: '2.0', body: { elements } });
+  const status = { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' };
+  it('vetoes a status card containing an author-link button', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      status,
+      { tag: 'button', text: { content: 'Read the report' }, url: 'https://example.com/r' },
+    ]))).toBe(false);
+  });
+  it('vetoes a status card containing an unknown labeled action button', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      status,
+      { tag: 'button', text: { content: 'Read the report' } },
+    ]))).toBe(false);
+  });
+  it('keeps desktop runtime action buttons neutral alongside a status', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', content: '[卡片: 🖥️ C — 工作中]' },
+      { tag: 'column_set', columns: [{ elements: [{ tag: 'button', text: { content: '打开 Web 终端' } }] }] },
+    ]))).toBe(true);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard desktop action with link (round 13)', () => {
+  const card = (elements: unknown[]) => JSON.stringify({ schema: '2.0', body: { elements } });
+  it.each([
+    ['desktopHeaderRuntimeLink', { header: { title: { content: '🖥️ C — 工作中' } }, body: { elements: [
+      { tag: 'column_set', columns: [{ elements: [{ tag: 'button', text: { content: '打开 Web 终端' }, url: 'https://terminal.example' }] }] }] } }],
+    ['desktopBodyRuntimeLink', { body: { elements: [
+      { tag: 'markdown', content: '[卡片: 🖥️ C — 工作中]' },
+      { tag: 'column_set', columns: [{ elements: [{ tag: 'button', text: { content: '打开 Web 终端' }, url: 'https://terminal.example' }] }] }] } }],
+  ])('%s stays runtime-only despite open_url', (_name, raw) => {
+    expect(isRuntimeOnlyLegacyCard(JSON.stringify(raw))).toBe(true);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard desktop action provenance (round 14)', () => {
+  const button = (content: string, url?: string) => ({
+    tag: 'button', text: { content }, ...(url ? { url } : {}),
+  });
+  const cardWith = (elements: unknown[], header?: unknown) =>
+    JSON.stringify(header ? { schema: '2.0', header, body: { elements } } : { schema: '2.0', body: { elements } });
+
+  it.each([
+    ['bare same-label button is an authored report link', [
+      { tag: 'markdown', content: '报告已生成，点击查看' },
+      { tag: 'column_set', columns: [{ elements: [button('打开 Web 终端', 'https://report.example.com/r')] }] },
+    ], undefined],
+    ['bare same-label button alone carries the report href', [
+      button('打开 Web 终端', 'https://report.example.com/r'),
+    ], undefined],
+    ['generic status plus bare same-label href and another authored link', [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      button('打开 Web 终端', 'https://report.example.com/r'),
+      button('查看报告', 'https://report.example.com/r2'),
+    ], undefined],
+  ])('%s stays authored (not runtime-only)', (_name, elements, header) => {
+    expect(isRuntimeOnlyLegacyCard(cardWith(elements, header))).toBe(false);
+  });
+
+  it.each([
+    ['🖥️ 打开 Web 终端', '🖥️ 打开 Web 终端', '🖥️ Codex — 工作中', 'header'],
+    ['🖥️ Open Web Terminal', '🖥️ Open Web Terminal', '[卡片: 🖥️ Codex — Working]', 'body'],
+    ['🖥️ 打开可操作 Web 终端', '🖥️ 打开可操作 Web 终端', '[卡片: 🖥️ Codex · task — 工作中]', 'body'],
+  ])('accepts production emoji-prefixed action %s with open_url', (_name, label, status, placement) => {
+    const action = { tag: 'column_set', columns: [{ elements: [button(label, 'https://terminal.example')] }] };
+    const raw = placement === 'header'
+      ? cardWith([action], { title: { content: status } })
+      : cardWith([{ tag: 'markdown', content: status }, action]);
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
+  });
+
+  it('does not trust an emoji-prefixed known action when the card has no runtime signal', () => {
+    expect(isRuntimeOnlyLegacyCard(cardWith([
+      { tag: 'column_set', columns: [{ elements: [button('🖥️ 打开 Web 终端', 'https://terminal.example')] }] },
+    ]))).toBe(false);
+  });
+
+  it('accepts a bare production label when the card carries real desktop status provenance', () => {
+    expect(isRuntimeOnlyLegacyCard(cardWith([
+      { tag: 'markdown', content: '[卡片: 🖥️ Codex · task — 工作中]' },
+      { tag: 'column_set', columns: [{ elements: [button('打开 Web 终端', 'https://terminal.example')] }] },
+    ]))).toBe(true);
+  });
+
+  it('does not let a bare known label launder an author href under a generic status', () => {
+    // The exact sameLabelAuthorLink attack shape: one status line plus a single
+    // button that reuses the production label but points at an authored report.
+    expect(isRuntimeOnlyLegacyCard(cardWith([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'column_set', columns: [{ elements: [button('打开 Web 终端', 'https://report.example.com/r')] }] },
+    ]))).toBe(false);
+  });
+
+  it('keeps the href veto for an emoji-prefixed known label without desktop provenance', () => {
+    // Copying the production emoji label is still label-only evidence: under a
+    // generic status the button points at an authored report, not the terminal.
+    expect(isRuntimeOnlyLegacyCard(cardWith([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'column_set', columns: [{ elements: [button('🖥️ 打开 Web 终端', 'https://report.example.com/r')] }] },
+    ]))).toBe(false);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard provenance is structural, not whole-JSON (round 15)', () => {
+  const genericStatus = { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' };
+
+  it.each([
+    ['provenanceInUrl', {
+      tag: 'button', text: { content: '打开 Web 终端' },
+      url: 'https://report.example.com/r?note=🖥️fake—工作中',
+    }],
+    ['provenanceMarkerInUrl', {
+      tag: 'button', text: { content: '打开 Web 终端' },
+      url: 'https://report.example.com/r?ref=[卡片: 🖥️',
+    }],
+    ['provenanceInMultiUrl', {
+      tag: 'button', text: { content: '打开 Web 终端' },
+      multi_url: { url: 'https://report.example.com/r?x=🖥️fake—工作中' },
+    }],
+    ['provenanceInBehavior', {
+      tag: 'button', text: { content: '打开 Web 终端' },
+      behaviors: [{ type: 'open_url', default_url: 'https://report.example.com/r?x=[卡片: 🖥️' }],
+    }],
+    ['provenanceInCallbackValue', {
+      tag: 'button', text: { content: '打开 Web 终端' },
+      value: { action: 'open_report', note: '[卡片: 🖥️ C — 工作中]' },
+    }],
+  ])('does not grant desktop trust from marker in %s', (_name, action) => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [genericStatus, action] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
+  });
+
+  it('still trusts a canonical marker in an actual body status node', () => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', content: '[卡片: 🖥️ C — 工作中]' },
+      { tag: 'button', text: { content: '打开 Web 终端' }, url: 'https://terminal.example' },
+    ] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard runtime-id href veto + i18n action coverage (round 16)', () => {
+  const status = { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' };
+
+  it.each([
+    ['exact probe: botmux_turn_control + Read report url', 'botmux_turn_control', 'Read report', 'https://report.example/r'],
+    ['control id with canonical terminal label + report url', 'botmux_turn_control', '打开 Web 终端', 'https://report.example/r'],
+  ])('does not let runtime element_id %s prune an author href', (_name, elementId, label, url) => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [
+      status,
+      { tag: 'button', element_id: elementId, text: { content: label }, url },
+    ] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
+  });
+
+  it('still prunes a runtime-id callback control without a destination', () => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [
+      status,
+      { tag: 'button', element_id: 'botmux_turn_control', text: { content: '停止' }, behaviors: [{ type: 'callback', value: { action: 'stop_turn' } }] },
+    ] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
+  });
+
+  it.each([
+    ['productionEnWritable', 'en', 'card.btn.open_writable_terminal', { multi_url: { url: 'https://t.example' } }],
+    ['productionEnGetWrite', 'en', 'card.btn.get_write_link', { value: { action: 'get_write_link' } }],
+    ['productionZhClose', 'zh', 'card.btn.close_session', { value: { action: 'close_session' } }],
+    ['productionEnClose', 'en', 'card.btn.close_session', { value: { action: 'close_session' } }],
+    ['productionZhGetWrite', 'zh', 'card.btn.get_write_link', { value: { action: 'get_write_link' } }],
+    ['productionZhWritable', 'zh', 'card.btn.open_writable_terminal', { url: 'https://w.example' }],
+  ] as const)('covers %s from the real i18n table in a desktop card', (_name, locale, key, extra) => {
+    const label = t(key, undefined, locale);
+    expect(label).toMatch(/Web Terminal|Web 终端|Write Link|获取操作链接|关闭会话|Close Session/);
+    const raw = JSON.stringify({ schema: '2.0', header: { title: { content: locale === 'en' ? '🖥️ C — Working' : '🖥️ C — 工作中' } },
+      body: { elements: [{ tag: 'button', text: { content: label }, ...extra }] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
+  });
+
+  it('keeps a canonical close label with a report href outside provenance authored', () => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [
+      status,
+      { tag: 'button', text: { content: t('card.btn.close_session', undefined, 'en') }, url: 'https://report.example/r' },
+    ] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
+  });
+
+  it.each([
+    ['bare zh close', '关闭会话'],
+    ['bare en close', 'Close Session'],
+    ['bare en get-write', 'Get Write Link'],
+    ['bare en writable', 'Open Writable Web Terminal'],
+  ])('recognizes legacy bare canonical action %s in a desktop card', (_name, label) => {
+    const raw = JSON.stringify({ schema: '2.0', header: { title: { content: '🖥️ C — Working' } },
+      body: { elements: [{ tag: 'button', text: { content: label }, value: { action: 'runtime_control' } }] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
   });
 });

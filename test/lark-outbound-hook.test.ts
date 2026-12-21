@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
   getObservedMessage: vi.fn(),
 }));
 
-vi.mock('../src/services/group-context-settings-store.js', () => ({ getGroupContextSettings: () => ({ enabled: mocks.sharing }) }));
+vi.mock('../src/services/group-context-settings-store.js', () => ({ getGroupContextSettings: () => ({ enabled: mocks.sharing, mode: 'history' }) }));
 vi.mock('../src/services/group-context-runtime.js', () => ({ observePublishedGroupMessage: mocks.observePublished }));
 vi.mock('../src/services/group-context-store.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/services/group-context-store.js')>(),
@@ -470,7 +470,7 @@ describe('Lark outbound hook provider replay suppression', () => {
       await replyMessage('app', 'om_parent', 'reply body', 'text', false);
       const sparse = store.getGroupContextMessage('app', 'oc_chat', 'om_reply')!;
       expect(sparse).toMatchObject({ conversationScope: undefined, parentId: 'om_parent' });
-      ingest.setGroupContextSettingsResolver(() => ({ enabled: true }));
+      ingest.setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const }));
       ingest.ingestGroupContextEvent('app', {
         sender: { sender_type: 'app', sender_id: { app_id: 'app' } },
         message: { message_id: 'om_reply', chat_id: 'oc_chat', chat_type: 'group', message_type: 'text', content: '{"text":"reply body"}', create_time: String(sparse.createTime), root_id: 'om_parent', parent_id: 'om_parent', thread_id: 'omt_created_later' },
