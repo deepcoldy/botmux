@@ -78,6 +78,7 @@ function useReplayingCardTransport() {
   const physical = new Map<string, { chatId: string; card: any; messageId: string; uuid: string }>();
   const byMessageId = new Map<string, { chatId: string; card: any; messageId: string; uuid: string }>();
   let drop: { gate: Promise<void>; release: () => void } | undefined;
+  let replayGate: { gate: Promise<void>; release: () => void; entered: () => void } | undefined;
   const trackedDeps: DecisionBoardServiceDeps = {
     ...deps,
     cards: {
@@ -86,7 +87,15 @@ function useReplayingCardTransport() {
         const card = JSON.parse(cardJson);
         attempts.push({ chatId, card, uuid });
         const replay = physical.get(uuid);
-        if (replay) return replay.messageId;
+        if (replay) {
+          if (replayGate) {
+            const gate = replayGate;
+            replayGate = undefined;
+            gate.entered();
+            await gate.gate;
+          }
+          return replay.messageId;
+        }
         const messageId = `om_card_${sent.length + 1}`;
         const accepted = { chatId, card, messageId, uuid };
         physical.set(uuid, accepted);
@@ -127,6 +136,14 @@ function useReplayingCardTransport() {
       const gate = new Promise<void>(resolve => { release = resolve; });
       drop = { gate, release };
       return release;
+    },
+    gateReplayNext(): { release: () => void; entered: Promise<void> } {
+      let release!: () => void;
+      let enter!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const entered = new Promise<void>(resolve => { enter = resolve; });
+      replayGate = { gate, release, entered: enter };
+      return { release, entered };
     },
   };
 }
@@ -1584,6 +1601,41 @@ describe('发送响应丢失与配置竞态', () => {
     expect(callbackButtons(newCard)).toHaveLength(0);
     expect(callbackButtons(oldCard)).toHaveLength(0);
     const oldBody = JSON.stringify(oldCard);
+    expect(oldBody).not.toContain('已发起新一轮拍板，见下方');
+    expect(oldBody).toContain('这张卡片已过期');
+  });
+
+  it('sendUuid 恢复补发在途时事项离开 decide：发卡返回后复核状态，旧卡用中性 replaced 而非 superseded (#5797)', async () => {
+    const transport = useReplayingCardTransport();
+    const seq = await addDecide();
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1']);
+
+    // 先离开 decide 再重入，产生第二轮；第二轮重发被受理但响应丢失：记录仍指 om_card_1，sendUuid 已落库。
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    const releaseLost = transport.dropNextResponse();
+    await service.cli({
+      action: 'set', ref: String(seq),
+      fields: { state: 'decide', question: '第二轮要选吗？' },
+      options: ['A=继续', 'B=回滚'],
+    }, { sessionId: 's' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    releaseLost();
+    await service.cardsIdle();
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
+    expect(service.store().getCard(APP, seq)?.sendUuid).toBeTruthy();
+
+    // 恢复补发沿用同一 uuid 回放 om_card_2：在补发请求在途期间把事项改成 active。
+    const replayGate = transport.gateReplayNext();
+    const reconcile = service.reconcileCards();
+    await replayGate.entered;
+    service.store().updateItem(APP, seq, { state: 'active' });
+    replayGate.release();
+    await reconcile;
+
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    const oldBody = JSON.stringify(transport.byMessageId.get('om_card_1')!.card);
     expect(oldBody).not.toContain('已发起新一轮拍板，见下方');
     expect(oldBody).toContain('这张卡片已过期');
   });
