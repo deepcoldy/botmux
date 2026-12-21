@@ -157,7 +157,14 @@ const BIND_INSERT_SQL = `
   INSERT INTO provider_uuid_lineage
     (lineage_key, provider_uuid, ledger_id, current_fingerprint, legacy_fingerprint, created_at, last_used_at)
   VALUES (?, ?, ?, ?, ?, ?, ?)
-  ON CONFLICT(lineage_key) DO NOTHING
+  ON CONFLICT(lineage_key) DO UPDATE SET
+    provider_uuid = excluded.provider_uuid,
+    ledger_id = excluded.ledger_id,
+    current_fingerprint = excluded.current_fingerprint,
+    legacy_fingerprint = excluded.legacy_fingerprint,
+    created_at = excluded.created_at,
+    last_used_at = excluded.last_used_at
+  WHERE provider_uuid_lineage.created_at < ?
 `;
 
 const BIND_SELECT_SQL = `
@@ -187,13 +194,28 @@ export class MemoryProviderUuidRegistry implements ProviderUuidRegistryStore {
   private readonly rows = new Map<string, ProviderUuidBinding>();
 
   bindOrGet(input: BindProviderUuidInput): ProviderUuidBinding {
+    const now = input.createdAt ?? Date.now();
     const existing = this.rows.get(input.lineageKey);
     if (existing) {
-      const now = input.createdAt ?? Date.now();
+      // An expired row is not a live idempotency key: refresh it to the new
+      // candidate instead of returning the stale UUID (aligns with SQLite's
+      // conditional UPSERT and the `get` TTL contract; review of #5867 R3).
+      if (isProviderUuidBindingExpired(existing, now)) {
+        const refreshed: ProviderUuidBinding = {
+          lineageKey: input.lineageKey,
+          providerUuid: input.providerUuid,
+          ledgerId: input.ledgerId ?? '',
+          ...(input.currentFingerprint !== undefined ? { currentFingerprint: input.currentFingerprint } : {}),
+          ...(input.legacyFingerprint !== undefined ? { legacyFingerprint: input.legacyFingerprint } : {}),
+          createdAt: now,
+          lastUsedAt: now,
+        };
+        this.rows.set(input.lineageKey, refreshed);
+        return { ...refreshed };
+      }
       existing.lastUsedAt = now;
       return { ...existing };
     }
-    const now = input.createdAt ?? Date.now();
     const binding: ProviderUuidBinding = {
       lineageKey: input.lineageKey,
       providerUuid: input.providerUuid,
@@ -374,9 +396,10 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
       // busy budget: a blocking DELETE here would hold the lock for up to 30s and
       // make queued openers exceed their own 30s lock-acquisition budget
       // (FILE_LOCK_TIMEOUT, review of #5867 R2). Use a zero budget so a
-      // contended write lock skips this cleanup immediately. Expired rows are
-      // never served because `get` enforces the TTL, and a later open sweeps
-      // them; restore the steady-state budget for the returned store's writes.
+      // contended write lock skips this cleanup immediately. This is only table
+      // hygiene: an expired row that survives is still never served, because
+      // both `get` and the TTL-aware `bindOrGet` enforce the TTL. A later open
+      // sweeps it; restore the steady-state budget for the returned store's writes.
       try {
         db.exec('PRAGMA busy_timeout=0;');
         store.prune();
@@ -410,6 +433,9 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
     const providerUuid = input.providerUuid?.trim();
     if (!lineageKey || !providerUuid) throw new Error('provider uuid lineage bind requires key and uuid');
     const now = input.createdAt ?? Date.now();
+    // Only an expired existing row is replaced by the new candidate; a live
+    // row keeps first-writer-wins (the UPSERT WHERE is false for it).
+    const expiryCutoff = now - PROVIDER_UUID_REGISTRY_TTL_MS;
     this.stmt('insert', BIND_INSERT_SQL).run(
       lineageKey,
       providerUuid,
@@ -418,6 +444,7 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
       input.legacyFingerprint ?? null,
       now,
       now,
+      expiryCutoff,
     );
     const binding = this.selectRow(lineageKey);
     if (!binding) throw new Error('provider uuid lineage bind did not persist');

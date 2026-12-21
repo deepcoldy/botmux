@@ -127,6 +127,20 @@ describe('MemoryProviderUuidRegistry', () => {
     expect(store.prune(now)).toBe(1);
     expect(store.get('old', now)).toBeUndefined();
   });
+
+  it('refreshes an expired binding on bindOrGet instead of returning the stale UUID (#4949 R3)', () => {
+    const store = new MemoryProviderUuidRegistry();
+    const now = Date.now();
+    store.bindOrGet({ lineageKey: 'old', providerUuid: 'bts_old', createdAt: now - PROVIDER_UUID_REGISTRY_TTL_MS - 1000 });
+    // A late re-bind of the same lineage after TTL must mint/persist the new UUID.
+    const rebound = store.bindOrGet({ lineageKey: 'old', providerUuid: 'bts_new', createdAt: now });
+    expect(rebound.providerUuid).toBe('bts_new');
+    expect(store.get('old', now)?.providerUuid).toBe('bts_new');
+    // A live row still wins first-writer-wins and is not overwritten.
+    store.bindOrGet({ lineageKey: 'live', providerUuid: 'bts_live', createdAt: now });
+    const race = store.bindOrGet({ lineageKey: 'live', providerUuid: 'bts_later', createdAt: now });
+    expect(race.providerUuid).toBe('bts_live');
+  });
 });
 
 describe('SqliteProviderUuidRegistry', () => {
@@ -176,6 +190,23 @@ describe('SqliteProviderUuidRegistry', () => {
     const removed = store.prune(now, PROVIDER_UUID_REGISTRY_TTL_MS);
     expect(removed).toBe(1);
     expect(store.get('fresh', now)?.providerUuid).toBe('bts_fresh');
+  });
+
+  it('SQLite bindOrGet refreshes an expired row atomically and keeps first-writer-wins for live rows (#4949 R3)', () => {
+    const store = SqliteProviderUuidRegistry.open(join(dir, 'expired-bind.sqlite'));
+    stores.push(store);
+    const now = Date.now();
+    // Seed an expired row directly (as if a contention-skipped startup prune left it).
+    store.bindOrGet({ lineageKey: 'old', providerUuid: 'bts_old', createdAt: now - PROVIDER_UUID_REGISTRY_TTL_MS - 1000 });
+    const rebound = store.bindOrGet({ lineageKey: 'old', providerUuid: 'bts_new' });
+    expect(rebound.providerUuid).toBe('bts_new');
+    expect(store.get('old')?.providerUuid).toBe('bts_new');
+
+    // A live row must not be overwritten by a competing candidate.
+    store.bindOrGet({ lineageKey: 'live', providerUuid: 'bts_live' });
+    const race = store.bindOrGet({ lineageKey: 'live', providerUuid: 'bts_later' });
+    expect(race.providerUuid).toBe('bts_live');
+    expect(store.get('live')?.providerUuid).toBe('bts_live');
   });
 
   it('does not quarantine/rename the path on a non-corruption open failure (directory path)', async () => {
@@ -482,4 +513,91 @@ describe('SqliteProviderUuidRegistry', () => {
       holder.kill('SIGTERM');
     }
   }, 90_000);
+
+  const startTimedWriterHolder = (dbPath: string, holdMs: number) => {
+    const source = `
+      import { openDatabaseSyncOrThrow } from './src/services/sqlite-compat.js';
+      const db = openDatabaseSyncOrThrow(${JSON.stringify(dbPath)});
+      db.exec('PRAGMA busy_timeout=0;');
+      db.exec('BEGIN IMMEDIATE');
+      console.log('HOLDER_READY');
+      setTimeout(() => {
+        try { db.exec('ROLLBACK'); } catch {}
+        try { db.close(); } catch {}
+        process.exit(0);
+      }, ${holdMs});
+    `;
+    const proc = spawnTsEvalWithRepoImports(source, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    proc.stdout?.on('data', d => { out += String(d); });
+    proc.stderr?.on('data', d => { err += String(d); });
+    const ready = new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 15_000;
+      const tick = () => {
+        if (out.includes('HOLDER_READY')) return resolve();
+        if (Date.now() > deadline) return reject(new Error(`holder not ready: ${err.slice(-400)}`));
+        setTimeout(tick, 50);
+      };
+      tick();
+    });
+    const exited = new Promise<number | null>(resolve => proc.on('close', code => resolve(code)));
+    return { proc, ready, exited, getErr: () => err };
+  };
+
+  it('bindOrGet returns the fresh UUID after a contention-skipped startup prune leaves an expired row (#4949 R3)', async () => {
+    const dbPath = join(dir, 'expired-prune-skip.sqlite');
+    const seed = SqliteProviderUuidRegistry.open(dbPath);
+    seed.bindOrGet({
+      lineageKey: 'expired-lineage',
+      providerUuid: 'bts_old',
+      ledgerId: 'L',
+      createdAt: Date.now() - PROVIDER_UUID_REGISTRY_TTL_MS - 1000,
+    });
+    seed.close();
+
+    const holder = startTimedWriterHolder(dbPath, 1_500);
+    await holder.ready;
+    // Open while the writer holds the lock: the zero-budget startup prune skips
+    // and leaves the expired row.
+    const opened = SqliteProviderUuidRegistry.open(dbPath);
+    stores.push(opened);
+    await holder.exited; // lock released
+    try {
+      const binding = opened.bindOrGet({ lineageKey: 'expired-lineage', providerUuid: 'bts_new', ledgerId: 'L' });
+      expect(binding.providerUuid).toBe('bts_new');
+      expect(opened.get('expired-lineage')?.providerUuid).toBe('bts_new');
+    } finally {
+      opened.close();
+      const i = stores.indexOf(opened);
+      if (i >= 0) stores.splice(i, 1);
+    }
+  }, 30_000);
+
+  it('restores the 30s busy budget after the zero-budget startup prune so later binds wait on a writer (#4949 R3)', async () => {
+    const dbPath = join(dir, 'busy-restore.sqlite');
+    // Pre-create the schema so the opener takes the read-only fast path while
+    // the holder owns the write lock; the subsequent bind is the first write
+    // and is what must honor the restored budget.
+    const boot = SqliteProviderUuidRegistry.open(dbPath);
+    boot.close();
+    const holder = startTimedWriterHolder(dbPath, 3_000);
+    await holder.ready;
+    const registry = SqliteProviderUuidRegistry.open(dbPath);
+    stores.push(registry);
+    const started = Date.now();
+    try {
+      // This bind needs the write lock the holder still owns; the restored 30s
+      // budget must make it wait for release rather than fail with SQLITE_BUSY.
+      const binding = registry.bindOrGet({ lineageKey: 'k', providerUuid: 'bts_waited', ledgerId: 'L' });
+      const elapsed = Date.now() - started;
+      expect(binding.providerUuid).toBe('bts_waited');
+      expect(elapsed).toBeGreaterThan(1_000);
+    } finally {
+      registry.close();
+      const i = stores.indexOf(registry);
+      if (i >= 0) stores.splice(i, 1);
+      holder.proc.kill('SIGTERM');
+    }
+  }, 30_000);
 });
