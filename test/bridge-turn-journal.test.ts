@@ -126,23 +126,32 @@ describe('bridge turn journal file ops', () => {
     expect(readBridgeTurnJournal(path)).toEqual([]);
   });
 
-  it('round-trips Doubao export metadata and drops only malformed optional state', () => {
+  it('round-trips Doubao export anchors, reads legacy checkpoints, and drops only malformed optional state', () => {
     const doubaoExport = { trajectoryOffset: 123, calls: [
       { id: 'call-1', description: '描述一' },
       { id: 'call-2' },
       { id: 'call-3', description: '描述一' },
+      { id: 'call-4', anchor: '已查找文件内容 "quota" in /workspace/demo/src' },
+      { id: 'call-5', awaitingDeviceName: true as const },
     ] };
     appendBridgeTurnJournalEntry(path, entry({ doubaoExport }));
     expect(readBridgeTurnJournal(path)[0]?.doubaoExport).toEqual(doubaoExport);
 
-    const malformed = entry();
-    writeFileSync(path, JSON.stringify({ version: 1, pending: [{
-      ...malformed, doubaoExport: { trajectoryOffset: 123, calls: [{ id: '' }] },
-    }] }));
-    const recovered = readBridgeTurnJournal(path);
-    expect(recovered).toHaveLength(1);
-    expect(recovered[0]?.turnId).toBe('turn-1');
-    expect(recovered[0]?.doubaoExport).toBeUndefined();
+    // Journals written before deterministic anchors contain only id/description.
+    const legacy = { trajectoryOffset: 122, calls: [{ id: 'legacy' }, { id: 'legacy-desc', description: '旧描述' }] };
+    writeFileSync(path, JSON.stringify({ version: 1, pending: [entry({ doubaoExport: legacy })] }));
+    expect(readBridgeTurnJournal(path)[0]?.doubaoExport).toEqual(legacy);
+
+    for (const call of [{ id: '' }, { id: 'bad-anchor', anchor: 42 }, { id: 'bad-pending', awaitingDeviceName: false }]) {
+      const malformed = entry();
+      writeFileSync(path, JSON.stringify({ version: 1, pending: [{
+        ...malformed, doubaoExport: { trajectoryOffset: 123, calls: [call] },
+      }] }));
+      const recovered = readBridgeTurnJournal(path);
+      expect(recovered).toHaveLength(1);
+      expect(recovered[0]?.turnId).toBe('turn-1');
+      expect(recovered[0]?.doubaoExport).toBeUndefined();
+    }
   });
 
   it('re-marking the same turnId+attempt replaces the old entry', () => {
