@@ -84,9 +84,14 @@ export interface PlatformAuthorizationRequestArgs {
   /** Direct Bot only: create the request with skipDm=true and deliver its safe
    * request URL in the current conversation. A throw automatically retries the
    * same platform-deduped request with skipDm=false for the platform DM fallback. */
-  inPlaceDelivery?: (request: CredentialRequestMetadata & {
-    requestId: string; authorizeUrl: string; tools: readonly TriggerUserAuthTool[];
-  }) => Promise<{ autoContinue: boolean } | void>;
+  inPlaceDelivery?: {
+    (request: CredentialRequestMetadata & {
+      requestId: string; authorizeUrl: string; tools: readonly TriggerUserAuthTool[];
+      unionId?: string; unionEpoch?: number;
+    }): Promise<{ autoContinue: boolean } | void>;
+    /** 绑定 Lark 在解析 union_id 前就已冻结身份，发卡和降级私信都须核对。 */
+    acceptsAuthority?: (unionId: string, unionEpoch: number) => boolean;
+  };
 }
 
 /** Project only the exact turn's daemon-frozen Lark position into optional
@@ -222,7 +227,12 @@ async function ask(
   if (liveTools.length !== tools.length || liveTools.some((tool, index) => tool !== tools[index])) {
     return { kind: 'unavailable' };
   }
-  const bindingKey=activePlatformCredentialBindingKey(platformBindingUrlForTransport(args.botConfig.larkTransport)),epoch=readCliAuthEpoch(args.openId??''),unionEpoch=readCliAuthEpoch(unionId);
+  const selectedPlatformUrl = platformBindingUrlForTransport(args.botConfig.larkTransport);
+  const bindingKey = activePlatformCredentialBindingKey(selectedPlatformUrl);
+  const epoch = readCliAuthEpoch(args.openId ?? '');
+  const unionEpoch = readCliAuthEpoch(unionId);
+  const authorityStillCurrent = () => (!bindingKey || bindingKey === activePlatformCredentialBindingKey(selectedPlatformUrl))
+    && epoch === readCliAuthEpoch(args.openId ?? '') && unionEpoch === readCliAuthEpoch(unionId);
   onDispatch();
   const result = await d.request({
     unionId, appId: args.botConfig.larkAppId, tools,
@@ -244,24 +254,27 @@ async function ask(
     switch (result.status) {
       case 'sent': {
         if (!args.inPlaceDelivery) return { kind: 'sent', deduped: result.deduped, ...metadata };
-        const selectedPlatformUrl = platformBindingUrlForTransport(args.botConfig.larkTransport);
+        const { acceptsAuthority } = args.inPlaceDelivery;
+        const deliveryAllowed = () => callerAllowed(args)
+          && (!acceptsAuthority || (authorityStillCurrent() && acceptsAuthority(unionId, unionEpoch)));
         const platformUrl = activePlatformCredentialUrl(selectedPlatformUrl);
         const authorizeUrl = result.authorizeUrl ?? (result.requestId && platformUrl
           ? credentialRequestAuthorizeUrl(result.requestId, platformUrl) : undefined);
         try {
-          if (!callerAllowed(args)) return { kind: 'unavailable', guardRefused: true };
+          if (!deliveryAllowed()) return { kind: 'unavailable', guardRefused: true };
           if (!result.requestId || !authorizeUrl) throw new Error('request metadata missing');
           const delivered = await args.inPlaceDelivery({
             ...metadata, requestId: result.requestId, authorizeUrl, tools,
+            ...(acceptsAuthority ? { unionId, unionEpoch } : {}),
           });
-          if (!callerAllowed(args)) return { kind: 'unavailable', guardRefused: true };
+          if (!deliveryAllowed()) return { kind: 'unavailable', guardRefused: true };
           return {
             kind: 'sent', deduped: result.deduped, delivery: 'in_place', ...metadata, authorizeUrl,
             ...(delivered ? { autoContinue: delivered.autoContinue } : {}),
           };
         } catch (error) {
           logger.warn(`[platform-auth] in-place authorization card not delivered: ${error instanceof Error ? error.message : String(error)}`);
-          if (!callerAllowed(args)) return { kind: 'unavailable', guardRefused: true };
+          if (!deliveryAllowed()) return { kind: 'unavailable', guardRefused: true };
           // The platform deduplicates this person/app/tools/scopes request for
           // ten minutes, so the second call reuses requestId and adds its DM.
           return await ask({ ...args, inPlaceDelivery: undefined }, tools, scopes, d, onDispatch, true);
@@ -289,9 +302,6 @@ async function ask(
       // Only a scoped Lark request has a meaningful fallback. In particular, a
       // non-Lark-only response must never recurse into the identical tool set.
       if (!tools.includes('lark-cli') || scopes.length === 0) return unavailable('invalid scope_not_enabled response');
-      const selectedPlatformUrl = platformBindingUrlForTransport(args.botConfig.larkTransport);
-      const authorityStillCurrent = () => (!bindingKey || bindingKey === activePlatformCredentialBindingKey(selectedPlatformUrl))
-        && epoch === readCliAuthEpoch(args.openId ?? '') && unionEpoch === readCliAuthEpoch(unionId);
       if (!callerAllowed(args) || !authorityStillCurrent()) return { kind: 'unavailable', guardRefused: true };
       const remember = () => rememberPlatformScopeFallback({
         platformUrl: activePlatformCredentialUrl(selectedPlatformUrl),
