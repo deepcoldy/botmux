@@ -515,6 +515,27 @@ describe('CodexAppCotCollector', () => {
       .toEqual(['First.', 'Second.']);
   });
 
+  it('keeps a real streamed ellipsis when recovering a completion-only tail', () => {
+    // Review P2: "…" is ambiguous — it can be a synthetic cap marker OR genuine
+    // model text the stream already emitted. Only a confirmed cap marker may be
+    // dropped from the offset mapping; a real ellipsis must stay so completion
+    // emits just the new tail and never duplicates the ellipsis ("……Tail.").
+    const body = '思'.repeat(117);
+    const collector = new CodexAppCotCollector();
+    const entries = [
+      ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'First.' }),
+      ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: `\n\n  ${body}` }),
+      ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: '…' }),
+      ...collector.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: ['First.', `  ${body}…Tail.`] },
+      }),
+    ];
+    const texts = entries.filter(entry => entry.kind === 'thinking').map(entry => entry.text);
+    expect(texts).toEqual(['First.', `${body}…`, 'Tail.']);
+    expect(texts.join('')).not.toContain('……');
+    expect(texts.join('').split('…').length - 1).toBe(1);
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [

@@ -39,10 +39,6 @@ function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string
   return capUtf8(bounded(value, maxChars), maxBytes);
 }
 
-function boundedUtf8Raw(value: unknown, maxChars: number, maxBytes: number): string {
-  return capUtf8(boundedRaw(value, maxChars), maxBytes);
-}
-
 // Authoritative completed text shares the stream's leading-trimmed coordinates
 // (leading whitespace stripped before capping; internal and trailing whitespace
 // preserved until emission) so `startsWith` and `emitted` stay aligned while
@@ -52,11 +48,6 @@ function boundedAuthoritative(value: unknown, maxChars: number, maxBytes: number
   const text = typeof value === 'string' ? value.trimStart() : '';
   if (!text) return '';
   return capUtf8(boundedRaw(text, maxChars), maxBytes);
-}
-
-function appendBounded(current: string, delta: string, max: number): string {
-  const text = `${current}${delta}`;
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
 function json(value: unknown, max: number): string {
@@ -228,6 +219,7 @@ function recoverNormalizedTail(
   emitted: number,
   normalized: string,
   aligned: string,
+  trailingMarkerSynthetic: boolean,
 ): string | undefined {
   if (!normalized) return undefined;
   const streamedBase = stripSyntheticCapEllipsis(streamedFull);
@@ -245,12 +237,13 @@ function recoverNormalizedTail(
     return undefined;
   }
   const emittedSlice = streamedFull.slice(0, emitted);
-  // `emitted` can advance across whitespace-only chunks all the way to the cap
-  // marker's coordinate, so the consumed prefix may include the synthetic "…".
-  // That marker is never real emitted text; drop it before mapping coordinates.
-  // If `emitted` overshot the (possibly byte-shrunk) buffer, leave the prefix as
-  // is so strict alignment aborts instead of re-emitting a boundary character.
-  const offsetPrefix = capPoisoned && emitted <= streamedFull.length
+  // Only a CONFIRMED synthetic cap marker may be dropped from the consumed
+  // prefix. A real "…" the model wrote and the stream already emitted must be
+  // kept, or the offset lands before it and completion re-emits "…Tail.".
+  // The marker is the buffer's last char, so it is inside the slice only when
+  // `emitted` reaches the full length; overshot coordinates stay untouched so
+  // strict alignment aborts instead of re-emitting a boundary character.
+  const offsetPrefix = trailingMarkerSynthetic && emitted === streamedFull.length
     ? stripSyntheticCapEllipsis(emittedSlice)
     : emittedSlice;
   const offset = alignNonWhitespacePrefix(offsetPrefix, normalized);
@@ -263,6 +256,10 @@ interface TextStreamState {
   emitted: number;
   summaryIndex?: number;
   summaryStarted?: boolean;
+  // Whether `full` currently ends with a "…" that was appended by a length/byte
+  // cap (synthetic), as opposed to a real ellipsis in the model's text. Needed
+  // so completion alignment only drops a confirmed marker, never emitted prose.
+  capped?: boolean;
 }
 
 function readyTextBoundary(text: string, trailingWhitespace: boolean): number {
@@ -317,7 +314,14 @@ export class CodexAppCotCollector {
     // whitespace-only separator deltas remain intact.
     const nextDelta = state.full.length === 0 ? delta.trimStart() : delta;
     if (!nextDelta) return state;
-    state.full = boundedUtf8Raw(appendBounded(state.full, nextDelta, THINKING_MAX_CHARS), THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    // Replicate the char then byte cap while recording whether the trailing "…"
+    // is synthetic. `full` itself is identical to the previous cap pipeline.
+    const merged = `${state.full}${nextDelta}`;
+    const charTruncated = merged.length > THINKING_MAX_CHARS;
+    const charBounded = charTruncated ? `${merged.slice(0, THINKING_MAX_CHARS - 1)}…` : merged;
+    const byteTruncated = Buffer.byteLength(charBounded, 'utf8') > THINKING_MAX_BYTES;
+    state.full = byteTruncated ? capUtf8(charBounded, THINKING_MAX_BYTES) : charBounded;
+    state.capped = charTruncated || byteTruncated;
     if (!existing) this.streams.set(key, state);
     return state;
   }
@@ -350,7 +354,13 @@ export class CodexAppCotCollector {
       if (normalized && normalized.startsWith(state.full)) {
         state.full = normalized;
       } else {
-        const recovered = recoverNormalizedTail(state.full, state.emitted, normalized, aligned);
+        const recovered = recoverNormalizedTail(
+          state.full,
+          state.emitted,
+          normalized,
+          aligned,
+          state.capped === true,
+        );
         if (recovered !== undefined) {
           this.streams.delete(key);
           return recovered ? [{ kind, text: recovered }] : [];
