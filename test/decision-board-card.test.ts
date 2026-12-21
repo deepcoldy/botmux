@@ -1600,9 +1600,9 @@ describe('发送响应丢失与配置竞态', () => {
     const oldCard = transport.byMessageId.get('om_card_1')!.card;
     expect(callbackButtons(newCard)).toHaveLength(0);
     expect(callbackButtons(oldCard)).toHaveLength(0);
-    const oldBody = JSON.stringify(oldCard);
-    expect(oldBody).not.toContain('已发起新一轮拍板，见下方');
-    expect(oldBody).toContain('这张卡片已过期');
+    // 语义断言：旧卡必须是「replaced」退休形态，而不是「superseded」；不钉具体文案。
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+    expect(oldCard).not.toEqual(service.cards!.render(seq, 'superseded')!.card);
   });
 
   it('sendUuid 恢复补发在途时事项离开 decide：发卡返回后复核状态，旧卡用中性 replaced 而非 superseded (#5797)', async () => {
@@ -1635,9 +1635,10 @@ describe('发送响应丢失与配置竞态', () => {
     await reconcile;
 
     expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
-    const oldBody = JSON.stringify(transport.byMessageId.get('om_card_1')!.card);
-    expect(oldBody).not.toContain('已发起新一轮拍板，见下方');
-    expect(oldBody).toContain('这张卡片已过期');
+    const oldCard = transport.byMessageId.get('om_card_1')!.card;
+    // 语义断言：返回后复核把 superseded 降级为 replaced；不钉具体文案。
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+    expect(oldCard).not.toEqual(service.cards!.render(seq, 'superseded')!.card);
   });
 
   it('renderToken 恢复 PATCH 遇永久失效：不再卡死旧 messageId，直接以新身份替换', async () => {
