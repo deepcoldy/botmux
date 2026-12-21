@@ -1589,6 +1589,14 @@ export interface Session {
     pendingSharedResumeImportGeneration?: number;
     pendingForkSession?: boolean;
     projectImportPending?: boolean;
+    /** A persisted opening marks the new snapshot shape. Its presence tells
+     * rollback to restore this whole group explicitly, including undefined
+     * fields whose keys disappear during the SQLite JSON round trip. Legacy
+     * snapshots without an opening keep their previous field semantics. */
+    antigravitySharedOpening?: Session['antigravitySharedOpening'];
+    sharedServer?: Session['sharedServer'];
+    lastTurn?: Session['lastTurn'];
+    lastHumanMessageAt?: Session['lastHumanMessageAt'];
     hasHistory: boolean;
   };
   /**

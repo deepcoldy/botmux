@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,7 +25,8 @@ const {
   updateSessionMock: vi.fn(),
 }));
 
-vi.mock('../src/core/shared-antigravity-opening.js', () => ({
+vi.mock('../src/core/shared-antigravity-opening.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/core/shared-antigravity-opening.js')>(),
   openAntigravitySharedConversation: (...args: unknown[]) => agyOpenMock(...args),
 }));
 
@@ -99,12 +100,30 @@ vi.mock('../src/core/session-controller.js', async (importOriginal) => ({
   controllerForSession: () => undefined,
 }));
 
+vi.mock('../src/core/session-discovery.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/core/session-discovery.js')>(),
+  validateAdoptTarget: () => true,
+}));
+
 import {
   forkWorker,
   initWorkerPool,
   setActiveSessionsRegistry,
 } from '../src/core/worker-pool.js';
 import { DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE } from '../src/core/existing-app-server.js';
+import { startAdoptSession, startCodexAppThreadSession, startResumeImportSession } from '../src/core/command-handler.js';
+import {
+  captureAntigravitySharedOpeningTakeoverSnapshot,
+  consumeAntigravitySharedOpeningForTakeover,
+} from '../src/core/shared-antigravity-opening.js';
+import { recordTurnOutcome } from '../src/core/turn-outcome.js';
+import { clearCodexInstanceBots, registerCodexInstanceBot } from '../src/services/codex-instance-pool.js';
+import {
+  acquireDeviceIsolationFreeze,
+  releaseDeviceIsolationFreeze,
+  resetDeviceIsolationActivationForTest,
+} from '../src/core/device-isolation-activation.js';
+import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 
 function makeFakeWorker() {
@@ -426,5 +445,461 @@ describe('worker-pool integration for Antigravity newTopics: create', () => {
     expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
     expect(ds.initConfig?.model).toBeUndefined();
     expect(ds.initConfig?.reasoningEffort).toBeUndefined();
+  });
+
+  it('consumes an unstarted opening for native resume import and restores it when launch fails', async () => {
+    const targetId = 'native-antigravity-resume-target';
+    const ds = makeSession();
+    ds.initialStartPending = false;
+    ds.initialStartClaimToken = undefined;
+    wireSession(ds, { existingAppServer: undefined });
+    const activeSessions = new Map([[activeSessionKey(ds), ds]]);
+    const deps = {
+      activeSessions,
+      sessionReply: sessionReplyMock,
+      getActiveCount: () => 0,
+      lastRepoScan: undefined,
+    } as any;
+
+    await startResumeImportSession({
+      cliSessionId: targetId, cwd: tempDir, title: 'Imported native conversation', lastActivityAt: 1,
+    }, ds, deps, 'cli_agy_pool');
+
+    expect(ds.session.cliSessionId).toBe(targetId);
+    expect(ds.session.antigravitySharedOpening).toBeUndefined();
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    expect(updateSessionMock.mock.calls[0]?.[1]).toEqual({
+      antigravitySharedBindingTransition: expect.objectContaining({ expectedCliSessionId: undefined }),
+    });
+
+    const rollback = makeSession({ sessionId: 'sess-agy-resume-rollback', rootMessageId: 'om_resume_rollback' });
+    rollback.initialStartPending = false;
+    rollback.initialStartClaimToken = undefined;
+    const previousOpening = structuredClone(rollback.session.antigravitySharedOpening);
+    wireSession(rollback, { existingAppServer: undefined });
+    const rollbackSessions = new Map([[activeSessionKey(rollback), rollback]]);
+    updateSessionMock.mockClear();
+    forkMock.mockClear();
+    forkMock.mockImplementationOnce(() => { throw new Error('spawn exploded'); });
+
+    await startResumeImportSession({
+      cliSessionId: targetId, cwd: tempDir, title: 'Rejected native import', lastActivityAt: 1,
+    }, rollback, { ...deps, activeSessions: rollbackSessions }, 'cli_agy_pool');
+
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    expect(rollback.session.cliSessionId).toBeUndefined();
+    expect(rollback.session.antigravitySharedOpening).toEqual(previousOpening);
+    expect(updateSessionMock.mock.calls.at(-1)?.[1]).toEqual({
+      antigravitySharedBindingTransition: expect.objectContaining({ expectedCliSessionId: targetId }),
+    });
+  });
+
+  it('consumes an unstarted opening for Codex App takeover and compensates a synchronous fork failure', async () => {
+    const thread = {
+      threadId: 'codex-app-target-thread', name: 'Codex App target', preview: 'preview', cwd: tempDir,
+    };
+    const ds = makeSession();
+    ds.initialStartPending = false;
+    ds.initialStartClaimToken = undefined;
+    wireSession(ds, { cliId: 'codex-app', existingAppServer: undefined });
+    const activeSessions = new Map([[activeSessionKey(ds), ds]]);
+    const deps = {
+      activeSessions,
+      sessionReply: sessionReplyMock,
+      getActiveCount: () => 0,
+      lastRepoScan: undefined,
+    } as any;
+
+    await startCodexAppThreadSession(thread, ds, deps, 'cli_agy_pool');
+
+    expect(ds.session.cliId).toBe('codex-app');
+    expect(ds.session.cliSessionId).toBe(thread.threadId);
+    expect(ds.session.antigravitySharedOpening).toBeUndefined();
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    expect(updateSessionMock.mock.calls[0]?.[1]).toEqual({
+      antigravitySharedBindingTransition: expect.objectContaining({ expectedCliSessionId: undefined }),
+    });
+
+    const rollback = makeSession({ sessionId: 'sess-agy-codex-rollback', rootMessageId: 'om_codex_rollback' });
+    rollback.initialStartPending = false;
+    rollback.initialStartClaimToken = undefined;
+    const previousOpening = structuredClone(rollback.session.antigravitySharedOpening);
+    wireSession(rollback, { cliId: 'codex-app', existingAppServer: undefined });
+    const rollbackSessions = new Map([[activeSessionKey(rollback), rollback]]);
+    updateSessionMock.mockClear();
+    forkMock.mockClear();
+    forkMock.mockImplementationOnce(() => { throw new Error('spawn exploded'); });
+
+    await expect(startCodexAppThreadSession(
+      { ...thread, threadId: 'codex-app-rejected-thread' },
+      rollback,
+      { ...deps, activeSessions: rollbackSessions },
+      'cli_agy_pool',
+    )).rejects.toThrow(/spawn exploded/);
+
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    expect(rollback.session.cliId).toBe('antigravity');
+    expect(rollback.session.cliSessionId).toBeUndefined();
+    expect(rollback.session.antigravitySharedOpening).toEqual(previousOpening);
+    expect(updateSessionMock.mock.calls.at(-1)?.[1]).toEqual({
+      antigravitySharedBindingTransition: expect.objectContaining({ expectedCliSessionId: 'codex-app-rejected-thread' }),
+    });
+  });
+
+  describe('durable takeover rollback overlaps', () => {
+    it('restores the pre-import turn boundary after a late receipt and a durable rejected retry', async () => {
+      const tempDir = mkdtempSync(join(tmpdir(), 'botmux-agy-real-rollback-probe-'));
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      const actualStore = await vi.importActual<typeof import('../src/services/session-store.js')>(
+        '../src/services/session-store.js',
+      );
+      process.env.SESSION_DATA_DIR = join(tempDir, 'data');
+      clearCodexInstanceBots();
+      registerCodexInstanceBot({
+        larkAppId: 'cli_agy_pool', larkAppSecret: 'secret', cliId: 'antigravity',
+        existingAppServer: { serverFile: DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE, newTopics: 'create' },
+      } as any);
+      actualStore.init('cli_agy_pool');
+      forkMock.mockReset();
+      forkMock.mockImplementation(() => makeFakeWorker());
+      checkWorkerAdmissionMock.mockReset();
+      checkWorkerAdmissionMock.mockReturnValue({ allowed: true, pressure: { warnings: [] } });
+      sessionReplyMock.mockReset();
+      sessionReplyMock.mockResolvedValue('om_reply');
+      initWorkerPool({
+        sessionReply: sessionReplyMock, getSessionWorkingDir: () => tempDir,
+        getActiveCount: () => 1, closeSession: vi.fn(),
+      });
+      try {
+        const row = actualStore.createSession('oc_real_rollback', 'om_real_rollback', 'Real rollback', 'group', 'thread', {
+          source: 'ordinary-feishu',
+        });
+        actualStore.mutateOwnedSessionsAtomically([row.sessionId], rows => {
+          const current = rows.get(row.sessionId)!;
+          current.antigravitySharedOpening = {
+            serverFile: DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE,
+            home: tempDir, cwd: tempDir, title: 'Real rollback',
+            projectRouteRevision: current.projectRouteRevision,
+            phase: 'created', conversationId: '12345678-1234-4234-8234-123456789abc',
+          };
+        }, { sharedThreadOpeningWrite: true });
+        const previousRow = actualStore.getOwnedSession(row.sessionId)!;
+        const previous = captureAntigravitySharedOpeningTakeoverSnapshot(previousRow);
+        const imported = structuredClone(previousRow);
+        imported.cliId = 'qodercli';
+        imported.cliSessionId = 'missing-native-target';
+        imported.projectRouteRevision = (imported.projectRouteRevision ?? 1) + 1;
+        imported.projectImportSource = 'resume_import';
+        imported.pendingSharedResumeImport = 'missing-native-target';
+        imported.pendingSharedResumeImportPrevious = {
+          ...previous,
+          workingDir: tempDir, title: previousRow.title, hasHistory: false,
+        };
+        actualStore.updateSession(imported, consumeAntigravitySharedOpeningForTakeover(imported, previous));
+
+        const ds = {
+          session: actualStore.getOwnedSession(row.sessionId)!,
+          larkAppId: 'cli_agy_pool', chatId: row.chatId, rootMessageId: row.rootMessageId,
+          scope: 'thread', workingDir: tempDir, worker: null, workerPort: null,
+          workerToken: null, workerViewToken: null, workerCardViewToken: null,
+          workerGeneration: 0, cliReady: false, cliReadyGeneration: 0,
+          hasHistory: true, initialStartPending: false, pendingMessages: [],
+          initConfig: { cliId: 'qodercli', readIsolation: true, backendType: 'pty' },
+        } as unknown as DaemonSession;
+        getBotMock.mockImplementation(() => ({
+          config: {
+            name: 'agy-shared-create', larkAppId: 'cli_agy_pool', larkAppSecret: 'secret',
+            cliId: 'qodercli', backendType: 'pty', env: { HOME: tempDir },
+            readIsolation: true, wrapperCli: undefined, existingAppServer: undefined,
+          }, botOpenId: 'ou_bot', botName: 'AgyBot',
+        }));
+        getOwnedMock.mockImplementation((id: string) => actualStore.getOwnedSession(id));
+        updateSessionMock.mockImplementation((session: any, options: any) => actualStore.updateSession(session, options));
+        mutateOwnedMock.mockImplementation((ids: string[], change: any, options: any) =>
+          actualStore.mutateOwnedSessionsAtomically(ids, change, options));
+        setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+
+        await recordTurnOutcome(ds, { turnId: 'late-old-worker-turn', status: 'cancelled' } as any, {
+          recoveryHandled: false, isFinalDelivered: () => false, now: () => 1_700_000_000_000,
+        });
+        ds.session.lastHumanMessageAt = new Date(1_700_000_000_000).toISOString();
+        actualStore.updateSession(ds.session);
+        expect(ds.session.lastTurn?.turnId).toBe('late-old-worker-turn');
+
+        actualStore.init('cli_agy_pool');
+        ds.session = actualStore.getOwnedSession(row.sessionId)!;
+        setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+        expect(forkWorker(ds, '', true)).toBe(false);
+
+        actualStore.init('cli_agy_pool');
+        const durable = actualStore.getOwnedSession(row.sessionId)!;
+        expect(durable.cliSessionId).toBeUndefined();
+        expect(durable.antigravitySharedOpening?.conversationId).toBe(previous.antigravitySharedOpening?.conversationId);
+        expect({ lastTurn: durable.lastTurn, lastHumanMessageAt: durable.lastHumanMessageAt })
+          .toEqual({ lastTurn: undefined, lastHumanMessageAt: undefined });
+      } finally {
+        clearCodexInstanceBots();
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('surfaces a process-adopt compensation failure when the old created reservation was reoccupied', async () => {
+      const tempDir = mkdtempSync(join(tmpdir(), 'botmux-agy-adopt-rollback-conflict-'));
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      const previousSandbox = process.env.BOTMUX_SANDBOX;
+      delete process.env.BOTMUX_SANDBOX;
+      const actualStore = await vi.importActual<typeof import('../src/services/session-store.js')>(
+        '../src/services/session-store.js',
+      );
+      process.env.SESSION_DATA_DIR = join(tempDir, 'data');
+      clearCodexInstanceBots();
+      registerCodexInstanceBot({
+        larkAppId: 'cli_agy_pool', larkAppSecret: 'secret', cliId: 'antigravity',
+        existingAppServer: { serverFile: DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE, newTopics: 'create' },
+      } as any);
+      actualStore.init('cli_agy_pool');
+      sessionReplyMock.mockReset();
+      sessionReplyMock.mockResolvedValue('om_reply');
+      initWorkerPool({
+        sessionReply: sessionReplyMock, getSessionWorkingDir: () => tempDir,
+        getActiveCount: () => 1, closeSession: vi.fn(),
+      });
+      try {
+        const conversationId = '22345678-1234-4234-8234-123456789abc';
+        const row = actualStore.createSession('oc_adopt_conflict', 'om_adopt_conflict', 'Adopt conflict', 'group', 'thread', {
+          source: 'ordinary-feishu',
+        });
+        const other = actualStore.createSession('oc_adopt_conflict', 'om_adopt_other', 'Other topic', 'group', 'thread', {
+          source: 'ordinary-feishu',
+        });
+        actualStore.mutateOwnedSessionsAtomically([row.sessionId], rows => {
+          const current = rows.get(row.sessionId)!;
+          current.antigravitySharedOpening = {
+            serverFile: DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE,
+            home: tempDir, cwd: tempDir, title: 'Adopt conflict',
+            projectRouteRevision: current.projectRouteRevision,
+            phase: 'created', conversationId,
+          };
+        }, { sharedThreadOpeningWrite: true });
+        const ds = {
+          session: actualStore.getOwnedSession(row.sessionId)!,
+          larkAppId: 'cli_agy_pool', chatId: row.chatId, rootMessageId: row.rootMessageId,
+          scope: 'thread', workingDir: tempDir, worker: null, workerPort: null,
+          workerToken: null, workerViewToken: null, workerCardViewToken: null,
+          workerGeneration: 0, cliReady: false, cliReadyGeneration: 0,
+          hasHistory: false, initialStartPending: false, pendingMessages: [],
+        } as unknown as DaemonSession;
+        ds.session.bytecloudBrokerStrict = true;
+        getBotMock.mockImplementation(() => ({
+          config: {
+            name: 'agy-shared-create', larkAppId: 'cli_agy_pool', larkAppSecret: 'secret',
+            cliId: 'antigravity', backendType: 'pty', env: { HOME: tempDir },
+            existingAppServer: undefined,
+          }, botOpenId: 'ou_bot', botName: 'AgyBot',
+        }));
+        getOwnedMock.mockImplementation((id: string) => actualStore.getOwnedSession(id));
+        updateSessionMock.mockImplementation((session: any, options: any) => actualStore.updateSession(session, options));
+        mutateOwnedMock.mockImplementation((ids: string[], change: any, options: any) =>
+          actualStore.mutateOwnedSessionsAtomically(ids, change, options));
+        const activeSessions = new Map([[activeSessionKey(ds), ds]]);
+        setActiveSessionsRegistry(activeSessions);
+
+        let persistCount = 0;
+        actualStore.__testOnly_setBeforeRowPersist(sessionId => {
+          if (sessionId !== row.sessionId) return;
+          persistCount += 1;
+          if (persistCount !== 2) return;
+          actualStore.__testOnly_setBeforeRowPersist(undefined);
+          const claim = actualStore.getOwnedSession(other.sessionId)!;
+          claim.cliSessionId = conversationId;
+          claim.sharedServer = {
+            transport: 'agy-connect', serverFile: DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE, home: tempDir,
+          };
+          delete claim.antigravitySharedOpening;
+          actualStore.updateSession(claim, {
+            antigravitySharedBindingTransition: {
+              expectedSharedServer: undefined, expectedCliSessionId: undefined,
+              expectedLastTurn: undefined, expectedLastHumanMessageAt: undefined,
+            },
+          });
+        });
+
+        await startAdoptSession({
+          source: 'tmux', tmuxTarget: 'fake:0.0', cliPid: 4242,
+          sessionId: 'native-process-target', cliId: 'antigravity', cwd: tempDir,
+          paneCols: 80, paneRows: 24,
+        }, ds, {
+          activeSessions, sessionReply: sessionReplyMock, getActiveCount: () => 1, lastRepoScan: undefined,
+        } as any, 'cli_agy_pool');
+
+        actualStore.init('cli_agy_pool');
+        const durable = actualStore.getOwnedSession(row.sessionId)!;
+        expect(durable.cliSessionId).toBe('native-process-target');
+        expect(durable.antigravitySharedOpening).toBeUndefined();
+        expect(actualStore.getOwnedSession(other.sessionId)?.cliSessionId).toBe(conversationId);
+        expect(sessionReplyMock.mock.calls.at(-1)?.[1]).toMatch(/rollback|回滚/);
+      } finally {
+        actualStore.__testOnly_setBeforeRowPersist(undefined);
+        clearCodexInstanceBots();
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        if (previousSandbox === undefined) delete process.env.BOTMUX_SANDBOX;
+        else process.env.BOTMUX_SANDBOX = previousSandbox;
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([false, true])('keeps memory and runtime on the durable row when a late old-worker receipt rejects deferred rollback (routeC=%s)', async routeC => {
+      const tempDir = mkdtempSync(join(tmpdir(), 'botmux-agy-deferred-receipt-cas-'));
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      const actualStore = await vi.importActual<typeof import('../src/services/session-store.js')>(
+        '../src/services/session-store.js',
+      );
+      process.env.SESSION_DATA_DIR = join(tempDir, 'data');
+      clearCodexInstanceBots();
+      registerCodexInstanceBot({
+        larkAppId: 'cli_agy_pool', larkAppSecret: 'secret', cliId: 'antigravity',
+        existingAppServer: { serverFile: DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE, newTopics: 'create' },
+      } as any);
+      actualStore.init('cli_agy_pool');
+      sessionReplyMock.mockReset();
+      sessionReplyMock.mockResolvedValue('om_reply');
+      forkMock.mockReset();
+      forkMock.mockImplementation(() => makeFakeWorker());
+      checkWorkerAdmissionMock.mockReset();
+      checkWorkerAdmissionMock.mockReturnValue({ allowed: true, pressure: { warnings: [] } });
+      initWorkerPool({
+        sessionReply: sessionReplyMock, getSessionWorkingDir: () => tempDir,
+        getActiveCount: () => 1, closeSession: vi.fn(),
+      });
+      try {
+        const row = actualStore.createSession('oc_deferred_receipt', 'om_deferred_receipt', 'Deferred receipt', 'group', 'thread', {
+          source: 'ordinary-feishu',
+        });
+        actualStore.mutateOwnedSessionsAtomically([row.sessionId], rows => {
+          const current = rows.get(row.sessionId)!;
+          current.cliId = 'qodercli';
+          current.antigravitySharedOpening = {
+            serverFile: DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE,
+            home: tempDir, cwd: tempDir, title: 'Deferred receipt',
+            projectRouteRevision: current.projectRouteRevision,
+            phase: 'created', conversationId: '32345678-1234-4234-8234-123456789abc',
+          };
+        }, { sharedThreadOpeningWrite: true });
+        const targetId = 'target-removed-during-deferral';
+        const projectDir = join(tempDir, 'bots', 'cli_agy_pool', 'qoder', 'projects', qoderProjectSlug(tempDir));
+        mkdirSync(projectDir, { recursive: true });
+        const targetFile = join(projectDir, `${targetId}.jsonl`);
+        writeFileSync(targetFile,
+          `${JSON.stringify({ type: 'workspace-directories', directories: [tempDir] })}\n`
+          + `${JSON.stringify({ type: 'user', cwd: tempDir, message: { role: 'user', content: 'resume' } })}\n`);
+        const previousAdoptedFrom = {
+          source: 'tmux' as const, tmuxTarget: 'old-a:0.0', cliId: 'qodercli' as const,
+          sessionId: 'native-a', cwd: tempDir,
+        };
+        const ds = {
+          session: actualStore.getOwnedSession(row.sessionId)!,
+          larkAppId: 'cli_agy_pool', chatId: row.chatId, rootMessageId: row.rootMessageId,
+          scope: 'thread', workingDir: tempDir, worker: makeFakeWorker(), workerPort: null,
+          workerToken: null, workerViewToken: null, workerCardViewToken: null,
+          workerGeneration: 1, cliReady: true, cliReadyGeneration: 1,
+          hasHistory: true, initialStartPending: false, pendingMessages: [],
+          initConfig: {
+            cliId: 'qodercli', readIsolation: true, backendType: 'pty', adoptMode: true, cliSessionId: 'native-a',
+          },
+        } as unknown as DaemonSession;
+        ds.workingDir = join(tempDir, 'old-a-runtime');
+        ds.adoptedFrom = previousAdoptedFrom;
+        ds.session.adoptedFrom = structuredClone(previousAdoptedFrom);
+        ds.confirmedTraeHome = join(tempDir, 'old-confirmed-home');
+        ds.persistentReattachUnconfirmedTraeHome = true;
+        getBotMock.mockImplementation(() => ({
+          config: {
+            name: 'agy-shared-create', larkAppId: 'cli_agy_pool', larkAppSecret: 'secret',
+            cliId: 'qodercli', backendType: 'pty', env: { HOME: tempDir },
+            readIsolation: true, wrapperCli: undefined, existingAppServer: undefined,
+          }, botOpenId: 'ou_bot', botName: 'AgyBot',
+        }));
+        getOwnedMock.mockImplementation((id: string) => actualStore.getOwnedSession(id));
+        updateSessionMock.mockImplementation((session: any, options: any) => actualStore.updateSession(session, options));
+        mutateOwnedMock.mockImplementation((ids: string[], change: any, options: any) =>
+          actualStore.mutateOwnedSessionsAtomically(ids, change, options));
+        const activeSessions = new Map([[activeSessionKey(ds), ds]]);
+        setActiveSessionsRegistry(activeSessions);
+        acquireDeviceIsolationFreeze({
+          nonce: 'd'.repeat(32), inventoryGeneration: 'deferred-receipt', leaseIdFactory: () => 'deferred-receipt-lease',
+        });
+
+        await startResumeImportSession({
+          cliSessionId: targetId, cwd: tempDir, title: 'Deferred native target', lastActivityAt: 1,
+        }, ds, {
+          activeSessions, sessionReply: sessionReplyMock, getActiveCount: () => 1, lastRepoScan: undefined,
+        } as any, 'cli_agy_pool');
+        expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+        expect(ds.session.antigravitySharedOpening).toBeUndefined();
+
+        await recordTurnOutcome(ds, { turnId: 'deferred-old-worker-receipt', status: 'cancelled' } as any, {
+          recoveryHandled: false, isFinalDelivered: () => false, now: () => 1_700_000_100_000,
+        });
+        ds.session.lastHumanMessageAt = new Date(1_700_000_100_000).toISOString();
+        actualStore.updateSession(ds.session);
+        const cDir = join(tempDir, 'route-c');
+        let injectionAttempted = false;
+        let injectionTurnId: string | undefined;
+        if (routeC) {
+          actualStore.__testOnly_setBeforeRowPersist(sessionId => {
+            if (injectionAttempted || sessionId !== row.sessionId) return;
+            injectionAttempted = true;
+            actualStore.__testOnly_setBeforeRowPersist(undefined);
+            // An independent committed writer advances B to C after
+            // importStillCurrent sampled B but before the rollback raw-row CAS.
+            const newer = actualStore.getSessionFresh(row.sessionId)!;
+            injectionTurnId = newer.lastTurn?.turnId;
+            newer.cliSessionId = 'native-c';
+            newer.workingDir = cDir;
+            delete newer.adoptedFrom;
+            actualStore.updateSession(newer);
+          });
+        }
+        rmSync(targetFile, { force: true });
+        releaseDeviceIsolationFreeze({ nonce: 'd'.repeat(32), leaseId: 'deferred-receipt-lease' });
+        await vi.waitFor(() => expect(sessionReplyMock.mock.calls.length).toBeGreaterThanOrEqual(2));
+        if (routeC) {
+          expect(injectionAttempted).toBe(true);
+          expect(injectionTurnId).toBe('deferred-old-worker-receipt');
+          await vi.waitFor(() => expect(actualStore.getOwnedSession(row.sessionId)?.cliSessionId).toBe('native-c'));
+        }
+
+        actualStore.init('cli_agy_pool');
+        const durableBeforeMetadata = actualStore.getOwnedSession(row.sessionId)!;
+        expect(durableBeforeMetadata.cliSessionId).toBe(routeC ? 'native-c' : targetId);
+        expect(durableBeforeMetadata.lastTurn?.turnId).toBe('deferred-old-worker-receipt');
+        expect(ds.session.lastTurn).toEqual(durableBeforeMetadata.lastTurn);
+        expect(ds.session.lastHumanMessageAt).toEqual(durableBeforeMetadata.lastHumanMessageAt);
+        expect(ds.session.cliSessionId).toBe(routeC ? 'native-c' : targetId);
+        expect(ds.workingDir).toBe(routeC ? cDir : tempDir);
+        expect(ds.adoptedFrom).toEqual(routeC ? undefined : previousAdoptedFrom);
+        expect(ds.confirmedTraeHome).toBe(routeC ? undefined : join(tempDir, 'old-confirmed-home'));
+        expect(ds.persistentReattachUnconfirmedTraeHome).toBe(!routeC);
+        expect(ds.initConfig?.adoptMode).toBe(!routeC);
+        expect(ds.initConfig?.cliSessionId).toBe(routeC ? 'native-c' : 'native-a');
+
+        ds.session.title = 'Metadata after failed rollback';
+        actualStore.updateSession(ds.session);
+        actualStore.init('cli_agy_pool');
+        const durableAfterMetadata = actualStore.getOwnedSession(row.sessionId)!;
+        expect(durableAfterMetadata.lastTurn).toEqual(durableBeforeMetadata.lastTurn);
+        expect(durableAfterMetadata.lastHumanMessageAt).toEqual(durableBeforeMetadata.lastHumanMessageAt);
+      } finally {
+        actualStore.__testOnly_setBeforeRowPersist(undefined);
+        resetDeviceIsolationActivationForTest();
+        clearCodexInstanceBots();
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
   });
 });

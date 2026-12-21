@@ -68,6 +68,55 @@ export type AntigravitySharedOpeningRemote = Pick<
   createConversation(input?: CreateAntigravityConversationInput): Promise<AntigravitySharedConversationSummary>;
 };
 
+export type AntigravitySharedOpeningTakeoverSnapshot = Pick<Session,
+  'antigravitySharedOpening' | 'sharedServer' | 'cliSessionId' | 'lastTurn' | 'lastHumanMessageAt'>;
+
+/** Capture the durable fields that an authorized routing takeover must compare
+ * and later restore. Keep absent fields present in the snapshot so a rollback
+ * can distinguish an explicit undefined from a pre-takeover legacy record. */
+export function captureAntigravitySharedOpeningTakeoverSnapshot(
+  session: Session,
+): AntigravitySharedOpeningTakeoverSnapshot {
+  return structuredClone({
+    antigravitySharedOpening: session.antigravitySharedOpening,
+    sharedServer: session.sharedServer,
+    cliSessionId: session.cliSessionId,
+    lastTurn: session.lastTurn,
+    lastHumanMessageAt: session.lastHumanMessageAt,
+  });
+}
+
+/** An unconsumed opening belongs to the old topic shell, not to a native
+ * resume/process/Codex-App takeover. Route those writes through the existing
+ * semantic CAS so the store does not inherit the old opening back into the row.
+ * Bound shared sessions retain their existing deferred-import behavior. */
+export function antigravitySharedOpeningTakeoverWriteOptions(
+  previous: Pick<AntigravitySharedOpeningTakeoverSnapshot, 'antigravitySharedOpening' | 'sharedServer'>,
+  expected: Pick<AntigravitySharedOpeningTakeoverSnapshot, 'sharedServer' | 'cliSessionId' | 'lastTurn' | 'lastHumanMessageAt'>,
+): {
+  antigravitySharedBindingTransition?: import('../services/session-store.js').AntigravitySharedBindingTransition;
+} {
+  if (!previous.antigravitySharedOpening || previous.sharedServer) return {};
+  return {
+    antigravitySharedBindingTransition: {
+      expectedSharedServer: expected.sharedServer,
+      expectedCliSessionId: expected.cliSessionId,
+      expectedLastTurn: expected.lastTurn,
+      expectedLastHumanMessageAt: expected.lastHumanMessageAt,
+    },
+  };
+}
+
+/** Consume the old opening only when the matching CAS will be used. */
+export function consumeAntigravitySharedOpeningForTakeover(
+  session: Session,
+  previous: AntigravitySharedOpeningTakeoverSnapshot,
+): ReturnType<typeof antigravitySharedOpeningTakeoverWriteOptions> {
+  const options = antigravitySharedOpeningTakeoverWriteOptions(previous, previous);
+  if (options.antigravitySharedBindingTransition) delete session.antigravitySharedOpening;
+  return options;
+}
+
 /**
  * Three-checkpoint durable opening for Antigravity `existingAppServer.newTopics: "create"`.
  *

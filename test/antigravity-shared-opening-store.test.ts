@@ -10,7 +10,12 @@ vi.mock('../src/utils/logger.js', () => ({ logger: { debug: vi.fn(), info: vi.fn
 
 import * as store from '../src/services/session-store.js';
 import { clearCodexInstanceBots, registerCodexInstanceBot } from '../src/services/codex-instance-pool.js';
-import { openAntigravitySharedConversation } from '../src/core/shared-antigravity-opening.js';
+import {
+  antigravitySharedOpeningTakeoverWriteOptions,
+  captureAntigravitySharedOpeningTakeoverSnapshot,
+  consumeAntigravitySharedOpeningForTakeover,
+  openAntigravitySharedConversation,
+} from '../src/core/shared-antigravity-opening.js';
 import { findConflictingAntigravitySharedBinding } from '../src/core/command-handler.js';
 import { DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE } from '../src/core/existing-app-server.js';
 import type { BotConfig } from '../src/bot-registry.js';
@@ -377,5 +382,47 @@ describe('session-store persistence & semantic-CAS for Antigravity newTopics: cr
     // Closed session remains closed in SQLite
     store.init('agy-create-app');
     expect(store.getOwnedSession(topic4.sessionId)?.status).toBe('closed');
+  });
+
+  it('consumes an unbound opening for an authorized takeover and restores it through the rollback CAS', () => {
+    const ordinary = store.createSession('oc_chat', 'om_root_takeover', 'Takeover opening', 'group', 'thread', {
+      source: 'ordinary-feishu',
+    });
+    const home = join(dir, 'takeover-home');
+    store.mutateOwnedSessionsAtomically([ordinary.sessionId], rows => {
+      const row = rows.get(ordinary.sessionId)!;
+      row.antigravitySharedOpening = {
+        serverFile: DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE,
+        home,
+        cwd: home,
+        title: 'Takeover opening',
+        projectRouteRevision: row.projectRouteRevision,
+      };
+    }, { sharedThreadOpeningWrite: true });
+
+    const previousRow = structuredClone(store.getOwnedSession(ordinary.sessionId)!);
+    const previous = captureAntigravitySharedOpeningTakeoverSnapshot(previousRow);
+    const imported = structuredClone(previousRow);
+    imported.cliSessionId = 'native-resume-target';
+    imported.projectRouteRevision = (imported.projectRouteRevision ?? 1) + 1;
+    store.updateSession(imported, consumeAntigravitySharedOpeningForTakeover(imported, previous));
+
+    const committed = store.getOwnedSession(ordinary.sessionId)!;
+    expect(committed.cliSessionId).toBe('native-resume-target');
+    expect(committed.antigravitySharedOpening).toBeUndefined();
+    const importedTransition = captureAntigravitySharedOpeningTakeoverSnapshot(committed);
+
+    // A rollback restores the old route AND the opening in the same semantic CAS.
+    const restored = structuredClone(committed);
+    restored.cliSessionId = previousRow.cliSessionId;
+    restored.projectRouteRevision = previousRow.projectRouteRevision;
+    restored.antigravitySharedOpening = structuredClone(previous.antigravitySharedOpening);
+    store.updateSession(restored, antigravitySharedOpeningTakeoverWriteOptions(previous, importedTransition));
+
+    store.init('agy-create-app');
+    const durable = store.getOwnedSession(ordinary.sessionId)!;
+    expect(durable.cliSessionId).toBe(previousRow.cliSessionId);
+    expect(durable.projectRouteRevision).toBe(previousRow.projectRouteRevision);
+    expect(durable.antigravitySharedOpening).toEqual(previous.antigravitySharedOpening);
   });
 });

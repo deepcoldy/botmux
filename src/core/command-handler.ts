@@ -144,6 +144,11 @@ import {
   type AntigravitySharedConversationSummary,
 } from '../services/antigravity-shared-server.js';
 import {
+  antigravitySharedOpeningTakeoverWriteOptions,
+  captureAntigravitySharedOpeningTakeoverSnapshot,
+  consumeAntigravitySharedOpeningForTakeover,
+} from './shared-antigravity-opening.js';
+import {
   isAntigravityExistingAppServerConfig,
   isCodexExistingAppServerConfig,
   type SharedServerBinding,
@@ -10111,6 +10116,14 @@ async function blockRiffTakeover(
   return true;
 }
 
+function updateSessionWithOptionalOpeningTransition(
+  session: DaemonSession['session'],
+  options: ReturnType<typeof antigravitySharedOpeningTakeoverWriteOptions>,
+): void {
+  if (options.antigravitySharedBindingTransition) sessionStore.updateSession(session, options);
+  else sessionStore.updateSession(session);
+}
+
 export async function startCodexAppThreadSession(
   thread: CodexAppThreadSummary,
   ds: DaemonSession,
@@ -10148,6 +10161,25 @@ export async function startCodexAppThreadSession(
     if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
       return { status: 'pending' as const, anchor: sessionAnchorId(current) };
     }
+    const previousSession = structuredClone(current.session);
+    const previousOpeningTakeover = captureAntigravitySharedOpeningTakeoverSnapshot(previousSession);
+    const captureCodexRuntime = () => ({
+      adoptedFrom: current.adoptedFrom ? structuredClone(current.adoptedFrom) : undefined,
+      workingDir: current.workingDir,
+      hasHistory: current.hasHistory,
+      currentTurnTitle: current.currentTurnTitle,
+      lastScreenContent: current.lastScreenContent,
+      lastScreenStatus: current.lastScreenStatus,
+    });
+    const previousCodexRuntime = captureCodexRuntime();
+    const restoreCodexRuntime = (runtime: ReturnType<typeof captureCodexRuntime>): void => {
+      current.adoptedFrom = runtime.adoptedFrom ? structuredClone(runtime.adoptedFrom) : undefined;
+      current.workingDir = runtime.workingDir;
+      current.hasHistory = runtime.hasHistory;
+      current.currentTurnTitle = runtime.currentTurnTitle;
+      current.lastScreenContent = runtime.lastScreenContent;
+      current.lastScreenStatus = runtime.lastScreenStatus;
+    };
     current.adoptedFrom = undefined;
     current.workingDir = thread.cwd;
     current.hasHistory = true;
@@ -10181,8 +10213,38 @@ export async function startCodexAppThreadSession(
       delete current.session.existingAppServerEndpoint;
     }
     current.session.adoptedFrom = undefined;
-    sessionStore.updateSession(current.session);
-    forkWorker(current, '', true);
+    updateSessionWithOptionalOpeningTransition(current.session,
+      consumeAntigravitySharedOpeningForTakeover(current.session, previousOpeningTakeover));
+    const importedOpeningTakeover = captureAntigravitySharedOpeningTakeoverSnapshot(current.session);
+    const importedCodexRuntime = captureCodexRuntime();
+    try {
+      forkWorker(current, '', true);
+    } catch (error) {
+      const rollbackWriteOptions = antigravitySharedOpeningTakeoverWriteOptions(
+        previousOpeningTakeover, importedOpeningTakeover,
+      );
+      for (const key of Object.keys(current.session)) delete (current.session as unknown as Record<string, unknown>)[key];
+      Object.assign(current.session, structuredClone(previousSession));
+      restoreCodexRuntime(previousCodexRuntime);
+      let rollbackError: unknown;
+      try {
+        updateSessionWithOptionalOpeningTransition(current.session, rollbackWriteOptions);
+      } catch (rollbackFailure) {
+        rollbackError = rollbackFailure;
+        // updateSession restores the actual durable row on failure. Keep the
+        // runtime on that imported route rather than claiming the rollback won.
+        restoreCodexRuntime(importedCodexRuntime);
+        logger.warn(`[adopt] Failed to roll back Codex App thread takeover: ${String(rollbackFailure)}`);
+      }
+      noteProjectAssociationChanged(current.session);
+      if (rollbackError) {
+        throw new Error(
+          `Codex App thread takeover failed: ${String(error)}; rollback failed: ${String(rollbackError)}`,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
     noteProjectAssociationChanged(current.session);
     return { status: 'switched' as const, anchor: sessionAnchorId(current) };
   });
@@ -10699,42 +10761,50 @@ export async function startAdoptSession(
     if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
       return { status: 'pending' as const, anchor: sessionAnchorId(current) };
     }
-    const previousAdoptLineage = {
+    const captureAdoptLineage = () => ({
       workingDir: current.workingDir,
       adoptedFrom: current.adoptedFrom ? structuredClone(current.adoptedFrom) : undefined,
       confirmedTraeHome: current.confirmedTraeHome,
       persistentReattachUnconfirmedTraeHome: current.persistentReattachUnconfirmedTraeHome,
       session: {
+        ...captureAntigravitySharedOpeningTakeoverSnapshot(current.session),
         workingDir: current.session.workingDir,
         title: current.session.title,
         serviceTier: current.session.serviceTier,
         adoptedFrom: current.session.adoptedFrom ? structuredClone(current.session.adoptedFrom) : undefined,
-        cliSessionId: current.session.cliSessionId,
         projectRouteRevision: current.session.projectRouteRevision,
         projectImportSource: current.session.projectImportSource,
         projectImportPending: current.session.projectImportPending,
       },
-    };
-    const restorePreviousAdoptLineage = (): void => {
-      current.workingDir = previousAdoptLineage.workingDir;
-      current.adoptedFrom = previousAdoptLineage.adoptedFrom
-        ? structuredClone(previousAdoptLineage.adoptedFrom)
-        : undefined;
-      current.confirmedTraeHome = previousAdoptLineage.confirmedTraeHome;
-      current.persistentReattachUnconfirmedTraeHome = previousAdoptLineage.persistentReattachUnconfirmedTraeHome;
-      Object.assign(current.session, {
-        ...previousAdoptLineage.session,
-        adoptedFrom: previousAdoptLineage.session.adoptedFrom
-          ? structuredClone(previousAdoptLineage.session.adoptedFrom)
-          : undefined,
+    });
+    const previousAdoptLineage = captureAdoptLineage();
+    let importedAdoptLineage: ReturnType<typeof captureAdoptLineage> | undefined;
+    const applyAdoptLineage = (lineage: ReturnType<typeof captureAdoptLineage>): void => {
+      current.workingDir = lineage.workingDir;
+      current.adoptedFrom = lineage.adoptedFrom ? structuredClone(lineage.adoptedFrom) : undefined;
+      current.confirmedTraeHome = lineage.confirmedTraeHome;
+      current.persistentReattachUnconfirmedTraeHome = lineage.persistentReattachUnconfirmedTraeHome;
+      Object.assign(current.session, structuredClone(lineage.session), {
+        adoptedFrom: lineage.session.adoptedFrom ? structuredClone(lineage.session.adoptedFrom) : undefined,
       });
       // An absent old marker is a durable cleared notification. Preserve an
       // already-pending notification from an earlier import instead of losing it.
-      current.session.projectImportPending = previousAdoptLineage.session.projectImportPending ?? false;
+      current.session.projectImportPending = lineage.session.projectImportPending ?? false;
+    };
+    const restorePreviousAdoptLineage = (): { status: 'restored' } | { status: 'failed'; error: unknown } => {
+      const rollbackWriteOptions = importedAdoptLineage
+        ? antigravitySharedOpeningTakeoverWriteOptions(previousAdoptLineage.session, importedAdoptLineage.session)
+        : {};
+      applyAdoptLineage(previousAdoptLineage);
       try {
-        sessionStore.updateSession(current.session);
+        updateSessionWithOptionalOpeningTransition(current.session, rollbackWriteOptions);
+        return { status: 'restored' };
       } catch (err) {
+        // A failed CAS/write restores the imported durable row. Mirror its
+        // runtime fields instead of leaving a previous-lineage facade over it.
+        if (importedAdoptLineage) applyAdoptLineage(importedAdoptLineage);
         logger.warn(`[adopt] Failed to restore previous lineage after rejected adopt: ${String(err)}`);
+        return { status: 'failed', error: err };
       }
     };
     current.workingDir = target.cwd;
@@ -10750,16 +10820,27 @@ export async function startAdoptSession(
     current.session.projectRouteRevision = (current.session.projectRouteRevision ?? 1) + 1;
     current.session.projectImportSource = 'adopt';
     markProjectImportPending(current.session);
-    sessionStore.updateSession(current.session);
+    updateSessionWithOptionalOpeningTransition(current.session,
+      consumeAntigravitySharedOpeningForTakeover(current.session, previousAdoptLineage.session));
+    importedAdoptLineage = captureAdoptLineage();
     let admission: 'accepted' | 'rejected';
     try {
       admission = forkAdoptWorker(current);
     } catch (err) {
-      restorePreviousAdoptLineage();
+      const rollback = restorePreviousAdoptLineage();
+      if (rollback.status === 'failed') {
+        throw new Error(
+          `External session adopt failed: ${String(err)}; rollback failed: ${String(rollback.error)}`,
+          { cause: err },
+        );
+      }
       throw err;
     }
     if (admission !== 'accepted') {
-      restorePreviousAdoptLineage();
+      const rollback = restorePreviousAdoptLineage();
+      if (rollback.status === 'failed') {
+        return { status: 'rollback_failed' as const, anchor: sessionAnchorId(current), error: rollback.error };
+      }
       return { status: 'rejected' as const, anchor: sessionAnchorId(current) };
     }
     noteProjectAssociationChanged(current.session);
@@ -10767,6 +10848,10 @@ export async function startAdoptSession(
   });
   if (adopted.status === 'gone') {
     await replyNoSession((content) => sessionReply(sessionAnchorId(ds), content), loc);
+    return;
+  }
+  if (adopted.status === 'rollback_failed') {
+    await sessionReply(adopted.anchor, t('cmd.adopt.rollback_failed', { error: String(adopted.error) }, loc));
     return;
   }
   if (adopted.status === 'rejected') {
@@ -10857,6 +10942,10 @@ interface ResumeImportLineage {
     | 'workingDir'
     | 'cliSessionId'
     | 'cliConfigDir'
+    | 'antigravitySharedOpening'
+    | 'sharedServer'
+    | 'lastTurn'
+    | 'lastHumanMessageAt'
     | 'adoptedFrom'
     | 'title'
     | 'projectRouteRevision'
@@ -10877,8 +10966,8 @@ function captureResumeImportLineage(ds: DaemonSession): ResumeImportLineage {
     hasHistory: ds.hasHistory,
     initForkSession: ds.initConfig?.forkSession,
     session: {
+      ...captureAntigravitySharedOpeningTakeoverSnapshot(ds.session),
       workingDir: ds.session.workingDir,
-      cliSessionId: ds.session.cliSessionId,
       cliConfigDir: ds.session.cliConfigDir,
       adoptedFrom: ds.session.adoptedFrom ? structuredClone(ds.session.adoptedFrom) : undefined,
       title: ds.session.title,
@@ -10895,15 +10984,45 @@ function captureResumeImportLineage(ds: DaemonSession): ResumeImportLineage {
   };
 }
 
-function applyResumeImportLineage(ds: DaemonSession, lineage: ResumeImportLineage): void {
+function applyResumeImportRuntime(ds: DaemonSession, lineage: ResumeImportLineage): void {
   ds.workingDir = lineage.workingDir;
   ds.adoptedFrom = lineage.adoptedFrom ? structuredClone(lineage.adoptedFrom) : undefined;
   ds.confirmedTraeHome = lineage.confirmedTraeHome;
   ds.persistentReattachUnconfirmedTraeHome = lineage.persistentReattachUnconfirmedTraeHome;
   ds.hasHistory = lineage.hasHistory;
   if (ds.initConfig) ds.initConfig.forkSession = lineage.initForkSession;
-  Object.assign(ds.session, {
-    ...lineage.session,
+}
+
+function applyDurableResumeImportRuntime(
+  ds: DaemonSession,
+  durable: DaemonSession['session'],
+  imported: ResumeImportLineage,
+): void {
+  ds.workingDir = durable.workingDir;
+  ds.adoptedFrom = durable.adoptedFrom
+    ? structuredClone(durable.adoptedFrom) as DaemonSession['adoptedFrom']
+    : undefined;
+  const sameImportedRoute = durable.cliSessionId === imported.session.cliSessionId
+    && durable.workingDir === imported.session.workingDir
+    && isDeepStrictEqual(durable.adoptedFrom, imported.session.adoptedFrom);
+  // Confirmed-home state is runtime-only. Preserve it only when durable still
+  // is the imported route; a winning C route cannot inherit B/old-A attestation.
+  ds.confirmedTraeHome = sameImportedRoute ? imported.confirmedTraeHome : undefined;
+  ds.persistentReattachUnconfirmedTraeHome = sameImportedRoute
+    ? imported.persistentReattachUnconfirmedTraeHome : false;
+  ds.hasHistory = imported.hasHistory;
+  if (ds.initConfig) {
+    if (!sameImportedRoute) {
+      ds.initConfig.adoptMode = durable.adoptedFrom !== undefined;
+      ds.initConfig.cliSessionId = durable.cliSessionId;
+    }
+    ds.initConfig.forkSession = sameImportedRoute ? imported.initForkSession : durable.pendingForkSession;
+  }
+}
+
+function applyResumeImportLineage(ds: DaemonSession, lineage: ResumeImportLineage): void {
+  applyResumeImportRuntime(ds, lineage);
+  Object.assign(ds.session, structuredClone(lineage.session), {
     adoptedFrom: lineage.session.adoptedFrom ? structuredClone(lineage.session.adoptedFrom) : undefined,
   });
 }
@@ -10985,7 +11104,8 @@ export async function startResumeImportSession(
     // Resume sandbox decision is left to forkWorker (resume=true → not
     // sandboxed, matching restore semantics). Mark history so this is a resume.
     current.hasHistory = true;
-    sessionStore.updateSession(current.session);
+    updateSessionWithOptionalOpeningTransition(current.session,
+      consumeAntigravitySharedOpeningForTakeover(current.session, previousLineage.session));
 
     let importedLineage = captureResumeImportLineage(current);
     const importedRevision = current.session.projectRouteRevision;
@@ -11005,13 +11125,28 @@ export async function startResumeImportSession(
     );
     const rollback = (): 'restored' | 'stale' | 'failed' => {
       if (!importStillCurrent()) return 'stale';
+      const rollbackWriteOptions = antigravitySharedOpeningTakeoverWriteOptions(
+        previousLineage.session, importedLineage.session,
+      );
       applyResumeImportLineage(current, previousLineage);
       try {
-        sessionStore.updateSession(current.session);
+        updateSessionWithOptionalOpeningTransition(current.session, rollbackWriteOptions);
       } catch (error) {
-        // Keep memory faithful to the last durable image if the compensating
-        // write fails; never pretend the old lineage was restored successfully.
-        applyResumeImportLineage(current, importedLineage);
+        // Prefer the authoritative durable snapshot over either historical
+        // closure. In particular, never erase a receipt committed during a
+        // deferred wait by replaying importedLineage over the restored row.
+        const durable = sessionStore.getOwnedSession(current.session.sessionId);
+        if (durable) {
+          const durableSnapshot = structuredClone(durable);
+          for (const key of Object.keys(current.session)) delete (current.session as unknown as Record<string, unknown>)[key];
+          Object.assign(current.session, durableSnapshot);
+          applyDurableResumeImportRuntime(current, durableSnapshot, importedLineage);
+        } else {
+          // Lightweight/legacy stores may not expose an owned snapshot. Keep
+          // their established imported-image fallback without weakening the
+          // durable-row guarantee above.
+          applyResumeImportLineage(current, importedLineage);
+        }
         logger.warn(`[adopt] Failed to roll back resume import: ${String(error)}`);
         return 'failed';
       }

@@ -376,7 +376,11 @@ import { logger } from '../utils/logger.js';
 import { createCliAdapterSync, type CliAdapterOptions } from '../adapters/cli/registry.js';
 import { antigravityTransport } from '../services/antigravity-transport.js';
 import { AgyCliServerClient, createAntigravitySharedServerBinding } from '../services/antigravity-shared-server.js';
-import { openAntigravitySharedConversation } from './shared-antigravity-opening.js';
+import {
+  antigravitySharedOpeningTakeoverWriteOptions,
+  captureAntigravitySharedOpeningTakeoverSnapshot,
+  openAntigravitySharedConversation,
+} from './shared-antigravity-opening.js';
 import { doubaoTransport } from '../services/doubao-transport.js';
 import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { cliSupportsConfigDir } from './cli-config-dir.js';
@@ -29274,8 +29278,8 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
   const previous = ds.session.pendingSharedResumeImportPrevious;
   if (!previous) return 'none';
   const imported = {
+    ...captureAntigravitySharedOpeningTakeoverSnapshot(ds.session),
     workingDir: ds.session.workingDir,
-    cliSessionId: ds.session.cliSessionId,
     cliConfigDir: ds.session.cliConfigDir,
     adoptedFrom: ds.session.adoptedFrom ? structuredClone(ds.session.adoptedFrom) : undefined,
     title: ds.session.title,
@@ -29300,6 +29304,7 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
     Object.assign(ds.session, importedSession);
   };
   const { hasHistory: previousHasHistory, ...previousSession } = previous;
+  const rollbackWriteOptions = antigravitySharedOpeningTakeoverWriteOptions(previous, imported);
   ds.workingDir = previous.workingDir;
   ds.adoptedFrom = previous.adoptedFrom
     ? structuredClone(previous.adoptedFrom) as DaemonSession['adoptedFrom']
@@ -29317,10 +29322,23 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
   ds.session.pendingSharedResumeImportGeneration = previous.pendingSharedResumeImportGeneration;
   ds.session.pendingForkSession = previous.pendingForkSession;
   ds.session.projectImportPending = previous.projectImportPending;
+  if (previous.antigravitySharedOpening !== undefined) {
+    // A persisted opening marks the new snapshot shape. JSON drops undefined
+    // keys, so explicitly restore every field in this group instead of letting
+    // receipts written after the snapshot leak through Object.assign.
+    ds.session.antigravitySharedOpening = structuredClone(previous.antigravitySharedOpening);
+    ds.session.sharedServer = previous.sharedServer === undefined ? undefined : structuredClone(previous.sharedServer);
+    ds.session.lastTurn = previous.lastTurn === undefined ? undefined : structuredClone(previous.lastTurn);
+    ds.session.lastHumanMessageAt = previous.lastHumanMessageAt;
+  }
   ds.session.pendingSharedResumeImportPrevious = undefined;
   if (ds.initConfig) ds.initConfig.forkSession = previous.pendingForkSession;
   try {
-    sessionStore.updateSession(ds.session);
+    if (rollbackWriteOptions.antigravitySharedBindingTransition) {
+      sessionStore.updateSession(ds.session, rollbackWriteOptions);
+    } else {
+      sessionStore.updateSession(ds.session);
+    }
   } catch (error) {
     restoreImported();
     logger.warn(`[${tag(ds)}] Failed to roll back resume import without callback: ${String(error)}`);
