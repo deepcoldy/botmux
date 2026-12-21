@@ -1940,6 +1940,93 @@ describe('发送响应丢失与配置竞态', () => {
     const oldCard = updated.filter(e => e.messageId === 'om_card_1').at(-1)!.card;
     expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
   });
+
+  it('退休 PATCH 在途离开 decide：旧卡退休文案收敛为中性 replaced，记录删除且不补发 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(r => { enteredSend = r; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(r => { releaseSend = r; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    let enteredRetire!: () => void;
+    const retireEntered = new Promise<void>(r => { enteredRetire = r; });
+    let releaseRetire!: () => void;
+    const retireGate = new Promise<void>(r => { releaseRetire = r; });
+    let retireGated = false;
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2') throw new GoneError('gone');
+      if (messageId === 'om_card_1' && !retireGated) {
+        retireGated = true;
+        enteredRetire();
+        await retireGate;
+      }
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    service.store().updateItem(APP, seq, { question: '在途改了问题吗' });
+    releaseSend();
+    await retireEntered;
+
+    const leave = service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    for (let i = 0; i < 50 && service.store().getItem(APP, seq)?.state !== 'active'; i++) await new Promise(r => setTimeout(r, 10));
+    expect(service.store().getItem(APP, seq)?.state).toBe('active');
+    releaseRetire();
+    await leave;
+    await reenter;
+    await service.cardsIdle();
+
+    expect(sent.map(e => e.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(service.store().getCard(APP, seq)).toBeUndefined();
+    const oldCard = updated.filter(e => e.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+  });
+
+  it('退休 PATCH 在途换群：永久失效后的补发落到退休结束后的最新群 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(r => { enteredSend = r; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(r => { releaseSend = r; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    let enteredRetire!: () => void;
+    const retireEntered = new Promise<void>(r => { enteredRetire = r; });
+    let releaseRetire!: () => void;
+    const retireGate = new Promise<void>(r => { releaseRetire = r; });
+    let retireGated = false;
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2') throw new GoneError('gone');
+      if (messageId === 'om_card_1' && !retireGated) {
+        retireGated = true;
+        enteredRetire();
+        await retireGate;
+      }
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    service.store().updateItem(APP, seq, { question: '在途改了问题吗' });
+    releaseSend();
+    await retireEntered;
+    steward = { enabled: true, chatId: 'oc_b' };
+    releaseRetire();
+    await reenter;
+    await service.cardsIdle();
+
+    expect(sent.map(e => e.chatId)).toEqual(['oc_steward', 'oc_steward', 'oc_b']);
+    // 留在旧群 oc_steward 的旧卡退休文案收敛为 moved，而不是指向空的 superseded。
+    const oldCard = updated.filter(e => e.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'moved')!.card);
+    expect(oldCard).not.toEqual(service.cards!.render(seq, 'superseded')!.card);
+  });
 });
 
 describe('存储迁移', () => {

@@ -618,6 +618,9 @@ export interface DecisionCardDeps {
 /** 发卡 / 更新失败（且卡片没失效）后的重试间隔；用完就等下次写入或 daemon 重启时的对账。 */
 const RETRY_DELAYS_MS = [30_000, 120_000, 600_000];
 
+/** 旧卡退休 PATCH 在途状态再变时，用最新原因纠正的最大轮数（覆盖单次在途漂移，防止极端连续写入下无限重试）。 */
+const RETIRE_RECONCILE_ATTEMPTS = 3;
+
 export class DecisionCards {
   private readonly chains = new Map<number, Promise<void>>();
   private readonly retries = new Map<number, { attempt: number; timer: ReturnType<typeof setTimeout> }>();
@@ -1048,12 +1051,12 @@ export class DecisionCards {
     const currentChatId = this.deps.steward()?.chatId;
     const storedItem = store.getItem(app, seq) ?? item;
     if (alignmentGone) {
-      // 对齐 PATCH 确认刚发的新卡已永久不可编辑：先尽力退休上一张旧卡，再按最新状态补发新卡或删除记录，
-      // 绝不登记失效 messageId（否则仍待拍板时会出现旧卡已退、新卡已死的无活卡窗口）。
+      // 对齐 PATCH 确认刚发的新卡已永久不可编辑：先尽力退休上一张旧卡（内部会在 PATCH 在途状态再变时纠正文案），
+      // 再按退休结束后的最新事项与目标群决定补发/删记录；绝不登记失效 messageId，也不用退休前的旧群。
       await this.retirePreviousCard(seq, previous, messageId, opts?.retirePrevious);
-      // 退休 PATCH 也有在途窗口：按最新状态决定补发还是删记录，避免用退休前的快照误判。
       const latestForReplace = store.getItem(app, seq) ?? storedItem;
-      await this.replaceGoneCard(seq, currentChatId ?? chatId, latestForReplace);
+      const latestChatId = this.deps.steward()?.chatId ?? chatId;
+      await this.replaceGoneCard(seq, latestChatId, latestForReplace);
       return;
     }
     store.putCard(app, {
@@ -1065,7 +1068,12 @@ export class DecisionCards {
     await this.retirePreviousCard(seq, previous, messageId, opts?.retirePrevious);
   }
 
-  /** 新卡落库后把上一张旧卡按最新状态退休：跨轮且已离开 decide/关开关时用中性 replaced，其余按原退休原因；PATCH 失败只告警。 */
+  /**
+   * 新卡落库后把上一张旧卡按最新状态退休：跨轮且已离开 decide/关开关时用中性 replaced，其余按原退休原因。
+   * 旧卡是不再被记录跟踪的孤立句柄，退休 PATCH 在途状态可能再变：每次 PATCH 返回后按最新状态复核原因，
+   * 文案漂移就用新原因再纠正，最多 RETIRE_RECONCILE_ATTEMPTS 轮，避免旧卡永久留下与当前状态矛盾的文案。
+   * 退休 PATCH 失败只告警（不重试），与既有口径一致。
+   */
   private async retirePreviousCard(
     seq: number,
     previous: BoardCardRecord | undefined,
@@ -1074,18 +1082,31 @@ export class DecisionCards {
   ): Promise<void> {
     if (!previous?.messageId || previous.messageId === newMessageId || !retirePrevious) return;
     const app = this.deps.appId();
-    const latestForRetire = this.deps.store().getItem(app, seq);
-    const retireReason = retirePrevious === 'superseded'
-      && (latestForRetire?.state !== 'decide' || !this.enabled())
-      ? 'replaced'
-      : retirePrevious;
-    const retired = this.render(seq, retireReason);
-    if (!retired) return;
-    try {
-      await this.deps.updateCard(previous.messageId, JSON.stringify(retired.card));
-    } catch (error) {
-      this.deps.log('warn', `[decision-board] cannot retire old decision card for #${seq} (${previous.messageId}): ${error instanceof Error ? error.message : String(error)}`);
+    const reasonFor = (): 'moved' | 'superseded' | 'replaced' => {
+      const latest = this.deps.store().getItem(app, seq);
+      const currentChat = this.deps.steward()?.chatId;
+      // 退休 PATCH 在途管家群又换了：旧卡仍留在旧群，若写 superseded「见下方」会在旧群指向空，按 moved 收口。
+      if (currentChat && previous.chatId && currentChat !== previous.chatId) return 'moved';
+      return retirePrevious === 'superseded'
+        && (latest?.state !== 'decide' || !this.enabled())
+        ? 'replaced'
+        : retirePrevious;
+    };
+    let reason = reasonFor();
+    for (let attempt = 0; attempt < RETIRE_RECONCILE_ATTEMPTS; attempt++) {
+      const retired = this.render(seq, reason);
+      if (!retired) return;
+      try {
+        await this.deps.updateCard(previous.messageId, JSON.stringify(retired.card));
+      } catch (error) {
+        this.deps.log('warn', `[decision-board] cannot retire old decision card for #${seq} (${previous.messageId}): ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      const nextReason = reasonFor();
+      if (nextReason === reason) return; // PATCH 在途原因未再漂移，已收敛
+      reason = nextReason;
     }
+    this.deps.log('warn', `[decision-board] retire reason did not converge for #${seq} (${previous.messageId}) after ${RETIRE_RECONCILE_ATTEMPTS} attempts; last=${reason}`);
   }
 }
 
