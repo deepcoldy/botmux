@@ -44,6 +44,7 @@ export function backgroundAuthorityKey(task: ScheduledTask): string {
   return JSON.stringify({
     // App and execution destinations delimit the authority's routing scope.
     appId: task.larkAppId, chatId: task.chatId, chatIds: task.chatIds,
+    resultDelivery: task.resultDelivery,
     executionPosition: task.executionPosition, scope: task.scope, followActive: task.followActive,
     // Creator/claimant identify the human whose credentials the job may use.
     ownerOpenId: task.ownerOpenId, ownerUnionId: task.ownerUnionId,

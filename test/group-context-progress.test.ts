@@ -58,6 +58,7 @@ beforeEach(async () => {
   dataDir = mkdtempSync(join(tmpdir(), 'context-progress-'));
   vi.stubEnv('SESSION_DATA_DIR', dataDir);
   network.list.mockReset();
+  network.detail.mockReset();
   network.thread.mockReset().mockResolvedValue('omt_one');
   network.download.mockReset();
   await setGroupContextSettings(room.chatId, { enabled: true, mode: 'progress' });

@@ -83,7 +83,9 @@ function wrapBunDatabase(db: {
     prepare: (sql) => {
       const stmt = db.prepare(sql);
       return {
-        get: (...params) => stmt.get(...params),
+        // bun:sqlite returns null for no matching row; node:sqlite returns
+        // undefined. Keep the shared store contract independent of runtime.
+        get: (...params) => stmt.get(...params) ?? undefined,
         run: (...params) => stmt.run(...params),
         all: (...params) => stmt.all(...params),
       };

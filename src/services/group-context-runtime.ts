@@ -406,14 +406,16 @@ async function countSince(request: GroupContextTurnRequest, threadId: string | u
       }
       continue;
     }
-    if (isGroupContextNoise(record)) continue;
-    // Do NOT classify a card from the list preview alone: a list row can show
-    // only a status line while the authoritative detail contains the real
-    // reply. Rehydrate first, then judge the resolved structure.
-    const cardNeedsDetail = record.needsCardProjection
+    const previewNoise = isGroupContextNoise(record);
+    // A desktop-shaped interactive preview can carry a real answer only in its
+    // authoritative detail. Rehydrate it BEFORE applying the noise shortcut;
+    // otherwise a recognized action label can skip the only verification.
+    const cardNeedsDetail = (previewNoise && record.msgType === 'interactive')
+      || record.needsCardProjection
       || isUnavailableGroupContextCard(record)
       || (record.msgType === 'interactive' && cardContentHasUpgradeFallback(record.text))
       || isPureLegacyRuntimeStatus(record);
+    if (previewNoise && !cardNeedsDetail) continue;
     if (cardNeedsDetail) {
       const detail = await resolveMergedCardContent(appId, item.message_id, createImgNumberer(), { signal });
       if (!detail) throw new Error('Unresolved card');

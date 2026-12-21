@@ -135,7 +135,10 @@ const FAKE_OPENCODE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const phaseFile = process.env.FAKE_PHASE_FILE;
 const inputFile = process.env.FAKE_INPUT_FILE;
-fs.writeFileSync(process.env.FAKE_ARGV_FILE, JSON.stringify(process.argv.slice(2)));
+const argvFile = process.env.FAKE_ARGV_FILE;
+const argvTmp = argvFile + '.tmp.' + process.pid;
+fs.writeFileSync(argvTmp, JSON.stringify(process.argv.slice(2)));
+fs.renameSync(argvTmp, argvFile);
 fs.writeFileSync(inputFile, '');
 process.stdin.on('data', chunk => fs.appendFileSync(inputFile, chunk));
 const startup = [
@@ -243,8 +246,22 @@ describe('OpenCode argv-baked first prompt start gate', () => {
 
     // Let the fake paint the cold-start composer as soon as the CLI spawns.
     await waitForLog(logs, child, 'Spawning fresh CLI', BOOT_TIMEOUT_MS);
-    await waitFor(() => existsSync(argvFile), Boolean, 5_000, 'fake opencode argv');
-    const argv = JSON.parse(readFileSync(argvFile, 'utf8')) as string[];
+    // 原子 rename 已消除半截文件窗口；这里仍等到成功解析为数组，作为对任何
+    // 读到瞬态内容的兜底（与同作者 #5884/#5589 的加固一致，预算对齐 30s）。
+    const argv = await waitFor(
+      () => {
+        if (!existsSync(argvFile)) return null;
+        try {
+          const parsed = JSON.parse(readFileSync(argvFile, 'utf8'));
+          return Array.isArray(parsed) ? parsed as string[] : null;
+        } catch {
+          return null;
+        }
+      },
+      (parsed): parsed is string[] => parsed !== null,
+      EVENT_TIMEOUT_MS,
+      'fake opencode argv',
+    );
     const promptArgIndex = argv.indexOf('--prompt');
     if (longOpening) {
       expect(promptArgIndex).toBe(-1);
@@ -279,7 +296,7 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       const interruptResult = await waitFor(
         () => messages.find(m => m.type === 'turn_interrupt_result'),
         m => m?.type === 'turn_interrupt_result',
-        5_000, 'turn_interrupt_result',
+        EVENT_TIMEOUT_MS, 'turn_interrupt_result',
       );
       expect(interruptResult).toMatchObject({ delivered: true });
     }
@@ -307,7 +324,7 @@ describe('OpenCode argv-baked first prompt start gate', () => {
           list => list.some(m => m.type === 'turn_terminal'
             && m.turnId === 'om_turn' && m.status === 'ambiguous'
             && m.errorCode === 'structured_start_timeout'),
-          10_000, 'structured_start_timeout terminal',
+          EVENT_TIMEOUT_MS, 'structured_start_timeout terminal',
         );
         expect(terminals).toMatchObject([{ turnId: 'om_turn', status: 'ambiguous', errorCode: 'structured_start_timeout' }]);
       }
@@ -353,7 +370,7 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       () => messages.filter(m => m.type === 'final_output'),
       list => list.some(m => m.type === 'final_output'
         && m.turnId === 'om_turn' && m.content === 'stored reply'),
-      8_000, 'final_output stored reply',
+      EVENT_TIMEOUT_MS, 'final_output stored reply',
     );
     expect(finals).toMatchObject([{ turnId: 'om_turn', content: 'stored reply' }]);
 

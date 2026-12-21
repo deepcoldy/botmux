@@ -32,6 +32,7 @@ import type { RoutingContext } from '../im/lark/event-dispatcher.js';
 const DEDUP_TTL_MS = 10 * 60_000;
 const DEDUP_FALLBACK_BUCKET_MS = 60_000;
 const DEDUP_MAX_ENTRIES = 8_192;
+const PENDING_BATCH_DEFAULT_MAX_AGE_MS = 60_000;
 
 type DedupSource = 'bot-ws' | 'user-bridge';
 type DedupEntry = { expiresAt: number; sources: number; eventId?: string; owner?: symbol };
@@ -509,8 +510,19 @@ export interface PersonalSubstituteInboundPollerOptions {
   gateway?: ImUserBridgeGateway;
   waitSec?: number;
   reconcileIntervalMs?: number;
+  /** Max age (ms) to preserve an interrupted in-flight batch across a brief config epoch switch. */
+  pendingBatchMaxAgeMs?: number;
+  now?: () => number;
   sleep?(ms: number, signal: AbortSignal): Promise<boolean>;
   log?: Pick<typeof logger, 'info' | 'warn' | 'error'>;
+}
+
+interface PendingInboundBatch {
+  readonly pluginId: string;
+  readonly self: ImUserBridgeInboundIdentity;
+  readonly cursor: string;
+  readonly capturedAtMs: number;
+  messages: ImUserBridgeInboundMessage[];
 }
 
 function abortableDelay(ms: number, signal: AbortSignal): Promise<boolean> {
@@ -531,6 +543,8 @@ export class PersonalSubstituteInboundPoller {
   private readonly gateway: ImUserBridgeGateway;
   private readonly log: Pick<typeof logger, 'info' | 'warn' | 'error'>;
   private readonly delay: (ms: number, signal: AbortSignal) => Promise<boolean>;
+  private readonly now: () => number;
+  private readonly pendingBatchMaxAgeMs: number;
   private stopController?: AbortController;
   private iterationController?: AbortController;
   private running?: Promise<void>;
@@ -538,17 +552,25 @@ export class PersonalSubstituteInboundPoller {
   private configKey?: string;
   private generation = 0;
   private cursor = 'now';
+  private pendingBatch?: PendingInboundBatch;
 
   constructor(private readonly options: PersonalSubstituteInboundPollerOptions) {
     this.gateway = options.gateway ?? createImUserBridgeGateway();
     this.log = options.log ?? logger;
     this.delay = options.sleep ?? abortableDelay;
+    this.now = options.now ?? (() => Date.now());
+    const rawMaxAge = options.pendingBatchMaxAgeMs;
+    this.pendingBatchMaxAgeMs =
+      typeof rawMaxAge === 'number' && Number.isFinite(rawMaxAge) && rawMaxAge >= 0
+        ? rawMaxAge
+        : PENDING_BATCH_DEFAULT_MAX_AGE_MS;
   }
 
   start(): void {
     if (this.running) return;
     this.cursor = 'now';
     this.configKey = undefined;
+    this.pendingBatch = undefined;
     this.stopController = new AbortController();
     this.reconcileTimer = setInterval(() => this.reconcile(), this.options.reconcileIntervalMs ?? 1_000);
     this.reconcileTimer.unref?.();
@@ -565,6 +587,7 @@ export class PersonalSubstituteInboundPoller {
     if (this.reconcileTimer) clearInterval(this.reconcileTimer);
     this.reconcileTimer = undefined;
     await this.running;
+    this.pendingBatch = undefined;
   }
 
   reconcile(): void {
@@ -597,6 +620,9 @@ export class PersonalSubstituteInboundPoller {
         failureGeneration = this.generation;
       }
       if (!this.configKey) {
+        if (this.pendingBatch && this.now() - this.pendingBatch.capturedAtMs > this.pendingBatchMaxAgeMs) {
+          this.pendingBatch = undefined;
+        }
         await this.delay(1_000, stopSignal);
         continue;
       }
@@ -606,6 +632,7 @@ export class PersonalSubstituteInboundPoller {
       this.iterationController = iteration;
       const onStop = () => iteration.abort();
       stopSignal.addEventListener('abort', onStop, { once: true });
+      let activeBatch: PendingInboundBatch | undefined;
       try {
         const snapshot = await this.gateway.probeStatus('lark', this.options.enabledPluginIds(), { signal: iteration.signal });
         if (stale()) continue;
@@ -620,40 +647,86 @@ export class PersonalSubstituteInboundPoller {
           continue;
         }
         const pluginId = ready[0].pluginId;
-        const outcome = await this.gateway.pollInbound('lark', {
-          platform: 'lark',
-          sessionId: `personal-substitute:${this.options.larkAppId}`,
-          since: this.cursor,
-          waitSec: this.options.waitSec ?? 20,
-          limit: 100,
-        }, {
-          enabledPluginIds: this.options.enabledPluginIds(),
-          bridgePluginId: pluginId,
-          signal: iteration.signal,
-        });
-        if (stale()) continue;
-        if (!outcome.ok) {
-          failures += 1;
-          this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound poll failed code=${outcome.code}`);
-          await this.delay(Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5)), iteration.signal);
+
+        if (this.pendingBatch) {
+          const expired = this.now() - this.pendingBatch.capturedAtMs > this.pendingBatchMaxAgeMs;
+          if (expired || this.pendingBatch.pluginId !== pluginId) {
+            this.pendingBatch = undefined;
+          } else {
+            activeBatch = this.pendingBatch;
+          }
+        }
+
+        if (!activeBatch) {
+          const outcome = await this.gateway.pollInbound('lark', {
+            platform: 'lark',
+            sessionId: `personal-substitute:${this.options.larkAppId}`,
+            since: this.cursor,
+            waitSec: this.options.waitSec ?? 20,
+            limit: 100,
+          }, {
+            enabledPluginIds: this.options.enabledPluginIds(),
+            bridgePluginId: pluginId,
+            signal: iteration.signal,
+          });
+          if (stale()) continue;
+          if (!outcome.ok) {
+            failures += 1;
+            this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound poll failed code=${outcome.code}`);
+            await this.delay(Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5)), iteration.signal);
+            continue;
+          }
+          const result: ImUserBridgeInboundPollResponse = outcome.result;
+          activeBatch = {
+            pluginId,
+            self: result.self,
+            cursor: result.cursor,
+            capturedAtMs: this.now(),
+            messages: [...result.messages],
+          };
+        }
+
+        while (activeBatch.messages.length > 0) {
+          if (stale()) break;
+          const message = activeBatch.messages[0]!;
+          await this.options.deliver(message, { pluginId: activeBatch.pluginId, self: activeBatch.self });
+          activeBatch.messages.shift();
+        }
+        // If a config epoch switch interrupted delivery mid-batch, never deliver
+        // further messages or commit the cursor inside the stale epoch. Carry the
+        // batch (remaining tail, or an already-fully-delivered watermark cursor)
+        // into the new epoch, bounded by pendingBatchMaxAgeMs and the same
+        // pluginId, so it resumes instead of resetting to 'now' and skipping
+        // messages that arrived after the batch cursor.
+        if (stale()) {
+          if (!stopSignal.aborted && activeBatch) {
+            this.pendingBatch = activeBatch;
+          }
           continue;
         }
-        const result: ImUserBridgeInboundPollResponse = outcome.result;
-        for (const message of result.messages) {
-          if (stale()) break;
-          await this.options.deliver(message, { pluginId, self: result.self });
-        }
-        // A disable/re-enable may have occurred while delivery was awaiting.
-        // Never start the next old message or commit the old batch cursor in a
-        // new configuration epoch. Only a fully delivered batch resets backoff.
-        if (stale()) continue;
-        this.cursor = result.cursor;
+        this.cursor = activeBatch.cursor;
+        this.pendingBatch = undefined;
         failures = 0;
       } catch (error) {
-        if (stale()) continue;
+        if (stale()) {
+          if (!stopSignal.aborted && activeBatch) {
+            this.pendingBatch = activeBatch;
+          }
+          continue;
+        }
         failures += 1;
         this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound delivery retry error=${error instanceof Error ? error.message : String(error)}`);
         await this.delay(Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5)), iteration.signal);
+        // An epoch switch can land while the backoff wait is in flight. The
+        // failed message stays at the head (shift runs only after a successful
+        // deliver), so hand the batch to the new epoch; otherwise reconcile's
+        // 'now' reset would skip every undelivered head message.
+        if (stale()) {
+          if (!stopSignal.aborted && activeBatch) {
+            this.pendingBatch = activeBatch;
+          }
+          continue;
+        }
       } finally {
         stopSignal.removeEventListener('abort', onStop);
         if (this.iterationController === iteration) this.iterationController = undefined;

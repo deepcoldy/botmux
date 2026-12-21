@@ -22,13 +22,7 @@
  */
 
 /** APIs whose absence is a module-registry or transform gap, not a missing helper. */
-const UNSUPPORTED_API = new RegExp(
-  String.raw`\bvi\s*\.\s*(doMock|doUnmock|resetModules|hoisted)\b`
-  // The `vi.mock` factory's original-module argument, referenced by its two
-  // conventional names. Matching the SHAPE (below) is what actually decides; these
-  // stay because a file can reference them without a factory call on the same line.
-  + String.raw`|\bimportOriginal\b|\bimportActual\b`,
-);
+const UNSUPPORTED_API = /\bvi\s*\.\s*(doMock|doUnmock)\b/;
 
 /**
  * `inject` is vitest's globalSetup→test channel and a NAMED EXPORT of `vitest`;
@@ -43,19 +37,10 @@ const UNSUPPORTED_API = new RegExp(
 const VITEST_MODULE = /^vitest(\/|$)/;
 
 /**
- * A `vi.mock` factory that TAKES the original-module argument, in every syntactic
- * form: parenthesised arrow, parenless arrow, and function expression. Bun never
- * supplies that argument, so any such factory fails regardless of the parameter's
- * name — which is why this is matched by shape. A zero-argument factory is the
- * supported form and must not match, so the parameter list has to be non-empty.
+ * Bun 1.5 hoists vi.mock, supplies the original-module factory argument, and
+ * implements vi.hoisted/resetModules/importActual. Only APIs that remain
+ * unsupported belong in UNSUPPORTED_API above.
  */
-const MOCK_FACTORY_TAKES_ORIGINAL = new RegExp(
-  String.raw`\bvi\s*\.\s*mock\s*\([^,]+,\s*(?:async\s+)?(?:`
-  + String.raw`\(\s*[A-Za-z_$][\w$]*`
-  + String.raw`|function\s*[A-Za-z_$\w$]*\s*\(\s*[A-Za-z_$][\w$]*`
-  + String.raw`|[A-Za-z_$][\w$]*\s*=>`
-  + String.raw`)`,
-);
 
 /**
  * Remove comments so prose cannot decide whether a file runs.
@@ -206,9 +191,6 @@ export function getBunLegDeferralReasons(source: string): string[] {
   const code = blankLiterals(source);
   for (const match of code.matchAll(new RegExp(UNSUPPORTED_API.source, 'g'))) {
     reasons.push(match[1] ? `vi.${match[1]}` : match[0]);
-  }
-  if (MOCK_FACTORY_TAKES_ORIGINAL.test(code)) {
-    reasons.push('vi.mock factory with an original-module argument');
   }
   return [...new Set(reasons)];
 }
