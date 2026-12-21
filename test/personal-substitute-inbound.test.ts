@@ -294,7 +294,7 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
     expect(calls).toHaveLength(2);
   });
 
-  it('does not deliver the rest of an old batch or commit its cursor across disable/re-enable', async () => {
+  it('resumes undelivered tail of an interrupted batch in the new active epoch and commits its cursor without skipping (#5804)', async () => {
     let personal: PersonalSubstituteGlobalConfig = {
       enabled: true, targetBotAppId: 'cli_target', targets: legacy.targets,
     };
@@ -302,11 +302,15 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
     const firstBlocked = new Promise<void>(resolve => { releaseFirst = resolve; });
     const calls: string[] = [];
     const delivered: string[] = [];
+    let probeCount = 0;
     const gateway = {
-      probeStatus: vi.fn(async () => ({
-        platform: 'lark', available: true,
-        bridges: [{ pluginId: 'generic', ready: true, authenticated: true, capabilities: ['status', 'send', 'inbound'] }],
-      })),
+      probeStatus: vi.fn(async () => {
+        probeCount += 1;
+        return {
+          platform: 'lark', available: true,
+          bridges: [{ pluginId: 'generic', ready: true, authenticated: true, capabilities: ['status', 'send', 'inbound'] }],
+        };
+      }),
       pollInbound: vi.fn(async (_platform: string, request: any, opts: any) => {
         calls.push(request.since);
         if (calls.length === 1) {
@@ -341,8 +345,191 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
     personal = { ...personal, enabled: true };
     poller.reconcile();
     releaseFirst();
+    await vi.waitFor(() => { expect(calls).toEqual(['now', 'old-batch-cursor']); });
+    expect(delivered).toEqual(['/botmux first', '/botmux second']);
+    expect(probeCount).toBeGreaterThanOrEqual(2);
+    await poller.stop();
+  });
+
+  it('drops an interrupted pending batch when disabled past TTL or when the active bridge plugin changes (#5804)', async () => {
+    // Subcase 1: stays disabled past pendingBatchMaxAgeMs -> never replays old tail after re-enable.
+    let nowMs = NOW;
+    let personal: PersonalSubstituteGlobalConfig = {
+      enabled: true, targetBotAppId: 'cli_target', targets: legacy.targets,
+    };
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const calls: string[] = [];
+    const delivered: string[] = [];
+    const gateway = {
+      probeStatus: vi.fn(async () => ({
+        platform: 'lark', available: true,
+        bridges: [{ pluginId: 'generic', ready: true, authenticated: true, capabilities: ['status', 'send', 'inbound'] }],
+      })),
+      pollInbound: vi.fn(async (_platform: string, request: any, opts: any) => {
+        calls.push(request.since);
+        if (calls.length === 1) {
+          return {
+            ok: true, status: 200, pluginId: 'generic',
+            result: {
+              ok: true, platform: 'lark', cursor: 'expired-cursor', self: { userId: 'owner-user' },
+              messages: [
+                message({ eventId: 'exp-1', providerMessageId: '82001', text: '/botmux one' }),
+                message({ eventId: 'exp-2', providerMessageId: '82002', text: '/botmux two' }),
+              ],
+            },
+          };
+        }
+        return new Promise<any>(resolve => opts.signal.addEventListener('abort', () => {
+          resolve({ ok: false, status: 504, code: 'plugin_im_user_bridge_timeout', message: 'aborted' });
+        }, { once: true }));
+      }),
+    } as unknown as ImUserBridgeGateway;
+    let releaseSleep!: () => void;
+    const poller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target', readConfig: () => personal, enabledPluginIds: () => ['generic'], gateway,
+      deliver: async msg => {
+        delivered.push(msg.text);
+        if (msg.eventId === 'exp-1') await firstBlocked;
+      },
+      reconcileIntervalMs: 60_000,
+      pendingBatchMaxAgeMs: 30_000,
+      now: () => nowMs,
+      sleep: async (_ms, signal) => new Promise(resolve => {
+        const onAbort = () => resolve(false);
+        if (signal.aborted) { resolve(false); return; }
+        signal.addEventListener('abort', onAbort, { once: true });
+        releaseSleep = () => { signal.removeEventListener('abort', onAbort); resolve(true); };
+      }),
+    });
+    poller.start();
+    await vi.waitFor(() => { expect(delivered).toEqual(['/botmux one']); });
+    personal = { ...personal, enabled: false };
+    poller.reconcile();
+    releaseFirst();
+    await vi.waitFor(() => { expect(releaseSleep).toBeDefined(); });
+    // Still disabled: second message must not have been delivered.
+    expect(delivered).toEqual(['/botmux one']);
+    // Advance fake clock beyond TTL, then re-enable.
+    nowMs += 60_000;
+    personal = { ...personal, enabled: true };
+    poller.reconcile();
+    releaseSleep();
     await vi.waitFor(() => { expect(calls).toEqual(['now', 'now']); });
-    expect(delivered).toEqual(['/botmux first']);
+    expect(delivered).toEqual(['/botmux one']);
+    await poller.stop();
+
+    // Subcase 2: bridge plugin switches mid-batch -> incompatible cursor & tail are dropped.
+    let activePlugin = 'bridge-a';
+    let releaseA!: () => void;
+    const blockedA = new Promise<void>(resolve => { releaseA = resolve; });
+    const switchCalls: Array<{ plugin: string; since: string }> = [];
+    const switchDelivered: string[] = [];
+    const switchGateway = {
+      probeStatus: vi.fn(async () => ({
+        platform: 'lark', available: true,
+        bridges: [{ pluginId: activePlugin, ready: true, authenticated: true, capabilities: ['status', 'send', 'inbound'] }],
+      })),
+      pollInbound: vi.fn(async (_platform: string, request: any, opts: any) => {
+        switchCalls.push({ plugin: opts.bridgePluginId, since: request.since });
+        if (switchCalls.length === 1) {
+          return {
+            ok: true, status: 200, pluginId: 'bridge-a',
+            result: {
+              ok: true, platform: 'lark', cursor: 'bridge-a-cursor', self: { userId: 'owner-user' },
+              messages: [
+                message({ eventId: 'sw-1', providerMessageId: '83001', text: '/botmux a1' }),
+                message({ eventId: 'sw-2', providerMessageId: '83002', text: '/botmux a2' }),
+              ],
+            },
+          };
+        }
+        return new Promise<any>(resolve => opts.signal.addEventListener('abort', () => {
+          resolve({ ok: false, status: 504, code: 'plugin_im_user_bridge_timeout', message: 'aborted' });
+        }, { once: true }));
+      }),
+    } as unknown as ImUserBridgeGateway;
+    const switchPoller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target',
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', targets: legacy.targets }),
+      enabledPluginIds: () => [activePlugin],
+      gateway: switchGateway,
+      deliver: async msg => {
+        switchDelivered.push(msg.text);
+        if (msg.eventId === 'sw-1') await blockedA;
+      },
+      reconcileIntervalMs: 60_000,
+    });
+    switchPoller.start();
+    await vi.waitFor(() => { expect(switchDelivered).toEqual(['/botmux a1']); });
+    activePlugin = 'bridge-b';
+    switchPoller.reconcile();
+    releaseA();
+    await vi.waitFor(() => { expect(switchCalls).toHaveLength(2); });
+    expect(switchCalls).toEqual([
+      { plugin: 'bridge-a', since: 'now' },
+      { plugin: 'bridge-b', since: 'now' },
+    ]);
+    expect(switchDelivered).toEqual(['/botmux a1']);
+    await switchPoller.stop();
+  });
+
+  it('retries a failed pending-tail message with backoff without re-delivering the already-delivered first message (#5804)', async () => {
+    let plugins = ['generic'];
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const calls: string[] = [];
+    const attempts: string[] = [];
+    let secondAttempts = 0;
+    const gateway = {
+      probeStatus: vi.fn(async () => ({
+        platform: 'lark', available: true,
+        bridges: [{ pluginId: 'generic', ready: true, authenticated: true, capabilities: ['status', 'send', 'inbound'] }],
+      })),
+      pollInbound: vi.fn(async (_platform: string, request: any, opts: any) => {
+        calls.push(request.since);
+        if (calls.length === 1) {
+          return {
+            ok: true, status: 200, pluginId: 'generic',
+            result: {
+              ok: true, platform: 'lark', cursor: 'batch-cursor-retry', self: { userId: 'owner-user' },
+              messages: [
+                message({ eventId: 'rt-1', providerMessageId: '84001', text: '/botmux first' }),
+                message({ eventId: 'rt-2', providerMessageId: '84002', text: '/botmux second' }),
+              ],
+            },
+          };
+        }
+        return new Promise<any>(resolve => opts.signal.addEventListener('abort', () => {
+          resolve({ ok: false, status: 504, code: 'plugin_im_user_bridge_timeout', message: 'aborted' });
+        }, { once: true }));
+      }),
+    } as unknown as ImUserBridgeGateway;
+    const poller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target',
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', targets: legacy.targets }),
+      enabledPluginIds: () => plugins,
+      gateway,
+      deliver: async msg => {
+        attempts.push(msg.eventId);
+        if (msg.eventId === 'rt-1') {
+          await firstBlocked;
+          return;
+        }
+        secondAttempts += 1;
+        if (secondAttempts === 1) throw new Error('transient delivery error');
+      },
+      reconcileIntervalMs: 60_000,
+      sleep: async () => true,
+    });
+    poller.start();
+    await vi.waitFor(() => { expect(attempts).toEqual(['rt-1']); });
+    // Unrelated plugin added -> epoch switches while rt-1 is delivering.
+    plugins = ['generic', 'unrelated-plugin'];
+    poller.reconcile();
+    releaseFirst();
+    await vi.waitFor(() => { expect(calls).toEqual(['now', 'batch-cursor-retry']); });
+    expect(attempts).toEqual(['rt-1', 'rt-2', 'rt-2']);
     await poller.stop();
   });
 
