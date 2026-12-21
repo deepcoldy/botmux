@@ -709,6 +709,40 @@ describe('CodexAppCotCollector', () => {
     expect(joined).not.toMatch(/…[.。!？?]/);
   });
 
+  it('does not re-emit an already streamed suffix after a cap-shrink fast path remap (#5834 review)', () => {
+    // Geometry is exactly 2200 UTF-8 bytes: 5 ASCII + 730 思 (2190) + the real
+    // model ellipsis and "b." (5). Streaming it consumes through "b."; the next
+    // "X" pushes the merge over the byte cap, shrinks the buffer, captures an
+    // emitted snapshot and clamps `emitted` to the shortened length. Completion
+    // then takes the `normalized.startsWith(full)` fast path because the cap's
+    // synthetic "…" coincides with the real "…" at the boundary; the stale
+    // clamped offset must not slice the already-delivered "b." again.
+    const text = 'A'.repeat(5) + '思'.repeat(730) + '…b.';
+    expect(Buffer.byteLength(text, 'utf8')).toBe(2200);
+    const variants: string[][] = [
+      [text, 'X'],
+      ['A'.repeat(5) + '思'.repeat(730) + '…', 'b.', 'X'],
+      [...text, 'X'],
+    ];
+    for (const chunks of variants) {
+      const collector = new CodexAppCotCollector();
+      const streamed: string[] = [];
+      for (const delta of chunks) {
+        streamed.push(...collector.observe('item/reasoning/summaryTextDelta', {
+          itemId: 'r', delta,
+        }).filter(e => e.kind === 'thinking').map(e => e.text));
+      }
+      // Positive control: the suffix really was delivered before completion.
+      expect(streamed.join('')).toContain('b.');
+      const completed = collector.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: [text] },
+      }).filter(e => e.kind === 'thinking').map(e => e.text);
+      expect(completed).not.toContain('b.');
+      const joined = [...streamed, ...completed].join('');
+      expect(joined.split('b.').length - 1).toBe(1);
+    }
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [

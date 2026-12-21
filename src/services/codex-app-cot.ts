@@ -419,6 +419,18 @@ export class CodexAppCotCollector {
       state.full = normalized;
     }
     this.streams.delete(key);
+    // A byte/char cap that shrank the buffer could clamp `emitted` to the
+    // shortened length while the prefix fast path above replaced `full` with a
+    // longer authoritative candidate. That clamped offset then points inside
+    // text already streamed (e.g. a real "…b." tail cut by the cap), so slicing
+    // it would re-emit a delivered suffix. Re-map the exact emitted snapshot
+    // onto the final text; when it cannot align, do not speculate and emit
+    // nothing more rather than duplicate content.
+    if (state.emittedSnapshot !== undefined) {
+      const snapshotOffset = alignNonWhitespacePrefix(state.emittedSnapshot, state.full);
+      if (snapshotOffset === undefined) return [];
+      state.emitted = snapshotOffset;
+    }
     const text = state.full.slice(state.emitted).trim();
     return text ? [{ kind, text }] : [];
   }
