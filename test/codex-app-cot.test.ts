@@ -536,6 +536,37 @@ describe('CodexAppCotCollector', () => {
     expect(texts.join('').split('…').length - 1).toBe(1);
   });
 
+  it('keeps provenance of a real ellipsis at the exact char-cap boundary when re-capping', () => {
+    // Review P2 follow-up: a genuine "…" can sit exactly at the 2000-char limit
+    // with `full === emitted === 2000` and no cap flag. Appending one more char
+    // makes the cap rebuild a verbatim-identical buffer (the dropped boundary
+    // char and the marker are both "…"), so the prior "real ellipsis" provenance
+    // must be preserved. Otherwise completion strips it and re-emits "…X.".
+    const first = `${'A'.repeat(77)}.`;
+    const body = '@'.repeat(1_917);
+    const suffix = `  ${body}…`;
+    const collector = new CodexAppCotCollector();
+    const all: string[] = [];
+    const send = (delta: string) => {
+      all.push(...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta })
+        .filter(entry => entry.kind === 'thinking').map(entry => entry.text));
+    };
+    send(first);
+    send('\n\n');
+    for (let i = 0; i < suffix.length; i += 120) send(suffix.slice(i, i + 120));
+    send('X');
+    const completion = collector.observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: [first, `  ${body}…X.`] },
+    });
+    all.push(...completion.filter(entry => entry.kind === 'thinking').map(entry => entry.text));
+
+    expect(completion.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .toEqual(['X.']);
+    const joined = all.join('');
+    expect(joined).not.toContain('……');
+    expect(joined.split('…').length - 1).toBe(1);
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [

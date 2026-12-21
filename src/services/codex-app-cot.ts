@@ -316,12 +316,20 @@ export class CodexAppCotCollector {
     if (!nextDelta) return state;
     // Replicate the char then byte cap while recording whether the trailing "…"
     // is synthetic. `full` itself is identical to the previous cap pipeline.
-    const merged = `${state.full}${nextDelta}`;
+    const previousFull = state.full;
+    const merged = `${previousFull}${nextDelta}`;
     const charTruncated = merged.length > THINKING_MAX_CHARS;
     const charBounded = charTruncated ? `${merged.slice(0, THINKING_MAX_CHARS - 1)}…` : merged;
     const byteTruncated = Buffer.byteLength(charBounded, 'utf8') > THINKING_MAX_BYTES;
-    state.full = byteTruncated ? capUtf8(charBounded, THINKING_MAX_BYTES) : charBounded;
-    state.capped = charTruncated || byteTruncated;
+    const nextFull = byteTruncated ? capUtf8(charBounded, THINKING_MAX_BYTES) : charBounded;
+    state.full = nextFull;
+    // Re-capping can yield the verbatim same string when the dropped boundary
+    // char and the appended marker are both "…" (a real ellipsis sitting exactly
+    // at the cap limit). Its provenance must stay "real emitted prose", so keep
+    // the previous flag rather than re-labeling it synthetic.
+    if (!existing || nextFull !== previousFull) {
+      state.capped = charTruncated || byteTruncated;
+    }
     if (!existing) this.streams.set(key, state);
     return state;
   }
