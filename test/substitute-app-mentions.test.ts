@@ -291,7 +291,11 @@ describe('App ID dual-view identity proof', () => {
     ['502 carrying a numeric body code', { response: { status: 502, data: { code: 99991661 } } }],
     ['reset wrapped behind ERR_NETWORK', { code: 'ERR_NETWORK', cause: { code: 'ECONNRESET' } }],
     ['timeout wrapped behind ERR_NETWORK', { code: 'ERR_NETWORK', cause: { code: 'ETIMEDOUT' } }],
-  ] as const)('recovers when the transient signal is masked or wrapped: %s', async (_label, error) => {
+    ['standard DOM TimeoutError with legacy code 23', new DOMException('The operation timed out', 'TimeoutError')],
+    ['plain Error carrying only read ECONNRESET text', new Error('read ECONNRESET')],
+    ['HTTP 408 request timeout', { response: { status: 408 } }],
+    ['inner 503 masked by an outer 400 status', { response: { status: 400 }, cause: { response: { status: 503 } } }],
+  ] as const)('recovers when the transient signal is masked, wrapped or text-only: %s', async (_label, error) => {
     const pair = views();
     let appCalls = 0;
     getMessageDetailMock.mockImplementation(async (_app, _id, options) => {
@@ -305,6 +309,27 @@ describe('App ID dual-view identity proof', () => {
     const resolved = await resolveSubstituteAppMentions('cli_receiver', event());
     expect(substituteMentionIdentities(resolved)[0]).toMatchObject({ openId: 'ou_original', appId: 'cli_original' });
     expect(getMessageDetailMock).toHaveBeenCalledTimes(3);
+  });
+
+  // A deterministic deny signal anywhere on the chain wins over a co-occurring
+  // transient signal. These cross-shapes pin the deny branch; the flat 403/429
+  // cases alone would stay green if the deny check were deleted.
+  it.each([
+    ['403 with a 230049 body code', { response: { status: 403, data: { code: 230049 } } }],
+    ['429 wrapping an ECONNRESET cause', { response: { status: 429 }, cause: { code: 'ECONNRESET' } }],
+    ['outer 503 wrapping an inner 429', { response: { status: 503 }, cause: { response: { status: 429 } } }],
+    ['outer 403 wrapping an inner 503', { response: { status: 403 }, cause: { response: { status: 503 } } }],
+  ] as const)('does not retry when a deny signal coexists: %s', async (_label, error) => {
+    getMessageDetailMock.mockRejectedValue(error);
+    const message = event();
+    expect(await resolveSubstituteAppMentions('cli_receiver', message)).toBe(message);
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a bare generic timeout Error fail-closed (no code/name/socket token)', async () => {
+    getMessageDetailMock.mockRejectedValueOnce(new Error('timeout'));
+    const message = event();
+    expect(await resolveSubstituteAppMentions('cli_receiver', message)).toBe(message);
   });
 
   it.each(['locale', 'flat', 'reordered'] as const)('verifies a rich-text @ whose event mentions[] is filled (%s body)', async shape => {

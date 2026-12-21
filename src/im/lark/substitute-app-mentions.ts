@@ -32,12 +32,13 @@ type RetryErrorLayer = {
   code?: unknown;
   name?: unknown;
   status?: unknown;
+  message?: unknown;
   response?: { status?: unknown; headers?: Record<string, unknown> };
   cause?: unknown;
 };
 
 // Walk the bounded cause chain: the SDK/axios can wrap a transport failure,
-// and an outer business code must not mask an inner gateway/reset signal.
+// and an outer code/status must not mask an inner signal.
 function retryErrorLayers(error: unknown): RetryErrorLayer[] {
   const layers: RetryErrorLayer[] = [];
   let current: unknown = error;
@@ -49,27 +50,66 @@ function retryErrorLayers(error: unknown): RetryErrorLayer[] {
   return layers;
 }
 
+// Mirror the transport-code classification in client.ts: only STRING system /
+// undici codes are transport codes. A numeric `.code` such as a DOMException
+// legacy code (TimeoutError → 23) must not be read as a Lark business code.
+const TRANSPORT_CODES = new Set([
+  'ECONNABORTED', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN',
+  'ENETUNREACH', 'EHOSTUNREACH', 'EPIPE', 'ENOTFOUND', 'ERR_NETWORK',
+]);
+const TRANSPORT_CODE_IN_MESSAGE_RE = /\b(?:ECONNABORTED|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE|ENOTFOUND|ERR_NETWORK|UND_ERR_[A-Z0-9_]+)\b/i;
+// Unambiguous socket/transport phrases for layers that dropped even the token.
+// Deliberately does NOT match a bare word like `timeout`: a generic Error whose
+// message is only "timeout" is an unspecified API failure and stays fail-closed.
+const TRANSPORT_SOCKET_MESSAGE_RE = /socket hang up|socket disconnected|connection (?:reset|refused|timed out|closed)|fetch failed/i;
+
+function isTransportCode(code: unknown): code is string {
+  return typeof code === 'string' && (TRANSPORT_CODES.has(code.toUpperCase()) || /^UND_ERR_[A-Z0-9_]+$/.test(code.toUpperCase()));
+}
+
+function layerStatus(layer: RetryErrorLayer): number | undefined {
+  const status = layer?.response?.status ?? layer?.status;
+  return typeof status === 'number' ? status : undefined;
+}
+
 // Do not replay permission failures, rate limits or a successful read that
 // disagrees with the event. Only retry an inconclusive transport / pending read.
+//
+// Precedence matters: an explicit deny (Retry-After / 401 / 403 / 429) anywhere
+// on the chain wins, because permission/rate verdicts are deterministic. Then
+// positive transient signals are collected from every layer. A numeric Lark
+// business code is only consulted after the precise transport/timeout signals,
+// so a DOMException code 23 or an outer business code cannot mask them.
 function retryReason(error: unknown): string | undefined {
   const layers = retryErrorLayers(error);
-  // An explicit Retry-After asks for a longer backoff; the fixed 100ms
-  // re-check cannot satisfy it, so never replay.
+
   if (layers.some(layer => layer?.response?.headers?.['retry-after'] != null)) return;
-  const status = layers
-    .map(layer => layer?.response?.status ?? layer?.status)
-    .find((value): value is number => typeof value === 'number');
-  if (status === 401 || status === 403 || status === 429) return;
-  // A gateway 502/503/504 is an inconclusive transport outcome even when the
-  // JSON body carries a numeric Lark code (e.g. 2200); the status is the
-  // authoritative retry signal and must not be masked by that body code.
-  if (status === 502 || status === 503 || status === 504) return 'gateway';
-  const code = layers.map(layer => structuredLarkCode(layer))
-    .find((value): value is number => value !== undefined);
-  if (code !== undefined) return code === LARK_CODE_MESSAGE_BEING_SENT ? 'pending' : undefined;
-  if (layers.some(layer => layer?.code === 'ECONNRESET')) return 'reset';
-  if (layers.some(layer => layer?.code === 'ECONNABORTED' || layer?.code === 'ETIMEDOUT'
-      || layer?.name === 'TimeoutError' || layer?.name === 'LarkCallTimeoutError')) return 'timeout';
+  if (layers.some(layer => [401, 403, 429].includes(layerStatus(layer) ?? -1))) return;
+
+  const gateway = layers.find(layer => [502, 503, 504].includes(layerStatus(layer) ?? -1));
+  if (gateway) return 'gateway';
+  if (layers.some(layer => layerStatus(layer) === 408)) return 'timeout';
+
+  if (layers.some(layer => structuredLarkCode(layer) === LARK_CODE_MESSAGE_BEING_SENT)) return 'pending';
+
+  if (layers.some(layer => isTransportCode(layer.code))) {
+    return layers.some(layer => ['ECONNRESET', 'ECONNREFUSED', 'EPIPE'].includes(String(layer.code).toUpperCase()))
+      ? 'reset'
+      : 'timeout';
+  }
+  if (layers.some(layer => layer?.name === 'TimeoutError' || layer?.name === 'LarkCallTimeoutError')) return 'timeout';
+
+  // Some layers drop the structured code and keep only `read ECONNRESET` etc.
+  const textLayer = layers.find(layer => typeof layer?.message === 'string'
+    && (TRANSPORT_CODE_IN_MESSAGE_RE.test(layer.message) || TRANSPORT_SOCKET_MESSAGE_RE.test(layer.message)));
+  if (textLayer) {
+    const message = String(textLayer.message);
+    return /ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|connection reset/i.test(message) ? 'reset' : 'timeout';
+  }
+  // Any other outcome — a deterministic Lark business code (e.g. 230011
+  // withdrawn), 4xx we did not classify, or an unrecognised error — is not
+  // retried; the function falls through to undefined and verification fails
+  // closed.
 }
 
 /** Keep the successful view local to this event. A later read must still
