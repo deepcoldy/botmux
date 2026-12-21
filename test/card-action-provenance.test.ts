@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -236,9 +236,13 @@ describe('card action provenance store (sqlite)', () => {
     const writer = openDatabaseSyncOrThrow(dbPath);
     writer.exec('BEGIN IMMEDIATE');
     try {
-      // Expired row triggers DELETE in initial prune, which must fail-fast with
-      // busy_timeout=0 instead of blocking open() for 30s.
+      // Expired row makes the startup prune reach its DELETE. It runs under a
+      // zero busy budget, so open() must skip the contention immediately rather
+      // than wait out the 30s steady-state budget. The generous bound still
+      // distinguishes a fail-fast skip (milliseconds) from a 5s/30s wait.
+      const startedAt = Date.now();
       store = SqliteCardActionProvenanceStore.open(dbPath);
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
       expect(store.get('om_fresh_lock')).toMatchObject({ pluginId: 'demo' });
       expect(store.get('om_expired_lock')).toBeUndefined();
       store.close();
@@ -259,5 +263,18 @@ describe('card action provenance store (sqlite)', () => {
     } finally {
       verifyDb.close();
     }
+  });
+
+  it('rethrows initialization errors after closing the handle so the singleton can fall back (#5870)', () => {
+    dir = mkdtempSync(join(tmpdir(), 'botmux-card-provenance-corrupt-'));
+    const dbPath = join(dir, 'corrupt.sqlite');
+    // A file without the SQLite magic header opens lazily but fails on the first
+    // page-touching PRAGMA (journal_mode), inside open()'s guarded section.
+    writeFileSync(dbPath, 'not a sqlite database'.repeat(8));
+    expect(() => SqliteCardActionProvenanceStore.open(dbPath)).toThrow();
+    // The directory is still usable for a fresh store after the failed open.
+    store = SqliteCardActionProvenanceStore.open(join(dir, 'fresh.sqlite'));
+    expect(store.record({ messageId: 'om_after_corrupt', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send' }))
+      .toMatchObject({ conflict: false });
   });
 });
