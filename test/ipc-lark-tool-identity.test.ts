@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import * as workerPool from '../src/core/worker-pool.js';
+import * as attestation from '../src/core/current-actor-attestation.js';
 import * as bots from '../src/bot-registry.js';
 import * as identities from '../src/im/lark/identity-cache.js';
 import * as tokens from '../src/utils/user-token.js';
@@ -1054,6 +1055,38 @@ describe('session application identity route', () => {
     expect(await run(['docs', '+fetch', '--as=user'])).toMatchObject({ code: user.code, out: user.out });
     expect(await run(['docs', '+fetch', '--profile=cli_other'])).toMatchObject({ code: passthrough.code, out: passthrough.out });
   });
+  it.skipIf(process.platform !== 'linux')('shows transient non-reauthorization guidance through the real lark-tool runner on scan timeout', async () => {
+    vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockImplementation(async input => {
+      input.onRefusal?.('scan_budget_exceeded');
+      return { ok: false, reason: 'peer_unresolved' };
+    });
+    const real = join(dir, 'real-lark');
+    writeFileSync(real, '#!/usr/bin/env node\n' + fakeLarkHelpScript());
+    chmodSync(real, 0o755);
+    binding.realBinary = real;
+    writeFileSync(larkToolBindingPath(dir, 'tool-session'), JSON.stringify(binding), { mode: 0o600 });
+    const child = spawnTsScript(join(process.cwd(), 'src/lark-tool-runner.ts'), [
+      '--binding', larkToolBindingPath(dir, 'tool-session'), '--', 'docs', '+fetch', '--as=user',
+    ], {
+      env: { ...process.env, BOTMUX_DAEMON_IPC_PORT: String(ipc!.port) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '', err = '';
+    child.stdout!.on('data', chunk => { out += chunk; });
+    child.stderr!.on('data', chunk => { err += chunk; });
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    expect(code, err).toBe(77);
+    expect(out).toBe('');
+    expect(err).toContain('current_execution_unverified [reason=peer_scan_timeout]');
+    expect(err).toContain('不是授权问题，不用重新授权');
+    expect(err).not.toContain('No current requesting user');
+    expect(err).not.toContain('scan_budget_exceeded');
+    expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+  });
+
   it('BOTMUX_AS picks one speaker of a multi-speaker turn; the default stays the turn principal after a merge', async () => {
     session.session.rootMessageId = 'om_root';
     session.managedTurnOrigin.speakers = [{ openId: 'ou_sender', turnId: 'om_a' }, { openId: 'ou_other', turnId: 'om_turn' }];
