@@ -1552,6 +1552,42 @@ describe('发送响应丢失与配置竞态', () => {
     expect(sent).toHaveLength(2);
   });
 
+  it('跨轮替换发送受理丢失后在恢复前离开 decide：旧卡退休使用中性 replaced 而非提示新一轮在下方 (#5797)', async () => {
+    const transport = useReplayingCardTransport();
+    const seq = await addDecide();
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1']);
+
+    // 离开 decide → 再重新进入 decide 触发跨轮重发，但本次新卡发送响应丢失（服务端已受理生成 om_card_2）
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    const release = transport.dropNextResponse();
+    await service.cli({
+      action: 'set', ref: String(seq),
+      fields: { state: 'decide', question: '第二轮要选吗？' },
+      options: ['A=继续', 'B=回滚'],
+    }, { sessionId: 's' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    release();
+    await service.cardsIdle();
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
+    expect(service.store().getCard(APP, seq)?.sendUuid).toBeTruthy();
+
+    // 恢复前事项再次离开 decide（变为 active），随后触发重启/对账进入 sendUuid 恢复块
+    service.store().updateItem(APP, seq, { state: 'active' });
+    await service.reconcileCards();
+
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    expect(service.store().getCard(APP, seq)?.sendUuid).toBeUndefined();
+    const newCard = transport.byMessageId.get('om_card_2')!.card;
+    const oldCard = transport.byMessageId.get('om_card_1')!.card;
+    expect(callbackButtons(newCard)).toHaveLength(0);
+    expect(callbackButtons(oldCard)).toHaveLength(0);
+    const oldBody = JSON.stringify(oldCard);
+    expect(oldBody).not.toContain('已发起新一轮拍板，见下方');
+    expect(oldBody).toContain('这张卡片已过期');
+  });
+
   it('renderToken 恢复 PATCH 遇永久失效：不再卡死旧 messageId，直接以新身份替换', async () => {
     const seq = await addDecide();
     const originalMessageId = sent[0]!.messageId;
