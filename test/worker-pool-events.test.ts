@@ -867,6 +867,292 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     progressConfig.taskProgressInCard = true;
   });
 
+  it('keeps the manual button for a retry after the previous attempt terminalized', async () => {
+    progressConfig.cotEnabled = false;
+    progressConfig.taskProgressInCard = false;
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: '__posting__', workerReady: true,
+      lastTurnTerminalTurnId: 'om_turn', lastTurnTerminalStatus: 'completed', lastTurnTerminalDispatchAttempt: 1,
+      turnDispatchAttemptHighWater: { turnId: 'om_turn', dispatchAttempt: 2 },
+    });
+    h.start();
+    setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
+    try {
+      const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+      vi.mocked(getBotClient).mockReturnValue({ request } as any);
+      let posted!: () => void;
+      const pending = trackStartingCardPublication(h.ds, new Promise<void>(resolve => { posted = resolve; }));
+      h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn', dispatchAttempt: 2,
+        entries: [{ kind: 'tool_call', id: 'retry-tool', name: 'shell', args: '{}' }] });
+      const token = detailsSnapshot(h.ds, 'codex-app').executionDetails!.token;
+      vi.mocked(buildStreamingCard).mockClear();
+      h.ds.streamCardId = 'om_ready';
+      posted();
+      await pending;
+      await advance(1_000);
+      const deliveredButton = vi.mocked(buildStreamingCard).mock.calls.some(call =>
+        (call[16] as any)?.executionDetails?.token === token);
+      expect(request).not.toHaveBeenCalled();
+      expect(deliveredButton).toBe(true);
+    } finally {
+      progressConfig.taskProgressInCard = true;
+      setActiveSessionsRegistry(undefined);
+    }
+  });
+
+  it('repaints the manual button when a queued button PATCH is superseded', async () => {
+    progressConfig.cotEnabled = false;
+    progressConfig.taskProgressInCard = false;
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: '__posting__', workerReady: true,
+    });
+    h.start();
+    setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
+    try {
+      const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+      vi.mocked(getBotClient).mockReturnValue({ request } as any);
+      let posted!: () => void;
+      const pending = trackStartingCardPublication(h.ds, new Promise<void>(resolve => { posted = resolve; }));
+      const emit = (n: number) => h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: Array.from({ length: n }, (_, i) => ({ kind: 'tool_call', id: String(i), name: 'shell', args: '{}' })) });
+      emit(1);
+      const token = detailsSnapshot(h.ds, 'codex-app').executionDetails!.token;
+      h.ds.streamCardId = 'om_ready';
+      expect(scheduleCardPatch(h.ds, JSON.stringify({ detail_token: token }), 'om_turn')).toBe(true);
+      progressConfig.cotEnabled = true;
+      expect(scheduleCardPatch(h.ds, '{"type":"buttonless-replacement"}', 'om_turn')).toBe(true);
+      progressConfig.cotEnabled = false;
+      vi.mocked(buildStreamingCard).mockClear();
+      posted();
+      await pending;
+      await advance(1_000);
+      const deliveredButton = vi.mocked(buildStreamingCard).mock.calls.some(call =>
+        (call[16] as any)?.executionDetails?.token === token);
+      expect(request).not.toHaveBeenCalled();
+      expect(deliveredButton).toBe(true);
+    } finally {
+      progressConfig.taskProgressInCard = true;
+      setActiveSessionsRegistry(undefined);
+    }
+  });
+
+  it('retries an unconfirmed manual button after a transient PATCH failure', async () => {
+    progressConfig.cotEnabled = false;
+    progressConfig.taskProgressInCard = false;
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: 'om_card', workerReady: true,
+    });
+    h.start();
+    setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
+    try {
+      const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+      vi.mocked(getBotClient).mockReturnValue({ request } as any);
+      vi.mocked(updateMessage).mockImplementationOnce(async (_app, _id, _card, opts) => {
+        opts!.beforeWrite!();
+        throw new Error('transient button PATCH failure');
+      });
+      const emit = (n: number) => h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: Array.from({ length: n }, (_, i) => ({ kind: 'tool_call', id: String(i), name: 'shell', args: '{}' })) });
+      emit(1);
+      await vi.waitFor(() => expect(h.ds.cardPatchInFlight).toBe(false));
+      expect(updateMessage).toHaveBeenCalledTimes(1);
+      emit(2);
+      await advance(1_000);
+      expect(request).not.toHaveBeenCalled();
+      expect(updateMessage.mock.calls.length).toBeGreaterThan(1);
+      const buttons = vi.mocked(buildStreamingCard).mock.calls
+        .map(call => (call[16] as any)?.executionDetails).filter(Boolean);
+      expect(buttons.at(-1)).toMatchObject({ token: detailsSnapshot(h.ds, 'codex-app').executionDetails!.token, count: 2 });
+    } finally {
+      progressConfig.taskProgressInCard = true;
+      setActiveSessionsRegistry(undefined);
+    }
+  });
+
+  it('does not repaint an already confirmed manual button for cumulative updates', async () => {
+    progressConfig.cotEnabled = false;
+    progressConfig.taskProgressInCard = false;
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: 'om_card', workerReady: true,
+    });
+    h.start();
+    setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
+    try {
+      vi.mocked(buildStreamingCard).mockImplementation((...args: any[]) => JSON.stringify({
+        type: 'streaming', executionDetails: (args[16] as any)?.executionDetails,
+      }));
+      const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+      vi.mocked(getBotClient).mockReturnValue({ request } as any);
+      const emit = (n: number) => h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: Array.from({ length: n }, (_, i) => ({ kind: 'tool_call', id: String(i), name: 'shell', args: '{}' })) });
+      emit(1);
+      await vi.waitFor(() => expect(h.ds.cardPatchInFlight).toBe(false));
+      expect(updateMessage).toHaveBeenCalledTimes(1);
+      emit(2);
+      await advance(1_000);
+      expect(detailsSnapshot(h.ds, 'codex-app').executionDetails?.count).toBe(2);
+      expect(request).not.toHaveBeenCalled();
+      expect(updateMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      progressConfig.taskProgressInCard = true;
+      setActiveSessionsRegistry(undefined);
+      vi.mocked(buildStreamingCard).mockReturnValue('{"type":"streaming"}');
+    }
+  });
+
+  it('lets a cumulative update replace a newer queued buttonless PATCH', async () => {
+    progressConfig.cotEnabled = false;
+    progressConfig.taskProgressInCard = false;
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: 'om_card', workerReady: true,
+    });
+    h.start();
+    setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
+    try {
+      vi.mocked(buildStreamingCard).mockImplementation((...args: any[]) => JSON.stringify({
+        type: 'streaming', executionDetails: (args[16] as any)?.executionDetails,
+      }));
+      const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+      vi.mocked(getBotClient).mockReturnValue({ request } as any);
+      const remote = { json: '' };
+      let releaseFirst!: () => void;
+      vi.mocked(updateMessage).mockImplementationOnce(async (_app, _id, json, opts) => {
+        opts!.beforeWrite!();
+        remote.json = json;
+        await new Promise<void>(resolve => { releaseFirst = resolve; });
+      }).mockImplementation(async (_app, _id, json, opts) => {
+        opts!.beforeWrite!();
+        remote.json = json;
+      });
+      const emit = (n: number) => h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: Array.from({ length: n }, (_, i) => ({ kind: 'tool_call', id: String(i), name: 'shell', args: '{}' })) });
+      emit(1);
+      const token = detailsSnapshot(h.ds, 'codex-app').executionDetails!.token;
+      expect(updateMessage).toHaveBeenCalledTimes(1);
+      expect(remote.json).toContain(token);
+      progressConfig.cotEnabled = true;
+      refreshStreamingCardUsage(h.ds, { stateChange: true });
+      expect(h.ds.pendingCardJson).not.toContain(token);
+      progressConfig.cotEnabled = false;
+      emit(2);
+      releaseFirst();
+      await vi.waitFor(() => {
+        expect(updateMessage).toHaveBeenCalledTimes(2);
+        expect(h.ds.cardPatchInFlight).toBe(false);
+      });
+      await advance(1_000);
+      expect(request).not.toHaveBeenCalled();
+      expect(remote.json).toContain(token);
+    } finally {
+      progressConfig.taskProgressInCard = true;
+      setActiveSessionsRegistry(undefined);
+      vi.mocked(buildStreamingCard).mockReturnValue('{"type":"streaming"}');
+    }
+  });
+
+  it('recovers the manual button after a buttonless PATCH applies but its ACK is lost', async () => {
+    progressConfig.cotEnabled = false;
+    progressConfig.taskProgressInCard = false;
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: 'om_card', workerReady: true,
+    });
+    h.start();
+    setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
+    try {
+      vi.mocked(buildStreamingCard).mockImplementation((...args: any[]) => JSON.stringify({
+        type: 'streaming', executionDetails: (args[16] as any)?.executionDetails,
+      }));
+      const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+      vi.mocked(getBotClient).mockReturnValue({ request } as any);
+      const remote = { json: '' };
+      vi.mocked(updateMessage).mockImplementation(async (_app, _id, json, opts) => {
+        opts!.beforeWrite!();
+        remote.json = json;
+      });
+      const emit = (n: number) => h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: Array.from({ length: n }, (_, i) => ({ kind: 'tool_call', id: String(i), name: 'shell', args: '{}' })) });
+      emit(1);
+      await vi.waitFor(() => expect(h.ds.cardPatchInFlight).toBe(false));
+      const token = detailsSnapshot(h.ds, 'codex-app').executionDetails!.token;
+      expect(remote.json).toContain(token);
+      progressConfig.cotEnabled = true;
+      vi.mocked(updateMessage).mockImplementationOnce(async (_app, _id, json, opts) => {
+        opts!.beforeWrite!();
+        remote.json = json;
+        throw new Error('buttonless PATCH ACK lost');
+      });
+      refreshStreamingCardUsage(h.ds, { stateChange: true });
+      await vi.waitFor(() => expect(h.ds.cardPatchInFlight).toBe(false));
+      expect(remote.json).not.toContain(token);
+      progressConfig.cotEnabled = false;
+      emit(2);
+      await advance(1_000);
+      expect(request).not.toHaveBeenCalled();
+      expect(remote.json).toContain(token);
+    } finally {
+      progressConfig.taskProgressInCard = true;
+      setActiveSessionsRegistry(undefined);
+      vi.mocked(buildStreamingCard).mockReturnValue('{"type":"streaming"}');
+    }
+  });
+
+  it('restores the manual button without reviving work when cot turns off during terminal correction', async () => {
+    progressConfig.cotEnabled = false;
+    progressConfig.taskProgressInCard = false;
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardPending: true, streamCardPendingTurnId: 'om_turn', workerReady: true,
+    });
+    h.start();
+    setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
+    try {
+      vi.mocked(buildStreamingCard).mockImplementation((...args: any[]) => JSON.stringify({
+        type: 'streaming', status: args[5], executionDetails: (args[16] as any)?.executionDetails,
+      }));
+      const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+      vi.mocked(getBotClient).mockReturnValue({ request } as any);
+      const remote = { json: '' };
+      vi.mocked(updateMessage).mockImplementation(async (_app, _id, json, opts) => {
+        opts!.beforeWrite!();
+        remote.json = json;
+        if (JSON.parse(json).status === 'idle') progressConfig.cotEnabled = false;
+      });
+      let posted!: (id: string) => void;
+      const pending = postTurnStartingCard(h.ds, () => new Promise<string>(resolve => { posted = resolve; }), 'om_turn');
+      h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: [{ kind: 'tool_call', id: 't', name: 'shell', args: '{}' }] });
+      const token = detailsSnapshot(h.ds, 'codex-app').executionDetails!.token;
+      progressConfig.cotEnabled = true;
+      h.worker.emit('message', { type: 'turn_terminal', sessionId: 'sid-notice', turnId: 'om_turn', status: 'completed' });
+      await advance(500);
+      posted('om_card');
+      await pending;
+      await vi.waitFor(() => expect(h.ds.cardPatchInFlight).toBe(false));
+      await advance(500);
+      expect(remote.json).toContain(token);
+      expect(JSON.parse(remote.json).status).toBe('idle');
+      expect(request).not.toHaveBeenCalled();
+      // The starting-card observer is done. Force a newer idle body without
+      // the button so the next event can only recover through the deferred path.
+      progressConfig.cotEnabled = true;
+      refreshStreamingCardUsage(h.ds, { stateChange: true, statusOverride: 'idle' });
+      await vi.waitFor(() => expect(h.ds.cardPatchInFlight).toBe(false));
+      expect(remote.json).not.toContain(token);
+      expect(JSON.parse(remote.json).status).toBe('idle');
+      progressConfig.cotEnabled = false;
+      h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: [{ kind: 'tool_call', id: 't', name: 'shell', args: '{}' },
+          { kind: 'tool_result', id: 't', result: 'late result' }] });
+      await advance(1_000);
+      expect(request).not.toHaveBeenCalled();
+      expect(remote.json).toContain(token);
+      expect(JSON.parse(remote.json).status).toBe('idle');
+    } finally {
+      progressConfig.taskProgressInCard = true;
+      setActiveSessionsRegistry(undefined);
+      vi.mocked(buildStreamingCard).mockReturnValue('{"type":"streaming"}');
+    }
+  });
+
   it.each([
     ['current', 'generic'],
     ['replaced', 'generic'],
@@ -946,6 +1232,9 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     h.start();
     setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
     try {
+      vi.mocked(buildStreamingCard).mockImplementation((...args: any[]) => JSON.stringify({
+        type: 'streaming', executionDetails: (args[16] as any)?.executionDetails,
+      }));
       const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
       vi.mocked(getBotClient).mockReturnValue({ request } as any);
       let posted!: (id: string) => void;
@@ -971,6 +1260,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
       expect(request).not.toHaveBeenCalled();
     } finally {
       setActiveSessionsRegistry(undefined);
+      vi.mocked(buildStreamingCard).mockReturnValue('{"type":"streaming"}');
     }
   });
 
