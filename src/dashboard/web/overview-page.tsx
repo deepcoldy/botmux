@@ -1,5 +1,3 @@
-import { useDingtalkConnections } from './dingtalk-connections-section.js';
-import { dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
 import { deploymentSupports, useProviderRoster } from './provider-roster.js';
 import { usePluginDashboardSummaries } from './plugin-dashboard-summaries.js';
 import { providerBotKey } from './providers/registry.js';
@@ -225,8 +223,7 @@ export function MateCard({ card }: { card: BotCard }) {
   const tr = useT();
   const consoleUrl = larkConsoleUrl(card.larkAppId, card.brand);
   const pluginSummary = card.pluginSummary;
-  const uncertain = (card.dingtalk && card.dingtalk.connection !== 'connected' && card.dingtalk.connection !== 'disconnected')
-    || pluginSummary?.item.status === 'unknown';
+  const uncertain = pluginSummary?.item.status === 'unknown';
   const degraded = pluginSummary?.item.status === 'degraded';
   const offline = !uncertain && !degraded && !card.online && card.active.length === 0;
   const needsYou = card.attention.length > 0;
@@ -235,8 +232,6 @@ export function MateCard({ card }: { card: BotCard }) {
   let task: React.JSX.Element | string;
   if (pluginSummary) {
     task = pluginSummary.item.detail ?? tr(`overview.pluginStatus.${pluginSummary.item.status}`);
-  } else if (card.dingtalk) {
-    task = tr(dingtalkStatusKey(card.dingtalk));
   } else if (needsYou) {
     const a = [...card.attention].sort((x, y) => attentionWaitSince(x) - attentionWaitSince(y))[0];
     task = <><b>{sessionDisplayTitle(a).slice(0, 60)}</b>{' · '}{attentionReason(a) ?? ''}</>;
@@ -250,8 +245,6 @@ export function MateCard({ card }: { card: BotCard }) {
   }
   const tag = pluginSummary
     ? <span className={`tag${pluginSummary.item.status === 'online' ? ' tag-ok' : pluginSummary.item.status === 'offline' ? ' tag-off' : degraded ? ' tag-warn' : ''}`} data-plugin-summary-status={pluginSummary.item.status}>{tr(`overview.pluginStatus.${pluginSummary.item.status}`)}</span>
-    : card.dingtalk
-    ? <span className={`tag${card.online ? ' tag-ok' : offline ? ' tag-off' : ''}`} data-dingtalk-status={card.dingtalk.connection}>{tr(dingtalkStatusKey(card.dingtalk))}</span>
     : needsYou
     ? <span className="tag tag-warn">{tr('overview.botNeedsYou')}</span>
     : busy
@@ -280,14 +273,14 @@ export function MateCard({ card }: { card: BotCard }) {
       <div className="mate-top">
         <Html html={botAvatarHtml({ name: card.botName, larkAppId: card.larkAppId, avatarUrl: card.botAvatarUrl, dot: dotClass })} />
         <div className="mate-id">
-          <b>{card.dingtalk ? dingtalkConnectionLabel(card.dingtalk, tr) : card.botName}</b>
-          <span className="mate-role">{pluginSummary ? pluginSummary.displayName ?? pluginSummary.pluginId : card.dingtalk ? tr('provider.dingtalk') : card.cliId}</span>
+          <b>{card.botName}</b>
+          <span className="mate-role">{pluginSummary ? pluginSummary.displayName ?? pluginSummary.pluginId : card.cliId}</span>
         </div>
       </div>
       <div className="mate-task">{task}</div>
       <div className="mate-foot">
         {tag}
-        <span>{pluginSummary ? <a href={`${pluginSummary.route}?connection=${encodeURIComponent(pluginSummary.item.id)}`}>{tr('overview.pluginSummaryOpen')}</a> : card.dingtalk ? <a href={`#/bot-defaults?provider=dingtalk&bot=${encodeURIComponent(card.providerBotId!)}`}>{tr('nav.botDefaults')}</a> : card.lastActiveAt ? tr('overview.lastActive', { time: relTime(card.lastActiveAt) }) : tr('common.never')}</span>
+        <span>{pluginSummary ? <a href={`${pluginSummary.route}?connection=${encodeURIComponent(pluginSummary.item.id)}`}>{tr('overview.pluginSummaryOpen')}</a> : card.lastActiveAt ? tr('overview.lastActive', { time: relTime(card.lastActiveAt) }) : tr('common.never')}</span>
       </div>
     </article>
   );
@@ -406,7 +399,6 @@ const WECOM_CONNECTIONS_REFRESH_MS = 5_000;
 export function OverviewPage() {
   const roster = useProviderRoster();
   const { hasWecomBots } = roster;
-  const dingtalk = useDingtalkConnections();
   const tr = useT();
   const teamRef = useRef<HTMLDivElement | null>(null);
   const [teamExpanded, setTeamExpanded] = useState(readTeamExpanded);
@@ -503,7 +495,7 @@ export function OverviewPage() {
   }, [hasWecomBots]);
 
   const active = useMemo(() => sessions.filter(s => s.status !== 'closed'), [sessions]);
-  const cards = useMemo(() => buildBotCards(sessions, pluginSummaries), [sessions, namesVersion, dingtalk.connections, pluginSummaries]);
+  const cards = useMemo(() => buildBotCards(sessions, pluginSummaries), [sessions, namesVersion, pluginSummaries]);
   const visibleCards = teamExpanded ? cards : cards.slice(0, collapsedN);
 
   // 「需要你处理」：全量计数进统计条/副标题，列表按等待时长排序、限量展示。
@@ -552,7 +544,6 @@ export function OverviewPage() {
 
   return (
     <section className="page hero-page">
-      {dingtalk.error ? <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p> : null}
       {pluginSummaries.filter(summary => summary.status === 'unavailable').map(summary => (
         <p role="status" className="hint-warn" key={`${summary.pluginId}:${summary.entryId}`}>
           {tr('overview.pluginSummaryUnavailable', { name: summary.displayName ?? summary.pluginId })}
@@ -571,7 +562,7 @@ export function OverviewPage() {
           </p>
         </div>
         <div className="page-heading-actions">
-          {hasWecomBots || dingtalk.enabled ? <a className="btn-link" href="#/bot-defaults">{tr('nav.botDefaults')}</a> : null}
+          {hasWecomBots ? <a className="btn-link" href="#/bot-defaults">{tr('nav.botDefaults')}</a> : null}
           <a className="btn-link" href="#/monitoring">{tr('nav.monitoring')}</a>
           {deploymentSupports('createSession', roster) ? (
             <CreateActionButton className="page-primary-action" onClick={() => requestOpenCreateSession()}>

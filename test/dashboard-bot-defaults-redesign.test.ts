@@ -233,7 +233,7 @@ describe('Bot directory navigation', () => {
 
   afterEach(() => {
     vi.mocked(confirm).mockClear();
-    publishProviderRosters({ lark: 1, wecom: 0, dingtalk: 0 });
+    publishProviderRosters({ lark: 1, wecom: 0 });
   });
 
   it('uses the directory only for the route without detail parameters', () => {
@@ -273,7 +273,7 @@ describe('Bot directory navigation', () => {
       notifiedHash = location.hash;
       await act(async () => events.dispatchEvent(Object.assign(new Event('hashchange'), { oldURL })));
     };
-    publishProviderRosters({ lark: 1, wecom: 0, dingtalk: 0 });
+    publishProviderRosters({ lark: 1, wecom: 0 });
     vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
       const url = String(input);
       const response = url === '/api/bots' ? { bots: directoryBots }
@@ -341,6 +341,15 @@ describe('Bot directory navigation', () => {
     expect(rows()).toHaveLength(2);
     expect(nav.route).not.toHaveBeenCalled();
     expect(nav.replaceState).not.toHaveBeenCalled();
+  });
+
+  it('shows migration guidance for a legacy DingTalk link and lets the selector leave it', async () => {
+    const nav = await mountDirectory(`${listHash}?provider=dingtalk&bot=legacy`);
+    expect(renderer!.root.findByProps({ 'data-dingtalk-migration': true })).toBeDefined();
+    await act(async () => selector()?.props.onChange('lark:cli_beta'));
+    expect(nav.location.hash).toBe(secondBotHash);
+    expect(renderer!.root.findAllByProps({ 'data-dingtalk-migration': true })).toEqual([]);
+    expect(selector()?.props.value).toBe('lark:cli_beta');
   });
 
   it('keeps detail actions and summary together with their respective headers', async () => {

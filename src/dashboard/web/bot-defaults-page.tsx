@@ -10,8 +10,6 @@ import type { ImprovementReadiness } from '../../services/oncall-improvement/run
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal, ImprovementWikiNote, WikiInboxApplyResult } from '../../services/oncall-improvement/store.js';
 import type { WikiInboxNotePreview } from '../../services/oncall-improvement/apply.js';
 import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
-import { DingtalkBotDefaultsCard, dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
-import { useDingtalkConnections } from './dingtalk-connections-section.js';
 import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSnapshot } from '../../core/plugins/bytedcli-operation-presets-protocol.js';
 import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../../core/bytedcli-operation-catalog.js';
 import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule, resolveBytedcliCustomCommandRule,
@@ -36,7 +34,8 @@ import {
 } from './providers/profile.js';
 import { isWecomSource, providerBotKey, providerCopy, providerLabelKey, providerOf, providerProfile } from './providers/registry.js';
 import type { BotProfileCapabilities, CardBehaviorField, ProviderKind } from './providers/types.js';
-import { deploymentLacksProvider, useProviderRoster } from './provider-roster.js';
+import { deploymentLacksProvider } from './provider-roster.js';
+import { DingtalkMigrationCard } from './dingtalk-migration-card.js';
 import { useWecomConnections } from './wecom-connections-section.js';
 import {
   TASK_ROUTING_COST_TIERS,
@@ -1047,7 +1046,7 @@ export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
     && (sectionId === 'working-dir' || sectionId === 'oncall-traces')
     ? 'ocTrace.scope'
     : requestedField;
-  // 显式指向企微 / 钉钉的链接没有 Oncall 工作台 Tab：旧 Working Directory 字段不迁移到 Oncall 区块，
+  // 显式指向企微的链接没有 Oncall 工作台 Tab：旧 Working Directory 字段不迁移到 Oncall 区块，
   // 保留 common + working-dir 落点（这些平台的自动接待控件受能力表 autoStart:false 关闭，找不到时
   // 由落点逻辑给出「当前 Bot 不显示」提示，与重构前行为一致）。
   const urlProvider = hashQueryParam('provider');
@@ -1361,6 +1360,7 @@ function BotDirectoryView({ choices, loading, errors, actions, enterBot }: {
 
 export function BotDefaultsPage() {
   const tr = useT();
+  const dingtalkMigrationLink = hashQueryParam('provider') === 'dingtalk';
   const [showBotList, setShowBotList] = useState(() => typeof location !== 'undefined' && isBotListHash(location.hash));
   const mountedRef = useRef(true);
   // Latest-wins guard: mount's first refresh() and bots.changed-triggered
@@ -1376,10 +1376,6 @@ export function BotDefaultsPage() {
   const [reactionSaves, setReactionSaves] = useState(() => new Map<string, ReactionEmojiSaveState>());
   const [bots, setBots] = useState<BotDefaultsRow[]>([]);
   const wecom = useWecomConnections();
-  const dingtalk = useDingtalkConnections();
-  const providerRoster = useProviderRoster();
-  const [choosingDingtalk, setChoosingDingtalk] = useState(() => hashQueryParam('provider') === 'dingtalk');
-  const [selectedDingtalkId, setSelectedDingtalkId] = useState<string | null>(() => hashQueryParam('provider') === 'dingtalk' ? hashQueryParam('bot') : null);
   const [wecomConfigGeneration,setWecomConfigGeneration]=useState(0);
   const [wecomReadyKey,setWecomReadyKey]=useState<string|null>(null);
   const pendingWecomSelectionRef = useRef<string | null>(null);
@@ -1604,8 +1600,6 @@ export function BotDefaultsPage() {
     const selectCreated = (event: Event) => {
       const detail = (event as CustomEvent<{platform?:string;connectionId?:string}>).detail;
       if (detail?.platform !== 'wecom' || !detail.connectionId) return;
-      setChoosingDingtalk(false);
-      setSelectedDingtalkId(null);
       pendingWecomSelectionRef.current = detail.connectionId;
       setSelectedWecomId(detail.connectionId);
       setSelectedAppId(null);
@@ -1644,9 +1638,8 @@ export function BotDefaultsPage() {
       setPendingRevertDirectAppId(revertDirectAppIdFromHash(location.hash));
       const provider = hashQueryParam('provider');
       if (provider === 'dingtalk') {
-        setChoosingDingtalk(true);
-        setSelectedDingtalkId(hashQueryParam('bot'));
         setSelectedWecomId(null);
+        setChoosingWecom(false);
         setSelectedAppId(null);
         syncTabFromHash();
         return;
@@ -1656,10 +1649,8 @@ export function BotDefaultsPage() {
         if (id) {
           selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
         } else {
-          // 无 bot 的企微历史条目（如从飞书 Bot 按 Back 回到 ?provider=wecom）：清掉飞书/钉钉
+          // 无 bot 的企微历史条目（如从飞书 Bot 按 Back 回到 ?provider=wecom）：清掉飞书
           // 选择并重启企微自动选择，不能保留陈旧的飞书 Bot，也不能让对账 effect 把 URL 改写成飞书。
-          setChoosingDingtalk(false);
-          setSelectedDingtalkId(null);
           setSelectedAppId(null);
           setSelectedWecomId(null);
           setChoosingWecom(true);
@@ -1668,10 +1659,8 @@ export function BotDefaultsPage() {
         return;
       }
       // A plain Lark deep link (or the bare defaults hash) must release the
-      // DingTalk/WeCom selection; otherwise a hashchange back to ?bot=<lark>
+      // WeCom selection; otherwise a hashchange back to ?bot=<lark>
       // keeps rendering the previously selected provider card.
-      setChoosingDingtalk(false);
-      setSelectedDingtalkId(null);
       setSelectedWecomId(null);
       setChoosingWecom(false);
       pendingWecomSelectionRef.current = null;
@@ -1686,7 +1675,7 @@ export function BotDefaultsPage() {
   }, []);
 
   // 带 provider=wecom 打开时，定下企业微信机器人之前、以及选中着企业微信机器人时，飞书名单不自动选中。
-  const holdLarkSelection = choosingDingtalk || selectedDingtalkId !== null || (wecomLink && (choosingWecom || selectedWecomId !== null));
+  const holdLarkSelection = dingtalkMigrationLink || (wecomLink && (choosingWecom || selectedWecomId !== null));
   useEffect(() => {
     if (showBotList || holdLarkSelection) return;
     if (loadError || loading) return;
@@ -1709,10 +1698,10 @@ export function BotDefaultsPage() {
   // 选中的飞书 Bot 必须始终落在当前历史条目上（replaceState，不新增栈条目）：
   // 这样切入 Oncall 再按浏览器 Back 时，回到的是进入前那个 Bot 的配置条目，而不是更早的页面。
   // hashNonce 让外部 hashchange 把详情页的 ?bot 丢掉（⌘K 裸 tab 项）后也能补回。
-  // 企微 / 钉钉沿用 provider 深链自己的选择语义，不在此同步。
+  // 企微沿用 provider 深链自己的选择语义，不在此同步。
   useEffect(() => {
     if (showBotList || (typeof location !== 'undefined' && isBotListHash(location.hash))) return;
-    if (choosingDingtalk || selectedDingtalkId !== null || choosingWecom || selectedWecomId !== null) return;
+    if (dingtalkMigrationLink || choosingWecom || selectedWecomId !== null) return;
     if (!selectedAppId) return;
     const current = parseBotDefaultsHash(typeof location === 'undefined' ? '' : location.hash);
     if (current.bot !== selectedAppId || current.provider) {
@@ -1721,11 +1710,11 @@ export function BotDefaultsPage() {
         { bot: selectedAppId, provider: null },
       ));
     }
-  }, [showBotList, selectedAppId, hashNonce, choosingDingtalk, selectedDingtalkId, choosingWecom, selectedWecomId]);
+  }, [showBotList, selectedAppId, hashNonce, dingtalkMigrationLink, choosingWecom, selectedWecomId]);
 
   const wecomConnections = wecom.connections;
   useEffect(() => {
-    if (showBotList || wecom.loading || choosingDingtalk || selectedDingtalkId) return;
+    if (showBotList || dingtalkMigrationLink || wecom.loading) return;
     if (pendingWecomSelectionRef.current) {
       if (!wecomConnections.some(bot => bot.id === pendingWecomSelectionRef.current)) return;
       pendingWecomSelectionRef.current = null;
@@ -1740,25 +1729,10 @@ export function BotDefaultsPage() {
     }
     if (selectedWecomId && !wecomConnections.some(bot => bot.id === selectedWecomId)) setSelectedWecomId(null);
     if (!selectedWecomId && bots.length === 0 && wecomConnections.length) setSelectedWecomId(wecomConnections[0].id);
-  }, [showBotList, bots.length, wecomConnections, selectedWecomId, wecom.loading, choosingWecom, choosingDingtalk, selectedDingtalkId]);
-  const dingtalkConnections = dingtalk.connections;
-  useEffect(() => {
-    if (showBotList || dingtalk.loading || (choosingDingtalk && !providerRoster.dingtalkKnown)) return;
-    if (choosingDingtalk) {
-      if (dingtalk.error) return;
-      setChoosingDingtalk(false);
-      setSelectedDingtalkId(dingtalkConnections.find(row => row.id === selectedDingtalkId)?.id ?? dingtalkConnections[0]?.id ?? null);
-      return;
-    }
-    if (selectedDingtalkId && !dingtalkConnections.some(row => row.id === selectedDingtalkId)) setSelectedDingtalkId(null);
-    if (!selectedDingtalkId && !selectedWecomId && bots.length === 0 && wecomConnections.length === 0 && dingtalkConnections.length) {
-      setSelectedDingtalkId(dingtalkConnections[0].id);
-    }
-  }, [showBotList, dingtalk.loading, dingtalk.error, providerRoster.dingtalkKnown, choosingDingtalk, dingtalkConnections, selectedDingtalkId, selectedWecomId, bots.length, wecomConnections.length]);
-  const selectedDingtalk = dingtalkConnections.find(row => row.id === selectedDingtalkId);
+  }, [showBotList, bots.length, wecomConnections, selectedWecomId, wecom.loading, choosingWecom, dingtalkMigrationLink]);
   const selectedWecom = selectedWecomId ? wecomConnections.find(bot => bot.id === selectedWecomId) : undefined;
   const selectedBot = selectedAppId ? bots.find(bot => bot.larkAppId === selectedAppId) ?? null : null;
-  const sidebarSelection = showBotList || choosingDingtalk || selectedDingtalkId || choosingWecom || selectedWecomId
+  const sidebarSelection = showBotList || dingtalkMigrationLink || choosingWecom || selectedWecomId
     ? null : selectedBot?.larkAppId ?? null;
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
@@ -1789,7 +1763,7 @@ export function BotDefaultsPage() {
   // 带 provider=wecom 的深链由下一个 effect 处理。
   useEffect(() => {
     const link = deepLinkRef.current;
-    if (showBotList || !link || wecomLink || choosingDingtalk || selectedDingtalkId) return;
+    if (showBotList || !link || wecomLink || dingtalkMigrationLink) return;
     if (!selectedBot&&(!selectedWecom||wecomReadyKey!==wecomConfigurationKey)) return;
     deepLinkRef.current = null;
     // 企业微信 Bot 渲染出来就落在企业微信卡片上，否则是飞书卡片。
@@ -2000,7 +1974,6 @@ export function BotDefaultsPage() {
     setWecomConfigGeneration(value=>value+1);
     setRefreshing(true);
     wecom.onRefresh();
-    void dingtalk.onRefresh();
     try {
       await refresh(true);
     } finally {
@@ -2009,28 +1982,6 @@ export function BotDefaultsPage() {
   };
 
   const botChoices: (BotDirectoryChoice & { detail: string; hint: string; leading: ReactNode })[] = [
-    ...dingtalkConnections.map(bot => {
-      const name = dingtalkConnectionLabel(bot, tr);
-      const avatar = botAvatarHtml({ name, size: 'sm' });
-      return {
-        value: `dingtalk:${bot.id}`, label: name, detail: tr('provider.dingtalk'),
-        route: { bot: bot.id, provider: 'dingtalk' },
-        subtitle: tr('provider.dingtalk'),
-        status: (bot.configuration === 'invalid' ? 'blocked' : bot.connection === 'connected' ? 'online' : 'offline') as BotDirectoryChoice['status'],
-        statusText: tr(dingtalkStatusKey(bot)),
-        hint: `${tr('provider.dingtalk')} · ${tr(dingtalkStatusKey(bot))} · ${bot.clientIdHint ?? bot.id}`,
-        searchTerms: [bot.id, bot.clientIdHint ?? '', tr('provider.dingtalk'), 'dingtalk'],
-        avatar,
-        leading: <Html html={avatar} />,
-        select() {
-          userTookOverWecomLink();
-          setChoosingDingtalk(false);
-          setSelectedDingtalkId(bot.id);
-          setSelectedWecomId(null);
-          setSelectedAppId(null);
-        },
-      };
-    }),
     ...wecomConnections.map(bot => {
       const avatar = botAvatarHtml({ name: bot.label, size: 'sm' });
       return {
@@ -2045,8 +1996,6 @@ export function BotDefaultsPage() {
         leading: <Html html={avatar} />,
       select() {
         if (bot.id !== selectedWecomId) userTookOverWecomLink();
-        setChoosingDingtalk(false);
-        setSelectedDingtalkId(null);
         setSelectedWecomId(bot.id);
         setSelectedAppId(null);
       },
@@ -2075,8 +2024,6 @@ export function BotDefaultsPage() {
         leading: <Html html={avatar} />,
         select(fromList = false) {
           userTookOverWecomLink();
-          setChoosingDingtalk(false);
-          setSelectedDingtalkId(null);
           setSelectedWecomId(null);
           setSummaryTarget(null);
           setSelectedAppId(bot.larkAppId);
@@ -2097,10 +2044,10 @@ export function BotDefaultsPage() {
     setShowBotList(false);
     pushCurrentHash(botDefaultsConfigHash(item.route));
   };
-  const selectedChoice = botChoices.find(choice => choice.value === (selectedDingtalkId
-    ? `dingtalk:${selectedDingtalkId}` : selectedWecomId ? `wecom:${selectedWecomId}` : `lark:${selectedAppId}`));
+  const selectedChoice = botChoices.find(choice => choice.value === (selectedWecomId
+    ? `wecom:${selectedWecomId}` : `lark:${selectedAppId}`));
 
-  const fusedHeading = !showBotList && !selectedDingtalk && !choosingDingtalk
+  const fusedHeading = !showBotList
     && !selectedWecom && !choosingWecom && !loadError && !!selectedBot && !selectedBot.error
     && (!loading || activeTab === 'advanced' || memoryDirty.current);
   const refreshButton = <RefreshIconButton id="bd-refresh" label={tr('botDefaults.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void reload()} />;
@@ -2154,7 +2101,7 @@ export function BotDefaultsPage() {
     label={fusedHeading ? tr('botDefaults.switchBot') : selectedChoice ? <span className="bd-bot-choice">
       <Html html={selectedChoice.avatar} />
       <strong>{selectedChoice.label}</strong><small>{selectedChoice.detail}</small>
-    </span> : tr(loading || choosingWecom || choosingDingtalk ? 'common.loading' : 'botDefaults.selectBot')}
+    </span> : tr(loading || choosingWecom ? 'common.loading' : 'botDefaults.selectBot')}
     disabled={botChoices.length === 0}
     options={botChoices}
     searchable searchPlaceholder={tr('botDefaults.search')}
@@ -2167,15 +2114,14 @@ export function BotDefaultsPage() {
       const choice = botChoices.find(item => item.value === value);
       if (!choice) return;
       choice.select();
+      if (dingtalkMigrationLink) replaceCurrentHash(botDefaultsConfigHash(choice.route));
       if (choice.route?.provider && activeTab === 'overview') setActiveTab('common');
     }}
   />;
 
   let detail: ReactNode;
-  if (selectedDingtalk) {
-    detail = <DingtalkBotDefaultsCard key={`${selectedDingtalk.id}:${dingtalk.epoch}`} connection={selectedDingtalk} />;
-  } else if (choosingDingtalk) {
-    detail = dingtalk.error ? <p role="alert">{dingtalkErrorText(dingtalk.error, tr)}</p> : <LoadingState label={tr('common.loading')} />;
+  if (dingtalkMigrationLink) {
+    detail = <DingtalkMigrationCard />;
   } else if (selectedWecom) {
     detail = <WecomBotDefaultsCard key={`${selectedWecom.id}:${wecomConfigGeneration}`} shared={BOT_PROFILE_SHARED_PARTS} connection={selectedWecom} onConfigurationReady={onWecomConfigurationReady} onConfigurationFailed={wecomLink ? onWecomConfigurationFailed : undefined} cliState={cliState} activeTab={activeTab} onTabChange={setActiveTab} onRefresh={wecom.onRefresh} onAction={wecom.onAction} pending={wecom.pending.has(selectedWecom.id)} error={wecom.error}/>;
   } else if (choosingWecom) {
@@ -2193,7 +2139,7 @@ export function BotDefaultsPage() {
     );
   } else if (bots.length === 0) {
     // 没有飞书机器人时，企业微信名单还在路上就先等它（选中逻辑会在它回来后接管），别闪空状态。
-    detail = dingtalk.error ? <p role="alert">{dingtalkErrorText(dingtalk.error, tr)}</p> : wecom.loading || dingtalk.loading ? <LoadingState label={tr('common.loading')} /> : <p className="empty">{tr('botDefaults.empty')}</p>;
+    detail = wecom.loading ? <LoadingState label={tr('common.loading')} /> : <p className="empty">{tr('botDefaults.empty')}</p>;
   } else if (selectedBot) {
     detail = (
       <BotDefaultsCard
@@ -2242,10 +2188,9 @@ export function BotDefaultsPage() {
     const errors = [
       ...(loadError ? [tr('botDefaults.listLoadError')] : []),
       ...(wecom.error ? [wecom.error] : []),
-      ...(dingtalk.error ? [dingtalkErrorText(dingtalk.error, tr)] : []),
     ];
     return <WorkspaceAgentsDialogHost><section className="page bot-defaults-page">
-      <BotDirectoryView choices={botChoices} loading={loading || wecom.loading || dingtalk.loading}
+      <BotDirectoryView choices={botChoices} loading={loading || wecom.loading}
         errors={errors} actions={headingActions} enterBot={enterBot} />
     </section></WorkspaceAgentsDialogHost>;
   }
@@ -2258,9 +2203,6 @@ export function BotDefaultsPage() {
         </div>
         <div className="page-heading-actions">{headingActions}</div>
       </div>}
-      {dingtalk.error ? <div className="bd-page-utilities">
-        <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p>
-      </div> : null}
       <div className="bd-layout">
         <div id="bd-list" className="bd-detail">{detail}</div>
       </div>

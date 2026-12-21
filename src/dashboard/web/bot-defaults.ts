@@ -519,7 +519,7 @@ export function findBotDefaultsSection(id: string | null | undefined): BotDefaul
  * 区块（仅国内飞书 + 启用工作目录的 Bot 显示该 Tab）。但国际版 Lark（brand='lark'）/
  * apiOnly 形态下 Oncall Tab 被过滤，同一组控件仍由 WorkingDirSection 的非 flat 分支渲染在
  * Common 的 Working Directory 格子里。深链解析与落点查找用这组 id / 字段键把这些迁移项
- * 分流回 working-dir；企微 / 钉钉的能力表 `autoStart:false`，控件本就不渲染，不做回退。
+ * 分流回 working-dir；企微的能力表 `autoStart:false`，控件本就不渲染，不做回退。
  */
 export const ONCALL_AUTOMATION_SECTION_IDS = ['oncall-owner-group-follow', 'oncall-auto-start'] as const;
 
