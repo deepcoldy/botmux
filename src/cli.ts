@@ -12745,7 +12745,7 @@ import {
 } from './bot-registry.js';
 import { replyFooterPresentation, withoutReplyFooterSessionName, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
 import { resolveNamedSessionTitle } from './core/cli-auto-title.js';
-import { noteReplyFooterHomeMessage, setReplyFooterSessionHome } from './im/lark/reply-footer-home.js';
+import { noteReplyFooterHomeMessage, replyCardRecordBelongsToHome, setReplyFooterSessionHome } from './im/lark/reply-footer-home.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { currentBotIsApiOnly } from './cli/api-only-gate.js';
 import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
@@ -18583,8 +18583,14 @@ async function cmdSend(
       const replyRecord = canUseReplyCard ? replyStore.read(replyKey) : undefined;
       if (replyRecord && replyKey) {
         if (replyRecord.chatId !== targetChatId) throw new Error('Reply-card destination changed; send refused');
-        // 本轮卡片（上一次 send 在本会话群里建的）是本会话落点，之后 PATCH 它保留会话名。
-        if (replyRecord.messageId) noteReplyFooterHomeMessage(replyRecord.chatId, replyRecord.messageId);
+        // 本轮卡片（上一次 send 建的）只有在可证明仍落在本会话自己的话题时，才登记为
+        // 本会话落点，之后 PATCH 保留会话名。它可能经 --reply-to/--into 被建到同群别的
+        // 话题（record.deliveredTarget 是实际落点）；同群不代表同话题，无法证明时不登记，
+        // PATCH 出口守卫会 fail-closed 去名。
+        if (replyRecord.messageId
+          && replyCardRecordBelongsToHome(replyRecord, { chatId: s.chatId, scope: s.scope, rootMessageId: s.rootMessageId })) {
+          noteReplyFooterHomeMessage(replyRecord.chatId, replyRecord.messageId);
+        }
         let delivered: Awaited<ReturnType<typeof replyStore.update>> | undefined;
         // Set only when the reply-store actually invokes the Lark create/PATCH
         // transport for this delivery. The store's finalDelivered idempotent

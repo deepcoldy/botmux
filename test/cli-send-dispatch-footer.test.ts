@@ -549,3 +549,64 @@ describe("unified reply card keeps the session name across progress and final", 
     }
   }, 120_000);
 });
+
+describe("cross-topic unified card PATCH keeps the name out", () => {
+  const NAME = "跨话题会话名";
+  const createdAt = "2026-10-18T00:00:00.000Z";
+
+  function crossTopicEnv() {
+    const root = mkdtempSync(join(tmpdir(), "botmux-footer-unified-cross-"));
+    const dataDir = join(root, "data");
+    const turn = "om_turn";
+    mkdirSync(join(dataDir, ".botmux-cli-pids"), { recursive: true });
+    writeFileSync(join(dataDir, ".botmux-cli-pids", String(process.pid)),
+      JSON.stringify({ sessionId: "sid_cross", turnId: turn }));
+    const bots = join(root, "bots.json");
+    writeFileSync(bots, JSON.stringify([{ larkAppId: "cli_test", larkAppSecret: "x", cliId: "codex",
+      replyFooterSession: true, replyCardMode: "unified", cotEnabled: false }]));
+    seedPersistedSessionRows(dataDir, "cli_test", { sid_cross: {
+      sessionId: "sid_cross", larkAppId: "cli_test", cliId: "codex", chatType: "group", status: "active",
+      createdAt, pid: process.pid, workingDir: root,
+      chatId: "oc_home", scope: "thread", rootMessageId: "om_root",
+      title: NAME, titleSource: "user",
+      turnReplyContexts: {
+        [turn]: { target: { mode: "thread", rootMessageId: "om_root" }, sourceMessageId: turn,
+          quoteTargetId: "om_other_topic_msg" },
+        om_other_topic_msg: { target: { mode: "quote", rootMessageId: "om_other_topic_msg" } },
+      },
+    } } as never);
+    const run = (args: string[]) => {
+      const result = spawnSyncTsScript(fixture, ["send", "--no-mention", ...args], {
+        cwd: repoRoot, encoding: "utf8", timeout: 90_000,
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: bots,
+          BOTMUX_SESSION_ID: "sid_cross", BOTMUX_TURN_ID: turn, BOTMUX_LARK_APP_ID: "cli_test",
+          BOTMUX_TEST_CAPTURE_HTTP: "1", BOTMUX_DAEMON_IPC_PORT: "49501", BOTMUX_TEST_NATIVE_COT_BARRIER: "ready" },
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      return String(result.stdout).split("\n").filter(line => line.startsWith("CAPTURE_REPLY="))
+        .map(line => JSON.parse(line.slice("CAPTURE_REPLY=".length)) as { method?: string; path: string; body: unknown });
+    };
+    return { root, dataDir, turn, run };
+  }
+
+  it("a progress detoured to another topic then a plain final PATCH never re-adds the name", async () => {
+    const e = crossTopicEnv();
+    try {
+      await new TurnReplyCardStore(e.dataDir).prepare(
+        { larkAppId: "cli_test", sessionId: "sid_cross", turnId: e.turn },
+        { mode: "unified", chatId: "oc_home", rootId: "om_root" });
+      // Process 1: explicit --reply-to creates the unified card in the other topic.
+      const progress = e.run(["--response-kind", "progress", "--reply-to", "om_other_topic_msg", "step"]);
+      expect(progress.some(r => r.path.includes("om_other_topic_msg"))).toBe(true);
+      expect(JSON.stringify(progress)).not.toContain(NAME);
+      // Process 2: plain final (no routing flags) PATCHes the persisted card.
+      const final = e.run(["--response-kind", "final", "answer"]);
+      const patch = final.filter(r => r.method === "PATCH");
+      expect(patch).toHaveLength(1);
+      expect(JSON.stringify(patch)).toContain("sid: sid_cros");
+      expect(JSON.stringify(patch)).not.toContain(NAME);
+    } finally {
+      rmSync(e.root, { recursive: true, force: true });
+    }
+  }, 120_000);
+});

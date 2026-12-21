@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildCanonicalFinalReplyCard } from "../src/im/lark/md-card.js";
 import { replyFooterPresentation } from "../src/services/reply-card-render.js";
 import {
-  clearReplyFooterSessionHome, guardReplyFooterSessionName, noteReplyFooterHomeMessage, noteReplyFooterHomeReply, setReplyFooterSessionHome,
+  clearReplyFooterSessionHome, guardReplyFooterSessionName, noteReplyFooterHomeMessage, noteReplyFooterHomeReply,
+  replyCardRecordBelongsToHome, setReplyFooterSessionHome,
 } from "../src/im/lark/reply-footer-home.js";
 
 const card = buildCanonicalFinalReplyCard({ brand: "", markdown: "答复",
@@ -55,5 +56,59 @@ describe("outbound reply-footer session name backstop", () => {
       presentation: replyFooterPresentation({ replyFooterSession: true }, "a1b2c3d4-rest") });
     expect(signed).toContain("\u2063\u2063\u2063\u2063");
     expect(guardReplyFooterSessionName({ chatId: "oc_other" }, signed, "interactive")).toBe(signed);
+  });
+});
+
+describe("replyCardRecordBelongsToHome (cross-process unified PATCH topic binding)", () => {
+  const threadHome = { chatId: "oc_home", scope: "thread", rootMessageId: "om_root" };
+
+  it("accepts a provider-proven create in the session thread", () => {
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_home", rootId: "om_root", deliveredTarget: { mode: "thread", rootMessageId: "om_root" } },
+      threadHome)).toBe(true);
+  });
+
+  it("rejects a card actually created in another topic even though chatId matches", () => {
+    // Kimi R1 P2: progress --reply-to om_other_topic_msg detoured the create;
+    // deliveredTarget proves the quote anchor in the other topic.
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_home", rootId: "om_root",
+        deliveredTarget: { mode: "quote", rootMessageId: "om_other_topic_msg" } },
+      threadHome)).toBe(false);
+  });
+
+  it("rejects a thread target whose root differs from the session root", () => {
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_home", deliveredTarget: { mode: "thread", rootMessageId: "om_other_root" } },
+      threadHome)).toBe(false);
+  });
+
+  it("rejects plain top-level and quote targets that cannot prove the home thread", () => {
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_home", deliveredTarget: { mode: "plain", chatId: "oc_home" } }, threadHome)).toBe(false);
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_home", deliveredTarget: { mode: "quote", rootMessageId: "om_some_msg" } }, threadHome)).toBe(false);
+  });
+
+  it("falls back to prepared rootId only when deliveredTarget is absent and matches", () => {
+    expect(replyCardRecordBelongsToHome({ chatId: "oc_home", rootId: "om_root" }, threadHome)).toBe(true);
+    expect(replyCardRecordBelongsToHome({ chatId: "oc_home", rootId: "om_other_root" }, threadHome)).toBe(false);
+  });
+
+  it("fails closed when no topic evidence exists", () => {
+    expect(replyCardRecordBelongsToHome({ chatId: "oc_home" }, threadHome)).toBe(false);
+    expect(replyCardRecordBelongsToHome(undefined, threadHome)).toBe(false);
+    expect(replyCardRecordBelongsToHome(null, threadHome)).toBe(false);
+  });
+
+  it("requires the same chat", () => {
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_other", deliveredTarget: { mode: "thread", rootMessageId: "om_root" } }, threadHome)).toBe(false);
+  });
+
+  it("treats the whole chat as home for chat-scope sessions", () => {
+    const chatHome = { chatId: "oc_home", scope: "chat", rootMessageId: "om_root" };
+    expect(replyCardRecordBelongsToHome({ chatId: "oc_home", rootId: "om_anything" }, chatHome)).toBe(true);
+    expect(replyCardRecordBelongsToHome({ chatId: "oc_other" }, chatHome)).toBe(false);
   });
 });
