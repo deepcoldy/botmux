@@ -6769,8 +6769,20 @@ export async function executeScheduledTask(
   // the ordinary final-reply route, including the last deadline observation.
   const quietFollowUp = runtime?.trigger === 'scheduler' && task.untilDone?.status === 'open';
   const applyProgressPolicy = (session: Session): void => {
-    if (!quietFollowUp || silent || session.hiddenThinkingTurns?.includes(scheduledTurnId)) return;
-    session.hiddenThinkingTurns = [...(session.hiddenThinkingTurns ?? []), scheduledTurnId].slice(-256);
+    const list = session.hiddenThinkingTurns ?? [];
+    if (quietFollowUp && !silent) {
+      if (list.includes(scheduledTurnId)) return;
+      session.hiddenThinkingTurns = [...list, scheduledTurnId].slice(-256);
+      return;
+    }
+    // A deferred automatic attempt can leave this marker behind before the
+    // durable admission refused; a loud manual/dashboard retry reuses the same
+    // runId/turnId but must restore its progress feedback. Remove only this
+    // exact turn so a concurrent newer turn's marker is untouched. Silent turns
+    // own a separate suppression path and are never reconciled here.
+    if (!silent && list.includes(scheduledTurnId)) {
+      session.hiddenThinkingTurns = list.filter(id => id !== scheduledTurnId);
+    }
   };
   // Only park before ownership transfer. Never reinterpret recovery, opening
   // reservations or a possibly accepted copy of this very turn as retryable.
@@ -7171,10 +7183,32 @@ export async function executeScheduledTask(
       anchor = task.rootMessageId!;
       isContinuation = true;
     } else if (task.rootMessageId) {
-      if (silent || quietFollowUp) {
-        // Reuse the original destination without posting a visible probe.
+      if (silent) {
+        // No banner probe — trust the stored anchor. If the topic was deleted,
+        // the model's own `botmux send` surfaces the failure.
         anchor = task.rootMessageId;
         isContinuation = true;
+      } else if (quietFollowUp) {
+        // Quiet rounds skip the visible banner reply, but must not skip the
+        // legacy withdrawn-root fallback. Under the opt-in stop policy the
+        // assert above already threw; under legacy policy a definitive
+        // withdrawn/deleted root is re-anchored to a fresh top-level topic.
+        if (bot.config.topicUnavailablePolicy === 'stop') {
+          anchor = task.rootMessageId;
+          isContinuation = true;
+        } else {
+          const topicState = await larkClient.probeMessageTopicAvailability(larkAppId, task.rootMessageId);
+          if (topicState === 'blocked') {
+            logger.warn(`[scheduler] Quiet follow-up root ${task.rootMessageId} is withdrawn/deleted; falling back to a new thread`);
+            anchor = await sendMessage(larkAppId, task.chatId, t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)), 'text', bannerUuid);
+            isContinuation = false;
+          } else {
+            // available, or state unconfirmed (check/network failure): keep
+            // the stored anchor and let the final write surface any error.
+            anchor = task.rootMessageId;
+            isContinuation = true;
+          }
+        }
       } else {
         try {
           await replyMessage(

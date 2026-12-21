@@ -32,7 +32,8 @@ vi.mock('../src/bot-registry.js', () => ({
 vi.mock('../src/services/hook-runner.js', () => ({ emitHookEvent: (...a: any[]) => mocks.hook(...a) }));
 import { sendMessage, replyMessage, updateMessage, forwardMessage, urgentMessage,
   updateCardStreamingSettings, updateCardStreamElementContent, patchCardStreamElement,
-  resolveCardKitId, updateCardJson, MessageWithdrawnError, addReaction, removeReaction, pinMessage, unpinMessage } from '../src/im/lark/client.js';
+  resolveCardKitId, updateCardJson, MessageWithdrawnError, addReaction, removeReaction, pinMessage, unpinMessage,
+  probeMessageTopicAvailability } from '../src/im/lark/client.js';
 import { assertSendTopicsAvailable, TopicSendError, type TopicMessageLookup } from '../src/cli/topic-send-guard.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 
@@ -343,5 +344,21 @@ describe('reply rejection callbacks at the SDK boundary', () => {
     expect(mocks.reply).toHaveBeenCalledOnce();
     expect(onReplyRejected).toHaveBeenCalledOnce();
     expect(mocks.hook).not.toHaveBeenCalled();
+  });
+});
+
+describe('probeMessageTopicAvailability (quiet follow-up fallback)', () => {
+  it('classifies a live root as available', async () => {
+    await expect(probeMessageTopicAvailability('app', 'om_probe_live')).resolves.toBe('available');
+  });
+
+  it('classifies a definitively deleted/withdrawn root as blocked', async () => {
+    rootDeleted = true;
+    await expect(probeMessageTopicAvailability('app', 'om_root')).resolves.toBe('blocked');
+  });
+
+  it('classifies an unconfirmable read failure as unknown instead of throwing', async () => {
+    mocks.request.mockRejectedValueOnce(new Error('network down'));
+    await expect(probeMessageTopicAvailability('app', 'om_probe_net')).resolves.toBe('unknown');
   });
 });

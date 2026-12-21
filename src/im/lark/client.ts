@@ -336,6 +336,25 @@ export async function assertMessageWriteAllowed(
   await assertMessageTopicAvailable(larkAppId, messageId, lookup);
 }
 
+/**
+ * Read-only topic probe for callers that deliberately skip the visible banner
+ * reply (quiet scheduled follow-ups) but must still preserve the legacy
+ * withdrawn-root fallback. Never throws. `blocked` means the provider
+ * definitively reports the root withdrawn/deleted; `unknown` covers check or
+ * network failures whose state cannot be confirmed.
+ */
+export async function probeMessageTopicAvailability(
+  larkAppId: string, messageId: string,
+): Promise<'available' | 'blocked' | 'unknown'> {
+  try {
+    await assertMessageTopicAvailable(larkAppId, messageId, lookupWriteTopic);
+    return 'available';
+  } catch (err) {
+    if (err instanceof TopicSendError && err.code === 'TOPIC_SEND_BLOCKED') return 'blocked';
+    return 'unknown';
+  }
+}
+
 function withdrawnWriteError(larkAppId: string, messageId: string): Error {
   return getBot(larkAppId)?.config?.topicUnavailablePolicy === 'stop'
     ? new TopicSendError('TOPIC_SEND_BLOCKED', `消息 ${messageId} 已撤回，停止发送；不要更换目标。`)
