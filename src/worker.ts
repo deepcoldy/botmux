@@ -3775,15 +3775,18 @@ let deliveredPromptCatalogDirty = false;
 interface PendingArgvOpeningPromptCatalog {
   epoch: number;
   cliId: string;
+  /** Only this exact managed turn's native user record may prove delivery. */
+  turnId: string;
+  dispatchAttempt?: number;
   skillCatalogFingerprint?: string;
   wikiIndexFingerprint?: string;
   isCurrent: () => boolean;
 }
 
-/** Controlled deferred binding solely for an argv-baked opening prompt whose
- * submission was confirmed before the CLI's first native session id arrived
- * (e.g. fresh grok / opencode / mtr spawns). Cleared on every persist / spawn /
- * fresh-fallback boundary so /clear, fork, or restarts never inherit old proofs. */
+/** A spawn-time candidate, not delivery proof. It becomes durable only when the
+ * structured transcript observes this exact opening turn's complete user record
+ * with that record's native session id. Native resets clear the candidate so a
+ * post-reset conversation can never inherit the abandoned opening's proof. */
 let pendingArgvOpeningPromptCatalog: PendingArgvOpeningPromptCatalog | undefined;
 
 function armPendingArgvOpeningPromptCatalog(
@@ -3804,8 +3807,17 @@ function bindPendingArgvOpeningPromptCatalog(
 ): void {
   const pending = pendingArgvOpeningPromptCatalog;
   pendingArgvOpeningPromptCatalog = undefined;
-  if (!published || !pending || previousCliSessionId || !cliSessionId) return;
-  if (pending.epoch !== priorEpoch) return;
+  if (!published || !pending || !cliSessionId) return;
+  if (previousCliSessionId && previousCliSessionId !== cliSessionId) return;
+  // Learning the first id advances the native epoch before the opening's exact
+  // user record reaches the observer on some bridges (notably OpenCode). That
+  // single transition is not a reset: the same-id proof arriving now is still
+  // authoritative. A different id, a larger epoch gap, or an explicit native
+  // reset (which clears the slot) remains rejected.
+  const sameIdAfterFirstObservation = previousCliSessionId === cliSessionId;
+  const epochMatches = pending.epoch === priorEpoch
+    || (sameIdAfterFirstObservation && pending.epoch + 1 === priorEpoch);
+  if (!epochMatches) return;
   if (pending.cliId !== lastInitConfig?.cliId) return;
   let transportCurrent = false;
   try { transportCurrent = pending.isCurrent(); } catch { return; }
@@ -3829,6 +3841,38 @@ function bindPendingArgvOpeningPromptCatalog(
   deliveredPromptCatalog = next;
   deliveredPromptCatalogDirty = true;
   publishDeliveredPromptCatalog();
+}
+
+/** Consume the spawn-time candidate only at the authoritative native user-record
+ * boundary for that same opening turn. The queue has already matched the whole
+ * input; its sourceSessionId identifies the conversation that actually received
+ * it. A later turn or an unrelated persistCliSessionId call has no authority. */
+function confirmPendingArgvOpeningPromptCatalog(
+  turn: {
+    turnId: string;
+    dispatchAttempt?: number;
+    sourceSessionId?: string;
+    started?: boolean;
+    provisionalTaskStartedAtMs?: number;
+    exactUserInputMatch?: boolean;
+    isLocal?: boolean;
+    restoredFromJournal?: boolean;
+  },
+  evidence?: { exactUserInputMatch: boolean },
+): void {
+  const pending = pendingArgvOpeningPromptCatalog;
+  const cliSessionId = turn.sourceSessionId;
+  if (!pending || !cliSessionId || evidence?.exactUserInputMatch !== true) return;
+  if (!isAuthoritativeStructuredTranscriptTurn(turn)) return;
+  if (pending.turnId !== turn.turnId) return;
+  if (pending.dispatchAttempt !== turn.dispatchAttempt) return;
+  const priorEpoch = promptCatalogNativeIdentityEpoch;
+  const previousCliSessionId = lastInitConfig?.cliSessionId ?? inputDeliveryObservedCliSessionId;
+  const published = persistCliSessionId(cliSessionId, {
+    turnId: turn.turnId,
+    dispatchAttempt: turn.dispatchAttempt,
+  });
+  bindPendingArgvOpeningPromptCatalog(cliSessionId, priorEpoch, previousCliSessionId, published);
 }
 
 function publishDeliveredPromptCatalog(): void {
@@ -6012,6 +6056,14 @@ function observeAuthoritativeStructuredTurnStart(
       || !inputDeliveryObservedCliSessionId
       || turn.sourceSessionId === inputDeliveryObservedCliSessionId)) {
     const cliSessionId = turn.sourceSessionId;
+    if (cliSessionId && typeof confirmPendingArgvOpeningPromptCatalog === 'function') {
+      try {
+        confirmPendingArgvOpeningPromptCatalog(turn, evidence);
+      } catch (err) {
+        // Catalog accounting is additive; never suppress the turn-start receipt.
+        log(`Argv opening catalog confirmation failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     inputDeliveryEvidence.observeAuthoritativeReceipt(
       { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt, cliGeneration: cliSpawnGeneration },
       { evidence: 'structured-transcript', ...(cliSessionId ? { cliSessionId } : {}) },
@@ -10619,6 +10671,14 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         const trimmedRawCmd = msg.content.trim().toLowerCase();
         const isClearOrNewRaw = trimmedRawCmd === '/clear' || trimmedRawCmd.startsWith('/clear ')
           || trimmedRawCmd === '/new' || trimmedRawCmd.startsWith('/new ');
+        const replacesNativeConversation = isClearOrNewRaw || isPiRawSessionSwitch
+          || /^\/(?:resume|fork)(?:\s|$)/.test(trimmedRawCmd);
+        if (replacesNativeConversation && typeof armPendingArgvOpeningPromptCatalog === 'function') {
+          // Reset intent alone revokes an unproven opening candidate. If the
+          // command fails, the worst case is the historical safe re-injection;
+          // a post-reset first id must never inherit the old opening's catalog.
+          armPendingArgvOpeningPromptCatalog(undefined);
+        }
         if ((isClearOrNewRaw || (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld()))
           && typeof supersedeBackgroundAuthorityHold === 'function') {
           supersedeBackgroundAuthorityHold(isClearOrNewRaw ? 'superseded_by_clear' : 'superseded_by_raw_input');
@@ -28144,6 +28204,8 @@ function maybeFollowGrokSessionRotationViaPid(): void {
   if (!observed) return;
   const currentSid = grokSessionIdFromPath(codexBridgeRolloutPath);
   if (currentSid?.toLowerCase() === observed.sessionId.toLowerCase()) return;
+  // This is a native episode boundary even when the old id was never published.
+  if (typeof armPendingArgvOpeningPromptCatalog === 'function') armPendingArgvOpeningPromptCatalog(undefined);
   persistCliSessionId(observed.sessionId);
   codexBridgeNotifyCliSessionId(observed.sessionId);
 }
@@ -28433,6 +28495,7 @@ function maybeFollowPiSessionRotation(): void {
   if (action.kind === 'attach-or-rotate') {
     const previousPath = codexBridgeRolloutPath;
     if (action.detachCurrent && codexBridgeRolloutPath) {
+      if (typeof armPendingArgvOpeningPromptCatalog === 'function') armPendingArgvOpeningPromptCatalog(undefined);
       retiredOpenTurn = retirePiBridgeTurnBeforeRotation(codexBridgeRolloutPath, { ...observed, stateFileMtimeMs });
       codexBridgeDetachFile();
     }
@@ -28445,6 +28508,7 @@ function maybeFollowPiSessionRotation(): void {
   } else if (action.kind === 'wait-pending') {
     const previousPath = codexBridgeRolloutPath;
     if (action.detachCurrent && codexBridgeRolloutPath) {
+      if (typeof armPendingArgvOpeningPromptCatalog === 'function') armPendingArgvOpeningPromptCatalog(undefined);
       retiredOpenTurn = retirePiBridgeTurnBeforeRotation(codexBridgeRolloutPath, { ...observed, stateFileMtimeMs });
       codexBridgeDetachFile();
     }
@@ -41242,14 +41306,13 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
 function persistCliSessionId(cliSessionId: string, owner = {
   turnId: currentBotmuxTurnId,
   dispatchAttempt: currentBotmuxDispatchAttempt,
-}): void {
+}): boolean {
   // During an interactive fork the CLI temporarily resumes the parent. Its
   // early PID/transcript observations must never acknowledge the pending fork.
-  if (nativeSessionForkPending()) return;
+  if (nativeSessionForkPending()) return false;
   if (lastInitConfig?.cliId === 'antigravity') cliSessionId = cliSessionId.toLowerCase();
   const previousCliSessionId = inputDeliveryObservedCliSessionId;
   const previousPromptCatalogCliSessionId = lastInitConfig?.cliSessionId ?? previousCliSessionId;
-  const priorPromptCatalogEpoch = promptCatalogNativeIdentityEpoch;
   if (previousPromptCatalogCliSessionId !== cliSessionId) promptCatalogNativeIdentityEpoch++;
   inputDeliveryObservedCliSessionId = cliSessionId;
   if (previousPromptCatalogCliSessionId && previousPromptCatalogCliSessionId !== cliSessionId) {
@@ -41294,14 +41357,6 @@ function persistCliSessionId(cliSessionId: string, owner = {
     dispatchAttempt: owner.dispatchAttempt,
     send,
   });
-  if (typeof bindPendingArgvOpeningPromptCatalog === 'function') {
-    bindPendingArgvOpeningPromptCatalog(
-      cliSessionId,
-      priorPromptCatalogEpoch,
-      previousPromptCatalogCliSessionId,
-      published,
-    );
-  }
   if (published) {
     log(`Published CLI session id for daemon persistence: ${cliSessionId}`);
     // A catalog confirmed before the first native id was observed stays dirty;
@@ -41311,6 +41366,7 @@ function persistCliSessionId(cliSessionId: string, owner = {
   if (lastInitConfig?.cliId === 'antigravity') {
     ensureAntigravityCotReader(cliSessionId);
   }
+  return published;
 }
 
 let zcodeAwaitFreshNativeId = false;
@@ -66386,16 +66442,19 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             }
             notePluginSkillCatalogWrite(argvInput);
             inflightInputs.onWrite(argvInput);
-            // Adapters without confirmInitialPromptArgSubmission (e.g. grok / mtr)
-            // cannot emit a separate submission proof; bind their argv opening
-            // catalog only when this exact spawn learns its first native session id.
-            if (!lastSpawnArgvDurableInitialPrompt
-              && !(lastInitConfig?.cliSessionId ?? inputDeliveryObservedCliSessionId)
+            const argvOpeningTurnId = argvBridgeTurnId;
+            // This is only a candidate. The exact native user record for this
+            // same managed turn must arrive before any durable catalog binding;
+            // a later input's native id is not opening-delivery evidence.
+            if (!(lastInitConfig?.cliSessionId ?? inputDeliveryObservedCliSessionId)
               && lastInitConfig?.cliId
+              && argvOpeningTurnId
               && typeof armPendingArgvOpeningPromptCatalog === 'function') {
               armPendingArgvOpeningPromptCatalog({
                 epoch: argvSpawnNativeIdentityEpoch,
                 cliId: lastInitConfig.cliId,
+                turnId: argvOpeningTurnId,
+                dispatchAttempt: msg.dispatchAttempt,
                 ...(effectiveInitialSkillCatalogFingerprint
                   ? { skillCatalogFingerprint: effectiveInitialSkillCatalogFingerprint } : {}),
                 ...(effectiveInitialWikiIndexFingerprint
@@ -66459,8 +66518,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               && !!argvBackend;
             const finalizeArgvSubmission = (cliSessionId?: string) => {
               if (!argvIsCurrent()) return;
-              const argvSkillFp = argvInput?.skillCatalogFingerprint;
-              const argvWikiFp = argvInput ? pendingItemWikiIndexFingerprints.get(argvInput) : undefined;
               if (cliSessionId) {
                 persistCliSessionId(cliSessionId);
                 if (argvInput && typeof bindPromptCatalogWriteIdentity === 'function') {
@@ -66472,22 +66529,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               // opening. Spawn-only, ambiguous and replaced-generation outcomes
               // never reach this durable delivery boundary.
               if (argvInput) promoteDeliveredPluginSkillCatalog(argvInput, argvTransportIsCurrent);
-              // When submission was confirmed before the first native session id
-              // arrived, arm a single-shot deferred bind gated on this spawn's
-              // write-time epoch and live transport.
-              if (!cliSessionId
-                && !(lastInitConfig?.cliSessionId ?? inputDeliveryObservedCliSessionId)
-                && lastInitConfig?.cliId
-                && (argvSkillFp || argvWikiFp)
-                && typeof armPendingArgvOpeningPromptCatalog === 'function') {
-                armPendingArgvOpeningPromptCatalog({
-                  epoch: argvNativeIdentityEpoch,
-                  cliId: lastInitConfig.cliId,
-                  ...(argvSkillFp ? { skillCatalogFingerprint: argvSkillFp } : {}),
-                  ...(argvWikiFp ? { wikiIndexFingerprint: argvWikiFp } : {}),
-                  isCurrent: argvTransportIsCurrent,
-                });
-              }
               if (msg.turnId && workerSessionEventScope?.canSubmit(msg.turnId, msg.dispatchAttempt, msg.sessionCommand?.execution)) {
                 const scopeBinding = workerSessionEventScope.currentBinding();
                 if (scopeBinding) {

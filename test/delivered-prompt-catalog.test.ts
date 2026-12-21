@@ -122,10 +122,14 @@ function deliveryFixture(nativeSessionId: string | null | undefined = 'native-1'
     pendingItemWikiIndexFingerprints: new WeakMap(),
     pendingItemWikiIndexWriteSequences: new WeakMap(),
     inputDeliveryObservedCliSessionId: undefined,
+    cliSpawnGeneration: 1,
     currentBotmuxTurnId: undefined,
     currentBotmuxDispatchAttempt: undefined,
     nativeSessionForkPending: () => forkPending,
     traexAutoModelRuntimeEligible: () => false,
+    inflightInputs: { onTurnStarted: vi.fn() },
+    inputDeliveryEvidence: { observeAuthoritativeReceipt: vi.fn() },
+    queuedActivationReceipts: { hasTurn: () => false, confirmByTurn: vi.fn() },
     publishCliSessionIdToDaemon,
     send: vi.fn(),
     log: vi.fn(),
@@ -137,16 +141,30 @@ function deliveryFixture(nativeSessionId: string | null | undefined = 'native-1'
   scope.bindPendingArgvOpeningPromptCatalog = loadWorkerFunction<
     (id: string, priorEpoch: number, previousId: string | undefined, published: boolean) => void
   >('bindPendingArgvOpeningPromptCatalog', scope);
+  scope.confirmPendingArgvOpeningPromptCatalog = loadWorkerFunction('confirmPendingArgvOpeningPromptCatalog', scope);
   const noteWrite = loadWorkerFunction<(item: any) => void>('notePluginSkillCatalogWrite', scope);
   const promote = loadWorkerFunction<(item: any, current: () => boolean) => void>(
     'promoteDeliveredPluginSkillCatalog', scope,
   );
   const publish = loadWorkerFunction<() => void>('publishDeliveredPromptCatalog', scope);
-  const persist = loadWorkerFunction<(id: string) => void>('persistCliSessionId', scope);
+  const persist = loadWorkerFunction<(id: string) => boolean>('persistCliSessionId', scope);
+  scope.persistCliSessionId = persist;
+  const observeStart = loadWorkerFunction<
+    (turn: any, evidence?: { exactUserInputMatch: boolean }) => void
+  >('observeAuthoritativeStructuredTurnStart', scope);
+  const armArgvOpening = (entry: any) => scope.armPendingArgvOpeningPromptCatalog({ turnId: 'opening', ...entry });
+  const confirmOpening = (cliSessionId: string, overrides: Record<string, unknown> = {}) => observeStart({
+    turnId: 'opening',
+    dispatchAttempt: undefined,
+    sourceSessionId: cliSessionId,
+    started: true,
+    exactUserInputMatch: true,
+    ...overrides,
+  }, { exactUserInputMatch: true });
   return {
-    scope, noteWrite, promote, publish, persist,
+    scope, noteWrite, promote, publish, persist, confirmOpening,
     bind: scope.bindPromptCatalogWriteIdentity,
-    armArgvOpening: scope.armPendingArgvOpeningPromptCatalog,
+    armArgvOpening,
     setForkPending: (value: boolean) => { forkPending = value; },
   };
 }
@@ -258,8 +276,103 @@ describe('deliveredPromptCatalog worker delivery boundary', () => {
       .toEqual([expect.objectContaining({ skillCatalogFingerprint: 'skill-new' })]);
   });
 
-  it('defers argv opening catalog binding until first native id arrives, then cold-resumes without duplicating (#5749)', () => {
-    const { scope, armArgvOpening, persist } = deliveryFixture(null);
+  it('does not let an unrelated native id publish or another managed turn consume the opening candidate', () => {
+    const unrelatedPersist = deliveryFixture(null);
+    unrelatedPersist.scope.lastInitConfig.cliId = 'grok';
+    unrelatedPersist.armArgvOpening({
+      epoch: 0, cliId: 'grok', skillCatalogFingerprint: 'skill-opening', isCurrent: () => true,
+    });
+    unrelatedPersist.persist('native-from-unrelated-receipt');
+    expect(unrelatedPersist.scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog')).toEqual([]);
+    expect(unrelatedPersist.scope.pendingArgvOpeningPromptCatalog).toBeDefined();
+
+    const wrongTurn = deliveryFixture(null);
+    wrongTurn.scope.lastInitConfig.cliId = 'grok';
+    wrongTurn.armArgvOpening({
+      epoch: 0, cliId: 'grok', skillCatalogFingerprint: 'skill-opening', isCurrent: () => true,
+    });
+    wrongTurn.confirmOpening('native-other-turn', { turnId: 'other-managed-turn' });
+    wrongTurn.confirmOpening('native-other-attempt', { dispatchAttempt: 1 });
+    wrongTurn.confirmOpening('native-partial', { started: true, exactUserInputMatch: false });
+    expect(wrongTurn.scope.send).not.toHaveBeenCalled();
+    expect(wrongTurn.scope.pendingArgvOpeningPromptCatalog).toBeDefined();
+    wrongTurn.confirmOpening('native-opening');
+    expect(wrongTurn.scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog')).toEqual([
+        expect.objectContaining({ cliSessionId: 'native-opening', skillCatalogFingerprint: 'skill-opening' }),
+      ]);
+  });
+
+  it('accepts a delayed exact opening proof after the same native id was learned first', () => {
+    const sameId = deliveryFixture(null);
+    sameId.scope.lastInitConfig.cliId = 'grok';
+    sameId.armArgvOpening({
+      epoch: 0, cliId: 'grok', skillCatalogFingerprint: 'skill-opening', isCurrent: () => true,
+    });
+    sameId.persist('native-A');
+    expect(sameId.scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog')).toEqual([]);
+    sameId.confirmOpening('native-A');
+    expect(sameId.scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog')).toEqual([
+        expect.objectContaining({ cliSessionId: 'native-A', skillCatalogFingerprint: 'skill-opening' }),
+      ]);
+
+    const differentId = deliveryFixture(null);
+    differentId.scope.lastInitConfig.cliId = 'grok';
+    differentId.armArgvOpening({
+      epoch: 0, cliId: 'grok', skillCatalogFingerprint: 'skill-opening', isCurrent: () => true,
+    });
+    differentId.persist('native-A');
+    differentId.confirmOpening('native-B');
+    expect(differentId.scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog')).toEqual([]);
+  });
+
+  it('retries the exact opening proof after a controlled first native-id send failure', () => {
+    const { scope, armArgvOpening, confirmOpening } = deliveryFixture(null);
+    scope.lastInitConfig.cliId = 'grok';
+    armArgvOpening({
+      epoch: 0, cliId: 'grok', skillCatalogFingerprint: 'skill-opening', isCurrent: () => true,
+    });
+    scope.send.mockImplementationOnce(() => { throw new Error('controlled cli_session_id send failure'); });
+    confirmOpening('native-retry');
+    expect(scope.pendingArgvOpeningPromptCatalog).toBeDefined();
+    expect(scope.deliveredPromptCatalog).toBeUndefined();
+    confirmOpening('native-retry');
+    expect(scope.send.mock.calls.map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog')).toEqual([
+        expect.objectContaining({ cliSessionId: 'native-retry', skillCatalogFingerprint: 'skill-opening' }),
+      ]);
+  });
+
+  it('invalidates an unpublished opening candidate at a real Grok native rotation boundary', () => {
+    const { scope, armArgvOpening } = deliveryFixture(null);
+    scope.lastInitConfig.cliId = 'grok';
+    armArgvOpening({
+      epoch: 0, cliId: 'grok', skillCatalogFingerprint: 'skill-pre-clear', isCurrent: () => true,
+    });
+    Object.assign(scope, {
+      structuredBridgeIs: (id: string) => id === 'grok',
+      codexBridgeRolloutPath: '/grok/native-old/updates.jsonl',
+      grokSessionIdFromPath: () => 'native-old',
+      backend: { cliPid: 12345 },
+      codexAdoptPendingPid: undefined,
+      findGrokSessionByPid: () => ({ sessionId: 'native-after-clear' }),
+      codexBridgeNotifyCliSessionId: vi.fn(),
+      grokBridgePidProbeLastMs: 0,
+      GROK_BRIDGE_PID_PROBE_INTERVAL_MS: 0,
+    });
+    loadWorkerFunction<() => void>('maybeFollowGrokSessionRotationViaPid', scope)();
+    expect(scope.pendingArgvOpeningPromptCatalog).toBeUndefined();
+    expect(scope.send.mock.calls.map(call => call[0])).toEqual([
+      expect.objectContaining({ type: 'cli_session_id', cliSessionId: 'native-after-clear' }),
+    ]);
+  });
+
+  it('defers argv opening catalog binding until its exact native user record arrives, then cold-resumes without duplicating (#5749)', () => {
+    const { scope, armArgvOpening, confirmOpening } = deliveryFixture(null);
     scope.lastInitConfig.cliId = 'grok';
     const spawnEpoch = scope.promptCatalogNativeIdentityEpoch;
     armArgvOpening({
@@ -270,8 +383,8 @@ describe('deliveredPromptCatalog worker delivery boundary', () => {
       isCurrent: () => true,
     });
 
-    // Learning the first native id emits cli_session_id FIRST, then delivered_prompt_catalog.
-    persist('grok-native-1');
+    // The exact opening user record emits cli_session_id FIRST, then delivered_prompt_catalog.
+    confirmOpening('grok-native-1');
     const messages = scope.send.mock.calls.map(call => call[0]);
     expect(messages).toEqual([
       expect.objectContaining({ type: 'cli_session_id', cliSessionId: 'grok-native-1' }),
@@ -313,7 +426,7 @@ describe('deliveredPromptCatalog worker delivery boundary', () => {
       isCurrent: () => true,
     });
     epochFenced.scope.promptCatalogNativeIdentityEpoch += 1;
-    epochFenced.persist('opencode-after-clear');
+    epochFenced.confirmOpening('opencode-after-clear');
     expect(
       epochFenced.scope.send.mock.calls.map(c => c[0]).filter(m => m.type === 'delivered_prompt_catalog'),
     ).toEqual([]);
@@ -329,7 +442,7 @@ describe('deliveredPromptCatalog worker delivery boundary', () => {
       skillCatalogFingerprint: 'skill-stale-gen',
       isCurrent: () => false,
     });
-    transportFenced.persist('mtr-new-gen');
+    transportFenced.confirmOpening('mtr-new-gen');
     expect(
       transportFenced.scope.send.mock.calls.map(c => c[0]).filter(m => m.type === 'delivered_prompt_catalog'),
     ).toEqual([]);
@@ -344,15 +457,15 @@ describe('deliveredPromptCatalog worker delivery boundary', () => {
       skillCatalogFingerprint: 'skill-from-A',
       isCurrent: () => true,
     });
-    rotationFenced.persist('native-B');
+    rotationFenced.confirmOpening('native-B');
     expect(
       rotationFenced.scope.send.mock.calls.map(c => c[0]).filter(m => m.type === 'delivered_prompt_catalog'),
     ).toEqual([]);
     expect(rotationFenced.scope.deliveredPromptCatalog).toBeUndefined();
   });
 
-  it('rejects deferred binding when the CLI identity changed before the first id lands (#5749)', () => {
-    const { scope, armArgvOpening, persist } = deliveryFixture(null);
+  it('rejects deferred binding when the CLI identity changed before the opening proof lands (#5749)', () => {
+    const { scope, armArgvOpening, confirmOpening } = deliveryFixture(null);
     scope.lastInitConfig.cliId = 'grok';
     armArgvOpening({
       epoch: scope.promptCatalogNativeIdentityEpoch,
@@ -363,7 +476,7 @@ describe('deliveredPromptCatalog worker delivery boundary', () => {
     // A replacement init for another CLI swapped lastInitConfig while the
     // single slot still held the old spawn's proof.
     scope.lastInitConfig.cliId = 'opencode';
-    persist('opencode-native-1');
+    confirmOpening('opencode-native-1');
     expect(
       scope.send.mock.calls.map(c => c[0]).filter(m => m.type === 'delivered_prompt_catalog'),
     ).toEqual([]);
@@ -371,8 +484,8 @@ describe('deliveredPromptCatalog worker delivery boundary', () => {
     expect(scope.pendingArgvOpeningPromptCatalog).toBeUndefined();
   });
 
-  it('does not arm the durable ledger when the first cli_session_id was not published (#5749)', () => {
-    const { scope, armArgvOpening, persist } = deliveryFixture(null);
+  it('does not arm the durable ledger when the opening cli_session_id was not published (#5749)', () => {
+    const { scope, armArgvOpening, confirmOpening } = deliveryFixture(null);
     scope.lastInitConfig.cliId = 'grok';
     armArgvOpening({
       epoch: scope.promptCatalogNativeIdentityEpoch,
@@ -383,7 +496,7 @@ describe('deliveredPromptCatalog worker delivery boundary', () => {
     // No worker session identity: publishCliSessionIdToDaemon refuses and the
     // daemon never receives cli_session_id, so the catalog must not be ledgered.
     scope.sessionId = undefined;
-    persist('grok-native-1');
+    confirmOpening('grok-native-1');
     expect(
       scope.send.mock.calls.map(c => c[0]).filter(m => m.type === 'delivered_prompt_catalog'),
     ).toEqual([]);
@@ -392,7 +505,7 @@ describe('deliveredPromptCatalog worker delivery boundary', () => {
   });
 
   it('publishes the deferred catalog exactly once when the same native id is reobserved (#5749)', () => {
-    const { scope, armArgvOpening, persist } = deliveryFixture(null);
+    const { scope, armArgvOpening, confirmOpening } = deliveryFixture(null);
     scope.lastInitConfig.cliId = 'grok';
     armArgvOpening({
       epoch: scope.promptCatalogNativeIdentityEpoch,
@@ -400,8 +513,8 @@ describe('deliveredPromptCatalog worker delivery boundary', () => {
       skillCatalogFingerprint: 'skill-grok',
       isCurrent: () => true,
     });
-    persist('grok-native-1');
-    persist('grok-native-1');
+    confirmOpening('grok-native-1');
+    confirmOpening('grok-native-1');
     const catalogMessages = scope.send.mock.calls
       .map(call => call[0])
       .filter(message => message.type === 'delivered_prompt_catalog');
