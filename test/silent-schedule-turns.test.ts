@@ -140,12 +140,62 @@ describe('isSilentScheduledTurn', () => {
     expect(isSilentScheduledTurn(ds, 'schedule:hidden:run', now)).toBe(true);
   });
 
-  it('requires exact attribution on an ordinary shared session', () => {
+  it('keeps an ordinary shared session\'s trailing unattributed frame silent until human activity', () => {
     const ds = session();
+    ds.currentTurnId = 'om_human_finished';
+    ds.lastTurnTerminalTurnId = 'om_human_finished';
+    ds.lastTurnTerminalStatus = 'completed';
+    noteNonSilentTurnActivity(ds);
     armSilentScheduledTurn(ds, 'schedule:shared:run', now);
-    expect(isSilentScheduledTurn(ds, undefined, now)).toBe(false);
+    ds.terminalIdentityTurnIds = new Set(['schedule:shared:run']);
+
+    // Structured-turn retirement clears the worker capture id before this tail.
+    expect(isSilentScheduledTurn(ds, undefined, now)).toBe(true);
+    expect(isSilentScheduledTurn(ds, undefined, now, { directSubmit: true })).toBe(false);
+    expect(isSilentScheduledTurn(ds, 'schedule:shared:run', now, { directSubmit: true })).toBe(true);
     expect(isSilentScheduledTurn(ds, 'om_human', now)).toBe(false);
     expect(isSilentScheduledTurn(ds, 'schedule:shared:run', now)).toBe(true);
+
+    noteNonSilentTurnActivity(ds);
+    expect(isSilentScheduledTurn(ds, undefined, now)).toBe(false);
+  });
+
+  it('accepts current-generation silent screen provenance before a terminal, not a stale generation', () => {
+    const ds = session();
+    ds.workerGeneration = 2;
+    ds.session.workerGeneration = 2;
+    ds.currentTurnId = 'om_human_finished';
+    ds.lastTurnTerminalTurnId = 'om_human_finished';
+    ds.lastTurnTerminalStatus = 'completed';
+    noteNonSilentTurnActivity(ds);
+    armSilentScheduledTurn(ds, 'schedule:shared:screen', now);
+    ds.lastScreenTurnId = 'schedule:shared:screen';
+    ds.lastScreenTurnGeneration = 2;
+
+    expect(isSilentScheduledTurn(ds, undefined, now)).toBe(true);
+    ds.lastScreenTurnGeneration = 1;
+    expect(isSilentScheduledTurn(ds, undefined, now)).toBe(false);
+  });
+
+  it('does not treat a silent turn queued behind an unfinished human turn as the trailing frame owner', () => {
+    const ds = session();
+    ds.currentTurnId = 'om_human_running';
+    noteNonSilentTurnActivity(ds);
+    armSilentScheduledTurn(ds, 'schedule:shared:queued', now);
+
+    expect(isSilentScheduledTurn(ds, undefined, now)).toBe(false);
+  });
+
+  it('does not let a queued silent run claim the settled human turn\'s tail before the silent run executes', () => {
+    const ds = session();
+    ds.currentTurnId = 'om_human_running';
+    noteNonSilentTurnActivity(ds);
+    armSilentScheduledTurn(ds, 'schedule:shared:queued', now);
+    ds.lastTurnTerminalTurnId = 'om_human_running';
+    ds.lastTurnTerminalStatus = 'completed';
+    ds.terminalIdentityTurnIds = new Set(['om_human_running']);
+
+    expect(isSilentScheduledTurn(ds, undefined, now)).toBe(false);
   });
 
   it('continues to expire and disarm ordinary shared-session markers', () => {
