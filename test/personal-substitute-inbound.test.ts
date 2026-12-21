@@ -600,6 +600,68 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
     await poller.stop();
   });
 
+  it('hands a failed batch to the new epoch when a switch lands during its retry backoff (#5804)', async () => {
+    // A delivery failure keeps the message at the queue head; if the epoch
+    // switches while the exponential backoff is in flight, the post-backoff
+    // stale check must preserve the batch instead of resetting to 'now' and
+    // skipping the undelivered head.
+    let plugins = ['generic'];
+    let secondAttempts = 0;
+    const calls: string[] = [];
+    const attempts: string[] = [];
+    const sleep = vi.fn((_ms: number, signal: AbortSignal) => new Promise<boolean>(resolve => {
+      if (signal.aborted) { resolve(false); return; }
+      signal.addEventListener('abort', () => resolve(false), { once: true });
+    }));
+    const gateway = {
+      probeStatus: vi.fn(async () => ({
+        platform: 'lark', available: true,
+        bridges: [{ pluginId: 'generic', ready: true, authenticated: true, capabilities: ['status', 'send', 'inbound'] }],
+      })),
+      pollInbound: vi.fn(async (_platform: string, request: any, opts: any) => {
+        calls.push(request.since);
+        if (calls.length === 1) {
+          return {
+            ok: true, status: 200, pluginId: 'generic',
+            result: {
+              ok: true, platform: 'lark', cursor: 'backoff-cursor', self: { userId: 'owner-user' },
+              messages: [
+                message({ eventId: 'bo-1', providerMessageId: '86001', text: '/botmux first' }),
+                message({ eventId: 'bo-2', providerMessageId: '86002', text: '/botmux second' }),
+              ],
+            },
+          };
+        }
+        return new Promise<any>(resolve => opts.signal.addEventListener('abort', () => {
+          resolve({ ok: false, status: 504, code: 'plugin_im_user_bridge_timeout', message: 'aborted' });
+        }, { once: true }));
+      }),
+    } as unknown as ImUserBridgeGateway;
+    const poller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target',
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', targets: legacy.targets }),
+      enabledPluginIds: () => plugins,
+      gateway,
+      deliver: async msg => {
+        attempts.push(msg.eventId);
+        if (msg.eventId === 'bo-2') {
+          secondAttempts += 1;
+          if (secondAttempts === 1) throw new Error('transient delivery error');
+        }
+      },
+      reconcileIntervalMs: 60_000,
+      sleep,
+    });
+    poller.start();
+    await vi.waitFor(() => { expect(sleep).toHaveBeenCalledTimes(1); });
+    // Switch epoch while the failed second message is in backoff.
+    plugins = ['generic', 'unrelated-plugin'];
+    poller.reconcile();
+    await vi.waitFor(() => { expect(attempts).toEqual(['bo-1', 'bo-2', 'bo-2']); });
+    expect(calls).toEqual(['now', 'backoff-cursor']);
+    await poller.stop();
+  });
+
   it('releases a pre-admission failure so the same cursor reaches the handler again', async () => {
     const ledger = new PersonalSubstituteMessageDedupLedger();
     const cursors: string[] = [];

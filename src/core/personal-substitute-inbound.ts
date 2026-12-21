@@ -717,6 +717,16 @@ export class PersonalSubstituteInboundPoller {
         failures += 1;
         this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound delivery retry error=${error instanceof Error ? error.message : String(error)}`);
         await this.delay(Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5)), iteration.signal);
+        // An epoch switch can land while the backoff wait is in flight. The
+        // failed message stays at the head (shift runs only after a successful
+        // deliver), so hand the batch to the new epoch; otherwise reconcile's
+        // 'now' reset would skip every undelivered head message.
+        if (stale()) {
+          if (!stopSignal.aborted && activeBatch) {
+            this.pendingBatch = activeBatch;
+          }
+          continue;
+        }
       } finally {
         stopSignal.removeEventListener('abort', onStop);
         if (this.iterationController === iteration) this.iterationController = undefined;
