@@ -154,13 +154,13 @@ function realSql() {
   const file = realpathSync(join(store.sessionStoreSqliteDir(APP, config.session.dataDir), 'sessions.db'));
   const db = openDatabaseSyncOrThrow(file, { readOnly: true });
   try {
-    const hit = db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string };
-    assert(hit?.value, 'native SQLite journal must exist');
-    assert.equal(hit.value, JSON.stringify(state()), 'independent read-only SQL connection must match every serialized production journal byte');
+    const ledger = readIndependentCapacityLedger(db);
+    assert(ledger, 'native SQLite journal must exist');
+    assert.deepEqual(ledger, state(), 'independent read-only SQL connection must match the production journal');
     const rows = db.prepare('SELECT session_id FROM sessions').all() as { session_id: string }[];
     const stats = statSync(file);
     return { file, device: stats.dev, inode: stats.ino, engine: typeof (globalThis as any).Bun === 'undefined' ? 'node:sqlite' : 'bun:sqlite',
-      journalSHA256: sha(hit.value), databaseSHA256: sha(readFileSync(file)),
+      journalSHA256: sha(JSON.stringify(ledger)), databaseSHA256: sha(readFileSync(file)),
       walSHA256: existsSync(`${file}-wal`) ? sha(readFileSync(`${file}-wal`)) : null,
       ordinarySessionIds: rows.map(value => value.session_id), recordCount: Object.keys(state().records).length,
       independentSqlReadExact: true };
@@ -644,3 +644,4 @@ try {
 } finally {
   store.init(APP); // closes the sole owned writable connection before parent cleanup
 }
+import { readIndependentCapacityLedger } from './execution-capacity-sql-reader.js';

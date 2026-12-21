@@ -18200,7 +18200,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   const w = ds.worker;
   trackLifecycleRetirement(ds, w);
   const suspendedCapacity = ds.session.executionCapacity
-    ? sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId] : undefined;
+    ? sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId) : undefined;
   const suspendedReceipt = suspendedCapacity?.token
     ? executionCapacityRecoveryReceipt(suspendedCapacity, sessionStore.getOwnedSession(ds.session.sessionId)) : undefined;
   if (!suspendBackingVerifier(ds)) {
@@ -19694,7 +19694,7 @@ async function closeSessionBody(
   };
   const capacityAppId = ds?.larkAppId ?? stored?.larkAppId ?? '';
   const capacityRecord = (ds?.session.executionCapacity ?? stored?.executionCapacity)
-    ? sessionStore.readExecutionCapacityState(capacityAppId)?.records[sessionId] : undefined;
+    ? sessionStore.readExecutionCapacityRecord(capacityAppId, sessionId) : undefined;
   const closeCapacity = capacityRecord?.token
     ? { token: capacityRecord.token, generation: capacityRecord.workerGeneration, pid: capacityRecord.workerPid ?? stored?.pid,
       receipt: executionCapacityRecoveryReceipt(capacityRecord, sessionStore.getOwnedSession(sessionId)) } : undefined;
@@ -20135,7 +20135,7 @@ async function closeSessionBody(
       const spawnBoundOrJoined = !closeCapacity.receipt.spawnAttempted || closeCapacity.receipt.workerPid !== undefined
         || (!!closingWorker && closeWorkerGeneration === closeCapacity.generation);
       if (backingAbsent && noWorker && spawnBoundOrJoined) {
-        const current = sessionStore.readExecutionCapacityState(capacityAppId)?.records[sessionId];
+        const current = sessionStore.readExecutionCapacityRecord(capacityAppId, sessionId);
         const stopReceipt = current?.token ? refreshExecutionCapacityCloseReceipt(
           current, sessionStore.getOwnedSession(sessionId), closeCapacity.receipt) : undefined;
         if (!stopReceipt) return;
@@ -21938,7 +21938,7 @@ export function sendWorkerSessionInput(
       if (!current(queued)) { abort(queued); return; }
       if (!assistantTransferInputDeliveryAllowed(ds, annotated, 'worker session input after bootstrap')) { abort(queued); return; }
       if (annotated.type === 'message' && capacityRequired && annotated.turnId) {
-        const record = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+        const record = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
         if (!record?.token || !capacityOwner || capacityOwner.token !== record.token
           || capacityOwner.ownerEpoch !== record.ownerEpoch || record.phase === 'reconciliation_required') {
           abort(queued); return;
@@ -25829,7 +25829,7 @@ const executionCapacityPublished = new WeakMap<DaemonSession, string>();
 function refreshExecutionCapacityOwner(ds: DaemonSession, records?: ExecutionCapacityState['records']): void {
   const id = ds.session.sessionId;
   if (executionCapacitySessionOwners.get(id) !== ds) return;
-  const record = records ? records[id] : sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[id];
+  const record = records ? records[id] : sessionStore.readExecutionCapacityRecord(ds.larkAppId, id);
   // An earlier cancellation can be followed by a fresh admission before
   // housekeeping. Drop only the old carriers, never the new live owner.
   if (!record?.token && !record?.pending.length && !executionCapacityObservations.get(ds)?.length) {
@@ -25876,7 +25876,7 @@ function flushCapacityObservations(ds: DaemonSession): void {
   try {
     while (pending.length) {
       const entry = pending[0];
-      const record = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+      const record = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
       // A late observation may never borrow a successor's reservation.
       if (record?.token === entry.token && record.ownerEpoch === entry.ownerEpoch && !capacityAdministrativeStops.has(entry.token)
           && entry.observe(entry.ownerEpoch)) queueMicrotask(drainExecutionCapacityQueue);
@@ -26006,7 +26006,7 @@ export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): vo
       } else if (birth === undefined && !target && !defaultPidLiveness(fence.workerPid)
         && !findActiveBySessionId(session.sessionId)?.worker && retiringWorkersForSession(session.sessionId).length === 0) {
         const current = sessionStore.getOwnedSession(session.sessionId);
-        const currentRecord = sessionStore.readExecutionCapacityState(appId)?.records[session.sessionId];
+        const currentRecord = sessionStore.readExecutionCapacityRecord(appId, session.sessionId);
         if (current && currentRecord) ptyTerminal = proveClaudePtyTerminal(current, currentRecord);
         // Recheck after filesystem observation; PID reuse or a live worker is
         // inconclusive and must retain the reservation.
@@ -26052,7 +26052,7 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
   if (!callbacks) return;
   let notice = claimed;
   if (!notice) {
-    const pending = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+    const pending = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
     if (pending?.phase !== 'waiting_for_capacity' || pending.queueNotice?.state !== 'pending') return;
     try { notice = claimExecutionCapacityQueueNotice(ds.larkAppId, ds.session.sessionId); }
     catch (error) {
@@ -45188,7 +45188,7 @@ function setupWorkerHandlers(
     const preReadyExit = !startupState.ready;
     const retiredRuntimeExit = code === WORKER_EXIT_RUNTIME_RETIRED;
     if (ds.session.executionCapacity && !transferRetirement && !lifecycleRetirement && ds.worker === worker) {
-      const receipt = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+      const receipt = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
       const target = persistentBackendTargetForSession(ds);
       const backingAbsent = !target || (target.backendType === 'tmux'
         ? TmuxBackend.probeSessionForTeardown(target.sessionName, target.socketName)

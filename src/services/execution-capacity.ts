@@ -7,7 +7,7 @@ import type { ExecutionCapacitySubject, ExecutionCapacityGrant } from '../workfl
 import type { CliTurnPayload, FrozenSessionReplyContext, Session, TrustedCaller } from '../types.js';
 import type { ForkResumeOrTurnId, ForkWorkerOptions } from '../core/worker-pool.js';
 import type { ExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
-import { mutateExecutionCapacity, readExecutionCapacityState, freezeLegacySessionCreatorBirth, getOwnedSession } from './session-store.js';
+import { mutateExecutionCapacity, readExecutionCapacityState, readExecutionCapacityRecord, freezeLegacySessionCreatorBirth, getOwnedSession } from './session-store.js';
 import { claudePtyTerminalProofMatches, type ClaudePtyTerminalProof } from './claude-pty-capacity-recovery.js';
 
 export type ExecutionCapacityPhase = 'reserved' | 'executing' | 'waiting_for_capacity' | 'idle' | 'reconciliation_required' | 'cancelled' | 'rejected';
@@ -144,7 +144,7 @@ export type CapacityAdmission =
 export function executionCapacityTerminalForTurn(botId: string, sessionId: string, turnId: string): {
   triggerId: string; reason: string; finishedAt?: number;
 } | undefined {
-  const record = readExecutionCapacityState(botId)?.records[sessionId];
+  const record = readExecutionCapacityRecord(botId, sessionId);
   if (!record || record.subject?.kind === 'v3_attempt') return;
   const request = [...record.history].reverse().find(input => input.turnId === turnId && input.state === 'terminal'
     && input.terminalPreDispatch === true
@@ -213,6 +213,7 @@ function retainLatestResolved<T>(values: T[], resolved: (value: T) => boolean): 
   return [...values].reverse().filter(value => !resolved(value) || remaining-- > 0).reverse();
 }
 const MAX_SETTLED_HISTORY_PAYLOAD_BYTES = 256;
+const CLOSED_CAPACITY_RECORD_RETENTION_MS = 24 * 60 * 60_000;
 function capacityPayloadDigest(payload: CliTurnPayload): string {
   return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
 }
@@ -238,6 +239,47 @@ function compactSettledHistoryEntry(record: ExecutionCapacityRecord, input: Capa
     payload: { content: '' },
     payloadSha256: input.payloadSha256 ?? createHash('sha256').update(serializedPayload, 'utf8').digest('hex'),
   };
+}
+function latestCapacityRecordActivityMs(record: ExecutionCapacityRecord, row: Session | undefined): number {
+  let latest = Math.max(
+    record.lastProgressAt ?? 0,
+    record.lastDeliveredAt ?? 0,
+    record.lastCompletedTurn?.completedAt ?? 0,
+    record.reservedAt ?? 0,
+    record.queuedAt ?? 0,
+  );
+  for (const input of record.history) {
+    latest = Math.max(latest, input.terminalAt ?? 0, input.admittedAt ?? 0);
+  }
+  for (const iso of [row?.closedAt, row?.lastMessageAt, row?.createdAt]) {
+    if (typeof iso === 'string') {
+      const parsed = Date.parse(iso);
+      if (Number.isFinite(parsed)) latest = Math.max(latest, parsed);
+    }
+  }
+  return latest;
+}
+function isEvictableClosedCapacityRecord(
+  record: ExecutionCapacityRecord,
+  row: Session | undefined,
+  now: number,
+): boolean {
+  if (record.subject?.kind === 'v3_attempt') return false;
+  if (row?.status !== 'closed') return false;
+  if (record.token || record.detachedBackgroundTasks || (record.backgroundTasks ?? 0) > 0) return false;
+  if (record.pending.length > 0 || record.inFlight.length > 0) return false;
+  if (record.phase !== 'idle' && record.phase !== 'cancelled' && record.phase !== 'rejected') return false;
+  if (record.history.some(input => input.outcome === 'not_started' || executionCapacityTerminalPending(record, input))) {
+    return false;
+  }
+  if (record.queueNotice && (record.queueNotice.state === 'pending' || record.queueNotice.state === 'unknown')) {
+    return false;
+  }
+  if (record.priorQueueNotices?.some(n => n.state === 'pending' || n.state === 'unknown')) {
+    return false;
+  }
+  const lastActivity = latestCapacityRecordActivityMs(record, row);
+  return lastActivity > 0 && now - lastActivity >= CLOSED_CAPACITY_RECORD_RETENTION_MS;
 }
 function appendExecutionCapacityHistory(record: ExecutionCapacityRecord, requests: CapacityRequest[]): void {
   record.history.push(...requests);
@@ -970,6 +1012,11 @@ export function reconcileExecutionCapacityStaleSlots(args: {
     const staleObserved: Array<{ sessionId: string; silentMs: number }> = [];
     const { policy, now, bootId } = args;
     for (const record of Object.values(state.records)) {
+      const row = rows.get(record.sessionId);
+      if (isEvictableClosedCapacityRecord(record, row, now)) {
+        delete state.records[record.sessionId];
+        continue;
+      }
       // Compact any pre-existing uncompacted settled history entries (including
       // closed/idle records after upgrading from older builds); no-op once done.
       for (let i = 0; i < record.history.length; i++) {
@@ -977,7 +1024,6 @@ export function reconcileExecutionCapacityStaleSlots(args: {
         if (compacted !== record.history[i]) record.history[i] = compacted;
       }
       if (!record.token || record.subject?.kind === 'v3_attempt') continue;
-      const row = rows.get(record.sessionId);
       const info = args.inspect(record, row);
       const externalProbeFresh = info.probeToken === undefined
         || (info.probeToken === record.token && info.probeRevision === (record.revision ?? 0));

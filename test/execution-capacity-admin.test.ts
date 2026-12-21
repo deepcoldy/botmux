@@ -108,7 +108,7 @@ describe('administrator exact-token stop recovery', () => {
   it('retains the exact token on a SQLite release failure and permits a new authoritative recovery attempt', async () => {
     const {a,b,w,token} = await active(); const pending = recover(a);
     native = new DatabaseSync(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
-    native.exec("CREATE TRIGGER reject_admin_release BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT, 'admin-release-write-fault'); END");
+    native.exec("CREATE TRIGGER reject_admin_release BEFORE UPDATE ON execution_capacity_records BEGIN SELECT RAISE(ABORT, 'admin-release-write-fault'); END");
     exited(w,0); await vi.advanceTimersByTimeAsync(0);
     const result = await pending;
     expect(result.ok).toBe(false); expect(result.error).toContain('admin-release-write-fault');
