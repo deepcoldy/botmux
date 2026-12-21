@@ -19,7 +19,9 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 });
 
 import * as registry from '../src/bot-registry.js';
+import * as managedDirs from '../src/services/managed-directory-retention.js';
 import * as store from '../src/services/oncall-store.js';
+import { FileLockTimeoutError } from '../src/utils/file-lock.js';
 
 async function freshModules() {
   registry.__testOnly_resetBotRegistry();
@@ -835,5 +837,146 @@ describe('default-oncall store persistence', () => {
     expect(registry.getBot('app_default').config.oncallChats).toEqual([
       { chatId: 'oc_x', workingDir: '/repos/manual' },
     ]);
+  });
+
+  it('unbindOncall syncs bot.config.oncallChats and tombstone when post-commit managed-dir release times out (#5831)', async () => {
+    writeConfig({
+      oncallChats: [
+        { chatId: 'oc_drop', workingDir: '/repos/a' },
+        { chatId: 'oc_keep', workingDir: '/repos/b' },
+      ],
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    // Simulate a sibling process writing a tombstone on disk before our locked RMW,
+    // plus a registry reload replacing the live BotEntry before commit.
+    writeConfig({
+      oncallChats: [
+        { chatId: 'oc_drop', workingDir: '/repos/a' },
+        { chatId: 'oc_keep', workingDir: '/repos/b' },
+      ],
+      defaultOncallAutoboundChats: ['oc_sibling_tombstone'],
+    });
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    // Let writeRawConfigAtomic commit bots.json and run onAfterRename, then
+    // simulate managed-directory reservation release timing out after operation().
+    vi.spyOn(managedDirs, 'withManagedDirectoriesAsync').mockImplementation(async (_v, operation) => {
+      await operation();
+      throw new FileLockTimeoutError('/tmp/retention-state.json', process.pid, 5_000);
+    });
+
+    await expect(store.unbindOncall('app_default', 'oc_drop')).rejects.toBeInstanceOf(FileLockTimeoutError);
+
+    expect(readConfig().oncallChats).toEqual([{ chatId: 'oc_keep', workingDir: '/repos/b' }]);
+    expect(readConfig().defaultOncallAutoboundChats).toEqual(['oc_sibling_tombstone', 'oc_drop']);
+    // Direct reads of bot.config (without findOncallChat mtime reload) must already match disk.
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_keep', workingDir: '/repos/b' },
+    ]);
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual([
+      'oc_sibling_tombstone',
+      'oc_drop',
+    ]);
+  });
+
+  it('bindOncall and autoBindOncallFromDefault sync disk and memory on post-commit release timeout but stay untouched on rename failure (#5831)', async () => {
+    writeConfig({
+      defaultOncallAutoboundChats: ['oc_manual'],
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    // Rename failure (right at the atomic commit boundary): neither disk nor memory may change.
+    const renameSpy = vi.spyOn(fsp, 'rename').mockRejectedValueOnce(new Error('ENOSPC'));
+    await expect(store.bindOncall('app_default', 'oc_manual', '/repos/manual')).rejects.toThrow('ENOSPC');
+    renameSpy.mockRestore();
+    expect(readConfig().oncallChats).toBeUndefined();
+    expect(readConfig().defaultOncallAutoboundChats).toEqual(['oc_manual']);
+    expect(registry.getBot('app_default').config.oncallChats).toBeUndefined();
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual(['oc_manual']);
+
+    // Post-commit release timeout on bindOncall and autoBindOncallFromDefault.
+    vi.spyOn(managedDirs, 'withManagedDirectoriesAsync').mockImplementation(async (_v, operation) => {
+      await operation();
+      throw new FileLockTimeoutError('/tmp/retention-state.json', process.pid, 5_000);
+    });
+
+    await expect(store.bindOncall('app_default', 'oc_manual', '/repos/manual')).rejects.toBeInstanceOf(FileLockTimeoutError);
+    expect(readConfig().oncallChats).toEqual([{ chatId: 'oc_manual', workingDir: '/repos/manual' }]);
+    expect(readConfig().defaultOncallAutoboundChats).toEqual([]);
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_manual', workingDir: '/repos/manual' },
+    ]);
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual([]);
+
+    await expect(store.autoBindOncallFromDefault('app_default', 'oc_auto', '/repos/auto')).rejects.toBeInstanceOf(FileLockTimeoutError);
+    expect(readConfig().oncallChats).toEqual([
+      { chatId: 'oc_manual', workingDir: '/repos/manual' },
+      { chatId: 'oc_auto', workingDir: '/repos/auto' },
+    ]);
+    expect(readConfig().defaultOncallAutoboundChats).toEqual(['oc_auto']);
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_manual', workingDir: '/repos/manual' },
+      { chatId: 'oc_auto', workingDir: '/repos/auto' },
+    ]);
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual(['oc_auto']);
+  });
+
+  it('publishes loader-normalized lists in onCommitted so raw dirty entries never reach BotConfig (#5831 review)', async () => {
+    writeConfig({
+      oncallChats: [
+        { chatId: 'oc_a', workingDir: '/a', legacy: 'x', n: 1 },
+        null,
+        { chatId: 'oc_b' },
+        { workingDir: '/c' },
+      ],
+      defaultOncallAutoboundChats: ['oc_keep', 123, null, 'oc_other'],
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    // The loader already normalized the registered config.
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_a', workingDir: '/a' },
+    ]);
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual(['oc_keep', 'oc_other']);
+
+    await store.unbindOncall('app_default', 'oc_new');
+
+    // The post-commit snapshot must go through the same normalization, not the
+    // raw JSON: invalid entries dropped, legacy keys stripped, tombstones strings only.
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_a', workingDir: '/a' },
+    ]);
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual([
+      'oc_keep', 'oc_other', 'oc_new',
+    ]);
+    const dashboard = store.getBotDefaultOncall('app_default');
+    expect(dashboard.autoboundChats).toEqual(['oc_keep', 'oc_other', 'oc_new']);
+    expect(dashboard.autoboundChats.every(x => typeof x === 'string')).toBe(true);
+
+    // A subsequent bind also publishes a normalized full snapshot.
+    await store.bindOncall('app_default', 'oc_bound', '/b');
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_a', workingDir: '/a' },
+      { chatId: 'oc_bound', workingDir: '/b' },
+    ]);
+  });
+
+  it('bind publishes empty tombstones when the disk field is absent so stale memory is cleared (#5831 review)', async () => {
+    writeConfig({ defaultOncallAutoboundChats: ['oc_x'] });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual(['oc_x']);
+
+    // An external sibling/hand edit removes the optional field; the registry is
+    // not reloaded, so memory still holds the stale list.
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: 'app_default', larkAppSecret: 'secret', cliId: 'claude-code',
+    }], null, 2), 'utf-8');
+
+    await store.bindOncall('app_default', 'oc_x', '/d');
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual([]);
   });
 });
