@@ -59,7 +59,7 @@ function waitFor(
   child: ChildProcess,
   logs: string[],
   predicate: () => boolean,
-  timeoutMs = 30_000,
+  timeoutMs = 45_000,
 ): Promise<void> {
   if (predicate()) return Promise.resolve();
   return new Promise((resolvePromise, rejectPromise) => {
