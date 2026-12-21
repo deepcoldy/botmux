@@ -8458,6 +8458,13 @@ export function forgetPublishedStreamingCardIdentity(ds: DaemonSession, messageI
  * source is locked by test/api-only-mode-wiring.test.ts); KEEP THE TWO
  * PREDICATES IDENTICAL — parity is asserted behaviourally in
  * test/worker-ready-display-mode.test.ts. Fails closed if the bot is gone. */
+export function isNativeWakeDirectSubmit(msg: { nativeWake?: boolean; directSubmitId?: string } | undefined | null): boolean {
+  // Explicit provenance from current workers; the id prefix covers older
+  // workers and the deterministic `native-wake:<requestId>` minted in worker.ts.
+  return msg?.nativeWake === true
+    || (typeof msg?.directSubmitId === 'string' && msg.directSubmitId.startsWith('native-wake:'));
+}
+
 export function managedAuxUiSuppressedFor(
   ds: DaemonSession,
   turnId?: string,
@@ -35603,8 +35610,18 @@ function setupWorkerHandlers(
         // IDs additionally suppress transport duplicates.
         if (!msg.directSubmitId || newSubmission) {
           ds.usageLimitClearedReplayKey = undefined;
-          ds.suppressRecoveryCard = undefined;
           noteNextStepDirectSubmit(ds, msg.at);
+          if (!isNativeWakeDirectSubmit(msg)) {
+            // A real human terminal submission ends restart-recovery silence even
+            // when the preceding cold resume belonged only to a silent scheduled
+            // turn. Advance the non-silent admission sequence HERE (not only on
+            // the working frame): a pre-prompt-ready submit emits only this
+            // event, so the later untagged working frame must not be rebound to
+            // the older silent turn by the trailing-idle inference. Automatic
+            // native wake is neither a human boundary nor a non-silent admission.
+            ds.suppressRecoveryCard = undefined;
+            noteNonSilentTurnActivity(ds);
+          }
         }
         // Provenance-only: open the live-work episode even when no prompt_ready
         // / working screen frame follows (stuck-after-terminal). No card write.
@@ -38332,8 +38349,11 @@ function setupWorkerHandlers(
         // earlier frame already rebound the old marker to this worker generation.
         if (msg.directSubmit === true) {
           // Human terminal evidence ends restart recovery silence even when the
-          // preceding cold resume belonged only to a silent scheduled turn.
-          ds.suppressRecoveryCard = undefined;
+          // preceding cold resume belonged only to a silent scheduled turn. An
+          // automatic native wake is background work, not a human boundary, so
+          // it must preserve the recovery fence (its own turn attribution is
+          // handled by the pre-existing non-silent seq advance below).
+          if (!isNativeWakeDirectSubmit(msg)) ds.suppressRecoveryCard = undefined;
           resetPromptCacheKeepalive(ds);
         } else notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
         let screenTurnId = codexAppTerminalTurn ?? provenScreenTurnId(msg.turnId, msg.dispatchAttempt);

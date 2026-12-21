@@ -2056,3 +2056,49 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
     }
   });
 });
+
+describe('direct-submit provenance vs restart recovery silence', () => {
+  it.each([
+    ['explicit nativeWake flag', { nativeWake: true }],
+    ['native-wake id prefix (older worker)', { directSubmitId: 'native-wake:req-p2-1' }],
+  ])('automatic native wake (%s) keeps the recovery fence and posts no card', async (_label, provenance) => {
+    const ds = setupDs({
+      streamCardId: undefined, streamCardPending: false,
+      currentTurnId: SILENT_HOST, lastTurnTerminalTurnId: SILENT_HOST, lastTurnTerminalStatus: 'completed',
+      suppressRecoveryCard: true, lastScreenStatus: 'idle',
+    });
+    armSilentScheduledTurn(ds, SILENT_HOST);
+    sessionReplyMock.mockClear();
+    (ds.worker as any).emit('message', { type: 'direct_submit_started', at: Date.now(), ...provenance });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'wake', status: 'working', directSubmit: true, turnId: undefined, ...provenance,
+    });
+    await flushMicrotasks();
+    expect(ds.suppressRecoveryCard).toBe(true);
+    expect(sessionReplyMock.mock.calls.length).toBe(0);
+    killWorker(ds);
+  });
+
+  it('a pre-prompt-ready human direct submit advances the non-silent seq before any working frame', async () => {
+    const HUMAN = 'om_human_done';
+    const ds = setupDs({
+      streamCardId: undefined, streamCardPending: false,
+      currentTurnId: HUMAN,
+      lastScreenStatus: 'working',
+    });
+    noteNonSilentTurnActivity(ds);
+    (ds.worker as any).emit('message', { type: 'turn_terminal', sessionId: SESSION, turnId: HUMAN, status: 'completed' });
+    // Silent scheduled turn dispatches and owns currentTurnId.
+    armSilentScheduledTurn(ds, SILENT_HOST);
+    ds.currentTurnId = SILENT_HOST;
+    (ds.worker as any).emit('message', { type: 'turn_terminal', sessionId: SESSION, turnId: SILENT_HOST, status: 'completed' });
+    sessionReplyMock.mockClear();
+    // Pre-prompt-ready human submit: only direct_submit_started, no tagged working frame.
+    (ds.worker as any).emit('message', { type: 'direct_submit_started', at: Date.now(), directSubmitId: 'web-human-p2-2' });
+    ds.currentTurnId = undefined;
+    (ds.worker as any).emit('message', { type: 'screen_update', content: 'human working', status: 'working', turnId: undefined });
+    await flushMicrotasks();
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    killWorker(ds);
+  });
+});
