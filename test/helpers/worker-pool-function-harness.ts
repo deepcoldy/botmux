@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import ts from 'typescript';
 import { controllerForSession } from '../../src/core/session-controller.js';
 import { activeSessionKey, sessionAnchorId } from '../../src/core/types.js';
+import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
 import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime } from '../../src/services/session-contract.js';
 import { decideCodexAppSettlementActivationToken } from '../../src/services/queued-activation-reconcile.js';
@@ -132,6 +133,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // module binding, so wire the real pure predicate or the with(scope) Proxy
   // resolves it to undefined (bun shard + direct vitest harness both throw).
   if (key === 'isNativeWakeDirectSubmit') return scope[key] ??= loadWorkerPoolFunction('isNativeWakeDirectSubmit', scope);
+  // PR #5828: ordinaryTurnRecoveryEligible/secret injection now use the
+  // identity-aware predicate; source slicing erases the lark-tool-binding import,
+  // so wire the real pure predicate or the Proxy resolves it to undefined.
+  if (key === 'larkToolIdentityEnabled') return larkToolIdentityEnabled;
   if (key === 'InternalParentWaitStore') return InternalParentWaitStore;
   if (key === 'randomUUID') return randomUUID;
   if (key === 'isDutyTurn') return isDutyTurn;
