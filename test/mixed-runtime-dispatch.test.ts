@@ -100,6 +100,70 @@ describe('mixed non-TRAE + TRAE dispatch', () => {
     expect(current().deferredRun).toBeUndefined();
   });
 
+  it('persists dispatching before a parked non-TRAE retry is sent', async () => {
+    // A parked retry must take the same crash fence as TRAE: the durable
+    // `dispatching` marker has to land before the IPC send, otherwise a crash
+    // leaves the target `waiting` and restart re-dispatches a possibly accepted
+    // turn (duplicate delivery).
+    const active = sessions();
+    const stateAtAdmission = new Map<string, string>();
+    const run = productionRunTargets()({ task: current(), executionContext: context, parked: current().deferredRun,
+      scheduler, scheduleStore, effectiveAppId: APP, cfg: { cliId: 'traex' },
+      randomUUID: () => 'unused', buildUntilDoneRunPrompt: () => undefined,
+      scheduleTimeZone: () => 'Asia/Shanghai', executeScheduledTaskForTargets,
+      ScheduleTargetExecutionError, activeSessions: active, refreshCliVersion: async () => {},
+      precondition: { precondition: 'passed' }, targetResults: undefined,
+      resolveScheduleRunLogErrorDetails: (_precondition: unknown, error: unknown) => ({
+        error: error instanceof Error ? error.message : String(error),
+      }),
+      withBotTurnAdmission: (_app: string, action: () => unknown) => action(),
+      getAllBots: () => [{ config: { larkAppId: APP, cliId: 'traex' } }],
+      executeScheduledTask: async (target: any, sessions: typeof active, _refresh: any, _prompt: any, runtime: any) => {
+        const admitted = runtime.onBeforeDispatch(runtime.turnId, sessions.get(target.chatId));
+        stateAtAdmission.set(
+          target.chatId,
+          scheduler.getRuntimeTask(taskId, APP)!.deferredRun!.targets[target.chatId],
+        );
+        expect(admitted).toBe(true);
+        // Stay deferred so the acceptance transition does not hide the marker.
+        return 'deferred';
+      },
+    }) as () => Promise<'dispatched' | 'deferred'>;
+    expect(await run()).toBe('deferred');
+    // oc_A is the non-TRAE (claude-code) target: the parked-retry fence must
+    // have persisted `dispatching` before the send seam returned.
+    expect(stateAtAdmission.get('oc_A')).toBe('dispatching');
+  });
+
+  it('does not add the dispatching fence for a first-fire non-TRAE target', async () => {
+    // The fence extension is scoped to parked retries; an ordinary first fire
+    // keeps returning from the admission seam without a dispatching write.
+    const active = sessions();
+    scheduler.settleParkedRunOnce(taskId, context.runId, 'probe reset', APP);
+    const singleTargetTask = { ...current(), chatId: 'oc_A', chatIds: ['oc_A'] };
+    let stateAtAdmission: string | undefined;
+    const run = productionRunTargets()({ task: singleTargetTask, executionContext: context, parked: undefined,
+      scheduler, scheduleStore, effectiveAppId: APP, cfg: { cliId: 'claude-code' },
+      randomUUID: () => 'u1', buildUntilDoneRunPrompt: () => undefined,
+      scheduleTimeZone: () => 'Asia/Shanghai', executeScheduledTaskForTargets,
+      ScheduleTargetExecutionError, activeSessions: active, refreshCliVersion: async () => {},
+      precondition: { precondition: 'passed' }, targetResults: undefined,
+      resolveScheduleRunLogErrorDetails: (_precondition: unknown, error: unknown) => ({
+        error: error instanceof Error ? error.message : String(error),
+      }),
+      withBotTurnAdmission: (_app: string, action: () => unknown) => action(),
+      getAllBots: () => [{ config: { larkAppId: APP, cliId: 'claude-code' } }],
+      executeScheduledTask: async (target: any, sessions: typeof active, _refresh: any, _prompt: any, runtime: any) => {
+        const admitted = runtime.onBeforeDispatch(runtime.turnId, sessions.get(target.chatId));
+        stateAtAdmission = scheduler.getRuntimeTask(taskId, APP)?.deferredRun?.targets?.[target.chatId];
+        expect(admitted).toBe(true);
+        return 'dispatched';
+      },
+    }) as () => Promise<'dispatched' | 'deferred'>;
+    await run();
+    expect(stateAtAdmission).toBeUndefined();
+  });
+
   it('does not resend an accepted non-TRAE target when a later TRAE dispatch fails', async () => {
     const active = sessions();
     const attempts: Array<{ chatId: string; turnId: string }> = [];

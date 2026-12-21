@@ -2587,7 +2587,7 @@ async function tick(): Promise<void> {
         settleParkedRunOnce(
           task.id,
           deferred.runId,
-          `scheduled run stayed parked behind a TRAE runtime handoff for ${Math.round((now - since) / 60_000)} minutes`,
+          `scheduled run waited for target admission for ${Math.round((now - since) / 60_000)} minutes`,
           task.larkAppId,
         );
         continue;

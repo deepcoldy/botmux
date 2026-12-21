@@ -235,10 +235,13 @@ export function inputForcesSerialTurn(
     queueAfterActiveTurn?: true;
     trustedCaller?: Pick<TrustedCaller, 'taskContinuation'>;
   },
-  activeCaller?: Pick<TrustedCaller, 'taskContinuation'>,
+  activeCaller?: Pick<TrustedCaller, 'taskContinuation' | 'source'>,
 ): boolean {
   return input.queueAfterActiveTurn === true
     || !!input.trustedCaller?.taskContinuation
+    // A scheduled creator and a human may have the same open_id, but
+    // their process proofs and turn authority must never be shared.
+    || activeCaller?.source === 'schedule_creator'
     || !!activeCaller?.taskContinuation;
 }
 
