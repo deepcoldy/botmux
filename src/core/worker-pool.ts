@@ -374,7 +374,7 @@ import { closeResidualClause } from './close-residual.js';
 import { notifySessionClose } from '../features/preview-card/lifecycle-hook.js';
 import { logger } from '../utils/logger.js';
 import { createCliAdapterSync, type CliAdapterOptions } from '../adapters/cli/registry.js';
-import { antigravityTransport } from '../services/antigravity-transport.js';
+import { antigravityTransport, readAntigravityTransportMarker } from '../services/antigravity-transport.js';
 import { AgyCliServerClient, createAntigravitySharedServerBinding } from '../services/antigravity-shared-server.js';
 import {
   antigravitySharedOpeningTakeoverWriteOptions,
@@ -24231,6 +24231,43 @@ function isForkRefusedByScratch(ds: DaemonSession, cliId: string): boolean {
     && sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged) === 'scratch';
 }
 
+function isAntigravityAcpEnv(env: Readonly<Record<string, string>> | undefined): boolean {
+  try { return antigravityTransport(env) === 'acp'; } catch { return false; }
+}
+
+/** Live transport the fork child would spawn with. The child inherits the
+ *  source's `/cli` snapshot / instance binding, and such sessions SKIP the bot
+ *  env SET at spawn (`sessionSkipsBotEnvSet`): reading raw `botCfg.env` here
+ *  would see the bot-level ACP opt-in that never reaches the process and wrongly
+ *  refuse a terminal snapshot's fork. Resolve the same composed env the spawn
+ *  uses; only if composition itself fails do we fall back to the raw bot env
+ *  (conservative refusal). */
+function isAntigravityAcpLive(ds: DaemonSession, botCfg: BotConfig): boolean {
+  let env: Readonly<Record<string, string>> | undefined;
+  try {
+    env = resolveSessionEnvForSession(ds, botCfg).env;
+  } catch {
+    env = botCfg.env;
+  }
+  return isAntigravityAcpEnv(env);
+}
+
+/** Durable transport record for restored / closed sources that carry no frozen
+ *  `initConfig` (daemon restart before the worker re-spawns, or the synthetic
+ *  closed row in forkClosedSession). Every fresh antigravity spawn writes the
+ *  marker, terminal included, and ACP shipped with this marker: an absent marker
+ *  therefore means a pre-marker (hence terminal) session or a lost file, not
+ *  evidence of ACP — so only a positive `acp` record refuses, avoiding a new
+ *  false refusal of old terminal sessions. The ACP adapter still hard-rejects at
+ *  spawn as the backstop. */
+function isAntigravityAcpMarker(ds: DaemonSession): boolean {
+  try {
+    return readAntigravityTransportMarker(config.session.dataDir, ds.session.sessionId) === 'acp';
+  } catch {
+    return false;
+  }
+}
+
 /** True when this session can be byte-level forked via a CLI-native primitive.
  *  Refuses a plain `codex` session that is
  *  running in Hybrid RPC mode (its live thread lives in the app-server, not a
@@ -24243,6 +24280,19 @@ export function isForkCapableSession(ds: DaemonSession): boolean {
     && !ds.session.existingAppServerEndpoint && !ds.session.pendingForkSession
     && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode && ds.session.projectImportSource !== 'adopt';
   if (cliId === 'antigravity' && isRemoteBackendSession(ds)) return false;
+  // ACP transport has no fork primitive (the adapter throws at spawn); refuse at
+  // the gate. Accept any POSITIVE ACP evidence, in order: the spawn-time frozen
+  // env (the source's authoritative store), the live composed env (config flip
+  // window; snapshot/global-aware), and the durable transport marker for
+  // restored/closed rows with no frozen initConfig. Absent evidence stays
+  // terminal/forkable (zero new refusal for old sessions); the adapter remains
+  // the hard spawn-time backstop.
+  if (
+    cliId === 'antigravity'
+    && (isAntigravityAcpEnv(ds.initConfig?.env)
+      || isAntigravityAcpLive(ds, botCfg)
+      || isAntigravityAcpMarker(ds))
+  ) return false;
   if (ds.session.sharedServer) return false;
   // agy writes its fork receipt to --log-file under ~/.gemini; the scratch
   // overlay keeps that write out of the host path the worker tails. Qoder's
