@@ -1,9 +1,11 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { codexConfigBackupName, resyncIsolatedCodexConfig, seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { spawnSyncTsScript } from './helpers/ts-runner.js';
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -62,7 +64,7 @@ describe('isolated Codex override instructions', () => {
     writeFileSync(t.hostAgentsOverridePath, 'override v2');
     t.seed();
     expect(readFileSync(join(t.codex, 'AGENTS.md'), 'utf8')).toBe('base v1');
-    const result = t.resync();
+    const result = t.resync({ expectedHostAgents: true, expectedHostAgentsOverride: true });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(readFileSync(result.agentsPath!, 'utf8')).toBe('base v2');
@@ -77,7 +79,7 @@ describe('isolated Codex override instructions', () => {
     const t = fixture();
     t.seed();
     writeFileSync(join(t.codex, 'AGENTS.override.md'), 'local rules');
-    expect(t.resync()).toMatchObject({ ok: true, agentsOverridePath: null, agentsOverrideBackupPath: null });
+    expect(t.resync({ expectedHostAgentsOverride: false })).toMatchObject({ ok: true, agentsOverridePath: null, agentsOverrideBackupPath: null });
     expect(readFileSync(join(t.codex, 'AGENTS.override.md'), 'utf8')).toBe('local rules');
   });
 
@@ -90,7 +92,7 @@ describe('isolated Codex override instructions', () => {
     symlinkSync(victim, join(t.codex, 'AGENTS.override.md'));
     t.seed();
     writeFileSync(join(t.codex, 'config.toml'), 'old config');
-    expect(t.resync()).toMatchObject({ ok: false, error: 'target_not_regular_file' });
+    expect(t.resync({ expectedHostAgentsOverride: true })).toMatchObject({ ok: false, error: 'target_not_regular_file' });
     expect(readFileSync(victim, 'utf8')).toBe('untouched');
     expect(readFileSync(join(t.codex, 'config.toml'), 'utf8')).toBe('old config');
   });
@@ -101,7 +103,7 @@ describe('isolated Codex override instructions', () => {
     writeFileSync(join(t.codex, 'config.toml'), 'old config');
     if (kind === 'directory') mkdirSync(t.hostAgentsOverridePath);
     else symlinkSync('missing', t.hostAgentsOverridePath);
-    expect(t.resync()).toMatchObject({ ok: false, error: kind === 'directory' ? 'host_agents_not_file' : 'host_agents_unreadable' });
+    expect(t.resync({ expectedHostAgentsOverride: true })).toMatchObject({ ok: false, error: kind === 'directory' ? 'host_agents_not_file' : 'host_agents_unreadable' });
     expect(readFileSync(join(t.codex, 'config.toml'), 'utf8')).toBe('old config');
     expect(readdirSync(t.codex)).toEqual(['config.toml']);
   });
@@ -123,10 +125,69 @@ describe('isolated Codex override instructions', () => {
     const now = new Date('2026-12-19T00:00:00Z');
     const backup = join(t.codex, codexConfigBackupName(now, 'AGENTS.override.md'));
     mkdirSync(backup);
-    expect(t.resync({ now })).toMatchObject({ ok: false, error: 'agents_resync_unconfirmed' });
+    expect(t.resync({ now, expectedHostAgentsOverride: true })).toMatchObject({ ok: false, error: 'agents_resync_unconfirmed' });
     expect(readFileSync(join(t.codex, 'AGENTS.override.md'), 'utf8')).toBe('old override');
     rmSync(backup, { recursive: true });
-    expect(t.resync()).toMatchObject({ ok: true });
+    expect(t.resync({ expectedHostAgentsOverride: true })).toMatchObject({ ok: true });
     expect(readFileSync(join(t.codex, 'AGENTS.override.md'), 'utf8')).toBe('new override');
   });
+
+  it('keeps a legacy request shape (no override confirmation) from touching the override file', () => {
+    const t = fixture();
+    writeFileSync(t.hostAgentsPath, 'new base');
+    writeFileSync(t.hostAgentsOverridePath, 'new override');
+    mkdirSync(t.codex, { recursive: true });
+    writeFileSync(join(t.codex, 'AGENTS.override.md'), 'bot-only custom override');
+    // Exactly the pre-PR Dashboard body: expectedHostAgents only.
+    const result = t.resync({ expectedHostAgents: true });
+    expect(result.ok).toBe(true);
+    expect(readFileSync(join(t.codex, 'AGENTS.override.md'), 'utf8')).toBe('bot-only custom override');
+    expect(result).toMatchObject({ agentsOverridePath: null, agentsOverrideBackupPath: null });
+  });
+
+  it('reports earlier AGENTS.md completion and backup when override fails', () => {
+    const t = fixture();
+    writeFileSync(t.hostAgentsPath, 'new base');
+    writeFileSync(t.hostAgentsOverridePath, 'new override');
+    mkdirSync(t.codex, { recursive: true });
+    writeFileSync(join(t.codex, 'config.toml'), 'old config');
+    writeFileSync(join(t.codex, 'AGENTS.md'), 'old base');
+    writeFileSync(join(t.codex, 'AGENTS.override.md'), 'old override');
+    const now = new Date('2026-12-20T00:00:00Z');
+    // Make the override backup path a directory so override replacement fails
+    // after config.toml and AGENTS.md have already succeeded.
+    mkdirSync(join(t.codex, codexConfigBackupName(now, 'AGENTS.override.md')));
+    const result = t.resync({ now, expectedHostAgents: true, expectedHostAgentsOverride: true });
+    expect(result).toMatchObject({ ok: false, error: 'agents_resync_unconfirmed', failedFile: 'AGENTS.override.md' });
+    if (result.ok) throw new Error('expected partial failure');
+    expect(readFileSync(join(t.codex, 'AGENTS.md'), 'utf8')).toBe('new base');
+    expect(readFileSync(result.agentsBackupPath!, 'utf8')).toBe('old base');
+    expect(result.agentsPath).toBe(join(realpathSync(t.codex), 'AGENTS.md'));
+    expect(result.agentsOverrideBackupPath).toBeNull();
+    expect(readFileSync(join(t.codex, 'AGENTS.override.md'), 'utf8')).toBe('old override');
+  });
+
+  it.each(process.platform === 'win32' ? [] : ['AGENTS.md', 'AGENTS.override.md'])(
+    'does not block cold-start seeding on a host FIFO instruction file (%s)',
+    file => {
+    const t = fixture();
+    writeFileSync(t.hostConfigPath, 'model = "host"\n');
+    // A FIFO with no writer makes a blocking readFileSync hang forever.
+    execFileSync('mkfifo', [join(t.host, file)]);
+    const childScript = join(t.root, 'seed-fifo-child.ts');
+    const modulePath = join(process.cwd(), 'src/services/codex-isolated-config.ts');
+    writeFileSync(childScript, `
+      import { seedIsolatedCodexHome } from ${JSON.stringify(modulePath)};
+      const [hostHome, botHome] = process.argv.slice(2);
+      seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+      console.log('SEED_OK');
+    `);
+    const run = spawnSyncTsScript(childScript, [t.hostHome, t.botHome], { timeout: 8000, encoding: 'utf8' });
+    expect(run.error, run.stderr || 'child failed').toBeUndefined();
+    expect(run.status, run.stderr || '').toBe(0);
+    expect(run.stdout).toContain('SEED_OK');
+    // The FIFO must not have been copied as a regular file into the bot home.
+    expect(existsSync(join(t.codex, file))).toBe(false);
+  },
+  );
 });

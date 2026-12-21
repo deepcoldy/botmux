@@ -160,10 +160,17 @@ export function seedIsolatedCodexHome(opts: {
 }
 
 function seedIsolatedCodexAgents(codexHome: string, hostPath: string, file: string, log: (message: string) => void): void {
-  const host = readHostFile(hostPath);
+  // Non-blocking open + regular-file check: a host FIFO (e.g. a miscreated
+  // AGENTS.override.md) must not block the synchronous cold-start provisioning
+  // on a reader that never arrives. Mirrors the re-sync reader.
+  const host = withHostAgentsFile(hostPath, fd => readFileSync(fd));
   if (host === null) return;
-  if (host === 'not_file') {
+  if (host === 'host_agents_not_file') {
     log(`[codex-config] WARN host ${hostPath} is not a regular file; ${file} not seeded`);
+    return;
+  }
+  if (host === 'host_agents_unreadable') {
+    log(`[codex-config] WARN host ${hostPath} is unreadable; ${file} not seeded`);
     return;
   }
   const target = join(codexHome, file);
@@ -296,7 +303,19 @@ export type CodexConfigResyncResult =
   }
   | { ok: false; error: 'host_config_missing' | 'host_config_not_file' | 'host_config_invalid_toml' | 'target_not_regular_file' | HostAgentsError }
   | { ok: false; error: 'host_agents_changed'; hostAgentsExists: boolean; hostAgentsOverrideExists: boolean }
-  | { ok: false; error: 'agents_resync_unconfirmed'; backupPath: string | null; message: string };
+  | {
+    ok: false;
+    error: 'agents_resync_unconfirmed';
+    backupPath: string | null;
+    message: string;
+    /** Instruction file whose replacement did not finish, when known. */
+    failedFile?: 'AGENTS.md' | 'AGENTS.override.md' | null;
+    /** Earlier instruction files that did complete, with their backups. */
+    agentsPath?: string | null;
+    agentsBackupPath?: string | null;
+    agentsOverridePath?: string | null;
+    agentsOverrideBackupPath?: string | null;
+  };
 
 /** Read a regular file without following a leaf symlink; null when absent. */
 function readRegularFileNoFollow(path: string): Buffer | null | 'not_regular' {
@@ -353,11 +372,23 @@ export function resyncIsolatedCodexConfig(opts: {
   }
   const hostAgents = withHostAgentsFile(opts.hostAgentsPath ?? hostCodexAgentsPath(), fd => readFileSync(fd));
   if (typeof hostAgents === 'string') return { ok: false, error: hostAgents };
-  const hostOverride = withHostAgentsFile(opts.hostAgentsOverridePath ?? hostCodexAgentsPath(undefined, CODEX_AGENTS_OVERRIDE_FILE), fd => readFileSync(fd));
-  if (typeof hostOverride === 'string') return { ok: false, error: hostOverride };
-  if ((opts.expectedHostAgents !== undefined && opts.expectedHostAgents !== (hostAgents !== null))
-    || (opts.expectedHostAgentsOverride !== undefined && opts.expectedHostAgentsOverride !== (hostOverride !== null))) {
-    return { ok: false, error: 'host_agents_changed', hostAgentsExists: hostAgents !== null, hostAgentsOverrideExists: hostOverride !== null };
+  if (opts.expectedHostAgents !== undefined && opts.expectedHostAgents !== (hostAgents !== null)) {
+    return { ok: false, error: 'host_agents_changed', hostAgentsExists: hostAgents !== null, hostAgentsOverrideExists: false };
+  }
+  // AGENTS.override.md is a newly added sync target. A request that omits
+  // expectedHostAgentsOverride comes from a legacy Dashboard whose confirmation
+  // never listed the override file: keep the old behavior and do not read or
+  // write it. An explicit boolean (including false) keeps the existence-change
+  // guard, so `false` is never collapsed with "field absent".
+  const overrideConfirmed = opts.expectedHostAgentsOverride !== undefined;
+  let hostOverride: Buffer | null = null;
+  if (overrideConfirmed) {
+    const override = withHostAgentsFile(opts.hostAgentsOverridePath ?? hostCodexAgentsPath(undefined, CODEX_AGENTS_OVERRIDE_FILE), fd => readFileSync(fd));
+    if (typeof override === 'string') return { ok: false, error: override };
+    hostOverride = override;
+    if (opts.expectedHostAgentsOverride !== (hostOverride !== null)) {
+      return { ok: false, error: 'host_agents_changed', hostAgentsExists: hostAgents !== null, hostAgentsOverrideExists: hostOverride !== null };
+    }
   }
   const codexHome = secureCodexHome(opts.botHome);
   const target = join(codexHome, CODEX_CONFIG_FILE);
@@ -380,15 +411,38 @@ export function resyncIsolatedCodexConfig(opts: {
     return backupPath;
   };
   const backupPath = replace(target, CODEX_CONFIG_FILE, configBody, current);
+  // Track each instruction file's outcome so a failure on a later file still
+  // reports the earlier files that already synced and their backup locations.
+  let agentsBackupPath: string | null = null;
+  let agentsSynced = false;
+  let agentsOverrideBackupPath: string | null = null;
+  let agentsOverrideSynced = false;
+  let failedFile: 'AGENTS.md' | 'AGENTS.override.md' | null = null;
   try {
-    const agentsBackupPath = Buffer.isBuffer(hostAgents) ? replace(agentsTarget, CODEX_AGENTS_FILE, hostAgents, agentsCurrent) : null;
-    const agentsOverrideBackupPath = Buffer.isBuffer(hostOverride) ? replace(overrideTarget, CODEX_AGENTS_OVERRIDE_FILE, hostOverride, overrideCurrent) : null;
+    if (Buffer.isBuffer(hostAgents)) {
+      failedFile = CODEX_AGENTS_FILE;
+      agentsBackupPath = replace(agentsTarget, CODEX_AGENTS_FILE, hostAgents, agentsCurrent);
+      agentsSynced = true;
+    }
+    if (Buffer.isBuffer(hostOverride)) {
+      failedFile = CODEX_AGENTS_OVERRIDE_FILE;
+      agentsOverrideBackupPath = replace(overrideTarget, CODEX_AGENTS_OVERRIDE_FILE, hostOverride, overrideCurrent);
+      agentsOverrideSynced = true;
+    }
     return {
       ok: true, path: target, backupPath,
       agentsPath: Buffer.isBuffer(hostAgents) ? agentsTarget : null, agentsBackupPath,
       agentsOverridePath: Buffer.isBuffer(hostOverride) ? overrideTarget : null, agentsOverrideBackupPath,
     };
   } catch (error) {
-    return { ok: false, error: 'agents_resync_unconfirmed', backupPath, message: error instanceof Error ? error.message : String(error) };
+    return {
+      ok: false, error: 'agents_resync_unconfirmed', backupPath,
+      message: error instanceof Error ? error.message : String(error),
+      failedFile,
+      agentsPath: agentsSynced ? agentsTarget : null,
+      agentsBackupPath: agentsSynced ? agentsBackupPath : null,
+      agentsOverridePath: agentsOverrideSynced ? overrideTarget : null,
+      agentsOverrideBackupPath: agentsOverrideSynced ? agentsOverrideBackupPath : null,
+    };
   }
 }

@@ -39,7 +39,13 @@ it.each(['AGENTS.md', 'AGENTS.override.md'])('does not overwrite a confirmed re-
     interleaved = true;
     boundary.beforeWrite = undefined;
     writeFileSync(join(host, file), 'confirmed new rules');
-    expect(resyncIsolatedCodexConfig({ botHome, hostConfigPath, hostAgentsPath, hostAgentsOverridePath })).toMatchObject({ ok: true });
+    expect(resyncIsolatedCodexConfig({
+      botHome, hostConfigPath, hostAgentsPath, hostAgentsOverridePath,
+      // The interleaved re-sync is the confirmed Dashboard action: always send
+      // explicit presence expectations (the new UI sends both booleans).
+      expectedHostAgents: file === 'AGENTS.md',
+      expectedHostAgentsOverride: file === 'AGENTS.override.md',
+    })).toMatchObject({ ok: true });
   };
   seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
   expect(interleaved).toBe(true);

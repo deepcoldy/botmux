@@ -10058,8 +10058,12 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
         if (error === 'host_config_missing') text = tr('botDefaults.codexConfigHostMissing', { host: info.hostPath });
         if (error === 'host_agents_not_file' || error === 'host_agents_unreadable') text = tr('botDefaults.codexConfigAgentsUnreadable');
         if (error === 'agents_resync_unconfirmed') {
-          text = res.body.backupPath
-            ? tr('botDefaults.codexConfigAgentsPartialWithBackup', { backup: res.body.backupPath })
+          // The server may already have replaced earlier files (config and/or
+          // AGENTS.md) and backed them up; list every completed backup so the
+          // operator can recover the mixed state.
+          const partialBackups = [res.body.backupPath, res.body.agentsBackupPath, res.body.agentsOverrideBackupPath].filter(Boolean).join(', ');
+          text = partialBackups
+            ? tr('botDefaults.codexConfigAgentsPartialWithBackup', { backup: partialBackups })
             : tr('botDefaults.codexConfigAgentsPartial');
         }
         if (error === 'host_agents_changed') {

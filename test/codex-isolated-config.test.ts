@@ -613,6 +613,28 @@ describe('daemon IPC /api/bot-codex-config', () => {
     expect(readFileSync(join(codexDir, 'config.toml'), 'utf8')).toBe('old config');
   });
 
+  it('legacy request without expectedHostAgentsOverride never replaces the override', async () => {
+    await boot({ cliId: 'codex', codexAuthSync: 'isolated' });
+    const hostDir = join(dir, 'home', '.codex');
+    writeFile600(join(hostDir, 'config.toml'), 'new config');
+    writeFile600(join(hostDir, 'AGENTS.md'), 'new base');
+    writeFile600(join(hostDir, 'AGENTS.override.md'), 'new override');
+    const codexDir = join(dir, 'bots', APP_ID, 'codex');
+    mkdirSync(codexDir, { recursive: true });
+    writeFile600(join(codexDir, 'config.toml'), 'old config');
+    writeFile600(join(codexDir, 'AGENTS.md'), 'old base');
+    writeFile600(join(codexDir, 'AGENTS.override.md'), 'bot-only custom override');
+    // Exact pre-PR Dashboard body: no override field.
+    const res = await call('POST', '/api/bot-codex-config/resync', { expectedHostAgents: true });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.agentsOverridePath).toBeNull();
+    expect(readFileSync(join(codexDir, 'AGENTS.override.md'), 'utf8')).toBe('bot-only custom override');
+    // AGENTS.md was still within the legacy confirmation scope and is synced.
+    expect(readFileSync(join(codexDir, 'AGENTS.md'), 'utf8')).toBe('new base');
+  });
+
   it.each(['directory', 'dangling'] as const)('never advertises or silently skips a %s host AGENTS.md', async kind => {
     await boot({ cliId: 'codex', codexAuthSync: 'isolated' });
     const hostDir = join(dir, 'home', '.codex');
