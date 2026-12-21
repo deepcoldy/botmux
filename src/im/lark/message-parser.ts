@@ -1638,9 +1638,10 @@ function hasCurrentFooterMarker(value: unknown): value is string {
  * 12–17 character purpose carrier across adjacent inline text nodes (including
  * chunks of >= 4 U+2063). Always join pure text runs first to test for a
  * trailing purpose carrier: coalesce that split carrier into one text node
- * (rather than stripping it prematurely, because footer-only paragraphs rely on
- * the carrier as their sole signature evidence), while coalescing genuine split
- * footer signatures outside the carrier and preserving multi-marker fail-open. */
+ * when it is the sole signature evidence. If an independent genuine footer
+ * signature already exists, drop only the redundant trailing carrier so the
+ * combined run is not misread as ambiguous multi-marker content. Genuine split
+ * footer signatures outside the carrier keep their existing coalescing path. */
 function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
   const out: any[] = [];
   for (let index = 0; index < paragraph.length;) {
@@ -1659,7 +1660,13 @@ function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
       const withoutPurpose = stripTrailingGroupContextCardPurposeMarker(text);
       const hasTrailingPurpose = withoutPurpose !== text;
       if (hasTrailingPurpose) {
-        out.push({ ...run[0], text });
+        const hasIndependentFooterMarker = hasCurrentFooterMarker(withoutPurpose)
+          || out.some(node => hasCurrentFooterMarker(node?.text));
+        if (hasIndependentFooterMarker) {
+          if (withoutPurpose) out.push({ ...run[0], text: withoutPurpose });
+        } else {
+          out.push({ ...run[0], text });
+        }
       } else if (!run.some(item => hasCurrentFooterMarker(item.text)) && hasCurrentFooterMarker(withoutPurpose)) {
         out.push({ ...run[0], text });
       } else {
@@ -1771,6 +1778,51 @@ function isTrailingPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean 
     label += node.text;
   }
   return allRecipientNodes && sawAt && /^\s*(?:发送给：|Sent to:)\s*$/i.test(label);
+}
+
+/** Legacy stampers could replace the signature in the middle of a branded
+ * recipient footer. Recognize that carrier after joining split text runs, but
+ * only with exact recipient structure or an explicit brand separator. */
+function isSeparatedPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean {
+  const joined: any[] = [];
+  for (const raw of paragraph) {
+    const node = raw as any;
+    const previous = joined.at(-1);
+    if (node?.tag === 'text' && typeof node.text === 'string'
+      && previous?.tag === 'text' && typeof previous.text === 'string') {
+      previous.text += node.text;
+    } else {
+      joined.push(node?.tag === 'text' ? { ...node } : node);
+    }
+  }
+  let carrierCount = 0;
+  const withoutCarrier = joined.map(node => {
+    if (node?.tag !== 'text' || typeof node.text !== 'string') return node;
+    const text = node.text.replace(/(?<!\u2063)\u2063{12,14}(?!\u2063)/g, () => {
+      carrierCount++;
+      return '';
+    });
+    return { ...node, text };
+  });
+  if (carrierCount !== 1 || withoutCarrier.some(node => hasCurrentFooterMarker(node?.text))) return false;
+  if (isLegacyFormatAFooterParagraph(withoutCarrier)) return true;
+  const nodes = withoutCarrier.filter(isMeaningfulFormatANode) as any[];
+  if (nodes.length === 1 && nodes[0]?.tag === 'text' && typeof nodes[0].text === 'string') {
+    const text = nodes[0].text.trim();
+    if (/^.+\s*·\s*$/s.test(text)) return true;
+    return /^.+\s*·\s*(?:发送给：|Sent to:)\s*(?:<at\s+id=(?:"[^"]+"|'[^']+'|[^\s>]+)\s*><\/at>\s*)+$/is.test(text);
+  }
+  let label = '';
+  let sawAt = false;
+  for (const node of nodes) {
+    if (node?.tag === 'at') {
+      sawAt = true;
+      continue;
+    }
+    if (node?.tag !== 'text' || typeof node.text !== 'string' || (sawAt && node.text.trim() !== '')) return false;
+    label += node.text;
+  }
+  return sawAt && /^.+\s*·\s*(?:发送给：|Sent to:)\s*$/is.test(label);
 }
 
 function isSignedFormatBFooterLine(line: string): boolean {
@@ -2000,7 +2052,8 @@ export function isFooterOnlyBotCardMention(message: {
       const paragraph = coalesceSplitFormatAFooterMarkers(rawParagraph);
       if (paragraphIndex === lastMeaningfulParagraphIndex
         && paragraphIndex > 0
-        && isTrailingPurposeCarrierFooterParagraph(paragraph)) {
+        && (isTrailingPurposeCarrierFooterParagraph(paragraph)
+          || isSeparatedPurposeCarrierFooterParagraph(paragraph))) {
         visit(paragraph, true);
         continue;
       }
@@ -2138,7 +2191,8 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
             paragraphIndex === lastMeaningfulParagraphIndex
             && (
               isLegacyFormatAFooterParagraph(paragraph)
-              || (paragraphIndex > 0 && isTrailingPurposeCarrierFooterParagraph(paragraph))
+              || (paragraphIndex > 0 && (isTrailingPurposeCarrierFooterParagraph(paragraph)
+                || isSeparatedPurposeCarrierFooterParagraph(paragraph)))
             )
           ) {
             continue;

@@ -5,7 +5,7 @@ import {
   projectGroupContextCard,
 } from '../src/im/lark/group-context-card.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
-import { buildCanonicalFinalReplyCard, buildImageCardElements } from '../src/im/lark/md-card.js';
+import { buildCanonicalFinalReplyCard, buildImageCardElements, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { extractCardContent, extractResources } from '../src/im/lark/message-parser.js';
 import { stampBotmuxCallbackMarkers } from '../src/im/lark/callback-button-marker.js';
 import { t } from '../src/i18n/index.js';
@@ -174,6 +174,22 @@ describe('group-context card projection', () => {
     expect(parsed).toEqual(copy);
     expect(markGroupContextCardPurpose(message, 'message')).toBe(message);
     expect(projectGroupContextCard(markGroupContextCardPurpose(runtime, 'message'))?.kind).toBe('conversation');
+  });
+
+  it.each([
+    ['custom brand only', { brand: 'Acme' }],
+    ['default brand with recipient', { recipientOpenId: 'ou_owner' }],
+  ])('keeps the footer signature distinct from its purpose carrier: %s', (_label, options) => {
+    const once = markGroupContextCardPurpose(buildCanonicalFinalReplyCard({ markdown: '正文内容', ...options }), 'message');
+    const footer = JSON.parse(once).body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    const runs = () => [...(footer.content as string).matchAll(/\u2063{4,}/g)].map(match => match[0].length);
+    expect(runs()).toEqual([REPLY_CARD_FOOTER_MARKER.length, 13]);
+    expect(markGroupContextCardPurpose(once, 'message')).toBe(once);
+    const runtime = markGroupContextCardPurpose(once, 'runtime');
+    const runtimeFooter = JSON.parse(runtime).body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    expect([...(runtimeFooter.content as string).matchAll(/\u2063{4,}/g)].map(match => match[0].length))
+      .toEqual([REPLY_CARD_FOOTER_MARKER.length, 12]);
+    expect(markGroupContextCardPurpose(runtime, 'runtime')).toBe(runtime);
   });
 
   it('inlines a standalone purpose marker without adding a blank footer row', () => {
