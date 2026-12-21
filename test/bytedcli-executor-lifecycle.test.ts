@@ -49,8 +49,8 @@ function platformProvider() {
 describe('underlying broker work ownership', () => {
   it('bounds retained dispatched-write fences across policy changes and frees them only for a genuine successor', async () => {
     let dispatches = 0;
-    const lease = { jwt:'fake-only',kind:'actor',region:'cn',expiresAt:Date.now()+120_000,accountFingerprint:'sha256:actor',source:'local',stillCurrent:async()=>undefined };
-    const s = setup({actor:async()=>lease,machine:async()=>{throw new Error('no machine');}},async()=>{dispatches++;return empty;});
+    const lease = () => ({ jwt:'fake-only',kind:'actor',region:'cn',expiresAt:Date.now()+120_000,accountFingerprint:'sha256:actor',source:'local',stillCurrent:async()=>undefined });
+    const s = setup({actor:async()=>lease(),machine:async()=>{throw new Error('no machine');}},async()=>{dispatches++;return empty;});
     let retained = 0;
     for (;retained<8192;retained++) {
       const result=await s.executor.execute(s.request(write(),`fenced-${retained}`));
@@ -64,24 +64,24 @@ describe('underlying broker work ownership', () => {
     const successor={...changed,turnId:'explicit-next-turn',workerGeneration:2};
     expect((await s.executor.execute(s.request(write(),'fenced-0',{authority:successor}))).outcome).toBe('completed');
     await s.executor.close();expect(dispatches).toBe(4097);
-  }, 20_000);
+  }, 60_000);
   it('admits an authorized successor after the previous frozen tuple fills the retained response cache', async () => {
     let renewed = false; let dispatches = 0;
-    const lease = { jwt: 'fake-only', kind: 'machine' as const, region: 'cn' as const, expiresAt: Date.now() + 60_000,
-      accountFingerprint: 'sha256:machine', source: 'machine' as const, stillCurrent: async () => undefined };
-    const s = setup({ machine: async () => { if (!renewed) throw new BytedcliBrokerError('machine_auth_required'); return lease; }, actor: async () => { throw new Error('unexpected actor'); } }, async () => { dispatches++; return empty; });
+    const lease = () => ({ jwt: 'fake-only', kind: 'machine' as const, region: 'cn' as const, expiresAt: Date.now() + 60_000,
+      accountFingerprint: 'sha256:machine', source: 'machine' as const, stillCurrent: async () => undefined });
+    const s = setup({ machine: async () => { if (!renewed) throw new BytedcliBrokerError('machine_auth_required'); return lease(); }, actor: async () => { throw new Error('unexpected actor'); } }, async () => { dispatches++; return empty; });
     await fillRetainedCache(s);
     renewed = true;
     const next = await s.executor.execute(s.request(read(), 'successor', { authority: { ...s.authority, workerGeneration: 2, turnId: 'next-turn' } }));
     await s.executor.close();
     expect(next.outcome).toBe('completed'); expect(dispatches).toBe(1);
-  });
+  }, 60_000);
   it.each(['denied', 'timeout'] as const)('cleans a %s full-cache placeholder after owned authority settlement and admits an explicit successor', async mode => {
     const gate = deferred(); let checks = 0; let renewed = false; let dispatches = 0;
-    const lease = { jwt: 'fake-only', kind: 'actor', region: 'cn', expiresAt: Date.now() + 60_000,
-      accountFingerprint: 'sha256:actor', source: 'local', stillCurrent: async () => undefined };
+    const lease = () => ({ jwt: 'fake-only', kind: 'actor', region: 'cn', expiresAt: Date.now() + 60_000,
+      accountFingerprint: 'sha256:actor', source: 'local', stillCurrent: async () => undefined });
     const s = setup({ machine: async () => { throw new BytedcliBrokerError('machine_auth_required'); },
-      actor: async () => { if (!renewed) throw new Error('placeholder reached credential resolution'); return lease; } }, async () => { dispatches++; return empty; });
+      actor: async () => { if (!renewed) throw new Error('placeholder reached credential resolution'); return lease(); } }, async () => { dispatches++; return empty; });
     await fillRetainedCache(s);
     const authority = { ...s.authority, workerGeneration: 2, turnId: 'placeholder-turn', recheck: async () => {
       checks++; if (mode === 'timeout') await gate.promise; return 'permission_denied' as const;
@@ -93,7 +93,7 @@ describe('underlying broker work ownership', () => {
     gate.release(); await drain(); renewed = true;
     const successor = await s.executor.execute(s.request(write(), 'explicit-successor', { authority: { ...s.authority, workerGeneration: 3, turnId: 'successor-turn' } }));
     await s.executor.close(); expect(successor.outcome).toBe('completed'); expect(dispatches).toBe(1);
-  });
+  }, 60_000);
   it.each(['close', 'retireSession'] as const)('binds repeated IDs and joins the initial authority wait after timeout during %s', async method => {
     const gate = deferred(); let active = 0; let maximum = 0; let dispatches = 0;
     const s = setup({ machine: async () => { throw new Error('unexpected lease'); }, actor: async () => { throw new Error('unexpected lease'); } }, async () => { dispatches++; return empty; });
@@ -221,8 +221,10 @@ describe('generation-scoped retirement',()=>{
 
 describe('injected private-root barrier', () => {
   const trustedCli = async () => ({ executable: '/trusted/node', prefixArgs: ['/trusted/cli.js'], path: '/usr/bin:/bin', version: '0.199.0', stillCurrent: () => true });
-  const lease = { jwt: 'fake-only', kind: 'machine' as const, region: 'cn' as const, expiresAt: Date.now() + 60_000,
-    accountFingerprint: 'sha256:machine', source: 'machine' as const, stillCurrent: async () => undefined };
+  // Compute expiresAt lazily at execution time rather than describe collection
+  // time so slow earlier suites under heavy CI load never expire this fixture (#5676).
+  const freshLease = () => ({ jwt: 'fake-only', kind: 'machine' as const, region: 'cn' as const, expiresAt: Date.now() + 60_000,
+    accountFingerprint: 'sha256:machine', source: 'machine' as const, stillCurrent: async () => undefined });
   const authority = { daemonBootId: 'boot', botAppId: 'app', sessionId: 'session', turnId: 'turn', workerGeneration: 1,
     dispatchAttempt: 1, policyFingerprint: 'policy', recheck: async () => undefined,
     actor: { verifiedEmail: 'person@example.test', credentialOpenId: 'ou_person', unionId: 'on_person', source: 'platform' as const } };
@@ -230,7 +232,7 @@ describe('injected private-root barrier', () => {
     const root = mkdtempSync(join(tmpdir(), 'broker-sync-count-')); roots.push(root);
     let barrierCalls = 0;
     const executor = new BytedcliExecutor({ privateRoot: root, sync: () => { barrierCalls++; },
-      leases: { machine: async () => lease, actor: async () => { throw new Error('unexpected actor'); } },
+      leases: { machine: async () => freshLease(), actor: async () => { throw new Error('unexpected actor'); } },
       run: async () => empty, trustedCli, audit: { append: async () => undefined } });
     const result = await executor.execute({ authority, operation: read(), requestId: 'barrier-count' });
     await executor.close();
@@ -241,7 +243,7 @@ describe('injected private-root barrier', () => {
     const root = mkdtempSync(join(tmpdir(), 'broker-sync-throw-')); roots.push(root);
     let dispatches = 0;
     const executor = new BytedcliExecutor({ privateRoot: root, sync: () => { throw new Error('barrier failed'); },
-      leases: { machine: async () => lease, actor: async () => { throw new Error('unexpected actor'); } },
+      leases: { machine: async () => freshLease(), actor: async () => { throw new Error('unexpected actor'); } },
       run: async () => { dispatches++; return empty; }, trustedCli, audit: { append: async () => undefined } });
     const result = await executor.execute({ authority, operation: read(), requestId: 'barrier-throw' });
     await executor.close();
