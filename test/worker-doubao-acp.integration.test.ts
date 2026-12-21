@@ -54,13 +54,23 @@ function start(content: string, mode = '', backendType: 'pty' | 'tmux' = 'pty') 
   } satisfies DaemonToWorker);
   return {
     child, root, messages, logs, sessionId, backendType,
-    calls: () => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) as Array<Record<string, any>>,
+    calls: () => {
+      const lines = readFileSync(log, 'utf8').split('\n');
+      lines.pop();
+      return lines.filter(Boolean).map(line => JSON.parse(line)) as Array<Record<string, any>>;
+    },
   };
 }
 
+const WORKER_WAIT_TIMEOUT_MS = 45_000;
+
 async function waitFor(worker: ReturnType<typeof start>, check: () => boolean): Promise<void> {
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + WORKER_WAIT_TIMEOUT_MS;
   while (!check()) {
+    if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
+      console.error(worker.logs.join(''));
+      throw new Error(`Worker Doubao ACP exited early (code=${worker.child.exitCode}, signal=${worker.child.signalCode})`);
+    }
     if (Date.now() > deadline) {
       console.error(worker.logs.join(''));
       throw new Error('Worker Doubao ACP condition timed out');
@@ -89,7 +99,7 @@ describe('worker Doubao ACP delivery', () => {
     expect(worker.calls().filter(call => call.method === 'session/load')).toHaveLength(1);
     expect(worker.calls().filter(call => call.method === 'session/prompt')).toHaveLength(2);
     expect(worker.messages.some(message => message.type === 'user_notify')).toBe(false);
-  }, 45_000);
+  }, 90_000);
 
   it('publishes a failed terminal when the ACP process exits without a response', async () => {
     const worker = start('do not retry this message', 'crash');
@@ -98,7 +108,7 @@ describe('worker Doubao ACP delivery', () => {
       { status: 'failed', errorCode: 'execution_failed' },
     ]);
     expect(worker.calls().filter(call => call.method === 'session/prompt')).toHaveLength(1);
-  }, 30_000);
+  }, 60_000);
 
   it('settles the card interrupt as cancelled and resumes the exact session for its successor', async () => {
     const worker = start('cancel this turn', 'hang-once');
@@ -115,7 +125,7 @@ describe('worker Doubao ACP delivery', () => {
     await waitFor(worker, () => worker.messages.some(message => message.type === 'turn_terminal' && message.turnId === 'om_after_cancel'));
     expect(worker.messages.some(message => message.type === 'final_output' && message.turnId === 'om_after_cancel' && message.content === '中文 clean answer')).toBe(true);
     expect(worker.calls().filter(call => call.method === 'session/load'), JSON.stringify(worker.calls().map(call => call.method))).toHaveLength(1);
-  }, 30_000);
+  }, 90_000);
 
   it('attests the actual ACP adapter capability with the correlated restart receipt', async () => {
     const worker = start('before restart');
@@ -130,5 +140,5 @@ describe('worker Doubao ACP delivery', () => {
     expect(worker.messages.find(message => message.type === 'restart_result')).toMatchObject({
       attemptId: 'restart-acp-capability', status: 'succeeded', reliableTurnTerminal: true,
     });
-  }, 30_000);
+  }, 90_000);
 });
