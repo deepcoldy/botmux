@@ -313,7 +313,7 @@ import {
   type ClaudeOpenTurnObservation,
   type ClaudeOpenTurnEvaluateAction,
 } from './services/claude-open-turn-watchdog.js';
-import { antigravitySupersededHostDeferIndex, attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasDeliveredFinalBridgeMarker, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
+import { antigravitySupersededHostDeferIndex, attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, bridgeSendMarkerCoversOwnThread, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasDeliveredFinalBridgeMarker, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, parseTrailingBridgeNeedsInput, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage, type AbsorbedTurnCoverage } from './core/turn-absorption.js';
 import { buildSubmitMessagePreview } from './services/submit-notification.js';
 import {
@@ -5846,7 +5846,10 @@ function notifyNativeTranscriptConsumedLarkTurn(
  * receipt does not suppress the independent authority observation either. */
 function notifyClaudeLarkTurnStartedSafely(turn: BridgePendingTurn, evidence: BridgeTurnStartEvidence): void {
   const observers: Array<[string, () => void]> = [
-    ['managed-turn tracking', () => directSubmitBindingTracker.noteManagedTurn()],
+    ['managed-turn tracking', () => {
+      directSubmitBindingTracker.noteManagedTurn();
+      activeNativeWakeEpisodeId = undefined;
+    }],
     ['native consumption receipt', () => notifyNativeTranscriptConsumedLarkTurn(turn, evidence)],
     ['authoritative turn-start observation', () => observeAuthoritativeClaudeTurnStart(turn, evidence)],
   ];
@@ -6000,6 +6003,36 @@ const deferredTerminalTurnStarts = new WeakSet<object>();
  *  open for these turns so their persisted `turnReplyContexts` are never orphaned. */
 const sentTerminalTurnStarts = new WeakSet<object>();
 const directSubmitBindingTracker = new DirectSubmitBindingTracker();
+/** Emission-scoped identity for an automatic native wake that has not yet
+ * acquired a named transcript turn. Only untagged frames inherit this id. */
+let activeNativeWakeEpisodeId: string | undefined;
+type NativeWakeReadyEvidence = { episodeId: string; revision: number };
+let activeNativeWakeReadinessRevision: number | undefined;
+
+function currentNativeWakeReadyEvidence(): NativeWakeReadyEvidence | undefined {
+  if (!activeNativeWakeEpisodeId || activeNativeWakeReadinessRevision === undefined) return undefined;
+  return { episodeId: activeNativeWakeEpisodeId, revision: activeNativeWakeReadinessRevision };
+}
+
+function idleReadinessEvidenceIsCurrent(
+  revision: number,
+  evidence: NativeWakeReadyEvidence | undefined,
+): boolean {
+  // Only native-episode callbacks need the captured live-revision fence. For
+  // ordinary callbacks, a post-terminal terminal may legitimately revoke ready
+  // while this callback awaits the renderer; markPromptReady owns that fence and
+  // its static-screen recheck, so rejecting here would strand the last idle edge.
+  if (evidence && revision !== promptReadinessRevision) return false;
+  if (evidence) {
+    // A named terminal may legitimately close the episode while its idle
+    // callback is in flight. A later submission changes the revision or id;
+    // the unchanged current revision keeps this terminal-owned ready valid.
+    if (activeNativeWakeEpisodeId === undefined) return true;
+    return evidence.episodeId === activeNativeWakeEpisodeId
+      && evidence.revision === activeNativeWakeReadinessRevision;
+  }
+  return activeNativeWakeEpisodeId === undefined;
+}
 
 function sendTerminalTurnStarted(turn: {
   turnId: string; markTimeMs?: number; replyContextTurnId?: string;
@@ -18375,8 +18408,9 @@ function settleCappedThinkingTools(): boolean {
   return true;
 }
 
-/** Opt-in per bot (foldBackgroundUpdates), as this worker process started with it.
- *  Off, non-terminal Monitor mid-stream wakes keep their original behavior. */
+/** Default-on per bot (foldBackgroundUpdates), as this worker process started
+ *  with it unless the bot explicitly set false. Off, non-terminal Monitor
+ *  mid-stream wakes keep their original behavior. */
 function foldBackgroundUpdatesInitEnabled(): boolean {
   return lastInitConfig?.foldBackgroundUpdates === true;
 }
@@ -20043,12 +20077,12 @@ function readSendMarkers(): BridgeSendMarker[] {
 
 function attributableExplicitReplyMarkersForTurnWindow(
   turnId: string,
-  turn: { markTimeMs: number | undefined; isLocal: boolean | undefined },
+  turn: { markTimeMs: number | undefined; isLocal: boolean | undefined; allowLocalBackgroundWake?: boolean },
   nextBoundaryMs: number | undefined,
   markers: readonly BridgeSendMarker[],
   adoptMode: boolean,
 ): BridgeSendMarker[] {
-  if (adoptMode || turn.isLocal || turn.markTimeMs === undefined) return [];
+  if (adoptMode || (turn.isLocal && turn.allowLocalBackgroundWake !== true) || turn.markTimeMs === undefined) return [];
   const lower = turn.markTimeMs;
   const upper = nextBoundaryMs ?? Number.POSITIVE_INFINITY;
   return markers.filter(marker => marker.sentAtMs >= lower && marker.sentAtMs < upper
@@ -23795,6 +23829,11 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     ? remainingPending[0].markTimeMs
     : undefined;
   const cache = new Map<string, ReturnType<typeof drainTranscript>>();
+  // A trailing needs-input line, including a bare one, is a terminal control
+  // frame for housekeeping extraction too. Otherwise a preceding long narration
+  // can be prepended and incorrectly become the control line's visible request.
+  const endsWithBridgeControlLine = (text: string): boolean =>
+    hasTrailingBridgeSentinelLine(text) || parseTrailingBridgeNeedsInput(text).content !== text;
   // Turns suppressed as GENUINE SILENCE — see emitReadyCodexTurns for the full
   // rationale. Tracked by object identity across this function's two loops so
   // the terminal can carry positive silence evidence for a durable/async caller.
@@ -23848,17 +23887,101 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // structured terminal below owns retry/attention; never leak the raw
     // provider error through transcript fallback (regardless of send markers).
     if (turn.terminalOutcome && turn.terminalOutcome.status !== 'completed') continue;
-    // Opt-in `foldBackgroundUpdates`: mute routine non-terminal Monitor
+    // A turn folded into the running one (mid-turn system reminder) starts
+    // inside that turn and shares its reply, so it must not cut the host's
+    // send window short — the next boundary is the next turn of its own.
+    const nextOwnTurn = ready.slice(i + 1).find(next => !next.absorbedIntoTurnId);
+    const nextBoundaryMs = nextOwnTurn ? nextOwnTurn.markTimeMs : nextPendingMarkTimeMs;
+    const path = turn.sourceJsonlPath ?? bridgeJsonlPath;
+    let drained: ReturnType<typeof drainTranscript> | undefined;
+
+    // A Monitor wake can carry two deterministic kinds of user-visible output:
+    // an explicit botmux send marker, or a trailing BOTMUX_NEEDS_INPUT protocol
+    // line in its assistant final. Discover both BEFORE the fold gate. Marker
+    // attribution uses the launching Lark turn's exact identity: the synthetic
+    // local-headless id never appears in the CLI's send credentials.
+    const monitorWakeDeliveryCandidate = isSuppressedNonTerminalMonitorWake(turn, {
+      enabled: true,
+      adoptMode,
+      apiOnly: lastInitConfig?.apiOnly === true,
+    });
+    // A wake without one unique launching topic gets no new Lark-topic delivery
+    // privilege. Zero-prompt may still use terminalLocal with the queue-proven
+    // local provenance checked below; mixed-anchor routing stays closed.
+    const monitorHasRoutedReplyAnchor = turn.isBackgroundWake === true
+      && turn.backgroundWakeUnrouted !== true && !!turn.replyAnchorTurnId;
+    // An otherwise unrouted wake may use terminalLocal only when the queue
+    // proves every contributing Monitor came from that same local turn. Do not
+    // relax mixed-anchor send/transcript routing, or guess from recency.
+    const monitorNeedsInputDeliveryAllowed = monitorHasRoutedReplyAnchor
+      || (monitorWakeDeliveryCandidate && zeroPromptTerminalSync()
+        && bridgeQueue?.localMonitorWakeReplyContext(turn) !== undefined);
+    let monitorNeedsInput = false;
+    let monitorMarkerAttribution: {
+      turnId: string;
+      dispatchAttempt?: number;
+      markers: BridgeSendMarker[];
+    } | undefined;
+    if (monitorWakeDeliveryCandidate) {
+      if (turn.replyAnchorTurnId && turn.markTimeMs !== undefined) {
+        const attributable = attributableExplicitReplyMarkersForTurnWindow(
+          turn.replyAnchorTurnId,
+          {
+            markTimeMs: turn.markTimeMs,
+            isLocal: turn.isLocal,
+            allowLocalBackgroundWake: true,
+          },
+          nextBoundaryMs,
+          markers,
+          adoptMode,
+        );
+        monitorMarkerAttribution = {
+          turnId: turn.replyAnchorTurnId,
+          ...(turn.replyAnchorDispatchAttempt !== undefined
+            ? { dispatchAttempt: turn.replyAnchorDispatchAttempt }
+            : {}),
+          markers: attributable.filter(marker => {
+            if (marker.terminalIndependent === true) return false;
+            if (marker.sessionId !== undefined && marker.sessionId !== sessionId) return false;
+            if (marker.targetSessionId !== undefined && marker.targetSessionId !== sessionId) return false;
+            if (turn.replyAnchorDispatchAttempt !== undefined) {
+              // Attempt-less legacy markers remain compatible; an explicit old
+              // attempt must never be re-labelled as the current retry.
+              if (marker.dispatchAttempt !== undefined
+                && marker.dispatchAttempt !== turn.replyAnchorDispatchAttempt) return false;
+            } else if (marker.dispatchAttempt !== undefined) return false;
+            return bridgeSendMarkerCoversOwnThread({
+              sessionId,
+              chatId,
+              rootMessageId: lastInitConfig?.rootMessageId,
+            }, marker);
+          }),
+        };
+      }
+      if (path) {
+        drained = cache.get(path);
+        if (!drained) {
+          drained = drainTranscript(path, 0);
+          cache.set(path, drained);
+        }
+        const finalText = trailingAssistantText(drained.events, turn.assistantUuids, replyDeliveryMode() === 'transcript'
+          ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: endsWithBridgeControlLine }
+          : {});
+        monitorNeedsInput = monitorNeedsInputDeliveryAllowed && parseTrailingBridgeNeedsInput(finalText).needsInput;
+      }
+    }
+
+    const monitorHasExplicitReplies = (monitorMarkerAttribution?.markers.length ?? 0) > 0;
+
+    // Default-on `foldBackgroundUpdates`: mute routine non-terminal Monitor
     // mid-stream wake replies in both zero-injection and transcript delivery
     // modes while keeping their progress visible in the launching turn's CoT
     // folding area. First-turn finals, terminal/expiry/persistent wakes,
     // human turns, scheduled turns, adoptMode, apiOnly, and failures never
-    // match this predicate.
-    if (!sentTerminalTurnStarts.has(turn) && isSuppressedNonTerminalMonitorWake(turn, {
-      enabled: foldBackgroundUpdatesEnabled(),
-      adoptMode,
-      apiOnly: lastInitConfig?.apiOnly === true,
-    })) {
+    // match this predicate. Explicit sends and structured needs-input finals
+    // are deliverable output, not routine waiting chatter.
+    if (!sentTerminalTurnStarts.has(turn) && monitorWakeDeliveryCandidate
+      && foldBackgroundUpdatesEnabled() && !monitorNeedsInput && !monitorHasExplicitReplies) {
       suppressedMonitorWakes.add(turn);
       if (!turn.rateLimited && turn.assistantUuids.length > 0) {
         usageLimitTracker.noteTurnCompleted('answered');
@@ -23866,11 +23989,6 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       log(`Bridge final suppressed for turn ${turn.turnId.substring(0, 8)} (non-terminal Monitor mid-stream wake)`);
       continue;
     }
-    // A turn folded into the running one (mid-turn system reminder) starts
-    // inside that turn and shares its reply, so it must not cut the host's
-    // send window short — the next boundary is the next turn of its own.
-    const nextOwnTurn = ready.slice(i + 1).find(next => !next.absorbedIntoTurnId);
-    const nextBoundaryMs = nextOwnTurn ? nextOwnTurn.markTimeMs : nextPendingMarkTimeMs;
     // Built-in scheduled turns MUST NOT run this pre-text gate: without
     // finalText the gate treats "any in-window marker" as already-delivered
     // (empty final is covered by a single progress send), so a turn that sent
@@ -23888,7 +24006,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     if (turn.backgroundWakeUnrouted === true && !adoptMode && !zeroPromptTerminalSync() && replyDeliveryMode() === 'transcript') {
       log(`Background wake ${turn.turnId.substring(0, 8)} not forwarded: its task notifications resolve to no single launching Lark turn`);
     }
-    if (!turn.isScheduled && !forwardBackgroundWake && turn.isLocal && !zeroPromptTerminalSync() && shouldSuppressBridgeEmit({ markTimeMs: turn.markTimeMs, isLocal: turn.isLocal, isScheduled: turn.isScheduled }, nextBoundaryMs, markers, adoptMode, replyDeliveryMode())) {
+    if (!turn.isScheduled && !forwardBackgroundWake && !monitorNeedsInput && !monitorHasExplicitReplies && turn.isLocal && !zeroPromptTerminalSync() && shouldSuppressBridgeEmit({ markTimeMs: turn.markTimeMs, isLocal: turn.isLocal, isScheduled: turn.isScheduled }, nextBoundaryMs, markers, adoptMode, replyDeliveryMode())) {
       log(`Bridge fallback suppressed for turn ${turn.turnId.substring(0, 8)} (local-typed)`);
       continue;
     }
@@ -23898,18 +24016,20 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // still publish its marker before turn_terminal so daemon auto mode can
     // PATCH the actual visible reply instead of mistaking the turn for bodyless.
     const isLateRecovery = bridgeQueue.isLateUnobservedRecovery?.(turn) === true;
-    const sendDedupTurnId = isLateRecovery && turn.replyAnchorTurnId ? turn.replyAnchorTurnId : turn.turnId;
+    const sendDedupTurnId = monitorMarkerAttribution?.turnId
+      ?? (isLateRecovery && turn.replyAnchorTurnId ? turn.replyAnchorTurnId : turn.turnId);
+    const sendDedupDispatchAttempt = monitorMarkerAttribution?.dispatchAttempt ?? turn.dispatchAttempt;
     const carrierGateInput = {
       markTimeMs: turn.markTimeMs,
       isLocal: turn.isLocal,
       isScheduled: turn.isScheduled,
-      forwardLocalFinal: zeroPromptTerminalSync(),
+      forwardLocalFinal: zeroPromptTerminalSync() || monitorNeedsInput,
+      ...(monitorMarkerAttribution ? { allowLocalBackgroundWake: true } : {}),
     };
-    const windowMarkers = attributableExplicitReplyMarkersForTurnWindow(
+    const windowMarkers = monitorMarkerAttribution?.markers ?? attributableExplicitReplyMarkersForTurnWindow(
       sendDedupTurnId, carrierGateInput, nextBoundaryMs, markers, adoptMode,
     );
     const requiresHttpResult = managedClaudeHttpOutput && !turn.isLocal && !turn.isScheduled;
-    const path = turn.sourceJsonlPath ?? bridgeJsonlPath;
     const httpMembers = requiresHttpResult && path && turn.turnId.startsWith('trg_') && turn.dispatchAttempt === undefined
       ? turn.absorbedTurns?.filter(member =>
         !member.isLocal && !member.isScheduled && member.turnId.startsWith('trg_')
@@ -23928,7 +24048,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         && (!marker.targetSessionId || marker.targetSessionId === sessionId)
         && hasDeliveredFinalBridgeMarker({
           ...carrierGateInput, sessionId, chatId, rootMessageId: lastInitConfig?.rootMessageId,
-          turnId: sendDedupTurnId, dispatchAttempt: turn.dispatchAttempt,
+          turnId: sendDedupTurnId, dispatchAttempt: sendDedupDispatchAttempt,
         }, [marker]);
     }) : windowMarkers;
     const explicitFinalMarker = [...explicitReplyMarkers].reverse().find(isFinalBridgeSendMarker);
@@ -23942,10 +24062,16 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         }
       }
     }
+    if (explicitReplyMarkers.length > 0 && turn.isLocal && zeroPromptTerminalSync()
+      && deferredTerminalTurnStarts.delete(turn)) {
+      // An explicit send may leave no transcript final to trigger the usual JIT
+      // start below. Register its reply context before attribution and terminal.
+      sendTerminalTurnStarted(turn);
+    }
     notifyExplicitRepliesObserved(
       sendDedupTurnId,
       explicitReplyMarkers,
-      turn.dispatchAttempt,
+      sendDedupDispatchAttempt,
     );
     const shared = turn.absorbedHttpFinal;
     if (requiresHttpResult && !explicitFinalMarker && turn.assistantUuids.length === 0
@@ -23962,10 +24088,12 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     }
 
     if (!path) continue;
-    let drained = cache.get(path);
     if (!drained) {
-      drained = drainTranscript(path, 0);
-      cache.set(path, drained);
+      drained = cache.get(path);
+      if (!drained) {
+        drained = drainTranscript(path, 0);
+        cache.set(path, drained);
+      }
     }
     const absorbedHost = turn.absorbedIntoTurnId
       ? ready.find(candidate => candidate.turnId === turn.absorbedIntoTurnId)
@@ -24061,8 +24189,17 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     const assistantText = foldReplyText ? foldReplyText.text : adoptMode
       ? joinAssistantText(matched)
       : trailingAssistantText(drained.events, turn.assistantUuids, replyDeliveryMode() === 'transcript'
-        ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: hasTrailingBridgeSentinelLine }
+        ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: endsWithBridgeControlLine }
         : {});
+    // Terminal and non-Monitor background wakes already deliver under
+    // transcript. Recognize the same trailer there only to keep protocol text
+    // out of chat; this does not widen the non-terminal Monitor fold predicate.
+    const needsInputProtocolEligible = (monitorWakeDeliveryCandidate && monitorNeedsInputDeliveryAllowed)
+      || (!adoptMode && lastInitConfig?.apiOnly !== true && replyDeliveryMode() === 'transcript'
+        && turn.isBackgroundWake === true && turn.backgroundWakeUnrouted !== true);
+    const needsInputFinal = needsInputProtocolEligible
+      ? parseTrailingBridgeNeedsInput(assistantText)
+      : { needsInput: false, content: assistantText };
     if (assistantText.length === 0) {
       // All this turn said went out live as replies to the messages folded
       // into it: that is its output, so it settles as answered, with no final.
@@ -24074,16 +24211,31 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     }
     const lastUuid = foldReplyText ? foldReplyText.lastUuid : turn.assistantUuids[turn.assistantUuids.length - 1];
 
-    const gateTurn = sendDedupTurnId === turn.turnId ? turn : { ...turn, turnId: sendDedupTurnId };
+    const gateTurn = sendDedupTurnId === turn.turnId && sendDedupDispatchAttempt === turn.dispatchAttempt
+      ? turn
+      : { ...turn, turnId: sendDedupTurnId, dispatchAttempt: sendDedupDispatchAttempt };
     const gateInput = bridgeGateInputForTurn(sessionId, gateTurn, {
       markTimeMs: turn.markTimeMs,
       isLocal: turn.isLocal,
       isScheduled: turn.isScheduled,
       ...(forwardBackgroundWake ? { isBackgroundWake: true } : {}),
-      finalText: assistantText,
-      forwardLocalFinal: zeroPromptTerminalSync(),
+      finalText: needsInputFinal.needsInput ? needsInputFinal.content : assistantText,
+      forwardLocalFinal: zeroPromptTerminalSync() || needsInputFinal.needsInput,
     }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
-    const outputMarkers = requiresHttpResult ? explicitReplyMarkers.filter(isFinalBridgeSendMarker) : markers;
+    let outputMarkers = requiresHttpResult ? explicitReplyMarkers.filter(isFinalBridgeSendMarker) : markers;
+    if (!requiresHttpResult && monitorMarkerAttribution) {
+      // Exact final-marker suppression ignores timestamps. After re-anchoring a
+      // Monitor wake to its launching turn, using the full marker history would
+      // therefore let a pre-wake final swallow this wake's new needs-input reply.
+      // Use the same window/session/thread/attempt-filtered set as attribution.
+      outputMarkers = monitorMarkerAttribution.markers.map(marker =>
+        // The filter above deliberately admits attempt-less rolling-upgrade
+        // markers. Normalize only this gate's view so exact-turn dedup applies;
+        // notification and persisted marker evidence retain the original shape.
+        marker.dispatchAttempt === undefined && sendDedupDispatchAttempt !== undefined
+          ? { ...marker, dispatchAttempt: sendDedupDispatchAttempt }
+          : marker);
+    }
     if (shouldSuppressBridgeEmit(gateInput, nextBoundaryMs, outputMarkers, adoptMode, replyDeliveryMode())) {
       // Completed turn whose output went out via `botmux send` (or deliberate
       // silence) — see the codex bridge's twin for why this must arm here.
@@ -24136,7 +24288,13 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // only channel, and it may legitimately output that literal string as
     // content — shouldSuppressBridgeEmit(adoptMode) already refuses to interpret
     // the sentinel, so stripping here would break that contract.
-    const postText = bridgePostText(assistantText, adoptMode);
+    const postText = bridgePostText(needsInputFinal.needsInput ? needsInputFinal.content : assistantText, adoptMode);
+    if (needsInputProtocolEligible && !needsInputFinal.needsInput && needsInputFinal.content !== assistantText) {
+      // A recognised bare control line carries no user-visible request. It does
+      // not authorise the needs-input bypass, but must never leak as chat text.
+      nothingToSendTurns.add(turn);
+      continue;
+    }
     if (!adoptMode && postText.trim().length === 0) continue;
 
     if (turn.isLocal && !turn.isScheduled && !forwardBackgroundWake && !zeroPromptTerminalSync()) {
@@ -24179,6 +24337,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         lastUuid,
         turnId: turn.turnId,
         ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+        ...(needsInputFinal.needsInput && turn.replyAnchorTurnId ? { replyTurnId: turn.replyAnchorTurnId } : {}),
         kind: 'local-turn-headless',
       });
       noteFinalCarried(postText.trim().length <= LOCAL_TURN_ASSISTANT_MAX);
@@ -26090,12 +26249,14 @@ const doubaoExportRecovery = new DoubaoExportRecovery({
   }),
   commitMode: path => commitDoubaoExportMode(config.session.dataDir, path),
   // Only export adds status paragraphs. Keep a native answer verbatim. 2.41.1
-  // writes each tool call's observed description as the leading paragraph;
-  // pass those exact anchors alongside the legacy call count/regex stripping.
+  // writes each tool call's observed description (or deterministic built-in
+  // tool text) as a leading paragraph. Pass the complete ordered call sequence
+  // to validate a consecutive prefix without jumping across unknown answer text.
   // The count is the whole-turn total (checkpoint-restored + live) because a
   // restarted turn's export still leads with the restored calls' paragraphs.
   settle: (turn, answer, source) => settleDoubaoExportTurn(turn, answer === undefined || source === 'trajectory'
-    ? answer : stripDoubaoExportToolStatus(answer, doubaoTurnTools.totalCount(turn), doubaoTurnTools.descriptions(turn))),
+    ? answer : stripDoubaoExportToolStatus(answer, doubaoTurnTools.totalCount(turn),
+      doubaoTurnTools.descriptions(turn), doubaoTurnTools.exportCalls(turn))),
   expire: expireDoubaoExportTurn,
 });
 
@@ -31433,6 +31594,19 @@ function broadcastOwnedPaneReadOnlyFollowerGrid(): void {
     if (client.readyState === WebSocket.OPEN && !authedClients.has(client)) {
       client.send(payload);
     }
+  }
+}
+
+/** 外部 tmux resize 的首批重绘可能先于几何事件到达。只读端先切到权威网格，
+ * 再用 tmux 的完整画面重同步，修复那些已经按旧网格解析的字节；后续增量接在新画面后。 */
+function rebaseTmuxReadOnlyFollowersAfterExternalResize(): void {
+  if (lastInitConfig?.adoptMode || effectiveBackendType !== 'tmux' || !isObserveBackend(backend)) return;
+  broadcastOwnedPaneReadOnlyFollowerGrid();
+  const snapshot = backend.captureCurrentScreen();
+  if (!snapshot) return;
+  const payload = `\x1b]1989;history;0\x07${snapshot}`;
+  for (const client of wsClients) {
+    if (client.readyState === WebSocket.OPEN && !authedClients.has(client)) client.send(payload);
   }
 }
 
@@ -39632,22 +39806,31 @@ function recoverBareShellLaunchFromPty(observedBackend: SessionBackend): boolean
   return true;
 }
 
-function markPromptReadyFromPty(observedBackend: SessionBackend, source: IdleEvidenceSource = 'screen'): void {
+function markPromptReadyFromPty(
+  observedBackend: SessionBackend,
+  source: IdleEvidenceSource = 'screen',
+  nativeWakeReadyEvidence?: NativeWakeReadyEvidence,
+): void {
   if (!recoverBareShellLaunchFromPty(observedBackend)) return;
   postSessionStartPromptEvidenceInFlight = true;
   try {
-    markPromptReady(source);
+    markPromptReady(source, { nativeWakeReadyEvidence });
   } finally {
     postSessionStartPromptEvidenceInFlight = false;
   }
 }
 
 /** Push a coarse screen status without waiting for the periodic sampler. */
-function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolean; clearTurnId?: boolean; directSubmit?: boolean; directSubmitId?: string; at?: number }): void {
+function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolean; clearTurnId?: boolean; directSubmit?: boolean; directSubmitId?: string; at?: number; nativeWake?: boolean }): void {
   if (workerSessionEventScope && !hasCurrentSessionRuntime()) return;
   if (!renderer) return;
   const { content } = renderer.snapshot();
   const statusPayload = opts?.force ? { status } : classifyScreenUsageLimit(content, status);
+  const nativeWakeEpisodeId = opts?.clearTurnId || currentBotmuxTurnId
+    ? undefined : activeNativeWakeEpisodeId;
+  const nativeWakeEpisodeClosing = statusPayload.status === 'idle' || statusPayload.status === 'limited';
+  const nativeWakeEpisodeFrameId = nativeWakeEpisodeId
+    && (!nativeWakeEpisodeClosing || isPromptReady) ? nativeWakeEpisodeId : undefined;
   send({
     type: 'screen_update',
     content,
@@ -39660,8 +39843,14 @@ function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolea
     // represents real new work (prompt_submitted hook) sets this. Keep-alive
     // clears the turn id without this flag, so the daemon can tell them apart.
     ...(opts?.directSubmit ? { directSubmit: true, at: opts.at } : {}),
-    ...(opts?.directSubmitId ? { directSubmitId: opts.directSubmitId } : {}),
+    ...(opts?.directSubmitId
+      ? { directSubmitId: opts.directSubmitId }
+      : nativeWakeEpisodeFrameId ? { directSubmitId: nativeWakeEpisodeFrameId } : {}),
+    ...(opts?.nativeWake ? { nativeWake: true } : {}),
   });
+  if (nativeWakeEpisodeFrameId && nativeWakeEpisodeClosing) {
+    activeNativeWakeEpisodeId = undefined;
+  }
 }
 
 function stopStructuredStartGraceRecheck(): void {
@@ -40207,6 +40396,10 @@ function settleRestartAttemptOnReady(
       reliableTurnTerminal: cliAdapter?.reliableTurnTerminal === true,
       ...(lastSpawnPersistentReattach ? { persistentReattach: true as const } : {}),
       ...(confirmedSpawnTraeHome && !lastSpawnPersistentReattach ? { traeHome: confirmedSpawnTraeHome } : {}),
+      ...(isCodexAppCliId(lastInitConfig?.cliId) && activeRuntimePublished && !publishedActiveRuntimeSeeded
+        && publishedActiveRuntime.model ? { codexAppRuntime: {
+          model: publishedActiveRuntime.model, reasoningEffort: publishedActiveRuntime.reasoningEffort,
+        } } : {}),
       ...(appliedCodexModelPin ? { appliedModelPin: appliedCodexModelPin } : {}),
       ...(topicEffort ? { topicEffort } : {}),
     });
@@ -40271,7 +40464,10 @@ function holdForNativeSessionFork(): boolean {
   return true;
 }
 
-function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceConfirmed?: boolean }): void {
+function markPromptReady(source?: IdleEvidenceSource, opts?: {
+  promptEvidenceConfirmed?: boolean;
+  nativeWakeReadyEvidence?: NativeWakeReadyEvidence;
+}): void {
   // Entry-time first-prompt state. The normal authoritative first-ready edge
   // (including source-less transcript-final / Herdr / external idle calls)
   // arrives while awaitingFirstPrompt is still true. Timeout/gate forced paths
@@ -40296,6 +40492,14 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (workerSessionEventScope && !hasCurrentSessionRuntime()) {
     warnPromptReadySkipped('turn-authority-missing');
     return;
+  }
+  if (activeNativeWakeEpisodeId && !isPromptReady) {
+    const evidence = opts?.nativeWakeReadyEvidence;
+    if (!evidence || evidence.episodeId !== activeNativeWakeEpisodeId
+      || evidence.revision !== activeNativeWakeReadinessRevision) {
+      log('Ignoring prompt-ready from a superseded native submission episode');
+      return;
+    }
   }
   // Screen probes and timeout fallbacks must honor the same startup evidence
   // as quiescence; a skeleton composer is not a ready CLI.
@@ -40889,15 +41093,21 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   refreshBackgroundWait();
   if (renderer && !advancedQueuedTurn && !spawnArgvInitialPromptBusy && backgroundTaskTracker.pendingTurnAgents() === 0 && !antigravityPendingTasks && pendingMessages.length === 0 && pendingAdoptMessages.length === 0 && pendingRawInputs.length === 0 && pendingSessionRename === null && !isFlushing) {
     const { content } = renderer.snapshot();
+    const statusPayload = classifyUsageLimitWithNativeEvidence(content, projectedRuntimeScreenStatus());
+    const nativeWakeEpisodeId = currentBotmuxTurnId ? undefined : activeNativeWakeEpisodeId;
     send({
       type: 'screen_update',
       content,
-      ...classifyUsageLimitWithNativeEvidence(content, projectedRuntimeScreenStatus()),
+      ...statusPayload,
       ...backgroundWaitPayload(),
       ...modelRequestPayload(),
       turnId: currentBotmuxTurnId,
       dispatchAttempt: currentBotmuxDispatchAttempt,
+      ...(nativeWakeEpisodeId ? { directSubmitId: nativeWakeEpisodeId } : {}),
     });
+    if (nativeWakeEpisodeId && (statusPayload.status === 'idle' || statusPayload.status === 'limited')) {
+      activeNativeWakeEpisodeId = undefined;
+    }
   }
   settleRestartAttemptOnReady('prompt-ready');
   // Send an immediate status snapshot so Lark card / card-off reactions track
@@ -46778,6 +46988,8 @@ function startScreenUpdates(): void {
     const capacityLifetime = cliLifetimeNonce;
     const sampleTurn = currentBotmuxTurnId;
     const sampleAttempt = currentBotmuxDispatchAttempt;
+    const sampleNativeWakeEpisodeId = activeNativeWakeEpisodeId;
+    const samplePromptReady = isPromptReady;
     const sampleInputGeneration = webTerminalInputGeneration;
     const sampleSubmitGeneration = webTerminalSubmitGeneration;
     const screenTurn = { turnId: sampleTurn, dispatchAttempt: sampleAttempt };
@@ -46785,6 +46997,7 @@ function startScreenUpdates(): void {
       && cliLifetimeNonce === capacityLifetime
       && currentBotmuxTurnId === sampleTurn && currentBotmuxDispatchAttempt === sampleAttempt
       && webTerminalInputGeneration === sampleInputGeneration
+      && activeNativeWakeEpisodeId === sampleNativeWakeEpisodeId
       && (!workerSessionEventScope || hasCurrentSessionRuntime());
     if (awaitingFirstPrompt) {
       inspectAidenCodexUpdateDialogOnScreen();
@@ -47092,6 +47305,9 @@ function startScreenUpdates(): void {
         lastSentActivityRequestAt = modelRequestClock.lastActivityAt();
         lastSentModelRequestSessionId = modelRequestClock.boundClaudeSessionId;
         lastSentAwaySummaryPending = awaySummaryFocus.isActive;
+        const nativeWakeEpisodeClosing = usageAware.status === 'idle' || usageAware.status === 'limited';
+        const nativeWakeEpisodeFrameId = !screenTurn.turnId && sampleNativeWakeEpisodeId
+          && (!nativeWakeEpisodeClosing || samplePromptReady) ? sampleNativeWakeEpisodeId : undefined;
         send({
           type: 'screen_update',
           content: snapshot.content,
@@ -47101,7 +47317,11 @@ function startScreenUpdates(): void {
           ...modelRequestPayload(),
           turnId: screenTurn.turnId,
           dispatchAttempt: screenTurn.dispatchAttempt,
+          ...(nativeWakeEpisodeFrameId ? { directSubmitId: nativeWakeEpisodeFrameId } : {}),
         });
+        if (nativeWakeEpisodeFrameId && nativeWakeEpisodeClosing && samplePromptReady) {
+          activeNativeWakeEpisodeId = undefined;
+        }
       }
     })();
   };
@@ -47118,6 +47338,7 @@ function startScreenUpdates(): void {
 
 function stopScreenUpdates(): void {
   if (screenUpdateTimer) { clearInterval(screenUpdateTimer); screenUpdateTimer = null; }
+  activeNativeWakeEpisodeId = undefined;
   if (renderer) { renderer.dispose(); renderer = null; }
   if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   lastAnalyzerSnapshot = '';
@@ -47359,6 +47580,8 @@ function setupAdoptIdleDetection(cfg: Extract<DaemonToWorker, { type: 'init' }>,
   idleDetector = new IdleDetector(adoptIdleAdapter(cfg));
   wireIdleDetectorBusyTransition(idleDetector, `${label} adopt mode`);
   idleDetector.onIdle(bindSessionObservation(async (evidenceSource) => {
+    const readinessRevision = promptReadinessRevision;
+    const nativeWakeReadyEvidence = currentNativeWakeReadyEvidence();
     const idleBackend = backend;
     if ((evidenceSource === 'external' || currentPostTerminalInputFence())
       && cliAdapter?.postTerminalPromptFence === true
@@ -47379,18 +47602,23 @@ function setupAdoptIdleDetection(cfg: Extract<DaemonToWorker, { type: 'init' }>,
       && cliAdapter?.postTerminalPromptFence === true) {
       drainBridges();
       if (idleBackend && postTerminalPromptFenceHolds(evidenceSource, idleBackend)) return;
-      markPromptReady();
+      if (idleReadinessEvidenceIsCurrent(readinessRevision, nativeWakeReadyEvidence)) {
+        markPromptReady(undefined, { nativeWakeReadyEvidence });
+      }
       return;
     }
     if (evidenceSource === 'program-status') {
       drainBridges();
-      if (idleBackend) markPromptReadyFromPty(idleBackend);
-      else markPromptReady();
+      if (!idleReadinessEvidenceIsCurrent(readinessRevision, nativeWakeReadyEvidence)) return;
+      if (idleBackend) markPromptReadyFromPty(idleBackend, 'program-status', nativeWakeReadyEvidence);
+      else markPromptReady(undefined, { nativeWakeReadyEvidence });
       return;
     }
     if (idleBackend && deferPromptReadyWhileBusy(`${label} adopt-idle`, idleBackend)) return;
     drainBridges();
-    markPromptReady();
+    if (idleReadinessEvidenceIsCurrent(readinessRevision, nativeWakeReadyEvidence)) {
+      markPromptReady(undefined, { nativeWakeReadyEvidence });
+    }
   }));
 }
 
@@ -57708,15 +57936,24 @@ async function spawnCliBody(
       try { codexBridgeDrainAndMaybeEmit(); } catch (err: any) { log(`Codex bridge emit error: ${err.message}`); }
     }
   };
-  const markReadyFromEvidence = (evidenceSource?: string): void => {
-    if (evidenceSource === 'screen') markPromptReadyFromPty(observedBackend);
+  const markReadyFromEvidence = (
+    evidenceSource: string | undefined,
+    readinessRevision: number,
+    nativeWakeReadyEvidence: NativeWakeReadyEvidence | undefined,
+  ): void => {
+    if (!idleReadinessEvidenceIsCurrent(readinessRevision, nativeWakeReadyEvidence)) return;
+    if (evidenceSource === 'screen') markPromptReadyFromPty(observedBackend, 'screen', nativeWakeReadyEvidence);
     // OSC 7501 done/idle/error is a real prompt edge. It has to take the PTY
     // path so the post-SessionStart fence accepts it, and it must not fall
     // through to the footer veto below: Claude's ❯ stays up while busy.
-    else if (evidenceSource === 'program-status') markPromptReadyFromPty(observedBackend, evidenceSource);
-    else markPromptReady();
+    else if (evidenceSource === 'program-status') markPromptReadyFromPty(observedBackend, evidenceSource, nativeWakeReadyEvidence);
+    else markPromptReady(undefined, { nativeWakeReadyEvidence });
   };
-  const drainBridgesThenMarkReady = (evidenceSource?: string): void => {
+  const drainBridgesThenMarkReady = (
+    evidenceSource: string | undefined,
+    readinessRevision: number,
+    nativeWakeReadyEvidence: NativeWakeReadyEvidence | undefined,
+  ): void => {
     if (bridgeJsonlPath) {
       try { bridgeIngest(); } catch (err: any) { log(`Bridge ingest error: ${err.message}`); }
     }
@@ -57746,7 +57983,7 @@ async function spawnCliBody(
         try { codexBridgeDrainAndMaybeEmit(); } catch (err: any) { log(`Codex bridge emit error: ${err.message}`); }
       }
       if (openClaudeLifecycleTurn() === undefined && !bridgeQueue.hasActiveOrQueuedHead?.()) {
-        markReadyFromEvidence(savedSource);
+        markReadyFromEvidence(savedSource, readinessRevision, nativeWakeReadyEvidence);
       }
     };
     if (maybeHoldOpenClaudeTurn(source, observedBackend, onBoundedRelease)) {
@@ -57796,7 +58033,7 @@ async function spawnCliBody(
       return;
     }
     drainBridges({ skipClaudeIngest: true });
-    markReadyFromEvidence(evidenceSource);
+    markReadyFromEvidence(evidenceSource, readinessRevision, nativeWakeReadyEvidence);
   };
   // Claude redraws its prompt (and its hooks report done) while the records
   // that close the turn — its final blocks, an API error that cut the stream,
@@ -57831,6 +58068,8 @@ async function spawnCliBody(
     wireIdleDetectorBusyTransition(idleDetector, `${cliName()} PTY`);
     idleDetector.onIdle(bindSessionObservation(async (evidenceSource) => {
       log(`Prompt detected (idle) source=${evidenceSource}`);
+      const readinessRevision = promptReadinessRevision;
+      const nativeWakeReadyEvidence = currentNativeWakeReadyEvidence();
       // Snapshot-only backends (ZMX) must complete one authoritative refresh
       // before a turn is declared idle, or a final burst lands after finalize.
       const idleBackend = backend;
@@ -57890,7 +58129,7 @@ async function spawnCliBody(
           }
           return;
         }
-        markReadyFromEvidence(evidenceSource);
+        markReadyFromEvidence(evidenceSource, readinessRevision, nativeWakeReadyEvidence);
         return;
       }
       // Pi/OMP/EBSD transcript finals can also precede clearing their busy
@@ -57954,7 +58193,7 @@ async function spawnCliBody(
       }
       ptyIdleSettle.request(() => {
         if (backend !== observedBackend) return;
-        drainBridgesThenMarkReady(evidenceSource);
+        drainBridgesThenMarkReady(evidenceSource, readinessRevision, nativeWakeReadyEvidence);
       });
     }));
   }
@@ -57995,11 +58234,13 @@ async function spawnCliBody(
           return;
         }
         log(`Herdr agent ${status} — draining bridges before marking prompt ready`);
+        const readinessRevision = promptReadinessRevision;
+        const nativeWakeReadyEvidence = currentNativeWakeReadyEvidence();
         // The stop hook behind this status can beat the transcript write of the
         // turn's final assistant line; settle (bounded) so that answer is not lost.
         transcriptSettle.request(() => {
           if (backend !== observedBackend) return;
-          drainBridgesThenMarkReady(status === 'done' ? 'herdr-done' : 'herdr-idle');
+          drainBridgesThenMarkReady(status === 'done' ? 'herdr-done' : 'herdr-idle', readinessRevision, nativeWakeReadyEvidence);
         });
       } else if (status === 'working') {
         if (typeof cancelAllIdleTranscriptSettles === 'function') cancelAllIdleTranscriptSettles();
@@ -58026,6 +58267,13 @@ async function spawnCliBody(
     observedPaneGridRevision++;
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
     broadcastOwnedPaneReadOnlyFollowerGrid();
+  }, true));
+  const observedTmuxPipeBackend = backend instanceof TmuxPipeBackend ? backend : null;
+  observedTmuxPipeBackend?.onPaneSizeChange(bindSessionRuntimeCallback(() => {
+    if (observedBackend !== backend) return;
+    observedPaneGridRevision++;
+    if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
+    rebaseTmuxReadOnlyFollowersAfterExternalResize();
   }, true));
   backend.onAccessUrl?.(bindSessionRuntimeCallback((url) => {
     send({
@@ -63667,6 +63915,7 @@ function emitTurnTerminal(
   const directSubmitId = !retryTerminal && typeof directSubmitBindingTracker !== 'undefined'
     ? directSubmitBindingTracker.takeForTerminal(turnId)
     : undefined;
+  if (directSubmitId && directSubmitId === activeNativeWakeEpisodeId) activeNativeWakeEpisodeId = undefined;
   const terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = retryTerminal ?? {
     type: 'turn_terminal',
     sessionId,
@@ -68164,7 +68413,22 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         }
       }
       const at = msg.at ?? now;
-      if (directSubmit) send({ type: 'direct_submit_started', at, ...(directSubmitId ? { directSubmitId } : {}) });
+      if (directSubmit) {
+        activeNativeWakeEpisodeId = nativeWake ? directSubmitId : undefined;
+        if (nativeWake) {
+          activeNativeWakeReadinessRevision = promptReadinessRevision;
+          // The submission itself is the lifecycle fence: readiness callbacks
+          // queued by the predecessor must not close this new episode after an
+          // await or a delayed detector notification.
+          idleDetector?.reset();
+          idleTranscriptSettle?.cancel();
+          if (typeof cancelAllIdleTranscriptSettles === 'function') cancelAllIdleTranscriptSettles();
+        }
+        if (nativeWake && directSubmitId && typeof directSubmitBindingTracker !== 'undefined') {
+          directSubmitBindingTracker.noteSubmission(directSubmitId, now);
+        }
+      }
+      if (directSubmit) send({ type: 'direct_submit_started', at, ...(nativeWake ? { nativeWake: true, episodePropagation: true } : {}), ...(directSubmitId ? { directSubmitId } : {}) });
       if (wasPromptReady) {
         idleDetector?.reset();
         log('User prompt submitted via hook — publishing working state');
@@ -68174,8 +68438,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           clearTurnId: true,
           ...(directSubmit ? { directSubmit: true, at } : {}),
           ...(directSubmitId ? { directSubmitId } : {}),
+          ...(nativeWake ? { nativeWake: true } : {}),
         });
       }
+      if (submitted) activeNativeWakeEpisodeId = undefined;
       const submittedTurnId = submitted?.turnId;
       const supersedesHold = typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld()
         && typeof supersedeBackgroundAuthorityHold === 'function'

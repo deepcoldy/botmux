@@ -26,6 +26,14 @@ export const WIKI_DIR_TO_PAGE_TYPE: Readonly<Record<string, WikiPageType>> = {
   patterns: 'pattern',
 };
 
+export const WIKI_PAGE_STATUSES = [
+  'active',
+  'superseded',
+  'deprecated',
+] as const;
+
+export type WikiPageStatus = (typeof WIKI_PAGE_STATUSES)[number];
+
 export const WIKI_INBOX_KINDS = [
   'entity',
   'topic',
@@ -60,12 +68,36 @@ export interface CompiledWikiConfig {
   maxIndexBytes?: number;
 }
 
-export interface WikiFrontmatter {
+export interface WikiFrontmatterV2Fields {
+  aliases?: string[];
+  status?: WikiPageStatus;
+  superseded_by?: string;
+  assumptions?: string[];
+  review_after?: string;
+  owners?: string[];
+  scope?: string;
+}
+
+export interface WikiFrontmatter extends WikiFrontmatterV2Fields {
   title: string;
   type: WikiPageType;
   updated: string;
   summary: string;
   sources?: string[];
+}
+
+export function formatWikiStatusPrefix(
+  status: WikiPageStatus | undefined,
+  supersededBy?: string,
+): string {
+  if (status === 'superseded') {
+    const target = typeof supersededBy === 'string' ? supersededBy.trim() : '';
+    return target.length > 0 ? `[superseded -> ${target}] ` : '[superseded] ';
+  }
+  if (status === 'deprecated') {
+    return '[deprecated] ';
+  }
+  return '';
 }
 
 export interface WikiInboxNoteInput {

@@ -2890,7 +2890,7 @@ describe('PUT /api/bot-card-prefs — mid-turn replies (followUpReply)', () => {
 });
 
 describe('PUT /api/bot-card-prefs — fold background updates (foldBackgroundUpdates)', () => {
-  it('is default-off, persists only true, rejects non-booleans with 400, and broadcasts live updates to matching workers', async () => {
+  it('is default-on, persists only false, rejects non-booleans with 400, and broadcasts live updates to matching workers', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-fold-bg-'));
     const configPath = join(dir, 'bots.json');
     const appId = 'test-fold-bg-app';
@@ -2925,29 +2925,29 @@ describe('PUT /api/bot-card-prefs — fold background updates (foldBackgroundUpd
         method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
       });
 
-      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).foldBackgroundUpdates).toBe(false);
+      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).foldBackgroundUpdates).toBe(true);
 
       const bad = await put({ foldBackgroundUpdates: 'yes' });
       expect(bad.status).toBe(400);
       expect(await bad.json()).toMatchObject({ ok: false, error: 'invalid_fold_background_updates' });
 
-      const on = await put({ foldBackgroundUpdates: true });
-      expect(on.status).toBe(200);
-      expect(await on.json()).toMatchObject({ ok: true, foldBackgroundUpdates: true });
-      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].foldBackgroundUpdates).toBe(true);
-      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).foldBackgroundUpdates).toBe(true);
-
       const off = await put({ foldBackgroundUpdates: false });
       expect(off.status).toBe(200);
       expect(await off.json()).toMatchObject({ ok: true, foldBackgroundUpdates: false });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].foldBackgroundUpdates).toBe(false);
+      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).foldBackgroundUpdates).toBe(false);
+
+      const on = await put({ foldBackgroundUpdates: true });
+      expect(on.status).toBe(200);
+      expect(await on.json()).toMatchObject({ ok: true, foldBackgroundUpdates: true });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0]).not.toHaveProperty('foldBackgroundUpdates');
 
       // Unrelated preference toggle must not broadcast set_fold_background_updates.
       expect((await put({ goalStatusCard: true })).status).toBe(200);
 
       expect(own.sent).toEqual([
-        { type: 'set_fold_background_updates', enabled: true },
         { type: 'set_fold_background_updates', enabled: false },
+        { type: 'set_fold_background_updates', enabled: true },
       ]);
       expect(ownKilled.sent).toEqual([]);
       expect(otherBot.sent).toEqual([]);

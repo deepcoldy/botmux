@@ -1401,7 +1401,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(commentary?.length ? { commentary: commentary.slice() } : {}),
     ...(toolActivity ? { toolActivity } : {}),
     ...(taskProgress ? { taskProgress } : {}),
-    ...(isCodexAppCliId(resolvedCli) ? { executionDetails: codexAppDetailsButton(ds) } : {}),
+    ...(isCodexAppCliId(resolvedCli) && !cotEnabled(ds) ? { executionDetails: codexAppDetailsButton(ds) } : {}),
     ...(commandButtons ? { commandButtons } : {}),
     ...(advisorNote ? { advisorNote } : {}),
     ...(advisorControl ? { advisorControl } : {}),
@@ -4407,7 +4407,7 @@ function clearQoderLiveMetadata(ds: DaemonSession): void {
  *  waiting-only ticks reuse the cached usage snapshot. */
 export function refreshStreamingCardUsage(
   ds: DaemonSession,
-  options?: { stateChange?: boolean; onSettled?: (delivered: boolean) => void },
+  options?: { stateChange?: boolean; onSettled?: (delivered: boolean) => void; statusOverride?: StreamStatus },
 ): void {
   const liveUsage = liveUsagePublicationShouldRun(ds);
   // Dashboard SSE is useful exactly when a Feishu card is unavailable too.
@@ -4428,6 +4428,7 @@ export function refreshStreamingCardUsage(
   }
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
+  const renderStatus = options?.statusOverride ?? ds.lastScreenStatus ?? 'working';
   const cardJson = buildStreamingCard(
     ds.session.sessionId,
     sessionAnchorId(ds),
@@ -4438,7 +4439,7 @@ export function refreshStreamingCardUsage(
     liveReadableTerminalUrlFor(ds),
     streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
-    ds.lastScreenStatus ?? 'working',
+    renderStatus,
     effectiveCliId,
     ds.displayMode ?? 'hidden',
     ds.streamCardNonce,
@@ -4469,12 +4470,12 @@ export function refreshStreamingCardUsage(
     ds.session.streamMoreActionsPinned === true,
     getBot(ds.larkAppId).config,
   );
-  // A caller waiting for delivery does not make this a status correction: like
-  // every repaint here it may show work again, so the post-terminal idle receipt
-  // goes (scheduleCardPatch keeps it only for writes that settle it themselves).
+  // A caller waiting for delivery does not make this a status correction. A
+  // details-only terminal compensation passes an explicit status so it cannot
+  // accidentally show work again; other repaints retain the existing behavior.
   if (options?.onSettled) postTerminalCardSettles.delete(ds);
   scheduleCardPatch(ds, cardJson, undefined, {
-    visibleStatus: waiting && !usage ? effectiveCardRenderStatus(ds) : ds.lastScreenStatus ?? 'working',
+    visibleStatus: options?.statusOverride ?? (waiting && !usage ? effectiveCardRenderStatus(ds) : renderStatus),
     ...(options?.onSettled ? { onSettled: options.onSettled } : {}),
   });
 }
@@ -7962,9 +7963,45 @@ function isStreamingCardParkedOrPending(ds: DaemonSession): boolean {
   );
 }
 
-// A newer repaint may replace a queued button PATCH. Keep the fallback
-// with the card until delivery, not with a single queued render.
-const pendingDetailsButton = new WeakMap<DaemonSession, { cardId?: string; token: string; owns: () => boolean }>();
+// The initial POST can be followed by a terminal PATCH before the observer runs.
+const awaitingDetailsCard = new WeakMap<DaemonSession, string>();
+// Scheduling a button is not delivery: latest-wins can replace it or the write
+// can fail. Keep the last button actually confirmed on each live card so a
+// later event can restore the manual entry without opening a native bubble.
+const confirmedDetailsButton = new WeakMap<DaemonSession, { cardId: string; token: string }>();
+const inFlightDetailsButton = new WeakMap<DaemonSession, { cardId: string; token?: string }>();
+
+function hasConfirmedDetailsButton(ds: DaemonSession, cardId: string, token: string): boolean {
+  const inFlight = inFlightDetailsButton.get(ds);
+  // A newer no-button write makes the previous confirmed render stale even
+  // before that write settles. Likewise, a queued replacement is the state the
+  // user is about to see and must win over the older confirmation.
+  if (inFlight?.cardId === cardId && inFlight.token !== token) return false;
+  if (ds.pendingCardId === cardId && ds.pendingCardJson !== undefined && !ds.pendingCardJson.includes(token)) return false;
+  const confirmed = confirmedDetailsButton.get(ds);
+  return confirmed?.cardId === cardId && confirmed.token === token;
+}
+
+function hasDetailsButtonPatchPending(ds: DaemonSession, cardId: string, token: string): boolean {
+  // latest-wins: a queued body supersedes the in-flight body for this decision.
+  // Only when no same-card body is queued may the in-flight write suppress a repaint.
+  if (ds.pendingCardId === cardId && ds.pendingCardJson !== undefined) return ds.pendingCardJson.includes(token);
+  const inFlight = inFlightDetailsButton.get(ds);
+  return inFlight?.cardId === cardId && inFlight.token === token;
+}
+
+function refreshDetailsButton(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'thinking_update' }>): void {
+  // Terminal corrections retain ownership of the idle/interrupted state, but
+  // not of whether the manual button is present. Preserve that exact status
+  // while compensating the content instead of letting a repaint show work again.
+  const statusOverride = frameMatchesCompletedTurn(ds, msg)
+    ? effectiveCardRenderStatus(ds, msg.turnId)
+    : undefined;
+  refreshStreamingCardUsage(ds, {
+    stateChange: true,
+    ...(statusOverride !== undefined ? { statusOverride } : {}),
+  });
+}
 
 /** Defer Codex App's native bubble only when a usable main card can offer it. */
 function deferToStreamingCard(
@@ -7977,29 +8014,45 @@ function deferToStreamingCard(
   const posting = ds.streamCardId === CARD_POSTING_SENTINEL
     || (ds.streamCardPending && ds.streamCardPendingTurnId === msg.turnId);
   if (!posting && !hasCard()) return false;
-  const display = deferCodexAppDetails(ds, msg);
-  if (display !== 'refresh') return display === 'deferred';
+  const pending = posting && pendingStartingCardPublication(ds, { waitForSettlement: true });
+  const display = deferCodexAppDetails(ds, msg, !!pending);
+  if (display !== 'refresh') {
+    if (display === 'deferred' && !pending && !cotEnabled(ds) && hasCard()) {
+      const cardId = ds.streamCardId!;
+      const token = codexAppDetailsButton(ds)?.token;
+      // A failed or superseded button PATCH must not make the retained snapshot
+      // unreachable. Coalesce with an existing same-token write and never turn
+      // this recovery into an implicit native publication.
+      if (token && !hasConfirmedDetailsButton(ds, cardId, token)
+        && !hasDetailsButtonPatchPending(ds, cardId, token)) {
+        refreshDetailsButton(ds, msg);
+      }
+    }
+    return display === 'deferred';
+  }
 
   // The first POST may already have rendered without the button. Don't
   // block IPC or let a late POST repaint a successor card.
   const token = codexAppDetailsButton(ds)?.token;
   if (!token) return true;
-  const pending = posting && pendingStartingCardPublication(ds, { waitForSettlement: true });
   if (posting && !pending && !hasCard()) return false;
-  pendingDetailsButton.set(ds, { token, owns });
   if (!pending) {
     refreshStreamingCardUsage(ds, { stateChange: true });
     return true;
   }
+  awaitingDetailsCard.set(ds, token);
   void pending.then(() => {
-    const details = pendingDetailsButton.get(ds);
-    // POST reconciliation can already have queued the terminal card with
-    // this button. Never repaint it as working or race its delivery.
-    if (details?.token !== token || details.cardId || !owns() || codexAppDetailsButton(ds)?.token !== token) return;
-    if (hasCard()) return refreshStreamingCardUsage(ds, { stateChange: true });
-    // The terminal may already have cleared lastThinkingUpdate.
-    pendingDetailsButton.delete(ds);
-    openCodexAppDetails(ds, token);
+    if (!owns() || codexAppDetailsButton(ds)?.token !== token) return;
+    const cardId = ds.streamCardId;
+    const needsRefresh = awaitingDetailsCard.get(ds) === token
+      && !(cardId && hasConfirmedDetailsButton(ds, cardId, token))
+      && !(cardId && hasDetailsButtonPatchPending(ds, cardId, token));
+    awaitingDetailsCard.delete(ds);
+    if (cotEnabled(ds)) {
+      openCodexAppDetails(ds, token, { manual: false });
+    } else if (needsRefresh && hasCard()) {
+      refreshDetailsButton(ds, msg);
+    }
   }).catch(error => logger.warn(`[${tag(ds)}] execution details refresh skipped: ${String(error)}`));
   return true;
 }
@@ -8459,10 +8512,18 @@ export function forgetPublishedStreamingCardIdentity(ds: DaemonSession, messageI
  * source is locked by test/api-only-mode-wiring.test.ts); KEEP THE TWO
  * PREDICATES IDENTICAL — parity is asserted behaviourally in
  * test/worker-ready-display-mode.test.ts. Fails closed if the bot is gone. */
+export function isNativeWakeDirectSubmit(msg: { nativeWake?: boolean; directSubmitId?: string } | undefined | null): boolean {
+  // Explicit provenance from current workers; the id prefix covers older
+  // workers and the deterministic `native-wake:<requestId>` minted in worker.ts.
+  return msg?.nativeWake === true
+    || (typeof msg?.directSubmitId === 'string' && msg.directSubmitId.startsWith('native-wake:'));
+}
+
 export function managedAuxUiSuppressedFor(
   ds: DaemonSession,
   turnId?: string,
   dispatchAttempt?: number,
+  opts?: { directSubmit?: boolean; busyFrame?: boolean; directSubmitId?: string },
 ): boolean {
   if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
@@ -8471,7 +8532,7 @@ export function managedAuxUiSuppressedFor(
   } catch {
     return true;
   }
-  if (isSilentScheduledTurn(ds, turnId)) return true;
+  if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit, busyFrame: opts?.busyFrame, directSubmitId: opts?.directSubmitId })) return true;
   if (scheduledResultDeliveryForTurn(ds.session, turnId)) return true;
   if (isMeetingDrivenTurn(ds, turnId, dispatchAttempt)) return true;
   const armedThrough = turnId ? ds.suppressedFinalOutputTurns?.get(turnId) : undefined;
@@ -11898,9 +11959,6 @@ export function scheduleCardPatch(
   if (streamingStatusCardSuppressed(ds, turnId)) return false;
   const cardId = opts?.detachedCard?.cardId ?? ds.streamCardId;
   if (!cardId || cardId === CARD_POSTING_SENTINEL) return false;
-  const details = pendingDetailsButton.get(ds);
-  if (details && !details.cardId && !opts?.detachedCard && !isStreamingCardParkedOrPending(ds)
-    && codexAppDetailsButton(ds)?.token === details.token) details.cardId = cardId;
   const userOnSettled = opts?.onSettled;
   const dedupRetry = opts?.dedupRetry;
   if (!userOnSettled && !dedupRetry) postTerminalCardSettles.delete(ds);
@@ -11988,8 +12046,10 @@ function flushCardPatch(ds: DaemonSession): void {
     inFlightStreamingCardPatchVisibleStatus.delete(ds);
   }
   let patchSucceeded = false;
-  const details = pendingDetailsButton.get(ds);
   let writeStarted = false;
+  const detailsToken = codexAppDetailsButton(ds)?.token;
+  const patchDetailsToken = detailsToken && json.includes(detailsToken) ? detailsToken : undefined;
+  inFlightDetailsButton.set(ds, { cardId, ...(patchDetailsToken ? { token: patchDetailsToken } : {}) });
   updateMessage(appId, cardId, json, { beforeWrite: () => {
     if (!writeFence?.()) throw new Error('Streaming-card PATCH no longer owns its original card');
     writeStarted = true;
@@ -11998,17 +12058,6 @@ function flushCardPatch(ds: DaemonSession): void {
       patchSucceeded = true;
     })
     .catch(err => {
-      // A repaint can retry a transient failure, but cannot deliver a button
-      // to a withdrawn or expired card. It may even own the first button.
-      const takeDetailsToken = (lostCard: boolean) => {
-        const queued = ds.pendingCardId === cardId;
-        if (!writeStarted || (queued && !lostCard)) return;
-        const pending = pendingDetailsButton.get(ds);
-        if (!pending || pending.cardId !== cardId || !pending.owns()) return;
-        if (pending !== details && !(queued && pendingStreamingCardPatchFence.get(ds)?.())) return;
-        pendingDetailsButton.delete(ds);
-        return pending.token;
-      };
       if (err instanceof MessageWithdrawnError
         || err instanceof MessageUpdateExpiredError
         || isStreamingCardTargetBlockedError(err)) {
@@ -12019,6 +12068,7 @@ function flushCardPatch(ds: DaemonSession): void {
         // the current card from the publication proof.
         forgetPublishedStreamingCardIdentity(ds, cardId);
         forgetStreamCardDisplayTarget(ds, cardId);
+        if (confirmedDetailsButton.get(ds)?.cardId === cardId) confirmedDetailsButton.delete(ds);
         // Only clear streamCardId when the withdrawn message is still the
         // active one. With auto-recall a new turn may have advanced
         // ds.streamCardId past `cardId` while this PATCH was in flight (the
@@ -12027,22 +12077,16 @@ function flushCardPatch(ds: DaemonSession): void {
         // forget the live new card and trigger a duplicate POST on the next
         // screen_update.
         if (writeFence?.() && ds.streamCardId === cardId && !isStreamingCardParkedOrPending(ds)) {
-          const token = reason === 'topic-blocked' ? undefined : takeDetailsToken(true);
           logger.warn(`[${tag(ds)}] Stream card ${reason}, clearing reference`);
           clearDedupReconcileRetryTimer(ds, cardId);
           invalidateTurnStreamingCardPostSlot(ds);
           ds.streamCardId = undefined;
           if (visibleStreamingCardStatus.get(ds)?.cardId === cardId) visibleStreamingCardStatus.delete(ds);
           persistStreamCardState(ds);
-          if (token) openCodexAppDetails(ds, token);
         } else {
           logger.debug(`[${tag(ds)}] Stale card ${cardId.substring(0, 12)} ${reason} (current: ${ds.streamCardId?.substring(0, 12) ?? 'none'})`);
         }
         return;
-      }
-      if (details && writeFence?.() && !isStreamingCardParkedOrPending(ds)) {
-        const token = takeDetailsToken(false);
-        if (token) openCodexAppDetails(ds, token);
       }
       const response = typeof err === 'object' && err !== null
         ? (err as { response?: { status?: unknown; data?: { code?: unknown; msg?: unknown; log_id?: unknown; logId?: unknown } } }).response
@@ -12067,12 +12111,20 @@ function flushCardPatch(ds: DaemonSession): void {
       ds.cardPatchInFlight = false;
       ds.cardPatchInFlightMessageId = undefined;
       inFlightStreamingCardPatchVisibleStatus.delete(ds);
+      inFlightDetailsButton.delete(ds);
       const confirmedDelivery = patchSucceeded && writeFence?.() === true;
       // Update confirmed visible status BEFORE invoking `onSettled` so
       // callbacks such as `settleStaleBusyCardStatus`'s direct-submit repaint
       // read the settled `'idle'` state instead of stale `'starting'`.
       if (confirmedDelivery) {
         clearDedupReconcileRetryTimer(ds, cardId);
+        if (patchDetailsToken) confirmedDetailsButton.set(ds, { cardId, token: patchDetailsToken });
+        else if (confirmedDetailsButton.get(ds)?.cardId === cardId) confirmedDetailsButton.delete(ds);
+      } else if (writeStarted && !patchDetailsToken && confirmedDetailsButton.get(ds)?.cardId === cardId) {
+        // A buttonless write may have reached Feishu even when its ACK or the
+        // final ownership fence failed. The old confirmation is now unknown;
+        // a pre-write rejection (writeStarted=false) remains safe to reuse.
+        confirmedDetailsButton.delete(ds);
       }
       if (confirmedDelivery && patchVisibleStatus !== undefined && ds.streamCardId === cardId) {
         const wasStarting = visibleStreamingCardStatus.get(ds)?.cardId === cardId
@@ -12081,9 +12133,6 @@ function flushCardPatch(ds: DaemonSession): void {
         if (wasStarting && patchVisibleStatus === 'working') {
           syncUsageRefreshTimer(ds);
         }
-      }
-      if (confirmedDelivery && details && details.cardId === cardId && pendingDetailsButton.get(ds) === details) {
-        pendingDetailsButton.delete(ds);
       }
       onSettled?.(confirmedDelivery);
       // A re-render can queue the exact same state while this PATCH is in
@@ -31739,11 +31788,10 @@ function forkWorkerPrepared(
     ...(botCfg.followUpReply === true ? { followUpReply: true as const } : {}),
     ...(agentCfg.cliId === 'antigravity' && botCfg.followUpReply && isBotTaskProgressEnabled(ds.larkAppId) && cotEnabled(ds) && !streamingCardDisabled(ds)
       ? { publicProgressCard: true as const } : {}),
-    // Opt-in (default off): fold intermediate waiting updates from bounded
-    // background Monitors into the thinking/progress fold instead of posting
-    // new chat messages. Adopt init intentionally omits it (adoptMode always
-    // delivers local turns).
-    ...(botCfg.foldBackgroundUpdates === true ? { foldBackgroundUpdates: true as const } : {}),
+    // Default ON: fold intermediate waiting updates from bounded background
+    // Monitors into the thinking/progress fold unless explicitly disabled.
+    // Adopt init intentionally omits it (adoptMode always delivers local turns).
+    ...(botCfg.foldBackgroundUpdates !== false ? { foldBackgroundUpdates: true as const } : {}),
     // Per-session 缓存过期自动压缩 (core/kimi-cache-expiry.ts); later toggles
     // reach the live worker as `kimi_cache_expiry_auto_compact`.
     ...(isKimiCacheExpiryAutoCompactEnabled(ds.session) ? { kimiCacheExpiryAutoCompact: true as const } : {}),
@@ -32714,7 +32762,7 @@ function setupWorkerHandlers(
   const managedAuxUiSuppressed = (
     turnId?: string,
     dispatchAttempt?: number,
-    opts?: { allowExplicitScheduledFinal?: boolean },
+    opts?: { allowExplicitScheduledFinal?: boolean; directSubmit?: boolean; busyFrame?: boolean; directSubmitId?: string },
   ): boolean => {
     if (internalTaskWorkerInitFlags(ds).internalTaskExecution) return true;
     if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
@@ -32731,7 +32779,7 @@ function setupWorkerHandlers(
     // An explicit protected final is the receipt-only equivalent of `botmux
     // send`, not automatic terminal UI. Silent fixed-topic/chat runs may deliver
     // it; an unmaterialized deferred topic must never degrade to a top-level post.
-    if (isSilentScheduledTurn(ds, turnId)
+    if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit, busyFrame: opts?.busyFrame, directSubmitId: opts?.directSubmitId })
       && (!opts?.allowExplicitScheduledFinal || ds.session.deferredScheduleRun)) return true;
     // Plan B: a VC meeting agent is an ordinary chat-scope session, so the live
     // STREAMING CARD is no longer gated here at all — it surfaces through the
@@ -35604,6 +35652,20 @@ function setupWorkerHandlers(
         if (!msg.directSubmitId || newSubmission) {
           ds.usageLimitClearedReplayKey = undefined;
           noteNextStepDirectSubmit(ds, msg.at);
+          // An identified native episode owns only frames carrying its id; do
+          // not advance the global sequence and thereby release the old silent
+          // turn's unidentifiable idle tail. That precise mode is only valid when
+          // the worker advertises per-frame episode propagation
+          // (episodePropagation): a legacy worker may send the id on the started /
+          // immediate working frame but NOT on later sampler working/closing-idle
+          // frames, so those frames need the sequence bump to settle the card.
+          // Human submissions and id-less native wakes keep the seq path too.
+          const nativeWake = isNativeWakeDirectSubmit(msg);
+          const preciseEpisodeMode = nativeWake && !!msg.directSubmitId && msg.episodePropagation === true;
+          if (!preciseEpisodeMode) noteNonSilentTurnActivity(ds);
+          // The restart-recovery fence is ended only by a real human terminal
+          // submission; an automatic native wake keeps it on every worker.
+          if (!nativeWake) ds.suppressRecoveryCard = undefined;
         }
         // Provenance-only: open the live-work episode even when no prompt_ready
         // / working screen frame follows (stuck-after-terminal). No card write.
@@ -37330,6 +37392,12 @@ function setupWorkerHandlers(
           msg.attemptId,
           effectiveStatus,
         );
+        // Coordinator observers run on the next microtask. Never confirm a
+        // switch from the session's cached (possibly pre-restart) model.
+        if (restartSettled && effectiveStatus === 'succeeded' && isCodexAppCliId(effectiveCliId)) {
+          ds.codexAppRestartRuntime = msg.codexAppRuntime
+            ? { ...msg.codexAppRuntime, attemptId: msg.attemptId } : undefined;
+        }
         // `settled=false` means the coordinator had no attempt under this id —
         // its status card keeps whatever it last showed (a 40s 重启超时) even
         // though the CLI reported success. Say which side lost the correlation:
@@ -38289,6 +38357,7 @@ function setupWorkerHandlers(
           if (!msg.directSubmitId || newSubmission) {
             noteNextStepDirectSubmit(ds, msg.at);
             ds.usageLimitClearedReplayKey = undefined;
+            ds.suppressRecoveryCard = undefined;
             ds.directInputEpoch = (ds.directInputEpoch ?? 0) + 1;
           }
           ds.lastDirectTerminalInputAt = Math.max(ds.lastDirectTerminalInputAt ?? 0, msg.at);
@@ -38322,8 +38391,15 @@ function setupWorkerHandlers(
         if (msg.usageLimit?.source === 'codex-app-terminal' && !codexAppTerminalTurn) break;
         // Explicit human work outranks warm-reattach inference. Reset even if an
         // earlier frame already rebound the old marker to this worker generation.
-        if (msg.directSubmit === true) resetPromptCacheKeepalive(ds);
-        else notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
+        if (msg.directSubmit === true) {
+          // Human terminal evidence ends restart recovery silence even when the
+          // preceding cold resume belonged only to a silent scheduled turn. An
+          // automatic native wake is background work, not a human boundary, so
+          // it must preserve the recovery fence (its own turn attribution is
+          // handled by the pre-existing non-silent seq advance below).
+          if (!isNativeWakeDirectSubmit(msg)) ds.suppressRecoveryCard = undefined;
+          resetPromptCacheKeepalive(ds);
+        } else notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
         let screenTurnId = codexAppTerminalTurn ?? provenScreenTurnId(msg.turnId, msg.dispatchAttempt);
         // Wait for worker init, independently of Web Terminal availability.
         // ZMX intentionally reports ready with port=0, but its plain-history
@@ -38351,7 +38427,14 @@ function setupWorkerHandlers(
           directSubmit: msg.directSubmit,
           hasBackgroundTasks,
         });
-        const frameAuxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
+        const frameAuxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt, {
+          directSubmit: msg.directSubmit,
+          // Live busy/working frames are new execution (incl. a pre-ready
+          // native-wake / human submit whose tagged working frame never came);
+          // only the trailing idle tail is rebound to the old silent turn.
+          busyFrame: POST_TERMINAL_BUSY_STATUSES.has(projectedScreenStatus),
+          directSubmitId: msg.directSubmitId,
+        });
         const frameCardDisabled = hasPendingTriggerStreamingCard(ds, msg.turnId)
           || streamingStatusCardSuppressed(ds, msg.turnId);
         // Per-turn non-card sources (silent/managed/substitute/pending-trigger)
@@ -38407,7 +38490,9 @@ function setupWorkerHandlers(
             if (!msg.turnId && (!msg.directSubmitId || noteDirectInputSubmission(ds, msg.directSubmitId, Date.now()))) {
               noteNextStepDirectSubmit(ds, msg.at);
             }
-            noteNonSilentTurnActivity(ds);
+            // Identified native episodes use their frame id rather than the
+            // global sequence, so an older silent idle tail remains suppressed.
+            if (!isNativeWakeDirectSubmit(msg) || !msg.directSubmitId) noteNonSilentTurnActivity(ds);
           } else if (!msg.turnId) {
             ds.lastScreenTurnId = undefined;
             ds.lastScreenTurnGeneration = undefined;
@@ -41878,9 +41963,11 @@ function setupWorkerHandlers(
           ds.lastScreenTurnId = undefined;
           ds.lastScreenTurnGeneration = undefined;
         }
-        if (ds.latestSilentScheduledTurn?.turnId === msg.turnId) {
-          ds.latestSilentScheduledTurn = undefined;
-        }
+        // Keep latestSilentScheduledTurn through the terminal receipt. The
+        // worker may next retire its capture identity and emit an unattributed
+        // idle tail; isSilentScheduledTurn uses the retained admission sequence
+        // to keep that tail silent. isActiveTurnSilentSchedule independently
+        // rejects the already-terminal turn, so dashboard liveness still ends.
         if (
           ds.lastPublishedActiveTurnSilentSchedule === true
           && !isActiveTurnSilentSchedule(ds, effectiveActiveSilentScheduleStatus(ds))

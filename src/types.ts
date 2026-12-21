@@ -3553,7 +3553,7 @@ export type WorkerToDaemonBase =
    *  targets): it opens the daemon's live-work episode without depending on a
    *  ready→working screen edge, so a later working frame is never mistaken for
    *  stale residue. Carries no status and never repaints the card by itself. */
-  | { type: 'direct_submit_started'; directSubmitId?: string; at?: number }
+  | { type: 'direct_submit_started'; directSubmitId?: string; at?: number; /** Automatic Claude native wake, not a human terminal submission. */ nativeWake?: boolean; /** New worker propagates the directSubmitId onto later sampler frames of this episode; absent on legacy workers. */ episodePropagation?: boolean }
   /** A live native terminal turn in a zero-injection session. Freeze its
    * reply destination before newer IM inputs can replace the sender. */
   | { type: 'terminal_turn_started'; turnId: string; startedAtMs: number; replyContextTurnId?: string }
@@ -3832,6 +3832,8 @@ export type WorkerToDaemonBase =
        *  (fresh spawn or adopted attach; omitted on warm persistent reattach). */
       traeHome?: string;
       persistentReattach?: true;
+      /** Live runtime reported by this Codex App spawn before prompt readiness. */
+      codexAppRuntime?: { model: string; reasoningEffort?: string };
       appliedModelPin?: import('./services/codex-model-selection.js').CodexModelPinApplied;
       topicEffort?: { model: string; effort: import('./services/codex-reasoning-effort.js').CodexReasoningEffort; variant: 'standard' | 'max' };
       attemptId: string;
@@ -3866,6 +3868,8 @@ export type WorkerToDaemonBase =
       directSubmit?: boolean;
       /** Same physical submission as direct_submit_started, even if its working frame arrives late. */
       directSubmitId?: string;
+      /** The direct submit is an automatic Claude native wake, not a human input. */
+      nativeWake?: boolean;
       /** Direct submission time, independent of when this frame arrives. */
       at?: number;
       /** The main turn has ended but this many background tasks it launched are

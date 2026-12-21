@@ -69,7 +69,7 @@ describe('lark clientAssertion provider', () => {
   it('keeps the in-process provider path for TSP in Node runtime', async () => {
     const tspMod = await import('@byted/tsp-creds-provider');
     const { createLarkClientAssertionProvider } = await import('../src/im/lark/client-assertion.js');
-    const provider = createLarkClientAssertionProvider({ tsp: { psm: 'psm.node', env: 'BOE', runtimeEnv: 'ByteDance' } });
+    const provider = createLarkClientAssertionProvider({ tsp: { psm: 'psm.node', env: 'BOE', runtimeEnv: 'ByteDance', mode: 'in-process' } });
 
     await expect(provider.retrieveToken('accounts.feishu.cn')).resolves.toEqual({ value: 'in-process-token' });
     expect(spawnMock).not.toHaveBeenCalled();

@@ -43,10 +43,7 @@ export function effectiveCrossChatFollowThreadMode(input: {
   return input.followThreadAt ? 'at' : undefined;
 }
 
-/** Backfill a missing at binding after a replayed provider success. Existing
- * records for the same root are authoritative, including an off tombstone:
- * replay never re-enables follow or duplicates the original delivery. */
-export function ensureCrossChatFollowThreadAtBinding(input: {
+interface FollowAtInput {
   dataDir: string;
   sessionId: string;
   sentAtMs: number;
@@ -55,13 +52,30 @@ export function ensureCrossChatFollowThreadAtBinding(input: {
   targetRootMessageId?: string;
   followThreadEpoch?: string;
   sourceTurnId?: string;
-}): boolean {
+  dispatchId?: string;
+}
+
+/** Backfill a missing at binding after a replayed provider success. Existing
+ * records for the same root are authoritative, including an off tombstone:
+ * replay never re-enables follow or duplicates the original delivery. */
+export function ensureCrossChatFollowThreadAtBinding(input: FollowAtInput): boolean {
+  return writeFollowAt(input, 'replay');
+}
+
+/** A new dispatch advances the source turn and receipt, but cannot reopen
+ * an explicit off, including one written while the provider was in flight. */
+export function recordDispatchFollowThread(input: FollowAtInput): boolean {
+  return writeFollowAt(input, 'dispatch');
+}
+
+function writeFollowAt(input: FollowAtInput, mode: 'dispatch' | 'replay'): boolean {
   const canonicalRoot = input.targetRootMessageId ?? input.messageId;
   const filePath = crossChatFollowThreadPath(input.dataDir, input.sessionId);
   try {
     mkdirSync(crossChatFollowThreadDir(input.dataDir), { recursive: true });
     return withFileLockSync(filePath, () => {
       let latest: BridgeSendMarker | undefined;
+      let receiptExists = false;
       if (existsSync(filePath)) {
         for (const line of readFileSync(filePath, 'utf-8').split('\n')) {
           if (!line.trim()) continue;
@@ -72,11 +86,39 @@ export function ensureCrossChatFollowThreadAtBinding(input: {
             && record.targetChatId === input.targetChatId
             && record.followThreadEpoch === input.followThreadEpoch
             && (record.messageId === canonicalRoot || record.targetRootMessageId === canonicalRoot)) {
-            latest = record;
+            if (record.messageId === input.messageId
+              || (input.dispatchId !== undefined && record.deliveryId === input.dispatchId)) {
+              receiptExists = true;
+            }
+            // Direct launches share a topic root even across distinct operations.
+            if (mode === 'dispatch' && (input.dispatchId
+              ? record.deliveryId === input.dispatchId
+              : record.messageId === input.messageId)) return true;
+            if (!record.followThreadAliasOnly) latest = record;
           }
         }
       }
-      if (latest) {
+      if (latest?.crossChatFollowThread === 'off') {
+        // The off tombstone stays authoritative for routing. But a receipt that
+        // lands during/after it still carries a parent->root mapping worth
+        // keeping: persist it alias-only so a later explicit reopen can expand
+        // an old parent to the root (e.g. after the topic root is withdrawn).
+        // Alias markers are skipped by selection, so off is never weakened.
+        if (receiptExists) return true;
+        return appendCrossChatFollowThreadBindingUnlocked(input.dataDir, input.sessionId, {
+          sentAtMs: input.sentAtMs,
+          deliveryKind: 'detoured_send',
+          messageId: input.messageId,
+          ...(input.dispatchId ? { deliveryId: input.dispatchId } : {}),
+          targetChatId: input.targetChatId,
+          ...(input.targetRootMessageId ? { targetRootMessageId: input.targetRootMessageId } : {}),
+          crossChatFollowThread: 'at',
+          followThreadAliasOnly: true,
+          followThreadEpoch: input.followThreadEpoch,
+          ...(input.sourceTurnId ? { turnId: input.sourceTurnId } : {}),
+        });
+      }
+      if (latest && mode === 'replay') {
         // The append order is authoritative for one canonical root. Never
         // revive a later off tombstone, replace an already-attributed binding,
         // or let an old receipt overwrite a newer send into the same root.
@@ -107,6 +149,9 @@ export function ensureCrossChatFollowThreadAtBinding(input: {
         sentAtMs: input.sentAtMs,
         deliveryKind: 'detoured_send',
         messageId: input.messageId,
+        deliveryId: input.dispatchId,
+        // Keep the parent → root mapping even when a newer dispatch already won.
+        ...(latest && latest.sentAtMs >= input.sentAtMs ? { followThreadAliasOnly: true } : {}),
         targetChatId: input.targetChatId,
         ...(input.targetRootMessageId ? { targetRootMessageId: input.targetRootMessageId } : {}),
         crossChatFollowThread: 'at',
@@ -200,6 +245,8 @@ function appendCrossChatFollowThreadBindingUnlocked(
     sessionId,
     deliveryKind: 'detoured_send',
     ...(marker.messageId ? { messageId: marker.messageId } : {}),
+    ...(marker.deliveryId ? { deliveryId: marker.deliveryId } : {}),
+    ...(marker.followThreadAliasOnly ? { followThreadAliasOnly: true } : {}),
     targetChatId: marker.targetChatId!,
     ...(marker.targetRootMessageId ? { targetRootMessageId: marker.targetRootMessageId } : {}),
     crossChatFollowThread: marker.crossChatFollowThread!,

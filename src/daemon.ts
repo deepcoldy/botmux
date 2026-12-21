@@ -60,6 +60,7 @@ import {
   type CrossChatFollowedThreadMatch,
   type CrossChatFollowedThreadOrigin,
 } from './services/cross-chat-thread-binding.js';
+import { recordDispatchFollowThread } from './services/cross-chat-follow-thread-store.js';
 import { clearTakeoverModelSources } from './core/model-pin.js';
 import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers, forbiddenReadWriteMessage, readOnlyLauncherMountMessage } from './services/sandbox-path-guard.js';
 import { registerSessionContractPrimary } from './core/session-contract-primary.js';
@@ -461,7 +462,7 @@ import { setTurnResultRuntime } from './core/turn-result-runtime.js';
 import { setUsageLedgerPricingResolver, setUsageLedgerProviderResolver, setUsageLedgerRecordSink } from './services/usage-ledger.js';
 import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.js';
 import { resolvePricingConfig } from './services/model-pricing.js';
-import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
+import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripCommandLaneMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
 import { getGroupContextSettings, groupContextBlocksHistory } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn, captureNativeGroupContextInput } from './services/group-context-runtime.js';
@@ -6470,7 +6471,6 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     turnId: botActorOwnerInitial.origin?.turnId,
     identityTurnId: botActorOwnerInitial.origin?.identityTurnId,
     dispatchAttempt: botActorOwnerInitial.origin?.dispatchAttempt,
-    capability: botActorOwnerInitial.origin?.capability,
     callerOpenId: botActorOwnerInitial.origin?.callerOpenId,
     caller: botActorOwnerInitial.caller,
   } : undefined;
@@ -6506,10 +6506,15 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
         || ds.workerGeneration !== botActorOwnerWriteOrigin.generation) return false;
       if (botActorOwnerWriteOrigin.hadManagedOrigin) {
         const liveOrigin = live.origin;
+        // The capability token changes whenever the worker republishes the
+        // same turn's origin (for example when the CLI prompt becomes ready or
+        // input is written to the CLI). That is still the same execution.
+        // Comparing the token here rejected the owner publication still in
+        // flight, and no later step published it again, so the turn's tools
+        // found no identity.
         if (!liveOrigin || liveOrigin.turnId !== botActorOwnerWriteOrigin.turnId
           || liveOrigin.identityTurnId !== botActorOwnerWriteOrigin.identityTurnId
           || liveOrigin.dispatchAttempt !== botActorOwnerWriteOrigin.dispatchAttempt
-          || liveOrigin.capability !== botActorOwnerWriteOrigin.capability
           || liveOrigin.callerOpenId !== botActorOwnerWriteOrigin.callerOpenId) return false;
         const turnIsLive = ds.worker
           ? identityDecisionTurnIsLive(ds, turnId)
@@ -11797,9 +11802,11 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
     return jsonRes(res, 409, { ok: false, error: 'origin_not_sendable' });
   }
 
+  const { followThreadEpoch } = ds.session;
+  const sourceTurnId = ds.managedTurnOrigin?.turnId;
   const sourceWriteOptions = withIsolatedDispatchSinkFence(
     ds,
-    sessionTopicWriteOptions(ds, ds.managedTurnOrigin?.turnId),
+    sessionTopicWriteOptions(ds, sourceTurnId),
     isTrustedHostIpcRequest(req),
   );
 
@@ -11902,6 +11909,7 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
       turnId: ownerTurn, session: ds.session, activeTurn: ds.activeInteractiveTurn })
     ? { openId: ownerCaller.requestUserOpenId, receivingAppId: targetAppIds[0]!, receivingChatId: targetChatId } : undefined;
   let dispatchRoot: string;
+  const sentAtMs = performance.timeOrigin + performance.now();
   try {
     dispatchRoot = await sendMessage(ds.larkAppId, targetChatId, seedText, 'text', undefined, undefined, sourceWriteOptions);
   } catch (error) {
@@ -11913,6 +11921,12 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
       error: 'dispatch_seed_send_failed',
       detail: error instanceof Error ? error.message : String(error),
     });
+  }
+  if (targetChatId !== ds.chatId && !recordDispatchFollowThread({
+    dataDir: config.session.dataDir, sessionId, followThreadEpoch, sourceTurnId,
+    targetChatId, messageId: dispatchRoot, sentAtMs,
+  })) {
+    logger.warn(`[dispatch] follow binding failed session=${sessionId} root=${dispatchRoot}`);
   }
   if (legacyPublishFallback) {
     return jsonRes(res, 200, { ok: true, dispatchRoot, mode: 'legacy-fallback' });
@@ -12246,6 +12260,7 @@ ipcRoute('POST', DISPATCH_USER_DELIVERY_ROUTE, async (req, res) => {
   if (!isTrustedHostIpcRequest(req) && !isolatedDispatchOutputSinkAllowed(ds)) {
     return jsonRes(res, 409, { ok: false, error: 'origin_not_sendable' });
   }
+  const { sessionId, followThreadEpoch } = ds.session;
   const sourceTurnId = ds.managedTurnOrigin?.turnId;
   const sourceWriteOptions = withIsolatedDispatchSinkFence(
     ds,
@@ -12526,7 +12541,22 @@ ipcRoute('POST', DISPATCH_USER_DELIVERY_ROUTE, async (req, res) => {
         await assertTaskNotDenied();
         await sourceWriteOptions.beforeWrite();
       } } : sourceWriteOptions;
-    const post = () => replyMessage(ds.larkAppId, rootId, kickoff.content, 'post', true, sharedUuid, undefined, { ...ordinaryOptions, beforeWrite: async () => { await ordinaryOptions.beforeWrite(); sharedFence?.(); } });
+    const post = async () => {
+      // Order by dispatch start, since provider acknowledgements can arrive out of order.
+      const sentAtMs = performance.timeOrigin + performance.now();
+      const messageId = await replyMessage(ds.larkAppId, rootId, kickoff.content, 'post', true, sharedUuid, undefined, {
+        ...ordinaryOptions, beforeWrite: async () => { await ordinaryOptions.beforeWrite(); sharedFence?.(); },
+      });
+      // Bind the provider receipt before delegation bookkeeping can fail. This only
+      // routes actual mentions. The worker still chooses report OR automatic @.
+      if (chatId !== ds.chatId && !recordDispatchFollowThread({
+        dataDir: config.session.dataDir, sessionId, followThreadEpoch, sourceTurnId,
+        targetChatId: chatId, targetRootMessageId: rootId, messageId, sentAtMs,
+      })) {
+        logger.warn(`[dispatch] follow binding failed session=${sessionId} root=${rootId} message=${messageId}`);
+      }
+      return messageId;
+    };
     const kickoffProtocol = kickoff.protocol;
     const send = kickoffProtocol && protocolSecret
       ? () => deliverWithDispatchTurnProtocol({
@@ -13271,7 +13301,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       // A capability-only caller in a p2p turn must not aim the task at another
       // chat the bot happens to be in unless the operator is a member there.
       || ((ds.chatType === 'group' || (!trustedHost && !privateTask && task.chatId !== ds.chatId))
-        && !(await listChatMemberOpenIds(ds.larkAppId, authorizationChatId)).includes(controlOpenId))) {
+        && !(await findCurrentChatUserMembers(ds.larkAppId, authorizationChatId, [controlOpenId])).has(controlOpenId))) {
       return jsonRes(res, 403, { ok: false, error: talkerOwner ? 'schedule_talker_operator_denied'
         : botTurnFollowUp ? 'schedule_bot_turn_follow_up_controller_denied' : 'schedule_delegation_operator_denied' });
     }
@@ -13791,6 +13821,8 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
         && freshAuthority.controlOpenId === authority!.controlOpenId
         && freshAuthority.controlUnionId === authority!.controlUnionId
         && freshAuthority.task.chatId === authority!.task.chatId
+        && JSON.stringify(freshAuthority.task.chatIds) === JSON.stringify(authority!.task.chatIds)
+        && JSON.stringify(freshAuthority.task.resultDelivery) === JSON.stringify(authority!.task.resultDelivery)
         && freshAuthority.task.ownerOpenId === authority!.task.ownerOpenId
         && freshAuthority.task.ownerUnionId === authority!.task.ownerUnionId
         && originalTalkerGroupTurn(freshAuthority, appId, talkerTarget.chatId)
@@ -32821,8 +32853,15 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   const followupContent = parsed.content.trim();
   let content = composeForwardFollowupContent(forwardSeedContent, followupContent);
-  // Strip leading @<bot> mentions so "@bot /oncall bind" is recognized as a command.
-  let cmdContent = stripLeadingMentions(newTopicCommandLane, followupMentions);
+  // 命令车道：先按位置剥前导 @（任意身份），再按身份剥本 bot 的任意位置 @，
+  // 于是 "@bot /oncall bind" 与 "/login bytedcli eu-ttp @bot" 都不会把寻址
+  // 当成命令参数。其他人/机器人的 @ 保留（可能是有效参数）。
+  const selfBotForCommand = getBot(larkAppId);
+  let cmdContent = stripCommandLaneMentions(
+    newTopicCommandLane,
+    followupMentions,
+    { botOpenId: selfBotForCommand.botOpenId, larkAppId },
+  );
 
   // `/t` / `/topic` — force the bot to reply in a thread, even in 普通群.
   // In 普通群 the inbound message is chat-scope by default; override to
@@ -32837,7 +32876,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 解析出的规格在建会话时逐项落到 workingDir / title / modelPin /
   // reasoningEffort（仅 effort 的既有路径）。任一项校验失败就在**改 scope 之前**回一句用法错误并返回——
   // 于是拒绝路径不开新话题、不发选仓卡、不留会话记录（fail closed，D5）。
-  const selfBotForHeader = getBot(larkAppId);
+  const selfBotForHeader = selfBotForCommand;
   const strippedTopicHeader = stripBotMentions(
     cmdContent,
     followupMentions,
@@ -35893,10 +35932,16 @@ async function handleThreadReplyAdmittedInner(
   };
 
   let content = ctx.substituteTrigger?.promptText ?? parsed.content.trim();
-  // Strip leading @<bot> mentions so "@bot /restart" is recognized as a command.
+  // 命令车道与新话题入口共用 stripCommandLaneMentions：前导 @ 按位置剥、本 bot
+  // 的尾部 @ 按身份剥，避免结尾寻址变成多余的命令参数；其他提及保留。
   // threadCommandLane 是免@ 命令模板改写**之前**的正文；没有模板时与 content
   // 逐字相同（见上方 threadCommandPrompt 处的说明）。
-  let cmdContent = stripLeadingMentions(threadCommandLane, followupMentions);
+  const selfBotForCommand = getBot(larkAppId);
+  let cmdContent = stripCommandLaneMentions(
+    threadCommandLane,
+    followupMentions,
+    { botOpenId: selfBotForCommand.botOpenId, larkAppId },
+  );
   // The original /ai token remains in the command lane. Only model-facing text
   // loses the prefix, so `/ai /stop` can never become a daemon control command.
   if (ctx.substituteTrigger?.promptText !== undefined) parsed.content = ctx.substituteTrigger.promptText;
@@ -45546,10 +45591,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                             ?? selectedSession.session.cliId
                             ?? selectedBotCliId)
                           : undefined;
-                        // Only a real TRAE dispatch participates in the handoff
-                        // ledger. Other CLIs' ordinary dispatch errors must never
-                        // be converted into a 30-minute TRAE retry storm.
-                        if (targetCliId !== 'traex') return true;
+                        // A retry of a parked run must fence the send even for
+                        // non-TRAE workers. A crash after IPC must not leave a
+                        // waiting target eligible for duplicate delivery.
+                        if (targetCliId !== 'traex' && !parked) return true;
                         // Persist `dispatching` before the input can reach a
                         // worker: a crash after this point is never auto-replayed.
                         // Return the durable result — `executeScheduledTask` must
@@ -45697,7 +45742,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         }
         scheduler.parkDeferredRun(task.id, executionContext, {
           runId: executionContext.runId,
-          detail: `managed TRAE runtime handoff: waiting for ${deferredResults.length} target(s)`,
+          detail: `scheduled dispatch: waiting for ${deferredResults.length} target(s)`,
           ...(additionalPrompt ? { additionalPrompt } : {}),
           precondition: precondition.precondition === 'disabled' || precondition.precondition === 'passed'
             ? precondition.precondition
