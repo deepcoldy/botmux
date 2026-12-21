@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import './core/plugins/aot-dotenv-bootstrap.js';
 import { mkdirSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';

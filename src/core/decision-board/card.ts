@@ -848,8 +848,13 @@ export class DecisionCards {
     // 或因换群配置直接返回。待拍板但 owner 暂缺时不抢先补发（可能从未受理），保留句柄等 owner 恢复。
     if (rec?.sendUuid && (item.state !== 'decide' || !stewardDecisionCardsOn(steward) || this.deps.hasOwner())) {
       const target = rec.pendingChatId ?? rec.chatId;
+      const retirePrevious = rec.chatId !== target
+        ? 'moved'
+        : item.state === 'decide' && stewardDecisionCardsOn(steward)
+          ? 'superseded'
+          : 'replaced';
       await this.post(seq, target, rec.messageId
-        ? { previous: rec, retirePrevious: rec.chatId === target ? 'superseded' : 'moved' }
+        ? { previous: rec, retirePrevious }
         : { placeholder: rec });
       await this.syncOnce(seq, { create: false });
       return;
@@ -961,7 +966,7 @@ export class DecisionCards {
   private async post(
     seq: number,
     chatId: string,
-    opts?: { placeholder?: BoardCardRecord; previous?: BoardCardRecord; retirePrevious?: 'moved' | 'superseded'; fresh?: boolean },
+    opts?: { placeholder?: BoardCardRecord; previous?: BoardCardRecord; retirePrevious?: 'moved' | 'superseded' | 'replaced'; fresh?: boolean },
   ): Promise<void> {
     const store = this.deps.store();
     const app = this.deps.appId();
@@ -1022,7 +1027,10 @@ export class DecisionCards {
     }, Math.max(Date.now(), storedItem.stateAt));
     this.deps.log('info', `[decision-board] posted decision card for #${seq} in ${chatId} (${messageId})`);
     if (previous?.messageId && previous.messageId !== messageId && opts?.retirePrevious) {
-      const retired = this.render(seq, opts.retirePrevious);
+      const retireReason = opts.retirePrevious === 'superseded' && (storedItem.state !== 'decide' || !this.enabled())
+        ? 'replaced'
+        : opts.retirePrevious;
+      const retired = this.render(seq, retireReason);
       if (retired) {
         try { await this.deps.updateCard(previous.messageId, JSON.stringify(retired.card)); }
         catch (error) {

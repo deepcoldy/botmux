@@ -72,7 +72,7 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
 
       - name: Sync version from git tag to package.json
@@ -401,7 +401,7 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
 
       - name: Upgrade npm for Trusted Publishing
@@ -784,7 +784,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         if: matrix.glibc_baseline == ''
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       # Only the darwin leg installs here (linux installs inside the glibc-baseline
       # container); node-pty's darwin prebuilds are what the embed plugin bundles.
       - if: matrix.glibc_baseline == ''
@@ -820,8 +820,15 @@ jobs:
         # broken binary.
         run: |
           mkdir -p dist-bin
+          host_arch="$(node -p 'process.arch')"
           for t in ${{ matrix.targets }}; do
-            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}"
+            compile_mode=()
+            if [ "$t" != "bun-darwin-${host_arch}" ]; then
+              # Bun 1.5 AOT only supports the native OS/arch. Keep the
+              # cross-compiled cell on the legacy JIT runtime explicitly.
+              compile_mode=(--no-aot)
+            fi
+            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}" "${compile_mode[@]}"
           done
 
       - name: Verify Mach-O signatures on every darwin binary
@@ -999,7 +1006,7 @@ jobs:
 
               # setup-bun does not support musl, and npm ships musl builds of bun
               # (@oven/bun-linux-{x64,aarch64}-musl), so npm is the way in.
-              node scripts/ci-net-retry.mjs npm i -g bun@1.4.4 --loglevel=error
+              node scripts/ci-net-retry.mjs npm i -g bun@1.5.0 --loglevel=error
               echo "bun $(bun --version) on $(uname -m)"
 
               # Compiles node-pty against MUSL — the whole point of this job.

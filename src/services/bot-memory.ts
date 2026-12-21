@@ -34,6 +34,8 @@ import { resolveBotsConfigFile } from '../core/config-dir.js';
 import { normalizeTraceFollowup } from '../core/oncall-trace-followup.js';
 import { sanitizeWikiSingleLine } from '../core/wiki/inbox-format.js';
 import {
+  extractWikiFrontmatterV2Fields,
+  formatWikiStatusPrefix,
   initCompiledWiki,
   lintCompiledWiki,
   normalizeCompiledWikiConfig,
@@ -47,7 +49,9 @@ import {
   WIKI_L1_HARD_MAX_LINES,
   WIKI_TEMPLATES,
   type CompiledWikiConfig,
+  type WikiFrontmatterV2Fields,
   type WikiInboxKind,
+  type WikiPageStatus,
   type WikiTemplateId,
 } from '../core/wiki/index.js';
 import {
@@ -2124,12 +2128,26 @@ export async function approveBotMemoryProposal(
       for (const change of proposal.changes) {
         const dir = dirname(change.path);
         if (dir && dir !== '.') plannedDirs.add(dir);
+        let existingV2: WikiFrontmatterV2Fields | undefined;
+        if (change.action === 'update') {
+          try {
+            const existingRaw = readBoundedRegularFile(
+              join(canonicalRoot, ...change.path.split('/')),
+              BOT_MEMORY_MAX_FILE_BYTES,
+            ).buf.toString('utf8');
+            const parsedExisting = parseWikiFrontmatter(existingRaw);
+            existingV2 = extractWikiFrontmatterV2Fields(parsedExisting.ok ? parsedExisting.data : undefined);
+          } catch {
+            // If unreadable, proceed with v1 fields only.
+          }
+        }
         const rendered = renderFormalPageMarkdown({
           title: change.title,
           type: change.category,
           updated: dateStr,
           summary: change.summary,
           sources: change.sources,
+          v2: existingV2,
           body: change.afterBody,
         });
         if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
@@ -4151,6 +4169,7 @@ function renderFormalPageMarkdown(opts: {
   updated: string;
   summary: string;
   sources?: readonly string[];
+  v2?: WikiFrontmatterV2Fields;
   body: string;
 }): string {
   const title = sanitizeWikiSingleLine(opts.title);
@@ -4171,6 +4190,70 @@ function renderFormalPageMarkdown(opts: {
       lines.push(`  - ${JSON.stringify(src)}`);
     }
   }
+  const v2 = opts.v2;
+  if (v2) {
+    if (v2.aliases && v2.aliases.length > 0) {
+      const seenAliases = new Set<string>();
+      const cleanAliases: string[] = [];
+      for (const entry of v2.aliases) {
+        const cleaned = sanitizeWikiSingleLine(entry);
+        if (!cleaned) continue;
+        const key = cleaned.toLowerCase();
+        if (seenAliases.has(key)) continue;
+        seenAliases.add(key);
+        cleanAliases.push(cleaned);
+      }
+      if (cleanAliases.length > 0) {
+        lines.push('aliases:');
+        for (const alias of cleanAliases) {
+          lines.push(`  - ${JSON.stringify(alias)}`);
+        }
+      }
+    }
+    if (v2.status) {
+      lines.push(`status: ${v2.status}`);
+    }
+    if (v2.status === 'superseded' && v2.superseded_by) {
+      const cleanTarget = sanitizeWikiSingleLine(v2.superseded_by);
+      if (cleanTarget) {
+        lines.push(`superseded_by: ${JSON.stringify(cleanTarget)}`);
+      }
+    }
+    if (v2.assumptions && v2.assumptions.length > 0) {
+      const cleanAssumptions = v2.assumptions
+        .map((s) => sanitizeWikiSingleLine(s))
+        .filter((s) => s.length > 0);
+      if (cleanAssumptions.length > 0) {
+        lines.push('assumptions:');
+        for (const item of cleanAssumptions) {
+          lines.push(`  - ${JSON.stringify(item)}`);
+        }
+      }
+    }
+    if (v2.review_after) {
+      const cleanReview = sanitizeWikiSingleLine(v2.review_after);
+      if (cleanReview) {
+        lines.push(`review_after: ${cleanReview}`);
+      }
+    }
+    if (v2.owners && v2.owners.length > 0) {
+      const cleanOwners = v2.owners
+        .map((s) => sanitizeWikiSingleLine(s))
+        .filter((s) => s.length > 0);
+      if (cleanOwners.length > 0) {
+        lines.push('owners:');
+        for (const owner of cleanOwners) {
+          lines.push(`  - ${JSON.stringify(owner)}`);
+        }
+      }
+    }
+    if (v2.scope) {
+      const cleanScope = sanitizeWikiSingleLine(v2.scope);
+      if (cleanScope) {
+        lines.push(`scope: ${JSON.stringify(cleanScope)}`);
+      }
+    }
+  }
   lines.push('---', '');
   const cleanBody = opts.body
     .replace(/\r\n?/g, '\n')
@@ -4188,6 +4271,8 @@ interface FormalPageMeta {
   type: BotMemoryCategory;
   title: string;
   summary: string;
+  status: WikiPageStatus;
+  supersededBy?: string;
 }
 
 function collectMarkdownFilesUnder(
@@ -4260,7 +4345,16 @@ function scanFormalPages(canonicalRoot: string): FormalPageMeta[] {
         sanitizeWikiSingleLine(fm?.summary) || deriveSummary(parsed.body, title),
         MAX_SUMMARY_CHARS,
       );
-      pages.push({ relPath: file.relPath, type: pageType, title, summary });
+      const v2 = extractWikiFrontmatterV2Fields(fm);
+      const status: WikiPageStatus = v2.status ?? 'active';
+      pages.push({
+        relPath: file.relPath,
+        type: pageType,
+        title,
+        summary,
+        status,
+        ...(v2.superseded_by ? { supersededBy: v2.superseded_by } : {}),
+      });
     }
   }
   pages.sort((a, b) => compareAscii(a.relPath, b.relPath));
@@ -4328,8 +4422,9 @@ function rebuildIndexMarkdown(
   const formatEntry = (page: FormalPageMeta): string => {
     const label = escapeMarkdownBracketText(page.title);
     const target = encodeMarkdownLinkTarget(page.relPath);
+    const statusPrefix = formatWikiStatusPrefix(page.status, page.supersededBy);
     const summary = escapeMarkdownBracketText(page.summary);
-    return `- [${label}](${target}) — ${summary}`;
+    return `- [${label}](${target}) — ${statusPrefix}${summary}`;
   };
 
   // Standard grouped layout (matches starter templates).
@@ -7837,6 +7932,7 @@ export async function saveBotMemoryPage(
         }
         const parsed = parseWikiFrontmatter(existingRaw);
         const existingSources = extractValidSources(parsed.ok ? parsed.data : undefined);
+        const existingV2 = extractWikiFrontmatterV2Fields(parsed.ok ? parsed.data : undefined);
         const nextCategory: BotMemoryCategory = req.category ?? classified.category;
         const summary = req.summary !== undefined && sanitizeWikiSingleLine(req.summary)
           ? sanitizeWikiSingleLine(req.summary)
@@ -7847,6 +7943,7 @@ export async function saveBotMemoryPage(
           updated: dateStr,
           summary,
           sources: existingSources,
+          v2: existingV2,
           body: bodyText,
         });
         if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {

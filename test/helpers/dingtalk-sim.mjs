@@ -17,6 +17,17 @@ export class DingTalkSim {
   async start() {
     this.http = createServer(async (request, response) => {
       try {
+        // Local health probes may use GET /; they are not DingTalk JSON API
+        // calls. Keep POST required for every actual endpoint below.
+        if (request.method === 'GET' && new URL(request.url, 'http://127.0.0.1').pathname === '/') {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end('{}');
+          return;
+        }
+        // WebSocket handshakes are legitimate GET upgrades, not DingTalk JSON
+        // API calls. Bun 1.5 exposes them through the same request listener;
+        // leave those to WebSocketServer instead of asserting POST and a body.
+        if (request.headers.upgrade?.toLowerCase() === 'websocket') return;
         assert.equal(request.method, 'POST');
         const path = new URL(request.url, 'http://127.0.0.1').pathname;
         let raw = ''; for await (const chunk of request) { raw += chunk; assert.ok(raw.length < 65536); }

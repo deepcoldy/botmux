@@ -210,14 +210,14 @@ jobs:
         if: steps.binary-gate.outputs.docs_only == 'true'
         run: node scripts/audit-public-domains.mjs
 
-      # Bun is the package manager (packageManager: bun@1.4.4). node-pty's install
+      # Bun is the package manager (packageManager: bun@1.5.0). node-pty's install
       # script runs only because it is in `trustedDependencies` — bun skips
       # dependency lifecycle scripts otherwise, and the sandbox/PTY tests below
       # need a loadable pty.node (here node-pty's own linux-x64 prebuild).
       - uses: ./.github/actions/setup-bun
         if: steps.binary-gate.outputs.docs_only != 'true'
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - if: steps.binary-gate.outputs.docs_only != 'true'
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       # Partition completeness gate (R2/R3 review fixes): file-set reconciliation
@@ -452,7 +452,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1)
@@ -721,7 +721,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
@@ -971,7 +971,7 @@ jobs:
         # Build inside manylinux_2_28 and execute the full smoke there so the PR
         # gate is byte-for-byte the same compatibility boundary as release.
         run: |
-          scripts/build-linux-glibc-baseline.sh \
+          BOTMUX_MIXED_SMOKE=1 scripts/build-linux-glibc-baseline.sh \
             bun-linux-x64 dist-bin/botmux-linux-x64 \
             "0.0.0-ci.${{ github.run_number }}"
 
@@ -1046,7 +1046,7 @@ jobs:
               # readelf.
               apk add --no-cache python3 make g++ libstdc++ binutils >/dev/null
 
-              node scripts/ci-net-retry.mjs npm i -g bun@1.4.4 --loglevel=error
+              node scripts/ci-net-retry.mjs npm i -g bun@1.5.0 --loglevel=error
               echo "bun $(bun --version) on $(uname -m)"
 
               # Compiles node-pty against MUSL — the entire point of this job.
@@ -1205,7 +1205,7 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
 
       # node-pty SHIPS darwin prebuilds (prebuilds/darwin-{x64,arm64}/pty.node
       # plus the spawn-helper sidecar), which is why ONE macOS runner can emit
@@ -1240,8 +1240,15 @@ jobs:
         # testing a different artifact than the one that ships.
         run: |
           mkdir -p dist-bin
+          host_arch="$(node -p 'process.arch')"
           for t in bun-darwin-x64 bun-darwin-arm64; do
-            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}"
+            compile_mode=()
+            if [ "$t" != "bun-darwin-${host_arch}" ]; then
+              # Bun 1.5 AOT only supports the native OS/arch. Keep the
+              # cross-compiled cell on the legacy JIT runtime explicitly.
+              compile_mode=(--no-aot)
+            fi
+            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}" "${compile_mode[@]}"
           done
 
       - name: Prove each binary really is the arch it is named after

@@ -7,7 +7,7 @@ description: >-
   registry，job 不再多依赖一条 release 下载链路；下载走 scripts/ci-net-retry.mjs 的有界重试。
 inputs:
   bun-version:
-    description: 精确版本号（如 1.4.4），与 package.json 的 packageManager 一致
+    description: 精确版本号（如 1.5.0），与 package.json 的 packageManager 一致
     required: true
 runs:
   using: composite

@@ -410,6 +410,163 @@ describe('CodexAppCotCollector', () => {
     expect(text).not.toContain('…');
   });
 
+  it('recovers the real tail on legacy unindexed streams when a later block has over-long leading whitespace (#5813)', () => {
+    // Exact #5813 repro: unindexed deltas with 3000 leading spaces in block 2.
+    const collector = new CodexAppCotCollector();
+    const entries = [
+      ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'First.' }),
+      ...collector.observe('item/reasoning/summaryTextDelta', {
+        itemId: 'r',
+        delta: `\n\n${' '.repeat(3_000)}Second.`,
+      }),
+      ...collector.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: ['First.', `${' '.repeat(3_000)}Second.`] },
+      }),
+    ];
+    expect(entries.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .toEqual(['First.', 'Second.']);
+
+    // Multi-delta whitespace flooding after hitting cap must not prematurely emit "…"
+    // and must still recover a single-character real tail.
+    const flooded = new CodexAppCotCollector();
+    const floodedEntries = [
+      ...flooded.observe('item/reasoning/summaryTextDelta', { itemId: 'r2', delta: 'First.' }),
+      ...flooded.observe('item/reasoning/summaryTextDelta', { itemId: 'r2', delta: `\n\n${' '.repeat(3_000)}` }),
+      ...Array.from({ length: 20 }, () =>
+        flooded.observe('item/reasoning/summaryTextDelta', { itemId: 'r2', delta: ' '.repeat(100) }),
+      ).flat(),
+      ...flooded.observe('item/reasoning/summaryTextDelta', { itemId: 'r2', delta: 'X' }),
+      ...flooded.observe('item/completed', {
+        item: { id: 'r2', type: 'reasoning', summary: ['First.', `${' '.repeat(3_000)}X`] },
+      }),
+    ];
+    expect(floodedEntries.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .toEqual(['First.', 'X']);
+
+    // Unindexed stream with no explicit newline separator and non-sentence block 1.
+    const noNewline = new CodexAppCotCollector();
+    const noNewlineEntries = [
+      ...noNewline.observe('item/reasoning/summaryTextDelta', { itemId: 'r3', delta: 'First' }),
+      ...noNewline.observe('item/reasoning/summaryTextDelta', {
+        itemId: 'r3',
+        delta: `${' '.repeat(3_000)}Second.`,
+      }),
+      ...noNewline.observe('item/completed', {
+        item: { id: 'r3', type: 'reasoning', summary: ['First', `${' '.repeat(3_000)}Second.`] },
+      }),
+    ];
+    expect(noNewlineEntries.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .toEqual(['First', 'Second.']);
+
+    // Unindexed CJK multi-block with over-long padding stays inside byte cap and keeps CJK tail.
+    const cjkBody = '思'.repeat(1_000);
+    const cjkCollector = new CodexAppCotCollector();
+    const cjkEntries = [
+      ...cjkCollector.observe('item/reasoning/summaryTextDelta', { itemId: 'r4', delta: '第一段。' }),
+      ...cjkCollector.observe('item/reasoning/summaryTextDelta', {
+        itemId: 'r4',
+        delta: `\n\n${'　'.repeat(1_500)}${cjkBody}`,
+      }),
+      ...cjkCollector.observe('item/completed', {
+        item: { id: 'r4', type: 'reasoning', summary: ['第一段。', `${'　'.repeat(1_500)}${cjkBody}`] },
+      }),
+    ];
+    const cjkTexts = cjkEntries.filter(entry => entry.kind === 'thinking').map(entry => entry.text);
+    expect(cjkTexts[0]).toBe('第一段。');
+    expect(cjkTexts[1]).toContain('思思思');
+    for (const entry of cjkEntries) {
+      expect(normalizeCodexAppCotMarker({ turnId: 'om_1', entries: [entry] }))
+        .toEqual({ turnId: 'om_1', entries: [entry] });
+    }
+
+    // Divergent authoritative completion must not duplicate or overwrite unrelated streamed text.
+    const divergent = new CodexAppCotCollector();
+    const divergentEntries = [
+      ...divergent.observe('item/reasoning/summaryTextDelta', { itemId: 'r5', delta: 'Original.' }),
+      ...divergent.observe('item/reasoning/summaryTextDelta', { itemId: 'r5', delta: `\n\n${' '.repeat(3_000)}` }),
+      ...divergent.observe('item/completed', {
+        item: { id: 'r5', type: 'reasoning', summary: ['Completely rewritten summary.'] },
+      }),
+    ];
+    expect(divergentEntries.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .not.toContain('Completely rewritten summary.');
+  });
+
+  it('does not let the cap marker coordinate break tail recovery on chunked newline padding', () => {
+    // Review follow-up to #5813: when a newline-rich over-long run is delivered
+    // in chunks, boundary advancement can move `emitted` onto the synthetic cap
+    // "…" coordinate. Mapping that consumed prefix onto the normalized candidate
+    // must ignore the marker (it is never emitted text), otherwise the offset
+    // alignment rejects the whole tail and the real last block is lost.
+    const pad = `${' '.repeat(1_900)}${'\n'.repeat(100)}`;
+    const stream = `First.${pad}Second.`;
+    const collector = new CodexAppCotCollector();
+    const entries = [];
+    for (let index = 0; index < stream.length; index += 100) {
+      entries.push(...collector.observe('item/reasoning/summaryTextDelta', {
+        itemId: 'r',
+        delta: stream.slice(index, index + 100),
+      }));
+    }
+    entries.push(...collector.observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: ['First.', `${pad}Second.`] },
+    }));
+    expect(entries.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .toEqual(['First.', 'Second.']);
+  });
+
+  it('keeps a real streamed ellipsis when recovering a completion-only tail', () => {
+    // Review P2: "…" is ambiguous — it can be a synthetic cap marker OR genuine
+    // model text the stream already emitted. Only a confirmed cap marker may be
+    // dropped from the offset mapping; a real ellipsis must stay so completion
+    // emits just the new tail and never duplicates the ellipsis ("……Tail.").
+    const body = '思'.repeat(117);
+    const collector = new CodexAppCotCollector();
+    const entries = [
+      ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'First.' }),
+      ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: `\n\n  ${body}` }),
+      ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: '…' }),
+      ...collector.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: ['First.', `  ${body}…Tail.`] },
+      }),
+    ];
+    const texts = entries.filter(entry => entry.kind === 'thinking').map(entry => entry.text);
+    expect(texts).toEqual(['First.', `${body}…`, 'Tail.']);
+    expect(texts.join('')).not.toContain('……');
+    expect(texts.join('').split('…').length - 1).toBe(1);
+  });
+
+  it('keeps provenance of a real ellipsis at the exact char-cap boundary when re-capping', () => {
+    // Review P2 follow-up: a genuine "…" can sit exactly at the 2000-char limit
+    // with `full === emitted === 2000` and no cap flag. Appending one more char
+    // makes the cap rebuild a verbatim-identical buffer (the dropped boundary
+    // char and the marker are both "…"), so the prior "real ellipsis" provenance
+    // must be preserved. Otherwise completion strips it and re-emits "…X.".
+    const first = `${'A'.repeat(77)}.`;
+    const body = '@'.repeat(1_917);
+    const suffix = `  ${body}…`;
+    const collector = new CodexAppCotCollector();
+    const all: string[] = [];
+    const send = (delta: string) => {
+      all.push(...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta })
+        .filter(entry => entry.kind === 'thinking').map(entry => entry.text));
+    };
+    send(first);
+    send('\n\n');
+    for (let i = 0; i < suffix.length; i += 120) send(suffix.slice(i, i + 120));
+    send('X');
+    const completion = collector.observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: [first, `  ${body}…X.`] },
+    });
+    all.push(...completion.filter(entry => entry.kind === 'thinking').map(entry => entry.text));
+
+    expect(completion.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .toEqual(['X.']);
+    const joined = all.join('');
+    expect(joined).not.toContain('……');
+    expect(joined.split('…').length - 1).toBe(1);
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [
