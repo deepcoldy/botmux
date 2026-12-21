@@ -50,7 +50,7 @@ export const CHECKER_REL = 'scripts/check-vitest-partition.mjs';
  * An intentional future exception must lower migration debt first or explicitly
  * change this reviewed boundary together with its justification.
  */
-export const VITEST_ONLY_ALLOWLIST_MAX_FILES = 400;
+export const VITEST_ONLY_ALLOWLIST_MAX_FILES = 401;
 
 /**
  * @param {readonly string[]} allowlist

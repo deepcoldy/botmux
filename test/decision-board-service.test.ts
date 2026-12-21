@@ -1512,4 +1512,25 @@ describe('事项关联群', () => {
     await cli({ action: 'add', title: 'n', noChat: '只有 issue' });
     expect(service.detail(2, 'owner').item.noChatReason).toBe('只有 issue');
   });
+
+  it('list --json 的 decide 投影带 progress 和渲染后的 thread 链接：入口日报可直接取进展与话题链接', async () => {
+    await cli({ action: 'add', title: 'owner 要选 A/B', fields: { question: '选哪个？' }, options: ['A=做法一', 'B=做法二'], links: ['thread=oc_dispatch/omt_topic'] });
+    await cli({ action: 'set', ref: '1', fields: { state: 'decide', progress: '已给 A/B 两案，等 owner 拍板' } });
+
+    const decide = await cli({ action: 'list', view: 'decide' });
+    expect(decide.items).toHaveLength(1);
+    expect(decide.items[0]).toMatchObject({ seq: 1, state: 'decide', progress: '已给 A/B 两案，等 owner 拍板' });
+    // itemLinks 只给 Dashboard URL；list 投影还必须带 renderLinks 的真实飞书 thread URL。
+    const threadLink = decide.items[0].links?.find((l: { kind: string }) => l.kind === 'thread');
+    expect(threadLink).toBeTruthy();
+    expect(threadLink.url).toContain('thread/open');
+    expect(threadLink.url).toContain('omt_topic');
+    // decide/accept 不在 active 视图：前置 active 巡检补不上这段进展/链接。
+    const active = await cli({ action: 'list', view: 'active' });
+    expect(active.items).toHaveLength(0);
+    // show 同口径带进展与渲染链接。
+    const shown = await cli({ action: 'show', ref: '1' });
+    expect(shown.item).toMatchObject({ progress: '已给 A/B 两案，等 owner 拍板' });
+    expect(shown.links[0]).toMatchObject({ kind: 'thread', url: expect.stringContaining('thread/open') });
+  });
 });

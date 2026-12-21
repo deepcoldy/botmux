@@ -203,7 +203,7 @@ import { sessionPromptInjection, type PromptInjection } from './prompt-injection
 import { SessionPromptInjectionUpdater } from './session-prompt-injection-update.js';
 import { zeroPromptInjectionUnsupportedReason } from './zero-prompt-support.js';
 import { inheritSessionLaunchConfiguration } from './session-launch-inheritance.js';
-import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret } from '../adapters/cli/sandbox-mode.js';
+import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret, resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 /**
  * Worker pool — manages forking, killing, and lifecycle of worker processes.
  * Extracted from daemon.ts for modularity.
@@ -375,7 +375,12 @@ import { notifySessionClose } from '../features/preview-card/lifecycle-hook.js';
 import { logger } from '../utils/logger.js';
 import { createCliAdapterSync, type CliAdapterOptions } from '../adapters/cli/registry.js';
 import { antigravityTransport, readAntigravityTransportMarker } from '../services/antigravity-transport.js';
-import { createAntigravitySharedServerBinding } from '../services/antigravity-shared-server.js';
+import { AgyCliServerClient, createAntigravitySharedServerBinding } from '../services/antigravity-shared-server.js';
+import {
+  antigravitySharedOpeningTakeoverWriteOptions,
+  captureAntigravitySharedOpeningTakeoverSnapshot,
+  openAntigravitySharedConversation,
+} from './shared-antigravity-opening.js';
 import { doubaoTransport } from '../services/doubao-transport.js';
 import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { cliSupportsConfigDir } from './cli-config-dir.js';
@@ -29323,8 +29328,8 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
   const previous = ds.session.pendingSharedResumeImportPrevious;
   if (!previous) return 'none';
   const imported = {
+    ...captureAntigravitySharedOpeningTakeoverSnapshot(ds.session),
     workingDir: ds.session.workingDir,
-    cliSessionId: ds.session.cliSessionId,
     cliConfigDir: ds.session.cliConfigDir,
     adoptedFrom: ds.session.adoptedFrom ? structuredClone(ds.session.adoptedFrom) : undefined,
     title: ds.session.title,
@@ -29349,6 +29354,7 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
     Object.assign(ds.session, importedSession);
   };
   const { hasHistory: previousHasHistory, ...previousSession } = previous;
+  const rollbackWriteOptions = antigravitySharedOpeningTakeoverWriteOptions(previous, imported);
   ds.workingDir = previous.workingDir;
   ds.adoptedFrom = previous.adoptedFrom
     ? structuredClone(previous.adoptedFrom) as DaemonSession['adoptedFrom']
@@ -29366,10 +29372,23 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
   ds.session.pendingSharedResumeImportGeneration = previous.pendingSharedResumeImportGeneration;
   ds.session.pendingForkSession = previous.pendingForkSession;
   ds.session.projectImportPending = previous.projectImportPending;
+  if (previous.antigravitySharedOpening !== undefined) {
+    // A persisted opening marks the new snapshot shape. JSON drops undefined
+    // keys, so explicitly restore every field in this group instead of letting
+    // receipts written after the snapshot leak through Object.assign.
+    ds.session.antigravitySharedOpening = structuredClone(previous.antigravitySharedOpening);
+    ds.session.sharedServer = previous.sharedServer === undefined ? undefined : structuredClone(previous.sharedServer);
+    ds.session.lastTurn = previous.lastTurn === undefined ? undefined : structuredClone(previous.lastTurn);
+    ds.session.lastHumanMessageAt = previous.lastHumanMessageAt;
+  }
   ds.session.pendingSharedResumeImportPrevious = undefined;
   if (ds.initConfig) ds.initConfig.forkSession = previous.pendingForkSession;
   try {
-    sessionStore.updateSession(ds.session);
+    if (rollbackWriteOptions.antigravitySharedBindingTransition) {
+      sessionStore.updateSession(ds.session, rollbackWriteOptions);
+    } else {
+      sessionStore.updateSession(ds.session);
+    }
   } catch (error) {
     restoreImported();
     logger.warn(`[${tag(ds)}] Failed to roll back resume import without callback: ${String(error)}`);
@@ -30366,7 +30385,243 @@ function forkWorkerPrepared(
         || current.session.backgroundExecutionEpoch !== handoff.backgroundEpoch
         || current.initialStartClaimToken !== handoff.claimToken
         || !current.session.queuedActivationPending
-        || (!current.session.sharedThreadOpening && !current.session.existingAppServerEndpoint)) return;
+        || (!current.session.sharedThreadOpening
+          && !current.session.existingAppServerEndpoint
+          && !current.session.antigravitySharedOpening
+          && !current.session.sharedServer)) return;
+      handoff.replay();
+    });
+    return true;
+  }
+  if (ds.session.antigravitySharedOpening && !ds.session.sharedServer) {
+    const effectiveEnv = sessionEffectiveEnvForSession(ds, botCfg);
+    // Reuse worker's sandbox resolver BEFORE any remote CreateConversation RPC
+    // so BOTMUX_SANDBOX=1/oncall/scratch (and invalid values!) fail closed
+    // before mutating the external shared server.
+    const sessionSandboxMode = resolveSandboxMode({
+      configSandbox: ds.session.sandbox,
+      readIsolation: botCfg.readIsolation === true,
+      envValue: process.env.BOTMUX_SANDBOX,
+    });
+    const botSandboxMode = resolveSandboxMode({
+      configSandbox: botCfg.sandbox,
+      readIsolation: botCfg.readIsolation === true,
+      envValue: process.env.BOTMUX_SANDBOX,
+    });
+    if (
+      ds.session.cliId !== 'antigravity'
+      || ds.session.cliSessionId
+      || ds.worker
+      || botCfg.readIsolation === true
+      || !!botCfg.wrapperCli?.trim()
+      || protectedHttpEgressPolicy
+      || sessionSandboxMode !== 'off'
+      || botSandboxMode !== 'off'
+      || antigravityTransport(
+        effectiveEnv.AGY_BOTMUX_TRANSPORT !== undefined
+          ? { AGY_BOTMUX_TRANSPORT: effectiveEnv.AGY_BOTMUX_TRANSPORT }
+          : undefined,
+      ) === 'acp'
+      || ds.pendingRawInput
+      || promptPayload.codexAppInput
+    ) {
+      throw new Error('New Antigravity shared conversation requires an ordinary unsandboxed Antigravity topic');
+    }
+    const openingTurnId = initTurnId ?? ds.session.queuedActivationTurnId;
+    if (prompt.length > 0) {
+      if (!openingTurnId) throw new Error('Antigravity shared opening requires a durable turn identity');
+      const previous = ds.session.queuedActivationTurnId === openingTurnId
+        ? ds.session.queuedActivationInput
+        : ds.session.queuedActivationTail?.find(entry => entry.turnId === openingTurnId)?.cliInput;
+      if (previous) {
+        const previousComparable = { ...previous };
+        const promptComparable = { ...promptPayload };
+        delete previousComparable.enqueuedAt;
+        delete promptComparable.enqueuedAt;
+        if (!isDeepStrictEqual(
+          JSON.parse(JSON.stringify(previousComparable)),
+          JSON.parse(JSON.stringify(promptComparable)),
+        )) {
+          throw new Error('Antigravity shared opening turn payload changed');
+        }
+      }
+      if (!previous) admitQueuedActivationTail(ds, {
+        userPrompt: prompt, cliInput: promptPayload, turnId: openingTurnId,
+        ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
+        ...(initDispatchAttempt !== undefined ? { dispatchAttempt: initDispatchAttempt } : {}),
+      }, undefined, { codexAppInputGateFrozen: initCodexAppInputGateFrozen });
+    }
+    if (!ds.session.queuedActivationPending && !promoteQueuedActivationTail(ds, { send: false })) {
+      throw new Error('Antigravity shared opening has no queued input');
+    }
+    const opening = ds.session.antigravitySharedOpening;
+    const effectiveHome = opening.home ?? effectiveEnv.HOME ?? homedir();
+    const binding = createAntigravitySharedServerBinding(opening.serverFile, effectiveHome);
+    if (!opening.cwd || !opening.home) {
+      const cwd = opening.cwd ?? (cb.getSessionWorkingDir(ds) || homedir());
+      if (!existsSync(cwd)) {
+        throw missingWorkingDirRefusal(cwd, openingTurnId);
+      }
+      const title = opening.title ?? (ds.session.nativeSessionTitle || ds.session.title);
+      const routeRevision = ds.session.projectRouteRevision;
+      sessionStore.mutateOwnedSessionsAtomically([ds.session.sessionId], rows => {
+        const row = rows.get(ds.session.sessionId);
+        const current = row?.antigravitySharedOpening;
+        if (!row || !current) return;
+        current.serverFile = binding.serverFile;
+        current.home = binding.home;
+        current.cwd = cwd;
+        current.title = title;
+        current.projectRouteRevision = routeRevision;
+      }, { sharedThreadOpeningWrite: true });
+      opening.serverFile = binding.serverFile;
+      opening.home = binding.home;
+      opening.cwd = cwd;
+      opening.title = title;
+      opening.projectRouteRevision = routeRevision;
+    }
+    reportAdmission('deferred');
+    const pending = pendingSharedThreadOpenings.get(ds.session.sessionId);
+    if (pending) {
+      const sameHandoff = pending.handoff?.ds === ds
+        && pending.handoff.generation === ds.session.workerGeneration
+        && pending.handoff.route === ds.session.projectRouteRevision
+        && pending.handoff.activationToken === ds.session.queuedActivationToken
+        && pending.handoff.backgroundEpoch === ds.session.backgroundExecutionEpoch
+        && pending.handoff.claimToken === ds.initialStartClaimToken;
+      if (pending.owner !== ds && findActiveBySessionId(ds.session.sessionId) === ds && !sameHandoff) {
+        pending.handoff = {
+          ds,
+          generation: ds.session.workerGeneration,
+          route: ds.session.projectRouteRevision,
+          activationToken: ds.session.queuedActivationToken,
+          backgroundEpoch: ds.session.backgroundExecutionEpoch,
+          claimToken: ds.initialStartClaimToken,
+          replay: () => replaySharedThreadActivation(ds, opts, {
+            openingTurnId, durablePrimaryInbox: initDurablePrimaryInbox, atMostOnce: initAtMostOnce,
+          }),
+        };
+      }
+      return true;
+    }
+    const launchDefaults = !opening.conversationId && !opening.phase
+      ? sessionAgentConfig(ds, botCfg) : undefined;
+    const openingAttempt: PendingSharedThreadOpening = { owner: ds };
+    pendingSharedThreadOpenings.set(ds.session.sessionId, openingAttempt);
+    const generation = ds.session.workerGeneration;
+    const route = ds.session.projectRouteRevision;
+    const activationToken = ds.session.queuedActivationToken;
+    const backgroundEpoch = ds.session.backgroundExecutionEpoch;
+    void (async () => {
+      const client = new AgyCliServerClient({
+        serverFile: binding.serverFile,
+        home: binding.home,
+      });
+      await openAntigravitySharedConversation(
+        change => sessionStore.mutateOwnedSessionsAtomically(
+          [ds.session.sessionId],
+          rows => change(rows.get(ds.session.sessionId)!),
+          { nonblocking: true, sharedThreadOpeningWrite: true },
+        ).result,
+        client,
+        launchDefaults,
+        {
+          // Clearing 'creating' after a definite pre-creation refusal uses a
+          // blocking write so transient SQLITE_BUSY does not leave the topic
+          // stranded in fail-closed 'creating' state.
+          clearCreatingMutate: change => sessionStore.mutateOwnedSessionsAtomically(
+            [ds.session.sessionId],
+            rows => change(rows.get(ds.session.sessionId)!),
+            { sharedThreadOpeningWrite: true },
+          ).result,
+          // Checkpoint 2 carries the already-known remote conversationId, so its
+          // commit uses a blocking writer (with the opening function's bounded
+          // retry) to avoid losing the receipt to a fast nonblocking busy failure.
+          checkpointMutate: change => sessionStore.mutateOwnedSessionsAtomically(
+            [ds.session.sessionId],
+            rows => change(rows.get(ds.session.sessionId)!),
+            { sharedThreadOpeningWrite: true },
+          ).result,
+        },
+      );
+      if (
+        findActiveBySessionId(ds.session.sessionId) !== ds
+        || ds.session.status !== 'active'
+        || ds.session.workerGeneration !== generation
+        || ds.session.projectRouteRevision !== route
+        || ds.session.queuedActivationToken !== activationToken
+        || ds.session.backgroundExecutionEpoch !== backgroundEpoch
+      ) return;
+      const saved = sessionStore.getOwnedSession(ds.session.sessionId);
+      if (!saved?.cliSessionId || !saved.sharedServer) throw new Error('Antigravity shared binding missing');
+      ds.session.workingDir = saved.workingDir;
+      ds.session.cliSessionId = saved.cliSessionId;
+      ds.session.sharedServer = saved.sharedServer;
+      ds.session.antigravitySharedOpening = saved.antigravitySharedOpening;
+      delete ds.session.cliRuntime;
+      delete ds.session.cliPathOverride;
+      delete ds.session.wrapperCli;
+      delete ds.session.cliLaunchMode;
+      delete ds.session.model;
+      delete ds.session.reasoningEffort;
+      delete ds.session.qoderEffortIntent;
+      delete ds.session.serviceTier;
+      delete ds.session.agentFrozen;
+      replaySharedThreadActivation(ds, opts, {
+        openingTurnId, durablePrimaryInbox: initDurablePrimaryInbox, atMostOnce: initAtMostOnce,
+      });
+    })().catch(error => {
+      if (
+        findActiveBySessionId(ds.session.sessionId) === ds
+        && !ds.worker
+        && ds.session.queuedActivationToken === activationToken
+        && ds.session.backgroundExecutionEpoch === backgroundEpoch
+      ) {
+        ds.initialStartPending = false;
+        ds.initialStartClaimToken = undefined;
+      }
+      const message = `Antigravity shared conversation opening failed; queued input retained: ${String(error)}`;
+      logger.error(`[${tag(ds)}] ${message}`);
+      void cb.sessionReply(sessionAnchorId(ds), message, 'text', ds.larkAppId,
+        openingTurnId, { sourceSessionId: ds.session.sessionId }).catch(err => logger.error(String(err)));
+    }).finally(() => {
+      if (pendingSharedThreadOpenings.get(ds.session.sessionId) !== openingAttempt) return;
+      pendingSharedThreadOpenings.delete(ds.session.sessionId);
+      const handoff = openingAttempt.handoff;
+      if (!handoff) return;
+      const current = handoff.ds;
+      if (
+        findActiveBySessionId(current.session.sessionId) !== current
+        || current === ds
+        || current.session.status !== 'active'
+        || current.worker
+        || !current.initialStartPending
+        || current.session.workerGeneration !== handoff.generation
+        || current.session.projectRouteRevision !== handoff.route
+        || current.session.queuedActivationToken !== handoff.activationToken
+        || current.session.backgroundExecutionEpoch !== handoff.backgroundEpoch
+        || current.initialStartClaimToken !== handoff.claimToken
+        || !current.session.queuedActivationPending
+        || (!current.session.antigravitySharedOpening && !current.session.sharedServer)
+      ) return;
+      if (!current.session.sharedServer) {
+        const saved = sessionStore.getOwnedSession(current.session.sessionId);
+        if (saved?.cliSessionId && saved.sharedServer) {
+          current.session.workingDir = saved.workingDir;
+          current.session.cliSessionId = saved.cliSessionId;
+          current.session.sharedServer = saved.sharedServer;
+          current.session.antigravitySharedOpening = saved.antigravitySharedOpening;
+          delete current.session.cliRuntime;
+          delete current.session.cliPathOverride;
+          delete current.session.wrapperCli;
+          delete current.session.cliLaunchMode;
+          delete current.session.model;
+          delete current.session.reasoningEffort;
+          delete current.session.qoderEffortIntent;
+          delete current.session.serviceTier;
+          delete current.session.agentFrozen;
+        }
+      }
       handoff.replay();
     });
     return true;
@@ -30446,15 +30701,17 @@ function forkWorkerPrepared(
         + 'use /adopt to select an Antigravity conversation first',
       );
     }
-    if (
-      ds.session.sandbox === true
-      || ds.session.sandbox === 'oncall'
-      || ds.session.sandbox === 'scratch'
-      || botCfg.sandbox === true
-      || botCfg.sandbox === 'oncall'
-      || botCfg.sandbox === 'scratch'
-      || botCfg.readIsolation === true
-    ) {
+    const sessionSandboxMode = resolveSandboxMode({
+      configSandbox: ds.session.sandbox,
+      readIsolation: botCfg.readIsolation === true,
+      envValue: process.env.BOTMUX_SANDBOX,
+    });
+    const botSandboxMode = resolveSandboxMode({
+      configSandbox: botCfg.sandbox,
+      readIsolation: botCfg.readIsolation === true,
+      envValue: process.env.BOTMUX_SANDBOX,
+    });
+    if (sessionSandboxMode !== 'off' || botSandboxMode !== 'off') {
       throw new Error(
         'Antigravity shared-server attachment cannot run under sandbox/readIsolation; '
         + 'the local shared server runs outside that boundary',
@@ -31207,13 +31464,17 @@ function forkWorkerPrepared(
     wrapperCli: agentCfg.wrapperCli,
     cliLaunchMode: agentCfg.cliLaunchMode,
     launchShell: agentCfg.launchShell,
-    model: agentCfg.model,
+    // Bound Antigravity shared-server sessions carry first-attach defaults only
+    // via `sharedThreadDefaults` (cleared on prompt_ready ACK). Once cleared,
+    // subsequent restarts must never re-inject bot/agent defaults over a model
+    // changed externally in WebUI / SSH CLI.
+    model: sharedServer ? undefined : agentCfg.model,
     codexAppResumePin: agentCfg.codexAppResumePin,
     traexAutoModel: agentCfg.traexAutoModel,
     ...(agentCfg.traexAutoModel?.enabled ? { traexModelLoadCache: true as const } : {}),
     traexAutoModelRuntime: ds.session.traexAutoModelRuntime,
     modelBackendVariant: agentCfg.modelBackendVariant,
-    reasoningEffort: agentCfg.reasoningEffort,
+    reasoningEffort: sharedServer ? undefined : agentCfg.reasoningEffort,
     // This session's live-card Advisor choice while the bot offers the picker;
     // the worker applies it to Claude Code only, on a version that knows it.
     ...(claudeAdvisorLaunchFor(ds) ? { claudeAdvisor: claudeAdvisorLaunchFor(ds) } : {}),
@@ -31250,7 +31511,13 @@ function forkWorkerPrepared(
       sharedThreadDefaults: ds.session.sharedThreadOpening?.threadId === ds.session.cliSessionId
         ? ds.session.sharedThreadOpening?.pendingDefaults : undefined,
     } : {}),
-    ...(sharedServer ? { sharedServer } : {}),
+    ...(sharedServer ? {
+      sharedServer,
+      ...(ds.session.antigravitySharedOpening?.conversationId === ds.session.cliSessionId
+        && ds.session.antigravitySharedOpening?.pendingDefaults
+        ? { sharedThreadDefaults: ds.session.antigravitySharedOpening.pendingDefaults }
+        : {}),
+    } : {}),
     codexAuthSync: effectiveInstanceBinding
       ? (effectiveInstanceBinding.authMode === 'isolated' ? 'isolated' : 'shared')
       : botCfg.codexAuthSync ?? 'shared',
@@ -36680,12 +36947,17 @@ function setupWorkerHandlers(
       case 'shared_thread_attached':
       case 'prompt_ready': {
         if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
-        const opening = ds.session.sharedThreadOpening;
+        const codexOpening = ds.session.sharedThreadOpening;
+        const agyOpening = ds.session.antigravitySharedOpening;
         const sharedThreadAttached = msg.type === 'shared_thread_attached' ? msg.threadId : msg.sharedThreadAttached;
-        if (sharedThreadAttached && opening
-          && opening.threadId === sharedThreadAttached && ds.session.cliSessionId === opening.threadId) {
+        const codexMatches = !!(sharedThreadAttached && codexOpening
+          && codexOpening.threadId === sharedThreadAttached && ds.session.cliSessionId === codexOpening.threadId);
+        const agyMatches = !!(sharedThreadAttached && agyOpening
+          && agyOpening.conversationId === sharedThreadAttached && ds.session.cliSessionId === agyOpening.conversationId);
+        if (sharedThreadAttached && (codexMatches || agyMatches)) {
           const id = ds.session.sessionId;
-          let cleanupConfirmed = !opening.pendingDefaults && !ds.initConfig?.sharedThreadDefaults;
+          const activeOpening = codexMatches ? codexOpening : agyOpening;
+          let cleanupConfirmed = !activeOpening?.pendingDefaults && !ds.initConfig?.sharedThreadDefaults;
           if (!cleanupConfirmed) {
             // The clear is best-effort bookkeeping, not the readiness commit. It
             // runs before ds.cliReady is set below; a store failure (busy timeout,
@@ -36694,10 +36966,15 @@ function setupWorkerHandlers(
             // ACK is sent: the worker keeps its snapshot and retries on ready.
             try {
               sessionStore.mutateOwnedSessionsAtomically([id], rows => {
-                const current = rows.get(id)?.sharedThreadOpening;
-                if (current && current.threadId === sharedThreadAttached) delete current.pendingDefaults;
+                const row = rows.get(id);
+                if (codexMatches && row?.sharedThreadOpening?.threadId === sharedThreadAttached) {
+                  delete row.sharedThreadOpening.pendingDefaults;
+                }
+                if (agyMatches && row?.antigravitySharedOpening?.conversationId === sharedThreadAttached) {
+                  delete row.antigravitySharedOpening.pendingDefaults;
+                }
               }, { sharedThreadOpeningWrite: true });
-              delete opening.pendingDefaults;
+              if (activeOpening) delete activeOpening.pendingDefaults;
               if (ds.initConfig) delete ds.initConfig.sharedThreadDefaults;
               cleanupConfirmed = true;
             } catch (clearError) {

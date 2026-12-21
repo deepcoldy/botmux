@@ -50,6 +50,7 @@ async function admit(
   current: EffectiveSubstituteMode | undefined | (() => EffectiveSubstituteMode | undefined),
   options: {
     paused?: () => boolean;
+    chatId?: string;
     trust?: () => Promise<import('../src/core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy>;
   } = {},
 ) {
@@ -66,6 +67,8 @@ async function admit(
     resolveSubstituteChatTrust: options.trust ?? (async () => ({ external: false })),
     personalSubstituteTrustAdmission,
     substituteReadOnlySupportReason: () => undefined,
+    resolveBotCodexRpcInput: () => false,
+    config: { codexRpcInputDefault: false },
   };
   const proxy = new Proxy(scope, {
     has: () => true,
@@ -75,7 +78,7 @@ async function admit(
   const prepare = new Function('scope', `with (scope) { ${admissionSource()}; return prepareSubstituteModeAdmission; }`)(proxy) as (
     appId: string, chatId: string, value: SubstituteTrigger, bot: any,
   ) => Promise<string | undefined>;
-  const rejection = await prepare('cli_a', 'oc_chat', trigger, { cliId: 'claude-code', sandbox: false });
+  const rejection = await prepare('cli_a', options.chatId ?? 'oc_chat', trigger, { cliId: 'claude-code', sandbox: false });
   return { rejection, trigger, gate };
 }
 
@@ -187,5 +190,50 @@ describe('personal substitute admission source freeze', () => {
     expect(result.rejection).toBeUndefined();
     expect(result.gate).toHaveBeenCalledTimes(2);
     expect(result.trigger).toMatchObject({ replyAsOwner: true, ownerPolicy: { personal: true } });
+  });
+
+  it('uses bridge trust without a Bot chat lookup and freezes provider/open aliases', async () => {
+    const trigger = personalTrigger();
+    trigger.personalEvidence!.bridge = {
+      external: false,
+      chatMode: 'group',
+      providerMessageId: '80001',
+      openMessageId: 'om_source',
+      providerChatId: '70001',
+      openChatId: 'oc_chat',
+    };
+    const trust = vi.fn(async () => ({ external: true, trust: 'external' as const }));
+    const result = await admit(trigger, mode(true, { readOnlyTools: true }), { trust });
+    expect(result.rejection).toBeUndefined();
+    expect(trust).not.toHaveBeenCalled();
+    expect(result.trigger.readOnly).toEqual({ external: false, trust: 'internal', source: 'im-user-bridge' });
+    expect(result.trigger.ownerPolicy).toMatchObject({
+      personal: true,
+      personalBridge: { providerChatId: '70001', openChatId: 'oc_chat' },
+    });
+  });
+
+  it('revalidates chat scopes with the preferred alias even when openChatId is absent', async () => {
+    for (const testCase of [
+      {
+        patch: { chatScope: 'allowlist' as const, chats: ['oc_chat'] },
+        expected: undefined,
+      },
+      {
+        patch: { chatScope: 'blocklist' as const, excludedChats: ['oc_chat'] },
+        expected: 'personal_gate_chat_blocked',
+      },
+    ]) {
+      const trigger = personalTrigger();
+      trigger.personalEvidence!.bridge = {
+        external: false,
+        chatMode: 'group',
+        providerMessageId: '80001',
+        providerChatId: '70001',
+        chatId: 'oc_chat',
+      };
+      const result = await admit(trigger, mode(true, testCase.patch), { chatId: '70001' });
+      expect(result.rejection).toBe(testCase.expected);
+    }
   });
 });

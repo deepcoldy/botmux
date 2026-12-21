@@ -22,7 +22,7 @@ import { discoverAntigravitySessions } from '../../services/resumable-session-di
 import { findAntigravityConversationId, findAntigravityConversationIdByPid } from '../../services/antigravity-discovery.js';
 import { antigravityLiveBinaryIsOnDiskReady } from '../../services/antigravity-live-binary.js';
 import { AntigravitySessionLog, forkAntigravitySession } from '../../services/antigravity-session-fork.js';
-import { isAntigravityThinkingModel } from '../../services/codex-reasoning-effort.js';
+import { antigravityModelDisallowsEffortFlag } from '../../services/codex-reasoning-effort.js';
 import {
   drainAntigravityTranscript,
   antigravityFullTranscriptPath,
@@ -1445,7 +1445,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       });
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir, antigravitySharedServer }) {
+    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, sharedThreadDefaults, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir, antigravitySharedServer }) {
       submitSeq += 1;
       pendingUnconfirmedSubmit = undefined;
       lastConfirmedSubmitAtMs = 0;
@@ -1499,16 +1499,23 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       } else {
         knownCliSessionId = undefined;
       }
-      if (model && typeof model === 'string' && model.trim()) {
-        args.push('--model', model.trim());
+      // Shared-server sessions never fall back to normal bot/agent defaults:
+      // only an unconsumed `sharedThreadDefaults` snapshot from first-attach
+      // `newTopics: "create"` may pass `--model`/`--effort`. After ACK clears
+      // `sharedThreadDefaults`, restarts leave the server-side model untouched,
+      // and a partial snapshot (e.g. effort-only) never mixes in bot `model`.
+      const effectiveModel = sharedServerAttached ? sharedThreadDefaults?.model : model;
+      const effectiveReasoningEffort = sharedServerAttached ? sharedThreadDefaults?.reasoningEffort : reasoningEffort;
+      if (effectiveModel && typeof effectiveModel === 'string' && effectiveModel.trim()) {
+        args.push('--model', effectiveModel.trim());
       }
       // Final wire guard: the launch resolver normally strips effort for
-      // -thinking ids, but a stale worker snapshot from an older daemon could
-      // still carry one. agy hard-rejects the flag for these model ids, so never
-      // emit it here regardless of the caller's effort value.
-      if (reasoningEffort && (reasoningEffort === 'low' || reasoningEffort === 'medium' || reasoningEffort === 'high')
-          && !isAntigravityThinkingModel(model)) {
-        args.push('--effort', reasoningEffort);
+      // `-thinking` ids and parenthesized-tier labels (`Gemini 4 Hydrogen (Low)`),
+      // but a stale worker snapshot could still carry one. agy rejects or drops
+      // `--effort` for these model names, so never emit it here.
+      if (effectiveReasoningEffort && (effectiveReasoningEffort === 'low' || effectiveReasoningEffort === 'medium' || effectiveReasoningEffort === 'high')
+          && !antigravityModelDisallowsEffortFlag(effectiveModel)) {
+        args.push('--effort', effectiveReasoningEffort);
       }
       // statusLine（agy >= 1.5.8）：通过进程级 --settings 临时注入，不修改用户
       // ~/.gemini/antigravity-cli/settings.json；stack_with_default=true 保留

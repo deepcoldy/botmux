@@ -90,17 +90,20 @@ describe('existing Antigravity shared server config validation', () => {
     expect(() => normalizeAntigravityServerFile(raw)).toThrow();
   });
 
-  it('rejects Codex endpoint field and unsupported newTopics: create on antigravity', () => {
+  it('accepts newTopics: create on antigravity while rejecting endpoint and invalid newTopics values', () => {
+    expect(normalizeExistingAppServerConfig(
+      { newTopics: 'create' },
+      'existingAppServer',
+      'antigravity',
+    )).toEqual({
+      serverFile: DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE,
+      newTopics: 'create',
+    });
     expect(() => normalizeExistingAppServerConfig(
       { endpoint: 'ws://127.0.0.1:13733' },
       'existingAppServer',
       'antigravity',
     )).toThrow(/serverFile/);
-    expect(() => normalizeExistingAppServerConfig(
-      { newTopics: 'create' },
-      'existingAppServer',
-      'antigravity',
-    )).toThrow(/does not support newTopics: "create"/);
     expect(() => normalizeExistingAppServerConfig(
       { serverFile: DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE, newTopics: 'invalid' },
       'existingAppServer',

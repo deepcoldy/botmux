@@ -7,6 +7,7 @@ export const PERSONAL_SUBSTITUTE_PROMPT_MAX = 4_000;
 export const PERSONAL_SUBSTITUTE_PREFIX_MAX = 32;
 export const PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES = 1_440;
 export const DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES = ['/ai', '!ai'] as const;
+export const DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE = '本条消息由AI回答';
 
 export interface PersonalSubstituteDutyMode {
   enabled: boolean;
@@ -206,7 +207,7 @@ export function normalizePersonalSubstituteConfig(
   read('ownerSendSignature', typeof input.ownerSendSignature === 'string'
     && normalizeOwnerSendSignature(input.ownerSendSignature).length <= OWNER_SEND_SIGNATURE_MAX
     ? normalizeOwnerSendSignature(input.ownerSendSignature) : undefined,
-  value => { if (value) out.ownerSendSignature = value; });
+  value => { out.ownerSendSignature = value; });
 
   // This is an authority invariant, not merely a Dashboard write rule: runtime
   // and cold/strict reads must never reinterpret an enabled targetless block as
@@ -238,7 +239,9 @@ export function validatePersonalSubstituteCommandConflicts(config: PersonalSubst
   if (config.pauseCommand && config.pauseCommand === config.resumeCommand) {
     throw new Error('personalSubstitute_pause_resume_conflict');
   }
-  if ((config.groupRequirePrefix !== false || config.dmRequirePrefix === true) && prefixes.length === 0) {
+  const groupNeedsPrefix = config.enableGroup !== false && config.groupRequirePrefix !== false;
+  const dmNeedsPrefix = config.enableDm !== false && config.dmRequirePrefix !== false;
+  if ((groupNeedsPrefix || dmNeedsPrefix) && prefixes.length === 0) {
     throw new Error('personalSubstitute_prefix_required');
   }
 }

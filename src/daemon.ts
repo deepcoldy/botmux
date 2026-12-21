@@ -1414,6 +1414,10 @@ import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-se
 import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { evaluatePersonalSubstituteGate, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
 import {
+  createPersonalSubstituteInboundDelivery,
+  PersonalSubstituteInboundPoller,
+} from './core/personal-substitute-inbound.js';
+import {
   isPersonalSubstituteChatPaused,
   isPersonalSubstituteOwnerMessage,
   personalSubstituteOwnerSpokeAt,
@@ -5335,6 +5339,12 @@ async function prepareSubstituteModeAdmission(
     if (personalSource && !trigger.personalEvidence) return 'personal_policy_changed';
     if (personalSource && mode?.personalSubstitute && trigger.personalEvidence) {
       const evidence = trigger.personalEvidence;
+      const evidenceChatIds = evidence.bridge
+        ? [...new Set([evidence.bridge.openChatId, evidence.bridge.providerChatId, evidence.bridge.chatId, chatId].filter((id): id is string => !!id))]
+        : [chatId];
+      const evidenceMessageIds = evidence.bridge
+        ? [...new Set([evidence.bridge.openMessageId, evidence.bridge.providerMessageId, evidence.messageId].filter((id): id is string => !!id))]
+        : [evidence.messageId];
       if (!personalSubstituteTargetIsCurrent(trigger.target, mode.targets)) {
         return 'personal_gate_target_changed';
       }
@@ -5342,14 +5352,17 @@ async function prepareSubstituteModeAdmission(
         mode,
         chatType: evidence.chatType,
         chatId,
+        chatIds: evidenceChatIds,
         sender: evidence.sender,
         text: evidence.gateText,
         targetMentioned: evidence.targetMentioned,
         keywordText: evidence.keywordText,
-        knownOwnerEcho: isPersonalSubstituteOwnerMessage(larkAppId, chatId, evidence.messageId),
-        manualPaused: isPersonalSubstituteChatPaused(larkAppId, chatId)
-          || (evidence.chatType === 'group' && !isSubstituteEnabledForChat(larkAppId, chatId)),
-        ownerSpokeAt: personalSubstituteOwnerSpokeAt(larkAppId, chatId),
+        knownOwnerEcho: evidenceMessageIds.some(messageId => evidenceChatIds.some(evidenceChatId =>
+          isPersonalSubstituteOwnerMessage(larkAppId, evidenceChatId, messageId))),
+        manualPaused: evidenceChatIds.some(evidenceChatId => isPersonalSubstituteChatPaused(larkAppId, evidenceChatId))
+          || (!evidence.bridge && evidence.chatType === 'group' && !isSubstituteEnabledForChat(larkAppId, chatId)),
+        ownerSpokeAt: evidenceChatIds.map(evidenceChatId => personalSubstituteOwnerSpokeAt(larkAppId, evidenceChatId))
+          .find(value => value !== undefined),
         now: Date.now(),
         stewardSignature: bot.steward?.ownerSendSignature,
         hasAttachments: evidence.hasAttachments,
@@ -5368,7 +5381,16 @@ async function prepareSubstituteModeAdmission(
   if (initialRejection) return initialRejection;
   const waitedForTrust = initialMode?.personalSubstitute !== undefined || initialMode?.readOnlyTools === true;
   let trust: import('./core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy | undefined;
-  if (waitedForTrust) trust = await resolveSubstituteChatTrust(larkAppId, chatId);
+  if (waitedForTrust) {
+    const bridge = trigger.personalEvidence?.bridge;
+    trust = bridge
+      ? {
+          external: bridge.external,
+          trust: bridge.external ? 'external' : 'internal',
+          source: 'im-user-bridge',
+        }
+      : await resolveSubstituteChatTrust(larkAppId, chatId);
+  }
 
   // A trust lookup yields to operator edits and pause/resume commands. Re-read
   // the complete policy afterwards and keep every trigger mutation after the
@@ -5388,7 +5410,13 @@ async function prepareSubstituteModeAdmission(
   }
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
-    ...(mode?.ownerSendSignature ? { ownerSendSignature: mode.ownerSendSignature } : {}),
+    ...(mode?.ownerSendSignature !== undefined ? { ownerSendSignature: mode.ownerSendSignature } : {}),
+    ...(trigger.personalEvidence?.bridge ? {
+      personalBridge: {
+        providerChatId: trigger.personalEvidence.bridge.providerChatId,
+        ...(trigger.personalEvidence.bridge.openChatId ? { openChatId: trigger.personalEvidence.bridge.openChatId } : {}),
+      },
+    } : {}),
   } : undefined;
   if (mode?.personalSubstitute) {
     const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!);
@@ -5414,7 +5442,9 @@ async function validateCurrentReadOnlySessionTrust(
 ): Promise<string | undefined> {
   const marker = ds.session.substituteReadOnly;
   if (!marker || marker.external) return undefined;
-  const current = trigger?.readOnly ?? await resolveSubstituteChatTrust(ds.larkAppId, ds.chatId);
+  const current = trigger?.readOnly ?? (marker.source === 'im-user-bridge'
+    ? marker
+    : await resolveSubstituteChatTrust(ds.larkAppId, ds.chatId));
   const admission = substituteReadOnlySessionAdmission(marker, current);
   return admission.ok ? undefined : admission.reason;
 }
@@ -5440,6 +5470,10 @@ async function rejectSubstituteAdmission(ctx: RoutingContext, reason: string): P
     return;
   }
   logger.warn(`[substitute:${ctx.larkAppId}] admission refused reason=${reason} message=${ctx.messageId}`);
+  if (ctx.personalBridgeInbound) {
+    markIngressAdmitted(ctx);
+    return;
+  }
   await replyMessage(ctx.larkAppId, ctx.messageId,
     tr('daemon.substitute_policy_rejected', { reason }, localeForBot(ctx.larkAppId)), 'text')
     .catch(error => logger.warn(`[substitute] rejection notice failed: ${error instanceof Error ? error.message : String(error)}`));
@@ -5489,7 +5523,9 @@ export async function noteTurnReceived(
   // never reach this inbound-message acceptance point at all.
   let reactionId: string;
   try {
-    const pendingReaction = startTurnReceivedReaction(ds, triggerMessageId, triggerMessageId, receivedReactionEmoji);
+    const pendingReaction = ds.session.substitutePersonalBridge === true
+      ? undefined
+      : startTurnReceivedReaction(ds, triggerMessageId, triggerMessageId, receivedReactionEmoji);
     if (!pendingReaction) return;
     const received = await pendingReaction;
     if (received === undefined) return;
@@ -7208,6 +7244,9 @@ export async function enforceMessageQuotaForCliInput(
     /** 与 bot-locked senderUnionId 同源的飞书 sender app_id；external roster 需要配对。 */
     senderAppId?: string;
     listenerAuthorized?: boolean;
+    /** Authenticated personal-bridge turns are authorized exclusively by the
+     * machine-wide personalSubstitute gate, not the selected Bot's talk roster. */
+    personalSubstituteAuthorized?: boolean;
     crossChatFollowedThreadAuthorized?: boolean;
     crossChatFollowedChatId?: string;
     crossChatFollowedRootMessageId?: string;
@@ -7312,12 +7351,9 @@ export async function enforceMessageQuotaForCliInput(
     commitCharge(larkAppId, messageId);
     return true;
   }
-  if (opts?.listenerAuthorized) {
-    // Listener matches skip the talk/quota model (a third-party alert bot is
-    // not a "sender" with a grant), but they DO reach a CLI — and their content
-    // is attacker-influenceable third-party text, which is exactly what a
-    // pre-submit gate exists to inspect. Ask the gate before returning; there
-    // is no charge on this path, so the charge-order invariant is not in play.
+  if (opts?.listenerAuthorized || opts?.personalSubstituteAuthorized) {
+    // Listener and personal-bridge matches use their own authenticated admission
+    // policy instead of the Bot talk/quota roster, but still reach prompt.submit.
     const resolvedPrompt = opts.resolvePrompt
       ? await opts.resolvePrompt()
       : { promptContent: opts.promptContent, promptAttachments: opts.promptAttachments };
@@ -7329,13 +7365,13 @@ export async function enforceMessageQuotaForCliInput(
       messageId,
       senderOpenId,
       botSender: !!botSender,
-      talkReason: 'messageListener',
+      talkReason: opts.personalSubstituteAuthorized ? 'personalSubstitute' : 'messageListener',
       content: resolvedPrompt.promptContent,
       attachments: resolvedPrompt.promptAttachments,
     });
     if (!listenerGate.allowed) {
       logger.info(
-        `[hooks:${larkAppId}] prompt.submit gate denied listener message ${messageId.substring(0, 12)}`
+        `[hooks:${larkAppId}] prompt.submit gate denied ${opts.personalSubstituteAuthorized ? 'personal bridge' : 'listener'} message ${messageId.substring(0, 12)}`
         + `${listenerGate.reason ? `: ${listenerGate.reason}` : ''}`,
       );
       return false;
@@ -26974,6 +27010,13 @@ async function resolveSoloSessionForTurn(
   sender: ResolvedSender | undefined,
 ): Promise<boolean> {
   let solo = false;
+  if (ds.session.substitutePersonalBridge === true) {
+    // The authenticated bridge supplies chat facts; a Bot that is absent from
+    // the chat must not probe Lark chat mode/membership just to choose envelopes.
+    solo = chatType === 'p2p';
+    ds.soloSession = solo;
+    return solo;
+  }
   try {
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
     // 续轮 solo 去壳只在「这个存活会话真的走 transcript 采集」时成立：传冻结
@@ -31879,6 +31922,10 @@ export const __testOnly_durablePrimaryWorkerAdmission = durablePrimaryWorkerAdmi
  * 勿重发」的澄清。未接纳的失败保持原有重发提示。
  */
 async function notifyOrdinaryIngressFailure(ctx: RoutingContext, err: unknown): Promise<never> {
+  if (ctx.personalBridgeInbound) {
+    logger.error(`[personal-substitute:${ctx.larkAppId}] inbound turn failed message=${ctx.messageId}: ${err instanceof Error ? err.message : String(err)}`);
+    throw err;
+  }
   const replyAnchor = ctx.scope === 'thread' ? ctx.anchor : ctx.chatId;
   const noticeKey = ctx.ingressAdmission?.admitted
     ? 'daemon.ordinary_ingress_admitted_reply_failed'
@@ -31911,7 +31958,7 @@ async function notifyOrdinaryIngressFailure(ctx: RoutingContext, err: unknown): 
 export const __testOnly_notifyOrdinaryIngressFailure = notifyOrdinaryIngressFailure;
 
 async function prepareGroupBackground(data: any, ctx: RoutingContext): Promise<void> {
-  if (ctx.chatType !== 'group' || preparedGroupContextRequests.has(ctx)
+  if (ctx.personalBridgeInbound || ctx.chatType !== 'group' || preparedGroupContextRequests.has(ctx)
       || !getGroupContextSettings(ctx.larkAppId, ctx.chatId).enabled) return;
   preparedGroupContextRequests.add(ctx);
   try {
@@ -32053,6 +32100,16 @@ function noteInboundStopBeforeAdmission(
   } catch {
     return false;
   }
+}
+
+function personalBridgeSenderForTurn(ctx: RoutingContext): ResolvedSender | undefined {
+  if (!ctx.personalBridgeInbound) return undefined;
+  const sender = ctx.substituteTrigger?.personalEvidence?.sender;
+  return {
+    openId: sender?.openId ?? '',
+    type: 'user',
+    ...(sender?.name ? { name: sender.name } : {}),
+  };
 }
 
 async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
@@ -33040,7 +33097,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // PR-3b-2 gate 接入（普通消息路径）：enforceMessageQuotaForCliInput 之前调
   // checkCollabGateAdmission。queue → 回显排队位置 return；reject/awaiting-input/cancelled →
   // 回执 return；open/not-collab → 继续正常准入。
-  if (!sessionGroupAlreadyCharged) {
+  if (!sessionGroupAlreadyCharged && !ctx.personalBridgeInbound) {
     const gateTalk = isBotSenderType
       ? evaluateBotTalk(larkAppId, chatId, senderOpenId, senderUnionId, teamTrustAppId)
       : evaluateTalk(larkAppId, chatId, senderOpenId, teamTrustUnionId, senderUnionId, chatType);
@@ -33085,6 +33142,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (!await enforceMessageQuotaForCliInput(larkAppId, chatId, senderOpenId, messageId, anchor, teamTrustUnionId, senderUnionId, chatType, isBotSenderType, {
     senderAppId: teamTrustAppId,
     listenerAuthorized: !!messageListener,
+    personalSubstituteAuthorized: ctx.personalBridgeInbound === true && substituteTrigger?.personalSubstitute === true,
     skipCharge: isBareForceTopic || sessionGroupAlreadyCharged,
     alreadyAuthorizedAndCharged: sessionGroupAlreadyCharged,
     oncallPrivateIntake: ctx.oncallPrivateIntake,
@@ -33187,7 +33245,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     parsed.content,
     parsed.mentions,
   );
-  const newTopicSender = await resolveSender(larkAppId, senderOpenId, parsed.senderType, { messageId });
+  const newTopicSender = ctx.personalBridgeInbound
+    ? personalBridgeSenderForTurn(ctx)
+    : await resolveSender(larkAppId, senderOpenId, parsed.senderType, { messageId });
 
   refreshCliVersion(botCfg);
 
@@ -35817,14 +35877,16 @@ async function handleThreadReplyAdmittedInner(
   const getThreadSender = async (): Promise<typeof threadSenderCached> => {
     if (threadSenderResolved) return threadSenderCached;
     threadSenderResolved = true;
-    threadSenderCached = await resolveSender(
-      larkAppId,
-      senderOpenIdForPrefix,
-      parsed.senderType,
-      isForeignBot
-        ? { type: 'bot', name: foreignBotName !== 'Bot' ? foreignBotName : undefined, messageId: parsed.messageId }
-        : { messageId: parsed.messageId },
-    );
+    threadSenderCached = ctx.personalBridgeInbound
+      ? personalBridgeSenderForTurn(ctx)
+      : await resolveSender(
+        larkAppId,
+        senderOpenIdForPrefix,
+        parsed.senderType,
+        isForeignBot
+          ? { type: 'bot', name: foreignBotName !== 'Bot' ? foreignBotName : undefined, messageId: parsed.messageId }
+          : { messageId: parsed.messageId },
+      );
     return threadSenderCached;
   };
 
@@ -36417,7 +36479,7 @@ async function handleThreadReplyAdmittedInner(
   if (!crossChatFollowUpIsCurrent(ctx)) return;
   const quotaSenderOpenId = threadSenderOpenId;
   // PR-3b-2 gate 接入（thread-reply 普通消息路径）：enforceMessageQuotaForCliInput 之前。
-  if (!prepared?.quotaChecked) {
+  if (!prepared?.quotaChecked && !ctx.personalBridgeInbound) {
     const gateChatId = ctxChatId ?? data?.message?.chat_id;
     const gateTalk = (isBotSenderType || isForeignBot)
       ? evaluateBotTalk(larkAppId, gateChatId, quotaSenderOpenId, threadSenderUnionId, threadTeamTrustAppId)
@@ -36474,6 +36536,7 @@ async function handleThreadReplyAdmittedInner(
       // A listener subscription authorizes every matched message, including
       // follow-ups routed to an existing (or suspended) session.
       listenerAuthorized: !!ctx.messageListener,
+      personalSubstituteAuthorized: ctx.personalBridgeInbound === true && substituteTrigger?.personalSubstitute === true,
       promptContent: parsed.content,
       promptAttachments: resources.map(r => ({ type: r.type, name: r.name })),
       ...(ctx.crossChatThreadFollowUp
@@ -43725,6 +43788,20 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         handleChatModeConverted(chatId, appId);
       },
     };
+    const personalSubstituteInboundPoller = new PersonalSubstituteInboundPoller({
+      larkAppId: cfg.larkAppId,
+      readConfig: () => readGlobalConfig().personalSubstitute,
+      enabledPluginIds: () => resolveEffectivePluginIds(getBot(cfg.larkAppId).config, readGlobalConfig()),
+      deliver: createPersonalSubstituteInboundDelivery({
+        larkAppId: cfg.larkAppId,
+        resolveMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
+        ownsSession: anchor => activeSessions.has(sessionKey(anchor, cfg.larkAppId)),
+        handleThreadReply: (data, ctx) => botEventHandlers.handleThreadReply(data, ctx),
+        handleNewTopic: (data, ctx) => botEventHandlers.handleNewTopic(data, ctx),
+      }),
+    });
+    stopInternalTaskConsumers.push(() => { void personalSubstituteInboundPoller.stop(); });
+    startEventDispatchers.push(() => personalSubstituteInboundPoller.start());
     // 存起来供授权成功后重放消息用（replayGrantedMessage → replayMessageEvent）。
     botHandlers.set(cfg.larkAppId, botEventHandlers);
     // apiOnly bots never subscribe to Feishu events → no WSClient. This is the

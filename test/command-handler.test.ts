@@ -11771,6 +11771,77 @@ describe('handleCommand', () => {
       }
     });
 
+    it('consumes an unstarted Antigravity opening for process adopt and restores it on rejection', async () => {
+      const bot = defaultGetBot();
+      vi.mocked(getBot).mockReturnValue({
+        ...bot,
+        config: { ...bot.config, cliId: 'antigravity', existingAppServer: undefined },
+      } as any);
+      vi.mocked(validateAdoptTarget).mockReturnValue(true);
+      const opening = {
+        serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+        home: '/home/test', cwd: '/repo', title: 'Unstarted opening', projectRouteRevision: 1,
+      };
+      const target = {
+        source: 'tmux' as const,
+        tmuxTarget: 'fork:0.0',
+        cliPid: 4242,
+        sessionId: 'native-process-target',
+        cliId: 'antigravity' as const,
+        cwd: '/repo',
+        paneCols: 80,
+        paneRows: 24,
+      };
+      const makeOpeningDs = () => makeDaemonSession({
+        workingDir: '/repo', hasHistory: false,
+        session: makeSession({
+          cliId: 'antigravity', workingDir: '/repo', antigravitySharedOpening: structuredClone(opening),
+        }),
+      });
+
+      try {
+        const ds = makeOpeningDs();
+        const deps = makeDeps(ds);
+        vi.mocked(sessionStore.updateSession).mockClear();
+        await startAdoptSession(target, ds, deps, LARK_APP_ID);
+
+        expect(forkAdoptWorker).toHaveBeenCalledWith(ds);
+        expect(ds.session.cliSessionId).toBe('native-process-target');
+        expect(ds.session.antigravitySharedOpening).toBeUndefined();
+        expect(vi.mocked(sessionStore.updateSession).mock.calls[0]?.[1]).toEqual({
+          antigravitySharedBindingTransition: expect.objectContaining({ expectedCliSessionId: undefined }),
+        });
+
+        const rejected = makeOpeningDs();
+        const rejectedDeps = makeDeps(rejected);
+        vi.mocked(forkAdoptWorker).mockReturnValueOnce('rejected');
+        vi.mocked(sessionStore.updateSession).mockClear();
+        await startAdoptSession(target, rejected, rejectedDeps, LARK_APP_ID);
+
+        expect(rejected.session.cliSessionId).toBeUndefined();
+        expect(rejected.session.antigravitySharedOpening).toEqual(opening);
+        expect(rejected.session.adoptedFrom).toBeUndefined();
+        expect(rejected.adoptedFrom).toBeUndefined();
+        expect(vi.mocked(sessionStore.updateSession).mock.calls.at(-1)?.[1]).toEqual({
+          antigravitySharedBindingTransition: expect.objectContaining({ expectedCliSessionId: 'native-process-target' }),
+        });
+
+        const failed = makeOpeningDs();
+        const failedDeps = makeDeps(failed);
+        vi.mocked(forkAdoptWorker).mockImplementationOnce(() => { throw new Error('adopt spawn failed'); });
+        vi.mocked(sessionStore.updateSession)
+          .mockImplementationOnce(() => {})
+          .mockImplementationOnce(() => { throw new Error('rollback write failed'); });
+        await expect(startAdoptSession(target, failed, failedDeps, LARK_APP_ID)).rejects.toThrow(
+          /adopt spawn failed[\s\S]*rollback write failed/,
+        );
+        expect(failed.session.cliSessionId).toBe('native-process-target');
+        expect(failed.session.antigravitySharedOpening).toBeUndefined();
+      } finally {
+        vi.mocked(getBot).mockImplementation(defaultGetBot as any);
+      }
+    });
+
     it('refuses a host-only AtomCode import before mutating a sandboxed session or announcing success', async () => {
       const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-adopt-isolated-missing-'));
       const previousDataDir = process.env.SESSION_DATA_DIR;

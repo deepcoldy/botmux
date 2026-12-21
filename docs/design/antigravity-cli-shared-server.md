@@ -17,9 +17,14 @@ forking. Related desktop App issue: #4545.
   `agy --server --conversation <id>` thin-client launch, shared-dir transcript
   anchoring, and shared-adopt lifecycle protection (`/detach`, auto-rotation
   exclusion, fail-closed exclusions).
-- **PR 2 (planned)**: `newTopics: "create"` via `SharedConversationServer`
-  dispatch, `CreateConversation`, three-checkpoint durable opening, and
-  model/effort snapshot (omitting `--effort` for parenthesized tier labels).
+- **PR 2 (`newTopics: "create"`)**: extends `existingAppServer` for
+  `cliId: "antigravity"` with `newTopics: "create"`, adds `createConversation`
+  to `SharedConversationServer` / `AgyCliServerClient`, implements three-checkpoint
+  durable opening (`src/core/shared-antigravity-opening.ts`) aligned with
+  semantic-CAS binding transitions, frozen effective `HOME`, default `serverFile`
+  enforcement, and worker-start admission tri-state, and snapshots initial
+  model/effort defaults (omitting `--effort` for `-thinking` and parenthesized
+  tier labels such as `Gemini 4 Hydrogen (Low)`).
 - Out of scope for Phase 1: Dashboard form UI, shared fork, schedules,
   workflows, `agy --hub` (runs an independent server writing `hub_<port>.json`,
   not `cli-server.json`), `agy acp` (ignores `--server` and boots an embedded
@@ -43,8 +48,8 @@ auto-rotation exclusion) stay unified, discriminated by `cliId`:
 
 - `codex` / `codex-app` keep `{ "endpoint": "unix://..." | "ws://127.0.0.1:<port>", "newTopics"?: "create" }` unchanged.
 - `antigravity` uses `serverFile` (optional; defaults to
-  `~/.gemini/antigravity-cli/daemon/cli-server.json`). `endpoint` is rejected
-  for `antigravity`; `newTopics: "create"` is rejected fail-closed until PR 2.
+  `~/.gemini/antigravity-cli/daemon/cli-server.json`) and optional
+  `newTopics: "create"`. `endpoint` is rejected for `antigravity`.
   Because agy 1.6.x `--server` has no discovery-file override, a configured path
   must resolve to that exact default beneath the session's effective HOME;
   other paths are rejected before binding instead of listing one server and
@@ -119,3 +124,74 @@ auto-rotation exclusion) stay unified, discriminated by `cliId`:
   to bind two active BotMux sessions to the same Antigravity `conversationId`.
   This is intentionally not a cross-daemon/cross-app mutex; that stronger
   topology needs a shared interprocess lease and is follow-up scope.
+
+## Phase 2 Contract: `newTopics: "create"`
+
+Extends `existingAppServer` for `cliId: "antigravity"` to allow creating a new
+conversation on the local shared server when an ordinary Feishu topic opens:
+
+```json
+{
+  "cliId": "antigravity",
+  "existingAppServer": {
+    "serverFile": "~/.gemini/antigravity-cli/daemon/cli-server.json",
+    "newTopics": "create"
+  }
+}
+```
+
+- **Fail-closed pre-checks before RPC**: before writing `phase: "creating"` or
+  issuing `CreateConversation`, `forkWorkerPrepared` evaluates the worker's
+  actual `resolveSandboxMode` (covering `BOTMUX_SANDBOX=1|oncall|scratch` and
+  invalid values on both create and recovery paths), enforces
+  `readIsolation`/`wrapperCli`/`AGY_BOTMUX_TRANSPORT=acp` exclusions, resolves
+  effective `HOME` via `sessionEffectiveEnvForSession`, validates that
+  `serverFile` resolves to `<HOME>/.gemini/antigravity-cli/daemon/cli-server.json`,
+  and runs local `preflight()` discovery against `cli-server.json`.
+- **RPC creation & error classification**: extends `SharedConversationServer`
+  with `createConversation` calling
+  `POST http://127.0.0.1:<port>/product.v1.ConversationService/CreateConversation`
+  over `loopbackFetch` with `Connect-Protocol-Version: 1` and
+  `x-antigravity-csrf-token`. Retries once on `401`/`403` auth refresh, never
+  auto-retries ambiguous transport errors. Only errors that prove no
+  conversation was created — local `AgyServerDiscoveryError` / `preflight()`
+  failures and explicit Connect JSON error responses (`{ code: "..." }`) with
+  status `400`/`401`/`403`/`404`/`405` — clear `phase: "creating"` via a
+  blocking SQLite write (with busy backoff retry; if cleanup still fails, the
+  error is logged and surfaced explicitly as requiring reconciliation instead
+  of being swallowed). Unknown `4xx` (`408`/`409`/`429`), non-JSON error
+  bodies, transport resets, timeouts, and `5xx` responses keep
+  `phase: "creating"` fail-closed so retries cannot spawn duplicate orphan
+  conversations.
+- **Three-checkpoint durable opening & cross-topic uniqueness**:
+  1. **Checkpoint 1 (pre-RPC)**: persists `phase: "creating"` after preflight
+     and snapshots initial `{ model, reasoningEffort }` (omitting
+     `reasoningEffort` when `antigravityModelDisallowsEffortFlag(model)` holds
+     for `-thinking` ids or parenthesized-tier labels such as
+     `Gemini 4 Hydrogen (Low)`).
+  2. **Checkpoint 2 (post-RPC)**: calls `CreateConversation({ title })` (never
+     passing display labels in the RPC `model` field) and atomically persists
+     `conversationId`, `phase: "created"`, and `pendingDefaults`.
+  3. **Checkpoint 3 (bind)**: verifies via `GetConversation` and commits
+     `cliSessionId` + `sharedServer` through `session-store` semantic-CAS while
+     clearing stale topic-shell overrides. Both `findConflictingAntigravitySharedBinding`
+     and `session-store` enforce a single-transaction (`BEGIN IMMEDIATE`)
+     final-row active-occupancy uniqueness check covering bound
+     `sharedServer + cliSessionId` rows and `antigravitySharedOpening.phase === "created"`
+     rows across Checkpoint 2/3, `/adopt`, `/adopt` rollback, and closed-session
+     reactivation. Ordinary whole-row writers unconditionally inherit durable
+     `antigravitySharedOpening` (including `undefined` or cleared `phase`) so
+     stale snapshots cannot resurrect a cleared opening; explicit
+     `antigravitySharedBindingTransition` (`/adopt` and rollback) cleanly clears
+     or restores non-`creating` opening state while rejecting races against
+     `phase === "creating"`.
+- **One-shot model/effort attach & restart preservation**: bound Antigravity
+  shared-server sessions carry first-attach defaults exclusively via
+  `sharedThreadDefaults` (`pendingDefaults`) until `prompt_ready` /
+  `shared_thread_attached` ACK clears it; partial snapshots never mix in later
+  bot default models, and subsequent restarts emit neither `--model` nor
+  `--effort` so models switched in WebUI / SSH CLI stay intact.
+- **Boundary preservation**: retains all Phase 1 fail-closed exclusions,
+  worker-start admission tri-state (`deferred` during async opening), single-
+  flight dedupe and replacement-runtime handoff, server lifecycle non-ownership,
+  and `split-live` bidirectional turn forwarding.
