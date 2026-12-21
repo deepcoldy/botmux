@@ -234,6 +234,58 @@ describe('App ID dual-view identity proof', () => {
   const postEvent = (content: string, mentions?: any[]) => ({ ...event(), message_type: 'post', content, mentions });
   const appIds = (message: any) => substituteMentionIdentities(message).map(mention => mention.appId).filter(Boolean);
 
+  it.each([
+    ['app', { code: 'ECONNABORTED' }],
+    ['baseline', { response: { status: 503 } }],
+    ['app', { code: 230049 }],
+  ] as const)('recovers a two-image post when only the %s view fails transiently: %j', async (failed, error) => {
+    const images = [[{ tag: 'img', image_key: 'img_one' }], [{ tag: 'img', image_key: 'img_two' }]];
+    const post = (id: string) => JSON.stringify({ content: [[{ tag: 'at', user_id: id }], ...images] });
+    const message = postEvent(post('ou_original'), []);
+    const pair = postPair(post('@_user_1'), [{ key: '@_user_1', app: 'cli_original', open: 'ou_original' }]);
+    const reads = { app: 0, baseline: 0 };
+    getMessageDetailMock.mockImplementation(async (_app, _message, options) => {
+      const view = options.userIdType ? 'app' : 'baseline';
+      if (++reads[view] === 1 && view === failed) throw error;
+      return { items: [pair[view]] };
+    });
+    expect(appIds(await resolveSubstituteAppMentions('cli_receiver', message))).toEqual(['cli_original']);
+    expect(reads[failed]).toBe(2);
+    expect(reads[failed === 'app' ? 'baseline' : 'app']).toBe(1);
+  });
+
+  it('does not stitch a replacement recipient from a retried view onto the original version', async () => {
+    const pair = views();
+    pair.app.update_time = '2000';
+    pair.app.mentions[0].id = 'cli_replacement';
+    stubViews(pair);
+    getMessageDetailMock.mockRejectedValueOnce({ code: 'ETIMEDOUT' });
+    const message = event();
+    expect(await resolveSubstituteAppMentions('cli_receiver', message)).toBe(message);
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    [{ code: 'ECONNRESET' }, 4],
+    [{ response: { status: 403 } }, 2],
+    [{ response: { status: 429 } }, 2],
+    [{ code: 230011 }, 2],
+    [{ response: { status: 503, headers: { 'retry-after': '5' } } }, 2],
+  ] as const)('bounds retries and fails closed for %j', async (error, calls) => {
+    getMessageDetailMock.mockRejectedValue(error);
+    const message = event();
+    expect(await resolveSubstituteAppMentions('cli_receiver', message)).toBe(message);
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(calls);
+  });
+
+  it('skips the transient retry if the other read already denied access', async () => {
+    getMessageDetailMock.mockRejectedValueOnce({ code: 'ETIMEDOUT' })
+      .mockRejectedValueOnce({ response: { status: 403 } });
+    const message = event();
+    expect(await resolveSubstituteAppMentions('cli_receiver', message)).toBe(message);
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['locale', 'flat', 'reordered'] as const)('verifies a rich-text @ whose event mentions[] is filled (%s body)', async shape => {
     stubViews(postPair(restPost(['@_user_1']), [{ key: '@_user_1', app: 'cli_original', open: 'ou_original' }]));
     const message = postEvent(wsPost(['ou_original'], shape), event().mentions);

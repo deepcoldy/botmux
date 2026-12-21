@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { LARK_CODE_MESSAGE_BEING_SENT, structuredLarkCode } from './lark-errors.js';
 import { getMessageDetail } from './client.js';
 import {
   extractMentionIdentities, mentionAppId, mentionOpenId, resolvePostBody, type MentionIdentity,
@@ -26,6 +28,52 @@ export function substituteMentionIdentities(message: any): MentionIdentity[] {
   });
 }
 
+// Do not replay permission failures, rate limits or a successful read that
+// disagrees with the event. Only retry an inconclusive transport / pending read.
+function retryReason(error: unknown): string | undefined {
+  const e = error as {
+    code?: unknown;
+    name?: string;
+    status?: number;
+    response?: { status?: number; headers?: Record<string, unknown> };
+  } | undefined;
+  const status = e?.response?.status ?? e?.status;
+  if (e?.response?.headers?.['retry-after'] != null) return;
+  if (status === 401 || status === 403 || status === 429) return;
+  const code = structuredLarkCode(error);
+  if (code !== undefined) return code === LARK_CODE_MESSAGE_BEING_SENT ? 'pending' : undefined;
+  if (status !== undefined) return [502, 503, 504].includes(status) ? 'gateway' : undefined;
+  if (e?.code === 'ECONNRESET') return 'reset';
+  if (e?.code === 'ECONNABORTED' || e?.code === 'ETIMEDOUT'
+      || e?.name === 'TimeoutError' || e?.name === 'LarkCallTimeoutError') return 'timeout';
+}
+
+/** Keep the successful view local to this event. A later read must still
+ *  match its body, timestamp and recipient before an App ID can be used. */
+async function readMentionViews(larkAppId: string, messageId: string) {
+  const read = (appView: boolean, timeoutMs: number) => getMessageDetail(larkAppId, messageId, {
+    userCardContent: false, timeoutMs, ...(appView ? { userIdType: 'open_id' as const } : {}),
+  });
+  const first = async (appView: boolean) => {
+    try {
+      return { value: await read(appView, 2_000) };
+    } catch (error) {
+      const reason = retryReason(error);
+      if (!reason) throw error;
+      return { reason };
+    }
+  };
+  const [app, open] = await Promise.all([first(true), first(false)]);
+  if (!app.reason && !open.reason) return [app.value, open.value];
+
+  logger.info(`[substitute:${larkAppId}] retrying mention lookup msg=${messageId.slice(0, 12)} app=${app.reason ?? 'ok'} open=${open.reason ?? 'ok'}`);
+  await delay(100);
+  return Promise.all([
+    app.reason ? read(true, 1_000) : app.value,
+    open.reason ? read(false, 1_000) : open.value,
+  ]);
+}
+
 /** Recover stable bot App IDs from this exact message, without names or a bot roster. */
 export async function resolveSubstituteAppMentions(larkAppId: string, message: any): Promise<any> {
   const type = message?.message_type ?? message?.msg_type;
@@ -43,11 +91,7 @@ export async function resolveSubstituteAppMentions(larkAppId: string, message: a
     // { id: 'cli_…', id_type: 'app_id' } when user_id_type=open_id is explicit,
     // and as this app's observer-scoped open_id when it is omitted. Both views
     // keep @_user_N placeholders in the body, so the key joins them.
-    const options = { userCardContent: false, timeoutMs: 2_000 };
-    const [detail, observed] = await Promise.all([
-      getMessageDetail(larkAppId, messageId, { ...options, userIdType: 'open_id' }),
-      getMessageDetail(larkAppId, messageId, options),
-    ]);
+    const [detail, observed] = await readMentionViews(larkAppId, messageId);
     const item = detail?.items?.find((entry: any) => entry.message_id === messageId);
     const baseline = observed?.items?.find((entry: any) => entry.message_id === messageId);
     if (!item || !baseline) return unverified('message missing from REST');
