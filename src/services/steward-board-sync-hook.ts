@@ -159,8 +159,9 @@ function stopReason(data: string, app: string, chat: string, stewardChat: string
   if (!matches.length) {
     if (!addCandidate || !root || !thread || !(current.dispatched === true || humanTopicRoot(data, session, root)) || boardMatches(data, app, refs, true).length) return;
     return `本管家群话题尚未入看板。立即执行一次 \`botmux board add '<事项标题>' --key 'steward-thread:${thread}' --link 'thread=${chat}/${thread}|管家群对话'\`，`
-      + '以上为第一条话题关联，按本轮结果四选一。已彻底结案且无后续跟进用 `--state done`，仅入历史；'
-      + '等 owner 确认或拍板用 `--state waiting --waiting-on "<在等谁和什么>"`；'
+      + '以上为第一条话题关联，按本轮结果选状态。已彻底结案且无后续跟进用 `--state done`，仅入历史；'
+      + '卡在 owner 本人确认、拍板选方向或亲手操作（建包、2FA、审批、授权）用 `--state decide` 并附 `--ask`/`--option` 或明确动作，进「待你拍板」视图，卡片开关开着时自动发拍板卡；'
+      + '只有等外部第三方（PR 作者、评审、外部团队）或前置依赖才用 `--state waiting --waiting-on "<在等谁和什么>"`，owner 卡点严禁放 waiting 靠 --next-check 顺延；'
       + '已派活用 `--state active` 并追加执行群 `--link chat=...` 与第二条执行话题 `--link thread=...`；'
       + '已交付待核对用 `--state accept`。建项后立即结束，禁止重发飞书消息。';
   }
@@ -170,9 +171,9 @@ function stopReason(data: string, app: string, chat: string, stewardChat: string
   if (relevant.some(item => item.updated_at > started)) return;
   const items = relevant.map(item => `#${item.seq} ${JSON.stringify(item.title.replace(/\s+/g, ' ').slice(0, 90))}（${item.state}）`).join('、');
   if (open.length) return `看板 ${items} 本轮未同步。按本轮结果选中对应事项，只执行一次 botmux board set，写进展和已有文档链接。`
-    + '重派 active，交付待核对 accept，等 owner 确认 waiting 并加 --waiting-on，已承接收口 done。执行后立即结束，禁止重发飞书消息。';
+    + '重派 active，交付待核对 accept；卡在 owner 本人确认、拍板选方向或亲手操作转 decide（附选项或明确动作，不得用 waiting 顺延）；只有等外部第三方或前置依赖才用 waiting 并加 --waiting-on；已承接收口 done。执行后立即结束，禁止重发飞书消息。';
   if (matches.every(item => TERMINAL_STATES.has(item.state))) return `本话题已绑定终态看板 ${items}，本轮有新推进。只执行一次 \`botmux board set\` 重开原项；`
-    + '确属独立任务时改用一次 `botmux board add`。重派用 active，待拍板用 waiting 并加 --waiting-on，已交付待核对用 accept。写入本轮进展和相关链接后立即结束，禁止重发飞书消息。';
+    + '确属独立任务时改用一次 `botmux board add`。重派用 active；待 owner 拍板、确认或需 owner 亲手操作转 decide；等外部第三方或前置依赖才用 waiting 并加 --waiting-on；已交付待核对用 accept。写入本轮进展和相关链接后立即结束，禁止重发飞书消息。';
 }
 
 function stateSignals(raw: unknown): BoardHookSignals {

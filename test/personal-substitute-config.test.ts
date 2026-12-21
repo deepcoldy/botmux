@@ -38,6 +38,15 @@ describe('personalSubstitute config', () => {
     }, { strict: true })).toEqual({ enabled: true, targetBotAppId: 'cli_target' });
   });
 
+  it('distinguishes an omitted signature from an explicitly cleared one', () => {
+    expect(normalizePersonalSubstituteConfig({ enabled: false }, { strict: true }))
+      .not.toHaveProperty('ownerSendSignature');
+    expect(normalizePersonalSubstituteConfig({ enabled: false, ownerSendSignature: '' }, { strict: true }))
+      .toEqual({ enabled: false, ownerSendSignature: '' });
+    expect(normalizePersonalSubstituteConfig({ enabled: false, ownerSendSignature: ' 本条消息由AI回答\r\n' }, { strict: true }))
+      .toEqual({ enabled: false, ownerSendSignature: '本条消息由AI回答' });
+  });
+
   it('rejects built-in commands and pause/resume collisions instead of shadowing them', () => {
     for (const triggerPrefixes of [['/stop'], ['/resume'], ['/substitute']]) {
       expect(() => normalizePersonalSubstituteConfig({

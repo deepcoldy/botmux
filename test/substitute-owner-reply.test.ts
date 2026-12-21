@@ -217,6 +217,23 @@ describe('substitute owner-identity final delivery', () => {
     expect(send.mock.calls[0][1].text).toBe('answer\n\n— frozen personal');
   });
 
+  it('uses the fixed personal default, never the steward signature, and preserves explicit empty', async () => {
+    const send = vi.fn().mockResolvedValue({
+      ok: true, status: 200, pluginId: 'generic_lark_bridge', result: { ok: true, platform: 'lark', messageId: '70001' },
+    });
+    const personalBase = {
+      ...base,
+      bot: { ...bot, larkAppId: 'cli_target', steward: { ownerSendSignature: '— steward must not leak' } },
+      global: { plugins: [], personalSubstitute: { enabled: true, targetBotAppId: 'cli_target' } },
+      target: { mode: 'quote' as const, rootMessageId: '70000' },
+      gateway: gatewayWith(send),
+    };
+    await sendSubstituteOwnerFinal({ ...personalBase, ownerPolicy: { personal: true } });
+    expect(send.mock.calls[0][1].text).toBe('answer\n\n本条消息由AI回答');
+    await sendSubstituteOwnerFinal({ ...personalBase, ownerPolicy: { personal: true, ownerSendSignature: '' } });
+    expect(send.mock.calls[1][1].text).toBe('answer');
+  });
+
   it('fails a frozen personal turn closed when its global target is removed or switched', async () => {
     const send = vi.fn();
     for (const personalSubstitute of [
@@ -270,14 +287,21 @@ describe('substitute owner-identity final delivery', () => {
         ...base,
         bot: { ...bot, larkAppId: 'cli_target' },
         global: { plugins: [], personalSubstitute: { enabled: true, targetBotAppId: 'cli_target' } },
-        ownerPolicy: { personal: true, ownerSendSignature: '— old frozen signature' },
+        ownerPolicy: {
+          personal: true,
+          ownerSendSignature: '— old frozen signature',
+          personalBridge: { providerChatId: '70001', openChatId: 'oc_chat' },
+        },
         target: { mode: 'plain', chatId: 'oc_chat' },
         gateway: gatewayWith(vi.fn().mockResolvedValue({
           ok: true, status: 200, pluginId: 'generic_lark_bridge',
-          result: { ok: true, platform: 'lark', messageId: 'om_persistent_echo' },
+          result: { ok: true, platform: 'lark', messageId: '80001', openMessageId: 'om_persistent_echo' },
         })),
       });
       expect(isPersonalSubstituteOwnerMessage('cli_target', 'oc_chat', 'om_persistent_echo')).toBe(true);
+      expect(isPersonalSubstituteOwnerMessage('cli_target', 'oc_chat', '80001')).toBe(true);
+      expect(isPersonalSubstituteOwnerMessage('cli_target', '70001', 'om_persistent_echo')).toBe(true);
+      expect(isPersonalSubstituteOwnerMessage('cli_target', '70001', '80001')).toBe(true);
     } finally {
       vi.unstubAllEnvs();
       rmSync(directory, { recursive: true, force: true });

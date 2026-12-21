@@ -835,6 +835,37 @@ describe('inherited signalling is gated by what each fact licenses', () => {
       spy.mockRestore();
     }
   });
+
+  it('skips a member whose pid was recycled (starttime changed) before the signal', () => {
+    const sessionId = 'sess-pid-recycle';
+    const proc = isolatedSyntheticProc('proc-pid-recycle');
+    const nonceEnv = 'PATH=/bin\0BOTMUX_MOJO_TREE_NONCE=nonce-recycle\0';
+    proc.addProcess({ pid: 4101, state: 'S', startTime: 501, environ: nonceEnv });
+    proc.addProcess({ pid: 4102, state: 'S', startTime: 502, environ: nonceEnv });
+    const handle = {
+      kind: 'tree-identity', sessionId, generation: 0,
+      rootPid: 9000, bootId: proc.bootId, startTime: 500, nonce: 'nonce-recycle',
+    } as const;
+
+    const sent: number[] = [];
+    const spy = vi.mocked(process.kill).mockImplementation(pid => {
+      sent.push(pid);
+      // After the first signal, the other pid is "recycled": new starttime.
+      const other = pid === 4101 ? 4102 : 4101;
+      proc.addProcess({ pid: other, state: 'S', startTime: 99999, environ: nonceEnv });
+      return true;
+    });
+    try {
+      class FakeProc extends MojoBackend {
+        protected get procRoot(): string { return proc.path; }
+      }
+      const backend = new FakeProc({ model: 'default' } as never, sessionId);
+      backend['signalInheritedTree'](handle, false);
+      expect(sent).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 // ── helpers ──────────────────────────────────────────────────────────────────

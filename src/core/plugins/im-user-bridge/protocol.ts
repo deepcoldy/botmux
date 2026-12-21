@@ -8,15 +8,19 @@ import { validateStrictPluginHttpPath } from '../webhooks/protocol.js';
 export const PLUGIN_IM_USER_BRIDGE_SCHEMA_VERSION = 1;
 export const PLUGIN_IM_USER_BRIDGE_TOKEN_ENV = 'BOTMUX_PLUGIN_IM_USER_BRIDGE_TOKEN';
 export const PLUGIN_IM_USER_BRIDGE_PLATFORM_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-export const PLUGIN_IM_USER_BRIDGE_CAPABILITIES = ['status', 'send', 'react'] as const;
+export const PLUGIN_IM_USER_BRIDGE_CAPABILITIES = ['status', 'send', 'react', 'inbound'] as const;
 export const PLUGIN_IM_USER_BRIDGE_MAX_PLATFORMS = 16;
 export const PLUGIN_IM_USER_BRIDGE_STATUS_TIMEOUT_MS = 3_000;
 export const PLUGIN_IM_USER_BRIDGE_SEND_TIMEOUT_MS = 15_000;
 export const PLUGIN_IM_USER_BRIDGE_SEND_WITH_ATTACHMENTS_TIMEOUT_MS = 40_000;
 export const PLUGIN_IM_USER_BRIDGE_REACT_TIMEOUT_MS = 10_000;
+export const PLUGIN_IM_USER_BRIDGE_INBOUND_TIMEOUT_GRACE_MS = 10_000;
+export const PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_WAIT_SEC = 60;
+export const PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_MESSAGES = 100;
 export const PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES = 128 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES = 38 * 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_RESPONSE_MAX_BYTES = 64 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_INBOUND_RESPONSE_MAX_BYTES = 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH = 8_000;
 export const PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES = 7 * 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
@@ -304,10 +308,29 @@ export function parsePluginImUserBridgeContribution(raw: unknown): PluginImUserB
     });
   }
 
+  let inboundPoll: string | undefined;
+  if (seenCapabilities.has('inbound')) {
+    if (raw.endpoints.inboundPoll === undefined) {
+      throw new Error('plugin_im_user_bridge_inbound_endpoint_required');
+    }
+    inboundPoll = validateStrictPluginHttpPath(raw.endpoints.inboundPoll, {
+      allowRoot: false,
+      allowTrailingSlash: false,
+      errorCode: 'invalid_plugin_im_user_bridge_endpoint',
+    });
+  } else if (raw.endpoints.inboundPoll !== undefined) {
+    inboundPoll = validateStrictPluginHttpPath(raw.endpoints.inboundPoll, {
+      allowRoot: false,
+      allowTrailingSlash: false,
+      errorCode: 'invalid_plugin_im_user_bridge_endpoint',
+    });
+  }
+
   const endpoints: PluginImUserBridgeEndpoints = {
     status,
     send,
     ...(react !== undefined ? { react } : {}),
+    ...(inboundPoll !== undefined ? { inboundPoll } : {}),
   };
 
   return {
@@ -475,10 +498,71 @@ export interface ImUserBridgeSendRequest {
 export interface ImUserBridgeSendSuccessResponse {
   ok: true;
   platform: string;
+  /** Provider-native message id (a numeric feed message id for Open Lark user-side bridges). */
   messageId: string;
   openMessageId?: string;
   senderName?: string;
   sentAt?: number;
+}
+
+export interface ImUserBridgeInboundIdentity {
+  userId?: string;
+  openId?: string;
+  unionId?: string;
+  name?: string;
+}
+
+export interface ImUserBridgeInboundSender extends ImUserBridgeInboundIdentity {
+  senderType: string;
+  /** Authenticated by the bridge itself: this message was sent by the bridged owner. */
+  isSelf: boolean;
+}
+
+export interface ImUserBridgeInboundMention extends ImUserBridgeInboundIdentity {
+  key?: string;
+  isSelf?: boolean;
+}
+
+export interface ImUserBridgeInboundMessage {
+  /** Stable provider event identity. When an Open Lark event id is available,
+   * use the same value as Bot WS header.event_id for cross-transport dedup. */
+  eventId: string;
+  providerMessageId: string;
+  openMessageId?: string;
+  /** Preferred routing id. Implementations may set this to openChatId or providerChatId. */
+  chatId: string;
+  providerChatId: string;
+  openChatId?: string;
+  chatType: 'group' | 'p2p';
+  chatMode: 'group' | 'topic' | 'direct';
+  chatName?: string;
+  isExternal: boolean;
+  rootMessageId?: string;
+  parentMessageId?: string;
+  threadId?: string;
+  sender: ImUserBridgeInboundSender;
+  mentions: ImUserBridgeInboundMention[];
+  text: string;
+  hasAttachments: boolean;
+  createdAtMs: number;
+}
+
+export interface ImUserBridgeInboundPollRequest {
+  platform: string;
+  sessionId: string;
+  /** Opaque server cursor, or the special initial value `now` to skip history. */
+  since: string;
+  waitSec: number;
+  limit?: number;
+}
+
+export interface ImUserBridgeInboundPollResponse {
+  ok: true;
+  platform: string;
+  /** Cursor to pass as `since` on the next request, including when messages is empty. */
+  cursor: string;
+  self: ImUserBridgeInboundIdentity;
+  messages: ImUserBridgeInboundMessage[];
 }
 
 export interface ImUserBridgeReactRequest {
@@ -832,6 +916,158 @@ export function parseImUserBridgeEmojisResponse(
     }
   }
   return { ok: true, emojis, groups };
+}
+
+export function isValidImUserBridgeChatId(value: unknown): value is string {
+  return typeof value === 'string'
+    && (/^oc_[A-Za-z0-9_-]{1,251}$/.test(value) || /^[1-9]\d{0,31}$/.test(value));
+}
+
+export function isValidImUserBridgeMessageId(value: unknown): value is string {
+  return typeof value === 'string'
+    && (/^om_[A-Za-z0-9_-]{1,251}$/.test(value) || /^[1-9]\d{0,31}$/.test(value));
+}
+
+function strictProtocolText(raw: unknown, maxLength: number): string | undefined {
+  if (typeof raw !== 'string' || !raw || raw !== raw.trim() || raw.length > maxLength) return undefined;
+  return /[\u0000-\u001f\u007f]/.test(raw) ? undefined : raw;
+}
+
+function parseInboundIdentity(
+  raw: unknown,
+  secretsToRedact: readonly string[],
+): ImUserBridgeInboundIdentity | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const identity: ImUserBridgeInboundIdentity = {};
+  for (const key of ['userId', 'openId', 'unionId'] as const) {
+    if (raw[key] === undefined) continue;
+    const value = strictProtocolText(raw[key], 128);
+    if (!value) throw new Error('invalid_plugin_im_user_bridge_inbound_identity');
+    identity[key] = value;
+  }
+  const name = sanitizeBridgeText(raw.name, 128, secretsToRedact);
+  if (name) identity.name = name;
+  return identity;
+}
+
+export function parseImUserBridgeInboundMessage(
+  raw: unknown,
+  secretsToRedact: readonly string[] = [],
+): ImUserBridgeInboundMessage {
+  const invalid = (): never => { throw new Error('invalid_plugin_im_user_bridge_inbound_message'); };
+  if (!isPlainObject(raw)) invalid();
+  const record = raw as Record<string, unknown>;
+  const eventId = strictProtocolText(record.eventId, 256);
+  const providerMessageId = isValidImUserBridgeMessageId(record.providerMessageId) ? record.providerMessageId : undefined;
+  const providerChatId = isValidImUserBridgeChatId(record.providerChatId) ? record.providerChatId : undefined;
+  const chatId = isValidImUserBridgeChatId(record.chatId) ? record.chatId : undefined;
+  if (!eventId || !providerMessageId || !providerChatId || !chatId) invalid();
+  if (record.openMessageId !== undefined && !isValidImUserBridgeMessageId(record.openMessageId)) invalid();
+  if (record.openChatId !== undefined && !isValidImUserBridgeChatId(record.openChatId)) invalid();
+  for (const key of ['rootMessageId', 'parentMessageId'] as const) {
+    if (record[key] !== undefined && !isValidImUserBridgeMessageId(record[key])) invalid();
+  }
+  if ((record.chatType !== 'group' && record.chatType !== 'p2p')
+      || (record.chatMode !== 'group' && record.chatMode !== 'topic' && record.chatMode !== 'direct')
+      || (record.chatType === 'p2p' ? record.chatMode !== 'direct' : record.chatMode === 'direct')) invalid();
+  if (typeof record.isExternal !== 'boolean' || typeof record.hasAttachments !== 'boolean') invalid();
+  if (typeof record.createdAtMs !== 'number' || !Number.isSafeInteger(record.createdAtMs) || record.createdAtMs <= 0) invalid();
+  if (typeof record.text !== 'string' || record.text.length > PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH
+      || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(record.text)) invalid();
+  const rawSender = record.sender;
+  if (!isPlainObject(rawSender) || typeof rawSender.isSelf !== 'boolean') invalid();
+  const senderRecord = rawSender as Record<string, unknown>;
+  const senderIdentity = parseInboundIdentity(senderRecord, secretsToRedact);
+  const senderType = strictProtocolText(senderRecord.senderType, 32);
+  if (!senderIdentity || !senderType) invalid();
+  if (!Array.isArray(record.mentions) || record.mentions.length > PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS) invalid();
+  const rawMentions = record.mentions as unknown[];
+  const mentions = rawMentions.map(entry => {
+    if (!isPlainObject(entry) || (entry.isSelf !== undefined && typeof entry.isSelf !== 'boolean')) invalid();
+    const mentionRecord = entry as Record<string, unknown>;
+    const identity = parseInboundIdentity(mentionRecord, secretsToRedact);
+    if (!identity) invalid();
+    const key = strictProtocolText(mentionRecord.key, 256);
+    if (mentionRecord.key !== undefined && !key) invalid();
+    return {
+      ...identity,
+      ...(key ? { key } : {}),
+      ...(mentionRecord.isSelf !== undefined ? { isSelf: mentionRecord.isSelf as boolean } : {}),
+    };
+  });
+  const chatName = sanitizeBridgeText(record.chatName, 256, secretsToRedact);
+  const threadId = strictProtocolText(record.threadId, 256);
+  if (record.threadId !== undefined && !threadId) invalid();
+  return {
+    eventId: eventId!,
+    providerMessageId: providerMessageId!,
+    ...(record.openMessageId !== undefined ? { openMessageId: record.openMessageId as string } : {}),
+    chatId: chatId!,
+    providerChatId: providerChatId!,
+    ...(record.openChatId !== undefined ? { openChatId: record.openChatId as string } : {}),
+    chatType: record.chatType as 'group' | 'p2p',
+    chatMode: record.chatMode as 'group' | 'topic' | 'direct',
+    ...(chatName ? { chatName } : {}),
+    isExternal: record.isExternal as boolean,
+    ...(record.rootMessageId !== undefined ? { rootMessageId: record.rootMessageId as string } : {}),
+    ...(record.parentMessageId !== undefined ? { parentMessageId: record.parentMessageId as string } : {}),
+    ...(threadId ? { threadId } : {}),
+    sender: { ...senderIdentity!, senderType: senderType!, isSelf: senderRecord.isSelf as boolean },
+    mentions,
+    text: record.text as string,
+    hasAttachments: record.hasAttachments as boolean,
+    createdAtMs: record.createdAtMs as number,
+  };
+}
+
+export function parseImUserBridgeInboundPollRequest(raw: unknown): ImUserBridgeInboundPollRequest {
+  if (!isPlainObject(raw) || !isValidImUserBridgePlatform(raw.platform)) {
+    throw new Error('invalid_plugin_im_user_bridge_inbound_request');
+  }
+  const sessionId = strictProtocolText(raw.sessionId, 256);
+  const since = strictProtocolText(raw.since, 512);
+  if (!sessionId || !since || typeof raw.waitSec !== 'number'
+      || !Number.isSafeInteger(raw.waitSec) || raw.waitSec < 0
+      || raw.waitSec > PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_WAIT_SEC) {
+    throw new Error('invalid_plugin_im_user_bridge_inbound_request');
+  }
+  if (raw.limit !== undefined && (typeof raw.limit !== 'number' || !Number.isSafeInteger(raw.limit)
+      || raw.limit < 1 || raw.limit > PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_MESSAGES)) {
+    throw new Error('invalid_plugin_im_user_bridge_inbound_request');
+  }
+  return {
+    platform: raw.platform,
+    sessionId,
+    since,
+    waitSec: raw.waitSec,
+    ...(raw.limit !== undefined ? { limit: raw.limit as number } : {}),
+  };
+}
+
+export function parseImUserBridgeInboundPollResponse(
+  raw: unknown,
+  expectedPlatform: string,
+  secretsToRedact: readonly string[] = [],
+): ImUserBridgeInboundPollResponse {
+  if (!isPlainObject(raw) || raw.ok !== true) {
+    throw new Error('invalid_plugin_im_user_bridge_inbound_response');
+  }
+  if (raw.platform !== undefined && raw.platform !== expectedPlatform) {
+    throw new Error('plugin_im_user_bridge_platform_mismatch');
+  }
+  const cursor = strictProtocolText(raw.cursor, 512);
+  const self = parseInboundIdentity(raw.self, secretsToRedact);
+  if (!cursor || !self || !(self.userId || self.openId || self.unionId) || !Array.isArray(raw.messages)
+      || raw.messages.length > PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_MESSAGES) {
+    throw new Error('invalid_plugin_im_user_bridge_inbound_response');
+  }
+  return {
+    ok: true,
+    platform: expectedPlatform,
+    cursor,
+    self,
+    messages: raw.messages.map(message => parseImUserBridgeInboundMessage(message, secretsToRedact)),
+  };
 }
 
 export function parseImUserBridgeSendResponse(
