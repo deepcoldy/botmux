@@ -1882,6 +1882,10 @@ type ThinkingUpdate = Extract<WorkerToDaemon, { type: 'thinking_update' }>;
 // outlives lastThinkingUpdate (cleared at terminal), never the daemon session.
 interface AppDetails {
   opened?: boolean;
+  /** A real card click authorized continued streaming while cotEnabled is off.
+   *  Automatic display never sets this, so turning the switch off stops the
+   * implicit pump even for a bubble the auto path created. */
+  manual?: boolean;
   token: string;
   msg: ThinkingUpdate;
   generation: DaemonSession['workerGeneration'];
@@ -1931,11 +1935,27 @@ export function deferCodexAppDetails(ds: DaemonSession, msg: ThinkingUpdate, wai
   const opened = hasCotMessageForTurn(ds, msg);
   if (previous && turnKeyOf(previous.msg) === key) {
     previous.count = count;
-    if (opened) return 'native';
+    if (opened) {
+      // The switch was turned off after an automatic bubble opened. The auto
+      // path carries no click authority, so reveal the manual entry and repaint
+      // the card instead of streaming implicitly (the publish gate rejects it).
+      if (!cotEnabled(ds) && !previous.manual) return 'refresh';
+      return 'native';
+    }
     previous.msg = msg;
     return 'deferred';
   }
-  if (opened) return 'native';
+  if (opened) {
+    // The immediate auto path discarded the snapshot, but a native bubble already
+    // exists. Rebuild the bounded snapshot so switching the master off still
+    // leaves a clickable entry, and ask for a card repaint.
+    if (!cotEnabled(ds)) {
+      appDetails.set(ds, { msg, token: randomUUID(), count, opened: true, manual: false, generation: ds.workerGeneration, cardTurn: ds.streamCardTurnGeneration ?? 0,
+        chatId: ds.chatId, sessionId: ds.session.sessionId, placement: JSON.stringify(cotPlacement(ds, msg)) });
+      return 'refresh';
+    }
+    return 'native';
+  }
   appDetails.set(ds, { msg, token: randomUUID(), count, generation: ds.workerGeneration, cardTurn: ds.streamCardTurnGeneration ?? 0,
     chatId: ds.chatId, sessionId: ds.session.sessionId, placement: JSON.stringify(cotPlacement(ds, msg)) });
   return 'refresh';
@@ -1946,19 +1966,31 @@ export function codexAppDetailsButton(ds: DaemonSession): { token: string; count
   if (details) return { token: details.token, count: details.count };
 }
 
-export function openCodexAppDetails(ds: DaemonSession, token: string): 'unavailable' | 'existing' | 'opening' {
+export function openCodexAppDetails(
+  ds: DaemonSession, token: string, opts: { manual?: boolean } = {},
+): 'unavailable' | 'existing' | 'opening' {
+  // A real card click defaults to explicit authority; the starting-card
+  // settlement auto-open passes { manual: false } and must not inherit it.
+  const manual = opts.manual ?? true;
   const details = currentDetails(ds);
   if (!details || details.token !== token) return 'unavailable';
   const { msg } = details;
   const key = turnKeyOf(msg);
   const state = recentStates.get(ds)?.get(key);
-  if (state) return state.disabled ? 'unavailable' : 'existing';
+  if (state) {
+    if (state.disabled) return 'unavailable';
+    // Clicking an already-open bubble still grants the off-switch continuation
+    // authority; otherwise later implicit updates stay blocked.
+    details.manual = manual;
+    return 'existing';
+  }
   if (retiredKeys.get(ds)?.includes(key)) return 'unavailable';
   // Only a click or the starting card settling with automatic display enabled
   // can open a terminal snapshot. Late worker events cannot.
   if (!publishThinkingUpdate(ds, msg, 'legacy', () => currentDetails(ds)?.token === token, true)) return 'unavailable';
   // The native pump now owns the entries. Only keep the button identity.
   details.opened = true;
+  details.manual = manual;
   details.msg = { ...msg, entries: [] };
   return 'opening';
 }
@@ -1989,7 +2021,7 @@ function publishThinkingUpdate(
   const key = turnKeyOf(msg);
   if (!cotEnabled(ds, mode)) {
     const details = mode === 'legacy' && currentDetails(ds);
-    if (!details || turnKeyOf(details.msg) !== key || (!explicit && !details.opened)) return false;
+    if (!details || turnKeyOf(details.msg) !== key || (!explicit && !details.manual)) return false;
   }
   let state = states.get(ds);
   if (state?.turnKey !== key && (retiredKeys.get(ds)?.includes(key) || recentStates.get(ds)?.has(key))) return true;

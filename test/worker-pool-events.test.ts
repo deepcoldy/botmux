@@ -806,6 +806,67 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(detailsSnapshot(h.ds, 'codex-app').executionDetails).toBeUndefined();
   });
 
+  it('repaints the details button after an off/on/off toggle across the starting POST', async () => {
+    progressConfig.cotEnabled = false;
+    progressConfig.taskProgressInCard = false;
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: '__posting__', workerReady: true,
+    });
+    h.start();
+    setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
+    try {
+      let posted!: () => void;
+      trackStartingCardPublication(h.ds, new Promise<void>(resolve => { posted = resolve; }));
+      h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: [{ kind: 'tool_call', id: 't', name: 'shell', args: '{}' }] });
+      const token = detailsSnapshot(h.ds, 'codex-app').executionDetails?.token;
+      expect(token).toBeTruthy();
+      // Switch on: the next PATCH is built without the button. It must not clear
+      // the pending button repaint merely by being scheduled.
+      progressConfig.cotEnabled = true;
+      h.ds.streamCardId = 'om_ready';
+      scheduleCardPatch(h.ds, '{"probe":"cot-on-no-button"}', 'om_turn');
+      // Switch back off before the starting POST settles.
+      progressConfig.cotEnabled = false;
+      posted();
+      await advance(1_000);
+      h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+        entries: [{ kind: 'tool_call', id: 't', name: 'shell', args: '{}' }, { kind: 'tool_result', id: 't', result: 'x' }] });
+      await advance(1_000);
+      const buttonTokensInBuilds = vi.mocked(buildStreamingCard).mock.calls
+        .map(c => (c[16] as any)?.executionDetails?.token).filter(Boolean);
+      expect(buttonTokensInBuilds).toContain(token);
+    } finally {
+      progressConfig.taskProgressInCard = true;
+      setActiveSessionsRegistry(undefined);
+    }
+  });
+
+  it('paints the manual button after an immediate automatic open is switched off', async () => {
+    progressConfig.cotEnabled = true;
+    progressConfig.taskProgressInCard = false;
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'nonce', streamCardId: 'om_card', workerReady: true,
+    });
+    h.start();
+    const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+    vi.mocked(getBotClient).mockReturnValue({ request } as any);
+    h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+      entries: [{ kind: 'tool_call', id: 't', name: 'shell', args: '{}' }] });
+    await vi.waitFor(() => expect(JSON.stringify(request.mock.calls)).toContain('TOOL_CALL_START'));
+    // Switch off after the automatic bubble exists; the next cumulative event
+    // must repaint the card with the manual entry (no task-progress refresh).
+    progressConfig.cotEnabled = false;
+    vi.mocked(buildStreamingCard).mockClear();
+    h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+      entries: [{ kind: 'tool_call', id: 't', name: 'shell', args: '{}' }, { kind: 'tool_result', id: 't', result: 'x' }] });
+    await advance(1_000);
+    const tokensInBuilds = vi.mocked(buildStreamingCard).mock.calls
+      .map(c => (c[16] as any)?.executionDetails?.token).filter(Boolean);
+    expect(tokensInBuilds.length).toBeGreaterThan(0);
+    progressConfig.taskProgressInCard = true;
+  });
+
   it.each([
     ['current', 'generic'],
     ['replaced', 'generic'],

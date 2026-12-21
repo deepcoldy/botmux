@@ -139,6 +139,48 @@ describe('Codex App execution details on demand', () => {
     expect(creates()).toBe(1);
   });
 
+  it('stops implicit streaming after an automatic open when cot is switched off until clicked', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true } } as any);
+    const ds = main();
+    // Slow first card: snapshot waits for the starting POST, then the settle
+    // observer opens it automatically (no click authority).
+    expect(deferCodexAppDetails(ds, upd([tool]), true)).toBe('refresh');
+    const token = codexAppDetailsButton(ds)!.token;
+    expect(openCodexAppDetails(ds, token, { manual: false })).toBe('opening');
+    await flush();
+    await flush();
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: false } } as any);
+    const update = upd([tool, result]);
+    // The next event reveals the manual entry instead of streaming implicitly.
+    expect(deferCodexAppDetails(ds, update, false)).toBe('refresh');
+    handleCotThinkingUpdate(ds, update);
+    await flush();
+    await flush();
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(0);
+    // Clicking the existing bubble grants continuation authority.
+    expect(openCodexAppDetails(ds, token)).toBe('existing');
+    handleCotThinkingUpdate(ds, update);
+    await flush();
+    await flush();
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(1);
+  });
+
+  it('rebuilds a clickable snapshot when the immediate automatic path is switched off', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true } } as any);
+    const ds = main();
+    expect(deferCodexAppDetails(ds, upd([tool]), false)).toBe('native');
+    handleCotThinkingUpdate(ds, upd([tool]));
+    await flush();
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: false } } as any);
+    const update = upd([tool, result]);
+    expect(deferCodexAppDetails(ds, update, false)).toBe('refresh');
+    expect(codexAppDetailsButton(ds)).toBeTruthy();
+    handleCotThinkingUpdate(ds, update);
+    await flush();
+    await flush();
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(0);
+  });
+
   it('waits for a click, creates once and streams later entries into the same bubble', async () => {
     const ds = main();
     expect(deferCodexAppDetails(ds, upd([tool]))).toBe('refresh');

@@ -7993,8 +7993,14 @@ function deferToStreamingCard(
     if (!owns() || codexAppDetailsButton(ds)?.token !== token) return;
     const needsRefresh = awaitingDetailsCard.get(ds) === token;
     awaitingDetailsCard.delete(ds);
-    if (cotEnabled(ds)) openCodexAppDetails(ds, token);
-    else if (needsRefresh && hasCard()) refreshStreamingCardUsage(ds, { stateChange: true });
+    if (cotEnabled(ds)) {
+      openCodexAppDetails(ds, token, { manual: false });
+    } else if (needsRefresh && hasCard()
+      // A turn that already terminalized owns its own idle correction PATCH;
+      // repainting here would duplicate that final write (#5734 race).
+      && !(ds.lastTurnTerminalTurnId === msg.turnId && ds.lastTurnTerminalStatus !== undefined)) {
+      refreshStreamingCardUsage(ds, { stateChange: true });
+    }
   }).catch(error => logger.warn(`[${tag(ds)}] execution details refresh skipped: ${String(error)}`));
   return true;
 }
@@ -11893,8 +11899,15 @@ export function scheduleCardPatch(
   if (streamingStatusCardSuppressed(ds, turnId)) return false;
   const cardId = opts?.detachedCard?.cardId ?? ds.streamCardId;
   if (!cardId || cardId === CARD_POSTING_SENTINEL) return false;
-  if (!opts?.detachedCard && !isStreamingCardParkedOrPending(ds) && awaitingDetailsCard.has(ds)
-    && codexAppDetailsButton(ds)?.token === awaitingDetailsCard.get(ds)) awaitingDetailsCard.delete(ds);
+  const awaitingToken = awaitingDetailsCard.get(ds);
+  // Clear the pending repaint only when this PATCH actually carries the same
+  // details button. A PATCH built while the switch was on (no button) or one
+  // built before the snapshot existed must not swallow the settlement-time
+  // button refresh after an off/on/off toggle. A terminal idle correction that
+  // omits the button is reconciled by the terminal guard in the observer.
+  if (!opts?.detachedCard && !isStreamingCardParkedOrPending(ds) && awaitingToken
+    && codexAppDetailsButton(ds)?.token === awaitingToken
+    && cardJson.includes(awaitingToken)) awaitingDetailsCard.delete(ds);
   const userOnSettled = opts?.onSettled;
   const dedupRetry = opts?.dedupRetry;
   if (!userOnSettled && !dedupRetry) postTerminalCardSettles.delete(ds);
