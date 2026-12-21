@@ -395,4 +395,91 @@ describe('SqliteProviderUuidRegistry', () => {
       writer.close();
     }
   });
+
+  it('startup prune does not hold the quarantine lock behind a long writer, so queued openers never time out (#4949 R2)', async () => {
+    // Review of #5867 R2: when an expired row exists the startup prune DELETE
+    // inherited the 30s steady-state busy timeout and blocked INSIDE the
+    // cross-process quarantine lock. The first opener held the lock ~30s, so
+    // openers queued behind it hit their own 30s lock-acquisition budget and
+    // exited with FILE_LOCK_TIMEOUT. The startup prune is best-effort and must
+    // use a zero budget: it skips immediately on contention and the TTL read
+    // filter keeps expired rows unserved until a later sweep.
+    const dbPath = join(dir, 'prune-lock-queue.sqlite');
+    const seed = SqliteProviderUuidRegistry.open(dbPath);
+    seed.bindOrGet({
+      lineageKey: 'expired-lineage',
+      providerUuid: 'bts_expired',
+      ledgerId: 'L',
+      createdAt: Date.now() - PROVIDER_UUID_REGISTRY_TTL_MS - 1000,
+    });
+    seed.close();
+
+    // Independent holder keeps a real write transaction for longer than the
+    // 30s quarantine-lock budget. Killed as soon as the openers settle, so the
+    // fixed-code run does not wait the full hold.
+    const holderSource = `
+      import { openDatabaseSyncOrThrow } from './src/services/sqlite-compat.js';
+      const db = openDatabaseSyncOrThrow(${JSON.stringify(dbPath)});
+      db.exec('PRAGMA busy_timeout=0;');
+      db.exec('BEGIN IMMEDIATE');
+      console.log('HOLDER_READY');
+      setTimeout(() => {
+        try { db.exec('ROLLBACK'); } catch {}
+        try { db.close(); } catch {}
+        process.exit(0);
+      }, 45_000);
+    `;
+    const holder = spawnTsEvalWithRepoImports(holderSource, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let holderOut = '';
+    let holderErr = '';
+    holder.stdout?.on('data', d => { holderOut += String(d); });
+    holder.stderr?.on('data', d => { holderErr += String(d); });
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 15_000;
+      const tick = () => {
+        if (holderOut.includes('HOLDER_READY')) return resolve();
+        if (Date.now() > deadline) return reject(new Error(`holder did not become ready: ${holderErr.slice(-500)}`));
+        setTimeout(tick, 50);
+      };
+      tick();
+    });
+
+    const openerSource = `
+      import { SqliteProviderUuidRegistry } from './src/services/provider-uuid-registry.js';
+      try {
+        const store = SqliteProviderUuidRegistry.open(${JSON.stringify(dbPath)});
+        store.close();
+        console.log('OPENER_OK');
+        process.exit(0);
+      } catch (e) {
+        console.error('OPENER_FAIL', (e && e.code) ? e.code : '', (e && e.message) ? e.message : String(e));
+        process.exit(1);
+      }
+    `;
+    const runOpener = (): Promise<{ code: number | null; out: string; err: string }> => new Promise((resolve) => {
+      const ch = spawnTsEvalWithRepoImports(openerSource, { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      ch.stdout?.on('data', d => { out += String(d); });
+      ch.stderr?.on('data', d => { err += String(d); });
+      ch.on('close', code => resolve({ code, out, err }));
+      ch.on('error', e => resolve({ code: -1, out: '', err: String(e) }));
+    });
+
+    try {
+      // Let opener 1 acquire the quarantine lock and enter its startup prune
+      // before the queue forms, matching the cross-process recovery topology.
+      const first = runOpener();
+      await new Promise(r => setTimeout(r, 2_000));
+      const queued = [runOpener(), runOpener()];
+      const outcomes = await Promise.all([first, ...queued]);
+      for (const o of outcomes) {
+        expect(o.code, o.err.slice(-800)).toBe(0);
+        expect(o.out).toContain('OPENER_OK');
+        expect(o.err).not.toContain('FILE_LOCK_TIMEOUT');
+      }
+    } finally {
+      holder.kill('SIGTERM');
+    }
+  }, 90_000);
 });

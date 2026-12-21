@@ -369,10 +369,21 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
       }
       try { chmodSync(path, 0o600); } catch { /* data dir is 0700 in production; defense-in-depth only */ }
       const store = new SqliteProviderUuidRegistry(db);
+      // Startup retention is best-effort and runs while this process holds the
+      // cross-process quarantine lock. It must not inherit the long steady-state
+      // busy budget: a blocking DELETE here would hold the lock for up to 30s and
+      // make queued openers exceed their own 30s lock-acquisition budget
+      // (FILE_LOCK_TIMEOUT, review of #5867 R2). Use a zero budget so a
+      // contended write lock skips this cleanup immediately. Expired rows are
+      // never served because `get` enforces the TTL, and a later open sweeps
+      // them; restore the steady-state budget for the returned store's writes.
       try {
+        db.exec('PRAGMA busy_timeout=0;');
         store.prune();
       } catch (err) {
-        logger.warn(`[provider-uuid-registry] initial prune failed: ${(err as Error)?.message ?? String(err)}`);
+        logger.warn(`[provider-uuid-registry] initial prune skipped: ${(err as Error)?.message ?? String(err)}`);
+      } finally {
+        try { db.exec(`PRAGMA busy_timeout=${SQLITE_BUSY_TIMEOUT_MS};`); } catch { /* connection-local pragma; ignore */ }
       }
       return store;
     } catch (err) {
