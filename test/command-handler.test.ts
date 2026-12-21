@@ -14106,43 +14106,28 @@ describe('handleCommand', () => {
       expect(replyContent).toContain('路径不是目录');
     });
 
-    it('maps coordinator BotMemoryError(lock_timeout) on /oncall bind and /oncall unbind to a retryable notice (#5680)', async () => {
+    it.each([
+      { action: 'bind', code: 'lock_timeout' },
+      { action: 'unbind', code: 'lock_timeout' },
+      { action: 'bind', code: 'compile_in_progress' },
+      { action: 'unbind', code: 'compile_in_progress' },
+    ] as const)('maps /oncall $action BotMemoryError($code) to the stable receipt key (#5680)', async ({ action, code }) => {
       vi.mocked(existsSync).mockReturnValue(true);
-      vi.mocked(bindOncall).mockRejectedValueOnce(new BotMemoryError(409, 'lock_timeout'));
-      const bindDeps = makeDeps(makeDaemonSession());
-      await handleCommand(
-        '/oncall',
-        ROOT_ID,
-        makeLarkMessage('/oncall bind /home/testuser/projects/foo'),
-        bindDeps,
-        LARK_APP_ID,
-      );
-      const bindReply = (bindDeps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]![1] as string;
-      expect(bindReply).toContain('稍后重试');
+      const failure = new BotMemoryError(409, code);
+      if (action === 'bind') vi.mocked(bindOncall).mockRejectedValueOnce(failure);
+      else vi.mocked(unbindOncall).mockRejectedValueOnce(failure);
+      const deps = makeDeps(makeDaemonSession());
+      const command = action === 'bind'
+        ? '/oncall bind /home/testuser/projects/foo'
+        : '/oncall unbind';
 
-      vi.mocked(unbindOncall).mockRejectedValueOnce(new BotMemoryError(409, 'lock_timeout'));
-      const unbindDeps = makeDeps(makeDaemonSession());
-      await handleCommand(
-        '/oncall',
-        ROOT_ID,
-        makeLarkMessage('/oncall unbind'),
-        unbindDeps,
-        LARK_APP_ID,
-      );
-      const unbindReply = (unbindDeps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]![1] as string;
-      expect(unbindReply).toContain('稍后重试');
+      await handleCommand('/oncall', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
 
-      vi.mocked(unbindOncall).mockRejectedValueOnce(new BotMemoryError(409, 'compile_in_progress'));
-      const otherDeps = makeDeps(makeDaemonSession());
-      await handleCommand(
-        '/oncall',
-        ROOT_ID,
-        makeLarkMessage('/oncall unbind'),
-        otherDeps,
-        LARK_APP_ID,
-      );
-      const otherReply = (otherDeps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]![1] as string;
-      expect(otherReply).toContain('compile_in_progress');
+      const expected = code === 'lock_timeout'
+        ? t('cmd.oncall.lock_timeout', undefined, 'zh')
+        : t(action === 'bind' ? 'cmd.oncall.bind_failed' : 'cmd.oncall.unbind_failed', { reason: code }, 'zh');
+      expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+      expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]![1]).toBe(expected);
     });
   });
 
