@@ -651,7 +651,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     beforeEach(() => {
       oldPath = process.env.PATH;
       oldDefault = config.daemon.backendType;
-      config.daemon.backendType = 'pty';
+      config.daemon.backendType = 'tmux';
       // Exercise the real backend HTTP preflight without requiring ZMX on the host.
       writeFileSync(join(dir, 'zmx'), '#!/bin/sh\ncase "$1" in version) echo "zmx 0.7.0";; list) exit 0;; *) exit 1;; esac\n', { mode: 0o700 });
       process.env.PATH = [dir, oldPath].filter(Boolean).join(':');
@@ -680,7 +680,8 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       expect((await put('/api/bot-backend-type', '{"backendType":"zmx"}')).status).toBe(200);
       expect((await put('/api/bot-agent', '{"cliId":"antigravity","model":"custom-model"}')).status).toBe(200);
       expect(persistedBot()).toMatchObject({ cliId: 'antigravity', backendType: 'zmx', model: 'custom-model' });
-      expect((await put('/api/bot-backend-type', '{"backendType":null}')).status).toBe(200);
+      const clearedBackend = await put('/api/bot-backend-type', '{"backendType":null}');
+      expect(clearedBackend.status, await clearedBackend.text()).toBe(200);
       expect(persistedBot()).not.toHaveProperty('backendType');
       expect(getBot(APP_ID).config.backendType).toBeUndefined();
 

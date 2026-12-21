@@ -16,6 +16,7 @@
  * constants), so the scenarios run concurrently.
  */
 import { type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -99,9 +100,9 @@ function startWorker(
 
   const logs: string[] = [];
   const notices: string[] = [];
-  const sessionId = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}-grok-${name}`;
-  // Node, not the current runtime: node-pty under Bun closes the master on the
-  // first EAGAIN (see test/helpers/ts-runner.ts nodeTsRunnerPrefix).
+  // The first eight characters name both the pane and its private tmux server.
+  // A timestamp prefix collides when the concurrent fixtures start in one ms.
+  const sessionId = `${randomUUID()}-grok-${name}`;
   const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
     cwd: resolve('.'),
     env: {

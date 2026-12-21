@@ -285,8 +285,8 @@ describe('Wecom onboarding private receipt and exact activation', () => {
     expect(f.start).not.toHaveBeenCalled();
     expect(readdirSync(join(f.root, 'onboarding')).filter(file => file.endsWith('.secret'))).toHaveLength(1);
   });
-  it('rejects the removed pty spelling as a NEW onboarding input', async () => {
-    await expect(preflightWecomOnboarding({ cliId: 'codex', backend: 'pty' })).rejects.toThrow('wecom_invalid_backend');
+  it.each(['codex', 'definitely-unknown-cli'])('rejects the removed pty spelling before any CLI probe: %s', async cliId => {
+    await expect(preflightWecomOnboarding({ cliId, backend: 'pty' })).rejects.toThrow('wecom_invalid_backend');
   });
   it('rejects Lark-only managed agents before registration', async () => {
     await expect(preflightWecomOnboarding({ cliId: ' tmates ', backend: 'tmux' })).rejects.toThrow('wecom_cli_unavailable');

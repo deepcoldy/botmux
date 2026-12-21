@@ -245,13 +245,15 @@ export async function allocateWecomCorePort(deps: {
 }
 /** Run all local validation before contacting the platform or accepting credentials. */
 export async function preflightWecomOnboarding(raw: Record<string, unknown>): Promise<Input> {
-  const selection = resolveCliSelection(typeof raw.cliId === 'string' && raw.cliId.trim() ? raw.cliId.trim() : 'codex');
-  if (isTMatesSelection(selection.cliId, selection.wrapperCli) || !checkCliAvailability(selection).available) {
-    throw new Error('wecom_cli_unavailable');
-  }
+  // Reject removed backend spellings before probing a CLI or preparing hc. The
+  // caller's input error must stay distinguishable even on a minimal host.
   const requestedBackend = raw.backend ?? 'tmux';
   if (requestedBackend !== 'hc' && requestedBackend !== 'tmux') {
     throw new Error('wecom_invalid_backend');
+  }
+  const selection = resolveCliSelection(typeof raw.cliId === 'string' && raw.cliId.trim() ? raw.cliId.trim() : 'codex');
+  if (isTMatesSelection(selection.cliId, selection.wrapperCli) || !checkCliAvailability(selection).available) {
+    throw new Error('wecom_cli_unavailable');
   }
   let backend: 'hc' | 'tmux' = requestedBackend;
   if (backend === 'tmux' && spawnSync('tmux', ['-V'], { stdio: 'ignore', timeout: 3000 }).status !== 0) {

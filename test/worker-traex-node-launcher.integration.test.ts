@@ -94,7 +94,11 @@ suite('Worker + tmux: ordinary Node TRAE launcher ownership', () => {
     }, WAIT_MS);
 
     async function runScenario(mode: 'node-launcher' | 'direct-native'): Promise<void> {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), `bmx-traex-${mode}-`)));
+      // Bun's runner nests tmpdir() below its own temporary HOME. Keep the
+      // tmux socket root at /tmp so the legacy probe socket stays below the
+      // platform's sockaddr_un path limit; the rest of the fixture can still
+      // use this same private root.
+      const root = realpathSync(mkdtempSync(join('/tmp', `bmx-traex-${mode}-`)));
       const home = join(root, 'home');
       const dataDir = join(home, '.botmux', 'data');
       const work = join(root, 'work');

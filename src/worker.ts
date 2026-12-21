@@ -12377,7 +12377,16 @@ function resetTraexAutoModelBeforePendingTurn(): boolean {
   // queuedTypeAheadTurns are both empty). When positive native-continuation
   // evidence proves the CLI is actively running that continuation, fall through
   // to normal busy type-ahead handling instead of holding until it finishes.
-  if (independentBusyNoOwner()) return true;
+  if (independentBusyNoOwner()) {
+    // A terminal-fence re-read can clear the fence on a static composer without
+    // creating another prompt-ready edge. Reuse the static-screen recheck to
+    // produce that edge, and keep the preferred-reset retry alive until commit.
+    if (controller.awaitingPreferredModelReset()) {
+      schedulePostTerminalFenceRecheck('preferred-model reset');
+      retryTraexAutoModelAdmission();
+    }
+    return true;
+  }
   if (!isPromptReady) return traexAutoModelInputHold();
   if (admitTraexCatalogModelBeforeInput(head.turnId, head.dispatchAttempt)) return true;
   if (controller.config.trigger === 'quota') return selectTraexQuotaModelBeforeTurn(head);
@@ -38755,9 +38764,15 @@ let postTerminalFenceRecheckPending = false;
  * keeps the pre-existing contract: the next PTY redraw re-runs idle. */
 function schedulePostTerminalFenceRecheck(reason: string): void {
   if (postTerminalFenceRecheckPending) return;
-  postTerminalFenceRecheckPending = true;
   const target = backend;
   const generation = cliSpawnGeneration;
+  const webInputGeneration = webTerminalInputGeneration;
+  const readinessRevision = promptReadinessRevision;
+  // Only a real terminal-fence episode on mutation-authoritative evidence may
+  // synthesize a static ready edge. No fence (or display-only ZMX) waits for the
+  // ordinary idle path instead of treating an inapplicable check as proof.
+  if (!currentPostTerminalInputFence() || !backendScreenEvidenceIsAuthoritativeForMutation()) return;
+  postTerminalFenceRecheckPending = true;
   void (async () => {
     try {
       try {
@@ -38767,7 +38782,12 @@ function schedulePostTerminalFenceRecheck(reason: string): void {
         return;
       }
       if (!target || backend !== target || generation !== cliSpawnGeneration
-        || cliRestartInProgress) return;
+        || cliRestartInProgress
+        || webTerminalInputGeneration !== webInputGeneration
+        || promptReadinessRevision !== readinessRevision
+        || webTerminalInputWireDirty()
+        || !backendScreenEvidenceIsAuthoritativeForMutation()) return;
+
       // An input-admission check may have verified and cleared the fence while
       // this recheck awaited the renderer. That path can return early when no
       // input is queued and therefore does not publish the owed prompt-ready.
@@ -38835,6 +38855,8 @@ async function postTerminalInputIsBlocked(target: SessionBackend): Promise<boole
   }
   const fence = currentPostTerminalInputFence();
   if (!fence) return false;
+  const webInputGeneration = webTerminalInputGeneration;
+  const readinessRevision = promptReadinessRevision;
   try {
     await renderer?.writeAndFlush('');
   } catch (err: any) {
@@ -38842,7 +38864,10 @@ async function postTerminalInputIsBlocked(target: SessionBackend): Promise<boole
     return true;
   }
   if (backend !== target || fence.generation !== cliSpawnGeneration
-    || cliRestartInProgress) return true;
+    || cliRestartInProgress
+    || webTerminalInputGeneration !== webInputGeneration
+    || promptReadinessRevision !== readinessRevision
+    || webTerminalInputWireDirty()) return true;
   if (!currentPostTerminalInputFence()) return false;
   return postTerminalPromptFenceHolds('external', target);
 }
@@ -43430,7 +43455,17 @@ async function flushPending(): Promise<void> {
   }
   if (cliAdapter.postTerminalPromptFence === true) {
     const target = backend;
-    if (await postTerminalInputIsBlocked(target)) return;
+    const preferredResetPending = traexAutoModelRuntimeEligible() && pendingMessages.length > 0
+      && traexAutoModelController?.awaitingPreferredModelReset() === true;
+    // Start the static recheck while its fence episode still exists. The input
+    // gate may legitimately clear that fence while both are awaiting renderers.
+    if (preferredResetPending) schedulePostTerminalFenceRecheck('preferred-model reset admission');
+    if (await postTerminalInputIsBlocked(target)) {
+      // This retry owns a pending preferred-model reset. A static stale fence
+      // produces no later PTY edge, so returning here without re-arming strands it.
+      if (preferredResetPending) retryTraexAutoModelAdmission();
+      return;
+    }
     // Two input arrivals can both await the same renderer. Only one may own
     // the drain, and a restart during that await invalidates both arrivals.
     if (isFlushing || backend !== target || cliRestartInProgress || webTerminalInputWireDirty()) return;
@@ -46362,6 +46397,13 @@ async function flushPending(): Promise<void> {
   } finally {
     if (cliSubmissionInFlight) settleSubmission(cliSubmissionInFlight.item);
     isFlushing = false;
+    // A terminal can arrive while the inner drain holds this mutex; its direct
+    // re-drive is swallowed. Preserve the last retry when this uncommitted drain
+    // exits, including a post-terminal fence refusal in the inner loop.
+    if (itemsWrittenInThisFlush === 0 && traexAutoModelRuntimeEligible()
+      && pendingMessages.length > 0 && traexAutoModelController?.awaitingPreferredModelReset()) {
+      retryTraexAutoModelAdmission();
+    }
     // Nothing reached the CLI: hand back the closed-visible-turn evidence this
     // flush's write cycle erased (unless a transcript record has spoken since).
     // No redrive here — a retained schedule retries on its own timer.

@@ -198,6 +198,10 @@ describe('worker restart policy capability lifecycle', () => {
       harness,
       () => harness.messages.some(message => message.type === 'claude_exit'),
       'natural backend crash',
+      // Unlike the removed direct PTY backend, tmux confirms a natural pane
+      // death through consecutive probes with backoff. Leave room for that
+      // debounce and for a scheduler-starved full-suite worker.
+      60_000,
     );
     rmSync(harness.crashSignal!);
     harness.child.send({ type: 'restart', attemptId: 'natural-crash-recovery' } satisfies DaemonToWorker);
@@ -234,7 +238,7 @@ describe('worker restart policy capability lifecycle', () => {
     expect(crashRevokes.some(message => message.capability === before.capability)).toBe(true);
     expect(crashRevokes.every(message => message.policyCapability === undefined)).toBe(true);
     },
-    45_000,
+    120_000,
   );
 
   it('revokes policy authority when the worker generation tears down', async () => {

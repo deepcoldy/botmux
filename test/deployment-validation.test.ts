@@ -459,7 +459,10 @@ writeFileSync(x.parameters.pidFile,String(child.pid));process.on('SIGTERM',()=>{
     const status=await new Promise<number|null>((yes,no)=>{child.once('error',no);child.once('close',yes);});
     expect(status,output).toBe(1);expect(output).toContain('deployment_validation_checks_failed');
     expect(readFileSync(fleet,'utf8')).toBe('existing fleet state');expect(readFileSync(stopped,'utf8')).toBe('manual-stop');
-  },20_000);
+    // Each row boots the real CLI and its validation provider. Keep the full
+    // safety assertions, but do not use interactive-startup latency as a 20s
+    // proxy for correctness when the whole suite shares the host.
+  },60_000);
 
   it.each([true,false])('cancellation rejects validation and cleans descendants even with required=%s',async required=>{
     if(process.platform==='win32')return;
