@@ -1929,6 +1929,7 @@ export function deferCodexAppDetails(ds: DaemonSession, msg: ThinkingUpdate, wai
   const previous = currentDetails(ds);
   if (!waitingForCard && cotEnabled(ds)) {
     if (!previous?.opened) appDetails.delete(ds);
+    else if (previous.msg.entries.length) previous.msg = { ...msg, entries: [] };
     return 'native';
   }
   const count = msg.entries.filter(entry => entry.kind === 'tool_call').length;
@@ -1939,7 +1940,10 @@ export function deferCodexAppDetails(ds: DaemonSession, msg: ThinkingUpdate, wai
       // The switch was turned off after an automatic bubble opened. The auto
       // path carries no click authority, so reveal the manual entry and repaint
       // the card instead of streaming implicitly (the publish gate rejects it).
-      if (!cotEnabled(ds) && !previous.manual) return 'refresh';
+      if (!cotEnabled(ds) && !previous.manual) {
+        previous.msg = msg;
+        return 'refresh';
+      }
       return 'native';
     }
     previous.msg = msg;
@@ -1981,7 +1985,15 @@ export function openCodexAppDetails(
     if (state.disabled) return 'unavailable';
     // Clicking an already-open bubble still grants the off-switch continuation
     // authority; otherwise later implicit updates stay blocked.
-    details.manual = manual;
+    if (manual) {
+      // The worker may be waiting on a long tool call. Drain the latest
+      // cumulative snapshot into the live stream without waiting for more IPC.
+      if (msg.entries.length && states.get(ds) === state && !state.settled && !state.finishStatus) {
+        if (!publishThinkingUpdate(ds, msg, 'legacy', () => currentDetails(ds)?.token === token, true)) return 'unavailable';
+        details.msg = { ...msg, entries: [] };
+      }
+      details.manual = true;
+    }
     return 'existing';
   }
   if (retiredKeys.get(ds)?.includes(key)) return 'unavailable';

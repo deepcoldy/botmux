@@ -157,7 +157,12 @@ describe('Codex App execution details on demand', () => {
     await flush();
     await flush();
     expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(0);
-    // Clicking the existing bubble grants continuation authority.
+    // A click must flush the snapshot even if the worker never updates again.
+    expect(openCodexAppDetails(ds, token)).toBe('existing');
+    await flush();
+    await flush();
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(1);
+    // Repeated clicks and cumulative updates must not duplicate it.
     expect(openCodexAppDetails(ds, token)).toBe('existing');
     handleCotThinkingUpdate(ds, update);
     await flush();
@@ -179,6 +184,15 @@ describe('Codex App execution details on demand', () => {
     await flush();
     await flush();
     expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(0);
+    const token = codexAppDetailsButton(ds)!.token;
+    const latest = upd([tool, result, { ...tool, id: 'second' }]);
+    deferCodexAppDetails(ds, latest);
+    expect(openCodexAppDetails(ds, token)).toBe('existing');
+    await flush();
+    await flush();
+    expect(creates()).toBe(1);
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_START')).toHaveLength(2);
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(1);
   });
 
   it('waits for a click, creates once and streams later entries into the same bubble', async () => {
