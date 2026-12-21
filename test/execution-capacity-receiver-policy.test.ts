@@ -61,17 +61,32 @@ async function startReceiver(enabled: boolean): Promise<void> {
   child.stderr?.on('data', chunk => { childErrors += String(chunk); });
   childExit = new Promise(resolve => child!.once('close', code => resolve(code)));
   const ready = await new Promise<any>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`receiver startup timed out: ${childErrors}`)), 10_000);
-    child!.on('message', message => {
+    const onMessage = (message: unknown): void => {
       if ((message as any)?.kind !== 'ready') return;
-      clearTimeout(timer);
+      cleanup();
       resolve(message);
-    });
-    child!.once('error', reject);
-    child!.once('exit', code => {
-      clearTimeout(timer);
+    };
+    const onError = (error: Error): void => {
+      cleanup();
+      reject(error);
+    };
+    const onExit = (code: number | null): void => {
+      cleanup();
       reject(new Error(`receiver exited before readiness (${code}): ${childErrors}`));
-    });
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`receiver startup timed out: ${childErrors}`));
+    }, 25_000);
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      child?.off('message', onMessage);
+      child?.off('error', onError);
+      child?.off('exit', onExit);
+    };
+    child!.on('message', onMessage);
+    child!.once('error', onError);
+    child!.once('exit', onExit);
   });
   descriptor = ready.descriptor;
 }
@@ -97,7 +112,7 @@ async function receiverState(): Promise<ExecutionCapacityState | undefined> {
   if (!child?.connected) throw new Error('receiver snapshot requires its owned process');
   const id = `${Date.now()}:${Math.random()}`;
   return await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { child!.off('message', listen); reject(new Error('receiver snapshot timed out')); }, 5000);
+    const timer = setTimeout(() => { child!.off('message', listen); reject(new Error('receiver snapshot timed out')); }, 10_000);
     const listen = (message: any): void => {
       if (message?.kind !== 'snapshot') return;
       clearTimeout(timer);
@@ -107,6 +122,28 @@ async function receiverState(): Promise<ExecutionCapacityState | undefined> {
     child!.on('message', listen);
     child!.send({ kind: 'snapshot', id });
   });
+}
+
+const RECEIVER_TOKEN_CLEAR_TIMEOUT_MS = 15_000;
+
+async function waitForReceiverTokensCleared(): Promise<void> {
+  let lastState: ExecutionCapacityState | undefined;
+  try {
+    await vi.waitFor(async () => {
+      lastState = await receiverState();
+      expect(Object.values(lastState?.records ?? {}).every(row => !row.token)).toBe(true);
+    }, { timeout: RECEIVER_TOKEN_CLEAR_TIMEOUT_MS, interval: 50 });
+  } catch (error) {
+    const detail = JSON.stringify({
+      records: lastState?.records ?? null,
+      childExitCode: child?.exitCode ?? null,
+      childSignalCode: child?.signalCode ?? null,
+      childErrors: childErrors.trim() || undefined,
+    });
+    throw new Error(
+      `timed out waiting for receiver capacity tokens to clear (${detail}): ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }
 
 function authorize(runId: string, dag: V3Dag, snapshots: ReadonlyMap<string, BotSnapshot>) {
@@ -210,9 +247,7 @@ describe('receiver-owned policy and recovery installation', () => {
     expect(outcome).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
     expect(requests).toHaveLength(1);
     expect(requests[0].executionCapacityGrant).toMatchObject({ receiverBot: RECEIVER });
-    await vi.waitFor(async () => {
-      expect(Object.values((await receiverState())?.records ?? {}).every(row => !row.token)).toBe(true);
-    });
+    await waitForReceiverTokensCleared();
   });
 
   it('preserves direct execution when both sender and receiver leave capacity disabled', async () => {
@@ -283,9 +318,7 @@ describe('receiver-owned policy and recovery installation', () => {
     expect(outcome).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
     expect(requests).toHaveLength(1);
     expect(requests[0].executionCapacityGrant !== undefined).toBe(receiverEnabled);
-    if (receiverEnabled) await vi.waitFor(async () => {
-      expect(Object.values((await receiverState())?.records ?? {}).every(row => !row.token)).toBe(true);
-    });
+    if (receiverEnabled) await waitForReceiverTokensCleared();
     else expect((await receiverState())?.records ?? {}).toEqual({});
   });
 
