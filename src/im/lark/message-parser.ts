@@ -1781,8 +1781,12 @@ function isTrailingPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean 
 }
 
 /** Legacy stampers could replace the signature in the middle of a branded
- * recipient footer. Recognize that carrier after joining split text runs, but
- * only with exact recipient structure or an explicit brand separator. */
+ * recipient footer. Recognize that carrier after joining split text runs only
+ * when the paragraph carries exact recipient structure (a recipient label plus
+ * at nodes). A bare trailing separator (`prefix ·`) is not sufficient: ordinary
+ * body prose and list items can end with `·`, and treating that as a footer
+ * drops the whole paragraph. Bare custom-brand separators therefore stay on
+ * the body-priority path (the producer now stamps an independent signature). */
 function isSeparatedPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean {
   const joined: any[] = [];
   for (const raw of paragraph) {
@@ -1809,7 +1813,8 @@ function isSeparatedPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean
   const nodes = withoutCarrier.filter(isMeaningfulFormatANode) as any[];
   if (nodes.length === 1 && nodes[0]?.tag === 'text' && typeof nodes[0].text === 'string') {
     const text = nodes[0].text.trim();
-    if (/^.+\s*·\s*$/s.test(text)) return true;
+    // Require the recipient label plus mention markup: a bare `prefix ·`
+    // ending is indistinguishable from ordinary body text.
     return /^.+\s*·\s*(?:发送给：|Sent to:)\s*(?:<at\s+id=(?:"[^"]+"|'[^']+'|[^\s>]+)\s*><\/at>\s*)+$/is.test(text);
   }
   let label = '';

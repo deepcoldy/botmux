@@ -1482,7 +1482,33 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     }
   });
 
-  it('strips legacy custom-brand footers with an explicit separator across carrier boundaries', () => {
+  it('preserves ordinary body ending with a separator dot when a purpose carrier is split (#5724)', () => {
+    // A bare trailing `·` is not a footer signature: body prose and list items
+    // can end with it. The legacy separator heuristic must not drop the whole
+    // paragraph just because a carrier is present.
+    for (const prefix of ['末段正文 ·', '列表项 ·', 'Acme ·']) {
+      for (const chunks of [[13], [7, 6], [4, 9], [1, 12], [12, 1], Array(13).fill(1)]) {
+        for (const attachFirst of [false, true]) {
+          const first = attachFirst ? chunks[0] : 0;
+          const rest = attachFirst ? chunks.slice(1) : chunks;
+          const card = { elements: [
+            [{ tag: 'text', text: '第一段正文' }],
+            [
+              { tag: 'text', text: `${prefix}${'\u2063'.repeat(first)}` },
+              ...rest.map(length => ({ tag: 'text', text: '\u2063'.repeat(length) })),
+            ],
+          ] };
+          expect(extractCardContent(JSON.stringify(card))).toBe(`第一段正文\n${prefix}`);
+          expect(parseApiMessage(makeMsg('interactive', card)).content).toBe(`第一段正文\n${prefix}`);
+        }
+      }
+    }
+  });
+
+  it('still strips a legacy custom-brand recipient footer with a split middle carrier', () => {
+    // The safe separator case keeps the recipient label + mention markup, which
+    // distinguishes a real footer from body prose ending in `·`. Carrier pieces
+    // stay contiguous across node boundaries, with the recipient suffix last.
     for (const chunks of [[13], [7, 6], [1, 12], [12, 1], Array(13).fill(1)]) {
       for (const attachFirst of [false, true]) {
         const first = attachFirst ? chunks[0] : 0;
@@ -1492,6 +1518,7 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
           [
             { tag: 'text', text: `Acme ·${'\u2063'.repeat(first)}` },
             ...rest.map(length => ({ tag: 'text', text: '\u2063'.repeat(length) })),
+            { tag: 'text', text: ' 发送给：<at id=ou_owner></at>' },
           ],
         ] };
         expect(extractCardContent(JSON.stringify(card))).toBe('正文内容');
