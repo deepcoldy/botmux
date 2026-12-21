@@ -355,8 +355,8 @@ describe('CodexAppCotCollector', () => {
       ...send(3, 'Third.'),
       ...collector.observe('item/completed', { item: { id: 'r', type: 'reasoning' } }),
     ];
-    expect(entries.map(entry => entry.kind === 'thinking' ? entry.text : '').join(' '))
-      .toBe('First. Two words. Third.');
+    expect(entries.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .toEqual(['First.', 'Two words.', 'Third.']);
   });
 
   it.each(['a'.repeat(2_500), '思'.repeat(1_000)])('keeps the same shared cap after removing block padding (%#)', body => {
