@@ -91,11 +91,34 @@ function gitCommandError(e: any, args: string[]): GitWorktreeCommandError {
   return new GitWorktreeCommandError(message, args, stderr);
 }
 
+function mergeGitEnv(extraEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined {
+  if (!extraEnv) return undefined;
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const [key, value] of Object.entries(extraEnv)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
+}
+
+function cMessagesEnv(): NodeJS.ProcessEnv {
+  // Force English git diagnostics for transient error classifiers without
+  // downgrading LC_CTYPE to ASCII for user checkout hooks.
+  const ctype = process.env.LC_ALL || process.env.LC_CTYPE || process.env.LANG;
+  return {
+    ...(ctype ? { LC_CTYPE: ctype } : {}),
+    LC_ALL: undefined,
+    LC_MESSAGES: 'C',
+    LANGUAGE: 'C',
+  };
+}
+
 async function git(args: string[], cwd: string, timeoutMs = 10_000, extraEnv?: NodeJS.ProcessEnv): Promise<string> {
   try {
+    const env = mergeGitEnv(extraEnv);
     const { stdout } = await execFileP('git', args, {
       cwd, timeout: timeoutMs, encoding: 'utf-8',
-      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
+      ...(env ? { env } : {}),
     });
     return stdout.trim();
   } catch (e: any) {
@@ -323,6 +346,18 @@ async function reuseWorktreeForBranch(
 const REPO_CREATION_LOCK_BASE_WAIT_MS = 180_000;
 const FETCH_TIMEOUT_MS = 30_000;
 const TRANSIENT_HEAD_FETCH_MAX_ATTEMPTS = 8;
+const TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS = 8;
+
+/** Concurrent `git worktree add` processes run outside the repository lock so
+ *  checkouts and hooks stay parallel. During a sibling add's brief metadata
+ *  registration prologue (between `mkdir .git/worktrees/<name>` and finishing
+ *  the `commondir` / `gitdir` / `HEAD` writes), another `worktree add` or
+ *  `worktree list` scan can observe an empty or half-written metadata file and
+ *  abort (`fatal: failed to read .git/worktrees/<name>/commondir: Success`). */
+function isTransientWorktreeMetadataReadError(error: unknown): boolean {
+  return error instanceof GitWorktreeCommandError
+    && /^fatal: failed to read [^\r\n]*worktrees[\\/][^\r\n\\/]+[\\/](?:commondir|gitdir|HEAD):/m.test(error.stderr);
+}
 
 /** `worktree add` briefly publishes a null-OID HEAD before finishing the
  * registration. Fetch uses every worktree HEAD as a local "have"; seeing that
@@ -429,8 +464,17 @@ function canonicalPath(path: string): string {
 async function registeredWorktrees(repo: string): Promise<Array<{ path: string; branch?: string }>> {
   // This listing also authorizes destructive cleanup. Never turn a transient
   // read failure into an apparently empty registry and then delete unknown work.
-  const listing = await git(['worktree', 'list', '--porcelain'], repo);
-  return parseWorktreeList(listing).map(wt => ({ ...wt, path: canonicalPath(wt.path) }));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const listing = await git(['worktree', 'list', '--porcelain'], repo, 10_000, cMessagesEnv());
+      return parseWorktreeList(listing).map(wt => ({ ...wt, path: canonicalPath(wt.path) }));
+    } catch (error) {
+      if (attempt >= TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS || !isTransientWorktreeMetadataReadError(error)) {
+        throw error;
+      }
+      await new Promise(resolveDelay => setTimeout(resolveDelay, Math.min(25 * 2 ** (attempt - 1), 400)));
+    }
+  }
 }
 
 async function registeredWorktreePaths(repo: string): Promise<Set<string>> {
@@ -721,6 +765,41 @@ async function reserveBranch(
   };
 }
 
+async function addWorktreeWithTransientMetadataRetry(
+  repo: string,
+  wtPath: string,
+  branch: string,
+  timeoutMs: number,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  const target = canonicalPath(wtPath);
+  for (let attempt = 1; ; attempt++) {
+    const remaining = deadline - Date.now();
+    try {
+      await git(['worktree', 'add', wtPath, branch], repo, Math.max(1, remaining), cMessagesEnv());
+      return;
+    } catch (error) {
+      if (attempt >= TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS || !isTransientWorktreeMetadataReadError(error)) {
+        throw error;
+      }
+      // Only retry when git aborted in its pre-checkout metadata scan before
+      // writing anything to our reserved directory or registering our worktree.
+      if (existsSync(wtPath) && readdirSync(wtPath).length > 0) throw error;
+      const delayMs = Math.min(25 * 2 ** (attempt - 1), 400);
+      if (deadline - Date.now() <= delayMs) throw error;
+      await new Promise(resolveDelay => setTimeout(resolveDelay, delayMs));
+      if (existsSync(wtPath) && readdirSync(wtPath).length > 0) throw error;
+      let alreadyRegistered = false;
+      try {
+        alreadyRegistered = (await registeredWorktreePaths(repo)).has(target);
+      } catch {
+        throw error;
+      }
+      if (alreadyRegistered) throw error;
+    }
+  }
+}
+
 async function addReservedWorktree(
   repo: string,
   planned: PlannedWorktreeAdd,
@@ -731,7 +810,7 @@ async function addReservedWorktree(
   const { wtPath, branch } = reservation;
   const run = async (): Promise<WorktreeCreation> => {
     try {
-      await git(['worktree', 'add', wtPath, branch], repo, resolveWorktreeCreateTimeoutMs());
+      await addWorktreeWithTransientMetadataRetry(repo, wtPath, branch, resolveWorktreeCreateTimeoutMs());
     } catch (error) {
       const handleFailure = async (): Promise<WorktreeCreation> => {
         if (reuseExisting && existsSync(wtPath) && readdirSync(wtPath).length > 0) {

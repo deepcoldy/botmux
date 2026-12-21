@@ -141,6 +141,30 @@ function useGitShim(env: Record<string, string>): void {
     'fi',
     // Fail after planning/branch creation but before git registers a checkout.
     'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_FAIL_ADD_TARGET" ] && [ -n "$WT_TEST_FAIL_ADD_TARGET" ]; then exit 1; fi',
+    // Simulate a concurrent sibling `git worktree add` mid-registration: an
+    // empty commondir file exists during the first attempt (real git aborts in
+    // get_worktrees() before touching our target), then vanishes before retry.
+    'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_COMMONDIR_RACE_TARGET" ] && [ -n "$WT_TEST_COMMONDIR_RACE_TARGET" ]; then',
+    '  if [ -n "$WT_TEST_ADD_ENV_LOG" ]; then printf "LC_ALL=%s LC_MESSAGES=%s LANGUAGE=%s LC_CTYPE=%s\\n" "${LC_ALL-}" "${LC_MESSAGES-}" "${LANGUAGE-}" "${LC_CTYPE-}" >> "$WT_TEST_ADD_ENV_LOG"; fi',
+    '  if [ ! -e "$WT_TEST_COMMONDIR_RACE_DONE" ]; then',
+    '    mkdir -p "$WT_TEST_COMMONDIR_RACE_METADATA"',
+    '    printf "%s/.git\\n" "$WT_TEST_COMMONDIR_RACE_METADATA" > "$WT_TEST_COMMONDIR_RACE_METADATA/gitdir"',
+    '    : > "$WT_TEST_COMMONDIR_RACE_METADATA/commondir"',
+    '  fi',
+    '  add_stderr="$WT_TEST_ADD_RESULT_LOG.$$.stderr"',
+    `  "${real}" "$@" 2> "$add_stderr"`,
+    '  status=$?',
+    '  if [ -n "$WT_TEST_ADD_RESULT_LOG" ]; then printf "%s\\n" "$status" >> "$WT_TEST_ADD_RESULT_LOG"; fi',
+    '  if [ -n "$WT_TEST_ADD_STDERR_LOG" ]; then cat "$add_stderr" >> "$WT_TEST_ADD_STDERR_LOG"; fi',
+    '  cat "$add_stderr" >&2',
+    '  rm -f "$add_stderr"',
+    '  if [ "$status" -ne 0 ] && [ "$WT_TEST_COMMONDIR_RACE_PERSIST" != "1" ] && [ ! -e "$WT_TEST_COMMONDIR_RACE_DONE" ]; then',
+    '    rm -f "$WT_TEST_COMMONDIR_RACE_METADATA/commondir" "$WT_TEST_COMMONDIR_RACE_METADATA/gitdir"',
+    '    rmdir "$WT_TEST_COMMONDIR_RACE_METADATA" 2>/dev/null || true',
+    '    touch "$WT_TEST_COMMONDIR_RACE_DONE"',
+    '  fi',
+    '  exit "$status"',
+    'fi',
     'if [ "$1" = fetch ] && [ -n "$WT_TEST_FETCH_RESULT_LOG" ]; then',
     '  fetch_stderr="$WT_TEST_FETCH_RESULT_LOG.$$.stderr"',
     '  if [ -n "$WT_TEST_FETCH_ENV_LOG" ]; then printf "LC_ALL=%s LANGUAGE=%s\\n" "${LC_ALL-}" "${LANGUAGE-}" >> "$WT_TEST_FETCH_ENV_LOG"; fi',
@@ -351,6 +375,67 @@ describe('createRepoWorktree concurrency', () => {
     );
     expect(results.filter(r => r.status === 'rejected').map(r => String((r as PromiseRejectedResult).reason))).toEqual([]);
   }, 60_000);
+
+  it('retries worktree add when a concurrent sibling briefly leaves an empty commondir metadata file (#5853)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const target = join(tempRoot, 'repo-wt-commondir-race');
+    const raceMetadata = join(repo, '.git', 'worktrees', 'repo-wt-sibling-race');
+    const raceDone = join(tempRoot, 'commondir-race.done');
+    const addResultLog = join(tempRoot, 'add-results.log');
+    const addStderrLog = join(tempRoot, 'add-stderr.log');
+    const addEnvLog = join(tempRoot, 'add-env.log');
+    useGitShim({
+      LC_ALL: 'zh_CN.UTF-8',
+      LANGUAGE: 'zh_CN:zh',
+      WT_TEST_COMMONDIR_RACE_TARGET: target,
+      WT_TEST_COMMONDIR_RACE_METADATA: raceMetadata,
+      WT_TEST_COMMONDIR_RACE_DONE: raceDone,
+      WT_TEST_ADD_RESULT_LOG: addResultLog,
+      WT_TEST_ADD_STDERR_LOG: addStderrLog,
+      WT_TEST_ADD_ENV_LOG: addEnvLog,
+    });
+
+    const created = await createRepoWorktree(repo, { slug: 'commondir race' });
+    expect(created.branch).toBe('wt/commondir-race');
+    expect(created.path).toBe(target);
+    expect(registeredWorktrees(repo)).toContain(realpathSync(target));
+    expect(git(target, 'branch', '--show-current')).toBe('wt/commondir-race');
+
+    const results = readFileSync(addResultLog, 'utf8').trim().split('\n');
+    expect(results).toEqual(['128', '0']);
+    expect(readFileSync(addStderrLog, 'utf8')).toMatch(/fatal: failed to read .*worktrees\/repo-wt-sibling-race\/commondir:/);
+    const envs = readFileSync(addEnvLog, 'utf8').trim().split('\n');
+    expect(envs).toEqual([
+      'LC_ALL= LC_MESSAGES=C LANGUAGE=C LC_CTYPE=zh_CN.UTF-8',
+      'LC_ALL= LC_MESSAGES=C LANGUAGE=C LC_CTYPE=zh_CN.UTF-8',
+    ]);
+  }, 30_000);
+
+  it('fails after bounded retries when sibling worktree commondir corruption persists (#5853)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const target = join(tempRoot, 'repo-wt-commondir-broken');
+    const raceMetadata = join(repo, '.git', 'worktrees', 'repo-wt-sibling-broken');
+    const raceDone = join(tempRoot, 'commondir-broken.done');
+    const addResultLog = join(tempRoot, 'broken-results.log');
+    const listCountLog = join(tempRoot, 'broken-list-count.log');
+    useGitShim({
+      WT_TEST_COMMONDIR_RACE_TARGET: target,
+      WT_TEST_COMMONDIR_RACE_METADATA: raceMetadata,
+      WT_TEST_COMMONDIR_RACE_DONE: raceDone,
+      WT_TEST_COMMONDIR_RACE_PERSIST: '1',
+      WT_TEST_ADD_RESULT_LOG: addResultLog,
+      WT_TEST_LIST_COUNT: listCountLog,
+      WT_TEST_FAIL_LIST_CALL: '0',
+    });
+
+    await expect(createRepoWorktree(repo, { slug: 'commondir broken' })).rejects.toThrow(/commondir/);
+    const results = readFileSync(addResultLog, 'utf8').trim().split('\n');
+    expect(results).toEqual(['128']);
+    // Bounded retries on `worktree list --porcelain` ran during both the safety
+    // probe and failure cleanup without re-running `worktree add` on an unknown
+    // registry state.
+    expect(Number(readFileSync(listCountLog, 'utf8').trim())).toBeGreaterThanOrEqual(8);
+  }, 30_000);
 
   it('lets a burst of queued creations share one base fetch, while a later creation fetches again', async () => {
     const { repo } = makeUpstreamAndClone();
