@@ -3,6 +3,7 @@
   "test/adopt-picker-cache.test.ts",
   "test/antigravity-background-handoff-adversarial.test.ts",
   "test/antigravity-bridge-rebind.test.ts",
+  "test/antigravity-shared-opening-pool.test.ts",
   "test/antigravity-submit-baseline-io.test.ts",
   "test/api-only-mode-wiring.test.ts",
   "test/api-only-transport-boundary.test.ts",

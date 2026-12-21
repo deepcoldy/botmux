@@ -1344,6 +1344,7 @@ export const messages: Record<string, string> = {
   'cmd.adopt.resume_pending': '⏳ {cliName} 历史会话恢复正在等待启动；实际启动前会再次校验目标，完成后再通知。',
   'cmd.adopt.resume_start_failed': '⚠️ {cliName} 历史会话恢复启动失败，已取消导入并恢复原会话。请稍后重试。',
   'cmd.adopt.resume_rollback_failed': '⚠️ {cliName} 历史会话恢复启动失败，且原会话状态回滚未完成。请检查当前会话后再重试。',
+  'cmd.adopt.rollback_failed': '⚠️ 外部会话接入失败，且原会话路由回滚未完成：{error}。当前仍可能停留在接管后的路由，请检查状态，必要时先 `/close` 后重试。',
   'cmd.adopt.resume_not_found': '⚠️ 该历史会话已不存在或已被占用。',
   'cmd.adopt.isolated_resume_unavailable': '🛡️ 未在沙盒隔离目录中确认该 {cliName} 会话可恢复，已取消导入，当前会话未改动。宿主目录中的历史不会自动迁移；请先在原终端恢复，或改到未启用沙盒的话题导入。',
   'cmd.adopt.managed_other_topic': '⚠️ 该 ID 是另一个话题的 Botmux 会话，不能用 /adopt 搬到当前话题。请到原话题点击「恢复会话」，或在本机运行 `botmux resume {id}`。',

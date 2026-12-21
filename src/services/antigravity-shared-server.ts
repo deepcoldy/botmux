@@ -50,14 +50,21 @@ export interface AntigravitySharedConversationSummary {
   readonly archived?: boolean;
 }
 
+export interface CreateAntigravityConversationInput {
+  readonly title?: string;
+  readonly model?: string;
+  readonly tags?: readonly string[];
+}
+
 /**
  * Protocol-neutral shared-server seam so Codex JSON-RPC and Antigravity
- * Connect HTTP+JSON share one abstraction layer (and PR 2 can extend with
- * `createConversation`).
+ * Connect HTTP+JSON share one abstraction layer.
  */
 export interface SharedConversationServer<TSummary> {
+  preflight?(): unknown;
   listConversations(opts?: { pageSize?: number; includeArchived?: boolean }): Promise<TSummary[]>;
   getConversation(conversationId: string): Promise<TSummary | undefined>;
+  createConversation?(input?: CreateAntigravityConversationInput): Promise<TSummary>;
 }
 
 export interface DiscoverAntigravityServerOptions {
@@ -151,11 +158,42 @@ export function redactDiscoveredAntigravityServer(
   return `pid=${server.pid} port=${server.port} mode=${server.mode} version=${server.version} file=${server.serverFile}`;
 }
 
+/** Error raised during local cli-server.json discovery/attestation before any
+ *  HTTP request is sent to the server. Safe for callers to treat as definitely
+ *  not executed. */
+export class AgyServerDiscoveryError extends Error {
+  readonly definiteNotCreated = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'AgyServerDiscoveryError';
+  }
+}
+
+/** True ONLY when an error proves `CreateConversation` was never sent (local
+ *  discovery/preflight failure) or was explicitly rejected by the server with
+ *  an allowlisted 4xx status (400/401/403/404/405) carrying a valid Connect
+ *  JSON error payload. Unknown 4xx (408/409/429), non-JSON error responses,
+ *  transport resets, timeouts, 5xx, and invalid JSON stay false (fail closed). */
+export function isDefiniteAntigravityCreateNotExecutedError(err: unknown): boolean {
+  return err instanceof Error && (err as { definiteNotCreated?: unknown }).definiteNotCreated === true;
+}
+
 /**
  * Read, validate, and attest `cli-server.json` on disk. Throws actionable
  * errors without ever echoing `csrfToken`.
  */
 export function discoverAntigravityCliServer(
+  opts: DiscoverAntigravityServerOptions = {},
+): DiscoveredAntigravityServer {
+  try {
+    return discoverAntigravityCliServerInner(opts);
+  } catch (err) {
+    if (err instanceof AgyServerDiscoveryError) throw err;
+    throw new AgyServerDiscoveryError(err instanceof Error ? err.message : String(err));
+  }
+}
+
+function discoverAntigravityCliServerInner(
   opts: DiscoverAntigravityServerOptions = {},
 ): DiscoveredAntigravityServer {
   const serverFile = normalizeAntigravityServerFile(opts.serverFile ?? DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE);
@@ -359,14 +397,27 @@ export interface AgyCliServerClientOptions {
   readStartIdentity?: (pid: number) => string | undefined;
 }
 
-class AgyConnectHttpError extends Error {
+/** HTTP statuses that, when paired with a valid Connect JSON error payload
+ *  (`{ code: "..." }`), prove `CreateConversation` was explicitly rejected
+ *  before creating server-side state. Unknown 4xx (e.g. 408/409/429), non-JSON
+ *  bodies, and 5xx stay fail-closed (`definiteNotCreated = false`). */
+const DEFINITE_NOT_CREATED_HTTP_STATUSES = new Set([400, 401, 403, 404, 405]);
+
+export class AgyConnectHttpError extends Error {
   readonly status: number;
   readonly connectCode?: string;
-  constructor(message: string, status: number, connectCode?: string) {
+  readonly definiteNotCreated: boolean;
+  constructor(
+    message: string,
+    status: number,
+    connectCode?: string,
+    hasValidConnectErrorBody = false,
+  ) {
     super(message);
     this.name = 'AgyConnectHttpError';
     this.status = status;
     this.connectCode = connectCode;
+    this.definiteNotCreated = hasValidConnectErrorBody && DEFINITE_NOT_CREATED_HTTP_STATUSES.has(status);
   }
 }
 
@@ -392,6 +443,10 @@ export class AgyCliServerClient implements SharedConversationServer<AntigravityS
     this.readStartFn = opts.readStartIdentity ?? (opts.discover ? undefined : readProcessStartIdentity);
   }
 
+  preflight(): DiscoveredAntigravityServer {
+    return this.resolveServer(false);
+  }
+
   private resolveServer(forceRefresh = false): DiscoveredAntigravityServer {
     if (!forceRefresh && this.cachedServer) {
       if (
@@ -408,7 +463,13 @@ export class AgyCliServerClient implements SharedConversationServer<AntigravityS
     return this.cachedServer;
   }
 
-  private async callRpc(method: string, body: Record<string, unknown>, retried = false): Promise<Record<string, unknown>> {
+  private async callRpc(
+    method: string,
+    body: Record<string, unknown>,
+    retried = false,
+    opts: { retryOnTransportError?: boolean; requireValidConnectAuthErrorForRetry?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    const retryOnTransportError = opts.retryOnTransportError ?? true;
     const server = this.resolveServer(retried);
     const url = `${server.baseUrl}/product.v1.ConversationService/${method}`;
     const controller = new AbortController();
@@ -427,27 +488,38 @@ export class AgyCliServerClient implements SharedConversationServer<AntigravityS
         signal: controller.signal,
       });
 
-      if ((response.status === 401 || response.status === 403) && !retried) {
-        void response.body?.cancel().catch(() => {});
-        this.cachedServer = undefined;
-        clearTimeout(timer);
-        return this.callRpc(method, body, true);
-      }
-
       if (!response.ok) {
         let connectCode: string | undefined;
+        let hasValidConnectErrorBody = false;
         try {
-          const errBody = await response.json() as Record<string, unknown>;
-          if (errBody && typeof errBody === 'object' && typeof errBody.code === 'string') {
-            connectCode = errBody.code;
+          const errBody = await response.json() as unknown;
+          if (errBody && typeof errBody === 'object' && !Array.isArray(errBody)) {
+            const record = errBody as Record<string, unknown>;
+            if (typeof record.code === 'string' && record.code.trim().length > 0) {
+              connectCode = record.code.trim();
+              hasValidConnectErrorBody = true;
+            }
           }
         } catch {
           void response.body?.cancel().catch(() => {});
+        }
+        // Non-idempotent CreateConversation only refreshes and retries on 401/403
+        // when the server returned a valid Connect JSON error body (`{ code }`);
+        // malformed/empty/HTML 401/403 responses stay fail-closed (no second write).
+        if (
+          (response.status === 401 || response.status === 403)
+          && !retried
+          && (!opts.requireValidConnectAuthErrorForRetry || hasValidConnectErrorBody)
+        ) {
+          this.cachedServer = undefined;
+          clearTimeout(timer);
+          return this.callRpc(method, body, true, opts);
         }
         throw new AgyConnectHttpError(
           `Antigravity shared server ${method} returned HTTP ${response.status} (${redactDiscoveredAntigravityServer(server)})`,
           response.status,
           connectCode,
+          hasValidConnectErrorBody,
         );
       }
 
@@ -459,11 +531,11 @@ export class AgyCliServerClient implements SharedConversationServer<AntigravityS
       }
     } catch (err) {
       clearTimeout(timer);
-      if (err instanceof AgyConnectHttpError) throw err;
+      if (err instanceof AgyConnectHttpError || err instanceof AgyServerDiscoveryError) throw err;
       const isAbort = err instanceof Error && err.name === 'AbortError';
-      if (!retried && !isAbort && !(err instanceof Error && err.message.includes('returned invalid JSON'))) {
+      if (retryOnTransportError && !retried && !isAbort && !(err instanceof Error && err.message.includes('returned invalid JSON'))) {
         this.cachedServer = undefined;
-        return this.callRpc(method, body, true);
+        return this.callRpc(method, body, true, opts);
       }
       const rawMsg = err instanceof Error ? err.message : String(err);
       const safeMsg = scrubSecret(rawMsg, server.csrfToken);
@@ -509,5 +581,42 @@ export class AgyCliServerClient implements SharedConversationServer<AntigravityS
       }
       throw err;
     }
+  }
+
+  /**
+   * Create a new empty conversation on the local Antigravity shared server.
+   * Auth failures (401/403) retry once after refreshing `cli-server.json`,
+   * while ambiguous transport failures never auto-retry so a half-delivered
+   * request cannot spawn a duplicate orphan conversation.
+   */
+  async createConversation(
+    input: CreateAntigravityConversationInput = {},
+  ): Promise<AntigravitySharedConversationSummary> {
+    const body: Record<string, unknown> = {};
+    const title = input.title?.trim();
+    if (title) body.title = title;
+    const model = input.model?.trim();
+    if (model) body.model = model;
+    if (input.tags?.length) {
+      const tags = input.tags.map(tag => tag.trim()).filter(Boolean);
+      if (tags.length > 0) body.tags = tags;
+    }
+    const res = await this.callRpc('CreateConversation', body, false, {
+      retryOnTransportError: false,
+      requireValidConnectAuthErrorForRetry: true,
+    });
+    const parsed = parseConversationSummary(res.conversation ?? res);
+    if (!parsed?.conversationId) {
+      throw new Error('Antigravity shared server CreateConversation returned an invalid conversation receipt');
+    }
+    return parsed;
+  }
+
+  async deleteConversation(conversationId: string): Promise<void> {
+    const normalized = conversationId.trim().toLowerCase();
+    if (!normalized) return;
+    await this.callRpc('DeleteConversation', { conversationId: normalized }, false, {
+      retryOnTransportError: false,
+    });
   }
 }
