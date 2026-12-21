@@ -88,9 +88,10 @@ export function directPlatformAuthorizationDelivery(
     const cardInput = {
       services: request.tools, botName, machineName,
       authorizeUrl: request.authorizeUrl, schedule,
-      autoContinue,
     };
-    const card = buildPlatformAuthorizationCard(cardInput, locale);
+    // Registration can still fail while the initial write is in flight.
+    // Ephemeral cards cannot be patched, so neither route promises a restart.
+    const card = buildPlatformAuthorizationCard({ ...cardInput, continuationPending: autoContinue }, locale);
     const uuid = `platform-authorization:${ds.session.sessionId}:${turnId}:${request.requestId}`;
     let delivery: { kind: 'ephemeral' | 'message'; messageId: string };
     if (ds.chatType === 'p2p') {
@@ -106,7 +107,7 @@ export function directPlatformAuthorizationDelivery(
       delivery = { kind: 'ephemeral', messageId };
     }
     const completeCard = async () => {
-      const done = buildPlatformAuthorizationCard({ ...cardInput, done: true }, locale);
+      const done = buildPlatformAuthorizationCard({ ...cardInput, autoContinue, done: true }, locale);
       const beforeWrite = () => { if (!waitCurrent()) throw new Error('authorization wait superseded'); };
       if (delivery.kind === 'message') {
         try {

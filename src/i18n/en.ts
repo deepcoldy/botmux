@@ -1253,7 +1253,7 @@ export const messages: Record<string, string> = {
   'card.platform_authorization.body': 'Bot "{bot}" on machine "{machine}" needs your {services} platform authorization. Only you can see this card.',
   'card.platform_authorization.schedule_body': 'A schedule you created will run as you through Bot "{bot}" on machine "{machine}" and use {services}. Authorize now to prevent refused commands during unattended runs.',
   'card.platform_authorization.button': 'Authorize on platform',
-  'card.platform_authorization.hint': 'The paused action continues automatically after authorization. The link contains only a request id, never a credential.',
+  'card.platform_authorization.pending_hint': 'Check the original conversation after authorization. If the action does not resume, retry it there. The link contains only a request ID, never a credential.',
   'card.platform_authorization.manual_hint': 'Return to the original conversation and retry after authorization. The link contains only a request id, never a credential.',
   'card.platform_authorization.schedule_hint': 'The task has already been created; a precheck failure never blocks creation. Authorize now for later runs.',
   'card.platform_authorization.done_body': 'The authorization was refreshed and the paused action will continue automatically.',
