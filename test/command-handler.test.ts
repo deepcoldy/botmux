@@ -17139,12 +17139,14 @@ describe('Codex App /effort command', () => {
     ds.codexAppRestartRuntime = { attemptId, model: 'gpt-6.3-astra', reasoningEffort: 'medium' };
     await observer.notify('succeeded', attemptId);
     expect(replies).toHaveLength(2);
+    expect(replies[1][1]).toContain('✅');
     expect(replies[1][1]).toContain('gpt-6.3-astra');
     expect(replies[1][1]).toContain('medium');
     await observer.notify('succeeded', 'unrelated');
     expect(replies).toHaveLength(2);
     ds.codexAppRestartRuntime = { attemptId, model: 'different-model', reasoningEffort: 'high' };
     await observer.notify('succeeded', attemptId);
+    expect(replies.at(-1)![1]).toContain('⚠️');
     expect(replies.at(-1)![1]).toContain('different-model');
     expect(replies.at(-1)![1]).toContain('high');
     ds.workerReady = false;

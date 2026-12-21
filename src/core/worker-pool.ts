@@ -37330,7 +37330,7 @@ function setupWorkerHandlers(
         );
         // Coordinator observers run on the next microtask. Never confirm a
         // switch from the session's cached (possibly pre-restart) model.
-        if (restartSettled && effectiveStatus === 'succeeded' && effectiveCliId === 'codex-app') {
+        if (restartSettled && effectiveStatus === 'succeeded' && isCodexAppCliId(effectiveCliId)) {
           ds.codexAppRestartRuntime = msg.codexAppRuntime
             ? { ...msg.codexAppRuntime, attemptId: msg.attemptId } : undefined;
         }

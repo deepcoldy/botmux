@@ -1457,6 +1457,22 @@ describe('buildStreamingCard', () => {
     if (!adopted) expect(unpin[0].value.expected_pin_set_at).toBe(modelPin.setAt);
   });
 
+  it.each([true, false])('creates the More panel from the pin alone when no other controls exist (adopt=%s)', adopted => {
+    const modelPin = { model: 'pin-only-model', setAt: 'pin-only-revision', source: 'command', active: true };
+    // Positional args through usage(17), then four undefined option slots, then hiddenButtons(22).
+    const card = parse(buildStreamingCard(SID, ROOT, '', TITLE, '', 'idle', 'codex-app', 'hidden',
+      'nonce', undefined, adopted, false, 'zh', undefined, undefined, false, { modelPin } as any,
+      undefined, undefined, undefined, undefined, ['output']));
+    const panels = card.elements.filter((el: any) => el.tag === 'collapsible_panel');
+    expect(panels).toHaveLength(1);
+    const panel = panels[0];
+    // No output/local/write-link/effort/advisor controls: the panel holds only the pin notice (+ unpin).
+    expect(panel.elements).toHaveLength(adopted ? 1 : 2);
+    expect(panel.elements[0].text?.content).toContain(modelPin.model);
+    const unpin = panel.elements.filter((item: any) => item.value?.action === 'session_model_unpin');
+    expect(unpin).toHaveLength(adopted ? 0 : 1);
+  });
+
   it('should return valid JSON', () => {
     const json = buildStreamingCard(SID, ROOT, URL, TITLE, CONTENT, 'working');
     expect(() => JSON.parse(json)).not.toThrow();
