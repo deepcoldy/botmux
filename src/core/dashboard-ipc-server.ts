@@ -2841,11 +2841,12 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     const callerOpenId = initialOrigin?.callerOpenId;
     const relayEpisode = peer.current ? ds.protectedLoopbackProxyAttestation : undefined;
     // The origin's capability token is not compared: the worker republishes
-    // the same turn's origin with a new token (for example when input is
-    // written to the CLI), and that is still this execution. Re-run the peer
-    // proof instead so a runtime rebind cannot inherit the old request's
-    // authority. A relay's HMAC is a 10-second request proof, already checked
-    // at entry; long grant waits instead retain its exact episode key.
+    // the same turn's origin with a new token (for example when the CLI prompt
+    // becomes ready or input is written to the CLI), and that is still this
+    // execution. Re-run the peer proof instead so a runtime rebind cannot
+    // inherit the old request's authority. A relay's HMAC is a 10-second
+    // request proof, already checked at entry; long grant waits instead retain
+    // its exact episode key.
     const executionStillCurrent = () => {
       if (strictExport()) return false;
       const origin = ds.managedTurnOrigin;
@@ -7799,7 +7800,8 @@ async function handleProviderAuthRequest(
   const currentPolicy = () => internal?internalToolCredentialPolicy(getBot(ds.larkAppId).config,provider==='lark-cli'?'lark-cli':'bytedcli'):getBot(ds.larkAppId).config.triggerUserAuth;
   // Neither check below compares the origin's capability token when a runtime
   // proof exists: the worker republishes the same turn's origin with a new
-  // token, while a runtime rebind changes the proof instead.
+  // token (for example when the CLI prompt becomes ready or input is written
+  // to the CLI), while a runtime rebind changes the proof instead.
   const botActorOwnerExecutionStillCurrent = () => {
     if(internal&&!internal.current())return false;
     if (!botActorOwner) return true;
