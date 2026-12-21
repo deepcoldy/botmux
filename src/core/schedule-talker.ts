@@ -181,8 +181,8 @@ export function originalTalkerGroupTurn(
     || (stored.chatType !== 'group' && stored.chatType !== 'topic_group')
     || stored.creatorLarkAppId !== appId || stored.larkAppId !== appId
     || stored.creatorChatId !== chatId || stored.chatId !== chatId
-    || stored.chatIds || stored.resultDelivery) return undefined;
-  return authority.targetTurnId;
+    || stored.chatIds !== undefined || stored.resultDelivery !== undefined) return undefined;
+  return authority.targetTurnId || undefined;
 }
 
 /**

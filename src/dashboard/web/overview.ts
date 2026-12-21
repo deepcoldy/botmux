@@ -1,7 +1,5 @@
-import { dingtalkStore } from './dingtalk-store.js';
 import { publishProviderRoster } from './provider-roster.js';
 import { isWecomSource, providerBotKey } from './providers/registry.js';
-import type { DingtalkConnectionDto } from '../../im/dingtalk/contract/dashboard-dto.js';
 import type { WecomConnectionDto } from '../../im/wecom/contract/dashboard-dto.js';
 import { botNameForAppId } from './ui.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
@@ -64,7 +62,6 @@ export async function loadWecomConnectionsSnapshot(): Promise<boolean> {
 export type BotCard = {
   botName: string;
   provider?: ProviderId;
-  dingtalk?: DingtalkConnectionDto;
   pluginSummary?: {
     pluginId: string;
     entryId: string;
@@ -126,14 +123,6 @@ export function buildBotCards(
     // 状态文件写入失败的网关仍连着企业微信，但已不再处理消息：不算在线。
     card.online = connection.connection === 'connected' && !connection.stateWriteFailure;
     card.providerConnection = connection.connection;
-  }
-  for (const connection of dingtalkStore.snapshot().connections) {
-    const key = providerBotKey({ provider: 'dingtalk', providerBotId: connection.id });
-    byKey.set(key, {
-      botName: connection.label, provider: 'dingtalk', providerBotId: connection.id, dingtalk: connection,
-      cliId: '', online: connection.connection === 'connected',
-      sessions: [], active: [], busy: [], attention: [], lastActiveAt: 0,
-    });
   }
   for (const summary of pluginSummaries) {
     if (summary.status !== 'ok') continue;

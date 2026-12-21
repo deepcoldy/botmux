@@ -13301,7 +13301,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       // A capability-only caller in a p2p turn must not aim the task at another
       // chat the bot happens to be in unless the operator is a member there.
       || ((ds.chatType === 'group' || (!trustedHost && !privateTask && task.chatId !== ds.chatId))
-        && !(await listChatMemberOpenIds(ds.larkAppId, authorizationChatId)).includes(controlOpenId))) {
+        && !(await findCurrentChatUserMembers(ds.larkAppId, authorizationChatId, [controlOpenId])).has(controlOpenId))) {
       return jsonRes(res, 403, { ok: false, error: talkerOwner ? 'schedule_talker_operator_denied'
         : botTurnFollowUp ? 'schedule_bot_turn_follow_up_controller_denied' : 'schedule_delegation_operator_denied' });
     }
@@ -13821,6 +13821,8 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
         && freshAuthority.controlOpenId === authority!.controlOpenId
         && freshAuthority.controlUnionId === authority!.controlUnionId
         && freshAuthority.task.chatId === authority!.task.chatId
+        && JSON.stringify(freshAuthority.task.chatIds) === JSON.stringify(authority!.task.chatIds)
+        && JSON.stringify(freshAuthority.task.resultDelivery) === JSON.stringify(authority!.task.resultDelivery)
         && freshAuthority.task.ownerOpenId === authority!.task.ownerOpenId
         && freshAuthority.task.ownerUnionId === authority!.task.ownerUnionId
         && originalTalkerGroupTurn(freshAuthority, appId, talkerTarget.chatId)
