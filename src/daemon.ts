@@ -60,6 +60,7 @@ import {
   type CrossChatFollowedThreadMatch,
   type CrossChatFollowedThreadOrigin,
 } from './services/cross-chat-thread-binding.js';
+import { recordDispatchFollowThread } from './services/cross-chat-follow-thread-store.js';
 import { clearTakeoverModelSources } from './core/model-pin.js';
 import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers, forbiddenReadWriteMessage, readOnlyLauncherMountMessage } from './services/sandbox-path-guard.js';
 import { registerSessionContractPrimary } from './core/session-contract-primary.js';
@@ -11797,9 +11798,11 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
     return jsonRes(res, 409, { ok: false, error: 'origin_not_sendable' });
   }
 
+  const { followThreadEpoch } = ds.session;
+  const sourceTurnId = ds.managedTurnOrigin?.turnId;
   const sourceWriteOptions = withIsolatedDispatchSinkFence(
     ds,
-    sessionTopicWriteOptions(ds, ds.managedTurnOrigin?.turnId),
+    sessionTopicWriteOptions(ds, sourceTurnId),
     isTrustedHostIpcRequest(req),
   );
 
@@ -11913,6 +11916,12 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
       error: 'dispatch_seed_send_failed',
       detail: error instanceof Error ? error.message : String(error),
     });
+  }
+  if (targetChatId !== ds.chatId && !recordDispatchFollowThread({
+    dataDir: config.session.dataDir, sessionId, followThreadEpoch, sourceTurnId,
+    targetChatId, messageId: dispatchRoot, sentAtMs: Date.now(),
+  })) {
+    logger.warn(`[dispatch] follow binding failed session=${sessionId} root=${dispatchRoot}`);
   }
   if (legacyPublishFallback) {
     return jsonRes(res, 200, { ok: true, dispatchRoot, mode: 'legacy-fallback' });
@@ -12246,6 +12255,7 @@ ipcRoute('POST', DISPATCH_USER_DELIVERY_ROUTE, async (req, res) => {
   if (!isTrustedHostIpcRequest(req) && !isolatedDispatchOutputSinkAllowed(ds)) {
     return jsonRes(res, 409, { ok: false, error: 'origin_not_sendable' });
   }
+  const { sessionId, followThreadEpoch } = ds.session;
   const sourceTurnId = ds.managedTurnOrigin?.turnId;
   const sourceWriteOptions = withIsolatedDispatchSinkFence(
     ds,
@@ -12526,7 +12536,20 @@ ipcRoute('POST', DISPATCH_USER_DELIVERY_ROUTE, async (req, res) => {
         await assertTaskNotDenied();
         await sourceWriteOptions.beforeWrite();
       } } : sourceWriteOptions;
-    const post = () => replyMessage(ds.larkAppId, rootId, kickoff.content, 'post', true, sharedUuid, undefined, { ...ordinaryOptions, beforeWrite: async () => { await ordinaryOptions.beforeWrite(); sharedFence?.(); } });
+    const post = async () => {
+      const messageId = await replyMessage(ds.larkAppId, rootId, kickoff.content, 'post', true, sharedUuid, undefined, {
+        ...ordinaryOptions, beforeWrite: async () => { await ordinaryOptions.beforeWrite(); sharedFence?.(); },
+      });
+      // Bind the provider receipt before delegation bookkeeping can fail. This only
+      // routes actual mentions. The worker still chooses report OR automatic @.
+      if (chatId !== ds.chatId && !recordDispatchFollowThread({
+        dataDir: config.session.dataDir, sessionId, followThreadEpoch, sourceTurnId,
+        targetChatId: chatId, targetRootMessageId: rootId, messageId, sentAtMs: Date.now(),
+      })) {
+        logger.warn(`[dispatch] follow binding failed session=${sessionId} root=${rootId} message=${messageId}`);
+      }
+      return messageId;
+    };
     const kickoffProtocol = kickoff.protocol;
     const send = kickoffProtocol && protocolSecret
       ? () => deliverWithDispatchTurnProtocol({

@@ -1,3 +1,5 @@
+import { recordCrossChatFollowThreadBinding, recordDispatchFollowThread, crossChatFollowThreadPath, persistCrossChatFollowThreadOffBeforeProvider } from '../src/services/cross-chat-follow-thread-store.js';
+import { resolveCrossChatFollowedThread } from '../src/services/cross-chat-thread-binding.js';
 import { capabilityOn } from '../src/services/trigger-user-auth.js';
 import { answerDispatchTaskConsent, assertDispatchTaskApproved, confirmDispatchTask, deliverApprovedDispatchTask, deliverStickyDispatchWithUser, readTaskBinding, TASK_CONSENT_ACTION } from '../src/im/lark/dispatch-task-consent.js';
 import { createDispatchReportBinding } from '../src/core/dispatch-report-binding.js';
@@ -75,7 +77,7 @@ function harness(overrides: Record<string, unknown> = {}, isHost = false) {
   const send = vi.fn(async () => 'om_kickoff');
   const resolveUnionIdFromOpenId = vi.fn(async () => 'on_alice');
   const scope: any = {
-    capabilityOn, readJsonBody: async () => body, DISPATCH_USER_DELIVERY_MAX_BYTES, JsonBodyTooLargeError,
+    recordDispatchFollowThread, capabilityOn, readJsonBody: async () => body, DISPATCH_USER_DELIVERY_MAX_BYTES, JsonBodyTooLargeError,
     findActiveBySessionId: (id: string) => id === ds.session.sessionId ? ds : undefined,
     authorizeSessionScopedIpc, isTrustedHostIpcRequest: () => isHost, selfDaemonLarkAppId: 'cli_source',
     validateCodexAppManagedSendOrigin, isCodexAppCliId,
@@ -272,6 +274,114 @@ function screenReady(queue: CodexBridgeQueue, cliId = 'traex', quotaPending: unk
   try { run(); } catch (err) { if (err !== released) throw err; }
   return release.mock.calls.length > 0;
 }
+
+describe('cross-chat dispatch follow-up', () => {
+  const source = { sessionId: 'source-session', larkAppId: 'cli_source', chatId: 'oc_source',
+    status: 'active', scope: 'chat', rootMessageId: 'oc_source', followThreadEpoch: 'epoch1' } as const;
+  const local = { ...source, sessionId: 'local', chatId: 'oc_target', scope: 'thread', rootMessageId: 'om_root' } as const;
+  const resolve = (candidate: string, includeLocal = false) => resolveCrossChatFollowedThread({
+    dataDir, larkAppId: source.larkAppId, chatId: local.chatId, candidateRootIds: [candidate],
+    sessions: includeLocal ? [source, local] : [source],
+  });
+
+  it.each([false, true])('routes actual mentions without creating a report (registered=%s)', async registered => {
+    const h = harness();
+    h.scope.isRegisteredDispatchRoot = () => registered;
+    Object.assign(h.ds.session, source);
+    expect((await h.run()).status).toBe(200);
+    for (const candidate of ['om_root', 'om_kickoff']) {
+      expect(resolve(candidate)).toMatchObject({ sourceSessionId: source.sessionId, sourceTurnId: 'om_human',
+        followedRootMessageId: 'om_root', sourceReceiptMessageId: 'om_kickoff' });
+    }
+    expect(resolve('om_root', true)).toBeNull();
+    expect(h.send).toHaveBeenCalledOnce();
+  });
+
+  it('resolves old parents to the same latest dispatcher as the daemon root recheck', async () => {
+    const other = { ...source, sessionId: 'other', chatId: 'oc_other', rootMessageId: 'oc_other' };
+    const activeSessions = new Map([source, other].map(session => [session.chatId, { ...session, session }]));
+    const findCrossChatFollowedThread = daemonEntry('findCrossChatFollowedThread', {
+      activeSessions, config: { session: { dataDir } }, resolveCrossChatFollowedThread,
+    });
+    const isCurrent = daemonEntry('crossChatFollowUpIsCurrent', {
+      activeSessions, findCrossChatFollowedThread, sessionKey: (anchor: string) => anchor, logger: { info: vi.fn() },
+    });
+    const lookup = (candidate = 'om_root') => findCrossChatFollowedThread([candidate], local.chatId, source.larkAppId);
+    const reply = () => ({ larkAppId: source.larkAppId, messageId: 'om_reply', crossChatThreadFollowUp: lookup('om_post_1') });
+    const now = vi.spyOn(Date, 'now');
+    try {
+      for (const [index, caller] of [source, other, source].entries()) {
+        now.mockReturnValue(1700000000000 + index);
+        const turnId = 'om_human_' + index;
+        const h = harness({ sessionId: caller.sessionId, originTurnId: turnId, targetAppIds: [] });
+        h.ds.chatId = caller.chatId;
+        Object.assign(h.ds.session, caller);
+        h.ds.managedTurnOrigin.turnId = h.ds.activeInteractiveTurn.turnId = turnId;
+        h.send.mockResolvedValueOnce('om_post_' + index);
+        expect((await h.run()).status).toBe(200);
+        expect(lookup()).toMatchObject({ sourceSessionId: caller.sessionId, sourceTurnId: turnId });
+      }
+      expect(resolve('om_post_2')).toMatchObject({ sourceTurnId: 'om_human_2' });
+      expect(lookup('om_post_0')).toEqual(lookup());
+      const admitted = reply();
+      expect(admitted.crossChatThreadFollowUp).toEqual(lookup());
+      expect(isCurrent(admitted)).toBe(true);
+      expect(resolve('om_post_0', true)).toBeNull();
+      expect(recordDispatchFollowThread({ dataDir, sessionId: source.sessionId, followThreadEpoch: source.followThreadEpoch,
+        targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, messageId: 'om_post_0', sentAtMs: Date.now() })).toBe(true);
+      expect(lookup()).toMatchObject({ sourceTurnId: 'om_human_2' });
+      persistCrossChatFollowThreadOffBeforeProvider({ dataDir, sessionId: source.sessionId,
+        targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, followThreadEpoch: source.followThreadEpoch });
+      expect(resolve('om_post_2')).toBeNull();
+      expect(isCurrent(admitted)).toBe(false);
+      expect(recordCrossChatFollowThreadBinding(dataDir, source.sessionId, {
+        sentAtMs: Date.now(), deliveryKind: 'detoured_send', targetChatId: local.chatId,
+        targetRootMessageId: local.rootMessageId, messageId: 'om_reopen',
+        crossChatFollowThread: 'at', followThreadEpoch: source.followThreadEpoch,
+      })).toBe(true);
+      expect(reply().crossChatThreadFollowUp).toMatchObject({ sourceReceiptMessageId: 'om_reopen' });
+      expect(isCurrent(reply())).toBe(true);
+      expect(isCurrent(admitted)).toBe(false);
+    } finally { now.mockRestore(); }
+  });
+
+  it('preserves an explicit off across dispatch and allows a new epoch', async () => {
+    const h = harness();
+    Object.assign(h.ds.session, source);
+    persistCrossChatFollowThreadOffBeforeProvider({ dataDir, sessionId: source.sessionId,
+      targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, followThreadEpoch: source.followThreadEpoch });
+    expect((await h.run()).status).toBe(200);
+    expect(resolve('om_root')).toBeNull();
+    h.ds.session.followThreadEpoch = 'epoch2';
+    h.send.mockResolvedValueOnce('om_second');
+    expect((await h.run()).status).toBe(200);
+    expect(resolveCrossChatFollowedThread({ dataDir, larkAppId: source.larkAppId, chatId: local.chatId,
+      candidateRootIds: ['om_root'], sessions: [h.ds.session] })).toMatchObject({ followThreadEpoch: 'epoch2' });
+  });
+
+  it('does not bind same-chat or rejected writes', async () => {
+    const h = harness();
+    h.ds.chatId = local.chatId;
+    expect((await h.run()).status).toBe(200);
+    h.ds.chatId = source.chatId;
+    h.send.mockRejectedValueOnce(new Error('rejected'));
+    expect((await h.run()).status).toBe(502);
+    expect(() => readFileSync(crossChatFollowThreadPath(dataDir, source.sessionId))).toThrow(/ENOENT/);
+  });
+
+  it('keeps the original epoch if the session resets during the provider write', async () => {
+    const h = harness();
+    Object.assign(h.ds.session, source);
+    h.send.mockImplementationOnce(async () => {
+      h.ds.session.followThreadEpoch = 'epoch2';
+      return 'om_kickoff';
+    });
+    expect((await h.run()).status).toBe(200);
+    expect(resolve('om_root')).toBeTruthy();
+    expect(resolveCrossChatFollowedThread({ dataDir, larkAppId: source.larkAppId, chatId: local.chatId,
+      candidateRootIds: ['om_root'], sessions: [h.ds.session] })).toBeNull();
+  });
+});
 
 describe('dispatch user IPC end-to-end identity binding', () => {
   it('does not sign a personal delegation for an owner actor with no opt-in', async () => {

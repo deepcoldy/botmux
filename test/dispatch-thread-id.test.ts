@@ -300,6 +300,40 @@ for (const chatMode of ['normal', 'topic'] as const) {
   });
 }
 
+describe('direct topic launches', () => {
+  it.each([
+    ['awaiting_proof', 'oc_other', true], ['delivery_unknown', 'oc_other', true],
+    ['failed', 'oc_other', false], ['awaiting_proof', 'oc_chat', false],
+    ['awaiting_proof', 'oc_model', true],
+  ] as const)('follows a confirmed root for %s in %s', async (state, chat, follows) => {
+    const h = harness('into', { freshTurnId: 'om_source' });
+    const record = vi.fn(() => true);
+    Object.assign(h.state, {
+      isAbsolute: () => true, createDispatchLaunchId: () => 'launch',
+      canonicalizeDispatchLaunchKickoff: vi.fn(), resolveCliDispatchSourceCredential: vi.fn(),
+      createDispatchLaunchOperationStore: vi.fn(), sharedLaunchStage: vi.fn(), dispatchLaunchInspection: vi.fn(),
+      requireSessionById: async (sessionId: string) => ({ sessionId, chatId: 'oc_chat', larkAppId: 'cli_source', followThreadEpoch: 'e1' }),
+      createCliAdapterSync: vi.fn(), createDispatchModelDetector: vi.fn(),
+      resolveDispatchLaunchSpec: async () => ({ ok: true, requested: { model: 'm' }, effective: { model: 'm' } }),
+      recordDispatchFollowThread: record,
+      createDispatchLaunchSourceCoordinator: () => ({
+        prepare: async () => ({ ok: true, operation: { state: 'prepared' } }),
+        start: async () => ({ ok: true, operation: { state, rootMessageId: h.root } }),
+      }),
+    });
+    const model = chat === 'oc_model';
+    const mode = model ? ['--session-id', 'another', '--title', 'test', '--model', 'm'] : ['--into', h.root, '--repo', '/repo'];
+    await h.command(['--chat-id', chat, ...mode,
+      '--bot-app', 'cli_target', '--brief', 'task']);
+    expect(JSON.parse(h.stdout[0]!).success).toBe(state === 'awaiting_proof');
+    if (!follows) expect(record).not.toHaveBeenCalled();
+    else expect(record).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: model ? 'another' : 'source', sourceTurnId: model ? undefined : 'om_source',
+      messageId: h.root, targetChatId: chat, followThreadEpoch: 'e1',
+    }));
+  });
+});
+
 describe('multi-topic-off legacy publish fallback', () => {
   const briefFile = { path: './legacy-task.md', content: '原始需求\n逐字第二行' };
   it('keeps the registered full-dispatch path when the gate is open', async () => {

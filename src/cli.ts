@@ -511,7 +511,7 @@ import {
   upsertBridgeReplyMarker,
   withBridgeReplyMarkerLock,
 } from './services/bridge-reply-marker.js';
-import { effectiveCrossChatFollowThreadMode, ensureCrossChatFollowThreadAtBinding, persistCrossChatFollowThreadOffBeforeProvider } from './services/cross-chat-follow-thread-store.js';
+import { recordDispatchFollowThread, effectiveCrossChatFollowThreadMode, ensureCrossChatFollowThreadAtBinding, persistCrossChatFollowThreadOffBeforeProvider } from './services/cross-chat-follow-thread-store.js';
 import { recordSessionTurnReplies, type SessionTurnReply } from './services/session-turns.js';
 import {
   buildRelayedTurnReplyPortCandidates,
@@ -20848,6 +20848,16 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     process.exit(1);
   }
 
+  const followDirectDispatch = (messageId: string, targetRootMessageId?: string) => {
+    if (targetChatId !== s.chatId && !recordDispatchFollowThread({
+      dataDir: resolveDataDir(), sessionId: sid, followThreadEpoch: s.followThreadEpoch,
+      sourceTurnId: dispatchContext?.sessionId === sid ? dispatchTurnId : undefined,
+      targetChatId, messageId, targetRootMessageId, sentAtMs: Date.now(),
+    })) {
+      console.warn(`[dispatch] follow binding failed session=${sid} message=${messageId}`);
+    }
+  };
+
   const launchTarget = async (target: { appId: string; role?: string }, shared?: { runId: string; root: string; brief: string; launchedAt: number }) => {
     const startTopic = shared ? { rootMessageId: shared.root, workingDir: repo!, shared: true as const } : topicStart;
     const targetDaemon = findDaemon(target.appId);
@@ -20898,6 +20908,11 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const started = await coordinator.start(dispatchId);
     if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
     const operation = started.operation;
+    // Direct launches bypass the daemon kickoff post. Their only Lark anchor
+    // is the topic root (kickoffTurnId belongs to the source conversation).
+    if ((operation.state === 'awaiting_proof' || operation.state === 'delivery_unknown') && operation.rootMessageId) {
+      followDirectDispatch(operation.rootMessageId);
+    }
     const launchStage = sharedLaunchStage(prepared.operation.state, operation.state);
     return {
       success: operation.state === 'awaiting_proof',
@@ -21177,6 +21192,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       }
       const prime = buildRepoPrimeText({ path: repo!, bots });
       const primeId = await replyMessage(appId, intoRoot, prime.text, 'text', true, undefined, undefined, dispatchWriteOptions);
+      followDirectDispatch(primeId, intoRoot);
       console.log(JSON.stringify({
         success: true,
         sourceSessionId: sid,
@@ -21316,6 +21332,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     if (repo) {
       const prime = buildRepoPrimeText({ path: repo, bots });
       primeId = await replyMessage(appId, seedId, prime.text, 'text', true, undefined, undefined, dispatchWriteOptions);
+      followDirectDispatch(primeId, seedId);
     }
 
     // 3. Brief kickoff — reply_in_thread @-ing the bots so each spawns its own

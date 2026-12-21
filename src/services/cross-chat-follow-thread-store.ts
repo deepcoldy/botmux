@@ -43,10 +43,7 @@ export function effectiveCrossChatFollowThreadMode(input: {
   return input.followThreadAt ? 'at' : undefined;
 }
 
-/** Backfill a missing at binding after a replayed provider success. Existing
- * records for the same root are authoritative, including an off tombstone:
- * replay never re-enables follow or duplicates the original delivery. */
-export function ensureCrossChatFollowThreadAtBinding(input: {
+interface FollowAtInput {
   dataDir: string;
   sessionId: string;
   sentAtMs: number;
@@ -55,7 +52,22 @@ export function ensureCrossChatFollowThreadAtBinding(input: {
   targetRootMessageId?: string;
   followThreadEpoch?: string;
   sourceTurnId?: string;
-}): boolean {
+}
+
+/** Backfill a missing at binding after a replayed provider success. Existing
+ * records for the same root are authoritative, including an off tombstone:
+ * replay never re-enables follow or duplicates the original delivery. */
+export function ensureCrossChatFollowThreadAtBinding(input: FollowAtInput): boolean {
+  return writeFollowAt(input, 'replay');
+}
+
+/** A new dispatch advances the source turn and receipt, but cannot reopen
+ * an explicit off, including one written while the provider was in flight. */
+export function recordDispatchFollowThread(input: FollowAtInput): boolean {
+  return writeFollowAt(input, 'dispatch');
+}
+
+function writeFollowAt(input: FollowAtInput, mode: 'dispatch' | 'replay'): boolean {
   const canonicalRoot = input.targetRootMessageId ?? input.messageId;
   const filePath = crossChatFollowThreadPath(input.dataDir, input.sessionId);
   try {
@@ -72,11 +84,16 @@ export function ensureCrossChatFollowThreadAtBinding(input: {
             && record.targetChatId === input.targetChatId
             && record.followThreadEpoch === input.followThreadEpoch
             && (record.messageId === canonicalRoot || record.targetRootMessageId === canonicalRoot)) {
+            // A delivery retry must not promote an old kickoff over a newer one.
+            // Direct launches reuse the root, so distinguish their source turns.
+            if (mode === 'dispatch' && record.messageId === input.messageId
+              && (input.targetRootMessageId || record.sourceTurnId === input.sourceTurnId)) return true;
             latest = record;
           }
         }
       }
-      if (latest) {
+      if (latest?.crossChatFollowThread === 'off') return true;
+      if (latest && mode === 'replay') {
         // The append order is authoritative for one canonical root. Never
         // revive a later off tombstone, replace an already-attributed binding,
         // or let an old receipt overwrite a newer send into the same root.
