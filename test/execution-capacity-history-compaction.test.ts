@@ -78,7 +78,9 @@ describe('execution-capacity settled history payload compaction', () => {
 
   it('preserves full payload on not_started history entries so retries dispatch the original content', () => {
     const s = makeSession('b');
-    const prompt = 'retryable-original-prompt';
+    // Large enough to exceed the compaction threshold: preservation must come
+    // from the not_started/terminal guards, not from the size cutoff.
+    const prompt = 'retryable-original-prompt-' + 'r'.repeat(30_000);
     const req: capacity.CapacityRequest = {
       id: 'req-retry-1',
       kind: 'fork',
@@ -98,6 +100,53 @@ describe('execution-capacity settled history payload compaction', () => {
     expect(archived.payloadSha256).toBeUndefined();
 
     const retried = capacity.admitExecutionCapacity({ botId: APP, sessionId: s.sessionId, request: req, policy: POLICY, bootId: BOOT });
+    expect(retried.kind).toBe('dispatch');
+    if (retried.kind === 'dispatch') expect(retried.request.payload.content).toBe(prompt);
+  });
+
+  it('keeps a legacy terminal-shaped not_started payload for exact retry during the upgrade sweep', () => {
+    const s = makeSession('b2');
+    const prompt = 'legacy-terminal-not-started-' + 'L'.repeat(30_000);
+    // Establish the record through a real admission so its initiator/identity match.
+    const warm: capacity.CapacityRequest = {
+      id: 'req-warm-b2', kind: 'input', turnId: 'turn-warm-b2', payload: { content: 'warm' },
+      state: 'prepared', admittedAt: Date.now(),
+    };
+    const granted = capacity.admitExecutionCapacity({ botId: APP, sessionId: s.sessionId, request: warm, policy: POLICY, bootId: BOOT });
+    expect(granted.kind).toBe('dispatch');
+    // A durable row from an older build can carry state terminal together with
+    // outcome not_started; admission still treats it as an exact retry. The
+    // upgrade sweep must not empty its payload before that retry.
+    store.mutateExecutionCapacity(APP, state => {
+      const record = state.records[s.sessionId]!;
+      record.token = undefined;
+      record.inFlight = [];
+      record.phase = 'idle';
+      record.history = [{
+        id: 'req-legacy-ns',
+        kind: 'input',
+        turnId: 'turn-legacy-ns',
+        payload: { content: prompt },
+        state: 'terminal',
+        outcome: 'not_started',
+        admittedAt: Date.now() - 60_000,
+      }];
+    });
+
+    capacity.reconcileExecutionCapacityStaleSlots({
+      botId: APP, policy: POLICY, bootId: BOOT, now: Date.now(),
+      inspect: () => ({ hasLiveWorker: false }),
+    });
+
+    const archived = store.readExecutionCapacityState(APP)!.records[s.sessionId]!.history[0]!;
+    expect(archived.payload.content).toBe(prompt);
+    expect(archived.payloadSha256).toBeUndefined();
+
+    const retryReq: capacity.CapacityRequest = {
+      id: 'req-legacy-ns', kind: 'input', turnId: 'turn-legacy-ns', payload: { content: prompt },
+      state: 'prepared', admittedAt: Date.now(),
+    };
+    const retried = capacity.admitExecutionCapacity({ botId: APP, sessionId: s.sessionId, request: retryReq, policy: POLICY, bootId: BOOT });
     expect(retried.kind).toBe('dispatch');
     if (retried.kind === 'dispatch') expect(retried.request.payload.content).toBe(prompt);
   });
