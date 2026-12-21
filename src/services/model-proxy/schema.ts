@@ -1,4 +1,4 @@
-import { isObject } from '../constrained-invocation/contract.js';
+import { isDenseArray, isObject } from '../constrained-invocation/contract.js';
 
 /** The public schema is kept verbatim in the prompt. It is NOT rewritten to the
  * native closed/all-required output-schema subset. Only this explicit subset
@@ -9,14 +9,14 @@ export function checkToolSchema(schema: unknown, depth = 0): asserts schema is R
     'title', 'minimum', 'maximum', 'minItems', 'maxItems', 'minLength', 'maxLength'];
   if (Object.keys(schema).some(k => !allowed.includes(k))) throw new Error('unsupported_schema_keyword');
   const types = Array.isArray(schema.type) ? schema.type : [schema.type];
-  if (!types.length || new Set(types).size !== types.length || types.some(t => !['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'].includes(t))) throw new Error('unsupported_schema_type');
+  if (!types.length || !isDenseArray(types) || new Set(types).size !== types.length || types.some(t => !['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'].includes(t))) throw new Error('unsupported_schema_type');
   for (const k of ['description', 'title']) if (schema[k] !== undefined && typeof schema[k] !== 'string') throw new Error('invalid_schema');
-  if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.length || schema.enum.some((x: unknown) => x !== null && !['string', 'number', 'boolean'].includes(typeof x)))) throw new Error('unsupported_schema_enum');
+  if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.length || !isDenseArray(schema.enum) || schema.enum.some((x: unknown) => x !== null && (typeof x === 'number' ? !Number.isFinite(x) : typeof x !== 'string' && typeof x !== 'boolean')))) throw new Error('unsupported_schema_enum');
   if (types.includes('object')) {
     if (schema.properties !== undefined && !isObject(schema.properties)) throw new Error('invalid_schema');
     const props = schema.properties ?? {};
     if (Object.keys(props).length > 100) throw new Error('schema_too_large');
-    if (schema.required !== undefined && (!Array.isArray(schema.required) || schema.required.some((k: unknown) => typeof k !== 'string' || !Object.hasOwn(props, k)) || new Set(schema.required).size !== schema.required.length)) throw new Error('invalid_schema');
+    if (schema.required !== undefined && (!Array.isArray(schema.required) || !isDenseArray(schema.required) || schema.required.some((k: unknown) => typeof k !== 'string' || !Object.hasOwn(props, k)) || new Set(schema.required).size !== schema.required.length)) throw new Error('invalid_schema');
     if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== 'boolean') throw new Error('unsupported_schema');
     for (const child of Object.values(props)) checkToolSchema(child, depth + 1);
   } else if (['properties', 'required', 'additionalProperties'].some(k => k in schema)) throw new Error('invalid_schema');
