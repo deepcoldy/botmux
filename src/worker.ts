@@ -5846,7 +5846,10 @@ function notifyNativeTranscriptConsumedLarkTurn(
  * receipt does not suppress the independent authority observation either. */
 function notifyClaudeLarkTurnStartedSafely(turn: BridgePendingTurn, evidence: BridgeTurnStartEvidence): void {
   const observers: Array<[string, () => void]> = [
-    ['managed-turn tracking', () => directSubmitBindingTracker.noteManagedTurn()],
+    ['managed-turn tracking', () => {
+      directSubmitBindingTracker.noteManagedTurn();
+      activeNativeWakeEpisodeId = undefined;
+    }],
     ['native consumption receipt', () => notifyNativeTranscriptConsumedLarkTurn(turn, evidence)],
     ['authoritative turn-start observation', () => observeAuthoritativeClaudeTurnStart(turn, evidence)],
   ];
@@ -6000,6 +6003,9 @@ const deferredTerminalTurnStarts = new WeakSet<object>();
  *  open for these turns so their persisted `turnReplyContexts` are never orphaned. */
 const sentTerminalTurnStarts = new WeakSet<object>();
 const directSubmitBindingTracker = new DirectSubmitBindingTracker();
+/** Emission-scoped identity for an automatic native wake that has not yet
+ * acquired a named transcript turn. Only untagged frames inherit this id. */
+let activeNativeWakeEpisodeId: string | undefined;
 
 function sendTerminalTurnStarted(turn: {
   turnId: string; markTimeMs?: number; replyContextTurnId?: string;
@@ -31562,6 +31568,19 @@ function broadcastOwnedPaneReadOnlyFollowerGrid(): void {
   }
 }
 
+/** 外部 tmux resize 的首批重绘可能先于几何事件到达。只读端先切到权威网格，
+ * 再用 tmux 的完整画面重同步，修复那些已经按旧网格解析的字节；后续增量接在新画面后。 */
+function rebaseTmuxReadOnlyFollowersAfterExternalResize(): void {
+  if (lastInitConfig?.adoptMode || effectiveBackendType !== 'tmux' || !isObserveBackend(backend)) return;
+  broadcastOwnedPaneReadOnlyFollowerGrid();
+  const snapshot = backend.captureCurrentScreen();
+  if (!snapshot) return;
+  const payload = `\x1b]1989;history;0\x07${snapshot}`;
+  for (const client of wsClients) {
+    if (client.readyState === WebSocket.OPEN && !authedClients.has(client)) client.send(payload);
+  }
+}
+
 /**
  * /restart replaces a managed Herdr backend without closing browser sockets.
  * Restore every viewer in connection order so the previous oldest surviving
@@ -39769,11 +39788,16 @@ function markPromptReadyFromPty(observedBackend: SessionBackend, source: IdleEvi
 }
 
 /** Push a coarse screen status without waiting for the periodic sampler. */
-function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolean; clearTurnId?: boolean; directSubmit?: boolean; directSubmitId?: string; at?: number }): void {
+function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolean; clearTurnId?: boolean; directSubmit?: boolean; directSubmitId?: string; at?: number; nativeWake?: boolean }): void {
   if (workerSessionEventScope && !hasCurrentSessionRuntime()) return;
   if (!renderer) return;
   const { content } = renderer.snapshot();
   const statusPayload = opts?.force ? { status } : classifyScreenUsageLimit(content, status);
+  const nativeWakeEpisodeId = opts?.clearTurnId || currentBotmuxTurnId
+    ? undefined : activeNativeWakeEpisodeId;
+  const nativeWakeEpisodeClosing = statusPayload.status === 'idle' || statusPayload.status === 'limited';
+  const nativeWakeEpisodeFrameId = nativeWakeEpisodeId
+    && (!nativeWakeEpisodeClosing || isPromptReady) ? nativeWakeEpisodeId : undefined;
   send({
     type: 'screen_update',
     content,
@@ -39786,8 +39810,14 @@ function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolea
     // represents real new work (prompt_submitted hook) sets this. Keep-alive
     // clears the turn id without this flag, so the daemon can tell them apart.
     ...(opts?.directSubmit ? { directSubmit: true, at: opts.at } : {}),
-    ...(opts?.directSubmitId ? { directSubmitId: opts.directSubmitId } : {}),
+    ...(opts?.directSubmitId
+      ? { directSubmitId: opts.directSubmitId }
+      : nativeWakeEpisodeFrameId ? { directSubmitId: nativeWakeEpisodeFrameId } : {}),
+    ...(opts?.nativeWake ? { nativeWake: true } : {}),
   });
+  if (nativeWakeEpisodeFrameId && nativeWakeEpisodeClosing) {
+    activeNativeWakeEpisodeId = undefined;
+  }
 }
 
 function stopStructuredStartGraceRecheck(): void {
@@ -41019,15 +41049,21 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   refreshBackgroundWait();
   if (renderer && !advancedQueuedTurn && !spawnArgvInitialPromptBusy && backgroundTaskTracker.pendingTurnAgents() === 0 && !antigravityPendingTasks && pendingMessages.length === 0 && pendingAdoptMessages.length === 0 && pendingRawInputs.length === 0 && pendingSessionRename === null && !isFlushing) {
     const { content } = renderer.snapshot();
+    const statusPayload = classifyUsageLimitWithNativeEvidence(content, projectedRuntimeScreenStatus());
+    const nativeWakeEpisodeId = currentBotmuxTurnId ? undefined : activeNativeWakeEpisodeId;
     send({
       type: 'screen_update',
       content,
-      ...classifyUsageLimitWithNativeEvidence(content, projectedRuntimeScreenStatus()),
+      ...statusPayload,
       ...backgroundWaitPayload(),
       ...modelRequestPayload(),
       turnId: currentBotmuxTurnId,
       dispatchAttempt: currentBotmuxDispatchAttempt,
+      ...(nativeWakeEpisodeId ? { directSubmitId: nativeWakeEpisodeId } : {}),
     });
+    if (nativeWakeEpisodeId && (statusPayload.status === 'idle' || statusPayload.status === 'limited')) {
+      activeNativeWakeEpisodeId = undefined;
+    }
   }
   settleRestartAttemptOnReady('prompt-ready');
   // Send an immediate status snapshot so Lark card / card-off reactions track
@@ -46908,6 +46944,8 @@ function startScreenUpdates(): void {
     const capacityLifetime = cliLifetimeNonce;
     const sampleTurn = currentBotmuxTurnId;
     const sampleAttempt = currentBotmuxDispatchAttempt;
+    const sampleNativeWakeEpisodeId = activeNativeWakeEpisodeId;
+    const samplePromptReady = isPromptReady;
     const sampleInputGeneration = webTerminalInputGeneration;
     const sampleSubmitGeneration = webTerminalSubmitGeneration;
     const screenTurn = { turnId: sampleTurn, dispatchAttempt: sampleAttempt };
@@ -46915,6 +46953,7 @@ function startScreenUpdates(): void {
       && cliLifetimeNonce === capacityLifetime
       && currentBotmuxTurnId === sampleTurn && currentBotmuxDispatchAttempt === sampleAttempt
       && webTerminalInputGeneration === sampleInputGeneration
+      && activeNativeWakeEpisodeId === sampleNativeWakeEpisodeId
       && (!workerSessionEventScope || hasCurrentSessionRuntime());
     if (awaitingFirstPrompt) {
       inspectAidenCodexUpdateDialogOnScreen();
@@ -47222,6 +47261,9 @@ function startScreenUpdates(): void {
         lastSentActivityRequestAt = modelRequestClock.lastActivityAt();
         lastSentModelRequestSessionId = modelRequestClock.boundClaudeSessionId;
         lastSentAwaySummaryPending = awaySummaryFocus.isActive;
+        const nativeWakeEpisodeClosing = usageAware.status === 'idle' || usageAware.status === 'limited';
+        const nativeWakeEpisodeFrameId = !screenTurn.turnId && sampleNativeWakeEpisodeId
+          && (!nativeWakeEpisodeClosing || samplePromptReady) ? sampleNativeWakeEpisodeId : undefined;
         send({
           type: 'screen_update',
           content: snapshot.content,
@@ -47231,7 +47273,11 @@ function startScreenUpdates(): void {
           ...modelRequestPayload(),
           turnId: screenTurn.turnId,
           dispatchAttempt: screenTurn.dispatchAttempt,
+          ...(nativeWakeEpisodeFrameId ? { directSubmitId: nativeWakeEpisodeFrameId } : {}),
         });
+        if (nativeWakeEpisodeFrameId && nativeWakeEpisodeClosing && samplePromptReady) {
+          activeNativeWakeEpisodeId = undefined;
+        }
       }
     })();
   };
@@ -47248,6 +47294,7 @@ function startScreenUpdates(): void {
 
 function stopScreenUpdates(): void {
   if (screenUpdateTimer) { clearInterval(screenUpdateTimer); screenUpdateTimer = null; }
+  activeNativeWakeEpisodeId = undefined;
   if (renderer) { renderer.dispose(); renderer = null; }
   if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   lastAnalyzerSnapshot = '';
@@ -58157,6 +58204,13 @@ async function spawnCliBody(
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
     broadcastOwnedPaneReadOnlyFollowerGrid();
   }, true));
+  const observedTmuxPipeBackend = backend instanceof TmuxPipeBackend ? backend : null;
+  observedTmuxPipeBackend?.onPaneSizeChange(bindSessionRuntimeCallback(() => {
+    if (observedBackend !== backend) return;
+    observedPaneGridRevision++;
+    if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
+    rebaseTmuxReadOnlyFollowersAfterExternalResize();
+  }, true));
   backend.onAccessUrl?.(bindSessionRuntimeCallback((url) => {
     send({
       type: 'riff_access_url',
@@ -63797,6 +63851,7 @@ function emitTurnTerminal(
   const directSubmitId = !retryTerminal && typeof directSubmitBindingTracker !== 'undefined'
     ? directSubmitBindingTracker.takeForTerminal(turnId)
     : undefined;
+  if (directSubmitId && directSubmitId === activeNativeWakeEpisodeId) activeNativeWakeEpisodeId = undefined;
   const terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = retryTerminal ?? {
     type: 'turn_terminal',
     sessionId,
@@ -68294,7 +68349,13 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         }
       }
       const at = msg.at ?? now;
-      if (directSubmit) send({ type: 'direct_submit_started', at, ...(directSubmitId ? { directSubmitId } : {}) });
+      if (directSubmit) {
+        activeNativeWakeEpisodeId = nativeWake ? directSubmitId : undefined;
+        if (nativeWake && directSubmitId && typeof directSubmitBindingTracker !== 'undefined') {
+          directSubmitBindingTracker.noteSubmission(directSubmitId, now);
+        }
+      }
+      if (directSubmit) send({ type: 'direct_submit_started', at, ...(nativeWake ? { nativeWake: true, episodePropagation: true } : {}), ...(directSubmitId ? { directSubmitId } : {}) });
       if (wasPromptReady) {
         idleDetector?.reset();
         log('User prompt submitted via hook — publishing working state');
@@ -68304,8 +68365,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           clearTurnId: true,
           ...(directSubmit ? { directSubmit: true, at } : {}),
           ...(directSubmitId ? { directSubmitId } : {}),
+          ...(nativeWake ? { nativeWake: true } : {}),
         });
       }
+      if (submitted) activeNativeWakeEpisodeId = undefined;
       const submittedTurnId = submitted?.turnId;
       const supersedesHold = typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld()
         && typeof supersedeBackgroundAuthorityHold === 'function'
