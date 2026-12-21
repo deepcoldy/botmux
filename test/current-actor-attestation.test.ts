@@ -9,6 +9,7 @@ import {
   attestCurrentExecutionLoopbackPeer,
   attestPreDispatchGitPeer,
   attestCurrentTurnLoopbackPeer,
+  captureExecutionRuntimeIdentity,
   resolveDaemonCurrentActor,
   resolveLoopbackPeerProcesses,
   snapshotProcessIdentities,
@@ -68,6 +69,24 @@ function activeScheduledSession(): any {
   }]]);
   return ds;
 }
+
+describe('execution runtime identity capture', () => {
+  it('keeps a valid engine-only root but rejects any half-reported root', () => {
+    const ds = activeSession();
+    ds.localProcessAttestation.enginePid = 200;
+    ds.localProcessAttestation.engineProcStart = '3000';
+    delete ds.localProcessAttestation.cliProcStart;
+    expect(captureExecutionRuntimeIdentity(ds)).toBeUndefined();
+
+    delete ds.localProcessAttestation.cliPid;
+    expect(captureExecutionRuntimeIdentity(ds)).toEqual({ enginePid: 200, engineProcStart: '3000' });
+
+    ds.localProcessAttestation.cliPid = 100;
+    ds.localProcessAttestation.cliProcStart = '1000';
+    delete ds.localProcessAttestation.engineProcStart;
+    expect(captureExecutionRuntimeIdentity(ds)).toBeUndefined();
+  });
+});
 
 describe('daemon current actor attestation', () => {
   afterEach(() => {

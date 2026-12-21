@@ -27,6 +27,13 @@ export interface InvocationResult {
   usageSource: 'native_thread_total' | 'native_result' | null;
 }
 
+export function isDenseArray(value: readonly unknown[]): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (!Object.hasOwn(value, i)) return false;
+  }
+  return true;
+}
+
 /** Deliberately bounded JSON Schema subset. Unknown keywords never silently pass. */
 export function checkSchema(schema: JsonSchema, depth = 0): void {
   if (depth > 12) throw new Error('schema_too_deep');
@@ -34,11 +41,11 @@ export function checkSchema(schema: JsonSchema, depth = 0): void {
   if (Object.keys(schema).some(key => !allowed.has(key))) throw new Error('unsupported_schema_keyword');
   if (typeof schema.type !== 'string' || !['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'].includes(schema.type)) throw new Error('unsupported_schema_type');
   if (schema.description !== undefined && typeof schema.description !== 'string') throw new Error('invalid_schema_description');
-  if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.length || schema.enum.some(x => x !== null && (typeof x === 'number' ? !Number.isFinite(x) : typeof x !== 'string' && typeof x !== 'boolean')))) throw new Error('invalid_schema_enum');
+  if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.length || !isDenseArray(schema.enum) || schema.enum.some(x => x !== null && (typeof x === 'number' ? !Number.isFinite(x) : typeof x !== 'string' && typeof x !== 'boolean')))) throw new Error('invalid_schema_enum');
   if (schema.type === 'object') {
     if (!isObject(schema.properties) || schema.additionalProperties !== false || !Array.isArray(schema.required)) throw new Error('schema_requires_closed_object');
     const keys = Object.keys(schema.properties);
-    if (keys.length > 100 || schema.required.length !== keys.length || new Set(schema.required).size !== keys.length || schema.required.some(key => typeof key !== 'string' || !Object.hasOwn(schema.properties as object, key))) throw new Error('schema_requires_all_properties');
+    if (keys.length > 100 || schema.required.length !== keys.length || !isDenseArray(schema.required) || new Set(schema.required).size !== keys.length || schema.required.some(key => typeof key !== 'string' || !Object.hasOwn(schema.properties as object, key))) throw new Error('schema_requires_all_properties');
     for (const value of Object.values(schema.properties)) {
       if (!isObject(value)) throw new Error('invalid_property_schema');
       checkSchema(value, depth + 1);

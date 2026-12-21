@@ -4,6 +4,7 @@ import {
   authorizeTalkerScheduleRun,
   countLiveTalkerTasks,
   isTalkerScheduledTask,
+  originalTalkerGroupTurn,
   talkerScheduleChatType,
   talkerSchedulePolicy,
   talkerScheduleScopeError, effectiveTalkerSchedulePolicy } from '../src/core/schedule-talker.js';
@@ -312,5 +313,32 @@ describe('effectiveTalkerSchedulePolicy', () => {
     expect(effectiveTalkerSchedulePolicy(off, true)).toEqual({ enabled: true, maxTasksPerUser: 3 });
     const on = { enabled: true, maxTasksPerUser: 5 };
     expect(effectiveTalkerSchedulePolicy(on, false)).toEqual(on);
+  });
+});
+
+describe('originalTalkerGroupTurn (#5746)', () => {
+  it('returns the bound turn for a clean original group authority and rejects empty targetTurnId or null destination fields', () => {
+    const baseTask = talkerTask({ creatorLarkAppId: 'cli_target', creatorChatId: 'oc_chat', chatType: 'group' });
+    const base = record(baseTask, {
+      targetTurnId: 'om_create',
+      runtimeRootRepairProvenance: 'authority',
+    });
+    expect(originalTalkerGroupTurn(base, 'cli_target', 'oc_chat')).toBe('om_create');
+
+    expect(originalTalkerGroupTurn({ ...base, targetTurnId: '' }, 'cli_target', 'oc_chat')).toBeUndefined();
+    expect(
+      originalTalkerGroupTurn(
+        { ...base, task: { ...baseTask, chatIds: null as unknown as string[] } },
+        'cli_target',
+        'oc_chat',
+      ),
+    ).toBeUndefined();
+    expect(
+      originalTalkerGroupTurn(
+        { ...base, task: { ...baseTask, resultDelivery: null as unknown as ScheduledTask['resultDelivery'] } },
+        'cli_target',
+        'oc_chat',
+      ),
+    ).toBeUndefined();
   });
 });

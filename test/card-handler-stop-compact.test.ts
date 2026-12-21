@@ -1446,6 +1446,8 @@ describe('Advisor picker settings (bots.json claudeAdvisorButton / claudeAdvisor
 });
 
 describe('Codex App details card action', () => {
+  beforeEach(() => { vi.mocked(getBot).mockReturnValue(botWith({ cotEnabled: false })); });
+  afterEach(() => { vi.mocked(getBot).mockReturnValue(botWith({})); });
   it('requires a current authorized click and sends only one native bubble after completion', async () => {
     expect(sensitiveCardActionMeta('open_execution_details')).toBeDefined();
     const ds = makeDs({ sessionOverrides: { cliId: 'codex-app' }, currentTurnId: 'om_task', streamCardNonce: 'abc' });
@@ -2104,7 +2106,7 @@ describe('live card rendering of command buttons and the apply-now effort note',
   it('folded layout: the command button sits in the primary row before close', () => {
     const card = build({ folded: true, usage: usage(), hidden: HIDDEN });
     const primary = card.elements.find((e: any) => e.tag === 'action' && e.layout === 'flow');
-    expect(primary.actions.map((b: any) => b.value?.action ?? 'terminal')).toEqual(['terminal', 'run_card_command', 'restart', 'close']);
+    expect(primary.actions.map((b: any) => b.value?.action ?? 'terminal')).toEqual(['run_card_command', 'restart', 'close']);
   });
 
   it('renders no command button without configured buttons or for an adopted pane', () => {
@@ -2188,7 +2190,7 @@ describe('live card rendering of command buttons and the apply-now effort note',
     });
 
     it('folded layout: the picker opens the more-actions panel even when nothing else is in it', () => {
-      const hidden = [...HIDDEN, 'writeLink'];
+      const hidden = [...HIDDEN, 'writeLink', 'terminal'];
       const panelOf = (card: any) => card.elements.find((e: any) => e.tag === 'collapsible_panel');
       // Nothing else would open the panel on this card.
       expect(panelOf(build({ folded: true, usage: { context: null, tokens: null }, hidden }))).toBeUndefined();

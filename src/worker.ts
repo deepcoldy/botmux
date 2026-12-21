@@ -295,7 +295,7 @@ import {
   type InterruptedWork,
 } from './services/restart-interruption.js';
 import { revalidateRestoredTaskContinuation } from './core/task-continuation-caller.js';
-import { appendUnsentInputs, removeTakenUnsentInputs, isUnsentInputReplayable, saveUnsentInputs, settleTakenUnsentInputs, takeUnsentInputs } from './services/unsent-input-journal.js';
+import { appendUnsentInputs, removeTakenUnsentInputs, isPlainCliInput, isUnsentInputReplayable, saveUnsentInputs, settleTakenUnsentInputs, takeUnsentInputs } from './services/unsent-input-journal.js';
 import { reuseTMatesFinal, tmatesFinalAttempt } from './services/tmates-final-handoff.js';
 import { UniversalOutputHandoff } from './services/universal-output-handoff.js';
 import { WorkerOutputJournal } from './services/worker-output-journal.js';
@@ -3306,6 +3306,8 @@ async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessio
   }
   binding.identity = identity;
   send({ type: 'runtime_binding', bindingId: binding.bindingId, identity: binding.identity,
+    ...(typeof deploymentNote !== 'undefined' && deploymentNote.generation === cliSpawnGeneration
+      && pendingMessages[0] === deploymentNote.input ? { deploymentContinuationTurnId: deploymentNote.input.turnId } : {}),
     ...(continuesBindingId ? { continuesBindingId } : {}), ...(binding.operationId ? { operationId: binding.operationId } : {}) });
 }
 function refreshActiveRuntimeContract(): void {
@@ -17227,6 +17229,16 @@ let lastWrittenCliInput: PendingCliInput | undefined;
 /** Turns written to the CLI, until its prompt hook reports submitting one. */
 const writtenInputs = new WrittenInputLedger();
 let restoredDeploymentTurnId: string | undefined;
+// Object identity confines the exception to the standalone note created from
+// the empty cold-resume template. No message or journal can carry this grant.
+let deploymentNote: {
+  input: PendingCliInput;
+  generation: number;
+  deadline: number;
+  nextReport: number;
+  retry?: ReturnType<typeof setTimeout>;
+  notify: (delivered: boolean) => void;
+} | undefined;
 /** When this worker saw its previous CLI process end (exit callback, or its
  *  own teardown). Lets the scan tell the process's exit kills from a task
  *  stopped long before it (EXIT_KILL_MAX_LAG_MS). Unset in a new worker. */
@@ -17728,6 +17740,7 @@ function discardDeploymentContinuation(): void {
   lastWrittenCliInput = undefined;
   lastWrittenAntigravityTranscriptAnchor = undefined;
   restoredDeploymentTurnId = undefined;
+  deploymentNote = undefined;
   pendingRestartInterruption = undefined;
   restartInterruptionScanBeforeMs = undefined;
 }
@@ -17784,6 +17797,11 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
   const note = restartInterruptionNote(work);
   let delivered = false;
   let noticeTurnId: string | undefined;
+  const notify = (noteDelivered: boolean) => send({
+    type: 'user_notify', kind: 'restart_interruption',
+    message: restartInterruptionNotice(work, { cliName: cliName(), noteDelivered }),
+    ...(noticeTurnId ? { turnId: noticeTurnId } : {}),
+  });
   const head = pendingMessages[0];
   if (head) {
     noticeTurnId = head.turnId;
@@ -17811,16 +17829,18 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
         input.enqueuedAt = Date.now();
       }
       pendingMessages.push(input);
+      if (typeof restoredDeploymentTurnId === 'string' && input.turnId === restoredDeploymentTurnId
+        && lastWrittenCliInput.content === '' && lastInitConfig?.deploymentContinuation) {
+        input.noReplay = true;
+        deploymentNote = { input, generation: cliSpawnGeneration, deadline: Date.now() + 10_000, nextReport: 0, notify };
+        // Queueing is not evidence that the CLI received the note.
+        return;
+      }
       delivered = true;
     }
   }
   log(`Restart interruption note ${delivered ? 'queued for the resumed CLI' : 'not deliverable — notice only'}`);
-  send({
-    type: 'user_notify',
-    kind: 'restart_interruption',
-    message: restartInterruptionNotice(work, { cliName: cliName(), noteDelivered: delivered }),
-    ...(noticeTurnId ? { turnId: noticeTurnId } : {}),
-  });
+  notify(delivered);
 }
 
 /** A cold-resumed structured bridge may restore the previous process's
@@ -44370,6 +44390,36 @@ async function flushPending(): Promise<void> {
       // or shifted the head during it, before the next pendingMessages[0] dereference.
       if (pendingMessages.length === 0) break;
       if (pendingMessages[0] !== admissionHead) continue;
+      // The initial process registration can precede opening the rollout.
+      // Re-report at the real prompt and wait for the host's durable transfer.
+      if (typeof deploymentNote !== 'undefined' && deploymentNote.input === pendingMessages[0]
+        && workerSessionEventScope && lastInitConfig?.deploymentContinuation) {
+        const { turnId, nativeSessionId } = lastInitConfig.deploymentContinuation;
+        const note = deploymentNote;
+        if (note.generation !== cliSpawnGeneration || Date.now() >= note.deadline) {
+          log('Cold-resume note lacked a current execution grant; leaving the claim unreplayed');
+          note.notify(false);
+          discardDeploymentContinuation();
+          continue;
+        }
+        if (!workerSessionEventScope.canSubmitDeploymentNote(turnId, nativeSessionId)) {
+          const binding = workerSessionEventScope.currentBinding();
+          if (binding && Date.now() >= note.nextReport) {
+            note.nextReport = Date.now() + 1_000;
+            // The flush/retry chain may carry a stale launcher ALS context from
+            // the observer that armed it. Publish inside the current binding so
+            // the runtime_binding metadata names the live binding the message
+            // is about; otherwise admitsRegistration rejects the re-report.
+            void workerSessionEventScope.run(binding, () => publishRuntimeContract(binding)).catch(error => log(`Cold-resume binding failed: ${String(error)}`));
+          }
+          keepPromptReadyAfterHold();
+          note.retry ??= setTimeout(() => {
+            note.retry = undefined;
+            if (pendingMessages[0] === note.input && deploymentNote === note) void flushPending();
+          }, 250).unref();
+          break;
+        }
+      }
       const continuation = pendingMessages[0]!.traexAutoModelContinuation;
       if (workerSessionEventScope && pendingMessages[0]!.traexAutoModelRecovery && continuation
         && !workerSessionEventScope.canSubmitContinuation(pendingMessages[0]!.turnId!, continuation.execution)) {
@@ -44575,9 +44625,15 @@ async function flushPending(): Promise<void> {
       const recoveryGateBackend = backend;
       const recoveryGateIsCurrent = (): boolean => cliSpawnGeneration === recoveryGateGeneration
         && backend === recoveryGateBackend && !cliRestartInProgress && !closeRequested;
-      if (workerSessionEventScope && !replayAuthorized && !(continuedExecution && item.turnId
-        ? workerSessionEventScope.canSubmitContinuation(item.turnId, continuedExecution)
-        : workerSessionEventScope.canSubmit(item.turnId, item.dispatchAttempt))) {
+      const note = typeof deploymentNote !== 'undefined' && deploymentNote.input === item ? deploymentNote : undefined;
+      const claim = lastInitConfig?.deploymentContinuation;
+      const canSubmit = !workerSessionEventScope || replayAuthorized || (note
+        ? note.generation === cliSpawnGeneration && claim && item.turnId === claim.turnId
+          && workerSessionEventScope.canSubmitDeploymentNote(item.turnId, claim.nativeSessionId)
+        : continuedExecution && item.turnId
+          ? workerSessionEventScope.canSubmitContinuation(item.turnId, continuedExecution)
+          : workerSessionEventScope.canSubmit(item.turnId, item.dispatchAttempt));
+      if (workerSessionEventScope && !canSubmit) {
         const submissionGate = !continuedExecution
           ? workerSessionEventScope.inspectSubmissionGate?.(item.turnId, item.dispatchAttempt)
           : undefined;
@@ -64488,12 +64544,20 @@ function acknowledgeNativeInputConsumed(
   // The CLI has the input in its own history: a crash no longer re-delivers
   // it to a resumed CLI (see InflightInputTracker.onTurnStarted).
   inflightInputs.onTurnStarted(turnId);
+  const consumedNote = typeof deploymentNote !== 'undefined' && deploymentNote.input === lastWrittenCliInput
+    && deploymentNote.input.turnId === turnId && deploymentNote.generation === cliSpawnGeneration
+    && proofKind === 'codex_history_match' && nativeSessionId === lastInitConfig?.deploymentContinuation?.nativeSessionId
+    ? deploymentNote : undefined;
+  // The history match can precede activation ACK. Bind the receipt to that
+  // exact queue head without making the input replayable by the journal.
+  const activation = proofKind === 'codex_history_match' ? lastWrittenCliInput?.queuedActivationToken : undefined;
+  const ordinary = lastWrittenCliInput?.turnId === turnId && lastWrittenCliInput.trustedCaller?.senderType === 'user'
+    && (consumedNote || (activation ? isPlainCliInput(lastWrittenCliInput) : isUnsentInputReplayable(lastWrittenCliInput)));
   send({
     type: 'native_input_consumed', turnId, proofKind,
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
-    ...(lastWrittenCliInput?.turnId === turnId && isUnsentInputReplayable(lastWrittenCliInput)
-      && lastWrittenCliInput.trustedCaller?.senderType === 'user'
-      ? { ordinaryInteractive: true as const } : {}),
+    ...(ordinary ? { ordinaryInteractive: true as const } : {}),
+    ...(ordinary && activation ? { queuedActivationToken: activation } : {}),
     ...(nativeSessionId ? { nativeSessionId } : {}),
     ...(nativeTurnId ? { nativeTurnId } : {}),
     ...(absorbedHost?.hostTurnId && absorbedHost.hostTurnId !== turnId ? {
@@ -64503,6 +64567,10 @@ function acknowledgeNativeInputConsumed(
         : {}),
     } : {}),
   });
+  if (consumedNote) {
+    deploymentNote = undefined;
+    consumedNote.notify(true);
+  }
   if (agyReceiptKey) {
     acknowledgedAntigravityConsumption.add(agyReceiptKey);
     if (acknowledgedAntigravityConsumption.size > 1_024) {
