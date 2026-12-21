@@ -533,6 +533,26 @@ describe('POST /api/current-execution', () => {
     expect(await response.json()).toMatchObject({ error: 'identity_material_unavailable' });
   });
 
+  it('keeps the bound owner identity when the origin capability rotates while the request waits', async () => {
+    const { ds, botConfig, dataDir, turnId } = await startProvenPlatformTurn();
+    promoteBotOwner(ds, botConfig);
+    try {
+      // The owner's publication lands while this request waits for it; in the
+      // meantime the worker republishes the same turn's origin with a new token.
+      void trackTurnIdentityPublication(dataDir, ds.session.sessionId, new Promise<void>(resolve => setTimeout(() => {
+        ds.managedTurnOrigin = { ...ds.managedTurnOrigin, capability: 'cb'.repeat(32) };
+        writeSessionIdentity(dataDir, ds.session.sessionId, {
+          tool: 'bytedcli', cloudJwt: 'owner-jwt', turnId, openId: 'ou_boundowner',
+        }, 'proven');
+        resolve();
+      }, 300)));
+      const response = await requestExecutionIdentity(ds);
+      expect(response.status).toBe(200);
+      expect(JSON.stringify(await response.json())).toContain('owner-jwt');
+      expect(recallProvenIdentityContent(dataDir, ds.session.sessionId, turnId, 'bytedcli')).toContain('owner-jwt');
+    } finally { rmSync(dataDir, { recursive: true, force: true }); }
+  });
+
   it('waits for a publication still in flight instead of refusing the first call', async () => {
     const ds = session();
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);

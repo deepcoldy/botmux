@@ -2832,8 +2832,11 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     const dataDir = config.session.dataDir;
     const currentPolicy = () => getBot(liveAppId).config.triggerUserAuth;
     const worker = ds.worker;
-    const originCapability = ds.managedTurnOrigin?.capability;
     const callerOpenId = initialOrigin?.callerOpenId;
+    // The origin's capability token is not compared: the worker republishes
+    // the same turn's origin with a new token (for example when input is
+    // written to the CLI), and that is still this execution. Comparing it
+    // ended the request early and cleared a bound owner's identity.
     const executionStillCurrent = () => {
       if (strictExport()) return false;
       const origin = ds.managedTurnOrigin;
@@ -2841,7 +2844,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         || worker.killed || worker.connected === false || ds.workerGeneration !== document.workerGeneration
         || !origin || origin.turnId !== document.turnId
         || (origin.identityTurnId ?? origin.turnId) !== identityTurnId
-        || origin.capability !== originCapability || origin.callerOpenId !== callerOpenId
+        || origin.callerOpenId !== callerOpenId
         || origin.dispatchAttempt !== document.dispatchAttempt) return false;
       if (botActorOwnerRequired && (currentLarkToolDelegation(dataDir, sessionId, identityTurnId)
         || !hasConfiguredBotOwnerAttestation(origin.trustedCaller)
@@ -7766,9 +7769,12 @@ async function handleProviderAuthRequest(
   }
   const worker = ds.worker;
   const generation = ds.workerGeneration;
-  const { turnId: executionTurnId, capability, dispatchAttempt } = origin;
+  const { turnId: executionTurnId, dispatchAttempt } = origin;
   const dataDir = config.session.dataDir;
   const currentPolicy = () => internal?internalToolCredentialPolicy(getBot(ds.larkAppId).config,provider==='lark-cli'?'lark-cli':'bytedcli'):getBot(ds.larkAppId).config.triggerUserAuth;
+  // Neither check below compares the origin's capability token: the worker
+  // republishes the same turn's origin with a new token (for example when
+  // input is written to the CLI), and that is still this execution.
   const botActorOwnerExecutionStillCurrent = () => {
     if(internal&&!internal.current())return false;
     if (!botActorOwner) return true;
@@ -7776,7 +7782,7 @@ async function handleProviderAuthRequest(
     return findActiveBySessionId(sessionId) === ds && ds.session.status === 'active' && ds.worker === worker
       && !!worker && !worker.killed && worker.connected !== false && ds.workerGeneration === generation
       && !!live && live.turnId === executionTurnId && (live.identityTurnId ?? live.turnId) === turnId
-      && live.capability === capability && live.dispatchAttempt === dispatchAttempt
+      && live.dispatchAttempt === dispatchAttempt
       && live.callerOpenId === originCallerOpenId
       && !getLarkToolDelegation(dataDir, sessionId, turnId)
       && sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, live), botActorOwner);
@@ -7788,7 +7794,7 @@ async function handleProviderAuthRequest(
       if (findActiveBySessionId(sessionId) !== ds || ds.session.status !== 'active' || ds.worker !== worker
         || !worker || worker.killed || worker.connected === false || ds.workerGeneration !== generation
         || !live || live.turnId !== executionTurnId || (live.identityTurnId ?? live.turnId) !== turnId
-        || live.capability !== capability || live.dispatchAttempt !== dispatchAttempt || live.callerOpenId !== originCallerOpenId
+        || live.dispatchAttempt !== dispatchAttempt || live.callerOpenId !== originCallerOpenId
         || (!!botActorOwner && (!!getLarkToolDelegation(dataDir, sessionId, turnId)
           || !sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, live), botActorOwner)))
         || identityStorageModelForDaemonSession(ds) !== 'proven') return false;

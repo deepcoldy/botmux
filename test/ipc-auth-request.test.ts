@@ -1721,6 +1721,35 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
   });
 
+  it('keeps a promoted owner local ByteCloud request when only the origin capability rotates during its status lookup', async () => {
+    const policy: TriggerUserAuthConfig = {
+      enabled: true, tools: ['bytedcli'], credentialSource: 'local', allowBotActorOwner: true,
+    };
+    promoteBotOwnerAuth(policy);
+    vi.spyOn(bytedcliAuth, 'pendingBytedcliChallenge').mockReturnValue(null);
+    let entered!: () => void;
+    let release!: (value: { state: 'needs-login' }) => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    vi.mocked(bytedcliAuth.startBytedcliLogin).mockResolvedValue({
+      state: 'challenge', challenge: { authUrl: 'https://cloud.example/device?code=B1', completeToken: 'tok-b' },
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const pending = ask({ provider: 'bytedcli' });
+    await reading;
+    // The worker republishes the same turn with a new capability token.
+    session.managedTurnOrigin = { ...session.managedTurnOrigin!, capability: 'cb'.repeat(32) };
+    release({ state: 'needs-login' });
+    const response = await pending;
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'delivered', delivery: 'dm' });
+    expect(dm).toHaveBeenCalledOnce();
+    expect(dm.mock.calls[0][1]).toBe('ou_boundowner');
+  });
+
   it('group: DMs the link to this turn\'s sender; the agent and the group never see it', async () => {
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
     const response = await ask();
@@ -2207,6 +2236,23 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
         .toBeUndefined();
       expect(platformRequest).not.toHaveBeenCalled();
       expectNoDeviceLogin();
+    });
+
+    it('keeps a renewed platform ByteCloud JWT when only the origin capability rotates during renewal', async () => {
+      const expired = await publishExpiringByteCloud();
+      const fresh = cloudJwt(Date.now() + 3_600_000);
+      requestGrant.mockImplementationOnce(async () => {
+        // The worker republishes the same turn with a new capability token.
+        session.managedTurnOrigin = { ...session.managedTurnOrigin!, capability: 'cb'.repeat(32) };
+        return byteCloudGrant(fresh);
+      });
+
+      const response = await ask({ provider: 'bytedcli' });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'ready' });
+      expect(currentByteCloud()).toContain(`BYTEDCLI_USER_CLOUD_JWT='${fresh}'`);
+      expect(currentByteCloud()).not.toContain(expired);
+      expect(platformRequest).not.toHaveBeenCalled();
     });
 
     it('uses the existing platform authorization flow when renewal reports authorization is required', async () => {
