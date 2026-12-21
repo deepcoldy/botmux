@@ -180,10 +180,12 @@ function useGitShim(env: Record<string, string>): void {
     'fi',
     // Delay the post-failure registry probe once the race is resolved (DONE is
     // touched by the failed-add branch), so a deadline-bound probe can be tested.
-    // The marker is armed before sleeping so a killed probe still only delays once.
+    // The arm marker gates the one-shot delay; the done marker is touched only
+    // after the sleep finishes, so a deadline-killed probe never creates it.
     'if [ "$1" = worktree ] && [ "$2" = list ] && [ "$3" = --porcelain ] && [ -n "$WT_TEST_LIST_DELAY_SECS" ] && [ -e "$WT_TEST_COMMONDIR_RACE_DONE" ] && [ -n "$WT_TEST_LIST_DELAY_MARKER" ] && [ ! -e "$WT_TEST_LIST_DELAY_MARKER" ]; then',
     '  touch "$WT_TEST_LIST_DELAY_MARKER"',
     '  sleep "$WT_TEST_LIST_DELAY_SECS"',
+    '  if [ -n "$WT_TEST_LIST_DONE_MARKER" ]; then touch "$WT_TEST_LIST_DONE_MARKER"; fi',
     'fi',
     `exec "${real}" "$@"`,
   ].join('\n') + '\n', { mode: 0o755 });
@@ -490,7 +492,7 @@ describe('createRepoWorktree concurrency', () => {
     }
   }, 30_000);
 
-  it('does not start another add after the deadline is exhausted by the registry probe (#5878)', async () => {
+  it('cuts the registry probe to the remaining deadline and starts no add afterwards (#5878)', async () => {
     const { repo } = makeUpstreamAndClone();
     vi.stubEnv('BOTMUX_WORKTREE_CREATE_TIMEOUT_MS', '1000');
     const target = join(tempRoot, 'repo-wt-deadline');
@@ -498,6 +500,9 @@ describe('createRepoWorktree concurrency', () => {
     const raceDone = join(tempRoot, 'deadline.done');
     const addAttemptLog = join(tempRoot, 'deadline-add-attempts.log');
     const listDelayMarker = join(tempRoot, 'list-delay.armed');
+    // Touched only after the shim's delayed sleep finishes. If the probe inherits
+    // the deadline it is killed mid-sleep, so this marker must never appear.
+    const listDoneMarker = join(tempRoot, 'list-delay.done');
     useGitShim({
       WT_TEST_COMMONDIR_RACE_TARGET: target,
       WT_TEST_COMMONDIR_RACE_METADATA: raceMetadata,
@@ -507,6 +512,7 @@ describe('createRepoWorktree concurrency', () => {
       // marker so only the post-failure probe is delayed.
       WT_TEST_LIST_DELAY_SECS: '1.5',
       WT_TEST_LIST_DELAY_MARKER: listDelayMarker,
+      WT_TEST_LIST_DONE_MARKER: listDoneMarker,
     });
 
     // The probe inherits the remaining deadline and is cut off before the
@@ -515,6 +521,10 @@ describe('createRepoWorktree concurrency', () => {
     await expect(createRepoWorktree(repo, { slug: 'deadline' })).rejects.toThrow(/commondir/);
     const attempts = readFileSync(addAttemptLog, 'utf8').trim().split('\n').filter(Boolean);
     expect(attempts).toEqual(['1']);
+    // Pins deadline propagation into the probe itself: without it the delayed
+    // list would run to completion and create this marker (the post-probe
+    // deadline check alone would still suppress the second add).
+    expect(existsSync(listDoneMarker)).toBe(false);
   }, 30_000);
 
   it('lets a burst of queued creations share one base fetch, while a later creation fetches again', async () => {
