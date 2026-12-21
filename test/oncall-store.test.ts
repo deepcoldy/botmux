@@ -923,4 +923,60 @@ describe('default-oncall store persistence', () => {
     ]);
     expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual(['oc_auto']);
   });
+
+  it('publishes loader-normalized lists in onCommitted so raw dirty entries never reach BotConfig (#5831 review)', async () => {
+    writeConfig({
+      oncallChats: [
+        { chatId: 'oc_a', workingDir: '/a', legacy: 'x', n: 1 },
+        null,
+        { chatId: 'oc_b' },
+        { workingDir: '/c' },
+      ],
+      defaultOncallAutoboundChats: ['oc_keep', 123, null, 'oc_other'],
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    // The loader already normalized the registered config.
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_a', workingDir: '/a' },
+    ]);
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual(['oc_keep', 'oc_other']);
+
+    await store.unbindOncall('app_default', 'oc_new');
+
+    // The post-commit snapshot must go through the same normalization, not the
+    // raw JSON: invalid entries dropped, legacy keys stripped, tombstones strings only.
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_a', workingDir: '/a' },
+    ]);
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual([
+      'oc_keep', 'oc_other', 'oc_new',
+    ]);
+    const dashboard = store.getBotDefaultOncall('app_default');
+    expect(dashboard.autoboundChats).toEqual(['oc_keep', 'oc_other', 'oc_new']);
+    expect(dashboard.autoboundChats.every(x => typeof x === 'string')).toBe(true);
+
+    // A subsequent bind also publishes a normalized full snapshot.
+    await store.bindOncall('app_default', 'oc_bound', '/b');
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_a', workingDir: '/a' },
+      { chatId: 'oc_bound', workingDir: '/b' },
+    ]);
+  });
+
+  it('bind publishes empty tombstones when the disk field is absent so stale memory is cleared (#5831 review)', async () => {
+    writeConfig({ defaultOncallAutoboundChats: ['oc_x'] });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual(['oc_x']);
+
+    // An external sibling/hand edit removes the optional field; the registry is
+    // not reloaded, so memory still holds the stale list.
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: 'app_default', larkAppSecret: 'secret', cliId: 'claude-code',
+    }], null, 2), 'utf-8');
+
+    await store.bindOncall('app_default', 'oc_x', '/d');
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual([]);
+  });
 });

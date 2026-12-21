@@ -18,7 +18,7 @@ import { normalizeTraceFollowup, parseTraceFollowup } from '../core/oncall-trace
 import { createHash } from 'node:crypto';
 import { traceCommandHelp, tracePromptDefaults, tracePromptOverrides, type TracePrompts } from '../utils/oncall-trace-prompts.js';
 import { readFileSync, statSync } from 'node:fs';
-import { findOncallChat, getBot, listOncallChats, type BotDefaultOncall, type OncallChat } from '../bot-registry.js';
+import { findOncallChat, getBot, listOncallChats, normalizeAutoboundChats, normalizeOncallChats, type BotDefaultOncall, type OncallChat } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { logger } from '../utils/logger.js';
 import {
@@ -40,14 +40,19 @@ function syncBotConfigs(
 function publishCommittedOncallLists(
   fallback: ReturnType<typeof getBot>,
   larkAppId: string,
-  committedChats: OncallChat[],
-  committedTombstones: string[] | undefined,
+  committedChats: unknown,
+  committedTombstones: unknown,
 ): void {
+  // Normalize through the same boundary as loadBotConfigs: the committed raw
+  // snapshot can contain hand-edited / legacy entries (null chats, missing
+  // workingDir, extra keys, non-string tombstones) that must not reach the
+  // typed BotConfig. A missing tombstone field is the authoritative empty list,
+  // so publish [] rather than skipping (which would leave stale memory).
+  const chats = normalizeOncallChats(committedChats);
+  const tombstones = normalizeAutoboundChats(committedTombstones);
   syncBotConfigs(fallback, larkAppId, (cfg) => {
-    cfg.oncallChats = committedChats.map(c => ({ ...c }));
-    if (committedTombstones !== undefined) {
-      cfg.defaultOncallAutoboundChats = [...committedTombstones];
-    }
+    cfg.oncallChats = chats.map(c => ({ ...c }));
+    cfg.defaultOncallAutoboundChats = [...tombstones];
   });
 }
 
