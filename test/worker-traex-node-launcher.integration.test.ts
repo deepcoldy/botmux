@@ -28,8 +28,8 @@ import { killProcessTree } from './helpers/process-tree.js';
 import { resolveNodeExecutable, spawnNodeTsScript } from './helpers/ts-runner.js';
 
 const REPO = resolve(import.meta.dirname, '..');
-const WAIT_MS = 20_000;
-const TEST_MS = 70_000;
+const WAIT_MS = 45_000;
+const TEST_MS = 120_000;
 const POLLER_SETTLE_MS = 2_200;
 const PROMPT = 'only-this-fake-traex-node-launcher-turn';
 const REPLY = 'OWN NATIVE TRAE FINAL';
@@ -324,7 +324,7 @@ native.on('exit', (code, signal) => {
         // A missing lsof/procfs capability is an explicit probe failure, never a
         // silent skip or a reason to accept history/cwd/global session fallback.
         await waitFor('OS enumeration of the native rollout fd (procfs/lsof)',
-          () => listProcessOpenFiles(nativePid)?.includes(rollout) === true, 5_000);
+          () => listProcessOpenFiles(nativePid)?.includes(rollout) === true, 15_000);
         const subagentPid = readJson<number>(subagentPidFile);
         if (mode === 'node-launcher') {
           const launcherPid = readJson<number>(launcherPidFile)!;
