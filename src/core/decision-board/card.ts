@@ -1004,30 +1004,47 @@ export class DecisionCards {
     }
     let messageId: string;
     let aligned = rendered;
+    let alignedToLatest = false;
     try {
       messageId = await this.deps.sendCard(chatId, JSON.stringify(rendered.card), uuid);
       const latestChatId = this.deps.steward()?.chatId;
-      aligned = attemptedUuid
-        ? this.render(seq, !this.enabled() ? 'disabled' : latestChatId && latestChatId !== chatId ? 'moved' : undefined) ?? rendered
-        : rendered;
-      if (attemptedUuid) await this.deps.updateCard(messageId, JSON.stringify(aligned.card));
+      const latestRendered = this.render(
+        seq,
+        !this.enabled() ? 'disabled' : latestChatId && latestChatId !== chatId ? 'moved' : undefined,
+      );
+      if (attemptedUuid) {
+        aligned = latestRendered ?? rendered;
+        alignedToLatest = true;
+        await this.deps.updateCard(messageId, JSON.stringify(aligned.card));
+      } else if (latestRendered && latestRendered.hash !== rendered.hash) {
+        // 普通首发在途期间状态/开关/目标群可能已变化：仅在内容 hash 漂移时立即对齐新卡，
+        // 正常未漂移的首发不多发一次 PATCH；对齐 PATCH 瞬断不阻断 messageId 落盘，留待下次同步收敛。
+        try {
+          await this.deps.updateCard(messageId, JSON.stringify(latestRendered.card));
+          aligned = latestRendered;
+          alignedToLatest = true;
+        } catch (patchError) {
+          this.deps.log('warn', `[decision-board] cannot align newly posted decision card for #${seq} (${messageId}): ${patchError instanceof Error ? patchError.message : String(patchError)}`);
+        }
+      }
     } catch (error) {
       if (!attemptedUuid || !this.deps.isCardGone(error)) throw error;
       const latestItem = store.getItem(app, seq) ?? item;
       await this.replaceGoneCard(seq, this.deps.steward()?.chatId ?? chatId, latestItem);
       return;
     }
-    // await 期间管家群可能再次变更：不能用发送前快照清掉 pending；以最新目标留给下一次同步 / 重启对账续发。
+    // await 期间状态或管家群可能再次变更：所有路径均重读最新 item，避免沿用发送前快照误判退休原因或覆盖 pending。
     const currentChatId = this.deps.steward()?.chatId;
-    const storedItem = attemptedUuid ? store.getItem(app, seq) ?? item : item;
+    const storedItem = store.getItem(app, seq) ?? item;
     store.putCard(app, {
       seq, chatId, messageId, hash: aligned.hash,
-      round: attemptedUuid ? store.stateRound(app, seq, storedItem) : round,
+      round: alignedToLatest ? store.stateRound(app, seq, storedItem) : round,
       ...(currentChatId && currentChatId !== chatId ? { pendingChatId: currentChatId } : {}),
     }, Math.max(Date.now(), storedItem.stateAt));
     this.deps.log('info', `[decision-board] posted decision card for #${seq} in ${chatId} (${messageId})`);
     if (previous?.messageId && previous.messageId !== messageId && opts?.retirePrevious) {
-      const retireReason = opts.retirePrevious === 'superseded' && (storedItem.state !== 'decide' || !this.enabled())
+      const latestForRetire = store.getItem(app, seq) ?? storedItem;
+      const retireReason = opts.retirePrevious === 'superseded' && (latestForRetire.state !== 'decide' || !this.enabled())
         ? 'replaced'
         : opts.retirePrevious;
       const retired = this.render(seq, retireReason);

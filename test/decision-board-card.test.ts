@@ -1705,6 +1705,65 @@ describe('发送响应丢失与配置竞态', () => {
     expect(updated.map(entry => entry.messageId)).toEqual([originalMessageId]);
     expect(pickButtons(updated[0]!.card).map(button => button.behaviors[0].value.key)).toEqual(['A', 'B']);
   });
+
+  it('普通跨轮首发在途离开 decide（直接改库）：旧卡退休改用中性 replaced，新卡立即对齐收起按钮 (#5830)', async () => {
+    const seq = await addDecide();
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1']);
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(resolve => { enteredSend = resolve; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    // 第二轮进入 decide，触发普通跨轮首发（非 sendUuid 恢复路径）并在发卡在途挂起。
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    // 在途直接写库离开 decide（不额外触发 cli 同步）。
+    service.store().updateItem(APP, seq, { state: 'active' });
+    releaseSend();
+    await reenter;
+    await service.cardsIdle();
+
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    const oldCard = updated.filter(entry => entry.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+    expect(oldCard).not.toEqual(service.cards!.render(seq, 'superseded')!.card);
+    const newCard = updated.filter(entry => entry.messageId === 'om_card_2').at(-1)!.card;
+    expect(callbackButtons(newCard)).toHaveLength(0);
+    expect(newCard).toEqual(service.cards!.render(seq)!.card);
+  });
+
+  it('普通跨轮首发在途经 cli 离开 decide：旧卡退休同样使用 replaced 且不留 superseded 文案 (#5830)', async () => {
+    const seq = await addDecide();
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1']);
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(resolve => { enteredSend = resolve; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    // 在途经 cli 改回 active（同一 seq 串行链上排队同步）。
+    const leaveDecide = service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    releaseSend();
+    await Promise.all([reenter, leaveDecide]);
+    await service.cardsIdle();
+
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    const oldCard = updated.filter(entry => entry.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+    expect(oldCard).not.toEqual(service.cards!.render(seq, 'superseded')!.card);
+    const newCardUpdates = updated.filter(entry => entry.messageId === 'om_card_2');
+    expect(newCardUpdates).toHaveLength(1);
+    expect(callbackButtons(newCardUpdates[0]!.card)).toHaveLength(0);
+  });
 });
 
 describe('存储迁移', () => {
