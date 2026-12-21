@@ -7,6 +7,7 @@ import * as cliIdentity from '../src/core/cli-identity.js';
 import * as turnCliIdentity from '../src/core/turn-cli-identity.js';
 import { clearPlatformBinding, writePlatformBinding } from '../src/platform/binding.js';
 import * as larkClient from '../src/im/lark/client.js';
+import { buildPlatformAuthorizationCard } from '../src/im/lark/platform-authorization-card.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import * as botRegistry from '../src/bot-registry.js';
 
@@ -45,6 +46,8 @@ describe('direct platform authorization card', () => {
     registration = undefined;
     continuation = {
       register: vi.fn((input: any) => { registration = input; return true; }),
+      registrationCurrent: vi.fn(() => true),
+      start: vi.fn(() => true), cancel: vi.fn(() => true),
       close: vi.fn(), resetForTest: vi.fn(), size: vi.fn(() => registration ? 1 : 0),
     };
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === SESSION ? ds : undefined);
@@ -191,6 +194,9 @@ describe('direct platform authorization card', () => {
     const delivering = delivery({ continuation: controller, getStatus })(request);
     await Promise.resolve();
     expect(directMessage).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(getStatus).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
     controller.close();
     release('om_late_private');
     expect(await delivering).toEqual({ autoContinue: false });
@@ -201,12 +207,117 @@ describe('direct platform authorization card', () => {
     expect(continueAfter).not.toHaveBeenCalled();
   });
 
+  it('keeps attended duplicates manual when a schedule-only wait shares the request key', async () => {
+    const { controller, continueAfter, getStatus } = realContinuation();
+    expect(await delivery({
+      continuationTurnId: undefined, schedule: true, continuation: controller, getStatus,
+    })(request)).toEqual({ autoContinue: false });
+    const manualCard = buildPlatformAuthorizationCard({
+      services: request.tools, botName: 'Direct Bot', machineName: 'Build host',
+      authorizeUrl: request.authorizeUrl, autoContinue: false,
+    });
+
+    expect(await delivery({ continuation: controller, getStatus })(request)).toEqual({ autoContinue: false });
+    expect(ephemeral.mock.calls.at(-1)![3]).toBe(manualCard);
+    expect(controller.size()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(getStatus).toHaveBeenCalledOnce();
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+
+    // The retired non-auto completion must not become evidence of submission.
+    expect(await delivery({ continuation: controller, getStatus })(request)).toEqual({ autoContinue: false });
+    expect(ephemeral.mock.calls.at(-1)![3]).toBe(manualCard);
+    expect(controller.size()).toBe(0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(getStatus).toHaveBeenCalledOnce();
+    expect(continueAfter).not.toHaveBeenCalled();
+  });
+
+  it('rejects a late card write after its undelivered registration expires', async () => {
+    const { controller, continueAfter, getStatus } = realContinuation();
+    let write!: () => void;
+    ephemeral.mockImplementation((_app, _chat, _open, _card, options) => new Promise<string>((resolve, reject) => {
+      write = () => {
+        try {
+          options!.beforeWrite?.();
+          resolve('om_late_expired');
+        } catch (error) { reject(error); }
+      };
+    }));
+    const delivering = delivery({ continuation: controller, getStatus })(request);
+    const settled = delivering.then(
+      value => ({ kind: 'resolved' as const, value }),
+      (error: unknown) => ({ kind: 'rejected' as const, error }),
+    );
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(controller.size()).toBe(0);
+    expect(getStatus).not.toHaveBeenCalled();
+
+    write();
+    const settledResult = await settled;
+    expect(settledResult.kind).toBe('rejected');
+    expect(continueAfter).not.toHaveBeenCalled();
+  });
+
+  it('uses a manual card for a deduped redelivery after the original wait was terminated (#5743)', async () => {
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+    continueAfter.mockResolvedValueOnce('turn_in_progress');
+    const requests: any[] = [];
+    const deps = {
+      now: () => Date.now(),
+      unionIdFor: async () => 'on_alice',
+      request: async (input: any) => {
+        requests.push(input);
+        return {
+          ok: true as const, status: 'sent' as const, deduped: requests.length > 1,
+          requestId: request.requestId, authorizeUrl: request.authorizeUrl,
+        };
+      },
+    };
+    const ask = () => askPlatformToAuthorize({
+      botConfig: config, openId: 'ou_alice', sessionId: SESSION, turnId: TURN,
+      inPlaceDelivery: delivery({ continuation: controller, getStatus }),
+    }, deps);
+
+    expect(await ask()).toMatchObject({ kind: 'sent', delivery: 'in_place', autoContinue: true });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+    expect(controller.size()).toBe(1);
+    ds.lastHumanMessageAt = 103_000;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(controller.size()).toBe(0);
+
+    // The caller cache has expired, while the platform deduplicates to cr_direct.
+    await vi.advanceTimersByTimeAsync(181_000);
+    expect(await ask()).toMatchObject({
+      kind: 'sent', delivery: 'in_place', deduped: true, autoContinue: false,
+    });
+    expect(requests).toHaveLength(2);
+    const secondCard = ephemeral.mock.calls.at(-1)![3] as string;
+    const reference = {
+      services: request.tools, botName: 'Direct Bot', machineName: 'Build host',
+      authorizeUrl: request.authorizeUrl,
+    };
+    const manualCard = buildPlatformAuthorizationCard({ ...reference, autoContinue: false });
+    const automaticCard = buildPlatformAuthorizationCard({ ...reference, autoContinue: true });
+    expect(manualCard).not.toBe(automaticCard);
+    expect(secondCard).toBe(manualCard);
+    expect(controller.size()).toBe(0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
   it('falls back to the platform DM request after the real local delivery fails', async () => {
+    const { controller, continueAfter, getStatus } = realContinuation();
     ephemeral.mockRejectedValue(new Error('topic groups do not support ephemeral cards'));
     const requests: any[] = [];
     const result = await askPlatformToAuthorize({
       botConfig: config, openId: 'ou_alice', sessionId: SESSION, turnId: TURN,
-      inPlaceDelivery: delivery(),
+      inPlaceDelivery: delivery({ continuation: controller, getStatus }),
     }, {
       unionIdFor: async () => 'on_alice',
       request: async requestInput => {
@@ -220,6 +331,9 @@ describe('direct platform authorization card', () => {
     expect(requests.map(item => item.skipDm)).toEqual([true, false]);
     expect(result).toMatchObject({ kind: 'sent', requestId: 'cr_direct' });
     expect(result).not.toMatchObject({ delivery: 'in_place' });
-    expect(continuation.register).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(getStatus).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
   });
 });
