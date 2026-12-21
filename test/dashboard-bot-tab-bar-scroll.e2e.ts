@@ -68,7 +68,7 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
     }
   });
 
-  it('keeps the config tablist to seven categories and places Oncall as the last action entry outside it', async () => {
+  it('keeps the config tablist to six categories and places Oncall as the last action entry outside it', async () => {
     const page = await openPage(1280, 800);
     try {
       const structure = await page.evaluate(() => {
@@ -91,7 +91,7 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
         };
       });
       expect(structure.tabs).toEqual([
-        'bd-tab-overview', 'bd-tab-common', 'bd-tab-memory', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
+        'bd-tab-overview', 'bd-tab-common', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
       ]);
       expect(structure.oncallInTablist).toBe(false);
       expect(structure.oncallRole).toBeNull();
@@ -107,7 +107,7 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
     }
   });
 
-  it('cycles arrow keys only inside the seven config tabs, never onto the Oncall entry', async () => {
+  it('cycles arrow keys only inside the six config tabs, never onto the Oncall entry', async () => {
     const page = await openPage(1280, 800);
     try {
       const overview = page.locator('#bd-tab-overview');
@@ -144,7 +144,7 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
 
   it('gives the Oncall workbench region semantics instead of an orphaned tabpanel', async () => {
     // Oncall 入口移出 tablist 后，面板不能再是关联不到任何 tab 的 tabpanel；
-    // 它是独立工作台，应为有名称的 region，五个配置面板仍保持 tabpanel。
+    // 它是独立工作台，应为有名称的 region，六个配置面板仍保持 tabpanel。
     const page = await openPage(1280, 900);
     try {
       await page.locator('#bd-tab-oncall').click();
@@ -153,7 +153,7 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
       expect(await panel.getAttribute('role')).toBe('region');
       expect(await panel.getAttribute('aria-label')).toContain('Oncall');
       expect(await page.locator('[role="tabpanel"][aria-labelledby="bd-tab-oncall"]').count()).toBe(0);
-      for (const id of ['overview', 'common', 'memory', 'sessions', 'security', 'cards', 'advanced']) {
+      for (const id of ['overview', 'common', 'sessions', 'security', 'cards', 'advanced']) {
         expect(await page.locator(`#bd-panel-${id}`).getAttribute('role')).toBe('tabpanel');
         expect(await page.locator(`#bd-panel-${id}`).getAttribute('aria-labelledby')).toBe(`bd-tab-${id}`);
       }

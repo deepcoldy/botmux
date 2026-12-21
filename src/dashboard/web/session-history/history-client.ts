@@ -23,6 +23,8 @@ export function isHistoryPage(body: unknown, previousToken?: string): boolean {
 export function historyStateFromPage(sessionId: string, body: any): HistoryState {
   return {
     sessionId,
+    ...(body.source === 'local' ? { source: 'local' as const } : {}),
+    ...(body.hint === 'local_history_unavailable' ? { hint: 'local_history_unavailable' as const } : {}),
     loading: false,
     loadingMore: false,
     messages: body.messages,

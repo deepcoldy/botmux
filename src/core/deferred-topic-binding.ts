@@ -10,6 +10,8 @@ export interface DeferredTopicBinding {
   larkAppId: string;
   routingAnchor: string;
   rootMessageId: string;
+  /** Native topic for display only. Replies still use rootMessageId. */
+  threadId?: string;
   createdAt: string;
 }
 

@@ -53,6 +53,9 @@ describe('staticModelChoices（静态候选，shell-free）', () => {
   it('traex returns a curated model list that includes reasoning-capable models', () => {
     const models = staticModelChoices('traex');
     expect(models).toContain('DeepSeek-V4-Pro');
+    expect(models).toContain('DeepSeek-V4.1-Flash');
+    expect(models).toContain('DeepSeek-V4.1-Flash-1214');
+    expect(models).toContain('GLM-5.4');
     expect(models).toContain('gpt-5.5');
     expect(models).toContain('gpt-6.2-sol');
     expect(models).toContain('gpt-6.2-astra');

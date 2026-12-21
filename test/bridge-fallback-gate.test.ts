@@ -503,6 +503,122 @@ describe('parseTrailingBridgeNeedsInput', () => {
   it('citation-only metadata is not a visible request', () => {
     expect(parseTrailingBridgeNeedsInput(`${memoryCitation()}\n${BRIDGE_NEEDS_INPUT_SENTINEL}`).needsInput).toBe(false);
   });
+
+  describe.each(['oai-mem-citation', 'trae-mem-citation'])('memory trailers (%s)', tag => {
+    const request = 'Choose the target host.';
+    const signal = BRIDGE_NEEDS_INPUT_SENTINEL;
+    const citation = memoryCitation('\n', '019c1234', tag);
+
+    it('recognises a request before the citation and keeps the control token out of delivery', () => {
+      const text = `${request}\n${signal}\n\n${citation}`;
+      const parsed = parseTrailingBridgeNeedsInput(text);
+      expect(parsed).toEqual({ needsInput: true, content: request });
+      expect(bridgePostText(parsed.content, false)).toBe(request);
+      expect(isBridgeNothingToSendFinal(text)).toBe(false);
+    });
+
+    it('handles CRLF and stacked citation envelopes', () => {
+      const otherTag = tag === 'oai-mem-citation' ? 'trae-mem-citation' : 'oai-mem-citation';
+      const text = `${request}\r\n${signal}\r\n${memoryCitation('\r\n', '', tag)}\r\n`
+        + memoryCitation('\r\n', '019c5678', otherTag);
+      expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: true, content: request });
+    });
+
+    it('preserves the request line endings and trailing spaces', () => {
+      const multiline = 'First line.\r\nSecond line.  ';
+      const text = `${multiline}\r\n${signal}\r\n${memoryCitation('\r\n', '', tag)}`;
+      expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: true, content: multiline });
+    });
+
+    it('handles citations separating repeated needs-input lines', () => {
+      for (const text of [
+        `${request}\n${signal}\n${citation}\n${signal}`,
+        `${request}\n${signal}\n${citation}\n${signal}\n${citation}`,
+      ]) {
+        expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: true, content: request });
+        expect(isBridgeNothingToSendFinal(text)).toBe(false);
+      }
+    });
+
+    it('does not interpret a signal before a later silence trailer', () => {
+      const narration = request.repeat(20);
+      const progress = { ...markerForContent(150, 'checking'), responseKind: 'progress' as const };
+      for (const silence of [BRIDGE_NOTHING_TO_SEND_SENTINEL, BRIDGE_NO_REPLY_SENTINEL_LEGACY]) {
+        for (const text of [
+          `${narration}\n${signal}\n${silence}`,
+          `${narration}\n${signal}\n${citation}\n${silence}`,
+          `${narration}\n${signal}\n${silence}\n${citation}`,
+          `${signal}\n${citation}\n${silence}`,
+        ]) {
+          const parsed = parseTrailingBridgeNeedsInput(text);
+          expect(parsed).toEqual({ needsInput: false, content: text });
+          expect(shouldSuppressBridgeEmit({
+            markTimeMs: 100, isLocal: true,
+            forwardLocalFinal: parsed.needsInput,
+            finalText: parsed.needsInput ? parsed.content : text,
+          }, 200, [progress], false, 'send')).toBe(true);
+        }
+      }
+    });
+
+    it('preserves an earlier silence trailer for the downstream send-marker gate', () => {
+      const progress = { ...markerForContent(150, 'checking'), responseKind: 'progress' as const };
+      for (const silence of [BRIDGE_NOTHING_TO_SEND_SENTINEL, BRIDGE_NO_REPLY_SENTINEL_LEGACY]) {
+        for (const lineEnding of ['\n', '\r\n']) {
+          const content = `${request}${lineEnding}${silence}`;
+          const text = `${content}${lineEnding}${signal}${lineEnding}${citation}`;
+          const parsed = parseTrailingBridgeNeedsInput(text);
+          expect(parsed).toEqual({ needsInput: true, content });
+          expect(shouldSuppressBridgeEmit({
+            markTimeMs: 100, isLocal: true,
+            forwardLocalFinal: parsed.needsInput, finalText: parsed.content,
+          }, 200, [progress], false, 'send')).toBe(true);
+        }
+      }
+    });
+
+    it('does not authorise a bare needs-input token surrounded by metadata', () => {
+      for (const text of [
+        `${signal}\n${citation}`,
+        `${citation}\n${signal}`,
+      ]) {
+        expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: false, content: '' });
+      }
+    });
+
+    it('preserves malformed envelopes instead of treating their contents as a control signal', () => {
+      const otherTag = tag === 'oai-mem-citation' ? 'trae-mem-citation' : 'oai-mem-citation';
+      for (const text of [
+        `${request}\n${signal}\n</${tag}>`,
+        `${request}\n${signal}\n<${tag}>\n<citation_entries>x</citation_entries>\n</${tag}>`,
+        `${request}\n${signal}\n${citation.replace(`</${tag}>`, `</${otherTag}>`)}`,
+      ]) {
+        expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: false, content: text });
+      }
+    });
+
+    it('does not turn prose or an inline token followed by metadata into a needs-input request', () => {
+      for (const text of [
+        `Should I choose a host?\n${citation}`,
+        `The log mentions ${signal} inline\n${citation}`,
+        `${signal}\nMore ordinary prose.\n${citation}`,
+        `${request}\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n${citation}`,
+      ]) {
+        expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: false, content: text });
+      }
+    });
+
+    it('preserves a closed fenced example containing the token and citation', () => {
+      const text = `Example:\n\`\`\`text\n${request}\n${signal}\n${citation}\n\`\`\``;
+      expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: false, content: text });
+    });
+
+    it('handles a large alternating trailer run without recursion', () => {
+      const trailers = Array.from({ length: 2_000 }, () => `${signal}\n${citation}`).join('\n');
+      expect(parseTrailingBridgeNeedsInput(`${request}\n${trailers}`))
+        .toEqual({ needsInput: true, content: request });
+    });
+  });
 });
 
 describe('bridgePostText (adopt sentinel contract — codex #791 blocker)', () => {

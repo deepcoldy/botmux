@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Session } from '../src/types.js';
@@ -14,6 +14,7 @@ import * as atomicWrite from '../src/utils/atomic-write.js';
 import { __resetP2pForceTopicRootsForTest, isP2pForceTopicRoot } from '../src/services/p2p-force-topic-store.js';
 import { recordScheduledSessionRun, settleScheduledSend } from '../src/core/scheduled-send.js';
 import { scheduleResultRouteDirectory } from '../src/services/schedule-result-route-store.js';
+import { scheduleResultTargetSerializationTurnId } from '../src/core/schedule-result-ledger-key.js';
 
 const TURN = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
 function session(position: 'new-topic' | 'task' = 'task'): Session {
@@ -258,6 +259,201 @@ describe('private result adversarial persistence review', () => {
     await sendScheduledResult(structuredClone(s), TURN, 'later final', 'text', 'later-retry');
     expect(settleScheduledSend(directory, s, TURN)).toMatchObject({
       state: 'delivered', messageId: 'om_later_final',
+    });
+  });
+
+  it('keeps a newer definite rejection authoritative until a later publication completes', async () => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a'], chats: [], position: 'top-level' } as any;
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    await sendScheduledResult(s, TURN, 'first final', 'text', 'first');
+
+    vi.mocked(sendUserMessage).mockRejectedValue(Object.assign(new Error('definite rejection'), {
+      response: { status: 400, data: { code: 230099 } },
+    }));
+    await expect(sendScheduledResult(s, TURN, 'rejected final', 'text', 'second')).rejects.toThrow();
+    expect(settleScheduledSend(directory, s, TURN)).toMatchObject({
+      state: 'failed', errorCode: 'schedule_send_rejected',
+    });
+    expect(settleScheduledSend(directory, s, TURN, { treatPartialAsUnknown: true })).toMatchObject({
+      state: 'failed', errorCode: 'schedule_send_unknown',
+    });
+
+    // Replaying an older successful body is not a newer publication and must
+    // not erase the newer rejection, even though the old failure sidecar remains.
+    await sendScheduledResult(structuredClone(s), TURN, 'first final', 'text', 'first-replay');
+    expect(settleScheduledSend(directory, s, TURN)).toMatchObject({
+      state: 'failed', errorCode: 'schedule_send_rejected',
+    });
+
+    // All events intentionally share the mocked wall clock. Publication order,
+    // not timestamp ties or the stale failure sidecar, must decide settlement.
+    vi.mocked(sendUserMessage).mockResolvedValue('om_latest_final');
+    await sendScheduledResult(structuredClone(s), TURN, 'latest final', 'text', 'third');
+    expect(settleScheduledSend(directory, s, TURN)).toEqual({
+      state: 'delivered', messageId: 'om_latest_final',
+    });
+  });
+
+  it('keeps an older unknown publication in its original order when it recovers after a rejection', async () => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a'], chats: [], position: 'top-level' } as any;
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    vi.mocked(sendUserMessage).mockRejectedValueOnce(Object.assign(new Error('provider timeout'), {
+      response: { status: 500, data: { code: 2200 } },
+    }));
+    await expect(sendScheduledResult(s, TURN, 'older body', 'text', 'old-1')).rejects.toThrow();
+
+    vi.setSystemTime(new Date(Date.now() + 10));
+    vi.mocked(sendUserMessage).mockRejectedValueOnce(Object.assign(new Error('definite rejection'), {
+      response: { status: 400, data: { code: 230099 } },
+    }));
+    await expect(sendScheduledResult(structuredClone(s), TURN, 'newer body', 'text', 'new-1')).rejects.toThrow();
+
+    vi.setSystemTime(new Date(Date.now() + 10));
+    vi.mocked(sendUserMessage).mockResolvedValueOnce('om_old_original');
+    await sendScheduledResult(structuredClone(s), TURN, 'older body', 'text', 'old-retry');
+    expect(settleScheduledSend(directory, s, TURN)).toMatchObject({
+      state: 'failed', errorCode: 'schedule_send_rejected',
+    });
+  });
+
+  it('does not carry a reconciled private timeout into a later definite rejection', async () => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a'], chats: [], position: 'top-level' } as any;
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    vi.mocked(sendUserMessage).mockRejectedValueOnce(Object.assign(new Error('provider timeout'), {
+      response: { status: 500, data: { code: 2200 } },
+    }));
+    await expect(sendScheduledResult(s, TURN, 'first body', 'text', 'first')).rejects.toThrow();
+    vi.mocked(sendUserMessage).mockResolvedValueOnce('om_reconciled');
+    await sendScheduledResult(structuredClone(s), TURN, 'first body', 'text', 'first-retry');
+    expect(settleScheduledSend(directory, s, TURN)).toEqual({ state: 'delivered', messageId: 'om_reconciled' });
+
+    vi.mocked(sendUserMessage).mockRejectedValueOnce(Object.assign(new Error('definite rejection'), {
+      response: { status: 400, data: { code: 230099 } },
+    }));
+    await expect(sendScheduledResult(structuredClone(s), TURN, 'later body', 'text', 'later')).rejects.toThrow();
+    expect(settleScheduledSend(directory, s, TURN)).toMatchObject({
+      state: 'failed', errorCode: 'schedule_send_rejected', error: expect.stringContaining('schedule_result_delivery_failed'),
+    });
+  });
+
+  it('serializes overlapping final bodies for one target before ordering their receipts', async () => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a'], chats: [], position: 'top-level' } as any;
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const bodies: string[] = [];
+    vi.mocked(sendUserMessage).mockImplementation(async (_app, _user, body) => {
+      bodies.push(body);
+      if (body === 'first final') {
+        entered.resolve();
+        await release.promise;
+        throw Object.assign(new Error('definite rejection'), { response: { status: 400, data: { code: 230099 } } });
+      }
+      return 'om_second_final';
+    });
+
+    const first = sendScheduledResult(s, TURN, 'first final', 'text', 'first');
+    await entered.promise;
+    const second = sendScheduledResult(structuredClone(s), TURN, 'second final', 'text', 'second');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(bodies).toEqual(['first final']);
+
+    release.resolve();
+    await expect(first).rejects.toThrow();
+    await second;
+    expect(bodies).toEqual(['first final', 'second final']);
+    expect(settleScheduledSend(directory, s, TURN)).toEqual({
+      state: 'delivered', messageId: 'om_second_final',
+    });
+  });
+
+  it.each([false, true])('classifies a target serialization lock timeout as a local no-send failure (older completed: %s)', async olderCompleted => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a'], chats: [], position: 'top-level' } as any;
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    if (olderCompleted) await sendScheduledResult(s, TURN, 'older final', 'text', 'older');
+    const ledger = new TurnSendLedger(directory);
+    const serializationKey = { larkAppId: s.larkAppId!, sessionId: s.sessionId,
+      turnId: scheduleResultTargetSerializationTurnId(TURN, { kind: 'user', id: 'ou_a' }) };
+    const failurePath = ledger.scheduleFailurePath({ larkAppId: s.larkAppId!, sessionId: s.sessionId, turnId: TURN });
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const holding = ledger.withReceiptLock(serializationKey, async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    try {
+      await entered.promise;
+      const blocked = sendScheduledResult(s, TURN, 'blocked final', 'text', 'blocked');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      vi.setSystemTime(new Date(Date.now() + 61_000));
+      await expect(blocked).rejects.toThrow();
+    } finally {
+      release.resolve();
+      await holding;
+      ledger.close();
+    }
+    expect(sendUserMessage).toHaveBeenCalledTimes(olderCompleted ? 1 : 0);
+    expect(JSON.parse(readFileSync(failurePath, 'utf8')).unknown).toBe(false);
+    expect(settleScheduledSend(directory, s, TURN)).toMatchObject({
+      state: 'failed', errorCode: 'schedule_send_rejected',
+    });
+  });
+
+  it('orders a later success after a local rejection reservation even when their writes overlap', async () => {
+    const s = session('task');
+    s.scheduledRun!.resultDelivery = { users: ['ou_a'], chats: [], position: 'top-level' } as any;
+    recordScheduledSessionRun(s, s.scheduledRun!);
+    const localExecuteEntered = deferred<void>();
+    const allowLocalExecute = deferred<void>();
+    const originalExecute = TurnSendLedger.prototype.execute;
+    vi.spyOn(TurnSendLedger.prototype, 'execute').mockImplementation(async function(
+      this: TurnSendLedger, ...args: Parameters<TurnSendLedger['execute']>
+    ) {
+      if (args[2].includes('blocked body')) {
+        localExecuteEntered.resolve();
+        await allowLocalExecute.promise;
+      }
+      return originalExecute.call(this, ...args);
+    });
+    vi.mocked(sendUserMessage).mockImplementation(async (_app, _user, body) =>
+      body === 'later success' ? 'om_later_success' : 'om_other');
+
+    const holderLedger = new TurnSendLedger(directory);
+    const serializationKey = { larkAppId: s.larkAppId!, sessionId: s.sessionId,
+      turnId: scheduleResultTargetSerializationTurnId(TURN, { kind: 'user', id: 'ou_a' }) };
+    const holderEntered = deferred<void>();
+    const releaseHolder = deferred<void>();
+    const holding = holderLedger.withReceiptLock(serializationKey, async () => {
+      holderEntered.resolve();
+      await releaseHolder.promise;
+    });
+    let blocked: Promise<string | undefined>;
+    try {
+      await holderEntered.promise;
+      blocked = sendScheduledResult(structuredClone(s), TURN, 'blocked body', 'text', 'blocked');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      vi.setSystemTime(new Date(Date.now() + 61_000));
+      await localExecuteEntered.promise;
+      releaseHolder.resolve();
+      await holding;
+
+      expect(await sendScheduledResult(structuredClone(s), TURN, 'later success', 'text', 'later'))
+        .toBe('om_later_success');
+      allowLocalExecute.resolve();
+      await expect(blocked).rejects.toThrow();
+    } finally {
+      releaseHolder.resolve();
+      allowLocalExecute.resolve();
+      await holding;
+      holderLedger.close();
+    }
+    expect(settleScheduledSend(directory, s, TURN)).toEqual({
+      state: 'delivered', messageId: 'om_later_success',
     });
   });
 

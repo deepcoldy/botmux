@@ -65,6 +65,21 @@ describe('Lark outbound hook provider replay suppression', () => {
     mocks.getObservedMessage.mockReset();
   });
 
+  it('reports only a native topic for a confirmed root in the target chat', async () => {
+    const onRootTopic = vi.fn();
+    for (const patch of [
+      { chat_id: 'oc_other' }, { chat_id: undefined }, { parent_id: 'om_parent' }, { root_id: 'om_other' },
+      { thread_id: 'om_root' }, { thread_id: undefined }, {},
+    ]) {
+      mocks.create.mockResolvedValueOnce({
+        code: 0, data: { message_id: 'om_root', chat_id: 'oc_chat', thread_id: 'omt_daily', ...patch },
+      });
+      await sendMessage('app', 'oc_chat', 'report', 'text', undefined, undefined, { onRootTopic });
+    }
+    expect(onRootTopic).toHaveBeenCalledOnce();
+    expect(onRootTopic).toHaveBeenCalledWith('omt_daily');
+  });
+
   it('keeps the ordinary first-send hook', async () => {
     await sendMessage('app', 'oc_chat', 'answer', 'text', 'stable-uuid', { sessionId: 'sid' });
 
