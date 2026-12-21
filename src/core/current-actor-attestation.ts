@@ -555,6 +555,40 @@ export function attestCurrentTurnLoopbackPeer(
   return { ...proof, callerOpenId: proof.callerOpenId };
 }
 
+export interface ExecutionRuntimeIdentity {
+  cliPid?: number;
+  cliProcStart?: string;
+  enginePid?: number;
+  engineProcStart?: string;
+}
+
+function sameExecutionRuntimeIdentity(left: ExecutionRuntimeIdentity, right: ExecutionRuntimeIdentity): boolean {
+  return left.cliPid === right.cliPid && left.cliProcStart === right.cliProcStart
+    && left.enginePid === right.enginePid && left.engineProcStart === right.engineProcStart;
+}
+
+/** Daemon-reported runtime roots for callers that authenticated with an origin
+ * tuple instead of a host socket peer. Incomplete roots grant no runtime-proof
+ * fallback: the caller must retain its exact capability fence instead. */
+export function captureExecutionRuntimeIdentity(ds: DaemonSession): ExecutionRuntimeIdentity | undefined {
+  const attestation = ds.localProcessAttestation;
+  if (!attestation || attestation.workerGeneration !== ds.workerGeneration) return undefined;
+  const cli = attestation.cliPid !== undefined && !!attestation.cliProcStart;
+  const engine = attestation.enginePid !== undefined && !!attestation.engineProcStart;
+  if (!cli && !engine) return undefined;
+  return {
+    ...(cli ? { cliPid: attestation.cliPid, cliProcStart: attestation.cliProcStart } : {}),
+    ...(engine ? { enginePid: attestation.enginePid, engineProcStart: attestation.engineProcStart } : {}),
+  };
+}
+
+export function executionRuntimeIdentityMatches(
+  ds: DaemonSession, frozen: ExecutionRuntimeIdentity,
+): boolean {
+  const live = captureExecutionRuntimeIdentity(ds);
+  return !!live && sameExecutionRuntimeIdentity(frozen, live);
+}
+
 /** Re-run the peer attestation and confirm the live turn is byte-for-byte the
  *  one an earlier attestation froze, so an await in between cannot smuggle in a
  *  rotated turn, replaced worker, or changed sender. */
@@ -572,6 +606,27 @@ export function currentTurnPeerAttestationStable(
     && again.workerProcStart === frozen.workerProcStart
     && again.enginePid === frozen.enginePid
     && again.engineProcStart === frozen.engineProcStart
+    && again.expectedScheduledTurnId === frozen.expectedScheduledTurnId
+    && again.botActorOwnerEmail === frozen.botActorOwnerEmail
+    && JSON.stringify(again.processIdentities) === JSON.stringify(frozen.processIdentities);
+}
+
+/** Same-execution origin republication rotates only the capability. Keep every
+ * process/runtime field from the ordinary stability fence, including the peer's
+ * current tree membership, while allowing that one token to differ. */
+export function currentExecutionPeerAttestationStableAfterOriginRotation(
+  frozen: CurrentExecutionPeerAttestation,
+  input: CurrentTurnPeerAttestationInput,
+  attest: typeof attestCurrentExecutionLoopbackPeer = attestCurrentExecutionLoopbackPeer,
+): boolean {
+  const again = attest(input);
+  return !!again
+    && again.ds === frozen.ds && again.turnId === frozen.turnId
+    && again.generation === frozen.generation && again.callerOpenId === frozen.callerOpenId
+    && again.dispatchAttempt === frozen.dispatchAttempt
+    && sameExecutionRuntimeIdentity(frozen, again)
+    && again.workerPid === frozen.workerPid
+    && again.workerProcStart === frozen.workerProcStart
     && again.expectedScheduledTurnId === frozen.expectedScheduledTurnId
     && again.botActorOwnerEmail === frozen.botActorOwnerEmail
     && JSON.stringify(again.processIdentities) === JSON.stringify(frozen.processIdentities);
