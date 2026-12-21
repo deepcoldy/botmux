@@ -130,6 +130,11 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'recordInternalWorkerOutputException') return recordInternalWorkerOutputException;
   if (key === 'internalTaskWorkerBotConfig') return scope[key] ??= loadWorkerPoolFunction('internalTaskWorkerBotConfig', scope);
   if (key === 'internalTaskWorkerInitFlags') return scope[key] ??= loadWorkerPoolFunction('internalTaskWorkerInitFlags', scope);
+  // PR #5814: isNativeWakeDirectSubmit is a top-level worker-pool helper called
+  // inside the sliced handleWorkerMessage closure. Source slicing erases the
+  // module binding, so wire the real pure predicate or the with(scope) Proxy
+  // resolves it to undefined (bun shard + direct vitest harness both throw).
+  if (key === 'isNativeWakeDirectSubmit') return scope[key] ??= loadWorkerPoolFunction('isNativeWakeDirectSubmit', scope);
   if (key === 'InternalParentWaitStore') return InternalParentWaitStore;
   if (key === 'randomUUID') return randomUUID;
   if (key === 'isDutyTurn') return isDutyTurn;

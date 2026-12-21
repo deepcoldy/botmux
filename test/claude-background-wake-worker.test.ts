@@ -885,6 +885,152 @@ describe('worker foldBackgroundUpdates: non-terminal Monitor mid-stream gating &
     }
   });
 
+  it('zero-prompt delivers an anchorless local Monitor needs-input through terminalLocal in start/final/terminal order', () => {
+    const base = Date.now() + 1_000;
+    const ev = makeTurnEvents(base);
+    const h = createHarness({ replyDelivery: 'transcript', zeroPrompt: true, foldBackgroundUpdates: true });
+    const order: Array<{ type: string; turnId: string; status?: string }> = [];
+    const send = h.scope.send as (msg: Record<string, unknown>) => void;
+    h.scope.send = (msg: Record<string, unknown>) => {
+      order.push({ type: String(msg.type), turnId: String(msg.turnId) });
+      send(msg);
+    };
+    const emitTerminal = h.scope.emitTurnTerminal as (turnId: string, status: string, err?: string, dispatchAttempt?: number) => void;
+    h.scope.emitTurnTerminal = (turnId: string, status: string, err?: string, dispatchAttempt?: number) => {
+      order.push({ type: 'turn_terminal', turnId, status });
+      emitTerminal(turnId, status, err, dispatchAttempt);
+    };
+
+    const mainTurnId = 'local-u-local-main';
+    // No queue.mark: the bounded Monitor belongs to a terminal-typed local turn.
+    h.feed([
+      ev.user('u-local-main', 100, 'watch from the local terminal'),
+      ev.monitorAck('ack-local', 200, 'm-local', false),
+      ev.text('a-local-main', 300, 'watching'),
+      ev.duration('d-local-main', 400),
+    ]);
+    order.length = 0;
+
+    h.feed([
+      ev.notice('n-local-routine', 5_000, '<task-notification>\n<task-id>m-local</task-id>\n<result>still running</result>\n</task-notification>'),
+      ev.text('w-local-routine', 5_100, 'still waiting'),
+      ev.duration('dw-local-routine', 5_200),
+    ]);
+    expect(order.filter(entry => entry.turnId === 'local-headless-w-local-routine')).toEqual([]);
+
+    const question = 'Which credential should I use?';
+    const wakeTurnId = 'local-headless-w-local-needs';
+    h.feed([
+      ev.notice('n-local-needs', 6_000, '<task-notification>\n<task-id>m-local</task-id>\n<result>credentials rejected; still running</result>\n</task-notification>'),
+      ev.text('w-local-needs', 6_100, `${question}\nBOTMUX_NEEDS_INPUT`),
+      ev.duration('dw-local-needs', 6_200),
+    ]);
+
+    expect(order.filter(entry => entry.turnId === wakeTurnId)).toEqual([
+      { type: 'terminal_turn_started', turnId: wakeTurnId },
+      { type: 'final_output', turnId: wakeTurnId },
+      { type: 'turn_terminal', turnId: wakeTurnId, status: 'completed' },
+    ]);
+    expect(h.terminalStarts().find(msg => msg.turnId === wakeTurnId)).toMatchObject({ replyContextTurnId: mainTurnId });
+    expect(h.finals().find(msg => msg.turnId === wakeTurnId)).toMatchObject({ content: question, terminalLocal: true });
+    expect(String(h.finals().find(msg => msg.turnId === wakeTurnId)?.content)).not.toContain('BOTMUX_NEEDS_INPUT');
+  });
+
+  it('zero-prompt keeps a mixed local/Lark Monitor wake unrouted instead of borrowing the local reply context', () => {
+    const base = Date.now() + 1_000;
+    const ev = makeTurnEvents(base);
+    const h = createHarness({ replyDelivery: 'transcript', zeroPrompt: true, foldBackgroundUpdates: true });
+    h.queue.mark('om_lark', 'Lark launch', base, 'Lark launch', 1);
+    h.feed([
+      ev.user('u-lark', 100, 'Lark launch'),
+      ev.monitorAck('ack-lark', 200, 'm-lark', false),
+      ev.text('a-lark', 300, 'watching Lark'),
+      ev.duration('d-lark', 400),
+    ]);
+    // The most recent turn is local, but one of the two notices has a Lark anchor.
+    h.feed([
+      ev.user('u-local', 500, 'local launch'),
+      ev.monitorAck('ack-local', 600, 'm-local', false),
+      ev.text('a-local', 700, 'watching local'),
+      ev.duration('d-local', 800),
+    ]);
+    h.feed([
+      ev.notice('n-lark-mixed', 5_000, '<task-notification>\n<task-id>m-lark</task-id>\n<result>Lark tick</result>\n</task-notification>'),
+      ev.notice('n-local-mixed', 5_100, '<task-notification>\n<task-id>m-local</task-id>\n<result>local tick</result>\n</task-notification>'),
+      ev.text('w-mixed-local', 5_200, 'Which credential should I use?\nBOTMUX_NEEDS_INPUT'),
+      ev.duration('dw-mixed-local', 5_300),
+    ]);
+    expect(h.finals().some(msg => msg.turnId === 'local-headless-w-mixed-local')).toBe(false);
+    expect(h.terminalStarts().some(msg => msg.turnId === 'local-headless-w-mixed-local')).toBe(false);
+    expect(h.terminals.some(msg => msg.turnId === 'local-headless-w-mixed-local')).toBe(false);
+  });
+
+  it.each([
+    { label: 'Lark-anchored', lark: true, attachment: false },
+    { label: 'different local-turn', lark: false, attachment: false },
+    { label: 'different local-turn attachment', lark: false, attachment: true },
+  ])('zero-prompt revokes terminalLocal when a $label Monitor folds after local wake synthesis', ({ lark, attachment }) => {
+    const base = Date.now() + 1_000;
+    const ev = makeTurnEvents(base);
+    const h = createHarness({ replyDelivery: 'transcript', zeroPrompt: true, foldBackgroundUpdates: true });
+    if (lark) h.queue.mark('om_other_lark', 'other Lark launch', base, 'other Lark launch', 1);
+    h.feed([
+      ev.user('u-other', 50, lark ? 'other Lark launch' : 'other local launch'),
+      ev.monitorAck('ack-other', 60, 'm-other', false),
+      ev.text('a-other', 70, 'watching other'),
+      ev.duration('d-other', 80),
+    ]);
+    h.feed([
+      ev.user('u-local-main', 100, 'main local launch'),
+      ev.monitorAck('ack-main', 200, 'm-main', false),
+      ev.text('a-main', 300, 'watching main'),
+      ev.duration('d-main', 400),
+    ]);
+    h.feed([
+      ev.notice('n-main-first', 5_000, '<task-notification>\n<task-id>m-main</task-id>\n<result>main tick</result>\n</task-notification>'),
+      ev.text('w-mid-synth', 5_100, 'Reading monitor updates', 'tool_use'),
+      (attachment ? ev.attachedNotice : ev.notice)('n-other-midturn', 5_150, '<task-notification>\n<task-id>m-other</task-id>\n<result>other tick</result>\n</task-notification>'),
+      ev.text('w-mid-final', 5_200, 'Which credential should I use?\nBOTMUX_NEEDS_INPUT'),
+      ev.duration('dw-mid', 5_300),
+    ]);
+    const wakeTurnId = 'local-headless-w-mid-synth';
+    expect(h.finals().filter(msg => msg.turnId === wakeTurnId)).toEqual([]);
+    expect(h.terminalStarts().filter(msg => msg.turnId === wakeTurnId)).toEqual([]);
+    expect(h.terminals.filter(msg => msg.turnId === wakeTurnId)).toEqual([]);
+  });
+
+  it('zero-prompt does not reuse a stale Lark anchor after a local launch reuses the task id', () => {
+    const base = Date.now() + 1_000;
+    const ev = makeTurnEvents(base);
+    const h = createHarness({ replyDelivery: 'transcript', zeroPrompt: true, foldBackgroundUpdates: true });
+    h.queue.mark('om_old_lark', 'old Lark launch', base, 'old Lark launch', 1);
+    h.feed([
+      ev.user('u-old-lark', 50, 'old Lark launch'),
+      ev.monitorAck('ack-old', 60, 'm-reused', false),
+      ev.text('a-old', 70, 'watching old'),
+      ev.duration('d-old', 80),
+    ]);
+    h.feed([
+      ev.user('u-local-a', 100, 'local A reuses id'),
+      ev.monitorAck('ack-new-local', 200, 'm-reused', false),
+      ev.text('a-local-a', 300, 'watching local A'),
+      ev.duration('d-local-a', 400),
+    ]);
+    h.feed([
+      ev.user('u-local-b', 500, 'unrelated local B'),
+      ev.text('a-local-b', 600, 'B answer'),
+      ev.duration('d-local-b', 700),
+    ]);
+    h.feed([
+      ev.notice('n-reused', 5_000, '<task-notification>\n<task-id>m-reused</task-id>\n<result>reused task tick</result>\n</task-notification>'),
+      ev.text('w-reused', 5_100, 'Which credential should I use?\nBOTMUX_NEEDS_INPUT'),
+      ev.duration('dw-reused', 5_200),
+    ]);
+    expect(h.finals().filter(msg => msg.turnId === 'local-headless-w-reused')).toEqual([]);
+    expect(h.terminalStarts().filter(msg => msg.turnId === 'local-headless-w-reused')).toEqual([]);
+    expect(h.terminals.filter(msg => msg.turnId === 'local-headless-w-reused')).toEqual([]);
+  });
+
   it.each([
     { label: 'send', replyDelivery: 'send' as const, zeroPrompt: false },
     { label: 'transcript', replyDelivery: 'transcript' as const, zeroPrompt: false },

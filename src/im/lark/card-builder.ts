@@ -1689,9 +1689,6 @@ export function buildStreamingCard(
       action: 'open_execution_details', ...actionBase, detail_token: token,
     }));
   }
-  if (terminalUrl && !hidden.has('terminal')) {
-    primaryActions.push(urlButton(t('card.btn.open_terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
-  }
   if (status === 'limited' && usageLimit?.retryReady) {
     primaryActions.push(callbackButton(
       t('card.btn.retry_last_task', undefined, locale),
@@ -1779,6 +1776,9 @@ export function buildStreamingCard(
     });
   }
   const morePanelButtons: any[] = [];
+  if (terminalUrl && !hidden.has('terminal')) {
+    morePanelButtons.push(urlButton(t('card.btn.open_terminal', undefined, locale), foldedLayout ? 'default' : 'primary', terminalMultiUrl(terminalUrl)));
+  }
   if (!hidden.has('output')) {
     morePanelButtons.push(callbackButton(
       t(displayMode === 'hidden' ? 'card.btn.show_output' : 'card.btn.hide_output', undefined, locale),

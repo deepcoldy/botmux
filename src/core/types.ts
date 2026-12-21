@@ -659,7 +659,9 @@ export interface DaemonSession {
   /** Set on sessions restored after a daemon restart: suppresses the automatic
    *  card post/patch from the recovery re-fork so a restart stays silent in the
    *  group (the owner gets a private DM summary instead). Cleared on the first
-   *  real CLI input (rememberLastCliInput) — the next turn posts a card normally.
+   *  real non-silent CLI input (rememberLastCliInput) or deduplicated human
+   *  terminal submission — the next turn posts a card normally. Silent
+   *  scheduled cold-resumes preserve the fence.
    *  In-memory only. See core/restart-report.ts. */
   suppressRecoveryCard?: boolean;
   /** Until when a durable primary message is waiting on this Session; idle
