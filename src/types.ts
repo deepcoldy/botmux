@@ -3553,7 +3553,7 @@ export type WorkerToDaemonBase =
    *  targets): it opens the daemon's live-work episode without depending on a
    *  ready→working screen edge, so a later working frame is never mistaken for
    *  stale residue. Carries no status and never repaints the card by itself. */
-  | { type: 'direct_submit_started'; directSubmitId?: string; at?: number; /** Automatic Claude native wake, not a human terminal submission. */ nativeWake?: boolean }
+  | { type: 'direct_submit_started'; directSubmitId?: string; at?: number; /** Automatic Claude native wake, not a human terminal submission. */ nativeWake?: boolean; /** New worker propagates the directSubmitId onto later sampler frames of this episode; absent on legacy workers. */ episodePropagation?: boolean }
   /** A live native terminal turn in a zero-injection session. Freeze its
    * reply destination before newer IM inputs can replace the sender. */
   | { type: 'terminal_turn_started'; turnId: string; startedAtMs: number; replyContextTurnId?: string }

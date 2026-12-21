@@ -2225,7 +2225,7 @@ describe('pre-prompt-ready native wake owns its working+idle card episode', () =
     armSilentScheduledTurn(ds, S);
     (ds.worker as any).emit('message', { type: 'turn_terminal', sessionId: SESSION, turnId: S, status: 'completed' });
     (ds.worker as any).emit('message', {
-      type: 'direct_submit_started', at: Date.now(), nativeWake: true, directSubmitId: episodeId,
+      type: 'direct_submit_started', at: Date.now(), nativeWake: true, episodePropagation: true, directSubmitId: episodeId,
     });
     (ds.worker as any).emit('message', {
       type: 'screen_update', content: 'native still working', status: 'working', turnId: undefined, directSubmitId: episodeId,
@@ -2266,7 +2266,7 @@ describe('pre-prompt-ready native wake owns its working+idle card episode', () =
     sessionReplyMock.mockClear();
     vi.mocked(updateMessage).mockClear();
     (ds.worker as any).emit('message', {
-      type: 'direct_submit_started', at: Date.now(), nativeWake: true, directSubmitId: episodeId,
+      type: 'direct_submit_started', at: Date.now(), nativeWake: true, episodePropagation: true, directSubmitId: episodeId,
     });
 
     let runtimeStatus = 'working';
@@ -2360,6 +2360,38 @@ describe('pre-prompt-ready native wake owns its working+idle card episode', () =
     await flushMicrotasks();
     expect(ds.suppressRecoveryCard).toBe(true);
     expect(sessionReplyMock).not.toHaveBeenCalled();
+    killWorker(ds);
+  });
+});
+
+describe('legacy native worker without frame-episode propagation', () => {
+  it('seq fallback lets the wake plain closing idle PATCH the card idle', async () => {
+    const S = SILENT_HOST;
+    const ds = setupDs({
+      streamCardId: undefined, streamCardPending: false,
+      currentTurnId: S, lastScreenStatus: 'working',
+    });
+    armSilentScheduledTurn(ds, S);
+    (ds.worker as any).emit('message', { type: 'turn_terminal', sessionId: SESSION, turnId: S, status: 'completed' });
+    await flushMicrotasks();
+    sessionReplyMock.mockClear();
+    vi.mocked(updateMessage).mockClear();
+    // Legacy worker: started carries the id but NO episodePropagation marker.
+    (ds.worker as any).emit('message', {
+      type: 'direct_submit_started', at: Date.now(), nativeWake: true,
+      directSubmitId: 'native-wake:legacy-shape',
+    });
+    await flushMicrotasks();
+    // Later sampler frames carry no id (old worker shape).
+    (ds.worker as any).emit('message', { type: 'screen_update', content: 'wake working', status: 'working', turnId: undefined });
+    await flushMicrotasks();
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    ds.streamCardId = CARD;
+    vi.mocked(updateMessage).mockClear();
+    (ds.worker as any).emit('message', { type: 'screen_update', content: 'wake idle', status: 'idle', turnId: undefined });
+    await vi.advanceTimersByTimeAsync(2_600);
+    await flushMicrotasks();
+    expect(patchedStatuses()).toContain('idle');
     killWorker(ds);
   });
 });

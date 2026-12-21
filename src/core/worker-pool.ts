@@ -35613,10 +35613,17 @@ function setupWorkerHandlers(
           noteNextStepDirectSubmit(ds, msg.at);
           // An identified native episode owns only frames carrying its id; do
           // not advance the global sequence and thereby release the old silent
-          // turn's unidentifiable idle tail. Human submissions and id-less legacy
-          // native wakes retain the existing sequence-based compatibility path.
+          // turn's unidentifiable idle tail. That precise mode is only valid when
+          // the worker advertises per-frame episode propagation
+          // (episodePropagation): a legacy worker may send the id on the started /
+          // immediate working frame but NOT on later sampler working/closing-idle
+          // frames, so those frames need the sequence bump to settle the card.
+          // Human submissions and id-less native wakes keep the seq path too.
           const nativeWake = isNativeWakeDirectSubmit(msg);
-          if (!nativeWake || !msg.directSubmitId) noteNonSilentTurnActivity(ds);
+          const preciseEpisodeMode = nativeWake && !!msg.directSubmitId && msg.episodePropagation === true;
+          if (!preciseEpisodeMode) noteNonSilentTurnActivity(ds);
+          // The restart-recovery fence is ended only by a real human terminal
+          // submission; an automatic native wake keeps it on every worker.
           if (!nativeWake) ds.suppressRecoveryCard = undefined;
         }
         // Provenance-only: open the live-work episode even when no prompt_ready

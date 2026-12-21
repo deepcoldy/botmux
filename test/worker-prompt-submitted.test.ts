@@ -391,7 +391,7 @@ describe('keep-alive vs direct-submit provenance (worker message handler)', () =
       type: 'prompt_submitted', nativeWake: { requestId: 'request-native-1', taskIds: [] },
     });
     expect(scope.__sent).toContainEqual({
-      type: 'direct_submit_started', directSubmitId: 'native-wake:request-native-1', nativeWake: true, at: expect.any(Number),
+      type: 'direct_submit_started', directSubmitId: 'native-wake:request-native-1', nativeWake: true, episodePropagation: true, at: expect.any(Number),
     });
   });
 

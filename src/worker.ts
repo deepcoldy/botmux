@@ -68209,7 +68209,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           directSubmitBindingTracker.noteSubmission(directSubmitId, now);
         }
       }
-      if (directSubmit) send({ type: 'direct_submit_started', at, ...(nativeWake ? { nativeWake: true } : {}), ...(directSubmitId ? { directSubmitId } : {}) });
+      if (directSubmit) send({ type: 'direct_submit_started', at, ...(nativeWake ? { nativeWake: true, episodePropagation: true } : {}), ...(directSubmitId ? { directSubmitId } : {}) });
       if (wasPromptReady) {
         idleDetector?.reset();
         log('User prompt submitted via hook — publishing working state');
