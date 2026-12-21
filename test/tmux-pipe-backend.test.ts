@@ -2060,6 +2060,26 @@ describe('TmuxPipeBackend lifecycle watcher', () => {
     expect(asyncProbes(world) + syncProbes(world)).toBeLessThanOrEqual(Math.ceil(SPAN / IDLE) + 1);
   });
 
+  it('a subscribed external geometry change follows an isolated repaint on the existing probe', async () => {
+    const world = createTmuxWorld();
+    world.paneWidth = 200;
+    world.paneHeight = 50;
+    const { be } = watch(world);
+    const sizes: Array<{ cols: number; rows: number }> = [];
+    be.onPaneSizeChange(size => sizes.push(size));
+    const stream: any = vi.mocked(createReadStream).mock.results.at(-1)!.value;
+    await vi.advanceTimersByTimeAsync(TO_IDLE);
+    resetCalls(world);
+
+    world.paneWidth = 180;
+    world.paneHeight = 45;
+    stream.emit('data', Buffer.from('\x1b[2J\x1b[Hexternal redraw'));
+    await drainFakeClockUntil(() => sizes.length === 1, 'external pane geometry was not emitted', 2_000);
+    expect(sizes).toEqual([{ cols: 180, rows: 45 }]);
+    expect(asyncProbes(world)).toBe(1);
+    expect(syncProbes(world)).toBe(0);
+  });
+
   it('a write pulls an idle-scheduled probe forward to the fast cadence', async () => {
     const world = createTmuxWorld();
     const { be } = watch(world);

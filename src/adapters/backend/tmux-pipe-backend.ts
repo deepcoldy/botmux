@@ -288,11 +288,13 @@ export interface PaneProbeResult {
   state: SessionProbe;
   reason?: string;
   serverLevel?: boolean;
+  /** 同一次生命周期探测顺带读到的实时 pane 几何。 */
+  size?: { cols: number; rows: number };
 }
 
 /** What a server-answered {@link PANE_PROBE_FORMAT} line says. */
 export type PaneProbeAnswer =
-  | { state: 'exists'; serverPid: number | undefined }
+  | { state: 'exists'; serverPid: number | undefined; size?: { cols: number; rows: number } }
   | { state: 'missing'; reason: string; deathLine?: string };
 
 /**
@@ -1158,6 +1160,9 @@ export class TmuxPipeBackend implements SessionBackend {
   private static readonly SERVER_OUTAGE_ESCALATE_MS = SERVER_OUTAGE_ESCALATE_MS;
   private cols = 200;
   private rows = 50;
+  private observedPaneSize: { cols: number; rows: number } | null = null;
+  private paneGeometryEpoch = 0;
+  private paneSizeCbs: Array<(size: { cols: number; rows: number }) => void> = [];
   private exited = false;
   /** tmux server pid (`#{pid}`) holding this pane. Anchored at attach time; the
    *  first probe that finds the pane alive fills it only if the attach-time
@@ -1383,6 +1388,7 @@ export class TmuxPipeBackend implements SessionBackend {
     if (opts.strictEnv && !this.createSession && !opts.strictEnvReattach) throw new Error('Refusing unverified strict tmux-pipe reattach');
     this.cols = opts.cols;
     this.rows = opts.rows;
+    this.observedPaneSize = { cols: opts.cols, rows: opts.rows };
 
     if (!this.createSession && this.ownsSession && this._isReattach) {
       // Backfill tmux options on an existing bmx-* session — daemon may have
@@ -2166,6 +2172,7 @@ export class TmuxPipeBackend implements SessionBackend {
       const command = [subcommand, '-t', this.paneTarget, '-x', String(cols), '-y', String(rows)];
       if (this.nativeStatusRelayWitness) {
         this.runPinned([command]);
+        this.recordOwnedPaneSize(cols, rows);
         return;
       }
       execFileSync('tmux', [...this.tmuxArgs, ...command], {
@@ -2173,6 +2180,24 @@ export class TmuxPipeBackend implements SessionBackend {
         timeout: 5000,
         env: tmuxEnv(),
       });
+      this.recordOwnedPaneSize(cols, rows);
+    }
+  }
+
+  private recordOwnedPaneSize(cols: number, rows: number): void {
+    this.paneGeometryEpoch += 1;
+    this.observedPaneSize = { cols, rows };
+  }
+
+  onPaneSizeChange(cb: (size: { cols: number; rows: number }) => void): void {
+    this.paneSizeCbs.push(cb);
+  }
+
+  private noteObservedPaneSize(size: { cols: number; rows: number } | undefined): void {
+    if (!size || (this.observedPaneSize?.cols === size.cols && this.observedPaneSize.rows === size.rows)) return;
+    this.observedPaneSize = size;
+    for (const cb of this.paneSizeCbs) {
+      try { cb(size); } catch { /* listener crash must not kill the lifecycle watcher */ }
     }
   }
 
@@ -2193,6 +2218,7 @@ export class TmuxPipeBackend implements SessionBackend {
   kill(): void {
     if (this.exited) return;
     this.exited = true;
+    this.paneSizeCbs.length = 0;
     this.stopLifecycleWatcher();
     // Cancel tmux's pipe subscription. Calling pipe-pane without a command
     // turns it off for the target pane.
@@ -2378,6 +2404,7 @@ export class TmuxPipeBackend implements SessionBackend {
       return;
     }
     const evidenceGeneration = this.livenessEvidenceGeneration;
+    const geometryEpoch = this.paneGeometryEpoch;
     const probe = await this.probePaneAddressabilityAsync(2000, epoch, evidenceGeneration);
     if (this.lifecycleStale(epoch)) return;
     if (evidenceGeneration !== this.livenessEvidenceGeneration) {
@@ -2389,6 +2416,11 @@ export class TmuxPipeBackend implements SessionBackend {
     this.probeSetbackStreak = probe.state === 'exists' ? 0 : this.probeSetbackStreak + 1;
     this.lastProbeState = probe.state;
     await this.recordPaneProbe(probe, epoch, evidenceGeneration);
+    // 自身 resize 在探测途中落地时，旧回包不得覆盖较新的几何；下一轮会读到它。
+    if (!this.lifecycleStale(epoch) && geometryEpoch === this.paneGeometryEpoch
+      && evidenceGeneration === this.livenessEvidenceGeneration) {
+      this.noteObservedPaneSize(probe.size);
+    }
     if (!this.lifecycleStale(epoch)) this.armLifecycleTimer(this.nextProbeDelayMs());
   }
 
@@ -2405,6 +2437,13 @@ export class TmuxPipeBackend implements SessionBackend {
    */
   private noteLifecycleActivity(kind: 'input' | 'output'): void {
     const now = Date.now();
+    // 外部 resize 的首批重绘可能先于几何事件到达。订阅者在场时把下一次既有
+    // liveness 探测拉到 1s 内，随后用权威 snapshot 修复那些旧网格字节。
+    if (kind === 'output' && this.paneSizeCbs.length > 0 && !this.exited
+      && this.lifecycleTimer !== null && this.probeSetbackStreak === 0
+      && this.lifecycleTimerDueAt - now > LIFECYCLE_ACTIVE_PROBE_MS) {
+      this.armLifecycleTimer(LIFECYCLE_ACTIVE_PROBE_MS);
+    }
     if (kind === 'output') {
       if (now - this.lastOutputAt > LIFECYCLE_OUTPUT_ACTIVITY_WINDOW_MS) this.outputRunStartedAt = now;
       this.lastOutputAt = now;
@@ -2472,7 +2511,10 @@ export class TmuxPipeBackend implements SessionBackend {
    * the async twin below.
    */
   private get lifecyclePaneFormat(): string {
-    return this.nativeStatusRelayWitness ? `${PANE_PROBE_FORMAT}:#{session_id}` : PANE_PROBE_FORMAT;
+    const geometry = ':#{pane_width}:#{pane_height}';
+    return this.nativeStatusRelayWitness
+      ? `${PANE_PROBE_FORMAT}:#{session_id}${geometry}`
+      : `${PANE_PROBE_FORMAT}${geometry}`;
   }
 
   private classifyLifecyclePane(raw: string): PaneProbeAnswer {
@@ -2501,7 +2543,16 @@ export class TmuxPipeBackend implements SessionBackend {
         catch { return { state: 'missing', reason: 'pinned tmux process changed' }; }
       }
     }
-    return classifyPaneProbeAnswer(raw);
+    const verdict = classifyPaneProbeAnswer(raw);
+    if (verdict.state !== 'exists') return verdict;
+    const fields = raw.trimEnd().split(':');
+    const widthIndex = witness ? 6 : 5;
+    const cols = Number(fields[widthIndex]);
+    const rows = Number(fields[widthIndex + 1]);
+    const size = Number.isInteger(cols) && Number.isInteger(rows) && cols > 0 && rows > 0
+      ? { cols, rows }
+      : undefined;
+    return size ? { ...verdict, size } : verdict;
   }
 
   private probePaneAddressability(timeoutMs: number): PaneProbeResult {
@@ -2520,7 +2571,7 @@ export class TmuxPipeBackend implements SessionBackend {
       // confirmation is awaiting its turn on the event loop. Make that older
       // destructive sequence stale before returning the live verdict.
       this.noteAuthoritativePaneExists(verdict.serverPid);
-      return { state: 'exists' };
+      return { state: 'exists', ...(verdict.size ? { size: verdict.size } : {}) };
     }
     if (verdict.deathLine !== undefined) this.capturePaneDeathSync(verdict.deathLine);
     return { state: 'missing', reason: verdict.reason };
@@ -2540,7 +2591,7 @@ export class TmuxPipeBackend implements SessionBackend {
       if (this.lastLiveServerPid === undefined && !this.lifecycleEvidenceStale(epoch, evidenceGeneration)) {
         this.lastLiveServerPid = verdict.serverPid;
       }
-      return { state: 'exists' };
+      return { state: 'exists', ...(verdict.size ? { size: verdict.size } : {}) };
     }
     if (verdict.deathLine !== undefined && !this.lifecycleEvidenceStale(epoch, evidenceGeneration)) {
       await this.capturePaneDeathAsync(verdict.deathLine, epoch, evidenceGeneration);
