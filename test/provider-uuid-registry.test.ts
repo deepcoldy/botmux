@@ -679,4 +679,25 @@ describe('SqliteProviderUuidRegistry', () => {
     expect(fresh.prune(now, PROVIDER_UUID_REGISTRY_TTL_MS)).toBe(1);
     fresh.close();
   });
+
+  it('pins the PRUNE DELETE guard with a mixed table so removing only that guard bites (#4949 R5)', () => {
+    // Kimi R5: with the HAS_EXPIRED probe guarded but the DELETE guard removed,
+    // a table holding ONLY non-positive rows short-circuits and the mutation
+    // escapes. Putting non-positive and positive-expired rows in ONE store makes
+    // the probe proceed to the DELETE; the DELETE must remove exactly the one
+    // positive-expired row and retain the 0/-1/at-TTL rows.
+    const now = Date.now();
+    const store = SqliteProviderUuidRegistry.open(join(dir, 'prune-mixed.sqlite'));
+    stores.push(store);
+    store.bindOrGet({ lineageKey: 'zero', providerUuid: 'u0', createdAt: 0 });
+    store.bindOrGet({ lineageKey: 'neg', providerUuid: 'un', createdAt: -1 });
+    store.bindOrGet({ lineageKey: 'at-ttl', providerUuid: 'ueq', createdAt: now - PROVIDER_UUID_REGISTRY_TTL_MS });
+    store.bindOrGet({ lineageKey: 'expired', providerUuid: 'uold', createdAt: now - PROVIDER_UUID_REGISTRY_TTL_MS - 1000 });
+
+    expect(store.prune(now, PROVIDER_UUID_REGISTRY_TTL_MS)).toBe(1);
+    expect(store.get('expired', now)).toBeUndefined();
+    expect(store.get('zero', now)?.providerUuid).toBe('u0');
+    expect(store.get('neg', now)?.providerUuid).toBe('un');
+    expect(store.get('at-ttl', now)?.providerUuid).toBe('ueq');
+  });
 });
