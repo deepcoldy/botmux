@@ -368,6 +368,7 @@ import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
 import {
   blocksAdoptRestart,
   cardAdoptMode,
+  isExternalTerminalAdoptSession,
   isRestartableSharedClient,
   isExistingAppServerSharedAdoptPersistedSession,
   isSharedAdoptPersistedSession,
@@ -12697,7 +12698,7 @@ export async function detachWorkerForTransfer(
 export function shouldDestroyPaneBeforeRestart(
   ds: Pick<DaemonSession, 'initConfig' | 'adoptedFrom' | 'session'>,
 ): boolean {
-  return !blocksAdoptRestart(ds);
+  return !isExternalTerminalAdoptSession(ds) && !blocksAdoptRestart(ds);
 }
 
 /**
@@ -13641,6 +13642,19 @@ function restartIpcReason(source: RestartSource): { reason?: 'operator' | 'cli_c
   return {};
 }
 
+/** Latest worker-local restart episode observed on each concrete child IPC.
+ * The worker generation deliberately stays constant across in-place restarts. */
+const latestWorkerRestartEpisodes = new WeakMap<ChildProcess, number>();
+
+function noteWorkerRestartEpisode(worker: ChildProcess, episode: number | undefined): void {
+  if (episode === undefined || !Number.isSafeInteger(episode)) return;
+  if (episode > (latestWorkerRestartEpisodes.get(worker) ?? -1)) latestWorkerRestartEpisodes.set(worker, episode);
+}
+
+function isPreRestartExit(worker: ChildProcess, episode: number | undefined): boolean {
+  return episode !== undefined && (latestWorkerRestartEpisodes.get(worker) ?? -1) > episode;
+}
+
 /** A correlated restart attempt for this session is still in flight. */
 export function isSessionRestartInFlight(ds: DaemonSession): boolean {
   return restartCoordinator.activeAttemptId(ds.session.sessionId) !== undefined;
@@ -13745,7 +13759,14 @@ export function requestSessionRestart(
       }
     };
     try {
-      if (blocksAdoptRestart(ds)) throw new Error('Cannot restart an external terminal or an unverified shared client');
+      // Traditional adoption retains its legacy internal restart IPC only for
+      // daemon recovery/config reconciliation. Explicit operator entry points
+      // stay hard-rejected here as well as in their slash/card/dashboard handlers.
+      const terminalAdopt = isExternalTerminalAdoptSession(ds);
+      const explicitOperatorRestart = ['slash', 'card', 'dashboard'].includes(observer.source);
+      if (blocksAdoptRestart(ds) && (!terminalAdopt || explicitOperatorRestart)) {
+        throw new Error('Cannot restart an external terminal or an unverified shared client');
+      }
       const sharedClient = isRestartableSharedClient(ds);
       if (sharedClient && (isRemoteBackendSession(ds) || !['slash', 'card', 'dashboard'].includes(observer.source))) {
         throw new Error('Shared clients require an explicit local restart');
@@ -37626,6 +37647,10 @@ function setupWorkerHandlers(
           }
           try {
             sessionStore.updateSession(ds.session);
+            // Mirror only an accepted, successfully persisted native identity.
+            // The worker already advanced its own init snapshot before publishing;
+            // leave this one stale on write failure so restart classification fails closed.
+            if (ds.initConfig) ds.initConfig.cliSessionId = msg.cliSessionId;
           } catch (error) {
             if (managedImportNativeHandoff) {
               ds.adoptedFrom = managedImportNativeHandoff.runtime;
@@ -39950,6 +39975,10 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored claude_exit from stale worker generation`);
           break;
         }
+        if (isPreRestartExit(worker, msg.episode)) {
+          logger.info(`[${t}] Ignored claude_exit from predecessor restart episode ${msg.episode}`);
+          break;
+        }
         // Read before any later step can move the screen state.
         const turnRunningAtExit = ds.lastScreenStatus === 'working';
         const idleAtExit = ds.lastScreenStatus === 'idle';
@@ -40071,6 +40100,7 @@ function setupWorkerHandlers(
           || ds.session !== workerSession
           || (exitedRuntime && !sameRuntime(exitedRuntime, controllerForSession(ds)?.currentRuntime()))
           || (exitedRuntime && restartAtExit !== restartCoordinator.activeAttemptId(ds.session.sessionId))
+          || isPreRestartExit(worker, msg.episode)
           || isSessionTransferring(ds)
         ) {
           logger.warn(`[${t}] Suppressed stale claude_exit lifecycle continuation`);
@@ -40142,6 +40172,13 @@ function setupWorkerHandlers(
 
         // Do NOT auto-restart in adopt mode — there's nothing to restart
         if (isSharedAdoptSession(ds)) {
+          // An exit that raced an accepted operator restart belongs to the old
+          // client. The correlated attempt now owns this worker's lifecycle;
+          // never disconnect its replacement or freeze the new card as a dead session.
+          if (restartCoordinator.activeAttemptId(ds.session.sessionId)) {
+            logger.info(`[${t}] Shared client exit yielded to correlated restart`);
+            break;
+          }
           logger.info(`[${t}] Shared adopted session ended`);
           resetStartingCardHealth(ds);
           // Freeze the streaming card
@@ -45101,6 +45138,7 @@ function setupWorkerHandlers(
     // daemon-initiated requestSessionRestart choke point.
     if ((msg as WorkerToDaemon)?.type === 'cli_restart_begin') {
       const reason = (msg as { reason?: string }).reason ?? 'worker_cli_restart';
+      noteWorkerRestartEpisode(worker, (msg as { episode?: number }).episode);
       try {
         callbacks?.onSessionRestartBegin?.(ds, {
           workerGeneration,

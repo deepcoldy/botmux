@@ -3759,6 +3759,9 @@ export type WorkerToDaemonBase =
      *  (backend-outage-coordinator.ts), outside the per-session crash loop. */
     /** tmux: `socketName` is the `-L` name (absent = default server); hc: the core's socket path. */
     backendLost?: { backend: 'tmux' | 'hc'; kind: 'replaced' | 'gone' | 'unreachable'; socketName?: string };
+    /** Worker-local restart episode that owned the exited CLI. A newer begin
+     * proves this is the predecessor's exit, not the replacement's. */
+    episode?: number;
     turnId?: string;
     dispatchAttempt?: number;
   }

@@ -109,11 +109,11 @@ describe('P1 requestSessionRestart without a live worker', () => {
     paneMocks.deferSpawn.mockReset().mockImplementation(() => { paneEvents.push('fork'); return true; });
   });
 
-  async function restartWithoutWorker(extra: Record<string, unknown> = {}) {
+  async function restartWithoutWorker(extra: Record<string, unknown> = {}, source: 'slash' | 'cli_crash' = 'slash') {
     const { requestSessionRestart, __testOnly_resetRestartCoordinator } = await import('../src/core/worker-pool.js');
     __testOnly_resetRestartCoordinator();
     const ds: any = { session: { sessionId: `null-reattach-${Math.random()}` }, larkAppId: 'cli_app', hasHistory: true, ...extra };
-    const result = requestSessionRestart(ds, { source: 'slash', notify: vi.fn(async () => {}) } as any);
+    const result = requestSessionRestart(ds, { source, notify: vi.fn(async () => {}) } as any);
     __testOnly_resetRestartCoordinator();
     return result;
   }
@@ -229,8 +229,9 @@ describe('P1 requestSessionRestart without a live worker', () => {
   });
 
   it('never kills an adopted pane or a session without a persistent target', async () => {
-    await restartWithoutWorker({ adoptedFrom: { source: 'tmux', tmuxTarget: 'dev:1.2', cliId: 'claude-code', cwd: '/tmp' } });
-    expect(paneEvents).toEqual([]);
+    await restartWithoutWorker({ adoptedFrom: { source: 'tmux', tmuxTarget: 'dev:1.2', cliId: 'claude-code', cwd: '/tmp' } }, 'cli_crash');
+    expect(paneEvents).toEqual(['fork']);
+    paneEvents.length = 0;
     paneTarget.current = undefined;
     await restartWithoutWorker();
     expect(paneEvents).toEqual(['fork']);

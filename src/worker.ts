@@ -58719,6 +58719,7 @@ async function spawnCliBody(
     } else {
       const sandboxNamespace = code !== 0 ? sandboxNamespaceDiagnosis(logTail) : undefined;
       send({ type: 'claude_exit', code, signal, logTail, canParkDiagnostic, startupFailure, turnId: exitedTurnId, dispatchAttempt: exitedDispatchAttempt,
+        episode: activeRestartEpisode,
         ...(serverLoss ? { backendLost: { ...serverLoss, backend: serverLoss.backend ?? 'tmux' } } : {}),
         ...(lastInitConfig?.cliId === 'traex' ? { traexStartupFailure: freshCliNeverReady() } : {}),
         ...(isCodexAppCliId(lastInitConfig?.cliId) && code === CODEX_APP_ACTIVE_WRITER_EXIT_CODE ? { codexAppActiveWriter: true } : {}), ...(sandboxNamespace ? { sandboxNamespace } : {}) });
@@ -59784,6 +59785,7 @@ async function restartCliProcess(
           adoptPendingLaunchConvergence();
           void restartCliProcess(reason, {
             preservePending: true, skipRestartBudget: followup.skipRestartBudget,
+            restartSharedClient: opts.restartSharedClient,
             ...(opts.preserveUnwrittenInputsOnFailure ? { preserveUnwrittenInputsOnFailure: true } : {}),
             ...(opts.onOwnedRestartEpoch ? {
               onOwnedRestartEpoch: opts.onOwnedRestartEpoch,
@@ -67559,7 +67561,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     case 'restart': {
       // Reject before patching launch settings, claiming the attempt or settling a durable turn.
       const sharedClient = lastInitConfig?.existingAppServerEndpoint !== undefined || !!lastInitConfig?.sharedServer;
-      if (lastInitConfig?.adoptMode || lastInitConfig?.executionCapacityObservation
+      if (lastInitConfig?.executionCapacityObservation
         || (sharedClient && (msg.reason !== 'operator' || !msg.attemptId || !lastInitConfig?.cliSessionId?.trim()
           || msg.topicEffort || msg.updateWorkingDir || isRemoteBackendType(effectiveBackendType)))) {
         if (msg.attemptId) send({ type: 'restart_result', attemptId: msg.attemptId, status: 'failed', category: 'spawn_failed', untouched: true });

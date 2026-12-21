@@ -118,6 +118,28 @@ describe('worker restart input fence', () => {
     }), expect.anything());
   });
 
+  it.each([
+      { cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/codex.sock' },
+      { cliId: 'antigravity', sharedServer: { transport: 'agy-connect', serverFile: '/tmp/server', home: '/tmp' } },
+    ])('keeps operator authorization through a $cliId replacement-exit follow-up', async binding => {
+    const h = restartHarness({ replacementPromptReadyDuringSpawn: true });
+    Object.assign(h.scope.lastInitConfig, binding, { cliSessionId: 'native-id', startupCommands: ['/clear'] });
+    h.scope.effectiveBackendType = binding.cliId === 'codex' ? 'tmux' : 'hc';
+    h.scope.prepareCodexNativeTitleGeneration.mockImplementationOnce(async () => {
+      // The first replacement exits inside the operator restart's startup window.
+      h.scope.backend = null;
+      h.scope.isPromptReady = false;
+    });
+    await h.restart('daemon request', { restartSharedClient: true });
+    await h.runSpawnTimer();
+    expect(h.timers).toHaveLength(1);
+    await h.runSpawnTimer();
+    expect(h.scope.spawnCli).toHaveBeenCalledTimes(2);
+    expect(h.scope.spawnCli.mock.calls[1][0]).toMatchObject({
+      ...binding, cliSessionId: 'native-id', resume: true, prompt: '',
+    });
+  });
+
   it('forgets old input and terminal evidence before restarting the CLI', async () => {
     const h = restartHarness({ replacementPromptReadyDuringSpawn: false });
     const old = { turnId: 'old-turn', dispatchAttempt: 2, cliGeneration: 1 };
