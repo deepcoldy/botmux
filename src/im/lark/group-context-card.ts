@@ -437,10 +437,19 @@ function cardChildNodes(node: CardNode): CardNode[] {
   return children;
 }
 
-/** Classify one card subtree as runtime/process-only. Only positively
- *  identified status/control/runtime-id nodes return true; any authored text,
- *  media, table, chart or unrecognized leaf returns false so the caller stays
- *  fail-closed (mark unverified) rather than dropping a possible answer. */
+function directText(node: CardNode): string {
+  if (typeof node.content === 'string') return node.content;
+  if (typeof node.text === 'string') return node.text;
+  if (node.text && typeof node.text === 'object' && typeof (node.text as CardNode).content === 'string') {
+    return (node.text as CardNode).content as string;
+  }
+  return '';
+}
+
+/** Classify one card subtree as runtime/process-only. A node's OWN direct text
+ *  is authoritative: if it carries non-status text, it is authored even when it
+ *  also contains runtime-looking buttons (the custom_widget leak). Nodes with
+ *  no own text are classified by their recognized kind / children. */
 function subtreeIsRuntimeOnly(node: CardNode): boolean {
   if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
   const id = typeof node.element_id === 'string' ? node.element_id : '';
@@ -451,21 +460,15 @@ function subtreeIsRuntimeOnly(node: CardNode): boolean {
   // already short-circuited above.
   if (typeof node.tag === 'string' && MEDIA_OR_DATA_TAG.test(node.tag)) return false;
 
-  const text = renderedText(node).trim();
-  if (typeof node.tag === 'string' && TEXT_CARRIER_TAG.test(node.tag)) {
-    if (!text) return true;
-    return isPureStatusText(text);
-  }
-  // Lark note blocks wrap notation text; classify by content, never blanket runtime.
-  if (node.tag === 'note') {
-    if (text) return isPureStatusText(text);
-    const kids = cardChildNodes(node);
-    return kids.length ? kids.every(subtreeIsRuntimeOnly) : false;
-  }
+  const own = directText(node).trim();
+  if (own) return isPureStatusText(own);
 
+  if (typeof node.tag === 'string' && TEXT_CARRIER_TAG.test(node.tag)) return true;
+  // Lark note blocks wrap notation text; with no direct text, inspect children.
   const kids = cardChildNodes(node);
   if (kids.length) return kids.every(subtreeIsRuntimeOnly);
-  // Unknown leaf / widget: fail closed as authored/uncertain.
+  // Unknown textless leaf: cannot prove authored content, but do not claim it is
+  // runtime either; stay fail-closed (mark unverified) to avoid dropping.
   return false;
 }
 

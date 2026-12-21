@@ -585,3 +585,13 @@ describe('isRuntimeOnlyLegacyCard authored-content matrix (round 4)', () => {
     expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
   });
 });
+
+describe('isRuntimeOnlyLegacyCard unknown container own-text (round 5 correction)', () => {
+  it('does not let runtime button children hide authored text on the container', () => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'custom_widget', text: 'PUBLIC_PEER_REPLY', elements: [{ tag: 'button', text: { content: 'x' } }] },
+    ] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
+  });
+});
