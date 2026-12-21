@@ -2800,11 +2800,14 @@ export async function getMessageDetail(
 /** Parse the sender union_id from an IM message fetched with
  * `user_id_type=union_id`. Kept pure so malformed provider responses can be
  * tested without mocking the Lark SDK. */
-export function messageSenderUnionIdFromDetail(detail: unknown): string | null {
-  const item = (detail as { items?: unknown[] } | null)?.items?.[0] as {
+export function messageSenderUnionIdFromDetail(detail: unknown, messageId: string): string | null {
+  const items = (detail as { items?: Array<{
+    message_id?: unknown;
     sender?: { sender_type?: unknown; id_type?: unknown; id?: unknown };
-  } | undefined;
-  const sender = item?.sender;
+  }> } | null)?.items;
+  if (!Array.isArray(items)) return null;
+  // 合并转发可能同时返回子消息，只有请求的那条消息能证明发送者身份。
+  const sender = items.find(item => item?.message_id === messageId)?.sender;
   const unionId = typeof sender?.id === 'string' ? sender.id.trim() : '';
   if (sender?.sender_type !== 'user'
     || sender.id_type !== 'union_id'
@@ -2829,7 +2832,7 @@ export async function resolveMessageSenderUnionId(
       with_sender_name: 'false',
     }, { timeoutMs: 2_000 });
     if (res?.code !== 0) return null;
-    return messageSenderUnionIdFromDetail(res.data);
+    return messageSenderUnionIdFromDetail(res.data, messageId);
   } catch (err) {
     logger.debug(
       `[union_id] message sender resolve failed for ${messageId.substring(0, 12)}: `

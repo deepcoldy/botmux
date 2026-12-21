@@ -4833,6 +4833,19 @@ function historyMessageSender(message: any): {
   };
 }
 
+/**
+ * 单条消息回读的 items 可能夹带合并转发的子消息或其它 ID 的记录。后续 @ 判定、
+ * 身份补齐与派发都只能针对请求的那一条：按 message_id 精确选行；找不到时返回
+ * undefined，绝不回退 items[0]，否则事件 A 会把消息 B 派发给下游。
+ */
+function selectExactReadbackMessage(readback: any, messageId: string): any | undefined {
+  if (Array.isArray(readback?.items)) {
+    return readback.items.find((item: any) => item?.message_id === messageId);
+  }
+  const wrapped = readback?.message;
+  return wrapped && wrapped?.message_id === messageId ? wrapped : undefined;
+}
+
 // Recovery-only side channel. Non-enumerable symbols never enter the event
 // payload persisted or handed to the original entry; shallow ready copies drop them.
 const INGRESS_GAP_DETAIL_CONTENT = Symbol('ingressGapDetailContent');
@@ -11305,8 +11318,21 @@ export function createLarkEventDispatcherRuntime(
   }
   handlers.resumeExternalAuthorizedMessage = resumeExternalAuthorizedMessage;
 
+  // 群成员可能在应用通讯录可见范围外（41050）。只从本条消息取真人发送者身份，
+  // 不使用编辑操作者或话题根的身份；消息接口未返回 union_id 时沿用通讯录查询。
+  // 调用方已按 messageId 精确选出回读行，data.message.message_id 与 messageId 一致。
+  async function hydrateReadbackSenderUnionId(data: any, messageId: string): Promise<void> {
+    const senderId = data.sender.sender_id;
+    if (!senderId.open_id) return;
+    const fromMessage = data.sender.sender_type === 'user'
+      ? await resolveMessageSenderUnionId(larkAppId, messageId)
+      : null;
+    const unionId = fromMessage ?? await resolveUnionIdFromOpenId(larkAppId, senderId.open_id);
+    if (unionId) senderId.union_id = unionId;
+  }
+
   /**
-   * im.message.updated_v1 —— 用户「修改」了一条已发送消息。
+   * im.message.updated_v1 —— 用户编辑消息或飞书在发送后才解析出 @。
    *
    * 要解决的场景：消息发出时**没有 @ 本 bot**（按 @ 策略被忽略，从未触发任务），
    * 用户用飞书消息菜单的「修改」补 @ 机器人并确定，期望像新发一条 @ 消息一样开工。
@@ -11340,9 +11366,9 @@ export function createLarkEventDispatcherRuntime(
         logger.warn(`[message-updated:${larkAppId}] 回读消息失败，忽略编辑事件 msg=${messageId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
         return;
       }
-      const current = readback?.items?.[0] ?? readback?.message;
+      const current = selectExactReadbackMessage(readback, messageId);
       if (!current) {
-        logger.warn(`[message-updated:${larkAppId}] 回读无消息内容，忽略编辑事件 msg=${messageId.substring(0, 12)}`);
+        logger.warn(`[message-updated:${larkAppId}] 回读未包含请求消息，忽略编辑事件 msg=${messageId.substring(0, 12)}`);
         return;
       }
       observeSessionHistoryLive({
@@ -11434,7 +11460,7 @@ export function createLarkEventDispatcherRuntime(
       } catch { /* 队列不可读时不阻断 */ }
 
       logger.info(
-        `[message-updated:${larkAppId}] 编辑后补 @ 触发任务 chat=${String(data.message.chat_id ?? '').substring(0, 12)} ` +
+        `[message-updated:${larkAppId}] 消息更新后检测到 @，触发任务 chat=${String(data.message.chat_id ?? '').substring(0, 12)} ` +
         `msg=${messageId.substring(0, 12)}`,
       );
       // im.message.get 条目不带 chat_type（归一化默认 'group'）。即将派发前补判 p2p，
@@ -11443,14 +11469,7 @@ export function createLarkEventDispatcherRuntime(
         const mode = await getChatMode(larkAppId, data.message.chat_id);
         if (mode === 'p2p') data.message.chat_type = 'p2p';
       }
-      // Message REST rows carry open_id only. Resolve this actual sender in the
-      // receiving app's identity domain so teamMember talk authorization has the
-      // same union_id as receive_v1. Never borrow the edit operator's identity.
-      const senderOpenId = data.sender?.sender_id?.open_id;
-      if (senderOpenId) {
-        const unionId = await resolveUnionIdFromOpenId(larkAppId, senderOpenId);
-        if (unionId) data.sender.sender_id.union_id = unionId;
-      }
+      await hydrateReadbackSenderUnionId(data, messageId);
       // 复用完整消息处理链路：权限/@ 闸、mention 策略、路由、会话派发全部与新消息一致。
       return await processMessageEvent(data, undefined, primary, 'edit');
     } catch (err) {
@@ -11582,9 +11601,11 @@ export function createLarkEventDispatcherRuntime(
       );
       return 'retry';
     }
-    const current = readback?.items?.[0] ?? readback?.message;
+    const current = selectExactReadbackMessage(readback, messageId);
     if (!current) {
-      logger.debug(`[mention-reverify:${larkAppId}] 回读无消息（稍后重试） msg=${messageId.substring(0, 12)}`);
+      logger.debug(
+        `[mention-reverify:${larkAppId}] 回读未包含请求消息（稍后重试） msg=${messageId.substring(0, 12)}`,
+      );
       return 'retry';
     }
     // 与编辑补 @ 同构的 REST → receive 形态归一化；群上下文在原消息入站时已采集，
@@ -11621,11 +11642,7 @@ export function createLarkEventDispatcherRuntime(
       const mode = await getChatMode(larkAppId, data.message.chat_id);
       if (mode === 'p2p') data.message.chat_type = 'p2p';
     }
-    const senderOpenId = data.sender?.sender_id?.open_id;
-    if (senderOpenId) {
-      const unionId = await resolveUnionIdFromOpenId(larkAppId, senderOpenId);
-      if (unionId) data.sender.sender_id.union_id = unionId;
-    }
+    await hydrateReadbackSenderUnionId(data, messageId);
     await processMessageEvent(data);
     return 'dispatched';
   }
