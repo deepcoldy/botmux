@@ -213,7 +213,7 @@ import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-runtime.js';
-import { isSharedAdoptSession } from '../../core/shared-adopt.js';
+import { blocksAdoptRestart, cardAdoptMode, isSharedAdoptSession } from '../../core/shared-adopt.js';
 import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────
@@ -1783,7 +1783,7 @@ async function deliverMenuTerminalLink(
         ds.session.title || getCliDisplayName(effectiveCliId),
         effectiveCliId,
         false, // read-only shape: primary "open terminal" + "get write link" fallback
-        isSharedAdoptSession(ds),
+        cardAdoptMode(ds),
         loc,
         isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
         sessionRuntimeDisplayName(ds),
@@ -1806,7 +1806,7 @@ async function deliverMenuTerminalLink(
       ds.session.title || getCliDisplayName(effectiveCliId),
       effectiveCliId,
       true,
-      isSharedAdoptSession(ds),
+      cardAdoptMode(ds),
       loc,
       isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
       sessionRuntimeDisplayName(ds),
@@ -4904,14 +4904,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
 
     if (actionType === 'restart' && ds) {
-      // Adopt sessions: hard-reject. botmux never owned the user's CLI;
-      // restarting would mean killing their tmux pane / Claude process,
-      // which violates the bridge invariant. Defense in depth — buildSessionCard
-      // already omits the restart button when adoptMode=true, but a stale
-      // pre-fix card or a malformed action payload could still arrive.
+      // Recheck ownership even for stale or forged card callbacks.
       const locDs = localeForBot(ds.larkAppId);
-      if (isSharedAdoptSession(ds)) {
-        logger.warn(`[${tag(ds)}] Rejected restart on shared adopt — would replace the source conversation client`);
+      if (blocksAdoptRestart(ds)) {
+        logger.warn(`[${tag(ds)}] Rejected restart on protected adopt session`);
         await sessionReply(rootId, t('card.action.adopt_no_restart', undefined, locDs));
         return;
       }
@@ -5409,7 +5405,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.displayMode ?? 'hidden',
           ds.streamCardNonce,
           streamingCardPresentationImageKey(ds),
-          isSharedAdoptSession(ds),
+          cardAdoptMode(ds),
           false,
           locDs,
           undefined,
@@ -6023,7 +6019,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.session.title || getCliDisplayName(effectiveCliId),
           effectiveCliId,
           true, // showManageButtons — write-link card includes restart & close
-          isSharedAdoptSession(ds), // shared adopt — disconnect, never close the source conversation
+          cardAdoptMode(ds), // shared adopt — disconnect, never close the source conversation
           locDs,
           isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
           sessionRuntimeDisplayName(ds),
@@ -6191,7 +6187,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           mode,
           ds.streamCardNonce,
           imageKey,
-          isSharedAdoptSession(ds),
+          cardAdoptMode(ds),
           false,
           locToggle,
           // The limit the status came from: cardUsageLimit keys on
@@ -6472,7 +6468,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.displayMode ?? 'screenshot',
           ds.streamCardNonce,
           streamingCardPresentationImageKey(ds),
-          isSharedAdoptSession(ds),
+          cardAdoptMode(ds),
           false,
           localeForBot(ds.larkAppId),
           status === 'limited' ? ds.usageLimit : undefined,
@@ -6591,7 +6587,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.displayMode ?? 'screenshot',
           ds.streamCardNonce,
           ds.currentImageKey,
-          !!ds.adoptedFrom,
+          cardAdoptMode(ds),
           false,
           localeForBot(ds.larkAppId),
           cardUsageLimit(ds),
@@ -7097,7 +7093,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.displayMode ?? 'screenshot',
           ds.streamCardNonce,
           streamingCardPresentationImageKey(ds),
-          isSharedAdoptSession(ds),
+          cardAdoptMode(ds),
           false,
           localeForBot(ds.larkAppId),
           status === 'limited' ? ds.usageLimit : undefined,

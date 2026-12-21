@@ -1254,6 +1254,7 @@ import {
   resolvePairedSpawnBackendType,
   type PersistentBackendType,
 } from './core/persistent-backend.js';
+import { cardAdoptMode } from './core/shared-adopt.js';
 import { resolveBotCodexRpcInput } from './services/codex-rpc-input-policy.js';
 import type { PersistentBackendTarget } from './adapters/backend/types.js';
 import { handleCardAction, noteCardStopBeforeAdmission, resolveCardOperatorUnionId, runAutoWorktreeCommit } from './im/lark/card-handler.js';
@@ -8861,7 +8862,7 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
       ds.session.sessionId, sessionAnchorId(ds), readUrl, prevTitle,
       ds.lastScreenContent ?? '', previousStatus, effectiveCliId,
       prevMode, ds.streamCardNonce, ds.currentImageKey,
-      !!ds.adoptedFrom, false, localeForBot(ds.larkAppId), previousUsageLimit,
+      cardAdoptMode(ds), false, localeForBot(ds.larkAppId), previousUsageLimit,
       writableTerminalLinkFor(ds),
       isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
       getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId, { fresh: true }),

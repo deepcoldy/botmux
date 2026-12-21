@@ -6814,6 +6814,16 @@ describe('handleCommand', () => {
   // ─── /restart ───────────────────────────────────────────────────────────
 
   describe('/restart', () => {
+    it.each([
+      { cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/codex.sock' },
+      { cliId: 'antigravity', sharedServer: { transport: 'agy-connect', serverFile: '/tmp/server', home: '/tmp' } },
+    ])('restarts the owned $cliId client', async binding => {
+      const ds = makeDaemonSession();
+      Object.assign(ds.session, binding, { cliSessionId: 'native-id' });
+      await handleCommand('/restart', ROOT_ID, makeLarkMessage('/restart'), makeDeps(ds), LARK_APP_ID);
+      expect(requestSessionRestart).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'slash' }), expect.anything());
+    });
+
     it('rejects restart for adopted sessions without creating an attempt', async () => {
       const ds = makeDaemonSession({
         adoptedFrom: { source: 'tmux', target: 'shared-pane' } as any,

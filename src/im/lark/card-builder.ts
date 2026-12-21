@@ -641,7 +641,7 @@ function localCliButton(
 /**
  * Build a Feishu interactive card with terminal button + action buttons.
  * @param showManageButtons - When true, include restart & close buttons (used in the private write-link card — delivered as a "visible-to-you" ephemeral card in plain groups, or DM'd as fallback).
- * @param adoptMode - When true, the danger button reads "⏏ 断开" with action `disconnect` (only tears down botmux's bridge worker, leaves the user's tmux pane / Claude process alone). Mutually exclusive with `showManageButtons` (DM management isn't surfaced for adopt sessions). Without this flag the card uses the original "❌ 关闭会话" button which closes the underlying CLI — wrong for adopt where we never owned the CLI in the first place.
+ * @param adoptMode - When true, the danger button reads "⏏ 断开" with action `disconnect` (only tears down botmux's bridge worker, leaves the user's tmux pane / Claude process alone). The 'shared-client' variant also permits restarting the local TUI. Without this flag the card uses the original "❌ 关闭会话" button which closes the underlying CLI — wrong for adopt where we never owned the CLI in the first place.
  */
 export function buildSessionCard(
   sessionId: string,
@@ -650,7 +650,7 @@ export function buildSessionCard(
   title: string,
   cliId?: CliId,
   showManageButtons?: boolean,
-  adoptMode?: boolean,
+  adoptMode?: boolean | 'shared-client',
   locale?: Locale,
   localCliReady = false,
   runtimeDisplayName?: string,
@@ -685,7 +685,7 @@ export function buildSessionCard(
   // rendered a live remote-destruction button on mojo cards (fourth-round
   // review, gate 1); the click handler also guards, this keeps the surface
   // honest.
-  if (showManageButtons && !adoptMode && !isRemoteCliId(effectiveCliId)) {
+  if (showManageButtons && adoptMode !== true && !isRemoteCliId(effectiveCliId)) {
     actions.push(callbackButton(t('card.btn.restart_cli', { cliName }, locale), 'default', { action: 'restart', ...actionBase }));
   }
   if (adoptMode) {
@@ -1606,7 +1606,7 @@ export function buildStreamingCard(
   displayMode: DisplayMode = 'hidden',
   cardNonce?: string,
   imageKey?: string,
-  adoptMode?: boolean,
+  adoptMode?: boolean | 'shared-client',
   showTakeover?: boolean,
   locale?: Locale,
   usageLimit?: CliUsageLimitState,
@@ -1727,7 +1727,7 @@ export function buildStreamingCard(
       }));
     });
   }
-  if (!adoptMode && !isRemoteCliId(effectiveCliId)) {
+  if (adoptMode !== true && !isRemoteCliId(effectiveCliId)) {
     primaryActions.push(callbackButton(t('card.btn.restart_cli', { cliName }, locale), 'default', { action: 'restart', ...actionBase }));
   }
   if (adoptMode) {

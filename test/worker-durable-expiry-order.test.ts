@@ -21,6 +21,7 @@ import { join } from 'node:path';
 
 type RespawnResult = 'spawned' | 'failed' | 'superseded';
 type Restart = (reason: string, opts?: {
+  restartSharedClient?: boolean;
   immediate?: boolean;
   preservePending?: boolean;
   restartCause?: 'traex-auto-model';
@@ -97,6 +98,26 @@ function restartHarness(opts: { replacementPromptReadyDuringSpawn: boolean }) {
 }
 
 describe('worker restart input fence', () => {
+  it.each([
+      { cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/codex.sock' },
+      { cliId: 'antigravity', sharedServer: { transport: 'agy-connect', serverFile: '/tmp/server', home: '/tmp' } },
+    ])('replaces only the $cliId client with the same binding', async binding => {
+    const h = restartHarness({ replacementPromptReadyDuringSpawn: true });
+    Object.assign(h.scope.lastInitConfig, binding, { cliSessionId: 'native-id', startupCommands: ['/clear'] });
+    h.scope.effectiveBackendType = binding.cliId === 'codex' ? 'tmux' : 'hc';
+    const oldBackend = h.scope.backend;
+    await h.restart('automatic recovery');
+    expect(h.timers).toHaveLength(0);
+    await h.restart('daemon request', { restartSharedClient: true });
+    expect(h.scope.intentionallyRetiredBackends.has(oldBackend)).toBe(true);
+    expect(h.scope.lastInitConfig.startupCommands).toBeUndefined();
+    await h.runSpawnTimer();
+    expect(h.scope.killCli).toHaveBeenCalledTimes(1);
+    expect(h.scope.spawnCli).toHaveBeenCalledWith(expect.objectContaining({
+      ...binding, cliSessionId: 'native-id', resume: true, prompt: '',
+    }), expect.anything());
+  });
+
   it('forgets old input and terminal evidence before restarting the CLI', async () => {
     const h = restartHarness({ replacementPromptReadyDuringSpawn: false });
     const old = { turnId: 'old-turn', dispatchAttempt: 2, cliGeneration: 1 };

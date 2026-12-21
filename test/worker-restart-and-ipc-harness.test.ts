@@ -269,6 +269,20 @@ describe('statusline generation across folded restarts', () => {
     scope.publishLocalProcessAttestation = loadWorkerFunction('publishLocalProcessAttestation', scope);
   });
 
+  it.each([{ adoptMode: true }, { existingAppServerEndpoint: 'unix:///tmp/server' }])(
+    'refuses protected restarts before changing settings or taking over the active attempt', async binding => {
+      Object.assign(scope.lastInitConfig, binding);
+      scope.activeRestartAttemptId = 'prior';
+      await loadWorkerMessageHandler('restart', scope)({ type: 'restart', attemptId: 'blocked', model: 'other' });
+      expect(scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'restart_result', attemptId: 'blocked', status: 'failed', untouched: true,
+      }));
+      expect(scope.activeRestartAttemptId).toBe('prior');
+      expect(scope.lastInitConfig.model).toBe('opus');
+      expect(scope.restartCliProcess).not.toHaveBeenCalled();
+    },
+  );
+
   it('re-attests the current generation and drops an adopted token when no second spawn occurs', async () => {
     await loadWorkerMessageHandler('restart', scope)({
       type: 'restart', attemptId: 'attempt-folded', model: 'opus', statuslineLaunchGen: 'gen-folded',

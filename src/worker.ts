@@ -51263,6 +51263,9 @@ async function spawnCliBody(
     );
   }
   let willReattachPersistent = selectedBackend.isReattach === true;
+  if (willReattachPersistent && activeRestartAttemptId && (cfg.existingAppServerEndpoint || cfg.sharedServer)) {
+    throw new Error('Shared client restart cannot reuse the previous pane');
+  }
   if ((cfg.bytedcliContainment || cfg.substituteReadOnly) && willReattachPersistent) {
     throw new Error('Restricted MCP sessions refuse warm reattachment; a cold managed process is required');
   }
@@ -51747,7 +51750,9 @@ async function spawnCliBody(
     const marker = readZcodeSessionMarker(cfg.sessionId, { dataDir: config.session.dataDir });
     if (marker) { effectiveCliSessionId = marker.cliSessionId; persistCliSessionId(marker.cliSessionId); }
   }
-  const tier2ForceFresh = effectiveResume && consecutiveInWorkerRestarts >= 2
+  // Shared conversations live on the server. Local transcript probes and fresh fallback do not apply.
+  const sharedClient = !!cfg.existingAppServerEndpoint || !!cfg.sharedServer;
+  const tier2ForceFresh = effectiveResume && !sharedClient && consecutiveInWorkerRestarts >= 2
     // A DSH SDK restart must retain its exact native conversation even after
     // repeated failures (missing history, old SDK, lock contention). Demotion
     // would discard the persisted id and silently replace the conversation.
@@ -51765,7 +51770,7 @@ async function spawnCliBody(
   // COW overlay, which is mounted later in spawnCli. Probing the host CLI home
   // here would falsely demote valid overlay-only resumes (Tier 2 still guards loops).
   const skipTier1ScratchProbe = shouldSkipScratchResumeProbe(effectiveCliId, scratchRequested);
-  if (effectiveResume && !tier2ForceFresh && !willReattachPersistent && !missingExactResumeId && !skipTier1ScratchProbe) {
+  if (effectiveResume && !sharedClient && !tier2ForceFresh && !willReattachPersistent && !missingExactResumeId && !skipTier1ScratchProbe) {
     const probe = cliAdapter.checkResumeTargetExists?.({
       sessionId: effectiveAdapterSessionId,
       cliSessionId: effectiveCliSessionId,
@@ -59433,6 +59438,7 @@ async function restartCliProcess(
     /** Explicit user restart may retry unconfirmed activations once in the new generation. */
     allowUnconfirmedActivationReplay?: boolean;
     skipRestartBudget?: boolean;
+    restartSharedClient?: boolean;
     exactResumeSessionId?: string;
     restartCause?: CliRestartCause;
     /** Runs after the old CLI is killed and before the respawn. A rejection is
@@ -59479,8 +59485,9 @@ async function restartCliProcess(
     settleRespawn('failed');
     return;
   }
-  if (lastInitConfig?.executionCapacityObservation || lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint || lastInitConfig?.sharedServer) {
-    // Observation/adopt workers never restart in place; no restart consumes the marker.
+  const sharedClient = lastInitConfig?.existingAppServerEndpoint || lastInitConfig?.sharedServer;
+  if (lastInitConfig?.executionCapacityObservation || lastInitConfig?.adoptMode
+    || (sharedClient && (!opts.restartSharedClient || !lastInitConfig?.cliSessionId || isRemoteBackendType(effectiveBackendType)))) {
     lastCliExitServerReplaced = false;
     log(`Restart ignored in shared-adopt mode (${reason})`);
     settleRespawn('failed');
@@ -59508,6 +59515,8 @@ async function restartCliProcess(
     );
     return;
   }
+  // runStartupCommands reads the live init, not the spawn copy. Never replay /clear on reconnect.
+  if (sharedClient && lastInitConfig) delete lastInitConfig.startupCommands;
   restartEpoch = ++cliRestartEpoch;
   try {
     opts.onOwnedRestartEpoch?.(restartEpoch);
@@ -59581,7 +59590,7 @@ async function restartCliProcess(
       // Capture the RPC thread id before destroySession()/killCli() tears down
       // the engine and clears remoteThreadId. The replacement app-server must
       // resume this exact thread on its fresh port.
-      const rpcThreadId = remoteThreadId;
+      const rpcThreadId = sharedClient ? lastInitConfig?.cliSessionId : remoteThreadId;
       const restartingBackend = backend;
       const retiringCliPid = restartingBackend?.getChildPid?.();
       const retiringProcessScope: number[] = [];
@@ -59819,7 +59828,7 @@ async function restartCliProcess(
     }
   };
   // hc: one core per uid serves every session, so losing it restarts them all at once.
-  if ((effectiveBackendType === 'tmux' || effectiveBackendType === 'hc') && !opts.immediate) {
+  if ((effectiveBackendType === 'tmux' || effectiveBackendType === 'hc') && !opts.immediate && !sharedClient) {
     const delayMs = tmuxRestartJitterMs(lastInitConfig?.sessionId ?? '', consecutiveInWorkerRestarts);
     log(`Staggering ${effectiveBackendType} teardown/restart by ${delayMs}ms to avoid shared-server probe storms`);
     if (tmuxRestartTimer) clearTimeout(tmuxRestartTimer);
@@ -67548,6 +67557,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'restart': {
+      // Reject before patching launch settings, claiming the attempt or settling a durable turn.
+      const sharedClient = lastInitConfig?.existingAppServerEndpoint !== undefined || !!lastInitConfig?.sharedServer;
+      if (lastInitConfig?.adoptMode || lastInitConfig?.executionCapacityObservation
+        || (sharedClient && (msg.reason !== 'operator' || !msg.attemptId || !lastInitConfig?.cliSessionId?.trim()
+          || msg.topicEffort || msg.updateWorkingDir || isRemoteBackendType(effectiveBackendType)))) {
+        if (msg.attemptId) send({ type: 'restart_result', attemptId: msg.attemptId, status: 'failed', category: 'spawn_failed', untouched: true });
+        break;
+      }
       if (msg.topicEffort) {
         let current;
         try {
@@ -67701,6 +67718,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         {
           preservePending: true,
           allowUnconfirmedActivationReplay: msg.allowUnconfirmedActivationReplay === true && !!msg.attemptId,
+          restartSharedClient: sharedClient,
           immediate: msg.reason === 'account_rotation',
           // launchSettingChange: a reload the user asked for to apply a per-session
           // launch setting (the card's Advisor pick), not crash recovery.
