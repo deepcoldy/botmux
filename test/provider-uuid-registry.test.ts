@@ -657,4 +657,26 @@ describe('SqliteProviderUuidRegistry', () => {
       expect(store.get(expiredKey, now)?.providerUuid, `${label} post-refresh get(TTL+1ms)`).toBe('bts_fresh');
     }
   });
+
+  it('prune keeps non-positive timestamps aligned with Memory and the expiry guard (#4949 R4 follow-up)', () => {
+    const now = Date.now();
+    for (const ts of [0, -1]) {
+      const key = `prune-non-positive-${ts}`;
+      const sqlite = SqliteProviderUuidRegistry.open(join(dir, `prune-zero-${ts}.sqlite`));
+      const memory = new MemoryProviderUuidRegistry();
+      for (const store of [sqlite, memory]) {
+        store.bindOrGet({ lineageKey: key, providerUuid: 'bts_old', ledgerId: 'L', createdAt: ts });
+      }
+      expect(sqlite.prune(now, PROVIDER_UUID_REGISTRY_TTL_MS)).toBe(0);
+      expect(memory.prune(now, PROVIDER_UUID_REGISTRY_TTL_MS)).toBe(0);
+      expect(sqlite.get(key, now)?.providerUuid).toBe('bts_old');
+      expect(memory.get(key, now)?.providerUuid).toBe('bts_old');
+      sqlite.close();
+    }
+    // A genuinely expired positive row is still swept.
+    const fresh = SqliteProviderUuidRegistry.open(join(dir, 'prune-positive.sqlite'));
+    fresh.bindOrGet({ lineageKey: 'old-pos', providerUuid: 'bts_old', createdAt: now - PROVIDER_UUID_REGISTRY_TTL_MS - 1 });
+    expect(fresh.prune(now, PROVIDER_UUID_REGISTRY_TTL_MS)).toBe(1);
+    fresh.close();
+  });
 });

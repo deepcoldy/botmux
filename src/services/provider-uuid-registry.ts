@@ -183,9 +183,11 @@ const BIND_SELECT_SQL = `
 
 const TOUCH_USED_SQL = `UPDATE provider_uuid_lineage SET last_used_at = ? WHERE lineage_key = ?`;
 
-const HAS_EXPIRED_SQL = `SELECT 1 FROM provider_uuid_lineage WHERE created_at < ? LIMIT 1`;
+// The `created_at > 0` guard matches `isProviderUuidBindingExpired` and the
+// Memory prune: a non-positive timestamp is unknown age and must not be swept.
+const HAS_EXPIRED_SQL = `SELECT 1 FROM provider_uuid_lineage WHERE created_at > 0 AND created_at < ? LIMIT 1`;
 
-const PRUNE_SQL = `DELETE FROM provider_uuid_lineage WHERE created_at < ?`;
+const PRUNE_SQL = `DELETE FROM provider_uuid_lineage WHERE created_at > 0 AND created_at < ?`;
 
 const SCHEMA_READY_SQL = `
   SELECT count(*) AS count
