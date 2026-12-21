@@ -287,8 +287,11 @@ export interface TurnParticipant {
 export interface SubstituteOwnerTurnPolicy {
   /** True only for the machine-wide personal-substitute path. */
   personal: boolean;
-  /** Frozen substitute signature; undefined inherits the steward signature. */
+  /** Frozen substitute signature; personal undefined means the fixed AI Twin
+   * default, legacy undefined may inherit the steward signature. */
   ownerSendSignature?: string;
+  /** Provider/open chat aliases persisted for owner-echo evidence. */
+  personalBridge?: { providerChatId: string; openChatId?: string };
 }
 
 export interface ReplyTargetEntry {
@@ -1364,6 +1367,9 @@ export interface Session {
   /** Session created for owner-identity substitute replies. Missing per-turn
    * owner policy in this session is unknown and must fail closed. */
   substituteOwnerSession?: boolean;
+  /** Authenticated personal-bridge origin. Bot chat metadata and message
+   * reactions are unavailable when the selected Bot is not in the chat. */
+  substitutePersonalBridge?: true;
   /** Bounded exact destination captured at inbound turn start. Codex App copies
    * this into its durable dispatch ledger after any intervening awaits. */
   turnReplyContexts?: Record<string, FrozenSessionReplyContext>;
@@ -2109,13 +2115,27 @@ export interface PersonalSubstituteTurnEvidence {
     openId?: string;
     userId?: string;
     unionId?: string;
+    name?: string;
     senderType?: string;
+    isSelf?: boolean;
   };
   /** Mention-stripped authored text before prefix removal. */
   gateText: string;
   /** Full immutable keyword projection, including post title and link text. */
   keywordText: string;
   hasAttachments?: boolean;
+  /** Authenticated personal-bridge evidence; replaces Bot chat-trust lookups. */
+  bridge?: {
+    external: boolean;
+    chatMode: 'group' | 'topic' | 'direct';
+    chatName?: string;
+    providerMessageId: string;
+    openMessageId?: string;
+    providerChatId: string;
+    openChatId?: string;
+    /** Preferred routing alias, retained when openChatId is absent. */
+    chatId?: string;
+  };
 }
 
 export interface SubstituteTrigger {

@@ -3,10 +3,11 @@ import { build } from 'esbuild';
 import { createServer, type Server } from 'node:http';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { chromium, type Browser } from 'playwright';
+import { chromium, type Browser, type Page } from 'playwright';
 import { botPersonalSubstituteOwnerTarget } from '../src/dashboard/personal-substitute-owner-defaults.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE } from '../src/core/personal-substitute-config.js';
 
-// 非文本断言：真实 SettingsBody + 生产 CSS 在 Chromium 中渲染；只断言几何、
+// 非文本断言：真实 SettingsPage + 生产 CSS 在 Chromium 中渲染；只断言行为、几何、
 // 控件状态与计算对比度，并将脱敏页面写入显式指定的截图目录。
 const css = ['style.css', 'design-tokens.css'].map(file =>
   readFileSync(new URL(`../src/dashboard/web/${file}`, import.meta.url), 'utf8')).join('\n');
@@ -24,6 +25,25 @@ const ownerScenarioDefaults = {
     { resolvedAllowedUsers: ['ou_alice', 'ou_bob'] },
   ),
 };
+
+async function openAdvanced(page: Page) {
+  const dialog = page.locator('[data-testid="personal-substitute-advanced"]');
+  await page.locator('[data-testid="personal-substitute-advanced-open"]').click();
+  await dialog.waitFor({ state: 'visible' });
+  return dialog;
+}
+
+async function closeAdvanced(page: Page) {
+  const dialog = page.locator('[data-testid="personal-substitute-advanced"]');
+  await page.locator('[data-testid="personal-substitute-advanced-close"]').click();
+  await dialog.waitFor({ state: 'hidden' });
+}
+
+async function forceAllContentVisible(page: Page): Promise<void> {
+  // content-visibility intentionally skips offscreen groups in production. Force
+  // paint for geometry/evidence without replacing any production layout CSS.
+  await page.addStyleTag({ content: '* { content-visibility: visible !important; }' });
+}
 
 beforeAll(async () => {
   const bundle = await build({
@@ -50,34 +70,31 @@ afterAll(async () => {
   await new Promise<void>(done => server ? server.close(() => done()) : done());
 });
 
-describe('personal substitute global settings visual evidence', () => {
-  it.each(['light', 'dark'] as const)('renders the complete migration + trigger + duty + safety card in %s theme', async theme => {
+describe('AI Twin settings visual evidence', () => {
+  it.each(['light', 'dark'] as const)('renders compact main controls and a scrollable advanced dialog in %s theme', async theme => {
     const page = await browser.newPage({ viewport: { width: 1500, height: 1100 }, reducedMotion: 'reduce' });
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.stack ?? error.message));
     try {
       await page.goto(origin);
-      // content-visibility intentionally skips offscreen groups in production.
-      // Force paint only for the evidence capture so a tall locator screenshot
-      // cannot contain placeholder blank bands or omit the offscreen target.
-      await page.addStyleTag({ content: '* { content-visibility: visible !important; }' });
+      await forceAllContentVisible(page);
       const card = page.locator('#settings-personal-substitute');
-      await page.waitForTimeout(250);
-      if (await card.count() === 0) {
-        throw new Error(`personal card missing; errors=${errors.join('\n')}; body=${(await page.locator('body').textContent())?.slice(0, 1000)}`);
-      }
       await card.waitFor({ state: 'visible' });
       await page.locator('[data-testid="personal-substitute-bridge"][data-bridge-state="ready"]').waitFor();
       await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
       await expect.poll(() => page.locator('[data-action="toggle-personal-substitute"]').isChecked()).toBe(true);
-      await expect.poll(() => page.locator('[data-testid="personal-substitute-custom-prompt"]').inputValue())
-        .toBe('仅回答已确认的事实；不确定时明确说明，不替本人作承诺。');
-      await expect.poll(() => page.locator('[data-testid="personal-substitute-duty-until"]').inputValue()).not.toBe('');
+      await expect.poll(() => page.locator('[data-testid="personal-substitute-signature"]').inputValue())
+        .toBe(DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE);
       await expect.poll(() => page.locator('[data-testid="personal-substitute-legacy-warning"]').isVisible()).toBe(true);
+      expect(await page.locator('[data-testid="personal-substitute-custom-prompt"]').isVisible()).toBe(false);
+      expect(await page.locator('[data-testid="personal-substitute-bridge"]').getAttribute('data-bridge-count')).toBe('1');
+      expect(await page.locator('[data-testid="personal-substitute-bridge"]').getAttribute('data-bridge-inbound-count')).toBe('1');
+      await expect.poll(() => page.locator('[data-testid="personal-substitute-advanced-summary"]').textContent())
+        .toContain('引用回复 · 全部群聊 · @ + 前缀 · 只读');
 
       const audit = await card.evaluate(element => {
         const rect = element.getBoundingClientRect();
-        const groups = [...element.querySelectorAll('fieldset[data-group]')].map(group => {
+        const groups = [...element.querySelectorAll(':scope .settings-personal-substitute > .personal-substitute-policy-grid > fieldset[data-group]')].map(group => {
           const box = group.getBoundingClientRect();
           const content = [...group.children].filter(child => child.tagName !== 'LEGEND')
             .map(child => child.getBoundingClientRect().bottom);
@@ -106,58 +123,144 @@ describe('personal substitute global settings visual evidence', () => {
         };
       });
       expect(audit.scrollWidth).toBeLessThanOrEqual(audit.width + 1);
-      expect(audit.groups.map(group => group.name)).toEqual(['target', 'scopes', 'triggers', 'duty', 'safety']);
+      expect(audit.groups.map(group => group.name)).toEqual(['target', 'core']);
       for (const group of audit.groups) {
         expect(group.height, `${group.name} height`).toBeLessThan(1_200);
         expect(group.slack, `${group.name} slack`).toBeLessThan(100);
       }
       expect(audit.contrast, `${audit.foreground} on ${audit.background}`).toBeGreaterThanOrEqual(4.5);
-      expect(errors).toEqual([]);
 
       const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
       if (output) {
         mkdirSync(output, { recursive: true });
-        for (const group of ['target', 'scopes', 'triggers', 'duty', 'safety']) {
-          await card.locator(`fieldset[data-group="${group}"]`).screenshot({
-            path: join(output, `personal-substitute-${group}-${theme}.png`),
-          });
-        }
+        await card.screenshot({ path: join(output, `ai-twin-main-${theme}.png`) });
       }
+
+      const dialog = await openAdvanced(page);
+      await expect.poll(() => page.locator('[data-testid="personal-substitute-custom-prompt"]').inputValue())
+        .toBe('仅回答已确认的事实；不确定时明确说明，不替本人作承诺。');
+      await expect.poll(() => page.locator('[data-testid="personal-substitute-duty-until"]').inputValue()).not.toBe('');
+      const advancedAudit = await dialog.evaluate(element => {
+        const rect = element.getBoundingClientRect();
+        const body = element.querySelector<HTMLElement>('.personal-substitute-advanced-body')!;
+        return {
+          left: rect.left,
+          top: rect.top,
+          right: rect.right,
+          bottom: rect.bottom,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+          horizontalOverflow: element.scrollWidth > element.clientWidth + 1 || body.scrollWidth > body.clientWidth + 1,
+          internallyScrollable: body.scrollHeight > body.clientHeight + 1,
+          groups: [...body.querySelectorAll('fieldset[data-group]')].map(group => group.getAttribute('data-group')),
+        };
+      });
+      expect(advancedAudit.left).toBeGreaterThanOrEqual(0);
+      expect(advancedAudit.top).toBeGreaterThanOrEqual(0);
+      expect(advancedAudit.right).toBeLessThanOrEqual(advancedAudit.viewportWidth + 1);
+      expect(advancedAudit.bottom).toBeLessThanOrEqual(advancedAudit.viewportHeight + 1);
+      expect(advancedAudit.horizontalOverflow).toBe(false);
+      expect(advancedAudit.internallyScrollable).toBe(true);
+      expect(advancedAudit.groups).toEqual(['scopes', 'triggers', 'duty', 'safety']);
+      if (output) await dialog.screenshot({ path: join(output, `ai-twin-advanced-${theme}.png`) });
+      await page.locator('[data-action="close-personal-substitute-advanced-footer"]').click();
+      await dialog.waitFor({ state: 'hidden' });
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('keeps one draft across edit, Esc, backdrop and close-button dismissal without narrow-screen overflow', async () => {
+    const page = await browser.newPage({ viewport: { width: 390, height: 760 }, reducedMotion: 'reduce' });
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.stack ?? error.message));
+    try {
+      await page.goto(origin);
+      await forceAllContentVisible(page);
+      await page.locator('[data-testid="personal-substitute-bridge"][data-bridge-state="ready"]').waitFor();
+      const trigger = page.locator('[data-testid="personal-substitute-advanced-open"]');
+      const dialog = await openAdvanced(page);
+      expect(await dialog.getAttribute('aria-modal')).toBe('true');
+      expect(await dialog.getAttribute('aria-labelledby')).not.toBe('');
+      const geometry = await dialog.evaluate(element => {
+        const rect = element.getBoundingClientRect();
+        const body = element.querySelector<HTMLElement>('.personal-substitute-advanced-body')!;
+        return {
+          left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+          viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
+          bodyOverflow: body.scrollWidth > body.clientWidth + 1,
+          internallyScrollable: body.scrollHeight > body.clientHeight + 1,
+          pageOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        };
+      });
+      expect(geometry.left).toBeGreaterThanOrEqual(0);
+      expect(geometry.top).toBeGreaterThanOrEqual(0);
+      expect(geometry.right).toBeLessThanOrEqual(geometry.viewportWidth + 1);
+      expect(geometry.bottom).toBeLessThanOrEqual(geometry.viewportHeight + 1);
+      expect(geometry.bodyOverflow).toBe(false);
+      expect(geometry.pageOverflow).toBe(false);
+      expect(geometry.internallyScrollable).toBe(true);
+
+      const prompt = page.locator('[data-testid="personal-substitute-custom-prompt"]');
+      await prompt.scrollIntoViewIfNeeded();
+      await prompt.fill('窄屏高级草稿');
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      await expect.poll(() => trigger.evaluate(element => document.activeElement === element)).toBe(true);
+
+      await openAdvanced(page);
+      await expect.poll(() => prompt.inputValue()).toBe('窄屏高级草稿');
+      await page.mouse.click(1, 1);
+      await dialog.waitFor({ state: 'hidden' });
+      await openAdvanced(page);
+      await closeAdvanced(page);
+      await page.locator('[data-testid="personal-substitute-save"]').click();
+      await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteSaves.length)).toBe(1);
+      const saves = await page.evaluate(() => (window as any).__personalSubstituteSaves);
+      expect(saves[0].personalSubstitute.customPrompt).toBe('窄屏高级草稿');
+      expect(errors).toEqual([]);
     } finally {
       await page.close();
     }
   });
 });
 
-describe('personal substitute owner defaults and identity editing', () => {
+describe('AI Twin owner defaults and identity editing', () => {
   it('fills the selected Bot owner with zero typing and retargets the automatic identity', async () => {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, reducedMotion: 'reduce' });
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.stack ?? error.message));
     try {
       await page.goto(`${origin}/?scenario=empty`);
-      await page.addStyleTag({ content: '* { content-visibility: visible !important; }' });
+      await forceAllContentVisible(page);
       const toggle = page.locator('[data-action="toggle-personal-substitute"]');
       await toggle.waitFor();
       await toggle.locator('xpath=..').click();
       await page.locator('[data-testid="personal-substitute-target"]').selectOption('cli_demo_target');
+      await openAdvanced(page);
       const row = page.locator('[data-testid="personal-substitute-target-row-0"]');
-      await row.waitFor();
+      await row.waitFor({ state: 'visible' });
       await expect.poll(() => row.getAttribute('data-auto-owner')).toBe('bot');
       await expect.poll(() => row.locator('[data-input$=".id"]').inputValue()).toBe('ou_demo_owner');
+      await closeAdvanced(page);
       await page.locator('[data-testid="personal-substitute-save"]').click();
       await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteSaves.length)).toBe(1);
 
+      await openAdvanced(page);
       await page.locator('[data-action="personal-substitute-target-add"]').click();
       const additionalRow = page.locator('[data-testid="personal-substitute-target-row-1"]');
       await additionalRow.locator('[data-input$=".type"]').selectOption('unionId');
       await additionalRow.locator('[data-input$=".id"]').fill('on_additional_person');
       await additionalRow.locator('[data-action="personal-substitute-target-resolve"]').click();
       await expect.poll(() => additionalRow.locator('[data-testid="personal-substitute-target-resolution-1"]').getAttribute('data-resolution')).toBe('ok');
+      await closeAdvanced(page);
       await page.locator('[data-testid="personal-substitute-target"]').selectOption('cli_demo_other');
+      await openAdvanced(page);
       await expect.poll(() => row.locator('[data-input$=".id"]').inputValue()).toBe('ou_demo_other_owner');
       await expect.poll(() => row.getAttribute('data-auto-owner')).toBe('bot');
       await expect.poll(() => additionalRow.locator('[data-input$=".id"]').inputValue()).toBe('on_additional_person');
+      await closeAdvanced(page);
       await page.locator('[data-testid="personal-substitute-save"]').click();
       await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteSaves.length)).toBe(2);
       const saves = await page.evaluate(() => (window as any).__personalSubstituteSaves);
@@ -197,10 +300,12 @@ describe('personal substitute owner defaults and identity editing', () => {
     page.on('pageerror', error => errors.push(error.stack ?? error.message));
     try {
       await page.goto(`${origin}/?ownerScenario=${scenario}`);
+      await openAdvanced(page);
       const row = page.locator('[data-testid="personal-substitute-target-row-0"]');
-      await row.waitFor();
+      await row.waitFor({ state: 'visible' });
       await expect.poll(() => row.getAttribute('data-auto-owner')).toBe('bot');
       await expect.poll(() => row.locator('[data-input$=".id"]').inputValue()).toBe(expected.openId);
+      await closeAdvanced(page);
       await page.locator('[data-testid="personal-substitute-save"]').click();
       await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteSaves.length)).toBe(1);
       const saves = await page.evaluate(() => (window as any).__personalSubstituteSaves);
@@ -218,20 +323,16 @@ describe('personal substitute owner defaults and identity editing', () => {
     page.on('pageerror', error => errors.push(error.stack ?? error.message));
     try {
       await page.goto(origin);
-      await page.addStyleTag({ content: '* { content-visibility: visible !important; }' });
+      await forceAllContentVisible(page);
       await page.locator('[data-testid="personal-substitute-bridge"][data-bridge-state="ready"]').waitFor();
       await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      await openAdvanced(page);
       const targets = page.locator('.personal-substitute-targets');
       const automaticRow = page.locator('[data-testid="personal-substitute-target-row-0"]');
-      await automaticRow.waitFor();
+      await automaticRow.waitFor({ state: 'visible' });
       await expect.poll(() => automaticRow.getAttribute('data-auto-owner')).toBe('bot');
       await expect.poll(() => automaticRow.locator('[data-input$=".id"]').inputValue()).toBe('ou_demo_owner');
       await expect.poll(() => automaticRow.locator('[data-testid="personal-substitute-target-resolution-0"]').textContent()).toContain('自动获取：目标 Bot 机主');
-      const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
-      if (output) {
-        mkdirSync(output, { recursive: true });
-        await targets.screenshot({ path: join(output, `owner-default-${theme}.png`) });
-      }
 
       await page.locator('[data-action="personal-substitute-target-add"]').click();
       const emailRow = page.locator('[data-testid="personal-substitute-target-row-1"]');
@@ -268,8 +369,8 @@ describe('personal substitute owner defaults and identity editing', () => {
       await expect.poll(() => idType.inputValue()).toBe('email');
       await expect.poll(() => automaticRow.getAttribute('data-auto-owner')).toBe('bot');
       expect(await targets.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
-      if (output) await targets.screenshot({ path: join(output, `email-resolved-${theme}.png`) });
 
+      await closeAdvanced(page);
       await page.locator('[data-testid="personal-substitute-save"]').click();
       await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteSaves.length)).toBe(1);
       const saves = await page.evaluate(() => (window as any).__personalSubstituteSaves);
@@ -279,6 +380,7 @@ describe('personal substitute owner defaults and identity editing', () => {
         openId: 'ou_demo_email_owner',
         name: '示例邮箱身份',
       });
+      await openAdvanced(page);
       await expect.poll(() => idType.inputValue()).toBe('email');
       await expect.poll(() => idInput.inputValue()).toBe('second@example.invalid');
       expect(errors).toEqual([]);
@@ -293,10 +395,10 @@ describe('personal substitute owner defaults and identity editing', () => {
     page.on('pageerror', error => errors.push(error.stack ?? error.message));
     try {
       await page.goto(`${origin}/?scenario=legacy-email`);
-      const toggle = page.locator('[data-action="toggle-personal-substitute"]');
-      await toggle.waitFor();
+      await page.locator('[data-action="toggle-personal-substitute"]').waitFor();
+      await openAdvanced(page);
       const row = page.locator('[data-testid="personal-substitute-target-row-0"]');
-      await row.waitFor();
+      await row.waitFor({ state: 'visible' });
       await expect.poll(() => row.locator('[data-input$=".type"]').inputValue()).toBe('email');
       await expect.poll(() => row.locator('[data-input$=".id"]').inputValue()).toBe('legacy@example.invalid');
       expect(await row.locator('[data-testid="personal-substitute-target-resolution-0"]').count()).toBe(0);
@@ -321,14 +423,19 @@ describe('personal substitute owner defaults and identity editing', () => {
     page.on('pageerror', error => errors.push(error.stack ?? error.message));
     try {
       await page.goto(`${origin}/?controlRefresh=1`);
+      await openAdvanced(page);
       const row = page.locator('[data-testid="personal-substitute-target-row-0"]');
-      await row.waitFor();
+      await row.waitFor({ state: 'visible' });
       const selector = page.locator('[data-testid="personal-substitute-target"]');
       await page.locator('[data-action="refresh-personal-substitute-owner"]').click();
       await expect.poll(() => page.evaluate(() => (window as any).__pendingOwnerRefreshes.length)).toBe(1);
+      await closeAdvanced(page);
       await selector.selectOption('cli_demo_other');
+      await openAdvanced(page);
       await expect.poll(() => row.locator('[data-input$=".id"]').inputValue()).toBe('ou_demo_other_owner');
+      await closeAdvanced(page);
       await selector.selectOption('cli_demo_target');
+      await openAdvanced(page);
       await expect.poll(() => row.locator('[data-input$=".id"]').inputValue()).toBe('ou_demo_owner');
       await page.locator('[data-action="refresh-personal-substitute-owner"]').click();
       await expect.poll(() => page.evaluate(() => (window as any).__pendingOwnerRefreshes.length)).toBe(2);
@@ -342,6 +449,7 @@ describe('personal substitute owner defaults and identity editing', () => {
       }));
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       await expect.poll(() => row.locator('[data-input$=".id"]').inputValue()).toBe('ou_fresh_a');
+      await closeAdvanced(page);
       await page.locator('[data-testid="personal-substitute-save"]').click();
       await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteSaves.length)).toBe(1);
       const saves = await page.evaluate(() => (window as any).__personalSubstituteSaves);
@@ -360,8 +468,9 @@ describe('personal substitute owner defaults and identity editing', () => {
     page.on('pageerror', error => errors.push(error.stack ?? error.message));
     try {
       await page.goto(`${origin}/?controlRefresh=1`);
+      await openAdvanced(page);
       const row = page.locator('[data-testid="personal-substitute-target-row-0"]');
-      await row.waitFor();
+      await row.waitFor({ state: 'visible' });
       await page.locator('[data-action="refresh-personal-substitute-owner"]').click();
       await expect.poll(() => page.evaluate(() => (window as any).__pendingOwnerRefreshes.length)).toBe(1);
       await page.locator('[data-action="personal-substitute-target-remove"]').click();

@@ -1676,6 +1676,17 @@ describe('applySettingsWrite — personalSubstitute', () => {
     });
   });
 
+  it('persists an explicitly cleared signature instead of deleting it and reviving the default', async () => {
+    const deps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({
+        personalSubstitute: { enabled: false, ownerSendSignature: '旧签名' },
+      })),
+    });
+    const result = await applySettingsWrite({ personalSubstitute: { ownerSendSignature: '' } }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.writePersonalSubstituteConfig).toHaveBeenCalledWith({ enabled: false, ownerSendSignature: '' });
+  });
+
   it('surfaces target validation errors and supports a disabled target clear', async () => {
     const validatePersonalSubstituteTarget = vi.fn(async () => ({ ok: false as const, error: 'personalSubstitute_target_unknown' }));
     const deps = makeDeps({ validatePersonalSubstituteTarget });

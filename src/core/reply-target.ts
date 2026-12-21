@@ -288,7 +288,7 @@ export interface TurnReplyTarget extends Omit<ReplyTargetEntry, 'updatedAt'> {
  *  message, `join_…` auto-start join). Every synthetic turn — `schedule:…`,
  *  `trg_…`, `board:…`, `workflow-event:…` — has no human behind it. */
 export function isHumanInboundTurnId(turnId: string | undefined): boolean {
-  return typeof turnId === 'string' && (turnId.startsWith('om_') || turnId.startsWith('join_'));
+  return typeof turnId === 'string' && (turnId.startsWith('om_') || turnId.startsWith('join_') || /^[1-9]\d{0,31}$/.test(turnId));
 }
 
 export function registryTurnMayAuthenticateHuman(

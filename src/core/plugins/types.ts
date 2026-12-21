@@ -132,12 +132,13 @@ export interface PluginWebhooksContribution {
   routes: PluginWebhookRouteEntry[];
 }
 
-export type PluginImUserBridgeCapability = 'status' | 'send' | 'react';
+export type PluginImUserBridgeCapability = 'status' | 'send' | 'react' | 'inbound';
 
 export interface PluginImUserBridgeEndpoints {
   status: string;
   send: string;
   react?: string;
+  inboundPoll?: string;
 }
 
 /** Public, install-time declaration of a user-identity IM bridge exposed by a plugin service. */

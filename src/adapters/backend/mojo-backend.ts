@@ -70,6 +70,7 @@ import {
     terminationOutcomeFromQuiescence,
     quiescenceFromScan,
     readProcessIdentity,
+    killVerifiedPid,
     scanMojoTree,
     signalTurnTreeGroup,
 } from './mojo-process-tree.js';
@@ -1079,7 +1080,7 @@ export class MojoBackend implements SessionBackend {
             const scan = look();
             if (scan.kind === 'alive') {
                 for (const pid of scan.pids) {
-                    try { process.kill(pid, signal); } catch { /* raced us */ }
+                    killVerifiedPid(pid, scan.starttimes?.[pid], signal, { procRoot: this.procRoot });
                 }
             } else if (scan.kind === 'unscannable' || scan.kind === 'unsupported-platform') {
                 // Cannot enumerate: fall back to the direct child handle, which is the
@@ -1409,7 +1410,7 @@ export class MojoBackend implements SessionBackend {
         if (!scan.ok) return;
         for (const member of scan.members) {
             if (member.zombie) continue;   // already reaped; signalling it is pointless
-            try { process.kill(member.pid, 'SIGKILL'); } catch { /* raced us */ }
+            killVerifiedPid(member.pid, member.starttime, 'SIGKILL', { procRoot: this.procRoot });
         }
     }
 
