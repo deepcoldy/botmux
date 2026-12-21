@@ -464,6 +464,33 @@ function isRuntimeStatusLine(raw: string): boolean {
   return ICON_STATUS_LABELS[icon]?.test(label) ?? false;
 }
 
+/** Labels of the known desktop bridge runtime actions (mirrors the noise
+ *  filter's allowlist). Such a button is a control, not authored content. */
+const DESKTOP_RUNTIME_ACTION_LABELS = new Set([
+  '打开 Web 终端', 'Web terminal', '获取操作链接', '关闭会话',
+]);
+
+/** A button carrying an explicit destination is an author-facing link. */
+function buttonHasHref(node: CardNode): boolean {
+  const urls: unknown[] = [
+    node.url,
+    (node.multi_url as CardNode | undefined)?.url,
+    (node.multi_url as CardNode | undefined)?.default_url,
+    (node.multi_url as CardNode | undefined)?.pc_url,
+    (node.multi_url as CardNode | undefined)?.android_url,
+    (node.multi_url as CardNode | undefined)?.ios_url,
+  ];
+  if (Array.isArray(node.behaviors)) {
+    for (const behavior of node.behaviors) {
+      if (behavior && typeof behavior === 'object' && (behavior as CardNode).type === 'open_url') {
+        const b = behavior as CardNode;
+        urls.push(b.default_url, b.url, b.pc_url, b.android_url, b.ios_url);
+      }
+    }
+  }
+  return urls.some(url => typeof url === 'string' && url.trim().length > 0);
+}
+
 /** Recursive, shape-tolerant analysis. Arrays (including Format A's nested
  *  `elements: [[...]]`) are flattened; wrapper chains (text/property/body/
  *  header) are followed. Depth overflow is uncertain so callers fail closed. */
@@ -490,10 +517,15 @@ function analyzeCardValue(value: unknown, depth: number): CardAnalysis {
     return { runtimeSignal: true, authored: false, uncertain: false };
   }
   // Generic controls/dividers are ignorable but must NOT supply runtime evidence
-  // on their own: a plain author-link button (`Read the report`) is authored
-  // content and a button-only card must not be skipped as runtime.
-  if (node.tag === 'button' || node.tag === 'hr' || node.tag === 'hr_divider') {
-    return EMPTY_ANALYSIS;
+  // on their own. A link button is authored content; a known desktop runtime
+  // action stays neutral; an unknown labeled action fails closed so a status
+  // sibling cannot launder it into a runtime-only skip.
+  if (node.tag === 'hr' || node.tag === 'hr_divider') return EMPTY_ANALYSIS;
+  if (node.tag === 'button') {
+    if (buttonHasHref(node)) return { runtimeSignal: false, authored: true, uncertain: false };
+    const label = renderedText(node).trim();
+    if (!label || DESKTOP_RUNTIME_ACTION_LABELS.has(label)) return EMPTY_ANALYSIS;
+    return { runtimeSignal: false, authored: false, uncertain: true };
   }
   if (typeof node.tag === 'string' && MEDIA_OR_DATA_TAG.test(node.tag)) {
     return { runtimeSignal: false, authored: true, uncertain: false };

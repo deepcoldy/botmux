@@ -722,3 +722,26 @@ describe('isRuntimeOnlyLegacyCard control evidence and icon pairing (round 11)',
     expect(isRuntimeOnlyLegacyCard(card([{ tag: 'markdown', content: '💭 处理中 · 12.0s' }]))).toBe(true);
   });
 });
+
+describe('isRuntimeOnlyLegacyCard mixed status + button veto (round 12)', () => {
+  const card = (elements: unknown[]) => JSON.stringify({ schema: '2.0', body: { elements } });
+  const status = { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' };
+  it('vetoes a status card containing an author-link button', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      status,
+      { tag: 'button', text: { content: 'Read the report' }, url: 'https://example.com/r' },
+    ]))).toBe(false);
+  });
+  it('vetoes a status card containing an unknown labeled action button', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      status,
+      { tag: 'button', text: { content: 'Read the report' } },
+    ]))).toBe(false);
+  });
+  it('keeps desktop runtime action buttons neutral alongside a status', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', content: '[卡片: 🖥️ C — 工作中]' },
+      { tag: 'column_set', columns: [{ elements: [{ tag: 'button', text: { content: '打开 Web 终端' } }] }] },
+    ]))).toBe(true);
+  });
+});
