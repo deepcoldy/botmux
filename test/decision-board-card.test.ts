@@ -2027,6 +2027,89 @@ describe('发送响应丢失与配置竞态', () => {
     expect(oldCard).toEqual(service.cards!.render(seq, 'moved')!.card);
     expect(oldCard).not.toEqual(service.cards!.render(seq, 'superseded')!.card);
   });
+
+  it('退休在途同时换群并离开 decide：中性 replaced 优先于 moved，旧卡不留空指向 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(r => { enteredSend = r; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(r => { releaseSend = r; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    let enteredRetire!: () => void;
+    const retireEntered = new Promise<void>(r => { enteredRetire = r; });
+    let releaseRetire!: () => void;
+    const retireGate = new Promise<void>(r => { releaseRetire = r; });
+    let retireGated = false;
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2') throw new GoneError('gone');
+      if (messageId === 'om_card_1' && !retireGated) {
+        retireGated = true;
+        enteredRetire();
+        await retireGate;
+      }
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    service.store().updateItem(APP, seq, { question: '在途改了问题吗' });
+    releaseSend();
+    await retireEntered;
+    // 退休 PATCH 在途同时换群并离开 decide。
+    steward = { enabled: true, chatId: 'oc_b' };
+    const leave = service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    for (let i = 0; i < 50 && service.store().getItem(APP, seq)?.state !== 'active'; i++) await new Promise(r => setTimeout(r, 10));
+    releaseRetire();
+    await leave;
+    await reenter;
+    await service.cardsIdle();
+
+    expect(sent.map(e => e.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(service.store().getCard(APP, seq)).toBeUndefined();
+    const oldCard = updated.filter(e => e.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+  });
+
+  it('退休原因三轮耗尽仍反复漂移：最后补一次始终安全的中性 replaced (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(r => { enteredSend = r; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(r => { releaseSend = r; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    // 每次退休 PATCH 落定前翻转状态，制造 superseded/replaced 反复漂移；第 4 次（兜底）不再翻转。
+    let retireCalls = 0;
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2') throw new GoneError('gone');
+      if (messageId === 'om_card_1') {
+        retireCalls += 1;
+        if (retireCalls <= 3) {
+          const cur = service.store().getItem(APP, seq)!.state;
+          service.store().updateItem(APP, seq, { state: cur === 'decide' ? 'active' : 'decide' });
+        }
+      }
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    service.store().updateItem(APP, seq, { question: '在途改了问题吗' });
+    releaseSend();
+    await reenter;
+    await service.cardsIdle();
+
+    expect(sent.map(e => e.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    // 三轮后状态停在 active（第 3 次翻转 decide→active），gone 分支删记录不补发。
+    expect(service.store().getCard(APP, seq)).toBeUndefined();
+    const oldCard = updated.filter(e => e.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+  });
 });
 
 describe('存储迁移', () => {

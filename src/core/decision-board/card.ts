@@ -1071,8 +1071,8 @@ export class DecisionCards {
   /**
    * 新卡落库后把上一张旧卡按最新状态退休：跨轮且已离开 decide/关开关时用中性 replaced，其余按原退休原因。
    * 旧卡是不再被记录跟踪的孤立句柄，退休 PATCH 在途状态可能再变：每次 PATCH 返回后按最新状态复核原因，
-   * 文案漂移就用新原因再纠正，最多 RETIRE_RECONCILE_ATTEMPTS 轮，避免旧卡永久留下与当前状态矛盾的文案。
-   * 退休 PATCH 失败只告警（不重试），与既有口径一致。
+   * 文案漂移就用新原因再纠正，最多 RETIRE_RECONCILE_ATTEMPTS 轮。耗尽仍漂移时补一次不声称任何后续轮次/群的
+   * 中性 replaced（对任意后续状态都安全），避免旧卡永久留下与当前状态矛盾的文案。退休 PATCH 失败只告警（不重试）。
    */
   private async retirePreviousCard(
     seq: number,
@@ -1082,17 +1082,19 @@ export class DecisionCards {
   ): Promise<void> {
     if (!previous?.messageId || previous.messageId === newMessageId || !retirePrevious) return;
     const app = this.deps.appId();
-    const reasonFor = (): 'moved' | 'superseded' | 'replaced' => {
+    type RetireReason = 'moved' | 'superseded' | 'replaced';
+    const reasonFor = (): RetireReason => {
       const latest = this.deps.store().getItem(app, seq);
+      // 最高优先：已离开待拍板或关闭卡片时，「新一轮见下方」「已移到新群」都没有活卡支撑，统一中性 replaced，
+      // 压过群漂移的 moved（组合漂移时不能让 moved 留下指向空新群的文案）。
+      if (latest?.state !== 'decide' || !this.enabled()) return 'replaced';
       const currentChat = this.deps.steward()?.chatId;
-      // 退休 PATCH 在途管家群又换了：旧卡仍留在旧群，若写 superseded「见下方」会在旧群指向空，按 moved 收口。
+      // 仍在待拍板：退休 PATCH 在途换群则收口 moved（新群会有/已有卡）。
       if (currentChat && previous.chatId && currentChat !== previous.chatId) return 'moved';
-      return retirePrevious === 'superseded'
-        && (latest?.state !== 'decide' || !this.enabled())
-        ? 'replaced'
-        : retirePrevious;
+      return retirePrevious;
     };
-    let reason = reasonFor();
+    let reason: RetireReason = reasonFor();
+    let lastApplied: RetireReason | undefined;
     for (let attempt = 0; attempt < RETIRE_RECONCILE_ATTEMPTS; attempt++) {
       const retired = this.render(seq, reason);
       if (!retired) return;
@@ -1102,11 +1104,22 @@ export class DecisionCards {
         this.deps.log('warn', `[decision-board] cannot retire old decision card for #${seq} (${previous.messageId}): ${error instanceof Error ? error.message : String(error)}`);
         return;
       }
+      lastApplied = reason;
       const nextReason = reasonFor();
       if (nextReason === reason) return; // PATCH 在途原因未再漂移，已收敛
       reason = nextReason;
     }
-    this.deps.log('warn', `[decision-board] retire reason did not converge for #${seq} (${previous.messageId}) after ${RETIRE_RECONCILE_ATTEMPTS} attempts; last=${reason}`);
+    // 上限耗尽且最后一次 PATCH 后仍观察到漂移：不再逐帧追赶，补一次始终安全的中性 replaced 作为终态。
+    const safeRetired = this.render(seq, 'replaced');
+    if (safeRetired) {
+      try {
+        await this.deps.updateCard(previous.messageId, JSON.stringify(safeRetired.card));
+        lastApplied = 'replaced';
+      } catch (error) {
+        this.deps.log('warn', `[decision-board] final neutral retire fallback failed for #${seq} (${previous.messageId}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    this.deps.log('warn', `[decision-board] retire reason did not converge for #${seq} after ${RETIRE_RECONCILE_ATTEMPTS} attempts; lastApplied=${lastApplied}`);
   }
 }
 
