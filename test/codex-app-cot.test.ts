@@ -567,6 +567,210 @@ describe('CodexAppCotCollector', () => {
     expect(joined.split('…').length - 1).toBe(1);
   });
 
+  it('keeps cap coordinates aligned under fine-grained multibyte whitespace chunking (#5834)', () => {
+    // Exact #5834 repro: U+3000 (3 bytes/char) hits THINKING_MAX_BYTES with 1-byte
+    // slack (2199/2200), then char-by-char ASCII deltas previously embedded "…",
+    // cleared `capped`, emitted "….", and dropped "Second.".
+    const pad = '　'.repeat(900);
+    const stream = `First.${pad}Second.`;
+    for (const chunkSize of [1, 2, 3, 7, 13, 60, 120]) {
+      const collector = new CodexAppCotCollector();
+      const entries = [];
+      for (let i = 0; i < stream.length; i += chunkSize) {
+        entries.push(...collector.observe('item/reasoning/summaryTextDelta', {
+          itemId: 'r',
+          delta: stream.slice(i, i + chunkSize),
+        }));
+      }
+      entries.push(...collector.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: ['First.', `${pad}Second.`] },
+      }));
+      expect(entries.filter(e => e.kind === 'thinking').map(e => e.text))
+        .toEqual(['First.', 'Second.']);
+    }
+
+    // Byte-cap shrinking `full` below `emitted` across whitespace ("\n\n\n\n" at
+    // byte 2200, then "Second.") must still align and recover the real tail.
+    const wsShrink = new CodexAppCotCollector();
+    const wsPad = `${'　'.repeat(730)}\n\n\n\n`;
+    const wsEntries = [
+      ...wsShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'First.' }),
+      ...wsShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: wsPad }),
+      ...wsShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'S' }),
+      ...wsShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'econd.' }),
+      ...wsShrink.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: ['First.', `${wsPad}Second.`] },
+      }),
+    ];
+    expect(wsEntries.filter(e => e.kind === 'thinking').map(e => e.text))
+      .toEqual(['First.', 'Second.']);
+
+    // Byte-cap shrinking over already-emitted prose ("abc." ends at exact 2200 bytes)
+    // must snapshot the emitted prefix so completion emits only "X" without re-emitting "bc.".
+    const proseShrink = new CodexAppCotCollector();
+    const prosePad = '　'.repeat(730);
+    const proseEntries = [
+      ...proseShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'First.' }),
+      ...proseShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: `${prosePad}abc.` }),
+      ...proseShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'X' }),
+      ...proseShrink.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: ['First.', `${prosePad}abc.X`] },
+      }),
+    ];
+    expect(proseEntries.filter(e => e.kind === 'thinking').map(e => e.text))
+      .toEqual(['First.', 'abc.', 'X']);
+
+    // Exact 120-char chunk boundary landing on a synthetic cap "…" must never
+    // stream a bare "…" mid-turn before authoritative completion arrives.
+    const exactBoundary = new CodexAppCotCollector();
+    const head = `${'A'.repeat(37)}.`; // 38 bytes; + 600*3 = 1838; + 119*3 + 3 = 2198 (pending len = 120)
+    const boundaryStream = `${head}${pad}Second.`;
+    const boundaryEntries = [];
+    for (let i = 0; i < boundaryStream.length; i += 120) {
+      boundaryEntries.push(...exactBoundary.observe('item/reasoning/summaryTextDelta', {
+        itemId: 'r',
+        delta: boundaryStream.slice(i, i + 120),
+      }));
+    }
+    expect(boundaryEntries.filter(e => e.kind === 'thinking').map(e => e.text))
+      .toEqual([head]);
+    boundaryEntries.push(...exactBoundary.observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: [head, `${pad}Second.`] },
+    }));
+    expect(boundaryEntries.filter(e => e.kind === 'thinking').map(e => e.text))
+      .toEqual([head, 'Second.']);
+
+    // Pure-whitespace over-cap trailing block must not emit a stray synthetic "…".
+    const trailingWsOnly = new CodexAppCotCollector();
+    const wsOnlyEntries = [
+      ...trailingWsOnly.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'First.' }),
+      ...trailingWsOnly.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: pad }),
+      ...trailingWsOnly.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: ['First.', pad] },
+      }),
+    ];
+    expect(wsOnlyEntries.filter(e => e.kind === 'thinking').map(e => e.text))
+      .toEqual(['First.']);
+
+    // Real ellipsis at the exact UTF-8 byte-cap boundary (2200 bytes) keeps real
+    // provenance on re-cap so completion emits only "X." without duplicating "…".
+    const byteEllipsis = new CodexAppCotCollector();
+    const byteFirst = `${'A'.repeat(119)}.`; // 120 bytes
+    const byteSuffix = `  ${'a'.repeat(39)}${'思'.repeat(678)}…`; // 720 chars (6*120), 2078 bytes; total = 2200
+    const byteEllipsisAll: string[] = [];
+    const sendByte = (delta: string) => {
+      byteEllipsisAll.push(...byteEllipsis.observe('item/reasoning/summaryTextDelta', {
+        itemId: 'r',
+        delta,
+      }).filter(e => e.kind === 'thinking').map(e => e.text));
+    };
+    sendByte(byteFirst);
+    sendByte('\n\n');
+    for (let i = 0; i < byteSuffix.length; i += 120) {
+      sendByte(byteSuffix.slice(i, i + 120));
+    }
+    sendByte('X');
+    const byteEllipsisComplete = byteEllipsis.observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: [byteFirst, `${byteSuffix}X.`] },
+    }).filter(e => e.kind === 'thinking').map(e => e.text);
+    expect(byteEllipsisComplete).toEqual(['X.']);
+    const byteJoined = [...byteEllipsisAll, ...byteEllipsisComplete].join('');
+    expect(byteJoined).not.toContain('……');
+    expect(byteJoined.split('…').length - 1).toBe(1);
+  });
+
+  it('does not stream a cap-edge digit-dot early when the cap delta ends in whitespace', () => {
+    // Geometry: "First." (6 bytes) + 729 U+3000 (2187 bytes) + "7." (2 bytes)
+    // = 2195 content bytes; the byte cap reserves 3 bytes for "…", so the cut
+    // lands right after "7." while the same delta still carries 100 trailing
+    // U+3000 past the cut. The cap cut is not a real token boundary, so the
+    // digit-dot guard must stay conservative and keep the pre-fix streaming
+    // timing; completion still recovers the edge and the real tail once.
+    const pad = '　'.repeat(729);
+    const trailing = '　'.repeat(100);
+    const collector = new CodexAppCotCollector();
+    const streamed: string[] = [];
+    streamed.push(...collector.observe('item/reasoning/summaryTextDelta', {
+      itemId: 'r', delta: 'First.',
+    }).filter(e => e.kind === 'thinking').map(e => e.text));
+    streamed.push(...collector.observe('item/reasoning/summaryTextDelta', {
+      itemId: 'r', delta: `${pad}7.${trailing}`,
+    }).filter(e => e.kind === 'thinking').map(e => e.text));
+    expect(streamed).toEqual(['First.']);
+
+    const completed = collector.observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: ['First.', `${pad}7.${trailing}Tail.`] },
+    }).filter(e => e.kind === 'thinking').map(e => e.text);
+    const joined = [...streamed, ...completed].join('|');
+    expect(joined).toContain('7.');
+    expect(joined).toContain('Tail.');
+    expect(joined.split('Tail.').length - 1).toBe(1);
+    expect(joined).not.toContain('……');
+    expect(joined).not.toMatch(/…[.。!？?]/);
+  });
+
+  it('does not re-emit an already streamed suffix after a cap-shrink fast path remap (#5834 review)', () => {
+    // Geometry is exactly 2200 UTF-8 bytes: 5 ASCII + 730 思 (2190) + the real
+    // model ellipsis and "b." (5). Streaming it consumes through "b."; the next
+    // "X" pushes the merge over the byte cap, shrinks the buffer, captures an
+    // emitted snapshot and clamps `emitted` to the shortened length. Completion
+    // then takes the `normalized.startsWith(full)` fast path because the cap's
+    // synthetic "…" coincides with the real "…" at the boundary; the stale
+    // clamped offset must not slice the already-delivered "b." again.
+    const text = 'A'.repeat(5) + '思'.repeat(730) + '…b.';
+    expect(Buffer.byteLength(text, 'utf8')).toBe(2200);
+    const variants: string[][] = [
+      [text, 'X'],
+      ['A'.repeat(5) + '思'.repeat(730) + '…', 'b.', 'X'],
+      [...text, 'X'],
+    ];
+    for (const chunks of variants) {
+      const collector = new CodexAppCotCollector();
+      const streamed: string[] = [];
+      for (const delta of chunks) {
+        streamed.push(...collector.observe('item/reasoning/summaryTextDelta', {
+          itemId: 'r', delta,
+        }).filter(e => e.kind === 'thinking').map(e => e.text));
+      }
+      // Positive control: the suffix really was delivered before completion.
+      expect(streamed.join('')).toContain('b.');
+      const completed = collector.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: [text] },
+      }).filter(e => e.kind === 'thinking').map(e => e.text);
+      expect(completed).not.toContain('b.');
+      const joined = [...streamed, ...completed].join('');
+      expect(joined.split('b.').length - 1).toBe(1);
+    }
+  });
+
+  it('fails closed when the emitted snapshot diverges from the authoritative tail', () => {
+    // Same 2200-byte cap geometry as the duplicate regression, but the
+    // authoritative completed text rewrites the cut suffix ("b." -> "c."). The
+    // captured snapshot no longer aligns to the authoritative text, so the
+    // final remap must not speculate and slice the stale clamped offset (which
+    // would wrongly emit the rewritten "c.").
+    const streamTail = 'A'.repeat(5) + '思'.repeat(730) + '…b.';
+    const authoritativeTail = 'A'.repeat(5) + '思'.repeat(730) + '…c.';
+    expect(Buffer.byteLength(streamTail, 'utf8')).toBe(2200);
+    for (const chunks of [[streamTail, 'X'], [...streamTail, 'X']]) {
+      const collector = new CodexAppCotCollector();
+      const streamed: string[] = [];
+      for (const delta of chunks) {
+        streamed.push(...collector.observe('item/reasoning/summaryTextDelta', {
+          itemId: 'r', delta,
+        }).filter(e => e.kind === 'thinking').map(e => e.text));
+      }
+      expect(streamed.join('')).toContain('b.');
+      const completed = collector.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: [authoritativeTail] },
+      }).filter(e => e.kind === 'thinking').map(e => e.text);
+      expect(completed).toEqual([]);
+      const joined = [...streamed, ...completed].join('');
+      expect(joined).toContain('b.');
+      expect(joined).not.toContain('c.');
+    }
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [
