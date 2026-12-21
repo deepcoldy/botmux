@@ -181,6 +181,11 @@ export const BUN_ISOLATED_FILES = new Set([
   // (expected > 1 at test/dashboard-managed-spawn-process-tree.test.ts:35;
   // CI run 47078598379 shard 1 batch-only, isolated retry passed).
   'test/dashboard-managed-spawn-process-tree.test.ts',
+  // config.session.dataDir writes map onto process-global SESSION_DATA_DIR.
+  // In a shared Bun batch the next fs-mocking file then sees this test's removed
+  // temp root and its data-dir fence rejects before running (PR #5800 CI shard
+  // 12; all 22 affected files passed alone). Keep the writer in its own process.
+  'test/fork-init-attempt-watermark.test.ts',
   // Dispatch binding continuation drives the real `botmux dispatch` CLI in
   // spawned Bun/Node children against per-case loopback stand-in servers on
   // fixed ports and resolves the caller session through the pid-marker

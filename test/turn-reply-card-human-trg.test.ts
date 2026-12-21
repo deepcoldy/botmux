@@ -43,6 +43,7 @@ vi.mock('../src/services/groups-store.js', () => ({
 
 vi.mock('../src/services/oncall-store.js', () => ({
   getOncallStatus: vi.fn(() => undefined),
+  registerOncallTraceSettingsCoordinator: vi.fn(),
 }));
 
 const mockCreateNativeOncallLink = vi.fn(async () => 'https://native.example/link');

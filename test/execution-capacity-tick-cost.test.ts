@@ -46,7 +46,7 @@ import { createBotmuxAttemptLeaseProvider } from '../src/workflows/v3/botmux-att
 import { prepareExecutionCapacityRequest } from '../src/workflows/v3/execution-capacity-preparation.js';
 import { readExecutionCapacitySettlement } from '../src/workflows/v3/execution-capacity-settlement.js';
 import { probeV3AttemptWorkerFence } from '../src/workflows/v3/worker-fence.js';
-import { spawnTsScript } from './helpers/ts-runner.js';
+import { spawnNodeTsScript } from './helpers/ts-runner.js';
 
 const APP = 'tick_cost_native_tick_cost';
 const OUT = process.env.TICK_COST_EVIDENCE ?? mkdtempSync(join(tmpdir(), 'tick_cost-tick-evidence-'));
@@ -512,7 +512,7 @@ async function runReboot() {
   const root = mkdtempSync(join(tmpdir(), 'tick_cost-reboot-data-')), out = join(OUT, 'reboot'); mkdirSync(out, { recursive: true });
   async function child(stage: 'seed' | 'recover') {
     const report = join(out, `${stage}-native-tests.json`);
-    const proc = spawnTsScript(join(process.cwd(), 'node_modules/vitest/vitest.mjs'), ['run', '--project', 'unit',
+    const proc = spawnNodeTsScript(join(process.cwd(), 'node_modules/vitest/vitest.mjs'), ['run', '--project', 'unit',
       'test/execution-capacity-tick-cost.test.ts', '--maxWorkers=1', '--reporter=json', `--outputFile=${report}`],
       { cwd: process.cwd(), env: { ...process.env, TICK_COST_STAGE: stage, TICK_COST_STAGE_DATA_DIR: root, TICK_COST_EVIDENCE: out }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = ''; proc.stdout?.on('data', value => stdout += value); proc.stderr?.on('data', value => stderr += value);

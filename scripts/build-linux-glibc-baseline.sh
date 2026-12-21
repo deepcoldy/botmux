@@ -56,6 +56,7 @@ docker run --rm \
   -e BUILD_VERSION="$version" \
   -e OUTPUT_NAME="$out_name" \
   -e EXPERIMENTAL_NATIVE_RELAY="$relay" \
+  -e BOTMUX_MIXED_SMOKE \
   -e NODE_ARCH="$node_arch" \
   -e EXPECTED_UNAME="$expected_uname" \
   -e HOST_UID="$(id -u)" \
@@ -98,7 +99,7 @@ docker run --rm \
     test -f /opt/node/include/node/node.h
     test -f /opt/node/include/node/config.gypi
     export npm_config_nodedir=/opt/node
-    node scripts/ci-net-retry.mjs npm install -g bun@1.4.4 --loglevel=error
+    node scripts/ci-net-retry.mjs npm install -g bun@1.5.0 --loglevel=error
     bun --version
 
     # Compiles node-pty on glibc 2.28; trustedDependencies makes this lifecycle
@@ -145,6 +146,15 @@ docker run --rm \
     fi
     bun scripts/build-bun-binary.mjs --target "$BUILD_TARGET" --out "dist-bin/$OUTPUT_NAME" "${relay_args[@]}"
     node scripts/smoke-bun-binary.mjs "dist-bin/$OUTPUT_NAME"
+    if [ "${BOTMUX_MIXED_SMOKE:-}" = 1 ]; then
+      # PR-only cross-mode regression: the JIT comparison is never copied to
+      # /out or shipped. Exercise both crash restart and supervisor recovery
+      # after in-place JIT↔AOT replacement, for all/system plugin env policies.
+      bun scripts/build-bun-binary.mjs --no-aot --target "$BUILD_TARGET" \
+        --out "dist-bin/${OUTPUT_NAME}-jit"
+      node scripts/smoke-bun-mixed-runtime.mjs \
+        "dist-bin/${OUTPUT_NAME}-jit" "dist-bin/$OUTPUT_NAME"
+    fi
     if [ "$EXPERIMENTAL_NATIVE_RELAY" = --experimental-native-status-relay ]; then
       # Prove the binary can execute the embedded image after removing the
       # loose helper in the build directory.

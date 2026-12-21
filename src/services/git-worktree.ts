@@ -91,9 +91,12 @@ function gitCommandError(e: any, args: string[]): GitWorktreeCommandError {
   return new GitWorktreeCommandError(message, args, stderr);
 }
 
-async function git(args: string[], cwd: string, timeoutMs = 10_000): Promise<string> {
+async function git(args: string[], cwd: string, timeoutMs = 10_000, extraEnv?: NodeJS.ProcessEnv): Promise<string> {
   try {
-    const { stdout } = await execFileP('git', args, { cwd, timeout: timeoutMs, encoding: 'utf-8' });
+    const { stdout } = await execFileP('git', args, {
+      cwd, timeout: timeoutMs, encoding: 'utf-8',
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
+    });
     return stdout.trim();
   } catch (e: any) {
     throw gitCommandError(e, args);
@@ -319,6 +322,39 @@ async function reuseWorktreeForBranch(
  * bounded failed-add cleanup. Checkout never runs under the repository lock. */
 const REPO_CREATION_LOCK_BASE_WAIT_MS = 180_000;
 const FETCH_TIMEOUT_MS = 30_000;
+const TRANSIENT_HEAD_FETCH_MAX_ATTEMPTS = 8;
+
+/** `worktree add` briefly publishes a null-OID HEAD before finishing the
+ * registration. Fetch uses every worktree HEAD as a local "have"; seeing that
+ * intermediate value aborts pack negotiation even though the ref being fetched
+ * is healthy. Only retry that exact pair of errors: persistent corruption still
+ * fails after a bounded backoff, and unrelated fetch errors surface at once. */
+function isTransientWorktreeHeadFetchError(error: unknown): boolean {
+  return error instanceof GitWorktreeCommandError
+    && /^fatal: bad object worktrees\/[^\r\n]+\/HEAD\r?$/m.test(error.stderr)
+    && /^error: .* did not send all necessary objects\r?$/m.test(error.stderr);
+}
+
+async function fetchWithTransientWorktreeHeadRetry(repo: string, remoteBranch: string): Promise<void> {
+  // The classifier matches the English diagnostic text below. Force the C
+  // locale for this fetch (and its local upload-pack child) so a translated
+  // user locale cannot hide the transient null-HEAD signature. LC_ALL wins
+  // over LANGUAGE; pinning both keeps the match stable across gettext setups.
+  const cLocaleEnv = { LC_ALL: 'C', LANGUAGE: 'C' };
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await git(['fetch', 'origin', remoteBranch], repo, FETCH_TIMEOUT_MS, cLocaleEnv);
+      return;
+    } catch (error) {
+      if (attempt >= TRANSIENT_HEAD_FETCH_MAX_ATTEMPTS || !isTransientWorktreeHeadFetchError(error)) throw error;
+      // Checkout stays outside the repository lock so hooks and large working
+      // copies remain concurrent. The null-HEAD window is only the registration
+      // prologue; a short bounded backoff lets that prologue finish without
+      // serializing the checkout itself.
+      await new Promise(resolveDelay => setTimeout(resolveDelay, Math.min(25 * 2 ** (attempt - 1), 400)));
+    }
+  }
+}
 
 interface RepoCreationLock {
   /** The repository's git common dir, shared by all of its worktrees. */
@@ -376,7 +412,7 @@ async function fetchOriginBranch(
   // its historical timestamp semantics.
   if (!forceFetch && lastStartedAt > lock.requestedAt) return;
   const startedAt = Date.now();
-  await git(['fetch', 'origin', remoteBranch], repo, FETCH_TIMEOUT_MS);
+  await fetchWithTransientWorktreeHeadRetry(repo, remoteBranch);
   try {
     writeFileSync(stamp, String(startedAt));
   } catch (e) {
