@@ -391,8 +391,33 @@ describe('keep-alive vs direct-submit provenance (worker message handler)', () =
       type: 'prompt_submitted', nativeWake: { requestId: 'request-native-1', taskIds: [] },
     });
     expect(scope.__sent).toContainEqual({
-      type: 'direct_submit_started', directSubmitId: 'native-wake:request-native-1', at: expect.any(Number),
+      type: 'direct_submit_started', directSubmitId: 'native-wake:request-native-1', nativeWake: true, episodePropagation: true, at: expect.any(Number),
     });
+  });
+
+  it('stores a pre-ready native episode id and sends it on its closing idle exactly once', async () => {
+    const episodeId = 'native-wake:request-native-episode';
+    const scope = scopeWith({ activeNativeWakeEpisodeId: undefined });
+    await loadWorkerMessageHandler('prompt_submitted', scope)({
+      type: 'prompt_submitted', nativeWake: { requestId: 'request-native-episode', taskIds: [] },
+    });
+    expect(scope.activeNativeWakeEpisodeId).toBe(episodeId);
+
+    const sent: WorkerToDaemon[] = [];
+    const publishScope: Record<string, any> = {
+      activeNativeWakeEpisodeId: scope.activeNativeWakeEpisodeId,
+      isPromptReady: true,
+      currentBotmuxTurnId: undefined, currentBotmuxDispatchAttempt: undefined,
+      workerSessionEventScope: undefined,
+      renderer: { snapshot: () => ({ content: 'native idle' }) },
+      classifyScreenUsageLimit: (_content: string, status: string) => ({ status }),
+      backgroundWaitPayload: () => ({}), modelRequestPayload: () => ({}),
+      send: (message: WorkerToDaemon) => { sent.push(message); },
+    };
+    loadWorkerFunction('publishScreenStatus', publishScope)('idle');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: 'screen_update', status: 'idle', directSubmitId: episodeId });
+    expect(publishScope.activeNativeWakeEpisodeId).toBeUndefined();
   });
 
   it('R9: a keep-alive entry survives an unrelated injection, so its late hook is still suppressed', async () => {

@@ -270,6 +270,7 @@ There by default, **only for people who can manage this machine**: log in to the
 
 - **New shell** opens a login shell on this machine; you can also connect to existing tmux / herdr sessions on it from the list, including sessions botmux manages.
 - Multiple tabs, full screen and font size are supported.
+- The active browser tab fits the active managed tmux window to the terminal panel. If several browsers share that window, the most recent foreground resize request determines the size and the other viewers display tmux's actual grid.
 - Closing a shell tab ends that shell and anything still running in it; closing a tmux / herdr tab only disconnects and leaves the session alone.
 
 It hands out a shell on this machine, which is a lot of power; don't share the admin link. This is not the same as the [web terminal](/en/web-terminal) on session cards, which only views and drives one session's CLI.

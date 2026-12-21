@@ -368,7 +368,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     writableTerminalLinkInCard: j?.writableTerminalLinkInCard === true,
     goalStatusCard: j?.goalStatusCard === true,
     followUpReply: j?.followUpReply === true,
-    foldBackgroundUpdates: j?.foldBackgroundUpdates === true,
+    foldBackgroundUpdates: j?.foldBackgroundUpdates !== false,
     privateCard: j?.privateCard === true,
     replyCardActions: j?.replyCardActions === true,
     // Next step defaults ON everywhere. Recap preserves the legacy opt-in

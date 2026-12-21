@@ -811,8 +811,8 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
   applyOptionalBoolean(out, 'showInTeam', input.showInTeam, true);
   // 开放平台卡审批自动避开默认 ON → 只把显式 false 落盘。
   applyOptionalBoolean(out, 'autoAvoidApproval', input.autoAvoidApproval, true);
-  // 折叠后台等待进展默认 OFF → 只把显式 true 落盘。
-  applyOptionalBoolean(out, 'foldBackgroundUpdates', input.foldBackgroundUpdates, false);
+  // 折叠后台等待进展默认 ON → 只把显式 false 落盘；true/on/- 清除覆盖、恢复默认 ON。
+  applyOptionalBoolean(out, 'foldBackgroundUpdates', input.foldBackgroundUpdates, true);
   // 实时卡片自动总结标题默认 OFF → 只把显式 true 落盘。
   applyOptionalBoolean(out, 'streamingCardAutoTitle', input.streamingCardAutoTitle, false);
 

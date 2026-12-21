@@ -1966,6 +1966,43 @@ describe('executeScheduledTask — live-session injection', () => {
     expect(existing.silentScheduledTurns?.has(options.turnId)).toBe(true);
   });
 
+  it.each(['live', 'cold'] as const)('keeps recovery-card suppression across a silent %s continuation', async mode => {
+    const active = new Map<string, DaemonSession>();
+    const existing = liveSession('idle');
+    existing.suppressRecoveryCard = true;
+    if (mode === 'cold') {
+      existing.worker = null;
+      existing.workerPort = null;
+      existing.workerToken = null;
+      existing.session.suspendedColdResume = true;
+    }
+    active.set(sessionKey(ROOT, APP), existing);
+
+    await executeScheduledTask(
+      baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true }),
+      active,
+      refreshCliVersion,
+    );
+
+    expect(existing.suppressRecoveryCard).toBe(true);
+    expect(existing.silentScheduledTurns?.size).toBe(1);
+  });
+
+  it('clears recovery-card suppression for a loud scheduled continuation (control)', async () => {
+    const active = new Map<string, DaemonSession>();
+    const existing = liveSession('idle');
+    existing.suppressRecoveryCard = true;
+    active.set(sessionKey(ROOT, APP), existing);
+
+    await executeScheduledTask(
+      baseTask({ rootMessageId: ROOT, scope: 'thread', silent: false }),
+      active,
+      refreshCliVersion,
+    );
+
+    expect(existing.suppressRecoveryCard).toBeUndefined();
+  });
+
   it('falls back from a rejected live injection by re-forking the same registered session', async () => {
     const active = new Map<string, DaemonSession>();
     const existing = liveSession('idle');
