@@ -28,24 +28,48 @@ export function substituteMentionIdentities(message: any): MentionIdentity[] {
   });
 }
 
+type RetryErrorLayer = {
+  code?: unknown;
+  name?: unknown;
+  status?: unknown;
+  response?: { status?: unknown; headers?: Record<string, unknown> };
+  cause?: unknown;
+};
+
+// Walk the bounded cause chain: the SDK/axios can wrap a transport failure,
+// and an outer business code must not mask an inner gateway/reset signal.
+function retryErrorLayers(error: unknown): RetryErrorLayer[] {
+  const layers: RetryErrorLayer[] = [];
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 6; depth++) {
+    const layer = current as RetryErrorLayer;
+    layers.push(layer);
+    current = layer.cause;
+  }
+  return layers;
+}
+
 // Do not replay permission failures, rate limits or a successful read that
 // disagrees with the event. Only retry an inconclusive transport / pending read.
 function retryReason(error: unknown): string | undefined {
-  const e = error as {
-    code?: unknown;
-    name?: string;
-    status?: number;
-    response?: { status?: number; headers?: Record<string, unknown> };
-  } | undefined;
-  const status = e?.response?.status ?? e?.status;
-  if (e?.response?.headers?.['retry-after'] != null) return;
+  const layers = retryErrorLayers(error);
+  // An explicit Retry-After asks for a longer backoff; the fixed 100ms
+  // re-check cannot satisfy it, so never replay.
+  if (layers.some(layer => layer?.response?.headers?.['retry-after'] != null)) return;
+  const status = layers
+    .map(layer => layer?.response?.status ?? layer?.status)
+    .find((value): value is number => typeof value === 'number');
   if (status === 401 || status === 403 || status === 429) return;
-  const code = structuredLarkCode(error);
+  // A gateway 502/503/504 is an inconclusive transport outcome even when the
+  // JSON body carries a numeric Lark code (e.g. 2200); the status is the
+  // authoritative retry signal and must not be masked by that body code.
+  if (status === 502 || status === 503 || status === 504) return 'gateway';
+  const code = layers.map(layer => structuredLarkCode(layer))
+    .find((value): value is number => value !== undefined);
   if (code !== undefined) return code === LARK_CODE_MESSAGE_BEING_SENT ? 'pending' : undefined;
-  if (status !== undefined) return [502, 503, 504].includes(status) ? 'gateway' : undefined;
-  if (e?.code === 'ECONNRESET') return 'reset';
-  if (e?.code === 'ECONNABORTED' || e?.code === 'ETIMEDOUT'
-      || e?.name === 'TimeoutError' || e?.name === 'LarkCallTimeoutError') return 'timeout';
+  if (layers.some(layer => layer?.code === 'ECONNRESET')) return 'reset';
+  if (layers.some(layer => layer?.code === 'ECONNABORTED' || layer?.code === 'ETIMEDOUT'
+      || layer?.name === 'TimeoutError' || layer?.name === 'LarkCallTimeoutError')) return 'timeout';
 }
 
 /** Keep the successful view local to this event. A later read must still

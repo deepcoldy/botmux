@@ -286,6 +286,27 @@ describe('App ID dual-view identity proof', () => {
     expect(getMessageDetailMock).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    ['503 carrying a numeric body code', { response: { status: 503, data: { code: 2200 } } }],
+    ['502 carrying a numeric body code', { response: { status: 502, data: { code: 99991661 } } }],
+    ['reset wrapped behind ERR_NETWORK', { code: 'ERR_NETWORK', cause: { code: 'ECONNRESET' } }],
+    ['timeout wrapped behind ERR_NETWORK', { code: 'ERR_NETWORK', cause: { code: 'ETIMEDOUT' } }],
+  ] as const)('recovers when the transient signal is masked or wrapped: %s', async (_label, error) => {
+    const pair = views();
+    let appCalls = 0;
+    getMessageDetailMock.mockImplementation(async (_app, _id, options) => {
+      const view = options.userIdType ? 'app' : 'baseline';
+      if (view === 'app') {
+        appCalls++;
+        if (appCalls === 1) throw error;
+      }
+      return { items: [pair[view]] };
+    });
+    const resolved = await resolveSubstituteAppMentions('cli_receiver', event());
+    expect(substituteMentionIdentities(resolved)[0]).toMatchObject({ openId: 'ou_original', appId: 'cli_original' });
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(3);
+  });
+
   it.each(['locale', 'flat', 'reordered'] as const)('verifies a rich-text @ whose event mentions[] is filled (%s body)', async shape => {
     stubViews(postPair(restPost(['@_user_1']), [{ key: '@_user_1', app: 'cli_original', open: 'ou_original' }]));
     const message = postEvent(wsPost(['ou_original'], shape), event().mentions);
