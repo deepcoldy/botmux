@@ -57,8 +57,8 @@ describe('bot-defaults hash route helpers', () => {
     expect(botDefaultsConfigHash()).toBe('#/bot-defaults');
   });
 
-  it('canonicalizes unknown tabs to common', () => {
-    expect(canonicalTab(parseBotDefaultsHash('#/bot-defaults?bot=A&tab=memory').tab)).toBe('memory');
+  it('canonicalizes the legacy memory tab to advanced and unknown tabs to common', () => {
+    expect(canonicalTab(parseBotDefaultsHash('#/bot-defaults?bot=A&tab=memory').tab)).toBe('advanced');
     expect(canonicalTab('oncall')).toBe('oncall');
     expect(canonicalTab('cards')).toBe('cards');
     expect(canonicalTab('nonsense')).toBe('common');
@@ -77,6 +77,8 @@ describe('bot-defaults hash route helpers', () => {
     expect(botDefaultsQuerySyncsInPlace('#/bot-defaults')).toBe(true);
     expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?bot=A')).toBe(true);
     expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?bot=A&tab=oncall')).toBe(true);
+    // 旧 memory 分类必须重挂并补出 bot-memory 落点，不能只改成高级而保持折叠。
+    expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?bot=A&tab=memory')).toBe(false);
     expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?provider=wecom&bot=w1')).toBe(true);
     // One-shot locate params must still force a full route/remount to consume.
     expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?bot=A&section=agent')).toBe(false);

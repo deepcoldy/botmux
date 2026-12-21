@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -48,8 +49,7 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
 const record = (ds: DaemonSession) => store.readExecutionCapacityState(APP)!.records[ds.session.sessionId];
 const microtasks = () => vi.advanceTimersByTimeAsync(0);
 function snapshot(ds: DaemonSession) {
-  const hit = observer!.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string };
-  return JSON.parse(hit.value).records[ds.session.sessionId];
+  return readIndependentCapacityLedger(observer!).records[ds.session.sessionId];
 }
 function save(label: string, value: Record<string, unknown>) {
   if (!OUT) return;

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { fetchGroupsNamesSnapshot } from './groups-api.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { copyText } from './clipboard.js';
@@ -46,6 +46,30 @@ export function recordingConfigured(settings?: Settings): boolean {
     return validGroupRegex(settings.traceGroupNameRegex?.trim() ?? '');
   }
   return false;
+}
+
+/**
+ * TraceSettings 的本地草稿只在挂载时从 bot.defaultOncall 初始化，靠 key 重挂来同步外部保存。
+ * Oncall 工作台与「高级」页现在各挂一个编辑器（LazyTabPanel 保留挂载），两处必须用同一份
+ * 完整字段签名：漏掉 traceBytedcli / 跟进补采等字段时，一处保存后另一处不重挂，旧草稿会在
+ * 下次保存时把新值回写覆盖。新增可编辑字段时要一并加进这里。
+ */
+export function traceSettingsRemountKey(bot: Pick<BotDefaultsRow, 'larkAppId' | 'defaultOncall'>): string {
+  const d = bot.defaultOncall ?? {};
+  return JSON.stringify([
+    bot.larkAppId,
+    d.enabled,
+    d.traceDir,
+    d.traceRetentionDays,
+    d.traceGroupNameRegex,
+    d.traceGroupNameRegexEnabled,
+    d.traceScope,
+    d.traceScopeInvalid,
+    d.traceIncludePrivate,
+    d.traceBytedcli,
+    d.traceThreadFollowup,
+    d.traceChatFollowup,
+  ]);
 }
 
 const endpoint = (bot: BotDefaultsRow) => '/api/bots/' + encodeURIComponent(bot.larkAppId) + '/oncall-self-improvement/traces';
@@ -658,6 +682,9 @@ export function TraceViewer(props: Props & {
   const enabled = recordingConfigured(bot.defaultOncall);
   const { data, error, refresh } = useTraceRead<TraceList>(props, props.active && enabled);
   const [expanded, setExpanded] = useState(props.expand || !enabled);
+  // 同一页可能挂载两个 TraceViewer（Oncall 工作台 + 高级页），面板 id 必须实例唯一，
+  // 否则两个 tab 的 aria-controls 指向同一个 id，关联不唯一。
+  const settingsPanelId = useId();
   useEffect(() => { if (props.expand) setExpanded(true); }, [props.expand]);
   const card = useRef<HTMLElement>(null);
   const [wide, setWide] = useState(false);
@@ -787,7 +814,7 @@ export function TraceViewer(props: Props & {
             {data && <span className="oc-badge">{filtered.length}</span>}
           </button>
           <button type="button" role="tab" className="oc-trace-tab" data-trace-tab="settings"
-            aria-selected={expanded} aria-controls="oc-record-settings" onClick={() => setExpanded(true)}>
+            aria-selected={expanded} aria-controls={settingsPanelId} onClick={() => setExpanded(true)}>
             <span className="oc-trace-dot" data-on={enabled || undefined} aria-hidden="true" />
             <span>{tr('ocTrace.tabSettings')}</span>
           </button>
@@ -797,7 +824,7 @@ export function TraceViewer(props: Props & {
         {enabled && !expanded && <button type="button" className="btn-sm" onClick={refresh}>{tr('oncallBoard.refresh')}</button>}
       </div>
     </header>
-    <div id="oc-record-settings" role="tabpanel" hidden={inline || !expanded}>{props.children(data)}</div>
+    <div id={settingsPanelId} data-oc-record-settings="panel" role="tabpanel" hidden={inline || !expanded}>{props.children(data)}</div>
     {showRecords && <div className="oc-trace-records-panel" role="tabpanel">
       <div className="oc-trace-summary-bar" data-on={enabled || undefined}>
         <div className="oc-trace-summary-info">

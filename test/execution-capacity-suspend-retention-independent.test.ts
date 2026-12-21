@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -67,8 +68,7 @@ const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value
 function note(step: string, value: Record<string, unknown>) { evidence.push({ step, ...structuredClone(value) }); }
 function committed(ds: DaemonSession) {
   observer ??= openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'), { readOnly: true });
-  const hit = observer.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string };
-  return JSON.parse(hit.value).records[ds.session.sessionId];
+  return readIndependentCapacityLedger(observer).records[ds.session.sessionId];
 }
 function make(label: string, history = false): DaemonSession {
   const n = ++nextRow;
@@ -388,7 +388,7 @@ describe('independent suspend retention through real worker-pool lifecycle', () 
   it('SQLite second write failure rolls projection and ledger back, timer retries exact exit once', async () => {
     const f = await armed(); expect(pool.suspendWorker(f.a)).toBe(true);
     const db = openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
-    db.exec(`CREATE TRIGGER fail_suspend_capacity BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT, 'independent suspend ledger commit failure'); END;`);
+    db.exec(`CREATE TRIGGER fail_suspend_capacity BEFORE UPDATE ON execution_capacity_records BEGIN SELECT RAISE(ABORT, 'independent suspend ledger commit failure'); END;`);
     const projection = store.getOwnedSession(f.a.session.sessionId)!.executionCapacity;
     try {
       exited(f.w); await microtasks();
