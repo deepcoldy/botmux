@@ -353,6 +353,23 @@ describe('progress-only group context', () => {
     expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_2');
   });
 
+  it('counts property-nested pure status cards as runtime without wedging', async () => {
+    await establish();
+    const propertyStatusCard = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', property: { elements: [{ tag: 'markdown', content: '💭 **处理中 · 12.0s**' }] } },
+      { tag: 'button', text: { content: 'x' } },
+    ] } });
+    const preview = message(1, { sender: { sender_type: 'app', id: 'cli_other' }, msg_type: 'interactive', body: { content: propertyStatusCard } });
+    network.list.mockResolvedValueOnce([message(0), preview, message(2)]);
+    network.detail.mockImplementation(async () => ({ items: [{ body: { content: propertyStatusCard } }] }));
+    const turn = await prepare(2);
+    expect(turn.context.incomplete).toBe(false);
+    expect(turn.context.body).toContain('0');
+    turn.dispatch();
+    turn.confirm();
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_2');
+  });
+
   it('counts a real reply seen only in authoritative detail, not the list status preview', async () => {
     await establish();
     const listStatus = JSON.stringify({ schema: '2.0', body: { elements: [

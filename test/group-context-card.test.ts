@@ -623,3 +623,37 @@ describe('isRuntimeOnlyLegacyCard own/children/property (round 6)', () => {
     ]))).toBe(true);
   });
 });
+
+describe('isRuntimeOnlyLegacyCard property status signal (round 7)', () => {
+  const card = (elements: unknown[]) => JSON.stringify({ schema: '2.0', body: { elements } });
+  const pureStatus = '💭 **处理中 · 12.0s**';
+  it('recognizes a pure status nested under property.elements as a signal leaf', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', property: { elements: [{ tag: 'markdown', content: pureStatus }] } },
+    ]))).toBe(true);
+  });
+  it('recognizes that property status plus runtime buttons as runtime-only', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', property: { elements: [{ tag: 'markdown', content: pureStatus }] } },
+      { tag: 'button' },
+    ]))).toBe(true);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard nested text.property (round 8)', () => {
+  const card = (elements: unknown[]) => JSON.stringify({ schema: '2.0', body: { elements } });
+  const reply = { tag: 'markdown', content: 'PUBLIC_PEER_REPLY' };
+  it.each([
+    ['text.property.content', { tag: 'div', text: { tag: 'plain_text', property: { content: 'PUBLIC_NESTED' } } }],
+    ['text.property.elements', { tag: 'div', text: { tag: 'plain_text', property: { elements: [reply] } } }],
+    ['property.text.property', { tag: 'x', property: { text: { property: { content: 'PUBLIC_DEEP' } } } }],
+  ])('treats nested %s authored text as not runtime-only', (_name, element) => {
+    expect(isRuntimeOnlyLegacyCard(card([element]))).toBe(false);
+  });
+  it('recognizes a deep nested pure status as runtime signal', () => {
+    const ps = '💭 **处理中 · 12.0s**';
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'div', text: { tag: 'plain_text', property: { content: ps } } },
+    ]))).toBe(true);
+  });
+});

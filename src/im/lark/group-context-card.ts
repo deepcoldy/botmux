@@ -425,40 +425,50 @@ function isPureStatusText(text: string): boolean {
   return LEGACY_STATUS.test(trimmed) || DESKTOP_BODY_STATUS.test(trimmed) || DESKTOP_HEADER_STATUS.test(trimmed);
 }
 
+function asCardObject(value: unknown): CardNode | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as CardNode : undefined;
+}
+
+/** Recursively collect element child arrays along the node's own wrapper chain
+ *  (`text`/`property`). This reaches normalized shapes such as
+ *  `text.property.elements` without descending into arbitrary child trees
+ *  (those are classified on their own recursion). */
 function cardChildNodes(node: CardNode): CardNode[] {
   const children: CardNode[] = [];
-  for (const key of ['elements', 'columns', 'actions']) {
-    const value = node[key];
-    if (Array.isArray(value)) children.push(...value.filter((child): child is CardNode => !!child && typeof child === 'object'));
-  }
-  if (node.body && typeof node.body === 'object' && Array.isArray((node.body as CardNode).elements)) {
-    children.push(...((node.body as CardNode).elements as CardNode[]));
-  }
-  // Normalized CardKit nests runs under property.elements.
-  if (node.property && typeof node.property === 'object'
-      && Array.isArray((node.property as CardNode).elements)) {
-    children.push(...((node.property as CardNode).elements as CardNode[]));
-  }
+  const addArray = (value: unknown) => {
+    if (Array.isArray(value)) children.push(...value.filter(asCardObject) as CardNode[]);
+  };
+  const walkWrappers = (value: unknown, depth: number) => {
+    const o = asCardObject(value);
+    if (!o || depth > 8) return;
+    addArray(o.elements);
+    addArray(o.columns);
+    addArray(o.actions);
+    if (o.body) addArray((o.body as CardNode).elements);
+    if (o.text != null) walkWrappers(o.text, depth + 1);
+    if (o.property != null) walkWrappers(o.property, depth + 1);
+  };
+  walkWrappers(node, 0);
   return children;
 }
 
-/** Direct text owned by THIS node (does not aggregate descendants). Includes
- *  the normalized CardKit `property.content` form the projector already reads. */
+/** Direct text owned by THIS node, following normalized text/property wrapper
+ *  chains (`content`, `text.content`, `property.content`,
+ *  `text.property.content`, `property.text.property.content`). It deliberately
+ *  does not descend into element arrays, which are child nodes. */
 function directText(node: CardNode): string {
-  if (typeof node.content === 'string') return node.content;
-  if (typeof node.text === 'string') return node.text;
-  if (node.text && typeof node.text === 'object' && typeof (node.text as CardNode).content === 'string') {
-    return (node.text as CardNode).content as string;
-  }
-  if (node.property && typeof node.property === 'object'
-      && typeof (node.property as CardNode).content === 'string') {
-    return (node.property as CardNode).content as string;
-  }
-  if (node.property && typeof node.property === 'object'
-      && (node.property as CardNode).text && typeof ((node.property as CardNode).text as CardNode).content === 'string') {
-    return (((node.property as CardNode).text as CardNode).content as string);
-  }
-  return '';
+  const parts: string[] = [];
+  const visit = (value: unknown, depth: number) => {
+    if (depth > 8 || value == null) return;
+    if (typeof value === 'string') { parts.push(value); return; }
+    const o = asCardObject(value);
+    if (!o) return;
+    if (typeof o.content === 'string') parts.push(o.content);
+    if (o.text != null) visit(o.text, depth + 1);
+    if (o.property != null) visit(o.property, depth + 1);
+  };
+  visit(node, 0);
+  return parts.join('\n');
 }
 
 /** Classify one card subtree as runtime/process-only. The conservative rule:
@@ -517,7 +527,10 @@ export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
     const id = typeof element.element_id === 'string' ? element.element_id : '';
     if (id && RUNTIME_ID.test(id)) signal = true;
     if (element.tag === 'collapsible_panel' && isLegacyProcess(element)) signal = true;
-    if (isPureStatusText(directText(element))) signal = true;
+    // Signal may live in normalized `property.elements`; renderedText aggregates
+    // it. This only sets the "has a runtime status" gate — the subtree veto
+    // below still rejects any element carrying authored content.
+    if (isPureStatusText(renderedText(element)) || isPureStatusText(directText(element))) signal = true;
     if (!subtreeIsRuntimeOnly(element)) return false;
   }
   return signal;
