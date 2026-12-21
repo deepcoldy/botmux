@@ -3,8 +3,8 @@
 // 宿主网页终端（Dashboard → 管理 → 终端）：dashboard 进程内用 node-pty 起
 //   - 本机登录 shell（passwd 里登记的那个，`-l`，HOME 起步）——不问目录、不继承
 //     dashboard 进程 env，按 SSH 登录的口径给一份干净环境，其余交给用户自己的 rc；
-//   - `tmux attach` 到本机任一 tmux session（botmux 托管的 `bmx-*` 带 ignore-size，
-//     不改 bot 窗口尺寸）；
+//   - `tmux attach` 到本机任一 tmux session（托管 `bmx-*` 使用 ignore-size 连接，
+//     收到前台网页的尺寸请求时显式调整活动窗口）；
 //   - `herdr session attach` 到本机 herdr session。
 // 多个终端并存、浏览器断开后保留一段时间，刷新/换设备打开都能续上。
 //
@@ -91,8 +91,8 @@ const DEFAULT_ROWS = 32;
  * 一条本地 display-message，2s 是「最多 2s 滞后」与进程开销的折中。
  */
 const FIXED_SIZE_POLL_MS = 2_000;
-/** display-message 取当前活动窗口的宽高与状态栏行数（status: on/off/2..5）。 */
-const NATIVE_SIZE_FORMAT = '#{window_width} #{window_height} #{status}';
+/** display-message 取当前活动窗口的 ID、宽高与状态栏行数（status: on/off/2..5）。 */
+const NATIVE_SIZE_FORMAT = '#{window_id} #{window_width} #{window_height} #{status}';
 
 const DEFAULT_LOGIN_PATH = process.platform === 'darwin'
   ? '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
@@ -117,6 +117,12 @@ interface NativeSizeProbe {
   prefix: string[];
   /** `display-message -t` 目标，形如 `=<session>:`（活动窗口）。 */
   targetArg: string;
+}
+
+interface ManagedResize {
+  client: Client;
+  cols: number;
+  rows: number;
 }
 
 interface HostTerminal {
@@ -144,8 +150,9 @@ interface HostTerminal {
   idleTimer: NodeJS.Timeout | null;
   /** 固定原生网格的窗口尺寸轮询句柄（仅 fixedSize）。 */
   sizeTimer: NodeJS.Timeout | null;
-  /** 一轮尺寸查询未完成时为 true：interval 重叠触发直接跳过，避免慢旧结果乱序覆盖新尺寸。 */
-  sizePollInFlight: boolean;
+  /** 尺寸探测与调整共用一个串行入口，避免较早的探测结果覆盖新的网格。 */
+  sizeSyncInFlight: boolean;
+  pendingResize: ManagedResize | null;
   /** 轮询 tmux 窗口尺寸所需的探测目标（仅 fixedSize）。 */
   sizeProbe: NativeSizeProbe | null;
   lastRedrawAt: number;
@@ -285,20 +292,20 @@ function run(file: string, args: string[], env?: NodeJS.ProcessEnv): Promise<Exe
 }
 
 /**
- * 解析 `display-message -p '#{window_width} #{window_height} #{status}'`。
  * attach PTY 行数 = 窗口高度 + 状态栏行数（on=1 / off=0 / 2..5 为多行状态）。
  * 尺寸落到 clamp 区间外（PTY winsize 是 u16，且网页明确拒绝静默裁切）或格式不符时
  * 返回 null：创建路径据此回 tmux_size_unavailable，轮询路径保留旧网格等下一轮。
  */
-export function parseManagedTmuxSize(stdout: string): { cols: number; rows: number } | null {
-  const match = stdout.trim().match(/^(\d+) (\d+) (on|off|[0-5])$/);
+function parseManagedTmuxSize(stdout: string): { windowId: string; cols: number; rows: number; statusRows: number } | null {
+  const match = stdout.trim().match(/^(@\d+) (\d+) (\d+) (on|off|[0-5])$/);
   if (!match) return null;
-  const statusRows = match[3] === 'on' ? 1 : match[3] === 'off' ? 0 : Number(match[3]);
-  const cols = Number(match[1]);
-  const rows = Number(match[2]) + statusRows;
+  const [, windowId, width, height, status] = match;
+  const statusRows = status === 'on' ? 1 : status === 'off' ? 0 : Number(status);
+  const cols = Number(width);
+  const rows = Number(height) + statusRows;
   const clamped = clampTerminalSize(cols, rows);
   if (!clamped || clamped.cols !== cols || clamped.rows !== rows) return null;
-  return { cols, rows };
+  return { windowId, cols, rows, statusRows };
 }
 
 /** 查子进程的前台进程组，给它发 SIGWINCH 让全屏程序整屏重绘（默认动作是忽略，安全）。 */
@@ -329,6 +336,8 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     delete env.TMUX_PANE;
     return env;
   };
+  const readNativeSize = (probe: NativeSizeProbe) => run(probe.bin,
+    [...probe.prefix, 'display-message', '-p', '-t', probe.targetArg, NATIVE_SIZE_FORMAT], tmuxListEnv());
 
   /** 列出一个 server 上的 session；`managedOnly` 只保留 `bmx-*`（托管 socket 上的其它东西不归这里管）。 */
   async function listTmuxServer(
@@ -437,17 +446,17 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
         if (probe.ok) { prefix = candidate; break; }
       }
       if (!prefix) return { error: 'tmux_session_not_found' };
-      // 托管会话的窗口尺寸由 worker 管，这边 attach 不能把它撑大/缩小。
+      // attach 本身不参与尺寸协商。打开时先按原生网格重放，前台浏览器再请求调整。
       const sizeFlags = target.session.startsWith('bmx-') ? ['-f', 'ignore-size'] : [];
       let size: SpawnSpec['size'];
       let sizeProbe: SpawnSpec['sizeProbe'];
       if (sizeFlags.length) {
         const targetArg = `${exact}:`;
-        const native = await run(bin, [...prefix, 'display-message', '-p', '-t', targetArg, NATIVE_SIZE_FORMAT], tmuxListEnv());
+        sizeProbe = { bin, prefix, targetArg };
+        const native = await readNativeSize(sizeProbe);
         const parsed = native.ok ? parseManagedTmuxSize(native.stdout) : null;
         if (!parsed) return { error: 'tmux_size_unavailable' };
         size = parsed;
-        sizeProbe = { bin, prefix, targetArg };
       }
       return {
         file: bin,
@@ -697,7 +706,8 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       stallTimer: null,
       idleTimer: null,
       sizeTimer: null,
-      sizePollInFlight: false,
+      sizeSyncInFlight: false,
+      pendingResize: null,
       sizeProbe: spec.sizeProbe ?? null,
       lastRedrawAt: 0,
       exited: false,
@@ -714,39 +724,57 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
   }
 
   /**
-   * 固定原生网格跟随托管 tmux 窗口的后续尺寸变化：轮询 display-message，变了就同步
-   * attach PTY 并向所有客户端广播 size（客户端按输出流顺序改本地网格）。轮询是兜底，
-   * 间隔见 FIXED_SIZE_POLL_MS 的依据。
+   * worker 或本机 tmux 客户端也能调整窗口。轮询让网页跟随这类外部变化；网页发起的调整
+   * 走同一个串行入口，直接读取确认结果。
    */
   function startFixedSizeWatch(term: HostTerminal): void {
     const intervalMs = deps.fixedSizePollMs ?? FIXED_SIZE_POLL_MS;
-    const tick = (): void => { void pollFixedSize(term); };
+    const tick = (): void => { void syncManagedSize(term); };
     term.sizeTimer = setInterval(tick, intervalMs);
     term.sizeTimer.unref?.();
   }
 
-  async function pollFixedSize(term: HostTerminal): Promise<void> {
+  async function syncManagedSize(term: HostTerminal): Promise<void> {
     const probe = term.sizeProbe;
-    // 间隔（2s）可能短于查询超时（3s）：上一轮未结束就跳过本次，保证查询串行、
-    // 不会出现「慢旧 A 在快新 B 之后才返回」把网格改回旧尺寸。
-    if (term.exited || !probe || term.sizePollInFlight) return;
-    term.sizePollInFlight = true;
+    if (term.exited || !probe || term.sizeSyncInFlight) return;
+    term.sizeSyncInFlight = true;
+    const request = term.pendingResize;
+    term.pendingResize = null;
     try {
-      const read = deps.readManagedSize
-        ?? ((p: NativeSizeProbe) => run(p.bin, [...p.prefix, 'display-message', '-p', '-t', p.targetArg, NATIVE_SIZE_FORMAT], tmuxListEnv()));
-      const r = await read(probe);
+      const read = request ? readNativeSize : deps.readManagedSize ?? readNativeSize;
+      const result = await read(probe);
       if (term.exited) return;
-      const next = r.ok ? parseManagedTmuxSize(r.stdout) : null;
-      // 读不到 / 尺寸越界：保留当前网格，下一轮再试（窗口可能正在 resize 中途）。
-      if (!next || (next.cols === term.cols && next.rows === term.rows)) return;
-      applyFixedSize(term, next.cols, next.rows);
+      let next = result.ok ? parseManagedTmuxSize(result.stdout) : null;
+      // 探测期间用户可能连发多次尺寸，或已经把页面切到后台。只提交仍有效的请求。
+      if (next && request && !term.pendingResize && term.clients.has(request.client) && !request.client.hidden) {
+        const paneRows = Math.max(1, request.rows - next.statusRows);
+        if (request.cols !== next.cols || paneRows + next.statusRows !== next.rows) {
+          const resized = await run(probe.bin, [
+            ...probe.prefix, 'resize-window', '-t', next.windowId,
+            '-x', String(request.cols), '-y', String(paneRows),
+          ], tmuxListEnv());
+          if (term.exited) return;
+          // tmux 可以拒绝请求，或在此期间切换窗口。以实际的活动窗口为准。
+          const actual = await readNativeSize(probe);
+          if (term.exited) return;
+          next = actual.ok ? parseManagedTmuxSize(actual.stdout) : null;
+          if (!resized.ok) logger.debug(`[host-terminal] tmux resize failed for ${term.id}`);
+        }
+      }
+      if (next && (next.cols !== term.cols || next.rows !== term.rows)) {
+        applySize(term, next.cols, next.rows);
+      } else if (request) {
+        // 回给请求端实际尺寸，失败时也能撤销浏览器的乐观记录。
+        sendControl(request.client.ws, { t: 'size', cols: term.cols, rows: term.rows });
+      }
     } finally {
-      term.sizePollInFlight = false;
+      term.sizeSyncInFlight = false;
+      if (!term.exited && term.pendingResize) void syncManagedSize(term);
     }
   }
 
-  /** 把固定网格推进到新的原生尺寸：先排空旧网格输出，再改 PTY 并广播，顺序与手动 resize 一致。 */
-  function applyFixedSize(term: HostTerminal, cols: number, rows: number): void {
+  /** 先排空旧网格输出，再改 PTY，所有浏览器（含发起者）按输出流顺序更新网格。 */
+  function applySize(term: HostTerminal, cols: number, rows: number): void {
     flush(term);
     term.cols = cols;
     term.rows = rows;
@@ -914,19 +942,17 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       if (c.stale && !c.hidden && c.unacked < HOST_TERMINAL_LOW_WATER) resync(term, c);
       updateBackpressure(term);
     } else if (msg.t === 'resize') {
+      if (term.sizeProbe && c.hidden) return;
       setOwner(term, c);
-      if (term.fixedSize || (msg.cols === term.cols && msg.rows === term.rows)) {
+      if (term.sizeProbe) {
+        term.pendingResize = { client: c, cols: msg.cols, rows: msg.rows };
+        void syncManagedSize(term);
+      } else if (msg.cols === term.cols && msg.rows === term.rows) {
         // 没变也回给发起者：它的乐观尺寸可能和真实 PTY 对不上，让它对齐。
         sendControl(c.ws, { t: 'size', cols: term.cols, rows: term.rows });
-        return;
+      } else {
+        applySize(term, msg.cols, msg.rows);
       }
-      // 旧网格上产生、还没发出去的输出先发完，再通知改网格（各端按到达顺序解析）。
-      flush(term);
-      term.cols = msg.cols;
-      term.rows = msg.rows;
-      try { term.proc.resize(msg.cols, msg.rows); } catch { /* pty gone */ }
-      // 所有端（含发起者）都只在收到这条之后、按输出流顺序改本地网格。
-      for (const other of term.clients) sendControl(other.ws, { t: 'size', cols: msg.cols, rows: msg.rows });
     } else if (msg.t === 'visibility') {
       c.hidden = msg.hidden;
       if (msg.hidden) handOffOwner(term, c);

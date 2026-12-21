@@ -680,7 +680,7 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
     expect(await waitForClient('bmx-12345678')).toContain('ignore-size');
   });
 
-  it('shows the entire managed window in a smaller viewer without resizing its native pane', async () => {
+  it('replays the native grid first, then fits the managed pane and broadcasts the confirmed size', async () => {
     tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
     tmux('send-keys', '-t', 'bmx-12345678', "printf '\\033[2J\\033[H\\033[38;1H\\033[7mMODEL-SELECTED\\033[0m'", 'Enter');
     harness = await startHarness({ tmuxArgs: ['-L', socket] });
@@ -692,9 +692,30 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
     const c = client(wsUrl(harness, created.json.terminal.id));
     await c.opened();
     await c.waitFor(() => c.text().includes('MODEL-SELECTED'), 'bottom model selection');
+    const follower = client(wsUrl(harness, created.json.terminal.id));
+    await follower.opened();
     c.control({ t: 'resize', cols: 60, rows: 16 });
-    await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 100 && m.rows === 41), 'fixed grid reply');
-    expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{window_width}x#{window_height}').trim()).toBe('100x40');
+    for (const viewer of [c, follower]) {
+      await viewer.waitFor(() => viewer.controls.some((m: any) => m.t === 'size' && m.cols === 60 && m.rows === 16), 'confirmed managed grid');
+    }
+    const dimensions = () => tmux('display-message', '-p', '-t', 'bmx-12345678', '#{pane_width}x#{pane_height}').trim();
+    expect(dimensions()).toBe('60x15');
+
+    tmux('set-option', '-t', 'bmx-12345678', 'status', '2');
+    try {
+      c.control({ t: 'resize', cols: 182, rows: 62 });
+      await follower.waitFor(() => follower.controls.some((m: any) => m.t === 'size' && m.cols === 182 && m.rows === 62), 'expanded grid');
+      expect(dimensions()).toBe('182x60');
+
+      follower.control({ t: 'visibility', hidden: true });
+      follower.control({ t: 'resize', cols: 40, rows: 12 });
+      // 同一 WS 上的输入是处理完成的哨兵。后台 resize 即使到达也不能接管尺寸。
+      follower.input('printf "BACKGROUND-%s\\n" READY\r');
+      await c.waitFor(() => c.text().includes('BACKGROUND-READY'), 'processed background input');
+      expect(dimensions()).toBe('182x60');
+    } finally {
+      tmux('set-option', '-t', 'bmx-12345678', 'status', 'on');
+    }
   });
 
   it('rejects an oversized managed grid instead of silently cropping it', async () => {
@@ -740,7 +761,7 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
         // 第一轮故意卡住，模拟超过轮询间隔 / 查询超时的慢查询。
         return new Promise<{ ok: boolean; stdout: string }>(resolve => { resolveSlow = resolve; });
       }
-      return Promise.resolve({ ok: true, stdout: '120 45 on' });
+      return Promise.resolve({ ok: true, stdout: '@1 120 45 on' });
     });
     harness = await startHarness({ tmuxArgs: ['-L', socket], fixedSizePollMs: 20, readManagedSize });
     const created = await request(harness.base, 'POST', '/api/host-terminal', {
@@ -755,7 +776,7 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
     expect(readManagedSize).toHaveBeenCalledTimes(1);
     // 慢旧查询最终返回 140x50（140x51）：此时没有更新的一轮，它是唯一观测，会生效；
     // 关键是重叠被杜绝——下面放行后下一轮读到新尺寸 120x45 并收敛，不会再被旧值覆盖。
-    resolveSlow?.({ ok: true, stdout: '140 50 on' });
+    resolveSlow?.({ ok: true, stdout: '@1 140 50 on' });
     await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 140 && m.rows === 51), 'slow poll applies', 5_000);
     await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 120 && m.rows === 46), 'next poll converges', 5_000);
     const sizes = c.controls.filter((m: any) => m.t === 'size').map((m: any) => `${m.cols}x${m.rows}`);

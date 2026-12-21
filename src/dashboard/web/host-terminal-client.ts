@@ -21,6 +21,7 @@ import { WEB_TERMINAL_APPEARANCE } from '../../core/web-terminal-appearance.js';
 import {
   HOST_TERMINAL_ACK_BYTES,
   HOST_TERMINAL_API,
+  clampTerminalSize,
   hostTerminalTargetKey,
   hostTerminalWsPath,
   parseServerControl,
@@ -331,7 +332,7 @@ export class HostTerminalView {
     });
     // onBinary 只来自用户（X10 编码的鼠标上报），重放期间也照常发。
     this.term.onBinary(data => {
-      this.claimSize(true);
+      if (!this.info?.fixedSize) this.claimSize(true);
       const bytes = new Uint8Array(data.length);
       for (let i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i) & 0xff;
       this.sendBytes(bytes);
@@ -347,7 +348,7 @@ export class HostTerminalView {
       this.fixedGridViewportHeight = viewport;
       // Font/viewport reflow is not a request to read older output. Keep the existing follow intent.
       if (resized && this.info?.fixedSize) {
-        this.scheduleFit();
+        this.followFixedGridBottom();
         return;
       }
       this.fixedGridFollow = this.element.scrollHeight - this.element.clientHeight - this.element.scrollTop <= 2;
@@ -430,11 +431,12 @@ export class HostTerminalView {
     // 只有真实键盘输入才恢复实时底部。两类非键盘来源都不能把用户正在回看的外层网格
     // 拉回底部：① 手势在边界交还后由 xterm 合成的导航（gestureNavigation，可能是
     // 鼠标字节或 ESC[A/B）；② 真实鼠标点击 / 移动上报（isMouseReport）。
-    if (!this.gestureNavigation && !HostTerminalView.isMouseReport(data)) {
+    const navigating = this.gestureNavigation || HostTerminalView.isMouseReport(data);
+    if (!navigating) {
       this.fixedGridFollow = true;
       this.followFixedGridBottom();
     }
-    this.claimSize(true);
+    if (!this.info?.fixedSize || !navigating) this.claimSize(true);
     this.sendBytes(encoder.encode(data));
   }
 
@@ -703,17 +705,16 @@ export class HostTerminalView {
     if (this.opened) return;
     this.opened = true;
     this.term.open(this.element);
-    this.resizeObserver.observe(this.element);
+    // 跟随另一端时，原生网格溢出可能出现外层滚动条。只观察外框变化，避免滚动条触发抢回尺寸。
+    this.resizeObserver.observe(this.element, { box: 'border-box' });
     this.hookImeTextarea();
   }
 
   /** 按真实字宽算出的尺寸（建 PTY 时直接用，免得起完再 resize 一次）。 */
   proposedSize(): { cols: number; rows: number } | null {
-    if (!this.opened) return null;
+    if (!this.opened || !this.element.isConnected || this.element.clientWidth === 0) return null;
     const d = this.fit.proposeDimensions();
-    return d && Number.isFinite(d.cols) && Number.isFinite(d.rows) && d.cols > 1 && d.rows > 0
-      ? { cols: d.cols, rows: d.rows }
-      : null;
+    return d ? clampTerminalSize(d.cols, d.rows) : null;
   }
 
   /** 绑定服务端终端并连上 WS。 */
@@ -793,6 +794,8 @@ export class HostTerminalView {
     const ws = new WebSocket(wsUrl(this.info.id));
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+    this.serverSize = null;
+    if (this.resizeTimer !== null) { clearTimeout(this.resizeTimer); this.resizeTimer = null; }
     this.jsonFrames = false;
     const thisGen = ++this.connGen;
     this.clipboardRepair = null;
@@ -911,7 +914,10 @@ export class HostTerminalView {
       if (replay) this.replaying--;
       if (gen === this.connGen) this.followFixedGridBottom();
       if (gen === this.connGen) this.onProcessed(n);
-      if (claimAfter && this.active && this.opened && !document.hidden) this.claimSize(true);
+      if (claimAfter && gen === this.connGen) {
+        if (this.info?.fixedSize) this.scheduleFit();
+        else this.claimSize(true);
+      }
     });
   }
 
@@ -946,7 +952,7 @@ export class HostTerminalView {
   }
 
   // ── 尺寸 ────────────────────────────────────────────────────────────────
-  // 「谁在用听谁的」：本端有交互（输入 / 点按 / 容器变化 / 切到前台）就请求把 PTY 改成自己
+  // 「谁在用听谁的」：本端有交互（输入 / 点按 / 容器变化 / 切到前台）就请求把终端改成自己
   // 容器的尺寸。本地网格不自己改，只跟服务端的 `size` 事件走（本端发起的也会回过来），
   // 按输出流顺序生效——网格因此始终等于「这段输出产生时的 PTY 尺寸」。
   private scheduleFit(): void {
@@ -960,6 +966,7 @@ export class HostTerminalView {
             this.fitFrame = null;
             this.updateFollowing();
             this.followFixedGridBottom();
+            this.claimSize();
           });
         });
         return;
@@ -968,37 +975,27 @@ export class HostTerminalView {
     });
   }
 
-  /** 本地容器按真实字宽能放下的网格。 */
-  private containerGrid(): { cols: number; rows: number } | null {
-    if (!this.opened || !this.element.isConnected || this.element.clientWidth === 0) return null;
-    const d = this.fit.proposeDimensions();
-    if (!d || !Number.isFinite(d.cols) || !Number.isFinite(d.rows) || d.cols < 2 || d.rows < 1) return null;
-    return { cols: d.cols, rows: d.rows };
-  }
-
   /**
    * 请求 PTY 改成本地容器的尺寸。后台标签页、隐藏标签不接管。
-   * immediate：由输入触发时必须同步先发 resize——同一条 WS 保序，PTY 先变尺寸再收到按键，
-   * 否则刚接管时敲的命令（`ls`、`stty size`）还按别的端的尺寸排版。
+   * immediate：由输入触发时先发 resize，跳过拖拽窗口时用的节流。
    */
   private claimSize(immediate = false): void {
-    if (this.info?.fixedSize) return;
-    if (!this.active || document.hidden) return;
-    const want = this.containerGrid();
+    if (!this.active || document.hidden || !this.serverSize) return;
+    const want = this.proposedSize();
     if (!want) return;
     if (this.serverSize && this.serverSize.cols === want.cols && this.serverSize.rows === want.rows) return;
     if (this.ws?.readyState !== WebSocket.OPEN) return;
     const send = () => {
       if (this.resizeTimer !== null) { clearTimeout(this.resizeTimer); this.resizeTimer = null; }
-      if (this.ws?.readyState !== WebSocket.OPEN) return;
-      const size = this.containerGrid();
+      if (!this.active || document.hidden || this.ws?.readyState !== WebSocket.OPEN) return;
+      const size = this.proposedSize();
       if (!size) return;
       if (this.serverSize && this.serverSize.cols === size.cols && this.serverSize.rows === size.rows) return;
       // 乐观记下：同一尺寸不重复请求；真正改网格等服务端回 `size`。
       this.serverSize = size;
       this.sendControl({ t: 'resize', ...size });
     };
-    if (immediate || !this.serverSize) { send(); return; }
+    if (immediate) { send(); return; }
     // 拖拽窗口时尾随节流——每次 resize 都会让 TUI 整屏重画。
     if (this.resizeTimer === null) this.resizeTimer = window.setTimeout(send, RESIZE_SEND_MS);
   }
@@ -1028,13 +1025,7 @@ export class HostTerminalView {
 
   /** 网格和本地容器对不上 = 正按别的端的尺寸显示（UI 上提示「跟随其它端」）。 */
   private updateFollowing(): void {
-    // 固定原生网格（托管 tmux）的尺寸由 tmux 窗口决定，刻意不随浏览器容器协商；
-    // 这里不存在「别的端主导尺寸」，也不能点按接管，因此不显示「跟随其它端」徽章。
-    if (this.info?.fixedSize) {
-      if (this.following) { this.following = false; this.onChange(); }
-      return;
-    }
-    const want = this.active ? this.containerGrid() : null;
+    const want = this.active ? this.proposedSize() : null;
     const following = !!want && (want.cols !== this.term.cols || want.rows !== this.term.rows);
     if (following !== this.following) {
       this.following = following;
