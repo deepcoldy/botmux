@@ -350,6 +350,64 @@ describe('deliveredPromptCatalog worker delivery boundary', () => {
     ).toEqual([]);
     expect(rotationFenced.scope.deliveredPromptCatalog).toBeUndefined();
   });
+
+  it('rejects deferred binding when the CLI identity changed before the first id lands (#5749)', () => {
+    const { scope, armArgvOpening, persist } = deliveryFixture(null);
+    scope.lastInitConfig.cliId = 'grok';
+    armArgvOpening({
+      epoch: scope.promptCatalogNativeIdentityEpoch,
+      cliId: 'grok',
+      skillCatalogFingerprint: 'skill-grok',
+      isCurrent: () => true,
+    });
+    // A replacement init for another CLI swapped lastInitConfig while the
+    // single slot still held the old spawn's proof.
+    scope.lastInitConfig.cliId = 'opencode';
+    persist('opencode-native-1');
+    expect(
+      scope.send.mock.calls.map(c => c[0]).filter(m => m.type === 'delivered_prompt_catalog'),
+    ).toEqual([]);
+    expect(scope.deliveredPromptCatalog).toBeUndefined();
+    expect(scope.pendingArgvOpeningPromptCatalog).toBeUndefined();
+  });
+
+  it('does not arm the durable ledger when the first cli_session_id was not published (#5749)', () => {
+    const { scope, armArgvOpening, persist } = deliveryFixture(null);
+    scope.lastInitConfig.cliId = 'grok';
+    armArgvOpening({
+      epoch: scope.promptCatalogNativeIdentityEpoch,
+      cliId: 'grok',
+      skillCatalogFingerprint: 'skill-grok',
+      isCurrent: () => true,
+    });
+    // No worker session identity: publishCliSessionIdToDaemon refuses and the
+    // daemon never receives cli_session_id, so the catalog must not be ledgered.
+    scope.sessionId = undefined;
+    persist('grok-native-1');
+    expect(
+      scope.send.mock.calls.map(c => c[0]).filter(m => m.type === 'delivered_prompt_catalog'),
+    ).toEqual([]);
+    expect(scope.deliveredPromptCatalog).toBeUndefined();
+    expect(scope.pendingArgvOpeningPromptCatalog).toBeUndefined();
+  });
+
+  it('publishes the deferred catalog exactly once when the same native id is reobserved (#5749)', () => {
+    const { scope, armArgvOpening, persist } = deliveryFixture(null);
+    scope.lastInitConfig.cliId = 'grok';
+    armArgvOpening({
+      epoch: scope.promptCatalogNativeIdentityEpoch,
+      cliId: 'grok',
+      skillCatalogFingerprint: 'skill-grok',
+      isCurrent: () => true,
+    });
+    persist('grok-native-1');
+    persist('grok-native-1');
+    const catalogMessages = scope.send.mock.calls
+      .map(call => call[0])
+      .filter(message => message.type === 'delivered_prompt_catalog');
+    expect(catalogMessages).toHaveLength(1);
+    expect(scope.pendingArgvOpeningPromptCatalog).toBeUndefined();
+  });
 });
 
 function flushCatalogFixture(
