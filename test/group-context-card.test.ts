@@ -657,3 +657,30 @@ describe('isRuntimeOnlyLegacyCard nested text.property (round 8)', () => {
     ]))).toBe(true);
   });
 });
+
+describe('isRuntimeOnlyLegacyCard recursive normalization (round 9)', () => {
+  const card = (elements: unknown[], header?: unknown) => JSON.stringify({ schema: '2.0', header, body: { elements } });
+  const reply = { tag: 'markdown', content: 'PUBLIC_PEER_REPLY' };
+  const ps = '💭 **处理中 · 12.0s**';
+  it('flattens nested Format A element arrays and still finds authored reply', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: ps },
+      { tag: 'div', elements: [[reply]] },
+    ]))).toBe(false);
+  });
+  it('recognizes a status under div.text.property.elements', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'div', text: { tag: 'plain_text', property: { elements: [{ tag: 'markdown', content: ps }] } } },
+    ]))).toBe(true);
+  });
+  it('recognizes a bold-normalized status without ** markers', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', property: { content: '💭 处理中 · 12.0s' }, textStyle: { attributes: ['bold'] } },
+    ]))).toBe(true);
+  });
+  it('fails closed on depth beyond the limit instead of treating unknown as empty', () => {
+    let deep: unknown = { content: ps };
+    for (let i = 0; i < 12; i += 1) deep = { property: deep };
+    expect(isRuntimeOnlyLegacyCard(card([deep]))).toBe(false);
+  });
+});

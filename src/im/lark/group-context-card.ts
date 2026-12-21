@@ -411,100 +411,94 @@ export function projectGroupContextCard(
   return { kind: 'unresolved' };
 }
 
-// Full-line status forms. The strict end anchor matters: a status prefix on a
-// Markdown node that also contains a reply line is authored content, not a
-// pure runtime card.
+// Bounded legacy runtime-status labels (same allowlist as LEGACY_STATUS).
+const RUNTIME_STATUS_LABEL = /^(?:等待执行|等待响应|Queued|Waiting for a response|处理中|Working|等待你确认|Waiting for your response|正在停止|已停止|Stopping|Stopped|已完成|Completed|执行失败|Failed|执行状态待确认|Interrupted)$/u;
 const DESKTOP_BODY_STATUS = /^\[卡片: 🖥️ [^\r\n]*— (?:启动中…|工作中|等待输入|已处理 · 判定无需回复|已完成|正在分析…|长时间无进展|已中断|限额已达|可重试|Starting…|Working|Awaiting input|Handled · no reply needed|Completed|Analyzing…|No recent progress|Interrupted|Limit reached|Ready to retry)(?:[：:][^\r\n]*)?\]$/u;
 const DESKTOP_HEADER_STATUS = /^🖥️ [^\r\n]*— (?:启动中…|工作中|等待输入|已处理 · 判定无需回复|已完成|正在分析…|长时间无进展|已中断|限额已达|可重试|Starting…|Working|Awaiting input|Handled · no reply needed|Completed|Analyzing…|No recent progress|Interrupted|Limit reached|Ready to retry)(?:[：:][^\r\n]*)?$/u;
-const TEXT_CARRIER_TAG = /^(?:markdown|plain_text|lark_md|text|span|div|heading[1-9]?|blockquote)$/u;
 const MEDIA_OR_DATA_TAG = /^(?:img|image|img_v2|table|chart)$/u;
+const MAX_CARD_DEPTH = 8;
 
-function isPureStatusText(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed || /[\r\n]/u.test(trimmed)) return false;
-  return LEGACY_STATUS.test(trimmed) || DESKTOP_BODY_STATUS.test(trimmed) || DESKTOP_HEADER_STATUS.test(trimmed);
+interface CardAnalysis {
+  /** A runtime status/control signal exists in this subtree. */
+  runtimeSignal: boolean;
+  /** Authoritative authored text/media/data exists (must never be skipped). */
+  authored: boolean;
+  /** Depth/shape could not be fully analyzed -> fail closed. */
+  uncertain: boolean;
 }
 
-function asCardObject(value: unknown): CardNode | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as CardNode : undefined;
-}
+const EMPTY_ANALYSIS: CardAnalysis = { runtimeSignal: false, authored: false, uncertain: false };
 
-/** Recursively collect element child arrays along the node's own wrapper chain
- *  (`text`/`property`). This reaches normalized shapes such as
- *  `text.property.elements` without descending into arbitrary child trees
- *  (those are classified on their own recursion). */
-function cardChildNodes(node: CardNode): CardNode[] {
-  const children: CardNode[] = [];
-  const addArray = (value: unknown) => {
-    if (Array.isArray(value)) children.push(...value.filter(asCardObject) as CardNode[]);
+function combineAnalysis(parts: CardAnalysis[]): CardAnalysis {
+  return {
+    runtimeSignal: parts.some(part => part.runtimeSignal),
+    authored: parts.some(part => part.authored),
+    uncertain: parts.some(part => part.uncertain),
   };
-  const walkWrappers = (value: unknown, depth: number) => {
-    const o = asCardObject(value);
-    if (!o || depth > 8) return;
-    addArray(o.elements);
-    addArray(o.columns);
-    addArray(o.actions);
-    if (o.body) addArray((o.body as CardNode).elements);
-    if (o.text != null) walkWrappers(o.text, depth + 1);
-    if (o.property != null) walkWrappers(o.property, depth + 1);
-  };
-  walkWrappers(node, 0);
-  return children;
 }
 
-/** Direct text owned by THIS node, following normalized text/property wrapper
- *  chains (`content`, `text.content`, `property.content`,
- *  `text.property.content`, `property.text.property.content`). It deliberately
- *  does not descend into element arrays, which are child nodes. */
-function directText(node: CardNode): string {
-  const parts: string[] = [];
-  const visit = (value: unknown, depth: number) => {
-    if (depth > 8 || value == null) return;
-    if (typeof value === 'string') { parts.push(value); return; }
-    const o = asCardObject(value);
-    if (!o) return;
-    if (typeof o.content === 'string') parts.push(o.content);
-    if (o.text != null) visit(o.text, depth + 1);
-    if (o.property != null) visit(o.property, depth + 1);
-  };
-  visit(node, 0);
-  return parts.join('\n');
+/** Recognize a single runtime status line. CardKit textStyle=bold normalizes
+ *  away the Markdown `**`, so match the bounded label with or without markers. */
+function isRuntimeStatusLine(raw: string): boolean {
+  const t = raw.replace(/\*\*/g, '').trim();
+  if (!t || /[\r\n]/u.test(t)) return false;
+  if (DESKTOP_BODY_STATUS.test(raw.trim()) || DESKTOP_HEADER_STATUS.test(raw.trim())) return true;
+  const withoutDuration = t.replace(/\s*·\s*\d+(?:\.\d+)?s$/u, '').trim();
+  const label = withoutDuration.replace(/^(?:⏳|💭|🙋|⏹️?|✅|❌|⚠️?)\s*/u, '').trim();
+  return RUNTIME_STATUS_LABEL.test(label);
 }
 
-/** Classify one card subtree as runtime/process-only. The conservative rule:
- *   - definitive runtime controls / runtime-id subtrees are runtime;
- *   - media/data carriers are authored unless a runtime-id ancestor caught them;
- *   - non-status own text vetoes immediately;
- *   - a pure-status own text still requires every child to be runtime;
- *   - no own text + children => recurse (including div/note/unknown containers);
- *   - only an empty text leaf is runtime; other empty/unknown leaves fail
- *     closed (unverified) so authored content is never dropped. */
-function subtreeIsRuntimeOnly(node: CardNode): boolean {
-  if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
+/** Recursive, shape-tolerant analysis. Arrays (including Format A's nested
+ *  `elements: [[...]]`) are flattened; wrapper chains (text/property/body/
+ *  header) are followed. Depth overflow is uncertain so callers fail closed. */
+function analyzeCardValue(value: unknown, depth: number): CardAnalysis {
+  if (depth > MAX_CARD_DEPTH) return { runtimeSignal: false, authored: false, uncertain: true };
+  if (value == null) return EMPTY_ANALYSIS;
+  if (typeof value === 'string') {
+    const t = value.trim();
+    if (!t) return EMPTY_ANALYSIS;
+    return isRuntimeStatusLine(t)
+      ? { runtimeSignal: true, authored: false, uncertain: false }
+      : { runtimeSignal: false, authored: true, uncertain: false };
+  }
+  if (Array.isArray(value)) {
+    return combineAnalysis(value.map(item => analyzeCardValue(item, depth + 1)));
+  }
+  if (typeof value !== 'object') return EMPTY_ANALYSIS;
+  const node = value as CardNode;
   const id = typeof node.element_id === 'string' ? node.element_id : '';
-  if (id && RUNTIME_ID.test(id)) return true;
-  if (node.tag === 'collapsible_panel' && isLegacyProcess(node)) return true;
-  if (node.tag === 'button' || node.tag === 'hr' || node.tag === 'hr_divider') return true;
-  // Authored media/data carriers are substantive unless a runtime-id ancestor
-  // already short-circuited above.
-  if (typeof node.tag === 'string' && MEDIA_OR_DATA_TAG.test(node.tag)) return false;
+  // Definitive runtime rows/controls: prune the whole subtree (process logs,
+  // button labels, usage/thinking/tools rows are not authored answers).
+  if (id && RUNTIME_ID.test(id)) return { runtimeSignal: true, authored: false, uncertain: false };
+  if (node.tag === 'collapsible_panel' && isLegacyProcess(node)) {
+    return { runtimeSignal: true, authored: false, uncertain: false };
+  }
+  if (node.tag === 'button' || node.tag === 'hr' || node.tag === 'hr_divider') {
+    return { runtimeSignal: true, authored: false, uncertain: false };
+  }
+  if (typeof node.tag === 'string' && MEDIA_OR_DATA_TAG.test(node.tag)) {
+    return { runtimeSignal: false, authored: true, uncertain: false };
+  }
 
-  const own = directText(node).trim();
-  const statusOwn = own ? isPureStatusText(own) : false;
-  if (own && !statusOwn) return false;
-
-  const kids = cardChildNodes(node);
-  if (kids.length) return kids.every(subtreeIsRuntimeOnly);
-
-  if (statusOwn) return true;
-  // Empty text carrier leaf is runtime; any other empty/unknown leaf fails closed.
-  return typeof node.tag === 'string' && TEXT_CARRIER_TAG.test(node.tag) && own === '';
+  const childValues: unknown[] = [];
+  const push = (child: unknown) => { if (child != null) childValues.push(child); };
+  // Own text slots and normalized wrapper chains.
+  push(node.content);
+  push(node.text);
+  push(node.property);
+  // Child element arrays (covers elements/columns/actions and body).
+  push(node.elements);
+  push(node.columns);
+  push(node.actions);
+  if (node.body) push(node.body);
+  if (node.header) push(node.header);
+  return combineAnalysis(childValues.map(child => analyzeCardValue(child, depth + 1)));
 }
 
-/** Counting-only guard for LEGACY runtime cards that predate purpose markers:
- *  true only when every top-level body element is a status/process/control row
- *  (no authored answer/media/data). Requires a runtime status signal so an
- *  ordinary unmarked card is never silently skipped. */
+/** Counting-only guard for LEGACY runtime cards that predate purpose markers.
+ *  True only when the card is fully analyzable, contains a runtime status/
+ *  control signal, and has NO authored text/media/data. Any uncertainty or
+ *  authored content makes this false so countSince stays fail-closed. */
 export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
   let card: CardNode;
   try { card = JSON.parse(rawContent); } catch { return false; }
@@ -517,21 +511,6 @@ export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
   }
   const root = elements(card);
   if (!Array.isArray(root) || root.length === 0) return false;
-
-  // Production desktop cards carry the status in header.title and only buttons
-  // in the body. Accept that header as the runtime signal.
-  const headerTitle = renderedText(card.header?.title ?? card.header?.title?.content ?? card.header).trim();
-  let signal = isPureStatusText(headerTitle) && DESKTOP_HEADER_STATUS.test(headerTitle);
-  for (const element of root) {
-    if (!element || typeof element !== 'object') return false;
-    const id = typeof element.element_id === 'string' ? element.element_id : '';
-    if (id && RUNTIME_ID.test(id)) signal = true;
-    if (element.tag === 'collapsible_panel' && isLegacyProcess(element)) signal = true;
-    // Signal may live in normalized `property.elements`; renderedText aggregates
-    // it. This only sets the "has a runtime status" gate — the subtree veto
-    // below still rejects any element carrying authored content.
-    if (isPureStatusText(renderedText(element)) || isPureStatusText(directText(element))) signal = true;
-    if (!subtreeIsRuntimeOnly(element)) return false;
-  }
-  return signal;
+  const analysis = analyzeCardValue({ header: card.header, body: card.body, elements: root }, 0);
+  return !analysis.uncertain && analysis.runtimeSignal && !analysis.authored;
 }
