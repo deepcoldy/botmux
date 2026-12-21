@@ -168,7 +168,19 @@ const BIND_SELECT_SQL = `
 
 const TOUCH_USED_SQL = `UPDATE provider_uuid_lineage SET last_used_at = ? WHERE lineage_key = ?`;
 
+const HAS_EXPIRED_SQL = `SELECT 1 FROM provider_uuid_lineage WHERE created_at < ? LIMIT 1`;
+
 const PRUNE_SQL = `DELETE FROM provider_uuid_lineage WHERE created_at < ?`;
+
+const SCHEMA_READY_SQL = `
+  SELECT count(*) AS count
+  FROM sqlite_master
+  WHERE (type = 'table' AND name = 'provider_uuid_lineage')
+     OR (type = 'index' AND name = 'idx_provider_uuid_lineage_created')
+`;
+
+/** Align SQLite busy wait with the 30s cross-process quarantine lock budget. */
+const SQLITE_BUSY_TIMEOUT_MS = 30_000;
 
 /** In-memory registry for unit tests and isolated ledgers. */
 export class MemoryProviderUuidRegistry implements ProviderUuidRegistryStore {
@@ -329,28 +341,44 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
 
   private static openHealthy(path: string): SqliteProviderUuidRegistry {
     const db = openDatabaseSyncOrThrow(path);
-    db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS provider_uuid_lineage (
-        lineage_key TEXT PRIMARY KEY,
-        provider_uuid TEXT NOT NULL,
-        ledger_id TEXT NOT NULL DEFAULT '',
-        current_fingerprint TEXT,
-        legacy_fingerprint TEXT,
-        created_at INTEGER NOT NULL,
-        last_used_at INTEGER NOT NULL
-      ) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS idx_provider_uuid_lineage_created
-        ON provider_uuid_lineage(created_at);
-    `);
-    try { chmodSync(path, 0o600); } catch { /* data dir is 0700 in production; defense-in-depth only */ }
-    const store = new SqliteProviderUuidRegistry(db);
     try {
-      store.prune();
+      db.exec(`PRAGMA busy_timeout=${SQLITE_BUSY_TIMEOUT_MS};`);
+      // Check current journal_mode and schema with lock-free WAL reads first so
+      // concurrent openers on an already-initialized registry never take
+      // unnecessary write/exclusive locks against an active writer (#4949).
+      const journalRow = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined;
+      if (journalRow?.journal_mode?.toLowerCase() !== 'wal') {
+        db.exec('PRAGMA journal_mode=WAL;');
+      }
+      db.exec('PRAGMA synchronous=FULL;');
+      const schemaRow = db.prepare(SCHEMA_READY_SQL).get() as { count?: number } | undefined;
+      if (Number(schemaRow?.count ?? 0) < 2) {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS provider_uuid_lineage (
+            lineage_key TEXT PRIMARY KEY,
+            provider_uuid TEXT NOT NULL,
+            ledger_id TEXT NOT NULL DEFAULT '',
+            current_fingerprint TEXT,
+            legacy_fingerprint TEXT,
+            created_at INTEGER NOT NULL,
+            last_used_at INTEGER NOT NULL
+          ) WITHOUT ROWID;
+          CREATE INDEX IF NOT EXISTS idx_provider_uuid_lineage_created
+            ON provider_uuid_lineage(created_at);
+        `);
+      }
+      try { chmodSync(path, 0o600); } catch { /* data dir is 0700 in production; defense-in-depth only */ }
+      const store = new SqliteProviderUuidRegistry(db);
+      try {
+        store.prune();
+      } catch (err) {
+        logger.warn(`[provider-uuid-registry] initial prune failed: ${(err as Error)?.message ?? String(err)}`);
+      }
+      return store;
     } catch (err) {
-      logger.warn(`[provider-uuid-registry] initial prune failed: ${(err as Error)?.message ?? String(err)}`);
+      try { db.close(); } catch { /* ignore */ }
+      throw err;
     }
-    return store;
   }
 
   private stmt(key: string, sql: string): StatementLike {
@@ -400,7 +428,9 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
   }
 
   prune(now: number = Date.now(), maxAgeMs: number = PROVIDER_UUID_REGISTRY_TTL_MS): number {
-    const result = this.stmt('prune', PRUNE_SQL).run(now - maxAgeMs);
+    const cutoff = now - maxAgeMs;
+    if (!this.stmt('has_expired', HAS_EXPIRED_SQL).get(cutoff)) return 0;
+    const result = this.stmt('prune', PRUNE_SQL).run(cutoff);
     return Number(result.changes ?? 0);
   }
 

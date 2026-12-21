@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import {
   MemoryProviderUuidRegistry,
   PROVIDER_UUID_REGISTRY_TTL_MS,
@@ -339,7 +340,11 @@ describe('SqliteProviderUuidRegistry', () => {
     const childSource = `
       import { SqliteProviderUuidRegistry } from './src/services/provider-uuid-registry.js';
       const store = SqliteProviderUuidRegistry.open(${JSON.stringify(dbPath)});
-      store.bindOrGet({ lineageKey: 'concurrent-lineage', providerUuid: 'bts_concurrent_seed', ledgerId: 'L' });
+      try {
+        store.bindOrGet({ lineageKey: 'concurrent-lineage', providerUuid: 'bts_concurrent_seed', ledgerId: 'L' });
+      } finally {
+        store.close();
+      }
       console.log('CHILD_OK');
     `;
     const children = Array.from({ length: 6 }, () => spawnTsEvalWithRepoImports(childSource, {
@@ -364,4 +369,30 @@ describe('SqliteProviderUuidRegistry', () => {
       reopened.close();
     }
   }, 120_000);
+
+  it('opens an already-initialized WAL registry without contending on an active writer lock (#4949)', () => {
+    const dbPath = join(dir, 'busy-writer.sqlite');
+    const initial = SqliteProviderUuidRegistry.open(dbPath);
+    initial.bindOrGet({ lineageKey: 'live-lineage', providerUuid: 'bts_live_1', ledgerId: 'L' });
+    initial.close();
+
+    // Hold a real SQLite write transaction on another connection so any
+    // unnecessary write lock during openHealthy (journal_mode=WAL / DDL / empty prune)
+    // would block or throw SQLITE_BUSY.
+    const writer = openDatabaseSyncOrThrow(dbPath);
+    writer.exec('BEGIN IMMEDIATE');
+    try {
+      const started = Date.now();
+      const reader = SqliteProviderUuidRegistry.open(dbPath);
+      try {
+        expect(Date.now() - started).toBeLessThan(2_000);
+        expect(reader.get('live-lineage')?.providerUuid).toBe('bts_live_1');
+      } finally {
+        reader.close();
+      }
+    } finally {
+      try { writer.exec('ROLLBACK'); } catch { /* ignore */ }
+      writer.close();
+    }
+  });
 });
