@@ -331,9 +331,13 @@ describe('0-bot CLI + Desktop end-to-end onboarding lifecycle', () => {
     const dashLog = readFileSync(join(botmuxHome, 'logs', 'dashboard-out.log'), 'utf-8');
     // Under parallel CI shards the pre-probed port can be claimed between
     // reserveFreePort() closing and Dashboard binding, causing Dashboard to
-    // increment to the next free port. Verify every reported bind stays strictly
-    // on loopback 127.0.0.1 rather than pinning the exact pre-probed port.
-    const listenMatches = [...dashLog.matchAll(/listening on ([^:\s]+):(\d+)/g)];
+    // increment to the next free port. Verify the MAIN Dashboard bind stays
+    // strictly on loopback 127.0.0.1 rather than pinning the exact pre-probed
+    // port. Anchor to the main `[dashboard] listening on` record: the OAuth
+    // callback server logs a separate loopback line on 9768 that must not
+    // satisfy this assertion, and `\S+` (unlike `[^:\s]+`) still captures a
+    // colon-bearing IPv6 host such as the wildcard `::`.
+    const listenMatches = [...dashLog.matchAll(/\[dashboard\] listening on (\S+):(\d+)/g)];
     expect(listenMatches.length).toBeGreaterThan(0);
     for (const [, host, boundPort] of listenMatches) {
       expect(host).toBe('127.0.0.1');
