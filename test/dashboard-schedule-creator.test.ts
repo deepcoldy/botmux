@@ -283,6 +283,34 @@ describe('daemon records the Dashboard Feishu-login person as creator', () => {
     expect(await response.json()).toMatchObject({ ok: true, result: 'pass' });
   });
 
+  it('resolves the oncall directory from chatIds when chatId is omitted', async () => {
+    const oncallDir = join(dir, 'oncall-project');
+    mkdirSync(oncallDir);
+    bot.config.oncallChats = [{ chatId: 'oc_target', workingDir: oncallDir }];
+
+    const response = await signed('POST', '/api/schedules/precondition/test', {
+      larkAppId: APP,
+      chatIds: ['oc_target'],
+      source: { kind: 'inline', script: `[ "$(pwd -P)" = ${JSON.stringify(realpathSync(oncallDir))} ] && printf 1 || printf 0` },
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, result: 'pass' });
+  });
+
+  it('answers 503 when the daemon is not bound to a larkAppId', async () => {
+    setLarkAppId('');
+    try {
+      const response = await signed('POST', '/api/schedules/precondition/test', {
+        source: { kind: 'inline', script: 'printf 1' },
+      });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ ok: false, error: 'larkAppId_not_set' });
+    } finally {
+      setLarkAppId(APP);
+    }
+  });
+
   it('reports the missing Bot default directory when testing a new task precondition', async () => {
     bot.config.defaultWorkingDir = undefined;
 

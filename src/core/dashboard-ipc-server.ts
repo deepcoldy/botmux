@@ -13086,7 +13086,7 @@ ipcRoute('GET', '/api/schedules/:id/logs', (req, res, p) => {
 // schedule. This route deliberately has no task id: it only reads the selected
 // file (if any) and invokes the existing bounded Bash runner. Consequently it
 // cannot dispatch a model, advance repeat/once accounting, or write task logs.
-ipcRoute('POST', '/api/schedules/precondition/test', async (req, res) => {
+ipcRoute('POST', '/api/schedules/precondition/test', requireBoundBot(async (req, res) => {
   let body: unknown;
   try {
     body = await readJsonBody(req);
@@ -13114,9 +13114,10 @@ ipcRoute('POST', '/api/schedules/precondition/test', async (req, res) => {
   let workingDir = draft.workingDir;
   if (workingDir === undefined) {
     // An unsaved task has no directory yet: test where POST /api/schedules will put it.
+    const targets = parseScheduleChatTargets(draft, false);
     const resolved = resolveDashboardScheduleWorkingDir(
       cachedLarkAppId,
-      typeof draft.chatId === 'string' && draft.chatId.trim() ? draft.chatId.trim() : undefined,
+      targets?.ok ? targets.chatId : undefined,
     );
     if (!resolved.ok) {
       return jsonRes(res, 400, {
@@ -13195,7 +13196,7 @@ ipcRoute('POST', '/api/schedules/precondition/test', async (req, res) => {
       additionalPrompt: false,
     });
   }
-});
+}, NOT_BOUND_BODY.okFalse));
 
 ipcRoute('POST', '/api/schedules/:id/run',    (_req, res, p) => jsonRes(res, 200, scheduler.runNow(p.id)));
 ipcRoute('POST', '/api/schedules/:id/pause',  (_req, res, p) => jsonRes(res, 200, scheduler.setEnabled(p.id, false)));
