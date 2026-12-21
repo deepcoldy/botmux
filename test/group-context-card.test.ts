@@ -745,3 +745,16 @@ describe('isRuntimeOnlyLegacyCard mixed status + button veto (round 12)', () => 
     ]))).toBe(true);
   });
 });
+
+describe('isRuntimeOnlyLegacyCard desktop action with link (round 13)', () => {
+  const card = (elements: unknown[]) => JSON.stringify({ schema: '2.0', body: { elements } });
+  it.each([
+    ['desktopHeaderRuntimeLink', { header: { title: { content: '🖥️ C — 工作中' } }, body: { elements: [
+      { tag: 'column_set', columns: [{ elements: [{ tag: 'button', text: { content: '打开 Web 终端' }, url: 'https://terminal.example' }] }] }] } }],
+    ['desktopBodyRuntimeLink', { body: { elements: [
+      { tag: 'markdown', content: '[卡片: 🖥️ C — 工作中]' },
+      { tag: 'column_set', columns: [{ elements: [{ tag: 'button', text: { content: '打开 Web 终端' }, url: 'https://terminal.example' }] }] }] } }],
+  ])('%s stays runtime-only despite open_url', (_name, raw) => {
+    expect(isRuntimeOnlyLegacyCard(JSON.stringify(raw))).toBe(true);
+  });
+});

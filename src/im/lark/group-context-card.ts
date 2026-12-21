@@ -522,9 +522,14 @@ function analyzeCardValue(value: unknown, depth: number): CardAnalysis {
   // sibling cannot launder it into a runtime-only skip.
   if (node.tag === 'hr' || node.tag === 'hr_divider') return EMPTY_ANALYSIS;
   if (node.tag === 'button') {
-    if (buttonHasHref(node)) return { runtimeSignal: false, authored: true, uncertain: false };
     const label = renderedText(node).trim();
-    if (!label || DESKTOP_RUNTIME_ACTION_LABELS.has(label)) return EMPTY_ANALYSIS;
+    // Trusted desktop bridge runtime actions stay neutral even when they carry
+    // an open_url (`打开 Web 终端` links to the terminal). Check this before the
+    // generic href/authored veto.
+    if (label && DESKTOP_RUNTIME_ACTION_LABELS.has(label)) return EMPTY_ANALYSIS;
+    if (buttonHasHref(node)) return { runtimeSignal: false, authored: true, uncertain: false };
+    if (!label) return EMPTY_ANALYSIS;
+    // Unknown labeled action: cannot prove it is a runtime control -> fail closed.
     return { runtimeSignal: false, authored: false, uncertain: true };
   }
   if (typeof node.tag === 'string' && MEDIA_OR_DATA_TAG.test(node.tag)) {
