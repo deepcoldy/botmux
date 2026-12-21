@@ -13,6 +13,7 @@ import {
   DECISION_CARD_ACTION_PICK,
   DECISION_CARD_NOTE_FIELD,
   buildDecisionCard,
+  decisionCardHash,
 } from '../src/core/decision-board/card.js';
 import { handleDecisionCardAction, setDecisionCardService } from '../src/core/decision-board/card-action.js';
 import { DECISION_CARD_MAX_OPTIONS, normalizeStewardConfig, type StewardConfig } from '../src/core/decision-board/model.js';
@@ -1763,6 +1764,71 @@ describe('发送响应丢失与配置竞态', () => {
     const newCardUpdates = updated.filter(entry => entry.messageId === 'om_card_2');
     expect(newCardUpdates).toHaveLength(1);
     expect(callbackButtons(newCardUpdates[0]!.card)).toHaveLength(0);
+  });
+
+  it('普通跨轮首发在途双跳 decide→active→decide：对齐卡按钮轮次与落库 round 一致，当前按钮可点 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(resolve => { enteredSend = resolve; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    service.store().updateItem(APP, seq, { state: 'active' });
+    service.store().updateItem(APP, seq, { state: 'decide' });
+    releaseSend();
+    await reenter;
+    await service.cardsIdle();
+
+    const aligned = updated.filter(entry => entry.messageId === 'om_card_2').at(-1)!.card;
+    const btn = pickButtons(aligned)[0]!;
+    const buttonRound = btn.behaviors[0].value.round as string;
+    expect(callbackButtons(aligned).length).toBeGreaterThan(0);
+    const status = service.cards!.cardStatus(seq, 'om_card_2', { round: buttonRound, chatId: 'oc_steward' });
+    expect(status).toBe('current');
+  });
+
+  it('普通跨轮首发对齐 PATCH 瞬时失败：仍落盘新 messageId 与发送前 hash，下次同步收敛 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(resolve => { enteredSend = resolve; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+    let alignmentAttempts = 0;
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2' && alignmentAttempts === 0) {
+        alignmentAttempts += 1;
+        throw new Error('transient 500');
+      }
+      alignmentAttempts += 1;
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    service.store().updateItem(APP, seq, { state: 'active' });
+    releaseSend();
+    await reenter;
+    await service.cardsIdle();
+
+    // 对齐 PATCH 失败也必须落盘 messageId（不丢消息句柄），hash 仍是实际发送的发送前卡片（与线上实体一致）。
+    const rec = service.store().getCard(APP, seq)!;
+    expect(rec.messageId).toBe('om_card_2');
+    expect(rec.hash).toBe(decisionCardHash(sent.at(-1)!.card));
+    expect(rec.hash).not.toBe(service.cards!.render(seq)!.hash);
+    // 下次同步按最新状态收敛：把新卡刷成非待拍板形态。
+    await service.cards.sync(seq, { create: false });
+    await service.cardsIdle();
+    const lastOnNew = updated.filter(e => e.messageId === 'om_card_2').at(-1)!.card;
+    expect(callbackButtons(lastOnNew)).toHaveLength(0);
   });
 });
 
