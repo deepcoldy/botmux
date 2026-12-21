@@ -11,7 +11,7 @@ import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from
 import { abortBotMemoryCompile, BotMemoryError, enableBotMemory } from '../src/services/bot-memory.js';
 import { unbindOncall } from '../src/services/oncall-store.js';
 import { acquireFileLockSync, type FileLockSyncLease } from '../src/utils/file-lock.js';
-import { oncallBotMemoryFailureReceipt } from '../src/core/oncall-command-receipt.js';
+import { oncallBotMemoryFailureReceipt, isBotMemoryError } from '../src/core/oncall-command-receipt.js';
 import { t, type Locale } from '../src/i18n/index.js';
 
 const APP = 'cli_oncall_post_commit_receipt';
@@ -108,5 +108,19 @@ describe('/oncall coordinator error receipts', () => {
       // An absolute no-change claim is false on this already-committed path.
       expect(receipt).not.toMatch(/本次操作未生效|No changes were made/);
     }
+  });
+});
+
+describe('isBotMemoryError', () => {
+  it('recognizes the real class by its stable name and code', () => {
+    expect(isBotMemoryError(new BotMemoryError(409, 'lock_timeout'))).toBe(true);
+  });
+
+  it('rejects plain errors and look-alikes without a string code', () => {
+    expect(isBotMemoryError(new Error('boom'))).toBe(false);
+    expect(isBotMemoryError({ name: 'BotMemoryError' })).toBe(false);
+    expect(isBotMemoryError({ name: 'OtherError', code: 'lock_timeout' })).toBe(false);
+    expect(isBotMemoryError(null)).toBe(false);
+    expect(isBotMemoryError(undefined)).toBe(false);
   });
 });

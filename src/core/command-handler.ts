@@ -177,8 +177,7 @@ import {
   removeVcMeetingPreparationsForApp,
 } from '../services/vc-meeting-preparations-store.js';
 import { bindOncall, unbindOncall, getOncallStatus } from '../services/oncall-store.js';
-import { BotMemoryError } from '../services/bot-memory.js';
-import { oncallBotMemoryFailureReceipt } from './oncall-command-receipt.js';
+import { oncallBotMemoryFailureReceipt, isBotMemoryError } from './oncall-command-receipt.js';
 import {
   CONFIG_FIELDS, findConfigField, settableFieldKeys, parseBooleanValue,
   applyConfigField, setBotAllowedUsers, getConfigSnapshot, getConfigCardData, coerceConfigValue, type ConfigEffect,
@@ -7987,7 +7986,7 @@ export async function handleCommand(
           try {
             result = await bindOncall(appId, chatId, target);
           } catch (error) {
-            if (error instanceof BotMemoryError) {
+            if (isBotMemoryError(error)) {
               logger.warn(`[${logTag}] /oncall bind coordinator error chat=${chatId} code=${error.code}`);
               await sessionReply(rootId, oncallBotMemoryFailureReceipt('bind', error, loc));
               break;
@@ -8023,7 +8022,7 @@ export async function handleCommand(
           try {
             result = await unbindOncall(appId, chatId);
           } catch (error) {
-            if (error instanceof BotMemoryError) {
+            if (isBotMemoryError(error)) {
               logger.warn(`[${logTag}] /oncall unbind coordinator error chat=${chatId} code=${error.code}`);
               await sessionReply(rootId, oncallBotMemoryFailureReceipt('unbind', error, loc));
               break;
