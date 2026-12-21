@@ -4,7 +4,7 @@
  * Usage: node scripts/smoke-bun-mixed-runtime.mjs <jit-binary> <aot-binary>
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -179,6 +179,257 @@ async function scenario(from, to, policy, recovery, extension) {
   }
 }
 
+/** First-rollout compatibility: the released updater gives the post-swap
+ * --version probe only 30s. Three 10s graceful-stop timeouts must not turn that
+ * probe into a fatal update error or leave every desired member stopped. */
+async function slowInstallProbeScenario() {
+  sequence += 1;
+  const root = mkdtempSync(join(tmpdir(), 'botmux-slow-install-probe-'));
+  const home = join(root, 'home');
+  const binary = join(root, 'botmux');
+  const launches = join(root, 'launches.ndjson');
+  const ids = ['slow-0', 'slow-1', 'slow-2'];
+  const pids = new Set();
+  mkdirSync(join(home, '.botmux'), { recursive: true });
+  writeFileSync(join(home, '.botmux', 'bots.json'), '[]');
+  copyFileSync(jit, binary);
+  chmodSync(binary, 0o755);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !key.startsWith('BOTMUX_') && !['BOTMUX', 'BOTS_CONFIG', 'SESSION_DATA_DIR', 'PM2_HOME', 'PLUGIN_PM2_HOME', 'BUN_BE_BUN'].includes(key)));
+  Object.assign(env, {
+    HOME: home, USERPROFILE: home, SESSION_DATA_DIR: join(home, '.botmux', 'data'),
+    BOTMUX_NO_CLAIM: '1', BOTMUX_FENCED_RUN: '1',
+    BOTMUX_DAEMON_IPC_BASE_PORT: String(27_000 + (process.pid % 1000) * 10 + sequence),
+    PROBE_LAUNCHES: launches,
+  });
+  const statePath = join(home, '.botmux', 'plugin-supervisor', 'state.json');
+  const desiredPath = join(home, '.botmux', 'plugin-supervisor', 'desired.json');
+  const state = () => existsSync(statePath) ? read(statePath) : { procs: [] };
+  const rows = () => existsSync(launches)
+    ? readFileSync(launches, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
+  const cli = args => {
+    const result = spawnSync(binary, args, { cwd: home, env, encoding: 'utf8', timeout: 90_000 });
+    if (result.error || result.status !== 0) {
+      throw new Error(`${args.join(' ')} failed: ${result.error?.message ?? result.stderr ?? result.stdout}`);
+    }
+  };
+  try {
+    for (const id of ids) {
+      const plugin = join(root, id);
+      mkdirSync(join(plugin, 'dist', 'service'), { recursive: true });
+      writeFileSync(join(plugin, 'package.json'), JSON.stringify({
+        name: `@botmux-ai/plugin-${id}`, version: '1.0.0', keywords: ['botmux-plugin'],
+        botmux: { schemaVersion: 1, id, service: { mode: 'manual' } },
+      }));
+      writeFileSync(join(plugin, 'dist', 'package.json'), JSON.stringify({ type: 'commonjs' }));
+      writeFileSync(join(plugin, 'dist', 'service', 'index.js'), `module.exports = { pm2: {
+        script: './service/main.cjs', killTimeoutMs: 10000,
+        env: { PROBE_LAUNCHES: process.env.PROBE_LAUNCHES } } };`);
+      writeFileSync(join(plugin, 'dist', 'service', 'main.cjs'), `
+        require('node:fs').appendFileSync(process.env.PROBE_LAUNCHES, JSON.stringify({ id: ${JSON.stringify(id)}, pid: process.pid }) + '\\n');
+        process.on('SIGTERM', () => {});
+        setInterval(() => {}, 1000);`);
+      cli(['plugin', 'install', plugin]);
+      cli(['plugin', 'service', 'start', id]);
+    }
+    const setupDeadline = Date.now() + 30_000;
+    while (rows().length < ids.length && Date.now() < setupDeadline) await delay(50);
+    if (rows().length !== ids.length) throw new Error(`slow-probe setup failed: ${JSON.stringify(rows())}`);
+    const oldOwner = state().supervisorPid;
+    for (const row of rows()) pids.add(row.pid);
+    pids.add(oldOwner);
+    const expectedVersion = spawnSync(aot, ['--version'], { cwd: home, env, encoding: 'utf8', timeout: 10_000 });
+    if (expectedVersion.status !== 0) throw new Error(`baseline --version failed: ${expectedVersion.stderr}`);
+
+    copyFileSync(aot, `${binary}.next`);
+    chmodSync(`${binary}.next`, 0o755);
+    renameSync(`${binary}.next`, binary);
+    const startedAt = Date.now();
+    const probe = spawnSync(binary, ['--version'], {
+      cwd: home, env: { ...env, BOTMUX_INSTALL_PROBE: '1' }, encoding: 'utf8', timeout: 30_000,
+    });
+    const probeMs = Date.now() - startedAt;
+    if (probe.error || probe.status !== 0 || probe.stdout.trim() !== expectedVersion.stdout.trim()) {
+      throw new Error(`30s install probe failed: ${JSON.stringify({ ms: probeMs, error: probe.error?.message,
+        status: probe.status, signal: probe.signal, stdout: probe.stdout, stderr: probe.stderr })}`);
+    }
+
+    const resumeDeadline = Date.now() + 60_000;
+    while (rows().length < ids.length * 2 && Date.now() < resumeDeadline) await delay(100);
+    await delay(750); // expose an immediate duplicate-worker restart loop
+    const finalRows = rows();
+    if (finalRows.length !== ids.length * 2) {
+      throw new Error(`not every slow service resumed exactly once: ${JSON.stringify({ rows: finalRows, desired: read(desiredPath) })}`);
+    }
+    const resumed = finalRows.slice(ids.length);
+    if (resumed.some(row => !alive(row.pid) || pids.has(row.pid))) {
+      throw new Error(`a resumed service is not a new live process: ${JSON.stringify(resumed)}`);
+    }
+    const desired = read(desiredPath);
+    if (ids.some(id => desired.services[id]?.running !== true)) {
+      throw new Error(`handoff left a desired member stopped: ${JSON.stringify(desired)}`);
+    }
+    const finalState = state();
+    if (!(finalState.supervisorPid > 1) || finalState.supervisorPid === oldOwner
+      || ids.some(id => finalState.procs.find(proc => proc.name === `botmux-plugin-${id}`)?.status !== 'online')) {
+      throw new Error(`AOT supervisor did not own three online successors: ${JSON.stringify(finalState)}`);
+    }
+    pids.add(finalState.supervisorPid);
+    for (const row of resumed) pids.add(row.pid);
+    return { kind: 'old-updater-30s-install-probe', probeMs, recoveryMs: Date.now() - startedAt,
+      resumed: resumed.map(row => row.pid) };
+  } finally {
+    try { cli(['plugin', 'service', 'stop', '--all']); } catch {}
+    for (const proc of state().procs ?? []) if (proc.pid > 1) pids.add(proc.pid);
+    if (state().supervisorPid > 1) pids.add(state().supervisorPid);
+    for (const row of rows()) pids.add(row.pid);
+    for (const pid of pids) if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && alive(pid)) {
+      try { process.kill(pid, 'SIGKILL'); } catch {}
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** A killed worker must not turn its first partial desired write into a
+ * permanent loss. The retry consumes the durable original running set. */
+async function killedWorkerRetryScenario() {
+  sequence += 1;
+  const root = mkdtempSync(join(tmpdir(), 'botmux-killed-handoff-'));
+  const home = join(root, 'home');
+  const binary = join(root, 'botmux');
+  const launches = join(root, 'launches.ndjson');
+  const ids = ['first', 'second'];
+  const pids = new Set();
+  mkdirSync(join(home, '.botmux'), { recursive: true });
+  writeFileSync(join(home, '.botmux', 'bots.json'), '[]');
+  copyFileSync(jit, binary);
+  chmodSync(binary, 0o755);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !key.startsWith('BOTMUX_') && !['BOTMUX', 'BOTS_CONFIG', 'SESSION_DATA_DIR', 'PM2_HOME', 'PLUGIN_PM2_HOME', 'BUN_BE_BUN'].includes(key)));
+  Object.assign(env, {
+    HOME: home, USERPROFILE: home, SESSION_DATA_DIR: join(home, '.botmux', 'data'),
+    BOTMUX_NO_CLAIM: '1', BOTMUX_FENCED_RUN: '1',
+    BOTMUX_DAEMON_IPC_BASE_PORT: String(27_000 + (process.pid % 1000) * 10 + sequence),
+    PROBE_LAUNCHES: launches,
+  });
+  const supervisor = join(home, '.botmux', 'plugin-supervisor');
+  const statePath = join(supervisor, 'state.json');
+  const desiredPath = join(supervisor, 'desired.json');
+  const resultPath = join(supervisor, 'result.json');
+  const journalPath = join(supervisor, 'update-handoff.json');
+  const state = () => existsSync(statePath) ? read(statePath) : { procs: [] };
+  const rows = () => existsSync(launches)
+    ? readFileSync(launches, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
+  const cli = (args, installProbe = false) => {
+    const result = spawnSync(binary, args, { cwd: home,
+      env: installProbe ? { ...env, BOTMUX_INSTALL_PROBE: '1' } : env,
+      encoding: 'utf8', timeout: 90_000 });
+    if (result.error || result.status !== 0) throw new Error(`${args.join(' ')}: ${result.error?.message ?? result.stderr}`);
+    return result;
+  };
+  const workers = () => {
+    const realBinary = realpathSync(binary);
+    if (process.platform === 'linux') {
+      const found = [];
+      for (const name of readdirSync('/proc')) {
+        if (!/^\d+$/.test(name)) continue;
+        try {
+          const argv = readFileSync(`/proc/${name}/cmdline`, 'utf8').split('\0').filter(Boolean);
+          if (argv.includes('__plugin-supervisor-swap') && argv.some(arg => arg === realBinary)) found.push(Number(name));
+        } catch {}
+      }
+      return found;
+    }
+    const out = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' }).stdout ?? '';
+    return out.split('\n').flatMap(line => {
+      const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+      return match && match[2].includes('__plugin-supervisor-swap') && match[2].includes(realBinary)
+        ? [Number(match[1])] : [];
+    });
+  };
+  const waitFor = async (label, predicate, timeout = 30_000) => {
+    const deadline = Date.now() + timeout;
+    for (;;) {
+      const value = predicate();
+      if (value) return value;
+      if (Date.now() >= deadline) throw new Error(`timeout ${label}: ${JSON.stringify({ rows: rows(), state: state(), workers: workers() })}`);
+      await delay(20);
+    }
+  };
+  try {
+    for (const id of ids) {
+      const plugin = join(root, id);
+      mkdirSync(join(plugin, 'dist', 'service'), { recursive: true });
+      writeFileSync(join(plugin, 'package.json'), JSON.stringify({
+        name: `@botmux-ai/plugin-${id}`, version: '1.0.0', keywords: ['botmux-plugin'],
+        botmux: { schemaVersion: 1, id, service: { mode: 'manual' } },
+      }));
+      writeFileSync(join(plugin, 'dist', 'package.json'), JSON.stringify({ type: 'commonjs' }));
+      writeFileSync(join(plugin, 'dist', 'service', 'index.js'), `module.exports = { pm2: {
+        script: './service/main.cjs', killTimeoutMs: 5000,
+        env: { PROBE_LAUNCHES: process.env.PROBE_LAUNCHES } } };`);
+      writeFileSync(join(plugin, 'dist', 'service', 'main.cjs'), `
+        const fs = require('node:fs');
+        const record = event => fs.appendFileSync(process.env.PROBE_LAUNCHES,
+          JSON.stringify({ id: ${JSON.stringify(id)}, pid: process.pid, event }) + '\\n');
+        record('start');
+        process.on('SIGTERM', () => record('term'));
+        setInterval(() => {}, 1000);`);
+      cli(['plugin', 'install', plugin]);
+      cli(['plugin', 'service', 'start', id]);
+    }
+    await waitFor('two initial starts', () => rows().filter(row => row.event === 'start').length === 2);
+    const oldOwner = state().supervisorPid;
+    pids.add(oldOwner);
+    for (const row of rows()) pids.add(row.pid);
+    copyFileSync(aot, `${binary}.next`);
+    chmodSync(`${binary}.next`, 0o755);
+    renameSync(`${binary}.next`, binary);
+
+    cli(['--version'], true);
+    const partial = await waitFor('first partial stop', () => {
+      const desired = read(desiredPath);
+      return desired.services.first?.running === false && desired.services.second?.running === true ? desired : false;
+    });
+    const worker = await waitFor('first swap worker', () => workers()[0]);
+    process.kill(worker, 'SIGKILL');
+    pids.add(worker);
+    await waitFor('partial stop acknowledgement', () => {
+      const result = existsSync(resultPath) ? read(resultPath) : undefined;
+      return result?.revision === partial.revision;
+    });
+    if (!alive(oldOwner) || state().supervisorPid !== oldOwner) throw new Error('probe did not kill the worker in the partial-stop window');
+
+    cli(['--version'], true);
+    await waitFor('both original services recovered', () => {
+      const starts = rows().filter(row => row.event === 'start');
+      return ids.every(id => starts.filter(row => row.id === id).length === 2)
+        && state().supervisorPid > 1 && state().supervisorPid !== oldOwner
+        && !existsSync(journalPath);
+    }, 60_000);
+    await delay(750);
+    const starts = rows().filter(row => row.event === 'start');
+    const counts = Object.fromEntries(ids.map(id => [id, starts.filter(row => row.id === id).length]));
+    const desired = read(desiredPath);
+    if (ids.some(id => counts[id] !== 2 || desired.services[id]?.running !== true)) {
+      throw new Error(`retry lost or duplicated an original member: ${JSON.stringify({ counts, desired, rows: rows() })}`);
+    }
+    pids.add(state().supervisorPid);
+    for (const row of rows()) pids.add(row.pid);
+    return { kind: 'killed-worker-retry', oldOwner, finalOwner: state().supervisorPid, counts };
+  } finally {
+    try { cli(['plugin', 'service', 'stop', '--all']); } catch {}
+    for (const pid of workers()) pids.add(pid);
+    for (const proc of state().procs ?? []) if (proc.pid > 1) pids.add(proc.pid);
+    if (state().supervisorPid > 1) pids.add(state().supervisorPid);
+    for (const row of rows()) pids.add(row.pid);
+    for (const pid of pids) if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && alive(pid)) {
+      try { process.kill(pid, 'SIGKILL'); } catch {}
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 const results = [];
 for (const [from, to] of [[jit, aot], [aot, jit]]) {
   results.push(await scenario(from, to, 'all', false, 'cjs'));
@@ -186,4 +437,6 @@ for (const [from, to] of [[jit, aot], [aot, jit]]) {
   results.push(await scenario(from, to, 'all', true, 'mjs'));
   results.push(await scenario(from, to, 'system', true, 'cjs'));
 }
+results.push(await slowInstallProbeScenario());
+results.push(await killedWorkerRetryScenario());
 console.log(JSON.stringify({ ok: true, results }, null, 2));

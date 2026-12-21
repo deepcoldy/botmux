@@ -1,73 +1,173 @@
+import { spawn } from 'node:child_process';
+import { closeSync, mkdirSync, openSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { withPluginServiceLock } from './service-manager.js';
-import { isAotBinary, isStandaloneBinary } from '../self-spawn.js';
-import { readBinaryCompileMode } from '../compile-mode.js';
-import { readPluginSupervisorDesired, readPluginSupervisorResult, readPluginSupervisorState } from './supervisor-store.js';
+import { isAotBinary, isStandaloneBinary, resolveEntrySpawn } from '../self-spawn.js';
+import { readBinaryCompileMode, STANDALONE_PLUGIN_SWAP_PREPARED_ENV } from '../compile-mode.js';
+import {
+  pluginSupervisorDir,
+  readPluginSupervisorDesired,
+  readPluginSupervisorResult,
+  readPluginSupervisorState,
+} from './supervisor-store.js';
 import { changePluginService, pluginSupervisorAlive, shutdownPluginSupervisor } from './supervisor-client.js';
-import type { PluginServiceSpec } from './supervisor-store.js';
+import { botmuxHome } from './paths.js';
+import {
+  clearStandalonePluginSupervisorSwapJournal,
+  readStandalonePluginSupervisorSwapJournal,
+  writeStandalonePluginSupervisorSwapJournal,
+} from './standalone-update-journal.js';
+import { FileLockTimeoutError } from '../../utils/file-lock.js';
 
 /** Stop the old compile-mode host BEFORE its executable is replaced, then
- * restore exactly the services that are still intended to run. The resume
- * closure is idempotent and also used when activation rolls back. */
-export async function prepareStandalonePluginSupervisorSwap(): Promise<() => Promise<void>> {
-  if (!readPluginSupervisorResult()) return async () => {};
-  let running: Array<readonly [string, PluginServiceSpec]> = [];
-  let resumeRevision = '';
+ * restore the journaled running set. The journal is durable BEFORE the first
+ * stop, so a killed worker never has to reconstruct intent from partial stops.
+ * The resume closure is idempotent and also used when activation rolls back. */
+export async function prepareStandalonePluginSupervisorSwap(
+  options: { requireCompileModeChange?: boolean } = {},
+): Promise<() => Promise<void>> {
+  if (!readPluginSupervisorResult() && !readStandalonePluginSupervisorSwapJournal()) return async () => {};
+  let armed = false;
   let resumed = false;
   const resume = async () => {
     if (resumed) return;
     resumed = true;
     await withPluginServiceLock(async () => {
-      // A manual stop/uninstall/update during the swap changes the desired
-      // revision. Newer operator intent supersedes this old running snapshot;
-      // otherwise a delayed resume would resurrect a deliberately stopped row.
-      if (resumeRevision && readPluginSupervisorDesired().revision !== resumeRevision) return;
+      const journal = readStandalonePluginSupervisorSwapJournal();
+      if (!journal) return; // another worker already finished the complete resume
+      const desired = readPluginSupervisorDesired();
       const errors: string[] = [];
-      for (const [id, spec] of running) {
-        try { await changePluginService(id, 'start', spec); }
+      for (const [id, item] of Object.entries(journal.services)) {
+        const current = desired.services[id];
+        // A remove is an explicit fence. A changed per-service intent means the
+        // operator has already started/stopped/reconfigured this member; do not
+        // let the old snapshot override it or cancel unrelated members' resume.
+        if (!current || (current.intentRevision ?? '') !== (item.intentRevision ?? '')) continue;
+        try { await changePluginService(id, 'start', item.spec, { source: 'swap' }); }
         catch (error) { errors.push(`${id}:${error instanceof Error ? error.message : String(error)}`); }
       }
       if (errors.length > 0) throw new Error(`plugin_supervisor_resume_failed:${errors.join(';')}`);
+      clearStandalonePluginSupervisorSwapJournal();
     });
   };
   try {
     await withPluginServiceLock(async () => {
-      running = Object.entries(readPluginSupervisorDesired().services)
-        .filter(([, item]) => item.running)
-        .map(([id, item]) => [id, item.spec] as const);
-      await shutdownPluginSupervisor();
+      let journal = readStandalonePluginSupervisorSwapJournal();
+      const host = options.requireCompileModeChange ? standalonePluginSupervisorMode() : undefined;
+      if (journal && host?.found && host.same) {
+        // A worker died after the new host had already started. Do not stop that
+        // new host again; the idempotent resume below finishes/clears the journal.
+        armed = true;
+        return;
+      }
+      if (!journal && options.requireCompileModeChange && (!host?.found || host.same)) return;
+      if (!journal) {
+        const desired = readPluginSupervisorDesired();
+        journal = {
+          revision: desired.revision,
+          target: '',
+          services: Object.fromEntries(Object.entries(desired.services).filter(([, item]) => item.running)),
+        };
+        writeStandalonePluginSupervisorSwapJournal(journal);
+      }
+      armed = true;
+      await shutdownPluginSupervisor({ source: 'swap' });
     });
   } catch (error) {
     // A half-stopped host must not turn a failed update into an unexplained
-    // plugin outage. Restore what the current revision still intends, while
-    // retaining the original update error.
-    resumeRevision = readPluginSupervisorDesired().revision;
-    try { await resume(); } catch { /* the update error below includes both states */ }
+    // plugin outage. Resume only if this attempt durably armed a journal; a
+    // lock-acquisition/journal-write failure before that point changed nothing.
+    if (armed) try { await resume(); } catch { /* retain the original update error */ }
     throw error;
   }
-  resumeRevision = readPluginSupervisorDesired().revision;
   return resume;
 }
 
-/** Complete the FIRST JIT→AOT rollout from the post-swap probe itself. The
- * released old updater cannot know the new handoff, but it already executes
- * the new binary with BOTMUX_INSTALL_PROBE=1 after replacement. A pre-swap
- * candidate probe has a different path and must not touch the live host. */
-export async function completeStandalonePluginSupervisorSwapAfterInstallProbe(): Promise<void> {
-  if (process.env.BOTMUX_INSTALL_PROBE !== '1' || !isStandaloneBinary()) return;
+/** Inspect the live host at the installed pathname. Non-Linux retains the prior
+ * conservative behavior: a live host is replaced because its inode is unavailable. */
+function standalonePluginSupervisorMode(): { found: boolean; same: boolean } {
   const state = readPluginSupervisorState();
-  if (!state || state.supervisorEntry !== process.execPath || !pluginSupervisorAlive()) return;
+  if (!state || state.supervisorEntry !== process.execPath || !pluginSupervisorAlive()) {
+    return { found: false, same: false };
+  }
+  let same = false;
   if (process.platform === 'linux' && state.supervisorPid > 1) {
-    // The running inode is authoritative even after the installed pathname was
-    // atomically replaced. Same-mode updates need no plugin interruption.
     let runningMode: ReturnType<typeof readBinaryCompileMode> = null;
     try { runningMode = readBinaryCompileMode(`/proc/${state.supervisorPid}/exe`); }
     catch {
-      // The owner can exit between the liveness and inode reads. That is not an
-      // update failure; an already-gone host needs no further handoff.
-      if (!pluginSupervisorAlive()) return;
+      if (!pluginSupervisorAlive()) return { found: false, same: false };
     }
-    if (runningMode && (runningMode === 'aot') === isAotBinary()) return;
+    same = runningMode !== null && (runningMode === 'aot') === isAotBinary();
   }
-  const resume = await prepareStandalonePluginSupervisorSwap();
-  await resume();
+  return { found: true, same };
+}
+
+function standalonePluginSupervisorNeedsSwap(): boolean {
+  const host = standalonePluginSupervisorMode();
+  return host.found && !host.same;
+}
+
+/** The released old updater kills a synchronous post-swap --version probe after
+ * 30s. A queue of services that each ignore SIGTERM until killTimeoutMs can
+ * legitimately exceed that window. Detach the journaled stop/resume operation so
+ * the probe validates only the new executable, never the speed of plugin exits. */
+async function detachStandalonePluginSupervisorSwap(): Promise<void> {
+  mkdirSync(pluginSupervisorDir(), { recursive: true, mode: 0o700 });
+  const root = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+  const resolved = resolveEntrySpawn('plugin-supervisor-swap', root);
+  const fd = openSync(join(pluginSupervisorDir(), 'update-handoff.log'), 'a', 0o600);
+  const env = { ...process.env };
+  delete env.BOTMUX_INSTALL_PROBE;
+  delete env[STANDALONE_PLUGIN_SWAP_PREPARED_ENV];
+  delete env.BUN_BE_BUN;
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(resolved.command, resolved.args, {
+      cwd: botmuxHome(), env, detached: true, stdio: ['ignore', fd, fd],
+    });
+  } finally { closeSync(fd); }
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+  } catch (error) {
+    throw new Error(`plugin_supervisor_swap_spawn_failed:${error instanceof Error ? error.message : String(error)}`);
+  }
+  child.unref();
+}
+
+/** Worker entry: persist before stopping, recheck duplicate workers under the
+ * lifecycle lock, and keep retrying lock-busy windows instead of abandoning a
+ * pending journal merely because a legitimate operation outlasted one wait. */
+export async function runStandalonePluginSupervisorSwapWorker(): Promise<void> {
+  if (!isStandaloneBinary()) return;
+  for (;;) {
+    try {
+      const resume = await prepareStandalonePluginSupervisorSwap({ requireCompileModeChange: true });
+      await resume();
+      return;
+    } catch (error) {
+      const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+      if (!(error instanceof FileLockTimeoutError) && code !== 'FILE_LOCK_TIMEOUT') throw error;
+      console.error(`[plugin-supervisor-swap] lifecycle lock busy; retrying: ${error instanceof Error ? error.message : String(error)}`);
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  }
+}
+
+/** Complete the FIRST JIT→AOT rollout from the post-swap probe itself. A pending
+ * journal also schedules a continuation when an earlier worker died or failed;
+ * same-mode probes without pending work never touch the live plugin host. */
+export async function completeStandalonePluginSupervisorSwapAfterInstallProbe(): Promise<void> {
+  if (process.env.BOTMUX_INSTALL_PROBE !== '1' || !isStandaloneBinary()) return;
+  // A pre-swap candidate has a temporary execPath. Even a pending journal must
+  // not make it touch the live host or leave a supervisor on a deleted pathname.
+  const state = readPluginSupervisorState();
+  if (!state || state.supervisorEntry !== process.execPath) return;
+  const journal = readStandalonePluginSupervisorSwapJournal();
+  if (!standalonePluginSupervisorNeedsSwap()
+    && (!journal || process.env[STANDALONE_PLUGIN_SWAP_PREPARED_ENV] === '1')) return;
+  await detachStandalonePluginSupervisorSwap();
 }

@@ -2,6 +2,10 @@ import { readFileSync } from 'node:fs';
 
 export type StandaloneCompileMode = 'aot' | 'jit';
 
+/** Internal one-shot wire from an updater that already owns a synchronous
+ * prepare/resume closure to its post-swap --version child. */
+export const STANDALONE_PLUGIN_SWAP_PREPARED_ENV = 'BOTMUX_STANDALONE_PLUGIN_SWAP_PREPARED';
+
 /** Read the compile-mode asset embedded by scripts/build-bun-binary.mjs.
  * Marker suffixes are assembled numerically so runtime bundles never contain
  * the opposite full signature. Null means missing, mixed or ambiguous evidence. */

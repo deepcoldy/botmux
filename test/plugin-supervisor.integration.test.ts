@@ -13,11 +13,13 @@ import {
 } from '../src/core/plugins/service-manager.js';
 import { loadPluginServiceDefinition } from '../src/core/plugins/runtime.js';
 import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from '../src/core/plugins/service-runtime.js';
+import { prepareStandalonePluginSupervisorSwap } from '../src/core/plugins/standalone-update-handoff.js';
 import { changePluginService, pluginSupervisorAlive, readPluginProcesses } from '../src/core/plugins/supervisor-client.js';
 import {
   readPluginSupervisorDesired, readPluginSupervisorResult,
   pluginSupervisorDesiredPath, pluginSupervisorStatePath, pluginSupervisorResultPath,
   pluginSupervisorDir, PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+  pluginSupervisorSwapJournalPath,
   PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
 } from '../src/core/plugins/supervisor-store.js';
 import { readFleetState } from '../src/core/fleet-state-store.js';
@@ -1300,5 +1302,52 @@ describe('plugin services on the built-in supervisor', () => {
     } finally {
       rmSync(workerHome, { recursive: true, force: true });
     }
+  }, 30_000);
+
+  it('fences a pending swap resume when stop-all observes only stopped members', async () => {
+    fixture('operator-stop');
+    await startSuccessfully(['operator-stop']);
+    await ready('operator-stop');
+    const originalPid = readyPid('operator-stop');
+    const resume = await prepareStandalonePluginSupervisorSwap();
+    const stopped = readPluginSupervisorDesired();
+    expect(stopped.services['operator-stop'].running).toBe(false);
+
+    const reports = await stopPluginServices(undefined, { shutdownSupervisor: true });
+    expect(reports.filter(report => report.action === 'failed')).toEqual([]);
+    const fenced = readPluginSupervisorDesired();
+    expect(fenced.revision).not.toBe(stopped.revision);
+    expect(fenced.services['operator-stop'].intentRevision).not.toBe(stopped.services['operator-stop'].intentRevision);
+
+    await resume();
+    await delay(500);
+    expect(readPluginSupervisorDesired().services['operator-stop'].running).toBe(false);
+    expect(proc('operator-stop')?.pid).toBeUndefined();
+    expect(readyPid('operator-stop')).toBe(originalPid);
+    expect(existsSync(pluginSupervisorSwapJournalPath())).toBe(false);
+  }, 30_000);
+
+  it('resumes an untouched member without restarting the member an operator started', async () => {
+    fixture('alpha');
+    fixture('beta');
+    await startSuccessfully(['alpha', 'beta']);
+    await ready('alpha');
+    await ready('beta');
+    const alphaBefore = readyPid('alpha');
+    const betaBefore = readyPid('beta');
+    const resume = await prepareStandalonePluginSupervisorSwap();
+
+    await startSuccessfully(['beta']);
+    await until(() => readyPid('beta') !== betaBefore && readyPid('beta') === proc('beta')?.pid, 'operator beta restarted');
+    const betaOperatorPid = readyPid('beta');
+    await resume();
+    await until(() => readyPid('alpha') !== alphaBefore && readyPid('alpha') === proc('alpha')?.pid, 'alpha resumed');
+    await delay(500);
+
+    expect(readPluginSupervisorDesired().services.alpha.running).toBe(true);
+    expect(readPluginSupervisorDesired().services.beta.running).toBe(true);
+    expect(readyPid('alpha')).not.toBe(alphaBefore);
+    expect(readyPid('beta')).toBe(betaOperatorPid);
+    expect(existsSync(pluginSupervisorSwapJournalPath())).toBe(false);
   }, 30_000);
 });

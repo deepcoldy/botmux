@@ -52,6 +52,7 @@ import {
 } from '../native-gateway-contract.js';
 import { resolveNativeGatewayCoreLaunch } from './native-gateway-launch.js';
 import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from './service-runtime.js';
+import { readStandalonePluginSupervisorSwapJournal } from './standalone-update-journal.js';
 import { changeAllPluginServicesStopped, changePluginService, pluginSupervisorAlive, readPluginProcesses, shutdownPluginSupervisor, supervisorIdentityConflict, type PluginProcessInfo } from './supervisor-client.js';
 import {
   ensurePluginServicePreload, pluginServiceName, pluginSupervisorDir,
@@ -702,10 +703,20 @@ export async function stopPluginServices(
       }
     }
     if (options.shutdownSupervisor) {
+      // When a handoff is pending, publish an explicit stop-all fence even if
+      // its projection already stopped every member. Otherwise a later resume
+      // from its own internal stops. No host is spawned solely for this fence.
+      let fenceError: unknown;
+      if (readStandalonePluginSupervisorSwapJournal()) {
+        try {
+          await changePluginService('', 'stop-all', undefined, { allowSupervisorLaunch: false });
+        } catch (error) { fenceError = error; }
+      }
       const failures = reports.filter(report => report.action === 'failed');
       if (failures.length > 0) {
         throw new Error(`plugin_service_stop_failed:${failures.map(report => `${report.pluginId}:${report.warning}`).join(';')}`);
       }
+      if (fenceError) throw fenceError;
       await shutdownPluginSupervisor();
     }
     return reports;

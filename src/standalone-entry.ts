@@ -40,6 +40,10 @@ if (directCoreOnly) {
   // Each Claude tmux pane keeps this relay for its lifetime. Enter it just as
   // the Node launcher does, without retaining the command dispatch graph.
   await import('./program-status-relay.js');
+} else if (process.argv[2] === '__plugin-supervisor-swap') {
+  // The old updater's install probe cannot wait for slow plugin shutdown. This
+  // detached leaf owns the complete handoff without loading the full CLI graph.
+  await import('./index-plugin-supervisor-swap.js');
 } else if (process.argv[2] === '__external-service') {
   const { runAotExternalServiceEntry } = await import('./core/plugins/external-service-entry.js');
   await runAotExternalServiceEntry(process.argv.slice(3));

@@ -77,6 +77,7 @@ import { GITHUB_REPO } from './restart-report.js';
 import { redactChildEnv } from '../utils/child-env.js';
 import { getReleaseStream, resolveHttpProxy } from './release-download.js';
 import { isAotBinary, isStandaloneBinary } from './self-spawn.js';
+import { STANDALONE_PLUGIN_SWAP_PREPARED_ENV } from './compile-mode.js';
 import {
   fetchConfiguredPackageArtifact,
   parseUpdateTarget,
@@ -618,7 +619,19 @@ export async function replaceStandaloneBinary(
       renameSync(tmp, target);
       swapped = true;
       const postProbe = deps.postSwapProbeBinary ?? probeBinary;
-      runCandidateProbe(postProbe, target, asset, version);
+      // This process already owns the synchronous resume closure. Tell its
+      // post-swap child not to detach a second worker that could race rollback.
+      // The default probe reads process.env synchronously; restore it on every
+      // outcome and never persist the marker into the updater environment.
+      const previousPreparedMarker = process.env[STANDALONE_PLUGIN_SWAP_PREPARED_ENV];
+      if (compileModeChanges) process.env[STANDALONE_PLUGIN_SWAP_PREPARED_ENV] = '1';
+      else delete process.env[STANDALONE_PLUGIN_SWAP_PREPARED_ENV];
+      try {
+        runCandidateProbe(postProbe, target, asset, version);
+      } finally {
+        if (previousPreparedMarker === undefined) delete process.env[STANDALONE_PLUGIN_SWAP_PREPARED_ENV];
+        else process.env[STANDALONE_PLUGIN_SWAP_PREPARED_ENV] = previousPreparedMarker;
+      }
       if (deps.verifyInstalled) {
         await deps.verifyInstalled(target);
       }
