@@ -3104,6 +3104,10 @@ describe('host memory pressure worker admission', () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-durable-import-settlement-'));
     const previousDataDir = process.env.SESSION_DATA_DIR;
     const targetId = allowed ? 'durable-resume-target' : 'durable-missing-target';
+    const previousOpening = {
+      serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+      home: REPO, cwd: REPO, title: 'Original shared opening', projectRouteRevision: 4,
+    };
     const sessionReply = vi.fn(async () => 'om_reply');
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1 });
     try {
@@ -3123,6 +3127,10 @@ describe('host memory pressure worker admission', () => {
         cliSessionId: 'previous-cli',
         title: 'Original session',
         projectRouteRevision: 4,
+        antigravitySharedOpening: previousOpening,
+        sharedServer: undefined,
+        lastTurn: undefined,
+        lastHumanMessageAt: undefined,
         hasHistory: false,
       };
       ds.initConfig = { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as any;
@@ -3163,6 +3171,10 @@ describe('host memory pressure worker admission', () => {
         expect(ds.session.cliSessionId).toBe('previous-cli');
         expect(ds.session.title).toBe('Original session');
         expect(ds.session.projectRouteRevision).toBe(4);
+        expect(ds.session.antigravitySharedOpening).toEqual(previousOpening);
+        expect(vi.mocked(sessionStore.updateSession).mock.calls.at(-1)?.[1]).toEqual({
+          antigravitySharedBindingTransition: expect.objectContaining({ expectedCliSessionId: targetId }),
+        });
         expect(ds.session.pendingSharedResumeImport).toBeUndefined();
         expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
         expect(ds.hasHistory).toBe(false);

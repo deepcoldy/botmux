@@ -182,14 +182,9 @@ export function normalizeExistingAppServerConfig(
     if (value.endpoint !== undefined) {
       throw endpointError(label, 'antigravity existingAppServer uses serverFile (not endpoint)');
     }
-    if (value.newTopics === 'create') {
-      throw endpointError(
-        label,
-        'antigravity existingAppServer does not support newTopics: "create" yet; omit newTopics to use /adopt',
-      );
-    }
     return {
       serverFile: normalizeAntigravityServerFile(value.serverFile, `${label}.serverFile`),
+      ...(value.newTopics === 'create' ? { newTopics: 'create' as const } : {}),
     };
   }
 
