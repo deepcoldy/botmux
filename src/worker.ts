@@ -18375,8 +18375,9 @@ function settleCappedThinkingTools(): boolean {
   return true;
 }
 
-/** Opt-in per bot (foldBackgroundUpdates), as this worker process started with it.
- *  Off, non-terminal Monitor mid-stream wakes keep their original behavior. */
+/** Default-on per bot (foldBackgroundUpdates), as this worker process started
+ *  with it unless the bot explicitly set false. Off, non-terminal Monitor
+ *  mid-stream wakes keep their original behavior. */
 function foldBackgroundUpdatesInitEnabled(): boolean {
   return lastInitConfig?.foldBackgroundUpdates === true;
 }
@@ -23871,10 +23872,17 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       adoptMode,
       apiOnly: lastInitConfig?.apiOnly === true,
     });
-    // A wake without one unique launching topic gets no new delivery privilege:
-    // keep the existing unrouted fold/local-suppression behavior in every mode.
+    // A wake without one unique launching topic gets no new Lark-topic delivery
+    // privilege. Zero-prompt may still use terminalLocal with the queue-proven
+    // local provenance checked below; mixed-anchor routing stays closed.
     const monitorHasRoutedReplyAnchor = turn.isBackgroundWake === true
       && turn.backgroundWakeUnrouted !== true && !!turn.replyAnchorTurnId;
+    // An otherwise unrouted wake may use terminalLocal only when the queue
+    // proves every contributing Monitor came from that same local turn. Do not
+    // relax mixed-anchor send/transcript routing, or guess from recency.
+    const monitorNeedsInputDeliveryAllowed = monitorHasRoutedReplyAnchor
+      || (monitorWakeDeliveryCandidate && zeroPromptTerminalSync()
+        && bridgeQueue?.localMonitorWakeReplyContext(turn) !== undefined);
     let monitorNeedsInput = false;
     let monitorMarkerAttribution: {
       turnId: string;
@@ -23926,13 +23934,13 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         const finalText = trailingAssistantText(drained.events, turn.assistantUuids, replyDeliveryMode() === 'transcript'
           ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: endsWithBridgeControlLine }
           : {});
-        monitorNeedsInput = monitorHasRoutedReplyAnchor && parseTrailingBridgeNeedsInput(finalText).needsInput;
+        monitorNeedsInput = monitorNeedsInputDeliveryAllowed && parseTrailingBridgeNeedsInput(finalText).needsInput;
       }
     }
 
     const monitorHasExplicitReplies = (monitorMarkerAttribution?.markers.length ?? 0) > 0;
 
-    // Opt-in `foldBackgroundUpdates`: mute routine non-terminal Monitor
+    // Default-on `foldBackgroundUpdates`: mute routine non-terminal Monitor
     // mid-stream wake replies in both zero-injection and transcript delivery
     // modes while keeping their progress visible in the launching turn's CoT
     // folding area. First-turn finals, terminal/expiry/persistent wakes,
@@ -24153,7 +24161,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // Terminal and non-Monitor background wakes already deliver under
     // transcript. Recognize the same trailer there only to keep protocol text
     // out of chat; this does not widen the non-terminal Monitor fold predicate.
-    const needsInputProtocolEligible = (monitorWakeDeliveryCandidate && monitorHasRoutedReplyAnchor)
+    const needsInputProtocolEligible = (monitorWakeDeliveryCandidate && monitorNeedsInputDeliveryAllowed)
       || (!adoptMode && lastInitConfig?.apiOnly !== true && replyDeliveryMode() === 'transcript'
         && turn.isBackgroundWake === true && turn.backgroundWakeUnrouted !== true);
     const needsInputFinal = needsInputProtocolEligible
@@ -31551,6 +31559,19 @@ function broadcastOwnedPaneReadOnlyFollowerGrid(): void {
     if (client.readyState === WebSocket.OPEN && !authedClients.has(client)) {
       client.send(payload);
     }
+  }
+}
+
+/** 外部 tmux resize 的首批重绘可能先于几何事件到达。只读端先切到权威网格，
+ * 再用 tmux 的完整画面重同步，修复那些已经按旧网格解析的字节；后续增量接在新画面后。 */
+function rebaseTmuxReadOnlyFollowersAfterExternalResize(): void {
+  if (lastInitConfig?.adoptMode || effectiveBackendType !== 'tmux' || !isObserveBackend(backend)) return;
+  broadcastOwnedPaneReadOnlyFollowerGrid();
+  const snapshot = backend.captureCurrentScreen();
+  if (!snapshot) return;
+  const payload = `\x1b]1989;history;0\x07${snapshot}`;
+  for (const client of wsClients) {
+    if (client.readyState === WebSocket.OPEN && !authedClients.has(client)) client.send(payload);
   }
 }
 
@@ -58154,6 +58175,13 @@ async function spawnCliBody(
     observedPaneGridRevision++;
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
     broadcastOwnedPaneReadOnlyFollowerGrid();
+  }, true));
+  const observedTmuxPipeBackend = backend instanceof TmuxPipeBackend ? backend : null;
+  observedTmuxPipeBackend?.onPaneSizeChange(bindSessionRuntimeCallback(() => {
+    if (observedBackend !== backend) return;
+    observedPaneGridRevision++;
+    if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
+    rebaseTmuxReadOnlyFollowersAfterExternalResize();
   }, true));
   backend.onAccessUrl?.(bindSessionRuntimeCallback((url) => {
     send({
