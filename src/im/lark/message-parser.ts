@@ -1042,11 +1042,22 @@ type LooseMention = {
  *
  * 话题指令头的解析前置步骤：路由判定本来就按 `mentions` 数组（`isBotMentioned`），
  * 与 @ 在文本里的位置无关，所以 `标题 /t … 正文 @机器人` 里那个结尾的 @ 只是寻址，
- * 不能占住一个 token 位把正文切歪（决策 D8）。
+ * 不能占住一个 token 位把正文切歪（决策 D8）。命令车道（{@link stripCommandLaneMentions}）
+ * 也复用它，修掉 `/cmd 参数 @机器人` 里结尾寻址占参数位的问题（#5808）。
  *
  * 与 {@link stripLeadingMentions} 的分工：那个按**位置**剥（开头连续的 @，谁的都剥），
  * 这个按**身份**剥（只剥本 bot 的，任意位置）。对其他成员 / 其它 bot 的 @ 一律保留
  * ——那是正文内容，CLI 需要看到。两者可以叠加：daemon 先按位置剥前导，再按身份剥自己。
+ *
+ * 名称前缀碰撞：本 bot 叫 `Bot`、另一个 mention 叫 `BotHelper` 时，若只拿本 bot 名
+ * 建正则，`@Bot` 会吃掉 `@BotHelper` 的前半截，把 `/rename @BotHelper @Bot` 错成
+ * `/renameHelper`。因此正则的候选名取**本条消息全部 mention 的全名并集、长名优先**，
+ * 命中后在回调里按身份决定删留：他人全名（含被长名盖住的情形）原样保留。同名歧义
+ * （同一个名字既指本 bot 又指别的 mention）在渲染文本里无法归属，一律保留。
+ *
+ * 刻意不在名字后加 `\p{L}` 之类的字符边界：飞书渲染的 `@名字` 后常直接黏 CJK 正文
+ * （`@Claude你好`），那是合法 mention；前缀碰撞靠「已知全名最长优先 + 身份回调」解决，
+ * 不靠字符边界。
  *
  * 认不出本 bot（没有 mentions、或没有一条匹配 open_id / app_id）时原样返回。
  */
@@ -1056,27 +1067,38 @@ export function stripBotMentions(
   self: { botOpenId?: string; larkAppId?: string },
 ): string {
   if (!mentions || mentions.length === 0) return content;
-  const names = new Set<string>();
+  const selfNames = new Set<string>();
+  const otherNames = new Set<string>();
   for (const m of mentions) {
     const openId = m?.openId ?? mentionOpenId(m as any);
     const appId = m?.appId ?? mentionAppId(m as any);
     const isSelf = (!!self.botOpenId && openId === self.botOpenId)
       || (!!self.larkAppId && appId === self.larkAppId);
-    if (isSelf && typeof m?.name === 'string' && m.name.trim()) names.add(m.name);
+    if (typeof m?.name === 'string' && m.name.trim()) {
+      if (isSelf) selfNames.add(m.name);
+      else otherNames.add(m.name);
+    }
   }
-  if (names.size === 0) return content;
-  // 长名字优先，否则 "@Claude" 会先吃掉 "@Claude分身" 的前半截，留下孤儿 "分身"
-  //（与 stripLeadingMentions 里同一条教训）。
-  const alternation = [...names]
+  if (selfNames.size === 0) return content;
+  // 同名既指本 bot 又指他人：渲染文本无法区分归属，保守保留，绝不误删/误切。
+  const ambiguousNames = new Set([...selfNames].filter(name => otherNames.has(name)));
+  // 长名字优先，否则 "@Claude" 会先吃掉 "@Claude分身" / "@ClaudeHelper" 的前半截，
+  // 留下孤儿（与 stripLeadingMentions 里同一条教训）。候选含他人全名，才能在
+  // "@BotHelper" 处先命中更长的他人名字而不是本 bot 的 "@Bot" 前缀。
+  const alternation = [...new Set([...selfNames, ...otherNames])]
     .sort((a, b) => b.length - a.length)
     .map(escapeRegExp)
     .join('|');
-  // 连同紧贴的**行内**空白一起吃掉，只在 @ 两侧都有空白时补回一个空格：句中的
-  // "干活 @bot 继续" 不粘连，行首/行尾的 @ 不留下孤零零的空格。换行与正文缩进
-  // 一个字符都不动——正文要按原始排版交给 CLI。
-  const pattern = new RegExp(`([^\\S\\r\\n]*)@(?:${alternation})([^\\S\\r\\n]*)`, 'g');
+  // 名字用捕获组（第 2 组），回调据此判断命中的到底是哪个全名。连同紧贴的**行内**
+  // 空白一起吃掉，只在 @ 两侧都有空白时补回一个空格：句中的 "干活 @bot 继续" 不粘连，
+  // 行首/行尾的 @ 不留下孤零零的空格。换行与正文缩进一个字符都不动。
+  const pattern = new RegExp(`([^\\S\\r\\n]*)@(${alternation})([^\\S\\r\\n]*)`, 'g');
   return content
-    .replace(pattern, (_match, before: string, after: string) => (before && after ? ' ' : ''))
+    .replace(pattern, (match, before: string, name: string, after: string) => {
+      // 命中的是他人 mention，或同名歧义无法归属 → 整段原样保留（含已消费的空白）。
+      if (!selfNames.has(name) || ambiguousNames.has(name)) return match;
+      return before && after ? ' ' : '';
+    })
     .trim();
 }
 

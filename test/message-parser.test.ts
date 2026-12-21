@@ -2894,6 +2894,32 @@ describe('stripBotMentions', () => {
     expect(stripBotMentions('标题\n/t @Claude 第一行\n  第二行', [selfMention], SELF))
       .toBe('标题\n/t 第一行\n  第二行');
   });
+
+  // 复审 P2（#5808）：本 bot 短名是他人长名前缀时，正则不能吃掉他人名字的前半截。
+  it('不把他人更长名字的前缀当成本 bot 名字剥掉（Bot vs BotHelper）', () => {
+    const bot = { name: 'Bot', openId: 'ou_bot' };
+    const botHelper = { name: 'BotHelper', openId: 'ou_other_bot' };
+    // 他人长名在前、本 bot 短名在后
+    expect(stripBotMentions('/rename @BotHelper @Bot', [botHelper, bot], { botOpenId: 'ou_bot' }))
+      .toBe('/rename @BotHelper');
+    // 本 bot 在前、他人长名在后
+    expect(stripBotMentions('@Bot @BotHelper 看一下', [bot, botHelper], { botOpenId: 'ou_bot' }))
+      .toBe('@BotHelper 看一下');
+    // 带正文参数的真实形态
+    expect(stripBotMentions('/rename prefix @BotHelper @Bot', [botHelper, bot], { botOpenId: 'ou_bot' }))
+      .toBe('/rename prefix @BotHelper');
+  });
+
+  it('同名同时指向本 bot 与他人时保守保留，不猜归属', () => {
+    const selfSame = { name: 'Bot', openId: 'ou_bot' };
+    const otherSame = { name: 'Bot', openId: 'ou_other_bot' };
+    expect(stripBotMentions('/x @Bot', [selfSame, otherSame], { botOpenId: 'ou_bot' }))
+      .toBe('/x @Bot');
+  });
+
+  it('@本 bot 后直接黏 CJK 正文仍剥掉（不得用字符边界误伤）', () => {
+    expect(stripBotMentions('@Claude你好 /stop', [selfMention], SELF)).toBe('你好 /stop');
+  });
 });
 
 // ─── stripCommandLaneMentions（两条 daemon 命令入口共用的命令车道归一化）─────
@@ -2949,6 +2975,20 @@ describe('stripCommandLaneMentions', () => {
   it('对同一文本重复归一化结果不变（与话题头二次剥离幂等）', () => {
     const once = stripCommandLaneMentions('/login bytedcli @测试机器人', [selfMention], SELF);
     expect(stripCommandLaneMentions(once, [selfMention], SELF)).toBe(once);
+  });
+
+  // 复审 P2：本 bot 短名是他人长名前缀时，命令名本身不得被改写。
+  it('Bot/BotHelper 前缀碰撞时命令名与他人提及都完整保留', () => {
+    const selfBot = { name: 'Bot', openId: 'ou_bot' };
+    const botHelper = { name: 'BotHelper', openId: 'ou_other_bot' };
+    const self = { botOpenId: 'ou_bot', larkAppId: 'cli_self_app' };
+    expect(stripCommandLaneMentions('/rename @BotHelper @Bot', [botHelper, selfBot], self))
+      .toBe('/rename @BotHelper');
+    expect(stripCommandLaneMentions('/rename prefix @BotHelper @Bot', [botHelper, selfBot], self))
+      .toBe('/rename prefix @BotHelper');
+    // 首 token 命令名绝不能被粘成 /renameHelper
+    const lane = stripCommandLaneMentions('/rename @BotHelper @Bot', [botHelper, selfBot], self);
+    expect(lane.split(/\s+/, 1)[0]).toBe('/rename');
   });
 });
 
