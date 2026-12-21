@@ -6412,7 +6412,6 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     turnId: botActorOwnerInitial.origin?.turnId,
     identityTurnId: botActorOwnerInitial.origin?.identityTurnId,
     dispatchAttempt: botActorOwnerInitial.origin?.dispatchAttempt,
-    capability: botActorOwnerInitial.origin?.capability,
     callerOpenId: botActorOwnerInitial.origin?.callerOpenId,
     caller: botActorOwnerInitial.caller,
   } : undefined;
@@ -6448,10 +6447,14 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
         || ds.workerGeneration !== botActorOwnerWriteOrigin.generation) return false;
       if (botActorOwnerWriteOrigin.hadManagedOrigin) {
         const liveOrigin = live.origin;
+        // The capability token changes whenever the worker republishes the
+        // same turn's origin (for example when the CLI prompt becomes ready).
+        // That is still the same execution. Comparing the token here rejected
+        // the owner publication still in flight, and no later step published
+        // it again, so the turn's tools found no identity.
         if (!liveOrigin || liveOrigin.turnId !== botActorOwnerWriteOrigin.turnId
           || liveOrigin.identityTurnId !== botActorOwnerWriteOrigin.identityTurnId
           || liveOrigin.dispatchAttempt !== botActorOwnerWriteOrigin.dispatchAttempt
-          || liveOrigin.capability !== botActorOwnerWriteOrigin.capability
           || liveOrigin.callerOpenId !== botActorOwnerWriteOrigin.callerOpenId) return false;
         const turnIsLive = ds.worker
           ? identityDecisionTurnIsLive(ds, turnId)
