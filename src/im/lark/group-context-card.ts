@@ -438,14 +438,17 @@ function combineAnalysis(parts: CardAnalysis[]): CardAnalysis {
 }
 
 /** Recognize a single runtime status line. CardKit textStyle=bold normalizes
- *  away the Markdown `**`, so match the bounded label with or without markers. */
+ *  away the Markdown `**`, so match the bounded label with or without markers,
+ *  but the generic label form still requires the bounded status icon: a bare
+ *  authored word such as `Working`/`Completed` is not sufficient evidence. */
 function isRuntimeStatusLine(raw: string): boolean {
   const t = raw.replace(/\*\*/g, '').trim();
   if (!t || /[\r\n]/u.test(t)) return false;
   if (DESKTOP_BODY_STATUS.test(raw.trim()) || DESKTOP_HEADER_STATUS.test(raw.trim())) return true;
   const withoutDuration = t.replace(/\s*·\s*\d+(?:\.\d+)?s$/u, '').trim();
-  const label = withoutDuration.replace(/^(?:⏳|💭|🙋|⏹️?|✅|❌|⚠️?)\s*/u, '').trim();
-  return RUNTIME_STATUS_LABEL.test(label);
+  const match = withoutDuration.match(/^(?:⏳|💭|🙋|⏹️?|✅|❌|⚠️?)\s*(.+)$/u);
+  if (!match) return false;
+  return RUNTIME_STATUS_LABEL.test(match[1].trim());
 }
 
 /** Recursive, shape-tolerant analysis. Arrays (including Format A's nested
@@ -486,12 +489,22 @@ function analyzeCardValue(value: unknown, depth: number): CardAnalysis {
   push(node.content);
   push(node.text);
   push(node.property);
+  // Titles carry real authored text on custom nodes and headers.
+  push(node.title);
   // Child element arrays (covers elements/columns/actions and body).
   push(node.elements);
   push(node.columns);
   push(node.actions);
   if (node.body) push(node.body);
   if (node.header) push(node.header);
+
+  // An object with none of the recognized content/child fields may hide
+  // authored text in an unmodeled shape: fail closed instead of treating it as
+  // empty runtime content.
+  const recognizedKeys = ['content', 'text', 'property', 'title', 'elements', 'columns', 'actions', 'body', 'header'];
+  const hasRecognizedField = recognizedKeys.some(key => node[key] != null);
+  if (!hasRecognizedField) return { runtimeSignal: false, authored: false, uncertain: true };
+
   return combineAnalysis(childValues.map(child => analyzeCardValue(child, depth + 1)));
 }
 

@@ -684,3 +684,22 @@ describe('isRuntimeOnlyLegacyCard recursive normalization (round 9)', () => {
     expect(isRuntimeOnlyLegacyCard(card([deep]))).toBe(false);
   });
 });
+
+describe('isRuntimeOnlyLegacyCard conservative leaves (round 10)', () => {
+  const card = (elements: unknown[], header?: unknown) => JSON.stringify({ schema: '2.0', header, body: { elements } });
+  const status = { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' };
+  it.each([
+    ['authoredCustomTitle', card([status, { tag: 'custom_widget', title: 'PUBLIC_PEER_REPLY' }])],
+    ['authoredHeaderTitle', card([status], { title: 'PUBLIC_PEER_REPLY' })],
+    ['plainWorkingReply', card([{ tag: 'markdown', content: 'Working' }])],
+    ['plainCompletedReply', card([{ tag: 'markdown', content: 'Completed' }])],
+    ['unknownEmptyLeaf', card([status, { tag: 'custom_widget', widget_type: 'x' }])],
+  ])('%s is fail-closed (not runtime-only)', (_name, raw) => {
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
+  });
+  it('still recognizes an icon+bounded-label bold-normalized status', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', property: { content: '💭 处理中 · 12.0s' }, textStyle: { attributes: ['bold'] } },
+    ]))).toBe(true);
+  });
+});
