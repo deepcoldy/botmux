@@ -1540,7 +1540,14 @@ function validatePlannedPagesForProposal(
       mkdirSync(dirname(abs), { recursive: true, mode: 0o700 });
       writeFileSync(abs, w.rendered, { encoding: 'utf8', mode: 0o600 });
     }
-    const report = lintCompiledWiki(stagingRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
+    // Staging contains only this proposal's planned writes, not untouched pages
+    // already in the canonical wiki (e.g. an existing superseded_by target).
+    // Disable whole-graph cross-page checks here; canonical-root lint (with
+    // rollback) enforces full cross-page lifecycle invariants on apply.
+    const report = lintCompiledWiki(stagingRoot, {
+      maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES,
+      crossPage: false,
+    });
     const blockingIssues = bridge.lintReportIssues(report).filter((issue) => {
       if (issue.code === 'gate_4') return true;
       if (issue.file && plannedSet.has(issue.file)) {

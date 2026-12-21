@@ -603,11 +603,10 @@ export interface DashboardBootstrapOptions {
   canReadProviderSessions?: () => boolean;
   /**
    * 每份看板快照（启动、对齐）和每次企业微信会话读取落库之后回调一次，供名册读取其中的
-   * 附加字段（`wecomConnectionCount`）。
+   * 附加字段（`wecomConnectionCount`）。来源让次级 provider 响应不会覆盖
+   * 只有权威 board 快照才能提供的迁移状态。
    */
-  onSessionSnapshot?: (body: Record<string, unknown>) => void;
-  /** Board-only discovery; a WeCom session response says nothing about DingTalk. */
-  onBoardSnapshot?: (body: Record<string, unknown>) => void;
+  onSessionSnapshot?: (body: Record<string, unknown>, source: 'board' | 'wecom') => void;
 }
 
 /**
@@ -707,8 +706,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
           if (!response.ok) throw new Error('session_snapshot_unavailable');
           const s = await response.json();
           targetStore.replaceSessionsSnapshot(s.sessions ?? [], s);
-          options.onBoardSnapshot?.(s);
-          options.onSessionSnapshot?.(s);
+          options.onSessionSnapshot?.(s, 'board');
           sessionsReady = true;
           // Session events must remain live even while an optional schedule
           // response hangs. Keep schedule events buffered until its own snapshot
@@ -757,7 +755,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
           if (!canRead() || !Array.isArray(body?.sessions)) continue;
           const providerIds = Array.isArray(body.wecomSessionIds) ? body.wecomSessionIds : undefined;
           targetStore.replaceProviderRows(body.sessions, providerIds);
-          options.onSessionSnapshot?.(body);
+          options.onSessionSnapshot?.(body, 'wecom');
         } catch {
           // 下一次提示或对齐会再读。
         }

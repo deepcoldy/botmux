@@ -892,6 +892,21 @@ describe('talker-owned schedule management', () => {
     },
   );
 
+  it('rejects concurrent resultDelivery updates during Contact wait for p2p / non-original-group talker tasks (#5746)', async () => {
+    const h = talkerOwnerHarness('pause');
+    h.ds.chatType = 'p2p';
+    h.record.task = { ...h.record.task, chatType: 'p2p' };
+    h.scope.resolveTargetAppOpenId = vi.fn(async () => {
+      h.scope.scheduleAuthorityStore.getRecord = () => ({
+        ...h.record,
+        task: { ...h.record.task, resultDelivery: { users: [], chats: ['oc_other'] } },
+      });
+      return { status: 'resolved', openId: 'ou_talker' };
+    });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scheduler.disableTask).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['pause', 'disableTask'], ['resume', 'enableTask'], ['remove', 'removeTask'], ['run', 'runTaskNow'],
     ['update', 'updateTask'],
