@@ -25,6 +25,7 @@ import {
   hostedIngressCardAckBudgetMs,
   hostedIngressTurnSourceRef,
   markHostedIngressDuplicate,
+  runOutsideHostedIngress,
   startHostedLarkConnection,
 } from './transport/hosted-connection.js';
 import { createHostedFileCredentialProvider } from './hosted/hosted-credential.js';
@@ -10887,8 +10888,14 @@ export function createLarkEventDispatcherRuntime(
     // 批准时会连着重放多条（原消息 + 待批期间暂存的消息）：与实时入站走同一条按会话的入站串行道，
     // 否则 processMessageEvent 内的异步路由会让后一条先投到会话。setImmediate 是 FIFO，调用顺序即入道顺序。
     setImmediate(() => {
-      void serializeByAnchor(rawMessageIngressAnchor(larkAppId, data?.message), () => processMessageEvent(data))
-        .catch(err => logger.error(`Error replaying message event after grant: ${err}`));
+      // 托管模式下重放运行在批准人点卡片的投递里，那次点击的平台回合属于批准人；
+      // 带着它，重放回合会把批准人的来源绑到发送者的消息上，定时任务登记等仍消费
+      // 回合来源的请求就会发出「发送者 unionId + 批准人 grant」的跨主体请求。脱离该
+      // 投递上下文后，没有候选 ref 时 daemon 按消息 id 找回这条消息到达时自己的平台回合。
+      runOutsideHostedIngress(() => {
+        void serializeByAnchor(rawMessageIngressAnchor(larkAppId, data?.message), () => processMessageEvent(data))
+          .catch(err => logger.error(`Error replaying message event after grant: ${err}`));
+      });
     });
   }
   // 暴露给 daemon 的 cardDeps.replayGrantedMessage 调用。
