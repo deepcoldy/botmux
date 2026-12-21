@@ -293,6 +293,8 @@ describe('App ID dual-view identity proof', () => {
     ['timeout wrapped behind ERR_NETWORK', { code: 'ERR_NETWORK', cause: { code: 'ETIMEDOUT' } }],
     ['standard DOM TimeoutError with legacy code 23', new DOMException('The operation timed out', 'TimeoutError')],
     ['plain Error carrying only read ECONNRESET text', new Error('read ECONNRESET')],
+    ['Axios canonical Network Error text', new Error('Network Error')],
+    ['Axios canonical timeout-of-ms text', new Error('timeout of 2000ms exceeded')],
     ['HTTP 408 request timeout', { response: { status: 408 } }],
     ['inner 503 masked by an outer 400 status', { response: { status: 400 }, cause: { response: { status: 503 } } }],
   ] as const)('recovers when the transient signal is masked, wrapped or text-only: %s', async (_label, error) => {
@@ -327,9 +329,19 @@ describe('App ID dual-view identity proof', () => {
   });
 
   it('keeps a bare generic timeout Error fail-closed (no code/name/socket token)', async () => {
-    getMessageDetailMock.mockRejectedValueOnce(new Error('timeout'));
-    const message = event();
-    expect(await resolveSubstituteAppMentions('cli_receiver', message)).toBe(message);
+    const pair = views();
+    let appCalls = 0;
+    getMessageDetailMock.mockImplementation(async (_app, _id, options) => {
+      const view = options.userIdType ? 'app' : 'baseline';
+      if (view === 'app') {
+        appCalls++;
+        if (appCalls === 1) throw new Error('timeout');
+      }
+      return { items: [pair[view]] };
+    });
+    const resolved = await resolveSubstituteAppMentions('cli_receiver', event());
+    expect(substituteMentionIdentities(resolved).some(mention => mention.appId)).toBe(false);
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(2);
   });
 
   it.each(['locale', 'flat', 'reordered'] as const)('verifies a rich-text @ whose event mentions[] is filled (%s body)', async shape => {

@@ -57,11 +57,12 @@ const TRANSPORT_CODES = new Set([
   'ECONNABORTED', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN',
   'ENETUNREACH', 'EHOSTUNREACH', 'EPIPE', 'ENOTFOUND', 'ERR_NETWORK',
 ]);
-const TRANSPORT_CODE_IN_MESSAGE_RE = /\b(?:ECONNABORTED|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE|ENOTFOUND|ERR_NETWORK|UND_ERR_[A-Z0-9_]+)\b/i;
-// Unambiguous socket/transport phrases for layers that dropped even the token.
-// Deliberately does NOT match a bare word like `timeout`: a generic Error whose
-// message is only "timeout" is an unspecified API failure and stays fail-closed.
-const TRANSPORT_SOCKET_MESSAGE_RE = /socket hang up|socket disconnected|connection (?:reset|refused|timed out|closed)|fetch failed/i;
+// Text shapes for layers that dropped the structured code. Combines the
+// system/undici code tokens, Axios's canonical messages (`Network Error`,
+// `timeout of 2000ms exceeded`), and unambiguous socket phrases. A bare
+// `timeout` word is deliberately NOT matched: a generic Error whose message is
+// only "timeout" is an unspecified API failure and stays fail-closed.
+const TRANSPORT_TEXT_RE = /\b(?:ECONNABORTED|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE|ENOTFOUND|ERR_NETWORK|UND_ERR_[A-Z0-9_]+)\b|socket hang up|socket disconnected|connection (?:reset|refused|timed out|closed)|network error|timeout of \d+ms exceeded|fetch failed/i;
 
 function isTransportCode(code: unknown): code is string {
   return typeof code === 'string' && (TRANSPORT_CODES.has(code.toUpperCase()) || /^UND_ERR_[A-Z0-9_]+$/.test(code.toUpperCase()));
@@ -99,12 +100,15 @@ function retryReason(error: unknown): string | undefined {
   }
   if (layers.some(layer => layer?.name === 'TimeoutError' || layer?.name === 'LarkCallTimeoutError')) return 'timeout';
 
-  // Some layers drop the structured code and keep only `read ECONNRESET` etc.
+  // Some layers drop the structured code and keep only `read ECONNRESET`,
+  // Axios's `Network Error` / `timeout of Nms exceeded`, etc.
   const textLayer = layers.find(layer => typeof layer?.message === 'string'
-    && (TRANSPORT_CODE_IN_MESSAGE_RE.test(layer.message) || TRANSPORT_SOCKET_MESSAGE_RE.test(layer.message)));
+    && TRANSPORT_TEXT_RE.test(layer.message));
   if (textLayer) {
     const message = String(textLayer.message);
-    return /ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|connection reset/i.test(message) ? 'reset' : 'timeout';
+    if (/ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|connection reset/i.test(message)) return 'reset';
+    if (/network error/i.test(message)) return 'network';
+    return 'timeout';
   }
   // Any other outcome — a deterministic Lark business code (e.g. 230011
   // withdrawn), 4xx we did not classify, or an unrecognised error — is not
