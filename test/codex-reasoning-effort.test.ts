@@ -237,7 +237,12 @@ describe('TraeX model-aware reasoning efforts', () => {
     expect(cliModelSupportsReasoningEffort('traex', model, 'ultra')).toBe(false);
   });
 
-  it.each(['GLM-5.4', 'glm-5.4', 'DeepSeek-V4.1-Flash', 'deepseek-v4.1-flash'])(
+  it.each([
+    'GLM-5.4', 'glm-5.4',
+    'DeepSeek-V4.1-Flash', 'deepseek-v4.1-flash',
+    // Current 0.221 catalog slug with the dated revision suffix.
+    'DeepSeek-V4.1-Flash-1214', 'deepseek-v4.1-flash-1214',
+  ])(
     'offers low/medium/high/max static TraeX levels for %s (#5428)',
     model => {
       expect(reasoningEffortsForCliModel('traex', model)).toEqual(['low', 'medium', 'high', 'max']);

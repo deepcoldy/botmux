@@ -133,6 +133,9 @@ const TRAEX_REASONING_EFFORTS_BY_MODEL = new Map<string, readonly CodexReasoning
   ['deepseek-v4-pro', TRAEX_COMMON_REASONING_EFFORTS],
   ['deepseek-v4-flash', TRAEX_COMMON_REASONING_EFFORTS],
   ['deepseek-v4.1-flash', ['low', 'medium', 'high', 'max']],
+  // The current 0.221 catalog lists the dated revision slug; the bare slug is
+  // the 2026-12 catalog name and may appear in saved configs. Same levels.
+  ['deepseek-v4.1-flash-1214', ['low', 'medium', 'high', 'max']],
   ['glm-5.4', ['low', 'medium', 'high', 'max']],
   ['seed-dogfooding-2.0', TRAEX_COMMON_REASONING_EFFORTS],
   ['seed-code', []],
