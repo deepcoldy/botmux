@@ -121,7 +121,7 @@ function globalLayerWithConflicts(): { layer: EnvLayer; conflicts: string[] } {
 }
 
 export function globalSessionEnvView(opts: SessionEnvViewOptions = {}): SessionEnvScopeView & { scope: 'global' } {
-  const { baseline, redactedHostKeys } = sessionEnvBaseline();
+  const { baseline, redactedHostKeys } = sessionEnvBaseline(undefined, opts.baseEnv);
   const { layer, conflicts } = globalLayerWithConflicts();
   return {
     scope: 'global',

@@ -87,6 +87,7 @@ import { resolveConditionalLine, resolveResponseStyleContract } from '../skills/
 import {
   getSessionPersistentBackendType,
   isRemoteBackendSession,
+  isSuspendableBackendType,
   persistentBackendTargetForSession,
   probePersistentBackendTarget,
   probePersistentBackendTargets,
@@ -4143,8 +4144,8 @@ export function rememberLastCliInput(
  * carry `suppressRecoveryCard`, so the recovery re-fork stays silent in the
  * Lark thread without having to skip recovery altogether.
  */
-export function shouldAutoForkOnRestore(_backendType: BackendType): boolean {
-  return true;
+export function shouldAutoForkOnRestore(backendType: BackendType): boolean {
+  return isSuspendableBackendType(backendType);
 }
 
 // Optional chaining: some unit tests mock ../config.js with a minimal config

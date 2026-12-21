@@ -15,7 +15,7 @@ let tempDir: string;
 vi.mock('../src/config.js', () => ({
   config: {
     session: { get dataDir() { return tempDir; } },
-    daemon: { backendType: 'pty', workingDir: '~', workingDirs: ['~'] },
+    daemon: { backendType: 'tmux', workingDir: '~', workingDirs: ['~'] },
   },
 }));
 
@@ -24,6 +24,7 @@ vi.mock('../src/utils/logger.js', () => ({
 }));
 
 vi.mock('../src/core/worker-pool.js', () => ({
+  codexAppCleanInputAcceptedForSession: vi.fn(() => false),
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn((_ds: unknown, _prompt: unknown, turnId: unknown) => { order.push(`fork:${String(typeof turnId === 'object' ? (turnId as any).turnId : turnId)}`); }),
   sendWorkerInput: vi.fn((_ds: unknown, _payload: unknown, turnId: unknown) => { order.push(`send:${String(turnId)}`); return true; }),

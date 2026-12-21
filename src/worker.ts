@@ -3762,6 +3762,16 @@ interface PromptCatalogWriteIdentity {
   cliSessionId?: string;
 }
 let promptCatalogNativeIdentityEpoch = 0;
+
+interface ArgvNativeIdentityFinalizationState {
+  /** Full settlement is one-shot, including direct same-epoch proofs. */
+  settled: boolean;
+  /** The only proof allowed to retry after a partially applied publication. */
+  proofCliSessionId?: string;
+  /** A no-id proof can keep the completion watch alive without repeating start. */
+  executionStarted: boolean;
+}
+
 const promptCatalogWriteIdentities = new WeakMap<object, PromptCatalogWriteIdentity>();
 const preRefreshPluginPrompts = new WeakMap<Extract<DaemonToWorker, { type: 'init' }>, {
   prompt: string;
@@ -5420,6 +5430,15 @@ let spawnArgvTurnStartEvidenceSeen = false;
  *  so a later consumer (the submit-warning chain) can finalize the submission
  *  even when its own earlier receipt read missed the row commit. Reset per spawn. */
 let spawnArgvTurnStartRecordedCliSessionId: string | undefined;
+/** Exact row proof observed by this spawn's gate, including a failed publish.
+ * This authorizes same-proof receipt retry; it is NOT evidence of IPC success. */
+let spawnArgvTurnStartProofCliSessionId: string | undefined;
+/** Successfully published native identity for THIS spawn's argv opening. Set
+ * only after persistCliSessionId returns success; a synchronous IPC throw must
+ * leave the gate retryable even when local observed/config fields moved. */
+let spawnArgvTurnStartPublishedCliSessionId: string | undefined;
+/** A delivered exact interrupt retires this spawn's argv proof permanently. */
+let spawnArgvTurnStartCancelled = false;
 /** Real native input evidence, not a quiescence/timeout-derived ready edge. */
 let startupNativeInputSeen = false;
 /** Rolling ANSI-stripped PTY tail scanned for busyPattern while the argv
@@ -34142,6 +34161,21 @@ async function handleTermAction(requestedKey: TermActionKey): Promise<void> {
   // `esc` is not treated as stop — it commonly just dismisses a TUI menu (e.g.
   // /model), and retiring there would swallow the still-running turn.
   if (criticalInterrupt && requestedKey === 'ctrlc') {
+    const argvOpening = argvDurableInitialPromptCompletion;
+    const argvOpeningTurnId = currentBotmuxTurnId;
+    const argvOpeningDispatchAttempt = currentBotmuxDispatchAttempt;
+    if (argvOpening && argvOpeningTurnId
+      && argvOpening.turnId === argvOpeningTurnId
+      && argvOpening.dispatchAttempt === argvOpeningDispatchAttempt) {
+      // The real terminal stop shares exact interrupt's opening cancellation.
+      // Only a confirmed current-generation Ctrl+C may retire this proof.
+      spawnArgvTurnStartCancelled = true;
+      submitFailureChains.cancel({
+        turnId: argvOpeningTurnId,
+        dispatchAttempt: argvOpeningDispatchAttempt,
+        cliGeneration: cliSpawnGeneration,
+      });
+    }
     if (typeof protectedMcpTurnLifetime !== 'undefined') protectedMcpTurnLifetime.clear();
     if (typeof revokeDeferredClaudePtyAuthority === 'function') revokeDeferredClaudePtyAuthority();
     if (typeof supersedeBackgroundAuthorityHold === 'function') supersedeBackgroundAuthorityHold('superseded_by_interrupt');
@@ -34370,6 +34404,18 @@ async function handleExactTurnInterrupt(
   if (duplicateRemoval) delivered = false;
   if (traexQuotaPending?.failedTurn) settleStoppedTraexRecovery(turnId);
   if (delivered) {
+    // A successful exact stop retires both the deferred receipt chain and this
+    // spawn's argv start proof. Otherwise a cold CLI that survives SIGINT can
+    // commit its old row afterwards and resurrect the interrupted reply.
+    submitFailureChains.cancel({
+      turnId,
+      dispatchAttempt: currentBotmuxDispatchAttempt,
+      cliGeneration: cliSpawnGeneration,
+    });
+    if (argvDurableInitialPromptCompletion?.turnId === turnId
+      && argvDurableInitialPromptCompletion.dispatchAttempt === currentBotmuxDispatchAttempt) {
+      spawnArgvTurnStartCancelled = true;
+    }
     if (typeof protectedMcpTurnLifetime !== 'undefined') protectedMcpTurnLifetime.clear();
     if (typeof revokeDeferredClaudePtyAuthority === 'function') revokeDeferredClaudePtyAuthority();
     if (typeof supersedeBackgroundAuthorityHold === 'function') supersedeBackgroundAuthorityHold('superseded_by_interrupt');
@@ -39821,6 +39867,9 @@ export interface ArgvStartGateVerdict {
 }
 
 function evaluateSpawnArgvTurnStartGate(): ArgvStartGateVerdict {
+  // A delivered exact interrupt permanently retires this spawn's opening proof.
+  // Never let a late row re-publish its native id or finalize its submit chain.
+  if (spawnArgvTurnStartCancelled) return { holds: false };
   // A latched start is authoritative and must be answered BEFORE the
   // needsWorkingSeed/busy early returns: accepted-ready clears
   // needsWorkingSeed (the working→idle seed) while the submit chain can still
@@ -39865,15 +39914,27 @@ function evaluateSpawnArgvTurnStartGate(): ArgvStartGateVerdict {
     durableQuietFailOpenMs: SPAWN_ARGV_DURABLE_QUIET_FAILOPEN_MS,
   });
   if (!decision.hold && decision.latchEvidence) {
+    const cliSessionId = durable?.state === 'recorded' ? durable.cliSessionId : undefined;
+    if (cliSessionId && spawnArgvTurnStartPublishedCliSessionId !== cliSessionId) {
+      // Register the exact proof BEFORE the fallible publish. It permits only
+      // this id to retry through a later receipt; it never latches start itself.
+      spawnArgvTurnStartProofCliSessionId = cliSessionId;
+      try {
+        // Only a successful publish may latch the gate. persist mutates local
+        // identity before IPC; a synchronous send throw therefore remains
+        // retryable here even though observed/config already name this id.
+        const published = persistCliSessionId(cliSessionId);
+        if (published === false) return { holds: true };
+      } catch {
+        return { holds: true };
+      }
+      spawnArgvTurnStartPublishedCliSessionId = cliSessionId;
+    }
+    if (cliSessionId) spawnArgvTurnStartRecordedCliSessionId = cliSessionId;
     spawnArgvTurnStartEvidenceSeen = true;
     // Publish the native session id the store row already carries so the
     // DB-busy guard and completion watcher resolve the exact session without
     // waiting for the deferred submit chain's next poll.
-    const cliSessionId = durable?.state === 'recorded' ? durable.cliSessionId : undefined;
-    if (cliSessionId) {
-      spawnArgvTurnStartRecordedCliSessionId = cliSessionId;
-      persistCliSessionId(cliSessionId);
-    }
     return { holds: false, ...(durable?.state === 'recorded' ? { confirmed: { ...(cliSessionId ? { cliSessionId } : {}) } } : {}) };
   }
   return { holds: decision.hold };
@@ -41002,10 +41063,10 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
 function persistCliSessionId(cliSessionId: string, owner = {
   turnId: currentBotmuxTurnId,
   dispatchAttempt: currentBotmuxDispatchAttempt,
-}): void {
+}): boolean {
   // During an interactive fork the CLI temporarily resumes the parent. Its
   // early PID/transcript observations must never acknowledge the pending fork.
-  if (nativeSessionForkPending()) return;
+  if (nativeSessionForkPending()) return false;
   if (lastInitConfig?.cliId === 'antigravity') cliSessionId = cliSessionId.toLowerCase();
   const previousCliSessionId = inputDeliveryObservedCliSessionId;
   const previousPromptCatalogCliSessionId = lastInitConfig?.cliSessionId ?? previousCliSessionId;
@@ -41062,6 +41123,7 @@ function persistCliSessionId(cliSessionId: string, owner = {
   if (lastInitConfig?.cliId === 'antigravity') {
     ensureAntigravityCotReader(cliSessionId);
   }
+  return published;
 }
 
 let zcodeAwaitFreshNativeId = false;
@@ -41447,7 +41509,7 @@ function scheduleSubmitFailureNotify(
   turnIdentity?: Pick<PendingCliInput, 'turnId' | 'dispatchAttempt' | 'nativeSessionTitle' | 'queuedActivationToken' | 'skillCatalogFingerprint' | 'noReplay'>,
   durableTerminalStatus: 'failed' | 'ambiguous' = 'failed',
   structuredTarget = false,
-  onConfirmed?: (cliSessionId?: string, unprovenCliSessionId?: string) => void,
+  onConfirmed?: (cliSessionId?: string, unprovenCliSessionId?: string) => void | 'retry' | 'provisional' | 'settled' | 'stale',
   options?: {
     /**
      * Durable argv-baked prompt policy. The verdict is authoritative about
@@ -41462,6 +41524,10 @@ function scheduleSubmitFailureNotify(
      *    diagnosis/warning path for a genuinely stalled CLI.
      */
     argvStartGate?: () => ArgvStartGateVerdict;
+    /** Exact argv submission fence, including delivered opening cancellation. */
+    isCurrent?: () => boolean;
+    /** argv finalizer exclusively owns native persist/bridge/catalog settlement. */
+    deferNativeSessionSettlement?: boolean;
   },
 ): SubmitFailureChainKey | undefined {
   const preview = buildSubmitMessagePreview(msg);
@@ -41559,6 +41625,7 @@ function scheduleSubmitFailureNotify(
     && backend === backendAtSchedule
     && !cliRestartInProgress
   );
+  const exactSubmissionIsCurrent = (): boolean => options?.isCurrent?.() ?? true;
   /** A late startup signal is not blanket permission to replay. The original
    *  receipt must still be missing, this must remain the generation's ONLY
    *  managed write, and neither a queued/successor input nor a human interrupt
@@ -41646,11 +41713,14 @@ function scheduleSubmitFailureNotify(
         // dead attempt's recheck alive.
         return isPassedBySuccessor() && evidence === 'pty-output' ? undefined : evidence;
       },
-      isCurrent: combineSubmitCurrentFences(chainIsCurrent, deferredAttemptIsCurrent),
+      isCurrent: combineSubmitCurrentFences(chainIsCurrent, deferredAttemptIsCurrent, exactSubmissionIsCurrent),
     });
     // Replacing a same-key timer invalidates an already-running callback. The
     // old settlement may finish, but it cannot rearm, warn, or emit terminals.
     if (!chainIsCurrent()) return;
+    // An exact interrupt/rebind can land while the adapter receipt awaits. Do
+    // not run generic persist, gate, terminal, or replay side effects for it.
+    if (!exactSubmissionIsCurrent()) return;
     // Restart/exit or exact-attempt expiry can happen during either the 20s
     // delay or the awaited adapter recheck. A stale callback must perform no
     // side effects at all: no old cliSessionId persistence, ready redrive,
@@ -41713,19 +41783,21 @@ function scheduleSubmitFailureNotify(
         queuePostSubmitNativeSessionTitle(turnIdentity?.nativeSessionTitle);
         const observedCliSessionIdBeforeReceipt = inputDeliveryObservedCliSessionId;
         if (cliSessionId) {
-          if (lastInitConfig?.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput) {
-            const preserveLiveTurn = shouldPreserveAntigravitySubmittedTurn(bridgeTurnId);
-            applyAuthoritativeAntigravitySessionId(cliSessionId, {
-              adoptRotationStartMs: activityBaselineMs,
-              ...(preserveLiveTurn ? { preserveLiveTurn: true } : {}),
-            });
-          } else {
-            persistCliSessionId(cliSessionId);
-            if (codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(cliSessionId, {
-              adoptRotationStartMs: activityBaselineMs,
-            });
+          if (!options?.deferNativeSessionSettlement) {
+            if (lastInitConfig?.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput) {
+              const preserveLiveTurn = shouldPreserveAntigravitySubmittedTurn(bridgeTurnId);
+              applyAuthoritativeAntigravitySessionId(cliSessionId, {
+                adoptRotationStartMs: activityBaselineMs,
+                ...(preserveLiveTurn ? { preserveLiveTurn: true } : {}),
+              });
+            } else {
+              persistCliSessionId(cliSessionId);
+              if (codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(cliSessionId, {
+                adoptRotationStartMs: activityBaselineMs,
+              });
+            }
+            void syncFreshCodexNativeSessionTitle(cliSessionId, codexRpcEngine);
           }
-          void syncFreshCodexNativeSessionTitle(cliSessionId, codexRpcEngine);
         } else if (settlement.unprovenCliSessionId) {
           // The confirmation above renewed this turn's lease, and the history
           // line may still precede the lazily-created rollout (#2363).
@@ -41738,7 +41810,7 @@ function scheduleSubmitFailureNotify(
         // catalog ledger. Accept positive ownership or the already-observed id.
         const receiptOwnsCurrentSession = settlement.ownershipProven === true
           || (!!cliSessionId && cliSessionId === observedCliSessionIdBeforeReceipt);
-        if (receiptOwnsCurrentSession) {
+        if (receiptOwnsCurrentSession && !options?.deferNativeSessionSettlement) {
           if (turnIdentity && cliSessionId && typeof bindPromptCatalogWriteIdentity === 'function') {
             bindPromptCatalogWriteIdentity(turnIdentity, cliSessionId);
           }
@@ -41755,7 +41827,11 @@ function scheduleSubmitFailureNotify(
           watchDeferredConsumptionProof(turnIdentity?.turnId, turnIdentity?.dispatchAttempt, deferredProofKind,
             settlement.proveConsumed, settlement.settleConsumed);
         }
-        onConfirmed?.(cliSessionId, settlement.unprovenCliSessionId);
+        const confirmationResult = onConfirmed?.(cliSessionId, settlement.unprovenCliSessionId);
+        if (confirmationResult === 'retry') {
+          if (exactSubmissionIsCurrent()) armDeferredRecheck();
+          return;
+        }
         log(`Deferred recheck found submit in ${transcriptLabel} — suppressing warning. preview="${preview}"`);
         redriveRejectedStructuredReady();
         return;
@@ -41958,7 +42034,7 @@ function scheduleSubmitFailureNotify(
               ? { turnId: evidenceTurnId, dispatchAttempt: turnIdentity?.dispatchAttempt }
               : turnIdentity,
           ),
-          isCurrent: combineSubmitCurrentFences(chainIsCurrent, deferredAttemptIsCurrent),
+          isCurrent: combineSubmitCurrentFences(chainIsCurrent, deferredAttemptIsCurrent, exactSubmissionIsCurrent),
         });
         if (!chainIsCurrent() || !deferredAttemptIsCurrent()) return;
         if (currentInputDeliveryQuarantine() !== quarantineAtSchedule) return;
@@ -42190,6 +42266,22 @@ function scheduleSubmitFailureNotify(
     // instead of warning. The gate's progress-aware fail-open otherwise releases
     // to the historical diagnosis/warning path for a genuinely stalled CLI.
     if (options?.argvStartGate) {
+      // Re-check after every deferred await and BEFORE the gate's fresh read:
+      // an interrupt must not acquire/publish the old prompt's native id.
+      if (!exactSubmissionIsCurrent()) return;
+      // Test-only deterministic checkpoint: stop after this deferred receipt's
+      // own miss and before the start gate's fresh store read. The integration
+      // test commits the user row, then releases this barrier; no timing sleep
+      // is needed to reproduce the native-identity epoch interleaving.
+      const argvDeferredGateBarrier = lastInitConfig?.cliId === 'opencode'
+        ? process.env.BOTMUX_TEST_ARGV_DEFERRED_GATE_BARRIER : undefined;
+      if (argvDeferredGateBarrier) {
+        writeFileSync(`${argvDeferredGateBarrier}.receipt-missed`, '');
+        while (!existsSync(`${argvDeferredGateBarrier}.release`)) {
+          await new Promise(resolve => setTimeout(resolve, 5));
+          if (!chainIsCurrent() || !exactSubmissionIsCurrent()) return;
+        }
+      }
       // A gate/probe failure must never silence the chain or leave it un-armed:
       // fail open to the normal diagnosis/warning path (the pre-fix behavior).
       let verdict: ArgvStartGateVerdict = { holds: false };
@@ -42205,7 +42297,11 @@ function scheduleSubmitFailureNotify(
       }
       if (verdict.confirmed) {
         log(`Deferred recheck missed the receipt but the argv first-turn gate recorded the user row — confirming submission. preview="${preview}"`);
-        onConfirmed?.(verdict.confirmed.cliSessionId);
+        const confirmationResult = onConfirmed?.(verdict.confirmed.cliSessionId);
+        if (confirmationResult === 'retry') {
+          if (exactSubmissionIsCurrent()) armDeferredRecheck();
+          return;
+        }
         redriveRejectedStructuredReady();
         return;
       }
@@ -48071,6 +48167,18 @@ function probeBusyPatternIdle(
   opts: { requireReadyPattern?: boolean; quietDeferTakeover?: boolean } = {},
 ): boolean {
   if (traexQuestionHoldsIdle(source, be)) return false;
+  // antigravityConversationBusyStep intentionally follows the latest native
+  // lifecycle record; a trailing planner reply can therefore look closed while
+  // an earlier background command is still RUNNING. The ordinary onIdle path
+  // already checks that independent task inventory. Apply the same hold here
+  // before the composer/busy-footer fallback can release the active turn and
+  // flush a queued successor into the still-running command.
+  if (cliAdapter?.id === 'antigravity' && hasLiveAntigravityPendingTasks()) {
+    deferBusyReady('db-busy', source);
+    log(`${source} idle probe skipped: Antigravity background task(s)/subagent(s) pending`);
+    scheduleBusyPatternIdleProbe(source);
+    return true;
+  }
   const probeGeneration = cliSpawnGeneration;
   const probeTurnId = currentBotmuxTurnId;
   const probeAttempt = currentBotmuxDispatchAttempt;
@@ -52103,6 +52211,9 @@ async function spawnCliBody(
   stopSpawnArgvTurnStartFailOpen();
   spawnArgvTurnStartEvidenceSeen = false;
   spawnArgvTurnStartRecordedCliSessionId = undefined;
+  spawnArgvTurnStartProofCliSessionId = undefined;
+  spawnArgvTurnStartPublishedCliSessionId = undefined;
+  spawnArgvTurnStartCancelled = false;
   spawnArgvTurnStartBusyScanTail = '';
   spawnArgvTurnStartEvidenceDeadlineMs = spawnArgvNeedsWorkingSeed
     ? Date.now() + SPAWN_ARGV_TURN_START_EVIDENCE_GRACE_MS
@@ -66219,6 +66330,43 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             }
             const argvGeneration = cliSpawnGeneration;
             const argvNativeIdentityEpoch = promptCatalogNativeIdentityEpoch;
+            const argvNativeIdentityFinalizationState: ArgvNativeIdentityFinalizationState = {
+              settled: false,
+              executionStarted: false,
+            };
+            /** Every complete argv settlement consumes the per-submission latch.
+             * After a first-id transition, only the exact proof already published
+             * by the gate (or partially persisted by this finalizer) may proceed. */
+            const authorizeArgvNativeIdentityFinalization = (
+              state: ArgvNativeIdentityFinalizationState,
+              input: {
+                transportIsCurrent: boolean;
+                writeEpoch: number;
+                currentEpoch: number;
+                willSettle: boolean;
+                cliSessionId?: string;
+                publishedCliSessionId?: string;
+                gateProofCliSessionId?: string;
+                observedCliSessionId?: string;
+                configuredCliSessionId?: string;
+              },
+            ): 'current' | 'same-proof' | 'stale' => {
+              if (!input.transportIsCurrent || state.settled) return 'stale';
+              if (state.proofCliSessionId && input.cliSessionId !== state.proofCliSessionId) return 'stale';
+              let disposition: 'current' | 'same-proof' = 'current';
+              if (input.currentEpoch !== input.writeEpoch) {
+                if (!input.cliSessionId
+                  || input.currentEpoch !== input.writeEpoch + 1
+                  || (input.publishedCliSessionId !== input.cliSessionId
+                    && state.proofCliSessionId !== input.cliSessionId
+                    && input.gateProofCliSessionId !== input.cliSessionId)
+                  || input.observedCliSessionId !== input.cliSessionId
+                  || input.configuredCliSessionId !== input.cliSessionId) return 'stale';
+                disposition = 'same-proof';
+              }
+              if (input.willSettle) state.settled = true;
+              return disposition;
+            };
             const argvBackend = backend;
             const argvEvidenceTurnId = msg.turnId ?? argvBridgeTurnId;
             const argvWriteStartedAtMs = argvEvidenceStartedAtMs;
@@ -66237,6 +66385,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             }
             const argvTransportIsCurrent = (): boolean => (
               cliSpawnGeneration === argvGeneration
+              && !spawnArgvTurnStartCancelled
               && argvBackend !== null
               && backend === argvBackend
               && !cliRestartInProgress
@@ -66254,9 +66403,41 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               && !!cliAdapter?.isInitialPromptComplete
               && !!argvBackend;
             const finalizeArgvSubmission = (cliSessionId?: string) => {
-              if (!argvIsCurrent()) return;
+              const willSettle = !!cliSessionId || !needsArgvDurableCompletionWatcher;
+              const nativeIdentityAuthorization = authorizeArgvNativeIdentityFinalization(
+                argvNativeIdentityFinalizationState,
+                {
+                  transportIsCurrent: argvTransportIsCurrent(),
+                  writeEpoch: argvNativeIdentityEpoch,
+                  currentEpoch: promptCatalogNativeIdentityEpoch,
+                  willSettle,
+                  cliSessionId,
+                  publishedCliSessionId: spawnArgvTurnStartPublishedCliSessionId,
+                  gateProofCliSessionId: spawnArgvTurnStartProofCliSessionId,
+                  observedCliSessionId: inputDeliveryObservedCliSessionId,
+                  configuredCliSessionId: lastInitConfig?.cliSessionId,
+                },
+              );
+              if (nativeIdentityAuthorization === 'stale') return 'stale';
               if (cliSessionId) {
-                persistCliSessionId(cliSessionId);
+                argvNativeIdentityFinalizationState.proofCliSessionId = cliSessionId;
+                if (spawnArgvTurnStartPublishedCliSessionId !== cliSessionId) {
+                  try {
+                    const published = persistCliSessionId(cliSessionId);
+                    if (published === false) {
+                      argvNativeIdentityFinalizationState.settled = false;
+                      return 'retry';
+                    }
+                  } catch {
+                    // Local identity may already have moved before send threw.
+                    // Keep only this same proof retryable; never replay effects.
+                    argvNativeIdentityFinalizationState.settled = false;
+                    return 'retry';
+                  }
+                }
+                spawnArgvTurnStartPublishedCliSessionId = cliSessionId;
+                spawnArgvTurnStartRecordedCliSessionId = cliSessionId;
+                spawnArgvTurnStartEvidenceSeen = true;
                 if (argvInput && typeof bindPromptCatalogWriteIdentity === 'function') {
                   bindPromptCatalogWriteIdentity(argvInput, cliSessionId);
                 }
@@ -66266,24 +66447,27 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               // opening. Spawn-only, ambiguous and replaced-generation outcomes
               // never reach this durable delivery boundary.
               if (argvInput) promoteDeliveredPluginSkillCatalog(argvInput, argvTransportIsCurrent);
-              if (msg.turnId && workerSessionEventScope?.canSubmit(msg.turnId, msg.dispatchAttempt, msg.sessionCommand?.execution)) {
+              if (!argvNativeIdentityFinalizationState.executionStarted
+                && msg.turnId && workerSessionEventScope?.canSubmit(msg.turnId, msg.dispatchAttempt, msg.sessionCommand?.execution)) {
                 const scopeBinding = workerSessionEventScope.currentBinding();
                 if (scopeBinding) {
                   const exec = msg.sessionCommand?.execution
                     ?? workerSessionEventScope.executionForTurn(msg.turnId, msg.dispatchAttempt);
                   workerSessionEventScope.run(scopeBinding, () => {
                     markTurnExecutionStart(msg.turnId, msg.dispatchAttempt, { evidenceAlreadyStarted: true });
+                    argvNativeIdentityFinalizationState.executionStarted = true;
                   }, exec);
                 }
               }
               if (msg.queuedActivationToken) {
                 acknowledgeQueuedActivationToken(msg.queuedActivationToken);
               }
-              // Keep deferred recheck alive when durable argv completion still
-              // needs cliSessionId to arm watchArgvDurableInitialPromptCompletion.
-              if (!cliSessionId && needsArgvDurableCompletionWatcher) return;
+              // A no-id confirmation is provisional while the durable watcher
+              // still needs a native id. It neither consumes the settlement
+              // latch nor cancels the exact receipt chain.
+              if (!willSettle) return 'provisional';
               if (argvChainKey) submitFailureChains.cancel(argvChainKey);
-              if (!cliSessionId || !needsArgvDurableCompletionWatcher) return;
+              if (!cliSessionId || !needsArgvDurableCompletionWatcher) return 'settled';
               const completion = {
                 baseline: submission!.baseline!,
                 content: submission!.content,
@@ -66298,6 +66482,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
                 backend: argvBackend!,
                 generation: argvGeneration,
               });
+              return 'settled';
             };
             const watchArgvActivationAndNotify = (
               recheck?: () => SubmitRecheckResult | Promise<SubmitRecheckResult>,
@@ -66346,22 +66531,29 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
                   'failed',
                   false,
                   cliSessionId => finalizeArgvSubmission(cliSessionId),
-                  { argvStartGate: () => evaluateSpawnArgvTurnStartGate() },
+                  {
+                    argvStartGate: () => evaluateSpawnArgvTurnStartGate(),
+                    isCurrent: argvTransportIsCurrent,
+                    deferNativeSessionSettlement: true,
+                  },
                 );
               }
             };
             if (submission && confirm && argvBackend) {
               try {
                 const result = await confirm(submission.baseline, submission.content);
-                if (argvIsCurrent()) {
-                  if (result.submitted) {
-                    finalizeArgvSubmission(result.cliSessionId);
-                  } else {
+                if (result.submitted) {
+                  // finalize owns the transport + native-epoch fence, including
+                  // a same-proof start-gate observation while confirm awaited.
+                  const outcome = finalizeArgvSubmission(result.cliSessionId);
+                  if (outcome === 'retry' && argvTransportIsCurrent()) {
                     watchArgvActivationAndNotify(result.recheck);
                   }
+                } else if (argvTransportIsCurrent()) {
+                  watchArgvActivationAndNotify(result.recheck);
                 }
               } catch {
-                if (argvIsCurrent()) {
+                if (argvTransportIsCurrent()) {
                   watchArgvActivationAndNotify(undefined);
                 }
               }

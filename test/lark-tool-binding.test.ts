@@ -298,6 +298,14 @@ describe('managed lark-cli binding', () => {
       const binding = prepareLarkToolEnv({ env, dataDir: dir, sessionId: 'auth-session', appId: defaults.appId });
       const requests: unknown[] = [];
       const server = createServer(async (req, res) => {
+        // External host health checks use GET / with an empty body. Keep them
+        // out of the JSON business-request assertions and avoid an unhandled
+        // JSON.parse rejection after this test has completed.
+        if (req.method === 'GET' && req.url === '/') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{}');
+          return;
+        }
         let body = '';
         for await (const chunk of req) body += chunk;
         requests.push(JSON.parse(body));

@@ -3,9 +3,11 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { spawnTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { piSessionDirName } from '../src/services/pi-transcript.js';
+import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
+import { preferredManagedTmuxSocket } from '../src/adapters/backend/tmux-socket.js';
 
 // Real worker, fake `pi` that files its session the way Pi does: `--session-id`
 // is looked up ONLY in the current cwd's session directory, and when it is not
@@ -16,6 +18,7 @@ import { piSessionDirName } from '../src/services/pi-transcript.js';
 
 let child: ChildProcess | undefined;
 let root: string | undefined;
+const PI_SESSION_ID = '532763c5-4edc-4a44-9f10-3885639207f1';
 
 afterEach(async () => {
   if (child && child.exitCode === null && child.signalCode === null) {
@@ -24,6 +27,13 @@ afterEach(async () => {
     await Promise.race([stopped, new Promise<void>(done => setTimeout(done, 2_000))]);
   }
   child = undefined;
+  // tmux backing is persistent by design; SIGKILL only stops the worker. Clean
+  // this fixture's exact pane before the next case cold-spawns the same Pi id.
+  TmuxBackend.killSession(
+    TmuxBackend.sessionName(PI_SESSION_ID),
+    preferredManagedTmuxSocket(),
+    process.env.TMUX_TMPDIR,
+  );
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });
@@ -44,7 +54,10 @@ async function waitUntil(check: () => boolean, logs: string[], timeoutMs = 60_00
 /** Fake Pi. No `require`: /tmp may carry a `"type":"module"` package.json, and
  *  this extension-less script must run as CJS or ESM alike. `answer` empty means
  *  Pi never gets to the prompt (nothing is written for it). */
-function fakePiSource(answer: string): string {
+function fakePiSource(answer: string, turnReleaseFile: string): string {
+  const awaitTurnRelease = answer
+    ? `while (!fs.existsSync(${JSON.stringify(turnReleaseFile)})) await sleep(20);`
+    : 'return;';
   return `#!/usr/bin/env node
 const submitReady = process.env.BOTMUX_PI_SUBMIT_READY_NONCE;
 if (submitReady) process.stdout.write('\\x1b]7501;state=idle:kind=botmux-submit-ready:id=' + submitReady + '\\x07');
@@ -74,7 +87,7 @@ if (submitReady) process.stdout.write('\\x1b]7501;state=idle:kind=botmux-submit-
     { type: 'custom', customType: 'botmux-turn-settled', data: { lastStopReason: null }, timestamp: at() },
     { type: 'message', timestamp: at(), message: { role: 'system', content: '', sections: { preamble: 'pi' } } },
   ]);
-  ${answer ? '' : 'return;'}
+  ${awaitTurnRelease}
   let prompt = args[args.length - 1];
   if (prompt.startsWith('@/')) {
     const source = prompt.slice(1);
@@ -100,7 +113,7 @@ function startPiWorker(answer: string, profile?: string, resume = true) {
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(newCwd, { recursive: true });
   // Botmux hands Pi its own session id, so the two are the same UUID.
-  const cliSessionId = '532763c5-4edc-4a44-9f10-3885639207f1';
+  const cliSessionId = PI_SESSION_ID;
   // The session's earlier life, filed under the worktree that no longer exists.
   const oldDir = join(root, '.pi', 'agent', 'sessions', piSessionDirName(oldCwd));
   mkdirSync(oldDir, { recursive: true });
@@ -113,12 +126,13 @@ function startPiWorker(answer: string, profile?: string, resume = true) {
   const oldBytes = readFileSync(oldTranscript, 'utf8');
 
   const fakePi = join(root, 'fake-pi');
-  writeFileSync(fakePi, fakePiSource(answer));
+  const turnReleaseFile = join(root, 'release-pi-turn');
+  writeFileSync(fakePi, fakePiSource(answer, turnReleaseFile));
   chmodSync(fakePi, 0o755);
 
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
-  child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+  child = spawnTsScript(resolve('src/worker.ts'), [], {
     cwd: resolve('.'),
     env: {
       ...process.env, HOME: root, SESSION_DATA_DIR: dataDir,
@@ -133,10 +147,17 @@ function startPiWorker(answer: string, profile?: string, resume = true) {
     type: 'init', sessionId: cliSessionId, chatId: 'oc_test', rootMessageId: 'om_root',
     env: profile ? { PI_CODING_AGENT_DIR: join(root, profile) } : undefined,
     workingDir: newCwd, cliId: 'pi', cliPathOverride: fakePi, cliSessionId: resume ? cliSessionId : undefined, resume,
-    backendType: 'pty', prompt: '@Pure(pi) #1809 接着做完复审，给结论', larkAppId: 'app_test', larkAppSecret: 'test-only',
+    backendType: 'tmux', prompt: '@Pure(pi) #1809 接着做完复审，给结论', larkAppId: 'app_test', larkAppSecret: 'test-only',
     turnId: 'om_pi_turn', promptInjection: 'none',
   } satisfies DaemonToWorker);
-  return { messages, logs, oldTranscript, oldBytes, newCwd };
+  return {
+    messages,
+    logs,
+    oldTranscript,
+    oldBytes,
+    newCwd,
+    releasePrompt: () => writeFileSync(turnReleaseFile, ''),
+  };
 }
 
 describe('Pi worker: a session resumed in a different cwd', () => {
@@ -146,15 +167,20 @@ describe('Pi worker: a session resumed in a different cwd', () => {
     { profile: 'bot-profile', resume: false },
   ])('forwards the reply with profile $profile and resume=$resume', async ({ profile, resume }) => {
     const answer = '已跑完，结论先给：head 64b84e46 可以直接合。';
-    const { messages, logs, oldTranscript, oldBytes, newCwd } = startPiWorker(answer, profile, resume);
+    const { messages, logs, oldTranscript, oldBytes, newCwd, releasePrompt } = startPiWorker(answer, profile, resume);
 
+    // Under full-suite load the fake can otherwise finish before the resumed
+    // bridge discovers its new file; baseline-existing then correctly treats
+    // that already-completed turn as history. Release it only after attachment.
+    await waitUntil(() => /Codex bridge (?:fresh-empty|baselined): /.test(logs.join('')), logs);
+    releasePrompt();
     await waitUntil(() => messages.some(msg => msg.type === 'final_output'), logs);
     const finals = messages.filter((msg): msg is Extract<WorkerToDaemon, { type: 'final_output' }> => msg.type === 'final_output');
     expect(finals).toHaveLength(1);
     expect(finals[0]).toMatchObject({ turnId: 'om_pi_turn', content: answer });
     expect(messages.some(msg => msg.type === 'user_notify')).toBe(false);
     // The bridge followed Pi's new file, not the old one Pi never touched.
-    const attached = logs.join('').match(/Codex bridge fresh-empty: (\S+)/)?.[1];
+    const attached = logs.join('').match(/Codex bridge (?:fresh-empty|baselined): (\S+)/)?.[1];
     // Node's cwd resolves symlinked temporary roots before Pi chooses its bucket.
     expect(attached).toContain(`/${piSessionDirName(realpathSync(newCwd))}/`);
     if (profile) expect(attached).toContain(`/${profile}/sessions/`);

@@ -54,7 +54,7 @@ const cases = [
   { cliVersion: '0.214.1', reports: false, released: false },
 ] as const;
 
-for (const backendType of process.env.BOTMUX_TEST_WORKER_BINARY ? ['tmux'] as const : ['pty', 'tmux'] as const) {
+for (const backendType of ['tmux'] as const) {
   for (const c of cases) {
     it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
       `TraeX ${backendType} cliVersion=${JSON.stringify(c.cliVersion.split('\n')[0])} reports=${c.reports}: unknown footer ${c.released ? 'released by the startup idle report' : 'stays held'}`,
@@ -419,6 +419,10 @@ process.stdin.on('data', chunk => {
           expect(pasted(), logs.join('')).not.toContain('first-traex-input');
           expect(unexpectedFailureEvents(), logs.join('')).toEqual([]);
 
+          // The slow capture has already proved that a draft observed during
+          // the picker capture revokes admission. Do not keep injecting that
+          // artificial 750ms delay into the recovery phase being measured here.
+          rmSync(gate, { force: true });
           if (inputChannel === 'web') {
             web.send(JSON.stringify({ type: 'input', data: '\x7f'.repeat('late-human-draft'.length) }));
           } else {
@@ -472,7 +476,7 @@ interface Harness {
  *  puts stdin in raw mode and appends every byte the worker types to
  *  `inputFile`. */
 async function withTraexWorker(
-  backendType: 'pty' | 'tmux',
+  backendType: 'tmux',
   cliVersion: string,
   body: (paths: FakePaths) => string,
   run: (h: Harness) => Promise<void>,
@@ -577,7 +581,7 @@ async function withTraexWorker(
   }
 }
 
-async function runScenario(backendType: 'pty' | 'tmux', c: typeof cases[number]): Promise<void> {
+async function runScenario(backendType: 'tmux', c: typeof cases[number]): Promise<void> {
   // The predicate really does not know this footer (else the test proves nothing).
   expect(traexRestoredComposerReady(FRAME.join('\n'))).toBe(false);
   const fake = ({ inputFile, history, doneFile, nativeId, rolloutFd }: FakePaths) => `
@@ -633,7 +637,7 @@ process.stdin.on('data', () => {
   });
 }
 
-async function runLockPage(backendType: 'pty' | 'tmux'): Promise<void> {
+async function runLockPage(backendType: 'tmux'): Promise<void> {
   // The recorded burst really carries the idle report ahead of the page.
   const burst = LOCK_OUTPUT.find(([, data]) => data.includes('This conversation is open in another app'))![1];
   expect(burst.indexOf('\x1b]7501;state=idle')).toBeGreaterThanOrEqual(0);

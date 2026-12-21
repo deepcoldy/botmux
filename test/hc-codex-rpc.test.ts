@@ -55,9 +55,9 @@ describe('Codex RPC on hc', () => {
     expect(await orchestrateCodexRpcInit(off, stuck.fx)).toMatchObject({ abortSpawn: true });
     expect(stuck.calls).toEqual(['paneInfo', 'paneIsRemote', 'killVerify', 'notify']);
 
-    const nonHc = effects(true);
-    await orchestrateCodexRpcInit({ ...off, backendType: 'tmux' }, nonHc.fx);
-    expect(nonHc.calls).toEqual([]);
+    const nonPane = effects(true);
+    await orchestrateCodexRpcInit({ ...off, backendType: 'zellij' }, nonPane.fx);
+    expect(nonPane.calls).toEqual([]);
   });
 
   it('engages over a live --remote hc pane only after replacing it', async () => {

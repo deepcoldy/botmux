@@ -124,7 +124,7 @@ describe("TraeX auto-model input queue and worker restart real Worker and PTY", 
     const captures = f.measurements.filter(row => row.type === 'admission_capture').map(row => row.elapsedMs);
     if (!process.env.BOTMUX_TEST_WORKER_BINARY) expect(heartbeats.length).toBeGreaterThan(0);
     console.log(JSON.stringify({ measurement: 'real-worker-running-additions',
-      backend: process.env.BOTMUX_TEST_WORKER_BACKEND ?? 'pty', count: 2, elapsedMs,
+      backend: process.env.BOTMUX_TEST_WORKER_BACKEND ?? 'tmux', count: 2, elapsedMs,
       heartbeatTicks: heartbeats.length, maxHeartbeatGapMs: Math.max(0, ...heartbeats.map(row => row.gapMs)),
       captureCount: captures.length, captureMs: captures }));
   }, 45_000);

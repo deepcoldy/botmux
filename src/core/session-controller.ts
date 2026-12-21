@@ -324,6 +324,12 @@ export class SessionController {
     }); this.refresh(); return execution.ref;
   }
   currentRuntime(): RuntimeRef | undefined { return this.store.read(this.ref)?.activeRuntime; }
+  /** Runtime owned by the current worker even before activeRuntime is assigned
+   * (e.g. an opening turn is closed before its first execution starts). */
+  currentWorkerRuntime(): RuntimeRef | undefined {
+    const state = this.store.read(this.ref);
+    return state?.worker ? this.store.latestUsableBindingForWorker(this.ref, state.worker)?.ref : undefined;
+  }
   command(message: { type: string; turnId?: string; dispatchAttempt?: number; attemptId?: string; sessionCommand?: import('../services/session-contract.js').SessionCommandContext }): import('../services/session-contract.js').SessionCommandContext {
     const execution = message.sessionCommand?.execution ?? (message.turnId ? this.store.executions(this.ref, message.turnId, message.dispatchAttempt)[0]?.ref : undefined);
     const operation = message.attemptId ? this.operation(message.attemptId) : this.operation();

@@ -537,8 +537,9 @@ setInterval(() => {
   }
   const binary = process.env.BOTMUX_TEST_WORKER_BINARY;
   if (observation && binary) throw new Error('busy-input observation requires the source worker bootstrap; compiled-worker mode cannot install its loader');
-  const modules = workerTestModules({ forceSource: !!binary });
-  const backendType = withContract || binary || process.env.BOTMUX_TEST_WORKER_BACKEND === 'tmux' ? 'tmux' : 'pty';
+  const backendType = withContract || binary || process.env.BOTMUX_TEST_WORKER_BACKEND !== 'hc' || !process.env.BOTMUX_HC_TEST_BIN
+    ? 'tmux' : 'hc';
+  const modules = workerTestModules({ forceSource: !!binary, runtime: backendType === 'hc' ? 'bun' : 'node' });
   let baseEnv: NodeJS.ProcessEnv = { ...process.env };
   if (backendType === 'tmux' && !observation) {
     const tmuxRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'bmx-am-'));

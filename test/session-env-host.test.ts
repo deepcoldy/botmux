@@ -64,14 +64,19 @@ describe('machine baseline views', () => {
     process.env.SE_HOST_SECRET_TOKEN = 'host-secret-sentinel-0000';
     process.env.GITHUB_TOKEN = 'gh-sentinel';
     process.env.SE_PLAIN = 'plain-value';
-    const view = globalSessionEnvView();
+    const view = globalSessionEnvView({ baseEnv: {
+      PATH: process.env.PATH ?? '',
+      SE_HOST_SECRET_TOKEN: process.env.SE_HOST_SECRET_TOKEN,
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+      SE_PLAIN: process.env.SE_PLAIN,
+    } });
     const json = JSON.stringify(view);
     expect(json).not.toContain('host-secret-sentinel');
     expect(json).not.toContain('gh-sentinel');
     expect(view.redactedHostKeys).toContain('GITHUB_TOKEN');
     expect(view.rows.find(r => r.key === 'SE_HOST_SECRET_TOKEN')).toMatchObject({ source: 'host', masked: true });
     expect(view.rows.find(r => r.key === 'SE_PLAIN')).toMatchObject({ value: 'plain-value' });
-    expect(view.rows.some(r => r.key.startsWith('BOTMUX'))).toBe(false);
+    expect(view.rows.filter(r => r.key.startsWith('BOTMUX'))).toEqual([]);
     expect(revealSessionEnvValue('SE_HOST_SECRET_TOKEN')).toBe('host-secret-sentinel-0000');
     // viewers without reveal rights see nothing readable
     expect(JSON.stringify(globalSessionEnvView({ maskAll: true }))).not.toContain('plain-value');
@@ -179,9 +184,9 @@ describe('running session real env', () => {
     return {
       larkAppId: 'app_a',
       chatId: 'oc_x',
-      session: { sessionId: 'sess-live', backendType: 'pty', title: 't' },
+      session: { sessionId: 'sess-live', backendType: 'tmux', title: 't' },
       worker: { killed: false },
-      localProcessAttestation: { backendType: 'pty', credentialIsolated: false, cliPid: pid, cliProcStart: readProcessStartIdentity(pid) },
+      localProcessAttestation: { backendType: 'tmux', credentialIsolated: false, cliPid: pid, cliProcStart: readProcessStartIdentity(pid) },
       ...extra,
     };
   }
@@ -205,7 +210,7 @@ describe('running session real env', () => {
     withFixtureProcess({
       BASH_ENV: bashEnv, ZDOTDIR: '/fixture/external/zdot', BOTMUX_SESSION_ID: 'sess-live', API_SECRET_TOKEN: 'hidden-fixture-token',
     }, () => {
-      botConfig.current = { cliId: 'codex', backendType: 'pty', env: { BASH_ENV: bashEnv } };
+      botConfig.current = { cliId: 'codex', backendType: 'tmux', env: { BASH_ENV: bashEnv } };
       const session = ds(proc.pid);
       if (external) session.session.existingAppServerEndpoint = 'ws://127.0.0.1:4510';
       const view = liveSessionEnvView(session);
@@ -265,7 +270,7 @@ describe('running session real env', () => {
 
   it('refuses a pid that no longer belongs to the attested process, and adopted sessions', () => {
     expect(liveSessionEnvView(ds(process.pid, {
-      localProcessAttestation: { backendType: 'pty', credentialIsolated: false, cliPid: process.pid, cliProcStart: 'not-this-process' },
+      localProcessAttestation: { backendType: 'tmux', credentialIsolated: false, cliPid: process.pid, cliProcStart: 'not-this-process' },
     }))).toEqual(process.platform === 'linux' ? { ok: false, error: 'process_gone' } : { ok: false, error: 'unsupported_platform' });
     expect(liveSessionEnvView(ds(process.pid, { adoptedFrom: { kind: 'tmux' } }))).toEqual({ ok: false, error: 'adopted' });
     expect(liveSessionEnvView(ds(process.pid, { worker: null }))).toEqual({ ok: false, error: 'not_running' });

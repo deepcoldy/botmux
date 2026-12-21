@@ -12,7 +12,7 @@ vi.mock('node:fs', () => {
 });
 vi.mock('../src/config.js', () => ({
   config: { web: { externalHost: 'localhost' }, session: { dataDir: '/tmp/test-sessions' },
-    daemon: { backendType: 'pty', cliId: 'claude-code' } },
+    daemon: { backendType: 'tmux', cliId: 'claude-code' } },
 }));
 vi.mock('../src/im/lark/client.js', () => ({ downloadMessageResource: vi.fn(), listChatBotMembers: vi.fn(async () => []) }));
 const getBotMock = vi.fn(() => ({ config: { larkAppId: 'app_test', cliId: 'claude-code' } as Record<string, unknown> }));
@@ -195,7 +195,7 @@ describe('related topic hint assembly', () => {
 
 describe('related topic prompt integration', () => {
   const openingArgs = (relatedTopics: string, mentions: Array<{ name: string; openId: string }> = []) => ({
-    relatedTopics, mentions, larkAppId: 'app_test', turnId: TURN_ID, sessionBackendType: 'pty' as const,
+    relatedTopics, mentions, larkAppId: 'app_test', turnId: TURN_ID, sessionBackendType: 'tmux' as const,
   });
 
   it('shrinks or omits related topics before a 7600+ character core envelope without inline fallback', () => {

@@ -106,7 +106,7 @@ import {
   setActiveSessionsRegistry,
 } from '../src/core/worker-pool.js';
 import * as sessionStore from '../src/services/session-store.js';
-import { tsRunnerPrefix } from './helpers/ts-runner.js';
+import { attachTargetPersistenceAck, tsRunnerPrefix } from './helpers/ts-runner.js';
 
 const APP_ID = 'app';
 const HOOK = resolve('test/fixtures/mojo-e2e-destroy-hook.ts');
@@ -300,6 +300,7 @@ exit 0
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
+  attachTargetPersistenceAck(child);
   child.stdout?.on('data', c => workerLogs.push(c.toString()));
   child.stderr?.on('data', c => workerLogs.push(c.toString()));
 

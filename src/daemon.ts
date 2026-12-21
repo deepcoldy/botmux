@@ -1527,6 +1527,7 @@ import { decideDocCommentEdit } from './core/doc-comment-edit-authority.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
 import { renderBufferedSenderBlock } from './core/session-manager.js';
 import { shutdownBackendDisposition } from './core/persistent-backend.js';
+import { normalizeBackendType } from './core/backend-type.js';
 import {
   abortRemoteShutdownFleet,
   canAbortVerifiedExitedRemotePreparation,
@@ -2827,7 +2828,7 @@ function createVcMeetingRuntimeLeaseRecovery(deps: VcMeetingRuntimeLeaseRecovery
 export const __testOnly_createVcMeetingRuntimeLeaseRecovery = createVcMeetingRuntimeLeaseRecovery;
 
 function resolveVcMeetingMissingPersistentScope(sessionId: string): VcMeetingRuntimePersistentScope {
-  const backendType = sessionStore.getSession(sessionId)?.backendType;
+  const backendType = normalizeBackendType(sessionStore.getSession(sessionId)?.backendType);
   if (isSuspendableBackendType(backendType)) return backendType;
   return 'unknown';
 }

@@ -31,9 +31,10 @@ export function normalizeBackendType(value: unknown): BackendType | undefined {
     warnLegacyPtyBackendOnce();
     return 'hc';
   }
-  // BackendType no longer includes historical pty; other raw strings are kept
-  // for the receiving boundary's established validation, exactly as before.
-  return normalized as BackendType;
+  // Only the retired spelling is case/space tolerant. Every other raw value is
+  // preserved byte-for-byte so existing validators still reject near-misses
+  // such as ` TMUX ` or `tmux ` instead of normalizing them into valid values.
+  return value as BackendType;
 }
 
 /** Validate a NEW dashboard/CLI edit; the removed spelling is not re-written. */

@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'esbuild';
 import { expect, it } from 'vitest';
-import { resolveNodeExecutable, spawnNodeTsScript } from './helpers/ts-runner.js';
+import { resolveNodeExecutable, spawnBunScript, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { DingTalkSim, paths, wait } from './helpers/dingtalk-sim.mjs';
 import { inspectDingtalkRuntime } from '../src/im/dingtalk/config/runtime.js';
 import { fleetProcessIdentityRuntime, inspectFleetProcess, inspectSupervisorState, signalAttestedFleetProcess } from '../src/core/fleet-process-identity.js';
@@ -68,9 +68,13 @@ it('pairs through Stream, runs a dedicated core and fake CLI under Fleet, and ma
       const exit=once(child,'close').then(([code])=>{children.delete(child);return code;}); return {child,exit,output:()=>output};
     };
     stage = 'interactive pairing';
-    const terminal=spawn(resolve('test/fixtures/dingtalk-sim-tty.mjs'),[],true);
-    for (const [label,reply] of [['Client ID','sim-client'],['Client Secret','fixture-only'],['本地名称','Offline'],['CLI (','codex-app'],['项目目录',work],['会话后端','pty'],['模型（',''],['专用 core 端口',String(corePort)],['输入 yes','yes']]) {
-      await wait('setup '+label,()=>{if(terminal.child.exitCode!==null)throw new Error(`setup exit ${terminal.child.exitCode}`);return terminal.output().includes(label);});terminal.child.stdin!.write(reply+'\n');
+    const terminal=(()=>{
+      const child=spawnBunScript(resolve('test/fixtures/dingtalk-sim-tty.mjs'),[],{cwd:repo,env,stdio:['pipe','pipe','pipe']}); children.add(child);
+      let output=''; for(const pipe of [child.stdout,child.stderr])pipe!.on('data',chunk=>{output=(output+chunk).slice(-16000);});
+      const exit=once(child,'close').then(([code])=>{children.delete(child);return code;}); return {child,exit,output:()=>output};
+    })();
+    for (const [label,reply] of [['Client ID','sim-client'],['Client Secret','fixture-only'],['本地名称','Offline'],['CLI (','codex-app'],['项目目录',work],['会话后端','tmux'],['模型（',''],['专用 core 端口',String(corePort)],['输入 yes','yes']]) {
+      await wait('setup '+label,()=>{if(terminal.child.exitCode!==null)throw new Error(`setup exit ${terminal.child.exitCode}\n${terminal.output()}`);return terminal.output().includes(label);});terminal.child.stdin!.write(reply+'\n');
     }
     const challenge=await wait('challenge',()=>terminal.output().match(/BOTMUX-ID-[a-f0-9]{32,}/)?.[0]);
     sim.frame(sim.message('setup',challenge)); expect(await terminal.exit).toBe(0);

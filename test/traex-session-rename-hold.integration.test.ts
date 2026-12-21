@@ -255,7 +255,7 @@ setInterval(() => {
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
   const workerBinary = process.env.BOTMUX_TEST_WORKER_BINARY;
-  const backendType = workerBinary || forceTmux ? 'tmux' : 'pty';
+  const backendType = workerBinary || forceTmux || !process.env.BOTMUX_HC_TEST_BIN ? 'tmux' : 'hc';
   if (backendType === 'tmux') {
     ownedTmuxSession = `bmx-${sessionId.slice(0, 8)}`;
     liveTmuxSessions.add(ownedTmuxSession);

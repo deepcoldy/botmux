@@ -5105,6 +5105,9 @@ describe('TraeX task continuation', () => {
     process.env.BOTMUX_TASK_CONTINUATION_ENABLED = 'true';
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'traex', ...botOverrides }));
     const ds = makeDs();
+    if (botOverrides.backendType === 'pty') {
+      ds.session.backendType = 'hc';
+    }
     forkWorker(ds, 'original task', 'om_original');
     const worker = forkMock.mock.results.at(-1)!.value;
     ds.workerReady = true;
@@ -5760,7 +5763,7 @@ describe('TraeX task continuation', () => {
         && message?.turnId?.startsWith('bmx-continuation-'))).toHaveLength(0);
   });
 
-  it('does not replace a crashed PTY worker while awaiting user', async () => {
+  it('fails visibly when a crashed hc worker leaves its backend unverified while awaiting user', async () => {
     const { ds, worker } = startTraexLease({ backendType: 'pty' });
 
     worker.emit('exit', 9, null);
@@ -5768,10 +5771,10 @@ describe('TraeX task continuation', () => {
     await Promise.resolve();
 
     expect(ds.session.readonlyTaskContinuation).toMatchObject({
-      status: 'awaiting_user',
+      status: 'failed',
       currentTurnId: 'om_original',
       continuationsStarted: 0,
-      lastErrorCode: 'cli_exit',
+      lastErrorCode: 'continuation_worker_exit_backend_unverified',
     });
     expect(forkMock).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(5_000);
@@ -5852,9 +5855,9 @@ describe('TraeX task continuation', () => {
     expect(firstWorkerContinuations).toHaveLength(1);
     expect(forkMock).toHaveBeenCalledTimes(1);
     expect(ds.session.readonlyTaskContinuation).toMatchObject({
-      status: 'awaiting_user',
+      status: 'failed',
       continuationsStarted: 1,
-      lastErrorCode: 'cli_exit',
+      lastErrorCode: 'continuation_worker_exit_backend_unverified',
     });
   });
 
@@ -5883,6 +5886,7 @@ describe('TraeX task continuation', () => {
     process.env.BOTMUX_TASK_CONTINUATION_ENABLED = 'true';
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'traex', backendType: 'pty' }));
     const ds = makeDs();
+    Object.assign(ds.session, { backendType: 'hc' });
     forkWorker(ds, 'first', 'om_first');
     const staleWorker = forkMock.mock.results.at(-1)!.value;
     forkWorker(ds, 'replacement', { resume: true, turnId: 'om_replacement' });

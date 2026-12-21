@@ -92,7 +92,7 @@ setInterval(() => {}, 1000);
       worker.send({
         type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
         workingDir: dataDir, cliId: 'atomcode', cliPathOverride: '/bin/true',
-        backendType: 'pty', prompt: '', turnId: 'om_test', larkAppId: 'app_test', larkAppSecret: 'test',
+        backendType: 'tmux', prompt: '', turnId: 'om_test', larkAppId: 'app_test', larkAppSecret: 'test',
         envUnset: ['ATOMCODE_HOME'],
       });
 

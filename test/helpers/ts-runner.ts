@@ -88,6 +88,32 @@ export function tsEvalArgs(source: string): { command: string; args: string[] } 
     : { command: process.execPath, args: ['--input-type=module', '-e', source] };
 }
 
+const targetAckAttached = new WeakSet<ChildProcess>();
+
+type TestSpawnOptions = SpawnOptions & { autoAcknowledgePersistentTarget?: boolean };
+
+/** Attach the test-parent ACK exactly once for a real worker child. Ordinary
+ * worker fixtures have no daemon/SQLite parent; durability failure paths have
+ * dedicated suites that control the child directly or opt out below. */
+export function attachTargetPersistenceAck(child: ChildProcess): void {
+  if (targetAckAttached.has(child)) return;
+  targetAckAttached.add(child);
+  child.on('message', raw => {
+    const message = raw as { type?: string; persistId?: unknown };
+    if (message.type !== 'persistent_backend_target' || typeof message.persistId !== 'string') return;
+    try {
+      if (child.connected) child.send({ type: 'persistent_backend_target_ack', persistId: message.persistId }, () => {});
+    } catch { /* the child may disconnect between the event and ACK */ }
+  });
+}
+
+function attachTargetAckByDefault(child: ChildProcess, enabled: boolean): void {
+  // A fixture may import worker.ts through a generated bootstrap whose filename
+  // is not worker.ts. The listener is inert for every non-worker child, so keying
+  // this off a filename only created a second, unnecessary way to miss the ACK.
+  if (enabled) attachTargetPersistenceAck(child);
+}
+
 /**
  * Spawn a TS/JS script file under the current runtime.
  *
@@ -96,10 +122,13 @@ export function tsEvalArgs(source: string): { command: string; args: string[] } 
 export function spawnTsScript(
   script: string,
   args: readonly string[] = [],
-  options: SpawnOptions = {},
+  options: TestSpawnOptions = {},
 ): ChildProcess {
+  const { autoAcknowledgePersistentTarget = true, ...spawnOptions } = options;
   const { command, prefixArgs } = tsRunnerPrefix();
-  return spawn(command, [...prefixArgs, script, ...args], options);
+  const child = spawn(command, [...prefixArgs, script, ...args], spawnOptions);
+  attachTargetAckByDefault(child, autoAcknowledgePersistentTarget);
+  return child;
 }
 
 /** Synchronous variant of {@link spawnTsScript}. */
@@ -214,10 +243,13 @@ export function nodeTsRunnerPrefix(pathValue: string = process.env.PATH ?? ''): 
 export function spawnNodeTsScript(
   script: string,
   args: readonly string[] = [],
-  options: SpawnOptions = {},
+  options: TestSpawnOptions = {},
 ): ChildProcess {
+  const { autoAcknowledgePersistentTarget = true, ...spawnOptions } = options;
   const { command, prefixArgs } = nodeTsRunnerPrefix();
-  return spawn(command, [...prefixArgs, script, ...args], options);
+  const child = spawn(command, [...prefixArgs, script, ...args], spawnOptions);
+  attachTargetAckByDefault(child, autoAcknowledgePersistentTarget);
+  return child;
 }
 
 /** Resolve an executable Bun from the inherited PATH without invoking a shell. */
@@ -231,6 +263,21 @@ export function resolveBunExecutable(pathValue: string = process.env.PATH ?? '')
     }
   }
   return undefined;
+}
+
+/** Spawn a script under Bun even when the parent test process runs under Node.
+ * Required by real local-terminal fixtures: utils/pty.ts is Bun.Terminal-only. */
+export function spawnBunScript(
+  script: string,
+  args: readonly string[] = [],
+  options: TestSpawnOptions = {},
+): ChildProcess {
+  const command = resolveBunExecutable();
+  if (!command) throw new Error('bun not found on PATH; this fixture requires Bun.Terminal');
+  const { autoAcknowledgePersistentTarget = true, ...spawnOptions } = options;
+  const child = spawn(command, [script, ...args], spawnOptions);
+  attachTargetAckByDefault(child, autoAcknowledgePersistentTarget);
+  return child;
 }
 
 /**

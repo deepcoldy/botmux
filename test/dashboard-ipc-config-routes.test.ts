@@ -672,7 +672,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ ok: false, error: 'zero_prompt_zmx_unsupported' });
       expect(readFileSync(configPath, 'utf8')).toBe(before);
-      expect(getBot(APP_ID).config).toMatchObject({ cliId: cli, backendType: backend, promptInjection: 'none' });
+      expect(getBot(APP_ID).config).toMatchObject({ cliId: cli, backendType: backend === 'pty' ? 'hc' : backend, promptInjection: 'none' });
     });
 
     it('allows editing or repairing an already persisted bad pair', async () => {
@@ -718,7 +718,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ error: 'zero_prompt_zmx_unsupported' });
       expect(readFileSync(configPath, 'utf8')).toBe(before);
-      expect(getBot(APP_ID).config.backendType).toBe('pty');
+      expect(getBot(APP_ID).config.backendType).toBe('hc');
     });
 
     it('honors remote CLI pairing when entering or leaving a remote backend', async () => {
@@ -795,7 +795,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     loadBotConfigs().forEach((c: any) => registerBot(c));
     const bare = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' } };
     const res = await put('/api/bot-sandbox-network-policy', JSON.stringify({ policy: bare }));
-    expect(res.status).toBe(200);
+    if (res.status !== 200) throw new Error(await res.clone().text());
     expect(await res.json()).toEqual({ ok: true, sandboxNetworkPolicy: bare, warnings: ['dns_servers_missing', 'proxy_requires_trusted_egress'] });
     // Saved despite the warnings: the launch env can differ from the daemon's.
     expect(persistedBot().sandboxNetworkPolicy).toEqual(bare);
@@ -813,7 +813,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     writeFileSync(join(dir, 'global-config.json'), JSON.stringify({ sessionEnv: { set: { HTTPS_PROXY: 'http://global-proxy.example:8080' }, unset: [] } }));
     const bare = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' }, dnsServers: ['10.0.0.53'] };
     const res = await put('/api/bot-sandbox-network-policy', JSON.stringify({ policy: bare }));
-    expect(res.status).toBe(200);
+    if (res.status !== 200) throw new Error(await res.clone().text());
     expect(await res.json()).toMatchObject({ ok: true, warnings: ['proxy_requires_trusted_egress'] });
   });
 

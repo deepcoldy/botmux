@@ -30,11 +30,12 @@ import { shouldAutoForkOnRestore, staggeredRecoveryFork } from '../src/core/sess
 import type { DaemonSession } from '../src/core/types.js';
 
 describe('shouldAutoForkOnRestore', () => {
-  it('eagerly re-forks every persistent backend (tmux/herdr/zellij/zmx)', () => {
+  it('eagerly re-forks every persistent backend (tmux/herdr/zellij/zmx/hc)', () => {
     expect(shouldAutoForkOnRestore('tmux')).toBe(true);
     expect(shouldAutoForkOnRestore('herdr')).toBe(true);
     expect(shouldAutoForkOnRestore('zellij')).toBe(true);
     expect(shouldAutoForkOnRestore('zmx')).toBe(true);
+    expect(shouldAutoForkOnRestore('hc')).toBe(true);
   });
 
   it('never eagerly forks the pty backend — it has no pane to re-attach', () => {

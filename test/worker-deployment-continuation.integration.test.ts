@@ -12,7 +12,7 @@ import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
-for (const backendType of ['pty', 'tmux'] as const) {
+for (const backendType of ['tmux'] as const) {
 for (const scenario of ['unfinished', 'completed', 'manual'] as const) {
   if (scenario === 'manual' && backendType !== 'tmux') continue;
   const completed = scenario === 'completed';

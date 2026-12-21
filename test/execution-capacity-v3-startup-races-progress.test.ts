@@ -621,19 +621,24 @@ describe('per-node remote acknowledgement progress', () => {
 describe('restored prefix visibility during periodic wake', () => {
   for (const kind of ['cancel', 'proposal'] as const) {
     it(`RESTORE-QUERY-${kind}: physically closed no-dispatch original must be observable as reconciliation rather than an active startup`, async () => {
-      let release!: () => void, hit = false, original!: CapacityGrant;
+      let release!: () => void, original!: CapacityGrant;
       let prepared!: ExecutionCapacityPreparation, acquisition!: LeaseAcquisition;
       const barrier = new Promise<void>(resolve => { release = resolve; });
+      const restoredOriginal = Promise.withResolvers<void>();
       enableRealRestorePrefix((grant, lease) => { original = grant; acquisition = lease; });
       reserveDelivery = async (p, grant) => {
         if (!grant.restoredLease) return;
-        prepared = p; hit = true; await barrier;
+        prepared = p; restoredOriginal.resolve(); await barrier;
       };
       let binding: AttemptLeaseBinding | undefined;
       try {
         const { runNode, provider } = await fixture(`independent0ef-query-${kind}`, ['A'], { hold: false, swapReceivers: true });
         const finalized = observeOriginalLeaseFinalizers(provider);
-        await ready(() => hit, 'independent real receiver restored original lease');
+        // This event includes a real receiver stop and cold restart, unlike the
+        // in-process conditions guarded by ready()'s 5s default. Await the event
+        // itself under this test's existing 20s deadline instead of inventing a
+        // second, shorter process-startup budget.
+        await restoredOriginal.promise;
         binding = { runId, attemptId: prepared.subject.attemptId!, attemptDir: prepared.subject.attemptDir! };
         const file = join(binding.attemptDir, 'execution-capacity-request.json');
         const inputHash = hash(readFileSync(file));

@@ -225,9 +225,10 @@ it.skipIf(!supported || !codexTestLeaf.path).each(['restored', 'in-process'] as 
   workerEnv.send = (message: any) => { const payload = metadata(message); receipt(payload); emitter.emit('message', payload); };
   workerEnv.handleExactTurnInterrupt = loadWorkerFunction('handleExactTurnInterrupt', workerEnv);
   const handle = loadWorkerMessageHandler('interrupt_turn', workerEnv);
+  let ipcHandled: Promise<void> = Promise.resolve();
   emitter.send = vi.fn((message: any) => {
     expect(admitSessionCommand(message.type, message.sessionCommand, binding.runtime).allowed).toBe(true);
-    void scope.run(binding, () => handle(message), message.sessionCommand.execution, message.sessionCommand.operationId);
+    ipcHandled = scope.run(binding, () => handle(message), message.sessionCommand.execution, message.sessionCommand.operationId);
     return true;
   });
   const interrupt = loadWorkerPoolFunction<(ds: any, turn: string) => Promise<any>>('interruptExactWorkerTurn', {
@@ -236,6 +237,9 @@ it.skipIf(!supported || !codexTestLeaf.path).each(['restored', 'in-process'] as 
     afterWorkerIpcBootstrap: (_worker: any, fn: any) => { fn(); return true; },
   });
   const pending = interrupt(s.ds, s.execution.turnId);
+  // The IPC case is async: observe its rejection in this test instead of
+  // discarding the scoped promise and racing the receipt assertions.
+  await ipcHandled;
   await vi.advanceTimersByTimeAsync(1);
   expect(emitter.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'interrupt_turn',
     sessionCommand: expect.objectContaining({ runtime: s.current.ref, execution: s.execution }) }));

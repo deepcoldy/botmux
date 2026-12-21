@@ -89,6 +89,9 @@ import { isCodexServiceTierCliId } from './codex-service-tier.js';
 /** Deserialize a durable session and migrate the removed backend spelling. */
 function parseSessionRow(raw: string): Session {
   const session = JSON.parse(raw) as Session;
+  if (typeof session.backendType === 'string' && session.backendType.trim().toLowerCase() === 'pty') {
+    session.backendTypeMigratedFrom ??= 'pty';
+  }
   const backendType = normalizeBackendType(session.backendType);
   if (backendType) session.backendType = backendType;
   return session;

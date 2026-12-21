@@ -10,6 +10,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
+import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const SID_1 = '11111111-1111-4111-8111-111111111111';
@@ -27,6 +29,7 @@ afterEach(async () => {
     await Promise.race([stopped, new Promise<void>(done => setTimeout(done, 2_000))]);
   }
   child = undefined;
+  killWorkerTmuxSession(TmuxBackend.sessionName(SID_1));
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });
@@ -253,7 +256,7 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
         workingDir: workDir,
         cliId: 'pi',
         cliPathOverride: fakePi,
-        backendType: 'pty',
+        backendType: 'tmux',
         prompt: '',
         larkAppId: 'app_test',
         larkAppSecret: 'test-only',
@@ -335,6 +338,9 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
     const stopped = new Promise<void>(done => run1.proc.once('exit', () => done()));
     run1.proc.kill('SIGKILL');
     await stopped;
+    // A cold resume needs a cold CLI as well as a new worker. Leaving the
+    // persistent pane alive would correctly reattach and never emit resume argv.
+    killWorkerTmuxSession(TmuxBackend.sessionName(SID_1));
 
     const run2 = startWorker({ resume: true, cliSessionId: finalPersistedId });
     child = run2.proc;
@@ -395,7 +401,7 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
       workingDir: workDir,
       cliId: 'pi',
       cliPathOverride: fakePi,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'test-only',
@@ -488,7 +494,7 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
     proc.stderr?.on('data', chunk => logs.push(chunk.toString()));
     proc.send({
       type: 'init', sessionId: SID_1, chatId: 'oc_test', rootMessageId: 'om_root',
-      workingDir: workDir, cliId: 'pi', cliPathOverride: fakePi, backendType: 'pty',
+      workingDir: workDir, cliId: 'pi', cliPathOverride: fakePi, backendType: 'tmux',
       prompt: '', larkAppId: 'app_test', larkAppSecret: 'test-only',
     } satisfies DaemonToWorker);
     await waitUntil(() => messages.some(m => m.type === 'prompt_ready'), logs, 'initial prompt_ready', 45_000);

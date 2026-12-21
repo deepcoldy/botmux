@@ -291,6 +291,11 @@ describe('plugin MCP Gateway', () => {
       Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
     );
     delete env.SESSION_DATA_DIR;
+    // Tests spawning a fresh standalone Gateway must not become relays for the
+    // Botmux session that happens to run the test process. Managed-relay cases
+    // explicitly add both variables back after spreading this environment.
+    delete env[MCP_GATEWAY_SOCKET_ENV];
+    delete env[MCP_GATEWAY_REQUIRED_ENV];
     return {
       ...env,
       HOME: home,

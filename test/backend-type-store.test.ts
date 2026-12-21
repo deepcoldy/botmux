@@ -41,7 +41,7 @@ describe('backend-type store', () => {
   }
 
   it('isEditableBackendType accepts every editable backend and rejects junk', () => {
-    for (const v of ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc']) expect(store.isEditableBackendType(v)).toBe(true);
+    for (const v of ['tmux', 'herdr', 'zellij', 'zmx', 'hc']) expect(store.isEditableBackendType(v)).toBe(true);
     for (const v of ['auto', '', 'foo', 'HC', null, 3, undefined]) expect(store.isEditableBackendType(v)).toBe(false);
     expect(store.EDITABLE_BACKEND_TYPES).toContain('herdr');
     expect(store.EDITABLE_BACKEND_TYPES).toContain('zmx');

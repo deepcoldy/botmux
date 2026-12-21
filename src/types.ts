@@ -1805,6 +1805,11 @@ export interface Session {
    * conservatively (see getSessionPersistentBackendType).
    */
   backendType?: BackendType;
+  /** Provenance for a row deserialized from the retired direct-PTY backend.
+   * The public backend is hc, but before a real persistent target is committed
+   * its old process still has the direct (non-persistent) lifecycle. Cleared by
+   * the first durable persistent-target ACK. */
+  backendTypeMigratedFrom?: 'pty';
   /** Exact persistent host/agent selected by the worker for restore and cleanup. */
   persistentBackendTarget?: PersistentBackendTarget;
   /** Private checkpoint from the daemon's worker attestation channel. */

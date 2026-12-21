@@ -54,6 +54,7 @@ describe('removed pty configuration compatibility', () => {
     sessionStore.updateSession(session);
     expect(sessionStore.getSessionFresh(session.sessionId)?.backendType).toBe('hc');
     expect(sessionStore.getSession(session.sessionId)?.backendType).toBe('hc');
+    expect(sessionStore.getSessionFresh(session.sessionId)?.backendTypeMigratedFrom).toBe('pty');
   });
 
   it('maps BACKEND_TYPE=pty before any daemon startup decision', () => {
@@ -67,6 +68,15 @@ describe('removed pty configuration compatibility', () => {
     );
     expect(result.status, String(result.stderr)).toBe(0);
     expect(String(result.stdout).trim()).toBe('hc');
+  });
+
+  it('preserves non-legacy near-misses for the established validators to reject', () => {
+    for (const value of [' TMUX ', 'TMUX', 'hc ', 'not-a-backend']) {
+      expect(normalizeBackendType(value)).toBe(value);
+      expect(() => selectSessionBackend({
+        sessionId: '11111111-1111-4111-8111-111111111111', backendType: value as never, hasExistingSession: false,
+      })).toThrow('不支持的会话后端');
+    }
   });
 
   it('rejects an unknown backend through registry, spawn resolution and selection instead of silently using tmux', () => {

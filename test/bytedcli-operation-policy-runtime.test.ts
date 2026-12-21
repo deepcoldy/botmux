@@ -27,8 +27,8 @@ async function setup() {
  let onAudit:((record: any) => Promise<void>) | undefined;
  const dispatches:string[]=[], audit:any[]=[], invocations:string[][]=[];
  const start = readProcessStartIdentity(process.pid)!;
- const ds:any={session:{sessionId:'runtime',status:'active',backendType:'pty'},larkAppId:'cli_runtime',chatId:'oc_runtime',workerGeneration:1,
-  worker:{pid:process.pid,killed:false},localProcessAttestation:{backendType:'pty',workerGeneration:1,cliPid:process.pid,cliProcStart:start},
+ const ds:any={session:{sessionId:'runtime',status:'active',backendType:'tmux'},larkAppId:'cli_runtime',chatId:'oc_runtime',workerGeneration:1,
+  worker:{pid:process.pid,killed:false},localProcessAttestation:{backendType:'tmux',workerGeneration:1,cliPid:process.pid,cliProcStart:start},
   managedTurnOrigin:{capability:'ca'.repeat(32),turnId:'turn',identityTurnId:'identity',trustedCaller:{senderType:'user',requestUserOpenId:'ou_person'},preexistingProcessIdentities:[`${process.pid}:${start}`]}};
  const deps:BytedcliAuthorityDependencies={daemonBootId:'boot',dataDir:root,findSession:id=>id==='runtime'?ds:undefined,policy:()=>policy,
   operationPolicy:reader,contains:()=>true,canTalk:()=>true,identity:async(_app,id)=>{identityLookups++;return {openId:id,type:'user',email:'person@example.test'};},unionIdentity:async()=>undefined,schedule:()=>undefined,authEpoch:()=>0,bindingKey:()=>undefined};

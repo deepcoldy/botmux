@@ -22,7 +22,7 @@ describe('DingTalk setup without Feishu mutation', () => {
   });
   it('pairs before creating a strict private runtime config; secret/identity never enter output', async () => {
     const temp=dingtalkTemp(),root=join(temp.directory,'platform'),output:string[]=[];
-    const answers=['client','fake-secret','Test','codex',temp.directory,'pty','','19130','yes'];
+    const answers=['client','fake-secret','Test','codex',temp.directory,'tmux','','19130','yes'];
     try {
       const code=await runDingtalkSetup({interactive:true,root,
         prompter:{ask:async(_q,options)=>{const a=answers.shift()!;if(a==='fake-secret')expect(options?.hidden).toBe(true);return a;},write:line=>output.push(line)},
@@ -39,14 +39,14 @@ describe('DingTalk setup without Feishu mutation', () => {
   it('cancellation does not create a bot directory or call pairing', async () => {
     const temp=dingtalkTemp(),root=join(temp.directory,'platform');let calls=0;
     try {
-      const answers=['client','fake','Test','codex',temp.directory,'pty','','19130','no'];
+      const answers=['client','fake','Test','codex',temp.directory,'tmux','','19130','no'];
       expect(await runDingtalkSetup({interactive:true,root,prompter:{ask:async()=>answers.shift()!,write:()=>{}},
         challenge:async()=>{calls++;throw new Error();}})).toBe(0);
       expect(calls).toBe(0);expect(existsSync(root)).toBe(false);
     } finally {temp.cleanup();}
   });
   it('cancel/EOF at any prompt is graceful and does not publish configuration', async () => {
-    const answers=['new-client','fake','Test','codex','','pty','','19130','yes'];
+    const answers=['new-client','fake','Test','codex','','tmux','','19130','yes'];
     for (let cancelledAt=0;cancelledAt<answers.length;cancelledAt++) {
       const temp=dingtalkTemp(),root=join(temp.directory,'platform');let asks=0,calls=0;
       try {
@@ -70,7 +70,7 @@ describe('DingTalk setup without Feishu mutation', () => {
   });
   it('suggests a nonregistered port and persists it for the second connection', async () => {
     const f=await dingtalkRuntimeFixture();
-    const answers=['new-client','fake','Test','codex',f.directory,'pty','',undefined,'yes'];
+    const answers=['new-client','fake','Test','codex',f.directory,'tmux','',undefined,'yes'];
     let askedPort:number|undefined,index=0;
     try {
       expect(await runDingtalkSetup({interactive:true,root:f.root,
@@ -86,7 +86,7 @@ describe('DingTalk setup without Feishu mutation', () => {
   });
   it('rejects an explicitly conflicting port before a Stream connection', async () => {
     const f=await dingtalkRuntimeFixture();let calls=0;
-    const answers=['new-client','fake','Test','codex',f.directory,'pty','',String(f.config.managedCore.port),'yes'];
+    const answers=['new-client','fake','Test','codex',f.directory,'tmux','',String(f.config.managedCore.port),'yes'];
     try {
       expect(await runDingtalkSetup({interactive:true,root:f.root,
         prompter:{ask:async()=>answers.shift()!,write:()=>{}},
@@ -98,7 +98,7 @@ describe('DingTalk setup without Feishu mutation', () => {
   it('rechecks a port taken while pairing before publishing a second configuration', async () => {
     const f=await dingtalkRuntimeFixture();
     const port=f.config.managedCore.port+1;
-    const answers=['new-client','fake','Test','codex',f.directory,'pty','',String(port),'yes'];
+    const answers=['new-client','fake','Test','codex',f.directory,'tmux','',String(port),'yes'];
     try {
       expect(await runDingtalkSetup({interactive:true,root:f.root,
         prompter:{ask:async()=>answers.shift()!,write:()=>{}},
@@ -116,7 +116,7 @@ describe('DingTalk setup without Feishu mutation', () => {
     const temp=dingtalkTemp(),root=join(temp.directory,'platform'),paired=deferred<void>();
     let calls=0;
     const setup=(client:string)=> {
-      const answers=[client,'fake','Test','codex',temp.directory,'pty','','19130','yes'];
+      const answers=[client,'fake','Test','codex',temp.directory,'tmux','','19130','yes'];
       return runDingtalkSetup({interactive:true,root,
         prompter:{ask:async()=>answers.shift()!,write:()=>{}},
         challenge:async()=>{
@@ -136,7 +136,7 @@ describe('DingTalk setup without Feishu mutation', () => {
     const notes=join(temp.directory,'notes.txt');
     writeFileSync(notes,'not a directory');
     let calls=0;
-    const answers=['client-file','fake','Test','codex',notes,'pty','','19130','yes'];
+    const answers=['client-file','fake','Test','codex',notes,'tmux','','19130','yes'];
     try {
       expect(await runDingtalkSetup({interactive:true,root,
         prompter:{ask:async()=>answers.shift()!,write:()=>{}},

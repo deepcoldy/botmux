@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import { hcControlEnv, hcCorePaths } from '../src/adapters/backend/hc/core.js';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { spawnBunScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const realHc = process.env.BOTMUX_HC_TEST_BIN;
@@ -52,7 +52,7 @@ describe.skipIf(!realHc)('worker tmux failure → real herdr-core fallback', () 
     const sessionId = randomUUID();
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const child = spawnBunScript(resolve('src/worker.ts'), [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     child.on('message', raw => {
       const message = raw as WorkerToDaemon;
       messages.push(message);
@@ -113,7 +113,9 @@ describe.skipIf(!realHc)('worker tmux failure → real herdr-core fallback', () 
       BOTMUX_NO_CLAIM: '1', BOTMUX_HC_BIN: realHc,
     };
     const core = hcCorePaths(env);
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const child = spawnBunScript(resolve('src/worker.ts'), [], {
+      env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], autoAcknowledgePersistentTarget: false,
+    });
     const logs: string[] = [];
     child.stderr?.on('data', chunk => logs.push(String(chunk)));
     child.stdout?.on('data', chunk => logs.push(String(chunk)));
@@ -161,7 +163,7 @@ describe.skipIf(!realHc)('worker tmux failure → real herdr-core fallback', () 
     };
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const child = spawnBunScript(resolve('src/worker.ts'), [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     child.on('message', raw => {
       const message = raw as WorkerToDaemon;
       messages.push(message);

@@ -486,7 +486,7 @@ describe('workspace recycle host IPC', () => {
     setIpcAuthSecret(secret); pool.setActiveSessionsRegistry(new Map());
     server = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
     const session = store.createSession('fixture-chat', 'fixture-thread', 'fixture', 'group');
-    Object.assign(session, { larkAppId: 'fixture-app', workingDir: workspacePath, backendType: 'pty' });
+    Object.assign(session, { larkAppId: 'fixture-app', workingDir: workspacePath, backendType: 'riff' });
     store.updateSession(session);
     const workspace = captureWorkspace(workspacePath);
     const target = workspaceTarget(session, workspace)!;

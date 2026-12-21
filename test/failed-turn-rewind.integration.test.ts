@@ -180,7 +180,7 @@ process.stdin.on('data', chunk => {
   child.send({
     type: 'init', sessionId: sid, chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: workDir, cliId: 'claude-code', cliPathOverride: fakeClaude, cliSessionId,
-    backendType: 'pty', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
+    backendType: 'tmux', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
     ...init,
   } satisfies DaemonToWorker);
   const rows = (): Row[] => readFileSync(transcript, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));

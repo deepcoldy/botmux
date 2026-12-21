@@ -239,7 +239,7 @@ function prepareIncomingNormalWrite(
     writeBackend: {},
     writeRpcEngine: undefined,
     writeAdapter: h.scope.cliAdapter,
-    effectiveBackendType: 'pty',
+    effectiveBackendType: 'tmux',
     stuckDetector: undefined,
     noteCliInputWritten: () => {},
     msg: item.content,
@@ -1715,6 +1715,7 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
           'send', '--no-mention', '--response-kind', 'final', ...(kind === 'voice' ? ['--voice'] : []), 'Final answer',
         ], {
           ...process.env,
+          BOTMUX_LARK_HOSTED: undefined,
           PATH: [binDir, process.env.PATH].join(delimiter), HOME: root,
           SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_SESSION_ID: 'sid', BOTMUX_LARK_APP_ID: 'cli_test',
@@ -1818,7 +1819,8 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
       const run = () => runFixtureScript(voiceDocFixture, [
         'send', '--voice', '--no-mention', '--response-kind', 'final', '--reply-to', 'om_A', 'Answer A only',
       ], {
-        ...process.env, PATH: [binDir, process.env.PATH].join(delimiter), HOME: root,
+        ...process.env, BOTMUX_LARK_HOSTED: undefined,
+        PATH: [binDir, process.env.PATH].join(delimiter), HOME: root,
         SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
         BOTMUX_SESSION_ID: 'sid', BOTMUX_LARK_APP_ID: 'cli_test', BOTMUX_TURN_ID: 'om_A',
       });

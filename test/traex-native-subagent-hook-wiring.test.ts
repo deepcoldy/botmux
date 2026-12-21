@@ -110,7 +110,7 @@ async function stopChild(child: ChildProcess): Promise<void> {
 
 function makeHarness(options: {
   cliId: 'traex' | 'codex';
-  backendType: 'pty' | 'tmux';
+  backendType: 'tmux';
   resume?: boolean;
   cliSessionId?: string;
   codexRpcInput?: boolean;
@@ -317,7 +317,7 @@ describe('TRAE native subagent hook worker launches', () => {
     // the real tmux/RPC worker paths on Bun.
     `launches a Trae %s PTY with one hook and authenticated non-secret env (${DIRECT_PTY_BUN_SKIP_REASON})`,
     async (_label, resume, cliSessionId) => {
-    const harness = makeHarness({ cliId: 'traex', backendType: 'pty', resume, cliSessionId });
+    const harness = makeHarness({ cliId: 'traex', backendType: 'tmux', resume, cliSessionId });
     await waitFor(harness, () => (
       harness.messages.some(message => message.type === 'ready')
       && nonProbeLaunches(harness).length === 1
@@ -394,7 +394,7 @@ describe('TRAE native subagent hook worker launches', () => {
   }, 25_000);
 
   it.skipIf(directPtyUnavailableInBun)(`keeps a non-Trae worker launch free of the Trae hook (${DIRECT_PTY_BUN_SKIP_REASON})`, async () => {
-    const harness = makeHarness({ cliId: 'codex', backendType: 'pty' });
+    const harness = makeHarness({ cliId: 'codex', backendType: 'tmux' });
     await waitFor(harness, () => (
       harness.messages.some(message => message.type === 'ready')
       && nonProbeLaunches(harness).length === 1

@@ -44,7 +44,7 @@ afterEach(async () => {
 });
 
 function startWorker(opts: {
-  backendType: 'tmux' | 'pty';
+  backendType: 'tmux';
   scenario: 'idle' | 'resume';
   auto?: boolean;
   pointer?: 'compact' | 'new';
@@ -169,7 +169,7 @@ async function parkSecondTurn(w: Worker): Promise<number> {
   return w.fake().find(e => e.ev === 'menu-shown')!.t;
 }
 
-for (const backendType of ['tmux', 'pty'] as const) describe.skipIf(!hasTmux)(`Kimi cache-expiry menu on the ${backendType} backend`, () => {
+for (const backendType of ['tmux'] as const) describe.skipIf(!hasTmux)(`Kimi cache-expiry menu on the ${backendType} backend`, () => {
   it('auto-compact off: the parked turn is not completed by the quiet screen; the card continues it', async () => {
     const w = startWorker({ backendType, scenario: 'idle' });
     await firstTurn(w);
@@ -267,7 +267,7 @@ describe.skipIf(!hasTmux)('Kimi cache-expiry menu: never pressed blindly (tmux)'
   }, 60_000);
 });
 
-for (const backendType of ['tmux', 'pty'] as const) describe.skipIf(!hasTmux)(`Kimi cache-expiry menu on resume (${backendType})`, () => {
+for (const backendType of ['tmux'] as const) describe.skipIf(!hasTmux)(`Kimi cache-expiry menu on resume (${backendType})`, () => {
   it('auto-compact off: the first prompt is held off the menu and delivered after the card\'s compaction', async () => {
     const w = startWorker({ backendType, scenario: 'resume', prompt: 'Continue where we left off' });
     await w.waitFor(() => w.stuckWarnings().length > 0, 'held-input card raised');

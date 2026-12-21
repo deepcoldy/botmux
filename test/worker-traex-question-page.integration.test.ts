@@ -52,7 +52,7 @@ const IDLE_FRAME = [...BANNER, '', ...COMPOSER];
 const workingFrame = (text: string) => [...BANNER, '', `▍ ${text}`, '', '◆ Working… (1s • esc to interrupt)', '', ...COMPOSER];
 
 const tmuxAvailable = probeTmuxFunctional().ok;
-const traexBackends = process.env.BOTMUX_TEST_WORKER_BINARY ? (['tmux'] as const) : (['pty', 'tmux'] as const);
+const traexBackends = ['tmux'] as const;
 describe('TraeX question page worker integration', () => {
   concurrentBatch('batch 1: quiet question page', () => {
     for (const backendType of traexBackends) {
@@ -165,7 +165,7 @@ async function startFakeDaemon(): Promise<{ server: Server; port: number; asks: 
 }
 
 async function withTraexWorker(
-  backendType: 'pty' | 'tmux',
+  backendType: 'tmux',
   opts: {
     cliVersion: string;
     reports: boolean;
@@ -381,7 +381,7 @@ setInterval(() => {}, 1000);
 
 const heldNotice = t('worker.traex_question.input_held', { cliName: lookupCliDisplayName('traex')! });
 
-async function runCardScenario(backendType: 'pty' | 'tmux'): Promise<void> {
+async function runCardScenario(backendType: 'tmux'): Promise<void> {
   await withTraexWorker(backendType, { cliVersion: '0.214.1\ninstallation: internal', reports: true }, async h => {
     await h.waitFor(() => h.events().includes('question-shown'), 'the fake drew its question page');
     // The page became one question card, through the native-question ask endpoint.
@@ -426,7 +426,7 @@ async function runCardScenario(backendType: 'pty' | 'tmux'): Promise<void> {
   });
 }
 
-async function runScreenOnlyScenario(backendType: 'pty' | 'tmux'): Promise<void> {
+async function runScreenOnlyScenario(backendType: 'tmux'): Promise<void> {
   await withTraexWorker(backendType, { cliVersion: '0.213.1', reports: false }, async h => {
     await h.waitFor(() => h.events().includes('question-shown'), 'the fake drew its question page');
     await h.waitFor(() => h.asks.length > 0, 'question card raised from the screen');
@@ -448,7 +448,7 @@ async function runScreenOnlyScenario(backendType: 'pty' | 'tmux'): Promise<void>
  *  attribute, so once the 20s structured-start lease runs out only the screen
  *  stands between that quiet page and "turn finished": its notes row reads as
  *  a composer. */
-async function runQuietScenario(backendType: 'pty' | 'tmux'): Promise<void> {
+async function runQuietScenario(backendType: 'tmux'): Promise<void> {
   await withTraexWorker(backendType, { cliVersion: '0.213.1', reports: false, turnStart: false, questionFrame: 'notes-typed' }, async h => {
     await h.waitFor(() => h.events().includes('question-shown'), 'the fake drew its question page');
     const readyBefore = h.messages.filter(m => m.type === 'prompt_ready').length;
@@ -466,7 +466,7 @@ async function runQuietScenario(backendType: 'pty' | 'tmux'): Promise<void> {
 
 /** TRAE writes its submit receipt a moment after the Enter, and the agent asks
  *  right away: the page is up before the adapter's 800ms retry. */
-async function runLateReceiptScenario(backendType: 'pty' | 'tmux'): Promise<void> {
+async function runLateReceiptScenario(backendType: 'tmux'): Promise<void> {
   await withTraexWorker(backendType, { cliVersion: '0.214.1\ninstallation: internal', reports: true, receiptLagMs: 30, questionAfterMs: 300 }, async h => {
     await h.waitFor(() => h.events().includes('question-shown'), 'the fake drew its question page');
     await new Promise(r => setTimeout(r, 1_800));
@@ -481,7 +481,7 @@ async function runLateReceiptScenario(backendType: 'pty' | 'tmux'): Promise<void
 /** A fresh session's rollout opens late, so the first write is still polling
  *  for its receipt when the page comes up and the next message arrives: that
  *  message rides the same drain. */
-async function runDrainLoopScenario(backendType: 'pty' | 'tmux'): Promise<void> {
+async function runDrainLoopScenario(backendType: 'tmux'): Promise<void> {
   await withTraexWorker(backendType, { cliVersion: '0.214.1\ninstallation: internal', reports: true, rolloutOpenLagMs: 1_200, questionAfterMs: 300 }, async h => {
     await h.waitFor(() => h.events().includes('question-shown'), 'the fake drew its question page');
     h.send({ type: 'message', content: 'second-traex-input', turnId: 'om_second' });
@@ -504,7 +504,7 @@ async function runDrainLoopScenario(backendType: 'pty' | 'tmux'): Promise<void> 
  *  pressed once the question is answered: the draft is submitted once; a
  *  message arriving meanwhile is held (and told so); a passthrough command
  *  arriving right after the answer is not typed onto the draft. */
-async function runTypeAheadRaceScenario(backendType: 'pty' | 'tmux'): Promise<void> {
+async function runTypeAheadRaceScenario(backendType: 'tmux'): Promise<void> {
   await withTraexWorker(backendType, { cliVersion: '0.214.1\ninstallation: internal', reports: true, askOnTypeAhead: true }, async h => {
     await h.waitFor(() => h.events().includes('working:first-traex-input'), 'the first turn is running');
     h.send({ type: 'message', content: 'second-traex-input', turnId: 'om_second' });
@@ -575,7 +575,7 @@ function pipePaneRelayPid(h: Harness, pane: string): number {
  *  while the page is drawn, so the page and the message reach it together
  *  (a CLI without OSC 7501, which would be read at once). A message arriving
  *  then was pasted into the page's notes field. */
-async function runStalledStreamScenario(backendType: 'pty' | 'tmux'): Promise<void> {
+async function runStalledStreamScenario(backendType: 'tmux'): Promise<void> {
   const opts = backendType === 'tmux'
     ? { cliVersion: '0.214.1\ninstallation: internal', reports: true }
     : { cliVersion: '0.213.1', reports: false };

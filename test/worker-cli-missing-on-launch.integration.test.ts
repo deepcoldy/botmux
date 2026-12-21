@@ -18,12 +18,14 @@ import {
 
 afterEach(cleanUpClaudeHarnesses);
 
+const backendCases = process.env.BOTMUX_HC_TEST_BIN ? ['tmux', 'hc'] as const : ['tmux'] as const;
+
 const errorsOf = (g: Generation) =>
   g.messages.filter((m): m is Extract<WorkerToDaemon, { type: 'error' }> => m.type === 'error');
 const retryLogs = (g: Generation) => g.logs.join('').split('\n').filter(line => line.includes('[cli-launch]'));
 
 describe.skipIf(!runnable)('A CLI missing from PATH while a session launches it', () => {
-  it.each(['tmux', 'pty'] as const)('%s: the command is back 2 s later, and the session starts with its first message', async backend => {
+  it.each(backendCases)('%s: the command is back 2 s later, and the session starts with its first message', async backend => {
     const h = setup({ turnMs: 500, onPath: true });
     h.hideCli();
     const g = h.startWorker({ backendType: backend, prompt: 'P1 first message' });
@@ -40,7 +42,7 @@ describe.skipIf(!runnable)('A CLI missing from PATH while a session launches it'
     const h = setup({ turnMs: 500, onPath: true });
     h.hideCli();
     const startedAt = Date.now();
-    const g = h.startWorker({ backendType: 'pty' });
+    const g = h.startWorker({ backendType: 'tmux' });
     await g.waitFor(() => errorsOf(g).length > 0, 'the startup error', 30_000);
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(3_000);
     expect(errorsOf(g).map(m => m.message)).toEqual([
@@ -53,7 +55,7 @@ describe.skipIf(!runnable)('A CLI missing from PATH while a session launches it'
 
   it('the command is there: the session starts without waiting', async () => {
     const h = setup({ turnMs: 500, onPath: true });
-    const g = h.startWorker({ backendType: 'pty' });
+    const g = h.startWorker({ backendType: 'tmux' });
     await g.waitFor(() => promptReadyCount(g) > 0, 'the CLI to be ready', 30_000);
     expect(retryLogs(g)).toEqual([]);
     expect(h.launches()).toHaveLength(1);

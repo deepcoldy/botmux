@@ -138,7 +138,7 @@ setInterval(() => {}, 1000);
       larkAppId: 'app_example',
       larkAppSecret: 'fixture',
       workingDir: root,
-      backendType: 'pty',
+      backendType: 'tmux',
       cliId: 'opencode2',
       cliVersion: '2.2.5',
       cliPathOverride: cliPath,

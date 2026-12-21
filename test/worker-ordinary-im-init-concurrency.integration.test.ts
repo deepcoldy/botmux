@@ -159,7 +159,7 @@ setInterval(() => {}, 1000);
         type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
         workingDir: dataDir, cliId: 'traex', prompt: '',
         ...(mode !== 'path' ? { cliPathOverride: entry } : {}),
-        backendType: mode === 'reattach' ? 'tmux' : 'pty',
+        backendType: 'tmux',
         larkAppId: 'cli_test', larkAppSecret: 'test-secret',
       };
       const start = (resume = false) => {
@@ -247,7 +247,7 @@ setInterval(() => {
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
     child.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
-      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakeCli, backendType: 'pty',
+      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakeCli, backendType: 'tmux',
       prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
     const writeReceipt = async (value: string) => {
@@ -302,7 +302,7 @@ describe('ordinary IM during real worker init', () => {
     const execution = { executionId: 'admitted-init', turnId: 'om_scoped_initial' };
     const producer = { workerId: 'scoped-worker', generation: 1 };
     child.send({ type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: dataDir,
-      cliId: 'pi', cliPathOverride: '/nonexistent-scoped-test-cli', backendType: 'pty', prompt: 'question',
+      cliId: 'pi', cliPathOverride: '/nonexistent-scoped-test-cli', backendType: 'tmux', prompt: 'question',
       larkAppId: 'cli_scoped_test', larkAppSecret: 'secret', turnId: execution.turnId,
       sessionContract: { version: 2, session: { appId: 'cli_scoped_test', sessionId }, worker: producer, executions: [] },
       sessionCommand: { version: 2, execution } } satisfies DaemonToWorker);
@@ -355,7 +355,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'pi',
       cliPathOverride: fakePi,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'initial turn',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -419,7 +419,7 @@ setInterval(() => {}, 1_000);
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
     child.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
-      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, backendType: 'pty',
+      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, backendType: 'tmux',
       prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
     child.send({
@@ -475,7 +475,7 @@ setInterval(() => {}, 1_000);
 
     child.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
-      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, backendType: 'pty',
+      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, backendType: 'tmux',
       prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
     child.send({
@@ -525,7 +525,7 @@ setInterval(() => {}, 1_000);
 
     child.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
-      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, backendType: 'pty',
+      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, backendType: 'tmux',
       prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
     child.send({ type: 'message', content: 'wake-up message', turnId: 'om_wake' } satisfies DaemonToWorker);
@@ -612,7 +612,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'pi',
       cliPathOverride: fakePi,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       env: { FAKE_INPUT_LOG: inputLog },
       larkAppId: 'app_test',
@@ -788,7 +788,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'pi',
       cliPathOverride: fakePi,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       env: { FAKE_INPUT_LOG: inputLog },
       larkAppId: 'app_test',
@@ -858,13 +858,14 @@ if (process.argv.includes('app-server')) {
 } else {
   let initialTurnCompleted = false;
   let observedInput = '';
-  setTimeout(() => process.stdout.write('›\\n'), 200);
+  const paintComposer = () => process.stdout.write('\\x1b[2J\\x1b[47;1H› Ask Codex to do anything\\r\\n\\r\\n custom-model · /tmp\\x1b[47;3H');
+  setTimeout(paintComposer, 200);
   process.stdin.on('data', chunk => {
     fs.appendFileSync(process.env.FAKE_INPUT_LOG, chunk);
     observedInput += chunk.toString();
     if (!initialTurnCompleted && observedInput.includes('INITIAL_ORDER_MARKER')) {
       initialTurnCompleted = true;
-      setTimeout(() => process.stdout.write('›\\n'), 50);
+      setTimeout(paintComposer, 50);
     }
   });
   setInterval(() => {}, 1_000);
@@ -906,7 +907,7 @@ if (process.argv.includes('app-server')) {
       workingDir: dataDir,
       cliId: 'codex',
       cliPathOverride: fakeCodex,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'INITIAL_ORDER_MARKER',
       resume: true,
       cliSessionId: 'thread-existing',
@@ -1038,12 +1039,20 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'opencode',
       cliPathOverride: fakeOpenCode,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt,
       queuedActivationToken: 'opencode-token-only',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
       turnId: 'om_opencode_initial',
+      // Persistent pane launches sanitize arbitrary worker environment. These
+      // are fixture inputs to the CLI itself, so route them through the init
+      // bot-env channel instead of relying on direct-process inheritance.
+      env: {
+        OPENCODE_DB_PATH: join(dbDir, 'opencode.db'),
+        OPENCODE_HOLD_RECEIPT: holdReceipt ? '1' : '0',
+        OPENCODE_STARTED: join(root, 'cli-started'),
+      },
     } satisfies DaemonToWorker);
 
     return { root, child, messages, logs, journal, old };
@@ -1159,7 +1168,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'traex',
       cliPathOverride: fakeTraex,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: firstPrompt,
       nativeSessionTitle: '[BotMux·Lark] 排查标题问题',
       nativeSessionTitlePrompt: '排查标题问题',
@@ -1263,7 +1272,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'traex',
       cliPathOverride: fakeTraex,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: firstPrompt,
       nativeSessionTitle: '[BotMux·Lark] 排查失败提交',
       nativeSessionTitlePrompt: '排查失败提交',

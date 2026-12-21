@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { once } from 'node:events';
-import type { ChildProcess } from 'node:child_process';
+import { spawnSync, type ChildProcess } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { config } from '../src/config.js';
@@ -13,12 +13,19 @@ import { WorkspaceRecycleRuntime } from '../src/core/workspace-recycle-runtime.j
 import { WorkspaceRecycler } from '../src/services/workspace-recycle.js';
 import { sampleRecycleProcess } from '../src/core/workspace-recycle-resources.js';
 import { resumeSession } from '../src/core/session-manager.js';
+import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 
 const dirs: string[] = [];
 const children: ChildProcess[] = [];
 const controllers: WorkspaceRecycleRuntime[] = [];
+const backingTargets: { sessionName: string; socketName: string; socketRoot: string }[] = [];
 const originalDataDir = config.session.dataDir;
 afterEach(async () => {
+  // A persistent pane deliberately survives a hard-killed worker. Clean up only
+  // this file's private sessions even when an assertion stops a round early.
+  for (const target of backingTargets.splice(0)) {
+    TmuxBackend.killSession(target.sessionName, target.socketName, target.socketRoot);
+  }
   for (const controller of controllers.splice(0)) controller.stop();
   for (const child of children.splice(0)) {
     if (child.exitCode === null && child.signalCode === null) {
@@ -49,7 +56,7 @@ async function startWorker(workspace: string): Promise<{ worker: ChildProcess; p
 }
 
 describe('isolated real process and standard close', () => {
-  it('releases worker sockets/inotify resources and preserves closed history over three rounds', async () => {
+  it('releases cold worker sockets/inotify resources and private tmux backing over three rounds', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-recycle-real-')); dirs.push(root);
     const dataDir = join(root, 'data'); mkdirSync(dataDir);
     config.session.dataDir = dataDir; store.init('app-recycle-fixture');
@@ -72,14 +79,31 @@ describe('isolated real process and standard close', () => {
       const transcript = join(root, `retained-transcript-${round}.jsonl`); writeFileSync(transcript, 'retained\n');
       const { worker, pid, port } = await startWorker(workspace);
       const session = store.createSession(`fixture-chat-${round}`, `fixture-thread-${round}`, 'isolated recycle fixture', 'group');
-      Object.assign(session, { larkAppId: 'app-recycle-fixture', workingDir: workspace, backendType: 'pty', pid });
+      const socketName = `recycle-${process.pid}-${round}`;
+      const persistentBackendTarget = {
+        backendType: 'tmux' as const, sessionName: TmuxBackend.sessionName(session.sessionId),
+        socketName, socketRoot: root,
+      };
+      backingTargets.push(persistentBackendTarget);
+      Object.assign(session, {
+        larkAppId: 'app-recycle-fixture', workingDir: workspace, backendType: 'tmux', pid, persistentBackendTarget,
+      });
       store.updateSession(session);
+      const launched = spawnSync('tmux', [
+        '-L', socketName, 'new-session', '-d', '-s', persistentBackendTarget.sessionName,
+        '-c', workspace, '/bin/sh', '-c', 'exec sleep 300',
+      ], {
+        env: { ...process.env, TMUX: '', TMUX_PANE: '', TMUX_TMPDIR: root },
+        encoding: 'utf8', timeout: 5_000,
+      });
+      expect(launched.status, launched.stderr).toBe(0);
+      expect(TmuxBackend.probeSession(persistentBackendTarget.sessionName, socketName, root)).toBe('exists');
       const ds = {
         session, worker, workerReady: true, workerPort: port, workerToken: 'fixture-token',
         workerGeneration: 1, larkAppId: 'app-recycle-fixture', chatId: session.chatId,
         chatType: 'group', scope: 'thread', workingDir: workspace, spawnedAt: Date.now(),
         cliVersion: 'fixture', lastMessageAt: 1, lastScreenStatus: 'idle', hasHistory: true,
-        initConfig: { backendType: 'pty' },
+        initConfig: { backendType: 'tmux' },
       } as DaemonSession;
       active.set(activeSessionKey(ds), ds);
       const before = sampleRecycleProcess(pid, 'worker');
@@ -88,8 +112,15 @@ describe('isolated real process and standard close', () => {
       const operationId = `round-${round}`;
       expect((await recycler.prepare(operationId, workspace)).ok).toBe(true);
       rmSync(workspace, { recursive: true });
+      const workerExited = once(worker, 'exit');
+      worker.kill('SIGKILL');
+      await workerExited;
+      // Killing the observer releases its own socket/watcher, not the CLI's
+      // persistent pane. Standard close must retire that orphaned backing too.
+      expect(TmuxBackend.probeSession(persistentBackendTarget.sessionName, socketName, root)).toBe('exists');
       const result = await recycler.finish(operationId, { eventId: `end-${round}`, outcome: 'succeeded' });
       expect(result.status).toBe('closed');
+      expect(TmuxBackend.probeSession(persistentBackendTarget.sessionName, socketName, root)).toBe('missing');
       expect(store.getOwnedSession(session.sessionId)?.status).toBe('closed');
       expect(active.size).toBe(0);
       store.init('app-recycle-fixture');

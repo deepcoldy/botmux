@@ -53,7 +53,7 @@ function settings(model: string, ms: number, extra = {}) {
 function now(ms: number) { vi.setSystemTime(t0 + ms); }
 function subject() {
   const session = store.createSession('oc-model', 'om-model', 'model settings');
-  Object.assign(session, { cliId: 'codex', cliSessionId: sid, backendType: 'pty', model: 'A',
+  Object.assign(session, { cliId: 'codex', cliSessionId: sid, backendType: 'tmux', model: 'A',
     cliInstanceBinding: { version: 1, source: 'legacy', codexHome: home,
       cliId: 'codex', instanceId: null, authMode: 'global' } });
   recordCodexModelLaunch(session, 'A');
@@ -64,7 +64,7 @@ function subject() {
   });
   return { session, larkAppId: appId, chatId: 'oc-model', workingDir: fixture,
     hasHistory: true, workerReady: true, cliReady: true,
-    worker, displayMode: 'hidden', initConfig: { model: 'A', cliId: 'codex', backendType: 'pty' } } as any;
+    worker, displayMode: 'hidden', initConfig: { model: 'A', cliId: 'codex', backendType: 'tmux' } } as any;
 }
 function observer() { return { source: 'slash' as const, notify: vi.fn(async () => {}) }; }
 function wireWorker(ds: any) {
@@ -221,8 +221,8 @@ describe('Codex model selection across interrupted and overlapping launches', ()
       // Execute the real worker IPC branch, replacing only physical process
       // launch with a snapshot of what the native child would receive.
       const scope: Record<string, any> = {
-        lastInitConfig: { cliId: 'codex', model: 'A', backendType: 'pty' },
-        codexAutoUpgrade: undefined, effectiveBackendType: 'pty',
+        lastInitConfig: { cliId: 'codex', model: 'A', backendType: 'tmux' },
+        codexAutoUpgrade: undefined, effectiveBackendType: 'tmux',
         cliRestartInProgress: false, tmuxRestartTimer: undefined,
         durableTurnInFlight: false, currentBotmuxTurnId: undefined,
         configureTraexAutoModel: vi.fn(), settleDurableTurnForRestart,
@@ -387,8 +387,8 @@ describe('Codex model selection across interrupted and overlapping launches', ()
     const preSpawnCursor = readCodexModelSettingsCursor(path)?.cursor;
     const message = ds.worker.send.mock.calls[0]?.[0];
     const scope: Record<string, any> = {
-      lastInitConfig: { cliId: 'codex', model: 'A', backendType: 'pty' },
-      codexAutoUpgrade: undefined, effectiveBackendType: 'pty',
+      lastInitConfig: { cliId: 'codex', model: 'A', backendType: 'tmux' },
+      codexAutoUpgrade: undefined, effectiveBackendType: 'tmux',
       cliRestartInProgress: false, tmuxRestartTimer: undefined,
       durableTurnInFlight: false, currentBotmuxTurnId: undefined,
       configureTraexAutoModel: vi.fn(), settleDurableTurnForRestart,

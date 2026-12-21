@@ -39,7 +39,7 @@ interface Run {
 }
 
 async function withWorker(
-  backendType: 'pty' | 'tmux',
+  backendType: 'tmux',
   cliVersion: string,
   approval: boolean,
   body: (h: Run) => Promise<void>,
@@ -169,7 +169,7 @@ setInterval(() => {
 const pasted = (text: string, content: string) => text.split(`\x1b[200~${content}\x1b[201~`).length - 1;
 const readyCount = (messages: WorkerToDaemon[]) => messages.filter(m => m.type === 'prompt_ready').length;
 
-for (const backendType of process.env.BOTMUX_TEST_WORKER_BINARY ? ['tmux'] as const : ['pty', 'tmux'] as const) {
+for (const backendType of ['tmux'] as const) {
   it.skipIf(backendType === 'tmux' && !tmuxAvailable)(`codex ${backendType}: the provisional-composer idle report does not release the first message (#3289)`, async () => {
     await withWorker(backendType, '0.167.0', false, async h => {
       await h.waitFor(() => h.pastesAt('turn-1-start') !== undefined, 'first message written', 30_000);

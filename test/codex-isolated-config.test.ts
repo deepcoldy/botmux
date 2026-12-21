@@ -98,9 +98,9 @@ describe('botUsesIsolatedCodexHome', () => {
   it('codex paired onto riff/mojo/remote-runner falls back to a local backend and still uses the isolated home', () => {
     for (const remote of ['riff', 'mojo', 'remote-runner']) {
       // Pairing rule itself: bot override remote + daemon default tmux → tmux;
-      // a remote daemon default bottoms out at pty. Never a remote id for codex.
+      // a remote daemon default bottoms out at tmux. Never a remote id for codex.
       expect(isRemoteBackendId(resolvePairedBackendId('codex', remote, 'tmux')!)).toBe(false);
-      expect(resolvePairedBackendId('codex', remote, remote)).toBe('pty');
+      expect(resolvePairedBackendId('codex', remote, remote)).toBe('tmux');
       // A wider config (real BotConfig carries backendType) with a remote id is
       // ignored by the isolated-home predicate for both isolation triggers.
       const oncallOnRemote = { cliId: 'codex', sandbox: 'oncall', backendType: remote } as

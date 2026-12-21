@@ -378,7 +378,7 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
       queue.beginSubmitVerification(turnId, now, attempt);
       queue.finishSubmitVerification(turnId, now, attempt);
       Object.assign(h, {
-        effectiveBackendType: 'pty',
+        effectiveBackendType: 'hc',
         codexBridgeQueue: queue,
         rpcTurnsAwaitingActivation: new Map(),
         rpcLifecycleFailClosedOwners: new Map(),

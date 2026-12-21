@@ -32,7 +32,7 @@ const ALL_BOT_CONFIG_INVARIANT_CODES: readonly BotConfigInvariantError[] = [
   'existing_app_server_sandbox_conflict',
   'invalid_sandbox_network_policy',
   'reply_delivery_unsupported',
-  'sandbox_network_policy_requires_local_pty_oncall',
+  'sandbox_network_policy_requires_local_hc_oncall',
   'zero_prompt_unsupported',
 ];
 
@@ -151,7 +151,7 @@ const SYNC_INVARIANT_SCENARIOS: readonly SyncInvariantScenario[] = [
     },
   },
   {
-    code: 'sandbox_network_policy_requires_local_pty_oncall',
+    code: 'sandbox_network_policy_requires_local_hc_oncall',
     endpointSuffix: '/backend-type',
     expectedSyncI18nKey: 'agents.syncNetworkPolicyBlocksChange',
     expectedBotDefaultsI18nKey: 'botDefaults.networkPolicyBlocksChange',
@@ -163,7 +163,7 @@ const SYNC_INVARIANT_SCENARIOS: readonly SyncInvariantScenario[] = [
       sandboxNetworkPolicy: VALID_NETWORK_POLICY,
     },
     snapshot: { ...BASE_BOT, sandboxMode: 'oncall', backendType: 'pty' },
-    agent: { backend: { backendType: 'tmux' } },
+    agent: { backend: { backendType: 'herdr' } },
     validateDaemonWrite: (entry, body) => {
       entry.backendType = body.backendType;
       return botConfigInvariantError(entry);

@@ -17,8 +17,16 @@ export class DingTalkSim {
   async start() {
     this.http = createServer(async (request, response) => {
       try {
-        assert.equal(request.method, 'POST');
         const path = new URL(request.url, 'http://127.0.0.1').pathname;
+        // Host-local health probes may inspect the ephemeral listener. Answer
+        // their root GET explicitly; every DingTalk business route below still
+        // requires POST and contributes to this.errors on any violation.
+        if (request.method === 'GET' && path === '/') {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end('{"ok":true}');
+          return;
+        }
+        assert.equal(request.method, 'POST');
         let raw = ''; for await (const chunk of request) { raw += chunk; assert.ok(raw.length < 65536); }
         const body = JSON.parse(raw);
         this.calls.push({path, body});

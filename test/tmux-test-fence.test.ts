@@ -73,6 +73,33 @@ describe.skipIf(!posix)('tmux test fence shim', () => {
     expect(run(['kill-server'], {}).denied).not.toBe('');
   });
 
+  it('redirects and suppresses pending pids only for an explicit PID namespace', () => {
+    const defaultLog = join(work, 'tmux-servers.tsv');
+    const customLog = join(work, 'namespace-servers.tsv');
+    rmSync(defaultLog, { force: true });
+    rmSync(customLog, { force: true });
+    const args = ['-L', 'private', 'new-session', '-d'];
+    expect(run(args, { TMUX_TMPDIR: privateRoot }).status).toBe(0);
+    expect(readFileSync(defaultLog, 'utf8').match(/pending\t/g)).toHaveLength(1);
+
+    // A custom path alone is ambient metadata: same-namespace callers retain
+    // the shim's compiled registry and its pending startup intents.
+    expect(run(args, { TMUX_TMPDIR: privateRoot, BOTMUX_TMUX_SERVER_LOG: customLog }).status).toBe(0);
+    const beforeNamespace = readFileSync(defaultLog, 'utf8');
+    expect(beforeNamespace.match(/pending\t/g)).toHaveLength(2);
+    expect(existsSync(customLog)).toBe(false);
+
+    expect(run(args, {
+      TMUX_TMPDIR: privateRoot,
+      BOTMUX_TMUX_SERVER_LOG: customLog,
+      BOTMUX_TMUX_FENCE_NAMESPACE_PID: '1',
+    }).status).toBe(0);
+    expect(readFileSync(defaultLog, 'utf8')).toBe(beforeNamespace);
+    // The fake real tmux starts no server, so an explicit namespace registry
+    // has no actual instance to register and no local pid pending.
+    expect(existsSync(customLog)).toBe(false);
+  });
+
   it('refuses a colon-separated TMUX_TMPDIR — tmux treats it as one path and falls back to /tmp', () => {
     // tmux does NOT read $TMUX_TMPDIR as a list: the whole value is one path,
     // and a value that does not name an existing directory makes tmux use /tmp.

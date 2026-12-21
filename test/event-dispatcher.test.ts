@@ -15976,10 +15976,14 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
   });
 
   it('为慢插件先 ACK 再更新原卡片', async () => {
+    // Leave a full second between the explicit ACK cutoff and the plugin
+    // response. The old 2500/2700ms pair could invert under full-suite load,
+    // producing the normal fast-card empty ACK instead of the timeout toast.
+    setupBotState({ cardActionAckTimeoutMs: 500 });
     const token = 'slow-fixture-token';
     const logPath = `/tmp/botmux-card-action-slow-${process.pid}-${Date.now()}.ndjson`;
     const child = spawnTsScript(resolve('test/fixtures/plugin-card-action-service.ts'), [
-      '0', '/botmux/card-actions/v1', token, 'card', logPath, '2700',
+      '0', '/botmux/card-actions/v1', token, 'card', logPath, '1500',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     try {
       const port = await new Promise<number>((resolvePort, reject) => {

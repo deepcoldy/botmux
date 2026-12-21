@@ -99,7 +99,7 @@ function startWorker(
 
   const logs: string[] = [];
   const notices: string[] = [];
-  const sessionId = `grokstartup${name}${Date.now().toString(36)}`;
+  const sessionId = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}-grok-${name}`;
   // Node, not the current runtime: node-pty under Bun closes the master on the
   // first EAGAIN (see test/helpers/ts-runner.ts nodeTsRunnerPrefix).
   const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
@@ -111,6 +111,7 @@ function startWorker(
       GROK_HOME: grokHome,
       SESSION_DATA_DIR: root,
       BOTMUX_SESSION_ID: sessionId,
+      BOTMUX_TMUX_SOCKET: `grok-${sessionId.slice(0, 8)}`,
       LARK_APP_ID: 'app_grok_startup',
       LARK_APP_SECRET: 'secret',
       ...extraEnv,
@@ -134,7 +135,7 @@ function startWorker(
     workingDir: work,
     cliId: 'grok',
     cliPathOverride: fake,
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     larkAppId: 'app_grok_startup',
     larkAppSecret: 'secret',

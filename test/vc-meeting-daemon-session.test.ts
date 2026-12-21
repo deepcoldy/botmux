@@ -3307,7 +3307,7 @@ describe('VC meeting daemon session lifecycle', () => {
       sandbox: true,
       protectedResults: true,
       protectedResultTools: { 'report-plugin': ['report'] },
-      backendType: 'pty',
+      backendType: 'hc',
       vcMeetingReceiver: {
         listenerAppId: APP_ID,
         meetingId: 'm_joined_222222224',

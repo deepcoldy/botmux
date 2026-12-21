@@ -17,6 +17,7 @@ import { waitForWorkerMessage } from './helpers/worker-ipc-waiter.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 import { createBracketedPasteCollector } from './helpers/bracketed-paste-collector.js';
+import { WebSocket } from './helpers/node-ws.js';
 
 const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
@@ -107,7 +108,7 @@ function readSubmissions(path: string): Array<{ pid: number; text: string }> {
   return readJsonLines<{ pid: number; text: string }>(path);
 }
 
-describe('TraeX transcript-terminal / PTY-readiness desync reproduction', () => {
+describe('TraeX transcript-terminal / terminal-readiness desync reproduction', () => {
   it.each([
     { restartKind: 'intentional restart', autoReselect: undefined },
     { restartKind: 'CLI crash', autoReselect: undefined },
@@ -201,7 +202,7 @@ setInterval(() => {
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
     const workerBinary = process.env.BOTMUX_TEST_WORKER_BINARY;
-    if (workerBinary) tmuxSessions.add(`bmx-${botmuxSessionId.slice(0, 8)}`);
+    tmuxSessions.add(`bmx-${botmuxSessionId.slice(0, 8)}`);
     const spawnOptions: SpawnOptions = {
       cwd: resolve('.'),
       env: {
@@ -236,7 +237,7 @@ setInterval(() => {
       cliPathOverride: fakeTraex,
       cliSessionId: nativeSessionId,
       resume: true,
-      backendType: workerBinary ? 'tmux' : 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -259,7 +260,7 @@ setInterval(() => {
       child,
       () => readSubmissions(submissionsPath).some(item => item.text.startsWith('first prompt')),
       logs,
-      'first PTY submission',
+      'first terminal submission',
     );
 
     const firstSubmission = readSubmissions(submissionsPath)[0]!;
@@ -433,10 +434,23 @@ setInterval(() => {
         crashReported = true;
         child.send({ type: 'restart' } satisfies DaemonToWorker);
       });
-      process.kill(recoveredSubmissions[5]!.pid, 'SIGKILL');
-      // Managed tmux panes debounce missing probes at 1s / 3s / 9s;
-      // their exit notification can arrive after the usual 12s test wait.
-      await waitFor(child, () => crashReported, logs, 'natural CLI exit before automatic recovery', workerBinary ? 25_000 : 12_000);
+      const ready = messages.find((message): message is Extract<WorkerToDaemon, { type: 'ready' }> => message.type === 'ready');
+      expect(ready, logs.join('')).toBeDefined();
+      const web = new WebSocket(`ws://127.0.0.1:${ready!.port}/?token=${encodeURIComponent(ready!.token)}`);
+      try {
+        await new Promise<void>((resolveOpen, rejectOpen) => {
+          web.once('open', resolveOpen);
+          web.once('error', rejectOpen);
+        });
+        process.kill(recoveredSubmissions[5]!.pid, 'SIGKILL');
+        // A real terminal write synchronously probes the dead pane (or converts
+        // the failed send into onExit), avoiding the lifecycle watcher's 1/3/9s
+        // debounce under scheduler load. Escape is not a paste or a submission.
+        web.send(JSON.stringify({ type: 'input', data: '\x1b' }));
+        await waitFor(child, () => crashReported, logs, 'natural CLI exit before automatic recovery', 12_000);
+      } finally {
+        web.terminate();
+      }
       expect(logs.join('')).toContain('TRAE exited (code:');
     } else {
       child.send({ type: 'restart' } satisfies DaemonToWorker);
@@ -465,7 +479,10 @@ setInterval(() => {
     // canonical EMPTY revocation block on a replacement resume; catalog
     // rendering is covered by dedicated unit tests, so normalize that suffix
     // here to keep this PTY desync/quarantine assertion focused on ordering.
-    const stripEmptyCatalogRefresh = (text: string) => text.replace(
+    // tmux paste-buffer delivers line feeds as terminal carriage returns. Normalize
+    // only that wire encoding before removing the already-normalized empty catalog;
+    // prompt identity, ordering and duplicate-submit assertions remain unchanged.
+    const stripEmptyCatalogRefresh = (text: string) => text.replace(/\r\n?/g, '\n').replace(
       /\n\n<botmux_skills_refresh>[\s\S]*?<botmux_skills mode="priority"><\/botmux_skills>[\s\S]*?<\/botmux_skills_refresh>/g,
       '',
     );

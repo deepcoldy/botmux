@@ -81,7 +81,7 @@ import {
   reconcileTypeAheadPromptTurns,
 } from './type-ahead-prompt-queue.js';
 import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from './message-delivery.js';
-import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
+import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus, type SessionCommandContext } from '../services/session-contract.js';
 import { runtimeStartRefusal } from '../services/runtime-reservation.js';
 import { observeTraexInstall, observeReattachedTraexSnapshot, verifyReattachedTraexSnapshotFresh } from '../services/traex-install-watch.js';
 import { observeTraexSnapshotSource } from '../services/traex-snapshot-install.js';
@@ -12332,6 +12332,9 @@ export function killWorker(
   ds: DaemonSession,
   opts: {
     remoteCloseCommitRequestId?: string;
+    /** Scoped close operation created by closeSession, including its exact
+     * runtime target. Legacy request-less callers leave this absent. */
+    sessionCommand?: SessionCommandContext;
     codexCleanupRelease?: import('../services/codex-cleanup-release.js').CodexCleanupRelease;
     /** Set by the authoritative mojo close once its cancel is PROVEN, so the
      *  best-effort orphan teardown below does not cancel the same session again. */
@@ -12413,14 +12416,28 @@ export function killWorker(
     }
     return;
   }
+  // Resolve the close target only now, after closeSession's flush and any remote
+  // prepare has finished. A replacement can bind while those awaits are open;
+  // never fall back to the predecessor runtime captured when close began.
+  const sessionCommand = opts.sessionCommand ? { ...opts.sessionCommand } : undefined;
+  if (sessionCommand) {
+    Reflect.deleteProperty(sessionCommand, 'runtime');
+    const runtime = controllerForSession(ds)?.currentWorkerRuntime();
+    if (runtime) sessionCommand.runtime = runtime;
+  }
   try {
     if (opts.remoteCloseCommitRequestId) {
       ds.worker.send({
         type: 'close_commit',
         requestId: opts.remoteCloseCommitRequestId,
+        ...(sessionCommand ? { sessionCommand } : {}),
       } as DaemonToWorker);
     } else {
-      ds.worker.send({ type: 'close', ...(opts.codexCleanupRelease ? { codexCleanupRelease: opts.codexCleanupRelease } : {}) } as DaemonToWorker);
+      ds.worker.send({
+        type: 'close',
+        ...(sessionCommand ? { sessionCommand } : {}),
+        ...(opts.codexCleanupRelease ? { codexCleanupRelease: opts.codexCleanupRelease } : {}),
+      } as DaemonToWorker);
     }
   } catch { /* IPC already closed */ }
   if (opts.remoteCloseCommitRequestId
@@ -18795,9 +18812,13 @@ function promptInjectionUpdater(appId: string): SessionPromptInjectionUpdater {
       if (row.pid && defaultPidLiveness(row.pid)) return false;
       if (row.suspendedColdResume) return true;
       if (!ds) return false;
-      const target = persistentBackendTargetForSession(ds);
+      const target = ds.session.backendTypeMigratedFrom === 'pty' && !ds.session.persistentBackendTarget
+        ? undefined : persistentBackendTargetForSession(ds);
       if (target) return probePersistentBackendTarget(target) === 'missing';
-      return false;
+      // A legacy direct-PTY row has no persistent backing. With no live owner
+      // and no accepted input, only its next cold launch consumes this config;
+      // the update itself is applied now, just as before the backend migration.
+      return ds.session.backendTypeMigratedFrom === 'pty' && !ds.session.persistentBackendTarget;
     },
     lock: fn => withBotTurnMutation(appId, fn),
     coldUpdate: async (ds, owns, commit) => {
@@ -19570,6 +19591,10 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
   const freshAttempt = !joined && !supersededUnsettledOperation;
   const work: Promise<CloseSessionResult> = controller.flushPrimary().then(() => closeSessionBody(sessionId, {
     ...opts,
+    sessionCommand: {
+      version: 2,
+      operationId: operation.operationId,
+    },
     // Preserve the ordinary close path when no internal observer has joined.
     get onExecutionStopped() { return observers.size || marker ? onStopped : undefined; },
     trackRetirement: retired => { flight.retired = retired; },
@@ -19594,7 +19619,7 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
 
 async function closeSessionBody(
   sessionId: string,
-  opts?: { onExecutionStopped?: () => void; trackRetirement?: (retired: Promise<void>) => void; executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
+  opts?: { sessionCommand?: SessionCommandContext; onExecutionStopped?: () => void; trackRetirement?: (retired: Promise<void>) => void; executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
 ): Promise<CloseSessionResult> {
   // `awaitWorkerExit` (default true): whether to block on the worker process
   // actually exiting before returning. A busy CLI can stall its teardown
@@ -19931,6 +19956,7 @@ async function closeSessionBody(
       // not send a duplicate cancel.
       retireWorkerProcessOnly(ds, 'remote_orphan_terminalized');
     } else killWorker(ds, {
+      ...(opts?.sessionCommand ? { sessionCommand: opts.sessionCommand } : {}),
       ...(codexArchiveReleaseTicket ? { codexCleanupRelease: codexArchiveReleaseTicket.request } : {}),
       ...(preparedRemoteRequestId ? { remoteCloseCommitRequestId: preparedRemoteRequestId } : {}),
       // The prepare above already proved this cancel; the durable row cleared the
@@ -25894,6 +25920,14 @@ export function __testOnly_setExecutionCapacityRestoreSnapshotHook(
 /** Reconcile before the restore loop can fork any journal head. A reservation
  * with no attempted spawn is known not-executed; every other interrupted
  * receipt stays explicitly quarantined until backing absence is proved. */
+function persistentTargetForCapacityRecovery(session: Session, appId: string): PersistentBackendTarget | undefined {
+  // A legacy direct-PTY row has no real hc terminal yet. Never synthesize an hc
+  // target whose unrelated core could answer "missing" and bypass the exact
+  // direct-terminal transcript proof. Real hc rows keep their ordinary probe.
+  if (session.backendTypeMigratedFrom === 'pty' && !session.persistentBackendTarget) return undefined;
+  return persistentBackendTargetForSession({ session, larkAppId: appId, adoptedFrom: session.adoptedFrom } as DaemonSession);
+}
+
 export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): void {
   const appId = callbacks?.larkAppId ?? sessions.find(session => session.larkAppId)?.larkAppId;
   if (!appId || (!executionPolicyFor(appId).enabled && !sessions.some(session => session.executionCapacity))) return;
@@ -25908,8 +25942,7 @@ export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): vo
       seedExistingExecutionCapacity(appId, [{ sessionId: session.sessionId, generation: record.workerGeneration, backgroundTasks: record.backgroundTasks }], DAEMON_BOOT_ID);
       record = sessionStore.readExecutionCapacityState(appId)!.records[initial.sessionId];
     }
-    const target = session ? persistentBackendTargetForSession({ session, larkAppId: appId,
-      adoptedFrom: session.adoptedFrom } as DaemonSession) : undefined;
+    const target = session ? persistentTargetForCapacityRecovery(session, appId) : undefined;
     const snapshot = executionCapacityRecoveryReceipt(record, sessionStore.getOwnedSession(record.sessionId), JSON.stringify(target ?? null));
     // A primitive candidate barrier is not a stop/liveness proof. No external
     // process/backing observation is used before the durable fence commits.
@@ -26122,7 +26155,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
               if (due) {
                 executionCapacityReprobeLastAt.set(record.sessionId, probeNow);
                 const row = sessionStore.getOwnedSession(record.sessionId) ?? ds.session;
-                const target = row ? persistentBackendTargetForSession({ session: row, larkAppId: appId, adoptedFrom: row.adoptedFrom } as DaemonSession) : undefined;
+                const target = row ? persistentTargetForCapacityRecovery(row, appId) : undefined;
                 nonPersistentBackend = !target;
                 if (record.workerPid && record.workerProcStart) {
                   const birth = readWorkerProcessStart(record.workerPid);
@@ -34849,6 +34882,7 @@ function setupWorkerHandlers(
             logger.warn(`[${t}] Refusing to replace an unretired native tmux relay route`);
             break;
           }
+          Reflect.deleteProperty(ds.session, 'backendTypeMigratedFrom');
           ackPersisted();
           break;
         }
@@ -34867,6 +34901,7 @@ function setupWorkerHandlers(
             if (ds.initConfig) ds.initConfig.backendType = msg.target.backendType;
           }
           ds.session.persistentBackendTarget = msg.target;
+          if (msg.target) Reflect.deleteProperty(ds.session, 'backendTypeMigratedFrom');
           sessionStore.updateSession(ds.session);
         } catch (error) {
           // updateSession has already rebuilt ds.session from the LATEST durable

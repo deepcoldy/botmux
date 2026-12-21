@@ -138,7 +138,7 @@ describe('eligibility', () => {
 
   it('a local claude-code idle session is eligible', () => {
     expect(promptCacheKeepaliveIneligibility(session())).toBeUndefined();
-    expect(promptCacheKeepaliveIneligibility(session({ initConfig: { cliId: 'claude-code', backendType: 'pty' } }))).toBeUndefined();
+    expect(promptCacheKeepaliveIneligibility(session({ initConfig: { cliId: 'claude-code', backendType: 'tmux' } }))).toBeUndefined();
     expect(promptCacheKeepaliveIneligibility(session({ initConfig: { cliId: 'claude-code', backendType: 'hc' } }))).toBeUndefined();
   });
 

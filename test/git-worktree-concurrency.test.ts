@@ -12,12 +12,12 @@
  * Checkouts themselves run outside the per-repository lock, side by side.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import { createRepoWorktree, removeCleanWorktree } from '../src/services/git-worktree.js';
+import { createRepoWorktree, GitWorktreeCommandError, removeCleanWorktree } from '../src/services/git-worktree.js';
 
 let tempRoot: string;
 
@@ -69,6 +69,54 @@ function useGitShim(env: Record<string, string>): void {
     '  if [ -n "$WT_TEST_BRANCH_ON_FETCH" ] && [ "$3" = "$WT_TEST_BRANCH_ON_FETCH" ]; then',
     `    "${real}" branch "$3" "$WT_TEST_BRANCH_AT"`,
     '  fi',
+    // Expose the exact fetch failure to the test while preserving its exit
+    // status and stderr. The half-initialized HEAD test releases the add only
+    // after a real fetch has observed it and failed.
+    // Record each real bad-worktree-HEAD error and preserve the fetch's stderr
+    // for production parsing. This lets a test release four distinct held adds
+    // in whatever order Git enumerates their per-worktree refs.
+    '  if [ -n "$WT_TEST_FETCH_BAD_HEAD_LOG" ]; then',
+    '    stderr="$WT_TEST_FETCH_BAD_HEAD_LOG.$$.stderr"',
+    `    "${real}" "$@" 2> "$stderr"`,
+    '    status=$?',
+    '    while IFS= read -r line || [ -n "$line" ]; do',
+    '      printf "%s\\n" "$line" >&2',
+    '      case "$line" in',
+    '        "fatal: bad object worktrees/"*"/HEAD")',
+    '          ref=${line#fatal: bad object worktrees/}',
+    '          printf "%s\\n" "${ref%/HEAD}" >> "$WT_TEST_FETCH_BAD_HEAD_LOG"',
+    '          ;;',
+    '      esac',
+    '    done < "$stderr"',
+    '    rm -f "$stderr"',
+    '    exit "$status"',
+    '  fi',
+    '  if [ -n "$WT_TEST_FETCH_FAILURE_LOG" ]; then',
+    `    "${real}" "$@"`,
+    '    status=$?',
+    '    if [ "$status" -ne 0 ]; then printf "%s\\n" "$3" >> "$WT_TEST_FETCH_FAILURE_LOG"; fi',
+    '    exit "$status"',
+    '  fi',
+    'fi',
+    // Hold every real cap-* add immediately before its internal symbolic-ref.
+    // GIT_WORK_TREE identifies the admin id without assuming readdir order.
+    'if [ "$1" = symbolic-ref ] && [ "$2" = HEAD ] && [ -n "$WT_TEST_HOLD_CAP_HEADS_DIR" ]; then',
+    '  case "$3" in',
+    '    refs/heads/wt/cap*)',
+    '      id=${GIT_WORK_TREE##*/}',
+    '      touch "$WT_TEST_HOLD_CAP_HEADS_DIR/$id.ready"',
+    '      i=0; while [ ! -e "$WT_TEST_HOLD_CAP_HEADS_DIR/$id.go" ] && [ "$i" -lt 1000 ]; do i=$((i+1)); sleep 0.01; done',
+    '      ;;',
+    '  esac',
+    'fi',
+    // git worktree add initializes the per-worktree HEAD to the null OID, then
+    // fixes it with an internal `git symbolic-ref`. GIT_EXEC_PATH makes that
+    // real child pass through this shim, giving the test a deterministic hold
+    // on the otherwise very short race window.
+    'if [ "$1" = symbolic-ref ] && [ "$2" = HEAD ] && [ "$3" = "$WT_TEST_HOLD_HEAD_SYMREF" ] && [ -n "$WT_TEST_HOLD_HEAD_SYMREF" ]; then',
+    '  touch "$WT_TEST_HEAD_READY"',
+    '  i=0; while [ ! -e "$WT_TEST_HEAD_GO" ] && [ "$i" -lt 1000 ]; do i=$((i+1)); sleep 0.01; done',
+    '  if [ -n "$WT_TEST_FAIL_HEAD_SYMREF" ]; then exit 23; fi',
     'fi',
     // Records that a creation has passed its requestedAt timestamp (the
     // timestamp is taken immediately before this call). The burst test waits
@@ -131,6 +179,7 @@ function useGitShim(env: Record<string, string>): void {
     `exec "${real}" "$@"`,
   ].join('\n') + '\n', { mode: 0o755 });
   vi.stubEnv('PATH', `${dir}:${process.env.PATH}`);
+  if (env.WT_TEST_HOLD_HEAD_SYMREF || env.WT_TEST_HOLD_CAP_HEADS_DIR) vi.stubEnv('GIT_EXEC_PATH', dir);
   for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
 }
 
@@ -188,6 +237,230 @@ describe('createRepoWorktree concurrency', () => {
       }
     }
   });
+
+  it('recovers a strict fetch that observes an in-flight worktree add null HEAD', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance before HEAD race');
+    const upstreamHead = git(upstream, 'rev-parse', 'HEAD');
+    const headReady = join(tempRoot, 'head-null.ready');
+    const headGo = join(tempRoot, 'head-null.go');
+    const fetchFailureLog = join(tempRoot, 'head-race-fetch-failures.log');
+    const fetchLog = join(tempRoot, 'head-race-fetches.log');
+    const initializingHead = join(repo, '.git', 'worktrees', 'repo-wt-head-race', 'HEAD');
+    useGitShim({
+      WT_TEST_HOLD_HEAD_SYMREF: 'refs/heads/wt/head-race',
+      WT_TEST_HEAD_READY: headReady,
+      WT_TEST_HEAD_GO: headGo,
+      WT_TEST_FETCH_FAILURE_LOG: fetchFailureLog,
+      WT_TEST_FETCH_LOG: fetchLog,
+    });
+
+    // The first creation is a real `git worktree add`, stopped after Git wrote
+    // its null placeholder HEAD and before its real symbolic-ref child runs.
+    const first = createRepoWorktree(repo, { slug: 'head-race' });
+    let second: ReturnType<typeof createRepoWorktree> | undefined;
+    try {
+      await vi.waitFor(() => expect(existsSync(headReady)).toBe(true), { timeout: 5_000, interval: 10 });
+      expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
+      // Ignore the first creation's already-finished base fetch. The strict
+      // creation below must fetch once, hit the null HEAD, then fetch again
+      // only after that exact ref has become valid.
+      writeFileSync(fetchLog, '');
+      second = createRepoWorktree(repo, { slug: 'after-head-race', strictFetch: true });
+      void second.catch(() => {}); // observe the old implementation's deterministic rejection
+      await vi.waitFor(() => expect(existsSync(fetchFailureLog)).toBe(true), { timeout: 5_000, interval: 10 });
+      expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
+    } catch (error) {
+      writeFileSync(headGo, 'release');
+      await Promise.allSettled(second ? [first, second] : [first]);
+      throw error;
+    }
+    writeFileSync(headGo, 'release');
+    const [firstResult, secondResult] = await Promise.allSettled([first, second]);
+
+    expect(firstResult.status).toBe('fulfilled');
+    expect(secondResult.status).toBe('fulfilled');
+    if (firstResult.status === 'fulfilled' && secondResult.status === 'fulfilled') {
+      expect(git(firstResult.value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+      expect(git(secondResult.value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+    }
+    expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master', 'master']);
+  }, 15_000);
+
+  it('recovers after the in-flight add fails without deadlocking its reservation cleanup', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance before failed HEAD race');
+    const upstreamHead = git(upstream, 'rev-parse', 'HEAD');
+    const headReady = join(tempRoot, 'failed-head-null.ready');
+    const headGo = join(tempRoot, 'failed-head-null.go');
+    const fetchFailureLog = join(tempRoot, 'failed-head-race-fetch-failures.log');
+    const fetchLog = join(tempRoot, 'failed-head-race-fetches.log');
+    const initializingHead = join(repo, '.git', 'worktrees', 'repo-wt-head-race-failure', 'HEAD');
+    useGitShim({
+      WT_TEST_HOLD_HEAD_SYMREF: 'refs/heads/wt/head-race-failure',
+      WT_TEST_HEAD_READY: headReady,
+      WT_TEST_HEAD_GO: headGo,
+      WT_TEST_FAIL_HEAD_SYMREF: '1',
+      WT_TEST_FETCH_FAILURE_LOG: fetchFailureLog,
+      WT_TEST_FETCH_LOG: fetchLog,
+    });
+
+    const first = createRepoWorktree(repo, { slug: 'head-race-failure' });
+    void first.catch(() => {});
+    let second: ReturnType<typeof createRepoWorktree> | undefined;
+    try {
+      await vi.waitFor(() => expect(existsSync(headReady)).toBe(true), { timeout: 5_000, interval: 10 });
+      expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
+      writeFileSync(fetchLog, '');
+      second = createRepoWorktree(repo, { slug: 'after-head-race-failure', strictFetch: true });
+      void second.catch(() => {});
+      await vi.waitFor(() => expect(existsSync(fetchFailureLog)).toBe(true), { timeout: 5_000, interval: 10 });
+      expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
+    } catch (error) {
+      writeFileSync(headGo, 'release');
+      await Promise.allSettled(second ? [first, second] : [first]);
+      throw error;
+    }
+    // The symbolic-ref failure makes real Git remove the incomplete admin dir.
+    // Its botmux reservation cleanup then needs the repository lock held by the
+    // recovering fetch; that fetch must observe the disappearance and proceed.
+    writeFileSync(headGo, 'release');
+    const [firstResult, secondResult] = await Promise.allSettled([first, second]);
+
+    expect(firstResult.status).toBe('rejected');
+    if (secondResult.status === 'rejected') throw secondResult.reason;
+    expect(secondResult.status).toBe('fulfilled');
+    if (secondResult.status === 'fulfilled') {
+      expect(git(secondResult.value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+    }
+    expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master', 'master']);
+    expect(git(repo, 'branch', '--list', 'wt/head-race-failure')).toBe('');
+    expect(readdirSync(join(repo, '.git')).filter(name => name.endsWith('.lock'))).toEqual([]);
+  }, 15_000);
+
+  it('recovers four distinct null worktree HEADs within one monotonic deadline', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    const ids = ['repo-wt-cap', 'repo-wt-cap-2', 'repo-wt-cap-3', 'repo-wt-cap-4'];
+    const branchFor = (index: number) => `wt/cap${index === 0 ? '' : `-${index + 1}`}`;
+    ids.forEach((_, index) => git(repo, 'branch', branchFor(index), 'HEAD'));
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance before four HEAD race');
+    const upstreamHead = git(upstream, 'rev-parse', 'HEAD');
+    const holdDir = join(tempRoot, 'cap-head-holds');
+    const badHeadLog = join(tempRoot, 'cap-bad-heads.log');
+    const fetchLog = join(tempRoot, 'cap-fetches.log');
+    mkdirSync(holdDir);
+    useGitShim({
+      WT_TEST_HOLD_CAP_HEADS_DIR: holdDir,
+      WT_TEST_FETCH_BAD_HEAD_LOG: badHeadLog,
+      WT_TEST_FETCH_LOG: fetchLog,
+    });
+
+    // Four ordinary real Git adds are all outstanding with null per-worktree
+    // HEADs. They do not take botmux's repository lock, exactly like external
+    // Git clients sharing the repository with a strict botmux fetch.
+    const adds = ids.map((id, index) => new Promise<void>((resolve, reject) => {
+      const child = spawn('git', ['worktree', 'add', join(tempRoot, id), branchFor(index)], {
+        cwd: repo,
+        env: process.env,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      let stderr = '';
+      child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+      child.on('error', reject);
+      child.on('close', code => code === 0
+        ? resolve()
+        : reject(new Error(`held worktree add ${id} exited ${code}: ${stderr}`)));
+    }));
+    let creation: ReturnType<typeof createRepoWorktree> | undefined;
+    const failedIds = () => existsSync(badHeadLog)
+      ? readFileSync(badHeadLog, 'utf8').trim().split('\n').filter(Boolean)
+      : [];
+    try {
+      await vi.waitFor(() => {
+        expect(ids.filter(id => existsSync(join(holdDir, `${id}.ready`))).length).toBe(4);
+      }, { timeout: 5_000, interval: 10 });
+      for (const id of ids) {
+        expect(readFileSync(join(repo, '.git', 'worktrees', id, 'HEAD'), 'utf8')).toBe(`${'0'.repeat(40)}\n`);
+      }
+
+      creation = createRepoWorktree(repo, { slug: 'four-head-recovery', strictFetch: true });
+      void creation.catch(() => {});
+      // Release exactly the ref Git reported after each failed fetch. The old
+      // three-retry cap observes the fourth distinct ref but never retries it.
+      for (let count = 1; count <= ids.length; count++) {
+        await vi.waitFor(() => expect(failedIds().length).toBeGreaterThanOrEqual(count), {
+          timeout: 5_000,
+          interval: 10,
+        });
+        const id = failedIds()[count - 1]!;
+        expect(ids).toContain(id);
+        writeFileSync(join(holdDir, `${id}.go`), 'release');
+      }
+      const created = await creation;
+      expect(git(created.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+      expect(new Set(failedIds())).toEqual(new Set(ids));
+      expect(failedIds()).toHaveLength(4);
+      expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toHaveLength(5);
+      expect(readdirSync(join(repo, '.git')).filter(name => name.endsWith('.lock'))).toEqual([]);
+    } finally {
+      for (const id of ids) writeFileSync(join(holdDir, `${id}.go`), 'release');
+      await Promise.allSettled(adds);
+      if (creation) await Promise.allSettled([creation]);
+    }
+  }, 20_000);
+
+  it('preserves a non-null bad worktree HEAD fetch error without retrying it', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance with corrupt worktree HEAD');
+    const brokenPath = join(tempRoot, 'broken-checkout');
+    const brokenAdmin = join(repo, '.git', 'worktrees', 'broken-checkout');
+    const badOid = '1'.repeat(40);
+    mkdirSync(brokenPath);
+    mkdirSync(brokenAdmin, { recursive: true });
+    writeFileSync(join(brokenPath, '.git'), `gitdir: ${brokenAdmin}\n`);
+    writeFileSync(join(brokenAdmin, 'gitdir'), `${join(brokenPath, '.git')}\n`);
+    writeFileSync(join(brokenAdmin, 'commondir'), '../..\n');
+    writeFileSync(join(brokenAdmin, 'HEAD'), `${badOid}\n`);
+    const fetchLog = join(tempRoot, 'corrupt-head-fetches.log');
+    useGitShim({ WT_TEST_FETCH_LOG: fetchLog });
+
+    const error = await createRepoWorktree(repo, { slug: 'must-not-recover', strictFetch: true }).catch(e => e);
+
+    expect(error).toBeInstanceOf(GitWorktreeCommandError);
+    if (error instanceof GitWorktreeCommandError) {
+      expect(error.args).toEqual(['fetch', 'origin', 'master']);
+      expect(error.stderr).toContain('fatal: bad object worktrees/broken-checkout/HEAD');
+    }
+    expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master']);
+    expect(readFileSync(join(brokenAdmin, 'HEAD'), 'utf8')).toBe(`${badOid}\n`);
+  });
+
+  it('keeps a permanently null worktree HEAD bounded and preserves its fetch error', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance with stuck null HEAD');
+    const brokenPath = join(tempRoot, 'stuck-checkout');
+    const brokenAdmin = join(repo, '.git', 'worktrees', 'stuck-checkout');
+    const nullOid = '0'.repeat(40);
+    mkdirSync(brokenPath);
+    mkdirSync(brokenAdmin, { recursive: true });
+    writeFileSync(join(brokenPath, '.git'), `gitdir: ${brokenAdmin}\n`);
+    writeFileSync(join(brokenAdmin, 'gitdir'), `${join(brokenPath, '.git')}\n`);
+    writeFileSync(join(brokenAdmin, 'commondir'), '../..\n');
+    writeFileSync(join(brokenAdmin, 'locked'), 'initializing\n');
+    writeFileSync(join(brokenAdmin, 'HEAD'), `${nullOid}\n`);
+    const fetchLog = join(tempRoot, 'stuck-null-head-fetches.log');
+    useGitShim({ WT_TEST_FETCH_LOG: fetchLog });
+
+    const error = await createRepoWorktree(repo, { slug: 'must-stay-bounded', strictFetch: true }).catch(e => e);
+
+    expect(error).toBeInstanceOf(GitWorktreeCommandError);
+    if (error instanceof GitWorktreeCommandError) {
+      expect(error.args).toEqual(['fetch', 'origin', 'master']);
+      expect(error.stderr).toContain('fatal: bad object worktrees/stuck-checkout/HEAD');
+    }
+    expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master']);
+    expect(readFileSync(join(brokenAdmin, 'HEAD'), 'utf8')).toBe(`${nullOid}\n`);
+  }, 15_000);
 
   it('retains a registered failed checkout and gives its retry a fresh slot', async () => {
     const { repo } = makeUpstreamAndClone();

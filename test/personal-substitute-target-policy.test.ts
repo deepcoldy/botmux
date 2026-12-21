@@ -7,7 +7,7 @@ function bot(patch: Record<string, unknown> = {}): BotConfig {
   return {
     larkAppId: 'cli_target',
     cliId: 'claude-code',
-    backendType: 'pty',
+    backendType: 'tmux',
     apiOnly: false,
     sandbox: false,
     substituteMode: { enabled: true, targets: [{ openId: 'ou_owner' }] },
