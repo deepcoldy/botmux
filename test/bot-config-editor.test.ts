@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { resolveInternalTaskSource } from '../src/services/internal-task-protocol.js';
 import {
   applyBotConfigEdits,
   assertUniqueBotProcessNames,
@@ -708,6 +709,15 @@ describe('cloneBotConfig app-scoped authorization fields', () => {
       targets: [{ openId: 'ou_target_target' }],
       ignoredSenderOpenIds: ['ou_target_sender'],
     }],
+    ['internalTaskIngress', {
+      enabled: true,
+      fixedChatId: 'oc_source_collab',
+      peers: [{ appId: 'cli_source_peer', receiverOpenId: 'ou_source_peer', unionId: 'on_source_peer' }],
+    }, {
+      enabled: true,
+      fixedChatId: 'oc_target_collab',
+      peers: [{ appId: 'cli_target_peer', receiverOpenId: 'ou_target_peer' }],
+    }],
   ] as const;
 
   it.each(cases)('%s 不继承源应用身份，且保留目标自己的配置', (key, sourceValue, targetValue) => {
@@ -777,6 +787,46 @@ describe('cloneBotConfig nested app-scoped identities', () => {
       vcMeetingAgent: { attentionTargetOpenId: undefined },
     });
     expect(explicitlyUndefined.vcMeetingAgent).not.toHaveProperty('attentionTargetOpenId');
+  });
+});
+
+describe('cloneBotConfig internal task ingress identity', () => {
+  const sourceIngress = {
+    enabled: true,
+    fixedChatId: 'oc_collab',
+    peers: [{ appId: 'cli_peer', receiverOpenId: 'ou_peer_seen_by_source', unionId: 'on_peer' }],
+  };
+
+  it('drops the source receiver open_id mapping so a cloned receiver cannot reject the peer', () => {
+    const source = { larkAppId: 'cli_source', internalTaskIngress: sourceIngress };
+    const cloned = cloneBotConfig(source, { larkAppId: 'cli_target', larkAppSecret: 'sec' });
+    expect(cloned).not.toHaveProperty('internalTaskIngress');
+
+    // 负对照：残留源 App 视角的 receiverOpenId 时，目标 App 视角的同一对端会被硬拒绝。
+    const eventForTargetApp = {
+      text: 'x', receiverAppId: 'cli_target', messageId: 'm', chatId: 'oc_collab', rootId: 'r',
+      sender: { type: 'bot' as const, appId: 'cli_peer', openId: 'ou_peer_seen_by_target', unionId: 'on_peer' },
+    };
+    expect(resolveInternalTaskSource(eventForTargetApp, sourceIngress)).toBeUndefined();
+  });
+
+  it('keeps the target own ingress and routes the target-app peer through the real resolver', () => {
+    const targetIngress = {
+      enabled: true,
+      fixedChatId: 'oc_collab',
+      peers: [{ appId: 'cli_peer', receiverOpenId: 'ou_peer_seen_by_target', unionId: 'on_peer' }],
+    };
+    const cloned = cloneBotConfig(
+      { larkAppId: 'cli_source', internalTaskIngress: sourceIngress },
+      { larkAppId: 'cli_target', larkAppSecret: 'sec', internalTaskIngress: targetIngress },
+    );
+    expect(cloned.internalTaskIngress).toEqual(targetIngress);
+
+    const resolved = resolveInternalTaskSource({
+      text: 'x', receiverAppId: 'cli_target', messageId: 'm', chatId: 'oc_collab', rootId: 'r',
+      sender: { type: 'bot' as const, appId: 'cli_peer', openId: 'ou_peer_seen_by_target', unionId: 'on_peer' },
+    }, cloned.internalTaskIngress);
+    expect(resolved).toBe('cli_peer');
   });
 });
 

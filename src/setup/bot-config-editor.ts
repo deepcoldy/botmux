@@ -504,7 +504,10 @@ export const CLONE_EXCLUDED_KEYS = [
  * 不能让两个 Bot 复用同一托管身份。`botActorOwnerBindings`、`blockedUsers`
  * 与 `grantDelegateBots` 也可能含源应用视角的 open_id，授权与委托关系
  * 必须由目标应用显式配置。`substituteMode` 同时包含 targets.openId 与
- * ignoredSenderOpenIds，整块按目标身份配置处理。见 setup/owner-identity.ts。
+ * ignoredSenderOpenIds，整块按目标身份配置处理。`internalTaskIngress.peers[].
+ * receiverOpenId` 是本接收 App 视角下对端的 open_id，跨 App 后会让
+ * resolveInternalTaskSource 的一致性校验硬拒绝合法对端，整块由目标显式配置。
+ * 见 setup/owner-identity.ts。
  */
 export const CLONE_IDENTITY_KEYS = [
   'larkAppId',
@@ -519,6 +522,7 @@ export const CLONE_IDENTITY_KEYS = [
   'ownerUnionId',
   'grantDelegateBots',
   'substituteMode',
+  'internalTaskIngress',
 ] as const;
 
 type CloneNestedValue = { keep: boolean; value?: unknown };
