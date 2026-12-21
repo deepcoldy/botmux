@@ -25783,6 +25783,7 @@ if (__entrySubcommand) {
     process.exit(process.exitCode ?? 0);
   }
   else if (__entrySubcommand === 'plugin-supervisor') await import('./index-plugin-supervisor.js');
+  else if (__entrySubcommand === 'plugin-supervisor-swap') await import('./index-plugin-supervisor-swap.js');
   else if (__entrySubcommand === 'zellij-socket-probe') {
     (await import('./adapters/backend/zellij-socket-probe.js')).runZellijSocketProbe(process.argv.slice(3));
   }
@@ -26979,7 +26980,13 @@ switch (command) {
     break;
   }
   case '--version':
-  case '-v':      console.log(getVersion()); break;
+  case '-v':
+    if (process.env.BOTMUX_INSTALL_PROBE === '1') {
+      await (await import('./core/plugins/standalone-update-handoff.js'))
+        .completeStandalonePluginSupervisorSwapAfterInstallProbe();
+    }
+    console.log(getVersion());
+    break;
   case '__pty-smoke': {
     try {
       const { runNativePtySmoke } = await import('./cli/pty-smoke.js');

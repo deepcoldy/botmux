@@ -1,6 +1,6 @@
 import { constants, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
-import { withFileLockSync } from '../utils/file-lock.js';
+import { withFileLockSync, type FileLockOptions } from '../utils/file-lock.js';
 
 /** Reject symlinks in every path component. Preexisting authority roots must
  * already be private; this never repairs a caller-supplied unsafe directory. */
@@ -50,12 +50,13 @@ export function bytedcliAuditDataDirFromRoot(root: string): string | undefined {
 }
 
 /** All current and future writers share this outer lock, including new roots. */
-export function withBytedcliAuditCommitLockSync<T>(dataDir: string, commit: () => T): T {
+export function withBytedcliAuditCommitLockSync<T>(dataDir: string, commit: () => T,
+  options: Pick<FileLockOptions, 'maxWaitMs'> = {}): T {
   // A lexical HOME/dataDir alias is valid on the host; all lock users resolve it
   // to the same physical root before enforcing the no-symlink boundary.
   const canonicalDataDir = realpathSync(dataDir);
   ensureBytedcliPrivateDirectory(bytedcliAuditCommitLockRoot(canonicalDataDir));
-  return withFileLockSync(bytedcliAuditCommitLockTarget(canonicalDataDir), commit);
+  return withFileLockSync(bytedcliAuditCommitLockTarget(canonicalDataDir), commit, options);
 }
 
 /** The per-root lock lives beside `records`, inside the existing sandbox bind. */
@@ -64,10 +65,11 @@ export function bytedcliAuditLockTarget(root: string): string {
 }
 
 /** Acquire independent evidence roots in one canonical order; writers hold one. */
-export function withBytedcliAuditLocksSync<T>(roots: readonly string[], commit: () => T): T {
+export function withBytedcliAuditLocksSync<T>(roots: readonly string[], commit: () => T,
+  options: Pick<FileLockOptions, 'maxWaitMs'> = {}): T {
   const targets = [...new Set(roots.map(root => bytedcliAuditLockTarget(root)))].sort();
   const acquire = (index: number): T => index === targets.length
     ? commit()
-    : withFileLockSync(targets[index]!, () => acquire(index + 1));
+    : withFileLockSync(targets[index]!, () => acquire(index + 1), options);
   return acquire(0);
 }
