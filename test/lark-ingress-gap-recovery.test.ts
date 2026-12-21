@@ -1420,6 +1420,30 @@ describe('同行 Bot 消息的断流补收', () => {
     expect(net.outbound).not.toHaveBeenCalled();
   });
 
+  it('宽松兄弟候选经严格解析失败时，历史补收交回入口但不补发旧授权卡', async () => {
+    const peerApp = 'cli_gap_loose_sibling_strict_fail';
+    const peerOpenId = 'ou_gap_loose_sibling_strict_fail';
+    const bot = newBot();
+    mkdirSync(config.session.dataDir, { recursive: true });
+    writeFileSync(join(config.session.dataDir, 'bots-info.json'), JSON.stringify([{
+      larkAppId: peerApp, botOpenId: peerOpenId, botName: 'Loose sibling', botAvatarUrl: null, cliId: 'claude-code',
+    }]));
+    cleanups.push(() => rmSync(join(config.session.dataDir, 'bots-info.json'), { force: true }));
+    // 预匹配只做宽松候选：严格解析（实时花名册 + 唯一名 + open_id 回绑）失败，
+    // 例如兄弟已离群、名字漂移或实时接口不可用。
+    const chatId = 'oc_gap_loose_sibling_strict_fail';
+    await recover(bot, chatId, [row({
+      id: 'om_gap_loose_sibling_strict_fail', chatId, at: T0 + HOUR,
+      bot: peerApp, botOpenId: peerOpenId, mentions: [bot.openId],
+    })]);
+    await drain();
+
+    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 1 });
+    expect(net.siblingLookup).toHaveBeenCalledWith(bot.appId, chatId, peerOpenId);
+    expect(turnIds(bot)).toEqual([]);
+    expect(net.outbound).not.toHaveBeenCalled();
+  });
+
   it('autoStart 的陌生 Bot 历史话题种子不建轮次，也不发历史授权卡', async () => {
     const bot = newBot({ config: { autoStartOnNewTopic: true } });
     const chatId = 'oc_gap_auto_start_stranger';
