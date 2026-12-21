@@ -743,6 +743,34 @@ describe('CodexAppCotCollector', () => {
     }
   });
 
+  it('fails closed when the emitted snapshot diverges from the authoritative tail', () => {
+    // Same 2200-byte cap geometry as the duplicate regression, but the
+    // authoritative completed text rewrites the cut suffix ("b." -> "c."). The
+    // captured snapshot no longer aligns to the authoritative text, so the
+    // final remap must not speculate and slice the stale clamped offset (which
+    // would wrongly emit the rewritten "c.").
+    const streamTail = 'A'.repeat(5) + '思'.repeat(730) + '…b.';
+    const authoritativeTail = 'A'.repeat(5) + '思'.repeat(730) + '…c.';
+    expect(Buffer.byteLength(streamTail, 'utf8')).toBe(2200);
+    for (const chunks of [[streamTail, 'X'], [...streamTail, 'X']]) {
+      const collector = new CodexAppCotCollector();
+      const streamed: string[] = [];
+      for (const delta of chunks) {
+        streamed.push(...collector.observe('item/reasoning/summaryTextDelta', {
+          itemId: 'r', delta,
+        }).filter(e => e.kind === 'thinking').map(e => e.text));
+      }
+      expect(streamed.join('')).toContain('b.');
+      const completed = collector.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: [authoritativeTail] },
+      }).filter(e => e.kind === 'thinking').map(e => e.text);
+      expect(completed).toEqual([]);
+      const joined = [...streamed, ...completed].join('');
+      expect(joined).toContain('b.');
+      expect(joined).not.toContain('c.');
+    }
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [
