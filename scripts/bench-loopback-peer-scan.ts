@@ -91,7 +91,7 @@ function percentile(values: number[], p: number): number {
 async function main(): Promise<void> {
   try {
     const runtime = process.versions.bun ? `bun-${process.versions.bun}` : `node-${process.version}`;
-    await once(0); // warm the runtime before the measured samples
+    const warmup = await once(0); // warm the runtime before the measured samples
     for (const loadMs of [0, 50]) {
       const runs = [];
       for (let i = 0; i < (loadMs === 0 ? 7 : 3); i++) runs.push(await once(loadMs));
@@ -100,6 +100,8 @@ async function main(): Promise<void> {
         runtime,
         backend: BACKEND ?? 'worker',
         budgetMs: PEER_SCAN_BUDGET_MS,
+        warmupMs: Math.round(warmup.elapsedMs),
+        warmupOutcome: warmup.ok ? 'ok' : warmup.detail,
         pids: PIDS,
         fds: PIDS * FDS_PER_PID + 1,
         tcpRows: TCP_ROWS + 1,

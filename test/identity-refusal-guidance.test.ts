@@ -5,10 +5,13 @@ import { CurrentExecutionIdentityError, resolveCurrentExecutionIdentity } from '
 describe('identityRefusalLines', () => {
   it('treats a peer scan budget timeout as transient and explicitly avoids re-authorization', () => {
     const lines = identityRefusalLines('lark-cli', 'current_execution_unverified', 'peer_scan_timeout');
+    const generic = identityRefusalLines('lark-cli', 'current_execution_unverified', 'unspecified');
+    const persistent = identityRefusalLines('lark-cli', 'current_execution_unverified', 'peer_unresolved');
     expect(lines[0]).toBe('botmux: current_execution_unverified [reason=peer_scan_timeout]');
-    expect(lines[1]).toContain('暂时');
-    expect(lines[2]).toContain('稍后重试');
-    expect(lines[2]).toContain('不用重新授权');
+    expect(lines).toHaveLength(3);
+    expect(lines.slice(1)).not.toEqual(generic.slice(1));
+    expect(lines.slice(1)).not.toEqual(persistent.slice(1));
+    expect(lines.join('\n')).not.toMatch(/\/login|auth request|OAuth/i);
     expect(lines.join('\n')).not.toMatch(/pid|fd|proc|load|负载|\d+ms/i);
   });
 

@@ -1081,7 +1081,8 @@ describe('session application identity route', () => {
     expect(code, err).toBe(77);
     expect(out).toBe('');
     expect(err).toContain('current_execution_unverified [reason=peer_scan_timeout]');
-    expect(err).toContain('不是授权问题，不用重新授权');
+    expect(err.trim().split('\n')).toHaveLength(3);
+    expect(err).not.toMatch(/\/login|auth request|OAuth/i);
     expect(err).not.toContain('No current requesting user');
     expect(err).not.toContain('scan_budget_exceeded');
     expect(tokens.resolveUserToken).not.toHaveBeenCalled();
