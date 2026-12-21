@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { FleetProcState } from './fleet-supervisor-policy.js';
 import type { FleetBotSpec } from './fleet-supervisor.js';
 import {
@@ -46,13 +46,11 @@ export function legacyDingtalkFleetRetirementSpec(
   };
 }
 
-/** Match the old composer's exact trailing argv and bind its config path to the row name. */
-export function legacyDingtalkFleetCommandMatches(name: string, commandLine: string): boolean {
-  if (!isLegacyDingtalkFleetMemberName(name)) return false;
-  const match = /(?:^|\s)(?:dingtalk|"dingtalk"|'dingtalk')\s+--config\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*$/.exec(commandLine);
-  const file = match?.[1] ?? match?.[2] ?? match?.[3];
-  if (!file || !isAbsolute(file)
-    || basename(file) !== 'config.json' || !/^[a-f0-9]{64}$/.test(basename(dirname(file)))) return false;
+function legacyDingtalkFleetConfigPathMatches(name: string, file: string): boolean {
+  if (file !== resolve(file) || !isAbsolute(file)
+    || basename(file) !== 'config.json'
+    || !/^[a-f0-9]{64}$/.test(basename(dirname(file)))
+    || basename(dirname(dirname(file))) !== 'connections') return false;
   try {
     // The old configId hashed canonicalDingtalkPath(file). Existing connection
     // parents are required here; a deleted/moved registry fails closed instead
@@ -63,4 +61,33 @@ export function legacyDingtalkFleetCommandMatches(name: string, commandLine: str
   } catch {
     return false;
   }
+}
+
+/** Match the old composer's exact trailing argv with real process argument boundaries. */
+export function legacyDingtalkFleetArgvMatches(name: string, argv: readonly string[]): boolean {
+  if (!isLegacyDingtalkFleetMemberName(name) || argv.length < 3) return false;
+  const file = argv.at(-1)!;
+  if (argv.at(-3) !== 'dingtalk' || argv.at(-2) !== '--config') return false;
+  return legacyDingtalkFleetConfigPathMatches(name, file);
+}
+
+/** String-only compatibility fallback for platforms without reliable argv evidence. */
+export function legacyDingtalkFleetCommandMatches(name: string, commandLine: string): boolean {
+  if (!isLegacyDingtalkFleetMemberName(name)) return false;
+  const match = /(?:^|\s)(?:dingtalk|"dingtalk"|'dingtalk')\s+--config\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*$/.exec(commandLine);
+  const file = match?.[1] ?? match?.[2] ?? match?.[3];
+  return file ? legacyDingtalkFleetConfigPathMatches(name, file) : false;
+}
+
+export function legacyDingtalkFleetCommandEvidenceMatches(
+  name: string,
+  commandLine: string,
+  argv: readonly string[] | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (argv !== undefined) return legacyDingtalkFleetArgvMatches(name, argv);
+  // Linux has real NUL-delimited evidence in production. If that read failed,
+  // never reconstruct argument boundaries from its lossy flattened string.
+  if (platform === 'linux') return false;
+  return legacyDingtalkFleetCommandMatches(name, commandLine);
 }

@@ -40,7 +40,7 @@ import {
 } from './fleet-process-identity.js';
 import {
   isLegacyDingtalkFleetMemberName,
-  legacyDingtalkFleetCommandMatches,
+  legacyDingtalkFleetCommandEvidenceMatches,
   legacyDingtalkFleetRetirementSpec,
 } from './legacy-dingtalk-fleet.js';
 import {
@@ -745,12 +745,17 @@ export class FleetSupervisor {
     });
     const expected = spec.external;
     const legacyDingtalkRetirement = retireOnly && !!expected && isLegacyDingtalkFleetMemberName(spec.name);
+    let legacyCommandArgv: readonly string[] | undefined;
     const inspection = inspectFleetProcess(proc.pid, proc.processStart, undefined,
-      command => legacyDingtalkRetirement
-        ? legacyDingtalkFleetCommandMatches(spec.name, command)
-        : expected
-          ? command.includes(expected.command) && (expected.args ?? []).every(arg => command.includes(arg))
-          : builtinFleetEntryMatches(spec.entry ?? 'daemon', command),
+      command => {
+        if (!legacyDingtalkRetirement) {
+          return expected
+            ? command.includes(expected.command) && (expected.args ?? []).every(arg => command.includes(arg))
+            : builtinFleetEntryMatches(spec.entry ?? 'daemon', command);
+        }
+        legacyCommandArgv = runtime.readArgv?.(proc.pid);
+        return legacyDingtalkFleetCommandEvidenceMatches(spec.name, command, legacyCommandArgv);
+      },
       runtime, /* removed members must re-prove their built-in command */ retireOnly);
     if (inspection.status === 'unverifiable') throw new Error(`cannot verify unowned ${proc.name} (pid ${proc.pid})`);
     if (shouldBlockRemovedStaleProcess(proc, inspection, retireOnly, runtime)) {
@@ -758,20 +763,36 @@ export class FleetSupervisor {
     }
     if (inspection.status === 'exact') {
       const target = inspection.attestation;
-      signalAttestedFleetProcess(target, 'SIGTERM', runtime);
-      const killAt = Date.now() + (spec.external?.killTimeoutMs ?? this.killTimeoutMs);
-      let escalated = false;
-      for (;;) {
+      if (legacyDingtalkRetirement && legacyCommandArgv !== undefined) {
+        // Carry the exact evidence into the signal-side revalidation too; the
+        // flattened command remains only a secondary compatibility check.
+        target.commandArgv = legacyCommandArgv;
+      }
+      const signalled = signalAttestedFleetProcess(target, 'SIGTERM', runtime);
+      if (!signalled) {
+        // A transient identity/argv read failure must never skip TERM and later
+        // turn into a direct KILL when evidence becomes readable again. Only a
+        // fresh proof that the original process is already gone may finish.
         const current = inspectFleetProcess(proc.pid, target.processStart, target.pidNamespace,
           () => true, runtime, /* verifyPersistedCommand */ false);
-        if (current.status === 'stale' || (current.status === 'exact' && isLinuxZombie(proc.pid))) break;
-        if (current.status === 'unverifiable') throw new Error(`lost verification for unowned ${proc.name}`);
-        if (Date.now() >= killAt + 5_000) throw new Error(`fleet: stop not confirmed for unowned ${proc.name}`);
-        if (!escalated && Date.now() >= killAt) {
-          signalAttestedFleetProcess(target, 'SIGKILL', runtime);
-          escalated = true;
+        if (current.status !== 'stale' && !(current.status === 'exact' && isLinuxZombie(proc.pid))) {
+          throw new Error(`fleet: SIGTERM attestation failed for unowned ${proc.name}`);
         }
-        await new Promise<void>(resolve => setTimeout(resolve, 50));
+      } else {
+        const killAt = Date.now() + (spec.external?.killTimeoutMs ?? this.killTimeoutMs);
+        let escalated = false;
+        for (;;) {
+          const current = inspectFleetProcess(proc.pid, target.processStart, target.pidNamespace,
+            () => true, runtime, /* verifyPersistedCommand */ false);
+          if (current.status === 'stale' || (current.status === 'exact' && isLinuxZombie(proc.pid))) break;
+          if (current.status === 'unverifiable') throw new Error(`lost verification for unowned ${proc.name}`);
+          if (Date.now() >= killAt + 5_000) throw new Error(`fleet: stop not confirmed for unowned ${proc.name}`);
+          if (!escalated && Date.now() >= killAt) {
+            signalAttestedFleetProcess(target, 'SIGKILL', runtime);
+            escalated = true;
+          }
+          await new Promise<void>(resolve => setTimeout(resolve, 50));
+        }
       }
     }
     mutateFleetState(this.opts.statePath, cur => {

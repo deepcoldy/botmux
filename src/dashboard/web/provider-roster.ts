@@ -9,6 +9,8 @@ export interface PluginProviderRosterEntry {
   count: number;
 }
 
+export type DingtalkLegacyMigrationPresence = 'absent' | 'present' | 'unknown';
+
 export interface ProviderRosterSnapshot {
   /** 已知飞书与至少一个外接平台的数量，兼容旧的双平台发布者。 */
   loaded: boolean;
@@ -16,6 +18,8 @@ export interface ProviderRosterSnapshot {
   wecomKnown: boolean;
   hasLarkBots: boolean;
   hasWecomBots: boolean;
+  /** Read-only old-config presence; unknown is still recovery-required, never fresh. */
+  dingtalkLegacyMigration?: DingtalkLegacyMigrationPresence;
   /** 已确认只有企业微信机器人：隐藏飞书专属的入口。 */
   onlyWecom: boolean;
   /** Read-only plugin summaries, keyed by the host-owned pluginId. */
@@ -28,11 +32,13 @@ const counts: Partial<Record<ProviderId, number>> = {};
 let pluginProviders: Readonly<Record<string, PluginProviderRosterEntry>> = {};
 let pluginProvidersSignature = '';
 let pluginsKnown = false;
+let dingtalkLegacyMigration: DingtalkLegacyMigrationPresence = 'absent';
 let snapshot: ProviderRosterSnapshot = {
   loaded: false,
   wecomKnown: false,
   hasLarkBots: false,
   hasWecomBots: false,
+  dingtalkLegacyMigration,
   onlyWecom: false,
   pluginsKnown: false,
   hasPluginBots: false,
@@ -50,6 +56,7 @@ function recompute(): void {
     wecomKnown: wecomCount !== undefined,
     hasLarkBots: !!larkCount,
     hasWecomBots: !!wecomCount,
+    dingtalkLegacyMigration,
     onlyWecom: loaded && larkCount === 0 && !!wecomCount && !hasPluginBots,
     pluginsKnown,
     hasPluginBots,
@@ -71,11 +78,14 @@ export function publishProviderRoster(provider: 'lark' | 'wecom', count: number)
 }
 
 /** One board snapshot is one publication, never an intermediate platform mix. */
-export function publishProviderRosters(nextCounts: Partial<Record<'lark' | 'wecom', number>>): void {
+export function publishProviderRosters(next: Partial<Record<'lark' | 'wecom', number>> & {
+  dingtalkLegacyMigration?: DingtalkLegacyMigrationPresence;
+}): void {
   for (const provider of ['lark', 'wecom'] as const) {
-    const count = nextCounts[provider];
+    const count = next[provider];
     if (count !== undefined && Number.isSafeInteger(count) && count >= 0) counts[provider] = count;
   }
+  if (next.dingtalkLegacyMigration !== undefined) dingtalkLegacyMigration = next.dingtalkLegacyMigration;
   recompute();
 }
 
@@ -115,6 +125,13 @@ export function wecomConnectionCountFromSnapshot(body: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
+export function dingtalkLegacyMigrationFromSnapshot(body: unknown): DingtalkLegacyMigrationPresence {
+  const value = (body as { dingtalkLegacyMigration?: unknown } | null | undefined)?.dingtalkLegacyMigration;
+  if (value === undefined) return 'absent';
+  // A present but unrecognized migration field is not evidence of a fresh host.
+  return value === 'present' || value === 'unknown' ? value : 'unknown';
+}
+
 export function providerRosterSnapshot(): ProviderRosterSnapshot {
   return snapshot;
 }
@@ -135,7 +152,10 @@ export function useProviderRoster(): ProviderRosterSnapshot {
 export function deploymentProvider(state = providerRosterSnapshot()): ProviderId {
   if (state.loaded && !state.hasLarkBots) {
     if (state.hasWecomBots) return 'wecom';
-    const plugin = Object.entries(state.pluginProviders)[0];
+    if ((state.dingtalkLegacyMigration === 'present' || state.dingtalkLegacyMigration === 'unknown')
+      && !state.hasPluginBots) return 'dingtalk';
+    const plugins = Object.entries(state.pluginProviders);
+    const plugin = plugins.find(([, provider]) => provider.count > 0) ?? plugins[0];
     if (plugin) return plugin[0];
   }
   return 'lark';

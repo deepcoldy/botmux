@@ -1,6 +1,6 @@
-import { lstatSync, readdirSync } from 'node:fs';
+import { lstatSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { readPluginRegistryStrictSnapshot } from '../services/plugin-registry-store.js';
 import {
   DINGTALK_PLUGIN_ENABLE_COMMAND,
@@ -23,6 +23,40 @@ export {
 export type LegacyDingtalkConfigPresence = 'absent' | 'present' | 'unknown';
 export type DingtalkPluginPresence = 'missing' | 'installed' | 'unknown';
 
+/** An ENOENT from readdir is not enough to prove a fresh host: a dangling root,
+ * connections symlink, or dangling existing ancestor produces the same error. */
+function legacyDingtalkMissingPresence(root: string, directory: string): LegacyDingtalkConfigPresence {
+  try {
+    lstatSync(directory);
+    return 'unknown';
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return 'unknown';
+  }
+
+  // Walk to the first existing ancestor. A normal missing tree below a real
+  // directory is absent; an existing non-directory or a symlink whose target
+  // cannot be resolved as a directory makes the old state unknown instead.
+  let candidate = root;
+  for (;;) {
+    try {
+      const entry = lstatSync(candidate);
+      if (entry.isSymbolicLink()) {
+        try {
+          return statSync(candidate).isDirectory() ? 'absent' : 'unknown';
+        } catch {
+          return 'unknown';
+        }
+      }
+      return entry.isDirectory() ? 'absent' : 'unknown';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return 'unknown';
+      const parent = dirname(candidate);
+      if (parent === candidate) return 'unknown';
+      candidate = parent;
+    }
+  }
+}
+
 export interface DingtalkPluginRegistryProbe {
   plugins: Record<string, {
     packageName?: unknown;
@@ -43,8 +77,11 @@ export function legacyDingtalkRoot(env: NodeJS.ProcessEnv = process.env): string
 export function detectLegacyDingtalkConfig(
   root = legacyDingtalkRoot(),
 ): LegacyDingtalkConfigPresence {
+  root = resolve(root);
+  const directory = join(root, 'connections');
+  let present = false;
+  let incomplete = false;
   try {
-    const directory = join(root, 'connections');
     const entries = readdirSync(directory, { withFileTypes: true });
     for (const entry of entries) {
       if (!/^[a-f0-9]{64}$/.test(entry.name)) continue;
@@ -52,15 +89,24 @@ export function detectLegacyDingtalkConfig(
       if (!entry.isDirectory()) return 'unknown';
       try {
         lstatSync(join(directory, entry.name, 'config.json'));
-        return 'present';
+        present = true;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          // The old writer publishes config.json after creating the connection
+          // and its secret/state. A half-published registry is not a fresh host.
+          incomplete = true;
+          continue;
+        }
         return 'unknown';
       }
     }
-    return 'absent';
+    // Damage or a half-published item dominates complete siblings; the answer
+    // must not depend on readdir order.
+    if (incomplete) return 'unknown';
+    return present ? 'present' : 'absent';
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'unknown';
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return 'unknown';
+    return legacyDingtalkMissingPresence(root, directory);
   }
 }
 

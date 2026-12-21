@@ -7,6 +7,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -94,6 +95,73 @@ describe('legacy DingTalk migration shim', () => {
     expect(status.legacy).toBe('absent');
     expect(dingtalkMigrationMessages(status)).toEqual([]);
     expect(readRegistry).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes truly missing directories from dangling root or connections symlinks', () => {
+    const base = mkdtempSync(join(tmpdir(), 'botmux-dingtalk-missing-'));
+    dirs.push(base);
+    expect(detectLegacyDingtalkConfig(join(base, 'missing-root'))).toBe('absent');
+
+    const ordinary = join(base, 'ordinary');
+    mkdirSync(ordinary);
+    expect(detectLegacyDingtalkConfig(ordinary)).toBe('absent');
+
+    const validRootLink = join(base, 'valid-root-link');
+    symlinkSync(ordinary, validRootLink);
+    expect(detectLegacyDingtalkConfig(validRootLink)).toBe('absent');
+
+    const danglingRoot = join(base, 'dangling-root');
+    symlinkSync(join(base, 'missing-target'), danglingRoot);
+    expect(detectLegacyDingtalkConfig(danglingRoot)).toBe('unknown');
+    expect(detectLegacyDingtalkConfig(`${danglingRoot}/`)).toBe('unknown');
+    expect(detectLegacyDingtalkConfig(join(danglingRoot, 'child'))).toBe('unknown');
+    expect(hasLegacyDingtalkConfig(danglingRoot)).toBe(true);
+    expect(detectLegacyDingtalkConfig(join(base, 'missing-parent', 'child'))).toBe('absent');
+
+    const danglingConnections = join(base, 'dangling-connections');
+    mkdirSync(danglingConnections);
+    symlinkSync(join(base, 'missing-connections'), join(danglingConnections, 'connections'));
+    expect(detectLegacyDingtalkConfig(danglingConnections)).toBe('unknown');
+    expect(hasLegacyDingtalkConfig(danglingConnections)).toBe(true);
+  });
+
+  it.each(['empty', 'secret-only', 'state-only'] as const)('treats a half-published %s connection as unknown', shape => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-dingtalk-incomplete-'));
+    dirs.push(root);
+    const connection = join(root, 'connections', 'a'.repeat(64));
+    mkdirSync(connection, { recursive: true });
+    if (shape === 'secret-only') {
+      const secrets = join(connection, 'secrets');
+      mkdirSync(secrets);
+      writeFileSync(join(secrets, 'credential.secret'), 'not-read-by-presence-probe', { mode: 0o600 });
+    }
+    if (shape === 'state-only') writeFileSync(join(connection, 'state.json'), '{partial');
+
+    expect(detectLegacyDingtalkConfig(root)).toBe('unknown');
+    expect(hasLegacyDingtalkConfig(root)).toBe(true);
+  });
+
+    it('lets damaged or incomplete entries dominate valid siblings in either scan order', () => {
+    for (const validHash of ['a', 'b'] as const) {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-dingtalk-mixed-order-'));
+      dirs.push(root);
+      const damagedHash = validHash === 'a' ? 'b' : 'a';
+      const connection = join(root, 'connections', validHash.repeat(64));
+      mkdirSync(connection, { recursive: true });
+      writeFileSync(join(connection, 'config.json'), '{legacy');
+      writeFileSync(join(root, 'connections', damagedHash.repeat(64)), '{broken');
+      expect(detectLegacyDingtalkConfig(root)).toBe('unknown');
+    }
+
+    const mixed = mkdtempSync(join(tmpdir(), 'botmux-dingtalk-mixed-incomplete-'));
+    dirs.push(mixed);
+    const complete = join(mixed, 'connections', 'a'.repeat(64));
+    const incomplete = join(mixed, 'connections', 'b'.repeat(64), 'secrets');
+    mkdirSync(complete, { recursive: true });
+    mkdirSync(incomplete, { recursive: true });
+    writeFileSync(join(complete, 'config.json'), '{legacy');
+    writeFileSync(join(incomplete, 'credential.secret'), 'not-read-by-presence-probe');
+    expect(detectLegacyDingtalkConfig(mixed)).toBe('unknown');
   });
 
   it.each(['hashed-entry', 'connections'] as const)('keeps a damaged %s registry visible as recovery-required configuration', shape => {
