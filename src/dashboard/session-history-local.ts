@@ -4,6 +4,7 @@ import { readSessionTurns } from '../services/session-turns.js';
 import { TurnSendLedger } from '../services/turn-send-ledger.js';
 import { scheduleResultTargetKeyPrefix } from '../core/schedule-result-ledger-key.js';
 import { isSchedulePrivateSessionChatId } from '../core/types.js';
+import type { ResolvedTranscriptPath } from '../services/transcript-resolver.js';
 import type { StructuredHistoryMessage, SessionHistorySessionRecord } from './session-history-structured.js';
 
 /** Local transcripts have the same authority boundary as /turns and /insight. */
@@ -26,10 +27,17 @@ export function localHistoryResponsePermitted(bodyText: string, legacyAuthed: bo
 
 export class InvalidLocalHistoryCursorError extends Error {}
 
+export interface LocalHistoryReadOptions {
+  /** Pin the native transcript resolution. Production omits this so the real
+   * resolver runs; tests use it to point at a temp fixture without module mocks. */
+  transcriptResolution?: ResolvedTranscriptPath | null;
+}
+
 /** Read only the execution session's safe projection. Recipient chats and
  * Feishu caches are never consulted, including when the transcript is absent. */
 export function readLocalSessionHistory(
   session: SessionHistorySessionRecord, params: URLSearchParams, dataDir: string,
+  options: LocalHistoryReadOptions = {},
 ): Record<string, unknown> {
   const limit = Math.min(Math.max(Number.parseInt(params.get('limit') ?? '80', 10) || 80, 1), 200);
   const binding = createHash('sha256').update(JSON.stringify([
@@ -51,7 +59,12 @@ export function readLocalSessionHistory(
   const conversation = buildSafeInsightConversation({
     sessionId: session.sessionId, cliId: session.cliId ?? 'unknown',
     cliSessionId: session.cliSessionId, cwd: session.workingDir, larkAppId: session.larkAppId,
-  }, { returnAll: true, maxTranscriptBytes: 8 * 1024 * 1024 });
+  }, {
+    returnAll: true, maxTranscriptBytes: 8 * 1024 * 1024,
+    ...(options.transcriptResolution !== undefined
+      ? { transcriptResolution: options.transcriptResolution }
+      : {}),
+  });
   const messages: StructuredHistoryMessage[] = [];
   const append = (id: string, text: string | undefined, senderType: string, at?: number) => {
     if (!text?.trim()) return;

@@ -455,7 +455,7 @@ describe('worker final-output topic transport', () => {
     expect(rearmScheduledSettlement).toHaveBeenCalledWith(ds, turnId);
   });
 
-  it('delivers a receipt-only plugin final for a private scheduled execution through its explicit recipient route', async () => {
+  it('passes a routed receipt-only plugin final through the private suppression gate; the protected arm then rejects the synthetic anchor (#5832)', async () => {
     const taskId = 'private_task_5828';
     const turnId = `schedule:${taskId}:00000000-0000-4000-8000-000000000001`;
     const privateChatId = `schedule-private:${taskId}`;
