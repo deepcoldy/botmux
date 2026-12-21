@@ -100,7 +100,7 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
 
       - name: Require Midscene model configuration
         run: |
@@ -248,7 +248,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         if: steps.feishu_config.outputs.ready == 'true'
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
 
       - name: Check Midscene model connectivity
         id: model
@@ -430,7 +430,7 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
 
       - name: Install dependencies
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile

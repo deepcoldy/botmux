@@ -242,7 +242,9 @@ function assertSupervisorOwner(result: PluginSupervisorResult) {
 /** Caller holds the service-manager lock. Explicit --all also covers desired
  * members absent from the installed registry, including failed-start retries.
  * Reuse the host's signal/finally path; a delivered signal is not completion. */
-export async function shutdownPluginSupervisor(): Promise<void> {
+export async function shutdownPluginSupervisor(
+  options: { source?: 'operator' | 'swap' } = {},
+): Promise<void> {
   assertNoLegacyPluginPm2();
   readPluginSupervisorDesired(); // validate uncertainty even without a host result
   const initial = readPluginSupervisorResult();
@@ -294,7 +296,7 @@ export async function shutdownPluginSupervisor(): Promise<void> {
     throw error;
   }
   for (const [id, item] of Object.entries(readPluginSupervisorDesired().services)) {
-    if (item.running) await changePluginService(id, 'stop', undefined, { existingSupervisorOnly: true });
+    if (item.running) await changePluginService(id, 'stop', undefined, { existingSupervisorOnly: true, source: options.source });
   }
   const desired = readPluginSupervisorDesired();
   const result = readPluginSupervisorResult();
@@ -411,7 +413,13 @@ export async function changePluginService(
   pluginId: string,
   operation: 'start' | 'stop' | 'remove' | 'stop-all',
   spec?: PluginServiceSpec,
-  options: { existingSupervisorOnly?: boolean; allowSupervisorLaunch?: boolean } = {},
+  options: {
+    existingSupervisorOnly?: boolean;
+    allowSupervisorLaunch?: boolean;
+    /** Swap-internal writes preserve the operator intent captured in the swap
+     * journal. Every ordinary lifecycle mutation advances the affected intent. */
+    source?: 'operator' | 'swap';
+  } = {},
 ): Promise<void> {
   assertNoLegacyPluginPm2();
   const current = options.existingSupervisorOnly ? readPluginSupervisorResult() : undefined;
@@ -420,6 +428,8 @@ export async function changePluginService(
     assertSupervisorOwner(current);
   }
   const desired = readPluginSupervisorDesired();
+  const revision = randomUUID();
+  const operatorMutation = options.source !== 'swap';
   const killTimeoutMs = operation === 'stop-all'
     ? Math.max(8_000, ...Object.values(desired.services).map(item => item.spec.external.killTimeoutMs ?? 8_000))
     : spec?.external.killTimeoutMs ?? desired.services[pluginId]?.spec.external.killTimeoutMs ?? 8_000;
@@ -437,9 +447,17 @@ export async function changePluginService(
         throw externalEnvInheritanceHostRequired();
       }
     }
-    desired.services[pluginId] = { spec, running: true };
+    const previousIntent = desired.services[pluginId]?.intentRevision;
+    const intentRevision = operatorMutation ? revision : previousIntent;
+    desired.services[pluginId] = {
+      spec, running: true, ...(intentRevision !== undefined ? { intentRevision } : {}),
+    };
   } else if (operation === 'stop') {
-    if (desired.services[pluginId]) desired.services[pluginId].running = false;
+    const item = desired.services[pluginId];
+    if (item) {
+      item.running = false;
+      if (operatorMutation) item.intentRevision = revision;
+    }
   } else if (operation === 'remove') {
     // Its durable process row remains the source of liveness evidence until
     // the supervisor has stopped the child and acknowledged removal.
@@ -447,9 +465,13 @@ export async function changePluginService(
   } else {
     // stop-all is a single atomic revision: a recovering host must never see
     // another member marked running and resurrect it during global shutdown.
-    for (const item of Object.values(desired.services)) item.running = false;
+    // An explicit stop-all also fences members already stopped by a handoff.
+    for (const item of Object.values(desired.services)) {
+      item.running = false;
+      if (operatorMutation) item.intentRevision = revision;
+    }
   }
-  desired.revision = randomUUID();
+  desired.revision = revision;
   desired.target = operation === 'stop-all' ? '' : pluginId;
   mkdirSync(pluginSupervisorDir(), { recursive: true, mode: 0o700 });
   atomicWriteFileSync(pluginSupervisorDesiredPath(), JSON.stringify(desired), { mode: 0o600, durable: true, followTargetSymlink: false });
@@ -457,6 +479,11 @@ export async function changePluginService(
     && shouldLaunchPluginSupervisor(!!current, pluginSupervisorAlive(), supervisorProvenActive())) {
     launchSupervisor();
   }
+  // An explicit stop fence for an already-stopped fleet still needs a durable
+  // revision/intent write, but must not spawn or wait for an absent supervisor.
+  // Any live, unknown or contradictory owner evidence keeps the ACK requirement.
+  if (options.allowSupervisorLaunch === false
+    && !supervisorMayBeActive(readPluginSupervisorResult())) return;
   const timeoutMs = Math.max(30_000, killTimeoutMs + 10_000);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
