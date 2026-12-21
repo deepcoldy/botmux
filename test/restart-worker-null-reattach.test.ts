@@ -176,6 +176,33 @@ describe('P1 requestSessionRestart without a live worker', () => {
     }
   });
 
+  it('refuses automatic restart sources for a verified shared client', async () => {
+    const { requestSessionRestart, __testOnly_resetRestartCoordinator } = await import('../src/core/worker-pool.js');
+    for (const source of ['cli_crash', 'account_rotation', 'cwd_move'] as const) {
+      __testOnly_resetRestartCoordinator();
+      const worker = { killed: false, send: vi.fn() };
+      const ds: any = { worker, larkAppId: 'cli_app', session: {
+        sessionId: `shared-auto-${source}`, cliId: 'codex', cliSessionId: 'native-id',
+        existingAppServerEndpoint: 'unix:///tmp/codex.sock',
+      } };
+      const result = requestSessionRestart(ds, { source, notify: vi.fn() } as any);
+      expect(result?.startFailure, source).toBeDefined();
+      expect(worker.send, source).not.toHaveBeenCalled();
+    }
+    __testOnly_resetRestartCoordinator();
+  });
+
+  it('refuses a shared binding with no session id before touching the pane', async () => {
+    const refused = await restartWithoutWorker({
+      session: {
+        sessionId: 'shared-no-id', cliId: 'codex', cliSessionId: '',
+        existingAppServerEndpoint: 'unix:///tmp/codex.sock',
+      },
+    });
+    expect(refused?.startFailure).toBeDefined();
+    expect(paneEvents).toEqual([]);
+  });
+
   it('kills and confirms the live pane gone before the fresh fork', async () => {
     const result = await restartWithoutWorker();
     expect(result?.startFailure).toBeUndefined();

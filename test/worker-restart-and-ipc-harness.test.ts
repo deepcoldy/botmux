@@ -283,6 +283,27 @@ describe('statusline generation across folded restarts', () => {
     },
   );
 
+  it('requires an operator reason for a verified shared client even with a bound session', async () => {
+    Object.assign(scope.lastInitConfig, {
+      existingAppServerEndpoint: 'unix:///tmp/server', cliSessionId: 'thread-1',
+    });
+    scope.activeRestartAttemptId = 'prior';
+    for (const message of [
+      { type: 'restart', attemptId: 'missing-reason' },
+      { type: 'restart', attemptId: 'crash-reason', reason: 'cli_crash' },
+    ]) {
+      await loadWorkerMessageHandler('restart', scope)(message as any);
+    }
+    expect(scope.send).toHaveBeenCalledTimes(2);
+    for (const attemptId of ['missing-reason', 'crash-reason']) {
+      expect(scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'restart_result', attemptId, status: 'failed', untouched: true,
+      }));
+    }
+    expect(scope.activeRestartAttemptId).toBe('prior');
+    expect(scope.restartCliProcess).not.toHaveBeenCalled();
+  });
+
   it('re-attests the current generation and drops an adopted token when no second spawn occurs', async () => {
     await loadWorkerMessageHandler('restart', scope)({
       type: 'restart', attemptId: 'attempt-folded', model: 'opus', statuslineLaunchGen: 'gen-folded',
