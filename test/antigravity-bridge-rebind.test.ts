@@ -583,6 +583,9 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
       holdStructuredStartLeasesWhileAntigravityViewportBusy: () => {},
       maybeFlushAntigravityTrailingFinalOnQuietTick: () => {},
       checkpointStructuredBridgeRecovery: () => {},
+      // The timer chooses split-live only for shared App-Server attachments;
+      // these rebind cases exercise the legacy antigravityLateAttachMode path.
+      codexBridgeUsesSplitLiveAttach: () => false,
       observeStructuredBackgroundTasks: () => {},
       noteSpawnArgvTurnStartTranscriptEvidence: () => {},
       pruneExpiredStructuredHeadsAndEmit: () => false,

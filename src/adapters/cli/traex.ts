@@ -501,6 +501,7 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     },
 
     writeInputDefersPreparation: true,
+    sharedHistorySubmitEvidence: true,
 
     async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
       if (traexTerminalInputBlocked(pty)) return {

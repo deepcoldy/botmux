@@ -594,6 +594,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
     },
 
     writeInputDefersPreparation: true,
+    sharedHistorySubmitEvidence: true,
 
     async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
       const blocked = await prepareCodexTranscriptInput(pty);

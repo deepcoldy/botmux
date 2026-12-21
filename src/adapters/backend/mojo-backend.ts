@@ -70,6 +70,7 @@ import {
     terminationOutcomeFromQuiescence,
     quiescenceFromScan,
     readProcessIdentity,
+    killVerifiedPid,
     scanMojoTree,
     signalTurnTreeGroup,
 } from './mojo-process-tree.js';
@@ -80,7 +81,7 @@ import type { Readable } from 'node:stream';
 import { locateOnPath } from '../cli/registry.js';
 import { buildWrappedLaunch } from '../../setup/cli-selection.js';
 import { logger } from '../../utils/logger.js';
-import { t } from '../../i18n/index.js';
+import { buildMojoPromptPreamble } from './mojo-prompt.js';
 import type {
     BackendTurnFailure,
     SessionBackend,
@@ -1079,7 +1080,7 @@ export class MojoBackend implements SessionBackend {
             const scan = look();
             if (scan.kind === 'alive') {
                 for (const pid of scan.pids) {
-                    try { process.kill(pid, signal); } catch { /* raced us */ }
+                    killVerifiedPid(pid, scan.starttimes?.[pid], signal, { procRoot: this.procRoot });
                 }
             } else if (scan.kind === 'unscannable' || scan.kind === 'unsupported-platform') {
                 // Cannot enumerate: fall back to the direct child handle, which is the
@@ -1409,7 +1410,7 @@ export class MojoBackend implements SessionBackend {
         if (!scan.ok) return;
         for (const member of scan.members) {
             if (member.zombie) continue;   // already reaped; signalling it is pointless
-            try { process.kill(member.pid, 'SIGKILL'); } catch { /* raced us */ }
+            killVerifiedPid(member.pid, member.starttime, 'SIGKILL', { procRoot: this.procRoot });
         }
     }
 
@@ -2722,14 +2723,11 @@ export class MojoBackend implements SessionBackend {
      * mode the files are already on disk (~/.mojo/skills) so it stays empty.
      */
     private decorate(prompt: string): string {
-        const preamble = [
-            this.config.systemPrompt?.trim(),
-            this.config.builtinSkillBlock?.trim(),
-            t('ai.followup.feishu_safe_emphasis', undefined, 'zh'),
-            this.hostGuidanceBlock(),
-        ]
-            .filter((s): s is string => !!s)
-            .join('\n\n');
+        const preamble = buildMojoPromptPreamble({
+            systemPrompt: this.config.systemPrompt,
+            builtinSkillBlock: this.config.builtinSkillBlock,
+            hostGuidanceBlock: this.hostGuidanceBlock(),
+        });
         return preamble ? `${preamble}\n\n---\n\n${prompt}` : prompt;
     }
 

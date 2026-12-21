@@ -11,7 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  verifyHmac, generateToken, parseCookie, buildSetCookie, decideDashboardAuth,
+  verifyHmac, cliAuthBind, signCliAuth, generateToken, parseCookie, buildSetCookie, decideDashboardAuth,
   decideWorkbenchH5Auth, workbenchH5Capability,
   projectWorkbenchOperationCapabilities, WORKBENCH_NO_OPERATION_CAPABILITIES,
   type WorkbenchCapabilityActor, type WorkbenchOperationCapabilities,
@@ -75,6 +75,48 @@ describe('verifyHmac', () => {
     expect(a.ok).toBe(true);
     const b = verifyHmac(SECRET, { ts, nonce, sig: sign(ts, nonce) }, '127.0.0.1');
     expect(b.ok).toBe(false);
+  });
+
+  it('rejects bound signature replayed onto an unbound verifier via colon injection in nonce', () => {
+    const bind = cliAuthBind('POST', '/__cli/current', 7905);
+    const captured = signCliAuth(SECRET, bind);
+    // Forge an unbound attempt whose ts:nonce concatenates to the exact bound message.
+    const smuggled = {
+      ts: captured.ts,
+      nonce: `${captured.nonce}:${bind}`,
+      sig: captured.sig,
+    };
+    expect(verifyHmac(SECRET, smuggled, '127.0.0.1')).toEqual({ ok: false, reason: 'bad_nonce' });
+  });
+
+  it('prevents replay across the full inclusive timestamp window for future-skewed timestamps', () => {
+    const ts = '30'; // +30s clock skew at t=0ms; remains within ±30s until t=60_999ms
+    const nonce = 'future-skew-nonce';
+    const attempt = { ts, nonce, sig: sign(ts, nonce) };
+    expect(verifyHmac(SECRET, attempt, '127.0.0.1').ok).toBe(true);
+
+    // At t=60_500ms, nowS=60 so |60 - 30| = 30 is still inside TS_WINDOW_S.
+    // The nonce must still be rejected as a replay instead of expiring at 60_000ms.
+    vi.setSystemTime(new Date(60_500));
+    expect(verifyHmac(SECRET, attempt, '127.0.0.1')).toEqual({ ok: false, reason: 'replay' });
+  });
+
+  it('rejects empty secret, empty nonce, and non-canonical timestamps', () => {
+    const ts = '0', nonce = 'canon-nonce';
+    const emptySecretSig = createHmac('sha256', '').update(`${ts}:${nonce}`).digest('base64url');
+    expect(verifyHmac('', { ts, nonce, sig: emptySecretSig }, '127.0.0.1')).toEqual({
+      ok: false,
+      reason: 'bad_secret',
+    });
+    expect(verifyHmac(SECRET, { ts, nonce: '', sig: sign(ts, '') }, '127.0.0.1')).toEqual({
+      ok: false,
+      reason: 'bad_nonce',
+    });
+    for (const badTs of ['0.0', '+0', ' 0 ', '0x0']) {
+      expect(
+        verifyHmac(SECRET, { ts: badTs, nonce: 'ts-check', sig: sign(badTs, 'ts-check') }, '127.0.0.1'),
+      ).toEqual({ ok: false, reason: 'bad_ts' });
+    }
   });
 });
 
@@ -679,6 +721,9 @@ describe('parseCookie', () => {
   });
   it('returns undefined when absent', () => {
     expect(parseCookie('foo=bar')).toBeUndefined();
+  });
+  it('preserves = characters inside cookie values', () => {
+    expect(parseCookie('foo=bar; botmux_dashboard_token=abc==; x=1')).toBe('abc==');
   });
 });
 

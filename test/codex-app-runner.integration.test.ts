@@ -709,7 +709,7 @@ function startRunner(
  * failures in full runs while the same tests pass 42/42 in isolation. A real
  * hang still fails the suite fast enough at this budget.
  */
-const WAIT_FOR_TIMEOUT_MS = 30_000;
+const WAIT_FOR_TIMEOUT_MS = 60_000;
 
 function waitFor(
   harness: Harness,
@@ -2650,6 +2650,13 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       if (prefix.length) {
         expect(steers[0].params.input.map((i: { text: string }) => i.text).slice(0, -1)).toEqual(prefix);
         if (finished) for (const id of prefix) expect(text(starts[1])).toContain(id);
+        const outcomes = control.markers.filter(m => m.kind === 'lifecycle'
+          && m.payload.kind === (finished ? 'steer_rejected_fallback' : 'steer_accepted')).map(m => m.payload);
+        expect(outcomes.map(outcome => outcome.replyTurnId)).toEqual(prefix);
+        if (!finished) {
+          expect(outcomes.at(-1)?.deliveryOnly).toBeUndefined();
+          for (const outcome of outcomes.slice(0, -1)) expect(outcome.deliveryOnly).toBe(true);
+        }
       }
       for (const [i, id] of waiting.entries()) {
         const startsAfterRoot = starts.slice(finished ? 2 : 1);
@@ -2795,6 +2802,10 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       expect(diagnostics).toHaveLength(0);
       const rootFinal = control.finals.find(f => f.turnId === 'om_ar_root');
       expect(rootFinal?.content).toBe('buffered canonical answer');
+      const fallback = control.markers.filter(m => m.kind === 'lifecycle'
+        && m.payload.kind === 'steer_rejected_fallback');
+      expect(fallback.map(m => m.payload.replyTurnId)).toEqual(['om_ar_follow']);
+      expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(2);
     } finally {
       await stopChild(harness.child);
       await control.close();

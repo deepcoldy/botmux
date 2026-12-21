@@ -390,11 +390,12 @@ describe('prompt-context-store', () => {
     expect(plain).toEqual({ turnId: 'turn-new-plain', envelope: 'ENV-NEW-PLAIN' });
   });
 
-  it('aligns fingerprinting with sanitizeClaudeInput when text starts with ZWJ emoji or ZWSP', () => {
-    // Claude PTY write strips ZWJ/ZWSP/BOM before typing; without <user_message>
-    // leading user text starts at index 0, so both sides must produce identical keys.
-    const rawFromFeishu = '\u200B👨\u200D👩\u200D👧\u200D👦 帮我看下这个报错\uFEFF';
-    const sanitizedInClaude = rawFromFeishu.replace(/[\u200B-\u200D\u2060\uFEFF]/g, '');
+  it('aligns fingerprinting with sanitizeClaudeInput for Claude-stripped invisible characters', () => {
+    // Claude PTY write strips joiners, BOM and U+2060–U+2064 before typing;
+    // without <user_message> leading user text starts at index 0, so both sides
+    // must produce identical keys even when those characters occur mid-prompt.
+    const rawFromFeishu = '\u200B👨\u200D👩\u200D👧\u200D👦 帮我\u2061看下\u2062这个\u2063报错\u2064\uFEFF';
+    const sanitizedInClaude = rawFromFeishu.replace(/[\u200B-\u200D\u2060-\u2064\uFEFF]/g, '');
     expect(fingerprintPromptText(rawFromFeishu)).toBe(fingerprintPromptText(sanitizedInClaude));
     expect(prefixOf(rawFromFeishu)).toBe(prefixOf(sanitizedInClaude));
 

@@ -2,9 +2,11 @@
 
 Both features are opt-in. With no configuration change, triggering, tools and reply identity remain unchanged.
 
+> For new setups, use Dashboard **Global Settings → Personal substitute**. Its machine-wide single-Bot authority provides cross-Bot exclusion, trigger/duty/presence rules and custom prompts. See [Personal substitute](./personal-substitute.en.md). The per-Bot `replyAsOwner` shape below remains for legacy configurations that have not migrated.
+
 ## Configuration
 
-Use Dashboard → Bot configuration → Substitute mode, or `bots.json`:
+The legacy per-Bot shape remains readable under Dashboard → Bot configuration → Substitute mode; migrate owner-identity replies to the global single-Bot entry when possible. `bots.json` example:
 
 ```json
 {

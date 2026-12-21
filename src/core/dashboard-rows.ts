@@ -53,6 +53,7 @@ import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
 import { composeSessionQueueState, type SessionQueueState } from './session-queue-state.js';
 import { sessionDisplayPreview } from './session-display-preview.js';
 import type { SessionDisplayFields } from './session-display-title.js';
+import { getSessionHistoryRevision } from '../dashboard/session-history-live-bridge.js';
 
 export interface SessionRow extends SessionMessagePreview {
   /** Authenticated display data. The anonymous projector drops preview* on both snapshots and SSE. */
@@ -126,6 +127,8 @@ export interface SessionRow extends SessionMessagePreview {
   traeHome?: string;
   spawnedAt: number;
   lastMessageAt: number;
+  /** Advances on live history writes, including edits/recalls/card-only updates. */
+  historyRevision?: number;
   closedAt?: number;
   workingDir?: string;
   chatId: string;
@@ -631,6 +634,10 @@ function maybeSessionRowUsage(
   return base;
 }
 
+function sessionHistoryRevisionField(sessionId: string): Pick<SessionRow, 'historyRevision'> {
+  return { historyRevision: getSessionHistoryRevision(sessionId) ?? 0 };
+}
+
 export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptions): SessionRow {
   const brand = getBotBrand(ds.larkAppId);
   const topicLink = sessionThreadLink(ds.session, brand);
@@ -705,6 +712,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
       : {}),
     spawnedAt: sessionCreatedAtMs(ds.session) || ds.spawnedAt,
     lastMessageAt,
+    ...sessionHistoryRevisionField(ds.session.sessionId),
     ...(lastActivityAt > 0 ? { lastActivityAt } : {}),
     ...(executionActivity ? { executionActivity } : {}),
     waiting: waiting ?? null,
@@ -819,6 +827,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
       : {}),
     spawnedAt: sessionCreatedAtMs(s),
     lastMessageAt: s.closedAt ? (parseSessionTime(s.closedAt) ?? sessionLastActivityAtMs(s)) : sessionLastActivityAtMs(s),
+    ...sessionHistoryRevisionField(s.sessionId),
     closedAt: s.closedAt ? Date.parse(s.closedAt) : undefined,
     workingDir: s.workingDir,
     chatId: s.chatId,
@@ -901,6 +910,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
       : {}),
     spawnedAt: sessionCreatedAtMs(s),
     lastMessageAt: sessionLastActivityAtMs(s),
+    ...sessionHistoryRevisionField(s.sessionId),
     workingDir: s.workingDir,
     chatId: s.chatId,
     chatType: s.chatType,

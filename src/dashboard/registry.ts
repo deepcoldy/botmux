@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { DAEMON_HEARTBEAT_STALE_MS } from '../utils/daemon-heartbeat.js';
 import { parseLarkConnectionHealth, type LarkConnectionHealth } from '../im/lark/transport/connection-health.js';
+import { isDaemonDescriptorFresh, isDaemonDescriptorOlder } from '../services/daemon-descriptor.js';
 
 export interface DaemonInfo {
   larkConnection?: LarkConnectionHealth | null;
@@ -18,6 +19,8 @@ export interface DaemonInfo {
   startedAt: number;
   /** Random per-process audience for authenticated Workflow v3 mutations. */
   bootInstanceId?: string;
+  /** Native process-birth evidence used to fence late writes from older boots. */
+  processStartIdentity?: string;
   /** Auth protocol advertised atomically with the boot identity. */
   workflowIpcProtocol?: string;
   /** Presence-based session-store capability. Copy only; never a write permit. */
@@ -210,6 +213,7 @@ export class DaemonRegistry {
     let names: string[] = [];
     try { names = readdirSync(this.dir); } catch { return; }
     const next = new Map<string, DaemonInfo>();
+    const now = Date.now();
     for (const n of names) {
       if (!n.endsWith('.json')) continue;
       try {
@@ -220,6 +224,12 @@ export class DaemonRegistry {
         }
         if (typeof d.botmuxVersion !== 'string' || !d.botmuxVersion) {
           delete d.botmuxVersion;
+        }
+        const previous = this.items.get(d.larkAppId);
+        if (previous && isDaemonDescriptorFresh(previous, now)
+          && isDaemonDescriptorOlder(d, previous)) {
+          next.set(d.larkAppId, previous);
+          continue;
         }
         next.set(d.larkAppId, d);
       } catch {

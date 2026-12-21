@@ -202,6 +202,7 @@ export function workerProtectedProfileAvailable(
     headless: row.headless,
     adoptMode: !!(row as { adoptedFrom?: unknown }).adoptedFrom,
     existingAppServerEndpoint: row.existingAppServerEndpoint,
+    sharedServer: row.sharedServer,
     backendType: row.backendType as Parameters<typeof usesLarkToolBinding>[0]['backendType'],
     larkToolBinding: bot.larkToolBinding,
   }, undefined, row.workflowNode ? true : false);

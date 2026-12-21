@@ -182,6 +182,9 @@ export interface SkillDeliveryCapability {
   readonly nativeKind: 'claude-plugin' | 'skill-root';
   readonly supportsScopedSession: boolean;
   readonly supportsExclusive: boolean;
+  /** The adapter accepts skillSystemPrompt in buildArgs and delivers it through
+   *  its native system-context channel. Absence selects a visible resume fallback. */
+  readonly supportsHistoricalCatalogSystemPrompt?: true;
 }
 
 export interface McpGatewayInstallSpec {
@@ -483,6 +486,12 @@ export interface CliAdapter {
     hideRateLimitModelNudge?: boolean;
     /** Optional session-scoped skill plugin/root prepared by botmux. */
     skillPluginDir?: string;
+    /** Claude-family native resume: system-level revocation of historical
+     * text Skill catalogs, including sessions upgraded without a ledger. */
+    skillSystemPrompt?: string;
+    /** Claude Code only: latest Compiled Wiki block appended to the system prompt,
+     * never to the visible PTY user turn. Recomputed on every spawn/resume. */
+    wikiSystemPrompt?: string;
     /** Exact per-session transcript dir the worker re-opened read-write inside
      *  the oncall file sandbox (the shared sessions tree around it is masked).
      *  Set only for adapters declaring `sandboxSessionDir` and only when that
@@ -555,6 +564,9 @@ export interface CliAdapter {
     /** Antigravity terminal only: resolved host path to the topic's authoritative
      *  state root (isolated topic dir when prepared, else shared `~/.gemini/antigravity-cli`). */
     antigravityStateDir?: string;
+    /** Antigravity terminal only: attach as a thin `--server` client to an
+     *  already-running shared CLI server (`agy server` / `agy remote-control`). */
+    antigravitySharedServer?: boolean;
   }): string[];
 
   /** Re-derive launch-dependent capabilities after the backend's ACTUAL spawn
@@ -740,6 +752,12 @@ export interface CliAdapter {
    * also commit normal-write state through the transaction's early beforeWrite
    * hook. Adapters without this capability retain the legacy beforeWrite path. */
   readonly writeInputDefersPreparation?: true;
+
+  /** Immediate submit evidence may come from a history shared by sibling
+   *  conversations. Workers must require positive native ownership before using
+   *  it as durable prompt-catalog delivery proof. Transports with their own
+   *  direct/RPC acknowledgement leave this marker unset. */
+  readonly sharedHistorySubmitEvidence?: true;
 
   /** Write user input to PTY. May fire writes asynchronously (e.g. Aiden delayed Enter).
    *  Resolves when all writes are complete.
@@ -1649,6 +1667,9 @@ export interface StructuredBridgeDrainContext {
   /** Terminal `/adopt`: the drainer must post transcript text verbatim (no
    *  synthesised bare-sentinel). */
   adoptMode: boolean;
+  /** Antigravity shared Server: multiple external writers require exact input
+   *  matching, native user-turn identity, and fail-closed overlap handling. */
+  sharedServerMode?: boolean;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
   /** The worker may have tagged managed raw-PTY Cursor inputs. */

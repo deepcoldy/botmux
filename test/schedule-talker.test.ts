@@ -32,10 +32,11 @@ function record(task: ScheduledTask, overrides: Partial<ScheduleAuthorityRecord>
 
 function deps(overrides: Partial<Parameters<typeof authorizeTalkerScheduleRun>[2]> = {}) {
   return {
+    appId: 'cli_target', knownPerson: () => undefined,
     policy: () => ({ enabled: true, maxTasksPerUser: 5 }),
     canTalk: vi.fn(() => true),
     resolveTargetOpenId: vi.fn(async () => 'ou_talker'),
-    listChatMemberOpenIds: vi.fn(async () => ['ou_talker', 'ou_admin']),
+    isChatMember: vi.fn(async () => true),
     ...overrides,
   };
 }
@@ -131,13 +132,74 @@ describe('countLiveTalkerTasks', () => {
 });
 
 describe('authorizeTalkerScheduleRun', () => {
+  function groupRecord(overrides: Partial<ScheduledTask> = {}) {
+    return record(talkerTask({ creatorChatId: 'oc_chat', creatorLarkAppId: 'cli_target', ...overrides }),
+      { targetTurnId: 'om_create', runtimeRootRepairProvenance: 'authority' });
+  }
+
+  it.each(['group', 'topic_group'] as const)('checks the bound open_id in the original %s without Contact', async chatType => {
+    const r = groupRecord({ chatType });
+    const d = deps({ resolveTargetOpenId: vi.fn(async () => undefined),
+      knownPerson: () => ({ appId: 'cli_target', unionId: 'on_talker' }) });
+    await expect(authorizeTalkerScheduleRun(r.task, r, d)).resolves.toEqual({ openId: 'ou_talker', unionId: 'on_talker' });
+    expect(d.resolveTargetOpenId).not.toHaveBeenCalled();
+    expect(d.isChatMember).toHaveBeenCalledWith('oc_chat', 'ou_talker');
+  });
+
+  it.each([
+    { appId: 'cli_other', unionId: 'on_talker' },
+    { appId: 'cli_target', unionId: 'on_other' },
+  ])('refuses a conflicting local identity even for a current member %o', person => {
+    const r = groupRecord();
+    return expect(authorizeTalkerScheduleRun(r.task, r, deps({ knownPerson: () => person })))
+      .rejects.toThrow(/inconsistent/);
+  });
+
+  it('rejects an identity conflict first recorded during the membership wait', async () => {
+    const r = groupRecord();
+    let person: { appId: string; unionId: string } | undefined;
+    const d = deps({
+      knownPerson: () => person,
+      isChatMember: async () => {
+        person = { appId: 'cli_target', unionId: 'on_other' };
+        return true;
+      },
+    });
+    await expect(authorizeTalkerScheduleRun(r.task, r, d)).rejects.toThrow(/inconsistent/);
+  });
+
+  it.each([
+    ['another creator app', { creatorLarkAppId: 'cli_other' }],
+    ['another creator chat', { creatorChatId: 'oc_other' }],
+    ['another target app', { larkAppId: 'cli_other' }],
+    ['multiple destinations', { chatIds: ['oc_chat', 'oc_other'] }],
+    ['missing source chat', { creatorChatId: undefined }],
+    ['private chat', { chatType: 'p2p' }],
+  ] satisfies [string, Partial<ScheduledTask>][])('still requires live ID resolution for %s', async (_why, patch) => {
+    const r = groupRecord(patch);
+    const d = deps({ resolveTargetOpenId: vi.fn(async () => undefined) });
+    await expect(authorizeTalkerScheduleRun(r.task, r, d)).rejects.toThrow(/no longer resolvable/);
+  });
+
+  it('does not let a runtime task supply missing host evidence or redirect the group check', async () => {
+    const r = groupRecord();
+    const d = deps({ resolveTargetOpenId: vi.fn(async () => undefined) });
+    await expect(authorizeTalkerScheduleRun(r.task, { ...r, targetTurnId: undefined }, d)).rejects.toThrow(/no longer resolvable/);
+    await expect(authorizeTalkerScheduleRun(r.task, { ...r, runtimeRootRepairProvenance: undefined }, d))
+      .rejects.toThrow(/no longer resolvable/);
+    await expect(authorizeTalkerScheduleRun(r.task, { ...r, runtimeRootRepairProvenance: 'json-import' }, d))
+      .rejects.toThrow(/no longer resolvable/);
+    await expect(authorizeTalkerScheduleRun(r.task, r, d, { chatId: 'oc_other', chatType: 'group' }))
+      .rejects.toThrow(/no longer resolvable/);
+  });
+
   it('admits the creator while the switch is on, they resolve, may talk and are a member', async () => {
     const task = talkerTask();
     const d = deps();
     await expect(authorizeTalkerScheduleRun(task, record(task), d)).resolves.toEqual({ openId: 'ou_talker', unionId: 'on_talker' });
     expect(d.resolveTargetOpenId).toHaveBeenCalledWith('on_talker');
     expect(d.canTalk).toHaveBeenCalledWith('oc_chat', 'ou_talker', 'on_talker', 'group');
-    expect(d.listChatMemberOpenIds).toHaveBeenCalledWith('oc_chat');
+    expect(d.isChatMember).toHaveBeenCalledWith('oc_chat', 'ou_talker');
   });
 
   it('checks the live target the caller names (the firing session), not only the stored chat', async () => {
@@ -145,7 +207,7 @@ describe('authorizeTalkerScheduleRun', () => {
     const d = deps();
     await authorizeTalkerScheduleRun(task, record(task), d, { chatId: 'oc_live', chatType: 'group' });
     expect(d.canTalk).toHaveBeenCalledWith('oc_live', 'ou_talker', 'on_talker', 'group');
-    expect(d.listChatMemberOpenIds).toHaveBeenCalledWith('oc_live');
+    expect(d.isChatMember).toHaveBeenCalledWith('oc_live', 'ou_talker');
   });
 
   it('skips the membership lookup for a private chat but still requires talk access', async () => {
@@ -153,7 +215,7 @@ describe('authorizeTalkerScheduleRun', () => {
     const d = deps();
     await authorizeTalkerScheduleRun(task, record(task), d);
     expect(d.canTalk).toHaveBeenCalledWith('oc_chat', 'ou_talker', 'on_talker', 'p2p');
-    expect(d.listChatMemberOpenIds).not.toHaveBeenCalled();
+    expect(d.isChatMember).not.toHaveBeenCalled();
     const denied = deps({ canTalk: vi.fn(() => false) });
     await expect(authorizeTalkerScheduleRun(task, record(task), denied)).rejects.toThrow(/can no longer talk/);
   });
@@ -214,7 +276,7 @@ describe('authorizeTalkerScheduleRun', () => {
     const task = talkerTask();
     await expect(authorizeTalkerScheduleRun(task, record(task), deps({ canTalk: vi.fn(() => false) })))
       .rejects.toThrow(/can no longer talk/);
-    await expect(authorizeTalkerScheduleRun(task, record(task), deps({ listChatMemberOpenIds: vi.fn(async () => ['ou_admin']) })))
+    await expect(authorizeTalkerScheduleRun(task, record(task), deps({ isChatMember: vi.fn(async () => false) })))
       .rejects.toThrow(/no longer a target chat member/);
   });
 
@@ -223,9 +285,9 @@ describe('authorizeTalkerScheduleRun', () => {
     let enabled = true;
     const d = deps({
       policy: () => ({ enabled, maxTasksPerUser: 5 }),
-      listChatMemberOpenIds: vi.fn(async () => {
+      isChatMember: vi.fn(async () => {
         enabled = false;
-        return ['ou_talker'];
+        return true;
       }),
     });
     await expect(authorizeTalkerScheduleRun(task, record(task), d)).rejects.toThrow(/disabled/);
@@ -236,7 +298,7 @@ describe('authorizeTalkerScheduleRun', () => {
     let checks = 0;
     const d = deps({
       canTalk: vi.fn(() => ++checks === 1),
-      listChatMemberOpenIds: vi.fn(async () => ['ou_talker']),
+      isChatMember: vi.fn(async () => true),
     });
     await expect(authorizeTalkerScheduleRun(task, record(task), d)).rejects.toThrow(/can no longer talk/);
     expect(checks).toBe(2);

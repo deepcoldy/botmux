@@ -1,5 +1,9 @@
 import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
+import { BOT_MEMORY_PROPOSAL_ACTION, buildBotMemoryProposalCard } from './bot-memory-card.js';
+import { approveBotMemoryProposal, BotMemoryError, getBotMemoryProposal, rejectBotMemoryProposal } from '../../services/bot-memory.js';
+import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
+import { resolveDashboardOrigin } from '../../core/workbench-link.js';
 import { getOncallImprovementRuntime } from '../../services/oncall-improvement/runtime.js';
 import { recentRepoChoices } from '../../core/recent-repo-choices.js';
 import { answerDispatchTaskConsent, TASK_CONSENT_ACTION } from './dispatch-task-consent.js';
@@ -34,10 +38,11 @@ import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
 import { replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
-import { getBot, getAllBots, getOwnerOpenId } from '../../bot-registry.js';
+import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getStrictOwnerOpenId } from '../../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
 import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_PROMPT_FIELD } from './next-step-card.js';
 import { noteReplyCardTurnStarted } from '../../core/reply-card-turn-start.js';
+import { observeAutoWorktreeOpeningReaction } from '../../core/turn-reaction-receipt.js';
 import {
   advancePendingStreamingCardTurn,
   invalidateTurnStreamingCardPostSlot,
@@ -127,6 +132,7 @@ import { CLEANUP_SESSION_WORKTREE_ACTION, handleSessionWorktreeCleanupAction } f
 import { recordCreatedWorktree } from '../../services/botmux-worktree-store.js';
 import { ttadkConfigModelChoices } from '../../setup/cli-selection.js';
 import { logger } from '../../utils/logger.js';
+import { handleBytedcliDailyCardAction } from './bytedcli-daily-card-handler.js';
 import { buildRestartStatusCard, restartStatusCardNotifier } from '../../core/restart-status-card.js';
 import * as sessionStore from '../../services/session-store.js';
 import { applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled } from '../../core/idle-auto-compact.js';
@@ -190,6 +196,7 @@ import { runWorktreeCleanupJob, scrubWorktreeCleanupError } from '../../core/wor
 import { isRemoteBackendSession, resolvePairedSpawnBackendType } from '../../core/persistent-backend.js';
 import { sessionConfiguredRuntimeDisplayName } from '../../core/cli-runtime-display.js';
 import { worktreeSlugFromContextAI } from '../../services/worktree-slug-ai.js';
+import { openCodexAppDetails } from './cot-message.js';
 import { t, localeForBot, isLocale, type Locale } from '../../i18n/index.js';
 import { agentManagedNoteSuffix } from '../../services/agent-managed-config-note.js';
 import { SCHEDULE_IDENTITY_ACTION_PREFIX } from './schedule-identity-claim-card.js';
@@ -205,6 +212,7 @@ import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOw
 import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
+import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-runtime.js';
 import { isSharedAdoptSession } from '../../core/shared-adopt.js';
 import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
 
@@ -1071,14 +1079,15 @@ export async function commitRepoSelection(
           selfBot.botOpenId,
         ));
       }
-      const forkAccepted = forkWorker(
-        ds,
-        openingInput,
-        !emptyStart && !pendingRawInput && pendingTurnId ? {
-          turnId: pendingTurnId,
-          ...(ds.pendingTrustedCaller ? { trustedCaller: ds.pendingTrustedCaller } : {}),
-        } : false,
-      ) !== false;
+      const opening = !emptyStart && !pendingRawInput && pendingTurnId ? {
+        turnId: pendingTurnId,
+        ...(ds.pendingTrustedCaller ? { trustedCaller: ds.pendingTrustedCaller } : {}),
+      } : false;
+      const sourceMessageId = opening && ds.session.pendingRepoSetup?.mode === 'auto_worktree'
+        ? ds.session.turnReplyContexts?.[opening.turnId]?.sourceMessageId : undefined;
+      const forkAccepted = (opening && sourceMessageId
+        ? forkWorker(ds, openingInput, opening, observeAutoWorktreeOpeningReaction(ds, sourceMessageId, opening.turnId, sessionStillActive))
+        : forkWorker(ds, openingInput, opening)) !== false;
       if (!forkAccepted) return false;
       initialUserTurnAccepted = true;
       ds.pendingRepo = false;
@@ -2042,6 +2051,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   if (value?.action?.startsWith('external_actor_authorization_') && deps.externalAuthorizationCardAction && larkAppId) {
     return deps.externalAuthorizationCardAction(data, larkAppId);
   }
+  if (value?.action?.startsWith('bytedcli_daily_')) {
+    return handleBytedcliDailyCardAction(data);
+  }
 
   // Check ALLOWED_USERS for sensitive actions.
   // Use the receiving bot's allowedUsers — the operator open_id in card actions
@@ -2076,6 +2088,84 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       afterAck: async () => {
         if (result === 'approved') runtime.processApplies();
         await runtime.refreshCard(value.proposalId);
+      },
+    };
+  }
+  if (value?.action === BOT_MEMORY_PROPOSAL_ACTION) {
+    const english = !!(larkAppId && localeForBot(larkAppId) === 'en');
+    const refused = { toast: { type: 'warning', content: english ? 'Owner required or card expired' : '仅主人可操作，或卡片已失效' } };
+    if (
+      !larkAppId
+      || !operatorOpenId
+      || !cardMessageId
+      || typeof value.proposalId !== 'string'
+      || typeof value.nonce !== 'string'
+      || (value.decision !== 'approve' && value.decision !== 'reject')
+    ) return refused;
+    const owner = getStrictOwnerOpenId(larkAppId);
+    if (!owner || operatorOpenId !== owner) return refused;
+    const memoryOpts = {
+      dataDir: config.session.dataDir,
+      listSessions: () => sessionStore.listSessionsStrict(),
+    };
+    const proposalId = value.proposalId;
+    const nonce = value.nonce;
+    const decision = value.decision;
+    const proposal = getBotMemoryProposal(larkAppId, proposalId, memoryOpts);
+    if (
+      !proposal
+      || proposal.status !== 'pending'
+      || !proposal.cardMessageId
+      || cardMessageId !== proposal.cardMessageId
+      || nonce !== proposal.nonce
+    ) return refused;
+    const resolveOpts = {
+      ...memoryOpts,
+      resolvedBy: `lark:${operatorOpenId}`,
+      cardNonce: nonce,
+      cardMessageId,
+    };
+    const refreshFallbackCard = async () => {
+      try {
+        const latest = getBotMemoryProposal(larkAppId, proposalId, memoryOpts);
+        if (!latest?.cardMessageId) return;
+        let botName = larkAppId;
+        try { botName = effectiveBotDisplayName(getBot(larkAppId), larkAppId); } catch { /* fallback to appId */ }
+        const path = `/#/bot-defaults?bot=${encodeURIComponent(larkAppId)}&tab=memory`;
+        const login = buildPlatformDashboardLoginUrl(path);
+        const origin = resolveDashboardOrigin();
+        const dashboardUrl = login?.startsWith('https://')
+          ? login
+          : (origin && /^https?:\/\//.test(origin) ? origin + path : undefined);
+        const cardJson = buildBotMemoryProposalCard(latest, { botName, english, dashboardUrl });
+        await updateMessage(larkAppId, latest.cardMessageId, cardJson);
+      } catch (refreshErr) {
+        logger.warn(`[bot-memory] fallback card refresh failed (${larkAppId}/${proposalId}): ${refreshErr instanceof Error ? refreshErr.message : String(refreshErr)}`);
+      }
+    };
+    return {
+      toast: {
+        type: 'info',
+        content: decision === 'approve'
+          ? (english ? 'Applying memory changes…' : '正在应用记忆变更…')
+          : (english ? 'Proposal rejected' : '已忽略本次记忆提案'),
+      },
+      afterAck: async () => {
+        try {
+          if (decision === 'approve') {
+            await approveBotMemoryProposal(larkAppId, proposalId, resolveOpts);
+          } else {
+            await rejectBotMemoryProposal(larkAppId, proposalId, resolveOpts);
+          }
+        } catch (err) {
+          const code = err instanceof BotMemoryError ? err.code : 'unknown';
+          logger.warn(`[bot-memory] card decision failed (${larkAppId}/${proposalId}, ${decision}, ${code}): ${err instanceof Error ? err.message : String(err)}`);
+          // approveBotMemoryProposal already fires onResolved when marking conflict;
+          // only fall back here for non-conflict errors to avoid duplicate updateMessage calls.
+          if (code !== 'proposal_conflict') {
+            await refreshFallbackCard();
+          }
+        }
       },
     };
   }
@@ -4344,7 +4434,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (strictMode === 'p2p') {
         return reject(t('cmd.substitute.unsupported', undefined, loc));
       }
-      if (strictMode === 'topic' && getBot(receivedAppId).config.substituteMode?.topicGroups === false) {
+      if (strictMode === 'topic' && resolveEffectiveSubstituteMode(receivedAppId)?.topicGroups === false) {
         return reject(t('cmd.substitute.topic_disabled', undefined, loc));
       }
 
@@ -4369,7 +4459,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         if (!canOperate(receivedAppId, receivedChatId, operatorOpenId)) {
           return { ok: false, key: 'cmd.substitute.owner_only' };
         }
-        const liveCfg = getBot(receivedAppId).config.substituteMode;
+        const liveCfg = resolveEffectiveSubstituteMode(receivedAppId);
         if (liveCfg?.enabled !== true) return { ok: false, key: 'cmd.substitute.unsupported' };
         if (liveCfg.excludedChats?.includes(receivedChatId)) {
           return { ok: false, key: 'cmd.substitute.blocked' };
@@ -4933,9 +5023,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         await sessionReply(
           rootId,
           t(
-            ds.session.existingAppServerEndpoint
-              ? 'cmd.detach.existing_app_server_success'
-              : 'cmd.detach.success',
+            ds.session.sharedServer?.transport === 'agy-connect'
+              ? 'cmd.detach.antigravity_shared_server_success'
+              : ds.session.existingAppServerEndpoint
+                ? 'cmd.detach.existing_app_server_success'
+                : 'cmd.detach.success',
             undefined,
             locDs,
           ),
@@ -5199,7 +5291,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         await sessionReply(rootId, t('cmd.detach.residual', undefined, locDs));
         return;
       }
-      await sessionReply(rootId, t('card.action.disconnected', undefined, locDs));
+      await sessionReply(
+        rootId,
+        t(
+          ds.session.sharedServer?.transport === 'agy-connect'
+            ? 'cmd.detach.antigravity_shared_server_success'
+            : ds.session.existingAppServerEndpoint
+              ? 'cmd.detach.existing_app_server_success'
+              : 'card.action.disconnected',
+          undefined,
+          locDs,
+        ),
+      );
       logger.info(`[${tag(ds)}] Disconnected (adopt) via card button`);
     }
 
@@ -6620,6 +6723,21 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: 'success', content: t('card.action.compact_sent', { cliName: sessionCliDisplayName(ds) }, locDs) } };
     }
 
+    if (actionType === 'open_execution_details') {
+      const loc = localeForBot(ds?.larkAppId ?? larkAppId);
+      const rejected = () => ({ toast: { type: 'warning' as const, content: t('card.action.details_unavailable', undefined, loc) } });
+      if (!ds || !operatorOpenId || ds.larkAppId !== larkAppId || ds.session.status !== 'active'
+        || isSessionTransferring(ds) || isStreamingCardParkedOrPending(ds)
+        || rootId !== sessionAnchorId(ds) || value.session_id !== ds.session.sessionId
+        || !cardMessageId || cardMessageId !== ds.streamCardId || !ds.streamCardNonce || value.card_nonce !== ds.streamCardNonce
+        || (data.context?.open_chat_id && data.context.open_chat_id !== ds.chatId)
+        || typeof value.detail_token !== 'string') return rejected();
+      const result = openCodexAppDetails(ds, value.detail_token);
+      if (result === 'unavailable') return rejected();
+      return { toast: { type: 'info' as const, content: t(result === 'opening'
+        ? 'card.action.details_opening' : 'card.action.details_existing', undefined, loc) } };
+    }
+
     // bots.json streamingCardCommandButtons: type one configured slash command
     // into the live CLI, same raw passthrough as 「压缩」. The card names the
     // button by position + fingerprint; the command comes from live config.
@@ -7282,7 +7400,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!selected.threadId) return;
 
     const botCfg = getBot(ds.larkAppId).config;
-    if (botCfg.cliId !== 'codex-app' && !botCfg.existingAppServer) return;
+    const { isCodexExistingAppServerConfig } = await import('../../core/existing-app-server.js');
+    if (botCfg.cliId !== 'codex-app' && !isCodexExistingAppServerConfig(botCfg.existingAppServer)) return;
 
     const { listCodexAppThreads } = await import('../../services/codex-app-threads.js');
     let threads: Awaited<ReturnType<typeof listCodexAppThreads>>;
@@ -7321,6 +7440,106 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'error', content: t('cmd.codex_app_adopt.zero_injection_unsupported', undefined, localeForBot(ds.larkAppId)) } };
       }
       throw err;
+    }
+    if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
+    return;
+  }
+
+  // Handle Antigravity shared-server conversation select card
+  if (action?.value?.key === 'antigravity_shared_conv_select' && option) {
+    const rootId = action?.value?.root_id;
+    if (!rootId) return;
+
+    const sKey = larkAppId ? sessionKey(rootId, larkAppId) : rootId;
+    const ds = activeSessions.get(sKey);
+    if (!ds) return;
+    const sourceSession = ds.session;
+    if (isSessionTransferring(ds)) {
+      return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
+    }
+
+    if (!canOperate(ds.larkAppId, ds.chatId, operatorOpenId)) {
+      logger.info(`antigravity_shared_conv_select blocked for non-operator user: ${operatorOpenId} (chat=${ds.chatId})`);
+      return { toast: { type: 'error', content: t('card.grant.toast_no_repo_perm', undefined, localeForBot(ds.larkAppId)) } };
+    }
+
+    if (
+      ds.session.sharedServer
+      || ds.session.existingAppServerEndpoint
+      || ds.adoptedFrom
+      || ds.session.adoptedFrom
+    ) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.already_attached', undefined, localeForBot(ds.larkAppId)));
+      if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
+      return;
+    }
+
+    let selected: { conversationId: string };
+    try { selected = JSON.parse(option); } catch { return; }
+    if (!selected.conversationId) return;
+
+    const botCfg = getBot(ds.larkAppId).config;
+    const { isAntigravityExistingAppServerConfig } = await import('../../core/existing-app-server.js');
+    if (botCfg.cliId !== 'antigravity' || !isAntigravityExistingAppServerConfig(botCfg.existingAppServer)) return;
+
+    const { antigravitySharedBindingForSession } = await import('../../core/command-handler.js');
+    let sourceBinding: ReturnType<typeof antigravitySharedBindingForSession>;
+    try {
+      sourceBinding = antigravitySharedBindingForSession(ds, botCfg);
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, localeForBot(ds.larkAppId)));
+      return;
+    }
+    const { AgyCliServerClient } = await import('../../services/antigravity-shared-server.js');
+    const client = new AgyCliServerClient({
+      serverFile: sourceBinding.serverFile,
+      home: sourceBinding.home,
+    });
+    let target: Awaited<ReturnType<typeof client.getConversation>>;
+    try {
+      target = await client.getConversation(selected.conversationId);
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, localeForBot(ds.larkAppId)));
+      return;
+    }
+    if (
+      ds.session !== sourceSession
+      || ds.session.status !== 'active'
+      || activeSessions.get(sKey) !== ds
+      || isSessionTransferring(ds)
+    ) {
+      return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
+    }
+    if (
+      ds.session.sharedServer
+      || ds.session.existingAppServerEndpoint
+      || ds.adoptedFrom
+      || ds.session.adoptedFrom
+    ) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.already_attached', undefined, localeForBot(ds.larkAppId)));
+      if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
+      return;
+    }
+    if (!target) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.conversation_not_found', { conversationId: selected.conversationId }, localeForBot(ds.larkAppId)));
+      if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
+      return;
+    }
+
+    const { startAntigravitySharedConversationSession } = await import('../../core/command-handler.js');
+    try {
+      await startAntigravitySharedConversationSession(
+        target,
+        ds,
+        { activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan },
+        larkAppId,
+        sourceBinding,
+      );
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.start_failed', {
+        error: err?.message ?? String(err),
+      }, localeForBot(ds.larkAppId)));
+      return;
     }
     if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
     return;

@@ -48,6 +48,10 @@ const CHAT_ID = /^oc_[A-Za-z0-9_-]{1,200}$/;
 const MAX_INDEX_BYTES = 4 * 1024 * 1024;
 const MAX_DELIVERIES = 2_000;
 export const PROTECTED_RESULT_PLACEHOLDER = '[受保护的查询结果：仅可查询脱敏投递状态]';
+// Prefix emitted ONLY by the cardTitleOnly redaction for the explicitly public
+// card header. The history cache uses it to recognise a redactor-approved safe
+// title projection and preserve it instead of collapsing to the generic mask.
+export const PROTECTED_TITLE_PREFIX = '[查数结果卡标题]';
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
 function validateContext(context: ProtectedResultContext): void {
@@ -411,6 +415,15 @@ export class ProtectedResultStore {
         && (object.kind !== 'resource' || scoped || record.status !== 'delivered'));
   }
   hasProtection(): boolean { return this.indices().some(index => Object.keys(index.deliveries).length > 0); }
+
+  /**
+   * Whether any unresolved (pending/unknown) delivery currently raises the
+   * chat-wide temporary fence for the given chat. Used by history reconciliation
+   * to refuse clearing a fence mask from a page that may pre-date the fence.
+   */
+  hasActiveChatFence(chatId?: string): boolean {
+    return this.indices().some(index => Object.values(index.deliveries).some(record => this.pendingFence(record, chatId)));
+  }
   sessionHasProtection(appId: string, sessionId: string): boolean {
     return this.indices().some(index => Object.values(index.deliveries).some(record =>
       record.context.appId === appId && record.context.sessionId === sessionId && record.status !== 'aborted'));
@@ -475,6 +488,27 @@ export class ProtectedResultStore {
   isProtected(messageId: string, chatId?: string): boolean {
     return this.isObjectProtected({ kind: 'message', id: messageId, chatId });
   }
+
+  /**
+   * Batch membership check for reaction/card authorization. Loads the index
+   * directory ONCE instead of rescanning every chat index per message id (a
+   * reaction request can carry up to 80 ids). Returns the subset of ids that a
+   * non-aborted delivery record (or pending fence) protects. Throws when the
+   * store is unreadable so callers can fail closed for the whole batch.
+   */
+  protectedMessageIds(messageIds: readonly string[], chatId?: string): Set<string> {
+    const wanted = new Set(messageIds);
+    const protectedIds = new Set<string>();
+    if (wanted.size === 0) return protectedIds;
+    const indices = this.indices();
+    for (const id of wanted) {
+      const object: ProtectedResultObject = { kind: 'message', id, chatId };
+      const protected_ = indices.some(index => Object.values(index.deliveries).some(record =>
+        this.objectMatches(record, object) || this.pendingObjectFence(record, object)));
+      if (protected_) protectedIds.add(id);
+    }
+    return protectedIds;
+  }
   assertResourceReadable(messageId: string, resource: string, chatId?: string): void {
     try {
       this.checkObjectReadable({ kind: 'message', id: messageId, chatId });
@@ -511,8 +545,28 @@ export class ProtectedResultStore {
         if (header?.tag === 'plain_text' && typeof header.content === 'string') title = header.content.slice(0, 4096);
       } catch { /* Missing/unreadable header: ask for the analysis scope. */ }
     }
+    // Idempotency for the inbound-event -> live-writer double redaction: the
+    // first pass already collapsed the interactive card to a title-prefixed text
+    // projection. Re-redacting that text (msg_type is now 'text', so the header
+    // extraction above no longer runs) must preserve the approved title instead
+    // of degrading it to "无可用标题". Only the registered title-only record can
+    // reach this branch, so a look-alike prefix in unrelated text is not trusted.
+    if (titleOnly && title === undefined && raw.msg_type !== 'interactive') {
+      try {
+        const priorText: unknown = JSON.parse(body)?.text;
+        if (typeof priorText === 'string' && priorText.startsWith(PROTECTED_TITLE_PREFIX)) {
+          title = priorText.slice(PROTECTED_TITLE_PREFIX.length).trim().slice(0, 4096) || undefined;
+        }
+      } catch { /* Not a JSON text projection: fall back to the generic title. */ }
+    }
     if (!titleOnly && !fenced && !originalDenied && !resourceDenied) return raw;
-    return {
+    // A mask caused ONLY by an unresolved chat-wide pending/unknown fence (this
+    // row is not itself a registered message/resource of the delivery) is
+    // transient: once the delivery aborts/resolves, an authoritative page may
+    // restore the ordinary body. Message/resource-specific protection stays
+    // durable and sticky.
+    const fenceOnly = fenced && !titleOnly && originals.length === 0 && !resourceDenied;
+    const redacted: any = {
       message_id: messageId, ...(chatId ? { chat_id: chatId } : {}),
       ...(raw.root_id ? { root_id: raw.root_id } : {}),
       ...(raw.parent_id ? { parent_id: raw.parent_id } : {}),
@@ -520,8 +574,10 @@ export class ProtectedResultStore {
       ...(typeof raw.deleted === 'boolean' ? { deleted: raw.deleted } : {}),
       create_time: raw.create_time, sender: raw.sender, msg_type: 'text',
       body: { content: JSON.stringify({ text: titleOnly
-        ? `[查数结果卡标题] ${title || '无可用标题，请确认分析对象与时间范围'}` : PROTECTED_RESULT_PLACEHOLDER }) },
+        ? `${PROTECTED_TITLE_PREFIX} ${title || '无可用标题，请确认分析对象与时间范围'}` : PROTECTED_RESULT_PLACEHOLDER }) },
     };
+    if (fenceOnly) redacted.__protectionFence = true;
+    return redacted;
   }
   status(context: ProtectedResultContext, deliveryId: string) {
     const key = deliveryKey(context, deliveryId);

@@ -91,7 +91,7 @@ function createControlHarness() {
     turnFailureDiagnostics,
     turnFailedWithoutOutput: () => false,
     recoverDeferredPromptReadyAtTurnTerminal: vi.fn(),
-    redriveHeldBotInputAtTurnBoundary: vi.fn(),
+    redriveVisibleTurnInputAtBoundary: vi.fn(),
     terminalReleasesDurableTurn,
     inflightInputs: {
       onTurnStarted: vi.fn(),

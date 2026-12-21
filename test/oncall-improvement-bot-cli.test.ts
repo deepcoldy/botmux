@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
 import { CONSTRAINED_CODEX_CONFIG } from '../src/services/constrained-invocation/codex-profile.js';
 import { ANALYZER_TIMEOUT_MS, analyzerFor, currentBotCliUnavailableReason, supportsCurrentBotCli } from '../src/services/oncall-improvement/analyzer.js';
+import { __resetKeychainProbeCache } from '../src/services/oncall-improvement/darwin-review.js';
 
 const deps = vi.hoisted(() => ({ spawn: vi.fn(), security: vi.fn(), locate: vi.fn(), supports: vi.fn(), setuid: false, managedSettings: [] as string[] }));
 const rpc = vi.hoisted(() => ({
@@ -788,9 +789,14 @@ describe('macOS current Bot analyzer', () => {
     const native = Buffer.alloc(8192);
     native.writeUInt32BE(0xcffaedfe);
     writeFileSync(binary, native);
+    vi.stubEnv('GEMINI_CONFIG_DIR', undefined);
+    __resetKeychainProbeCache();
     deps.security.mockReset();
   });
-  afterEach(() => Object.defineProperty(process, 'platform', platform));
+  afterEach(() => {
+    __resetKeychainProbeCache();
+    Object.defineProperty(process, 'platform', platform);
+  });
 
   it('looks up the Bot default Claude service and account in its effective home', async () => {
     const home = join(root, 'bot-home');
@@ -811,7 +817,12 @@ describe('macOS current Bot analyzer', () => {
     expect(deps.security).toHaveBeenNthCalledWith(2,
       ['find-generic-password', '-s', 'Claude Code-credentials', '-a', user, '-w'],
       expect.objectContaining({ env: expect.objectContaining({ HOME: home, USER: user }) }));
-    expect(deps.spawn.mock.calls[1]?.[2].env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: token });
+    expect(deps.spawn.mock.calls[1]?.[2].env).toMatchObject({
+      CLAUDE_CODE_OAUTH_TOKEN: token,
+      SSL_CERT_FILE: '/private/etc/ssl/cert.pem',
+    });
+    const claudeSeatbelt = deps.spawn.mock.calls[1]?.[1][deps.spawn.mock.calls[1]?.[1].indexOf('-p') + 1] as string;
+    expect(claudeSeatbelt).toContain('(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.securityd.xpc") (global-name "com.apple.SecurityServer"))');
   });
 
   it.each([
@@ -840,9 +851,9 @@ describe('macOS current Bot analyzer', () => {
   it('uses the effective Codex API key in the isolated default-provider profile', async () => {
     const key = 'fixture-effective-api-key';
     const bot = fixture('codex', { sandbox: 'off', env: { CODEX_HOME: profile, OPENAI_API_KEY: key } });
-    let launch: { auth: unknown; env: NodeJS.ProcessEnv; profile: string } | undefined;
-    deps.spawn.mockImplementationOnce((_file, _args, { env }) => {
-      launch = { auth: JSON.parse(readFileSync(join(env.CODEX_HOME, 'auth.json'), 'utf8')), env, profile: env.CODEX_HOME };
+    let launch: { auth: unknown; env: NodeJS.ProcessEnv; profile: string; args: string[] } | undefined;
+    deps.spawn.mockImplementationOnce((_file, args, { env }) => {
+      launch = { auth: JSON.parse(readFileSync(join(env.CODEX_HOME, 'auth.json'), 'utf8')), env, profile: env.CODEX_HOME, args };
       return childReturning('invalid model catalog').child;
     });
 
@@ -850,6 +861,11 @@ describe('macOS current Bot analyzer', () => {
     await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal)).rejects.toBeInstanceOf(SyntaxError);
     expect(launch?.auth).toMatchObject({ auth_mode: 'apikey', OPENAI_API_KEY: key });
     expect(launch?.env).not.toHaveProperty('OPENAI_API_KEY');
+    expect(launch?.env).toMatchObject({ SSL_CERT_FILE: '/private/etc/ssl/cert.pem' });
+    const codexSeatbelt = launch?.args[launch.args.indexOf('-p') + 1] as string;
+    expect(codexSeatbelt).toContain('(deny process-exec)');
+    expect(codexSeatbelt).toContain('(allow process-exec (literal (param "REVIEW_BIN")))');
+    expect(codexSeatbelt).toContain('(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.securityd.xpc") (global-name "com.apple.SecurityServer"))');
     expect(launch?.profile).not.toBe(profile);
   });
 
@@ -863,5 +879,302 @@ describe('macOS current Bot analyzer', () => {
     await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal))
       .rejects.toThrow('isolated_cli_login_conflict');
     expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  const agyHelp = '--input-format --no-server --disable-slash-commands --output-format --print-timeout --print --model';
+  const agyOk = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: answer } });
+  const encodeGoKeyring = (obj: unknown) =>
+    Buffer.from('go-keyring-base64:' + Buffer.from(JSON.stringify(obj), 'utf8').toString('base64') + '\n', 'utf8');
+
+  function agyProbeChild(help = agyHelp) {
+    const probe = childReturning('');
+    probe.child.stderr.write(help);
+    return probe;
+  }
+
+  function writeAgyFile(home: string, name: string, content: string | Buffer, mode = 0o600) {
+    const dir = join(home, '.gemini', 'antigravity-cli');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = join(dir, name);
+    writeFileSync(file, content, { mode });
+    chmodSync(file, mode);
+    return file;
+  }
+
+  it('runs macOS antigravity from Keychain go-keyring-base64 credentials inside Seatbelt without hooks.json', async () => {
+    const home = join(root, 'agy-home');
+    const user = 'agy-reviewer';
+    mkdirSync(home, { mode: 0o700 });
+    const payload = { token: { access_token: 'agy-access-fixture', refresh_token: 'agy-refresh-fixture' }, auth_method: 'consumer' };
+    const bot = fixture('antigravity', { cliConfigDir: undefined, env: { HOME: home, USER: user, BOTMUX_LARK_APP_ID: 'cli_other', BOTMUX_OWNER_OPEN_ID: 'ou_other' } });
+    deps.security.mockReturnValue({ status: 0, stdout: encodeGoKeyring(payload) });
+
+    const probe = agyProbeChild();
+    const run = childReturning(agyOk);
+    let capturedRun: { args: string[]; env: NodeJS.ProcessEnv; token: string; tokenMode: number; mcp: unknown; hasHooks: boolean } | undefined;
+    let probeEnv: NodeJS.ProcessEnv | undefined;
+    let probeHasToken = false;
+    deps.spawn
+      .mockImplementationOnce((_bin, _args, { env }) => {
+        probeEnv = env;
+        try { readFileSync(join(env.HOME, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')); probeHasToken = true; }
+        catch { probeHasToken = false; }
+        return probe.child;
+      })
+      .mockImplementationOnce((_bin, args, { env }) => {
+        const geminiDir = join(env.HOME, '.gemini');
+        const tokenFile = join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token');
+        let hasHooks = true;
+        try { readFileSync(join(geminiDir, 'config', 'hooks.json')); } catch { hasHooks = false; }
+        capturedRun = {
+          args,
+          env,
+          token: readFileSync(tokenFile, 'utf8'),
+          tokenMode: statSync(tokenFile).mode & 0o777,
+          mcp: JSON.parse(readFileSync(join(geminiDir, 'config', 'mcp_config.json'), 'utf8')),
+          hasHooks,
+        };
+        return run.child;
+      });
+
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
+    expect(deps.security).toHaveBeenCalledTimes(1);
+    expect(deps.security).toHaveBeenNthCalledWith(1,
+      ['find-generic-password', '-s', 'gemini', '-a', 'antigravity'],
+      expect.objectContaining({ env: expect.objectContaining({ HOME: home, USER: user }) }));
+    // Second status check within TTL reuses cache without spawning security again.
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
+    expect(deps.security).toHaveBeenCalledTimes(1);
+
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review only', 'line1\n{"event":"user"}', signal))
+      .resolves.toBe(answer);
+    expect(deps.security).toHaveBeenCalledTimes(3);
+    expect(deps.security).toHaveBeenNthCalledWith(2,
+      ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w'],
+      expect.objectContaining({ env: expect.objectContaining({ HOME: home, USER: user }) }));
+    expect(deps.security).toHaveBeenNthCalledWith(3,
+      ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w'],
+      expect.objectContaining({ env: expect.objectContaining({ HOME: home, USER: user }) }));
+
+    expect(probeHasToken).toBe(false);
+    expect(probeEnv).toMatchObject({
+      PATH: '/no-executables',
+      SSL_CERT_FILE: '/private/etc/ssl/cert.pem',
+      AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+    });
+
+    expect(capturedRun).toBeDefined();
+    expect(JSON.parse(capturedRun!.token)).toEqual(payload);
+    expect(capturedRun!.tokenMode).toBe(0o600);
+    expect(capturedRun!.mcp).toEqual({ mcpServers: {} });
+    expect(capturedRun!.hasHooks).toBe(false);
+    expect(capturedRun!.env).toMatchObject({
+      PATH: '/no-executables',
+      SSL_CERT_FILE: '/private/etc/ssl/cert.pem',
+      TMPDIR: capturedRun!.env.HOME,
+      AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+    });
+    expect(capturedRun!.env).not.toHaveProperty('BOTMUX_LARK_APP_ID');
+    expect(capturedRun!.env).not.toHaveProperty('BOTMUX_OWNER_OPEN_ID');
+    const seatbelt = capturedRun!.args[capturedRun!.args.indexOf('-p') + 1] as string;
+    expect(seatbelt).toContain('(deny process-exec)');
+    expect(seatbelt).toContain('(allow process-exec (literal (param "REVIEW_BIN")))');
+    expect(seatbelt).toContain('com.apple.securityd');
+    expect(seatbelt).toContain('com.apple.SecurityServer');
+    expect(capturedRun!.args).toContain('REVIEW_BIN=' + binary);
+    expect(capturedRun!.args).toEqual(expect.arrayContaining(['--model', 'fixture-model', '--input-format', 'stream-json', '--print', '']));
+    expect(JSON.parse(run.chunks.join('')).message.content).toBe('Review only\n\nline1\n{"event":"user"}');
+  });
+
+  it('accepts plain UTF-8 JSON and refresh_token-only Keychain payloads for macOS antigravity', async () => {
+    const payload = { token: { refresh_token: 'agy-refresh-only' } };
+    const bot = fixture('antigravity');
+    deps.security.mockReturnValue({ status: 0, stdout: Buffer.from(JSON.stringify(payload) + '\n', 'utf8') });
+    deps.spawn.mockReturnValueOnce(agyProbeChild().child).mockReturnValueOnce(childReturning(agyOk).child);
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'evidence', signal)).resolves.toBe(answer);
+  });
+
+  it('reports isolated_cli_login_required when macOS antigravity Keychain item is absent', async () => {
+    const bot = fixture('antigravity');
+    deps.security.mockReturnValue({ status: 44 });
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe('isolated_cli_login_required');
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'evidence', signal))
+      .rejects.toThrow('isolated_cli_login_required');
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: 1 },
+    { status: 36 },
+    { status: null, error: new Error('ETIMEDOUT') },
+  ])('reports isolated_cli_profile_unreadable when macOS antigravity Keychain is unavailable (%j)', async result => {
+    const bot = fixture('antigravity');
+    deps.security.mockReturnValue(result);
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe('isolated_cli_profile_unreadable');
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'evidence', signal))
+      .rejects.toThrow('isolated_cli_profile_unreadable');
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['invalid base64', Buffer.from('go-keyring-base64:!!!bad!!!'), 'isolated_cli_profile_unreadable'],
+    ['non-json payload', Buffer.from('go-keyring-base64:' + Buffer.from('not-json').toString('base64')), 'isolated_cli_profile_unreadable'],
+    ['empty payload', Buffer.from('   '), 'isolated_cli_profile_unreadable'],
+    ['missing token fields', encodeGoKeyring({ token: { access_token: '   ' } }), 'isolated_cli_login_required'],
+  ])('rejects invalid macOS antigravity Keychain content (%s)', async (_label, stdout, expected) => {
+    const bot = fixture('antigravity');
+    deps.security.mockReturnValue({ status: 0, stdout });
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'evidence', signal))
+      .rejects.toThrow(expected);
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it('uses file-backed legacy token on macOS without querying Keychain', async () => {
+    const payload = JSON.stringify({ token: { access_token: 'legacy-file-token' } });
+    writeAgyFile(root, 'antigravity-oauth-token', payload);
+    const bot = fixture('antigravity');
+    let written = '';
+    deps.spawn
+      .mockReturnValueOnce(agyProbeChild().child)
+      .mockImplementationOnce((_bin, _args, { env }) => {
+        written = readFileSync(join(env.HOME, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8');
+        return childReturning(agyOk).child;
+      });
+
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'evidence', signal)).resolves.toBe(answer);
+    expect(deps.security).not.toHaveBeenCalled();
+    expect(written).toBe(payload);
+  });
+
+  it('uses file-backed unified pair on macOS when selector flag exists (even with empty legacy leftover)', async () => {
+    const payload = JSON.stringify({ token: { access_token: 'unified-file-token' }, unified: true });
+    writeAgyFile(root, 'antigravity-oauth-token', '');
+    writeAgyFile(root, 'antigravity-oauth-token-unified-session', '1');
+    writeAgyFile(root, 'antigravity-oauth-token-unified', payload);
+    const bot = fixture('antigravity');
+    let copied: { marker: string; token: string } | undefined;
+    deps.spawn
+      .mockReturnValueOnce(agyProbeChild().child)
+      .mockImplementationOnce((_bin, _args, { env }) => {
+        const dir = join(env.HOME, '.gemini', 'antigravity-cli');
+        copied = {
+          marker: readFileSync(join(dir, 'antigravity-oauth-token-unified-session'), 'utf8'),
+          token: readFileSync(join(dir, 'antigravity-oauth-token-unified'), 'utf8'),
+        };
+        return childReturning(agyOk).child;
+      });
+
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'evidence', signal)).resolves.toBe(answer);
+    expect(deps.security).not.toHaveBeenCalled();
+    expect(copied).toEqual({ marker: '1', token: payload });
+  });
+
+  it('adopts non-empty unified token on macOS when selector flag and legacy file are absent', async () => {
+    const payload = JSON.stringify({ token: { refresh_token: 'unified-fallback-token' }, unified: true });
+    writeAgyFile(root, 'antigravity-oauth-token-unified', payload);
+    const bot = fixture('antigravity');
+    let copied: { marker: string; token: string } | undefined;
+    deps.spawn
+      .mockReturnValueOnce(agyProbeChild().child)
+      .mockImplementationOnce((_bin, _args, { env }) => {
+        const dir = join(env.HOME, '.gemini', 'antigravity-cli');
+        copied = {
+          marker: readFileSync(join(dir, 'antigravity-oauth-token-unified-session'), 'utf8'),
+          token: readFileSync(join(dir, 'antigravity-oauth-token-unified'), 'utf8'),
+        };
+        return childReturning(agyOk).child;
+      });
+
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'evidence', signal)).resolves.toBe(answer);
+    expect(deps.security).not.toHaveBeenCalled();
+    expect(copied).toEqual({ marker: '1', token: payload });
+  });
+
+  it('falls through to Keychain when only an empty legacy file exists on macOS', async () => {
+    writeAgyFile(root, 'antigravity-oauth-token', '');
+    const bot = fixture('antigravity');
+    deps.security.mockReturnValue({ status: 0, stdout: encodeGoKeyring({ token: { access_token: 'kc-token' } }) });
+    deps.spawn.mockReturnValueOnce(agyProbeChild().child).mockReturnValueOnce(childReturning(agyOk).child);
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBeUndefined();
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'evidence', signal)).resolves.toBe(answer);
+    expect(deps.security).toHaveBeenCalled();
+  });
+
+  it('rejects symlinked or group-writable macOS antigravity token files without falling back to Keychain', async () => {
+    const real = writeAgyFile(root, 'other-token', JSON.stringify({ token: { access_token: 'ok' } }));
+    const link = join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    symlinkSync(real, link);
+    deps.security.mockReturnValue({ status: 0, stdout: encodeGoKeyring({ token: { access_token: 'kc' } }) });
+    expect(currentBotCliUnavailableReason(fixture('antigravity'), reviewDataDir)).toBe('isolated_cli_profile_unreadable');
+    expect(deps.security).not.toHaveBeenCalled();
+
+    rmSync(link);
+    writeAgyFile(root, 'antigravity-oauth-token', JSON.stringify({ token: { access_token: 'ok' } }), 0o660);
+    expect(currentBotCliUnavailableReason(fixture('antigravity'), reviewDataDir)).toBe('isolated_cli_profile_unreadable');
+    expect(deps.security).not.toHaveBeenCalled();
+  });
+
+  it('rejects selector flag with missing unified token and invalid file JSON without falling back to Keychain', () => {
+    writeAgyFile(root, 'antigravity-oauth-token-unified-session', '1');
+    deps.security.mockReturnValue({ status: 0, stdout: encodeGoKeyring({ token: { access_token: 'kc' } }) });
+    expect(currentBotCliUnavailableReason(fixture('antigravity'), reviewDataDir)).toBe('isolated_cli_login_required');
+    expect(deps.security).not.toHaveBeenCalled();
+
+    rmSync(join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified-session'));
+    writeAgyFile(root, 'antigravity-oauth-token', '{bad json');
+    expect(currentBotCliUnavailableReason(fixture('antigravity'), reviewDataDir)).toBe('isolated_cli_profile_unreadable');
+    expect(deps.security).not.toHaveBeenCalled();
+  });
+
+  it('rejects custom GEMINI_CONFIG_DIR and non-native binaries for macOS antigravity', () => {
+    const custom = join(root, 'custom-gemini');
+    mkdirSync(custom, { mode: 0o700 });
+    vi.stubEnv('GEMINI_CONFIG_DIR', custom);
+    expect(currentBotCliUnavailableReason(fixture('antigravity'), reviewDataDir)).toBe('isolated_cli_launch_config');
+    expect(deps.security).not.toHaveBeenCalled();
+    expect(deps.spawn).not.toHaveBeenCalled();
+
+    vi.stubEnv('GEMINI_CONFIG_DIR', undefined);
+    writeFileSync(binary, '#!/bin/sh\nexec /bin/false "$@"\n');
+    expect(currentBotCliUnavailableReason(fixture('antigravity'), reviewDataDir)).toBe('isolated_cli_native_required');
+    expect(deps.security).not.toHaveBeenCalled();
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it('refuses macOS antigravity when required flags are missing from stderr help', async () => {
+    writeAgyFile(root, 'antigravity-oauth-token', JSON.stringify({ token: { access_token: 'ok' } }));
+    deps.spawn.mockReturnValueOnce(agyProbeChild(agyHelp.replace('--print-timeout', '')).child);
+    await expect(analyzerFor(settings, fixture('antigravity'), reviewDataDir).analyze('Review', 'evidence', signal))
+      .rejects.toThrow('isolated_cli_no_tool_mode_unverified');
+    expect(deps.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts macOS antigravity with authority_changed when credentials rotate during help probe', async () => {
+    const tokenFile = writeAgyFile(root, 'antigravity-oauth-token', JSON.stringify({ token: { access_token: 'old' } }));
+    const probe = agyProbeChild();
+    probe.child.stdin.on('finish', () => writeFileSync(tokenFile, JSON.stringify({ token: { access_token: 'new' } }), { mode: 0o600 }));
+    deps.spawn.mockReturnValueOnce(probe.child);
+    await expect(analyzerFor(settings, fixture('antigravity'), reviewDataDir).analyze('Review', 'evidence', signal))
+      .rejects.toThrow('authority_changed');
+    expect(deps.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects macOS antigravity output that reports a tool step', async () => {
+    writeAgyFile(root, 'antigravity-oauth-token', JSON.stringify({ token: { access_token: 'ok' } }));
+    const run = childReturning('{"event":"step_update","step_update":{"step_type":"tool"}}\n' + agyOk);
+    deps.spawn.mockReturnValueOnce(agyProbeChild().child).mockReturnValueOnce(run.child);
+    await expect(analyzerFor(settings, fixture('antigravity'), reviewDataDir).analyze('Review', 'evidence', signal))
+      .rejects.toThrow('analyzer_tool_call');
+  });
+
+  it('rejects macOS antigravity when sandboxPaths.deny is configured', () => {
+    const bot = fixture('antigravity', { sandboxPaths: { deny: [join(root, 'secret')] } });
+    expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe('isolated_cli_sandbox');
+    expect(deps.security).not.toHaveBeenCalled();
   });
 });

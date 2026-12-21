@@ -36,7 +36,7 @@ const targetSchema = z.discriminatedUnion('backend', [
   z.object({ backend: z.literal('sqlite') }).strict(),
   z.object({ backend: z.literal('postgresql'), postgres: postgresSchema }).strict(),
   z.object({ backend: z.literal('supabase'), supabase: z.object({
-    url: z.string().url().max(2048).refine(value => {
+    url: z.url().max(2048).refine(value => {
       try {
         const url = new URL(value);
         return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash && url.pathname === '/';
@@ -50,7 +50,7 @@ const targetSchema = z.discriminatedUnion('backend', [
 const configSchema = z.object({
   version: z.literal(1),
   generation: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER - 1),
-  instanceId: z.string().uuid(),
+  instanceId: z.uuid(),
   active: targetSchema,
   candidate: targetSchema.optional(),
 }).strict();

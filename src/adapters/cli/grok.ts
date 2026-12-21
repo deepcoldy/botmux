@@ -315,6 +315,9 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
     },
 
     passesInitialPromptViaArgs: true,
+    // prompt_history.jsonl is shared by every Grok session in one cwd bucket.
+    // Only PID/native-session-bound matches may become durable catalog proof.
+    sharedHistorySubmitEvidence: true,
     // Tighter than TMUX_INITIAL_PROMPT_ARG_BUDGET: `--rules` is already in this
     // command. See GROK_TMUX_INITIAL_PROMPT_ARG_BUDGET.
     maxInitialPromptArgBytes: GROK_TMUX_INITIAL_PROMPT_ARG_BUDGET,
@@ -413,34 +416,42 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       // First submit in a fresh bucket creates the file after our snapshot —
       // re-stat base as 0 when the path appears mid-poll. Re-resolve prefer
       // sid each probe so a mid-wait /new rotation still binds correctly.
-      const probe = (): { found: boolean; cliSessionId?: string } => {
+      const probe = (): { found: boolean; cliSessionId?: string; ownershipProven?: boolean } => {
         const base = existsSync(historyPath) ? baseByte : 0;
         const preferSessionId = pty.cliPid
           ? findGrokSessionByPid(pty.cliPid)?.sessionId
           : undefined;
-        return matchGrokPromptAppend(historyPath, base, content, { preferSessionId });
+        const hit = matchGrokPromptAppend(historyPath, base, content, { preferSessionId });
+        return hit.found && preferSessionId && hit.cliSessionId === preferSessionId
+          ? { ...hit, ownershipProven: true }
+          : hit;
       };
       // Busy-turn receipt: the composer logged accepting this body into its
       // queue (see header). prompt_history follows only at dequeue, so the
       // turn's start is then owned by the structured bridge's hand-off lease.
-      const probeQueued = (): { found: boolean; cliSessionId?: string } => {
+      const probeQueued = (): { found: boolean; cliSessionId?: string; ownershipProven?: boolean } => {
         const pid = pty.cliPid;
         if (!pid || !matchGrokPromptEnqueue(unifiedLogPath, unifiedLogBaseByte, content, {
           pid,
           sinceMs: writeStartedAtMs,
         })) return { found: false };
         const sessionId = findGrokSessionByPid(pid)?.sessionId;
-        return sessionId ? { found: true, cliSessionId: sessionId } : { found: true };
+        // The unified-log line is bound to this exact PID even when session
+        // discovery has not exposed the lazily-created transcript yet.
+        return sessionId
+          ? { found: true, cliSessionId: sessionId, ownershipProven: true }
+          : { found: true, ownershipProven: true };
       };
 
       // Keep polling for a late history append: an idle submit records it
       // within ~1s and carries the owning session id. An unconfirmed submit is
       // recovered by the worker's flush retry and the deferred recheck —
       // never by a second in-band Enter.
-      const confirm = (hit: { found: boolean; cliSessionId?: string }) =>
-        hit.cliSessionId
-          ? { submitted: true, cliSessionId: hit.cliSessionId }
-          : { submitted: true };
+      const confirm = (hit: { found: boolean; cliSessionId?: string; ownershipProven?: boolean }) => ({
+        submitted: true,
+        ...(hit.cliSessionId ? { cliSessionId: hit.cliSessionId } : {}),
+        ...(hit.ownershipProven === true ? { ownershipProven: true as const } : {}),
+      });
       const deadline = Date.now() + scaleMs(4_000);
       while (Date.now() < deadline) {
         const hit = probe();
@@ -457,8 +468,12 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
         const history = probe();
         const hit = history.found ? history : probeQueued();
         if (!hit.found) return false;
-        return hit.cliSessionId
-          ? { submitted: true as const, cliSessionId: hit.cliSessionId }
+        return hit.cliSessionId || hit.ownershipProven === true
+          ? {
+              submitted: true as const,
+              ...(hit.cliSessionId ? { cliSessionId: hit.cliSessionId } : {}),
+              ...(hit.ownershipProven === true ? { ownershipProven: true as const } : {}),
+            }
           : true;
       };
       return { submitted: false, recheck };

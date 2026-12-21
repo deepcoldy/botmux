@@ -284,6 +284,16 @@ export interface TurnParticipant {
  * ambiguity gate; `rootMessageId`/`quoteOnly`/`substitute` are chat-scope-only
  * routing metadata. `substituteOwnerDelivery` is scope-independent and never
  * participates in card suppression or footer addressing. */
+export interface SubstituteOwnerTurnPolicy {
+  /** True only for the machine-wide personal-substitute path. */
+  personal: boolean;
+  /** Frozen substitute signature; personal undefined means the fixed AI Twin
+   * default, legacy undefined may inherit the steward signature. */
+  ownerSendSignature?: string;
+  /** Provider/open chat aliases persisted for owner-echo evidence. */
+  personalBridge?: { providerChatId: string; openChatId?: string };
+}
+
 export interface ReplyTargetEntry {
   rootMessageId?: string;
   updatedAt: string;
@@ -293,6 +303,8 @@ export interface ReplyTargetEntry {
   substituteOwnerDelivery?: boolean;
   /** Frozen replyMode=quote for this owner-delivery turn, including thread scope. */
   substituteOwnerQuote?: boolean;
+  /** Owner identity and signature authority captured for this exact turn. */
+  substituteOwnerPolicy?: SubstituteOwnerTurnPolicy;
   senderOpenId?: string;
   /** Turn-window counterparts (sender + @-mentions, self bot excluded, deduped
    *  by open_id) accumulated across every message folded into this turn,
@@ -675,6 +687,13 @@ export type SessionEntryAgentHit = (
   /** Requested opening model; null leaves selection to the CLI. */
   model: string | null;
 };
+
+export interface DeliveredPromptCatalog {
+  cliId: import('./adapters/cli/types.js').CliId;
+  cliSessionId: string;
+  skillCatalogFingerprint?: string;
+  wikiIndexFingerprint?: string;
+}
 
 export interface Session {
   /** Pins the environment overrides across continuation and daemon restarts. */
@@ -1348,6 +1367,9 @@ export interface Session {
   /** Session created for owner-identity substitute replies. Missing per-turn
    * owner policy in this session is unknown and must fail closed. */
   substituteOwnerSession?: boolean;
+  /** Authenticated personal-bridge origin. Bot chat metadata and message
+   * reactions are unavailable when the selected Bot is not in the chat. */
+  substitutePersonalBridge?: true;
   /** Bounded exact destination captured at inbound turn start. Codex App copies
    * this into its durable dispatch ledger after any intervening awaits. */
   turnReplyContexts?: Record<string, FrozenSessionReplyContext>;
@@ -1478,6 +1500,9 @@ export interface Session {
   whiteboardId?: string;
   /** CLI-native resume id when it differs from botmux's sessionId (for example Codex thread id). */
   cliSessionId?: string;
+  /** Latest Skill/Wiki prompt catalog confirmed delivered to this exact native conversation.
+   * Worker submission boundaries own updates; identity mismatches fail closed on resume. */
+  deliveredPromptCatalog?: DeliveredPromptCatalog;
   /** Worker-proven local Codex identity; absent on historical sessions. */
   codexCleanupTarget?: { threadId: string; codexHome: string; codexBin: string };
   /** Written before archive RPC; retained on uncertain failures for safe recovery. */
@@ -1495,6 +1520,24 @@ export interface Session {
    * to this external server.
    */
   existingAppServerEndpoint?: string;
+  /**
+   * Stable local shared-server descriptor for non-Codex external shared servers
+   * (e.g. Antigravity `agy server` / `agy remote-control` discovered via
+   * `cli-server.json`). Dynamic port and CSRF token are never persisted here.
+   */
+  sharedServer?: import('./core/existing-app-server.js').SharedServerBinding;
+  /** Frozen at ordinary-topic creation for Antigravity `existingAppServer.newTopics: "create"`;
+   *  input stays in the activation journal until `CreateConversation` commits and binds `sharedServer`. */
+  antigravitySharedOpening?: {
+    serverFile: string;
+    home?: string;
+    cwd?: string;
+    title?: string;
+    projectRouteRevision?: number;
+    phase?: 'creating' | 'created';
+    conversationId?: string;
+    pendingDefaults?: Pick<Session, 'model' | 'reasoningEffort'>;
+  };
   /** Frozen at ordinary-topic creation; input stays in the activation journal. */
   sharedThreadOpening?: {
     endpoint: string;
@@ -1552,6 +1595,14 @@ export interface Session {
     pendingSharedResumeImportGeneration?: number;
     pendingForkSession?: boolean;
     projectImportPending?: boolean;
+    /** A persisted opening marks the new snapshot shape. Its presence tells
+     * rollback to restore this whole group explicitly, including undefined
+     * fields whose keys disappear during the SQLite JSON round trip. Legacy
+     * snapshots without an opening keep their previous field semantics. */
+    antigravitySharedOpening?: Session['antigravitySharedOpening'];
+    sharedServer?: Session['sharedServer'];
+    lastTurn?: Session['lastTurn'];
+    lastHumanMessageAt?: Session['lastHumanMessageAt'];
     hasHistory: boolean;
   };
   /**
@@ -2074,6 +2125,39 @@ export interface SubstituteTriggerIdentity {
   unionId?: string;
 }
 
+export interface PersonalSubstituteTurnEvidence {
+  chatType: 'group' | 'p2p';
+  targetMentioned: boolean;
+  /** Immutable inbound message ID for persisted owner-echo evidence. */
+  messageId: string;
+  /** Immutable inbound sender facts, used only for policy revalidation. */
+  sender: {
+    openId?: string;
+    userId?: string;
+    unionId?: string;
+    name?: string;
+    senderType?: string;
+    isSelf?: boolean;
+  };
+  /** Mention-stripped authored text before prefix removal. */
+  gateText: string;
+  /** Full immutable keyword projection, including post title and link text. */
+  keywordText: string;
+  hasAttachments?: boolean;
+  /** Authenticated personal-bridge evidence; replaces Bot chat-trust lookups. */
+  bridge?: {
+    external: boolean;
+    chatMode: 'group' | 'topic' | 'direct';
+    chatName?: string;
+    providerMessageId: string;
+    openMessageId?: string;
+    providerChatId: string;
+    openChatId?: string;
+    /** Preferred routing alias, retained when openChatId is absent. */
+    chatId?: string;
+  };
+}
+
 export interface SubstituteTrigger {
   /** Canonical identity copied only from Botmux configuration. */
   target: SubstituteTriggerIdentity;
@@ -2083,6 +2167,14 @@ export interface SubstituteTrigger {
   /** Daemon-resolved launch policy for this exact substitute admission. */
   readOnly?: import('./core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy;
   replyAsOwner?: boolean;
+  /** Personal global trigger only: prefix-free user text and operator policy. */
+  promptText?: string;
+  customPrompt?: string;
+  personalSubstitute?: true;
+  /** Immutable event facts for revalidating pause/presence/duty at admission. */
+  personalEvidence?: PersonalSubstituteTurnEvidence;
+  /** Frozen into the exact reply-target turn before any queue/worker wait. */
+  ownerPolicy?: SubstituteOwnerTurnPolicy;
 }
 
 export interface LarkMessage {
@@ -2920,7 +3012,7 @@ type DaemonToWorkerBase =
   | { type: 'link_ref_register_result'; requestId: string; ok: boolean; companion?: string; stats?: Partial<import('./services/link-ref-types.js').LinkRefExtractionStats>; error?: string }
   | { type: 'link_ref_resolve_result'; requestId: string; ok: boolean; payload?: import('./services/link-ref-resolver.js').ResolvedOutboundLinkRefs; error?: string }
   | { type: 'link_ref_restore_mode_result'; requestId: string; mode?: 'enabled'; error?: string }
-  | { type: 'init'; promptDisplayText?: string; executionCapacityObservation?: import('./services/execution-capacity-observer.js').ExecutionCapacityObservationIntent; internalTaskExecution?: true; internalParentWaitEnabled?: true; sessionTmpRoot?: string; bytedcliContainment?: import('./core/bytedcli-broker-containment.js').BytedcliWorkerContainment; substituteReadOnly?: Session['substituteReadOnly']; scheduledRun?: Session['scheduledRun']; scheduledRuns?: Session['scheduledRuns']; taskContinuationSourceRegistry?: import('./core/task-continuation-caller.js').TaskContinuationSourceRegistry; oncallTraceDir?: string; oncallTraceBytedcli?: true; deploymentContinuation?: import('./services/deployment-continuation.js').DeploymentContinuation; sessionId: string; chatId: string; chatType?: 'group' | 'p2p'; rootMessageId: string; workingDir: string; cliId: string; cliRuntime?: import('./adapters/cli/runtime.js').CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; codexProfile?: string; codexProfileHome?: string; cliUpgrade?: import('./core/cli-version-history.js').CliUpgrade; cliVersion?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; launchShell?: string; model?: string; modelBackendVariant?: 'standard' | 'max'; turnTimeoutMs?: number; turnInactivityTimeoutMs?: number; dshProfile?: string; dshRuntime?: 'official' | 'tui'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; qoderReasoningEffort?: import('./services/qoder-model-catalog.js').QoderReasoningEffort; qoderPermissionMode?: import('./services/qoder-permission-mode.js').QoderPermissionMode; codexAppResumePin?: 'model' | 'model-effort'; reasoningEffortOptional?: boolean; claudeAdvisor?: import('./services/claude-advisor-session.js').ClaudeAdvisorLaunch; serviceTier?: CodexServiceTier; disableCliBypass?: boolean; noProgressNotify?: import('./services/no-progress-notify-policy.js').NoProgressNotifyPolicy; codexBrowser?: import('./core/codex-browser-config.js').CodexBrowserConfig; codexRpcInput?: boolean; codexAuthSync?: import('./services/codex-auth-sync.js').CodexAuthSyncMode; credentialsSourceDir?: string; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig; larkToolTriggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig; larkToolBinding?: boolean; v3EphemeralLarkIdentity?: true; existingAppServerEndpoint?: string; sharedThreadDefaults?: Pick<Session, 'model' | 'reasoningEffort'>; startupCommands?: string[]; initialNativeRename?: string; envPolicy?: import('./core/env-policy.js').EnvPolicy; env?: Record<string, string>; envUnset?: string[]; envFingerprint?: string; replyStyle?: import('./im/lark/reply-card-style.js').ReplyStyleConfig; sandbox?: boolean | 'off' | 'oncall' | 'scratch'; scratchStorage?: 'tmpfs' | 'disk'; scratchTmpfsSizeMb?: number; scratchDenyPaths?: string[]; sandboxPaths?: { readWrite?: string[]; readOnly?: string[]; deny?: string[] }; sandboxHidePaths?: string[]; sandboxReadonlyPaths?: string[]; sandboxNetwork?: boolean; sandboxNetworkPolicy?: import('./core/sandbox-network-policy.js').SandboxNetworkPolicy; sandboxWithholdBotSecret?: boolean; protectedResults?: boolean; protectedResultTools?: import('./core/plugins/mcp/protected-result-policy.js').ProtectedResultToolsConfig; assistantTemplateDir?: string; assistantOwnerOpenId?: string; readIsolation?: boolean; readDenyExtraPaths?: string[]; autoWorktreeFallbackDir?: string; daemonBootId?: string; backendType: BackendType; hcHerdrTabTitle?: string; herdrIdlePollMaxMs?: number; persistentBackendTarget?: PersistentBackendTarget; nativeStatusRelayWitness?: NativeStatusRelayWitness; backendConfig?: RiffBackendConfig | MojoConfig | RemoteRunnerConfig | HerdrBackendConfig; remoteBackendState?: RemoteRunnerBackendState; remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile'; riffParentTaskId?: string; riffRepoDirs?: string[]; deferredScheduleRun?: Session['deferredScheduleRun']; nativeSessionTitle?: string; nativeSessionTitlePrompt?: string; prompt: string; promptCodexAppInput?: CodexAppTurnInput; promptLocalImages?: string[]; linkRefMode?: 'observe' | 'enabled'; queuedActivationToken?: string; resume?: boolean; forkSession?: boolean; forkSourceSessionId?: string; allowSharedResumeImport?: boolean; cliSessionId?: string; originalSessionId?: string; ownerOpenId?: string; webPort?: number; larkAppId: string; larkAppSecret: string; larkHosted?: boolean; larkClientAssertion?: import('./im/lark/client-assertion.js').LarkClientAssertionConfig; apiOnly?: boolean; replyDelivery?: 'send' | 'transcript'; replyDeliveryLegacy?: 'send' | 'transcript'; promptInjection?: 'default' | 'none'; promptCacheTtl?: import('./services/prompt-cache-policy.js').PromptCacheTtl; claudeCodeIsolation?: import('./services/claude-mcp-isolation-policy.js').ClaudeCodeMcpIsolationConfig; solo?: boolean; leadOnly?: boolean; hideLocalAddresses?: true; goalStatusCard?: true; followUpReply?: true; publicProgressCard?: true; foldBackgroundUpdates?: true; kimiCacheExpiryAutoCompact?: true; workflowNodeSession?: true; captureTurnFailureDiagnostics?: true; loadedBotsConfigPath?: string; loadedBotsConfigProvenance?: import('./core/config-dir.js').BotsConfigProvenance; brand?: 'feishu' | 'lark'; openApiBaseUrl?: string; botName?: string; groupJoinPrompt?: string; groupJoinTitleBootstrap?: { digest: string; length: number }; botOpenId?: string; locale?: 'zh' | 'en'; turnId?: string; replyTurnId?: string; dispatchAttempt?: number; durablePrimaryInbox?: true; queueAfterActiveTurn?: true; atMostOnce?: boolean; codexAppDispatchId?: string; codexAppSteerable?: true; codexAppRecoveredDispatches?: CodexAppDispatchLedgerEntry[]; codexAppGenerationCommits?: CodexAppGenerationCommit[]; vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin; trustedCaller?: TrustedCaller; trustedController?: TrustedCaller; pluginBindings?: string[]; protectedMcpPolicy?: import('./core/protected-mcp-capabilities.js').ProtectedMcpWorkerPolicy; protectedHttpEgressPolicy?: import('./core/protected-http-egress.js').ProtectedHttpEgressWorkerPolicy; protectedLoopbackProxyAttestation?: { secret: string; workerGeneration: number }; skillPolicy?: BotSkillPolicy; skillPluginDir?: string; skillReadonlyRoots?: string[]; compiledWiki?: CompiledWikiConfig; wikiReadonlyRoots?: string[]; wikiEffectiveDenyRoots?: string[]; wikiRoot?: string; wikiIndexPath?: string; deferredWikiIndex?: string; pendingWikiIndexFingerprint?: string; adoptMode?: boolean; adoptSource?: 'tmux' | 'herdr' | 'zellij'; adoptTmuxTarget?: string; adoptZellijSession?: string; adoptZellijPaneId?: string; adoptHerdrSessionName?: string; adoptHerdrTarget?: string; adoptHerdrPaneId?: string; adoptPaneCols?: number; adoptPaneRows?: number; bridgeJsonlPath?: string; adoptCliPid?: number; adoptCwd?: string; adoptRestoredFromMetadata?: boolean; runnerBuildId?: string; persistedRunnerBuildId?: string; restartAttemptId?: string; statuslineLaunchGen?: string; turnCallerOpenId?: string ; enqueuedAt?: number }
+  | { type: 'init'; promptDisplayText?: string; executionCapacityObservation?: import('./services/execution-capacity-observer.js').ExecutionCapacityObservationIntent; internalTaskExecution?: true; internalParentWaitEnabled?: true; sessionTmpRoot?: string; bytedcliContainment?: import('./core/bytedcli-broker-containment.js').BytedcliWorkerContainment; substituteReadOnly?: Session['substituteReadOnly']; scheduledRun?: Session['scheduledRun']; scheduledRuns?: Session['scheduledRuns']; taskContinuationSourceRegistry?: import('./core/task-continuation-caller.js').TaskContinuationSourceRegistry; oncallTraceDir?: string; oncallTraceBytedcli?: true; deploymentContinuation?: import('./services/deployment-continuation.js').DeploymentContinuation; sessionId: string; chatId: string; chatType?: 'group' | 'p2p'; rootMessageId: string; workingDir: string; cliId: string; cliRuntime?: import('./adapters/cli/runtime.js').CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; codexProfile?: string; codexProfileHome?: string; cliUpgrade?: import('./core/cli-version-history.js').CliUpgrade; cliVersion?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; launchShell?: string; model?: string; modelBackendVariant?: 'standard' | 'max'; turnTimeoutMs?: number; turnInactivityTimeoutMs?: number; dshProfile?: string; dshRuntime?: 'official' | 'tui'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; qoderReasoningEffort?: import('./services/qoder-model-catalog.js').QoderReasoningEffort; qoderPermissionMode?: import('./services/qoder-permission-mode.js').QoderPermissionMode; codexAppResumePin?: 'model' | 'model-effort'; reasoningEffortOptional?: boolean; claudeAdvisor?: import('./services/claude-advisor-session.js').ClaudeAdvisorLaunch; serviceTier?: CodexServiceTier; disableCliBypass?: boolean; noProgressNotify?: import('./services/no-progress-notify-policy.js').NoProgressNotifyPolicy; codexBrowser?: import('./core/codex-browser-config.js').CodexBrowserConfig; codexRpcInput?: boolean; codexAuthSync?: import('./services/codex-auth-sync.js').CodexAuthSyncMode; credentialsSourceDir?: string; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig; larkToolTriggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig; larkToolBinding?: boolean; v3EphemeralLarkIdentity?: true; existingAppServerEndpoint?: string; sharedServer?: import('./core/existing-app-server.js').SharedServerBinding; sharedThreadDefaults?: Pick<Session, 'model' | 'reasoningEffort'>; startupCommands?: string[]; initialNativeRename?: string; envPolicy?: import('./core/env-policy.js').EnvPolicy; env?: Record<string, string>; envUnset?: string[]; envFingerprint?: string; replyStyle?: import('./im/lark/reply-card-style.js').ReplyStyleConfig; sandbox?: boolean | 'off' | 'oncall' | 'scratch'; scratchStorage?: 'tmpfs' | 'disk'; scratchTmpfsSizeMb?: number; scratchDenyPaths?: string[]; sandboxPaths?: { readWrite?: string[]; readOnly?: string[]; deny?: string[] }; sandboxHidePaths?: string[]; sandboxReadonlyPaths?: string[]; sandboxNetwork?: boolean; sandboxNetworkPolicy?: import('./core/sandbox-network-policy.js').SandboxNetworkPolicy; sandboxWithholdBotSecret?: boolean; protectedResults?: boolean; protectedResultTools?: import('./core/plugins/mcp/protected-result-policy.js').ProtectedResultToolsConfig; assistantTemplateDir?: string; assistantOwnerOpenId?: string; readIsolation?: boolean; readDenyExtraPaths?: string[]; autoWorktreeFallbackDir?: string; daemonBootId?: string; backendType: BackendType; hcHerdrTabTitle?: string; herdrIdlePollMaxMs?: number; persistentBackendTarget?: PersistentBackendTarget; nativeStatusRelayWitness?: NativeStatusRelayWitness; backendConfig?: RiffBackendConfig | MojoConfig | RemoteRunnerConfig | HerdrBackendConfig; remoteBackendState?: RemoteRunnerBackendState; remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile'; riffParentTaskId?: string; riffRepoDirs?: string[]; deferredScheduleRun?: Session['deferredScheduleRun']; nativeSessionTitle?: string; nativeSessionTitlePrompt?: string; prompt: string; promptCodexAppInput?: CodexAppTurnInput; promptLocalImages?: string[]; linkRefMode?: 'observe' | 'enabled'; queuedActivationToken?: string; resume?: boolean; forkSession?: boolean; forkSourceSessionId?: string; allowSharedResumeImport?: boolean; cliSessionId?: string; originalSessionId?: string; ownerOpenId?: string; webPort?: number; larkAppId: string; larkAppSecret: string; larkHosted?: boolean; larkClientAssertion?: import('./im/lark/client-assertion.js').LarkClientAssertionConfig; apiOnly?: boolean; replyDelivery?: 'send' | 'transcript'; replyDeliveryLegacy?: 'send' | 'transcript'; promptInjection?: 'default' | 'none'; promptCacheTtl?: import('./services/prompt-cache-policy.js').PromptCacheTtl; claudeCodeIsolation?: import('./services/claude-mcp-isolation-policy.js').ClaudeCodeMcpIsolationConfig; solo?: boolean; leadOnly?: boolean; hideLocalAddresses?: true; goalStatusCard?: true; followUpReply?: true; publicProgressCard?: true; foldBackgroundUpdates?: true; kimiCacheExpiryAutoCompact?: true; workflowNodeSession?: true; captureTurnFailureDiagnostics?: true; loadedBotsConfigPath?: string; loadedBotsConfigProvenance?: import('./core/config-dir.js').BotsConfigProvenance; brand?: 'feishu' | 'lark'; openApiBaseUrl?: string; botName?: string; groupJoinPrompt?: string; groupJoinTitleBootstrap?: { digest: string; length: number }; botOpenId?: string; locale?: 'zh' | 'en'; turnId?: string; replyTurnId?: string; dispatchAttempt?: number; durablePrimaryInbox?: true; queueAfterActiveTurn?: true; atMostOnce?: boolean; codexAppDispatchId?: string; codexAppSteerable?: true; codexAppRecoveredDispatches?: CodexAppDispatchLedgerEntry[]; codexAppGenerationCommits?: CodexAppGenerationCommit[]; vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin; trustedCaller?: TrustedCaller; trustedController?: TrustedCaller; pluginBindings?: string[]; protectedMcpPolicy?: import('./core/protected-mcp-capabilities.js').ProtectedMcpWorkerPolicy; protectedHttpEgressPolicy?: import('./core/protected-http-egress.js').ProtectedHttpEgressWorkerPolicy; protectedLoopbackProxyAttestation?: { secret: string; workerGeneration: number }; skillPolicy?: BotSkillPolicy; skillPluginDir?: string; skillSystemPrompt?: string; skillReadonlyRoots?: string[]; compiledWiki?: CompiledWikiConfig; wikiReadonlyRoots?: string[]; wikiEffectiveDenyRoots?: string[]; wikiRoot?: string; wikiIndexPath?: string; wikiSystemPrompt?: string; deferredWikiIndex?: string; pendingWikiIndexFingerprint?: string; deliveredPromptCatalog?: Session['deliveredPromptCatalog']; adoptMode?: boolean; adoptSource?: 'tmux' | 'herdr' | 'zellij'; adoptTmuxTarget?: string; adoptZellijSession?: string; adoptZellijPaneId?: string; adoptHerdrSessionName?: string; adoptHerdrTarget?: string; adoptHerdrPaneId?: string; adoptPaneCols?: number; adoptPaneRows?: number; bridgeJsonlPath?: string; adoptCliPid?: number; adoptCwd?: string; adoptRestoredFromMetadata?: boolean; runnerBuildId?: string; persistedRunnerBuildId?: string; restartAttemptId?: string; statuslineLaunchGen?: string; turnCallerOpenId?: string ; enqueuedAt?: number }
 
     & { traexAutoModel?: import('./services/traex-auto-model.js').TraexAutoModelConfig;
       codexAppProgress?: 'compact' | 'detailed';
@@ -3404,12 +3496,15 @@ export type WorkerToDaemonBase =
   /** Snapshot of input this worker holds that its CLI has not taken yet.
    * `pending`: anything still queued, being written, or submitted with its
    * receipt unresolved — destroying the CLI now would lose it. `writingTurnId`:
-   * the ordinary turn being written to the CLI right now; no exit path hands
-   * it to a successor worker. Sent before any other message whenever it
-   * changed, so it never trails the commit ACK or the screen status it
-   * qualifies. The daemon also projects `pending` as inputPending/waiting;
-   * it does not overload the parked-session `queued` flag or invent `working`. */
-  | { type: 'cli_input_backlog'; pending: boolean; writingTurnId?: string }
+   * the non-replayable turn being written to the CLI right now; no exit path hands
+   * it to a successor worker. Replayable durable attempts stay out of this field
+   * because their receiver owns the next attempt. `writingDispatchAttempt` keeps
+   * a terminal no-replay attempt distinct from a later retry of the same turn.
+   * Sent before any other message whenever it changed, so it never trails the
+   * commit ACK or the screen status it qualifies. The daemon also projects
+   * `pending` as inputPending/waiting; it does not overload the parked-session
+   * `queued` flag or invent `working`. */
+  | { type: 'cli_input_backlog'; pending: boolean; writingTurnId?: string; writingDispatchAttempt?: number }
   /** Per-session worker queue telemetry: count of queued entries (not raw
    *  coalesced message count) and earliest entry `enqueuedAt` (epoch ms, or
    *  null when empty / untimestamped). */
@@ -3434,20 +3529,24 @@ export type WorkerToDaemonBase =
    * turn (type-ahead). Its UserPromptSubmit hook fires while the running turn
    * is still the managed origin, so the daemon accepts this turn's prompt
    * context sidecar at claim time as well. Delivery-aware workers include one
-   * opaque `writeId` per physical preparation; legacy observations omit it. */
-  | { type: 'type_ahead_queued'; turnId: string; writeId?: string }
+   * opaque `writeId` per physical preparation; legacy observations omit it.
+   * `dispatchAttempt` ties the physical write to one exact durable attempt so a
+   * late receipt from a retired attempt cannot attach to a newer attempt's row. */
+  | { type: 'type_ahead_queued'; turnId: string; writeId?: string; dispatchAttempt?: number }
   /** The type-ahead write completed without an explicit submission failure and
    * the worker/backend/RPC generation is still current. Adapter success may be
    * void or `{ submitted: true }`; RPC is sent only after its ACK. `writeId`
    * matches this physical write's queue observation, so retries and replacement
-   * workers cannot inherit an older turn's delivery evidence. The receipt also
-   * records the actual write channel, never the spawn-time RPC preference. */
-  | { type: 'type_ahead_delivered'; turnId: string; writeId: string; delivery: TypeAheadDeliveryReceipt }
+   * workers cannot inherit an older turn's delivery evidence. `dispatchAttempt`
+   * is the exact attempt the write belonged to (undefined for attemptless
+   * ordinary turns). The receipt also records the actual write channel, never
+   * the spawn-time RPC preference. */
+  | { type: 'type_ahead_delivered'; turnId: string; writeId: string; delivery: TypeAheadDeliveryReceipt; dispatchAttempt?: number }
   /** A queued turn was dropped, folded or terminated before its hook claimed. */
-  | { type: 'type_ahead_turn_dropped'; turnId: string }
+  | { type: 'type_ahead_turn_dropped'; turnId: string; dispatchAttempt?: number }
   /** Complete live queue after binding a local CLI PID marker; includes records
    * restored by a replacement worker and reconciles daemon-side stale entries. */
-  | { type: 'type_ahead_queue_snapshot'; turnIds: string[] }
+  | { type: 'type_ahead_queue_snapshot'; turnIds: string[]; dispatchAttempts?: Record<string, number | null> }
   /** Provenance-only signal for a Web Terminal / sandbox hook direct-submit.
    *  Sent unconditionally when the submit hook fires, even when the worker has
    *  no prompt_ready (the exact stuck-after-terminal case this card fix
@@ -3570,6 +3669,8 @@ export type WorkerToDaemonBase =
       activationToken: string;
     }
   | { type: 'cli_session_id'; codexCleanupTarget?: Session['codexCleanupTarget']; cliSessionId: string; turnId?: string; dispatchAttempt?: number }
+  /** A confirmed CLI write delivered these exact catalog fingerprints to the named native conversation. */
+  | ({ type: 'delivered_prompt_catalog' } & DeliveredPromptCatalog)
   /** Executor-observed active runtime. Unlike the frozen Session launch config,
    * these fields follow in-session model and effort changes reported by the CLI. */
   | {
@@ -3731,6 +3832,8 @@ export type WorkerToDaemonBase =
        *  (fresh spawn or adopted attach; omitted on warm persistent reattach). */
       traeHome?: string;
       persistentReattach?: true;
+      /** Live runtime reported by this Codex App spawn before prompt readiness. */
+      codexAppRuntime?: { model: string; reasoningEffort?: string };
       appliedModelPin?: import('./services/codex-model-selection.js').CodexModelPinApplied;
       topicEffort?: { model: string; effort: import('./services/codex-reasoning-effort.js').CodexReasoningEffort; variant: 'standard' | 'max' };
       attemptId: string;
@@ -3807,8 +3910,8 @@ export type WorkerToDaemonBase =
   | { type: 'cli_recap'; text: string; turnId?: string; dispatchAttempt?: number }
   /** Completed public narration for the live card only. */
   | { type: 'codex_commentary'; turnId: string; dispatchAttempt?: number; text: string }
-  /** Redacted execution observation for the daemon notification clock only. */
-  | { type: 'turn_progress'; turnId: string; dispatchAttempt?: number; stage: import('./services/cli-progress-notice.js').ProgressStage }
+  /** Redacted execution observation for the notice clock and live card. */
+  | { type: 'turn_progress'; turnId: string; dispatchAttempt?: number; stage: import('./services/cli-progress-notice.js').ProgressStage; toolActivity?: import('./services/task-progress-activity.js').ToolActivity }
   | { type: 'codex_app_activity'; turnId: string; dispatchAttempt?: number; event: 'progress' | 'disconnected' | 'reconnected' }
   /** Incremental model thinking (CoT) attributed to an active Lark turn.
    * `entries` is the FULL cumulative list so far (not a delta) — each entry
@@ -3965,7 +4068,8 @@ export type WorkerToDaemonBase =
   /** A normal success acknowledgement for one app-server accepted steer.
    * `appTurnId` is diagnostic/protocol identity; `turnId` is the immutable
    * botmux/Lark reply route. This must never enter the attention path. */
-  | { type: 'steer_accepted'; appTurnId: string; turnId: string }
+  | { type: 'steer_accepted'; appTurnId: string; turnId: string; dispatchId?: string; dispatchAttempt?: number }
+  | { type: 'steer_progress'; phase: 'attempt' | 'accepted' | 'fallback' | 'unknown'; appTurnId: string; turnId: string; dispatchId: string; dispatchAttempt?: number }
   /** Claude Code `/btw` side answer, read from its overlay (never in the
    *  transcript). `turnId` is the `/btw` passthrough's turn. */
   | {

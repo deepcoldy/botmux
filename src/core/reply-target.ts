@@ -288,7 +288,7 @@ export interface TurnReplyTarget extends Omit<ReplyTargetEntry, 'updatedAt'> {
  *  message, `join_…` auto-start join). Every synthetic turn — `schedule:…`,
  *  `trg_…`, `board:…`, `workflow-event:…` — has no human behind it. */
 export function isHumanInboundTurnId(turnId: string | undefined): boolean {
-  return typeof turnId === 'string' && (turnId.startsWith('om_') || turnId.startsWith('join_'));
+  return typeof turnId === 'string' && (turnId.startsWith('om_') || turnId.startsWith('join_') || /^[1-9]\d{0,31}$/.test(turnId));
 }
 
 export function registryTurnMayAuthenticateHuman(
@@ -613,6 +613,7 @@ export function inheritTurnReplyRouting(ds: DaemonSession, sourceTurnId: string 
     ...(prior?.substituteOwnerDelivery ? {
       substituteOwnerDelivery: true,
       ...(prior.substituteOwnerQuote ? { substituteOwnerQuote: true } : {}),
+      ...(prior.substituteOwnerPolicy ? { substituteOwnerPolicy: structuredClone(prior.substituteOwnerPolicy) } : {}),
     } : {}),
     updatedAt: new Date().toISOString(),
   } };
@@ -627,7 +628,7 @@ export function beginReplyTargetTurn(
   replyRootId: string | undefined,
   turnId: string,
   nowIso = new Date().toISOString(),
-  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
+  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; substituteOwnerPolicy?: import('../types.js').SubstituteOwnerTurnPolicy; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
 ): void {
   if (isLarkChatId(replyRootId)) replyRootId = undefined;
   // #597: the frozen per-turn dispatch context — the authoritative reply target
@@ -702,6 +703,7 @@ export function beginReplyTargetTurn(
     ...(opts?.substitute && opts?.substituteReplyAsOwner === true ? {
       substituteOwnerDelivery: true,
       ...(opts.quoteOnly === true ? { substituteOwnerQuote: true } : {}),
+      ...(opts.substituteOwnerPolicy ? { substituteOwnerPolicy: structuredClone(opts.substituteOwnerPolicy) } : {}),
     } : {}),
     ...(opts?.senderOpenId ? { senderOpenId: opts.senderOpenId } : {}),
     ...(opts?.participants?.length ? { participants: dedupeParticipants(opts.participants) } : {}),

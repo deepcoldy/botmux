@@ -24,9 +24,10 @@ import {
 } from '../../services/qoder-permission-mode.js';
 
 /** Bot 配置页的分类 tab。放在这个轻量模块里：⌘K 索引（入口包）要按它生成条目，页面本身很重。 */
-export type BotDefaultsTab = 'common' | 'memory' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
+export type BotDefaultsTab = 'overview' | 'common' | 'memory' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
 
 export const BOT_DEFAULTS_TABS: readonly BotDefaultsTab[] = [
+  'overview',
   'common',
   'memory',
   'oncall',
@@ -42,6 +43,7 @@ export const BOT_DEFAULTS_TABS: readonly BotDefaultsTab[] = [
  * 中，供路由解析、深链归一化、⌘K 索引与区块登记表使用。
  */
 export const BOT_DEFAULTS_CONFIG_TABS: readonly BotDefaultsTab[] = [
+  'overview',
   'common',
   'memory',
   'sessions',
@@ -51,6 +53,7 @@ export const BOT_DEFAULTS_CONFIG_TABS: readonly BotDefaultsTab[] = [
 ];
 
 export const BOT_DEFAULTS_TAB_LABEL_KEYS: Readonly<Record<BotDefaultsTab, string>> = {
+  overview: 'botDefaults.tabOverview',
   common: 'botDefaults.tabCommon',
   memory: 'botDefaults.tabMemory',
   oncall: 'botDefaults.tabOncall',
@@ -1119,7 +1122,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || text(bot.disabledPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
       || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
-      || bot.followUpReply || bot.foldBackgroundUpdates || bot.privateCard || bot.writableTerminalLinkInCard
+      || bot.followUpReply || bot.foldBackgroundUpdates === false || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')
       || bot.replyCardActions || bot.replyCardNextStep === false || (bot.replyCardRecap !== undefined && bot.replyCardRecap !== (bot.replyCardRecapDefault ?? true)) || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false || bot.cotShowThinking === false
       || bot.replyCardShowTools === false || bot.replyCardNativeCot
@@ -1468,35 +1471,8 @@ export async function fetchBotDefaults(): Promise<LoadBotsResult> {
   }
 }
 
-export type SubstituteTargetResolution = {
-  input?: string;
-  ok?: boolean;
-  appId?: string;
-  openId?: string;
-  name?: string;
-  avatarUrl?: string;
-  reason?: 'cross_app_open_id' | 'not_visible' | 'resolve_failed' | 'unresolvable';
-};
-
-export async function resolveSubstituteTarget(
-  larkAppId: string,
-  target: BotSubstituteTarget,
-): Promise<{ ok: false; error: string } | { ok: true; resolution: SubstituteTargetResolution }> {
-  try {
-    const r = await fetch(`/api/bots/${encodeURIComponent(larkAppId)}/substitute-targets/resolve`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ target }),
-    });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      return { ok: false, error: body?.error ? `HTTP ${r.status}: ${body.error}` : `HTTP ${r.status}` };
-    }
-    return { ok: true, resolution: body?.resolution ?? {} };
-  } catch (e: any) {
-    return { ok: false, error: e?.message ?? String(e) };
-  }
-}
+export { resolveSubstituteTarget } from './substitute-target-api.js';
+export type { SubstituteTargetResolution } from './substitute-target-api.js';
 
 /** Machine-wide prompt-cache default from GET /api/settings; null when unset
  *  or unreadable (the bot section then resolves against built-in defaults). */

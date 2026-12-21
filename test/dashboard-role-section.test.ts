@@ -180,4 +180,28 @@ describe('RoleSection compare-and-set', () => {
     expect(h.save().props.disabled).toBe(true);
     expect(h.renderer.root.findByProps({ 'data-action': 'reload-role' }).props.disabled).toBe(false);
   });
+
+  it('keeps save button dirty when injectMode auto-save fails, then returns to clean after retry succeeds', async () => {
+    const h = await mount([
+      { body: { ok: true, role: 'v1', injectMode: 'every' } },
+    ], [
+      { status: 500, body: { ok: false, error: 'temporary_failure' } },
+      { body: { ok: true, role: 'v1', injectMode: 'once' } },
+    ]);
+
+    expect(h.save().props['data-state']).toBe('clean');
+
+    const menu = h.renderer.root.findByType(DropdownMenu);
+    await act(async () => { menu.props.onChange('once'); await flush(); });
+    // Auto-save failed: injectMode draft differs from snapshot, so save button must not look clean.
+    expect(h.save().props['data-state']).toBeUndefined();
+    expect(h.save().props.disabled).toBe(false);
+
+    await h.click(h.save());
+    expect(h.save().props['data-state']).toBe('clean');
+    expect(h.calls.filter(call => call.method === 'PUT').map(call => call.body)).toEqual([
+      { role: 'v1', injectMode: 'once', expectedRole: 'v1', expectedInjectMode: 'every' },
+      { role: 'v1', injectMode: 'once', expectedRole: 'v1', expectedInjectMode: 'every' },
+    ]);
+  });
 });

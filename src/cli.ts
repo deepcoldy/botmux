@@ -292,6 +292,7 @@ import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
+import { groupContextBlocksHistory } from './services/group-context-settings-store.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
@@ -303,6 +304,7 @@ import {
   selectUnifiedTransportProvenanceOwner,
 } from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
+import { supportsTaskSummary } from './services/task-progress-activity.js';
 import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import {
@@ -12319,6 +12321,10 @@ async function cmdHistory(rest: string[]): Promise<void> {
   // be refused even from a normal turn (env gate above can't see the argument).
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: appId }, 'history');
   await assertAssistantPeerSessionOrExit(s, 'history');
+  if (groupContextBlocksHistory(appId, s.chatId, resolveDataDir())) {
+    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取群历史。请用户补充必要信息。');
+    process.exit(1);
+  }
 
   const validScopes = new Set(['session', 'thread', 'chat', 'ambient']);
   if (!validScopes.has(scopeArg)) {
@@ -12512,6 +12518,10 @@ async function cmdQuoted(rest: string[]): Promise<void> {
   const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup });
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
+  if (groupContextBlocksHistory(appId, quotedSession.chatId, resolveDataDir())) {
+    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取引用或下载附件。请用户补充必要信息。');
+    process.exit(1);
+  }
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到
   // bot 所在任何群/私聊里别人的消息）。
   const chatLocked = remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
@@ -12533,6 +12543,7 @@ async function cmdQuoted(rest: string[]): Promise<void> {
       decorate: message => decorateSessionCliLinkRefResult({
         sessionId: sid, appId, sourceType: 'quoted', sourceId: message.messageId, value: message,
       }),
+      isChatBlocked: chatId => groupContextBlocksHistory(appId, chatId ?? '', resolveDataDir()),
     });
     const result = await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: quotedSession.chatId, work: read });
     if (readOptions.batch) {
@@ -18597,7 +18608,7 @@ async function cmdSend(
                 larkAppId: appId,
                 sessionId: sid,
                 cliId,
-                planSinceMs: cliId === 'codex' ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+                planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,
                 fresh: effectiveResponseKind === 'final',
@@ -18609,7 +18620,7 @@ async function cmdSend(
                 showEffortSource: resolveReplyFooterPolicy(renderSnapshot.footerPreferences).effortSource,
                 canStop: replyCardPresentation(botCfg, targetChatId).canStop && botCfg.codexRpcInput !== true,
                 preserveStoredAskFooter: true,
-                codexSummary: cliId === 'codex' && !hidden && isBotTaskProgressEnabled(appId),
+                codexSummary: supportsTaskSummary(cliId) && !hidden && isBotTaskProgressEnabled(appId),
                 ...(taskProgress ? { taskProgress } : {}),
               }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
                 phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink, privateIntake: privateOncallIntake });

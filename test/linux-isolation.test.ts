@@ -18,10 +18,20 @@ import { hostBwrap } from './helpers/host-bwrap.js';
 
 const supported = ['x64', 'arm64', 'ia32', 'arm'].includes(process.arch);
 const linux = process.platform === 'linux';
-const canRunBwrap = linux && spawnSync(hostBwrap(), [
-  '--ro-bind', '/', '/', '--unshare-user', '--unshare-pid', '--proc', '/proc',
-  '--', '/bin/true',
-], { stdio: 'ignore', timeout: 5_000 }).status === 0;
+const singleBwrapProbe = linux
+  ? spawnSync(hostBwrap(), [
+    '--ro-bind', '/', '/', '--unshare-user', '--unshare-pid', '--proc', '/proc',
+    '--', '/bin/true',
+  ], { encoding: 'utf8', timeout: 5_000 })
+  : undefined;
+const canRunBwrap = singleBwrapProbe?.status === 0;
+const singleBwrapReason = !canRunBwrap
+  ? singleBwrapProbe?.error?.message
+    ?? (singleBwrapProbe?.stderr?.trim() || `exit ${singleBwrapProbe?.status ?? singleBwrapProbe?.signal ?? 'unknown'}`)
+  : undefined;
+if (linux && !canRunBwrap) {
+  console.warn(`[linux-isolation] bwrap kernel-probe cases will SKIP — single-level bwrap probe failed or bwrap is absent: ${singleBwrapReason}`);
+}
 const repoRoot = realpathSync(fileURLToPath(new URL('..', import.meta.url)));
 const bwrapArgs = ['--ro-bind', '/', '/', '--unshare-user', '--unshare-pid',
   '--unshare-net', '--proc', '/proc', '--dev', '/dev', '--'];
@@ -45,6 +55,15 @@ const canNestBwrap = nestedBwrap?.status === 0;
 if (nestedBwrap && !canNestBwrap) {
   const why = nestedBwrap.error?.message ?? (nestedBwrap.stderr.trim() || `exit ${nestedBwrap.status ?? nestedBwrap.signal}`);
   console.warn(`[linux-isolation] nested-namespace cases will SKIP — this host cannot run bwrap inside bwrap: ${why}`);
+}
+// CI must deliver working bwrap (single-level AND nested; scripts/ci-enable-bwrap.sh):
+// fail loudly instead of silently skipping the kernel-probe coverage when either level
+// is unavailable. Non-Linux hosts and unsupported architectures keep their exemption.
+if (process.env.CI && linux && supported && !canNestBwrap) {
+  const why = nestedBwrap
+    ? (nestedBwrap.error?.message ?? (nestedBwrap.stderr.trim() || `exit ${nestedBwrap.status ?? nestedBwrap.signal}`))
+    : singleBwrapReason;
+  throw new Error(`bwrap kernel-probe cases must not be skipped in CI: ${why}; scripts/ci-enable-bwrap.sh no longer delivers working namespaces`);
 }
 const itNested = it.skipIf(!canNestBwrap);
 // 阳性对照：不启用兼容过滤时，同一套 bwrap 与 --cap-drop ALL 下允许创建嵌套 userns。

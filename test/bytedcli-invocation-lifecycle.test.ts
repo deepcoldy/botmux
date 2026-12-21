@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, writeFileSync, rmSync, watch, fsyncSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, writeFileSync, rmSync, watch, fsyncSync, realpathSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
@@ -14,13 +14,19 @@ import { runBytedcliAuditRunner } from '../src/cli/bytedcli-audit-run.js';
 import { prepareTriggerUserCliEnv, publishActiveTurn, writeSessionIdentity } from '../src/core/cli-identity.js';
 import { readDashboardBytedcliAudit } from '../src/dashboard/bytedcli-audit-api.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
+import { bytedcliAuditCommitLockRoot, withBytedcliAuditCommitLockSync } from '../src/core/bytedcli-audit-lock.js';
 
 const roots: string[] = []; const executors: BytedcliExecutor[] = []; const servers: IpcServerHandle[] = [];
-afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks();
+afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs();
   for (const server of servers.splice(0)) await server.close();
   for (const exe of executors.splice(0)) await exe.close();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
-function temp() { const root = mkdtempSync(join(tmpdir(), 'bytedcli-audit-adversarial-')); roots.push(root); return root; }
+function temp() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'bytedcli-audit-adversarial-'))); roots.push(root);
+  vi.stubEnv('SESSION_DATA_DIR', root);
+  withBytedcliAuditCommitLockSync(root, () => {});
+  return root;
+}
 function deferred() { let release!: () => void; const promise = new Promise<void>(r => release = r); return { promise, release }; }
 function fixture(kind: 'actor' | 'machine' = 'actor', custom: Record<string, any> = {}) {
   const root = temp(), auditRoot = join(root, 'audit'), audit = new BytedcliBrokerAudit(auditRoot);
@@ -70,6 +76,15 @@ describe('bytedcli invocation lifecycle', () => {
     expect(rows).toHaveLength(2); expect(rows.map(r => `${r.turnId}:${r.actorOpenId}`).sort()).toEqual(['turn-A:ou_A', 'turn-B:ou_B']);
     expect(rows.every(row => row.executionIdentity === 'actor' && row.success === true && row.dispatched === true)).toBe(true);
     expect(JSON.stringify(rows)).not.toMatch(/probe-private/);
+  });
+  it('refuses native execution without the shared commit root instead of creating a sandbox-local lock', async () => {
+    const root = temp(), commitRoot = bytedcliAuditCommitLockRoot(root), cli = join(root, 'cli'), executed = join(root, 'executed');
+    rmSync(commitRoot, { recursive: true, force: true });
+    writeFileSync(cli, `#!/bin/sh\ntouch '${executed}'\n`, { mode: 0o755 });
+    const error = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    expect(await runBytedcliAuditRunner([join(root, 'audit'), 'native-missing-lock', 'cli_probe', 'native', cli])).toBe(77);
+    expect(existsSync(executed)).toBe(false); expect(existsSync(commitRoot)).toBe(false);
+    expect(error).toHaveBeenCalledWith('bytedcli: invocation audit unavailable; command was not executed\n');
   });
   it('native cancellation forwards signal and records unknown without delaying exit', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] }); const root = temp(), cli = join(root, 'cli'), started = deferred();

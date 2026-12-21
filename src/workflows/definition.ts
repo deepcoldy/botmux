@@ -19,6 +19,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
 import { canonicalJsonStringify } from '../utils/canonical-json.js';
+import { safeRecord } from '../utils/zod-safe-record.js';
 
 // Compatibility export for callers that historically imported the encoder
 // from the legacy definition module.
@@ -79,7 +80,7 @@ export const BoundJsonValueSchema: z.ZodType<unknown> = z.lazy(() =>
     z.null(),
     OutputRefSpecSchema,
     z.array(BoundJsonValueSchema),
-    z.record(BoundJsonValueSchema).refine(
+    z.record(z.string(), BoundJsonValueSchema).refine(
       (obj) => !Object.prototype.hasOwnProperty.call(obj, '$ref'),
       { message: '`$ref` must appear in an exact `{ "$ref": <string> }` object — no extra keys allowed' },
     ),
@@ -99,7 +100,7 @@ export type HumanGate = z.infer<typeof HumanGateSchema>;
 
 // JSON Schema is opaque to us — workflow author owns validation rules,
 // runtime just feeds the schema to Ajv when validating output.
-export const OutputSchemaSchema = z.record(z.unknown());
+export const OutputSchemaSchema = z.record(z.string(), z.unknown());
 
 const NodeBaseShape = {
   description: z.string().optional(),
@@ -229,15 +230,26 @@ export type WorkflowNode = z.infer<typeof WorkflowNodeSchema>;
  * imported workflow cannot escape the run directory.
  */
 export const NODE_ID_PATTERN = /^[A-Za-z0-9_.-]+$/;
+const RESERVED_NODE_IDS = new Set(['__proto__', 'constructor', 'prototype']);
+const RESERVED_NODE_ID_MESSAGE = 'nodeId must not be a reserved prototype key (__proto__, constructor, prototype)';
 const NodeIdSchema = z.string().regex(
   NODE_ID_PATTERN,
   'nodeId must match [A-Za-z0-9_.-]+ (no path separators or whitespace)',
+).refine(
+  id => !RESERVED_NODE_IDS.has(id),
+  RESERVED_NODE_ID_MESSAGE,
 );
+
+// Zod 4's record parser drops `__proto__` keys before the key schema runs
+// (prototype-pollution hardening), which would turn an explicit rejection into
+// a silent drop. safeRecord restores the fail-closed rejection; constructor /
+// prototype still reach NodeIdSchema's reserved-id refine.
+const NodesSchema = safeRecord(NodeIdSchema, WorkflowNodeSchema, { protoMessage: RESERVED_NODE_ID_MESSAGE });
 
 export const WorkflowDefinitionSchema = z.object({
   workflowId: z.string().min(1),
   version: z.number().int().positive(),
-  params: z.record(ParamDefSchema).optional(),
+  params: z.record(z.string(), ParamDefSchema).optional(),
   defaults: z
     .object({
       retryPolicy: RetryPolicySchema.optional(),
@@ -256,7 +268,7 @@ export const WorkflowDefinitionSchema = z.object({
       maxConcurrency: z.number().int().positive().optional(),
     })
     .optional(),
-  nodes: z.record(NodeIdSchema, WorkflowNodeSchema),
+  nodes: NodesSchema,
 });
 export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;
 

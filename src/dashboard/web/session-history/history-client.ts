@@ -3,7 +3,9 @@ import type { HistoryState } from './types.js';
 
 export const SESSION_HISTORY_FIRST_PAGE_LIMIT = 25;
 export const SESSION_HISTORY_EARLIER_PAGE_LIMIT = 30;
-export const SESSION_HISTORY_PRELOAD_CONCURRENCY = 1;
+export const SESSION_HISTORY_PRELOAD_CONCURRENCY = 2;
+export const SESSION_HISTORY_IDLE_PRELOAD_LIMIT = 12;
+const SESSION_HISTORY_PRELOAD_QUEUE_LIMIT = 16;
 
 export interface HistoryFetchResult {
   response: Response;
@@ -30,6 +32,7 @@ export function historyStateFromPage(sessionId: string, body: any): HistoryState
     scope: body.scope === 'chat' ? 'chat' : 'thread',
     hasMore: Boolean(body.hasMore && body.pageToken),
     ...(typeof body.pageToken === 'string' ? { pageToken: body.pageToken } : {}),
+    ...(body.cacheHit === true ? { needsRevalidate: true } : {}),
   };
 }
 
@@ -37,17 +40,37 @@ interface InitialEntry {
   sessionId: string;
   controller: AbortController;
   promise: Promise<HistoryFetchResult>;
+  /** Shared by every A→B→A caller of the same cache-only miss. */
+  foregroundFallback?: Promise<HistoryFetchResult>;
   background: boolean;
   countedAsBackground: boolean;
   cacheInvalidated: boolean;
+  cacheOnly: boolean;
+  activityAt?: number;
+  historyRevision?: number;
+}
+
+interface PreloadEntry {
+  sessionId: string;
+  cacheOnly: boolean;
+  activityAt?: number;
+  historyRevision?: number;
+}
+
+export interface HistoryPreloadOptions {
+  /** `only` is guaranteed not to trigger any Feishu OpenAPI read. */
+  cache?: 'only' | 'prefer';
+  activityAt?: number;
+  historyRevision?: number;
 }
 
 type FetchImplementation = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 /**
- * Shares initial reads between hover/idle prefetch and the real modal. Only one
- * background request runs at a time; opening any session aborts unrelated work
- * and promotes an already-running read for that session instead of duplicating it.
+ * Shares initial reads between hover/idle prefetch and the real modal. Idle reads
+ * are local-cache-only and may finish beside a foreground dialog; remote hover
+ * reads are abortable and yield immediately. Queued neighbors survive a modal
+ * open/close instead of being discarded wholesale.
  */
 export class SessionHistoryRequestCoordinator {
   private readonly fetchImpl: FetchImplementation;
@@ -56,7 +79,7 @@ export class SessionHistoryRequestCoordinator {
   private readonly initialRequests = new Map<string, InitialEntry>();
   private readonly foregroundControllers = new Map<string, Set<AbortController>>();
   private readonly backgrounds = new Set<InitialEntry>();
-  private queue: string[] = [];
+  private queue: PreloadEntry[] = [];
   private activeBackgrounds = 0;
   private foregroundSessionId: string | undefined;
 
@@ -77,11 +100,15 @@ export class SessionHistoryRequestCoordinator {
       this.cancelForeground(this.foregroundSessionId);
     }
     this.foregroundSessionId = sessionId;
-    this.queue = [];
     for (const entry of [...this.backgrounds]) {
-      if (entry.sessionId === sessionId) this.promote(entry);
-      else entry.controller.abort();
+      if (entry.sessionId === sessionId) {
+        if (!entry.cacheOnly) this.promote(entry);
+      } else if (!entry.cacheOnly) {
+        entry.cacheInvalidated = true;
+        entry.controller.abort();
+      }
     }
+    this.pumpPreloads();
   }
 
   deactivate(sessionId: string): void {
@@ -97,18 +124,77 @@ export class SessionHistoryRequestCoordinator {
     if (existing?.controller.signal.aborted) {
       this.initialRequests.delete(sessionId);
     } else if (existing) {
-      if (existing.background) this.promote(existing);
-      return existing.promise;
+      if (!existing.cacheOnly) {
+        if (existing.background) this.promote(existing);
+        return existing.promise;
+      }
+      // A local-only idle read remains useful when it yields a valid cached page.
+      // On a miss, rejection, non-OK response or an invalid/unusable body, follow
+      // it with exactly one shared foreground remote read rather than promoting a
+      // request whose URL contract forbids Feishu access. The fallback is memoized
+      // on the entry so concurrent open() callers share the single remote read.
+      const localPageUsable = (result: HistoryFetchResult): boolean => Boolean(
+        result?.response?.ok
+        && result.body?.ok !== false
+        && isHistoryPage(result.body)
+        && result.body?.cacheMiss !== true,
+      );
+      const startRemoteFallback = () => {
+        if (this.initialRequests.get(sessionId) === existing) this.initialRequests.delete(sessionId);
+        return this.startInitial(sessionId, false).promise;
+      };
+      existing.foregroundFallback ??= existing.promise.then(
+        result => {
+          if (this.foregroundSessionId !== sessionId) return result;
+          return localPageUsable(result) ? result : startRemoteFallback();
+        },
+        err => {
+          if (this.foregroundSessionId !== sessionId) throw err;
+          return startRemoteFallback();
+        },
+      );
+      return existing.foregroundFallback;
     }
     return this.startInitial(sessionId, false).promise;
   }
 
-  preload(sessionId: string): void {
-    if (!sessionId || this.foregroundSessionId || this.cache.has(sessionId)
-      || this.initialRequests.has(sessionId) || this.queue.includes(sessionId)) return;
-    this.queue.push(sessionId);
-    // Hover can move across many rows quickly; retain only the newest handful.
-    if (this.queue.length > 4) this.queue.splice(0, this.queue.length - 4);
+  preload(sessionId: string, options: HistoryPreloadOptions = {}): void {
+    const cacheOnly = options.cache === 'only';
+    if (!sessionId || this.cache.has(sessionId) || (this.foregroundSessionId && !cacheOnly)) return;
+    const existing = this.initialRequests.get(sessionId);
+    if (existing) {
+      if (!existing.background || existing.cacheOnly === cacheOnly) return;
+      if (!cacheOnly && existing.cacheOnly) {
+        // Hover/pointer intent upgrades a still-pending local read to one remote
+        // preload. Its late result is barred from replacing the fresher page.
+        existing.cacheInvalidated = true;
+        existing.controller.abort();
+        this.initialRequests.delete(sessionId);
+        this.backgrounds.delete(existing);
+        if (existing.countedAsBackground) {
+          existing.countedAsBackground = false;
+          this.activeBackgrounds = Math.max(0, this.activeBackgrounds - 1);
+        }
+      } else {
+        return;
+      }
+    }
+    const queued = this.queue.find(entry => entry.sessionId === sessionId);
+    if (queued) {
+      queued.cacheOnly = queued.cacheOnly && cacheOnly;
+      queued.activityAt = options.activityAt ?? queued.activityAt;
+      queued.historyRevision = options.historyRevision ?? queued.historyRevision;
+      return;
+    }
+    this.queue.push({
+      sessionId,
+      cacheOnly,
+      ...(typeof options.activityAt === 'number' ? { activityAt: options.activityAt } : {}),
+      ...(typeof options.historyRevision === 'number' ? { historyRevision: options.historyRevision } : {}),
+    });
+    if (this.queue.length > SESSION_HISTORY_PRELOAD_QUEUE_LIMIT) {
+      this.queue.splice(0, this.queue.length - SESSION_HISTORY_PRELOAD_QUEUE_LIMIT);
+    }
     this.pumpPreloads();
   }
 
@@ -130,11 +216,16 @@ export class SessionHistoryRequestCoordinator {
     }));
   }
 
-  private startInitial(sessionId: string, background: boolean): InitialEntry {
+  private startInitial(
+    sessionId: string,
+    background: boolean,
+    options: { cacheOnly?: boolean; activityAt?: number; historyRevision?: number } = {},
+  ): InitialEntry {
+    const cacheOnly = options.cacheOnly === true;
     const controller = new AbortController();
     const params = new URLSearchParams({
       limit: String(SESSION_HISTORY_FIRST_PAGE_LIMIT),
-      cache: 'prefer',
+      cache: cacheOnly ? 'only' : 'prefer',
     });
     if (background) params.set('preload', '1');
     const entry = {} as InitialEntry;
@@ -146,6 +237,9 @@ export class SessionHistoryRequestCoordinator {
       background,
       countedAsBackground: background,
       cacheInvalidated: false,
+      cacheOnly,
+      ...(typeof options.activityAt === 'number' ? { activityAt: options.activityAt } : {}),
+      ...(typeof options.historyRevision === 'number' ? { historyRevision: options.historyRevision } : {}),
     } satisfies InitialEntry);
     this.initialRequests.set(sessionId, entry);
     if (background) {
@@ -164,9 +258,12 @@ export class SessionHistoryRequestCoordinator {
     promise.then(cleanup, cleanup);
     if (background) {
       promise.then(result => {
-        if (entry.cacheInvalidated) return;
+        if (entry.cacheInvalidated || result.body?.cacheMiss === true) return;
         if (result.response.ok && result.body?.ok !== false && isHistoryPage(result.body)) {
-          this.cache.put(sessionId, historyStateFromPage(sessionId, result.body), false);
+          const state = historyStateFromPage(sessionId, result.body);
+          if (entry.activityAt !== undefined) state.activityAt = entry.activityAt;
+          if (entry.historyRevision !== undefined) state.historyRevision = entry.historyRevision;
+          this.cache.put(sessionId, state, false);
         }
       }).catch(() => { /* best-effort prefetch */ });
     }
@@ -179,7 +276,7 @@ export class SessionHistoryRequestCoordinator {
   }
 
   private promote(entry: InitialEntry): void {
-    if (!entry.background) return;
+    if (!entry.background || entry.cacheOnly) return;
     entry.background = false;
     this.backgrounds.delete(entry);
     this.registerForegroundController(entry.sessionId, entry.controller);
@@ -190,11 +287,12 @@ export class SessionHistoryRequestCoordinator {
   }
 
   private pumpPreloads(): void {
-    if (this.foregroundSessionId) return;
     while (this.activeBackgrounds < this.preloadConcurrency && this.queue.length > 0) {
-      const sessionId = this.queue.shift()!;
-      if (this.cache.has(sessionId) || this.initialRequests.has(sessionId)) continue;
-      void this.startInitial(sessionId, true).promise.catch(() => { /* best-effort prefetch */ });
+      const index = this.queue.findIndex(entry => !this.foregroundSessionId || entry.cacheOnly);
+      if (index < 0) return;
+      const [entry] = this.queue.splice(index, 1);
+      if (!entry || this.cache.has(entry.sessionId) || this.initialRequests.has(entry.sessionId)) continue;
+      void this.startInitial(entry.sessionId, true, entry).promise.catch(() => { /* best-effort prefetch */ });
     }
   }
 
@@ -248,10 +346,11 @@ export function selectHistoryPreloadCandidates<T>(
   rows: readonly T[],
   supportsHistory: (row: T) => boolean,
   activityAt: (row: T) => number | undefined,
-  limit = 3,
+  limit = SESSION_HISTORY_IDLE_PRELOAD_LIMIT,
 ): T[] {
   const selected: Array<{ row: T; activity: number }> = [];
   const seen = new Set<string>();
+  const cappedLimit = Math.max(1, Math.min(15, Math.floor(limit)));
   for (const row of rows) {
     const sessionId = String((row as { sessionId?: unknown }).sessionId ?? '');
     if (!sessionId || seen.has(sessionId) || !supportsHistory(row)) continue;
@@ -260,7 +359,7 @@ export function selectHistoryPreloadCandidates<T>(
     let index = selected.length;
     while (index > 0 && (selected[index - 1]?.activity ?? 0) < activity) index -= 1;
     selected.splice(index, 0, { row, activity });
-    if (selected.length > Math.max(1, Math.min(4, limit))) selected.pop();
+    if (selected.length > cappedLimit) selected.pop();
   }
   return selected.map(item => item.row);
 }

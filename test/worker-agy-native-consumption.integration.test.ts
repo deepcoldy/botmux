@@ -354,10 +354,13 @@ describe('worker Antigravity native input consumption', () => {
   }, 100_000);
 
   it('acknowledges native consumption that agy records only after the submit returned', async () => {
-    const worker = startWorker('prompt', 'antigravity', { ownTranscript: true, transcriptLagMs: 1_500 });
+    const worker = startWorker('prompt', 'antigravity', { ownTranscript: true, transcriptLagMs: 3_000 });
     await waitFor(() => worker.messages.some(m => m.type === 'queued_activation_submitted'), worker.logs, 30_000);
-    expect(consumedReceipts(worker.messages)).toEqual([]);
     await waitFor(() => consumedReceipts(worker.messages).length > 0, worker.logs, 15_000);
+    const submittedIdx = worker.messages.findIndex(m => m.type === 'queued_activation_submitted');
+    const consumedIdx = worker.messages.findIndex(m => m.type === 'native_input_consumed');
+    expect(submittedIdx).toBeGreaterThanOrEqual(0);
+    expect(consumedIdx).toBeGreaterThan(submittedIdx);
     expect(consumedReceipts(worker.messages)).toEqual([expect.objectContaining({
       type: 'native_input_consumed', turnId: 'om_initial', proofKind: 'antigravity_transcript_user_input',
     })]);

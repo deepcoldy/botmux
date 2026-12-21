@@ -105,6 +105,7 @@ export interface LarkToolBindingFacts {
   headless?: { id: string; source: string };
   adoptMode?: boolean;
   existingAppServerEndpoint?: string;
+  sharedServer?: unknown;
   /** The backend the session actually runs on, not the bot's default. */
   backendType: import('../adapters/backend/types.js').BackendType;
 }
@@ -120,7 +121,7 @@ export type WorkflowLarkBindingMode = boolean | 'v3-ephemeral';
  * Old/adopt/remote sessions, external app-servers and ordinary workflow workers
  * do not use it. A daemon-registered v3 ephemeral attempt is the sole exception. */
 export function larkToolBindingEffective(config: LarkToolBindingFacts, workflow: WorkflowLarkBindingMode = false): boolean {
-  return !(workflow === true || config.adoptMode || config.existingAppServerEndpoint
+  return !(workflow === true || config.adoptMode || config.existingAppServerEndpoint || config.sharedServer
     || isRemoteBackendId(config.backendType) || !larkToolIdentityEnabled(config));
 }
 

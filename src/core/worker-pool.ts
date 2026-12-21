@@ -38,6 +38,7 @@ import { forgetGroupJoinStatusReceipt, isGroupJoinStatusTurn, publishGroupJoinSt
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted, observeUnwrittenScheduledReplayRejection } from './recovery-outcome.js';
 import { bridgePostText, finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
+import { isToolActivity, supportsTaskSummary } from '../services/task-progress-activity.js';
 import { boundedPublicCommentary } from '../services/codex-app-cot.js';
 import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress, shouldEmitAntigravityBackgroundReply } from '../services/antigravity-background-reply.js';
 import { ANTIGRAVITY_PROVIDER_DEDUP_MS, antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery, type AntigravityBackgroundDeliveryIdentity } from '../services/antigravity-background-delivery.js';
@@ -79,6 +80,7 @@ import {
   promoteTypeAheadPromptTurn,
   reconcileTypeAheadPromptTurns,
 } from './type-ahead-prompt-queue.js';
+import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from './message-delivery.js';
 import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
 import { runtimeStartRefusal } from '../services/runtime-reservation.js';
 import { observeTraexInstall, observeReattachedTraexSnapshot, verifyReattachedTraexSnapshotFresh } from '../services/traex-install-watch.js';
@@ -131,7 +133,7 @@ import { isHookPermissionAsk } from './ask-hook/types.js';
 import { captureCodexCleanupRelease, type CodexCleanupReleaseTicket } from '../services/codex-cleanup-release.js';
 import { removeP2pForceTopicRoot } from '../services/p2p-force-topic-store.js';
 import { archiveCodexForCleanup, codexCleanupArchiveEnabled, ownedLocalCodex } from '../services/codex-cleanup-archive.js';
-import { trackStartingCardPublication } from './starting-card-publication.js';
+import { pendingStartingCardPublication, trackStartingCardPublication } from './starting-card-publication.js';
 import {
   abortUnissuedStreamingCardPostAttempt,
   acquireLegacyMigrationStreamingCardPostSlot,
@@ -201,7 +203,7 @@ import { sessionPromptInjection, type PromptInjection } from './prompt-injection
 import { SessionPromptInjectionUpdater } from './session-prompt-injection-update.js';
 import { zeroPromptInjectionUnsupportedReason } from './zero-prompt-support.js';
 import { inheritSessionLaunchConfiguration } from './session-launch-inheritance.js';
-import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret } from '../adapters/cli/sandbox-mode.js';
+import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret, resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 /**
  * Worker pool — manages forking, killing, and lifecycle of worker processes.
  * Extracted from daemon.ts for modularity.
@@ -276,6 +278,8 @@ import {
 import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './reply-delivery.js';
 import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, substituteOwnerDeliveryDecision, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
+import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
+import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
 import {
   externalAuthorizationTerminalReceiptKindFor,
@@ -354,7 +358,12 @@ import {
 import { resolveSessionEnv, sessionSkipsBotEnvSet, type ResolvedSessionEnv } from './session-env-resolve.js';
 import { applyRespawnConfigPatch } from './respawn-config-patch.js';
 import { sessionEnvFingerprint } from '../services/session-env-stamp.js';
-import { normalizeExistingAppServerEndpoint } from './existing-app-server.js';
+import {
+  isAntigravityExistingAppServerConfig,
+  isCodexExistingAppServerConfig,
+  normalizeExistingAppServerEndpoint,
+  type SharedServerBinding,
+} from './existing-app-server.js';
 import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
 import {
   isExistingAppServerSharedAdoptPersistedSession,
@@ -365,7 +374,13 @@ import { closeResidualClause } from './close-residual.js';
 import { notifySessionClose } from '../features/preview-card/lifecycle-hook.js';
 import { logger } from '../utils/logger.js';
 import { createCliAdapterSync, type CliAdapterOptions } from '../adapters/cli/registry.js';
-import { antigravityTransport } from '../services/antigravity-transport.js';
+import { antigravityTransport, readAntigravityTransportMarker } from '../services/antigravity-transport.js';
+import { AgyCliServerClient, createAntigravitySharedServerBinding } from '../services/antigravity-shared-server.js';
+import {
+  antigravitySharedOpeningTakeoverWriteOptions,
+  captureAntigravitySharedOpeningTakeoverSnapshot,
+  openAntigravitySharedConversation,
+} from './shared-antigravity-opening.js';
 import { doubaoTransport } from '../services/doubao-transport.js';
 import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { cliSupportsConfigDir } from './cli-config-dir.js';
@@ -426,7 +441,10 @@ import { getSessionUsageSnapshot, getSessionUsageWithContext } from './cost-calc
 import { resolveRoleInjection } from './role-resolver.js';
 import { repairReplyMarkdown } from '../services/reply-markdown.js';
 import { renderBrandTemplate } from '../im/lark/brand-template.js';
-import { handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled } from '../im/lark/cot-message.js';
+import {
+  handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
+  cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
+} from '../im/lark/cot-message.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
@@ -434,6 +452,7 @@ import { ReplyCardWithdrawnError, TurnReplyCardStore } from '../services/turn-re
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
+import { groupContextBlocksHistory } from '../services/group-context-settings-store.js';
 import { replyToDocComment, chunkCommentText, unsubscribeDocFile, removeCommentReaction } from '../im/lark/doc-comment.js';
 import { listDocSubscriptionsForSession, removeDocSubscription } from '../services/doc-subs-store.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
@@ -1357,10 +1376,11 @@ export function getDaemonStreamingCardUsageSnapshot(
   const taskProgressBotCfg = (() => { try { return getBot(ds.larkAppId).config; } catch { return undefined; } })();
   const resolvedCli = effectiveCliId
     ?? ds.session?.cliLaunchSnapshot?.cliId ?? ds.session?.cliId ?? taskProgressBotCfg?.cliId;
-  const commentary = isCodexAppCliId(resolvedCli)
-    || ((resolvedCli === 'codex' || resolvedCli === 'antigravity') && taskProgressBotCfg?.followUpReply)
-    ? commentaryExecution(ds)?.execution.commentary?.notes
-    : undefined;
+  const enabled = supportsTaskSummary(resolvedCli);
+  const current = enabled || (resolvedCli === 'antigravity' && taskProgressBotCfg?.followUpReply)
+    ? commentaryExecution(ds)?.execution : undefined;
+  const commentary = resolvedCli === 'codex' && !taskProgressBotCfg?.followUpReply ? undefined : current?.commentary?.notes;
+  const toolActivity = enabled ? current?.toolActivity : undefined;
   const taskProgress = readRenderableSessionTaskProgress({
     larkAppId: ds.larkAppId,
     sessionId: ds.session.sessionId,
@@ -1379,7 +1399,9 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(idleAutoCompact ? { idleAutoCompact } : {}),
     ...(kimiCacheExpiryAutoCompact ? { kimiCacheExpiryAutoCompact } : {}),
     ...(commentary?.length ? { commentary: commentary.slice() } : {}),
+    ...(toolActivity ? { toolActivity } : {}),
     ...(taskProgress ? { taskProgress } : {}),
+    ...(isCodexAppCliId(resolvedCli) ? { executionDetails: codexAppDetailsButton(ds) } : {}),
     ...(commandButtons ? { commandButtons } : {}),
     ...(advisorNote ? { advisorNote } : {}),
     ...(advisorControl ? { advisorControl } : {}),
@@ -2238,8 +2260,14 @@ export interface WorkerPoolCallbacks {
   getSessionWorkingDir: (ds?: DaemonSession) => string;
   /** forkWorker refused a start because the session's working directory is
    *  gone; tell the chat and offer recovery. Fired just before the
-   *  {@link MissingWorkingDirError} is thrown, so callers need not reply. */
-  onMissingWorkingDir?: (ds: DaemonSession, path: string, ctx: { turnId?: string }) => void;
+   *  {@link MissingWorkingDirError} is thrown, so callers need not reply.
+   *  A returned promise is carried on that error: only resolving true confirms
+   *  delivery; every other outcome leaves durable seeds retryable. */
+  onMissingWorkingDir?: (
+    ds: DaemonSession,
+    path: string,
+    ctx: { turnId?: string },
+  ) => void | Promise<boolean | void>;
   getActiveCount: () => number;
   /** Prepare trigger-user CLI identity before a delayed raw-input turn. */
   prepareRawInputTurn?: (ds: DaemonSession, turnId: string) => void | Promise<void>;
@@ -3162,6 +3190,7 @@ function provenStructurallyPossible(ds: DaemonSession, botConfig?: BotConfig): b
     headless: ds.session.headless,
     adoptMode: !!ds.session.adoptedFrom && ds.session.projectImportSource !== 'resume_import',
     existingAppServerEndpoint: ds.session.existingAppServerEndpoint,
+    sharedServer: ds.session.sharedServer,
     backendType: ds.session.backendType ?? bot.backendType ?? config.daemon.backendType,
     larkToolBinding: process.platform === 'darwin' ? bot.larkToolBinding : true,
   });
@@ -3385,7 +3414,7 @@ export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boole
     const cfg = getBot(ds.larkAppId).config;
     return cfg.disableStreamingCard === true
       || (!!ds.chatId && !!cfg.noCardChats?.includes(ds.chatId))
-      // Per-turn substitute gate — see streamingCardDisabledFor in daemon.ts.
+      // Per-turn substitute gate — see streamingCardDisabledFor in turn-reaction-receipt.ts.
       // Callers with a turnId (screen updates) get an exact per-turn answer.
       || isSubstituteTurn(ds, turnId);
   } catch { return false; }
@@ -3683,8 +3712,12 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
       ...(todos ? { todos } : {}),
     };
   }
+  const rows = deliveryRows(ds);
+  const deliveries = rows && !isActiveTurnSilentSchedule(ds, ds.lastScreenStatus, now)
+    && !silentTurnReactions(ds) && !isSessionTransferring(ds) ? rows : undefined;
   if (ds.backgroundTaskCount && (ds.lastScreenStatus === 'working' || ds.lastScreenStatus === 'idle')) {
-    return { backgroundTasks: ds.backgroundTaskCount, ...(todos ? { todos } : {}) };
+    return { backgroundTasks: ds.backgroundTaskCount,
+      ...(deliveries ? { deliveries } : {}), ...(todos ? { todos } : {}) };
   }
   const working = activeRemoteWorkingSince(ds);
   if (working) {
@@ -3710,11 +3743,16 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
     && sessionProviderRecoveryPolicy(ds).enabled) {
     return { recoveryAt: recovery.nextAttemptAt, ...(recovery.nextAttemptAt <= now ? { due: true } : {}) };
   }
-  const waiting = sessionWaiting(ds, now);
+  let waiting = sessionWaiting(ds, now);
+  // The waiting hint describes transport capability. Prefer the exact follow-up's
+  // native result when both would occupy the same card.
+  if (deliveries && waiting?.reason === 'previous_turn' && ds.streamCardDisplayTarget?.mode === 'waiting-exact-turn'
+    && ds.streamCardDisplayTarget.turnId && latestDeliveryMatches(ds, ds.streamCardDisplayTarget.turnId)) waiting = undefined;
   const { cliId, observed } = visibleCardExecutionActivity(ds, now) ?? {};
   const notifyQueue = cliId === 'traex' && observed?.phase === 'model_queue'
     && readGlobalConfig().dashboard?.modelQueueNotify === true;
   const execLabel = streamCardExecutionLabel(cliId, observed, notifyQueue);
+  if (execLabel && deliveries) execLabel.deliveries = deliveries;
   if (execLabel && isCodexAppCliId(cliId) && !isActiveTurnSilentSchedule(ds, ds.lastScreenStatus, now)) {
     const queue = composeSessionQueueState(ds);
     if (queue?.status === 'known' && queue.pendingCount > 0) execLabel.queuedMessages = queue.pendingCount;
@@ -3731,11 +3769,13 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
     }
     return {
       waiting,
+      ...(deliveries ? { deliveries } : {}),
       ...(todos ? { todos } : {}),
       ...(idle ? { idleLabel: idle } : {}),
     };
   }
   if (execLabel) return execLabel;
+  if (deliveries) return { deliveries };
   return todos ? { ...(idle ? { idleLabel: idle } : {}), todos } : idle;
 }
 
@@ -7921,6 +7961,48 @@ function isStreamingCardParkedOrPending(ds: DaemonSession): boolean {
   );
 }
 
+// A newer repaint may replace a queued button PATCH. Keep the fallback
+// with the card until delivery, not with a single queued render.
+const pendingDetailsButton = new WeakMap<DaemonSession, { cardId?: string; token: string; owns: () => boolean }>();
+
+/** Defer Codex App's native bubble only when a usable main card can offer it. */
+function deferToStreamingCard(
+  ds: DaemonSession,
+  msg: Extract<WorkerToDaemon, { type: 'thinking_update' }>,
+  owns: () => boolean,
+): boolean {
+  if (!owns() || streamingCardDisabled(ds, msg.turnId)) return false;
+  const hasCard = () => isRealStreamingCardId(ds.streamCardId) && !!ds.streamCardNonce && !isStreamingCardParkedOrPending(ds);
+  const posting = ds.streamCardId === CARD_POSTING_SENTINEL
+    || (ds.streamCardPending && ds.streamCardPendingTurnId === msg.turnId);
+  if (!posting && !hasCard()) return false;
+  const display = deferCodexAppDetails(ds, msg);
+  if (display !== 'refresh') return display === 'deferred';
+
+  // The first POST may already have rendered without the button. Don't
+  // block IPC or let a late POST repaint a successor card.
+  const token = codexAppDetailsButton(ds)?.token;
+  if (!token) return true;
+  const pending = posting && pendingStartingCardPublication(ds, { waitForSettlement: true });
+  if (posting && !pending && !hasCard()) return false;
+  pendingDetailsButton.set(ds, { token, owns });
+  if (!pending) {
+    refreshStreamingCardUsage(ds, { stateChange: true });
+    return true;
+  }
+  void pending.then(() => {
+    const details = pendingDetailsButton.get(ds);
+    // POST reconciliation can already have queued the terminal card with
+    // this button. Never repaint it as working or race its delivery.
+    if (details?.token !== token || details.cardId || !owns() || codexAppDetailsButton(ds)?.token !== token) return;
+    if (hasCard()) return refreshStreamingCardUsage(ds, { stateChange: true });
+    // The terminal may already have cleared lastThinkingUpdate.
+    pendingDetailsButton.delete(ds);
+    openCodexAppDetails(ds, token);
+  }).catch(error => logger.warn(`[${tag(ds)}] execution details refresh skipped: ${String(error)}`));
+  return true;
+}
+
 function parkLiveStreamCardIfUnparked(ds: DaemonSession): void {
   if (!ds.streamCardNonce || ds.parkedStreamCardNonce !== ds.streamCardNonce) {
     parkStreamCard(ds);
@@ -11815,6 +11897,9 @@ export function scheduleCardPatch(
   if (streamingStatusCardSuppressed(ds, turnId)) return false;
   const cardId = opts?.detachedCard?.cardId ?? ds.streamCardId;
   if (!cardId || cardId === CARD_POSTING_SENTINEL) return false;
+  const details = pendingDetailsButton.get(ds);
+  if (details && !details.cardId && !opts?.detachedCard && !isStreamingCardParkedOrPending(ds)
+    && codexAppDetailsButton(ds)?.token === details.token) details.cardId = cardId;
   const userOnSettled = opts?.onSettled;
   const dedupRetry = opts?.dedupRetry;
   if (!userOnSettled && !dedupRetry) postTerminalCardSettles.delete(ds);
@@ -11902,13 +11987,27 @@ function flushCardPatch(ds: DaemonSession): void {
     inFlightStreamingCardPatchVisibleStatus.delete(ds);
   }
   let patchSucceeded = false;
+  const details = pendingDetailsButton.get(ds);
+  let writeStarted = false;
   updateMessage(appId, cardId, json, { beforeWrite: () => {
     if (!writeFence?.()) throw new Error('Streaming-card PATCH no longer owns its original card');
+    writeStarted = true;
   } })
     .then(() => {
       patchSucceeded = true;
     })
     .catch(err => {
+      // A repaint can retry a transient failure, but cannot deliver a button
+      // to a withdrawn or expired card. It may even own the first button.
+      const takeDetailsToken = (lostCard: boolean) => {
+        const queued = ds.pendingCardId === cardId;
+        if (!writeStarted || (queued && !lostCard)) return;
+        const pending = pendingDetailsButton.get(ds);
+        if (!pending || pending.cardId !== cardId || !pending.owns()) return;
+        if (pending !== details && !(queued && pendingStreamingCardPatchFence.get(ds)?.())) return;
+        pendingDetailsButton.delete(ds);
+        return pending.token;
+      };
       if (err instanceof MessageWithdrawnError
         || err instanceof MessageUpdateExpiredError
         || isStreamingCardTargetBlockedError(err)) {
@@ -11927,16 +12026,22 @@ function flushCardPatch(ds: DaemonSession): void {
         // forget the live new card and trigger a duplicate POST on the next
         // screen_update.
         if (writeFence?.() && ds.streamCardId === cardId && !isStreamingCardParkedOrPending(ds)) {
+          const token = reason === 'topic-blocked' ? undefined : takeDetailsToken(true);
           logger.warn(`[${tag(ds)}] Stream card ${reason}, clearing reference`);
           clearDedupReconcileRetryTimer(ds, cardId);
           invalidateTurnStreamingCardPostSlot(ds);
           ds.streamCardId = undefined;
           if (visibleStreamingCardStatus.get(ds)?.cardId === cardId) visibleStreamingCardStatus.delete(ds);
           persistStreamCardState(ds);
+          if (token) openCodexAppDetails(ds, token);
         } else {
           logger.debug(`[${tag(ds)}] Stale card ${cardId.substring(0, 12)} ${reason} (current: ${ds.streamCardId?.substring(0, 12) ?? 'none'})`);
         }
         return;
+      }
+      if (details && writeFence?.() && !isStreamingCardParkedOrPending(ds)) {
+        const token = takeDetailsToken(false);
+        if (token) openCodexAppDetails(ds, token);
       }
       const response = typeof err === 'object' && err !== null
         ? (err as { response?: { status?: unknown; data?: { code?: unknown; msg?: unknown; log_id?: unknown; logId?: unknown } } }).response
@@ -11975,6 +12080,9 @@ function flushCardPatch(ds: DaemonSession): void {
         if (wasStarting && patchVisibleStatus === 'working') {
           syncUsageRefreshTimer(ds);
         }
+      }
+      if (confirmedDelivery && details && details.cardId === cardId && pendingDetailsButton.get(ds) === details) {
+        pendingDetailsButton.delete(ds);
       }
       onSettled?.(confirmedDelivery);
       // A re-render can queue the exact same state while this PATCH is in
@@ -12704,6 +12812,7 @@ export function resolveSessionEnvForSession(
         headless: ds.session?.headless,
         adoptMode: !!ds.session?.adoptedFrom,
         existingAppServerEndpoint: ds.session?.existingAppServerEndpoint,
+        sharedServer: ds.session?.sharedServer,
         backendType,
       }),
     },
@@ -12729,30 +12838,25 @@ export function resolveSessionEnvForSession(
 }
 
 /**
- * Effective environment for daemon-side resume freshness probes
- * (`resumeSuccessMessage` → `resumeStartsFresh` →
- * `adapter.checkResumeTargetExists`). It must compose the same layers as the
- * worker tier-1 probe in worker.ts: the session-composed env that the worker
- * init receives (`resolveSessionEnvForSession`, including the `/cli`
- * startup-snapshot skip rule via `sessionSkipsBotEnvSet`) is overlaid through
- * the child-env boundary and the bot env injection. Adapters whose native
- * session store moves with a bot-configured home variable (Kimi
- * `KIMI_CODE_HOME`, OpenCode `XDG_DATA_HOME`, …) would otherwise be probed with
- * the daemon process env and the receipt could promise a fresh start while the
- * worker actually resumes the custom-location session.
- *
- * Fail safe: if env resolution fails (bot deregistered / malformed config),
- * return the daemon process env — the historical no-overlay probe shape — so
- * receipt rendering never breaks the resume response.
+ * Exact daemon-side view of the environment this session will launch with:
+ * global + bot overlays, `/cli` skip-bot-set semantics, envPolicy and envUnset.
+ * Unlike resumeProbeEnvForSession, this strict form surfaces resolution errors
+ * to callers that commit a durable server identity and must not guess a HOME.
  */
+export function sessionEffectiveEnvForSession(ds: DaemonSession, botCfg: BotConfig): NodeJS.ProcessEnv {
+  const resolved = resolveSessionEnvForSession(ds, botCfg);
+  return {
+    ...buildSessionChildEnv(process.env, botCfg.envPolicy, resolved.envUnset),
+    ...botInjectedEnv(resolved.env, botCfg.envPolicy),
+  };
+}
+
+/** Best-effort resume freshness probe. Preserve the historical process-env
+ * fallback when the bot disappeared or its config became malformed. */
 export function resumeProbeEnvForSession(ds: DaemonSession, botCfg: BotConfig | undefined): NodeJS.ProcessEnv {
   if (!botCfg) return process.env;
   try {
-    const resolved = resolveSessionEnvForSession(ds, botCfg);
-    return {
-      ...buildSessionChildEnv(process.env, botCfg.envPolicy, resolved.envUnset),
-      ...botInjectedEnv(resolved.env, botCfg.envPolicy),
-    };
+    return sessionEffectiveEnvForSession(ds, botCfg);
   } catch {
     return process.env;
   }
@@ -19212,7 +19316,7 @@ export function substituteCardControlFor(ds: DaemonSession): SubstituteCardContr
     ds.larkAppId,
     ds.chatId,
     ds.chatType,
-    getBot(ds.larkAppId).config.substituteMode,
+    resolveEffectiveSubstituteMode(ds.larkAppId),
   );
 }
 
@@ -20707,6 +20811,12 @@ type OrdinaryImDelivery = {
   attempt: number;
   received: boolean;
   transportConfirmed: boolean;
+  /** The attempt high-water for this exact record has been recorded at its first
+   *  physical IPC handoff. Retries retransmit the same identity and must not
+   *  re-assert it after a newer attempt (e.g. numeric-2) was admitted meanwhile.
+   *  Deliberately not keyed on `attempt === 1`: a synchronous throw on the first
+   *  send leaves this false so the next normal retry records it. */
+  watermarkRecorded?: boolean;
   /** At most one daemon ownership handoff may run for a logical delivery.
    * Duplicate worker reject events join this promise instead of creating a
    * second durable record. */
@@ -20744,11 +20854,10 @@ export function protectedMcpCallHoldUntil(ds: DaemonSession, now: number): numbe
  * cli-input-backlog.ts so both lifecycle guards and display projections read
  * the same generation-local fact. */
 
-/** TurnIds whose `turn_input_committed` ACK the daemon observed from this exact
- *  worker, including ACKs that drained after it retired (the stale-message
- *  branch still settles those). A retire-time "never reached the CLI" notice
- *  must not name a turn carrying such a receipt: the ACK is an exact fact, not
- *  a recency guess. Keyed by the process, like the backlog. */
+/** Exact `(turnId, dispatchAttempt)` commit keys observed from each worker,
+ *  including ACKs that drain after that worker retires. A retire-time "never
+ *  reached the CLI" notice must not name an attempt carrying such a receipt:
+ *  the key is an exact fact, not a recency guess. Keyed by process, like the backlog. */
 const workerCommittedTurnIds = new WeakMap<ChildProcess, Set<string>>();
 
 /** Workers whose own screen report has set `ds.lastScreenStatus`. Until the
@@ -20966,13 +21075,17 @@ function cardNeedsStartingExitRetry(
   return false;
 }
 
-function recordWorkerCommittedTurn(worker: ChildProcess, turnId: string): void {
+function workerCommitKey(turnId: string, dispatchAttempt?: number): string {
+  return `${turnId}\0${dispatchAttempt ?? ''}`;
+}
+
+function recordWorkerCommittedTurn(worker: ChildProcess, turnId: string, dispatchAttempt?: number): void {
   let committed = workerCommittedTurnIds.get(worker);
   if (!committed) {
     committed = new Set();
     workerCommittedTurnIds.set(worker, committed);
   }
-  committed.add(turnId);
+  committed.add(workerCommitKey(turnId, dispatchAttempt));
 }
 
 /** Input delivered to this session that its CLI has not taken yet: an ordinary
@@ -21028,6 +21141,10 @@ function failOrdinaryImDelivery(
     + `attempts=${record.attempt} reason=${reason}`,
   );
   reportOrdinaryTurnUndelivered(record.ds, record.turnId, reason, messageKey);
+  const definite = messageKey === 'worker.input_rejected_before_admission'
+    || messageKey === 'worker.input_retired_before_cli_accept';
+  if (record.ds.workerGeneration === record.workerGeneration && observeDelivery(record.ds,
+    { type: definite ? 'failed' : 'unknown', turnId: record.turnId })) publishWaitingStateChange(record.ds);
   // A suspend queued behind this input waits for nothing more from it: it
   // never reached the CLI, so no backlog report or screen edge follows to
   // re-check the claim. Only once the live worker has reported a screen
@@ -21174,6 +21291,13 @@ function sendOrdinaryImDeliveryAttempt(record: OrdinaryImDelivery): boolean {
         + `turn=${record.turnId.substring(0, 16)} generation=${record.workerGeneration} attempt=${attempt}`,
       );
     });
+    // Physical tracked IPC handoff reached; record the identity only on the
+    // record's first successful enqueue. Callback/timeout retries are the same
+    // admission and must not overwrite a newer attempt admitted in the meantime.
+    if (!record.watermarkRecorded) {
+      noteDispatchedDeliveryAttempt(record.ds, record.message);
+      record.watermarkRecorded = true;
+    }
     if (record.ds.session.oncallTraceDir) {
       rememberOncallTraceDispatch(record.ds, record.turnId,
         record.message.type === 'init' ? record.message.prompt : record.message.content, record.message.dispatchAttempt);
@@ -21226,6 +21350,31 @@ export function ensurePrincipalLaneInboundTurnBinding(
       throw new Error('principal-lane inbound provenance identity conflict');
     }
   }
+}
+
+/** Attempt high-water fencing only matters for the delivery-capable CLIs that
+ *  create the display projection; other CLIs keep the legacy permissive path. */
+function deliveryAttemptCliSupported(ds: DaemonSession): boolean {
+  try {
+    return messageDeliveryCliSupported(sessionCliId(ds, getBot(ds.larkAppId).config));
+  } catch {
+    return false;
+  }
+}
+
+/** Record an attempt high-water ONLY at the physical worker.send boundary.
+ *  Recording earlier (admission/allow) would poison the monotonic fence when the
+ *  send is later rejected pre-IPC (disconnected/stale generation/abort), leaving
+ *  an over-advanced watermark that rejects an already-dispatched older attempt.
+ *  The worker's queued event arrives on a later IPC tick, so this synchronous
+ *  record always precedes it. */
+function noteDispatchedDeliveryAttempt(
+  ds: DaemonSession,
+  message: { type?: string; turnId?: unknown; dispatchAttempt?: number },
+): void {
+  if (message.type !== 'message' || typeof message.turnId !== 'string' || !message.turnId.startsWith('om_')) return;
+  if (!deliveryAttemptCliSupported(ds)) return;
+  noteDeliveryAdmissionAttempt(ds, message.turnId, message.dispatchAttempt);
 }
 
 function sendOrdinaryImDeliveryTracked(
@@ -21354,7 +21503,9 @@ function completeWorkerOrdinaryImDelivery(worker: ChildProcess, turnId: string, 
         || actual.turnId !== expected.turnId || actual.turnId !== turnId
         || actual.dispatchAttempt !== expected.dispatchAttempt) continue;
     }
-    recordWorkerCommittedTurn(worker, turnId);
+    const dispatchAttempt = context?.scope.execution?.dispatchAttempt;
+    if (dispatchAttempt === undefined) recordWorkerCommittedTurn(worker, turnId);
+    else recordWorkerCommittedTurn(worker, turnId, dispatchAttempt);
     clearOrdinaryImDelivery(record);
   }
 }
@@ -21481,24 +21632,34 @@ function settleWorkerCliInputBacklog(
   worker: ChildProcess,
   options: { notify: boolean; ownedByDeliveryTracker: ReadonlySet<string> },
 ): void {
-  const turnId = clearWorkerCliInputBacklog(worker)?.writingTurnId;
+  const backlog = clearWorkerCliInputBacklog(worker);
+  const turnId = backlog?.writingTurnId;
+  const dispatchAttempt = backlog?.writingDispatchAttempt;
   clearWorkerQueueState(worker);
   const committedTurns = workerCommittedTurnIds.get(worker);
   workerCommittedTurnIds.delete(worker);
-  if (!turnId || !options.notify || options.ownedByDeliveryTracker.has(turnId)) return;
-  // A commit ACK that drained before exit proves the CLI took this turn, even
-  // if the backlog's own clear was dropped by the stale-worker fence.
-  if (committedTurns?.has(turnId)) {
+  if (!turnId || !options.notify || (dispatchAttempt === undefined && options.ownedByDeliveryTracker.has(turnId))) return;
+  // A commit ACK that drained before exit proves the CLI took this exact attempt,
+  // even if the backlog's own clear was dropped by the stale-worker fence.
+  if (committedTurns?.has(workerCommitKey(turnId, dispatchAttempt))) {
     logger.info(`[${tag(ds)}] Suppressed retire notice: turn=${turnId.substring(0, 16)} commit ACK observed before exit`);
     return;
   }
   logger.warn(`[${tag(ds)}] Worker retired while writing turn=${turnId.substring(0, 16)} to its CLI`);
-  reportOrdinaryTurnUndelivered(
-    ds,
-    turnId,
-    'worker_retired_before_cli_accept',
-    'worker.input_retired_before_cli_accept',
-  );
+  if (dispatchAttempt === undefined) {
+    reportOrdinaryTurnUndelivered(
+      ds,
+      turnId,
+      'worker_retired_before_cli_accept',
+      'worker.input_retired_before_cli_accept',
+    );
+  }
+  // Durable receiver-owned retries never reach this backlog field. A noReplay
+  // attempt does reach it and cannot return on a successor: settle only that
+  // exact attempt, without adding a second user-facing failure notification.
+  if (observeDelivery(ds, { type: 'failed', turnId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) })) {
+    publishWaitingStateChange(ds);
+  }
 }
 
 function ordinaryImTurnIdsForWorker(worker: ChildProcess): Set<string> {
@@ -21787,6 +21948,10 @@ export function sendWorkerSessionInput(
       }
       if (!current(queued)) { abort(queued); return; }
       const sent = worker.send(annotated);
+      // Physical IPC handoff succeeded (a throw is caught below); only now may
+      // the attempt high-water advance, so a pre-send reject cannot leave a
+      // phantom newer watermark that fences an already-dispatched older attempt.
+      noteDispatchedDeliveryAttempt(ds, annotated);
       // send() returning false is IPC backpressure, not rejection; real send
       // failures throw above (caught below) or fail the connected check above.
       if (isStopAction) {
@@ -23348,6 +23513,7 @@ export function cancelQueuedWorkerTurn(
 ): Promise<QueuedWorkerTurnCancelStatus> {
   const worker = ds.worker;
   if (!worker || worker.killed) return Promise.resolve('no_worker');
+  const markCancelled = pendingCancellation(ds, turnId);
   const requestId = randomUUID();
   return new Promise(resolve => {
     let settled = false;
@@ -23362,6 +23528,7 @@ export function cancelQueuedWorkerTurn(
     const onMessage = (msg: WorkerToDaemon): void => {
       if (msg.type !== 'queued_turn_cancel_result' || msg.requestId !== requestId || msg.turnId !== turnId) return;
       if (ds.worker !== worker) return finish('no_worker');
+      if (msg.status === 'queued_removed' && markCancelled?.()) publishWaitingStateChange(ds);
       finish(msg.status);
     };
     const onExit = (): void => finish('no_worker');
@@ -23489,6 +23656,7 @@ function releaseTransferInputGate(
           if (!afterWorkerIpcBootstrap(worker, () => {
             if (!assistantTransferInputDeliveryAllowed(ds, message, 'transfer replay after bootstrap')) return;
             const sent = worker.send(message);
+            noteDispatchedDeliveryAttempt(ds, message);
             if (message.type === 'message' && ds.session.oncallTraceDir) {
               rememberOncallTraceDispatch(ds, message.turnId, message.content, message.dispatchAttempt);
             }
@@ -24057,6 +24225,49 @@ const FORK_CAPABLE_CLI_IDS: ReadonlySet<CliId> = new Set<CliId>([
   'claude-code', 'seed', 'relay', 'codex', 'codex-app', 'traex', 'grok', 'antigravity', 'qodercli', 'onlyloops',
 ]);
 
+/** Scratch sandbox blocks fork for these CLIs (reasons: see isForkCapableSession). */
+function isForkRefusedByScratch(ds: DaemonSession, cliId: string): boolean {
+  return (cliId === 'antigravity' || cliId === 'qodercli' || cliId === 'onlyloops')
+    && sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged) === 'scratch';
+}
+
+function isAntigravityAcpEnv(env: Readonly<Record<string, string>> | undefined): boolean {
+  try { return antigravityTransport(env) === 'acp'; } catch { return false; }
+}
+
+/** Live transport the fork child would spawn with. The child inherits the
+ *  source's `/cli` snapshot / instance binding, and such sessions SKIP the bot
+ *  env SET at spawn (`sessionSkipsBotEnvSet`): reading raw `botCfg.env` here
+ *  would see the bot-level ACP opt-in that never reaches the process and wrongly
+ *  refuse a terminal snapshot's fork. Resolve the same composed env the spawn
+ *  uses; only if composition itself fails do we fall back to the raw bot env
+ *  (conservative refusal). */
+function isAntigravityAcpLive(ds: DaemonSession, botCfg: BotConfig): boolean {
+  let env: Readonly<Record<string, string>> | undefined;
+  try {
+    env = resolveSessionEnvForSession(ds, botCfg).env;
+  } catch {
+    env = botCfg.env;
+  }
+  return isAntigravityAcpEnv(env);
+}
+
+/** Durable transport record for restored / closed sources that carry no frozen
+ *  `initConfig` (daemon restart before the worker re-spawns, or the synthetic
+ *  closed row in forkClosedSession). Every fresh antigravity spawn writes the
+ *  marker, terminal included, and ACP shipped with this marker: an absent marker
+ *  therefore means a pre-marker (hence terminal) session or a lost file, not
+ *  evidence of ACP — so only a positive `acp` record refuses, avoiding a new
+ *  false refusal of old terminal sessions. The ACP adapter still hard-rejects at
+ *  spawn as the backstop. */
+function isAntigravityAcpMarker(ds: DaemonSession): boolean {
+  try {
+    return readAntigravityTransportMarker(config.session.dataDir, ds.session.sessionId) === 'acp';
+  } catch {
+    return false;
+  }
+}
+
 /** True when this session can be byte-level forked via a CLI-native primitive.
  *  Refuses a plain `codex` session that is
  *  running in Hybrid RPC mode (its live thread lives in the app-server, not a
@@ -24069,14 +24280,27 @@ export function isForkCapableSession(ds: DaemonSession): boolean {
     && !ds.session.existingAppServerEndpoint && !ds.session.pendingForkSession
     && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode && ds.session.projectImportSource !== 'adopt';
   if (cliId === 'antigravity' && isRemoteBackendSession(ds)) return false;
+  // ACP transport has no fork primitive (the adapter throws at spawn); refuse at
+  // the gate. Accept any POSITIVE ACP evidence, in order: the spawn-time frozen
+  // env (the source's authoritative store), the live composed env (config flip
+  // window; snapshot/global-aware), and the durable transport marker for
+  // restored/closed rows with no frozen initConfig. Absent evidence stays
+  // terminal/forkable (zero new refusal for old sessions); the adapter remains
+  // the hard spawn-time backstop.
+  if (
+    cliId === 'antigravity'
+    && (isAntigravityAcpEnv(ds.initConfig?.env)
+      || isAntigravityAcpLive(ds, botCfg)
+      || isAntigravityAcpMarker(ds))
+  ) return false;
+  if (ds.session.sharedServer) return false;
   // agy writes its fork receipt to --log-file under ~/.gemini; the scratch
   // overlay keeps that write out of the host path the worker tails. Qoder's
   // native session/fork reads the source transcript from the source session's
   // per-session COW upper; the fork child gets a fresh overlay keyed by its own
   // session id and cannot see those writes, so the fork would fail and the
   // child would fall back to a blank session. Refuse at the gate like agy.
-  if ((cliId === 'antigravity' || cliId === 'qodercli' || cliId === 'onlyloops')
-    && sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged) === 'scratch') return false;
+  if (isForkRefusedByScratch(ds, cliId)) return false;
   // Shared Codex threads fork on their server, never through terminal CODEX_HOME.
   if (ds.session.existingAppServerEndpoint) {
     // The real Codex App /adopt exit (startCodexAppThreadSession) clears both
@@ -24106,6 +24330,16 @@ export function isForkCapableSession(ds: DaemonSession): boolean {
     return false;
   }
   return true;
+}
+
+/** Why a session cannot be forked, or undefined when it can. Scratch refusals
+ *  get their own code so the reply does not claim the CLI is unsupported. */
+export function forkCapabilityError(ds: DaemonSession): 'fork_unsupported_backend' | 'fork_scratch_unsupported' | undefined {
+  if (isForkCapableSession(ds)) return undefined;
+  const cliId = sessionCliId(ds, getBot(ds.larkAppId).config);
+  if (FORK_CAPABLE_CLI_IDS.has(cliId) && !(cliId === 'antigravity' && isRemoteBackendSession(ds))
+    && isForkRefusedByScratch(ds, cliId)) return 'fork_scratch_unsupported';
+  return 'fork_unsupported_backend';
 }
 
 type ForkSessionOptions = {
@@ -24257,7 +24491,8 @@ async function forkFromSource(
   }
 
   // ── Capability gate: only byte-level-forkable backends (§ design doc §4) ──
-  if (!isForkCapableSession(ds)) return { ok: false, error: 'fork_unsupported_backend' };
+  const gateError = forkCapabilityError(ds);
+  if (gateError) return { ok: false, error: gateError };
 
   // ── Front guards (mirror transferSession; a fork needs a clean, complete
   //    source node exactly as a relay does) ──
@@ -26356,6 +26591,8 @@ function sendWorkerInputUnmetered(
     durablePrimaryInbox?: true;
     /** A command handler may own its single rejection reply. */
     notifyRejection?: false;
+    /** Private card text only. Never include this in the worker payload. */
+    deliveryPreview?: string;
     /** Explicit positive steer authorization (ordinary human input or a correlated human answer).
      * Persisted on the accepted ledger entry and forwarded to the worker so the
      * serial runner may steer this turn into an active one. */
@@ -26807,6 +27044,11 @@ function sendWorkerInputUnmetered(
   if (typeof noteAdmittedTurnSilentScheduleState === 'function') {
     noteAdmittedTurnSilentScheduleState(ds, turnId);
   }
+  if (!transferGate && !opts.foreignBotSender && replyContext.requesterIsBot !== true
+    && !replyContext.crossChatOrigin && effectiveTurnId?.startsWith('om_')
+    && messageDeliveryCliSupported(effectiveCliId)
+    && !silentTurnReactions(ds) && !streamingCardDisabled(ds, effectiveTurnId)
+    && beginDelivery(ds, message, replyTargetKey(replyContext.target), opts.deliveryPreview)) publishWaitingStateChange(ds);
   return true;
 }
 
@@ -27351,6 +27593,16 @@ export function promoteQueuedActivationTail(
       + `${err instanceof Error ? err.message : String(err)}`,
     );
     return false;
+  }
+
+  // The tail promotion is an authoritative admission boundary (it re-sends the
+  // frozen input to a live worker, or persists it for the init/fork send when
+  // opts.send === false). Record its attempt on the same unconditional
+  // high-water lifecycle as sendWorkerInput so the sidecar fence accepts the
+  // promoted turn's queued/delivered events even when the card is off or the
+  // display row is stale/aged out.
+  if (head.turnId && deliveryAttemptCliSupported(ds)) {
+    noteDeliveryAdmissionAttempt(ds, head.turnId, head.dispatchAttempt);
   }
 
   // A picker follower owns a receipt only when this exact queued turn starts.
@@ -29077,8 +29329,8 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
   const previous = ds.session.pendingSharedResumeImportPrevious;
   if (!previous) return 'none';
   const imported = {
+    ...captureAntigravitySharedOpeningTakeoverSnapshot(ds.session),
     workingDir: ds.session.workingDir,
-    cliSessionId: ds.session.cliSessionId,
     cliConfigDir: ds.session.cliConfigDir,
     adoptedFrom: ds.session.adoptedFrom ? structuredClone(ds.session.adoptedFrom) : undefined,
     title: ds.session.title,
@@ -29103,6 +29355,7 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
     Object.assign(ds.session, importedSession);
   };
   const { hasHistory: previousHasHistory, ...previousSession } = previous;
+  const rollbackWriteOptions = antigravitySharedOpeningTakeoverWriteOptions(previous, imported);
   ds.workingDir = previous.workingDir;
   ds.adoptedFrom = previous.adoptedFrom
     ? structuredClone(previous.adoptedFrom) as DaemonSession['adoptedFrom']
@@ -29120,10 +29373,23 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
   ds.session.pendingSharedResumeImportGeneration = previous.pendingSharedResumeImportGeneration;
   ds.session.pendingForkSession = previous.pendingForkSession;
   ds.session.projectImportPending = previous.projectImportPending;
+  if (previous.antigravitySharedOpening !== undefined) {
+    // A persisted opening marks the new snapshot shape. JSON drops undefined
+    // keys, so explicitly restore every field in this group instead of letting
+    // receipts written after the snapshot leak through Object.assign.
+    ds.session.antigravitySharedOpening = structuredClone(previous.antigravitySharedOpening);
+    ds.session.sharedServer = previous.sharedServer === undefined ? undefined : structuredClone(previous.sharedServer);
+    ds.session.lastTurn = previous.lastTurn === undefined ? undefined : structuredClone(previous.lastTurn);
+    ds.session.lastHumanMessageAt = previous.lastHumanMessageAt;
+  }
   ds.session.pendingSharedResumeImportPrevious = undefined;
   if (ds.initConfig) ds.initConfig.forkSession = previous.pendingForkSession;
   try {
-    sessionStore.updateSession(ds.session);
+    if (rollbackWriteOptions.antigravitySharedBindingTransition) {
+      sessionStore.updateSession(ds.session, rollbackWriteOptions);
+    } else {
+      sessionStore.updateSession(ds.session);
+    }
   } catch (error) {
     restoreImported();
     logger.warn(`[${tag(ds)}] Failed to roll back resume import without callback: ${String(error)}`);
@@ -29668,6 +29934,12 @@ function forkWorkerPrepared(
   }
 
   const cb = requireCallbacks();
+  const missingWorkingDirRefusal = (path: string, turnId: string | undefined): MissingWorkingDirError => {
+    const error = new MissingWorkingDirError(path);
+    const publication = cb.onMissingWorkingDir?.(ds, path, { turnId });
+    if (publication) error.recoveryPublication = publication;
+    return error;
+  };
   const bot = preparedBot ?? getBot(ds.larkAppId);
   const botCfg = internalTaskWorkerBotConfig(ds, bot.config);
   const launchChoice = resolveSessionLaunchModelChoice(ds, botCfg);
@@ -30006,8 +30278,7 @@ function forkWorkerPrepared(
     if (!opening.cwd) {
       const cwd = cb.getSessionWorkingDir(ds) || homedir();
       if (!existsSync(cwd)) {
-        cb.onMissingWorkingDir?.(ds, cwd, { turnId: openingTurnId });
-        throw new MissingWorkingDirError(cwd);
+        throw missingWorkingDirRefusal(cwd, openingTurnId);
       }
       opening.cwd = cwd;
       opening.title = ds.session.nativeSessionTitle || ds.session.title;
@@ -30115,14 +30386,250 @@ function forkWorkerPrepared(
         || current.session.backgroundExecutionEpoch !== handoff.backgroundEpoch
         || current.initialStartClaimToken !== handoff.claimToken
         || !current.session.queuedActivationPending
-        || (!current.session.sharedThreadOpening && !current.session.existingAppServerEndpoint)) return;
+        || (!current.session.sharedThreadOpening
+          && !current.session.existingAppServerEndpoint
+          && !current.session.antigravitySharedOpening
+          && !current.session.sharedServer)) return;
+      handoff.replay();
+    });
+    return true;
+  }
+  if (ds.session.antigravitySharedOpening && !ds.session.sharedServer) {
+    const effectiveEnv = sessionEffectiveEnvForSession(ds, botCfg);
+    // Reuse worker's sandbox resolver BEFORE any remote CreateConversation RPC
+    // so BOTMUX_SANDBOX=1/oncall/scratch (and invalid values!) fail closed
+    // before mutating the external shared server.
+    const sessionSandboxMode = resolveSandboxMode({
+      configSandbox: ds.session.sandbox,
+      readIsolation: botCfg.readIsolation === true,
+      envValue: process.env.BOTMUX_SANDBOX,
+    });
+    const botSandboxMode = resolveSandboxMode({
+      configSandbox: botCfg.sandbox,
+      readIsolation: botCfg.readIsolation === true,
+      envValue: process.env.BOTMUX_SANDBOX,
+    });
+    if (
+      ds.session.cliId !== 'antigravity'
+      || ds.session.cliSessionId
+      || ds.worker
+      || botCfg.readIsolation === true
+      || !!botCfg.wrapperCli?.trim()
+      || protectedHttpEgressPolicy
+      || sessionSandboxMode !== 'off'
+      || botSandboxMode !== 'off'
+      || antigravityTransport(
+        effectiveEnv.AGY_BOTMUX_TRANSPORT !== undefined
+          ? { AGY_BOTMUX_TRANSPORT: effectiveEnv.AGY_BOTMUX_TRANSPORT }
+          : undefined,
+      ) === 'acp'
+      || ds.pendingRawInput
+      || promptPayload.codexAppInput
+    ) {
+      throw new Error('New Antigravity shared conversation requires an ordinary unsandboxed Antigravity topic');
+    }
+    const openingTurnId = initTurnId ?? ds.session.queuedActivationTurnId;
+    if (prompt.length > 0) {
+      if (!openingTurnId) throw new Error('Antigravity shared opening requires a durable turn identity');
+      const previous = ds.session.queuedActivationTurnId === openingTurnId
+        ? ds.session.queuedActivationInput
+        : ds.session.queuedActivationTail?.find(entry => entry.turnId === openingTurnId)?.cliInput;
+      if (previous) {
+        const previousComparable = { ...previous };
+        const promptComparable = { ...promptPayload };
+        delete previousComparable.enqueuedAt;
+        delete promptComparable.enqueuedAt;
+        if (!isDeepStrictEqual(
+          JSON.parse(JSON.stringify(previousComparable)),
+          JSON.parse(JSON.stringify(promptComparable)),
+        )) {
+          throw new Error('Antigravity shared opening turn payload changed');
+        }
+      }
+      if (!previous) admitQueuedActivationTail(ds, {
+        userPrompt: prompt, cliInput: promptPayload, turnId: openingTurnId,
+        ...(initEnqueuedAt !== undefined ? { enqueuedAt: initEnqueuedAt } : {}),
+        ...(initDispatchAttempt !== undefined ? { dispatchAttempt: initDispatchAttempt } : {}),
+      }, undefined, { codexAppInputGateFrozen: initCodexAppInputGateFrozen });
+    }
+    if (!ds.session.queuedActivationPending && !promoteQueuedActivationTail(ds, { send: false })) {
+      throw new Error('Antigravity shared opening has no queued input');
+    }
+    const opening = ds.session.antigravitySharedOpening;
+    const effectiveHome = opening.home ?? effectiveEnv.HOME ?? homedir();
+    const binding = createAntigravitySharedServerBinding(opening.serverFile, effectiveHome);
+    if (!opening.cwd || !opening.home) {
+      const cwd = opening.cwd ?? (cb.getSessionWorkingDir(ds) || homedir());
+      if (!existsSync(cwd)) {
+        throw missingWorkingDirRefusal(cwd, openingTurnId);
+      }
+      const title = opening.title ?? (ds.session.nativeSessionTitle || ds.session.title);
+      const routeRevision = ds.session.projectRouteRevision;
+      sessionStore.mutateOwnedSessionsAtomically([ds.session.sessionId], rows => {
+        const row = rows.get(ds.session.sessionId);
+        const current = row?.antigravitySharedOpening;
+        if (!row || !current) return;
+        current.serverFile = binding.serverFile;
+        current.home = binding.home;
+        current.cwd = cwd;
+        current.title = title;
+        current.projectRouteRevision = routeRevision;
+      }, { sharedThreadOpeningWrite: true });
+      opening.serverFile = binding.serverFile;
+      opening.home = binding.home;
+      opening.cwd = cwd;
+      opening.title = title;
+      opening.projectRouteRevision = routeRevision;
+    }
+    reportAdmission('deferred');
+    const pending = pendingSharedThreadOpenings.get(ds.session.sessionId);
+    if (pending) {
+      const sameHandoff = pending.handoff?.ds === ds
+        && pending.handoff.generation === ds.session.workerGeneration
+        && pending.handoff.route === ds.session.projectRouteRevision
+        && pending.handoff.activationToken === ds.session.queuedActivationToken
+        && pending.handoff.backgroundEpoch === ds.session.backgroundExecutionEpoch
+        && pending.handoff.claimToken === ds.initialStartClaimToken;
+      if (pending.owner !== ds && findActiveBySessionId(ds.session.sessionId) === ds && !sameHandoff) {
+        pending.handoff = {
+          ds,
+          generation: ds.session.workerGeneration,
+          route: ds.session.projectRouteRevision,
+          activationToken: ds.session.queuedActivationToken,
+          backgroundEpoch: ds.session.backgroundExecutionEpoch,
+          claimToken: ds.initialStartClaimToken,
+          replay: () => replaySharedThreadActivation(ds, opts, {
+            openingTurnId, durablePrimaryInbox: initDurablePrimaryInbox, atMostOnce: initAtMostOnce,
+          }),
+        };
+      }
+      return true;
+    }
+    const launchDefaults = !opening.conversationId && !opening.phase
+      ? sessionAgentConfig(ds, botCfg) : undefined;
+    const openingAttempt: PendingSharedThreadOpening = { owner: ds };
+    pendingSharedThreadOpenings.set(ds.session.sessionId, openingAttempt);
+    const generation = ds.session.workerGeneration;
+    const route = ds.session.projectRouteRevision;
+    const activationToken = ds.session.queuedActivationToken;
+    const backgroundEpoch = ds.session.backgroundExecutionEpoch;
+    void (async () => {
+      const client = new AgyCliServerClient({
+        serverFile: binding.serverFile,
+        home: binding.home,
+      });
+      await openAntigravitySharedConversation(
+        change => sessionStore.mutateOwnedSessionsAtomically(
+          [ds.session.sessionId],
+          rows => change(rows.get(ds.session.sessionId)!),
+          { nonblocking: true, sharedThreadOpeningWrite: true },
+        ).result,
+        client,
+        launchDefaults,
+        {
+          // Clearing 'creating' after a definite pre-creation refusal uses a
+          // blocking write so transient SQLITE_BUSY does not leave the topic
+          // stranded in fail-closed 'creating' state.
+          clearCreatingMutate: change => sessionStore.mutateOwnedSessionsAtomically(
+            [ds.session.sessionId],
+            rows => change(rows.get(ds.session.sessionId)!),
+            { sharedThreadOpeningWrite: true },
+          ).result,
+          // Checkpoint 2 carries the already-known remote conversationId, so its
+          // commit uses a blocking writer (with the opening function's bounded
+          // retry) to avoid losing the receipt to a fast nonblocking busy failure.
+          checkpointMutate: change => sessionStore.mutateOwnedSessionsAtomically(
+            [ds.session.sessionId],
+            rows => change(rows.get(ds.session.sessionId)!),
+            { sharedThreadOpeningWrite: true },
+          ).result,
+        },
+      );
+      if (
+        findActiveBySessionId(ds.session.sessionId) !== ds
+        || ds.session.status !== 'active'
+        || ds.session.workerGeneration !== generation
+        || ds.session.projectRouteRevision !== route
+        || ds.session.queuedActivationToken !== activationToken
+        || ds.session.backgroundExecutionEpoch !== backgroundEpoch
+      ) return;
+      const saved = sessionStore.getOwnedSession(ds.session.sessionId);
+      if (!saved?.cliSessionId || !saved.sharedServer) throw new Error('Antigravity shared binding missing');
+      ds.session.workingDir = saved.workingDir;
+      ds.session.cliSessionId = saved.cliSessionId;
+      ds.session.sharedServer = saved.sharedServer;
+      ds.session.antigravitySharedOpening = saved.antigravitySharedOpening;
+      delete ds.session.cliRuntime;
+      delete ds.session.cliPathOverride;
+      delete ds.session.wrapperCli;
+      delete ds.session.cliLaunchMode;
+      delete ds.session.model;
+      delete ds.session.reasoningEffort;
+      delete ds.session.qoderEffortIntent;
+      delete ds.session.serviceTier;
+      delete ds.session.agentFrozen;
+      replaySharedThreadActivation(ds, opts, {
+        openingTurnId, durablePrimaryInbox: initDurablePrimaryInbox, atMostOnce: initAtMostOnce,
+      });
+    })().catch(error => {
+      if (
+        findActiveBySessionId(ds.session.sessionId) === ds
+        && !ds.worker
+        && ds.session.queuedActivationToken === activationToken
+        && ds.session.backgroundExecutionEpoch === backgroundEpoch
+      ) {
+        ds.initialStartPending = false;
+        ds.initialStartClaimToken = undefined;
+      }
+      const message = `Antigravity shared conversation opening failed; queued input retained: ${String(error)}`;
+      logger.error(`[${tag(ds)}] ${message}`);
+      void cb.sessionReply(sessionAnchorId(ds), message, 'text', ds.larkAppId,
+        openingTurnId, { sourceSessionId: ds.session.sessionId }).catch(err => logger.error(String(err)));
+    }).finally(() => {
+      if (pendingSharedThreadOpenings.get(ds.session.sessionId) !== openingAttempt) return;
+      pendingSharedThreadOpenings.delete(ds.session.sessionId);
+      const handoff = openingAttempt.handoff;
+      if (!handoff) return;
+      const current = handoff.ds;
+      if (
+        findActiveBySessionId(current.session.sessionId) !== current
+        || current === ds
+        || current.session.status !== 'active'
+        || current.worker
+        || !current.initialStartPending
+        || current.session.workerGeneration !== handoff.generation
+        || current.session.projectRouteRevision !== handoff.route
+        || current.session.queuedActivationToken !== handoff.activationToken
+        || current.session.backgroundExecutionEpoch !== handoff.backgroundEpoch
+        || current.initialStartClaimToken !== handoff.claimToken
+        || !current.session.queuedActivationPending
+        || (!current.session.antigravitySharedOpening && !current.session.sharedServer)
+      ) return;
+      if (!current.session.sharedServer) {
+        const saved = sessionStore.getOwnedSession(current.session.sessionId);
+        if (saved?.cliSessionId && saved.sharedServer) {
+          current.session.workingDir = saved.workingDir;
+          current.session.cliSessionId = saved.cliSessionId;
+          current.session.sharedServer = saved.sharedServer;
+          current.session.antigravitySharedOpening = saved.antigravitySharedOpening;
+          delete current.session.cliRuntime;
+          delete current.session.cliPathOverride;
+          delete current.session.wrapperCli;
+          delete current.session.cliLaunchMode;
+          delete current.session.model;
+          delete current.session.reasoningEffort;
+          delete current.session.qoderEffortIntent;
+          delete current.session.serviceTier;
+          delete current.session.agentFrozen;
+        }
+      }
       handoff.replay();
     });
     return true;
   }
   const entrySelection = ds.session.cliLaunchSnapshot?.entryAgent ? ds.session.cliLaunchSnapshot : undefined;
   if (
-    botCfg.existingAppServer
+    isCodexExistingAppServerConfig(botCfg.existingAppServer)
     && botCfg.cliId === 'codex'
     && (!entrySelection || (entrySelection.cliId === 'codex' && !entrySelection.wrapperCli))
     && ds.session.existingAppServerEndpoint === undefined
@@ -30130,6 +30637,17 @@ function forkWorkerPrepared(
     throw new Error(
       'this BotMux bot attaches only to an existing Codex App conversation; '
       + 'use /adopt to select the thread before sending task input',
+    );
+  }
+  if (
+    isAntigravityExistingAppServerConfig(botCfg.existingAppServer)
+    && botCfg.cliId === 'antigravity'
+    && (!entrySelection || (entrySelection.cliId === 'antigravity' && !entrySelection.wrapperCli))
+    && ds.session.sharedServer === undefined
+  ) {
+    throw new Error(
+      'this BotMux bot attaches only to an existing Antigravity shared-server conversation; '
+      + 'use /adopt to select a conversation before sending task input',
     );
   }
   let existingAppServerEndpoint: string | undefined;
@@ -30159,6 +30677,50 @@ function forkWorkerPrepared(
     // Remote TUI attach always resumes the explicitly selected remote thread.
     // Never let later cold-resume/restart policy demote it into a new local
     // Codex session.
+    resume = true;
+  }
+  let sharedServer: SharedServerBinding | undefined;
+  if (ds.session.sharedServer !== undefined) {
+    if (ds.session.sharedServer.transport !== 'agy-connect') {
+      throw new Error(
+        `session ${ds.session.sessionId} sharedServer transport is unsupported: ${String((ds.session.sharedServer as { transport?: unknown }).transport)}`,
+      );
+    }
+    const normalizedBinding = createAntigravitySharedServerBinding(
+      ds.session.sharedServer.serverFile,
+      ds.session.sharedServer.home,
+    );
+    if (ds.session.cliId !== 'antigravity') {
+      throw new Error(
+        'Antigravity shared-server session must use cliId "antigravity"; '
+        + 'refusing to launch another CLI against this conversation',
+      );
+    }
+    if (!ds.session.cliSessionId) {
+      throw new Error(
+        'Antigravity shared-server session has no selected conversation id; '
+        + 'use /adopt to select an Antigravity conversation first',
+      );
+    }
+    const sessionSandboxMode = resolveSandboxMode({
+      configSandbox: ds.session.sandbox,
+      readIsolation: botCfg.readIsolation === true,
+      envValue: process.env.BOTMUX_SANDBOX,
+    });
+    const botSandboxMode = resolveSandboxMode({
+      configSandbox: botCfg.sandbox,
+      readIsolation: botCfg.readIsolation === true,
+      envValue: process.env.BOTMUX_SANDBOX,
+    });
+    if (sessionSandboxMode !== 'off' || botSandboxMode !== 'off') {
+      throw new Error(
+        'Antigravity shared-server attachment cannot run under sandbox/readIsolation; '
+        + 'the local shared server runs outside that boundary',
+      );
+    }
+    sharedServer = normalizedBinding;
+    // Shared-server attach always resumes the explicitly selected conversation.
+    // Never let cold-resume/restart policy demote it into a new standalone session.
     resume = true;
   }
   // A bare /repo placeholder (and a non-Codex empty group-join setup) owns no
@@ -30244,8 +30806,7 @@ function forkWorkerPrepared(
   const workingDirMissing = !!rawCwd && !existsSync(rawCwd);
   if (workingDirMissing && !opts.reattachLiveBackend) {
     logger.warn(`[${t}] workingDir "${rawCwd}" does not exist — refusing to start the CLI elsewhere`);
-    cb.onMissingWorkingDir?.(ds, rawCwd, { turnId: initAttributionTurnId });
-    throw new MissingWorkingDirError(rawCwd);
+    throw missingWorkingDirRefusal(rawCwd, initAttributionTurnId);
   }
   // A fork() whose cwd no longer exists emits an unhandled 'error' (spawn
   // ENOENT) that crashes the WHOLE daemon (→ pm2 crash-loop), so the worker
@@ -30480,7 +31041,7 @@ function forkWorkerPrepared(
   );
   // External launches and managed credential sources own their environment.
   if (ds.triggerEnv && (isRemoteBackendType(resolvedBackendType) || resolvedBackendType === 'orca'
-    || ds.session.adoptedFrom || existingAppServerEndpoint || agentCfg.cliLaunchMode
+    || ds.session.adoptedFrom || existingAppServerEndpoint || sharedServer || agentCfg.cliLaunchMode
     || ds.session.codexProfile || ds.session.cliInstanceBinding || botCfg.credentialsSourceDir)) {
     throw new Error('This harness cannot be launched with trigger environment overrides');
   }
@@ -30904,13 +31465,17 @@ function forkWorkerPrepared(
     wrapperCli: agentCfg.wrapperCli,
     cliLaunchMode: agentCfg.cliLaunchMode,
     launchShell: agentCfg.launchShell,
-    model: agentCfg.model,
+    // Bound Antigravity shared-server sessions carry first-attach defaults only
+    // via `sharedThreadDefaults` (cleared on prompt_ready ACK). Once cleared,
+    // subsequent restarts must never re-inject bot/agent defaults over a model
+    // changed externally in WebUI / SSH CLI.
+    model: sharedServer ? undefined : agentCfg.model,
     codexAppResumePin: agentCfg.codexAppResumePin,
     traexAutoModel: agentCfg.traexAutoModel,
     ...(agentCfg.traexAutoModel?.enabled ? { traexModelLoadCache: true as const } : {}),
     traexAutoModelRuntime: ds.session.traexAutoModelRuntime,
     modelBackendVariant: agentCfg.modelBackendVariant,
-    reasoningEffort: agentCfg.reasoningEffort,
+    reasoningEffort: sharedServer ? undefined : agentCfg.reasoningEffort,
     // This session's live-card Advisor choice while the bot offers the picker;
     // the worker applies it to Claude Code only, on a version that knows it.
     ...(claudeAdvisorLaunchFor(ds) ? { claudeAdvisor: claudeAdvisorLaunchFor(ds) } : {}),
@@ -30946,6 +31511,13 @@ function forkWorkerPrepared(
       existingAppServerEndpoint,
       sharedThreadDefaults: ds.session.sharedThreadOpening?.threadId === ds.session.cliSessionId
         ? ds.session.sharedThreadOpening?.pendingDefaults : undefined,
+    } : {}),
+    ...(sharedServer ? {
+      sharedServer,
+      ...(ds.session.antigravitySharedOpening?.conversationId === ds.session.cliSessionId
+        && ds.session.antigravitySharedOpening?.pendingDefaults
+        ? { sharedThreadDefaults: ds.session.antigravitySharedOpening.pendingDefaults }
+        : {}),
     } : {}),
     codexAuthSync: effectiveInstanceBinding
       ? (effectiveInstanceBinding.authMode === 'isolated' ? 'isolated' : 'shared')
@@ -31105,6 +31677,8 @@ function forkWorkerPrepared(
       ? { allowSharedResumeImport: true }
       : {}),
     cliSessionId: ds.session.cliSessionId,
+    deliveredPromptCatalog: ds.session.deliveredPromptCatalog
+      ? { ...ds.session.deliveredPromptCatalog } : undefined,
     ownerOpenId: ds.ownerOpenId,
     webPort: ds.session.webPort,
     larkAppId: botCfg.larkAppId,
@@ -31164,11 +31738,10 @@ function forkWorkerPrepared(
     ...(botCfg.followUpReply === true ? { followUpReply: true as const } : {}),
     ...(agentCfg.cliId === 'antigravity' && botCfg.followUpReply && isBotTaskProgressEnabled(ds.larkAppId) && cotEnabled(ds) && !streamingCardDisabled(ds)
       ? { publicProgressCard: true as const } : {}),
-    // Opt-in (default off): fold intermediate waiting updates from bounded
-    // background Monitors into the thinking/progress fold instead of posting
-    // new chat messages. Adopt init intentionally omits it (adoptMode always
-    // delivers local turns).
-    ...(botCfg.foldBackgroundUpdates === true ? { foldBackgroundUpdates: true as const } : {}),
+    // Default ON: fold intermediate waiting updates from bounded background
+    // Monitors into the thinking/progress fold unless explicitly disabled.
+    // Adopt init intentionally omits it (adoptMode always delivers local turns).
+    ...(botCfg.foldBackgroundUpdates !== false ? { foldBackgroundUpdates: true as const } : {}),
     // Per-session 缓存过期自动压缩 (core/kimi-cache-expiry.ts); later toggles
     // reach the live worker as `kimi_cache_expiry_auto_compact`.
     ...(isKimiCacheExpiryAutoCompactEnabled(ds.session) ? { kimiCacheExpiryAutoCompact: true as const } : {}),
@@ -31408,6 +31981,13 @@ function forkWorkerPrepared(
       } catch (sendError) {
         rollbackUndeliveredForkInit();
         throw sendError;
+      }
+      // Non-tracked fork init (e.g. numeric durable dispatch) bypasses
+      // sendWorkerSessionInput; bind the high-water to this real init IPC so a
+      // replacement-generation snapshot cannot fence the new attempt's events.
+      if (typeof initMsg.turnId === 'string' && initMsg.turnId.startsWith('om_')
+        && deliveryAttemptCliSupported(ds)) {
+        noteDeliveryAdmissionAttempt(ds, initMsg.turnId, initMsg.dispatchAttempt);
       }
       if (ds.session.oncallTraceDir) {
         rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
@@ -34261,7 +34841,8 @@ function setupWorkerHandlers(
       // nothing about execution and must keep the visible-failure timers
       // running. Stale workers gain no other authority.
       if (msg.type === 'turn_input_committed') {
-        recordWorkerCommittedTurn(worker, msg.turnId);
+        if (msg.dispatchAttempt === undefined) recordWorkerCommittedTurn(worker, msg.turnId);
+          else recordWorkerCommittedTurn(worker, msg.turnId, msg.dispatchAttempt);
         completeWorkerOrdinaryImDelivery(worker, msg.turnId);
       }
       logger.debug(`[${t}] Ignored stale worker message: ${msg.type}`);
@@ -34510,7 +35091,11 @@ function setupWorkerHandlers(
           // Advancing a queued turn promotes it to the current candidate. Remove
           // only its queue entry; its sidecar remains available for a delayed
           // current-turn hook claim. Rejected/out-of-order identities do neither.
-          if (msg.turnId) promoteTypeAheadPromptTurn(ds, msg.turnId);
+          if (msg.turnId && deliveryAttemptCurrent(ds, msg.turnId, msg.dispatchAttempt)) {
+            promoteTypeAheadPromptTurn(ds, msg.turnId);
+          }
+          if (msg.turnId && observeDelivery(ds, { type: 'promoted', turnId: msg.turnId,
+            dispatchAttempt: msg.dispatchAttempt })) publishWaitingStateChange(ds);
           if (msg.turnId) activateStartingCardHealth(ds, msg.turnId);
           if (cardWasWaiting && !streamingCardTurnQueued(ds)) {
             publishWaitingPatch(ds);
@@ -34676,6 +35261,12 @@ function setupWorkerHandlers(
         ) {
           logger.warn(`[${t}] Ignored turn_input_rejected from stale worker generation`);
           break;
+        }
+        // A pre-admission rejection means the named attempt never ran. Undo the
+        // optimistic send-boundary high-water / display row so the prior admitted
+        // attempt's delayed events stay accepted (never touch a newer identity).
+        if (msg.rejectedBeforeAdmission) {
+          rollbackDeliveryAdmissionAttempt(ds, msg.turnId, msg.dispatchAttempt);
         }
         try { rejectDutyWaiter(ds, msg.turnId, new Error(`Duty input rejected: ${msg.reason}`)); }
         catch (error) { logger.error(`[${t}] Failed to persist rejected private input: ${String(error)}`); }
@@ -34871,6 +35462,7 @@ function setupWorkerHandlers(
           }
         }
         noteNativeAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
+        if (observeDelivery(ds, msg)) publishWaitingStateChange(ds);
         observeCapacity(ds, ownerEpoch => observeExecutionCapacityInput(ds.larkAppId, ds.session.sessionId,
           msg.turnId, workerGeneration, msg.dispatchAttempt, ownerEpoch));
         // A native submission proof for a scheduled turn is the acceptance fact
@@ -34960,10 +35552,30 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored ${msg.type} from stale worker generation`);
           break;
         }
-        if (msg.type === 'type_ahead_queued') noteTypeAheadPromptTurn(ds, msg.turnId, msg.writeId);
-        else if (msg.type === 'type_ahead_delivered') noteTypeAheadDelivery(ds, msg.turnId, msg.writeId, msg.delivery);
-        else if (msg.type === 'type_ahead_turn_dropped') dropTypeAheadPromptTurn(ds, msg.turnId);
-        else reconcileTypeAheadPromptTurns(ds, msg.turnIds);
+        if (msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_delivered') {
+          // A late physical-write observation from a retired durable attempt must
+          // not rewrite the turn-keyed write/receipt sidecar or the card row of
+          // the newer attempt. Untracked turns report current and keep legacy path.
+          if (!deliveryAttemptCurrent(ds, msg.turnId, msg.dispatchAttempt)) {
+            logger.debug(`[${t}] Ignored stale-attempt type-ahead ${msg.type} turn=${msg.turnId.substring(0, 16)}`);
+            break;
+          }
+          // The worker admitted this physical send: protect its token from a
+          // later identity-only pre-admission rejection (which must target a
+          // different, still-pending retransmission sharing the attempt number).
+          confirmDeliveryAdmission(ds, msg.turnId, msg.dispatchAttempt);
+          if (msg.type === 'type_ahead_queued') noteTypeAheadPromptTurn(ds, msg.turnId, msg.writeId);
+          else noteTypeAheadDelivery(ds, msg.turnId, msg.writeId, msg.delivery);
+        } else if (msg.type === 'type_ahead_turn_dropped') {
+          if (!deliveryAttemptCurrent(ds, msg.turnId, msg.dispatchAttempt)) {
+            logger.debug(`[${t}] Ignored stale-attempt type-ahead drop turn=${msg.turnId.substring(0, 16)}`);
+            break;
+          }
+          dropTypeAheadPromptTurn(ds, msg.turnId);
+        } else {
+          reconcileTypeAheadPromptTurns(ds, msg.turnIds, msg.dispatchAttempts);
+        }
+        observeDelivery(ds, msg);
         // Presentation-only edge: the previous_turn projection moves
         // Pending → Steer/Queued (or changes on drop/reconcile) without any
         // screen status edge. Fan out the shared waiting patch and card
@@ -34997,7 +35609,7 @@ function setupWorkerHandlers(
         break;
       }
       case 'codex_commentary': {
-        if (!ownsLifecycleMutation() || !isCodexAppCliId(effectiveCliId)
+        if (!ownsLifecycleMutation() || (!isCodexAppCliId(effectiveCliId) && effectiveCliId !== 'traex')
           || managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
         // A accepted note is a discrete state edge: request a stateChange
         // repaint even when the working-only usage timer gate is closed
@@ -35027,7 +35639,12 @@ function setupWorkerHandlers(
           && msg.stage !== 'tool_started' && msg.stage !== 'tool_returned')) break;
         const execution = ds.replyExecutionStarts?.get(JSON.stringify([msg.turnId, msg.dispatchAttempt ?? null]));
         if (execution?.workerGeneration === workerGeneration) {
-          const changed = execution.stage !== msg.stage;
+          if (observeDelivery(ds, msg)) publishWaitingStateChange(ds);
+          const activity = msg.stage === 'tool_started' && supportsTaskSummary(effectiveCliId)
+            && isToolActivity(msg.toolActivity) ? msg.toolActivity : undefined;
+          const changed = execution.stage !== msg.stage || execution.toolActivity !== activity;
+          if (activity) execution.toolActivity = activity;
+          else if (execution.toolActivity) delete execution.toolActivity;
           execution.stage = msg.stage;
           execution.lastProgressAtMs = Date.now();
           const publishedAt = execution.lastDashboardPublishedAtMs ?? 0;
@@ -35138,7 +35755,8 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored turn_input_committed from stale worker generation`);
           break;
         }
-        recordWorkerCommittedTurn(worker, msg.turnId);
+        if (msg.dispatchAttempt === undefined) recordWorkerCommittedTurn(worker, msg.turnId);
+          else recordWorkerCommittedTurn(worker, msg.turnId, msg.dispatchAttempt);
         // Queue ownership is not native submission and not completion. Keep the
         // turn protected until its terminal/rejection, even though the
         // transport delivery record settles right below.
@@ -36329,12 +36947,17 @@ function setupWorkerHandlers(
       case 'shared_thread_attached':
       case 'prompt_ready': {
         if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
-        const opening = ds.session.sharedThreadOpening;
+        const codexOpening = ds.session.sharedThreadOpening;
+        const agyOpening = ds.session.antigravitySharedOpening;
         const sharedThreadAttached = msg.type === 'shared_thread_attached' ? msg.threadId : msg.sharedThreadAttached;
-        if (sharedThreadAttached && opening
-          && opening.threadId === sharedThreadAttached && ds.session.cliSessionId === opening.threadId) {
+        const codexMatches = !!(sharedThreadAttached && codexOpening
+          && codexOpening.threadId === sharedThreadAttached && ds.session.cliSessionId === codexOpening.threadId);
+        const agyMatches = !!(sharedThreadAttached && agyOpening
+          && agyOpening.conversationId === sharedThreadAttached && ds.session.cliSessionId === agyOpening.conversationId);
+        if (sharedThreadAttached && (codexMatches || agyMatches)) {
           const id = ds.session.sessionId;
-          let cleanupConfirmed = !opening.pendingDefaults && !ds.initConfig?.sharedThreadDefaults;
+          const activeOpening = codexMatches ? codexOpening : agyOpening;
+          let cleanupConfirmed = !activeOpening?.pendingDefaults && !ds.initConfig?.sharedThreadDefaults;
           if (!cleanupConfirmed) {
             // The clear is best-effort bookkeeping, not the readiness commit. It
             // runs before ds.cliReady is set below; a store failure (busy timeout,
@@ -36343,10 +36966,15 @@ function setupWorkerHandlers(
             // ACK is sent: the worker keeps its snapshot and retries on ready.
             try {
               sessionStore.mutateOwnedSessionsAtomically([id], rows => {
-                const current = rows.get(id)?.sharedThreadOpening;
-                if (current && current.threadId === sharedThreadAttached) delete current.pendingDefaults;
+                const row = rows.get(id);
+                if (codexMatches && row?.sharedThreadOpening?.threadId === sharedThreadAttached) {
+                  delete row.sharedThreadOpening.pendingDefaults;
+                }
+                if (agyMatches && row?.antigravitySharedOpening?.conversationId === sharedThreadAttached) {
+                  delete row.antigravitySharedOpening.pendingDefaults;
+                }
               }, { sharedThreadOpeningWrite: true });
-              delete opening.pendingDefaults;
+              if (activeOpening) delete activeOpening.pendingDefaults;
               if (ds.initConfig) delete ds.initConfig.sharedThreadDefaults;
               cleanupConfirmed = true;
             } catch (clearError) {
@@ -36700,6 +37328,12 @@ function setupWorkerHandlers(
           msg.attemptId,
           effectiveStatus,
         );
+        // Coordinator observers run on the next microtask. Never confirm a
+        // switch from the session's cached (possibly pre-restart) model.
+        if (restartSettled && effectiveStatus === 'succeeded' && isCodexAppCliId(effectiveCliId)) {
+          ds.codexAppRestartRuntime = msg.codexAppRuntime
+            ? { ...msg.codexAppRuntime, attemptId: msg.attemptId } : undefined;
+        }
         // `settled=false` means the coordinator had no attempt under this id —
         // its status card keeps whatever it last showed (a 40s 重启超时) even
         // though the CLI reported success. Say which side lost the correlation:
@@ -36928,6 +37562,14 @@ function setupWorkerHandlers(
             ds.modelLiveProofClaudeSessionId = undefined;
           }
         }
+        if (nativeEpisodeChanged
+          || (ds.session.deliveredPromptCatalog
+            && (ds.session.deliveredPromptCatalog.cliId !== effectiveCliId
+              || ds.session.deliveredPromptCatalog.cliSessionId !== msg.cliSessionId))) {
+          // A native /clear, /resume, fork or CLI switch starts a new prompt
+          // episode. Never carry delivery proof across that identity boundary.
+          ds.session.deliveredPromptCatalog = undefined;
+        }
         ds.session.cliSessionId = msg.cliSessionId;
         try {
           ds.session.codexCleanupTarget = ['codex', 'codex-app'].includes(effectiveCliId)
@@ -37143,6 +37785,28 @@ function setupWorkerHandlers(
             if (title) applyNativeTitle(title);
           }
         }
+        break;
+      }
+
+      case 'delivered_prompt_catalog': {
+        if (ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration) break;
+        if (!msg.cliSessionId || msg.cliId !== effectiveCliId
+          || msg.cliSessionId !== ds.session.cliSessionId
+          || (!msg.skillCatalogFingerprint && !msg.wikiIndexFingerprint)) break;
+        const previous = ds.session.deliveredPromptCatalog;
+        if (previous?.cliId === msg.cliId
+          && previous.cliSessionId === msg.cliSessionId
+          && previous.skillCatalogFingerprint === msg.skillCatalogFingerprint
+          && previous.wikiIndexFingerprint === msg.wikiIndexFingerprint) break;
+        ds.session.deliveredPromptCatalog = {
+          cliId: msg.cliId,
+          cliSessionId: msg.cliSessionId,
+          ...(msg.skillCatalogFingerprint ? { skillCatalogFingerprint: msg.skillCatalogFingerprint } : {}),
+          ...(msg.wikiIndexFingerprint ? { wikiIndexFingerprint: msg.wikiIndexFingerprint } : {}),
+        };
+        sessionStore.updateSession(ds.session);
         break;
       }
 
@@ -37560,9 +38224,11 @@ function setupWorkerHandlers(
           }
           break;
         }
+        const deferred = isCodexAppCliId(effectiveCliId) && deferToStreamingCard(ds, msg,
+          () => ownsLifecycleMutation() && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt));
         // Grok public activity is enabled for dynamic replies. Preserve its
         // legacy message layout unless the user explicitly requests /cot show.
-        if (effectiveCliId !== 'grok' || ds.cotForced) {
+        if (!deferred && (effectiveCliId !== 'grok' || ds.cotForced)) {
           handleCotThinkingUpdate(ds, msg);
         }
         if (isBotTaskProgressEnabled(ds.larkAppId) && usageRefreshShouldRun(ds)) {
@@ -40620,6 +41286,7 @@ function setupWorkerHandlers(
             // drop the stale native ID synchronously BEFORE awaiting Lark delivery so
             // a fast replacement `cli_session_id` IPC cannot be overwritten later.
             ds.session.cliSessionId = undefined;
+            ds.session.deliveredPromptCatalog = undefined;
             sessionStore.updateSession(ds.session);
           }
           const auxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
@@ -40757,6 +41424,11 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'steer_progress': {
+        if (ds.worker === worker && ds.workerGeneration === workerGeneration
+          && ds.session.workerGeneration === workerGeneration && observeDelivery(ds, msg)) publishWaitingStateChange(ds);
+        break;
+      }
       case 'steer_accepted': {
         if (
           ds.worker !== worker
@@ -40767,6 +41439,7 @@ function setupWorkerHandlers(
           break;
         }
         reconcileFoldedOrSteeredStartingCard(msg.turnId, undefined, { requireNotCapturing: false });
+        if (observeDelivery(ds, msg)) publishWaitingStateChange(ds);
         ds.pendingWaitPromises?.get(msg.turnId)?.start?.();
         logger.info(
           `[${t}] Codex App steer accepted `
@@ -43664,7 +44337,8 @@ function setupWorkerHandlers(
           && Number.isSafeInteger(metadata.sequence) && metadata.sequence >= 1
           && metadata.eventId === `${contractWorker.workerId}:${metadata.sequence}`
           && sameExecution(sessionController.store.execution(sessionController.ref, execution.executionId)?.ref, execution)) {
-          recordWorkerCommittedTurn(worker, msg.turnId);
+          if (msg.dispatchAttempt === undefined) recordWorkerCommittedTurn(worker, msg.turnId);
+          else recordWorkerCommittedTurn(worker, msg.turnId, msg.dispatchAttempt);
         }
         completeWorkerOrdinaryImDelivery(worker, msg.turnId, metadata);
       }
@@ -45742,15 +46416,17 @@ async function swapAckReactionBatch(
   const silent = silentTurnReactions(ds);
   const doneEmoji = doneReactionEmojiFor(ds);
   for (const ack of list) {
-    if (terminal && !terminal.owns()) return;
-    if (ack.reactionId) {
+    if (!ack.pendingReactionId && terminal && !terminal.owns()) continue;
+    const reactionId = ack.pendingReactionId ? await ack.pendingReactionId : ack.reactionId;
+    if (ack.pendingReactionId && reactionId === undefined) continue;
+    if (reactionId) {
       try {
-        await removeReaction(ds.larkAppId, ack.messageId, ack.reactionId);
+        await removeReaction(ds.larkAppId, ack.messageId, reactionId);
       } catch (err: any) {
-        logger.debug(`[reaction] failed to remove received reaction ${ack.reactionId}: ${err?.message ?? err}`);
+        logger.debug(`[reaction] failed to remove received reaction ${reactionId}: ${err?.message ?? err}`);
       }
     }
-    if (silent || (terminal && (!terminal.delivered || !terminal.owns()))) continue;
+    if (silent || ack.owns?.() === false || (terminal && (!terminal.delivered || !terminal.owns()))) continue;
     try {
       await addReaction(ds.larkAppId, ack.messageId, doneEmoji);
     } catch (err: any) {
@@ -46957,9 +47633,11 @@ function deliverFinalOutput(
         ? `<at id=${cardRecipientOpenId}></at> ${deliveredAssistantText}` : deliveredAssistantText;
       const localTurnTitle = msg.kind === 'local-turn-headless'
         ? tr('card.local_turn_resumed', undefined, localeForBot(ds.larkAppId))
-        : isExistingAppServerSharedAdoptPersistedSession(ds.session)
-          ? tr('card.codex_app_shared_turn', undefined, localeForBot(ds.larkAppId))
-          : tr('card.local_turn', undefined, localeForBot(ds.larkAppId));
+        : ds.session.sharedServer?.transport === 'agy-connect'
+          ? tr('card.antigravity_shared_turn', undefined, localeForBot(ds.larkAppId))
+          : isExistingAppServerSharedAdoptPersistedSession(ds.session)
+            ? tr('card.codex_app_shared_turn', undefined, localeForBot(ds.larkAppId))
+            : tr('card.local_turn', undefined, localeForBot(ds.larkAppId));
       const replyCardActionBinding = (() => {
         // Managed VC receiver cards carry no callback controls (same boundary
         // that drops feedback and the on-call button). Sandboxed/read-isolated
@@ -47251,6 +47929,7 @@ function deliverFinalOutput(
           sessionId: ds.session.sessionId,
           chatId: ds.chatId,
           target: substituteOwnerTarget,
+          ownerPolicy: ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy,
           text: prepareLocalAddressContent(safeAssistantText, 'text',
             localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)),
           clientRequestId: deliveryReplyOptions.uuid,
@@ -47281,6 +47960,7 @@ function deliverFinalOutput(
           sessionId: ds.session.sessionId,
           chatId: ds.chatId,
           target: substituteOwnerTarget,
+          ownerPolicy: ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy,
           text: sendReplyFile ? 'reply.md' : prepareLocalAddressContent(safeAssistantText, 'text',
             localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)),
           ...(ownerReplyFile ? { attachments: [{
@@ -47291,9 +47971,14 @@ function deliverFinalOutput(
             size: ownerReplyFile.bytes.length,
           }] } : {}),
           clientRequestId: deliveryReplyOptions.uuid,
+          readLiveGlobal: () => readGlobalConfig({ fresh: true }),
           ...(effectHooks ? { effectHooks } : {}),
           assertCurrent: () => {
             if (!ownsOpenSession()) throw new Error('substitute owner session is no longer current');
+            const policy = ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy;
+            if (policy?.personal === true && isPersonalSubstituteChatPaused(ds.larkAppId, ds.chatId)) {
+              throw new SubstituteOwnerSendError('chat_paused');
+            }
           },
         });
       const substituteOwnerDelivery = substituteOwnerTurn
@@ -47727,7 +48412,11 @@ export const __testOnly_retireTerminalizedCodexAppLedgerEntriesForRecovery = ret
 function commitGroupContextDispatch(ds: DaemonSession, payload: CliTurnPayload, turnId: string | undefined): void {
   if (!turnId || !ds.chatId?.startsWith('oc_')) return;
   try {
-    if (!hasPreparedGroupContext(ds.larkAppId, ds.chatId, turnId)) return;
+    const restricted = groupContextBlocksHistory(ds.larkAppId, ds.chatId);
+    if (restricted && payload.linkRefs?.sources) {
+      payload.linkRefs = { ...payload.linkRefs, sources: payload.linkRefs.sources.filter(source => source.sourceType !== 'group_context') };
+    }
+    if (!restricted && !hasPreparedGroupContext(ds.larkAppId, ds.chatId, turnId)) return;
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
     const committed = commitGroupContextDispatchIntoPayload(payload, {
       appId: ds.larkAppId, chatId: ds.chatId, turnId, sessionId: ds.session.sessionId,

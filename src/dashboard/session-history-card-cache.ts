@@ -1,3 +1,5 @@
+import { observeSessionHistoryLive } from './session-history-live-bridge.js';
+
 /**
  * Bounded in-memory LRU cache for interactive card JSON snapshots sent or
  * updated by Botmux (Schema 1.0 & 2.0, including CardKit element updates).
@@ -141,6 +143,19 @@ export class SessionHistoryCardCache {
   /** Last revision per message, retained independently of the payload entry.
    *  Metadata is bounded and fail-closed if its own LRU slot is reclaimed. */
   private readonly revisions = new Map<string, number>();
+  /**
+   * App/chat metadata of the most recently invalidated snapshot per message.
+   * Captured before the payload is dropped so the card-invalidate observation
+   * can reach legacy sessions whose own larkAppId is absent. Bounded.
+   */
+  private readonly invalidationMeta = new Map<string, { larkAppId?: string; chatId?: string }>();
+
+  /** Consume app/chat metadata captured at invalidation time. */
+  consumeInvalidationMeta(messageId: string): { larkAppId?: string; chatId?: string } | undefined {
+    const meta = this.invalidationMeta.get(messageId);
+    this.invalidationMeta.delete(messageId);
+    return meta;
+  }
 
   constructor(options: SessionHistoryCardCacheOptions = {}) {
     this.maxEntries = Math.max(1, Math.floor(options.maxEntries ?? DEFAULT_CARD_CACHE_MAX_ENTRIES));
@@ -180,6 +195,18 @@ export class SessionHistoryCardCache {
   /** External invalidation (delete/TTL/LRU/invalid action) retires the current
    *  generation even when no payload remains, so an older in-flight read loses. */
   private invalidate(messageId: string): void {
+    const existing = this.entries.get(messageId);
+    if (existing) {
+      this.invalidationMeta.set(messageId, {
+        ...(existing.larkAppId ? { larkAppId: existing.larkAppId } : {}),
+        ...(existing.chatId ? { chatId: existing.chatId } : {}),
+      });
+      while (this.invalidationMeta.size > this.maxEntries * 2) {
+        const oldest = this.invalidationMeta.keys().next().value;
+        if (oldest === undefined) break;
+        this.invalidationMeta.delete(oldest);
+      }
+    }
     this.removePayload(messageId);
     this.rememberRevision(messageId, ++this.revisionCounter);
   }
@@ -410,6 +437,7 @@ export class SessionHistoryCardCache {
     this.entries.clear();
     this.cardIdToMessageId.clear();
     this.revisions.clear();
+    this.invalidationMeta.clear();
     this.totalBytes = 0;
   }
 
@@ -525,13 +553,54 @@ export class SessionHistoryCardCache {
 
 export const sessionHistoryCardCache = new SessionHistoryCardCache();
 
+function observeCurrentCardSnapshot(
+  messageId: string | undefined,
+  accepted: boolean,
+  meta?: { larkAppId?: string; chatId?: string },
+): void {
+  if (!accepted || !messageId) return;
+  const entry = sessionHistoryCardCache.getEntry(messageId);
+  const larkAppId = meta?.larkAppId ?? entry?.larkAppId;
+  if (!entry || !larkAppId) return;
+  observeSessionHistoryLive({
+    kind: 'card',
+    larkAppId,
+    ...(meta?.chatId ?? entry.chatId ? { chatId: meta?.chatId ?? entry.chatId } : {}),
+    messageId,
+    card: entry.card,
+  });
+}
+
+function observeCardKitMutation(cardId: string, messageId: string | undefined, accepted: boolean): void {
+  const resolvedId = sessionHistoryCardCache.resolveMessageId(cardId, messageId);
+  if (!resolvedId) return;
+  if (accepted) {
+    observeCurrentCardSnapshot(resolvedId, true);
+    return;
+  }
+  // A rejected element mutation diverged from the local tree and the cache
+  // invalidated the snapshot (or the card is gone). Notify the daemon so it
+  // drops its stale full card and defers full-card hydration instead of keeping
+  // serving the pre-mutation version. Carry the pre-invalidation app/chat so
+  // legacy sessions without larkAppId still match.
+  const meta = sessionHistoryCardCache.consumeInvalidationMeta(resolvedId);
+  observeSessionHistoryLive({
+    kind: 'card-invalidate',
+    messageId: resolvedId,
+    ...(meta?.larkAppId ? { larkAppId: meta.larkAppId } : {}),
+    ...(meta?.chatId ? { chatId: meta.chatId } : {}),
+  });
+}
+
 export function recordCardSnapshot(
   messageId: string,
   cardJson: string,
   meta?: CardSnapshotRecordMeta,
 ): boolean {
   try {
-    return sessionHistoryCardCache.record(messageId, cardJson, meta);
+    const accepted = sessionHistoryCardCache.record(messageId, cardJson, meta);
+    observeCurrentCardSnapshot(messageId, accepted, meta);
+    return accepted;
   } catch {
     return false;
   }
@@ -552,7 +621,9 @@ export function recordResolvedCardSnapshot(
   expectedRevision: number,
 ): boolean {
   try {
-    return sessionHistoryCardCache.recordResolved(messageId, cardJson, meta, expectedRevision);
+    const accepted = sessionHistoryCardCache.recordResolved(messageId, cardJson, meta, expectedRevision);
+    observeCurrentCardSnapshot(messageId, accepted, meta);
+    return accepted;
   } catch {
     return false;
   }
@@ -564,9 +635,23 @@ export function bindCardKitSnapshotId(cardId: string, messageId: string): void {
   } catch { /* non-fatal cache bookkeeping */ }
 }
 
+/**
+ * Resolve the message id for a CardKit mutation BEFORE the mutation runs. A
+ * rejected mutation invalidates the snapshot and removes the cardId→messageId
+ * mapping; re-resolving afterwards (when the caller omitted messageId) would
+ * lose the daemon invalidation observation. The captured id is threaded into
+ * both the mutation and the observer.
+ */
+function resolveMutationMessageId(cardId: string, messageId?: string): string | undefined {
+  return sessionHistoryCardCache.resolveMessageId(cardId, messageId);
+}
+
 export function updateCardSnapshotByCardId(cardId: string, cardJson: string, messageId?: string): boolean {
   try {
-    return sessionHistoryCardCache.updateByCardId(cardId, cardJson, messageId);
+    const resolvedId = resolveMutationMessageId(cardId, messageId);
+    const accepted = sessionHistoryCardCache.updateByCardId(cardId, cardJson, resolvedId);
+    observeCardKitMutation(cardId, resolvedId, accepted);
+    return accepted;
   } catch {
     return false;
   }
@@ -579,7 +664,10 @@ export function updateCardSnapshotElementContent(
   messageId?: string,
 ): boolean {
   try {
-    return sessionHistoryCardCache.updateElementContent(cardId, elementId, content, messageId);
+    const resolvedId = resolveMutationMessageId(cardId, messageId);
+    const accepted = sessionHistoryCardCache.updateElementContent(cardId, elementId, content, resolvedId);
+    observeCardKitMutation(cardId, resolvedId, accepted);
+    return accepted;
   } catch {
     return false;
   }
@@ -592,7 +680,10 @@ export function patchCardSnapshotElement(
   messageId?: string,
 ): boolean {
   try {
-    return sessionHistoryCardCache.patchElement(cardId, elementId, partialElement, messageId);
+    const resolvedId = resolveMutationMessageId(cardId, messageId);
+    const accepted = sessionHistoryCardCache.patchElement(cardId, elementId, partialElement, resolvedId);
+    observeCardKitMutation(cardId, resolvedId, accepted);
+    return accepted;
   } catch {
     return false;
   }
@@ -605,7 +696,10 @@ export function insertCardSnapshotElements(
   messageId?: string,
 ): boolean {
   try {
-    return sessionHistoryCardCache.insertElements(cardId, placement, elements, messageId);
+    const resolvedId = resolveMutationMessageId(cardId, messageId);
+    const accepted = sessionHistoryCardCache.insertElements(cardId, placement, elements, resolvedId);
+    observeCardKitMutation(cardId, resolvedId, accepted);
+    return accepted;
   } catch {
     return false;
   }
@@ -618,7 +712,10 @@ export function replaceCardSnapshotElement(
   messageId?: string,
 ): boolean {
   try {
-    return sessionHistoryCardCache.replaceElement(cardId, elementId, element, messageId);
+    const resolvedId = resolveMutationMessageId(cardId, messageId);
+    const accepted = sessionHistoryCardCache.replaceElement(cardId, elementId, element, resolvedId);
+    observeCardKitMutation(cardId, resolvedId, accepted);
+    return accepted;
   } catch {
     return false;
   }
@@ -626,7 +723,10 @@ export function replaceCardSnapshotElement(
 
 export function deleteCardSnapshotElement(cardId: string, elementId: string, messageId?: string): boolean {
   try {
-    return sessionHistoryCardCache.deleteElement(cardId, elementId, messageId);
+    const resolvedId = resolveMutationMessageId(cardId, messageId);
+    const accepted = sessionHistoryCardCache.deleteElement(cardId, elementId, resolvedId);
+    observeCardKitMutation(cardId, resolvedId, accepted);
+    return accepted;
   } catch {
     return false;
   }

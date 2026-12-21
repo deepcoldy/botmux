@@ -16,7 +16,7 @@ export interface BytedcliActorAuthorizationDeps {
   askPlatform?: (args:PlatformAuthorizationRequestArgs) => Promise<PlatformAuthorizationRequestResult>;
   /** Exact hosted speaker turn and frozen inbound position, when this is an
    * attended hosted-bot request rather than a direct-bot authorization. */
-  authorizationContext?: Pick<PlatformAuthorizationRequestArgs,'sessionId'|'turnId'|'replyAnchor'>;
+  authorizationContext?: Pick<PlatformAuthorizationRequestArgs,'sessionId'|'turnId'|'replyAnchor'|'inPlaceDelivery'>;
   platformOutcome?: (asked:Exclude<PlatformAuthorizationRequestResult,{kind:'legacy'}>,isCurrent:()=>boolean) => Promise<{status:ProviderAuthStatus}>;
   locale?: Locale;
   chatId?: string;

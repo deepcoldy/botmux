@@ -25,6 +25,7 @@
  */
 import type { Locale } from '../i18n/types.js';
 import { setPromptOverrideResolver } from '../i18n/index.js';
+import { currentPromptPreview } from '../i18n/prompt-preview-context.js';
 import {
   customizationsRoot,
   readCustomizationStateAt,
@@ -77,6 +78,12 @@ export function registerPromptOverrideResolver(): void {
  * so gating behaves exactly as before when uncustomized.
  */
 export function resolveConditionalLine(key: string, shippedDefault: boolean): boolean {
+  const preview = currentPromptPreview();
+  if (preview) {
+    if (!preview.state.enabled) return shippedDefault;
+    const forced = preview.state.conditionalLines?.[key];
+    return typeof forced === 'boolean' ? forced : shippedDefault;
+  }
   const root = runtimeStoreRoot();
   if (!enabledAt(root)) return shippedDefault;
   const forced = runtimeState(root).conditionalLines?.[key];
@@ -95,6 +102,11 @@ export function resolveConditionalLine(key: string, shippedDefault: boolean): bo
  * next turn without a daemon restart, matching the other override kinds.
  */
 export function resolveResponseStyleContract(locale: Locale): string {
+  const preview = currentPromptPreview();
+  if (preview) {
+    if (!preview.state.enabled) return '';
+    return preview.state.responseStyle?.[locale]?.trim() ?? '';
+  }
   const root = runtimeStoreRoot();
   if (!enabledAt(root)) return '';
   const text = runtimeState(root).responseStyle?.[locale];
@@ -113,9 +125,10 @@ export function resolveResponseStyleContract(locale: Locale): string {
  * is off or no skill overrides exist, returns a shallow copy equal to `defs`.
  */
 export function effectiveBuiltinSkills(defs: SkillDef[]): SkillDef[] {
-  const root = runtimeStoreRoot();
-  if (!enabledAt(root)) return defs.slice();
-  const overrides = runtimeState(root).builtinSkills;
+  const preview = currentPromptPreview();
+  const root = preview ? null : runtimeStoreRoot();
+  if (preview ? !preview.state.enabled : !enabledAt(root)) return defs.slice();
+  const overrides = preview ? preview.state.builtinSkills : runtimeState(root!).builtinSkills;
   if (!overrides || !Object.keys(overrides).length) return defs.slice();
   const out: SkillDef[] = [];
   for (const def of defs) {
@@ -123,7 +136,7 @@ export function effectiveBuiltinSkills(defs: SkillDef[]): SkillDef[] {
     if (!ov) { out.push(def); continue; }
     if (ov.disabled) continue; // drop disabled skills
     if (ov.body !== undefined) {
-      const body = readSkillOverrideBodyAt(root, def.name);
+      const body = preview ? preview.skillBodies?.[def.name] : readSkillOverrideBodyAt(root!, def.name);
       out.push({ name: def.name, content: typeof body === 'string' ? body : def.content });
     } else {
       out.push(def);
@@ -140,6 +153,15 @@ export function effectiveBuiltinSkills(defs: SkillDef[]): SkillDef[] {
  *   - `shippedContent` otherwise
  */
 export function effectiveBuiltinSkillContent(name: string, shippedContent: string): string | undefined {
+  const preview = currentPromptPreview();
+  if (preview) {
+    if (!preview.state.enabled) return shippedContent;
+    const ov = preview.state.builtinSkills?.[name];
+    if (!ov) return shippedContent;
+    if (ov.disabled) return undefined;
+    if (ov.body !== undefined) return preview.skillBodies?.[name] ?? shippedContent;
+    return shippedContent;
+  }
   const root = runtimeStoreRoot();
   if (!enabledAt(root)) return shippedContent;
   const ov = runtimeState(root).builtinSkills?.[name];
@@ -158,6 +180,8 @@ export function effectiveBuiltinSkillContent(name: string, shippedContent: strin
  * of botmux's stable session-loader indirection.
  */
 export function isBuiltinSkillBodyOverridden(name: string): boolean {
+  const preview = currentPromptPreview();
+  if (preview) return preview.state.enabled && preview.state.builtinSkills?.[name]?.body !== undefined;
   const root = runtimeStoreRoot();
   if (!enabledAt(root)) return false;
   return runtimeState(root).builtinSkills?.[name]?.body !== undefined;

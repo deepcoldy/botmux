@@ -63,6 +63,7 @@
     "test/antigravity-rotation.test.ts": 0.01,
     "test/antigravity-runtime.test.ts": 0.46,
     "test/antigravity-session-fork.test.ts": 0.04,
+    "test/antigravity-shared-opening-pool.test.ts": 0.2,
     "test/antigravity-subagent-adopt.test.ts": 0.09,
     "test/antigravity-subagent-finals.test.ts": 0.04,
     "test/antigravity-submit-baseline-io.test.ts": 0.05,

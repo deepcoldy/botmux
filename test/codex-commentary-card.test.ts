@@ -7,6 +7,7 @@ import type { DaemonSession } from '../src/core/types.js';
 import { getDaemonStreamingCardUsageSnapshot, notePublicCommentary } from '../src/core/worker-pool.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { sessionExecutionActivity } from '../src/core/session-execution-activity.js';
+import { replyCardPresentation } from '../src/im/lark/turn-reply-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -37,14 +38,15 @@ it.each(['codex-app', 'codex'] as const)('omits plans and notes without a displa
   expect(snapshot.taskProgress?.todos).toBeFalsy();
 });
 
-it.each(['codex-app', 'codex'] as const)('never summarizes a %s plan written while this attempt was still queued', cli => {
+it.each(['codex-app', 'codex', 'traex'] as const)('never summarizes a %s plan written while this attempt was still queued', cli => {
   const home = mkdtempSync(join(tmpdir(), 'codex-summary-'));
-  const prior = process.env.CODEX_HOME;
-  process.env.CODEX_HOME = home;
+  const key = cli === 'traex' ? 'TRAE_HOME' : 'CODEX_HOME';
+  const prior = process.env[key];
+  process.env[key] = home;
   try {
     const { ds, execution } = fixture();
-    const id = ds.session.cliSessionId = 'test-plan-' + cli;
-    const dir = join(home, 'sessions', '2026', '10', '02');
+    const id = ds.session.cliSessionId = cli === 'traex' ? '00000000-0000-7000-8000-000000000016' : 'test-plan-' + cli;
+    const dir = join(home, cli === 'traex' ? 'cli' : '', 'sessions', '2026', '10', '02');
     mkdirSync(dir, { recursive: true });
     const write = (at: number, label: string) => appendFileSync(join(dir, `rollout-2026-10-02T12-00-00-${id}.jsonl`),
       JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'response_item', payload: {
@@ -59,8 +61,8 @@ it.each(['codex-app', 'codex'] as const)('never summarizes a %s plan written whi
     write(4000, 'fresh');
     expect(getDaemonStreamingCardUsageSnapshot(ds, cli).taskProgress?.todos?.items[0].text).toBe('fresh1');
   } finally {
-    if (prior === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = prior;
+    if (prior === undefined) delete process.env[key];
+    else process.env[key] = prior;
     rmSync(home, { recursive: true, force: true });
   }
 });
@@ -129,6 +131,18 @@ it('rejects commentary whose authenticated execution source belongs to another t
   ds.managedTurnOrigin = { capability: 'test', turnId: 'om_turn', dispatchAttempt: 2 };
   expect(add('matched-origin')).toBe(true);
   expect(snapshot().commentary).toEqual(['matched-origin']);
+});
+
+it('ignores the unified tool preference in legacy mode but honors the progress switch', () => {
+  const { config, execution, snapshot } = fixture();
+  const prefs = Object.assign(config, { replyCardMode: 'legacy', replyCardShowTools: false });
+  Object.assign(execution, { toolActivity: 'ci' });
+  expect(snapshot().toolActivity).toBe('ci');
+  config.taskProgressInCard = false;
+  expect(snapshot().toolActivity).toBeUndefined();
+  prefs.replyCardMode = 'unified';
+  prefs.taskProgressInCard = true;
+  expect(replyCardPresentation(prefs, 'oc_chat').showTools).toBe(false);
 });
 
 it('isolates chat, worker, turn, attempt and terminal, and rechecks visibility at repaint', () => {

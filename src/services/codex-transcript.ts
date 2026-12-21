@@ -432,6 +432,8 @@ export interface CodexBridgeEvent {
    *  Never a turn boundary and never part of the thinking timeline; it lets
    *  the worker see what the model said right after a same-turn steer. */
   assistantMessage?: string;
+  /** Explicit public commentary only. Never a candidate for reply delivery. */
+  publicCommentary?: string;
   /** Antigravity 在新输入边界交付上一轮后台等待期间已生成的正文。 */
   antigravityBackgroundProgress?: true;
   /** Antigravity planner text accompanying tool calls; progress, never a terminal. */
@@ -1242,6 +1244,63 @@ export function splitCodexEventsByCutoff(
     else live.push(ev);
   }
   return { history, live };
+}
+
+/** Reattach an external Antigravity turn whose USER_INPUT predates the attach
+ * cutoff but whose first terminal is live. The shared drainer stamps both sides
+ * with the USER_INPUT's native UUID; only a unique, not-already-closed history
+ * input is promoted. Completed history and ambiguous/duplicate identities stay
+ * absorbed, so this cannot replay an old conversation. */
+export function recoverAntigravitySplitOpenInputs(
+  history: readonly CodexBridgeEvent[],
+  live: readonly CodexBridgeEvent[],
+  openSourceTurnId?: string,
+  ambiguousSourceTurnId?: string,
+): { history: CodexBridgeEvent[]; recovered: CodexBridgeEvent[] } {
+  const historyClosed = new Set(history
+    .filter(ev => (ev.kind === 'assistant_final' || ev.kind === 'turn_aborted') && ev.sourceTurnId)
+    .map(ev => ev.sourceTurnId));
+  const liveInputs = new Set(live.filter(ev => ev.kind === 'user' && ev.sourceTurnId).map(ev => ev.sourceTurnId));
+  const recoveredIds = new Set<string>();
+  const ambiguousEventUuids = new Set<string>();
+
+  // An unresolved tail gets back only its original USER_INPUT and the synthetic
+  // stable-UUID ambiguous terminal, never a planner answer. Earlier history
+  // remains absorbed and is not batch-marked as ambiguous.
+  if (ambiguousSourceTurnId) {
+    const users = history.filter(ev => ev.kind === 'user' && ev.sourceTurnId === ambiguousSourceTurnId);
+    const aborts = history.filter(ev => ev.kind === 'turn_aborted'
+      && ev.sourceTurnId === ambiguousSourceTurnId
+      && ev.terminalErrorCode === 'antigravity_shared_turn_overlap');
+    if (users.length === 1 && aborts.length === 1) {
+      recoveredIds.add(ambiguousSourceTurnId);
+      ambiguousEventUuids.add(users[0]!.uuid);
+      ambiguousEventUuids.add(aborts[0]!.uuid);
+    }
+  }
+
+  for (const terminal of live) {
+    if (terminal.kind !== 'assistant_final' && terminal.kind !== 'turn_aborted') continue;
+    const source = terminal.sourceTurnId;
+    if (!source || historyClosed.has(source) || liveInputs.has(source) || recoveredIds.has(source)) continue;
+    const candidates = history.filter(ev => ev.kind === 'user' && ev.sourceTurnId === source);
+    if (candidates.length === 1) recoveredIds.add(source);
+  }
+  // A trailing final may still be provisional in the drainer, not in `live`.
+  // The current open source is nevertheless authoritative enough to restore its
+  // USER_INPUT now; retaining the driver state gives that future final an owner.
+  if (openSourceTurnId && !historyClosed.has(openSourceTurnId)
+    && !liveInputs.has(openSourceTurnId) && !recoveredIds.has(openSourceTurnId)) {
+    const candidates = history.filter(ev => ev.kind === 'user' && ev.sourceTurnId === openSourceTurnId);
+    if (candidates.length === 1) recoveredIds.add(openSourceTurnId);
+  }
+  if (recoveredIds.size === 0) return { history: [...history], recovered: [] };
+  return {
+    history: history.filter(ev => !ambiguousEventUuids.has(ev.uuid)
+      && !(ev.kind === 'user' && ev.sourceTurnId && recoveredIds.has(ev.sourceTurnId))),
+    recovered: history.filter(ev => ambiguousEventUuids.has(ev.uuid)
+      || (ev.kind === 'user' && ev.sourceTurnId && recoveredIds.has(ev.sourceTurnId))),
+  };
 }
 
 export interface CodexDrainResult {

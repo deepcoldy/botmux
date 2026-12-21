@@ -7,12 +7,13 @@
  * Run:  pnpm vitest run test/message-parser.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, isFooterOnlyBotCardMention, steerDirectiveMentionNames, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, resolveEventCard, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
+import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, stripCommandLaneMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, isFooterOnlyBotCardMention, steerDirectiveMentionNames, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, resolveEventCard, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
 import { parseBotSteerDirective } from '../src/core/bot-steer-directive.js';
 import { replyFooterPresentation } from '../src/services/reply-card-render.js';
 import { buildMarkdownCard, buildReplyCardFooter, buildCanonicalFinalReplyCard, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
+import { markGroupContextCardPurpose } from '../src/im/lark/group-context-card.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -1051,6 +1052,21 @@ describe('Interactive card routing: footer-only bot mentions', () => {
     expect(isFooterOnlyBotCardMention(message(card))).toBe(true);
   });
 
+  it('recognizes a footer-only mention when the signature spans adjacent text nodes', () => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: 'Task complete' }],
+        [
+          { tag: 'text', text: 'botmux ·' },
+          ...[...REPLY_CARD_FOOTER_MARKER].map(text => ({ tag: 'text', text })),
+          { tag: 'text', text: ' Sent to: ' },
+          { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' },
+        ],
+      ],
+    };
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(true);
+  });
+
   it.each([
     ['Format A simplified API', {
       ...footerOnlyFormatA,
@@ -1288,6 +1304,63 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
       ],
     };
     expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('正文内容');
+  });
+
+  it('strips a no-footer message purpose carrier split across trailing inline nodes', () => {
+    const marked = markGroupContextCardPurpose({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: '第一段正文\n\n末段正文' }] },
+    }, 'message');
+    const content = marked.body.elements[0].content as string;
+    const marker = '\u2063'.repeat(13);
+    expect(content.endsWith(marker)).toBe(true);
+    const [first, lastWithMarker] = content.split('\n\n');
+    const last = lastWithMarker.slice(0, -marker.length);
+    const card = {
+      elements: [
+        [{ tag: 'text', text: first }],
+        [
+          { tag: 'text', text: last },
+          // Lark may split one Markdown text run at inline-node boundaries. No
+          // individual node contains the four-character footer signature, but
+          // the joined paragraph still ends in the reserved purpose carrier.
+          ...[...marker].map(text => ({ tag: 'text', text })),
+        ],
+      ],
+    };
+
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
+  });
+
+  it('keeps stripping a signed Format A footer after guarding trailing purpose carriers', () => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '第一段正文' }],
+        [{ tag: 'text', text: '末段正文' }],
+        [
+          { tag: 'text', text: `Acme ·${REPLY_CARD_FOOTER_MARKER} 发送给：` },
+          { tag: 'at', user_name: 'Owner' },
+        ],
+      ],
+    };
+
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
+  });
+
+  it('strips a signed footer whose four-character marker is split across text nodes', () => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '正文' }],
+        [
+          { tag: 'text', text: 'Acme ·' },
+          ...[...REPLY_CARD_FOOTER_MARKER].map(text => ({ tag: 'text', text })),
+          { tag: 'text', text: ' 发送给：' },
+          { tag: 'at', user_name: 'Owner' },
+        ],
+      ],
+    };
+
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('正文');
   });
 
   it('keeps Format A body text containing only one U+2063 separator', () => {
@@ -2820,6 +2893,102 @@ describe('stripBotMentions', () => {
   it('保留正文换行，只压同一行内的空白', () => {
     expect(stripBotMentions('标题\n/t @Claude 第一行\n  第二行', [selfMention], SELF))
       .toBe('标题\n/t 第一行\n  第二行');
+  });
+
+  // 复审 P2（#5808）：本 bot 短名是他人长名前缀时，正则不能吃掉他人名字的前半截。
+  it('不把他人更长名字的前缀当成本 bot 名字剥掉（Bot vs BotHelper）', () => {
+    const bot = { name: 'Bot', openId: 'ou_bot' };
+    const botHelper = { name: 'BotHelper', openId: 'ou_other_bot' };
+    // 他人长名在前、本 bot 短名在后
+    expect(stripBotMentions('/rename @BotHelper @Bot', [botHelper, bot], { botOpenId: 'ou_bot' }))
+      .toBe('/rename @BotHelper');
+    // 本 bot 在前、他人长名在后
+    expect(stripBotMentions('@Bot @BotHelper 看一下', [bot, botHelper], { botOpenId: 'ou_bot' }))
+      .toBe('@BotHelper 看一下');
+    // 带正文参数的真实形态
+    expect(stripBotMentions('/rename prefix @BotHelper @Bot', [botHelper, bot], { botOpenId: 'ou_bot' }))
+      .toBe('/rename prefix @BotHelper');
+  });
+
+  it('同名同时指向本 bot 与他人时保守保留，不猜归属', () => {
+    const selfSame = { name: 'Bot', openId: 'ou_bot' };
+    const otherSame = { name: 'Bot', openId: 'ou_other_bot' };
+    expect(stripBotMentions('/x @Bot', [selfSame, otherSame], { botOpenId: 'ou_bot' }))
+      .toBe('/x @Bot');
+  });
+
+  it('@本 bot 后直接黏 CJK 正文仍剥掉（不得用字符边界误伤）', () => {
+    expect(stripBotMentions('@Claude你好 /stop', [selfMention], SELF)).toBe('你好 /stop');
+  });
+});
+
+// ─── stripCommandLaneMentions（两条 daemon 命令入口共用的命令车道归一化）─────
+// 回归 #5808：命令尾部的本 bot @ 曾只被 stripLeadingMentions 放过，变成多余的
+// 命令参数（如 /login bytedcli eu-ttp @bot 被当成多了一个 token）。
+describe('stripCommandLaneMentions', () => {
+  const SELF = { botOpenId: 'ou_self_bot', larkAppId: 'cli_self_app' };
+  const selfMention = { name: '测试机器人', openId: 'ou_self_bot', appId: 'cli_self_app' };
+  const otherBot = { name: '其他机器人', openId: 'ou_other_bot' };
+  const human = { name: '张三', openId: 'ou_human' };
+
+  it('剥掉命令尾部的本 bot @（#5808 原始场景）', () => {
+    expect(stripCommandLaneMentions('/login bytedcli eu-ttp @测试机器人', [selfMention], SELF))
+      .toBe('/login bytedcli eu-ttp');
+  });
+
+  it('开头的本 bot @ 与尾部的本 bot @ 都剥掉', () => {
+    expect(stripCommandLaneMentions('@测试机器人 /login bytedcli eu-ttp', [selfMention], SELF))
+      .toBe('/login bytedcli eu-ttp');
+    expect(stripCommandLaneMentions('@测试机器人 /login bytedcli @测试机器人', [selfMention], SELF))
+      .toBe('/login bytedcli');
+  });
+
+  it('句中的本 bot @ 剥掉且不粘连两侧文字', () => {
+    expect(stripCommandLaneMentions('/login bytedcli @测试机器人 eu-ttp', [selfMention], SELF))
+      .toBe('/login bytedcli eu-ttp');
+  });
+
+  it('保留其他成员 / 其它 bot 的 @ —— 它们可能是命令参数', () => {
+    expect(stripCommandLaneMentions('/grant @张三 @测试机器人', [human, selfMention], SELF))
+      .toBe('/grant @张三');
+    expect(stripCommandLaneMentions('/x 让 @其他机器人 处理 @测试机器人', [otherBot, selfMention], SELF))
+      .toBe('/x 让 @其他机器人 处理');
+  });
+
+  it('开头连续的任意身份 @ 仍按位置剥掉（兼容 @bot /cmd）', () => {
+    expect(stripCommandLaneMentions('@其他机器人 @测试机器人 /stop', [otherBot, selfMention], SELF))
+      .toBe('/stop');
+  });
+
+  it('mentions 缺失时只做前导兜底，不臆造尾部身份', () => {
+    expect(stripCommandLaneMentions('/login bytedcli eu-ttp @测试机器人', undefined, SELF))
+      .toBe('/login bytedcli eu-ttp @测试机器人');
+    expect(stripCommandLaneMentions('@测试机器人 /login', undefined, SELF))
+      .toBe('/login');
+  });
+
+  it('mentions 里没有匹配本 bot 的身份时，尾部 @ 原样保留', () => {
+    expect(stripCommandLaneMentions('/login x @其他机器人', [otherBot], SELF))
+      .toBe('/login x @其他机器人');
+  });
+
+  it('对同一文本重复归一化结果不变（与话题头二次剥离幂等）', () => {
+    const once = stripCommandLaneMentions('/login bytedcli @测试机器人', [selfMention], SELF);
+    expect(stripCommandLaneMentions(once, [selfMention], SELF)).toBe(once);
+  });
+
+  // 复审 P2：本 bot 短名是他人长名前缀时，命令名本身不得被改写。
+  it('Bot/BotHelper 前缀碰撞时命令名与他人提及都完整保留', () => {
+    const selfBot = { name: 'Bot', openId: 'ou_bot' };
+    const botHelper = { name: 'BotHelper', openId: 'ou_other_bot' };
+    const self = { botOpenId: 'ou_bot', larkAppId: 'cli_self_app' };
+    expect(stripCommandLaneMentions('/rename @BotHelper @Bot', [botHelper, selfBot], self))
+      .toBe('/rename @BotHelper');
+    expect(stripCommandLaneMentions('/rename prefix @BotHelper @Bot', [botHelper, selfBot], self))
+      .toBe('/rename prefix @BotHelper');
+    // 首 token 命令名绝不能被粘成 /renameHelper
+    const lane = stripCommandLaneMentions('/rename @BotHelper @Bot', [botHelper, selfBot], self);
+    expect(lane.split(/\s+/, 1)[0]).toBe('/rename');
   });
 });
 

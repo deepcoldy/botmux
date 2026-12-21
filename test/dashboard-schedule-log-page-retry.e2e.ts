@@ -96,6 +96,49 @@ describe('schedule execution log navigation in Chromium', () => {
     expect(await dialog.locator('.schedule-run-log-row[aria-current=true] time').getAttribute('datetime')).toBe(expectedRun);
   });
 
+  it('shows each execution session and links to its exact topic or chat on desktop and mobile', async () => {
+    response = () => ({ logs: [{ ...run(4), sessions: [
+      { sessionId: 'session-actual-topic', chatId: 'oc_release', scope: 'thread', rootMessageId: 'om_actual', larkThreadId: 'omt_actual' },
+      { sessionId: 'session-other-chat', chatId: 'oc_other', scope: 'chat', brand: 'lark' },
+    ] }, run(3)], hasMore: false, total: 2 });
+    const dialog = await openLogs();
+    const sessions = dialog.locator('.schedule-run-log-sessions');
+    const links = sessions.locator('.schedule-run-log-session-jump');
+    expect(await sessions.locator('li').count()).toBe(2);
+    expect(await sessions.locator('a').first().getAttribute('href')).toBe('#/sessions?session=session-actual-topic');
+    const topic = new URL((await links.nth(0).getAttribute('href'))!);
+    expect(topic.searchParams.get('open_thread_id')).toBe('omt_actual');
+    expect(topic.searchParams.get('open_chat_id')).toBe('oc_release');
+    const chat = new URL((await links.nth(1).getAttribute('href'))!);
+    expect(chat.hostname).toBe('applink.larksuite.com');
+    expect(chat.searchParams.get('openChatId')).toBe('oc_other');
+    if (process.env.BOTMUX_SCHEDULE_SESSION_SCREENSHOT_DIR) {
+      await dialog.screenshot({ path: `${process.env.BOTMUX_SCHEDULE_SESSION_SCREENSHOT_DIR}/desktop.png` });
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    await sessions.scrollIntoViewIfNeeded();
+    expect(await sessions.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    if (process.env.BOTMUX_SCHEDULE_SESSION_SCREENSHOT_DIR) {
+      await page.screenshot({ path: `${process.env.BOTMUX_SCHEDULE_SESSION_SCREENSHOT_DIR}/mobile.png` });
+    }
+    await sessions.locator('a').first().click();
+    await dialog.waitFor({ state: 'hidden' });
+    expect(page.url()).toContain('#/sessions?session=session-actual-topic');
+  });
+
+  it('keeps background sessions reachable without inventing an IM link or a session for old logs', async () => {
+    response = () => ({ logs: [{ ...run(4), sessions: [
+      { sessionId: 'private-execution', chatId: 'schedule-private', scope: 'chat' },
+    ] }, run(3)], hasMore: false, total: 2 });
+    const dialog = await openLogs();
+    const sessions = dialog.locator('.schedule-run-log-sessions');
+    expect(await sessions.locator('.schedule-run-log-session-jump').count()).toBe(0);
+    expect(await sessions.locator('a').getAttribute('href')).toBe('#/sessions?session=private-execution');
+    await dialog.locator('.schedule-run-log-row').nth(1).click();
+    expect(await sessions.locator('a').count()).toBe(0);
+    expect(await dialog.locator('.schedule-run-log-row').count()).toBe(2);
+  });
+
   it('continues after all response rows even when a later page overlaps earlier IDs', async () => {
     const dialog = await openLogs();
     const rows = dialog.locator('.schedule-run-log-row');

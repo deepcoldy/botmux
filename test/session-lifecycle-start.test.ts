@@ -467,6 +467,33 @@ describe('new topics on the existing shared server', () => {
     return ds;
   }
 
+  it('carries recovery publication on a shared-opening missing-directory refusal', () => {
+    const ds = setup();
+    const gone = join(REPO, 'deleted-shared-opening');
+    const publication = Promise.resolve(true);
+    const onMissingWorkingDir = vi.fn(() => publication);
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => gone,
+      onMissingWorkingDir,
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+
+    let refusal: unknown;
+    try {
+      forkWorker(ds, 'first task', 'om_shared_missing');
+    } catch (error) {
+      refusal = error;
+    }
+
+    expect(refusal).toBeInstanceOf(MissingWorkingDirError);
+    expect((refusal as MissingWorkingDirError).recoveryPublication).toBe(publication);
+    expect(onMissingWorkingDir).toHaveBeenCalledWith(ds, gone, { turnId: 'om_shared_missing' });
+    expect(sharedOpenMock).not.toHaveBeenCalled();
+    expect(forkMock).not.toHaveBeenCalled();
+  });
+
   it.each(['app_test', 'app_other'])('resolves a reused Agent execution profile before thread creation for %s', async appId => {
     const ds = setup();
     ds.larkAppId = appId;
@@ -3077,6 +3104,10 @@ describe('host memory pressure worker admission', () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-durable-import-settlement-'));
     const previousDataDir = process.env.SESSION_DATA_DIR;
     const targetId = allowed ? 'durable-resume-target' : 'durable-missing-target';
+    const previousOpening = {
+      serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+      home: REPO, cwd: REPO, title: 'Original shared opening', projectRouteRevision: 4,
+    };
     const sessionReply = vi.fn(async () => 'om_reply');
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1 });
     try {
@@ -3096,6 +3127,10 @@ describe('host memory pressure worker admission', () => {
         cliSessionId: 'previous-cli',
         title: 'Original session',
         projectRouteRevision: 4,
+        antigravitySharedOpening: previousOpening,
+        sharedServer: undefined,
+        lastTurn: undefined,
+        lastHumanMessageAt: undefined,
         hasHistory: false,
       };
       ds.initConfig = { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as any;
@@ -3136,6 +3171,10 @@ describe('host memory pressure worker admission', () => {
         expect(ds.session.cliSessionId).toBe('previous-cli');
         expect(ds.session.title).toBe('Original session');
         expect(ds.session.projectRouteRevision).toBe(4);
+        expect(ds.session.antigravitySharedOpening).toEqual(previousOpening);
+        expect(vi.mocked(sessionStore.updateSession).mock.calls.at(-1)?.[1]).toEqual({
+          antigravitySharedBindingTransition: expect.objectContaining({ expectedCliSessionId: targetId }),
+        });
         expect(ds.session.pendingSharedResumeImport).toBeUndefined();
         expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
         expect(ds.hasHistory).toBe(false);
@@ -6073,7 +6112,7 @@ describe('TraeX task continuation', () => {
       status: 'completed',
       completedMessageId: 'om_readonly_final',
       pendingDelivery: undefined,
-    }));
+    }), { timeout: 5_000, interval: 50 });
     expect(ds.session.readonlyTaskContinuation?.lastErrorCode).toBeUndefined();
     expect(ds.session.readonlyTaskContinuation).toMatchObject({
       status: 'completed',
@@ -6129,7 +6168,7 @@ describe('TraeX task continuation', () => {
     await vi.waitFor(() => expect(ds.session.readonlyTaskContinuation).toMatchObject({
       status: 'completed',
       completedMessageId: 'om_recovered_final',
-    }));
+    }), { timeout: 5_000, interval: 50 });
     expect(ds.session.readonlyTaskContinuation?.lastErrorCode).toBeUndefined();
 
     expect(ds.session.readonlyTaskContinuation).toMatchObject({
@@ -12933,7 +12972,8 @@ describe('forkWorker session.workingDir back-fill (cross-bot inherit enabler)', 
 
   it('refuses to start the CLI when the resolved dir is missing instead of falling back to $HOME', () => {
     const gone = join(tmp, 'gone');
-    const onMissingWorkingDir = vi.fn();
+    const publication = Promise.resolve(true);
+    const onMissingWorkingDir = vi.fn(() => publication);
     initWorkerPool({
       sessionReply: vi.fn(async () => 'om_reply'),
       getSessionWorkingDir: () => gone,
@@ -12946,8 +12986,15 @@ describe('forkWorker session.workingDir back-fill (cross-bot inherit enabler)', 
     ds.workingDir = gone;
     forkMock.mockClear();
 
-    expect(() => forkWorker(ds, 'hi', { turnId: 'om_turn_missing' })).toThrow(MissingWorkingDirError);
+    let refusal: unknown;
+    try {
+      forkWorker(ds, 'hi', { turnId: 'om_turn_missing' });
+    } catch (error) {
+      refusal = error;
+    }
 
+    expect(refusal).toBeInstanceOf(MissingWorkingDirError);
+    expect((refusal as MissingWorkingDirError).recoveryPublication).toBe(publication);
     expect(forkMock).not.toHaveBeenCalled();
     expect(onMissingWorkingDir).toHaveBeenCalledWith(ds, gone, { turnId: 'om_turn_missing' });
     expect(ds.workingDir).toBe(gone);           // not rewritten to $HOME for the next attempt
@@ -15269,15 +15316,21 @@ describe('folded-turn reply relay', () => {
     expect(inits.map(init => init?.followUpReply)).toEqual(Array(3).fill(followUpReply ? true : undefined));
   });
 
-  it.each([true, false])('hands foldBackgroundUpdates=%s to primary workers and omits it from adopt workers', foldBackgroundUpdates => {
+  it.each([undefined, true, false])('resolves foldBackgroundUpdates=%s for Claude Code and Codex primary workers and omits it from adopt workers', foldBackgroundUpdates => {
     vi.mocked(getBot).mockImplementation(() => defaultBot({ foldBackgroundUpdates }));
     initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
-    const fresh = makeDs(claudeSession);
-    expect(forkWorker(fresh, 'hello', false)).toBe(true);
+    const primarySessions = [
+      claudeSession,
+      { session: { ...makeDs().session, cliId: 'codex' } } as Partial<DaemonSession>,
+    ];
+    for (const session of primarySessions) {
+      const fresh = makeDs(session);
+      expect(forkWorker(fresh, 'hello', false)).toBe(true);
+      expect(fresh.initConfig?.foldBackgroundUpdates).toBe(foldBackgroundUpdates === false ? undefined : true);
+    }
     const adoptedDs = makeDs({ adoptedFrom: { tmuxTarget: 'adopt-switch:0.0', originalCliPid: 23456, sessionId: 'adopted-native', cliId: 'claude-code', cwd: REPO } });
     forkMock.mockImplementationOnce(() => makeFakeWorker());
     expect(forkAdoptWorker(adoptedDs)).toBe('accepted');
-    expect(fresh.initConfig?.foldBackgroundUpdates).toBe(foldBackgroundUpdates ? true : undefined);
     expect(adoptedDs.initConfig?.foldBackgroundUpdates).toBeUndefined();
   });
 

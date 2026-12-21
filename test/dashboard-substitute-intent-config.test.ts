@@ -132,26 +132,36 @@ describe('substitute intent config controls', () => {
     expect(topicToggle.props.checked).toBe(true);
   });
 
-  it('guides owner replies into read-only mode, shows bridge/external status and saves the policy', async () => {
+  it('keeps legacy owner replies readable, redirects management globally, and preserves them when saving other fields', async () => {
     stubPluginsPayload();
+    const legacyBot = {
+      ...baseBot,
+      substituteMode: {
+        ...baseBot.substituteMode!,
+        replyAsOwner: true,
+        readOnlyTools: true,
+      },
+    } as BotDefaultsRow;
     vi.mocked(sendJson).mockResolvedValue({
       ok: true, status: 200,
       body: {
         ok: true,
         substituteMode: {
-          ...baseBot.substituteMode,
-          replyAsOwner: true,
-          readOnlyTools: true,
+          ...legacyBot.substituteMode,
           ownerSendSignature: '— owner',
         },
       },
     } as any);
-    await render();
+    await render(legacyBot);
 
     const ownerToggle = renderer.root.findByProps({ 'data-action': 'toggle-substitute-reply-as-owner' });
-    await act(async () => ownerToggle.props.onChange({ currentTarget: { checked: true } }));
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(ownerToggle.props.checked).toBe(true);
+    expect(ownerToggle.props.disabled).toBe(false);
+    const warning = renderer.root.findByProps({ 'data-testid': 'legacy-reply-as-owner-warning' });
+    const link = warning.findByProps({ 'data-action': 'open-personal-substitute-settings' });
+    expect(link.props.href).toBe('#/settings?section=settings-personal-substitute');
     expect(renderer.root.findByProps({ 'data-action': 'toggle-substitute-read-only-tools' }).props.checked).toBe(true);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(renderer.root.findByProps({ 'data-substitute-bridge-status': 'ready' })).toBeTruthy();
     expect(renderer.root.findByProps({ 'data-substitute-external-policy': '' })).toBeTruthy();
 
@@ -165,5 +175,9 @@ describe('substitute intent config controls', () => {
       readOnlyTools: true,
       ownerSendSignature: '— owner',
     }));
+
+    await act(async () => ownerToggle.props.onChange({ currentTarget: { checked: false } }));
+    expect(ownerToggle.props.checked).toBe(false);
+    expect(ownerToggle.props.disabled).toBe(true);
   });
 });

@@ -2,9 +2,11 @@
 
 这两个能力都默认关闭；未修改配置时，Bot 的触发、工具和回复身份保持原行为。
 
+> 新配置请优先使用 Dashboard「全局设置 → 个人替身」的机器级唯一 Bot 入口，它提供跨 Bot 互斥、触发/值守/静默与自定义提示词。详见[个人替身配置](./personal-substitute.md)。下列 per-bot `replyAsOwner` 继续用于兼容尚未迁移的旧配置。
+
 ## 配置
 
-Dashboard「Bot 配置 → 替身模式」可配置，也可在 `bots.json` 中写：
+以下为兼容旧配置的 per-bot 写法。Dashboard「Bot 配置 → 替身模式」仍可读取；本人身份代答建议迁移到全局唯一入口。也可在 `bots.json` 中写：
 
 ```json
 {

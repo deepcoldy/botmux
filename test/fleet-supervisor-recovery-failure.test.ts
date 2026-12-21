@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -204,7 +204,8 @@ describe('fleet orphan retirement with a failed durable write', () => {
     // SIGTERM-trapped orphan: the start-path retirement stays in its poll loop
     // until the test SIGKILLs it after stopOneBot has joined the shared promise.
     const script = join(distDir, 'trap.js');
-    writeFileSync(script, "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\n");
+    const readyFile = join(root, 'trap.ready');
+    writeFileSync(script, `const fs = require('node:fs'); process.on('SIGTERM', () => {}); fs.writeFileSync(${JSON.stringify(readyFile)}, '1'); setInterval(() => {}, 1000);\n`);
     const name = 'botmux-dedup-intent';
     const spec: FleetBotSpec = {
       name, appId: '', botIndex: -1,
@@ -216,10 +217,11 @@ describe('fleet orphan retirement with a failed durable write', () => {
       statePath, distDir, cwd: root, daemonEnv: {}, log: () => {}, killTimeoutMs: 60_000,
     });
     try {
-      const aliveDeadline = Date.now() + 3000;
-      while (Date.now() < aliveDeadline) {
-        try { process.kill(orphanPid, 0); break; } catch { await new Promise(r => setTimeout(r, 20)); }
+      const aliveDeadline = Date.now() + 10_000;
+      while (Date.now() < aliveDeadline && !existsSync(readyFile)) {
+        await new Promise(r => setTimeout(r, 20));
       }
+      expect(existsSync(readyFile)).toBe(true);
       writeFleetState(statePath, {
         supervisorPid: 0, supervisorStartedAt: 'prior',
         procs: [freshProc(name, '', orphanPid, 'T')],

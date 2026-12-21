@@ -3,6 +3,7 @@ import { normalizeReplyFooter } from '../../src/services/reply-footer.js';
 import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
 import { recordInternalWorkerOutputException } from '../../src/services/internal-task-output-policy.js';
 import { InternalParentWaitStore } from '../../src/core/internal-parent-wait.js';
+import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from '../../src/core/message-delivery.js';
 /** Execute a production closure with explicit host dependencies, matching the
  * worker-function harness while the pool still has no importable host seam. */
 import { randomUUID } from 'node:crypto';
@@ -106,6 +107,16 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
 
 function resolvePoolDependency(scope: Record<string, any>, key: string | symbol): unknown {
   if (key in scope) return scope[key as string];
+  if (key === 'beginDelivery') return beginDelivery;
+  if (key === 'observeDelivery') return observeDelivery;
+  if (key === 'deliveryRows') return deliveryRows;
+  if (key === 'latestDeliveryMatches') return latestDeliveryMatches;
+  if (key === 'messageDeliveryCliSupported') return messageDeliveryCliSupported;
+  if (key === 'pendingCancellation') return pendingCancellation;
+  if (key === 'deliveryAttemptCurrent') return deliveryAttemptCurrent;
+  if (key === 'noteDeliveryAdmissionAttempt') return noteDeliveryAdmissionAttempt;
+  if (key === 'rollbackDeliveryAdmissionAttempt') return rollbackDeliveryAdmissionAttempt;
+  if (key === 'confirmDeliveryAdmission') return confirmDeliveryAdmission;
   // isWorkerReadyForSuspend (PR #5377) reads the restart coordinator fence;
   // scopes that do not model a restart have none in flight.
   if (key === 'isSessionRestartInFlight') return () => false;
@@ -279,7 +290,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'scheduleStreamingCardTitlePatch') return scope[key] ??= () => false;
   if (typeof key === 'string' && ['canForkRegisteredSession', 'ownsCodexAppFinalDelivery', 'completeWorkerOrdinaryImDelivery',
     'guardRecoveredImOutput', 'recoveryOutputId', 'recoveryTurnIsCurrent',
-    'clearOrdinaryImDelivery', 'recordWorkerCommittedTurn', 'speculateStatuslineLaunchGen',
+    'clearOrdinaryImDelivery', 'recordWorkerCommittedTurn', 'workerCommitKey', 'speculateStatuslineLaunchGen',
     'recordLaunchModel', 'assistantLiveInputAdmission', 'assistantTransferInputDeliveryAllowed',
     'releaseHeldCotMessage', 'isReplayOfHeldCotTerminal', 'isSynthesizedBackgroundTurnId', 'finalizeOrHoldCotMessage',
     'acceptedInputTurnKey', 'currentTurnDispatchAttempt', 'hasOpenCurrentTurnExecution', 'isSupersededLiveTurn',
@@ -296,7 +307,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     // module-local lifecycle clearer; sliced legacy handlers erase the module
     // scope, so resolve the real extracted function (its dashboardEventBus
     // publish is best-effort wrapped and resolves through the same proxy).
-    'clearQoderLiveMetadata'].includes(key)) {
+    'clearQoderLiveMetadata',
+    // PR #5766: admission watermark is recorded at the physical send boundary;
+    // sliced send closures reference these locals, so resolve the real slices.
+    'deliveryAttemptCliSupported', 'noteDispatchedDeliveryAttempt', 'sessionCliId'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
   return (globalThis as any)[key];

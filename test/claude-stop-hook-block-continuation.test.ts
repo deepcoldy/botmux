@@ -30,6 +30,7 @@ import {
   hasTrailingBridgeSentinelLine,
   isBridgeNothingToSendFinal,
   isFinalBridgeSendMarker,
+  parseTrailingBridgeNeedsInput,
   shouldSuppressBridgeEmit,
 } from '../src/services/bridge-fallback-gate.js';
 import {
@@ -302,6 +303,7 @@ function createWorkerStopHookHarness(opts: {
     trailingAssistantText,
     isClaudeMemoryToolUse,
     hasTrailingBridgeSentinelLine,
+    parseTrailingBridgeNeedsInput,
     bridgeGateInputForTurn,
     usageLimitTracker: { noteTurnCompleted: () => {} },
     isBridgeNothingToSendFinal,

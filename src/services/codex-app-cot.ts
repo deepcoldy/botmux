@@ -16,8 +16,12 @@ function bounded(value: unknown, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string {
-  const text = bounded(value, maxChars);
+function boundedRaw(value: unknown, max: number): string {
+  const text = typeof value === 'string' ? value : '';
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function capUtf8(text: string, maxBytes: number): string {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
   const ellipsis = '…';
   let result = '';
@@ -29,6 +33,25 @@ function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string
     bytes += characterBytes;
   }
   return `${result}${ellipsis}`;
+}
+
+function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string {
+  return capUtf8(bounded(value, maxChars), maxBytes);
+}
+
+function boundedUtf8Raw(value: unknown, maxChars: number, maxBytes: number): string {
+  return capUtf8(boundedRaw(value, maxChars), maxBytes);
+}
+
+// Authoritative completed text shares the stream's leading-trimmed coordinates
+// (leading whitespace stripped before capping; internal and trailing whitespace
+// preserved until emission) so `startsWith` and `emitted` stay aligned while
+// over-long leading whitespace runs can never fill the head cap with "…" and
+// drop the real tail (or shadow `item.text` fallback).
+function boundedAuthoritative(value: unknown, maxChars: number, maxBytes: number): string {
+  const text = typeof value === 'string' ? value.trimStart() : '';
+  if (!text) return '';
+  return capUtf8(boundedRaw(text, maxChars), maxBytes);
 }
 
 function appendBounded(current: string, delta: string, max: number): string {
@@ -140,23 +163,43 @@ function toolResult(item: Record<string, unknown>): CotEntry | undefined {
   };
 }
 
+function reasoningSummaryBlocks(item: Record<string, unknown>): string[] {
+  const rawBlocks: unknown[] = Array.isArray(item.summary) ? item.summary : [];
+  return rawBlocks
+    .map(block => typeof block === 'string'
+      ? block
+      : block && typeof block === 'object'
+        ? (block as Record<string, unknown>).text
+        : '')
+    .filter((text): text is string => typeof text === 'string');
+}
+
 function completedReasoningText(item: Record<string, unknown>): string {
-  const summary = Array.isArray(item.summary)
-    ? item.summary
-        .map(block => typeof block === 'string'
-          ? bounded(block, THINKING_MAX_CHARS)
-          : block && typeof block === 'object'
-            ? bounded((block as Record<string, unknown>).text, THINKING_MAX_CHARS)
-            : '')
-        .filter(Boolean)
-        .join('\n\n')
-    : '';
-  return boundedUtf8(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+  // Strip leading whitespace on each block before capping so neither a
+  // whitespace-only block nor an over-long leading whitespace prefix can cap
+  // into "…" and hide real text or the `item.text` fallback. Internal and
+  // trailing whitespace stay raw until emission to match `state.full`.
+  const blocks = reasoningSummaryBlocks(item)
+    .map(text => text.trimStart())
+    .filter(text => text.length > 0)
+    .map(text => boundedRaw(text, THINKING_MAX_CHARS));
+  const summary = blocks.join('\n\n');
+  return boundedAuthoritative(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+}
+
+// Legacy streams without summary indices trim only the global leading run.
+// Preserve their raw block coordinates for completion alignment; indexed
+// streams use the per-block-trimmed completedReasoningText candidate instead.
+function rawReasoningText(item: Record<string, unknown>): string {
+  const summary = reasoningSummaryBlocks(item).filter(text => text.length > 0).join('\n\n');
+  return summary || (typeof item.text === 'string' ? item.text : '');
 }
 
 interface TextStreamState {
   full: string;
   emitted: number;
+  summaryIndex?: number;
+  summaryStarted?: boolean;
 }
 
 function readyTextBoundary(text: string, trailingWhitespace: boolean): number {
@@ -203,18 +246,52 @@ export class CodexAppCotCollector {
   }
 
   private appendStream(key: string, delta: string): TextStreamState {
-    const state = this.streams.get(key) ?? { full: '', emitted: 0 };
-    state.full = boundedUtf8(appendBounded(state.full, delta, THINKING_MAX_CHARS), THINKING_MAX_CHARS, THINKING_MAX_BYTES);
-    this.streams.set(key, state);
+    const existing = this.streams.get(key);
+    const state = existing ?? { full: '', emitted: 0 };
+    // Strip leading whitespace before the first non-whitespace character enters
+    // the stream so leading padding shares coordinates with boundedAuthoritative
+    // and never consumes the head cap; once non-empty, keep deltas raw so
+    // whitespace-only separator deltas remain intact.
+    const nextDelta = state.full.length === 0 ? delta.trimStart() : delta;
+    if (!nextDelta) return state;
+    state.full = boundedUtf8Raw(appendBounded(state.full, nextDelta, THINKING_MAX_CHARS), THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    if (!existing) this.streams.set(key, state);
     return state;
   }
 
-  private completeStream(key: string, kind: 'thinking' | 'text', authoritativeText = ''): CotEntry[] {
+  private completeStream(
+    key: string,
+    kind: 'thinking' | 'text',
+    authoritativeText = '',
+    rawAuthoritative?: string,
+  ): CotEntry[] {
     const state = this.streams.get(key) ?? { full: '', emitted: 0 };
-    if (authoritativeText && authoritativeText.startsWith(state.full)) {
-      state.full = boundedUtf8(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
-    } else if (!state.full) {
-      state.full = boundedUtf8(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    // Cap-safe, per-block-trimmed candidate for output and for a stream that
+    // only differs by edge normalization.
+    const normalized = boundedAuthoritative(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    // Legacy deltas without block indices preserve later blocks' leading
+    // spaces, so keep a global-trim-only candidate for their coordinates.
+    const aligned = rawAuthoritative !== undefined
+      ? boundedAuthoritative(rawAuthoritative, THINKING_MAX_CHARS, THINKING_MAX_BYTES)
+      : normalized;
+    if (state.full) {
+      // Prefer the cap-safe per-block-trimmed candidate whenever it shares the
+      // stream prefix: it cannot be poisoned by a later block's over-long
+      // leading whitespace that never entered the stream. Only when that
+      // coordinate differs (the stream preserved a later block's leading
+      // spaces as internal separators) fall back to the global-trim
+      // stream-coordinate candidate. If neither aligns, keep the streamed prefix
+      // rather than drop its separators or completion-only tail.
+      if (normalized && normalized.startsWith(state.full)) {
+        state.full = normalized;
+      } else if (aligned && aligned.startsWith(state.full)) {
+        state.full = aligned;
+      }
+    } else {
+      // No stream: the cap-safe trimmed candidate is the whole answer; the raw
+      // candidate must not be used here because a whitespace-only raw block can
+      // cap into a visible "…".
+      state.full = normalized;
     }
     this.streams.delete(key);
     const text = state.full.slice(state.emitted).trim();
@@ -231,11 +308,44 @@ export class CodexAppCotCollector {
     return text ? [{ kind, text }] : [];
   }
 
+  private reasoningPart(key: string, index: number): TextStreamState {
+    const state = this.streams.get(key) ?? { full: '', emitted: 0 };
+    if (state.summaryIndex !== index) {
+      state.summaryIndex = index;
+      state.summaryStarted = false;
+    }
+    this.streams.set(key, state);
+    return state;
+  }
+
   observe(method: string, params: Record<string, unknown>): CotEntry[] {
+    if (method === 'item/reasoning/summaryPartAdded') {
+      const id = typeof params.itemId === 'string' ? params.itemId : '';
+      if (id && Number.isSafeInteger(params.summaryIndex) && (params.summaryIndex as number) >= 0) {
+        this.reasoningPart(`reasoning:${id}`, params.summaryIndex as number);
+      }
+      return [];
+    }
     if (method === 'item/reasoning/summaryTextDelta') {
       const id = typeof params.itemId === 'string' ? params.itemId : '';
-      const delta = typeof params.delta === 'string' ? params.delta : '';
-      return id && delta ? this.streamReady(`reasoning:${id}`, 'thinking', delta) : [];
+      let delta = typeof params.delta === 'string' ? params.delta : '';
+      if (!id || !delta) return [];
+      const key = `reasoning:${id}`;
+      const index = Number.isSafeInteger(params.summaryIndex) && (params.summaryIndex as number) >= 0
+        ? params.summaryIndex as number
+        : this.streams.get(key)?.summaryIndex;
+      if (index !== undefined) {
+        const state = this.reasoningPart(key, index);
+        if (!state.summaryStarted) {
+          delta = delta.trimStart();
+          if (!delta) return [];
+          state.summaryStarted = true;
+          // Insert a block separator only when real text arrives. Padding-only
+          // deltas must not consume the shared cap or advance emitted offsets.
+          if (state.full) delta = `\n\n${delta}`;
+        }
+      }
+      return this.streamReady(key, 'thinking', delta);
     }
     if (method === 'item/agentMessage/delta') {
       const id = typeof params.itemId === 'string' ? params.itemId : '';
@@ -260,7 +370,12 @@ export class CodexAppCotCollector {
 
     if (record.type === 'reasoning') {
       const id = itemId(record);
-      return this.completeStream(`reasoning:${id}`, 'thinking', completedReasoningText(record));
+      return this.completeStream(
+        `reasoning:${id}`,
+        'thinking',
+        completedReasoningText(record),
+        rawReasoningText(record),
+      );
     }
     if (record.type === 'agentMessage') {
       const id = itemId(record);
@@ -270,7 +385,7 @@ export class CodexAppCotCollector {
         return this.completeStream(
           `message:${id}`,
           'text',
-          boundedUtf8(record.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES),
+          boundedAuthoritative(record.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES),
         );
       }
       this.streams.delete(`message:${id}`);

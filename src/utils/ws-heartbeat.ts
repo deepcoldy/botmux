@@ -22,32 +22,58 @@ export interface WsHeartbeat {
  * intervals.
  */
 export function startWsHeartbeat(intervalMs = WS_HEARTBEAT_INTERVAL_MS): WsHeartbeat {
-  const heardSinceLastTick = new Map<WebSocket, boolean>();
+  const watched = new Map<WebSocket, { heard: boolean; detach: () => void }>();
+  let stopped = false;
+
+  const detach = (ws: WebSocket): void => {
+    const entry = watched.get(ws);
+    if (!entry) return;
+    watched.delete(ws);
+    entry.detach();
+  };
+
   const timer = setInterval(() => {
-    for (const [ws, heard] of heardSinceLastTick) {
-      if (!heard) {
-        heardSinceLastTick.delete(ws);
+    for (const [ws, entry] of watched) {
+      if (!entry.heard) {
+        detach(ws);
         try { ws.terminate(); } catch { /* already gone */ }
         continue;
       }
-      heardSinceLastTick.set(ws, false);
+      entry.heard = false;
       try { ws.ping(); } catch { /* closing */ }
     }
   }, intervalMs);
   timer.unref?.();
   return {
     watch(ws) {
-      heardSinceLastTick.set(ws, true);
+      if (stopped) return;
+      const existing = watched.get(ws);
+      if (existing) {
+        existing.heard = true;
+        return;
+      }
       const markHeard = () => {
-        if (heardSinceLastTick.has(ws)) heardSinceLastTick.set(ws, true);
+        const current = watched.get(ws);
+        if (current) current.heard = true;
       };
+      const onClose = () => detach(ws);
+      watched.set(ws, {
+        heard: true,
+        detach: () => {
+          ws.off('pong', markHeard);
+          ws.off('message', markHeard);
+          ws.off('close', onClose);
+        },
+      });
       ws.on('pong', markHeard);
       ws.on('message', markHeard);
-      ws.once('close', () => heardSinceLastTick.delete(ws));
+      ws.once('close', onClose);
     },
     stop() {
+      if (stopped) return;
+      stopped = true;
       clearInterval(timer);
-      heardSinceLastTick.clear();
+      for (const ws of [...watched.keys()]) detach(ws);
     },
   };
 }

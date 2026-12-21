@@ -739,6 +739,7 @@ export interface DaemonSession {
     stage?: 'model_output' | 'tool_started' | 'tool_returned';
     lastProgressAtMs?: number;
     /** Display only, scoped to the live worker and exact attempt. */
+    toolActivity?: import('../services/task-progress-activity.js').ToolActivity;
     commentary?: { chatId: string; anchor: string; notes: string[] };
     /** Ephemeral Dashboard publication throttle, scoped to this exact turn. */
     lastDashboardPublishedAtMs?: number;
@@ -757,7 +758,14 @@ export interface DaemonSession {
    *  batched messages each get their own reaction). Every pending ✋ here is
    *  flipped to ✅ when the turn returns to idle. In-memory only (a daemon
    *  restart mid-turn just leaves a stale ✋ — purely cosmetic). */
-  pendingAckReactions?: Array<{ messageId: string; reactionId?: string; turnId?: string }>;
+  pendingAckReactions?: Array<{
+    messageId: string;
+    reactionId?: string;
+    /** Creation may still be in flight when a deferred opening finishes. */
+    pendingReactionId?: Promise<string | undefined>;
+    owns?: () => boolean;
+    turnId?: string;
+  }>;
   /** Card body display mode. Default 'hidden'. When user clicks 显示输出, defaults to 'screenshot'. */
   displayMode?: DisplayMode;
   /** Latest uploaded screenshot image_key for the streaming card. */
@@ -1110,6 +1118,8 @@ export interface DaemonSession {
    *  the CLI transcript after worker restart; unlike Session.model it follows
    *  in-session `/model` switches. */
   activeModel?: string;
+  /** Only the matching restart observer may use this live snapshot as a switch receipt. */
+  codexAppRestartRuntime?: { attemptId: string; model: string; reasoningEffort?: string };
   /** True when `activeModel` was only re-seeded from pre-spawn transcript/DB
    *  history (not a live post-spawn turn), so statusline validation prefers the
    *  new launch model over the historical seed. */

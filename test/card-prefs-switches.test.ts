@@ -86,31 +86,38 @@ describe('foldBackgroundUpdates bot switch persistence and live sync', () => {
   const fixture = () => createBotsFixture('fold-bg-updates-store-', [
     { larkAppId: 'cli_fold_one', larkAppSecret: 'fixture', cliId: 'claude-code' },
     { larkAppId: 'cli_fold_two', larkAppSecret: 'fixture', cliId: 'claude-code', foldBackgroundUpdates: true },
+    { larkAppId: 'cli_fold_three', larkAppSecret: 'fixture', cliId: 'claude-code', foldBackgroundUpdates: false },
   ]);
 
-  it('is off by default, persists only when true, updates live bot.config, and stays isolated per bot', async () => {
+  it('defaults on, reads legacy true and explicit false, persists only false, and stays isolated per bot', async () => {
     const f = fixture();
-    expect(getBotCardPrefs('cli_fold_one').foldBackgroundUpdates).toBe(false);
-    expect(getBotCardPrefs('cli_fold_two').foldBackgroundUpdates).toBe(true);
-    expect(botDefaultsPayload({ larkAppId: 'cli_fold_one' }, getBotCardPrefs('cli_fold_one')).foldBackgroundUpdates).toBe(false);
-
-    expect((await updateBotCardPrefs('cli_fold_one', { foldBackgroundUpdates: true })).ok).toBe(true);
-    expect(getBot('cli_fold_one').config.foldBackgroundUpdates).toBe(true);
-    expect(f.read()[0].foldBackgroundUpdates).toBe(true);
-    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_fold_missing').foldBackgroundUpdates).toBe(true);
     expect(getBotCardPrefs('cli_fold_one').foldBackgroundUpdates).toBe(true);
+    expect(getBotCardPrefs('cli_fold_two').foldBackgroundUpdates).toBe(true);
+    expect(getBotCardPrefs('cli_fold_three').foldBackgroundUpdates).toBe(false);
+    expect(getBot('cli_fold_two').config.foldBackgroundUpdates).toBeUndefined();
+    expect(getBot('cli_fold_three').config.foldBackgroundUpdates).toBe(false);
     expect(botDefaultsPayload({ larkAppId: 'cli_fold_one' }, getBotCardPrefs('cli_fold_one')).foldBackgroundUpdates).toBe(true);
 
-    expect((await updateBotCardPrefs('cli_fold_two', { foldBackgroundUpdates: false })).ok).toBe(true);
+    expect((await updateBotCardPrefs('cli_fold_one', { foldBackgroundUpdates: false })).ok).toBe(true);
+    expect(getBot('cli_fold_one').config.foldBackgroundUpdates).toBe(false);
+    expect(f.read()[0].foldBackgroundUpdates).toBe(false);
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_fold_one').foldBackgroundUpdates).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'cli_fold_one' }, getBotCardPrefs('cli_fold_one')).foldBackgroundUpdates).toBe(false);
+
+    expect((await updateBotCardPrefs('cli_fold_two', { foldBackgroundUpdates: true })).ok).toBe(true);
     expect(f.read()[1]).not.toHaveProperty('foldBackgroundUpdates');
     expect(getBot('cli_fold_two').config.foldBackgroundUpdates).toBeUndefined();
-    expect(f.read()[0].foldBackgroundUpdates).toBe(true);
+    expect(getBotCardPrefs('cli_fold_two').foldBackgroundUpdates).toBe(true);
+    expect(f.read()[0].foldBackgroundUpdates).toBe(false);
+    expect(f.read()[2].foldBackgroundUpdates).toBe(false);
   });
 
   it('agrees with /botconfig applyConfigField and notifies live workers after updating in-memory bot.config', async () => {
     const f = fixture();
     const field = findConfigField('foldBackgroundUpdates')!;
-    expect(field).toMatchObject({ key: 'foldBackgroundUpdates', kind: 'boolean', effect: 'immediate' });
+    expect(field).toMatchObject({ key: 'foldBackgroundUpdates', kind: 'boolean', effect: 'immediate', defaultOn: true });
 
     const observed: Array<{ appId: string; enabled: boolean; inMemory: boolean | undefined }> = [];
     const unregister = registerFoldBackgroundUpdatesChangeHandler((appId, enabled) => {
@@ -118,18 +125,22 @@ describe('foldBackgroundUpdates bot switch persistence and live sync', () => {
     });
     try {
       expect((await applyConfigField('cli_fold_one', field, true)).ok).toBe(true);
+      expect(f.read()[0]).not.toHaveProperty('foldBackgroundUpdates');
       expect(getBotCardPrefs('cli_fold_one').foldBackgroundUpdates).toBe(true);
       expect((await updateBotCardPrefs('cli_fold_one', { foldBackgroundUpdates: false })).ok).toBe(true);
-      expect(f.read()[0]).not.toHaveProperty('foldBackgroundUpdates');
+      expect(f.read()[0].foldBackgroundUpdates).toBe(false);
       expect((await applyConfigField('cli_fold_one', field, false)).ok).toBe(true);
+      expect(f.read()[0].foldBackgroundUpdates).toBe(false);
+      expect((await applyConfigField('cli_fold_one', field, true)).ok).toBe(true);
       expect(f.read()[0]).not.toHaveProperty('foldBackgroundUpdates');
     } finally {
       unregister();
     }
     expect(observed).toEqual([
-      { appId: 'cli_fold_one', enabled: true, inMemory: true },
-      { appId: 'cli_fold_one', enabled: false, inMemory: undefined },
-      { appId: 'cli_fold_one', enabled: false, inMemory: undefined },
+      { appId: 'cli_fold_one', enabled: true, inMemory: undefined },
+      { appId: 'cli_fold_one', enabled: false, inMemory: false },
+      { appId: 'cli_fold_one', enabled: false, inMemory: false },
+      { appId: 'cli_fold_one', enabled: true, inMemory: undefined },
     ]);
   });
 

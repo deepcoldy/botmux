@@ -199,6 +199,7 @@ import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
 import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
+import { handleBytedcliFailureReportsApi } from './dashboard/bytedcli-failure-reports-api.js';
 import { handleBytedcliConfigApi } from './dashboard/bytedcli-config-api.js';
 import { handleFeedbackExtensionApi } from './dashboard/feedback-extension-api.js';
 import { getFeedbackStorage, closeFeedbackStorage } from './services/feedback-storage.js';
@@ -278,7 +279,11 @@ import {
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
-import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES } from './core/personal-substitute-config.js';
+import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
 import { hostLocalTimeZone, scheduleTimeZone } from './utils/timezone.js';
 import {
@@ -432,7 +437,9 @@ import {
   enrichPacksForDashboard,
   sanitizeSkillForDashboard,
 } from './dashboard/skill-pack-response.js';
-import { effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, loadBotConfigsCached, parseBotConfigsFromText, type BotConfig, type VcMeetingAgentConfig } from './bot-registry.js';
+import { effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, loadBotConfigsCached, parseBotConfigsFromText, type BotConfig, type SubstituteTarget, type VcMeetingAgentConfig } from './bot-registry.js';
+import { peekDeploymentIdentity } from './services/deployment-identity.js';
+import { botPersonalSubstituteOwnerTarget, deploymentPersonalSubstituteOwnerTarget } from './dashboard/personal-substitute-owner-defaults.js';
 import { findRetiredCliBots, retiredCli } from './adapters/cli/retired-cli.js';
 import {
   findQuotaFallbackCycles,
@@ -1854,6 +1861,22 @@ interface ResolvedDashboardSettings {
     }>;
     targetDaemonOnline: boolean;
   };
+  personalSubstitute: Omit<PersonalSubstituteGlobalConfig, 'targetBotAppId'> & {
+    targetBotAppId: string | null;
+    botOptions: Array<{
+      larkAppId: string;
+      botName: string | null;
+      cliId: string;
+      online: boolean;
+      legacyReplyAsOwner: boolean;
+      readOnlySupported: boolean;
+      /** Safe, already-resolved owner suggestion for this app; never a write. */
+      defaultOwnerTarget?: SubstituteTarget;
+    }>;
+    /** Tenant-stable deployment owner fallback when a Bot has no owner ID. */
+    defaultOwnerTarget: SubstituteTarget | null;
+    legacyOwnerBotAppIds: string[];
+  };
   /** Experimental anti-resend guidance in botmux routing hints. Default OFF. */
   noVisibleOutputHint: boolean;
   /** Experimental cross-principal turn isolation (XPI). Default OFF. */
@@ -2054,6 +2077,37 @@ function hostOverloadAlertBotOptions(snapshot: SettingsBotSnapshot): ResolvedDas
         ...resolveCodexNotifierRecipientView(bot.allowedUsers, resolvedOwners),
       };
     });
+}
+
+function personalSubstituteBotOptions(
+  snapshot: SettingsBotSnapshot,
+): ResolvedDashboardSettings['personalSubstitute']['botOptions'] {
+  const { configs, nameOf, onlineByAppId } = snapshot;
+  return configs.filter(bot => bot.apiOnly !== true).map(bot => {
+    const defaultOwnerTarget = botPersonalSubstituteOwnerTarget(bot, onlineByAppId.get(bot.larkAppId));
+    return {
+      larkAppId: bot.larkAppId,
+      botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
+      cliId: onlineByAppId.get(bot.larkAppId)?.cliId ?? bot.cliId,
+      online: onlineByAppId.has(bot.larkAppId),
+      legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
+      readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
+      ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
+    };
+  });
+}
+
+async function validatePersonalSubstituteTarget(
+  appId: string,
+  personal: PersonalSubstituteGlobalConfig,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const bot = loadBotConfigs().find(candidate => candidate.larkAppId === appId);
+    if (!bot) return { ok: false, error: 'personalSubstitute_target_unknown' };
+    return validatePersonalSubstituteTargetBot(bot, personal);
+  } catch {
+    return { ok: false, error: 'personalSubstitute_target_unknown' };
+  }
 }
 
 /** Bots that can take part in a dispatch on this host (apiOnly bots cannot
@@ -2572,6 +2626,10 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
   const codexNotifierBots = codexNotifierBotOptions(botSnapshot);
   const codexNotifierState = readCodexNotifierWorkerState(config.session.dataDir);
   const larkCli = getLarkCliVersionSnapshot();
+  const personalSubstitute = global.personalSubstitute;
+  const personalTarget = botSnapshot.configs.find(bot => bot.larkAppId === personalSubstitute?.targetBotAppId);
+  const deploymentIdentity: Pick<import('./services/deployment-identity.js').DeploymentIdentity, 'ownerUnionId' | 'ownerName'>
+    = peekDeploymentIdentity(config.session.dataDir) ?? {};
   return {
     ...resolveGroupCreationSettings(global),
     // Default ON — only an explicit stored false disables (matches the resolver
@@ -2630,6 +2688,32 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       botOptions: hostOverloadAlertBotOptions(botSnapshot),
       targetDaemonOnline: !!global.hostOverloadAlert?.targetBotAppId
         && registry.list().some(bot => bot.larkAppId === global.hostOverloadAlert?.targetBotAppId),
+    },
+    personalSubstitute: {
+      ...personalSubstitute,
+      enabled: personalSubstitute?.enabled === true,
+      targetBotAppId: personalSubstitute?.targetBotAppId ?? null,
+      enableGroup: personalSubstitute?.enableGroup !== false,
+      enableDm: personalSubstitute?.enableDm !== false,
+      chatScope: personalSubstitute?.chatScope ?? 'all',
+      allowExternal: personalSubstitute?.allowExternal === true,
+      replyMode: personalSubstitute?.replyMode ?? 'quote',
+      topicGroups: personalSubstitute?.topicGroups !== false,
+      topicActiveSessionTrigger: personalSubstitute?.topicActiveSessionTrigger !== false,
+      disableControlCard: personalSubstitute?.disableControlCard === true,
+      requireMention: personalSubstitute?.requireMention !== false,
+      triggerPrefixes: personalSubstitute?.triggerPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES],
+      groupRequirePrefix: personalSubstitute?.groupRequirePrefix !== false,
+      dmRequirePrefix: personalSubstitute?.dmRequirePrefix !== false,
+      ownerSendSignature: personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+      readOnlyTools: personalSubstitute?.readOnlyTools !== false,
+      ...(personalSubstitute?.targets === undefined && personalTarget?.substituteMode?.targets
+        ? { targets: structuredClone(personalTarget.substituteMode.targets) } : {}),
+      botOptions: personalSubstituteBotOptions(botSnapshot),
+      defaultOwnerTarget: deploymentPersonalSubstituteOwnerTarget(deploymentIdentity),
+      legacyOwnerBotAppIds: botSnapshot.configs
+        .filter(bot => bot.substituteMode?.replyAsOwner === true)
+        .map(bot => bot.larkAppId),
     },
     noVisibleOutputHint: dashboard.noVisibleOutputHint === true, // default OFF; opt-in anti-resend guidance
     crossPrincipalInterruption: dashboard.crossPrincipalInterruption === true, // default OFF; opt-in cross-principal isolation
@@ -2760,6 +2844,7 @@ const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
 settingsWriteApplierDeps.isAutoUpdateSupportedInstall = dashboardAutoUpdateSupported;
 settingsWriteApplierDeps.validateCodexNotifierTargetBotAppId = validateCodexNotifierTargetBotAppId;
 settingsWriteApplierDeps.validateHostOverloadAlertTargetBotAppId = validateHostOverloadAlertTargetBotAppId;
+settingsWriteApplierDeps.validatePersonalSubstituteTarget = validatePersonalSubstituteTarget;
 settingsWriteApplierDeps.runConfigMutation = mutation => runDurableConfigMutation({
   scope: 'global',
   path: globalConfigPath(),
@@ -5790,6 +5875,17 @@ const server = createServer(async (req, res) => {
       await handleFeedbackStorageApi(req, res, url, { dataDir: config.session.dataDir, isHostAdmin: true, csrfValid: true });
       return;
     }
+    if (url.pathname === '/api/bytedcli-daily' || url.pathname.startsWith('/api/bytedcli-daily/')) {
+      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
+      jsonRes(res, hostAdmin ? 410 : 403, {error: hostAdmin ? 'bytedcli_daily_retired' : 'bytedcli_report_admin_required'});
+      return;
+    }
+    if (url.pathname.startsWith('/api/bytedcli-failure-reports/')) {
+      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
+      if (hostAdmin && !enforceControlCsrf(req, res, requestIdentity!)) return;
+      await handleBytedcliFailureReportsApi(req, res, url, {hostAdmin, csrfValid: hostAdmin, dataDir: config.session.dataDir, readBody: readJsonBody});
+      return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/bytedcli-audit') {
       handleBytedcliAuditApi(res, url, config.session.dataDir, legacyAuthed && requestIdentity?.kind === 'legacy-dashboard');
       return;
@@ -6375,6 +6471,69 @@ const server = createServer(async (req, res) => {
         await broadcastOpenApiTransportReload();
       }
       return jsonRes(res, 200, { ok: true, settings: result.settings });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/settings/personal-substitute/migrate') {
+      if (!authed) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
+      let body: unknown;
+      try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+      const record = body && typeof body === 'object' && !Array.isArray(body)
+        ? body as Record<string, unknown> : undefined;
+      const targetBotAppId = typeof record?.targetBotAppId === 'string' ? record.targetBotAppId : '';
+      if (!targetBotAppId) return jsonRes(res, 400, { ok: false, error: 'personalSubstitute_target_required' });
+      const rawConfig = record?.config;
+      if (rawConfig !== undefined && (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig))) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_personalSubstitute' });
+      }
+      const rawRetryIds = record?.retryBotAppIds;
+      if (rawRetryIds !== undefined && !Array.isArray(rawRetryIds)) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_personalSubstitute_retryBotAppIds' });
+      }
+      const retryBotAppIds = Array.isArray(rawRetryIds)
+        ? rawRetryIds.filter((value): value is string => typeof value === 'string') : [];
+      try {
+        const deps = defaultPersonalSubstituteMigrationDeps();
+        deps.writeGlobal = async personal => {
+          await runDurableConfigMutation({
+            scope: 'global', path: globalConfigPath(),
+            mutation: async () => {
+              invalidateGlobalConfigCache();
+              const { writePersonalSubstituteMigrationConfig } = await import('./global-config.js');
+              writePersonalSubstituteMigrationConfig(personal);
+            },
+          });
+        };
+        const result = await migratePersonalSubstitute({
+          targetBotAppId,
+          ...(rawConfig !== undefined ? { config: rawConfig as PersonalSubstituteGlobalConfig } : {}),
+        }, deps);
+        const knownBotIds = new Set(deps.loadBots().map(bot => bot.larkAppId));
+        const reloadBotAppIds = [...new Set([
+          ...result.clearedBotAppIds,
+          ...retryBotAppIds.filter(appId => knownBotIds.has(appId)),
+        ])];
+        for (const appId of reloadBotAppIds) {
+          const daemon = registry.list().find(candidate => candidate.larkAppId === appId);
+          if (!daemon) continue;
+          try {
+            await fetchDaemonIpc(daemon.ipcPort, '/api/bot-config/reload', { method: 'POST' });
+          } catch (error) {
+            result.failed.push({ larkAppId: appId, reason: `reload_failed: ${error instanceof Error ? error.message : String(error)}` });
+          }
+        }
+        invalidateGlobalConfigCache();
+        return jsonRes(res, 200, {
+          ok: true,
+          partial: result.failed.length > 0,
+          failedBotAppIds: [...new Set(result.failed.map(item => item.larkAppId))],
+          failures: result.failed,
+          settings: resolveDashboardSettings(),
+        });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        const status = reason.startsWith('personalSubstitute_') || reason.startsWith('invalid_personalSubstitute') ? 400 : 500;
+        return jsonRes(res, status, { ok: false, error: reason });
+      }
     }
 
     if (req.method === 'GET' && url.pathname === '/api/autostart') {
