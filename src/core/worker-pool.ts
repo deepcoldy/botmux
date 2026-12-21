@@ -38902,13 +38902,20 @@ function setupWorkerHandlers(
           // If a POST is already in-flight or ownership is paused (e.g. transfer),
           // drop this update — it will be picked up by subsequent screen_updates.
           if (ds.streamCardId === CARD_POSTING_SENTINEL || !ownsLifecycleMutation()) break;
-          // A settled idle tail is not a new-turn admission. With no surviving
-          // card and no pending new turn, POSTing 「等待输入」 has no useful
-          // lifecycle: the idle-cap microtask may suspend this worker before
-          // Lark replies, forcing an immediate recall and a permanent tombstone.
-          // Explicit new turns, ready recovery and human direct-submit retain
-          // their existing card-creation paths.
-          if (ds.lastScreenStatus === 'idle' && !ds.streamCardPending && msg.directSubmit !== true) break;
+          // An idle tail for the already-terminal current turn is not a new
+          // admission. With no surviving card and no pending new turn, POSTing
+          // 「等待输入」 has no useful lifecycle: the idle-cap microtask may
+          // suspend this worker before Lark replies, forcing an immediate
+          // recall and a permanent tombstone. Non-terminal CLIs, another/new
+          // turn and human direct-submit retain their existing creation paths.
+          const postTerminalIdleWithoutNewTurn = ds.lastScreenStatus === 'idle'
+            && !ds.streamCardPending
+            && msg.directSubmit !== true
+            && !!ds.lastTurnTerminalTurnId
+            && ds.lastTurnTerminalStatus !== undefined
+            && (!ds.currentTurnId || ds.currentTurnId === ds.lastTurnTerminalTurnId)
+            && (!msg.turnId || msg.turnId === ds.lastTurnTerminalTurnId);
+          if (postTerminalIdleWithoutNewTurn) break;
 
           // New turn — create a fresh card, old card freezes at its last state.
           // Generate (or reuse on retry) nonce so old card buttons are distinguishable
