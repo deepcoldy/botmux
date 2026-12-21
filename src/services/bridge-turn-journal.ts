@@ -40,11 +40,18 @@ import { canHandoffFinalOutput, type FinalOutputSnapshot } from './final-output-
 export interface DoubaoExportJournalCall {
   id: string;
   description?: string;
+  /** Deterministic export text derived from full tool arguments/results for
+   *  known description-less tools. Older checkpoints omit it. */
+  anchor?: string;
+  /** A manage_environment call whose matching tool_result has not arrived yet.
+   *  Persisting this correlation lets a reattached worker consume that result
+   *  without accepting device-shaped JSON from an unrelated tool. */
+  awaitingDeviceName?: true;
 }
 
 /** Whole-turn Doubao export metadata captured at the same native frontier as
  *  nativeUserProof. Call ids make post-restore drain observation idempotent;
- *  ordered descriptions preserve duplicate text from distinct calls. */
+ *  ordered descriptions/anchors preserve duplicate text from distinct calls. */
 export interface DoubaoExportJournalState {
   trajectoryOffset: number;
   calls: DoubaoExportJournalCall[];
@@ -381,12 +388,16 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         && Array.isArray(doubaoExport.calls)
         && doubaoExport.calls.every((call: any) => isJsonObject(call)
           && typeof call.id === 'string' && call.id.length > 0
-          && (call.description === undefined || typeof call.description === 'string'));
+          && (call.description === undefined || typeof call.description === 'string')
+          && (call.anchor === undefined || typeof call.anchor === 'string')
+          && (call.awaitingDeviceName === undefined || call.awaitingDeviceName === true));
       const durableDoubaoExport: DoubaoExportJournalState | undefined = validDoubaoExport ? {
         trajectoryOffset: doubaoExport.trajectoryOffset as number,
         calls: (doubaoExport.calls as any[]).map(call => ({
           id: call.id as string,
           ...(typeof call.description === 'string' ? { description: call.description as string } : {}),
+          ...(typeof call.anchor === 'string' ? { anchor: call.anchor as string } : {}),
+          ...(call.awaitingDeviceName === true ? { awaitingDeviceName: true as const } : {}),
         })),
       } : undefined;
       const plain = {
