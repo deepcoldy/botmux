@@ -945,7 +945,7 @@ export async function applySettingsWrite(
     };
     for (const [key, value] of Object.entries(incoming)) {
       if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
-          || key === 'customPrompt' || key === 'ownerSendSignature') && value === '')) {
+          || key === 'customPrompt') && value === '')) {
         delete merged[key];
       }
     }

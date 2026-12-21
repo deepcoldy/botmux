@@ -170,25 +170,52 @@ describe('personal substitute trigger gate', () => {
     }).reason).toBe('signed_owner_message');
   });
 
+  it('uses the fixed default signature for self echoes without inheriting steward text', () => {
+    expect(mode()).toMatchObject({ replyMode: 'quote', ownerSendSignature: '本条消息由AI回答' });
+    expect(gate({
+      sender: { isSelf: true, senderType: 'user' },
+      text: '/ai answer\n\n本条消息由AI回答',
+    }).reason).toBe('signed_owner_message');
+    expect(gate({
+      sender: { isSelf: true, senderType: 'user' },
+      text: '/ai answer\n\n— steward',
+      stewardSignature: '— steward',
+    }).reason).not.toBe('signed_owner_message');
+    expect(gate({
+      mode: mode({ ownerSendSignature: '' }),
+      sender: { isSelf: true, senderType: 'user' },
+      text: '/ai answer\n\n本条消息由AI回答',
+    }).reason).not.toBe('signed_owner_message');
+  });
+
   it('applies chat scopes and keyword filtering before admission', () => {
     expect(gate({ mode: mode({ chatScope: 'allowlist', chats: ['oc_other'] }) }).reason).toBe('chat_not_allowed');
     expect(gate({ mode: mode({ chatScope: 'allowlist', chats: ['oc_group'] }) }).reason).toBe('ok');
     expect(gate({ mode: mode({ chatScope: 'blocklist', excludedChats: ['oc_group'] }) }).reason).toBe('chat_blocked');
+    expect(gate({
+      chatId: '70001', chatIds: ['70001', 'oc_group'],
+      mode: mode({ chatScope: 'allowlist', chats: ['oc_group'] }),
+    }).reason).toBe('ok');
+    expect(gate({
+      chatId: '70001', chatIds: ['70001', 'oc_group'],
+      mode: mode({ chatScope: 'blocklist', excludedChats: ['oc_group'] }),
+    }).reason).toBe('chat_blocked');
     expect(gate({ mode: mode({ keywords: ['urgent'] }), keywordText: 'not relevant' }).reason).toBe('keyword_miss');
     expect(gate({ mode: mode({ keywords: ['urgent'] }), keywordText: 'URGENT: answer' }).reason).toBe('ok');
   });
 
-  it('keeps DM off by default and applies its independent prefix/duty controls', () => {
-    expect(gate({ chatType: 'p2p', targetMentioned: false }).reason).toBe('scene_disabled');
+  it('enables DM with prefix by default and applies its independent opt-out/duty controls', () => {
+    expect(gate({ chatType: 'p2p', targetMentioned: false, text: 'hello' }).reason).toBe('prefix_required');
+    expect(gate({ chatType: 'p2p', targetMentioned: false })).toMatchObject({ ok: true, promptText: 'please answer' });
     expect(gate({
-      chatType: 'p2p', targetMentioned: false, mode: mode({ enableDm: true }), text: 'hello',
+      chatType: 'p2p', targetMentioned: false, mode: mode({ dmRequirePrefix: false }), text: 'hello',
     })).toMatchObject({ ok: true, promptText: 'hello' });
     expect(gate({
-      chatType: 'p2p', targetMentioned: false, mode: mode({ enableDm: true, dmRequirePrefix: true }), text: 'hello',
-    }).reason).toBe('prefix_required');
+      chatType: 'p2p', targetMentioned: false, mode: mode({ enableDm: false }),
+    }).reason).toBe('scene_disabled');
     expect(gate({
       chatType: 'p2p', targetMentioned: false, text: 'hello',
-      mode: mode({ enableDm: true, dmRequirePrefix: true, dutyMode: { enabled: true, allowDmWithoutPrefix: true } }),
+      mode: mode({ dutyMode: { enabled: true, allowDmWithoutPrefix: true } }),
     }).reason).toBe('ok');
   });
 

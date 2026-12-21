@@ -127,6 +127,10 @@ import {
   type EffectiveSubstituteMode,
 } from '../../core/personal-substitute-runtime.js';
 import {
+  personalSubstituteMessageDedup,
+  type PersonalSubstituteMessageDedupClaim,
+} from '../../core/personal-substitute-inbound.js';
+import {
   isPersonalSubstituteChatPaused,
   notePersonalSubstituteOwnerSpoke,
   personalSubstituteOwnerSpokeAt,
@@ -3046,7 +3050,7 @@ export function resolveSubstituteTrigger(
     },
     ownerPolicy: {
       personal: true,
-      ...(cfg.ownerSendSignature ? { ownerSendSignature: cfg.ownerSendSignature } : {}),
+      ...(cfg.ownerSendSignature !== undefined ? { ownerSendSignature: cfg.ownerSendSignature } : {}),
     },
   };
 }
@@ -4448,6 +4452,9 @@ export interface RoutingContext {
   summaryCommand?: SummaryCommandRuntimeContext;
   /** This turn was triggered by @mentioning a configured substitute person. */
   substituteTrigger?: import('../../types.js').SubstituteTrigger;
+  /** Authenticated generic imUserBridge ingress. Personal policy replaces Bot
+   * canTalk/allowedUsers and no Bot chat metadata lookup is required. */
+  personalBridgeInbound?: true;
   /** 本轮由免@ 斜杠命令（commandTriggers）触发；带配置的模板与本条消息的参数。 */
   commandTrigger?: CommandTriggerMatch;
   /** 不 @ 的话题回复只因「本话题有接受文字作答的问题卡」被群聊闸放行：daemon 只拿它
@@ -4547,6 +4554,11 @@ export interface RoutingContext {
   /** Durable-primary only: read the canonical Session before creating a local row. */
   readPrimarySession?: (sessionKey: string) => Promise<Session | undefined>;
 }
+
+// Claims stay in memory just like the dedup ledger itself. A WeakMap avoids
+// serializing functions into forward-followup journals while retaining the lease
+// across delayed payloads and shallow payload copies that reuse the same ctx.
+const personalSubstituteDispatchClaims = new WeakMap<RoutingContext, PersonalSubstituteMessageDedupClaim>();
 
 type ForwardFollowupKind = 'topic-seed' | 'chat-forward';
 
@@ -5843,6 +5855,27 @@ function resolveListenerPrecheckCwd(precheckCfg: MessageListenerPrecheckConfig):
 }
 
 async function dispatchHumanMessageViaHandlers(
+  larkAppId: string,
+  handlers: EventHandlers,
+  payload: PendingForwardTopicPayload,
+  capMs?: number,
+  listenerBackfill?: { signal?: AbortSignal },
+  deps?: DispatchHumanMessageDeps,
+): Promise<void> {
+  const claim = personalSubstituteDispatchClaims.get(payload.ctx);
+  try {
+    await dispatchHumanMessageViaHandlersInner(larkAppId, handlers, payload, capMs, listenerBackfill, deps);
+    claim?.complete();
+  } catch (error) {
+    if (payload.ctx.ingressAdmission?.admitted === true) claim?.complete();
+    else claim?.release();
+    throw error;
+  } finally {
+    personalSubstituteDispatchClaims.delete(payload.ctx);
+  }
+}
+
+async function dispatchHumanMessageViaHandlersInner(
   larkAppId: string,
   handlers: EventHandlers,
   payload: PendingForwardTopicPayload,
@@ -8445,6 +8478,9 @@ export function createLarkEventDispatcherRuntime(
     let pairedForwardSeedDispatched = false;
     let stalePendingSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
     let stalePendingSeedDispatched = false;
+    let personalDedupClaim: PersonalSubstituteMessageDedupClaim | undefined;
+    let personalDedupClaimHandedOff = false;
+    let processMessageFailed = false;
     try {
       data = normalizeInboundTextEvent(redactProtectedLarkEvent(data, config.session.dataDir));
       let message = data.message;
@@ -9497,7 +9533,9 @@ export function createLarkEventDispatcherRuntime(
         recordSubstituteRoute(config.session.dataDir, larkAppId, { messageId, chatId, reason, ignored });
       };
       let substituteChatMode: 'group' | 'topic' | undefined;
-      const personalDmCandidate = chatType === 'p2p' && substituteCfg?.personalSubstitute?.enableDm === true;
+      // Personal DM substitution belongs exclusively to authenticated human↔human
+      // imUserBridge ingress. A human→Bot WS DM must always retain the Bot's own
+      // private-chat / p2pMode=group route, even when personal DM prefixes are on.
       // chats 白名单在 getChatMode 之前（纯内存判断走在 API roundtrip 前），
       // 对普通群与话题群统一生效：白名单是「替身可触发的群」清单，与群形态无关。
       if (substituteCfg?.enabled === true && chatType === 'group'
@@ -9553,11 +9591,29 @@ export function createLarkEventDispatcherRuntime(
         });
         return;
       }
-      let substituteTrigger = (substituteChatMode || personalDmCandidate)
+      let substituteTrigger = substituteChatMode
         // Keep the same snapshot across getChatMode's async lookup: mixing
         // old keywords with newly saved targets can bypass the hand-off gate.
         ? resolveSubstituteTrigger(larkAppId, message, substituteCfg, sender)
         : undefined;
+      if (substituteTrigger?.personalSubstitute === true && substituteTrigger.personalEvidence) {
+        const evidence = substituteTrigger.personalEvidence;
+        const claim = personalSubstituteMessageDedup(larkAppId).claimWithLease({
+          larkAppId,
+          source: 'bot-ws',
+          chatId,
+          senderId: evidence.sender.openId ?? evidence.sender.userId ?? evidence.sender.unionId ?? 'unknown',
+          text: evidence.gateText,
+          createdAtMs: Number(message.create_time) || Date.now(),
+          eventId: typeof data?.header?.event_id === 'string' ? data.header.event_id : undefined,
+          messageIds: [message.message_id],
+        });
+        if (!claim.claimed) {
+          logger.info(`[personal-substitute:${larkAppId}] duplicate bridge/WS message kept silent msg=${messageId}`);
+          return;
+        }
+        personalDedupClaim = claim;
+      }
       // Slash-command exemption predates the keyword gate: the "@目标" inside
       // `/solve @someone …` is a command argument rather than a substitute
       // hand-off, so the message keeps its ordinary routing (see mention-mode
@@ -9590,7 +9646,7 @@ export function createLarkEventDispatcherRuntime(
       // @this-Bot requests retain their ordinary route.
       if (substituteCfg?.personalSubstitute && !substituteTrigger && !explicitlyMentionedThisBot
           && sender?.sender_type === 'user'
-          && ((chatType === 'group' && (!!substituteMention || personalMentionlessPrefixCandidate)) || personalDmCandidate)) {
+          && chatType === 'group' && (!!substituteMention || personalMentionlessPrefixCandidate)) {
         logger.info(`[personal-substitute:${larkAppId}] trigger gates kept message silent msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`);
         return;
       }
@@ -10644,6 +10700,10 @@ export function createLarkEventDispatcherRuntime(
         ...(autoTopicSeed ? { autoTopicSeed: true } : {}),
         ...(shouldDelayChatForwardSeed ? { forwardKind: 'chat-forward' as const } : {}),
       } satisfies PendingForwardTopicPayload;
+      if (personalDedupClaim) {
+        personalSubstituteDispatchClaims.set(ctx, personalDedupClaim);
+        personalDedupClaimHandedOff = true;
+      }
 
       // Preserve strict FIFO ordering on chat-scope anchors: if the same sender
       // has an earlier unlinked chat-forward seed held on this anchor and sends a
@@ -10784,9 +10844,12 @@ export function createLarkEventDispatcherRuntime(
       void dispatchHumanMessage(payload)
         .catch(err => logger.error(`Error handling message event: ${err}`));
     } catch (err) {
+      processMessageFailed = true;
       logger.error(`Error handling message event: ${err}`);
       if (primary) throw err;
     } finally {
+      if (processMessageFailed) personalDedupClaim?.release();
+      else if (!personalDedupClaimHandedOff) personalDedupClaim?.complete();
       // Taking a paired/stale candidate clears its only in-memory timer. Any
       // return or throw before the canonical dispatch was enqueued must flush
       // the original unpaired payload here, not just the catch/blocked paths.

@@ -18859,9 +18859,8 @@ form.dashboard-toolbar > input[type="text"]:focus {
   align-content: start;
 }
 
-/* Machine-wide owner replies are a cohesive policy, not another narrow
-   waterfall tile. Keep target/readiness and safety full-width, with the denser
-   trigger and duty columns beside one another on desktop. */
+/* AI Twin keeps common owner-reply controls on a compact main panel. Advanced
+   policy groups share the same draft inside a scrollable native dialog. */
 .settings-group-personal-substitute .settings-group-card {
   display: block;
 }
@@ -18879,6 +18878,7 @@ form.dashboard-toolbar > input[type="text"]:focus {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
   min-width: 0;
+  align-items: start;
 }
 
 .personal-substitute-group {
@@ -18890,7 +18890,6 @@ form.dashboard-toolbar > input[type="text"]:focus {
   background: color-mix(in srgb, var(--surface-muted, var(--surface)) 58%, transparent);
 }
 
-.personal-substitute-group-target,
 .personal-substitute-group-scopes,
 .personal-substitute-group-safety {
   grid-column: 1 / -1;
@@ -18987,11 +18986,43 @@ form.dashboard-toolbar > input[type="text"]:focus {
   margin: 0;
 }
 
+.personal-substitute-bridge-channels {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+.personal-substitute-bridge-channel {
+  display: grid;
+  grid-template-columns: minmax(150px, max-content) minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+}
+
+.personal-substitute-bridge-channel > strong {
+  color: var(--fg);
+  font-weight: 700;
+}
+
+.personal-substitute-bridge-channel > span,
+.personal-substitute-bridge-inbound-warning {
+  overflow-wrap: anywhere;
+}
+
+.personal-substitute-bridge-inbound-warning {
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  font-weight: 650;
+}
+
 .personal-substitute-bridge-status.is-ready {
   border-color: color-mix(in srgb, var(--success) 32%, var(--border-soft));
   color: var(--success);
 }
 
+.personal-substitute-bridge-status.is-degraded,
 .personal-substitute-bridge-status.is-unavailable {
   border-color: color-mix(in srgb, var(--warning) 36%, var(--border-soft));
   background: color-mix(in srgb, var(--warning) 7%, var(--surface));
@@ -19081,6 +19112,111 @@ form.dashboard-toolbar > input[type="text"]:focus {
   gap: 8px;
 }
 
+.personal-substitute-advanced-launcher {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: 0;
+  padding: 13px 16px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg, 14px);
+  background: color-mix(in srgb, var(--surface-muted, var(--surface)) 58%, transparent);
+}
+
+.personal-substitute-advanced-launcher > div {
+  min-width: 0;
+}
+
+.personal-substitute-advanced-launcher .settings-help {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.personal-substitute-advanced-launcher > button {
+  flex: none;
+}
+
+.personal-substitute-advanced-dialog {
+  box-sizing: border-box;
+  width: min(1120px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  height: calc(100vh - 32px);
+  height: calc(100dvh - 32px);
+  max-height: 900px;
+  overflow: hidden;
+}
+
+.personal-substitute-advanced-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.personal-substitute-advanced-header,
+.personal-substitute-advanced-footer {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex: none;
+  gap: 16px;
+  padding: 16px 20px;
+  background: var(--surface);
+}
+
+.personal-substitute-advanced-header {
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.personal-substitute-advanced-header > div {
+  min-width: 0;
+}
+
+.personal-substitute-advanced-header h2 {
+  margin: 0 0 5px;
+  color: var(--fg);
+  font-size: 18px;
+  line-height: 1.3;
+}
+
+.personal-substitute-advanced-header .settings-help,
+.personal-substitute-advanced-footer .settings-help {
+  margin: 0;
+}
+
+.personal-substitute-advanced-close {
+  width: 36px;
+  height: 36px;
+  flex: none;
+}
+
+.personal-substitute-advanced-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 20px 20px;
+  scrollbar-gutter: stable;
+}
+
+.personal-substitute-advanced-body > .personal-substitute-policy-grid {
+  width: 100%;
+}
+
+.personal-substitute-advanced-footer {
+  align-items: center;
+  border-top: 1px solid var(--border-soft);
+}
+
+.personal-substitute-advanced-footer > button {
+  flex: none;
+}
+
+.personal-substitute-advanced-dialog::backdrop {
+  background: var(--modal-backdrop);
+}
+
 .personal-substitute-validation:empty {
   display: none;
 }
@@ -19153,6 +19289,44 @@ form.dashboard-toolbar > input[type="text"]:focus {
   .personal-substitute-target-row > .personal-substitute-target-resolve {
     grid-column: 1 / -1;
     justify-self: start;
+  }
+
+  .personal-substitute-bridge-channel {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+
+  .personal-substitute-advanced-launcher,
+  .personal-substitute-advanced-footer {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .personal-substitute-advanced-launcher > button,
+  .personal-substitute-advanced-footer > button {
+    width: 100%;
+  }
+
+  .personal-substitute-advanced-dialog {
+    width: calc(100vw - 16px);
+    max-width: calc(100vw - 16px);
+    height: calc(100vh - 16px);
+    height: calc(100dvh - 16px);
+    max-height: calc(100vh - 16px);
+    max-height: calc(100dvh - 16px);
+  }
+
+  .personal-substitute-advanced-header {
+    padding: 14px;
+  }
+
+  .personal-substitute-advanced-body {
+    padding: 12px;
+    scrollbar-gutter: auto;
+  }
+
+  .personal-substitute-advanced-footer {
+    padding: 12px 14px;
   }
 }
 
