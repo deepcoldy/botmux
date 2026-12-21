@@ -334,32 +334,29 @@ describe('idle trailing-frame card-post fence', () => {
     },
   );
 
-  it('an ordinary settled idle frame with no card and no new turn does not create a recall tombstone', async () => {
-    const cap = installCapSuspension();
+  it('rebuilds the idle card after an expired/withdrawn final PATCH cleared streamCardId', async () => {
+    // A final idle PATCH that hits MessageUpdateExpiredError/MessageWithdrawnError
+    // clears ds.streamCardId (worker-pool update error handling) so the next
+    // frame can republish. The terminal attribution is unchanged; a same-turn
+    // post-terminal idle fence must not swallow that recovery.
     const ds = setupDs({
       streamCardId: undefined,
       streamCardPending: false,
       currentTurnId: VISIBLE_TURN,
-      lastScreenStatus: 'working',
+      lastTurnTerminalTurnId: VISIBLE_TURN,
+      lastTurnTerminalStatus: 'completed',
+      lastScreenStatus: 'idle',
       initConfig: { backendType: 'tmux' } as any,
     });
-    cap.bind(ds);
-    vi.mocked(deleteMessage).mockClear();
+    sessionReplyMock.mockClear();
 
-    (ds.worker as any).emit('message', {
-      type: 'turn_terminal', sessionId: SESSION, turnId: VISIBLE_TURN, status: 'completed',
-    });
     (ds.worker as any).emit('message', {
       type: 'screen_update', content: 'prompt ready', status: 'idle', turnId: undefined,
     });
     await flushMicrotasks();
 
-    expect(cap.enforceLiveSessionCap).toHaveBeenCalledTimes(1);
-    expect(ds.worker).toBeNull();
-    expect({
-      posts: sessionReplyMock.mock.calls.length,
-      recalls: vi.mocked(deleteMessage).mock.calls.length,
-    }).toEqual({ posts: 0, recalls: 0 });
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    killWorker(ds);
   });
 
   it.each([
