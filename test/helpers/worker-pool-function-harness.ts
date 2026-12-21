@@ -362,7 +362,7 @@ export function getWorkerPoolSourceFile(): ts.SourceFile {
   return workerPoolSourceFile;
 }
 
-function createPoolScopeProxy(scope: Record<string, any>): Proxy<Record<string, any>> {
+function createPoolScopeProxy(scope: Record<string, any>): Record<string, any> {
   return new Proxy(scope, {
     has: (_target, key) => key !== Symbol.unscopables,
     get: (target, key) => resolvePoolDependency(target, key),

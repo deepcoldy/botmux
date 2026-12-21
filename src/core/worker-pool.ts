@@ -117,7 +117,7 @@ import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome }
 import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
 import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
 import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
-import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
+import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
 import { executionDisplayTurnId, sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
@@ -28164,6 +28164,8 @@ export function settleOfflineReconciledQueuedActivation(
       isDurableArgvCli: opts.isDurableArgvCli,
       isRawInput: effective.isRawInput,
       backingMode: opts.backingMode,
+      deploymentActivationConsumed: contract.phase === 'reconciling' && effective.dispatchAttempt === undefined
+        && deploymentActivationConsumed(ds.session, effective.turnId),
       hasContract: contract.hasContract,
       turnId: effective.turnId,
       contractPhase: contract.phase,
