@@ -267,6 +267,14 @@ function screenReady(queue: CodexBridgeQueue, cliId = 'traex', quotaPending: unk
     isExistingAppServerSharedBridge: () => false, codexBridgeFallbackActive: () => false,
     codexRpcEngine: undefined, cliAdapter: undefined, promptReadyDisplacedTurns: [],
     activeTurnAuthority: { snapshot: () => undefined },
+    // Native-wake per-frame episode fence (worker.ts module state + helper).
+    // These lifecycle cases never arm a native wake, so the episode is absent and
+    // the evidence check is permissive; the identifier must exist in the bare
+    // with(scope) sandbox because the sliced markPromptReady reads it directly.
+    activeNativeWakeEpisodeId: undefined,
+    activeNativeWakeReadinessRevision: undefined,
+    promptReadinessRevision: 0,
+    idleReadinessEvidenceIsCurrent: () => true,
   };
   const run = new Function('scope', `with (scope) { ${readyCode}; return markPromptReady; }`)(scope);
   try { run(); } catch (err) { if (err !== released) throw err; }
