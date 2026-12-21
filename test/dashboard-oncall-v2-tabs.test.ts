@@ -31,6 +31,27 @@ it.each([
 });
 
 it.each([
+  'ocTrace.record',
+  'ocTrace.scope',
+  'ocTrace.groupRegex',
+  'ocTrace.includePrivate',
+  'botDefaults.oncallTraceBytedcli',
+  'botDefaults.oncallTraceDirField',
+])('resolves a field-only trace link %s to the legacy Oncall target instead of dropping it', field => {
+  try {
+    vi.stubGlobal('location', { hash: `#/bot-defaults?bot=A&field=${field}` });
+    expect(readBotDefaultsDeepLink()).toMatchObject({ tab: 'oncall', section: { id: 'oncall-traces' }, field });
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('disambiguates a field-only trace link by explicit tab=advanced to the Advanced editor', () => {
+  try {
+    vi.stubGlobal('location', { hash: '#/bot-defaults?bot=A&tab=advanced&field=ocTrace.record' });
+    expect(readBotDefaultsDeepLink()).toMatchObject({ tab: 'advanced', section: { id: 'advanced-traces' }, field: 'ocTrace.record' });
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it.each([
   ['botDefaults.ownerGroupFollowTestName', 'oncall-owner-group-follow'],
   ['botDefaults.autoStartExcludedChats', 'oncall-auto-start'],
   ['botDefaults.groupJoinCommandField', 'oncall-auto-start'],

@@ -340,7 +340,7 @@ describe('BotDefaultsPage summary and filters', () => {
   it('opens ordinary trace settings from Advanced without saving a working directory', async () => {
     await mount();
     await openAdvancedTool('advanced-traces');
-    expect(tile('advanced-traces').findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
+    expect(tile('advanced-traces').findByProps({ 'data-oc-record-settings': 'panel' }).props.hidden).toBe(false);
     expect(tile('advanced-traces').findByProps({ 'data-input': 'traceEnabled' }).props.checked).toBe(false);
     expect(renderer.root.findByProps({ id: 'bd-panel-oncall' }).props.hidden).toBe(true);
     expect(vi.mocked(globalThis.fetch).mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);

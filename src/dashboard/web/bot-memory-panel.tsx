@@ -333,18 +333,23 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
       selectSeqRef.current++;
     };
   }, [active]);
-  // 记忆目录覆盖和原生记忆现在同在「高级」页：在相邻折叠区保存/清除覆盖后，生效根目录
-  // （含继承全局记忆）会变，而 active 不变，不会触发上面的加载。这里按覆盖根目录的变化
-  // 重新拉取，刷新徽章与列表；有未保存草稿时保留当前页，只更新概览/状态。
-  const overrideRoot = bot.compiledWiki?.root ?? null;
-  const overrideRootRef = useRef(overrideRoot);
+  // 记忆目录覆盖和原生记忆现在同在「高级」页：在相邻折叠区保存/清除覆盖后，生效配置
+  // （根目录与 L1 行数/字节上限，含继承全局记忆）会变，而 active 不变，不会触发上面的加载。
+  // 按完整覆盖签名变化重新拉取，刷新徽章、列表与「高级设置」表单；有未保存草稿时保留当前页，
+  // 只更新概览/状态。只监听 root 会漏掉同 root 改上限：旧表单仍显示旧上限，下次保存会回写覆盖新值。
+  const overrideSignature = JSON.stringify([
+    bot.compiledWiki?.root ?? null,
+    bot.compiledWiki?.maxIndexLines ?? null,
+    bot.compiledWiki?.maxIndexBytes ?? null,
+  ]);
+  const overrideSignatureRef = useRef(overrideSignature);
   useEffect(() => {
-    if (!active || overrideRootRef.current === overrideRoot) return;
-    overrideRootRef.current = overrideRoot;
+    if (!active || overrideSignatureRef.current === overrideSignature) return;
+    overrideSignatureRef.current = overrideSignature;
     void load(path, Boolean(edit || adding));
-    // load/path/edit/adding 均为该次渲染的闭包值；只需在 active 或覆盖根变化时重跑。
+    // load/path/edit/adding 均为该次渲染的闭包值；只需在 active 或覆盖签名变化时重跑。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, overrideRoot]);
+  }, [active, overrideSignature]);
   // Read the selection and draft at response time, even if the user switched pages mid-request.
   const receivePoll = useEffectEvent((data: BotMemoryOverview) => {
     if (!active || !running || locked.current) return;
@@ -674,7 +679,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
             {t(running || busy === 'compile' ? 'compiling' : 'compile')}
             {pending > 0 && <span className="bm-mem-count">{pending}</span>}
           </button>
-          <button aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>
+          <button type="button" aria-expanded={advanced} data-action="memory-advanced-settings" onClick={() => setAdvanced(!advanced)}>
             {t('advanced')}
           </button>
         </div>
@@ -1281,6 +1286,7 @@ function Settings({
               min={1}
               max={WIKI_L1_HARD_MAX_LINES}
               value={lines}
+              data-input="memorySettingsMaxLines"
               onChange={(e) => setLines(e.target.value)}
             />
           </label>
