@@ -1494,4 +1494,93 @@ describe('OnlyLoops ACP transport', () => {
       await cfgSession.close();
     }
   });
+
+  it('waits for cancel ACK (or bounded grace) before SIGTERM so session/cancel is delivered under Node and Bun (#5682)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-cancel-'));
+    tempDirs.push(dir);
+    const logPath = join(dir, 'cancel-events.log');
+    const bin = makeFakeOnlyLoopsBin(`
+      import { appendFileSync } from 'node:fs';
+      import readline from 'node:readline';
+      const logPath = ${JSON.stringify(logPath)};
+      const rl = readline.createInterface({ input: process.stdin });
+      const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+      let promptId = null;
+      process.on('SIGTERM', () => {
+        appendFileSync(logPath, 'sigterm\\n');
+        process.exit(0);
+      });
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+        } else if (msg.method === 'session/new') {
+          send({ id: msg.id, result: { sessionId: 'fl-cancel-ack' } });
+        } else if (msg.method === 'session/prompt') {
+          promptId = msg.id;
+          send({ method: 'session/update', params: { sessionId: 'fl-cancel-ack', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } } } });
+        } else if (msg.method === 'session/cancel') {
+          appendFileSync(logPath, 'cancel\\n');
+          if (promptId !== null) {
+            send({ id: promptId, result: { stopReason: 'cancelled' } });
+          }
+        }
+      });
+    `);
+
+    const session = new OnlyLoopsAcpSession({ executable: bin, cwd: dir, env: process.env });
+    try {
+      let promptRunning!: () => void;
+      const runningPromise = new Promise<void>(r => { promptRunning = r; });
+      const abort = new AbortController();
+      const pending = session.prompt(
+        'long task',
+        { onText: () => promptRunning() },
+        abort.signal,
+      );
+      await runningPromise;
+      abort.abort();
+      await expect(pending).rejects.toThrow(/OnlyLoops ACP cancelled/);
+      const events = readFileSync(logPath, 'utf8').trim().split('\n');
+      expect(events[0]).toBe('cancel');
+      expect(events).toContain('sigterm');
+    } finally {
+      await session.close();
+    }
+
+    // ACK-less peer still terminates promptly within the bounded grace window.
+    const silentBin = makeFakeOnlyLoopsBin(`
+      import readline from 'node:readline';
+      const rl = readline.createInterface({ input: process.stdin });
+      const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+        } else if (msg.method === 'session/new') {
+          send({ id: msg.id, result: { sessionId: 'fl-cancel-silent' } });
+        } else if (msg.method === 'session/prompt') {
+          send({ method: 'session/update', params: { sessionId: 'fl-cancel-silent', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } } } });
+        }
+      });
+    `);
+    const silentSession = new OnlyLoopsAcpSession({ executable: silentBin, cwd: dir, env: process.env });
+    try {
+      let silentRunning!: () => void;
+      const silentRunningPromise = new Promise<void>(r => { silentRunning = r; });
+      const abort = new AbortController();
+      const pending = silentSession.prompt(
+        'silent task',
+        { onText: () => silentRunning() },
+        abort.signal,
+      );
+      await silentRunningPromise;
+      const started = Date.now();
+      abort.abort();
+      await expect(pending).rejects.toThrow(/OnlyLoops ACP cancelled/);
+      expect(Date.now() - started).toBeLessThan(1_500);
+    } finally {
+      await silentSession.close();
+    }
+  });
 });
