@@ -20,9 +20,25 @@ function hasCanonicalCardContent(record: GroupContextContentRecord): boolean {
   return record.cardContentVersion === 1;
 }
 
+/** A legacy bot card whose entire body is a single process/status envelope
+ *  (e.g. `💭 处理中 · 12.0s`). It carries no substantive reply, so counting
+ *  can safely skip it instead of treating the card as unresolved forever. */
 function isLegacyRuntimeEnvelope(record: GroupContextContentRecord): boolean {
   return record.senderType === 'bot' && record.msgType === 'interactive' && !hasCanonicalCardContent(record)
     && (LEGACY_TURN_STATUS.test(record.text.trim()) || LEGACY_DESKTOP_STATUS.test(record.text.trim()));
+}
+
+const PURE_LEGACY_STATUS_LINE = /^(?:⏳ \*\*(?:等待执行|等待响应|Queued|Waiting for a response)|💭 \*\*(?:处理中|Working)|🙋 \*\*(?:等待你确认|Waiting for your response)|⏹️? \*\*(?:正在停止|已停止|Stopping|Stopped)|✅ \*\*(?:已完成|Completed)|❌ \*\*(?:执行失败|Failed)|⚠️? \*\*(?:执行状态待确认|Interrupted))(?: · \d+(?:\.\d+)?s)?\*\*$/u;
+
+/** True only when the WHOLE card body is a single known process/status line
+ *  (plus optional authored `[卡片:]`/`[标签:]` prefix lines), i.e. there is no
+ *  substantive reply below it. A status prefix followed by real answer text is
+ *  NOT pure and must still go through projection/ambiguity handling. */
+export function isPureLegacyRuntimeStatus(record: GroupContextContentRecord): boolean {
+  if (record.senderType !== 'bot' || record.msgType !== 'interactive' || hasCanonicalCardContent(record)) return false;
+  const lines = record.text.trim().split(/\r?\n/u);
+  while (lines.length > 1 && /^\[(?:卡片|标签):/u.test(lines[0] ?? '')) lines.shift();
+  return lines.length === 1 && PURE_LEGACY_STATUS_LINE.test(lines[0] ?? '');
 }
 
 /** Presentation-only: deleted records must still be persisted to prevent resurrection. */

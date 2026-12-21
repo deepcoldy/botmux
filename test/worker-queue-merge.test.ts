@@ -261,6 +261,39 @@ describe('sendToPty serial admission', () => {
       turnId: 'om_followup_b', queueAfterActiveTurn: true,
     });
   });
+
+  it('holds human input behind the scheduler even for the same principal', () => {
+    const activeTurnAuthority = new ActiveTurnAuthority();
+    const activeCaller = { source: 'schedule_creator' as const, taskId: 'task0001',
+      requestUserOpenId: 'ou_human_a', requestLarkAppId: 'app', senderType: 'user' as const };
+    expect(activeTurnAuthority.reserve({ turnId: 'schedule:task0001:11111111-2222-3333-4444-555555555555', caller: activeCaller })).toBe(true);
+    expect(activeTurnAuthority.markStarted({ turnId: 'schedule:task0001:11111111-2222-3333-4444-555555555555', caller: activeCaller })).toBe(true);
+    const pendingMessages: any[] = [];
+    const sendToPty = loadWorkerFunction<(content: string, turnId?: string, opts?: any) => boolean>('sendToPty', {
+      rememberTurnLinkRefMode: () => {},
+      inputForcesSerialTurn,
+      activeTurnAuthority,
+      traexAutoModelRuntimeEligible: () => false,
+      traexAutoModelController: undefined,
+      deferTurnInputCommitUntilSubmission: () => false,
+      pendingMessages,
+      // Stop immediately after the item is materialized; the queue envelope is
+      // the behavior under test, not a real backend write.
+      initPromptMaterialized: false,
+      log: () => {},
+    });
+
+    expect(sendToPty('follow-up', 'om_followup_b', { trustedCaller: { ...activeCaller, source: undefined } })).toBe(true);
+    expect(pendingMessages).toHaveLength(1);
+    expect(pendingMessages[0]).toMatchObject({
+      turnId: 'om_followup_b', queueAfterActiveTurn: true,
+    });
+    expect(activeTurnAuthority.releaseExact({ turnId: 'schedule:task0001:11111111-2222-3333-4444-555555555555' })).toBeTruthy();
+    const next = pendingMessages[0];
+    expect(activeTurnAuthority.reserve({ turnId: next.turnId, caller: next.trustedCaller })).toBe(true);
+    expect(activeTurnAuthority.snapshot()?.caller?.source).toBeUndefined();
+    expect(activeTurnAuthority.snapshot()?.caller?.requestUserOpenId).toBe('ou_human_a');
+  });
 });
 
 describe('daemon-message serial admission', () => {

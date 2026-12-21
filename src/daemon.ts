@@ -461,8 +461,8 @@ import { setTurnResultRuntime } from './core/turn-result-runtime.js';
 import { setUsageLedgerPricingResolver, setUsageLedgerProviderResolver, setUsageLedgerRecordSink } from './services/usage-ledger.js';
 import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.js';
 import { resolvePricingConfig } from './services/model-pricing.js';
-import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
-import { getGroupContextSettings } from './services/group-context-settings-store.js';
+import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripCommandLaneMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
+import { getGroupContextSettings, groupContextBlocksHistory } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn, captureNativeGroupContextInput } from './services/group-context-runtime.js';
 import { groupContextConversationForTurn } from './services/group-context-location.js';
@@ -31968,15 +31968,16 @@ async function prepareGroupBackground(data: any, ctx: RoutingContext): Promise<v
       renderedPrompt: ctx.commandTrigger ? renderCommandTriggerPrompt(ctx.commandTrigger) : undefined,
     });
     if (query === undefined) return;
-    void ensureGroupContextRecallHealth(ctx.larkAppId, () => ensureMessageRecalledEventSubscribed(ctx.larkAppId));
+    const useHistory = getGroupContextSettings(ctx.larkAppId, ctx.chatId).mode !== 'progress';
+    if (useHistory) void ensureGroupContextRecallHealth(ctx.larkAppId, () => ensureMessageRecalledEventSubscribed(ctx.larkAppId));
     const ds = activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.larkAppId));
     if (ds && sessionPromptInjection(ds) === 'none') return;
     const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? getBot(ctx.larkAppId).config.cliId;
-    const nativeInputSeqs = captureNativeGroupContextInput(ctx.larkAppId, data);
+    const nativeInputSeqs = useHistory ? captureNativeGroupContextInput(ctx.larkAppId, data) : [];
     await prepareGroupContextForTurn({
       appId: ctx.larkAppId, chatId: ctx.chatId, turnId: ctx.messageId, query,
       nativeInputSeqs,
-      createTime: Number(parsed.createTime) || Date.now(),
+      createTime: Number(data.message.create_time) || (useHistory ? Date.now() : 0),
       ...groupContextConversationForTurn(data.message, ctx),
       ...(ds ? {
         sessionId: ds.session.sessionId,
@@ -32820,8 +32821,15 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   const followupContent = parsed.content.trim();
   let content = composeForwardFollowupContent(forwardSeedContent, followupContent);
-  // Strip leading @<bot> mentions so "@bot /oncall bind" is recognized as a command.
-  let cmdContent = stripLeadingMentions(newTopicCommandLane, followupMentions);
+  // 命令车道：先按位置剥前导 @（任意身份），再按身份剥本 bot 的任意位置 @，
+  // 于是 "@bot /oncall bind" 与 "/login bytedcli eu-ttp @bot" 都不会把寻址
+  // 当成命令参数。其他人/机器人的 @ 保留（可能是有效参数）。
+  const selfBotForCommand = getBot(larkAppId);
+  let cmdContent = stripCommandLaneMentions(
+    newTopicCommandLane,
+    followupMentions,
+    { botOpenId: selfBotForCommand.botOpenId, larkAppId },
+  );
 
   // `/t` / `/topic` — force the bot to reply in a thread, even in 普通群.
   // In 普通群 the inbound message is chat-scope by default; override to
@@ -32836,7 +32844,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 解析出的规格在建会话时逐项落到 workingDir / title / modelPin /
   // reasoningEffort（仅 effort 的既有路径）。任一项校验失败就在**改 scope 之前**回一句用法错误并返回——
   // 于是拒绝路径不开新话题、不发选仓卡、不留会话记录（fail closed，D5）。
-  const selfBotForHeader = getBot(larkAppId);
+  const selfBotForHeader = selfBotForCommand;
   const strippedTopicHeader = stripBotMentions(
     cmdContent,
     followupMentions,
@@ -33207,7 +33215,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // text; `content` may instead be the generated workflow prompt on legacy
   // paths. Keep those two lanes separate below. A coalesced forward already
   // carries its own context, so do not prepend a quote hint for the follow-up.
-  const codexAppQuoteContext = tmatesOpening || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
+  const progressOnly = groupContextBlocksHistory(larkAppId, chatId);
+  const codexAppQuoteContext = progressOnly || tmatesOpening || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId));
   const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
@@ -33224,7 +33233,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 下载所有历史附件+长话题只取最旧 50 条且把 50 当精确总数的问题）。gate 已证明
   // 这是话题回复，无需再发网络探测。coalesced forward 已自带上下文不注入。仅首轮
   // — 后续 handleThreadReply 回合 CLI 已在首轮拿到该 hint，不重复注入。
-  const topicThreadContext = (!tmatesOpening && !zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
+  const topicThreadContext = (!progressOnly && !tmatesOpening && !zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
     ? buildTopicThreadContext(localeForBot(larkAppId))
     : '';
   // 话题 hint 同样前置到 codex-app 结构化 sidecar lane（与 quote hint 一致双 lane
@@ -35823,7 +35832,7 @@ async function handleThreadReplyAdmittedInner(
   const suppressForwardSeedQuoteHint = !!ctx.forwardSeedData
     && (!parsed.parentId
       || parsed.parentId === ctx.forwardSeedData.message?.message_id);
-  const quoteHint = zeroInjection || suppressForwardSeedQuoteHint ? '' : buildQuoteHint(
+  const quoteHint = zeroInjection || suppressForwardSeedQuoteHint || groupContextBlocksHistory(larkAppId, ctx.chatId) ? '' : buildQuoteHint(
     parsed,
     crossChatOrigin ? 'thread' : scope,
     crossChatOrigin?.followedRootMessageId ?? anchor,
@@ -35891,10 +35900,16 @@ async function handleThreadReplyAdmittedInner(
   };
 
   let content = ctx.substituteTrigger?.promptText ?? parsed.content.trim();
-  // Strip leading @<bot> mentions so "@bot /restart" is recognized as a command.
+  // 命令车道与新话题入口共用 stripCommandLaneMentions：前导 @ 按位置剥、本 bot
+  // 的尾部 @ 按身份剥，避免结尾寻址变成多余的命令参数；其他提及保留。
   // threadCommandLane 是免@ 命令模板改写**之前**的正文；没有模板时与 content
   // 逐字相同（见上方 threadCommandPrompt 处的说明）。
-  let cmdContent = stripLeadingMentions(threadCommandLane, followupMentions);
+  const selfBotForCommand = getBot(larkAppId);
+  let cmdContent = stripCommandLaneMentions(
+    threadCommandLane,
+    followupMentions,
+    { botOpenId: selfBotForCommand.botOpenId, larkAppId },
+  );
   // The original /ai token remains in the command lane. Only model-facing text
   // loses the prefix, so `/ai /stop` can never become a daemon control command.
   if (ctx.substituteTrigger?.promptText !== undefined) parsed.content = ctx.substituteTrigger.promptText;
@@ -43169,7 +43184,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // Reconcile existing enabled rooms at startup; default-off deployments
       // do not acquire an extra platform subscription as a side effect.
       if (sessionStore.listSessions().some(session => session.larkAppId === cfg.larkAppId
-          && session.chatType !== 'p2p' && getGroupContextSettings(cfg.larkAppId, session.chatId).enabled)) {
+          && session.chatType !== 'p2p' && getGroupContextSettings(cfg.larkAppId, session.chatId).enabled
+          && getGroupContextSettings(cfg.larkAppId, session.chatId).mode !== 'progress')) {
         void ensureGroupContextRecallHealth(cfg.larkAppId, () => ensureMessageRecalledEventSubscribed(cfg.larkAppId));
       }
     }
@@ -45543,10 +45559,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                             ?? selectedSession.session.cliId
                             ?? selectedBotCliId)
                           : undefined;
-                        // Only a real TRAE dispatch participates in the handoff
-                        // ledger. Other CLIs' ordinary dispatch errors must never
-                        // be converted into a 30-minute TRAE retry storm.
-                        if (targetCliId !== 'traex') return true;
+                        // A retry of a parked run must fence the send even for
+                        // non-TRAE workers. A crash after IPC must not leave a
+                        // waiting target eligible for duplicate delivery.
+                        if (targetCliId !== 'traex' && !parked) return true;
                         // Persist `dispatching` before the input can reach a
                         // worker: a crash after this point is never auto-replayed.
                         // Return the durable result — `executeScheduledTask` must
@@ -45694,7 +45710,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         }
         scheduler.parkDeferredRun(task.id, executionContext, {
           runId: executionContext.runId,
-          detail: `managed TRAE runtime handoff: waiting for ${deferredResults.length} target(s)`,
+          detail: `scheduled dispatch: waiting for ${deferredResults.length} target(s)`,
           ...(additionalPrompt ? { additionalPrompt } : {}),
           precondition: precondition.precondition === 'disabled' || precondition.precondition === 'passed'
             ? precondition.precondition

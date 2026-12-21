@@ -13,6 +13,27 @@ export function antigravityTransport(env: Readonly<Record<string, string>> | und
   throw new Error('AGY_BOTMUX_TRANSPORT must be terminal or acp');
 }
 
+function antigravityTransportMarkerPath(dataDir: string, sessionId: string): string {
+  return join(dataDir, 'antigravity-transport', `${encodeURIComponent(sessionId)}.txt`);
+}
+
+/** Read the host-owned durable transport record for a session. Returns
+ *  `undefined` when the marker is absent or unreadable (pre-marker sessions,
+ *  lost file); the default transport is terminal. */
+export function readAntigravityTransportMarker(
+  dataDir: string,
+  sessionId: string,
+): 'terminal' | 'acp' | undefined {
+  try {
+    const path = antigravityTransportMarkerPath(dataDir, sessionId);
+    if (!existsSync(path)) return undefined;
+    const value = readFileSync(path, 'utf8').trim();
+    return value === 'acp' || value === 'terminal' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** A topic keeps its native transport across cold restarts too: terminal and
  * ACP have different authoritative stores and cannot share a conversation. */
 export function verifyAntigravityTransport(opts: {
@@ -22,7 +43,7 @@ export function verifyAntigravityTransport(opts: {
   reattach: boolean;
   nativeSessionId?: string;
 }): void {
-  const path = join(opts.dataDir, 'antigravity-transport', `${encodeURIComponent(opts.sessionId)}.txt`);
+  const path = antigravityTransportMarkerPath(opts.dataDir, opts.sessionId);
   if (opts.reattach || opts.nativeSessionId || existsSync(path)) {
     const stored = existsSync(path) ? readFileSync(path, 'utf8').trim() : 'terminal';
     if (stored !== opts.transport) throw new Error('Antigravity transport differs from the surviving session; restore its transport setting or start a new session.');

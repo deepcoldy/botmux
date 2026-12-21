@@ -92,7 +92,7 @@
 
 - **先记住飞书的限制**：机器人不会被另一个机器人的普通消息触发。要接力，必须在 `botmux send` 里用 `--mention <对方 openId>` 显式 @ 对方。
 - **看看群里有谁**：`botmux bots list` 列出当前群里能协作的机器人、能力标签和能否被 @（`mentionable`）。模型也会在上下文的 `<available_bots>` 里看到可接力的对象。
-- **让后加入的机器人也知道前情**：管理员在群里发 `@机器人 /context-sharing on`，同一部署的机器人会在后台旁听；之后某个机器人被 @ 时，会自动收到它错过的群消息。详见 [多机器人协作](/multi-bot)。
+- **提醒机器人有新消息**：管理员在群里发 `@机器人 /context-sharing on`。之后每个机器人被 @ 时会收到新增条数和最早时间，不会自动收到原文。详见[多机器人协作](/multi-bot)。
 - **跨机器找同团队的机器人**（需接入中心平台）：`botmux bots list --scope team` 列出同团队、别人机器上的机器人；`botmux create-group --team <团队> --agent <appId>` 把它们和各自的 owner 拉进新群。详见 [多机器人协作](/multi-bot)。
 
 ## 通用建议（各场景都适用）

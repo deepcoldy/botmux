@@ -1433,6 +1433,8 @@ export const messages: Record<string, string> = {
   'cmd.context_sharing.no_owner': '⚠️ 本机器人未配置 allowedUsers（无 owner），不能修改群上下文共享设置。请先在 Dashboard 或部署机器上配置管理员。',
   'cmd.context_sharing.not_admin': '⛔ 仅真人 owner / allowedUsers 可查看或修改群上下文共享设置；普通对话授权和机器人身份不适用。',
   'cmd.context_sharing.usage': '用法：/context-sharing on | off | status',
+  'cmd.context_sharing.progress_on': '群上下文共享：已开启（仅进度）。每个机器人按群顶层和话题分别记录进度，唤醒时只提示新增条数和最早时间，不缓存聊天正文。未验证客户端不落盘时，history 和 quoted 不提供原文或附件。旧缓存不会自动删除。',
+  'cmd.context_sharing.progress_off': '群上下文共享：已关闭。开启后只记录进度，唤醒时提示新增条数和最早时间。',
   'cmd.context_sharing.unexpected_arguments': '/context-sharing 不接受额外参数：{value}\n用法：/context-sharing on | off | status',
   'cmd.context_sharing.invalid_chat': '⚠️ /context-sharing 只能用于真实飞书群聊，API 虚拟会话不支持。',
   'cmd.context_sharing.chat_lookup_failed': '⚠️ 暂时无法确认群聊类型，未修改设置。请稍后重试。',
@@ -2017,7 +2019,7 @@ export const messages: Record<string, string> = {
   'ai.zcode.progress_report': '长时间任务要中途汇报，不要等全部做完才回一次。满足任一条件就发一条一两句话的进展（正在做什么、下一步、是否卡住）：完成了一个明显阶段（代码写完/测试跑完/文件改完）；或距上次汇报已过约 3–5 分钟；或你要连续执行超过两次长工具调用。用 `botmux send` 发，不要贴大段日志。用户在等，沉默会被当成卡死。',
   'ai.cursor.background_task_note': 'Cursor 会把超过等待时限仍未结束的 shell 命令转成后台任务，任务完成后会自动注入一条形如「Briefly inform the user about the task result and perform any follow-up actions」的合成提示再开一轮——它不是飞书用户的新消息。收到它时：若任务结果已在之前的回复里覆盖、或对用户没有新信息，不要再 botmux send，让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才发一条 progress。能等完的命令请同步等完（适当加大等待时限），别让它落到后台。',
   'ai.cursor.background_task_note_transcript': 'Cursor 会把超过等待时限仍未结束的 shell 命令转成后台任务，任务完成后会自动注入一条形如「Briefly inform the user about the task result and perform any follow-up actions」的合成提示再开一轮——它不是飞书用户的新消息。收到它时：若任务结果已在之前的回复里覆盖、或对用户没有新信息，让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才简短作答。能等完的命令请同步等完（适当加大等待时限），别让它落到后台。',
-  'ai.claude.background_task_note_transcript': '后台任务（`run_in_background` 的命令、后台 Agent、Monitor）结束或产生事件时，Claude Code 会注入一条后台任务通知再开一轮——它不是飞书用户的新消息，但这一轮的最终 assistant message 会照常转发到飞书。例行事件（仍在运行、监视器重启、无新结论的中间状态）让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才简短作答。',
+  'ai.claude.background_task_note_transcript': '后台任务（`run_in_background` 的命令、后台 Agent、Monitor）结束或产生事件时，Claude Code 会注入一条后台任务通知再开一轮——它不是飞书用户的新消息，但这一轮的最终 assistant message 会照常转发到飞书。例行事件（仍在运行、监视器重启、无新结论的中间状态）让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才简短作答。若必须等用户输入、授权或拍板才能继续，优先用原生 AskUserQuestion；不用提问工具时，在写清卡点和所需操作的最终回复末尾另起一行输出 `BOTMUX_NEEDS_INPUT`，该回复会作为普通消息送达且标记不会显示。不要把该标记用于例行等待；已经用 `--attention` 发出求助时不要再用它，按既有静默规则避免重复。',
   'ai.bridge.attachments_label': '[附件]',
   'ai.bridge.mentions_label': '[@提及]',
 

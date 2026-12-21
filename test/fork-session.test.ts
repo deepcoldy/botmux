@@ -25,6 +25,10 @@
  * The real forkWorker spawns a child process; we inject a spy via opts.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { verifyAntigravityTransport } from '../src/services/antigravity-transport.js';
 
 vi.mock('../src/services/session-store.js', () => {
   let counter = 0;
@@ -61,9 +65,16 @@ vi.mock('../src/services/session-store.js', () => {
 // stubbed config would break import) so the "codex terminal is forkable" cases
 // assert against a KNOWN global-off state rather than the dev machine's real
 // ~/.botmux/config.json (test-hygiene: avoids environment-dependent drift).
+const rawGlobalSessionEnv = vi.hoisted(() => vi.fn(() => undefined));
 vi.mock('../src/global-config.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/global-config.js')>();
-  return { ...actual, readGlobalConfig: vi.fn(() => ({})) };
+  return {
+    ...actual,
+    readGlobalConfig: vi.fn(() => ({})),
+    // Controlled global session-env layer (default: none, matching the fenced
+    // empty config) so the live-composed-transport test can inject ACP.
+    readRawGlobalSessionEnv: rawGlobalSessionEnv,
+  };
 });
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({
@@ -330,6 +341,110 @@ describe('isForkCapableSession', () => {
       initConfig: { type: 'init', codexRpcInput: true } as any,
     });
     expect(isForkCapableSession(ds)).toBe(false);
+  });
+
+  it('refuses Antigravity ACP transport at the gate (live or frozen env); terminal stays forkable', () => {
+    const mockEnv = (env?: Record<string, string>) => vi.mocked(getBot).mockReturnValue({
+      config: { cliId: 'antigravity', larkAppId: 'cli_app_test', env },
+      botName: 'TestBot',
+    } as any);
+    mockEnv({ AGY_BOTMUX_TRANSPORT: 'acp' });
+    const ds = makeSourceDs({ cliId: 'antigravity' });
+    expect(isForkCapableSession(ds)).toBe(false);
+    expect(forkCapabilityError(ds)).toBe('fork_unsupported_backend');
+    // Spawn-time env still ACP after the live config flipped back to terminal.
+    mockEnv({ AGY_BOTMUX_TRANSPORT: 'terminal' });
+    const frozen = makeSourceDs({ cliId: 'antigravity' }, {
+      initConfig: { type: 'init', env: { AGY_BOTMUX_TRANSPORT: 'acp' } } as any,
+    });
+    expect(isForkCapableSession(frozen)).toBe(false);
+    expect(isForkCapableSession(ds)).toBe(true);
+    mockEnv(undefined);
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'antigravity' }))).toBe(true);
+  });
+
+  it('does not refuse a terminal Antigravity /cli snapshot whose bot env sets ACP (bot set is skipped at spawn)', () => {
+    // A bot-level AGY_BOTMUX_TRANSPORT=acp targets the bot's default CLI. A
+    // /cli-selected (or instance-bound) session skips the bot env SET at spawn,
+    // so its frozen/live transport is terminal and its fork child inherits the
+    // same snapshot and skips the set too. Reading raw botCfg.env would wrongly
+    // refuse this forkable terminal session.
+    vi.mocked(getBot).mockReturnValue({
+      config: { cliId: 'antigravity', larkAppId: 'cli_app_test', env: { AGY_BOTMUX_TRANSPORT: 'acp' } },
+      botName: 'TestBot',
+    } as any);
+    const snapshot = makeSourceDs(
+      { cliId: 'antigravity', cliLaunchSnapshot: { version: 1, state: 'resolved', cliId: 'antigravity' } as any },
+      { initConfig: { type: 'init', env: {} } as any },
+    );
+    expect(isForkCapableSession(snapshot)).toBe(true);
+    expect(forkCapabilityError(snapshot)).toBeUndefined();
+    // The same skip rule applies to native-instance-bound sessions.
+    const instanceBound = makeSourceDs(
+      { cliId: 'antigravity', cliInstanceBinding: { instanceId: 'inst-1' } as any },
+      { initConfig: { type: 'init', env: {} } as any },
+    );
+    expect(isForkCapableSession(instanceBound)).toBe(true);
+  });
+
+  it('refuses Antigravity when the LIVE COMPOSED env (global sessionEnv layer) resolves to ACP', () => {
+    // The spawn composes global + bot env via resolveSessionEnvForSession, not
+    // raw botCfg.env. A global sessionEnv ACP opt-in must reach the gate even
+    // when the bot has no AGY key and the frozen env is terminal.
+    vi.mocked(getBot).mockReturnValue({
+      // Bot does not set the key; the global sessionEnv layer supplies ACP.
+      config: { cliId: 'antigravity', larkAppId: 'cli_app_test' },
+      botName: 'TestBot',
+    } as any);
+    rawGlobalSessionEnv.mockReturnValue({ set: { AGY_BOTMUX_TRANSPORT: 'acp' } });
+    try {
+      const ds = makeSourceDs(
+        { cliId: 'antigravity' },
+        { initConfig: { type: 'init', env: { AGY_BOTMUX_TRANSPORT: 'terminal' } } as any },
+      );
+      expect(isForkCapableSession(ds)).toBe(false);
+      expect(forkCapabilityError(ds)).toBe('fork_unsupported_backend');
+    } finally {
+      rawGlobalSessionEnv.mockReturnValue(undefined);
+    }
+  });
+
+  it('reads the durable ACP transport marker for restored/closed sources without frozen initConfig', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'pr5801-marker-'));
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    try {
+      const acpId = 'restored-acp-session';
+      verifyAntigravityTransport({
+        dataDir, sessionId: acpId, transport: 'acp', reattach: false,
+      });
+      // Restored runtime literal / forkClosedSession synthesis carry no initConfig.
+      const restoredAcp = makeSourceDs(
+        { cliId: 'antigravity', sessionId: acpId, status: 'closed' as any },
+        {},
+      );
+      vi.mocked(getBot).mockReturnValue({
+        config: { cliId: 'antigravity', larkAppId: 'cli_app_test' },
+        botName: 'TestBot',
+      } as any);
+      expect(isForkCapableSession(restoredAcp)).toBe(false);
+      expect(forkCapabilityError(restoredAcp)).toBe('fork_unsupported_backend');
+
+      // A terminal marker stays forkable.
+      const termId = 'restored-terminal-session';
+      verifyAntigravityTransport({
+        dataDir, sessionId: termId, transport: 'terminal', reattach: false,
+      });
+      const restoredTerm = makeSourceDs({ cliId: 'antigravity', sessionId: termId });
+      expect(isForkCapableSession(restoredTerm)).toBe(true);
+
+      // No marker (pre-marker / lost file) is not positive ACP evidence: keep
+      // the historical terminal default forkable rather than false-refusing.
+      const noMarker = makeSourceDs({ cliId: 'antigravity', sessionId: 'ancient-terminal-session' });
+      expect(isForkCapableSession(noMarker)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it('refuses a non-forkable CLI (e.g. opencode)', () => {

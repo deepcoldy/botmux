@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { config } from '../config.js';
@@ -16,6 +17,11 @@ const GROUP_CHAT_ID_PATTERN = /^oc_[a-zA-Z0-9_-]+$/;
 
 export interface GroupContextSettings {
   enabled: boolean;
+  mode?: 'progress' | 'history';
+  progressGeneration?: string;
+  /** Monotonic fence for progress generations; lets the progress store reject
+   *  a stale in-flight write from an older generation after a toggle. */
+  progressGenerationSeq?: number;
   maxContextChars: number;
   retentionDays: number;
   maxMessages: number;
@@ -27,6 +33,21 @@ const DEFAULT_GROUP_CONTEXT_SETTINGS: GroupContextSettings = {
   retentionDays: 30,
   maxMessages: 10_000,
 };
+
+/**
+ * Progress (count-only, no cached bodies) is opt-in via an explicit
+ * `mode: 'progress'`. Records written before the mode field existed carry no
+ * `mode` and always ran the body-cache ("history") path; treating missing mode
+ * as history keeps every already-enabled group on its released behavior
+ * (zero-breakchange). Only an explicit `mode: 'progress'` selects the new mode.
+ */
+export function isGroupContextProgressMode(settings: Pick<GroupContextSettings, 'mode'> | undefined | null): boolean {
+  return settings?.mode === 'progress';
+}
+
+export function isGroupContextHistoryMode(settings: Pick<GroupContextSettings, 'mode'> | undefined | null): boolean {
+  return !isGroupContextProgressMode(settings);
+}
 
 export interface GroupContextSettingsRegistry {
   schemaVersion: 1;
@@ -80,6 +101,12 @@ function isIntegerInRange(value: unknown, minimum: number, maximum: number): val
 
 function validateSettings(value: unknown, label: string): asserts value is GroupContextSettings {
   if (!isRecord(value)) throw new Error(`${label} must be an object`);
+  if (value.mode !== undefined && value.mode !== 'progress' && value.mode !== 'history') throw new Error(`${label}.mode is invalid`);
+  if (value.progressGeneration !== undefined && typeof value.progressGeneration !== 'string') throw new Error(`${label}.progressGeneration is invalid`);
+  if (value.progressGenerationSeq !== undefined
+      && (typeof value.progressGenerationSeq !== 'number' || !Number.isInteger(value.progressGenerationSeq) || value.progressGenerationSeq < 0)) {
+    throw new Error(`${label}.progressGenerationSeq is invalid`);
+  }
   if (typeof value.enabled !== 'boolean') throw new Error(`${label}.enabled must be a boolean`);
   if (!isIntegerInRange(value.maxContextChars, 1_000, 100_000)) {
     throw new Error(`${label}.maxContextChars must be an integer between 1000 and 100000`);
@@ -156,9 +183,20 @@ export function getGroupContextSettings(
   }
 }
 
+export function groupContextBlocksHistory(appId: string, chatId: string, dataDir: string = config.session.dataDir): boolean {
+  if (!GROUP_CHAT_ID_PATTERN.test(chatId)) return false;
+  try {
+    const path = groupContextSettingsStorePath(dataDir);
+    const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    const settings = registry.configs[chatId];
+    return !!settings?.enabled && isGroupContextProgressMode(settings);
+  } catch { return true; }
+}
+
 function validatePatch(patch: Partial<GroupContextSettings>): void {
   if (!isRecord(patch)) throw new Error('group context settings patch must be an object');
-  const supported = new Set(['enabled', 'maxContextChars', 'retentionDays', 'maxMessages']);
+  const supported = new Set(['enabled', 'mode', 'maxContextChars', 'retentionDays', 'maxMessages']);
+  if (Object.hasOwn(patch, 'mode') && patch.mode !== 'progress' && patch.mode !== 'history') throw new Error('invalid group context mode');
   for (const key of Object.keys(patch)) {
     if (!supported.has(key)) throw new Error(`unsupported group context setting: ${key}`);
   }
@@ -191,10 +229,16 @@ export async function setGroupContextSettings(
       let result!: GroupContextSettings;
       await withFileLock(path, async () => {
         const registry = readRegistry(path);
-        result = {
-          ...(registry.configs[chatId] ?? DEFAULT_GROUP_CONTEXT_SETTINGS),
-          ...patch,
-        };
+        const previous = registry.configs[chatId] ?? DEFAULT_GROUP_CONTEXT_SETTINGS;
+        result = { ...previous, ...patch };
+        // Mint a new progress generation when the group is turned off or the
+        // effective mode changes (legacy missing-mode reads as history).
+        const previousProgress = isGroupContextProgressMode(previous);
+        const resultProgress = isGroupContextProgressMode(result);
+        if (previous.enabled && (!result.enabled || previousProgress !== resultProgress)) {
+          result.progressGeneration = randomUUID();
+          result.progressGenerationSeq = (Number.isInteger(previous.progressGenerationSeq) ? previous.progressGenerationSeq as number : 0) + 1;
+        }
         registry.configs[chatId] = result;
         writeRegistry(path, registry);
         if (registrySnapshot?.path === path) registrySnapshot.publish?.(registry);
