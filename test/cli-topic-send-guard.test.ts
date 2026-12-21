@@ -50,6 +50,21 @@ describe('topic send guard', () => {
       await expect(assertSendTopicsAvailable('app', ['root'], async () => { throw error; }, 'stop'))
         .rejects.toMatchObject({ name: 'TopicSendError', code: 'TOPIC_SEND_BLOCKED' });
     });
+  it.each([
+    ...[230110, 230019].flatMap(code => [
+      { label: `top-level code ${code}`, error: { code } },
+      { label: `SDK response.data.code ${code}`, error: { response: { data: { code } } } },
+      { label: `message (code: ${code})`, error: new Error(`Failed to get message: gone. (code: ${code})`) },
+    ]),
+  ])('classifies definitive gone code as blocked: $label', async ({ error }) => {
+    await expect(assertSendTopicsAvailable('app', ['root'], async () => { throw error; }, 'stop'))
+      .rejects.toMatchObject({ name: 'TopicSendError', code: 'TOPIC_SEND_BLOCKED' });
+  });
+  it.each([230050, 500, undefined])('keeps non-definitive code %s ambiguous (CHECK_FAILED)', async code => {
+    const error = code === undefined ? new Error('network down') : { code };
+    await expect(assertSendTopicsAvailable('app', ['root'], async () => { throw error; }, 'stop'))
+      .rejects.toMatchObject({ name: 'TopicSendError', code: 'TOPIC_SEND_CHECK_FAILED' });
+  });
   it('shares successful checks only within one delivery, with expiry and an explicit fence refresh', async () => {
     const get = vi.fn(async (_app: string, id: string) => ({ items: [{ message_id: id, deleted: false }] }));
     const now = vi.spyOn(Date, 'now').mockReturnValue(1000);

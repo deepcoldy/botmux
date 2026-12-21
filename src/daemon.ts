@@ -45560,10 +45560,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                             ?? selectedSession.session.cliId
                             ?? selectedBotCliId)
                           : undefined;
-                        // Only a real TRAE dispatch participates in the handoff
-                        // ledger. Other CLIs' ordinary dispatch errors must never
-                        // be converted into a 30-minute TRAE retry storm.
-                        if (targetCliId !== 'traex') return true;
+                        // A retry of a parked run must fence the send even for
+                        // non-TRAE workers. A crash after IPC must not leave a
+                        // waiting target eligible for duplicate delivery.
+                        if (targetCliId !== 'traex' && !parked) return true;
                         // Persist `dispatching` before the input can reach a
                         // worker: a crash after this point is never auto-replayed.
                         // Return the durable result — `executeScheduledTask` must
@@ -45711,7 +45711,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         }
         scheduler.parkDeferredRun(task.id, executionContext, {
           runId: executionContext.runId,
-          detail: `managed TRAE runtime handoff: waiting for ${deferredResults.length} target(s)`,
+          detail: `scheduled dispatch: waiting for ${deferredResults.length} target(s)`,
           ...(additionalPrompt ? { additionalPrompt } : {}),
           precondition: precondition.precondition === 'disabled' || precondition.precondition === 'passed'
             ? precondition.precondition
