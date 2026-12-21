@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import {
+  assertScheduleAuthorityAvailable,
   authoritativeCreateFor,
   computeNextRun,
   computeRunPlan,
@@ -246,6 +247,13 @@ export const botmuxScheduleExecutor: SideEffectingExecutor<ScheduleInput, Schedu
         errorMessage: err.message,
       };
     }
+    if (err instanceof Error && err.message.startsWith('schedule_authority_store_unavailable')) {
+      return {
+        errorCode: 'ScheduleAuthorityUnavailable',
+        errorClass: 'retryable',
+        errorMessage: err.message,
+      };
+    }
     return null;
   },
 };
@@ -269,11 +277,13 @@ export const botmuxScheduleReconciler: ProviderReconciler = {
     if (input !== undefined) {
       try { inputAppId = parseScheduleInput(input).larkAppId; } catch { /* validated below */ }
     }
+    // Unavailable authority must not look like "row absent" (permanent lookup-miss block); throwing is classified retryable by classifyError.
+    assertScheduleAuthorityAvailable();
     const task = getRuntimeTask(idempotencyKey, inputAppId);
     if (!task) {
       return {
         found: false,
-        evidence: { source: 'getTask', returned: 'undefined' },
+        evidence: { source: 'getRuntimeTask', returned: 'undefined' },
       };
     }
     if (input !== undefined) {
@@ -292,7 +302,7 @@ export const botmuxScheduleReconciler: ProviderReconciler = {
     return {
       found: true,
       externalRefs,
-      evidence: { source: 'getTask', externalRefs },
+      evidence: { source: 'getRuntimeTask', externalRefs },
     };
   },
 };
