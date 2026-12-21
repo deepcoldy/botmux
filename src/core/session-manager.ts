@@ -4078,11 +4078,12 @@ export function rememberLastCliInput(
   userPrompt: string,
   cliInput: string | CliTurnPayload,
   inputTurnId: string | undefined,
-  opts?: { codexAppInputAccepted?: boolean },
+  opts?: { codexAppInputAccepted?: boolean; preserveRecoveryCard?: boolean },
 ): void {
-  // A real CLI input means the post-restart silence is over — let the normal
-  // card flow resume for this and subsequent turns.
-  ds.suppressRecoveryCard = undefined;
+  // A real non-silent CLI input means the post-restart silence is over. Silent
+  // scheduled cold-resumes/continuations are not human turns: keeping the
+  // recovery fence prevents their ready/idle frames from creating group UI.
+  if (opts?.preserveRecoveryCard !== true) ds.suppressRecoveryCard = undefined;
   ds.lastUserPrompt = userPrompt;
   const normalized = typeof cliInput === 'string' ? { content: cliInput } : cliInput;
   const dsInputIsFollowUp = normalized.isFollowUp === true
@@ -7433,7 +7434,7 @@ export async function executeScheduledTask(
           } else delete existing.session.silentScheduleNextStep;
           existing.session.lastMessageAt = new Date(activityAt).toISOString();
           freezeScheduledReplyTarget(existing);
-          rememberLastCliInput(existing, task.prompt, input, scheduledTurnId);
+          rememberLastCliInput(existing, task.prompt, input, scheduledTurnId, { preserveRecoveryCard: silent });
         } catch (error) {
           restoreInput();
           // Never extend this catch across send/fork: a worker may then own the input.
@@ -7623,7 +7624,7 @@ export async function executeScheduledTask(
     // refused durable admission can resume the same run/turn without losing the
     // admitted requester provenance.
     ds.scheduledStagedInput = prompt;
-    rememberLastCliInput(ds, task.prompt, prompt, scheduledTurnId);
+    rememberLastCliInput(ds, task.prompt, prompt, scheduledTurnId, { preserveRecoveryCard: silent });
     if (silent) armSilentScheduledTurn(ds, scheduledTurnId);
     try {
       if (!(await persistDispatch(ds))) {
