@@ -449,9 +449,10 @@ export function parseBotSelection(
 
 /**
  * 克隆时**不**复制的字段。分两类：
- *  - 进程/激活态：`name` 是 pm2 进程名（启动期绑定），`apiOnly` 与四个
- *    `activation*` 是上一次 onboarding 的中间态，复制过去会让新 Bot 以别人的
- *    生命周期状态起步；`displayName` 复制会让名册里两个 Bot 同名难以区分。
+ *  - 进程/激活态：`name` 是 pm2 进程名（启动期绑定），`apiOnly`、四个
+ *    `activation*` 与 `hostedRevertPending` 是上一次 onboarding / 直连恢复的
+ *    中间态，复制过去会让新 Bot 以别人的生命周期状态起步；`displayName`
+ *    复制会让名册里两个 Bot 同名难以区分。
  *  - 实例态：按 **源应用的 chat_id / open_id** 建 key 的授权、绑定与账本。
  *    chat_id 是租户级共享的，把它们带进新应用既无意义（多为死条目），又会
  *    产生意外行为——例如 `oncallChats` 让新 Bot 在源绑定过的群里直接被
@@ -490,6 +491,7 @@ export const CLONE_EXCLUDED_KEYS = [
   'activationDeactivating',
   'activationStarting',
   'activationCommitted',
+  'hostedRevertPending',
   'extraScopesFile',
   'approvalDeferredScopes',
 ] as const;
@@ -497,17 +499,62 @@ export const CLONE_EXCLUDED_KEYS = [
 /**
  * 目标应用自己的身份字段：克隆后必须从 target 恢复。target 没有该字段时**删除**
  * （而不是留下 source 的值）——`ou_` open_id 与 app secret 都是 app-scoped，
- * 跨应用复制会把 owner 锁在门外。见 setup/owner-identity.ts。
+ * 跨应用复制会把 owner 锁在门外。`larkTransport` 也包含 hostedBotId、
+ * platformUrl、credentialRef 等单 Bot 托管绑定，目标未配置时必须删除，
+ * 不能让两个 Bot 复用同一托管身份。`botActorOwnerBindings`、`blockedUsers`
+ * 与 `grantDelegateBots` 也可能含源应用视角的 open_id，授权与委托关系
+ * 必须由目标应用显式配置。`substituteMode` 同时包含 targets.openId 与
+ * ignoredSenderOpenIds，整块按目标身份配置处理。见 setup/owner-identity.ts。
  */
 export const CLONE_IDENTITY_KEYS = [
   'larkAppId',
   'larkAppSecret',
+  'larkTransport',
   'clientAssertion',
+  'botActorOwnerBindings',
   'brand',
   'allowedUsers',
+  'blockedUsers',
   'ownerOpenId',
   'ownerUnionId',
+  'grantDelegateBots',
+  'substituteMode',
 ] as const;
+
+type CloneNestedValue = { keep: boolean; value?: unknown };
+
+function cloneRecord(value: unknown): Record<string, any> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, any>
+    : undefined;
+}
+
+/**
+ * 保留块内的行为配置，只清理一个嵌套身份字段。目标显式给出该字段时恢复目标值；
+ * 目标写成 undefined 时删除；目标未给出时按源字段的跨应用契约清理。
+ */
+function cloneNestedIdentityField(
+  source: Record<string, any>,
+  target: Record<string, any>,
+  cloned: Record<string, any>,
+  blockKey: string,
+  fieldKey: string,
+  sanitizeSource: (value: unknown) => CloneNestedValue,
+): void {
+  const sourceBlock = cloneRecord(source[blockKey]);
+  if (!sourceBlock) return;
+  const next = { ...sourceBlock };
+  const targetBlock = cloneRecord(target[blockKey]);
+  if (targetBlock && Object.prototype.hasOwnProperty.call(targetBlock, fieldKey)) {
+    if (targetBlock[fieldKey] !== undefined) next[fieldKey] = targetBlock[fieldKey];
+    else delete next[fieldKey];
+  } else if (Object.prototype.hasOwnProperty.call(sourceBlock, fieldKey)) {
+    const cleaned = sanitizeSource(sourceBlock[fieldKey]);
+    if (cleaned.keep) next[fieldKey] = cleaned.value;
+    else delete next[fieldKey];
+  }
+  cloned[blockKey] = next;
+}
 
 const CLONE_LAUNCH_MODE_KEYS = [
   'wrapperCli',
@@ -537,6 +584,17 @@ export function cloneBotConfig(
       delete cloned[key];
     }
   }
+
+  // reviewers 允许 on_ / 邮箱等跨应用稳定身份，只剥离源 App 的 ou_。
+  cloneNestedIdentityField(source, target, cloned, 'feedback', 'reviewers', value => ({
+    keep: true,
+    value: Array.isArray(value)
+      ? value.filter(entry => typeof entry !== 'string' || !entry.trim().startsWith('ou_'))
+      : value,
+  }));
+  cloneNestedIdentityField(source, target, cloned, 'vcMeetingAgent', 'attentionTargetOpenId', () => ({
+    keep: false,
+  }));
 
   for (const key of CLONE_LAUNCH_MODE_KEYS) {
     if (!Object.prototype.hasOwnProperty.call(source, key)) delete cloned[key];

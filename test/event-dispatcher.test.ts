@@ -13420,6 +13420,7 @@ describe('managed Agent clone owner boundary', () => {
       'activationDeactivating',
       'activationStarting',
       'activationCommitted',
+      'hostedRevertPending',
       'extraScopesFile',
       'approvalDeferredScopes',
     ]);
