@@ -42,6 +42,8 @@ interface Wait {
   timer?: NodeJS.Timeout;
 }
 
+type RetiredContinuationState = 'completed' | 'terminated';
+
 /** A bounded, process-local authorization wait. Persistence is deliberately not
  * added: after a restart there is no automatic continuation, matching the safe
  * legacy behavior, and no old turn can be replayed from a stale request id. */
@@ -53,12 +55,21 @@ export function createPlatformAuthorizationContinuation(deps: {
   const continueAfter = deps.continueAfter ?? continueAfterExternalAuthorization;
   const waits = new Map<string, Wait>();
   let closed = false;
-  /** Retires a request after its one continuation sequence. A late duplicate
-   * delivery must not create a fresh wait after the active entry was cleaned. */
-  const continued = new Map<string, number>();
+  /** Retires a request after its continuation sequence ends:
+   * - `completed`: genuinely submitted (or non-autoContinue completion card done);
+   *   a late duplicate delivery stays suppressed without creating a fresh wait.
+   * - `terminated`: superseded, expired, dispatch_unknown, or abandoned without
+   *   confirmed submission; a late duplicate must neither report armed nor re-arm. */
+  const retired = new Map<string, { at: number; state: RetiredContinuationState }>();
   const CONTINUED_RETENTION_MS = 24 * 60 * 60_000;
   const keyOf = (wait: Pick<Wait, 'ds' | 'turnId' | 'requestId'>) =>
     JSON.stringify([wait.ds.larkAppId, wait.ds.session.sessionId, wait.turnId, wait.requestId]);
+
+  function retire(key: string, state: RetiredContinuationState): void {
+    if (closed) return;
+    if (retired.get(key)?.state === 'completed') return;
+    retired.set(key, { at: now(), state });
+  }
 
   function current(wait: Wait): boolean {
     if (closed || waits.get(keyOf(wait)) !== wait) return false;
@@ -70,37 +81,42 @@ export function createPlatformAuthorizationContinuation(deps: {
     } catch { return false; }
   }
 
-  function drop(wait: Wait): void {
+  function drop(wait: Wait, retireState?: RetiredContinuationState): void {
     if (wait.timer) clearTimeout(wait.timer);
     wait.timer = undefined;
-    if (waits.get(keyOf(wait)) === wait) waits.delete(keyOf(wait));
+    const key = keyOf(wait);
+    if (waits.get(key) === wait) waits.delete(key);
+    if (retireState) retire(key, retireState);
   }
 
   function schedule(wait: Wait, delay: number): void {
-    if (closed || !current(wait) || now() >= wait.until) { drop(wait); return; }
+    if (closed || !current(wait) || now() >= wait.until) {
+      drop(wait, closed ? undefined : 'terminated');
+      return;
+    }
     if (wait.timer) clearTimeout(wait.timer);
     wait.timer = setTimeout(() => { void run(wait); }, Math.min(delay, wait.until - now()));
     wait.timer.unref?.();
   }
 
   async function settleReady(wait: Wait): Promise<void> {
-    if (!current(wait)) { drop(wait); return; }
+    if (!current(wait)) { drop(wait, 'terminated'); return; }
     try {
       if (!wait.refreshed) {
         const refreshed = await wait.refresh();
         if (!refreshed) {
           logger.warn(`[platform-auth] ready did not produce usable credentials for this turn; continuation abandoned`);
-          drop(wait);
+          drop(wait, 'terminated');
           return;
         }
         wait.refreshed = true;
       }
     } catch (error) {
       logger.warn(`[platform-auth] credential refresh after ready failed: ${error instanceof Error ? error.message : String(error)}`);
-      drop(wait);
+      drop(wait, 'terminated');
       return;
     }
-    if (!current(wait)) { drop(wait); return; }
+    if (!current(wait)) { drop(wait, 'terminated'); return; }
     // Completion rendering is best effort and at most once per Wait. In
     // particular, retryable dispatch outcomes must not send another ephemeral
     // completion card every five seconds for the rest of the wait window.
@@ -111,13 +127,10 @@ export function createPlatformAuthorizationContinuation(deps: {
       });
     }
     if (!wait.autoContinue) {
-      continued.set(keyOf(wait), now());
-      drop(wait);
+      drop(wait, 'completed');
       return;
     }
-    // Mark before the first dispatch attempt. Retries stay on this same Wait;
-    // another registration of the triple can never start a second sequence.
-    continued.set(keyOf(wait), now());
+    let dispatchedOutcome: 'submitted' | 'dispatch_unknown' | undefined;
     const outcome = await continueAfter(wait.ds, {
       turnId: wait.turnId,
       wait: { openId: wait.openId, turnIds: [wait.turnId] },
@@ -128,25 +141,38 @@ export function createPlatformAuthorizationContinuation(deps: {
     }, {
       fence: () => current(wait) ? undefined : 'wait_superseded',
       reserve: async () => current(wait),
-      onDispatch: () => undefined,
+      onDispatch: dispatchOutcome => {
+        dispatchedOutcome = dispatchOutcome;
+        retire(keyOf(wait), dispatchOutcome === 'submitted' ? 'completed' : 'terminated');
+      },
     });
+    if (outcome === 'submitted') {
+      drop(wait, 'completed');
+      logger.info(`[platform-auth] continuation ${wait.ds.session.sessionId.slice(0, 8)} request=${wait.requestId}: ${outcome}`);
+      return;
+    }
+    if (outcome === 'dispatch_unknown' || dispatchedOutcome !== undefined) {
+      drop(wait, dispatchedOutcome === 'submitted' ? 'completed' : 'terminated');
+      logger.info(`[platform-auth] continuation ${wait.ds.session.sessionId.slice(0, 8)} request=${wait.requestId}: ${outcome}`);
+      return;
+    }
     if (RETRYABLE.has(outcome) && current(wait) && now() < wait.until) {
       schedule(wait, CONTINUATION_RETRY_MS);
       return;
     }
-    drop(wait);
+    drop(wait, 'terminated');
     logger.info(`[platform-auth] continuation ${wait.ds.session.sessionId.slice(0, 8)} request=${wait.requestId}: ${outcome}`);
   }
 
   async function tick(wait: Wait): Promise<void> {
     wait.timer = undefined;
-    if (!current(wait) || now() >= wait.until) { drop(wait); return; }
+    if (!current(wait) || now() >= wait.until) { drop(wait, 'terminated'); return; }
     if (wait.ready) { await settleReady(wait); return; }
     const result = await wait.status().catch((error): CredentialRequestStatusResult =>
       ({ ok: false, reason: 'failed', detail: error instanceof Error ? error.message : String(error) }));
-    if (!current(wait) || now() >= wait.until) { drop(wait); return; }
+    if (!current(wait) || now() >= wait.until) { drop(wait, 'terminated'); return; }
     if (!result.ok) {
-      if (result.reason === 'not_deployed' || result.reason === 'unbound') { drop(wait); return; }
+      if (result.reason === 'not_deployed' || result.reason === 'unbound') { drop(wait, 'terminated'); return; }
       // An indeterminate transport answer never authorizes anything. Retry only
       // inside the original five-minute window.
       schedule(wait, PLATFORM_AUTHORIZATION_POLL_MS[2]);
@@ -165,7 +191,7 @@ export function createPlatformAuthorizationContinuation(deps: {
         return;
       case 'expired':
       case 'cancelled':
-        drop(wait);
+        drop(wait, 'terminated');
         return;
     }
   }
@@ -173,7 +199,7 @@ export function createPlatformAuthorizationContinuation(deps: {
   async function run(wait: Wait): Promise<void> {
     try { await tick(wait); }
     catch (error) {
-      drop(wait);
+      drop(wait, 'terminated');
       logger.warn(`[platform-auth] status wait failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
@@ -187,8 +213,8 @@ export function createPlatformAuthorizationContinuation(deps: {
       // delivery that resolves after close must not arm a fresh timer.
       if (closed) return false;
       const nowMs = now();
-      for (const [key, at] of continued) if (nowMs - at >= CONTINUED_RETENTION_MS) continued.delete(key);
-      for (const wait of [...waits.values()]) if (nowMs >= wait.until) drop(wait);
+      for (const [key, entry] of retired) if (nowMs - entry.at >= CONTINUED_RETENTION_MS) retired.delete(key);
+      for (const wait of [...waits.values()]) if (nowMs >= wait.until) drop(wait, 'terminated');
       const wait: Wait = {
         ...input,
         humanAt: input.humanAt ?? input.ds.lastHumanMessageAt,
@@ -196,30 +222,37 @@ export function createPlatformAuthorizationContinuation(deps: {
         until: nowMs + PLATFORM_AUTHORIZATION_WAIT_MS,
       };
       const key = keyOf(wait);
-      if (waits.has(key) || continued.has(key)) return true;
+      const existing = waits.get(key);
+      if (existing) {
+        if (current(existing)) return true;
+        drop(existing, 'terminated');
+        return false;
+      }
+      const prev = retired.get(key);
+      if (prev) return prev.state === 'completed';
+      if (wait.humanAt !== input.ds.lastHumanMessageAt || wait.lastInputAt !== input.ds.lastCliInputTurnId
+        || !wait.isCurrent()) return false;
       // A newer request for the same blocked turn supersedes older request ids;
       // exact (session, turn, request) duplicates retain their single wait.
       for (const other of [...waits.values()]) {
         if (other.ds.larkAppId === wait.ds.larkAppId && other.ds.session.sessionId === wait.ds.session.sessionId
-          && other.turnId === wait.turnId) drop(other);
+          && other.turnId === wait.turnId) drop(other, 'terminated');
       }
-      if (wait.humanAt !== input.ds.lastHumanMessageAt || wait.lastInputAt !== input.ds.lastCliInputTurnId
-        || !wait.isCurrent()) return false;
       waits.set(key, wait);
       schedule(wait, PLATFORM_AUTHORIZATION_POLL_MS[0]);
-      return true;
+      return waits.get(key) === wait;
     },
     close(): void {
       closed = true;
       for (const wait of [...waits.values()]) drop(wait);
       waits.clear();
-      continued.clear();
+      retired.clear();
     },
     /** @internal test-only: production shutdown is deliberately irreversible. */
     resetForTest(): void {
       for (const wait of [...waits.values()]) drop(wait);
       waits.clear();
-      continued.clear();
+      retired.clear();
       closed = false;
     },
     /** @internal test-only */

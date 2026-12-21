@@ -195,4 +195,81 @@ describe('platform authorization continuation', () => {
     expect(second).not.toHaveBeenCalled();
     expect(continueAfter).not.toHaveBeenCalled();
   });
+
+  it('returns false on late duplicate register after a retryable dispatch is superseded by human input (#5743)', async () => {
+    continueAfter.mockResolvedValueOnce('turn_in_progress');
+    const status = vi.fn(async () => ready());
+    expect(register(status)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+    expect(controller.size()).toBe(1);
+
+    // Human intervenes before the 5s retry fires; next tick drops the wait.
+    ds.lastHumanMessageAt = 103_000;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(controller.size()).toBe(0);
+    expect(continueAfter).toHaveBeenCalledOnce();
+
+    // Late duplicate registration for the superseded request must report false
+    // (not armed) and must never create a fresh wait or second dispatch.
+    expect(register(status, { humanAt: 90_000 })).toBe(false);
+    expect(register(status)).toBe(false);
+    expect(controller.size()).toBe(0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(status).toHaveBeenCalledOnce();
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
+  it('returns false immediately when duplicate register arrives after human intervention before retry timer fires (#5743)', async () => {
+    continueAfter.mockResolvedValueOnce('turn_in_progress');
+    const status = vi.fn(async () => ready());
+    expect(register(status)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(controller.size()).toBe(1);
+
+    // Human intervenes while the 5s retry timer is still pending.
+    ds.lastHumanMessageAt = 103_000;
+    expect(register(status, { humanAt: 90_000 })).toBe(false);
+    expect(controller.size()).toBe(0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
+  it('suppresses second sequence and reports false after dispatch_unknown or superseding request (#5743)', async () => {
+    continueAfter.mockImplementationOnce(async (_ds: any, _c: any, _d: any, dispatch: any) => {
+      dispatch?.onDispatch('dispatch_unknown');
+      return 'dispatch_unknown';
+    });
+    const status = vi.fn(async () => ready());
+    expect(register(status)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(controller.size()).toBe(0);
+    // Late duplicate after dispatch_unknown must report false AND not start another sequence.
+    expect(register(status)).toBe(false);
+    expect(controller.size()).toBe(0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+
+    // Newer requestId supersedes cr_old; late duplicate of cr_old reports false and cannot evict cr_new.
+    controller.resetForTest();
+    continueAfter.mockResolvedValue('submitted');
+    const oldStatus = vi.fn(async () => pending());
+    const newStatus = vi.fn(async () => ready());
+    expect(register(oldStatus, { requestId: 'cr_old' })).toBe(true);
+    expect(register(newStatus, { requestId: 'cr_new' })).toBe(true);
+    expect(controller.size()).toBe(1);
+    expect(register(oldStatus, { requestId: 'cr_old' })).toBe(false);
+    expect(controller.size()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(newStatus).toHaveBeenCalledOnce();
+    expect(continueAfter).toHaveBeenCalledTimes(2);
+    expect(controller.size()).toBe(0);
+  });
+
+  it('returns false when session already has pendingPrompt at register time instead of misreporting armed', () => {
+    ds.pendingPrompt = 'queued work';
+    const status = vi.fn(async () => ready());
+    expect(register(status)).toBe(false);
+    expect(controller.size()).toBe(0);
+  });
 });
