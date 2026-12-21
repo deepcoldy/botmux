@@ -24,6 +24,7 @@ import { formatWikiInboxMarkdown, sanitizeWikiSingleLine } from './inbox-format.
 import { lintCompiledWiki, parseWikiFrontmatter } from './linter.js';
 import { buildWikiTemplateBundle } from './templates.js';
 import {
+  formatWikiStatusPrefix,
   truncateUtf8Bytes,
   WIKI_DIR_TO_PAGE_TYPE,
   WIKI_L1_DEFAULT_MAX_LINES,
@@ -997,14 +998,7 @@ export function renderWikiL1Index(
     const remainingBytes = maxBytes - usedBytes - separatorBytes;
     if (remainingBytes <= 0) break;
 
-    const statusTag =
-      candidate.status === 'superseded'
-        ? candidate.supersededBy
-          ? `[superseded -> ${candidate.supersededBy}] `
-          : '[superseded] '
-        : candidate.status === 'deprecated'
-          ? '[deprecated] '
-          : '';
+    const statusTag = formatWikiStatusPrefix(candidate.status, candidate.supersededBy);
     const displaySummary = `${statusTag}${candidate.summary}`;
     const prefix = `[${candidate.tag}] ${candidate.relPath} — `;
     const fullLine = `${prefix}${displaySummary}`;

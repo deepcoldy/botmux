@@ -2717,6 +2717,29 @@ describe('lintCompiledWiki frontmatter v2 contract', () => {
       ).toBe(true);
     }
   });
+
+  it('folds case for superseded_by self-reference checks on darwin and win32 only', () => {
+    const root = setupWikiWithPage('decisions/old.md', [
+      'title: "Old Decision"',
+      'type: decision',
+      'updated: 2026-12-21',
+      'summary: "Replaced by a newer decision"',
+      'status: superseded',
+      'superseded_by: "Decisions/Old.md"',
+    ]);
+
+    for (const platform of ['darwin', 'win32'] as const) {
+      const report = lintCompiledWiki(root, { platform });
+      expect(report.ok, platform).toBe(false);
+      expect(
+        report.errors.some((err) => /"superseded_by" cannot reference itself/.test(err)),
+        `${platform}: ${JSON.stringify(report.errors)}`,
+      ).toBe(true);
+    }
+
+    const linuxReport = lintCompiledWiki(root, { platform: 'linux' });
+    expect(linuxReport.ok).toBe(true);
+  });
 });
 
 describe('prepareSessionWikiPointer', () => {

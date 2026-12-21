@@ -68,13 +68,7 @@ export interface CompiledWikiConfig {
   maxIndexBytes?: number;
 }
 
-export interface WikiFrontmatter {
-  title: string;
-  type: WikiPageType;
-  updated: string;
-  summary: string;
-  sources?: string[];
-  /** Optional v2 fields (100% backward-compatible with v1 formal pages). */
+export interface WikiFrontmatterV2Fields {
   aliases?: string[];
   status?: WikiPageStatus;
   superseded_by?: string;
@@ -82,6 +76,28 @@ export interface WikiFrontmatter {
   review_after?: string;
   owners?: string[];
   scope?: string;
+}
+
+export interface WikiFrontmatter extends WikiFrontmatterV2Fields {
+  title: string;
+  type: WikiPageType;
+  updated: string;
+  summary: string;
+  sources?: string[];
+}
+
+export function formatWikiStatusPrefix(
+  status: WikiPageStatus | undefined,
+  supersededBy?: string,
+): string {
+  if (status === 'superseded') {
+    const target = typeof supersededBy === 'string' ? supersededBy.trim() : '';
+    return target.length > 0 ? `[superseded -> ${target}] ` : '[superseded] ';
+  }
+  if (status === 'deprecated') {
+    return '[deprecated] ';
+  }
+  return '';
 }
 
 export interface WikiInboxNoteInput {

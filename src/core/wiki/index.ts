@@ -5,6 +5,7 @@ export {
   WIKI_TEMPLATES,
   WIKI_L1_HARD_MAX_LINES,
   WIKI_L1_HARD_MAX_BYTES,
+  formatWikiStatusPrefix,
   normalizeCompiledWikiConfig,
   type WikiPageType,
   type WikiPageStatus,
@@ -12,6 +13,7 @@ export {
   type WikiTemplateId,
   type CompiledWikiConfig,
   type WikiFrontmatter,
+  type WikiFrontmatterV2Fields,
   type WikiInboxNoteInput,
   type WikiInboxNoteResult,
   type RenderedWikiInboxNote,
@@ -30,7 +32,10 @@ export {
   renderWikiL1Index,
 } from './store.js';
 
-export { lintCompiledWiki } from './linter.js';
+export {
+  extractWikiFrontmatterV2Fields,
+  lintCompiledWiki,
+} from './linter.js';
 
 export {
   prepareSessionWikiPointer,

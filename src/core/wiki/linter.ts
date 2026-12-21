@@ -21,7 +21,9 @@ import {
   WIKI_INBOX_MAX_LINES,
   WIKI_L1_HARD_MAX_LINES,
   WIKI_PAGE_STATUSES,
+  type WikiFrontmatterV2Fields,
   type WikiLintReport,
+  type WikiPageStatus,
   type WikiPageType,
 } from './types.js';
 
@@ -1190,10 +1192,84 @@ function isNonEmptySingleLineString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0 && !CONTROL_CHAR_RE.test(value);
 }
 
+function isSameWikiRelPath(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (a === b) return true;
+  if (platform === 'darwin' || platform === 'win32') {
+    return a.toLowerCase() === b.toLowerCase();
+  }
+  return false;
+}
+
+/**
+ * Extracts valid optional v2 frontmatter metadata from a parsed YAML mapping so
+ * writers (e.g. `bot-memory` manual updates, auto-compilers, and proposal approval)
+ * can round-trip v2 fields losslessly without altering v1 pages.
+ */
+export function extractWikiFrontmatterV2Fields(
+  fm: Record<string, unknown> | undefined,
+): WikiFrontmatterV2Fields {
+  if (!fm) return {};
+  const out: WikiFrontmatterV2Fields = {};
+
+  if (Array.isArray(fm.aliases)) {
+    const seen = new Set<string>();
+    const aliases: string[] = [];
+    for (const entry of fm.aliases) {
+      if (!isNonEmptySingleLineString(entry)) continue;
+      const trimmed = entry.trim();
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      aliases.push(trimmed);
+    }
+    if (aliases.length > 0) out.aliases = aliases;
+  }
+
+  if (
+    typeof fm.status === 'string' &&
+    (WIKI_PAGE_STATUSES as readonly string[]).includes(fm.status)
+  ) {
+    out.status = fm.status as WikiPageStatus;
+  }
+
+  if (out.status === 'superseded' && isNonEmptySingleLineString(fm.superseded_by)) {
+    out.superseded_by = fm.superseded_by.trim();
+  }
+
+  if (Array.isArray(fm.assumptions)) {
+    const assumptions = fm.assumptions
+      .filter(isNonEmptySingleLineString)
+      .map((entry) => entry.trim());
+    if (assumptions.length > 0) out.assumptions = assumptions;
+  }
+
+  if (typeof fm.review_after === 'string' && isValidCalendarIsoDate(fm.review_after.trim())) {
+    out.review_after = fm.review_after.trim();
+  }
+
+  if (Array.isArray(fm.owners)) {
+    const owners = fm.owners
+      .filter(isNonEmptySingleLineString)
+      .map((entry) => entry.trim());
+    if (owners.length > 0) out.owners = owners;
+  }
+
+  if (isNonEmptySingleLineString(fm.scope)) {
+    out.scope = fm.scope.trim();
+  }
+
+  return out;
+}
+
 function validateOptionalV2Frontmatter(
   fm: Record<string, unknown>,
   pageRelPath: string,
   canonicalRoot: string,
+  platform: NodeJS.Platform,
   pushError: (message: string, code: string, file?: string) => void,
 ): void {
   if (fm.aliases !== undefined) {
@@ -1272,7 +1348,7 @@ function validateOptionalV2Frontmatter(
             'gate_1',
             pageRelPath,
           );
-        } else if (toPosix(relative(canonicalRoot, resolvedTarget)) === pageRelPath) {
+        } else if (isSameWikiRelPath(toPosix(relative(canonicalRoot, resolvedTarget)), pageRelPath, platform)) {
           pushError(
             `Gate 1: ${pageRelPath}: frontmatter "superseded_by" cannot reference itself`,
             'gate_1',
@@ -1369,9 +1445,10 @@ function readWikiFileWithLimit(
 
 export function lintCompiledWiki(
   wikiDir: string,
-  opts?: { strictPrivacy?: boolean; maxFileBytes?: number },
+  opts?: { strictPrivacy?: boolean; maxFileBytes?: number; platform?: NodeJS.Platform },
 ): DetailedWikiLintReport {
   const strictPrivacy = opts?.strictPrivacy !== false;
+  const platform = opts?.platform ?? process.platform;
   const maxFileBytes =
     typeof opts?.maxFileBytes === 'number' && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes > 0
       ? Math.floor(opts.maxFileBytes)
@@ -1522,7 +1599,7 @@ export function lintCompiledWiki(
         );
       }
     }
-    validateOptionalV2Frontmatter(fm, page.relPath, canonicalRoot, pushError);
+    validateOptionalV2Frontmatter(fm, page.relPath, canonicalRoot, platform, pushError);
   }
 
   for (const note of inboxNotes) {
