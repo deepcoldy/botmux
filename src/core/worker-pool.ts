@@ -8462,6 +8462,7 @@ export function managedAuxUiSuppressedFor(
   ds: DaemonSession,
   turnId?: string,
   dispatchAttempt?: number,
+  opts?: { directSubmit?: boolean },
 ): boolean {
   if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
@@ -8470,7 +8471,7 @@ export function managedAuxUiSuppressedFor(
   } catch {
     return true;
   }
-  if (isSilentScheduledTurn(ds, turnId)) return true;
+  if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit })) return true;
   if (scheduledResultDeliveryForTurn(ds.session, turnId)) return true;
   if (isMeetingDrivenTurn(ds, turnId, dispatchAttempt)) return true;
   const armedThrough = turnId ? ds.suppressedFinalOutputTurns?.get(turnId) : undefined;
@@ -32713,7 +32714,7 @@ function setupWorkerHandlers(
   const managedAuxUiSuppressed = (
     turnId?: string,
     dispatchAttempt?: number,
-    opts?: { allowExplicitScheduledFinal?: boolean },
+    opts?: { allowExplicitScheduledFinal?: boolean; directSubmit?: boolean },
   ): boolean => {
     if (internalTaskWorkerInitFlags(ds).internalTaskExecution) return true;
     if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
@@ -32730,7 +32731,7 @@ function setupWorkerHandlers(
     // An explicit protected final is the receipt-only equivalent of `botmux
     // send`, not automatic terminal UI. Silent fixed-topic/chat runs may deliver
     // it; an unmaterialized deferred topic must never degrade to a top-level post.
-    if (isSilentScheduledTurn(ds, turnId)
+    if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit })
       && (!opts?.allowExplicitScheduledFinal || ds.session.deferredScheduleRun)) return true;
     // Plan B: a VC meeting agent is an ordinary chat-scope session, so the live
     // STREAMING CARD is no longer gated here at all — it surfaces through the
@@ -35602,6 +35603,7 @@ function setupWorkerHandlers(
         // IDs additionally suppress transport duplicates.
         if (!msg.directSubmitId || newSubmission) {
           ds.usageLimitClearedReplayKey = undefined;
+          ds.suppressRecoveryCard = undefined;
           noteNextStepDirectSubmit(ds, msg.at);
         }
         // Provenance-only: open the live-work episode even when no prompt_ready
@@ -38288,6 +38290,7 @@ function setupWorkerHandlers(
           if (!msg.directSubmitId || newSubmission) {
             noteNextStepDirectSubmit(ds, msg.at);
             ds.usageLimitClearedReplayKey = undefined;
+            ds.suppressRecoveryCard = undefined;
             ds.directInputEpoch = (ds.directInputEpoch ?? 0) + 1;
           }
           ds.lastDirectTerminalInputAt = Math.max(ds.lastDirectTerminalInputAt ?? 0, msg.at);
@@ -38321,8 +38324,12 @@ function setupWorkerHandlers(
         if (msg.usageLimit?.source === 'codex-app-terminal' && !codexAppTerminalTurn) break;
         // Explicit human work outranks warm-reattach inference. Reset even if an
         // earlier frame already rebound the old marker to this worker generation.
-        if (msg.directSubmit === true) resetPromptCacheKeepalive(ds);
-        else notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
+        if (msg.directSubmit === true) {
+          // Human terminal evidence ends restart recovery silence even when the
+          // preceding cold resume belonged only to a silent scheduled turn.
+          ds.suppressRecoveryCard = undefined;
+          resetPromptCacheKeepalive(ds);
+        } else notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
         let screenTurnId = codexAppTerminalTurn ?? provenScreenTurnId(msg.turnId, msg.dispatchAttempt);
         // Wait for worker init, independently of Web Terminal availability.
         // ZMX intentionally reports ready with port=0, but its plain-history
@@ -38350,7 +38357,9 @@ function setupWorkerHandlers(
           directSubmit: msg.directSubmit,
           hasBackgroundTasks,
         });
-        const frameAuxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
+        const frameAuxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt, {
+          directSubmit: msg.directSubmit,
+        });
         const frameCardDisabled = hasPendingTriggerStreamingCard(ds, msg.turnId)
           || streamingStatusCardSuppressed(ds, msg.turnId);
         // Per-turn non-card sources (silent/managed/substitute/pending-trigger)
@@ -38893,6 +38902,13 @@ function setupWorkerHandlers(
           // If a POST is already in-flight or ownership is paused (e.g. transfer),
           // drop this update — it will be picked up by subsequent screen_updates.
           if (ds.streamCardId === CARD_POSTING_SENTINEL || !ownsLifecycleMutation()) break;
+          // A settled idle tail is not a new-turn admission. With no surviving
+          // card and no pending new turn, POSTing 「等待输入」 has no useful
+          // lifecycle: the idle-cap microtask may suspend this worker before
+          // Lark replies, forcing an immediate recall and a permanent tombstone.
+          // Explicit new turns, ready recovery and human direct-submit retain
+          // their existing card-creation paths.
+          if (ds.lastScreenStatus === 'idle' && !ds.streamCardPending && msg.directSubmit !== true) break;
 
           // New turn — create a fresh card, old card freezes at its last state.
           // Generate (or reuse on retry) nonce so old card buttons are distinguishable
@@ -41863,9 +41879,11 @@ function setupWorkerHandlers(
           ds.lastScreenTurnId = undefined;
           ds.lastScreenTurnGeneration = undefined;
         }
-        if (ds.latestSilentScheduledTurn?.turnId === msg.turnId) {
-          ds.latestSilentScheduledTurn = undefined;
-        }
+        // Keep latestSilentScheduledTurn through the terminal receipt. The
+        // worker may next retire its capture identity and emit an unattributed
+        // idle tail; isSilentScheduledTurn uses the retained admission sequence
+        // to keep that tail silent. isActiveTurnSilentSchedule independently
+        // rejects the already-terminal turn, so dashboard liveness still ends.
         if (
           ds.lastPublishedActiveTurnSilentSchedule === true
           && !isActiveTurnSilentSchedule(ds, effectiveActiveSilentScheduleStatus(ds))

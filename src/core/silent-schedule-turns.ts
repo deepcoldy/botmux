@@ -95,10 +95,42 @@ export function resolveDeferredScheduledTurnId(ds: DaemonSession, turnId?: strin
     ? run.turnId : undefined;
 }
 
+function hasTrailingUnattributedSilentSchedule(ds: DaemonSession, now: number): boolean {
+  const latest = ds.latestSilentScheduledTurn;
+  if (!latest || latest.seq <= (ds.lastNonSilentTurnSeq ?? 0)) return false;
+  if (!isSilentScheduledTurn(ds, latest.turnId, now)) return false;
+
+  // Admission alone is insufficient: the silent turn may still be queued
+  // behind the human turn whose tail just arrived. Require positive evidence
+  // that this exact silent turn owned execution on the current worker, or has
+  // already crossed its own terminal boundary.
+  const currentGeneration = ds.workerGeneration ?? ds.session.workerGeneration;
+  const screenTurnId = ds.lastScreenTurnGeneration !== undefined
+    && ds.lastScreenTurnGeneration === currentGeneration
+    ? ds.lastScreenTurnId : undefined;
+  const silentOwnedExecution = screenTurnId === latest.turnId
+    || (ds.lastTurnTerminalTurnId === latest.turnId && ds.lastTurnTerminalStatus !== undefined)
+    || ds.terminalIdentityTurnIds?.has(latest.turnId) === true;
+  if (!silentOwnedExecution) return false;
+
+  // A queued silent turn must not inherit the tail of the human turn that is
+  // still executing ahead of it. Busy screen provenance is generation-scoped;
+  // an unsettled non-silent currentTurnId is the admission-side equivalent.
+  if (screenTurnId && !isSilentScheduledTurn(ds, screenTurnId, now)) return false;
+  const currentTurnId = ds.currentTurnId;
+  const currentTurnSettled = !!currentTurnId && (
+    (ds.lastTurnTerminalTurnId === currentTurnId && ds.lastTurnTerminalStatus !== undefined)
+    || ds.terminalIdentityTurnIds?.has(currentTurnId) === true
+  );
+  if (currentTurnId && !currentTurnSettled && !isSilentScheduledTurn(ds, currentTurnId, now)) return false;
+  return true;
+}
+
 export function isSilentScheduledTurn(
   ds: DaemonSession,
   turnId?: string,
   now = Date.now(),
+  opts?: { directSubmit?: boolean },
 ): boolean {
   const run = turnId ? ds.session?.scheduledRuns?.[turnId]
     ?? (ds.session?.scheduledRun?.turnId === turnId ? ds.session.scheduledRun : undefined) : undefined;
@@ -109,7 +141,12 @@ export function isSilentScheduledTurn(
   // capture identity before its trailing idle frame; neither that nor registry
   // expiry may make this still-hidden run loud. Explicit other turns stay exact.
   if (resolveDeferredScheduledTurnId(ds, turnId)) return true;
-  if (!turnId) return false;
+  // A structured silent turn can retire the worker's capture identity before
+  // its trailing idle frame. Rebind only while the latest silent admission is
+  // still newer than every human/non-silent admission; explicit direct-submit
+  // evidence bypasses this inference, never an exact silent turn id or the
+  // dedicated deferred-run fence above.
+  if (!turnId) return opts?.directSubmit === true ? false : hasTrailingUnattributedSilentSchedule(ds, now);
   const armedAt = ds.silentScheduledTurns?.get(turnId);
   if (armedAt === undefined) return false;
   if (now - armedAt <= SILENT_TURN_TTL_MS) return true;

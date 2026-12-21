@@ -88,6 +88,7 @@ vi.mock('../src/services/session-store.js', () => ({
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
   updateSession: vi.fn(),
+  updateSessionPid: vi.fn(),
   getOwnedSession: vi.fn(),
   getSession: vi.fn(),
   listSessions: vi.fn(() => []),
@@ -139,7 +140,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 }));
 
 import { config } from '../src/config.js';
-import { updateMessage } from '../src/im/lark/client.js';
+import { deleteMessage, updateMessage } from '../src/im/lark/client.js';
 import * as sessionStore from '../src/services/session-store.js';
 import {
   cachedStreamingCardStatus,
@@ -150,10 +151,12 @@ import {
   postTurnStartingCard,
   readWorkerObserveTerminalTail,
   setActiveSessionsRegistry,
+  suspendWorker,
   sweepStaleLiveCardStatuses,
+  __testOnly_setSuspendBackingVerifier,
   __testOnly_setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
-import { armSilentScheduledTurn, noteNonSilentTurnActivity } from '../src/core/silent-schedule-turns.js';
+import { armSilentScheduledTurn, isSilentScheduledTurn, noteNonSilentTurnActivity } from '../src/core/silent-schedule-turns.js';
 import { SessionEventGateway } from '../src/core/session-event-gateway.js';
 import { SessionController } from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
@@ -267,9 +270,224 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  __testOnly_setSuspendBackingVerifier();
   setActiveSessionsRegistry(new Map());
   config.session.dataDir = previousDataDir;
   rmSync(dataDir, { recursive: true, force: true });
+});
+
+describe('idle trailing-frame card-post fence', () => {
+  function installCapSuspension() {
+    let current: DaemonSession | undefined;
+    const enforceLiveSessionCap = vi.fn(() => {
+      if (current) suspendWorker(current, 'live_worker_cap');
+    });
+    initWorkerPool({
+      sessionReply: sessionReplyMock as any,
+      onDurableExpiryReady: durableExpiryReadyMock as any,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      enforceLiveSessionCap,
+    } as any);
+    __testOnly_setSuspendBackingVerifier(() => true);
+    return {
+      enforceLiveSessionCap,
+      bind(ds: DaemonSession) { current = ds; },
+    };
+  }
+
+  it.each([false, true])(
+    'silent schedule retirement + unattributed idle + cap suspend never posts or recalls (pending=%s)',
+    async streamCardPending => {
+      const cap = installCapSuspension();
+      const ds = setupDs({
+        streamCardId: undefined,
+        streamCardPending,
+        streamCardPendingTurnId: streamCardPending ? SILENT_HOST : undefined,
+        currentTurnId: 'om_previous_human',
+        lastTurnTerminalTurnId: 'om_previous_human',
+        lastTurnTerminalStatus: 'completed',
+        lastScreenStatus: 'working',
+        initConfig: { backendType: 'tmux' } as any,
+      });
+      cap.bind(ds);
+      vi.mocked(deleteMessage).mockClear();
+      noteNonSilentTurnActivity(ds);
+      armSilentScheduledTurn(ds, SILENT_HOST);
+
+      (ds.worker as any).emit('message', {
+        type: 'turn_terminal', sessionId: SESSION, turnId: SILENT_HOST, status: 'completed',
+      });
+      // retireStructuredTurnAttribution has cleared currentBotmuxTurnId.
+      (ds.worker as any).emit('message', {
+        type: 'screen_update', content: 'prompt ready', status: 'idle', turnId: undefined,
+      });
+      await flushMicrotasks();
+
+      expect(cap.enforceLiveSessionCap).toHaveBeenCalledTimes(1);
+      expect(ds.worker).toBeNull();
+      expect({
+        posts: sessionReplyMock.mock.calls.length,
+        recalls: vi.mocked(deleteMessage).mock.calls.length,
+      }).toEqual({ posts: 0, recalls: 0 });
+    },
+  );
+
+  it('an ordinary settled idle frame with no card and no new turn does not create a recall tombstone', async () => {
+    const cap = installCapSuspension();
+    const ds = setupDs({
+      streamCardId: undefined,
+      streamCardPending: false,
+      currentTurnId: VISIBLE_TURN,
+      lastScreenStatus: 'working',
+      initConfig: { backendType: 'tmux' } as any,
+    });
+    cap.bind(ds);
+    vi.mocked(deleteMessage).mockClear();
+
+    (ds.worker as any).emit('message', {
+      type: 'turn_terminal', sessionId: SESSION, turnId: VISIBLE_TURN, status: 'completed',
+    });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'prompt ready', status: 'idle', turnId: undefined,
+    });
+    await flushMicrotasks();
+
+    expect(cap.enforceLiveSessionCap).toHaveBeenCalledTimes(1);
+    expect(ds.worker).toBeNull();
+    expect({
+      posts: sessionReplyMock.mock.calls.length,
+      recalls: vi.mocked(deleteMessage).mock.calls.length,
+    }).toEqual({ posts: 0, recalls: 0 });
+  });
+
+  it('directSubmit working immediately restores visible card delivery after a silent schedule', async () => {
+    const ds = setupDs({
+      streamCardId: undefined,
+      streamCardPending: false,
+      currentTurnId: 'om_previous_human',
+      lastTurnTerminalTurnId: 'om_previous_human',
+      lastTurnTerminalStatus: 'completed',
+      lastScreenStatus: 'working',
+      suppressRecoveryCard: true,
+    });
+    noteNonSilentTurnActivity(ds);
+    armSilentScheduledTurn(ds, SILENT_HOST);
+    (ds.worker as any).emit('message', {
+      type: 'turn_terminal', sessionId: SESSION, turnId: SILENT_HOST, status: 'completed',
+    });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'silent prompt ready', status: 'idle', turnId: undefined,
+    });
+    await flushMicrotasks();
+
+    sessionReplyMock.mockClear();
+    ds.streamCardId = undefined;
+    ds.streamCardPending = false;
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'human web input running', status: 'working', directSubmit: true, turnId: undefined,
+    });
+    await flushMicrotasks();
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(ds.suppressRecoveryCard).toBeUndefined();
+    expect(isSilentScheduledTurn(ds, undefined)).toBe(false);
+    killWorker(ds);
+  });
+
+  it.each(['direct_submit_started', 'terminal_input'] as const)('%s clears recovery silence before the first human screen frame', async eventType => {
+    const ds = setupDs({
+      streamCardId: undefined,
+      currentTurnId: 'om_previous_human',
+      lastTurnTerminalTurnId: 'om_previous_human',
+      lastTurnTerminalStatus: 'completed',
+      lastScreenStatus: 'working',
+      suppressRecoveryCard: true,
+    });
+    noteNonSilentTurnActivity(ds);
+    armSilentScheduledTurn(ds, SILENT_HOST);
+    (ds.worker as any).emit('message', {
+      type: 'turn_terminal', sessionId: SESSION, turnId: SILENT_HOST, status: 'completed',
+    });
+
+    (ds.worker as any).emit('message', eventType === 'direct_submit_started'
+      ? { type: eventType, directSubmitId: 'web-submit-recovery-1', at: Date.now() }
+      : { type: eventType, submitted: true, directSubmitId: 'web-submit-recovery-1', at: Date.now() });
+    await flushMicrotasks();
+
+    expect(ds.suppressRecoveryCard).toBeUndefined();
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    killWorker(ds);
+  });
+
+  it('a queued but unexecuted silent run cannot claim the preceding human turn\'s trailing idle', async () => {
+    const ds = setupDs({
+      currentTurnId: VISIBLE_TURN,
+      lastScreenStatus: 'working',
+      streamCardPending: true,
+      streamCardPendingTurnId: VISIBLE_TURN,
+      streamCardTurnGeneration: 2,
+    });
+    noteNonSilentTurnActivity(ds);
+    await postTurnStartingCard(ds, sessionReplyMock as any, VISIBLE_TURN);
+    await flushMicrotasks();
+    expect(ds.streamCardId).toBe(CARD);
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'human running', status: 'working', turnId: VISIBLE_TURN,
+    });
+
+    // The schedule is admitted behind the human turn but has emitted neither a
+    // silent screen frame nor a silent terminal of its own.
+    armSilentScheduledTurn(ds, SILENT_HOST);
+    vi.mocked(updateMessage).mockClear();
+    sessionReplyMock.mockClear();
+    (ds.worker as any).emit('message', {
+      type: 'turn_terminal', sessionId: SESSION, turnId: VISIBLE_TURN, status: 'completed',
+    });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'human prompt ready', status: 'idle', turnId: undefined,
+    });
+    await flushMicrotasks();
+
+    expect(patchedStatuses()).toEqual(['idle']);
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    killWorker(ds);
+  });
+
+  it('a newly admitted human turn restores visible card delivery after a silent schedule', async () => {
+    const ds = setupDs({
+      streamCardId: undefined,
+      streamCardPending: false,
+      currentTurnId: 'om_previous_human',
+      lastTurnTerminalTurnId: 'om_previous_human',
+      lastTurnTerminalStatus: 'completed',
+      lastScreenStatus: 'working',
+    });
+    noteNonSilentTurnActivity(ds);
+    armSilentScheduledTurn(ds, SILENT_HOST);
+    (ds.worker as any).emit('message', {
+      type: 'turn_terminal', sessionId: SESSION, turnId: SILENT_HOST, status: 'completed',
+    });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'silent prompt ready', status: 'idle', turnId: undefined,
+    });
+    await flushMicrotasks();
+
+    sessionReplyMock.mockClear();
+    ds.streamCardId = undefined;
+    noteNonSilentTurnActivity(ds);
+    ds.currentTurnId = VISIBLE_TURN;
+    ds.streamCardPending = true;
+    ds.streamCardPendingTurnId = VISIBLE_TURN;
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'human reply running', status: 'working', turnId: VISIBLE_TURN,
+    });
+    await flushMicrotasks();
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    killWorker(ds);
+  });
 });
 
 describe('Scenario A: silent scheduled host absorbing visible turn settles card to idle', () => {
