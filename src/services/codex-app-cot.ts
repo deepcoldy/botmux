@@ -220,6 +220,7 @@ function recoverNormalizedTail(
   normalized: string,
   aligned: string,
   trailingMarkerSynthetic: boolean,
+  emittedSnapshot?: string,
 ): string | undefined {
   if (!normalized) return undefined;
   const streamedBase = stripSyntheticCapEllipsis(streamedFull);
@@ -230,22 +231,26 @@ function recoverNormalizedTail(
     !normalized.startsWith(streamedFull) && !aligned.startsWith(streamedFull);
   if (!capPoisoned && !alignmentFailed) return undefined;
 
-  // Verify the entire streamed content (excluding a cap ellipsis when cap-poisoned)
-  // is a non-whitespace prefix of the authoritative normalized text so we never
-  // overwrite unrelated streamed content or duplicate already-emitted characters.
-  if (alignNonWhitespacePrefix(capPoisoned ? streamedBase : streamedFull, normalized) === undefined) {
+  // Verify the entire streamed content (excluding a confirmed synthetic cap
+  // marker, or any cap ellipsis when cap-poisoned) is a non-whitespace prefix
+  // of the authoritative normalized text so we never overwrite unrelated
+  // streamed content or duplicate already-emitted characters.
+  const prefixToVerify = (capPoisoned || trailingMarkerSynthetic) ? streamedBase : streamedFull;
+  if (alignNonWhitespacePrefix(prefixToVerify, normalized) === undefined) {
     return undefined;
   }
-  const emittedSlice = streamedFull.slice(0, emitted);
-  // Only a CONFIRMED synthetic cap marker may be dropped from the consumed
-  // prefix. A real "…" the model wrote and the stream already emitted must be
-  // kept, or the offset lands before it and completion re-emits "…Tail.".
-  // The marker is the buffer's last char, so it is inside the slice only when
-  // `emitted` reaches the full length; overshot coordinates stay untouched so
-  // strict alignment aborts instead of re-emitting a boundary character.
-  const offsetPrefix = trailingMarkerSynthetic && emitted === streamedFull.length
-    ? stripSyntheticCapEllipsis(emittedSlice)
-    : emittedSlice;
+  const offsetPrefix = emittedSnapshot !== undefined
+    ? emittedSnapshot
+    : (() => {
+        const clampedEmitted = Math.min(emitted, streamedFull.length);
+        const emittedSlice = streamedFull.slice(0, clampedEmitted);
+        // Only a CONFIRMED synthetic cap marker may be dropped from the consumed
+        // prefix. A real "…" the model wrote and the stream already emitted must
+        // be kept, or the offset lands before it and completion re-emits "…Tail.".
+        return trailingMarkerSynthetic && clampedEmitted === streamedFull.length
+          ? stripSyntheticCapEllipsis(emittedSlice)
+          : emittedSlice;
+      })();
   const offset = alignNonWhitespacePrefix(offsetPrefix, normalized);
   if (offset === undefined) return undefined;
   return normalized.slice(offset).trim();
@@ -260,6 +265,14 @@ interface TextStreamState {
   // cap (synthetic), as opposed to a real ellipsis in the model's text. Needed
   // so completion alignment only drops a confirmed marker, never emitted prose.
   capped?: boolean;
+  // Whether this stream has already dropped characters due to char/byte capping.
+  // Once truncated, further deltas must not be appended (preventing embedded
+  // synthetic "…" markers or splicing later prose onto a shortened prefix).
+  truncated?: boolean;
+  // Exact already-emitted raw prefix snapshot captured if capping shrank or
+  // overwrote part of `full.slice(0, emitted)`. Guarantees completion alignment
+  // neither overshoots nor re-emits already-delivered characters.
+  emittedSnapshot?: string;
 }
 
 function readyTextBoundary(text: string, trailingWhitespace: boolean): number {
@@ -308,6 +321,11 @@ export class CodexAppCotCollector {
   private appendStream(key: string, delta: string): TextStreamState {
     const existing = this.streams.get(key);
     const state = existing ?? { full: '', emitted: 0 };
+    // Once a stream has truncated characters due to char/byte capping, seal the
+    // buffer so later smaller deltas (e.g. 1-byte ASCII chars after a 3-byte
+    // UTF-8 byte cap left 1–2 bytes of slack) can never embed the synthetic "…"
+    // mid-buffer, splice text across dropped characters, or clear `capped`.
+    if (state.truncated) return state;
     // Strip leading whitespace before the first non-whitespace character enters
     // the stream so leading padding shares coordinates with boundedAuthoritative
     // and never consumes the head cap; once non-empty, keep deltas raw so
@@ -329,6 +347,22 @@ export class CodexAppCotCollector {
     // the previous flag rather than re-labeling it synthetic.
     if (!existing || nextFull !== previousFull) {
       state.capped = charTruncated || byteTruncated;
+    }
+    if (charTruncated || byteTruncated) {
+      state.truncated = true;
+      // Byte-capping reserves 3 bytes for "…" and can shrink `full` or overwrite
+      // already-emitted trailing characters. Snapshot the exact already-emitted
+      // prefix and clamp `emitted` so completion alignment never overshoots or
+      // duplicates already-delivered text.
+      if (state.emitted > 0 && (!existing || nextFull !== previousFull)) {
+        const preservedRealLen = state.capped && nextFull.endsWith('…')
+          ? nextFull.length - 1
+          : nextFull.length;
+        if (state.emitted > preservedRealLen) {
+          state.emittedSnapshot = previousFull.slice(0, state.emitted);
+          state.emitted = nextFull.length;
+        }
+      }
     }
     if (!existing) this.streams.set(key, state);
     return state;
@@ -368,6 +402,7 @@ export class CodexAppCotCollector {
           normalized,
           aligned,
           state.capped === true,
+          state.emittedSnapshot,
         );
         if (recovered !== undefined) {
           this.streams.delete(key);
@@ -392,8 +427,15 @@ export class CodexAppCotCollector {
     const prevFull = this.streams.get(key)?.full ?? '';
     const state = this.appendStream(key, delta);
     if (state.full === prevFull) return [];
-    const pending = state.full.slice(state.emitted);
-    const boundary = readyTextBoundary(pending, /\s$/.test(delta));
+    // Never emit a synthetic cap marker "…" mid-stream: keep it deferred until
+    // completion so authoritative recovery can replace it with the real tail
+    // (while stream-only / truly over-cap completions still emit it at the end).
+    const streamableFull = state.capped && state.full.endsWith('…')
+      ? state.full.slice(0, -1)
+      : state.full;
+    if (state.emitted >= streamableFull.length) return [];
+    const pending = streamableFull.slice(state.emitted);
+    const boundary = readyTextBoundary(pending, /\s$/.test(delta) && !state.truncated);
     if (boundary === 0) return [];
     const text = pending.slice(0, boundary).trim();
     state.emitted += boundary;

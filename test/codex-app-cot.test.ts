@@ -567,6 +567,118 @@ describe('CodexAppCotCollector', () => {
     expect(joined.split('…').length - 1).toBe(1);
   });
 
+  it('keeps cap coordinates aligned under fine-grained multibyte whitespace chunking (#5834)', () => {
+    // Exact #5834 repro: U+3000 (3 bytes/char) hits THINKING_MAX_BYTES with 1-byte
+    // slack (2199/2200), then char-by-char ASCII deltas previously embedded "…",
+    // cleared `capped`, emitted "….", and dropped "Second.".
+    const pad = '　'.repeat(900);
+    const stream = `First.${pad}Second.`;
+    for (const chunkSize of [1, 2, 3, 7, 13, 60, 120]) {
+      const collector = new CodexAppCotCollector();
+      const entries = [];
+      for (let i = 0; i < stream.length; i += chunkSize) {
+        entries.push(...collector.observe('item/reasoning/summaryTextDelta', {
+          itemId: 'r',
+          delta: stream.slice(i, i + chunkSize),
+        }));
+      }
+      entries.push(...collector.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: ['First.', `${pad}Second.`] },
+      }));
+      expect(entries.filter(e => e.kind === 'thinking').map(e => e.text))
+        .toEqual(['First.', 'Second.']);
+    }
+
+    // Byte-cap shrinking `full` below `emitted` across whitespace ("\n\n\n\n" at
+    // byte 2200, then "Second.") must still align and recover the real tail.
+    const wsShrink = new CodexAppCotCollector();
+    const wsPad = `${'　'.repeat(730)}\n\n\n\n`;
+    const wsEntries = [
+      ...wsShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'First.' }),
+      ...wsShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: wsPad }),
+      ...wsShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'S' }),
+      ...wsShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'econd.' }),
+      ...wsShrink.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: ['First.', `${wsPad}Second.`] },
+      }),
+    ];
+    expect(wsEntries.filter(e => e.kind === 'thinking').map(e => e.text))
+      .toEqual(['First.', 'Second.']);
+
+    // Byte-cap shrinking over already-emitted prose ("abc." ends at exact 2200 bytes)
+    // must snapshot the emitted prefix so completion emits only "X" without re-emitting "bc.".
+    const proseShrink = new CodexAppCotCollector();
+    const prosePad = '　'.repeat(730);
+    const proseEntries = [
+      ...proseShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'First.' }),
+      ...proseShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: `${prosePad}abc.` }),
+      ...proseShrink.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'X' }),
+      ...proseShrink.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: ['First.', `${prosePad}abc.X`] },
+      }),
+    ];
+    expect(proseEntries.filter(e => e.kind === 'thinking').map(e => e.text))
+      .toEqual(['First.', 'abc.', 'X']);
+
+    // Exact 120-char chunk boundary landing on a synthetic cap "…" must never
+    // stream a bare "…" mid-turn before authoritative completion arrives.
+    const exactBoundary = new CodexAppCotCollector();
+    const head = `${'A'.repeat(37)}.`; // 38 bytes; + 600*3 = 1838; + 119*3 + 3 = 2198 (pending len = 120)
+    const boundaryStream = `${head}${pad}Second.`;
+    const boundaryEntries = [];
+    for (let i = 0; i < boundaryStream.length; i += 120) {
+      boundaryEntries.push(...exactBoundary.observe('item/reasoning/summaryTextDelta', {
+        itemId: 'r',
+        delta: boundaryStream.slice(i, i + 120),
+      }));
+    }
+    expect(boundaryEntries.filter(e => e.kind === 'thinking').map(e => e.text))
+      .toEqual([head]);
+    boundaryEntries.push(...exactBoundary.observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: [head, `${pad}Second.`] },
+    }));
+    expect(boundaryEntries.filter(e => e.kind === 'thinking').map(e => e.text))
+      .toEqual([head, 'Second.']);
+
+    // Pure-whitespace over-cap trailing block must not emit a stray synthetic "…".
+    const trailingWsOnly = new CodexAppCotCollector();
+    const wsOnlyEntries = [
+      ...trailingWsOnly.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'First.' }),
+      ...trailingWsOnly.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: pad }),
+      ...trailingWsOnly.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: ['First.', pad] },
+      }),
+    ];
+    expect(wsOnlyEntries.filter(e => e.kind === 'thinking').map(e => e.text))
+      .toEqual(['First.']);
+
+    // Real ellipsis at the exact UTF-8 byte-cap boundary (2200 bytes) keeps real
+    // provenance on re-cap so completion emits only "X." without duplicating "…".
+    const byteEllipsis = new CodexAppCotCollector();
+    const byteFirst = `${'A'.repeat(119)}.`; // 120 bytes
+    const byteSuffix = `  ${'a'.repeat(39)}${'思'.repeat(678)}…`; // 720 chars (6*120), 2078 bytes; total = 2200
+    const byteEllipsisAll: string[] = [];
+    const sendByte = (delta: string) => {
+      byteEllipsisAll.push(...byteEllipsis.observe('item/reasoning/summaryTextDelta', {
+        itemId: 'r',
+        delta,
+      }).filter(e => e.kind === 'thinking').map(e => e.text));
+    };
+    sendByte(byteFirst);
+    sendByte('\n\n');
+    for (let i = 0; i < byteSuffix.length; i += 120) {
+      sendByte(byteSuffix.slice(i, i + 120));
+    }
+    sendByte('X');
+    const byteEllipsisComplete = byteEllipsis.observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: [byteFirst, `${byteSuffix}X.`] },
+    }).filter(e => e.kind === 'thinking').map(e => e.text);
+    expect(byteEllipsisComplete).toEqual(['X.']);
+    const byteJoined = [...byteEllipsisAll, ...byteEllipsisComplete].join('');
+    expect(byteJoined).not.toContain('……');
+    expect(byteJoined.split('…').length - 1).toBe(1);
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [
