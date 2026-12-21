@@ -1637,9 +1637,10 @@ function hasCurrentFooterMarker(value: unknown): value is string {
 /** Lark may split either the four-character footer signature or a trailing
  * 12–17 character purpose carrier across adjacent inline text nodes (including
  * chunks of >= 4 U+2063). Always join pure text runs first to test for a
- * trailing purpose carrier: strip that carrier so none of its >= 4-char chunks
- * masquerade as a signed footer latch, while coalescing genuine split footer
- * signatures outside the carrier and preserving multi-marker fail-open. */
+ * trailing purpose carrier: coalesce that split carrier into one text node
+ * (rather than stripping it prematurely, because footer-only paragraphs rely on
+ * the carrier as their sole signature evidence), while coalescing genuine split
+ * footer signatures outside the carrier and preserving multi-marker fail-open. */
 function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
   const out: any[] = [];
   for (let index = 0; index < paragraph.length;) {
@@ -1658,7 +1659,7 @@ function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
       const withoutPurpose = stripTrailingGroupContextCardPurposeMarker(text);
       const hasTrailingPurpose = withoutPurpose !== text;
       if (hasTrailingPurpose) {
-        if (withoutPurpose) out.push({ ...run[0], text: withoutPurpose });
+        out.push({ ...run[0], text });
       } else if (!run.some(item => hasCurrentFooterMarker(item.text)) && hasCurrentFooterMarker(withoutPurpose)) {
         out.push({ ...run[0], text });
       } else {
@@ -1670,6 +1671,106 @@ function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
     index = end;
   }
   return out;
+}
+
+/** Recognize a Format A last paragraph whose sole signature evidence is a
+ * trailing non-media purpose carrier (12–14× U+2063) stamped by
+ * `markGroupContextCardPurpose` onto a reply-card footer, distinguishing known
+ * botmux footer chrome (default brand, recipient-only, single-part telemetry,
+ * or carrier-only fallback) from ordinary body prose on footerless cards. */
+function isTrailingPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean {
+  let lastTextIndex = -1;
+  for (let i = paragraph.length - 1; i >= 0; i--) {
+    const node = paragraph[i] as any;
+    if (node?.tag === 'button' && isWorkflowSidebarEntryButton(node)) continue;
+    if (node?.tag === 'text' && typeof node.text === 'string') {
+      if (node.text.length === 0) continue;
+      lastTextIndex = i;
+    }
+    break;
+  }
+  if (lastTextIndex < 0) return false;
+  const lastText = (paragraph[lastTextIndex] as any).text as string;
+  const strippedLastText = stripTrailingGroupContextCardPurposeMarker(lastText);
+  if (strippedLastText === lastText || hasTrailingGroupContextMediaPurposeMarker(lastText)) {
+    return false;
+  }
+  const withoutTrailingCarrier = paragraph.map((node, i) => (
+    i === lastTextIndex ? { ...(node as Record<string, unknown>), text: strippedLastText } : node
+  ));
+  // Preserve multi-marker fail-open: if an earlier genuine 4-char signature
+  // remains alongside the trailing carrier, let the standard marker path handle it.
+  if (withoutTrailingCarrier.some((node: any) => node?.tag === 'text' && hasCurrentFooterMarker(node.text))) {
+    return false;
+  }
+  const nodes = withoutTrailingCarrier.filter(isMeaningfulFormatANode) as any[];
+  // Pure carrier-only fallback footer (<font color='grey'>\u2063×12..14</font>).
+  if (nodes.length === 0) return true;
+
+  // Single-text shapes (including B→A simplified Markdown flattening).
+  if (nodes.length === 1 && nodes[0]?.tag === 'text' && typeof nodes[0].text === 'string') {
+    const text = nodes[0].text.trim();
+    if (/^(?:(?:✨\s*)?Powered by\s+)?\[botmux\]\(https:\/\/github\.com\/deepcoldy\/botmux\)(?:\s*·\s*\[[^\]]+\]\(https?:\/\/[^)\s]+\))?$/i.test(text)) {
+      return true;
+    }
+    if (/^(?:发送给：|Sent to:)\s*(?:<at\s+id=[^>\s]+><\/at>|@\S+)(?:\s+(?:<at\s+id=[^>\s]+><\/at>|@\S+))*$/i.test(text)) {
+      return true;
+    }
+    if (/^(?:sid:\s*[A-Za-z0-9_-]+|⏱\s*\S.+|(?:耗时|执行|等待|Elapsed|Waiting|Duration)[:：\s]\S.+|(?:上下文|Context)\s+\S.+|↑\d.+)$/i.test(text)) {
+      return true;
+    }
+    return false;
+  }
+
+  // Structured Format A default brand footer: optional `✨ Powered by ` +
+  // `[botmux](LEGACY_DEFAULT_FOOTER_URL)` + optional ` · [Console](url)`.
+  let cursor = 0;
+  if (nodes[cursor]?.tag === 'text' && typeof nodes[cursor].text === 'string'
+    && /^(?:✨\s*)?Powered by\s*$/i.test(nodes[cursor].text.trim())) {
+    cursor++;
+  }
+  const brandNode = nodes[cursor];
+  if (
+    brandNode?.tag === 'a'
+    && brandNode.href === LEGACY_DEFAULT_FOOTER_URL
+    && typeof brandNode.text === 'string'
+    && brandNode.text.trim().toLowerCase() === 'botmux'
+  ) {
+    cursor++;
+    if (cursor === nodes.length) return true;
+    if (
+      cursor + 2 === nodes.length
+      && nodes[cursor]?.tag === 'text'
+      && typeof nodes[cursor].text === 'string'
+      && /^\s*·\s*$/.test(nodes[cursor].text)
+      && nodes[cursor + 1]?.tag === 'a'
+      && typeof nodes[cursor + 1].href === 'string'
+      && /^https?:\/\//i.test(nodes[cursor + 1].href)
+    ) {
+      return true;
+    }
+  }
+
+  // Structured Format A recipient-only footer (`发送给：` / `Sent to:` + `<at>` nodes).
+  let label = '';
+  let sawAt = false;
+  let allRecipientNodes = true;
+  for (const node of nodes) {
+    if (node?.tag === 'at') {
+      sawAt = true;
+      continue;
+    }
+    if (node?.tag !== 'text' || typeof node.text !== 'string') {
+      allRecipientNodes = false;
+      break;
+    }
+    if (sawAt && node.text.trim() !== '') {
+      allRecipientNodes = false;
+      break;
+    }
+    label += node.text;
+  }
+  return allRecipientNodes && sawAt && /^\s*(?:发送给：|Sent to:)\s*$/i.test(label);
 }
 
 function isSignedFormatBFooterLine(line: string): boolean {
@@ -1897,6 +1998,12 @@ export function isFooterOnlyBotCardMention(message: {
         continue;
       }
       const paragraph = coalesceSplitFormatAFooterMarkers(rawParagraph);
+      if (paragraphIndex === lastMeaningfulParagraphIndex
+        && paragraphIndex > 0
+        && isTrailingPurposeCarrierFooterParagraph(paragraph)) {
+        visit(paragraph, true);
+        continue;
+      }
       // Multiple reserved markers make the paragraph's signed span ambiguous.
       // Fail open for the WHOLE paragraph; otherwise the legacy scan below can
       // re-sign a trailing at even after the strict recognizer rejected it.
@@ -2029,7 +2136,10 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
           const paragraph = coalesceSplitFormatAFooterMarkers(rawParagraph);
           if (
             paragraphIndex === lastMeaningfulParagraphIndex
-            && isLegacyFormatAFooterParagraph(paragraph)
+            && (
+              isLegacyFormatAFooterParagraph(paragraph)
+              || (paragraphIndex > 0 && isTrailingPurposeCarrierFooterParagraph(paragraph))
+            )
           ) {
             continue;
           }
@@ -2039,21 +2149,15 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
           for (const node of paragraph) {
             if (inSignedFooter) continue;
             if (node.tag === 'text') {
-              const visibleText = typeof node.text === 'string'
+              const effectiveText = typeof node.text === 'string'
                 ? stripTrailingGroupContextCardPurposeMarker(node.text)
                 : node.text;
-              if (visibleText !== node.text
-                && (hasTrailingGroupContextMediaPurposeMarker(node.text)
-                  || paragraphIndex !== lastMeaningfulParagraphIndex || paragraphIndex === 0)) {
-                if (visibleText) textNodes.push(visibleText);
-                continue;
-              }
-              if (hasCurrentFooterMarker(node.text)) {
-                textNodes.push(node.text.slice(0, node.text.indexOf(REPLY_CARD_FOOTER_MARKER)));
+              if (hasCurrentFooterMarker(effectiveText)) {
+                textNodes.push(effectiveText.slice(0, effectiveText.indexOf(REPLY_CARD_FOOTER_MARKER)));
                 inSignedFooter = true;
                 continue;
               }
-              if (node.text) textNodes.push(node.text);
+              if (effectiveText) textNodes.push(effectiveText);
             }
             else if (node.tag === 'a') {
               if (isBotmuxFooterMarkerAnchor(node.href, node.text)) {
