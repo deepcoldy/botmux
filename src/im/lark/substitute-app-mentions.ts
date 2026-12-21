@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { LARK_CODE_MESSAGE_BEING_SENT, structuredLarkCode } from './lark-errors.js';
 import { getMessageDetail } from './client.js';
 import {
   extractMentionIdentities, mentionAppId, mentionOpenId, resolvePostBody, type MentionIdentity,
@@ -26,6 +28,120 @@ export function substituteMentionIdentities(message: any): MentionIdentity[] {
   });
 }
 
+type RetryErrorLayer = {
+  code?: unknown;
+  name?: unknown;
+  status?: unknown;
+  message?: unknown;
+  response?: { status?: unknown; headers?: Record<string, unknown> };
+  cause?: unknown;
+};
+
+// Walk the bounded cause chain: the SDK/axios can wrap a transport failure,
+// and an outer code/status must not mask an inner signal.
+function retryErrorLayers(error: unknown): RetryErrorLayer[] {
+  const layers: RetryErrorLayer[] = [];
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 6; depth++) {
+    const layer = current as RetryErrorLayer;
+    layers.push(layer);
+    current = layer.cause;
+  }
+  return layers;
+}
+
+// Mirror the transport-code classification in client.ts: only STRING system /
+// undici codes are transport codes. A numeric `.code` such as a DOMException
+// legacy code (TimeoutError → 23) must not be read as a Lark business code.
+const TRANSPORT_CODES = new Set([
+  'ECONNABORTED', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN',
+  'ENETUNREACH', 'EHOSTUNREACH', 'EPIPE', 'ENOTFOUND', 'ERR_NETWORK',
+]);
+// Text shapes for layers that dropped the structured code. Combines the
+// system/undici code tokens, Axios's canonical messages (`Network Error`,
+// `timeout of 2000ms exceeded`), and unambiguous socket phrases. A bare
+// `timeout` word is deliberately NOT matched: a generic Error whose message is
+// only "timeout" is an unspecified API failure and stays fail-closed.
+const TRANSPORT_TEXT_RE = /\b(?:ECONNABORTED|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE|ENOTFOUND|ERR_NETWORK|UND_ERR_[A-Z0-9_]+)\b|socket hang up|socket disconnected|connection (?:reset|refused|timed out|closed)|network error|timeout of \d+ms exceeded|fetch failed/i;
+
+function isTransportCode(code: unknown): code is string {
+  return typeof code === 'string' && (TRANSPORT_CODES.has(code.toUpperCase()) || /^UND_ERR_[A-Z0-9_]+$/.test(code.toUpperCase()));
+}
+
+function layerStatus(layer: RetryErrorLayer): number | undefined {
+  const status = layer?.response?.status ?? layer?.status;
+  return typeof status === 'number' ? status : undefined;
+}
+
+// Do not replay permission failures, rate limits or a successful read that
+// disagrees with the event. Only retry an inconclusive transport / pending read.
+//
+// Precedence matters: an explicit deny (Retry-After / 401 / 403 / 429) anywhere
+// on the chain wins, because permission/rate verdicts are deterministic. Then
+// positive transient signals are collected from every layer. A numeric Lark
+// business code is only consulted after the precise transport/timeout signals,
+// so a DOMException code 23 or an outer business code cannot mask them.
+function retryReason(error: unknown): string | undefined {
+  const layers = retryErrorLayers(error);
+
+  if (layers.some(layer => layer?.response?.headers?.['retry-after'] != null)) return;
+  if (layers.some(layer => [401, 403, 429].includes(layerStatus(layer) ?? -1))) return;
+
+  const gateway = layers.find(layer => [502, 503, 504].includes(layerStatus(layer) ?? -1));
+  if (gateway) return 'gateway';
+  if (layers.some(layer => layerStatus(layer) === 408)) return 'timeout';
+
+  if (layers.some(layer => structuredLarkCode(layer) === LARK_CODE_MESSAGE_BEING_SENT)) return 'pending';
+
+  if (layers.some(layer => isTransportCode(layer.code))) {
+    return layers.some(layer => ['ECONNRESET', 'ECONNREFUSED', 'EPIPE'].includes(String(layer.code).toUpperCase()))
+      ? 'reset'
+      : 'timeout';
+  }
+  if (layers.some(layer => layer?.name === 'TimeoutError' || layer?.name === 'LarkCallTimeoutError')) return 'timeout';
+
+  // Some layers drop the structured code and keep only `read ECONNRESET`,
+  // Axios's `Network Error` / `timeout of Nms exceeded`, etc.
+  const textLayer = layers.find(layer => typeof layer?.message === 'string'
+    && TRANSPORT_TEXT_RE.test(layer.message));
+  if (textLayer) {
+    const message = String(textLayer.message);
+    if (/ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|connection reset/i.test(message)) return 'reset';
+    if (/network error/i.test(message)) return 'network';
+    return 'timeout';
+  }
+  // Any other outcome — a deterministic Lark business code (e.g. 230011
+  // withdrawn), 4xx we did not classify, or an unrecognised error — is not
+  // retried; the function falls through to undefined and verification fails
+  // closed.
+}
+
+/** Keep the successful view local to this event. A later read must still
+ *  match its body, timestamp and recipient before an App ID can be used. */
+async function readMentionViews(larkAppId: string, messageId: string) {
+  const read = (appView: boolean, timeoutMs: number) => getMessageDetail(larkAppId, messageId, {
+    userCardContent: false, timeoutMs, ...(appView ? { userIdType: 'open_id' as const } : {}),
+  });
+  const first = async (appView: boolean) => {
+    try {
+      return { value: await read(appView, 2_000) };
+    } catch (error) {
+      const reason = retryReason(error);
+      if (!reason) throw error;
+      return { reason };
+    }
+  };
+  const [app, open] = await Promise.all([first(true), first(false)]);
+  if (!app.reason && !open.reason) return [app.value, open.value];
+
+  logger.info(`[substitute:${larkAppId}] retrying mention lookup msg=${messageId.slice(0, 12)} app=${app.reason ?? 'ok'} open=${open.reason ?? 'ok'}`);
+  await delay(100);
+  return Promise.all([
+    app.reason ? read(true, 1_000) : app.value,
+    open.reason ? read(false, 1_000) : open.value,
+  ]);
+}
+
 /** Recover stable bot App IDs from this exact message, without names or a bot roster. */
 export async function resolveSubstituteAppMentions(larkAppId: string, message: any): Promise<any> {
   const type = message?.message_type ?? message?.msg_type;
@@ -43,11 +159,7 @@ export async function resolveSubstituteAppMentions(larkAppId: string, message: a
     // { id: 'cli_…', id_type: 'app_id' } when user_id_type=open_id is explicit,
     // and as this app's observer-scoped open_id when it is omitted. Both views
     // keep @_user_N placeholders in the body, so the key joins them.
-    const options = { userCardContent: false, timeoutMs: 2_000 };
-    const [detail, observed] = await Promise.all([
-      getMessageDetail(larkAppId, messageId, { ...options, userIdType: 'open_id' }),
-      getMessageDetail(larkAppId, messageId, options),
-    ]);
+    const [detail, observed] = await readMentionViews(larkAppId, messageId);
     const item = detail?.items?.find((entry: any) => entry.message_id === messageId);
     const baseline = observed?.items?.find((entry: any) => entry.message_id === messageId);
     if (!item || !baseline) return unverified('message missing from REST');

@@ -452,6 +452,7 @@ import { ReplyCardWithdrawnError, TurnReplyCardStore } from '../services/turn-re
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
+import { groupContextBlocksHistory } from '../services/group-context-settings-store.js';
 import { replyToDocComment, chunkCommentText, unsubscribeDocFile, removeCommentReaction } from '../im/lark/doc-comment.js';
 import { listDocSubscriptionsForSession, removeDocSubscription } from '../services/doc-subs-store.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
@@ -37328,6 +37329,12 @@ function setupWorkerHandlers(
           msg.attemptId,
           effectiveStatus,
         );
+        // Coordinator observers run on the next microtask. Never confirm a
+        // switch from the session's cached (possibly pre-restart) model.
+        if (restartSettled && effectiveStatus === 'succeeded' && isCodexAppCliId(effectiveCliId)) {
+          ds.codexAppRestartRuntime = msg.codexAppRuntime
+            ? { ...msg.codexAppRuntime, attemptId: msg.attemptId } : undefined;
+        }
         // `settled=false` means the coordinator had no attempt under this id —
         // its status card keeps whatever it last showed (a 40s 重启超时) even
         // though the CLI reported success. Say which side lost the correlation:
@@ -48406,7 +48413,11 @@ export const __testOnly_retireTerminalizedCodexAppLedgerEntriesForRecovery = ret
 function commitGroupContextDispatch(ds: DaemonSession, payload: CliTurnPayload, turnId: string | undefined): void {
   if (!turnId || !ds.chatId?.startsWith('oc_')) return;
   try {
-    if (!hasPreparedGroupContext(ds.larkAppId, ds.chatId, turnId)) return;
+    const restricted = groupContextBlocksHistory(ds.larkAppId, ds.chatId);
+    if (restricted && payload.linkRefs?.sources) {
+      payload.linkRefs = { ...payload.linkRefs, sources: payload.linkRefs.sources.filter(source => source.sourceType !== 'group_context') };
+    }
+    if (!restricted && !hasPreparedGroupContext(ds.larkAppId, ds.chatId, turnId)) return;
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
     const committed = commitGroupContextDispatchIntoPayload(payload, {
       appId: ds.larkAppId, chatId: ds.chatId, turnId, sessionId: ds.session.sessionId,

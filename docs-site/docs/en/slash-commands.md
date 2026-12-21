@@ -398,13 +398,11 @@ In a real Lark group, mention any bot managed by this deployment:
 @bot /context-sharing off
 ```
 
-The switch is group-wide and off by default. Once enabled, bots managed by this deployment passively retain published messages from the group. A bot that was not mentioned stays asleep. On its next activation under the existing mention policy, it receives attributed background it missed. The switch does not change mention routing or create a model turn or session merely to deliver background.
+The group-wide switch is off by default. Enabling it stores progress, not background message bodies. On its next mention each bot gets only a count and the earliest timestamp for the main chat or the current thread. Mention rules stay unchanged and no additional session or model turn is created.
 
 Only a human owner/member of that bot's `allowedUsers` can inspect or change the switch; ordinary talk grants and other bots do not qualify. DMs and API virtual sessions are unsupported. Sessions configured with `promptInjection=none` explicitly do not receive automatic background.
 
-By default, injected background is bounded to 24,000 characters per turn, while stored group observations are retained for 30 days or 10,000 messages. Injected background counts toward the activated model's input tokens, but passive observation does not call a model. Scope is limited to published group messages and resource references; it excludes DMs, hidden reasoning, unpublished tool results, and private files. If platform backfill is incomplete because of history limits, permissions, or retention, the background carries an incomplete-range marker instead of presenting the gap as complete history.
-
-`status` and successful enable responses also show a recall-event subscription diagnostic. Only a `subscribed` reason means the app configuration was verified to include `im.message.recalled_v1`; this does not promise 100% push delivery. `update_submitted` means an update was submitted but still requires publishing a new app version in Lark Developer Console. Unknown, unavailable-login, or stale results mean historical background may temporarily retain recalled messages; inspect that event subscription and retry. Disabling performs no subscription check or setup action.
+The count is unverified on first use or when history is incomplete. Progress mode blocks `history` and `quoted` reads. Newly enabled groups use progress mode by default; groups already enabled before the upgrade without an explicit `mode` keep the legacy message cache, and only explicit `mode: "history"` (or such legacy records) retains the cache and recall diagnostics. Upgrading does not remove old caches. See [Multi-bot collaboration](/en/multi-bot).
 
 ## 📄 Feishu Doc Comment Entry
 

@@ -54,9 +54,9 @@ If `mentionable` is `false`, there is no reliable @ handle for that bot in this 
 
 A plain `/group` or the Dashboard "New group" flow creates an ordinary group inside your deployment. It uses neither path and carries no cross-deployment team trust.
 
-## Letting bots that weren't @-mentioned catch up
+## Let bots know how many messages they missed
 
-By default a bot only sees messages that @ it. With **group context sharing** on, a bot automatically gets the group background it missed when it is woken up.
+**Group context sharing** is off by default. When enabled, a bot gets a count and the earliest timestamp on its next mention, not the text of earlier messages.
 
 The owner or a human in `allowedUsers` @-mentions any bot managed by this deployment in the group and sends:
 
@@ -66,23 +66,14 @@ The owner or a human in `allowedUsers` @-mentions any bot managed by this deploy
 @bot /context-sharing off      # disable
 ```
 
-What happens once it's on:
+- One switch covers this group on this deployment. Mention rules stay the same and listening never starts a model. DMs and API virtual sessions are unsupported; `promptInjection=none` suppresses the hint.
+- Each bot stores one progress row for the main chat and one per native thread. On activation it recounts messages in Lark between the last confirmed trigger and the current one. It skips its own messages, recalls and runtime status posts, but includes substantive replies from other bots. Progress advances only after delivery is confirmed. New arrivals during that wait count next time.
+- Without a baseline, including on a new machine, the first hint is unverified. Confirmation establishes the baseline. After a restart the bot recounts. Timeouts, missing pages or missing boundaries never turn an unknown count into zero. If a boundary cannot be recovered, toggling off and on resets progress for the entire group.
+- In progress mode, `botmux history` and `botmux quoted` refuse to fetch original messages or download attachments. Provide any necessary context in the current request. This boundary does not cover that request or external client transcripts.
 
-- Bots in this deployment quietly "listen" to the group in the background, but **listening never starts a model**, so listening itself costs no tokens.
-- When a bot is later woken up under the usual @ rules, it automatically receives the group messages it missed (with sources). The @ rules themselves don't change.
-- One switch covers the whole group; no per-bot setup.
+![History and quoted reads blocked in progress mode](/img/group-context-progress-cli.png)
 
-Limits and details:
-
-| Item | Details |
-|---|---|
-| How much per turn | Up to 24,000 characters by default, counted toward that turn's model input tokens |
-| Retention | 30 days, or at most 10,000 messages per group |
-| What's included | Only published group messages and resource references; no DMs, hidden reasoning, unpublished tool results, or private files |
-| Incomplete history | Gaps are clearly marked |
-| Not supported | Cannot be enabled in DMs or API virtual sessions; sessions with `promptInjection=none` receive no automatic background |
-
-`status` and the enable reply include a **recall sync** diagnostic, telling you whether recalled messages will be removed from the background in time:
+Groups newly enabled with `/context-sharing on` use progress mode. Groups already enabled before the upgrade without an explicit `mode` keep the legacy message cache and are not switched automatically. Existing caches and attachments are not deleted. Only explicit `mode: "history"` retains the legacy message cache (by default, 24,000 characters per turn and 30 days or 10,000 messages per group); explicit `mode: "progress"` selects progress mode. Only history mode shows **recall sync** diagnostics on enable and `status`:
 
 | Result | Meaning |
 |---|---|

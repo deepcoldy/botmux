@@ -14,14 +14,14 @@ const input = { appId: 'cli_a', chatId: 'oc_room', turnId: 'om_now', sessionId: 
 describe('group background input lookup', () => {
   it('keeps disabled, no-injection, and non-IM inputs empty', async () => {
     expect(groupContextForPrompt(input, dataDir)).toBeUndefined();
-    await setGroupContextSettings('oc_room', { enabled: true }, dataDir);
+    await setGroupContextSettings('oc_room', { enabled: true, mode: 'history' as const }, dataDir);
     expect(groupContextForPrompt({ ...input, promptInjection: 'none' }, dataDir)).toBeUndefined();
     expect(groupContextForPrompt({ ...input, chatId: 'http_async_1' }, dataDir)).toBeUndefined();
     expect(groupContextForPrompt({ ...input, turnId: undefined }, dataDir)).toBeUndefined();
   });
 
   it('binds frozen context without claiming the model received it', async () => {
-    await setGroupContextSettings('oc_room', { enabled: true }, dataDir);
+    await setGroupContextSettings('oc_room', { enabled: true, mode: 'history' as const }, dataDir);
     writePreparedGroupContext({ ...input, createdAt: Date.now(), body: '<shared_group_context>source</shared_group_context>', includedSeqs: [4], throughSeq: 9, incomplete: true }, dataDir);
     const result = groupContextForPrompt(input, dataDir);
     expect(result?.body).toContain('source');
@@ -30,7 +30,7 @@ describe('group background input lookup', () => {
   });
 
   it('never borrows another app’s prepared messages and reports the gap', async () => {
-    await setGroupContextSettings('oc_room', { enabled: true }, dataDir);
+    await setGroupContextSettings('oc_room', { enabled: true, mode: 'history' as const }, dataDir);
     writePreparedGroupContext({ ...input, createdAt: Date.now(), body: 'APP A PRIVATE OBSERVATION', includedSeqs: [4], throughSeq: 4, incomplete: false }, dataDir);
     const result = groupContextForPrompt({ ...input, appId: 'cli_b' }, dataDir);
     expect(result?.body).not.toContain('APP A PRIVATE OBSERVATION');

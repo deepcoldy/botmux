@@ -127,7 +127,7 @@ import { trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import { scheduledTaskRunAs } from './schedule-run-as.js';
 import { addCodexAppContext } from '../utils/codex-app-context.js';
 import { hasUnsettledCodexAppDispatch } from '../utils/codex-app-dispatch-ledger.js';
-import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
+import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from './session-mutation-guard.js';
 import { messageMentionsBot, type MessageResource } from '../im/lark/message-parser.js';
 import { getIdentity, type ResolvedSender } from '../im/lark/identity-cache.js';
 import { capabilityOn } from '../services/trigger-user-auth.js';
@@ -6761,6 +6761,39 @@ export async function executeScheduledTask(
   // A silent fresh-topic run receives a durable virtual anchor below; its real
   // Lark root is materialized only by the first successful `botmux send`.
   const silent = task.silent === true;
+  // The same logical fire may meet a new owner after posting its banner.
+  // Lark deduplicates the retry and returns the original shared-topic root.
+  const bannerUuid = `schedule:banner:${scheduledTurnId}`;
+  const creatorUuid = `schedule:creator:${scheduledTurnId}`;
+  // Hide only progress for automatic monitoring. A real result must still use
+  // the ordinary final-reply route, including the last deadline observation.
+  const quietFollowUp = runtime?.trigger === 'scheduler' && task.untilDone?.status === 'open';
+  const applyProgressPolicy = (session: Session): void => {
+    const list = session.hiddenThinkingTurns ?? [];
+    if (quietFollowUp && !silent) {
+      if (list.includes(scheduledTurnId)) return;
+      session.hiddenThinkingTurns = [...list, scheduledTurnId].slice(-256);
+      return;
+    }
+    // A deferred automatic attempt can leave this marker behind before the
+    // durable admission refused; a loud manual/dashboard retry reuses the same
+    // runId/turnId but must restore its progress feedback. Remove only this
+    // exact turn so a concurrent newer turn's marker is untouched. Silent turns
+    // own a separate suppression path and are never reconciled here.
+    if (!silent && list.includes(scheduledTurnId)) {
+      session.hiddenThinkingTurns = list.filter(id => id !== scheduledTurnId);
+    }
+  };
+  // Only park before ownership transfer. Never reinterpret recovery, opening
+  // reservations or a possibly accepted copy of this very turn as retryable.
+  const busyOwner = (ds: DaemonSession | undefined): boolean => {
+    if (!ds?.worker || ds.worker.killed || ds.session.status !== 'active'
+      || !runtime?.runId || runtime.trigger !== 'scheduler') return false;
+    const reasons = protectedSessionMutationReasons(ds);
+    return reasons.length === 1 && reasons[0] === 'codex_app_dispatch'
+      && !ds.session.codexAppDispatchLedger?.some(entry => entry.turnId === scheduledTurnId);
+  };
+
 
   let dispatchPersisted = false;
   /** A refused durable admission (the scheduler could not persist `dispatching`)
@@ -6841,6 +6874,11 @@ export async function executeScheduledTask(
           sessionStore.closeSession(staged.session.sessionId);
           throw err;
         }
+        // The staged candidate may carry the automatic attempt's hide marker.
+        // Reconcile it with THIS retry's trigger so a dashboard/manual resume
+        // restores progress feedback (and an automatic retry keeps it hidden).
+        applyProgressPolicy(staged.session);
+        sessionStore.updateSession(staged.session);
         try {
           if (!(await persistDispatch(staged))) {
             if (activeSessions.get(stagedKey) === staged) activeSessions.delete(stagedKey);
@@ -7046,8 +7084,16 @@ export async function executeScheduledTask(
     // A retained rootMessageId is only a bookmark that lets the user switch the
     // task back to topic execution later; it must not override this choice.
     const chatMode = await getChatMode(larkAppId, task.chatId, { forceRefresh: true });
+    const regularGroupMode = task.chatType === 'p2p'
+      ? 'chat'
+      : resolveRegularGroupMode(larkAppId, task.chatId);
+    // Keep banners required as real topic roots. Flat chats need no seed.
+    const needsTopicRoot = chatMode === 'topic' || regularGroupMode === 'new-topic';
+    if ((silent || !needsTopicRoot) && busyOwner(activeSessions.get(sessionKey(task.chatId, larkAppId)))) {
+      return 'deferred';
+    }
     let topLevelTriggerId: string | undefined;
-    if (silent) {
+    if (silent || (quietFollowUp && !needsTopicRoot && regularGroupMode !== 'shared')) {
       // No banner / creator notice — the chat itself is the anchor.
     } else {
       // A cross-chat task keeps the creator informed, but the target chat must
@@ -7069,12 +7115,13 @@ export async function executeScheduledTask(
           content,
           'text',
           true,
+          creatorUuid,
         )).catch((err: any) => {
           logger.warn(`[scheduler] Failed to notify creator thread ${task.creatorRootMessageId} (${err.message})`);
         });
       }
       try {
-        topLevelTriggerId = await sendMessage(larkAppId, task.chatId, t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)));
+        topLevelTriggerId = await sendMessage(larkAppId, task.chatId, t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)), 'text', bannerUuid);
       } catch (err: any) {
         logger.warn(`[scheduler] Failed to post start banner in chat ${task.chatId} (${err.message})`);
       }
@@ -7084,11 +7131,7 @@ export async function executeScheduledTask(
     // thread per top-level message; a regular group only forks an independent
     // thread when its resolved mode is `new-topic`. `shared` keeps the stable
     // chat-scope session but routes this exact turn's output under the banner.
-    const regularGroupMode = task.chatType === 'p2p'
-      ? 'chat'
-      : resolveRegularGroupMode(larkAppId, task.chatId);
-    const opensIndependentTopic = !!topLevelTriggerId
-      && (chatMode === 'topic' || regularGroupMode === 'new-topic');
+    const opensIndependentTopic = !!topLevelTriggerId && needsTopicRoot;
 
     if (opensIndependentTopic) {
       anchor = topLevelTriggerId!;
@@ -7101,6 +7144,13 @@ export async function executeScheduledTask(
       }
     }
   } else {
+    if (task.rootMessageId && busyOwner(activeSessions.get(sessionKey(task.rootMessageId, larkAppId)))) {
+      return 'deferred';
+    }
+    // Without a banner there is no reply API call to enforce the stop policy.
+    if (quietFollowUp && !silent && task.rootMessageId && bot.config.topicUnavailablePolicy === 'stop') {
+      await larkClient.assertMessageWriteAllowed(larkAppId, task.rootMessageId);
+    }
     // thread-scope path (existing logic)
     // A follow-active task moves its landing point by design, so "creator root
     // ≠ landing root" would read as cross-thread forever after the first move
@@ -7114,7 +7164,7 @@ export async function executeScheduledTask(
         task.creatorRootMessageId !== task.rootMessageId);
 
     if (isCrossThread) {
-      if (!silent) {
+      if (!silent && !quietFollowUp) {
         const creatorAppId = task.creatorLarkAppId ?? larkAppId;
         buildScheduledTargetNotice({
           kind: 'thread',
@@ -7130,6 +7180,7 @@ export async function executeScheduledTask(
           content,
           'text',
           true,
+          creatorUuid,
         )).catch((err: any) => {
           logger.warn(`[scheduler] Failed to notify creator thread ${task.creatorRootMessageId} (${err.message})`);
         });
@@ -7142,6 +7193,27 @@ export async function executeScheduledTask(
         // the model's own `botmux send` surfaces the failure.
         anchor = task.rootMessageId;
         isContinuation = true;
+      } else if (quietFollowUp) {
+        // Quiet rounds skip the visible banner reply, but must not skip the
+        // legacy withdrawn-root fallback. Under the opt-in stop policy the
+        // assert above already threw; under legacy policy a definitive
+        // withdrawn/deleted root is re-anchored to a fresh top-level topic.
+        if (bot.config.topicUnavailablePolicy === 'stop') {
+          anchor = task.rootMessageId;
+          isContinuation = true;
+        } else {
+          const topicState = await larkClient.probeMessageTopicAvailability(larkAppId, task.rootMessageId);
+          if (topicState === 'blocked') {
+            logger.warn(`[scheduler] Quiet follow-up root ${task.rootMessageId} is withdrawn/deleted; falling back to a new thread`);
+            anchor = await sendMessage(larkAppId, task.chatId, t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)), 'text', bannerUuid);
+            isContinuation = false;
+          } else {
+            // available, or state unconfirmed (check/network failure): keep
+            // the stored anchor and let the final write surface any error.
+            anchor = task.rootMessageId;
+            isContinuation = true;
+          }
+        }
       } else {
         try {
           await replyMessage(
@@ -7150,6 +7222,7 @@ export async function executeScheduledTask(
             t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)),
             'text',
             true,
+            bannerUuid,
           );
           anchor = task.rootMessageId;
           isContinuation = true;
@@ -7158,11 +7231,11 @@ export async function executeScheduledTask(
           // retained-topic schedule under the opt-in stop policy.
           if (bot.config.topicUnavailablePolicy === 'stop') throw err;
           logger.warn(`[scheduler] Failed to reply in original thread ${task.rootMessageId} (${err.message}); falling back to new thread`);
-          anchor = await sendMessage(larkAppId, task.chatId, t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)));
+          anchor = await sendMessage(larkAppId, task.chatId, t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)), 'text', bannerUuid);
         }
       }
     } else {
-      anchor = await sendMessage(larkAppId, task.chatId, t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)));
+      anchor = await sendMessage(larkAppId, task.chatId, t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)), 'text', bannerUuid);
     }
   }
 
@@ -7257,6 +7330,7 @@ export async function executeScheduledTask(
           + `in ${reservedState}; preserving its opening prompt`,
         );
       }
+      if (isContinuation && busyOwner(existing)) return 'deferred';
       if (hasProtectedSessionMutationOwnership(existing)) {
         throw new Error(
           `Scheduled task ${task.id} found durable activation owner `
@@ -7300,8 +7374,11 @@ export async function executeScheduledTask(
         if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
+        // A human turn can arrive during identity preparation.
+        if (busyOwner(existing)) return 'deferred';
         if (runtime?.runId) {
           const authority = getScheduleAuthorityRecord(task.id, larkAppId);
+          applyProgressPolicy(existing.session);
           recordScheduledSessionRun(existing.session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
             requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger,
             ...(authority ? { replayAuthorityKey: scheduledAuthorityAdmissionKey(authority) } : {}) });
@@ -7445,6 +7522,7 @@ export async function executeScheduledTask(
     session.scope = runtimeScope;
     if (runtime?.runId) {
       const authority = getScheduleAuthorityRecord(task.id, larkAppId);
+      applyProgressPolicy(session);
       recordScheduledSessionRun(session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
         requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger,
         ...(authority ? { replayAuthorityKey: scheduledAuthorityAdmissionKey(authority) } : {}) });
