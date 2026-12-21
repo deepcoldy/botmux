@@ -472,6 +472,29 @@ describe('footer session name stays out of scheduled result targets and quoted c
   }, 90_000);
 });
 
+describe('footer session name stays out of an explicit --reply-to destination', () => {
+  const NAME = '接口改造';
+  const createdAt = '2026-10-18T00:00:00.000Z';
+  it('an explicit --reply-to that lands in another topic carries only the short ID', () => {
+    // 本轮引用的是别的话题里的消息（quoteTargetId 会被出口登记为已知消息），
+    // 但显式 --reply-to 把回复落到那条消息所在的话题；名字不能跟着跨话题。
+    const turn = 'om_turn_1';
+    const session = { sessionId: 'sid_rt01', larkAppId: 'cli_test', cliId: 'dsh',
+      chatId: 'oc_test', chatType: 'group', scope: 'thread', rootMessageId: 'om_root',
+      title: NAME, titleSource: 'user', status: 'active', createdAt,
+      turnReplyContexts: {
+        [turn]: { target: { mode: 'thread', rootMessageId: 'om_root' }, sourceMessageId: turn,
+          quoteTargetId: 'om_other_topic_msg' },
+        om_other_topic_msg: { target: { mode: 'quote', rootMessageId: 'om_other_topic_msg' } },
+      } };
+    const requests = runSessionSend(session, turn, ['--reply-to', 'om_other_topic_msg', '--no-mention', 'hello']);
+    const target = requests.filter(request => request.path.includes('om_other_topic_msg'));
+    expect(target.length).toBeGreaterThan(0);
+    expect(JSON.stringify(target)).toContain('sid: sid_rt01');
+    expect(JSON.stringify(target)).not.toContain(NAME);
+  }, 90_000);
+});
+
 describe("unified reply card keeps the session name across progress and final", () => {
   function unifiedEnv() {
     const root = mkdtempSync(join(tmpdir(), "botmux-footer-unified-"));

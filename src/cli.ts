@@ -18195,10 +18195,12 @@ async function cmdSend(
           knownBotOpenIds,
         });
     let replyRenderSnapshot: ReplyCardRenderSnapshot | undefined;
-    // 会话名只在本会话自己的群和话题里显示。--top-level、--into、--quote（回复落在被引用消息所在的群）、
+    // 会话名只在本会话自己的群和话题里显示。--top-level、--into、--quote/--reply-to
+    // （显式把回复落到指定消息的位置，可能是别的话题；出口登记的 quoteTargetId 不能证明同话题）、
     // --chat-id 指向别的群、定时结果目标、私聊回复提问人时只留短 ID；判断不出来时同样不带名字。
     // 真正发出前 dispatchAfterOriginGate 另按实际落点再去一次名（出口兜底）。
-    const footerLeavesSessionThread = () => sendTopLevel || sendInto !== undefined || explicitQuote !== undefined
+    const footerLeavesSessionThread = () => sendTopLevel || sendInto !== undefined
+      || explicitQuote !== undefined || explicitReplyTo !== undefined
       || (overrideChatId !== undefined && overrideChatId !== s.chatId)
       || scheduledResultTargets !== undefined
       || (() => { try { return privateReplyEnabled(s, currentTurnId); } catch { return true; } })();
