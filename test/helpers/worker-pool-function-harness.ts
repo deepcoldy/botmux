@@ -21,6 +21,8 @@ import { decideCodexAppSettlementActivationToken } from '../../src/services/queu
 import { hasConfirmedNativeGrokEffort, noteExplicitEffortPreferenceEdit } from '../../src/core/terminal-effort-writeback.js';
 import { assertSessionLaunchModelChoiceAllowed, resolveQoderEffortIntent } from '../../src/core/session-model.js';
 import { applyRespawnConfigPatch } from '../../src/core/respawn-config-patch.js';
+import { blocksAdoptRestart, isExternalTerminalAdoptSession, isRestartableSharedClient } from '../../src/core/shared-adopt.js';
+import { isRemoteBackendSession } from '../../src/core/persistent-backend.js';
 import { traexHomeFromSpawn } from '../../src/services/transcript-resolver.js';
 import { resolveNextForkLaunchFacts } from '../../src/core/assistant-mode.js';
 import { cliModelMayKeepReasoningEffort } from '../../src/services/codex-reasoning-effort.js';
@@ -104,6 +106,7 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   // set when re-verifying an uncertain suspend; sliced closures erase module
   // scope, so each fixture gets a fresh empty set (no worker is retiring).
   lifecycleRetiringWorkers: () => new WeakMap<object, any>(),
+  latestWorkerRestartEpisodes: () => new WeakMap<object, number>(),
 };
 
 function resolvePoolDependency(scope: Record<string, any>, key: string | symbol): unknown {
@@ -219,6 +222,13 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'noteExplicitEffortPreferenceEdit') return noteExplicitEffortPreferenceEdit;
   if (key === 'assertSessionLaunchModelChoiceAllowed') return assertSessionLaunchModelChoiceAllowed;
   if (key === 'applyRespawnConfigPatch') return applyRespawnConfigPatch;
+  if (key === 'blocksAdoptRestart') return blocksAdoptRestart;
+  if (key === 'isExternalTerminalAdoptSession') return isExternalTerminalAdoptSession;
+  if (key === 'isRestartableSharedClient') return isRestartableSharedClient;
+  if (key === 'isRemoteBackendSession') return isRemoteBackendSession;
+  if (key === 'isPreRestartExit' || key === 'noteWorkerRestartEpisode') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
   if (key === 'traexHomeFromSpawn') return traexHomeFromSpawn;
   if (key === 'isAdoptedActiveSession' || key === 'isTraexActiveSession') {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);

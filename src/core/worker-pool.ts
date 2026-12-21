@@ -366,6 +366,10 @@ import {
 } from './existing-app-server.js';
 import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
 import {
+  blocksAdoptRestart,
+  cardAdoptMode,
+  isExternalTerminalAdoptSession,
+  isRestartableSharedClient,
   isExistingAppServerSharedAdoptPersistedSession,
   isSharedAdoptPersistedSession,
   isSharedAdoptSession,
@@ -3569,7 +3573,7 @@ function scheduleLocalCliOpenReadinessPatch(ds: DaemonSession): void {
     ds.displayMode ?? 'hidden',
     ds.streamCardNonce,
     streamingCardPresentationImageKey(ds),
-    isSharedAdoptSession(ds),
+    cardAdoptMode(ds),
     false,
     localeForBot(ds.larkAppId),
     status === 'limited' ? ds.usageLimit : undefined,
@@ -3634,7 +3638,7 @@ export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
     ds.displayMode ?? 'hidden',
     ds.streamCardNonce,
     streamingCardPresentationImageKey(ds),
-    isSharedAdoptSession(ds),
+    cardAdoptMode(ds),
     false,
     localeForBot(ds.larkAppId),
     status === 'limited' ? ds.usageLimit : undefined,
@@ -4258,7 +4262,7 @@ function scheduleCodexServiceTierPatch(ds: DaemonSession): void {
     ds.displayMode ?? 'hidden',
     ds.streamCardNonce,
     streamingCardPresentationImageKey(ds),
-    isSharedAdoptSession(ds),
+    cardAdoptMode(ds),
     false,
     localeForBot(ds.larkAppId),
     status === 'limited' ? ds.usageLimit : undefined,
@@ -4446,7 +4450,7 @@ export function refreshStreamingCardUsage(
     ds.displayMode ?? 'hidden',
     ds.streamCardNonce,
     streamingCardPresentationImageKey(ds),
-    isSharedAdoptSession(ds),
+    cardAdoptMode(ds),
     false,
     localeForBot(ds.larkAppId),
     cardUsageLimit(ds),
@@ -4552,7 +4556,7 @@ export function scheduleRiffAccessUrlPatch(ds: DaemonSession): void {
     ds.displayMode ?? 'hidden',
     ds.streamCardNonce,
     streamingCardPresentationImageKey(ds),
-    isSharedAdoptSession(ds),
+    cardAdoptMode(ds),
     false,
     localeForBot(ds.larkAppId),
     status === 'limited' ? ds.usageLimit : undefined,
@@ -4593,7 +4597,7 @@ function scheduleRemoteCardRefresh(ds: DaemonSession): void {
     ds.displayMode ?? 'hidden',
     ds.streamCardNonce,
     streamingCardPresentationImageKey(ds),
-    isSharedAdoptSession(ds),
+    cardAdoptMode(ds),
     false,
     localeForBot(ds.larkAppId),
     status === 'limited' ? ds.usageLimit : undefined,
@@ -7402,7 +7406,7 @@ function scheduleUsageLimitCardPatch(ds: DaemonSession): void {
     ds.displayMode ?? 'hidden',
     ds.streamCardNonce,
     streamingCardPresentationImageKey(ds),
-    isSharedAdoptSession(ds),
+    cardAdoptMode(ds),
     false,
     localeForBot(ds.larkAppId),
     ds.usageLimit,
@@ -10522,7 +10526,7 @@ function reconcilePostedStartingCard(
     ds.displayMode ?? 'hidden',
     ds.streamCardNonce,
     streamingCardPresentationImageKey(ds),
-    isSharedAdoptSession(ds),
+    cardAdoptMode(ds),
     false,
     localeForBot(ds.larkAppId),
     status === 'limited' ? ds.usageLimit : undefined,
@@ -11075,7 +11079,7 @@ async function postTurnStartingStatusCard(
     ds.displayMode ?? 'hidden',
     nonce,
     undefined,
-    isSharedAdoptSession(ds),
+    cardAdoptMode(ds),
     false,
     localeForBot(ds.larkAppId),
     ds.usageLimit,
@@ -11312,7 +11316,7 @@ export async function postFreshStreamingCard(
     ds.displayMode ?? 'hidden',
     ds.streamCardNonce,
     streamingCardPresentationImageKey(ds),
-    isSharedAdoptSession(ds),
+    cardAdoptMode(ds),
     false,
     localeForBot(ds.larkAppId),
     cardUsageLimit(ds),
@@ -11646,7 +11650,7 @@ export function buildWritableTerminalCard(ds: DaemonSession): string | null {
       ds.session.title || sessionCliDisplayName(ds, botCfg),
       effectiveCliId,
       true,
-      isSharedAdoptSession(ds),
+      cardAdoptMode(ds),
       localeForBot(ds.larkAppId),
       false,
       sessionRuntimeDisplayName(ds, botCfg),
@@ -11665,7 +11669,7 @@ export function buildWritableTerminalCard(ds: DaemonSession): string | null {
     ds.session.title || sessionCliDisplayName(ds, botCfg),
     effectiveCliId,
     true,             // showManageButtons — write-link card includes restart & close
-    isSharedAdoptSession(ds), // shared adopt — disconnect, never close the source conversation
+    cardAdoptMode(ds), // shared adopt — disconnect, never close the source conversation
     localeForBot(ds.larkAppId),
     isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
     sessionRuntimeDisplayName(ds, botCfg),
@@ -11756,7 +11760,7 @@ function buildSubstituteControlCard(ds: DaemonSession): string | null {
     ds.session.title || sessionCliDisplayName(ds, botCfg),
     effectiveCliId,
     true,
-    isSharedAdoptSession(ds),
+    cardAdoptMode(ds),
     localeForBot(ds.larkAppId),
     isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
     sessionRuntimeDisplayName(ds, botCfg),
@@ -12746,7 +12750,7 @@ export async function detachWorkerForTransfer(
 export function shouldDestroyPaneBeforeRestart(
   ds: Pick<DaemonSession, 'initConfig' | 'adoptedFrom' | 'session'>,
 ): boolean {
-  return !isSharedAdoptSession(ds);
+  return !isExternalTerminalAdoptSession(ds) && !blocksAdoptRestart(ds);
 }
 
 /**
@@ -12812,6 +12816,9 @@ export function destroyLivePaneBeforeRestart(ds: DaemonSession): void {
     logger.warn(`[${tag(ds)}] restart: ${target.backendType} pane survived first kill — retrying before refork`);
     killOnce();
     probe = probePersistentBackendTarget(target);
+  }
+  if (probe !== 'missing' && isRestartableSharedClient(ds)) {
+    throw new Error('Cannot confirm shared client pane removal before restart');
   }
   if (probe === 'exists') {
     // The kill genuinely failed (twice). Forking will likely reattach the live
@@ -13687,6 +13694,19 @@ function restartIpcReason(source: RestartSource): { reason?: 'operator' | 'cli_c
   return {};
 }
 
+/** Latest worker-local restart episode observed on each concrete child IPC.
+ * The worker generation deliberately stays constant across in-place restarts. */
+const latestWorkerRestartEpisodes = new WeakMap<ChildProcess, number>();
+
+function noteWorkerRestartEpisode(worker: ChildProcess, episode: number | undefined): void {
+  if (episode === undefined || !Number.isSafeInteger(episode)) return;
+  if (episode > (latestWorkerRestartEpisodes.get(worker) ?? -1)) latestWorkerRestartEpisodes.set(worker, episode);
+}
+
+function isPreRestartExit(worker: ChildProcess, episode: number | undefined): boolean {
+  return episode !== undefined && (latestWorkerRestartEpisodes.get(worker) ?? -1) > episode;
+}
+
 /** A correlated restart attempt for this session is still in flight. */
 export function isSessionRestartInFlight(ds: DaemonSession): boolean {
   return restartCoordinator.activeAttemptId(ds.session.sessionId) !== undefined;
@@ -13791,18 +13811,30 @@ export function requestSessionRestart(
       }
     };
     try {
+      // Traditional adoption retains its legacy internal restart IPC only for
+      // daemon recovery/config reconciliation. Explicit operator entry points
+      // stay hard-rejected here as well as in their slash/card/dashboard handlers.
+      const terminalAdopt = isExternalTerminalAdoptSession(ds);
+      const explicitOperatorRestart = ['slash', 'card', 'dashboard'].includes(observer.source);
+      if (blocksAdoptRestart(ds) && (!terminalAdopt || explicitOperatorRestart)) {
+        throw new Error('Cannot restart an external terminal or an unverified shared client');
+      }
+      const sharedClient = isRestartableSharedClient(ds);
+      if (sharedClient && (isRemoteBackendSession(ds) || !['slash', 'card', 'dashboard'].includes(observer.source))) {
+        throw new Error('Shared clients require an explicit local restart');
+      }
       if (ds.worker && !ds.worker.killed) {
         const restartTarget = ds.worker;
         const previousSessionModel = ds.session.model;
         const previousInitModel = ds.initConfig?.model;
         const applyPin = opts.applyModelPinNow && ds.session.cliId === 'codex' ? ds.session.modelPin : undefined;
-        const model = opts.topicEffort?.model ?? latestModelForRespawn(ds, { applyModelPinNow: !!applyPin });
+        const model = sharedClient ? undefined : opts.topicEffort?.model ?? latestModelForRespawn(ds, { applyModelPinNow: !!applyPin });
         const hadClearedAntigravityEffort = ds.antigravityEffortClearedForRespawn === true;
-        const pinEffort = latestPinEffortForRespawn(ds, applyPin ? model ?? undefined : undefined, { deferAntigravityReassertClear: true });
+        const pinEffort = sharedClient ? {} : latestPinEffortForRespawn(ds, applyPin ? model ?? undefined : undefined, { deferAntigravityReassertClear: true });
         const reassertedAntigravityEffort = hadClearedAntigravityEffort && pinEffort.reasoningEffort !== undefined && pinEffort.reasoningEffort !== null;
         const codexModelPinApply = applyPin && model
           ? { model, ...pinEffort, setAt: applyPin.setAt } : null;
-        const nextStatuslineLaunchGen = !opts.topicEffort ? randomUUID() : undefined;
+        const nextStatuslineLaunchGen = !sharedClient && !opts.topicEffort ? randomUUID() : undefined;
         if (opts.topicEffort) topicEffortRestartReadiness.set(ds.session.sessionId, { attemptId, worker: ds.worker, workerGeneration: ds.workerGeneration, workerReady: !!ds.workerReady, cliReady: !!ds.cliReady, requested: opts.topicEffort });
         // Snapshot the real pre-restart readiness for the untouched-receipt
         // rollback path (R19 P2-2), keyed by the coordinator attempt id.
@@ -13822,7 +13854,7 @@ export function requestSessionRestart(
         // In-worker respawn: the next prompt belongs to a NEW CLI generation.
         ds.cliReady = false;
         try {
-          const restartEnv = opts.topicEffort ? undefined : restartSessionEnvFields(ds);
+          const restartEnv = sharedClient || opts.topicEffort ? undefined : restartSessionEnvFields(ds);
           // Only Qoder sessions carry these keys; spreading an explicit
           // undefined/false onto other CLIs would change the exact restart IPC
           // shape asserted by crash-loop tests.
@@ -13927,8 +13959,9 @@ export function requestSessionRestart(
           // synchronously.
           const dispatchRestart = (queued?: boolean): void => {
             try {
-              restartTarget.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
-                ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
+              // A shared client must resume its frozen binding without applying bot launch defaults.
+              const launch = sharedClient ? { reason: 'operator' as const } : {
+                ...restartIpcReason(observer.source), ...cwdMove,
                 ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
                 ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
                 ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
@@ -13939,7 +13972,11 @@ export function requestSessionRestart(
                   triggerUserAuth: latestTriggerUserAuthForRespawn(ds),
                   replyDelivery: latestReplyDeliveryForRespawn(ds, restartEnv),
                   ...latestLaunchCommandsForRespawn(ds),
-                  ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
+                  ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }),
+              };
+              restartTarget.send({ type: 'restart', attemptId, ...launch,
+                ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
+              } as DaemonToWorker);
             } catch (sendError) {
               // Roll back the model in both paths.
               if (!opts.topicEffort && ds.session.model !== previousSessionModel) {
@@ -19391,7 +19428,7 @@ export function buildStreamingCardJson(ds: DaemonSession, status?: StreamStatus)
     ds.displayMode ?? 'hidden',
     ds.streamCardNonce,
     streamingCardPresentationImageKey(ds),
-    isSharedAdoptSession(ds),
+    cardAdoptMode(ds),
     false,
     localeForBot(ds.larkAppId),
     cardUsageLimit(ds),
@@ -31613,7 +31650,7 @@ function forkWorkerPrepared(
     // Startup commands run on every fresh spawn (incl. resume) so session-only
     // settings like `/effort ultracode` are re-established. Adopt sessions are
     // observed, not driven — forkAdoptWorker intentionally omits this.
-    startupCommands: agentCfg.startupCommands,
+    startupCommands: restartAttemptId && (existingAppServerEndpoint || sharedServer) ? undefined : agentCfg.startupCommands,
     // One-shot `/rename` for a fresh user-titled Claude Code / Grok / Cursor
     // session. Kept off startupCommands so an in-worker CLI restart, which
     // replays startupCommands, cannot overwrite a name the user changed later.
@@ -34218,7 +34255,6 @@ function setupWorkerHandlers(
   // Bridge mode (the v3 default for /adopt) hides the legacy takeover button.
   // Resume-import handoff can clear retained adoption after this handler was
   // installed (notably an upgraded in-flight row). Resolve at every card build.
-  const isAdopt = () => isSharedAdoptSession(ds);
   const showTakeover = false;
 
   const processFinalOutput = async (msg: Extract<WorkerToDaemon, { type: 'final_output' }>, outputControl?: OutputDeliveryControl): Promise<OutputReceipt | undefined> => {
@@ -36466,7 +36502,7 @@ function setupWorkerHandlers(
               ds.displayMode ?? 'hidden',
               ds.streamCardNonce,
               streamingCardPresentationImageKey(ds),
-              isAdopt(),
+              cardAdoptMode(ds),
               showTakeover,
               loc,
               initStatus === 'limited' ? ds.usageLimit : undefined,
@@ -36694,7 +36730,7 @@ function setupWorkerHandlers(
             ds.displayMode ?? 'hidden',
             ds.streamCardNonce,
             streamingCardPresentationImageKey(ds),
-            isAdopt(),
+            cardAdoptMode(ds),
             showTakeover,
             loc,
             initStatus === 'limited' ? ds.usageLimit : undefined,
@@ -36928,7 +36964,7 @@ function setupWorkerHandlers(
               ds.session.title || sessionCliDisplayName(ds, botCfg),
               effectiveCliId,
               undefined,
-              isSharedAdoptSession(ds),
+              cardAdoptMode(ds),
               loc,
               localCliReadyAtBuild,
               sessionRuntimeDisplayName(ds, botCfg),
@@ -36957,7 +36993,7 @@ function setupWorkerHandlers(
                 ds.session.title || sessionCliDisplayName(ds, botCfg),
                 effectiveCliId,
                 undefined,
-                isSharedAdoptSession(ds),
+                cardAdoptMode(ds),
                 loc,
                 true,
                 sessionRuntimeDisplayName(ds, botCfg),
@@ -37701,7 +37737,15 @@ function setupWorkerHandlers(
           }
           try {
             sessionStore.updateSession(ds.session);
+            // Mirror only an accepted, successfully persisted native identity.
+            // The worker already advanced its own init snapshot before publishing;
+            // leave this one stale on write failure so restart classification fails closed.
+            if (ds.initConfig) ds.initConfig.cliSessionId = msg.cliSessionId;
+            ds.nativeCliSessionIdPersistenceFailed = undefined;
           } catch (error) {
+            // updateSession restores the durable row on failure, which can make
+            // session/init look valid again although the worker already advanced.
+            ds.nativeCliSessionIdPersistenceFailed = msg.cliSessionId;
             if (managedImportNativeHandoff) {
               ds.adoptedFrom = managedImportNativeHandoff.runtime;
               ds.session.adoptedFrom = managedImportNativeHandoff.persisted;
@@ -39053,7 +39097,7 @@ function setupWorkerHandlers(
             mode,
             ds.streamCardNonce,
             streamingCardPresentationImageKey(ds),
-            isAdopt(),
+            cardAdoptMode(ds),
             showTakeover,
             loc,
             cardUsageLimit(ds),
@@ -39267,7 +39311,7 @@ function setupWorkerHandlers(
             mode,
             ds.streamCardNonce,
             streamingCardPresentationImageKey(ds),
-            isAdopt(),
+            cardAdoptMode(ds),
             showTakeover,
             loc,
             cardUsageLimit(ds),
@@ -39580,7 +39624,7 @@ function setupWorkerHandlers(
           mode,
           ds.streamCardNonce,
           streamingCardPresentationImageKey(ds),
-          isAdopt(),
+          cardAdoptMode(ds),
           showTakeover,
           loc,
           cardUsageLimit(ds),
@@ -40042,6 +40086,10 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored claude_exit from stale worker generation`);
           break;
         }
+        if (isPreRestartExit(worker, msg.episode)) {
+          logger.info(`[${t}] Ignored claude_exit from predecessor restart episode ${msg.episode}`);
+          break;
+        }
         // Read before any later step can move the screen state.
         const turnRunningAtExit = ds.lastScreenStatus === 'working';
         const idleAtExit = ds.lastScreenStatus === 'idle';
@@ -40163,6 +40211,7 @@ function setupWorkerHandlers(
           || ds.session !== workerSession
           || (exitedRuntime && !sameRuntime(exitedRuntime, controllerForSession(ds)?.currentRuntime()))
           || (exitedRuntime && restartAtExit !== restartCoordinator.activeAttemptId(ds.session.sessionId))
+          || isPreRestartExit(worker, msg.episode)
           || isSessionTransferring(ds)
         ) {
           logger.warn(`[${t}] Suppressed stale claude_exit lifecycle continuation`);
@@ -40234,6 +40283,13 @@ function setupWorkerHandlers(
 
         // Do NOT auto-restart in adopt mode — there's nothing to restart
         if (isSharedAdoptSession(ds)) {
+          // An exit that raced an accepted operator restart belongs to the old
+          // client. The correlated attempt now owns this worker's lifecycle;
+          // never disconnect its replacement or freeze the new card as a dead session.
+          if (restartCoordinator.activeAttemptId(ds.session.sessionId)) {
+            logger.info(`[${t}] Shared client exit yielded to correlated restart`);
+            break;
+          }
           logger.info(`[${t}] Shared adopted session ended`);
           resetStartingCardHealth(ds);
           // Freeze the streaming card
@@ -40244,7 +40300,7 @@ function setupWorkerHandlers(
               ds.session.sessionId, sessionAnchorId(ds), readUrl, turnTitle,
               ds.lastScreenContent ?? '', 'idle', effectiveCliId,
               ds.displayMode ?? 'hidden', ds.streamCardNonce, ds.currentImageKey,
-              isAdopt(), showTakeover, loc, undefined, writableTerminalLinkFor(ds),
+              cardAdoptMode(ds), showTakeover, loc, undefined, writableTerminalLinkFor(ds),
               isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
               getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId, { fresh: true }),
               sessionRuntimeDisplayName(ds, botCfg),
@@ -40484,7 +40540,7 @@ function setupWorkerHandlers(
               ds.session.sessionId, sessionAnchorId(ds), readUrl, turnTitle,
               ds.lastScreenContent ?? '', 'idle', effectiveCliId,
               ds.displayMode ?? 'hidden', ds.streamCardNonce, ds.currentImageKey,
-              isAdopt(), showTakeover, loc, undefined, writableTerminalLinkFor(ds),
+              cardAdoptMode(ds), showTakeover, loc, undefined, writableTerminalLinkFor(ds),
               isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
               getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId, { fresh: true }),
               sessionRuntimeDisplayName(ds, botCfg),
@@ -45209,6 +45265,7 @@ function setupWorkerHandlers(
     // daemon-initiated requestSessionRestart choke point.
     if ((msg as WorkerToDaemon)?.type === 'cli_restart_begin') {
       const reason = (msg as { reason?: string }).reason ?? 'worker_cli_restart';
+      noteWorkerRestartEpisode(worker, (msg as { episode?: number }).episode);
       try {
         callbacks?.onSessionRestartBegin?.(ds, {
           workerGeneration,
