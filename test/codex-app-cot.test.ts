@@ -272,12 +272,11 @@ describe('CodexAppCotCollector', () => {
     }
   });
 
-  it('keeps a completion-only tail across multi-block whitespace coordinates', () => {
+  it.each([false, true])('keeps a completion-only tail across multi-block whitespace coordinates (indexed=%s)', indexed => {
     // Real Codex 0.177 shape: summary blocks carry `summaryIndex`, deltas are
     // forwarded raw, and `summaryPartAdded` marks a new block. The stream trims
-    // only the global leading run and preserves later blocks' leading spaces as
-    // internal separators; the authoritative alignment candidate must share that
-    // coordinate, otherwise a completion-only tail is silently dropped.
+    // each block's leading run when indexed; legacy deltas without indices keep
+    // later padding as internal separators. Both must retain completion-only text.
     const collect = (
       first: { delta: string; block: string },
       second: { delta: string; block: string },
@@ -285,9 +284,9 @@ describe('CodexAppCotCollector', () => {
       const collector = new CodexAppCotCollector();
       const id = 'r';
       const entries = [
-        ...collector.observe('item/reasoning/summaryTextDelta', { itemId: id, summaryIndex: 0, delta: first.delta }),
-        ...collector.observe('item/reasoning/summaryPartAdded', { itemId: id, summaryIndex: 1 }),
-        ...collector.observe('item/reasoning/summaryTextDelta', { itemId: id, summaryIndex: 1, delta: second.delta }),
+        ...collector.observe('item/reasoning/summaryTextDelta', { itemId: id, ...(indexed ? { summaryIndex: 0 } : {}), delta: first.delta }),
+        ...collector.observe('item/reasoning/summaryPartAdded', { itemId: id, ...(indexed ? { summaryIndex: 1 } : {}) }),
+        ...collector.observe('item/reasoning/summaryTextDelta', { itemId: id, ...(indexed ? { summaryIndex: 1 } : {}), delta: second.delta }),
         ...collector.observe('item/completed', {
           item: { id, type: 'reasoning', summary: [first.block, second.block] },
         }),
@@ -316,6 +315,77 @@ describe('CodexAppCotCollector', () => {
       { delta: 'First.', block: 'First.' },
       { delta: '\n\n\tSecond.', block: '\tSecond. Completion-only tail.' },
     )).toBe('First. Second. Completion-only tail.');
+  });
+
+  it.each(['single delta', 'split padding', 'ideographic padding', 'index only', 'part only'])(
+    'preserves streamed later summary blocks after over-long leading whitespace (%s, #5763)', mode => {
+      const collector = new CodexAppCotCollector();
+      const padding = mode === 'ideographic padding' ? '　'.repeat(1_000) : ' '.repeat(3_000);
+      const deltas = mode === 'split padding' || mode === 'ideographic padding'
+        ? ['\n\n', padding.slice(0, padding.length / 2), padding.slice(padding.length / 2), 'Second.']
+        : [`\n\n${padding}Second.`];
+      const entries = [
+        ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', summaryIndex: 0, delta: 'First.' }),
+        ...(mode === 'index only' ? [] : collector.observe('item/reasoning/summaryPartAdded', { itemId: 'r', summaryIndex: 1 })),
+        ...deltas.flatMap(delta => collector.observe('item/reasoning/summaryTextDelta', {
+          itemId: 'r', ...(mode === 'part only' ? {} : { summaryIndex: 1 }), delta,
+        })),
+        ...collector.observe('item/completed', {
+          item: { id: 'r', type: 'reasoning', summary: ['First.', `${padding}Second. Completion-only tail.`] },
+        }),
+      ];
+      const text = entries.map(entry => entry.kind === 'thinking' ? entry.text : '').join(' ');
+      expect(text).toBe('First. Second. Completion-only tail.');
+    },
+  );
+
+  it('keeps indexed blocks stream-only and preserves spaces inside a block', () => {
+    const collector = new CodexAppCotCollector();
+    const send = (summaryIndex: number, delta: string) => collector.observe(
+      'item/reasoning/summaryTextDelta', { itemId: 'r', summaryIndex, delta },
+    );
+    const entries = [
+      ...send(0, 'First.'),
+      ...send(1, ' '.repeat(3_000)),
+      ...send(1, 'Two'),
+      // Repeated notification for the same part must not restart trimming.
+      ...collector.observe('item/reasoning/summaryPartAdded', { itemId: 'r', summaryIndex: 1 }),
+      ...send(1, ' words.'),
+      ...send(2, '　'.repeat(1_000)),
+      ...send(3, 'Third.'),
+      ...collector.observe('item/completed', { item: { id: 'r', type: 'reasoning' } }),
+    ];
+    expect(entries.map(entry => entry.kind === 'thinking' ? entry.text : '').join(' '))
+      .toBe('First. Two words. Third.');
+  });
+
+  it.each(['a'.repeat(2_500), '思'.repeat(1_000)])('keeps the same shared cap after removing block padding (%#)', body => {
+    const collect = (padding: string) => {
+      const collector = new CodexAppCotCollector();
+      return [
+        ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', summaryIndex: 0, delta: 'First.' }),
+        ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', summaryIndex: 1, delta: padding + body }),
+        ...collector.observe('item/completed', { item: { id: 'r', type: 'reasoning', summary: ['First.', padding + body] } }),
+      ];
+    };
+    const entries = collect(' '.repeat(3_000));
+    expect(entries).toEqual(collect(''));
+    for (const entry of entries) expect(normalizeCodexAppCotMarker({ turnId: 'om_1', entries: [entry] }))
+      .toEqual({ turnId: 'om_1', entries: [entry] });
+  });
+
+  it('clears indexed block state on completion and reset', () => {
+    const collector = new CodexAppCotCollector();
+    const send = (itemId: string, delta: string) => collector.observe(
+      'item/reasoning/summaryTextDelta', { itemId, summaryIndex: 1, delta },
+    );
+    expect(send('r', 'Old.')).toEqual([{ kind: 'thinking', text: 'Old.' }]);
+    expect(send('other', 'Other.')).toEqual([{ kind: 'thinking', text: 'Other.' }]);
+    expect(collector.observe('item/completed', { item: { id: 'r', type: 'reasoning' } })).toEqual([]);
+    expect(send('r', `${' '.repeat(3_000)}New.`)).toEqual([{ kind: 'thinking', text: 'New.' }]);
+    collector.reset();
+    expect(send('r', `${' '.repeat(3_000)}Reset.`)).toEqual([{ kind: 'thinking', text: 'Reset.' }]);
+    expect(send('other', `${' '.repeat(3_000)}Independent.`)).toEqual([{ kind: 'thinking', text: 'Independent.' }]);
   });
 
   it('prefers the cap-safe candidate when a completion-only later block has long leading whitespace', () => {
