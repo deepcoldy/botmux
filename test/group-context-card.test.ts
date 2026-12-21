@@ -703,3 +703,22 @@ describe('isRuntimeOnlyLegacyCard conservative leaves (round 10)', () => {
     ]))).toBe(true);
   });
 });
+
+describe('isRuntimeOnlyLegacyCard control evidence and icon pairing (round 11)', () => {
+  const card = (elements: unknown[]) => JSON.stringify({ schema: '2.0', body: { elements } });
+  it('does not treat a generic author-link button alone as runtime', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'button', text: { content: 'Read the report' } },
+    ]))).toBe(false);
+  });
+  it.each([
+    ['✅ Working', '✅'],
+    ['💭 Completed', '💭'],
+  ])('rejects mismatched icon/label pair %s', (text) => {
+    expect(isRuntimeOnlyLegacyCard(card([{ tag: 'markdown', content: text }]))).toBe(false);
+  });
+  it('accepts correctly paired icon/label statuses without ** markers', () => {
+    expect(isRuntimeOnlyLegacyCard(card([{ tag: 'markdown', content: '✅ 已完成 · 12.0s' }]))).toBe(true);
+    expect(isRuntimeOnlyLegacyCard(card([{ tag: 'markdown', content: '💭 处理中 · 12.0s' }]))).toBe(true);
+  });
+});

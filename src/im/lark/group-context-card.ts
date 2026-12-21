@@ -411,8 +411,6 @@ export function projectGroupContextCard(
   return { kind: 'unresolved' };
 }
 
-// Bounded legacy runtime-status labels (same allowlist as LEGACY_STATUS).
-const RUNTIME_STATUS_LABEL = /^(?:等待执行|等待响应|Queued|Waiting for a response|处理中|Working|等待你确认|Waiting for your response|正在停止|已停止|Stopping|Stopped|已完成|Completed|执行失败|Failed|执行状态待确认|Interrupted)$/u;
 const DESKTOP_BODY_STATUS = /^\[卡片: 🖥️ [^\r\n]*— (?:启动中…|工作中|等待输入|已处理 · 判定无需回复|已完成|正在分析…|长时间无进展|已中断|限额已达|可重试|Starting…|Working|Awaiting input|Handled · no reply needed|Completed|Analyzing…|No recent progress|Interrupted|Limit reached|Ready to retry)(?:[：:][^\r\n]*)?\]$/u;
 const DESKTOP_HEADER_STATUS = /^🖥️ [^\r\n]*— (?:启动中…|工作中|等待输入|已处理 · 判定无需回复|已完成|正在分析…|长时间无进展|已中断|限额已达|可重试|Starting…|Working|Awaiting input|Handled · no reply needed|Completed|Analyzing…|No recent progress|Interrupted|Limit reached|Ready to retry)(?:[：:][^\r\n]*)?$/u;
 const MEDIA_OR_DATA_TAG = /^(?:img|image|img_v2|table|chart)$/u;
@@ -437,18 +435,33 @@ function combineAnalysis(parts: CardAnalysis[]): CardAnalysis {
   };
 }
 
+// Bounded legacy runtime-status labels paired with their status icon (same
+// pairing as the projector's LEGACY_STATUS). Icon/label must match; a mismatched
+// pair such as `✅ Working` or `💭 Completed` is ordinary authored text.
+const ICON_STATUS_LABELS: Record<string, RegExp> = {
+  '⏳': /^(?:Queued|等待执行|Waiting for a response|等待响应)$/u,
+  '💭': /^(?:Working|处理中)$/u,
+  '🙋': /^(?:Waiting for your response|等待你确认)$/u,
+  '⏹': /^(?:Stopping|正在停止|Stopped|已停止)$/u,
+  '✅': /^(?:Completed|已完成)$/u,
+  '❌': /^(?:Failed|执行失败)$/u,
+  '⚠': /^(?:Interrupted|执行状态待确认)$/u,
+};
+const STATUS_ICON = /^(?:⏳|💭|🙋|⏹️?|✅|❌|⚠️?)/u;
+
 /** Recognize a single runtime status line. CardKit textStyle=bold normalizes
- *  away the Markdown `**`, so match the bounded label with or without markers,
- *  but the generic label form still requires the bounded status icon: a bare
- *  authored word such as `Working`/`Completed` is not sufficient evidence. */
+ *  away the Markdown `**`, so match the bounded paired form with or without
+ *  markers; the generic form still requires its legacy icon + label pairing. */
 function isRuntimeStatusLine(raw: string): boolean {
   const t = raw.replace(/\*\*/g, '').trim();
   if (!t || /[\r\n]/u.test(t)) return false;
   if (DESKTOP_BODY_STATUS.test(raw.trim()) || DESKTOP_HEADER_STATUS.test(raw.trim())) return true;
   const withoutDuration = t.replace(/\s*·\s*\d+(?:\.\d+)?s$/u, '').trim();
-  const match = withoutDuration.match(/^(?:⏳|💭|🙋|⏹️?|✅|❌|⚠️?)\s*(.+)$/u);
-  if (!match) return false;
-  return RUNTIME_STATUS_LABEL.test(match[1].trim());
+  const iconMatch = withoutDuration.match(STATUS_ICON);
+  if (!iconMatch) return false;
+  const icon = iconMatch[0].replace(/️$/u, '');
+  const label = withoutDuration.slice(iconMatch[0].length).trim();
+  return ICON_STATUS_LABELS[icon]?.test(label) ?? false;
 }
 
 /** Recursive, shape-tolerant analysis. Arrays (including Format A's nested
@@ -476,8 +489,11 @@ function analyzeCardValue(value: unknown, depth: number): CardAnalysis {
   if (node.tag === 'collapsible_panel' && isLegacyProcess(node)) {
     return { runtimeSignal: true, authored: false, uncertain: false };
   }
+  // Generic controls/dividers are ignorable but must NOT supply runtime evidence
+  // on their own: a plain author-link button (`Read the report`) is authored
+  // content and a button-only card must not be skipped as runtime.
   if (node.tag === 'button' || node.tag === 'hr' || node.tag === 'hr_divider') {
-    return { runtimeSignal: true, authored: false, uncertain: false };
+    return EMPTY_ANALYSIS;
   }
   if (typeof node.tag === 'string' && MEDIA_OR_DATA_TAG.test(node.tag)) {
     return { runtimeSignal: false, authored: true, uncertain: false };
