@@ -756,7 +756,8 @@ export class DecisionBoardService {
         const view: BoardView = isBoardView(req.view) ? req.view : 'all';
         const items = store.listItems(app, view).map(i => ({
           seq: i.seq, title: i.title, state: i.state, stateLabel: BOARD_STATE_LABELS[this.deps.locale()][i.state],
-          ...(i.stage ? { stage: i.stage } : {}), ...(i.key ? { key: i.key } : {}), ...(i.repo ? { repo: i.repo } : {}),
+          ...(i.stage ? { stage: i.stage } : {}), ...(i.progress ? { progress: i.progress } : {}),
+          ...(i.key ? { key: i.key } : {}), ...(i.repo ? { repo: i.repo } : {}),
           pendingDecisions: i.pendingDecisions, updatedAt: i.updatedAt, lastActivityAt: i.lastActivityAt, ownActivityAt: i.ownActivityAt,
           ...(i.nextCheckAt !== undefined ? { nextCheckAt: i.nextCheckAt } : {}),
           ...(i.waitingOn ? { waitingOn: i.waitingOn } : {}),
@@ -764,6 +765,9 @@ export class DecisionBoardService {
           ...(i.parent ? { parentSeq: i.parent.seq } : {}), ...(i.childStats ? { childStats: i.childStats } : {}),
           ...(i.children?.length ? { children: i.children } : {}),
           ...this.itemLinks(i.seq),
+          // CLI/入口日报需要可点击的真实飞书话题链接；itemLinks 只给 Dashboard URL，
+          // 这里与 show 同一套 renderLinks，把 thread/chat 渲染成 applink。
+          ...(i.links?.length ? { links: this.renderLinks(i.links, i.primaryChat) } : {}),
           ...this.chatState(i, i.links),
           ...(this.withVisibleHint(i).hint ? { hint: i.hint } : {}),
         }));
