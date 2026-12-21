@@ -492,6 +492,29 @@ describe('CodexAppCotCollector', () => {
       .not.toContain('Completely rewritten summary.');
   });
 
+  it('does not let the cap marker coordinate break tail recovery on chunked newline padding', () => {
+    // Review follow-up to #5813: when a newline-rich over-long run is delivered
+    // in chunks, boundary advancement can move `emitted` onto the synthetic cap
+    // "…" coordinate. Mapping that consumed prefix onto the normalized candidate
+    // must ignore the marker (it is never emitted text), otherwise the offset
+    // alignment rejects the whole tail and the real last block is lost.
+    const pad = `${' '.repeat(1_900)}${'\n'.repeat(100)}`;
+    const stream = `First.${pad}Second.`;
+    const collector = new CodexAppCotCollector();
+    const entries = [];
+    for (let index = 0; index < stream.length; index += 100) {
+      entries.push(...collector.observe('item/reasoning/summaryTextDelta', {
+        itemId: 'r',
+        delta: stream.slice(index, index + 100),
+      }));
+    }
+    entries.push(...collector.observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: ['First.', `${pad}Second.`] },
+    }));
+    expect(entries.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .toEqual(['First.', 'Second.']);
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [

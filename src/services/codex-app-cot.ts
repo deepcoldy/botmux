@@ -244,7 +244,16 @@ function recoverNormalizedTail(
   if (alignNonWhitespacePrefix(capPoisoned ? streamedBase : streamedFull, normalized) === undefined) {
     return undefined;
   }
-  const offset = alignNonWhitespacePrefix(streamedFull.slice(0, emitted), normalized);
+  const emittedSlice = streamedFull.slice(0, emitted);
+  // `emitted` can advance across whitespace-only chunks all the way to the cap
+  // marker's coordinate, so the consumed prefix may include the synthetic "…".
+  // That marker is never real emitted text; drop it before mapping coordinates.
+  // If `emitted` overshot the (possibly byte-shrunk) buffer, leave the prefix as
+  // is so strict alignment aborts instead of re-emitting a boundary character.
+  const offsetPrefix = capPoisoned && emitted <= streamedFull.length
+    ? stripSyntheticCapEllipsis(emittedSlice)
+    : emittedSlice;
+  const offset = alignNonWhitespacePrefix(offsetPrefix, normalized);
   if (offset === undefined) return undefined;
   return normalized.slice(offset).trim();
 }
