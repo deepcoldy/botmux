@@ -4817,6 +4817,19 @@ function historyMessageSender(message: any): {
   };
 }
 
+/**
+ * 单条消息回读的 items 可能夹带合并转发的子消息或其它 ID 的记录。后续 @ 判定、
+ * 身份补齐与派发都只能针对请求的那一条：按 message_id 精确选行；找不到时返回
+ * undefined，绝不回退 items[0]，否则事件 A 会把消息 B 派发给下游。
+ */
+function selectExactReadbackMessage(readback: any, messageId: string): any | undefined {
+  if (Array.isArray(readback?.items)) {
+    return readback.items.find((item: any) => item?.message_id === messageId);
+  }
+  const wrapped = readback?.message;
+  return wrapped && wrapped?.message_id === messageId ? wrapped : undefined;
+}
+
 function larkReceiveEventFromHistoryMessage(
   message: any,
   chatId: string,
@@ -10916,10 +10929,11 @@ export function createLarkEventDispatcherRuntime(
 
   // 群成员可能在应用通讯录可见范围外（41050）。只从本条消息取真人发送者身份，
   // 不使用编辑操作者或话题根的身份；消息接口未返回 union_id 时沿用通讯录查询。
+  // 调用方已按 messageId 精确选出回读行，data.message.message_id 与 messageId 一致。
   async function hydrateReadbackSenderUnionId(data: any, messageId: string): Promise<void> {
     const senderId = data.sender.sender_id;
     if (!senderId.open_id) return;
-    const fromMessage = data.sender.sender_type === 'user' && data.message.message_id === messageId
+    const fromMessage = data.sender.sender_type === 'user'
       ? await resolveMessageSenderUnionId(larkAppId, messageId)
       : null;
     const unionId = fromMessage ?? await resolveUnionIdFromOpenId(larkAppId, senderId.open_id);
@@ -10961,9 +10975,9 @@ export function createLarkEventDispatcherRuntime(
         logger.warn(`[message-updated:${larkAppId}] 回读消息失败，忽略编辑事件 msg=${messageId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
         return;
       }
-      const current = readback?.items?.[0] ?? readback?.message;
+      const current = selectExactReadbackMessage(readback, messageId);
       if (!current) {
-        logger.warn(`[message-updated:${larkAppId}] 回读无消息内容，忽略编辑事件 msg=${messageId.substring(0, 12)}`);
+        logger.warn(`[message-updated:${larkAppId}] 回读未包含请求消息，忽略编辑事件 msg=${messageId.substring(0, 12)}`);
         return;
       }
       observeSessionHistoryLive({
@@ -11196,9 +11210,11 @@ export function createLarkEventDispatcherRuntime(
       );
       return 'retry';
     }
-    const current = readback?.items?.[0] ?? readback?.message;
+    const current = selectExactReadbackMessage(readback, messageId);
     if (!current) {
-      logger.debug(`[mention-reverify:${larkAppId}] 回读无消息（稍后重试） msg=${messageId.substring(0, 12)}`);
+      logger.debug(
+        `[mention-reverify:${larkAppId}] 回读未包含请求消息（稍后重试） msg=${messageId.substring(0, 12)}`,
+      );
       return 'retry';
     }
     // 与编辑补 @ 同构的 REST → receive 形态归一化；群上下文在原消息入站时已采集，

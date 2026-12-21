@@ -18673,16 +18673,13 @@ describe('im.message.updated_v1 — 编辑消息补 @（延迟首次 @）', () =
     });
   });
 
-  it('does not attach the event message union_id to a mismatched readback row sender', async () => {
-    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_row_sender'], regularGroupReplyMode: 'new-topic' });
+  it('ignores the update event when the readback has no row matching the event message', async () => {
     const eventMessageId = 'om_updated_mismatch';
-    const rowMessageId = 'om_other_row';
-    // 回读首行是另一条消息（多 item/合并转发畸形响应）：行内 open_id 属于另一个发送者。
+    // 回读首行是另一条消息（多 item/合并转发畸形响应）：不得把事件 A 派成消息 B。
     mockGetMessageDetail.mockResolvedValueOnce({
-      items: [makeReadbackItem({ messageId: rowMessageId, mentioned: true, senderOpenId: 'ou_row_sender' })],
+      items: [makeReadbackItem({ messageId: 'om_other_row', mentioned: true, senderOpenId: 'ou_row_sender' })],
     });
     mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_event_sender');
-    mockResolveUnionIdFromOpenId.mockResolvedValue('on_row_sender');
 
     await capturedHandlers['im.message.updated_v1']({
       ...makeUpdatedEvent(eventMessageId, 'evt-updated-mismatch'),
@@ -18690,12 +18687,33 @@ describe('im.message.updated_v1 — 编辑消息补 @（延迟首次 @）', () =
     });
     await flushEventWork();
 
-    // 行与事件消息不一致时，不得把事件消息解析出的 union_id 配到该行 open_id 上；
-    // 只允许按行自身的 open_id 走通讯录回退。
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    // 精确选行失败后在身份补齐之前即返回，不触发任何身份查询。
     expect(mockResolveMessageSenderUnionId).not.toHaveBeenCalled();
-    expect(mockResolveUnionIdFromOpenId).toHaveBeenCalledWith(MY_APP_ID, 'ou_row_sender');
+    expect(mockResolveUnionIdFromOpenId).not.toHaveBeenCalled();
+  });
+
+  it('dispatches the matching row when a multi-item readback lists the requested message after another row', async () => {
+    const messageId = 'om_updated_multi';
+    mockGetMessageDetail.mockResolvedValueOnce({
+      items: [
+        makeReadbackItem({ messageId: 'om_forwarded_row', mentioned: false, senderOpenId: 'ou_other' }),
+        makeReadbackItem({ messageId, mentioned: true }),
+      ],
+    });
+    mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_message_sender');
+
+    await capturedHandlers['im.message.updated_v1']({
+      ...makeUpdatedEvent(messageId, 'evt-updated-multi'),
+      operator: { operator_id: { open_id: 'ou_operator' } },
+    });
+    await flushEventWork();
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic.mock.calls[0][0].message.message_id).toBe(messageId);
     expect(handlers.handleNewTopic.mock.calls[0][0].sender.sender_id).toEqual({
-      open_id: 'ou_row_sender', union_id: 'on_row_sender',
+      open_id: USER_OPEN_ID, union_id: 'on_message_sender',
     });
   });
 
@@ -20040,6 +20058,26 @@ describe('im.message.receive_v1 — mention late-resolution reverify', () => {
     expect(handlers.handleNewTopic.mock.calls[0][0].sender.sender_id).toEqual({
       open_id: USER_OPEN_ID, union_id: 'on_late_sender',
     });
+  });
+
+  it('retries without dispatching when the reverify readback has no matching row', async () => {
+    const messageId = 'om_reverify_mismatch';
+    await capturedHandlers['im.message.receive_v1'](raceEvent(messageId, 'chat-race'));
+    await settle();
+    // 回读首行是另一条消息且恰好 @ 本 bot：旧代码取 items[0] 会把消息 B 派发出去。
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om_other_row', 'chat-race', MY_OPEN_ID));
+
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(1);
+    expect(mockResolveMessageSenderUnionId).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    // 无匹配行按 retry 处理：进入下一档重试，而不是放弃或派发错消息。
+    await vi.advanceTimersByTimeAsync(7_000 - 2_500);
+    await settle();
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(2);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
   it('resolves the sender union_id and p2p chat type before replaying the REST row', async () => {
