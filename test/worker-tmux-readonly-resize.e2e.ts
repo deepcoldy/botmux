@@ -66,8 +66,14 @@ describe('worker tmux Web Terminal resize ownership', () => {
     mkdirSync(dataDir, { recursive: true });
     const fakeCli = join(root, 'fake-claude');
     writeFileSync(fakeCli, `#!/usr/bin/env node
+function draw() {
+  const c = process.stdout.columns || 160, r = process.stdout.rows || 50;
+  process.stdout.write('\\x1b[?1049h\\x1b[H\\x1b[2JGRID-' + c + 'x' + r + '-' + 'W'.repeat(c));
+}
 process.stdin.setRawMode?.(true);
 process.stdin.resume();
+process.stdout.on('resize', draw);
+draw();
 setInterval(() => {}, 1_000);
 `);
     chmodSync(fakeCli, 0o755);
@@ -144,6 +150,19 @@ setInterval(() => {}, 1_000);
       () => readFrames.join('').includes('\x1b]1989;follower;100;40\x07'),
       `read-only follower did not receive writable grid update: ${JSON.stringify(readFrames)}`,
     );
+
+    // 不经 worker.resize：模拟 Dashboard / 本机客户端直接改共享 pane。
+    // 检测前已按旧网格到达的字节由权威 snapshot 修复，检测后的字节必须排在重钉之后。
+    const externalStart = readFrames.length;
+    execFileSync('tmux', [...workerTmuxArgs(), 'resize-window', '-t', tmuxSession, '-x', '120', '-y', '45']);
+    await waitFor(() => paneSize(tmuxSession) === '120x45', `external pane size: ${paneSize(tmuxSession)}`);
+    await waitFor(() => {
+      const external = readFrames.slice(externalStart).join('');
+      const pin = external.indexOf('\x1b]1989;follower;120;45\x07');
+      const reset = external.indexOf('\x1b]1989;history;0\x07', pin);
+      const marker = external.indexOf('GRID-120x45', reset);
+      return pin >= 0 && reset > pin && marker > reset;
+    }, `external resize did not re-pin and rebase the read-only viewer: ${JSON.stringify(readFrames.slice(externalStart))}`);
     readSocket.close();
     writeSocket.close();
 

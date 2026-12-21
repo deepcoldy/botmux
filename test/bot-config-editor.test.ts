@@ -481,12 +481,13 @@ describe('applyBotConfigEdits', () => {
     expect(cleared.allowedChatGroups).toBeUndefined();
   });
 
-  it('edits foldBackgroundUpdates as default-OFF sparse boolean (only true persists)', () => {
+  it('edits foldBackgroundUpdates as default-ON sparse boolean (only false persists)', () => {
     const base = { larkAppId: 'app', larkAppSecret: 'secret', cliId: 'claude-code' };
-    expect(applyBotConfigEdits(base, { foldBackgroundUpdates: 'true' }).foldBackgroundUpdates).toBe(true);
-    expect(applyBotConfigEdits(base, { foldBackgroundUpdates: 'on' }).foldBackgroundUpdates).toBe(true);
-    expect(applyBotConfigEdits({ ...base, foldBackgroundUpdates: true }, { foldBackgroundUpdates: 'false' }).foldBackgroundUpdates).toBeUndefined();
-    expect(applyBotConfigEdits({ ...base, foldBackgroundUpdates: true }, { foldBackgroundUpdates: '-' }).foldBackgroundUpdates).toBeUndefined();
+    expect(applyBotConfigEdits(base, { foldBackgroundUpdates: 'true' }).foldBackgroundUpdates).toBeUndefined();
+    expect(applyBotConfigEdits(base, { foldBackgroundUpdates: 'on' }).foldBackgroundUpdates).toBeUndefined();
+    expect(applyBotConfigEdits(base, { foldBackgroundUpdates: 'false' }).foldBackgroundUpdates).toBe(false);
+    expect(applyBotConfigEdits({ ...base, foldBackgroundUpdates: true }, { foldBackgroundUpdates: 'false' }).foldBackgroundUpdates).toBe(false);
+    expect(applyBotConfigEdits({ ...base, foldBackgroundUpdates: false }, { foldBackgroundUpdates: '-' }).foldBackgroundUpdates).toBeUndefined();
     expect(() => applyBotConfigEdits(base, { foldBackgroundUpdates: 'maybe' })).toThrow();
   });
 

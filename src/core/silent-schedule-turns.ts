@@ -95,10 +95,81 @@ export function resolveDeferredScheduledTurnId(ds: DaemonSession, turnId?: strin
     ? run.turnId : undefined;
 }
 
+function hasTrailingUnattributedSilentSchedule(ds: DaemonSession, now: number): boolean {
+  const lastNonSilentSeq = ds.lastNonSilentTurnSeq ?? 0;
+  const currentGeneration = ds.workerGeneration ?? ds.session.workerGeneration;
+  const screenTurnId = ds.lastScreenTurnGeneration !== undefined
+    && ds.lastScreenTurnGeneration === currentGeneration
+    ? ds.lastScreenTurnId : undefined;
+
+  // Pick the newest silent admission that itself owns execution/terminal
+  // evidence. The newest *armed* turn may only be queued behind an earlier
+  // executed turn; its lack of evidence must not hide the earlier turn's tail
+  // (A executed → B queued → A terminal → A idle). Walk admissions in
+  // descending sequence order and skip ones with no ownership evidence.
+  const candidates: { turnId: string; seq: number }[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (turnId: string | undefined, seq: number | undefined): void => {
+    if (!turnId || seen.has(turnId)) return;
+    seen.add(turnId);
+    candidates.push({ turnId, seq: seq ?? 0 });
+  };
+  if (ds.latestSilentScheduledTurn) {
+    addCandidate(ds.latestSilentScheduledTurn.turnId, ds.latestSilentScheduledTurn.seq);
+  }
+  for (const [turnId, meta] of ds.silentScheduledTurnMeta ?? new Map()) {
+    addCandidate(turnId, meta?.seq);
+  }
+  for (const turnId of ds.silentScheduledTurns?.keys() ?? []) {
+    addCandidate(turnId, ds.silentScheduledTurnMeta?.get(turnId)?.seq);
+  }
+  candidates.sort((a, b) => b.seq - a.seq);
+
+  let ownedTurnId: string | undefined;
+  for (const candidate of candidates) {
+    if (candidate.seq <= lastNonSilentSeq) continue;
+    if (!isSilentScheduledTurn(ds, candidate.turnId, now)) continue;
+    const ownsExecution = screenTurnId === candidate.turnId
+      || (ds.lastTurnTerminalTurnId === candidate.turnId && ds.lastTurnTerminalStatus !== undefined)
+      || ds.terminalIdentityTurnIds?.has(candidate.turnId) === true;
+    if (ownsExecution) {
+      ownedTurnId = candidate.turnId;
+      break;
+    }
+  }
+  if (!ownedTurnId) return false;
+
+  // A queued silent turn must not inherit the tail of the human turn that is
+  // still executing ahead of it. Busy screen provenance is generation-scoped;
+  // an unsettled non-silent currentTurnId is the admission-side equivalent.
+  if (screenTurnId && !isSilentScheduledTurn(ds, screenTurnId, now)) return false;
+  const currentTurnId = ds.currentTurnId;
+  const currentTurnSettled = !!currentTurnId && (
+    (ds.lastTurnTerminalTurnId === currentTurnId && ds.lastTurnTerminalStatus !== undefined)
+    || ds.terminalIdentityTurnIds?.has(currentTurnId) === true
+  );
+  if (currentTurnId && !currentTurnSettled && !isSilentScheduledTurn(ds, currentTurnId, now)) return false;
+  return true;
+}
+
+/** Return true only for the newest worker-issued submission still remembered by
+ * the daemon. Older IDs remain replay tombstones, not authority for new frames. */
+function hasCurrentDirectSubmitEpisode(ds: DaemonSession, directSubmitId: string | undefined): boolean {
+  if (!directSubmitId) return false;
+  const submissions = ds.directInputSubmissions;
+  const current = submissions?.get(directSubmitId);
+  if (!current) return false;
+  for (const entry of submissions!.values()) {
+    if (entry.order > current.order) return false;
+  }
+  return true;
+}
+
 export function isSilentScheduledTurn(
   ds: DaemonSession,
   turnId?: string,
   now = Date.now(),
+  opts?: { directSubmit?: boolean; busyFrame?: boolean; directSubmitId?: string },
 ): boolean {
   const run = turnId ? ds.session?.scheduledRuns?.[turnId]
     ?? (ds.session?.scheduledRun?.turnId === turnId ? ds.session.scheduledRun : undefined) : undefined;
@@ -109,7 +180,21 @@ export function isSilentScheduledTurn(
   // capture identity before its trailing idle frame; neither that nor registry
   // expiry may make this still-hidden run loud. Explicit other turns stay exact.
   if (resolveDeferredScheduledTurnId(ds, turnId)) return true;
-  if (!turnId) return false;
+  // A structured silent turn can retire the worker's capture identity before
+  // its trailing idle frame. Rebind only while the latest silent admission is
+  // still newer than every human/non-silent admission; explicit direct-submit
+  // evidence bypasses this inference, never an exact silent turn id or the
+  // dedicated deferred-run fence above. The inference is for the trailing IDLE
+  // tail: a live busy/working frame is new execution (native-wake / human
+  // pre-ready submit) and must stay visible; stale busy residue is handled by
+  // the earlier stale-post-terminal gate, not by this idle-tail rebinding.
+  if (!turnId) {
+    if (opts?.directSubmit === true || opts?.busyFrame === true) return false;
+    // Worker-attested episode identity distinguishes the new submission's own
+    // closing idle from the older silent turn's otherwise identical idle tail.
+    if (hasCurrentDirectSubmitEpisode(ds, opts?.directSubmitId)) return false;
+    return hasTrailingUnattributedSilentSchedule(ds, now);
+  }
   const armedAt = ds.silentScheduledTurns?.get(turnId);
   if (armedAt === undefined) return false;
   if (now - armedAt <= SILENT_TURN_TTL_MS) return true;

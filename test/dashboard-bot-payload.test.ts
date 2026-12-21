@@ -224,10 +224,11 @@ describe('dashboard bot payload helpers', () => {
       .toMatchObject({ autoboundChatCount: 1052, oncallChatCount: null });
   });
 
-  it('defaults foldBackgroundUpdates to false, passes true through, rejects non-booleans, and preserves it for offline bots', () => {
-    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).foldBackgroundUpdates).toBe(false);
+  it('defaults foldBackgroundUpdates to true, preserves explicit false, sanitizes non-booleans, and keeps sparse offline overrides', () => {
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).foldBackgroundUpdates).toBe(true);
     expect(botDefaultsPayload({ larkAppId: 'app' }, { foldBackgroundUpdates: true }).foldBackgroundUpdates).toBe(true);
-    expect(botDefaultsPayload({ larkAppId: 'app' }, { foldBackgroundUpdates: 'true' }).foldBackgroundUpdates).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { foldBackgroundUpdates: false }).foldBackgroundUpdates).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { foldBackgroundUpdates: 'false' }).foldBackgroundUpdates).toBe(true);
     expect(sparseOverridesFromRawBotConfig({ foldBackgroundUpdates: true }).foldBackgroundUpdates).toBe(true);
     expect(sparseOverridesFromRawBotConfig({ foldBackgroundUpdates: false }).foldBackgroundUpdates).toBe(false);
     expect(sparseOverridesFromRawBotConfig({}).foldBackgroundUpdates).toBeUndefined();

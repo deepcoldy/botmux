@@ -2805,12 +2805,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   followUpReply?: boolean;
   /**
-   * Opt-in (default off): when the AI watches a long-running background task
-   * (CI, builds, logs), keep intermediate waiting updates inside the
-   * thinking/progress fold instead of posting new chat messages; the initial
-   * reply, user-actionable questions, and the final report when the task
-   * finishes/fails/times out are still sent normally. Persisted only when
-   * true; pushed live to running workers via `set_fold_background_updates`.
+   * Default ON: when the AI watches a long-running background task (CI, builds,
+   * logs), keep intermediate waiting updates inside the thinking/progress fold
+   * instead of posting new chat messages; the initial reply, user-actionable
+   * questions, and the final report when the task finishes/fails/times out are
+   * still sent normally. Only explicit false is persisted; true/absent both mean
+   * enabled. Changes are pushed live via `set_fold_background_updates`.
    */
   foldBackgroundUpdates?: boolean;
   /**
@@ -6082,7 +6082,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true || undefined,
       goalStatusCard: entry.goalStatusCard === true || undefined,
       followUpReply: entry.followUpReply === true || undefined,
-      foldBackgroundUpdates: entry.foldBackgroundUpdates === true || undefined,
+      foldBackgroundUpdates: entry.foldBackgroundUpdates === false ? false : undefined,
       privateCard: entry.privateCard === true || undefined,
       replyCardActions: entry.replyCardActions === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
