@@ -90,9 +90,18 @@ describe("replyCardRecordBelongsToHome (cross-process unified PATCH topic bindin
       { chatId: "oc_home", deliveredTarget: { mode: "quote", rootMessageId: "om_some_msg" } }, threadHome)).toBe(false);
   });
 
-  it("falls back to prepared rootId only when deliveredTarget is absent and matches", () => {
-    expect(replyCardRecordBelongsToHome({ chatId: "oc_home", rootId: "om_root" }, threadHome)).toBe(true);
+  it("does not trust prepared rootId when deliveredTarget is absent (legacy record fail-closed)", () => {
+    // Pre-2026-11-27 records have rootId but no deliveredTarget; rootId is the
+    // home anchor even for a detoured cross-topic message.
+    expect(replyCardRecordBelongsToHome({ chatId: "oc_home", rootId: "om_root" }, threadHome)).toBe(false);
     expect(replyCardRecordBelongsToHome({ chatId: "oc_home", rootId: "om_other_root" }, threadHome)).toBe(false);
+  });
+
+  it("accepts a thread deliveredTarget even when prepared rootId differs", () => {
+    // deliveredTarget is the provider-proven location and is authoritative.
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_home", rootId: "om_root", deliveredTarget: { mode: "thread", rootMessageId: "om_root" } },
+      threadHome)).toBe(true);
   });
 
   it("fails closed when no topic evidence exists", () => {

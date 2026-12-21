@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -600,6 +600,37 @@ describe("cross-topic unified card PATCH keeps the name out", () => {
       expect(progress.some(r => r.path.includes("om_other_topic_msg"))).toBe(true);
       expect(JSON.stringify(progress)).not.toContain(NAME);
       // Process 2: plain final (no routing flags) PATCHes the persisted card.
+      const final = e.run(["--response-kind", "final", "answer"]);
+      const patch = final.filter(r => r.method === "PATCH");
+      expect(patch).toHaveLength(1);
+      expect(JSON.stringify(patch)).toContain("sid: sid_cros");
+      expect(JSON.stringify(patch)).not.toContain(NAME);
+    } finally {
+      rmSync(e.root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("a legacy record without deliveredTarget must not trust prepared rootId for a detoured card", async () => {
+    // --reply-to shipped (2026-11-11) before deliveredTarget persistence
+    // (2026-11-27). An upgraded install can hold a record with the home
+    // prepared rootId + a cross-topic messageId and no deliveredTarget.
+    const e = crossTopicEnv();
+    try {
+      await new TurnReplyCardStore(e.dataDir).prepare(
+        { larkAppId: "cli_test", sessionId: "sid_cross", turnId: e.turn },
+        { mode: "unified", chatId: "oc_home", rootId: "om_root" });
+      const progress = e.run(["--response-kind", "progress", "--reply-to", "om_other_topic_msg", "step"]);
+      expect(progress.some(r => r.path.includes("om_other_topic_msg"))).toBe(true);
+
+      // Rewrite the persisted record to the pre-deliveredTarget shape.
+      const dir = join(e.dataDir, "turn-reply-cards");
+      const file = readdirSync(dir).find(name => name.endsWith(".json"));
+      expect(file).toBeDefined();
+      const recordPath = join(dir, file!);
+      const record = JSON.parse(readFileSync(recordPath, "utf8"));
+      delete record.deliveredTarget;
+      writeFileSync(recordPath, JSON.stringify(record));
+
       const final = e.run(["--response-kind", "final", "answer"]);
       const patch = final.filter(r => r.method === "PATCH");
       expect(patch).toHaveLength(1);

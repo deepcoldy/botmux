@@ -55,7 +55,8 @@ export function noteReplyFooterHomeReply(targetMessageId: string, replyId: strin
  *  runtime import cycle. */
 export interface ReplyFooterCardRecord {
   chatId?: string;
-  /** Prepared anchor root; only a fallback for records without deliveredTarget. */
+  /** Prepared daemon anchor root. Deliberately NOT trusted for thread-scope
+   *  home proof: it stays the home anchor even when the create was detoured. */
   rootId?: string;
   /** Provider-proven destination of the card's first create. */
   deliveredTarget?: { mode?: string; chatId?: string; rootMessageId?: string } | null;
@@ -77,11 +78,14 @@ export interface ReplyFooterHomeAnchor {
  * home registration is topic-aware.
  *
  * Register the persisted card id as home only when its proven location is the
- * session's own chat (chat scope) or its own thread root (thread scope). The
- * provider-proven `deliveredTarget` wins over the prepared `rootId`, which can
- * stay bound to the home anchor even when the actual create was detoured.
- * Anything that cannot be proven to be the home thread is rejected so the
- * outbound guard strips the name (fail closed).
+ * session's own chat (chat scope) or its own thread root (thread scope). For
+ * thread scope the provider-proven `deliveredTarget` is required: the prepared
+ * `rootId` is only the daemon anchor and cannot prove where an already-created
+ * message lives. Records persisted before `deliveredTarget` was introduced can
+ * have the home rootId alongside a detoured cross-topic messageId, so trusting
+ * rootId would re-leak the name on the next PATCH. Missing proof → rejected so
+ * the outbound guard strips the name (fail closed); a same-thread legacy card
+ * then simply shows the short ID until a live provider lookup proves its root.
  */
 export function replyCardRecordBelongsToHome(
   record: ReplyFooterCardRecord | undefined | null,
@@ -89,14 +93,9 @@ export function replyCardRecordBelongsToHome(
 ): boolean {
   if (!record || typeof record.chatId !== 'string' || record.chatId !== anchor.chatId) return false;
   if (anchor.scope === 'chat') return true;
-  const target = record.deliveredTarget
-    ?? (record.rootId ? { mode: 'thread' as const, rootMessageId: record.rootId } : undefined);
-  if (!target) return false;
-  if (target.mode === 'thread') {
-    return !!anchor.rootMessageId && typeof target.rootMessageId === 'string'
-      && target.rootMessageId === anchor.rootMessageId;
-  }
-  // 'plain' is a top-level message and 'quote' is anchored to one message;
-  // neither proves the card lives in the session's own thread from these fields.
-  return false;
+  // Thread scope: only the provider-proven create target proves the topic.
+  const target = record.deliveredTarget;
+  if (!target || target.mode !== 'thread') return false;
+  return !!anchor.rootMessageId && typeof target.rootMessageId === 'string'
+    && target.rootMessageId === anchor.rootMessageId;
 }
