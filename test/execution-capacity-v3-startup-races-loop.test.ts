@@ -478,7 +478,10 @@ describe('loop-body instance startup authority after native ACK', () => {
         release();
         if (kind === 'control' || kind === 'reassign-refused') {
           await ready(() => executions.some(e => e.request.attemptId === binding.attemptId), 'finishable expanded loop execution after native ACK');
-        } else await sleep(1000);
+        }
+        // Retain the original quiet window after readiness so a late duplicate
+        // execution/worker is still visible to the exact-count assertions.
+        await sleep(1000);
         captureStartup(`PA-V3-LOOP-POST-${phase.toUpperCase()}-${kind}`, prepared, { prepared, grant, decision, observed: await observedRuntime(), closeCalls: close.mock.calls });
         expect(hash(readFileSync(join(binding.attemptDir, 'execution-capacity-request.json')))).toBe(immutableHash);
         if (kind === 'control' || kind === 'reassign-refused') {

@@ -143,6 +143,7 @@ function useGitShim(env: Record<string, string>): void {
     'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_FAIL_ADD_TARGET" ] && [ -n "$WT_TEST_FAIL_ADD_TARGET" ]; then exit 1; fi',
     'if [ "$1" = fetch ] && [ -n "$WT_TEST_FETCH_RESULT_LOG" ]; then',
     '  fetch_stderr="$WT_TEST_FETCH_RESULT_LOG.$$.stderr"',
+    '  if [ -n "$WT_TEST_FETCH_ENV_LOG" ]; then printf "LC_ALL=%s LANGUAGE=%s\\n" "${LC_ALL-}" "${LANGUAGE-}" >> "$WT_TEST_FETCH_ENV_LOG"; fi',
     `  "${real}" "$@" 2> "$fetch_stderr"`,
     '  status=$?',
     '  printf "%s\\n" "$status" >> "$WT_TEST_FETCH_RESULT_LOG"',
@@ -222,6 +223,7 @@ describe('createRepoWorktree concurrency', () => {
     const nullHeadFetchFailed = join(tempRoot, 'null-head-fetch.failed');
     const fetchResultLog = join(tempRoot, 'fetch-results.log');
     const fetchStderrLog = join(tempRoot, 'fetch-stderr.log');
+    const fetchEnvLog = join(tempRoot, 'fetch-env.log');
     useGitShim({
       WT_TEST_NULL_HEAD_TARGET: firstTarget,
       WT_TEST_NULL_HEAD_METADATA: join(repo, '.git', 'worktrees', 'repo-wt-null-head-first'),
@@ -229,6 +231,11 @@ describe('createRepoWorktree concurrency', () => {
       WT_TEST_NULL_HEAD_FETCH_FAILED: nullHeadFetchFailed,
       WT_TEST_FETCH_RESULT_LOG: fetchResultLog,
       WT_TEST_FETCH_STDERR_LOG: fetchStderrLog,
+      WT_TEST_FETCH_ENV_LOG: fetchEnvLog,
+      // Simulate a translated caller locale. The retry classification must not
+      // depend on the host having English git diagnostics.
+      LC_ALL: 'zh_CN.UTF-8',
+      LANGUAGE: 'zh_CN',
     });
 
     const first = createRepoWorktree(repo, { slug: 'null-head-first', strictFetch: true });
@@ -248,6 +255,11 @@ describe('createRepoWorktree concurrency', () => {
     // Failure notification and HEAD cleanup belong to different shim processes;
     // any number of bounded transient retries is valid under load.
     expect(fetchResults.slice(1, -1).every(status => status === '1')).toBe(true);
+    // Every classified fetch must run in the forced C locale even though the
+    // caller requested zh_CN, so the English error signatures stay stable.
+    const fetchEnvs = readFileSync(fetchEnvLog, 'utf8').trim().split('\n');
+    expect(fetchEnvs.length).toBeGreaterThanOrEqual(fetchResults.length);
+    expect(fetchEnvs.every(line => line === 'LC_ALL=C LANGUAGE=C')).toBe(true);
     for (const result of [firstResult, secondResult]) {
       expect(git((result as PromiseFulfilledResult<{ path: string }>).value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
     }

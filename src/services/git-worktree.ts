@@ -91,9 +91,12 @@ function gitCommandError(e: any, args: string[]): GitWorktreeCommandError {
   return new GitWorktreeCommandError(message, args, stderr);
 }
 
-async function git(args: string[], cwd: string, timeoutMs = 10_000): Promise<string> {
+async function git(args: string[], cwd: string, timeoutMs = 10_000, extraEnv?: NodeJS.ProcessEnv): Promise<string> {
   try {
-    const { stdout } = await execFileP('git', args, { cwd, timeout: timeoutMs, encoding: 'utf-8' });
+    const { stdout } = await execFileP('git', args, {
+      cwd, timeout: timeoutMs, encoding: 'utf-8',
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
+    });
     return stdout.trim();
   } catch (e: any) {
     throw gitCommandError(e, args);
@@ -333,9 +336,14 @@ function isTransientWorktreeHeadFetchError(error: unknown): boolean {
 }
 
 async function fetchWithTransientWorktreeHeadRetry(repo: string, remoteBranch: string): Promise<void> {
+  // The classifier matches the English diagnostic text below. Force the C
+  // locale for this fetch (and its local upload-pack child) so a translated
+  // user locale cannot hide the transient null-HEAD signature. LC_ALL wins
+  // over LANGUAGE; pinning both keeps the match stable across gettext setups.
+  const cLocaleEnv = { LC_ALL: 'C', LANGUAGE: 'C' };
   for (let attempt = 1; ; attempt++) {
     try {
-      await git(['fetch', 'origin', remoteBranch], repo, FETCH_TIMEOUT_MS);
+      await git(['fetch', 'origin', remoteBranch], repo, FETCH_TIMEOUT_MS, cLocaleEnv);
       return;
     } catch (error) {
       if (attempt >= TRANSIENT_HEAD_FETCH_MAX_ATTEMPTS || !isTransientWorktreeHeadFetchError(error)) throw error;

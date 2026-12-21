@@ -523,7 +523,10 @@ describe('restored original lease after fresh native receiver acknowledgement', 
         release();
         if (kind === 'control') {
           await ready(() => executions.some(e => e.request.attemptId === binding!.attemptId), 'finishable original execution after restored bind ACK');
-        } else await sleep(1000);
+        }
+        // Keep the original quiet window after readiness to catch a late
+        // duplicate execution before the exact-count assertions.
+        await sleep(1000);
         const observed = await observedRuntime();
         captureStartup(`PA-V3-RESTORE-ACK-${kind}`, prepared, { prepared, original, restored, acquisition, decision, observed,
           requests: runNode.mock.calls.map(([r]) => ({ attemptId: r.attemptId, receiver: r.botSnapshot.larkAppId })) });

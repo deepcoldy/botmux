@@ -362,12 +362,12 @@ describe('live grant/control concurrency', () => {
       const decision = kind === 'control' ? undefined : cut(kind); release();
       if (kind === 'control') {
         await ready(() => executions.some(e => e.request.attemptId === 'A#001/attempts/001'), 'original attempt after remote create ACK');
-      } else {
-        if (kind === 'revision') {
-          await ready(() => executions.some(e => e.request.attemptId === 'A#001/attempts/002'), 'revised attempt after remote create ACK');
-        }
-        await sleep(1000);
+      } else if (kind === 'revision') {
+        await ready(() => executions.some(e => e.request.attemptId === 'A#001/attempts/002'), 'revised attempt after remote create ACK');
       }
+      // Keep the original quiet window after readiness so a late duplicate
+      // dispatch/start is still caught by the exact-count assertions.
+      await sleep(1000);
       const observed = await Promise.race([running!.then(outcome => ({ outcome }), error => ({ error: String(error) })), sleep(1).then(() => ({ pending: true }))]);
       capture(`IC-V3-POST-CREATE-${kind}`, { decision, observed, p, oldHash, currentHash: hash(readFileSync(oldFile)), remoteOld: sqlState(observerB!)!.records[p.subject.subjectId] });
       expect(hash(readFileSync(oldFile))).toBe(oldHash);
@@ -507,7 +507,10 @@ describe('post-await exact native startup authority', () => {
         release();
         if (kind === 'control') {
           await ready(() => executions.some(e => e.request.attemptId === binding.attemptId), 'finishable original execution after native bind ACK');
-        } else await sleep(1000);
+        }
+        // Readiness does not replace the quiet window that catches a late
+        // duplicate acquisition/start on the positive path.
+        await sleep(1000);
         captureStartup(`PA-V3-POST-BIND-${kind}`, prepared, { grant, acquisition, decision, observed: await observedRuntime(), closeCalls: close.mock.calls });
         expect(hash(readFileSync(join(binding.attemptDir, 'execution-capacity-request.json')))).toBe(beforeHash);
         expect(acquired.filter(b => b.attemptId === binding.attemptId)).toHaveLength(1);
@@ -606,6 +609,9 @@ describe('legacy capacity-managed adapter without the optional current query', (
       const worker = nativeChildren[0];
       return !!worker && worker.sent.some(m => m.type === 'init') && worker.sent.some(m => m.type === 'raw_input');
     }, 'legacy native worker init and raw input');
+    // Keep the original quiet window after readiness to catch a late duplicate
+    // init/input before the exact-count assertions below.
+    await sleep(1100);
     captureStartup('ACK-current-query-managed-absent', prepared,
       { nativeWorkers: nativeChildProjection(), observed: await observedRuntime() });
     expect(nativeChildren, 'a missing optional query cannot become a new fork refusal').toHaveLength(1);

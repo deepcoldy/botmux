@@ -448,7 +448,10 @@ describe('post-await real ephemeral pool and native child authority', () => {
             const worker = nativeChildren.find(w => w.request.attemptId === attemptId);
             return !!worker && worker.sent.some(m => m.type === 'init') && worker.sent.some(m => m.type === 'raw_input');
           }, 'native worker init and raw input after bind ACK');
-        } else await sleep(1100);
+        }
+        // Readiness proves the first messages landed; keep the original quiet
+        // window so a late duplicate init/input is still observed.
+        await sleep(1100);
         captureStartup(`PA-V3-POOL-POST-BIND-${kind}`, prepared, { prepared, grant, decision, observed: await observedRuntime(), nativeWorkers: nativeChildProjection(), runNodeAttempts: runNode.mock.calls.map(([r]) => r.attemptId) });
         const oldWorkers = nativeChildren.filter(w => w.request.attemptId === attemptId);
         if (kind === 'control') {
@@ -493,7 +496,10 @@ describe('post-await real ephemeral pool and native child authority', () => {
             const worker = nativeChildren.find(w => w.request.attemptId === attemptId);
             return !!worker && worker.sent.some(m => m.type === 'init') && worker.sent.some(m => m.type === 'raw_input');
           }, `native worker init and raw input after ${phase} ACK`);
-        } else await sleep(1100);
+        }
+        // Readiness only proves the first messages landed; keep the original
+        // quiet window so a late duplicate init/input is still observed.
+        await sleep(1100);
         captureStartup(`PA-V3-POOL-POST-${phase.toUpperCase()}-${kind}`, prepared, { prepared, grant, decision, nativeWorkers: nativeChildProjection(), observed: await observedRuntime(), requestAborted: request.cancelSignal?.aborted });
         const old = nativeChildren.filter(w => w.request.attemptId === attemptId);
         if (kind === 'control') {
