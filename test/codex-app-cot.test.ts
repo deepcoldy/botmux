@@ -679,6 +679,36 @@ describe('CodexAppCotCollector', () => {
     expect(byteJoined.split('…').length - 1).toBe(1);
   });
 
+  it('does not stream a cap-edge digit-dot early when the cap delta ends in whitespace', () => {
+    // Geometry: "First." (6 bytes) + 729 U+3000 (2187 bytes) + "7." (2 bytes)
+    // = 2195 content bytes; the byte cap reserves 3 bytes for "…", so the cut
+    // lands right after "7." while the same delta still carries 100 trailing
+    // U+3000 past the cut. The cap cut is not a real token boundary, so the
+    // digit-dot guard must stay conservative and keep the pre-fix streaming
+    // timing; completion still recovers the edge and the real tail once.
+    const pad = '　'.repeat(729);
+    const trailing = '　'.repeat(100);
+    const collector = new CodexAppCotCollector();
+    const streamed: string[] = [];
+    streamed.push(...collector.observe('item/reasoning/summaryTextDelta', {
+      itemId: 'r', delta: 'First.',
+    }).filter(e => e.kind === 'thinking').map(e => e.text));
+    streamed.push(...collector.observe('item/reasoning/summaryTextDelta', {
+      itemId: 'r', delta: `${pad}7.${trailing}`,
+    }).filter(e => e.kind === 'thinking').map(e => e.text));
+    expect(streamed).toEqual(['First.']);
+
+    const completed = collector.observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: ['First.', `${pad}7.${trailing}Tail.`] },
+    }).filter(e => e.kind === 'thinking').map(e => e.text);
+    const joined = [...streamed, ...completed].join('|');
+    expect(joined).toContain('7.');
+    expect(joined).toContain('Tail.');
+    expect(joined.split('Tail.').length - 1).toBe(1);
+    expect(joined).not.toContain('……');
+    expect(joined).not.toMatch(/…[.。!？?]/);
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [
