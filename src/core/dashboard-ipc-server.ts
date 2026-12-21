@@ -2834,9 +2834,10 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     const worker = ds.worker;
     const callerOpenId = initialOrigin?.callerOpenId;
     // The origin's capability token is not compared: the worker republishes
-    // the same turn's origin with a new token (for example when input is
-    // written to the CLI), and that is still this execution. Comparing it
-    // ended the request early and cleared a bound owner's identity.
+    // the same turn's origin with a new token (for example when the CLI prompt
+    // becomes ready or input is written to the CLI), and that is still this
+    // execution. Comparing it ended the request early and cleared a bound
+    // owner's identity.
     const executionStillCurrent = () => {
       if (strictExport()) return false;
       const origin = ds.managedTurnOrigin;
@@ -7773,8 +7774,9 @@ async function handleProviderAuthRequest(
   const dataDir = config.session.dataDir;
   const currentPolicy = () => internal?internalToolCredentialPolicy(getBot(ds.larkAppId).config,provider==='lark-cli'?'lark-cli':'bytedcli'):getBot(ds.larkAppId).config.triggerUserAuth;
   // Neither check below compares the origin's capability token: the worker
-  // republishes the same turn's origin with a new token (for example when
-  // input is written to the CLI), and that is still this execution.
+  // republishes the same turn's origin with a new token (for example when the
+  // CLI prompt becomes ready or input is written to the CLI), and that is
+  // still this execution.
   const botActorOwnerExecutionStillCurrent = () => {
     if(internal&&!internal.current())return false;
     if (!botActorOwner) return true;
