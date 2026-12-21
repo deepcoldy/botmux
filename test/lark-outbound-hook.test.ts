@@ -68,7 +68,7 @@ describe('Lark outbound hook provider replay suppression', () => {
   it('reports only a native topic for a confirmed root in the target chat', async () => {
     const onRootTopic = vi.fn();
     for (const patch of [
-      { chat_id: 'oc_other' }, { parent_id: 'om_parent' }, { root_id: 'om_other' },
+      { chat_id: 'oc_other' }, { chat_id: undefined }, { parent_id: 'om_parent' }, { root_id: 'om_other' },
       { thread_id: 'om_root' }, { thread_id: undefined }, {},
     ]) {
       mocks.create.mockResolvedValueOnce({
