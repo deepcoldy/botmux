@@ -20123,21 +20123,27 @@ async function closeSessionBody(
         opts?.onExecutionStopped?.();
       }
     }
-    if (workerExitProven && closeCapacity && isOwnedClose && !prepared.residual) {
+    if (workerExitProven && (closeCapacity || capacityRecord) && isOwnedClose && !prepared.residual) {
       const target = persistentBackendTargetForSession(ds ?? { session: closedSnapshot, larkAppId: capacityAppId } as DaemonSession);
       // Worker exit is not backend absence: tmux/adopt/remote work can outlive it.
       const backingAbsent = !target || (target.backendType === 'tmux'
         ? TmuxBackend.probeSessionForTeardown(target.sessionName, target.socketName)
         : probePersistentBackendTarget(target)) === 'missing';
       const workers = [...retiringWorkersForSession(sessionId), ...(closingWorker ? [closingWorker] : [])];
+      const pid = closeCapacity?.pid ?? internalClosePidSnapshot;
       const noWorker = workers.every(worker => worker.exitCode != null || worker.signalCode != null)
-        && (!closeCapacity.pid || !defaultPidLiveness(closeCapacity.pid));
-      const spawnBoundOrJoined = !closeCapacity.receipt.spawnAttempted || closeCapacity.receipt.workerPid !== undefined
-        || (!!closingWorker && closeWorkerGeneration === closeCapacity.generation);
-      if (backingAbsent && noWorker && spawnBoundOrJoined) {
-        const current = sessionStore.readExecutionCapacityRecord(capacityAppId, sessionId);
-        const stopReceipt = current?.token ? refreshExecutionCapacityCloseReceipt(
-          current, sessionStore.getOwnedSession(sessionId), closeCapacity.receipt) : undefined;
+        && (!pid || !defaultPidLiveness(pid));
+      if (!backingAbsent || !noWorker) return;
+      const expectedGeneration = closeCapacity?.generation ?? capacityRecord?.workerGeneration;
+      const expectedOwnerEpoch = closeCapacity ? closeCapacity.receipt.ownerEpoch : capacityRecord?.ownerEpoch;
+      const current = sessionStore.readExecutionCapacityRecord(capacityAppId, sessionId);
+      if (current?.token) {
+        if (!closeCapacity) return;
+        const spawnBoundOrJoined = !closeCapacity.receipt.spawnAttempted || closeCapacity.receipt.workerPid !== undefined
+          || (!!closingWorker && closeWorkerGeneration === closeCapacity.generation);
+        if (!spawnBoundOrJoined) return;
+        const stopReceipt = refreshExecutionCapacityCloseReceipt(
+          current, sessionStore.getOwnedSession(sessionId), closeCapacity.receipt);
         if (!stopReceipt) return;
         const administrative = capacityAdministrativeStops.get(closeCapacity.token);
         if (administrative) { administrative.confirmed = true; administrative.stopReceipt = stopReceipt; return; }
@@ -20145,7 +20151,15 @@ async function closeSessionBody(
           closeCapacity.generation, closeCapacity.token, stopReceipt);
         if (ds) observeCapacity(ds, release);
         else if (release()) queueMicrotask(drainExecutionCapacityQueue);
+        return;
       }
+      // Final delivery can release the token before or during close. The same
+      // physical teardown still proves background work is gone. expectedToken=null
+      // and the exact original generation/owner prevent targeting a successor.
+      if (!current || current.workerGeneration !== expectedGeneration || current.ownerEpoch !== expectedOwnerEpoch
+        || sessionStore.getOwnedSession(sessionId)?.status !== 'closed') return;
+      releaseExecutionCapacityAfterTeardown(capacityAppId, sessionId, expectedGeneration, null,
+        undefined, { expectedOwnerEpoch });
     }
   };
   const runClosedLifecycle = async (workerExitProven: boolean): Promise<void> => {

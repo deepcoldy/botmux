@@ -224,7 +224,8 @@ function compactSettledHistoryEntry(record: ExecutionCapacityRecord, input: Capa
   // Only settled terminal entries that will never be dispatched or retried again
   // may drop their full prompt payload. `not_started` retains its payload for
   // exact retry; unacknowledged pre-dispatch rejections wait for outbox ACK.
-  if (input.state !== 'terminal' || input.outcome === 'not_started' || executionCapacityTerminalPending(record, input)) {
+  // v3 retains exact terminal input for its lease/settlement recovery contract.
+  if (record.subject?.kind === 'v3_attempt' || input.state !== 'terminal' || input.outcome === 'not_started' || executionCapacityTerminalPending(record, input)) {
     return input;
   }
   if (input.payloadSha256 !== undefined && isCompactedEmptyPayload(input.payload)) {
@@ -266,7 +267,9 @@ function isEvictableClosedCapacityRecord(
 ): boolean {
   if (record.subject?.kind === 'v3_attempt') return false;
   if (row?.status !== 'closed') return false;
-  if (record.token || record.detachedBackgroundTasks || (record.backgroundTasks ?? 0) > 0) return false;
+  // Unknown background state is not proof of no work. Only an explicit zero
+  // observation (or an authoritative teardown that records zero) may expire.
+  if (record.token || record.detachedBackgroundTasks || record.backgroundTasks !== 0) return false;
   if (record.pending.length > 0 || record.inFlight.length > 0) return false;
   if (record.phase !== 'idle' && record.phase !== 'cancelled' && record.phase !== 'rejected') return false;
   if (record.history.some(input => input.outcome === 'not_started' || executionCapacityTerminalPending(record, input))) {
@@ -1015,6 +1018,9 @@ export function reconcileExecutionCapacityStaleSlots(args: {
       const row = rows.get(record.sessionId);
       if (isEvictableClosedCapacityRecord(record, row, now)) {
         delete state.records[record.sessionId];
+        // Keep the Session projection in the same transaction as authority
+        // deletion; a stale non-empty projection must not outlive its record.
+        if (row?.executionCapacity !== undefined) row.executionCapacity = undefined;
         continue;
       }
       // Compact any pre-existing uncompacted settled history entries (including
@@ -1457,15 +1463,18 @@ export function releaseExecutionCapacityAfterSuspend(botId: string, sessionId: s
 /** Only authoritative teardown (not .killed, registry removal, or worker loss)
  * proves there can be no main/background execution left. */
 export function releaseExecutionCapacityAfterTeardown(botId: string, sessionId: string, generation?: number, expectedToken?: string | null,
-  receipt?: ExecutionCapacityRecoveryReceipt): boolean {
-  return finishExecutionCapacityTeardown(botId, sessionId, generation, expectedToken, receipt, 'cancel');
+  receipt?: ExecutionCapacityRecoveryReceipt, exact?: { expectedOwnerEpoch: string | undefined }): boolean {
+  return finishExecutionCapacityTeardown(botId, sessionId, generation, expectedToken, receipt, 'cancel', exact);
 }
 function finishExecutionCapacityTeardown(botId: string, sessionId: string, generation: number | undefined,
   expectedToken: string | null | undefined, receipt: ExecutionCapacityRecoveryReceipt | undefined,
-  disposition: 'cancel' | 'suspend'): boolean {
+  disposition: 'cancel' | 'suspend', exact?: { expectedOwnerEpoch: string | undefined }): boolean {
   return mutateExecutionCapacity(botId, (state, rows) => {
     const record = state.records[sessionId];
     if (!record || (expectedToken !== undefined && (record.token ?? null) !== expectedToken)) return false;
+    // Tokenless close has no recovery receipt. Its owner expectation must still
+    // be checked in THIS write transaction, not only by an earlier point read.
+    if (exact && record.ownerEpoch !== exact.expectedOwnerEpoch) return false;
     const sessionStatus = rows.get(sessionId)?.status;
     // A concurrent human close owns cancellation. Its retiring worker still
     // has to release this exact slot when exit arrives; never turn that close
@@ -1512,6 +1521,10 @@ function finishExecutionCapacityTeardown(botId: string, sessionId: string, gener
     record.inFlight = [];
     record.pending = [];
     record.token = undefined;
+    // Authoritative teardown proves background execution has stopped too.
+    // Record that proof so tokenless closed records can eventually expire.
+    record.backgroundTasks = 0;
+    record.detachedBackgroundTasks = undefined;
     record.lastDeliveredAt = undefined;
     record.warmContinuation = undefined;
     record.phase = 'cancelled';

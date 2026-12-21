@@ -110,6 +110,7 @@
   "test/execution-capacity-entry-authority.test.ts",
   "test/execution-capacity-entrypoint-closure.test.ts",
   "test/execution-capacity-global-merge.test.ts",
+  "test/execution-capacity-history-compaction.test.ts",
   "test/execution-capacity-housekeeping-legacy-birth.test.ts",
   "test/execution-capacity-integrations.test.ts",
   "test/execution-capacity-invalid-global.test.ts",

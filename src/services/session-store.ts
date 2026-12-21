@@ -4067,7 +4067,8 @@ function isTerminalPendingInput(record: ExecutionCapacityRecord, input: Capacity
 }
 
 function compactHistoryInputForMigration(record: ExecutionCapacityRecord, input: CapacityRequest): CapacityRequest {
-  if (input.state !== 'terminal' || input.outcome === 'not_started' || isTerminalPendingInput(record, input)) {
+  // v3 exact input remains part of the durable lease/settlement evidence.
+  if (record.subject?.kind === 'v3_attempt' || input.state !== 'terminal' || input.outcome === 'not_started' || isTerminalPendingInput(record, input)) {
     return input;
   }
   if (input.payloadSha256 !== undefined && input.payload.content === '' && Object.keys(input.payload).length === 1) {
@@ -4129,6 +4130,38 @@ function ensureExecutionCapacityTables(db: DatabaseSyncLike): void {
 
 function sqliteTableExists(db: DatabaseSyncLike, name: string): boolean {
   return Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name));
+}
+
+const LEGACY_CAPACITY_TABLE = 'executing_session_capacity';
+function legacyCapacityRollbackFence(botId: string): string {
+  // Legacy readers accept only version=1. Keeping an explicit v2 marker prevents
+  // a rollback from recreating an empty ledger and silently losing capacity duty.
+  return JSON.stringify({ version: EXECUTION_CAPACITY_STORAGE_VERSION, botId, nextOrder: 1, records: {} });
+}
+function readLegacyCapacityRow(db: DatabaseSyncLike): { value: string } | undefined {
+  if (!sqliteTableExists(db, LEGACY_CAPACITY_TABLE)) return undefined;
+  return db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
+}
+function assertLegacyCapacityRollbackFence(db: DatabaseSyncLike, botId: string): boolean {
+  const hit = readLegacyCapacityRow(db);
+  if (hit && hit.value !== legacyCapacityRollbackFence(botId)) {
+    throw new Error('execution capacity legacy ledger reappeared after normalized migration');
+  }
+  return hit !== undefined;
+}
+function writeLegacyCapacityRollbackFenceInTxn(db: DatabaseSyncLike, botId: string): void {
+  db.exec('CREATE TABLE IF NOT EXISTS executing_session_capacity (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL)');
+  db.prepare(`INSERT INTO executing_session_capacity (id, value) VALUES (1, ?)
+    ON CONFLICT(id) DO UPDATE SET value = excluded.value`).run(legacyCapacityRollbackFence(botId));
+}
+
+let executionCapacityReadSavepointSeq = 0;
+function withExecutionCapacityReadSnapshot<T>(db: DatabaseSyncLike, read: () => T): T {
+  // SAVEPOINT also works when a caller already owns a write transaction. At the
+  // outermost level it gives all schema/record/history SELECTs one WAL snapshot.
+  const name = `botmux_capacity_read_${++executionCapacityReadSavepointSeq}`;
+  db.exec(`SAVEPOINT ${name}`);
+  try { return read(); } finally { db.exec(`RELEASE ${name}`); }
 }
 
 function serializeRecordWithoutHistory(record: ExecutionCapacityRecord): string {
@@ -4275,20 +4308,21 @@ function upsertHistoryRow(
 
 /** One-time atomic cutover inside an active BEGIN IMMEDIATE transaction from the
  * legacy monolithic `executing_session_capacity` blob to the normalized 3-table
- * schema. Validates fail-closed before writing and drops the legacy table on success. */
+ * schema. A retained v2 marker makes any later old-build rollback fail closed. */
 function migrateLegacyExecutionCapacityInTxn(db: DatabaseSyncLike, botId: string): boolean {
   if (migratedCapacityDbs.has(db)) return false;
   ensureExecutionCapacityTables(db);
   const metaExists = db.prepare('SELECT id FROM execution_capacity_meta WHERE id = 1').get();
-  const hasLegacyTable = sqliteTableExists(db, 'executing_session_capacity');
   if (metaExists) {
-    if (hasLegacyTable) db.exec('DROP TABLE executing_session_capacity');
+    // A real legacy value after cutover may contain writes from a rollback.
+    // Preserve both formats for explicit recovery instead of dropping new duty.
+    if (!assertLegacyCapacityRollbackFence(db, botId)) writeLegacyCapacityRollbackFenceInTxn(db, botId);
     return false;
   }
-  if (!hasLegacyTable) return false;
-  const hit = db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
+  const hit = readLegacyCapacityRow(db);
   if (!hit) {
-    db.exec('DROP TABLE executing_session_capacity');
+    // Fresh normalized stores need the same rollback fence as migrated stores.
+    writeLegacyCapacityRollbackFenceInTxn(db, botId);
     return false;
   }
   const legacy = parseExecutionCapacityState(hit.value, botId);
@@ -4314,12 +4348,23 @@ function migrateLegacyExecutionCapacityInTxn(db: DatabaseSyncLike, botId: string
   if (recordCount !== recordEntries.length || historyCount !== expectedHistoryCount) {
     throw new Error('execution capacity migration row count mismatch');
   }
-  db.exec('DROP TABLE executing_session_capacity');
+  writeLegacyCapacityRollbackFenceInTxn(db, botId);
   return true;
 }
 
 function loadNormalizedCapacityInTxn(db: DatabaseSyncLike, botId: string): LoadedNormalizedCapacity {
-  const meta = db.prepare('SELECT version, bot_id, next_order, last_cold_start_at, cursor, initiators FROM execution_capacity_meta WHERE id = 1').get() as MetaRow | undefined;
+  // The migration above guarantees the legacy table exists. Join its tiny fence
+  // into the meta GET already required by every mutation, so same-handle legacy
+  // reappearance is checked without adding another steady-state query.
+  const readMeta = () => db.prepare(`SELECT m.version, m.bot_id, m.next_order, m.last_cold_start_at, m.cursor, m.initiators,
+    l.value AS legacy_rollback_fence
+    FROM execution_capacity_meta m LEFT JOIN executing_session_capacity l ON l.id = 1 WHERE m.id = 1`).get() as (MetaRow & { legacy_rollback_fence: string | null }) | undefined;
+  let meta;
+  try { meta = readMeta(); } catch (error) {
+    if (!/no such table: (?:\w+\.)?executing_session_capacity/.test(String(error))) throw error;
+    writeLegacyCapacityRollbackFenceInTxn(db, botId);
+    meta = readMeta();
+  }
   if (!meta) {
     return {
       state: { version: 1, botId, nextOrder: 1, records: Object.create(null) },
@@ -4327,6 +4372,10 @@ function loadNormalizedCapacityInTxn(db: DatabaseSyncLike, botId: string): Loade
       metaKey: '',
       historySeqs: new Map(),
     };
+  }
+  if (meta.legacy_rollback_fence === null) writeLegacyCapacityRollbackFenceInTxn(db, botId);
+  else if (meta.legacy_rollback_fence !== legacyCapacityRollbackFence(botId)) {
+    throw new Error('execution capacity legacy ledger reappeared after normalized migration');
   }
   const recordRows = db.prepare('SELECT session_id, revision, row FROM execution_capacity_records').all() as RecordRow[];
   const historyRows = db.prepare('SELECT session_id, seq, request_id, row FROM execution_capacity_history ORDER BY session_id ASC, seq ASC').all() as HistoryRow[];
@@ -4337,19 +4386,19 @@ function loadNormalizedCapacityInTxn(db: DatabaseSyncLike, botId: string): Loade
  * cross-process/independent observers). Reads normalized v2 tables when present
  * and falls back to legacy `executing_session_capacity` without writing. */
 export function readExecutionCapacityStateFromDb(db: DatabaseSyncLike, botId: string): ExecutionCapacityState | undefined {
-  if (sqliteTableExists(db, 'execution_capacity_meta')) {
-    const meta = db.prepare('SELECT version, bot_id, next_order, last_cold_start_at, cursor, initiators FROM execution_capacity_meta WHERE id = 1').get() as MetaRow | undefined;
-    if (meta) {
-      const recordRows = db.prepare('SELECT session_id, revision, row FROM execution_capacity_records').all() as RecordRow[];
-      const historyRows = db.prepare('SELECT session_id, seq, request_id, row FROM execution_capacity_history ORDER BY session_id ASC, seq ASC').all() as HistoryRow[];
-      return assembleNormalizedCapacityState(meta, recordRows, historyRows, botId).state;
+  return withExecutionCapacityReadSnapshot(db, () => {
+    if (sqliteTableExists(db, 'execution_capacity_meta')) {
+      const meta = db.prepare('SELECT version, bot_id, next_order, last_cold_start_at, cursor, initiators FROM execution_capacity_meta WHERE id = 1').get() as MetaRow | undefined;
+      if (meta) {
+        assertLegacyCapacityRollbackFence(db, botId);
+        const recordRows = db.prepare('SELECT session_id, revision, row FROM execution_capacity_records').all() as RecordRow[];
+        const historyRows = db.prepare('SELECT session_id, seq, request_id, row FROM execution_capacity_history ORDER BY session_id ASC, seq ASC').all() as HistoryRow[];
+        return assembleNormalizedCapacityState(meta, recordRows, historyRows, botId).state;
+      }
     }
-  }
-  if (sqliteTableExists(db, 'executing_session_capacity')) {
-    const hit = db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
+    const hit = readLegacyCapacityRow(db);
     return hit ? parseExecutionCapacityState(hit.value, botId) : undefined;
-  }
-  return undefined;
+  });
 }
 
 let executionCapacityBatch: {
@@ -4487,7 +4536,7 @@ export function mutateExecutionCapacity<T>(
     }
     return outcome;
   });
-  // Transaction committed: normalized tables exist and any legacy blob is gone.
+  // Transaction committed: normalized tables and the old-build rollback fence exist.
   migratedCapacityDbs.add(store.db);
   // Publish projections only after commit; other fields still belong to their
   // existing exact mutation writers and are not overwritten from this snapshot.
@@ -4529,23 +4578,28 @@ export function readExecutionCapacityRecord(botId: string, sessionId: string): E
   }
   loadForWrite();
   if (botId !== currentAppId || !ownStore) throw new Error('execution capacity requires the owned Bot session store');
-  if (migratedCapacityDbs.has(ownStore.db) || sqliteTableExists(ownStore.db, 'execution_capacity_meta')) {
-    const meta = ownStore.db.prepare('SELECT version, bot_id FROM execution_capacity_meta WHERE id = 1').get() as { version: number; bot_id: string } | undefined;
-    if (meta) {
-      if (meta.version !== EXECUTION_CAPACITY_STORAGE_VERSION || meta.bot_id !== botId) {
-        throw new Error('invalid executing-session capacity journal');
+  const store = ownStore;
+  return withExecutionCapacityReadSnapshot(store.db, () => {
+    if (migratedCapacityDbs.has(store.db) || sqliteTableExists(store.db, 'execution_capacity_meta')) {
+      const meta = store.db.prepare('SELECT version, bot_id FROM execution_capacity_meta WHERE id = 1').get() as { version: number; bot_id: string } | undefined;
+      if (meta) {
+        if (meta.version !== EXECUTION_CAPACITY_STORAGE_VERSION || meta.bot_id !== botId) {
+          throw new Error('invalid executing-session capacity journal');
+        }
+        assertLegacyCapacityRollbackFence(store.db, botId);
+        const recRow = store.db.prepare('SELECT session_id, revision, row FROM execution_capacity_records WHERE session_id = ?').get(sessionId) as RecordRow | undefined;
+        if (!recRow) return undefined;
+        const histRows = store.db.prepare('SELECT row FROM execution_capacity_history WHERE session_id = ? ORDER BY seq ASC').all(sessionId) as Array<{ row: string }>;
+        const parsed = JSON.parse(recRow.row) as ExecutionCapacityRecord;
+        parsed.revision = recRow.revision;
+        parsed.history = histRows.map(h => JSON.parse(h.row) as CapacityRequest);
+        validateExecutionCapacityRecord(sessionId, parsed);
+        return parsed;
       }
-      const recRow = ownStore.db.prepare('SELECT session_id, revision, row FROM execution_capacity_records WHERE session_id = ?').get(sessionId) as RecordRow | undefined;
-      if (!recRow) return undefined;
-      const histRows = ownStore.db.prepare('SELECT row FROM execution_capacity_history WHERE session_id = ? ORDER BY seq ASC').all(sessionId) as Array<{ row: string }>;
-      const parsed = JSON.parse(recRow.row) as ExecutionCapacityRecord;
-      parsed.revision = recRow.revision;
-      parsed.history = histRows.map(h => JSON.parse(h.row) as CapacityRequest);
-      validateExecutionCapacityRecord(sessionId, parsed);
-      return parsed;
     }
-  }
-  return readExecutionCapacityStateFromDb(ownStore.db, botId)?.records[sessionId];
+    const hit = readLegacyCapacityRow(store.db);
+    return hit ? parseExecutionCapacityState(hit.value, botId).records[sessionId] : undefined;
+  });
 }
 
 export function mutateOwnedSessionsAtomically<T>(
