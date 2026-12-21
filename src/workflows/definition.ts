@@ -27,6 +27,21 @@ export { canonicalJsonStringify } from '../utils/canonical-json.js';
 
 // ─── Field schemas ─────────────────────────────────────────────────────────
 
+export const NODE_ID_PATTERN = /^[A-Za-z0-9_.-]+$/;
+const RESERVED_PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const RESERVED_NODE_ID_MESSAGE = 'nodeId must not be a reserved prototype key (__proto__, constructor, prototype)';
+const RESERVED_PARAM_NAME_MESSAGE = 'param name must not be a reserved prototype key (__proto__, constructor, prototype)';
+
+const NodeRefSchema = z.string().min(1).refine(
+  id => !RESERVED_PROTOTYPE_KEYS.has(id),
+  RESERVED_NODE_ID_MESSAGE,
+);
+
+const ParamNameSchema = z.string().min(1).refine(
+  name => !RESERVED_PROTOTYPE_KEYS.has(name),
+  RESERVED_PARAM_NAME_MESSAGE,
+);
+
 export const ParamDefSchema = z.object({
   type: z.enum(['string', 'number', 'boolean', 'object', 'array']),
   format: z.string().optional(),
@@ -104,7 +119,7 @@ export const OutputSchemaSchema = z.record(z.string(), z.unknown());
 
 const NodeBaseShape = {
   description: z.string().optional(),
-  depends: z.array(z.string()).optional(),
+  depends: z.array(NodeRefSchema).optional(),
   humanGate: HumanGateSchema.optional(),
   retryPolicy: RetryPolicySchema.optional(),
   timeoutMs: z.number().int().positive().optional(),
@@ -189,18 +204,18 @@ export function isSideEffectExecutor(executor: string): boolean {
 // fields (codex round 2 N2: decision output contract is runtime-fixed).
 
 export const LoopOutputProjectionSchema = z.object({
-  from: z.string().min(1),
+  from: NodeRefSchema,
 }).strict();
 export type LoopOutputProjection = z.infer<typeof LoopOutputProjectionSchema>;
 
 export const LoopNodeSchema = z.object({
   type: z.literal('loop'),
   description: z.string().optional(),
-  depends: z.array(z.string()).optional(),
+  depends: z.array(NodeRefSchema).optional(),
   maxIterations: z.number().int().positive(),
-  body: z.array(z.string().min(1)).min(1),
+  body: z.array(NodeRefSchema).min(1),
   terminate: z.object({
-    node: z.string().min(1),
+    node: NodeRefSchema,
     via: z.literal('humanGate'),
   }).strict(),
   output: LoopOutputProjectionSchema.optional(),
@@ -210,7 +225,7 @@ export type LoopNode = z.infer<typeof LoopNodeSchema>;
 export const DecisionNodeSchema = z.object({
   type: z.literal('decision'),
   description: z.string().optional(),
-  depends: z.array(z.string()).optional(),
+  depends: z.array(NodeRefSchema).optional(),
   humanGate: HumanGateSchema,
 }).strict();
 export type DecisionNode = z.infer<typeof DecisionNodeSchema>;
@@ -229,14 +244,11 @@ export type WorkflowNode = z.infer<typeof WorkflowNodeSchema>;
  * Disallow `/`, `..`, whitespace, etc. so a maliciously authored or
  * imported workflow cannot escape the run directory.
  */
-export const NODE_ID_PATTERN = /^[A-Za-z0-9_.-]+$/;
-const RESERVED_NODE_IDS = new Set(['__proto__', 'constructor', 'prototype']);
-const RESERVED_NODE_ID_MESSAGE = 'nodeId must not be a reserved prototype key (__proto__, constructor, prototype)';
 const NodeIdSchema = z.string().regex(
   NODE_ID_PATTERN,
   'nodeId must match [A-Za-z0-9_.-]+ (no path separators or whitespace)',
 ).refine(
-  id => !RESERVED_NODE_IDS.has(id),
+  id => !RESERVED_PROTOTYPE_KEYS.has(id),
   RESERVED_NODE_ID_MESSAGE,
 );
 
@@ -245,11 +257,12 @@ const NodeIdSchema = z.string().regex(
 // a silent drop. safeRecord restores the fail-closed rejection; constructor /
 // prototype still reach NodeIdSchema's reserved-id refine.
 const NodesSchema = safeRecord(NodeIdSchema, WorkflowNodeSchema, { protoMessage: RESERVED_NODE_ID_MESSAGE });
+const ParamsSchema = safeRecord(ParamNameSchema, ParamDefSchema, { protoMessage: RESERVED_PARAM_NAME_MESSAGE });
 
 export const WorkflowDefinitionSchema = z.object({
   workflowId: z.string().min(1),
   version: z.number().int().positive(),
-  params: z.record(z.string(), ParamDefSchema).optional(),
+  params: ParamsSchema.optional(),
   defaults: z
     .object({
       retryPolicy: RetryPolicySchema.optional(),
@@ -326,7 +339,7 @@ function validateGraph(def: WorkflowDefinition): void {
   }
   for (const [nodeId, node] of Object.entries(def.nodes)) {
     for (const dep of node.depends ?? []) {
-      if (!def.nodes[dep]) {
+      if (!Object.hasOwn(def.nodes, dep)) {
         throw new Error(`Node '${nodeId}' depends on unknown node '${dep}'`);
       }
       if (dep === nodeId) {
@@ -397,7 +410,7 @@ export function validateLoopBlocks(def: WorkflowDefinition): Set<string> {
     loopBlocks.push({ loopId: nodeId, node });
     for (const bodyId of node.body) {
       // Body id must exist as a top-level node.
-      if (!def.nodes[bodyId]) {
+      if (!Object.hasOwn(def.nodes, bodyId)) {
         throw new Error(
           `Loop '${nodeId}' body references unknown node '${bodyId}'`,
         );
@@ -436,7 +449,7 @@ export function validateLoopBlocks(def: WorkflowDefinition): Set<string> {
         `Loop '${nodeId}' terminate.node '${termId}' is not in body [${node.body.join(', ')}]`,
       );
     }
-    const termNode = def.nodes[termId];
+    const termNode = Object.hasOwn(def.nodes, termId) ? def.nodes[termId] : undefined;
     if (!termNode || termNode.type !== 'decision') {
       throw new Error(
         `Loop '${nodeId}' terminate.node '${termId}' must be a decision node (got '${termNode?.type ?? 'undefined'}')`,
@@ -456,7 +469,7 @@ export function validateLoopBlocks(def: WorkflowDefinition): Set<string> {
     // a regular `subagent + humanGate` for intermediate approvals — only
     // the terminator slot is allowed to be a decision.
     const decisionsInBody = node.body.filter(
-      (id) => def.nodes[id]?.type === 'decision',
+      (id) => Object.hasOwn(def.nodes, id) && def.nodes[id]?.type === 'decision',
     );
     if (decisionsInBody.length !== 1) {
       throw new Error(
