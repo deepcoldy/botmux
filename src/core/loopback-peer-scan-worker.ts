@@ -109,13 +109,12 @@ export function linuxPeerScanWorker(): void {
   try {
     let entries: string[];
     try {
-      entries = readdirSync(input.procRoot);
+      entries = readdirSync(input.procRoot).filter(entry => /^\d+$/.test(entry));
     } catch {
       finish('scan_failed');
       return;
     }
-    totalPids = 0;
-    for (const entry of entries) if (/^\d+$/.test(entry)) totalPids += 1;
+    totalPids = entries.length;
     Atomics.store(shared, 1, totalPids);
 
     let sinceCheck = 0;
@@ -136,16 +135,17 @@ export function linuxPeerScanWorker(): void {
         finish('budget_exceeded');
         return;
       }
-      if (!/^\d+$/.test(entry)) continue;
       const pid = Number(entry);
       scannedPids += 1;
-      Atomics.store(shared, 2, scannedPids);
       currentPidStarted = performance.now();
       currentPidActive = true;
       currentPidDenied = false;
+      const fdDir = join(input.procRoot, entry, 'fd');
+      // Keep per-fd work to the unavoidable readlink: shared progress is
+      // published at budget checkpoints and PID boundaries, not once per fd.
       let fds: string[];
       try {
-        fds = readdirSync(join(input.procRoot, entry, 'fd'));
+        fds = readdirSync(fdDir);
       } catch (error) {
         const code = (error as { code?: string } | undefined)?.code;
         if (code === 'EACCES' || code === 'EPERM') {
@@ -157,7 +157,6 @@ export function linuxPeerScanWorker(): void {
         continue;
       }
       maxPidFds = Math.max(maxPidFds, fds.length);
-      Atomics.store(shared, 5, maxPidFds);
       let matched: Set<string> | undefined;
       for (const fd of fds) {
         if (!withinBudget()) {
@@ -166,10 +165,9 @@ export function linuxPeerScanWorker(): void {
           return;
         }
         scannedFds += 1;
-        Atomics.store(shared, 3, scannedFds);
         let link = '';
         try {
-          link = readlinkSync(join(input.procRoot, entry, 'fd', fd));
+          link = readlinkSync(`${fdDir}/${fd}`);
         } catch (error) {
           const code = (error as { code?: string } | undefined)?.code;
           if ((code === 'EACCES' || code === 'EPERM') && !currentPidDenied) {

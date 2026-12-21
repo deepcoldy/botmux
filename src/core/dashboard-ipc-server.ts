@@ -2599,6 +2599,13 @@ function describeLoopbackPeerRefusal(input: {
   return { reason: 'peer_lineage_unproven', detail };
 }
 
+/** Public wire reasons never expose procfs paths, PIDs, FD counts or host load.
+ * Only the exact monotonic scan deadline detail gets the transient variant. */
+function peerUnresolvedResponseReason(detail: string | undefined): 'peer_unresolved' | 'peer_scan_timeout' {
+  return detail === 'scan_budget_exceeded' || detail === 'peer_unresolved: scan_budget_exceeded'
+    ? 'peer_scan_timeout' : 'peer_unresolved';
+}
+
 /** Bounded, rate-limited diagnostic logging for managed-origin / --as user 403
  *  refusals. Never prints unknown caller-supplied sessionIds or capability
  *  tokens, mirroring {@link logIdentityRouteRefusal}. */
@@ -2744,9 +2751,10 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       : peerResolveDetail && peerResolveDetail !== peer.reason
         ? `${peer.reason}: ${peerResolveDetail}`
         : peer.reason;
-    if (requestedAs === undefined) return sessionFallback('peer_unresolved', detail);
-    logIdentityRouteRefusal(sessionId, tool, 'peer_unresolved', detail);
-    return jsonRes(res, 403, blocked('peer_unresolved'));
+    const responseReason = peerUnresolvedResponseReason(detail);
+    if (requestedAs === undefined) return sessionFallback(responseReason, detail);
+    logIdentityRouteRefusal(sessionId, tool, responseReason, detail);
+    return jsonRes(res, 403, blocked(responseReason));
   }
   let proofRefusal: string | undefined;
   const executionInput: CurrentTurnPeerAttestationInput = {
@@ -7308,10 +7316,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const fallback = await sessionPrincipalLarkUser();
     if (fallback) return jsonRes(res, ...fallback);
     const peerUnverified = requirePeerProof && (!!ds?.managedTurnOrigin?.turnId || !!ephemeralWorkflow) && !execution;
+    const peerDiag = peerUnverified
+      ? describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal: peerProofRefusal }) : undefined;
+    const transientPeerReason = peerDiag?.reason === 'peer_unresolved'
+      && peerUnresolvedResponseReason(peerDiag.detail) === 'peer_scan_timeout' ? 'peer_scan_timeout' : undefined;
     if (typeof logOriginAuthRefusal === 'function') {
-      if (peerUnverified) {
-        const diag = describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal: peerProofRefusal });
-        logOriginAuthRefusal(params.sessionId, 'lark_tool_user', diag.reason, ds, diag.detail);
+      if (peerDiag) {
+        logOriginAuthRefusal(params.sessionId, 'lark_tool_user', peerDiag.reason, ds, peerDiag.detail);
       } else {
         logOriginAuthRefusal(params.sessionId, 'lark_tool_user', 'no_live_origin', ds);
       }
@@ -7321,6 +7332,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       error: peerUnverified
         ? 'current_execution_unverified'
         : 'No current requesting user; --as user requires their authorization',
+      ...(transientPeerReason ? { reason: transientPeerReason } : {}),
     });
   }
   const identityTurnId = liveOrigin?.identityTurnId;
