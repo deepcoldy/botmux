@@ -43,6 +43,9 @@ export interface CapacityRequest {
   executionKind?: 'scheduled';
   adoptOptions?: { restoredFromMetadata?: boolean; atMostOnce?: boolean; trustedCaller?: TrustedCaller };
   payload: CliTurnPayload;
+  /** SHA-256 of JSON.stringify(payload) retained after settled history compaction
+   *  so duplicate/conflict checks stay exact without storing full turn prompts. */
+  payloadSha256?: string;
   /** Frozen action caller, distinct from the session's immutable creator. */
   trustedCaller?: TrustedCaller;
   turnId: string;
@@ -209,6 +212,33 @@ function retainLatestResolved<T>(values: T[], resolved: (value: T) => boolean): 
   // Unresolved responsibility is never charged to or evicted by this window.
   return [...values].reverse().filter(value => !resolved(value) || remaining-- > 0).reverse();
 }
+const MAX_SETTLED_HISTORY_PAYLOAD_BYTES = 256;
+function capacityPayloadDigest(payload: CliTurnPayload): string {
+  return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
+}
+function isCompactedEmptyPayload(payload: CliTurnPayload): boolean {
+  return payload.content === '' && Object.keys(payload).length === 1;
+}
+function compactSettledHistoryEntry(record: ExecutionCapacityRecord, input: CapacityRequest): CapacityRequest {
+  // Only settled terminal entries that will never be dispatched or retried again
+  // may drop their full prompt payload. `not_started` retains its payload for
+  // exact retry; unacknowledged pre-dispatch rejections wait for outbox ACK.
+  if (input.state !== 'terminal' || input.outcome === 'not_started' || executionCapacityTerminalPending(record, input)) {
+    return input;
+  }
+  if (input.payloadSha256 !== undefined && isCompactedEmptyPayload(input.payload)) {
+    return input;
+  }
+  const serializedPayload = JSON.stringify(input.payload);
+  if (Buffer.byteLength(serializedPayload, 'utf8') <= MAX_SETTLED_HISTORY_PAYLOAD_BYTES) {
+    return input;
+  }
+  return {
+    ...input,
+    payload: { content: '' },
+    payloadSha256: input.payloadSha256 ?? createHash('sha256').update(serializedPayload, 'utf8').digest('hex'),
+  };
+}
 function appendExecutionCapacityHistory(record: ExecutionCapacityRecord, requests: CapacityRequest[]): void {
   record.history.push(...requests);
   trimExecutionCapacityHistory(record);
@@ -218,7 +248,8 @@ function trimExecutionCapacityHistory(record: ExecutionCapacityRecord): void {
   // until its exact outcome has reached the async result authority, including
   // turns nobody has polled yet. Only acknowledged history uses the window.
   record.history = retainLatestResolved(record.history, input =>
-    !executionCapacityTerminalPending(record, input) && (input.state === 'terminal' || input.outcome !== undefined));
+    !executionCapacityTerminalPending(record, input) && (input.state === 'terminal' || input.outcome !== undefined))
+    .map(input => compactSettledHistoryEntry(record, input));
 }
 export function executionCapacityTerminalPending(record: ExecutionCapacityRecord, input: CapacityRequest): boolean {
   return record.subject?.kind !== 'v3_attempt' && input.state === 'terminal'
@@ -368,7 +399,12 @@ export function admitExecutionCapacity(args: {
     const previous = record && [...record.pending, ...record.inFlight, ...record.history].find(request => request.id === args.request.id);
     // Request identity is immutable in every state. Check content before the
     // held/queued duplicate fast path so edited input is never silently dropped.
-    if (previous && JSON.stringify(previous.payload) !== JSON.stringify(args.request.payload)) return { kind: 'rejected', reason: 'input_id_conflict' };
+    const payloadMatches = previous
+      ? (previous.payloadSha256 !== undefined
+          ? previous.payloadSha256 === capacityPayloadDigest(args.request.payload)
+          : JSON.stringify(previous.payload) === JSON.stringify(args.request.payload))
+      : true;
+    if (previous && !payloadMatches) return { kind: 'rejected', reason: 'input_id_conflict' };
     if (previous && (previous.outcome !== 'not_started' || held(record!))) return { kind: 'duplicate' };
     const input: CapacityRequest = previous ? { ...structuredClone(previous), state: 'prepared', outcome: undefined,
       generation: undefined, admittedAt: args.request.admittedAt } : structuredClone(args.request);
@@ -934,6 +970,12 @@ export function reconcileExecutionCapacityStaleSlots(args: {
     const staleObserved: Array<{ sessionId: string; silentMs: number }> = [];
     const { policy, now, bootId } = args;
     for (const record of Object.values(state.records)) {
+      // Compact any pre-existing uncompacted settled history entries (including
+      // closed/idle records after upgrading from older builds); no-op once done.
+      for (let i = 0; i < record.history.length; i++) {
+        const compacted = compactSettledHistoryEntry(record, record.history[i]!);
+        if (compacted !== record.history[i]) record.history[i] = compacted;
+      }
       if (!record.token || record.subject?.kind === 'v3_attempt') continue;
       const row = rows.get(record.sessionId);
       const info = args.inspect(record, row);
