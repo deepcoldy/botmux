@@ -266,26 +266,27 @@ function herdrUsesManagedAgentFacade(): boolean {
   }
 }
 
-function paneAgentKindForExecutable(bin: string, cliId?: string): string | undefined {
+/** Known agent executable name behind `bin` (or `cliId`), resolving wrappers
+ *  like claude-botmux to `claude`. */
+function knownAgentExecutableFor(bin: string, cliId?: string): string | undefined {
   const base = basename(bin);
-  if (PANE_AGENT_KIND_BY_EXECUTABLE[base]) {
-    return PANE_AGENT_KIND_BY_EXECUTABLE[base];
-  }
+  if (PANE_AGENT_KIND_BY_EXECUTABLE[base]) return base;
   // Support wrappers like claude-botmux, claude_wrapper, codex-v2
-  for (const [key, kind] of Object.entries(PANE_AGENT_KIND_BY_EXECUTABLE)) {
-    if (base.startsWith(`${key}-`)) return kind;
-    if (base.startsWith(`${key}_`)) return kind;
+  for (const key of Object.keys(PANE_AGENT_KIND_BY_EXECUTABLE)) {
+    if (base.startsWith(`${key}-`) || base.startsWith(`${key}_`)) return key;
   }
   if (cliId) {
-    if (PANE_AGENT_KIND_BY_EXECUTABLE[cliId]) {
-      return PANE_AGENT_KIND_BY_EXECUTABLE[cliId];
-    }
-    for (const [key, kind] of Object.entries(PANE_AGENT_KIND_BY_EXECUTABLE)) {
-      if (cliId.startsWith(`${key}-`)) return kind;
-      if (cliId.startsWith(`${key}_`)) return kind;
+    if (PANE_AGENT_KIND_BY_EXECUTABLE[cliId]) return cliId;
+    for (const key of Object.keys(PANE_AGENT_KIND_BY_EXECUTABLE)) {
+      if (cliId.startsWith(`${key}-`) || cliId.startsWith(`${key}_`)) return key;
     }
   }
   return undefined;
+}
+
+function paneAgentKindForExecutable(bin: string, cliId?: string): string | undefined {
+  const key = knownAgentExecutableFor(bin, cliId);
+  return key ? PANE_AGENT_KIND_BY_EXECUTABLE[key] : undefined;
 }
 
 function environmentForPaneAgent(bin: string, childEnv: Record<string, string> | undefined): Record<string, string> {
@@ -662,6 +663,8 @@ export class HerdrBackend implements SessionBackend {
   claudeJsonlPath?: string;
   cliPid?: number;
   private cliExecutable?: string;
+  /** Real agent executable a wrapper cliBin execs into (e.g. claude for claude-botmux). */
+  private cliAgentExecutable?: string;
   private lastKnownStablePanePid: number | null = null;
   cliCwd?: string;
 
@@ -892,6 +895,7 @@ export class HerdrBackend implements SessionBackend {
     this.rows = opts.rows;
     this.cliCwd = opts.cwd;
     this.cliExecutable = basename(opts.cliBin ?? bin);
+    this.cliAgentExecutable = knownAgentExecutableFor(opts.cliBin ?? bin, opts.cliId);
     // worker.ts builds opts.env via redactChildEnv() (drops bare LARK_APP_*)
     // and injects BOTMUX_SESSION_ID/CHAT_ID/LARK_APP_ID/ROOT_MESSAGE_ID. We
     // must thread this env into the herdr daemon spawn AND the agent-start
@@ -1213,13 +1217,24 @@ export class HerdrBackend implements SessionBackend {
     ]));
     if (!result.ok) return { ok: false };
     const info = result.value?.result?.process_info;
-    const candidates = (info?.foreground_processes ?? []).filter((p: any) => {
+    const procs: any[] = info?.foreground_processes ?? [];
+    const named = (name: string | undefined) => procs.filter((p: any) => {
       const executable = Array.isArray(p.argv) ? p.argv[0] : p.argv0;
-      return typeof executable === 'string'
-        && basename(executable) === this.cliExecutable
-        && Number.isSafeInteger(p.pid) && p.pid > 1 && p.pid !== info.shell_pid;
+      return !!name && typeof executable === 'string' && basename(executable) === name;
     });
-    return { ok: true, pid: candidates.length === 1 ? candidates[0].pid : null };
+    const unique = (list: any[]): number | null => {
+      const ok = list.filter((p: any) => Number.isSafeInteger(p.pid) && p.pid > 1 && p.pid !== info.shell_pid);
+      return ok.length === 1 ? ok[0].pid : null;
+    };
+    // Match the configured executable first, so every pane that resolved
+    // before still resolves to the same PID. Only when no foreground process
+    // carries that name, fall back to the agent name: a wrapper such as
+    // claude-botmux execs the real CLI, which then carries the agent name.
+    const direct = named(this.cliExecutable);
+    if (direct.length > 0 || this.cliAgentExecutable === this.cliExecutable) {
+      return { ok: true, pid: unique(direct) };
+    }
+    return { ok: true, pid: unique(named(this.cliAgentExecutable)) };
   }
 
   getAttachInfo() {
