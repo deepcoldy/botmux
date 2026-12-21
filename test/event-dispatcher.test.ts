@@ -18673,6 +18673,32 @@ describe('im.message.updated_v1 — 编辑消息补 @（延迟首次 @）', () =
     });
   });
 
+  it('does not attach the event message union_id to a mismatched readback row sender', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_row_sender'], regularGroupReplyMode: 'new-topic' });
+    const eventMessageId = 'om_updated_mismatch';
+    const rowMessageId = 'om_other_row';
+    // 回读首行是另一条消息（多 item/合并转发畸形响应）：行内 open_id 属于另一个发送者。
+    mockGetMessageDetail.mockResolvedValueOnce({
+      items: [makeReadbackItem({ messageId: rowMessageId, mentioned: true, senderOpenId: 'ou_row_sender' })],
+    });
+    mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_event_sender');
+    mockResolveUnionIdFromOpenId.mockResolvedValue('on_row_sender');
+
+    await capturedHandlers['im.message.updated_v1']({
+      ...makeUpdatedEvent(eventMessageId, 'evt-updated-mismatch'),
+      operator: { operator_id: { open_id: 'ou_operator' } },
+    });
+    await flushEventWork();
+
+    // 行与事件消息不一致时，不得把事件消息解析出的 union_id 配到该行 open_id 上；
+    // 只允许按行自身的 open_id 走通讯录回退。
+    expect(mockResolveMessageSenderUnionId).not.toHaveBeenCalled();
+    expect(mockResolveUnionIdFromOpenId).toHaveBeenCalledWith(MY_APP_ID, 'ou_row_sender');
+    expect(handlers.handleNewTopic.mock.calls[0][0].sender.sender_id).toEqual({
+      open_id: 'ou_row_sender', union_id: 'on_row_sender',
+    });
+  });
+
   it('edit should retain platform team member talk eligibility', async () => {
     const unionId = 'on_edit_member';
     mockResolveUnionIdFromOpenId.mockResolvedValue(unionId);
