@@ -41,6 +41,7 @@ import {
   bridgePostText,
   isBridgeNothingToSendFinal,
   isFinalBridgeSendMarker,
+  parseTrailingBridgeNeedsInput,
   shouldSuppressBridgeEmit,
   type BridgeSendMarker,
 } from '../src/services/bridge-fallback-gate.js';
@@ -406,6 +407,7 @@ describe('worker emitReadyTurns & acknowledgeNativeInputConsumed absorption prot
       isSuppressedNonTerminalMonitorWake: () => false,
       isClaudeMemoryToolUse: () => false,
       hasTrailingBridgeSentinelLine: () => false,
+      parseTrailingBridgeNeedsInput,
       rememberTurnLinkRefMode: () => {},
       clearSubmittedClaudeTurnIf: () => {},
       journalBridgeTurnClear: () => {},
