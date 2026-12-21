@@ -18243,7 +18243,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   const w = ds.worker;
   trackLifecycleRetirement(ds, w);
   const suspendedCapacity = ds.session.executionCapacity
-    ? sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId] : undefined;
+    ? sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId) : undefined;
   const suspendedReceipt = suspendedCapacity?.token
     ? executionCapacityRecoveryReceipt(suspendedCapacity, sessionStore.getOwnedSession(ds.session.sessionId)) : undefined;
   if (!suspendBackingVerifier(ds)) {
@@ -19737,7 +19737,7 @@ async function closeSessionBody(
   };
   const capacityAppId = ds?.larkAppId ?? stored?.larkAppId ?? '';
   const capacityRecord = (ds?.session.executionCapacity ?? stored?.executionCapacity)
-    ? sessionStore.readExecutionCapacityState(capacityAppId)?.records[sessionId] : undefined;
+    ? sessionStore.readExecutionCapacityRecord(capacityAppId, sessionId) : undefined;
   const closeCapacity = capacityRecord?.token
     ? { token: capacityRecord.token, generation: capacityRecord.workerGeneration, pid: capacityRecord.workerPid ?? stored?.pid,
       receipt: executionCapacityRecoveryReceipt(capacityRecord, sessionStore.getOwnedSession(sessionId)) } : undefined;
@@ -20166,21 +20166,27 @@ async function closeSessionBody(
         opts?.onExecutionStopped?.();
       }
     }
-    if (workerExitProven && closeCapacity && isOwnedClose && !prepared.residual) {
+    if (workerExitProven && (closeCapacity || capacityRecord) && isOwnedClose && !prepared.residual) {
       const target = persistentBackendTargetForSession(ds ?? { session: closedSnapshot, larkAppId: capacityAppId } as DaemonSession);
       // Worker exit is not backend absence: tmux/adopt/remote work can outlive it.
       const backingAbsent = !target || (target.backendType === 'tmux'
         ? TmuxBackend.probeSessionForTeardown(target.sessionName, target.socketName)
         : probePersistentBackendTarget(target)) === 'missing';
       const workers = [...retiringWorkersForSession(sessionId), ...(closingWorker ? [closingWorker] : [])];
+      const pid = closeCapacity?.pid ?? capacityRecord?.workerPid ?? internalClosePidSnapshot;
       const noWorker = workers.every(worker => worker.exitCode != null || worker.signalCode != null)
-        && (!closeCapacity.pid || !defaultPidLiveness(closeCapacity.pid));
-      const spawnBoundOrJoined = !closeCapacity.receipt.spawnAttempted || closeCapacity.receipt.workerPid !== undefined
-        || (!!closingWorker && closeWorkerGeneration === closeCapacity.generation);
-      if (backingAbsent && noWorker && spawnBoundOrJoined) {
-        const current = sessionStore.readExecutionCapacityState(capacityAppId)?.records[sessionId];
-        const stopReceipt = current?.token ? refreshExecutionCapacityCloseReceipt(
-          current, sessionStore.getOwnedSession(sessionId), closeCapacity.receipt) : undefined;
+        && (!pid || !defaultPidLiveness(pid));
+      if (!backingAbsent || !noWorker) return;
+      const expectedGeneration = closeCapacity?.generation ?? capacityRecord?.workerGeneration;
+      const expectedOwnerEpoch = closeCapacity ? closeCapacity.receipt.ownerEpoch : capacityRecord?.ownerEpoch;
+      const current = sessionStore.readExecutionCapacityRecord(capacityAppId, sessionId);
+      if (current?.token) {
+        if (!closeCapacity) return;
+        const spawnBoundOrJoined = !closeCapacity.receipt.spawnAttempted || closeCapacity.receipt.workerPid !== undefined
+          || (!!closingWorker && closeWorkerGeneration === closeCapacity.generation);
+        if (!spawnBoundOrJoined) return;
+        const stopReceipt = refreshExecutionCapacityCloseReceipt(
+          current, sessionStore.getOwnedSession(sessionId), closeCapacity.receipt);
         if (!stopReceipt) return;
         const administrative = capacityAdministrativeStops.get(closeCapacity.token);
         if (administrative) { administrative.confirmed = true; administrative.stopReceipt = stopReceipt; return; }
@@ -20188,7 +20194,15 @@ async function closeSessionBody(
           closeCapacity.generation, closeCapacity.token, stopReceipt);
         if (ds) observeCapacity(ds, release);
         else if (release()) queueMicrotask(drainExecutionCapacityQueue);
+        return;
       }
+      // Final delivery can release the token before or during close. The same
+      // physical teardown still proves background work is gone. expectedToken=null
+      // and the exact original generation/owner prevent targeting a successor.
+      if (!current || current.workerGeneration !== expectedGeneration || current.ownerEpoch !== expectedOwnerEpoch
+        || sessionStore.getOwnedSession(sessionId)?.status !== 'closed') return;
+      releaseExecutionCapacityAfterTeardown(capacityAppId, sessionId, expectedGeneration, null,
+        undefined, { expectedOwnerEpoch });
     }
   };
   const runClosedLifecycle = async (workerExitProven: boolean): Promise<void> => {
@@ -21981,7 +21995,7 @@ export function sendWorkerSessionInput(
       if (!current(queued)) { abort(queued); return; }
       if (!assistantTransferInputDeliveryAllowed(ds, annotated, 'worker session input after bootstrap')) { abort(queued); return; }
       if (annotated.type === 'message' && capacityRequired && annotated.turnId) {
-        const record = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+        const record = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
         if (!record?.token || !capacityOwner || capacityOwner.token !== record.token
           || capacityOwner.ownerEpoch !== record.ownerEpoch || record.phase === 'reconciliation_required') {
           abort(queued); return;
@@ -25872,7 +25886,7 @@ const executionCapacityPublished = new WeakMap<DaemonSession, string>();
 function refreshExecutionCapacityOwner(ds: DaemonSession, records?: ExecutionCapacityState['records']): void {
   const id = ds.session.sessionId;
   if (executionCapacitySessionOwners.get(id) !== ds) return;
-  const record = records ? records[id] : sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[id];
+  const record = records ? records[id] : sessionStore.readExecutionCapacityRecord(ds.larkAppId, id);
   // An earlier cancellation can be followed by a fresh admission before
   // housekeeping. Drop only the old carriers, never the new live owner.
   if (!record?.token && !record?.pending.length && !executionCapacityObservations.get(ds)?.length) {
@@ -25919,7 +25933,7 @@ function flushCapacityObservations(ds: DaemonSession): void {
   try {
     while (pending.length) {
       const entry = pending[0];
-      const record = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+      const record = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
       // A late observation may never borrow a successor's reservation.
       if (record?.token === entry.token && record.ownerEpoch === entry.ownerEpoch && !capacityAdministrativeStops.has(entry.token)
           && entry.observe(entry.ownerEpoch)) queueMicrotask(drainExecutionCapacityQueue);
@@ -26010,6 +26024,10 @@ export function __testOnly_setExecutionCapacityRestoreSnapshotHook(
 export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): void {
   const appId = callbacks?.larkAppId ?? sessions.find(session => session.larkAppId)?.larkAppId;
   if (!appId || (!executionPolicyFor(appId).enabled && !sessions.some(session => session.executionCapacity))) return;
+  // Complete legacy cutover before any recovery receipt is hashed. Otherwise
+  // migration-time compaction makes the first snapshot stale and can leave the
+  // initial restore behind a recovery fence until another daemon restart.
+  if (sessionStore.executionCapacityNeedsMigration(appId)) sessionStore.mutateExecutionCapacity(appId, () => undefined);
   const state = sessionStore.readExecutionCapacityState(appId);
   if (!state) return;
   for (const initial of Object.values(state.records)) {
@@ -26049,7 +26067,7 @@ export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): vo
       } else if (birth === undefined && !target && !defaultPidLiveness(fence.workerPid)
         && !findActiveBySessionId(session.sessionId)?.worker && retiringWorkersForSession(session.sessionId).length === 0) {
         const current = sessionStore.getOwnedSession(session.sessionId);
-        const currentRecord = sessionStore.readExecutionCapacityState(appId)?.records[session.sessionId];
+        const currentRecord = sessionStore.readExecutionCapacityRecord(appId, session.sessionId);
         if (current && currentRecord) ptyTerminal = proveClaudePtyTerminal(current, currentRecord);
         // Recheck after filesystem observation; PID reuse or a live worker is
         // inconclusive and must retain the reservation.
@@ -26095,7 +26113,7 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
   if (!callbacks) return;
   let notice = claimed;
   if (!notice) {
-    const pending = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+    const pending = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
     if (pending?.phase !== 'waiting_for_capacity' || pending.queueNotice?.state !== 'pending') return;
     try { notice = claimExecutionCapacityQueueNotice(ds.larkAppId, ds.session.sessionId); }
     catch (error) {
@@ -26155,9 +26173,11 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
   const policy = executionPolicyFor(appId);
   executionCapacityDrainRunning = true;
   try {
-    if (!policy.enabled && !executionCapacityDriverReceiver() && ![...executionCapacitySessionOwners.values()].some(ds => ds.session.executionCapacity)) {
+    if (!policy.enabled && !executionCapacityDriverReceiver() && ![...executionCapacitySessionOwners.values()].some(ds => ds.session.executionCapacity)
+      && Object.keys(sessionStore.readExecutionCapacityState(appId)?.records ?? {}).length === 0) {
       // Disabling admission policy does not cancel durable result obligations,
-      // including those restored without a live session/worker owner.
+      // including those restored without a live session/worker owner. Only an
+      // early-return candidate reads the durable inventory; empty stores skip.
       flushExecutionCapacityTerminals(appId);
       return;
     }
@@ -45236,7 +45256,7 @@ function setupWorkerHandlers(
     const preReadyExit = !startupState.ready;
     const retiredRuntimeExit = code === WORKER_EXIT_RUNTIME_RETIRED;
     if (ds.session.executionCapacity && !transferRetirement && !lifecycleRetirement && ds.worker === worker) {
-      const receipt = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+      const receipt = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
       const target = persistentBackendTargetForSession(ds);
       const backingAbsent = !target || (target.backendType === 'tmux'
         ? TmuxBackend.probeSessionForTeardown(target.sessionName, target.socketName)
