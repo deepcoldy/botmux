@@ -1,3 +1,4 @@
+import { isNativeTopicId } from '../../core/native-topic-id.js';
 import { assertMessageTopicAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from '../../cli/topic-send-guard.js';
 import { readFileSync, writeFileSync, createWriteStream, createReadStream, mkdirSync, mkdtempSync, rmSync, statSync, existsSync, lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -686,7 +687,7 @@ export async function sendMessage(
   msgType: string = 'text',
   uuid?: string,
   hookContext?: Record<string, unknown>,
-  options?: OutboundMessageOptions,
+  options?: OutboundMessageOptions & { onRootTopic?: (id: string) => void },
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
@@ -772,6 +773,12 @@ export async function sendMessage(
         uuid,
         content,
       });
+    // Only expose the native topic of a confirmed root in this chat.
+    if (options?.onRootTopic && verdict.accept && res.data?.chat_id === chatId
+      && !res.data.parent_id && (!sendRootId || sendRootId === messageId)
+      && isNativeTopicId(res.data.thread_id)) {
+      options.onRootTopic(res.data.thread_id);
+    }
     return messageId;
   }, { singleAttempt: options?.singleAttempt });
 }
