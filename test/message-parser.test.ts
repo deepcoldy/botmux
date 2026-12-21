@@ -1554,6 +1554,48 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     }
   });
 
+  it.each([
+    ['default brand', {}],
+    ['empty brand', { brand: '' }],
+    ['custom brand', { brand: 'Acme' }],
+  ])('keeps footer-only mention routing for a real stamped %s recipient footer, unsplit and split carrier', (_label, brandOpts) => {
+    // Derive the footer markdown from the REAL producer, then convert it to
+    // structured Format A nodes the way B→A flattening does (link/at become
+    // nodes; the purpose carrier is split into the requested chunks). The
+    // unsplit [13] carrier is a single node and previously inflated markerCount
+    // past the multi-marker fail-open threshold.
+    const stamped = JSON.parse(markGroupContextCardPurpose(
+      buildCanonicalFinalReplyCard({ markdown: '正文内容', recipientOpenId: 'ou_owner', locale: 'zh', ...brandOpts }),
+      'message',
+    ));
+    const footer = stamped.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    const markdown = String(footer.content).replace(/<\/?font[^>]*>/g, '');
+    const tokenRe = /(\[([^\]]+)\]\(([^)]+)\))|(<at\b[^>]*>(?:<\/at>)?)|(\u2063{12,17})/g;
+    const tokenize = (chunks: number[]): any[] => {
+      tokenRe.lastIndex = 0;
+      const nodes: any[] = [];
+      let last = 0;
+      let m: RegExpExecArray | null;
+      while ((m = tokenRe.exec(markdown))) {
+        if (m.index > last) nodes.push({ tag: 'text', text: markdown.slice(last, m.index) });
+        if (m[1]) nodes.push({ tag: 'a', text: m[2], href: m[3] });
+        else if (m[4]) nodes.push({ tag: 'at', user_id: 'ou_owner', user_name: 'Owner' });
+        else if (m[5]) for (const n of chunks) nodes.push({ tag: 'text', text: '\u2063'.repeat(n) });
+        last = tokenRe.lastIndex;
+      }
+      if (last < markdown.length) nodes.push({ tag: 'text', text: markdown.slice(last) });
+      return nodes;
+    };
+    for (const chunks of [[13], [7, 6], [4, 9], [1, 12], Array(13).fill(1)]) {
+      const card = { elements: [[{ tag: 'text', text: '正文内容' }], tokenize(chunks)] };
+      const json = JSON.stringify(card);
+      expect(extractCardContent(json)).toBe('正文内容');
+      expect(isFooterOnlyBotCardMention({
+        message_type: 'interactive', content: json, mentions: [{ key: '@_user_1' }],
+      })).toBe(true);
+    }
+  });
+
   it('preserves final paragraph body when an unsplit single-node purpose carrier lands on a no-footer multi-paragraph card (#5724)', () => {
     const card = {
       elements: [

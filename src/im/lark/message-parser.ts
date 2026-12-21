@@ -1655,23 +1655,25 @@ function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
     while (end < paragraph.length
       && paragraph[end]?.tag === 'text' && typeof paragraph[end].text === 'string') end++;
     const run = paragraph.slice(index, end);
-    if (run.length > 1) {
-      const text = run.map(item => item.text).join('');
-      const withoutPurpose = stripTrailingGroupContextCardPurposeMarker(text);
-      const hasTrailingPurpose = withoutPurpose !== text;
-      if (hasTrailingPurpose) {
-        const hasIndependentFooterMarker = hasCurrentFooterMarker(withoutPurpose)
-          || out.some(node => hasCurrentFooterMarker(node?.text));
-        if (hasIndependentFooterMarker) {
-          if (withoutPurpose) out.push({ ...run[0], text: withoutPurpose });
-        } else {
-          out.push({ ...run[0], text });
-        }
-      } else if (!run.some(item => hasCurrentFooterMarker(item.text)) && hasCurrentFooterMarker(withoutPurpose)) {
-        out.push({ ...run[0], text });
+    const text = run.map(item => item.text).join('');
+    const withoutPurpose = stripTrailingGroupContextCardPurposeMarker(text);
+    const hasTrailingPurpose = withoutPurpose !== text;
+    if (hasTrailingPurpose) {
+      // Apply to single-node runs too: an un-split carrier is one node and its
+      // embedded 4-char runs would otherwise inflate markerCount past the
+      // multi-marker fail-open threshold even when an independent signature is
+      // present in an earlier node/run.
+      const hasIndependentFooterMarker = hasCurrentFooterMarker(withoutPurpose)
+        || out.some(node => hasCurrentFooterMarker(node?.text));
+      if (hasIndependentFooterMarker) {
+        if (withoutPurpose) out.push({ ...run[0], text: withoutPurpose });
       } else {
-        out.push(...run);
+        out.push({ ...run[0], text });
       }
+    } else if (run.length > 1
+      && !run.some(item => hasCurrentFooterMarker(item.text))
+      && hasCurrentFooterMarker(withoutPurpose)) {
+      out.push({ ...run[0], text });
     } else {
       out.push(...run);
     }
