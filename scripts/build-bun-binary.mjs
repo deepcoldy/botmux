@@ -2,7 +2,13 @@
 // Build a self-contained botmux single-file executable with `bun build --compile`.
 // RUN WITH BUN (uses the programmatic Bun.build API + a build plugin):
 //   bun scripts/build-bun-binary.mjs [--target bun-linux-x64] [--out <path>] [--all]
+//     [--no-aot] [--trim] [--explain[=text|trim|guards|…]]
 //     [--experimental-code-splitting] [--experimental-native-status-relay <elf>]
+//
+// Native host targets default to Bun 1.5 AOT. AOT cannot cross-compile: foreign
+// targets require an explicit --no-aot (release.yml uses that only for the
+// darwin cross-arch cell). Disk imports remain enabled for installed plugins;
+// dotenv/bunfig behavior is documented at the Bun.build call below.
 //
 // WHY: botmux ships on npm and needs a specific Node runtime on PATH. Users with
 // two Node versions installed end up with two competing global `botmux` installs
@@ -29,11 +35,12 @@
 // (.github/workflows/release.yml `bun-binaries`). Windows is excluded — the
 // daemon is Unix-only (PTY/tmux/pm2).
 
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { availableParallelism } from 'node:os';
 import { makeNativeEmbedPlugin } from './bun-native-embed-plugin.mjs';
 import { warnIfBunVersionDrifts } from './check-bun-version.mjs';
 import { resolveCanvasSkiaNative } from './resolve-canvas-native.mjs';
@@ -66,11 +73,25 @@ const RELEASE_TARGETS = [
 ];
 
 function parseArgs(argv) {
-  const args = { target: undefined, out: undefined, nativeStatusRelayPath: undefined, all: false, splitting: false };
+  const args = {
+    target: undefined,
+    out: undefined,
+    nativeStatusRelayPath: undefined,
+    all: false,
+    splitting: false,
+    aot: true,
+    trim: false,
+    explain: [],
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--all') args.all = true;
     else if (a === '--experimental-code-splitting') args.splitting = true;
+    else if (a === '--aot') args.aot = true;
+    else if (a === '--no-aot') args.aot = false;
+    else if (a === '--trim') args.trim = true;
+    else if (a === '--explain') args.explain.push('text');
+    else if (a.startsWith('--explain=')) args.explain.push(a.slice('--explain='.length));
     else if (a === '--target') args.target = argv[++i];
     else if (a === '--out') args.out = argv[++i];
     else if (a === '--experimental-native-status-relay') {
@@ -80,6 +101,7 @@ function parseArgs(argv) {
     } else throw new Error(`unknown arg: ${a}`);
   }
   if (args.all && args.nativeStatusRelayPath) throw new Error('Native relay experiments require a single native Linux/glibc build');
+  if (!args.aot && args.explain.length > 0) throw new Error('--explain requires AOT; remove --no-aot or the explain report');
   return args;
 }
 
@@ -193,7 +215,7 @@ function runTool(argv) {
  * supposed to be fixed by. oven-sh/bun#39837 is titled "compile: fix invalid
  * ad-hoc code signature on darwin-arm64" and its test only compiles
  * `--target=bun-darwin-arm64`; nothing upstream covers x86_64. So bumping bun
- * again does NOT close this — don't read "we're on 1.4.4" as "already fixed".
+ * again does NOT close this — don't read "the pin is newer" as "already fixed".
  *
  * RE-MEASURED when the pin moved 1.4.1 → 1.4.2, by cross-compiling a two-line
  * hello-world from linux and recomputing the CodeDirectory page hashes (no
@@ -204,7 +226,9 @@ function runTool(argv) {
  *          (re-measured when the pin moved 1.4.2 → 1.4.3, 1.4.2 as the control)
  *   1.4.4 → darwin-arm64: VALID   (21599/21599)  darwin-x64: INVALID (2/23777, incl. slot 0)
  *          (re-measured when the pin moved 1.4.3 → 1.4.4, 1.4.3 as the control)
- * So none of 1.4.2, 1.4.3 or 1.4.4 changes anything for the cross-compiled x64 cell: the arch-specific
+ *   1.5.0 → darwin-arm64: VALID   (33793/33793)  darwin-x64: INVALID (2/36507, incl. slot 0)
+ *          (re-measured with the 1.5.0 JIT cross-compiler and the same CodeDirectory page-hash probe)
+ * So none of 1.4.2, 1.4.3, 1.4.4 or 1.5.0 changes anything for the cross-compiled x64 cell: the arch-specific
  * defect is still there and this re-sign is still what makes the shipped
  * darwin-x64 binary runnable.
  * `codesign --force --sign -` is the re-signing fix confirmed in
@@ -267,8 +291,14 @@ function makeLazyLarkSdkPlugin() {
   };
 }
 
-async function buildOne({ target, out, nativeStatusRelayPath, splitting }) {
+async function buildOne({ target, out, nativeStatusRelayPath, splitting, aot, trim, explain }) {
   const { platform, arch } = targetToPlatformArch(target);
+  if (aot && target && (platform !== process.platform || arch !== process.arch)) {
+    throw new Error(
+      `AOT cannot cross-compile ${target} on ${process.platform}-${process.arch}. `
+      + 'Build this target on a native runner, or pass --no-aot explicitly for the legacy JIT executable.',
+    );
+  }
   // Checked FIRST: compiling from dist/ is a hard prerequisite, and
   // resolveCanvasSkiaNative below may download a ~30 MB tarball for the target —
   // failing on a missing dist would otherwise pay that cost to report an error
@@ -302,20 +332,37 @@ async function buildOne({ target, out, nativeStatusRelayPath, splitting }) {
   const baked = versionToBake();
   const runtimeBuildId = readFileSync(join(REPO_ROOT, 'dist', '.runtime-build-id'), 'utf8').trim();
   if (!/^[a-f0-9]{64}$/.test(runtimeBuildId)) throw new Error('Invalid runtime build id; run bun run build first');
+  const compileModeAsset = join(REPO_ROOT, 'dist', '.botmux-compile-mode');
+  // A supervisor can outlive an in-place executable replacement. Its restart
+  // resolver must identify the TARGET file's mode, not the old process's mode.
+  // AOT does not preserve JS banners, so embed the marker as a compile asset.
+  // Runtime source never spells either full marker: JIT cannot contain a false
+  // AOT signature, and an unknown/mixed signature fails before plugin code runs.
+  writeFileSync(compileModeAsset, aot ? 'BOTMUX_COMPILE_MODE_AOT_V1\n' : 'BOTMUX_COMPILE_MODE_JIT_V1\n');
   const result = await Bun.build({
     entrypoints: [entry],
     compile: {
       outfile,
       ...(target ? { target } : {}),
+      assets: [compileModeAsset],
+      ...(aot ? {
+        aot: true,
+        // Botmux installs third-party plugin services outside the executable.
+        // Keep Bun's interpreter/transpiler for exactly those disk imports;
+        // the built-in daemon/worker/dashboard module graph is still AOT-compiled.
+        aotAllowCodeFromDisk: true,
+      } : {}),
+      ...(trim ? { trim: { log: explain.includes('trim') } } : {}),
+      ...(aot && explain.length > 0 ? { explain } : {}),
       // Disable project bunfig/preload autoload: a preload executes code before
       // the dedicated core scrubs its per-launch credential and could read it.
-      // Dotenv autoload is intentionally NOT disabled here: the plugin
-      // supervisor is spawned with cwd=~/.botmux and relies on Bun loading that
-      // directory's .env to propagate operator variables to plugin services
-      // (guarded by scripts/smoke-bun-binary.mjs). Dotenv executes no code and
-      // never overrides an existing variable, so it cannot replace the
-      // host-set core credential; the core launch additionally passes
-      // --no-env-file/--config=/dev/null as a per-launch fence.
+      // AOT also disables dotenv autoload: unlike the JIT's Bun CLI, an AOT
+      // executable cannot honor per-child --no-env-file, so implicit loading
+      // would break envInheritance:"system". index-daemon/dashboard keep their
+      // explicit loaders; index-plugin-supervisor and the external-service entry
+      // explicitly reproduce only the legacy plugin dotenv paths.
+      // JIT preserves its existing automatic dotenv behavior.
+      autoloadDotenv: !aot,
       autoloadBunfig: false,
     },
     minify: true,
@@ -329,16 +376,49 @@ async function buildOne({ target, out, nativeStatusRelayPath, splitting }) {
     // identifier is absent under Node — where the disk read still works — and only
     // this compiled path needs the constant.
     define: { 'process.env.BOTMUX_BAKED_VERSION': JSON.stringify(baked),
-      '__BOTMUX_RUNTIME_BUILD_ID__': JSON.stringify(runtimeBuildId) },
+      '__BOTMUX_RUNTIME_BUILD_ID__': JSON.stringify(runtimeBuildId),
+      '__BOTMUX_AOT__': JSON.stringify(aot) },
     plugins: [makeNativeEmbedPlugin({ ptyNode, spawnHelper, skiaNode, nativeStatusRelay }), makeLazyLarkSdkPlugin()],
   });
   if (!result.success) {
     for (const log of result.logs) console.error(log);
     throw new Error(`bun build failed for ${target ?? 'host'}`);
   }
+  if (explain.length > 0) {
+    for (const log of result.logs) console.error(log);
+  }
   if (platform === 'darwin') adhocResignDarwin(outfile);
-  console.log(`✅ built ${outfile} (${target ?? 'host'}; version=${baked}; pty.node=${ptyNode}${spawnHelper ? `, spawn-helper=${spawnHelper}` : ''}${skiaNode ? `, skia=${skiaNode}` : ''})`);
+  console.log(`✅ built ${outfile} (${target ?? 'host'}; version=${baked}; aot=${aot}; trim=${trim}; pty.node=${ptyNode}${spawnHelper ? `, spawn-helper=${spawnHelper}` : ''}${skiaNode ? `, skia=${skiaNode}` : ''})`);
   return outfile;
+}
+
+/** Bun 1.5 AOT intermittently aborts in scan/link on high-core-count hosts.
+ * Its public Bun.build API has no thread option, while the default comes from
+ * availableParallelism. Re-exec once with a single-CPU Linux affinity instead
+ * of hiding the failure or silently disabling AOT. Measured on the 64-core dev
+ * host: parallel AOT failed intermittently, while serial AOT, trim and explain
+ * all passed repeatedly. CI pays the same deterministic compile-time cost. */
+function reexecWithBoundedAotAffinity(aot) {
+  if (!aot || process.platform !== 'linux' || process.env.BOTMUX_AOT_AFFINITY === '1' || availableParallelism() <= 1) return;
+  try {
+    const result = Bun.spawnSync(
+      ['taskset', '-c', '0', process.execPath, ...process.argv.slice(1)],
+      { env: { ...process.env, BOTMUX_AOT_AFFINITY: '1' }, stdin: 'inherit', stdout: 'inherit', stderr: 'inherit' },
+    );
+    process.exit(result.exitCode ?? 1);
+  } catch {
+    // Alpine's base image has no taskset, but the musl builder already installs
+    // python3 for node-gyp. Use the same one-CPU affinity without adding a package.
+    try {
+      const result = Bun.spawnSync(
+        ['python3', '-c', 'import os,sys; os.sched_setaffinity(0,{0}); os.execvp(sys.argv[1],sys.argv[1:])', process.execPath, ...process.argv.slice(1)],
+        { env: { ...process.env, BOTMUX_AOT_AFFINITY: '1' }, stdin: 'inherit', stdout: 'inherit', stderr: 'inherit' },
+      );
+      process.exit(result.exitCode ?? 1);
+    } catch (error) {
+      console.warn(`⚠️  neither taskset nor python3 is available; continuing with Bun's default AOT thread count: ${error?.message ?? error}`);
+    }
+  }
 }
 
 async function main() {
@@ -349,8 +429,11 @@ async function main() {
   // 编译产物随 bun 版本走，是最该与 CI 对齐的一步（只告警，不拦截）。
   warnIfBunVersionDrifts();
   const args = parseArgs(process.argv.slice(2));
+  reexecWithBoundedAotAffinity(args.aot);
   if (args.all) {
-    for (const target of RELEASE_TARGETS) await buildOne({ target, out: undefined, splitting: args.splitting });
+    for (const target of RELEASE_TARGETS) {
+      await buildOne({ target, out: undefined, splitting: args.splitting, aot: args.aot, trim: args.trim, explain: args.explain });
+    }
   } else {
     await buildOne(args);
   }
