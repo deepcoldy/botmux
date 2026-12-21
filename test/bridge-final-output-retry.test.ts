@@ -5798,7 +5798,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       }));
     }
 
-    function zeroPromptDs(initiator: { openId: string; isBot: boolean }): DaemonSession {
+    function zeroPromptDs(initiator: { openId: string; isBot?: boolean }): DaemonSession {
       const ds = makeDs();
       ds.session.cliId = 'pi';
       ds.session.promptInjection = 'none';
@@ -5821,6 +5821,19 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     }
 
     const ats = (card: string) => [...card.matchAll(/<at id=([^>]+)><\/at>/g)].map(m => m[1]);
+
+    it.each([
+      { openId: 'ou_peer_bot', isBot: true },
+      { openId: 'ou_human', isBot: false },
+      { openId: 'ou_unknown', isBot: undefined },
+    ])('only reminds a human on an empty completion notice (isBot=$isBot)', async initiator => {
+      const { card, onZeroPromptFinal } = await deliver(zeroPromptDs(initiator), '⚠️ Empty output', {
+        emptyCompletedNotice: true,
+      });
+
+      expect(ats(card)).toEqual(initiator.isBot === false ? [initiator.openId] : []);
+      expect(onZeroPromptFinal).not.toHaveBeenCalled();
+    });
 
     it.each([false, true])(
       'keeps the initiating peer bot @ on an ordinary om_* reply (managed origin retained=%s)',
