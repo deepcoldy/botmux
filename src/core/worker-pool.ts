@@ -35611,16 +35611,18 @@ function setupWorkerHandlers(
         if (!msg.directSubmitId || newSubmission) {
           ds.usageLimitClearedReplayKey = undefined;
           noteNextStepDirectSubmit(ds, msg.at);
+          // Every new submission starts a fresh execution episode that must own
+          // the subsequent unattributed frames (working AND its closing idle),
+          // so the prior silent turn's trailing inference cannot rebind them.
+          // This is symmetric with the directSubmit working-frame branch, which
+          // already advances the seq for native wake once a tagged frame exists.
+          // A pre-prompt-ready wake emits only this event, so without the bump
+          // its plain working posts a card but its own idle is swallowed and the
+          // card stays "working". The restart-recovery fence is ended only by a
+          // real human; an automated native wake keeps it.
+          noteNonSilentTurnActivity(ds);
           if (!isNativeWakeDirectSubmit(msg)) {
-            // A real human terminal submission ends restart-recovery silence even
-            // when the preceding cold resume belonged only to a silent scheduled
-            // turn. Advance the non-silent admission sequence HERE (not only on
-            // the working frame): a pre-prompt-ready submit emits only this
-            // event, so the later untagged working frame must not be rebound to
-            // the older silent turn by the trailing-idle inference. Automatic
-            // native wake is neither a human boundary nor a non-silent admission.
             ds.suppressRecoveryCard = undefined;
-            noteNonSilentTurnActivity(ds);
           }
         }
         // Provenance-only: open the live-work episode even when no prompt_ready

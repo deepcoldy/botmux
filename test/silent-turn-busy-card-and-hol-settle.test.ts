@@ -2165,3 +2165,68 @@ describe('native wake pre-ready attribution vs old silent idle tail overlap', ()
     killWorker(ds);
   });
 });
+
+describe('pre-prompt-ready native wake owns its working+idle card episode', () => {
+  it('POSTs working, PATCHes its own idle to idle, and leaves the old silent tail untouched', async () => {
+    const S = SILENT_HOST;
+    const ds = setupDs({
+      streamCardId: undefined, streamCardPending: false,
+      currentTurnId: S, lastScreenStatus: 'working',
+    });
+    armSilentScheduledTurn(ds, S);
+    (ds.worker as any).emit('message', { type: 'turn_terminal', sessionId: SESSION, turnId: S, status: 'completed' });
+    await flushMicrotasks();
+    sessionReplyMock.mockClear();
+    vi.mocked(updateMessage).mockClear();
+    vi.mocked(deleteMessage).mockClear();
+
+    // Pre-prompt-ready native wake: only the started event, no tagged working frame.
+    (ds.worker as any).emit('message', {
+      type: 'direct_submit_started', at: Date.now(), nativeWake: true, directSubmitId: 'native-wake:cont-1',
+    });
+    await flushMicrotasks();
+    (ds.worker as any).emit('message', { type: 'screen_update', content: 'wake working', status: 'working', turnId: undefined });
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+
+    // The wake's own plain idle must close the card back to idle (the card exists,
+    // so this is a PATCH, not a new POST).
+    vi.mocked(updateMessage).mockClear();
+    (ds.worker as any).emit('message', { type: 'screen_update', content: 'wake idle', status: 'idle', turnId: undefined });
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(patchedStatuses()).toContain('idle');
+
+    // The old silent S late idle is a second, edge-less idle: it must not PATCH
+    // the native card again even after the debounce window, nor recall anything.
+    vi.mocked(updateMessage).mockClear();
+    (ds.worker as any).emit('message', { type: 'screen_update', content: 'S late idle', status: 'idle', turnId: undefined });
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(2_600);
+    expect(patchedStatuses()).toEqual([]);
+    expect(vi.mocked(deleteMessage)).not.toHaveBeenCalled();
+    killWorker(ds);
+  });
+
+  it('keeps the restart recovery fence and posts no card for a pre-ready native wake', async () => {
+    const S = SILENT_HOST;
+    const ds = setupDs({
+      streamCardId: undefined, streamCardPending: false,
+      currentTurnId: S, lastScreenStatus: 'idle', suppressRecoveryCard: true,
+    });
+    armSilentScheduledTurn(ds, S);
+    sessionReplyMock.mockClear();
+    (ds.worker as any).emit('message', {
+      type: 'direct_submit_started', at: Date.now(), nativeWake: true, directSubmitId: 'native-wake:recovery-1',
+    });
+    await flushMicrotasks();
+    (ds.worker as any).emit('message', { type: 'screen_update', content: 'wake working', status: 'working', turnId: undefined });
+    await flushMicrotasks();
+    (ds.worker as any).emit('message', { type: 'screen_update', content: 'wake idle', status: 'idle', turnId: undefined });
+    await flushMicrotasks();
+    expect(ds.suppressRecoveryCard).toBe(true);
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    killWorker(ds);
+  });
+});
