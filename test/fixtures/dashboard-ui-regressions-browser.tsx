@@ -10,7 +10,6 @@ import { ui } from '../../src/dashboard/web/ui.js';
 ui.setLocale('zh');
 publishProviderRoster('lark', 2);
 publishProviderRoster('wecom', 0);
-publishProviderRoster('dingtalk', 0);
 
 function NavIcon() {
   return <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">

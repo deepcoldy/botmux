@@ -1,8 +1,7 @@
 import { parseByteRange } from './core/decision-board/files.js';
 import { resolveBotLoopBreaker } from './core/bot-loop-breaker-config.js';
 import { WecomDashboard } from './dashboard/wecom/index.js';
-import { DingtalkDashboard } from './dashboard/dingtalk/index.js';
-import { DingtalkDashboardError } from './dashboard/dingtalk/config.js';
+import { detectLegacyDingtalkConfig } from './core/dingtalk-migration.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
 import { DEFAULT_SESSION_TITLE_MODE, type SessionTitleMode } from './core/session-title-mode.js';
 import { createSessionContentSearch } from './dashboard/session-content-search.js';
@@ -755,7 +754,6 @@ const wecom = new WecomDashboard({
   isAuthSessionLive: terminalAuthSessionLive,
   dashboardPort: () => boundDashboardPort,
 });
-const dingtalk = new DingtalkDashboard();
 const terminalControl = new TerminalControlManager({
   secret: SECRET,
   audit: dashboardControlAudit,
@@ -5128,7 +5126,6 @@ const server = createServer(async (req, res) => {
   try {
     if (earlyGuardPluginProxyRequest(req, res)) return;
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
-    if (url.pathname.startsWith('/api/dingtalk/')) res.setHeader('Cache-Control', 'no-store');
 
     // Loopback self-identification (no auth): echoes this process's nonce so the
     // post-bind shadow check (listen-with-probe verifyBound) can distinguish our
@@ -5552,12 +5549,6 @@ const server = createServer(async (req, res) => {
           localPeer,
         });
     const { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, decision } = gateResult;
-    // Private platform diagnostics have a JSON 403 gate even when the generic
-    // Dashboard would redirect/401 a public or Workbench-only viewer.
-    if (url.pathname.startsWith('/api/dingtalk/')
-      && !(legacyAuthed && requestIdentity?.kind === 'legacy-dashboard')) {
-      return jsonRes(res, 403, { error: 'dingtalk_host_admin_required' });
-    }
     // `authed` is the HOST MANAGEMENT capability: the local management cookie, or
     // a platform co-manager the platform granted `dashboard:manage`. It is still
     // NOT "any valid Workbench/platform identity" — H5 authentication cannot widen
@@ -5841,25 +5832,6 @@ const server = createServer(async (req, res) => {
         csrfValid: () => true,
       });
       if (handled) return;
-    }
-    if (url.pathname.startsWith('/api/dingtalk/')) {
-      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
-      const csrfValid = req.method === 'GET'
-        || Boolean(hostAdmin && requestIdentity && enforceControlCsrf(req, res, requestIdentity));
-      if (!csrfValid) return; // enforceControlCsrf already wrote the no-store denial.
-      await dingtalk.handleConnectionsApi(req, res, url, {
-        hostAdmin, csrfValid,
-        readBody: async () => {
-          try { return await readJsonBody(req, 64 * 1024); }
-          catch (error) {
-            throw new DingtalkDashboardError(
-              error instanceof DashboardJsonBodyTooLargeError ? 413 : 400,
-              error instanceof DashboardJsonBodyTooLargeError ? 'dingtalk_body_too_large' : 'dingtalk_invalid_json',
-            );
-          }
-        },
-      });
-      return;
     }
     if (url.pathname.startsWith('/api/wecom/')) {
       const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
@@ -6248,13 +6220,16 @@ const server = createServer(async (req, res) => {
       // WeCom sessions to read and both provider fields are omitted: a Feishu-only deployment
       // gets exactly the pre-WeCom body.
       const wecomConnections = hostAdmin ? wecom.connectionCount() : 0;
-      const dingtalkConnections = hostAdmin ? dingtalk.connectionCount() : 0;
+      // Migration presence is host-admin-only, just like the retired private
+      // provider roster. The detector lists/lstats only; it never opens config
+      // text or secrets. `unknown` must not turn a damaged old host into Lark.
+      const dingtalkLegacyMigration = hostAdmin ? detectLegacyDingtalkConfig() : 'absent';
       const privateSnapshot = wecomConnections > 0 ? await wecom.sessionSnapshot() : { sessions: [], complete: false };
       const merged = wecom.mergeSessionSnapshot<Record<string, unknown> & { sessionId: string }>(aggregator.getSessions(), hostAdmin, privateSnapshot);
       const providerFields = {
         ...(merged.wecomSessionIds ? { wecomSessionIds: merged.wecomSessionIds } : {}),
         ...(wecomConnections > 0 ? { wecomConnectionCount: wecomConnections } : {}),
-        ...(dingtalkConnections > 0 ? { dingtalkConnectionCount: dingtalkConnections } : {}),
+        ...(dingtalkLegacyMigration !== 'absent' ? { dingtalkLegacyMigration } : {}),
       };
       const rows=merged.sessions;
       let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
