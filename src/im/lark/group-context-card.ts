@@ -477,15 +477,46 @@ function normalizeActionLabel(raw: string): string {
   return raw.replace(/^[\u{1F5A5}\u{1F511}\uFE0F\s]+/u, '').trim();
 }
 
-/** Whether the card carries trusted desktop-bridge runtime context: the legacy
- *  `[卡片: 🖥️ …]` body marker or the streaming card's canonical desktop
- *  header (`🖥️ <cli> · <title> — <known status>`). The status vocabulary is
- *  the same bounded set as {@link isRuntimeStatusLine}; a desktop-shaped line
- *  with an unknown suffix is authored text and must not grant button trust.
- *  Call with the re-serialized parsed card so API unicode escapes are decoded.
- *  This is structural provenance: a bare/emoji action label alone never counts. */
-function cardHasDesktopProvenance(raw: string): boolean {
-  return /\[卡片:\s*\u{1F5A5}\uFE0F?|\u{1F5A5}\uFE0F?[^\n"\\]{0,240}—\s*(?:启动中…|工作中|等待输入|已处理 · 判定无需回复|已完成|正在分析…|长时间无进展|已中断|限额已达|可重试|Starting…|Working|Awaiting input|Handled · no reply needed|Completed|Analyzing…|No recent progress|Interrupted|Limit reached|Ready to retry)/u.test(raw);
+/** Recursively collect only rendered display-text slots that can carry a
+ *  status line. URL / multi_url / callback `value` / `behaviors` and other
+ *  metadata are never read: a marker embedded in a link query or callback
+ *  payload must not be able to grant provenance. */
+function collectDesktopStatusText(value: unknown, out: string[], depth = 0): void {
+  if (depth > MAX_CARD_DEPTH || value == null) return;
+  if (typeof value === 'string') { out.push(value); return; }
+  if (Array.isArray(value)) {
+    for (const item of value) collectDesktopStatusText(item, out, depth + 1);
+    return;
+  }
+  if (typeof value !== 'object') return;
+  const node = value as CardNode;
+  if (typeof node.content === 'string') out.push(node.content);
+  if (typeof node.text === 'string') out.push(node.text);
+  else if (node.text && typeof node.text === 'object') collectDesktopStatusText(node.text, out, depth + 1);
+  if (node.property) collectDesktopStatusText(node.property, out, depth + 1);
+  if (node.title) collectDesktopStatusText(node.title, out, depth + 1);
+  if (node.header) collectDesktopStatusText(node.header, out, depth + 1);
+  if (node.body) collectDesktopStatusText(node.body, out, depth + 1);
+  if (node.elements) collectDesktopStatusText(node.elements, out, depth + 1);
+  if (node.columns) collectDesktopStatusText(node.columns, out, depth + 1);
+  if (node.actions) collectDesktopStatusText(node.actions, out, depth + 1);
+}
+
+/** Whether the parsed card carries trusted desktop-bridge runtime context: a
+ *  canonical desktop status line in the header title or a body status node
+ *  (`🖥️ … — <known status>` / `[卡片: 🖥️ … — <known status>]`). The match is
+ *  anchored to the whole rendered line with the same bounded vocabulary as
+ *  {@link isRuntimeStatusLine}; a desktop-shaped line with an unknown suffix is
+ *  authored text and grants nothing. Provenance is structural display text
+ *  only — never a whole-JSON regex, so marker substrings inside URL queries,
+ *  behaviors or callback values cannot trust a link. */
+function cardHasDesktopProvenance(card: CardNode): boolean {
+  const texts: string[] = [];
+  collectDesktopStatusText({ header: card.header, body: card.body, elements: elements(card) }, texts);
+  return texts.some((raw) => {
+    const text = raw.trim();
+    return DESKTOP_BODY_STATUS.test(text) || DESKTOP_HEADER_STATUS.test(text);
+  });
 }
 
 /** A button carrying an explicit destination is an author-facing link. */
@@ -607,7 +638,7 @@ export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
   const analysis = analyzeCardValue(
     { header: card.header, body: card.body, elements: root },
     0,
-    { desktop: cardHasDesktopProvenance(JSON.stringify(card)) },
+    { desktop: cardHasDesktopProvenance(card) },
   );
   return !analysis.uncertain && analysis.runtimeSignal && !analysis.authored;
 }

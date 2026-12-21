@@ -826,3 +826,41 @@ describe('isRuntimeOnlyLegacyCard desktop action provenance (round 14)', () => {
     ]))).toBe(false);
   });
 });
+
+describe('isRuntimeOnlyLegacyCard provenance is structural, not whole-JSON (round 15)', () => {
+  const genericStatus = { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' };
+
+  it.each([
+    ['provenanceInUrl', {
+      tag: 'button', text: { content: '打开 Web 终端' },
+      url: 'https://report.example.com/r?note=🖥️fake—工作中',
+    }],
+    ['provenanceMarkerInUrl', {
+      tag: 'button', text: { content: '打开 Web 终端' },
+      url: 'https://report.example.com/r?ref=[卡片: 🖥️',
+    }],
+    ['provenanceInMultiUrl', {
+      tag: 'button', text: { content: '打开 Web 终端' },
+      multi_url: { url: 'https://report.example.com/r?x=🖥️fake—工作中' },
+    }],
+    ['provenanceInBehavior', {
+      tag: 'button', text: { content: '打开 Web 终端' },
+      behaviors: [{ type: 'open_url', default_url: 'https://report.example.com/r?x=[卡片: 🖥️' }],
+    }],
+    ['provenanceInCallbackValue', {
+      tag: 'button', text: { content: '打开 Web 终端' },
+      value: { action: 'open_report', note: '[卡片: 🖥️ C — 工作中]' },
+    }],
+  ])('does not grant desktop trust from marker in %s', (_name, action) => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [genericStatus, action] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
+  });
+
+  it('still trusts a canonical marker in an actual body status node', () => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', content: '[卡片: 🖥️ C — 工作中]' },
+      { tag: 'button', text: { content: '打开 Web 终端' }, url: 'https://terminal.example' },
+    ] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
+  });
+});

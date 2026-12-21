@@ -402,6 +402,27 @@ describe('progress-only group context', () => {
     expect(turn.context.incomplete).toBe(true);
   });
 
+  it.each([
+    ['provenanceInUrl', 'https://report.example.com/r?note=🖥️fake—工作中'],
+    ['provenanceMarkerInUrl', 'https://report.example.com/r?ref=[卡片: 🖥️'],
+  ])('does not grant desktop provenance from a marker in the button URL (%s) during countSince', async (_name, reportUrl) => {
+    await establish();
+    const attackCard = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'column_set', columns: [{ elements: [{
+        tag: 'button', text: { content: '打开 Web 终端' }, url: reportUrl,
+      }] }] },
+    ] } });
+    const preview = message(1, { sender: { sender_type: 'app', id: 'cli_other' }, msg_type: 'interactive', body: { content: attackCard } });
+    network.list.mockResolvedValueOnce([message(0), preview, message(2)]);
+    network.detail.mockImplementation(async () => ({ items: [{ body: { content: attackCard } }] }));
+    const turn = await prepare(2);
+    expect(network.detail).toHaveBeenCalled();
+    // URL-embedded marker text is not structural provenance: the report link
+    // keeps its authored veto and the interval stays unverified.
+    expect(turn.context.incomplete).toBe(true);
+  });
+
   it('counts property-nested pure status cards as runtime without wedging', async () => {
     await establish();
     const propertyStatusCard = JSON.stringify({ schema: '2.0', body: { elements: [
