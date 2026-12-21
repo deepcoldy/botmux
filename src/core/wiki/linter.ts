@@ -1265,13 +1265,29 @@ export function extractWikiFrontmatterV2Fields(
   return out;
 }
 
+function formatUtcIsoDate(date: Date): string {
+  const year = String(date.getUTCFullYear()).padStart(4, '0');
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(date.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+interface ParsedV2PageMeta {
+  readonly relPath: string;
+  readonly status?: WikiPageStatus;
+  readonly supersededByRel?: string;
+  readonly aliases: ReadonlyArray<{ readonly raw: string; readonly key: string }>;
+  readonly reviewAfter?: string;
+}
+
 function validateOptionalV2Frontmatter(
   fm: Record<string, unknown>,
   pageRelPath: string,
   canonicalRoot: string,
   platform: NodeJS.Platform,
   pushError: (message: string, code: string, file?: string) => void,
-): void {
+): ParsedV2PageMeta {
+  const aliases: Array<{ raw: string; key: string }> = [];
   if (fm.aliases !== undefined) {
     if (!Array.isArray(fm.aliases) || !fm.aliases.every(isNonEmptySingleLineString)) {
       pushError(
@@ -1282,33 +1298,40 @@ function validateOptionalV2Frontmatter(
     } else {
       const seen = new Set<string>();
       for (const alias of fm.aliases) {
-        const key = alias.trim().toLowerCase();
+        const trimmed = alias.trim();
+        const key = trimmed.toLowerCase();
         if (seen.has(key)) {
           pushError(
-            `Gate 1: ${pageRelPath}: duplicate frontmatter alias "${alias.trim()}"`,
+            `Gate 1: ${pageRelPath}: duplicate frontmatter alias "${trimmed}"`,
             'gate_1',
             pageRelPath,
           );
           break;
         }
         seen.add(key);
+        aliases.push({ raw: trimmed, key });
       }
     }
   }
 
+  let status: WikiPageStatus | undefined = 'active';
   if (fm.status !== undefined) {
     if (
       typeof fm.status !== 'string' ||
       !(WIKI_PAGE_STATUSES as readonly string[]).includes(fm.status)
     ) {
+      status = undefined;
       pushError(
         `Gate 1: ${pageRelPath}: optional frontmatter "status" must be one of ${WIKI_PAGE_STATUSES.join(', ')} (got ${JSON.stringify(fm.status)})`,
         'gate_1',
         pageRelPath,
       );
+    } else {
+      status = fm.status as WikiPageStatus;
     }
   }
 
+  let supersededByRel: string | undefined;
   if (fm.superseded_by !== undefined) {
     if (fm.status !== 'superseded') {
       pushError(
@@ -1348,12 +1371,17 @@ function validateOptionalV2Frontmatter(
             'gate_1',
             pageRelPath,
           );
-        } else if (isSameWikiRelPath(toPosix(relative(canonicalRoot, resolvedTarget)), pageRelPath, platform)) {
-          pushError(
-            `Gate 1: ${pageRelPath}: frontmatter "superseded_by" cannot reference itself`,
-            'gate_1',
-            pageRelPath,
-          );
+        } else {
+          const normalizedRel = toPosix(relative(canonicalRoot, resolvedTarget));
+          if (isSameWikiRelPath(normalizedRel, pageRelPath, platform)) {
+            pushError(
+              `Gate 1: ${pageRelPath}: frontmatter "superseded_by" cannot reference itself`,
+              'gate_1',
+              pageRelPath,
+            );
+          } else if (fm.status === 'superseded') {
+            supersededByRel = normalizedRel;
+          }
         }
       }
     }
@@ -1375,6 +1403,7 @@ function validateOptionalV2Frontmatter(
     }
   }
 
+  let reviewAfter: string | undefined;
   if (fm.review_after !== undefined) {
     if (typeof fm.review_after !== 'string' || !isValidCalendarIsoDate(fm.review_after.trim())) {
       pushError(
@@ -1382,6 +1411,8 @@ function validateOptionalV2Frontmatter(
         'gate_1',
         pageRelPath,
       );
+    } else {
+      reviewAfter = fm.review_after.trim();
     }
   }
 
@@ -1402,6 +1433,88 @@ function validateOptionalV2Frontmatter(
         'gate_1',
         pageRelPath,
       );
+    }
+  }
+
+  return {
+    relPath: pageRelPath,
+    status,
+    ...(supersededByRel !== undefined ? { supersededByRel } : {}),
+    aliases,
+    ...(reviewAfter !== undefined ? { reviewAfter } : {}),
+  };
+}
+
+function validateCrossPageV2Lifecycle(
+  metas: readonly ParsedV2PageMeta[],
+  formalPageSet: ReadonlySet<string>,
+  todayIso: string,
+  pushError: (message: string, code: string, file?: string) => void,
+  warnings: string[],
+): void {
+  const metaByRel = new Map<string, ParsedV2PageMeta>();
+  for (const meta of metas) {
+    metaByRel.set(meta.relPath, meta);
+  }
+
+  const activeAliasOwner = new Map<string, { relPath: string; raw: string }>();
+  for (const meta of metas) {
+    if (meta.supersededByRel !== undefined) {
+      if (!formalPageSet.has(meta.supersededByRel)) {
+        pushError(
+          `Gate 1: ${meta.relPath}: frontmatter "superseded_by" target is not an existing formal page: ${meta.supersededByRel}`,
+          'gate_1',
+          meta.relPath,
+        );
+      } else {
+        const targetMeta = metaByRel.get(meta.supersededByRel);
+        if (targetMeta?.status === 'deprecated') {
+          warnings.push(
+            `Gate 1: ${meta.relPath}: frontmatter "superseded_by" points to deprecated page ${meta.supersededByRel}`,
+          );
+        }
+
+        // Walk the supersession chain from this page to detect cycles deterministically.
+        const path: string[] = [meta.relPath];
+        const indexByNode = new Map<string, number>([[meta.relPath, 0]]);
+        let cursor: string | undefined = meta.supersededByRel;
+        while (cursor !== undefined) {
+          const cycleStart = indexByNode.get(cursor);
+          if (cycleStart !== undefined) {
+            const chain = [...path.slice(cycleStart), cursor].join(' -> ');
+            pushError(
+              `Gate 1: ${meta.relPath}: frontmatter "superseded_by" forms a cycle: ${chain}`,
+              'gate_1',
+              meta.relPath,
+            );
+            break;
+          }
+          indexByNode.set(cursor, path.length);
+          path.push(cursor);
+          cursor = metaByRel.get(cursor)?.supersededByRel;
+        }
+      }
+    }
+
+    if (meta.status === 'active') {
+      for (const alias of meta.aliases) {
+        const existing = activeAliasOwner.get(alias.key);
+        if (existing) {
+          pushError(
+            `Gate 1: ${meta.relPath}: active frontmatter alias "${alias.raw}" conflicts with ${existing.relPath}`,
+            'gate_1',
+            meta.relPath,
+          );
+        } else {
+          activeAliasOwner.set(alias.key, { relPath: meta.relPath, raw: alias.raw });
+        }
+      }
+
+      if (meta.reviewAfter !== undefined && meta.reviewAfter < todayIso) {
+        warnings.push(
+          `Gate 1: ${meta.relPath}: active page passed review_after date (${meta.reviewAfter} < ${todayIso}); verify assumptions`,
+        );
+      }
     }
   }
 }
@@ -1445,7 +1558,7 @@ function readWikiFileWithLimit(
 
 export function lintCompiledWiki(
   wikiDir: string,
-  opts?: { strictPrivacy?: boolean; maxFileBytes?: number; platform?: NodeJS.Platform },
+  opts?: { strictPrivacy?: boolean; maxFileBytes?: number; platform?: NodeJS.Platform; now?: Date },
 ): DetailedWikiLintReport {
   const strictPrivacy = opts?.strictPrivacy !== false;
   const platform = opts?.platform ?? process.platform;
@@ -1453,6 +1566,11 @@ export function lintCompiledWiki(
     typeof opts?.maxFileBytes === 'number' && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes > 0
       ? Math.floor(opts.maxFileBytes)
       : undefined;
+  const nowDate =
+    opts?.now instanceof Date && !Number.isNaN(opts.now.getTime())
+      ? opts.now
+      : new Date();
+  const todayIso = formatUtcIsoDate(nowDate);
   const errors: string[] = [];
   const issueDetails: WikiLintIssueDetail[] = [];
   const warnings: string[] = [];
@@ -1556,6 +1674,9 @@ export function lintCompiledWiki(
     }
   }
 
+  const formalPageSet = new Set(formalPages.map((page) => page.relPath));
+  const parsedV2Metas: ParsedV2PageMeta[] = [];
+
   for (const page of formalPages) {
     if (unreadableRels.has(page.relPath)) continue;
     const expectedType = getFormalPageExpectedType(page.relPath)!;
@@ -1599,8 +1720,10 @@ export function lintCompiledWiki(
         );
       }
     }
-    validateOptionalV2Frontmatter(fm, page.relPath, canonicalRoot, platform, pushError);
+    parsedV2Metas.push(validateOptionalV2Frontmatter(fm, page.relPath, canonicalRoot, platform, pushError));
   }
+
+  validateCrossPageV2Lifecycle(parsedV2Metas, formalPageSet, todayIso, pushError, warnings);
 
   for (const note of inboxNotes) {
     if (unreadableRels.has(note.relPath)) continue;
@@ -1616,7 +1739,6 @@ export function lintCompiledWiki(
   }
 
   // ---- Gate 2: Exact bijection between formal pages and relative Markdown links in index.md ----
-  const formalPageSet = new Set(formalPages.map((page) => page.relPath));
   const indexedTargets = new Set<string>();
 
   if (indexContent !== undefined) {
