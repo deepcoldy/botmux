@@ -5846,7 +5846,10 @@ function notifyNativeTranscriptConsumedLarkTurn(
  * receipt does not suppress the independent authority observation either. */
 function notifyClaudeLarkTurnStartedSafely(turn: BridgePendingTurn, evidence: BridgeTurnStartEvidence): void {
   const observers: Array<[string, () => void]> = [
-    ['managed-turn tracking', () => directSubmitBindingTracker.noteManagedTurn()],
+    ['managed-turn tracking', () => {
+      directSubmitBindingTracker.noteManagedTurn();
+      activeNativeWakeEpisodeId = undefined;
+    }],
     ['native consumption receipt', () => notifyNativeTranscriptConsumedLarkTurn(turn, evidence)],
     ['authoritative turn-start observation', () => observeAuthoritativeClaudeTurnStart(turn, evidence)],
   ];
@@ -6000,6 +6003,9 @@ const deferredTerminalTurnStarts = new WeakSet<object>();
  *  open for these turns so their persisted `turnReplyContexts` are never orphaned. */
 const sentTerminalTurnStarts = new WeakSet<object>();
 const directSubmitBindingTracker = new DirectSubmitBindingTracker();
+/** Emission-scoped identity for an automatic native wake that has not yet
+ * acquired a named transcript turn. Only untagged frames inherit this id. */
+let activeNativeWakeEpisodeId: string | undefined;
 
 function sendTerminalTurnStarted(turn: {
   turnId: string; markTimeMs?: number; replyContextTurnId?: string;
@@ -39648,6 +39654,11 @@ function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolea
   if (!renderer) return;
   const { content } = renderer.snapshot();
   const statusPayload = opts?.force ? { status } : classifyScreenUsageLimit(content, status);
+  const nativeWakeEpisodeId = opts?.clearTurnId || currentBotmuxTurnId
+    ? undefined : activeNativeWakeEpisodeId;
+  const nativeWakeEpisodeClosing = statusPayload.status === 'idle' || statusPayload.status === 'limited';
+  const nativeWakeEpisodeFrameId = nativeWakeEpisodeId
+    && (!nativeWakeEpisodeClosing || isPromptReady) ? nativeWakeEpisodeId : undefined;
   send({
     type: 'screen_update',
     content,
@@ -39660,9 +39671,14 @@ function publishScreenStatus(status: 'working' | 'idle', opts?: { force?: boolea
     // represents real new work (prompt_submitted hook) sets this. Keep-alive
     // clears the turn id without this flag, so the daemon can tell them apart.
     ...(opts?.directSubmit ? { directSubmit: true, at: opts.at } : {}),
-    ...(opts?.directSubmitId ? { directSubmitId: opts.directSubmitId } : {}),
+    ...(opts?.directSubmitId
+      ? { directSubmitId: opts.directSubmitId }
+      : nativeWakeEpisodeFrameId ? { directSubmitId: nativeWakeEpisodeFrameId } : {}),
     ...(opts?.nativeWake ? { nativeWake: true } : {}),
   });
+  if (nativeWakeEpisodeFrameId && nativeWakeEpisodeClosing) {
+    activeNativeWakeEpisodeId = undefined;
+  }
 }
 
 function stopStructuredStartGraceRecheck(): void {
@@ -40894,15 +40910,21 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   refreshBackgroundWait();
   if (renderer && !advancedQueuedTurn && !spawnArgvInitialPromptBusy && backgroundTaskTracker.pendingTurnAgents() === 0 && !antigravityPendingTasks && pendingMessages.length === 0 && pendingAdoptMessages.length === 0 && pendingRawInputs.length === 0 && pendingSessionRename === null && !isFlushing) {
     const { content } = renderer.snapshot();
+    const statusPayload = classifyUsageLimitWithNativeEvidence(content, projectedRuntimeScreenStatus());
+    const nativeWakeEpisodeId = currentBotmuxTurnId ? undefined : activeNativeWakeEpisodeId;
     send({
       type: 'screen_update',
       content,
-      ...classifyUsageLimitWithNativeEvidence(content, projectedRuntimeScreenStatus()),
+      ...statusPayload,
       ...backgroundWaitPayload(),
       ...modelRequestPayload(),
       turnId: currentBotmuxTurnId,
       dispatchAttempt: currentBotmuxDispatchAttempt,
+      ...(nativeWakeEpisodeId ? { directSubmitId: nativeWakeEpisodeId } : {}),
     });
+    if (nativeWakeEpisodeId && (statusPayload.status === 'idle' || statusPayload.status === 'limited')) {
+      activeNativeWakeEpisodeId = undefined;
+    }
   }
   settleRestartAttemptOnReady('prompt-ready');
   // Send an immediate status snapshot so Lark card / card-off reactions track
@@ -46783,6 +46805,8 @@ function startScreenUpdates(): void {
     const capacityLifetime = cliLifetimeNonce;
     const sampleTurn = currentBotmuxTurnId;
     const sampleAttempt = currentBotmuxDispatchAttempt;
+    const sampleNativeWakeEpisodeId = activeNativeWakeEpisodeId;
+    const samplePromptReady = isPromptReady;
     const sampleInputGeneration = webTerminalInputGeneration;
     const sampleSubmitGeneration = webTerminalSubmitGeneration;
     const screenTurn = { turnId: sampleTurn, dispatchAttempt: sampleAttempt };
@@ -46790,6 +46814,7 @@ function startScreenUpdates(): void {
       && cliLifetimeNonce === capacityLifetime
       && currentBotmuxTurnId === sampleTurn && currentBotmuxDispatchAttempt === sampleAttempt
       && webTerminalInputGeneration === sampleInputGeneration
+      && activeNativeWakeEpisodeId === sampleNativeWakeEpisodeId
       && (!workerSessionEventScope || hasCurrentSessionRuntime());
     if (awaitingFirstPrompt) {
       inspectAidenCodexUpdateDialogOnScreen();
@@ -47097,6 +47122,9 @@ function startScreenUpdates(): void {
         lastSentActivityRequestAt = modelRequestClock.lastActivityAt();
         lastSentModelRequestSessionId = modelRequestClock.boundClaudeSessionId;
         lastSentAwaySummaryPending = awaySummaryFocus.isActive;
+        const nativeWakeEpisodeClosing = usageAware.status === 'idle' || usageAware.status === 'limited';
+        const nativeWakeEpisodeFrameId = !screenTurn.turnId && sampleNativeWakeEpisodeId
+          && (!nativeWakeEpisodeClosing || samplePromptReady) ? sampleNativeWakeEpisodeId : undefined;
         send({
           type: 'screen_update',
           content: snapshot.content,
@@ -47106,7 +47134,11 @@ function startScreenUpdates(): void {
           ...modelRequestPayload(),
           turnId: screenTurn.turnId,
           dispatchAttempt: screenTurn.dispatchAttempt,
+          ...(nativeWakeEpisodeFrameId ? { directSubmitId: nativeWakeEpisodeFrameId } : {}),
         });
+        if (nativeWakeEpisodeFrameId && nativeWakeEpisodeClosing && samplePromptReady) {
+          activeNativeWakeEpisodeId = undefined;
+        }
       }
     })();
   };
@@ -47123,6 +47155,7 @@ function startScreenUpdates(): void {
 
 function stopScreenUpdates(): void {
   if (screenUpdateTimer) { clearInterval(screenUpdateTimer); screenUpdateTimer = null; }
+  activeNativeWakeEpisodeId = undefined;
   if (renderer) { renderer.dispose(); renderer = null; }
   if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   lastAnalyzerSnapshot = '';
@@ -63672,6 +63705,7 @@ function emitTurnTerminal(
   const directSubmitId = !retryTerminal && typeof directSubmitBindingTracker !== 'undefined'
     ? directSubmitBindingTracker.takeForTerminal(turnId)
     : undefined;
+  if (directSubmitId && directSubmitId === activeNativeWakeEpisodeId) activeNativeWakeEpisodeId = undefined;
   const terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = retryTerminal ?? {
     type: 'turn_terminal',
     sessionId,
@@ -63928,20 +63962,7 @@ function frozenImReplyTurn(turnId: string): boolean {
     && new TurnSendLedger(dataDir).requiresOriginalImReply({ larkAppId: appId, sessionId, turnId }));
 }
 
-/** Episode id (the direct-submit id) of the latest unmanaged direct submission.
- *  Stamped onto subsequent screen_update frames so the daemon can bind a
- *  pre-prompt-ready native/human episode's working+closing-idle to its own card
- *  instead of rebinding an older silent turn's delayed idle tail. Cleared when a
- *  managed/structured turn identity is matched (that turn owns frames via turnId). */
-let activeSubmissionEpisodeId: string | undefined;
-
 function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin): void {
-  // Propagate the active submission episode onto screen frames that lack an
-  // explicit one. Frames already carrying an episode (e.g. a source-specific
-  // path) keep their own provenance.
-  if (msg.type === 'screen_update' && !msg.submissionEpisode && activeSubmissionEpisodeId) {
-    msg = { ...msg, submissionEpisode: activeSubmissionEpisodeId };
-  }
   if (msg.type === 'turn_progress' && typeof noteTurnInactivityActivity === 'function') {
     noteTurnInactivityActivity(
       msg.turnId,
@@ -68181,13 +68202,13 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           directSubmitId = directSubmitBindingTracker.startSubmission(now);
         }
       }
-      // A managed/structured submission owns its frames via turnId, so drop any
-      // prior unmanaged episode binding. An unmanaged direct submit (human web
-      // terminal or automatic native wake) opens an episode whose id is stamped
-      // on the following screen frames until a managed turn replaces it.
-      if (submitted) activeSubmissionEpisodeId = undefined;
-      else if (directSubmit) activeSubmissionEpisodeId = directSubmitId;
       const at = msg.at ?? now;
+      if (directSubmit) {
+        activeNativeWakeEpisodeId = nativeWake ? directSubmitId : undefined;
+        if (nativeWake && directSubmitId && typeof directSubmitBindingTracker !== 'undefined') {
+          directSubmitBindingTracker.noteSubmission(directSubmitId, now);
+        }
+      }
       if (directSubmit) send({ type: 'direct_submit_started', at, ...(nativeWake ? { nativeWake: true } : {}), ...(directSubmitId ? { directSubmitId } : {}) });
       if (wasPromptReady) {
         idleDetector?.reset();
@@ -68201,6 +68222,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           ...(nativeWake ? { nativeWake: true } : {}),
         });
       }
+      if (submitted) activeNativeWakeEpisodeId = undefined;
       const submittedTurnId = submitted?.turnId;
       const supersedesHold = typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld()
         && typeof supersedeBackgroundAuthorityHold === 'function'

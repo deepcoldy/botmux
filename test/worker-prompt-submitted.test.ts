@@ -395,6 +395,31 @@ describe('keep-alive vs direct-submit provenance (worker message handler)', () =
     });
   });
 
+  it('stores a pre-ready native episode id and sends it on its closing idle exactly once', async () => {
+    const episodeId = 'native-wake:request-native-episode';
+    const scope = scopeWith({ activeNativeWakeEpisodeId: undefined });
+    await loadWorkerMessageHandler('prompt_submitted', scope)({
+      type: 'prompt_submitted', nativeWake: { requestId: 'request-native-episode', taskIds: [] },
+    });
+    expect(scope.activeNativeWakeEpisodeId).toBe(episodeId);
+
+    const sent: WorkerToDaemon[] = [];
+    const publishScope: Record<string, any> = {
+      activeNativeWakeEpisodeId: scope.activeNativeWakeEpisodeId,
+      isPromptReady: true,
+      currentBotmuxTurnId: undefined, currentBotmuxDispatchAttempt: undefined,
+      workerSessionEventScope: undefined,
+      renderer: { snapshot: () => ({ content: 'native idle' }) },
+      classifyScreenUsageLimit: (_content: string, status: string) => ({ status }),
+      backgroundWaitPayload: () => ({}), modelRequestPayload: () => ({}),
+      send: (message: WorkerToDaemon) => { sent.push(message); },
+    };
+    loadWorkerFunction('publishScreenStatus', publishScope)('idle');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: 'screen_update', status: 'idle', directSubmitId: episodeId });
+    expect(publishScope.activeNativeWakeEpisodeId).toBeUndefined();
+  });
+
   it('R9: a keep-alive entry survives an unrelated injection, so its late hook is still suppressed', async () => {
     // The keep-alive was written and is awaiting its hook. An unrelated normal
     // injection (e.g. /compact) writes in between; it must NOT clear the entry.

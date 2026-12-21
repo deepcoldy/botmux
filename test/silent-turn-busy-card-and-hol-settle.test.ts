@@ -2185,7 +2185,10 @@ describe('pre-prompt-ready native wake owns its working+idle card episode', () =
       type: 'direct_submit_started', at: Date.now(), nativeWake: true, directSubmitId: 'native-wake:cont-1',
     });
     await flushMicrotasks();
-    (ds.worker as any).emit('message', { type: 'screen_update', content: 'wake working', status: 'working', turnId: undefined });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'wake working', status: 'working', turnId: undefined,
+      directSubmitId: 'native-wake:cont-1',
+    });
     await flushMicrotasks();
     await vi.advanceTimersByTimeAsync(50);
     expect(sessionReplyMock).toHaveBeenCalledTimes(1);
@@ -2193,7 +2196,10 @@ describe('pre-prompt-ready native wake owns its working+idle card episode', () =
     // The wake's own plain idle must close the card back to idle (the card exists,
     // so this is a PATCH, not a new POST).
     vi.mocked(updateMessage).mockClear();
-    (ds.worker as any).emit('message', { type: 'screen_update', content: 'wake idle', status: 'idle', turnId: undefined });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'wake idle', status: 'idle', turnId: undefined,
+      directSubmitId: 'native-wake:cont-1',
+    });
     await flushMicrotasks();
     await vi.advanceTimersByTimeAsync(50);
     expect(patchedStatuses()).toContain('idle');
@@ -2209,6 +2215,127 @@ describe('pre-prompt-ready native wake owns its working+idle card episode', () =
     killWorker(ds);
   });
 
+  it('keeps old S idle silent before the identified native episode closes its own card', async () => {
+    const S = SILENT_HOST;
+    const episodeId = 'native-wake:order-episode-1';
+    const ds = setupDs({
+      streamCardId: undefined, streamCardPending: false,
+      currentTurnId: S, lastScreenStatus: 'working',
+    });
+    armSilentScheduledTurn(ds, S);
+    (ds.worker as any).emit('message', { type: 'turn_terminal', sessionId: SESSION, turnId: S, status: 'completed' });
+    (ds.worker as any).emit('message', {
+      type: 'direct_submit_started', at: Date.now(), nativeWake: true, directSubmitId: episodeId,
+    });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'native still working', status: 'working', turnId: undefined, directSubmitId: episodeId,
+    });
+    await flushMicrotasks();
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    vi.mocked(updateMessage).mockClear();
+    vi.mocked(deleteMessage).mockClear();
+
+    // Emission identity, not arrival order, distinguishes the two idle tails.
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'old S late idle', status: 'idle', turnId: undefined,
+    });
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(2_600);
+    expect(patchedStatuses()).toEqual([]);
+    expect(vi.mocked(deleteMessage)).not.toHaveBeenCalled();
+
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'native own idle', status: 'idle', turnId: undefined, directSubmitId: episodeId,
+    });
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(patchedStatuses()).toEqual(['idle']);
+    killWorker(ds);
+  });
+
+  it('real worker sampler keeps old S idle from consuming the native episode', async () => {
+    const S = SILENT_HOST;
+    const episodeId = 'native-wake:real-sampler-episode';
+    const ds = setupDs({
+      streamCardId: undefined, streamCardPending: false,
+      currentTurnId: S, lastScreenStatus: 'working',
+    });
+    armSilentScheduledTurn(ds, S);
+    (ds.worker as any).emit('message', { type: 'turn_terminal', sessionId: SESSION, turnId: S, status: 'completed' });
+    await flushMicrotasks();
+    sessionReplyMock.mockClear();
+    vi.mocked(updateMessage).mockClear();
+    (ds.worker as any).emit('message', {
+      type: 'direct_submit_started', at: Date.now(), nativeWake: true, directSubmitId: episodeId,
+    });
+
+    let runtimeStatus = 'working';
+    let screen = 'native working';
+    const frames: any[] = [];
+    const scope: Record<string, any> = {
+      activeNativeWakeEpisodeId: episodeId,
+      isPromptReady: false,
+      currentBotmuxTurnId: undefined, currentBotmuxDispatchAttempt: undefined,
+      renderCols: 80, renderRows: 24, TerminalRenderer: class {
+        snapshot() { return { content: screen, changed: true }; }
+        rawSnapshot() { return screen; }
+      },
+      PromptSuggestionPublisher: class { observe() {} take() { return undefined; } },
+      backend: {}, cliSpawnGeneration: 1, cliLifetimeNonce: 1,
+      awaitingFirstPrompt: false, observedPaneGridRevision: 0,
+      lastPtyActivityAtMs: 0, lastAnalyzerSnapshot: '',
+      shouldCaptureScreen: () => true, isScreenSelfDriven: () => false,
+      snapshotToText: async () => null,
+      snapshotWithLatestRuntimeStatus: async (read: () => Promise<unknown>) => ({ snapshot: await read(), status: runtimeStatus }),
+      projectedRuntimeScreenStatus: () => runtimeStatus,
+      classifyUsageLimitWithNativeEvidence: (_content: string, status: string) => ({ status }),
+      classifyScreenUsageLimit: (_content: string, status: string) => ({ status }),
+      lastInitConfig: { cliId: 'claude-code' }, cliAdapter: {},
+      traexQuestionBridgeActive: () => false, observeTraexAutoModelCapacity() {}, publishNativeReasoningFooter() {},
+      settleBackgroundTasksFromSiblings() {}, refreshBackgroundWait() {}, startupInputHeld: () => false,
+      backgroundWaitTasks: 0, backgroundWaitPayload: () => ({}), modelRequestPayload: () => ({}),
+      modelRequestClock: { lastServedAt: () => 0, lastActivityAt: () => 0, boundClaudeSessionId: () => undefined },
+      awaySummaryFocus: { isActive: false, noteSuggestion() {} },
+      foldedTypeAheadTurn: undefined, turnTerminalEmitted: false, promptSuggestionReportTurn: () => undefined,
+      webTerminalInputGeneration: 0, webTerminalSubmitGeneration: 0,
+      workerSessionEventScope: undefined, screenUpdateTimer: undefined, SCREEN_UPDATE_INTERVAL_MS: 100,
+      backendScreenEvidenceIsAuthoritativeForMutation: () => false,
+      send: (message: any) => { frames.push(message); (ds.worker as any).emit('message', message); },
+      log() {},
+    };
+    try {
+      loadWorkerFunction<() => void>('startScreenUpdates', scope)();
+      const publish = loadWorkerFunction('publishScreenStatus', scope);
+      publish('working', {
+        force: true, clearTurnId: true, directSubmit: true,
+        directSubmitId: episodeId, nativeWake: true, at: Date.now(),
+      });
+      await flushMicrotasks();
+      expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+      vi.mocked(updateMessage).mockClear();
+
+      runtimeStatus = 'idle'; screen = 'old S late idle'; scope.isPromptReady = false;
+      await vi.advanceTimersByTimeAsync(100); await flushMicrotasks();
+      expect(frames.at(-1)).toMatchObject({ status: 'idle', content: 'old S late idle' });
+      expect(frames.at(-1).directSubmitId).toBeUndefined();
+      expect(patchedStatuses()).toEqual([]);
+      expect(scope.activeNativeWakeEpisodeId).toBe(episodeId);
+
+      runtimeStatus = 'working'; screen = 'native still working'; scope.isPromptReady = false;
+      await vi.advanceTimersByTimeAsync(100); await flushMicrotasks();
+      expect(frames.at(-1)).toMatchObject({ status: 'working', directSubmitId: episodeId });
+
+      runtimeStatus = 'idle'; screen = 'native own idle'; scope.isPromptReady = true;
+      await vi.advanceTimersByTimeAsync(100); await flushMicrotasks();
+      expect(frames.at(-1)).toMatchObject({ status: 'idle', directSubmitId: episodeId });
+      expect(scope.activeNativeWakeEpisodeId).toBeUndefined();
+      expect(patchedStatuses()).toContain('idle');
+    } finally {
+      if (scope.screenUpdateTimer) clearInterval(scope.screenUpdateTimer);
+      killWorker(ds);
+    }
+  });
+
   it('keeps the restart recovery fence and posts no card for a pre-ready native wake', async () => {
     const S = SILENT_HOST;
     const ds = setupDs({
@@ -2221,73 +2348,18 @@ describe('pre-prompt-ready native wake owns its working+idle card episode', () =
       type: 'direct_submit_started', at: Date.now(), nativeWake: true, directSubmitId: 'native-wake:recovery-1',
     });
     await flushMicrotasks();
-    (ds.worker as any).emit('message', { type: 'screen_update', content: 'wake working', status: 'working', turnId: undefined });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'wake working', status: 'working', turnId: undefined,
+      directSubmitId: 'native-wake:recovery-1',
+    });
     await flushMicrotasks();
-    (ds.worker as any).emit('message', { type: 'screen_update', content: 'wake idle', status: 'idle', turnId: undefined });
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'wake idle', status: 'idle', turnId: undefined,
+      directSubmitId: 'native-wake:recovery-1',
+    });
     await flushMicrotasks();
     expect(ds.suppressRecoveryCard).toBe(true);
     expect(sessionReplyMock).not.toHaveBeenCalled();
-    killWorker(ds);
-  });
-});
-
-describe('submissionEpisode separates native wake episode from prior silent tail', () => {
-  const N = 'native-wake:matrix-1';
-  function cardPatchStatuses(): unknown[] {
-    return vi.mocked(updateMessage).mock.calls.map((c: any[]) => { try { return JSON.parse(c[2]).status; } catch { return undefined; } });
-  }
-  async function settle() { await vi.advanceTimersByTimeAsync(2600); await flushMicrotasks(); }
-
-  it('native working then its own idle PATCHes idle once', async () => {
-    const ds = setupDs({ streamCardId: undefined, streamCardPending: false, currentTurnId: SILENT_HOST, lastScreenStatus: 'working' });
-    armSilentScheduledTurn(ds, SILENT_HOST);
-    (ds.worker as any).emit('message', { type: 'turn_terminal', sessionId: SESSION, turnId: SILENT_HOST, status: 'completed' });
-    sessionReplyMock.mockClear(); vi.mocked(updateMessage).mockClear();
-    (ds.worker as any).emit('message', { type: 'direct_submit_started', at: Date.now(), nativeWake: true, directSubmitId: N });
-    (ds.worker as any).emit('message', { type: 'screen_update', content: 'w', status: 'working', turnId: undefined, submissionEpisode: N });
-    await flushMicrotasks();
-    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
-    ds.streamCardId = CARD;
-    vi.mocked(updateMessage).mockClear();
-    (ds.worker as any).emit('message', { type: 'screen_update', content: 'idle', status: 'idle', turnId: undefined, submissionEpisode: N });
-    await settle();
-    expect(cardPatchStatuses()).toContain('idle');
-    killWorker(ds);
-  });
-
-  it('prior silent turn idle arriving first is stale: no PATCH, then native idle closes once', async () => {
-    const oldEpisode = SILENT_HOST;
-    const ds = setupDs({ streamCardId: undefined, streamCardPending: false, currentTurnId: SILENT_HOST, lastScreenStatus: 'working' });
-    armSilentScheduledTurn(ds, SILENT_HOST);
-    (ds.worker as any).emit('message', { type: 'turn_terminal', sessionId: SESSION, turnId: SILENT_HOST, status: 'completed' });
-    sessionReplyMock.mockClear(); vi.mocked(updateMessage).mockClear();
-    (ds.worker as any).emit('message', { type: 'direct_submit_started', at: Date.now(), nativeWake: true, directSubmitId: N });
-    (ds.worker as any).emit('message', { type: 'screen_update', content: 'w', status: 'working', turnId: undefined, submissionEpisode: N });
-    await flushMicrotasks();
-    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
-    ds.streamCardId = CARD;
-    vi.mocked(updateMessage).mockClear();
-    // old S idle arrives first
-    (ds.worker as any).emit('message', { type: 'screen_update', content: 'old', status: 'idle', turnId: undefined, submissionEpisode: oldEpisode });
-    await settle();
-    expect(cardPatchStatuses()).not.toContain('idle');
-    // native own idle then closes
-    vi.mocked(updateMessage).mockClear();
-    (ds.worker as any).emit('message', { type: 'screen_update', content: 'native idle', status: 'idle', turnId: undefined, submissionEpisode: N });
-    await settle();
-    expect(cardPatchStatuses()).toContain('idle');
-    killWorker(ds);
-  });
-
-  it('recovery native wake keeps the fence and posts zero cards', async () => {
-    const ds = setupDs({ streamCardId: undefined, streamCardPending: false, currentTurnId: SILENT_HOST, lastScreenStatus: 'idle', suppressRecoveryCard: true });
-    armSilentScheduledTurn(ds, SILENT_HOST);
-    sessionReplyMock.mockClear();
-    (ds.worker as any).emit('message', { type: 'direct_submit_started', at: Date.now(), nativeWake: true, directSubmitId: N });
-    (ds.worker as any).emit('message', { type: 'screen_update', content: 'w', status: 'working', turnId: undefined, submissionEpisode: N });
-    await flushMicrotasks();
-    expect(ds.suppressRecoveryCard).toBe(true);
-    expect(sessionReplyMock.mock.calls.length).toBe(0);
     killWorker(ds);
   });
 });

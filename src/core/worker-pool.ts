@@ -8469,7 +8469,7 @@ export function managedAuxUiSuppressedFor(
   ds: DaemonSession,
   turnId?: string,
   dispatchAttempt?: number,
-  opts?: { directSubmit?: boolean; busyFrame?: boolean; episodeId?: string; activeEpisodeId?: string },
+  opts?: { directSubmit?: boolean; busyFrame?: boolean; directSubmitId?: string },
 ): boolean {
   if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
@@ -8478,7 +8478,7 @@ export function managedAuxUiSuppressedFor(
   } catch {
     return true;
   }
-  if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit, busyFrame: opts?.busyFrame, episodeId: opts?.episodeId, activeEpisodeId: opts?.activeEpisodeId })) return true;
+  if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit, busyFrame: opts?.busyFrame, directSubmitId: opts?.directSubmitId })) return true;
   if (scheduledResultDeliveryForTurn(ds.session, turnId)) return true;
   if (isMeetingDrivenTurn(ds, turnId, dispatchAttempt)) return true;
   const armedThrough = turnId ? ds.suppressedFinalOutputTurns?.get(turnId) : undefined;
@@ -32721,7 +32721,7 @@ function setupWorkerHandlers(
   const managedAuxUiSuppressed = (
     turnId?: string,
     dispatchAttempt?: number,
-    opts?: { allowExplicitScheduledFinal?: boolean; directSubmit?: boolean; busyFrame?: boolean; episodeId?: string; activeEpisodeId?: string },
+    opts?: { allowExplicitScheduledFinal?: boolean; directSubmit?: boolean; busyFrame?: boolean; directSubmitId?: string },
   ): boolean => {
     if (internalTaskWorkerInitFlags(ds).internalTaskExecution) return true;
     if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
@@ -32738,7 +32738,7 @@ function setupWorkerHandlers(
     // An explicit protected final is the receipt-only equivalent of `botmux
     // send`, not automatic terminal UI. Silent fixed-topic/chat runs may deliver
     // it; an unmaterialized deferred topic must never degrade to a top-level post.
-    if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit, busyFrame: opts?.busyFrame, episodeId: opts?.episodeId, activeEpisodeId: opts?.activeEpisodeId })
+    if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit, busyFrame: opts?.busyFrame, directSubmitId: opts?.directSubmitId })
       && (!opts?.allowExplicitScheduledFinal || ds.session.deferredScheduleRun)) return true;
     // Plan B: a VC meeting agent is an ordinary chat-scope session, so the live
     // STREAMING CARD is no longer gated here at all — it surfaces through the
@@ -35611,22 +35611,13 @@ function setupWorkerHandlers(
         if (!msg.directSubmitId || newSubmission) {
           ds.usageLimitClearedReplayKey = undefined;
           noteNextStepDirectSubmit(ds, msg.at);
-          // Bind this submission as the active execution episode. Frames the
-          // new worker stamps with the same submissionEpisode own the card
-          // lifecycle (working POST + closing idle PATCH); an older silent
-          // turn's delayed idle carries a different episode and stays quiet.
-          if (msg.directSubmitId) ds.activeSubmitEpisodeId = msg.directSubmitId;
-          // Advance the admission sequence for every new submission as the
-          // untagged/old-worker fallback: a pre-ready submit may emit only this
-          // event and its plain working+idle frames then lack an episode field.
-          // For new workers the explicit episode routing above is authoritative
-          // and correctly handles the old-silent-idle-first order.
-          noteNonSilentTurnActivity(ds);
-          // The restart-recovery fence is ended only by a real human terminal
-          // submission; an automated native wake keeps it.
-          if (!isNativeWakeDirectSubmit(msg)) {
-            ds.suppressRecoveryCard = undefined;
-          }
+          // An identified native episode owns only frames carrying its id; do
+          // not advance the global sequence and thereby release the old silent
+          // turn's unidentifiable idle tail. Human submissions and id-less legacy
+          // native wakes retain the existing sequence-based compatibility path.
+          const nativeWake = isNativeWakeDirectSubmit(msg);
+          if (!nativeWake || !msg.directSubmitId) noteNonSilentTurnActivity(ds);
+          if (!nativeWake) ds.suppressRecoveryCard = undefined;
         }
         // Provenance-only: open the live-work episode even when no prompt_ready
         // / working screen frame follows (stuck-after-terminal). No card write.
@@ -38394,8 +38385,7 @@ function setupWorkerHandlers(
           // native-wake / human submit whose tagged working frame never came);
           // only the trailing idle tail is rebound to the old silent turn.
           busyFrame: POST_TERMINAL_BUSY_STATUSES.has(projectedScreenStatus),
-          episodeId: msg.submissionEpisode,
-          activeEpisodeId: ds.activeSubmitEpisodeId,
+          directSubmitId: msg.directSubmitId,
         });
         const frameCardDisabled = hasPendingTriggerStreamingCard(ds, msg.turnId)
           || streamingStatusCardSuppressed(ds, msg.turnId);
@@ -38452,7 +38442,9 @@ function setupWorkerHandlers(
             if (!msg.turnId && (!msg.directSubmitId || noteDirectInputSubmission(ds, msg.directSubmitId, Date.now()))) {
               noteNextStepDirectSubmit(ds, msg.at);
             }
-            noteNonSilentTurnActivity(ds);
+            // Identified native episodes use their frame id rather than the
+            // global sequence, so an older silent idle tail remains suppressed.
+            if (!isNativeWakeDirectSubmit(msg) || !msg.directSubmitId) noteNonSilentTurnActivity(ds);
           } else if (!msg.turnId) {
             ds.lastScreenTurnId = undefined;
             ds.lastScreenTurnGeneration = undefined;

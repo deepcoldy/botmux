@@ -837,10 +837,6 @@ export interface DaemonSession {
   lastNonSilentTurnSeq?: number;
   silentScheduledTurnMeta?: Map<string, { seq: number; currentTurnIdAtArm?: string }>;
   latestSilentScheduledTurn?: { turnId: string; seq: number };
-  /** Episode id (direct-submit id) of the newest accepted submission, used to
-   *  bind that episode's unattributed working/idle frames to its own card and to
-   *  recognise a prior silent turn's delayed idle tail as stale. In-memory. */
-  activeSubmitEpisodeId?: string;
   /** `backgroundTasks` of the last working/idle screen_update: the main turn
    *  ended while this many background tasks kept running. Card label (see
    *  streamCardLabel) and a suspend guard (idle-worker-sweeper: the tasks die
