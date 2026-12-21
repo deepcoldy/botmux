@@ -423,7 +423,7 @@ export function parseTrailingBridgeNeedsInput(finalText: string): { needsInput: 
   );
   if (!hit) return { needsInput: false, content: finalText };
   const content = finalText.slice(0, pos);
-  return { needsInput: hasUserVisibleText(content), content };
+  return { needsInput: bridgePostText(content, false).length > 0, content };
 }
 
 /** The text a transcript-drain emit path should actually post for `finalText`.

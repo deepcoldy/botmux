@@ -23795,6 +23795,11 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     ? remainingPending[0].markTimeMs
     : undefined;
   const cache = new Map<string, ReturnType<typeof drainTranscript>>();
+  // A trailing needs-input line, including a bare one, is a terminal control
+  // frame for housekeeping extraction too. Otherwise a preceding long narration
+  // can be prepended and incorrectly become the control line's visible request.
+  const endsWithBridgeControlLine = (text: string): boolean =>
+    hasTrailingBridgeSentinelLine(text) || parseTrailingBridgeNeedsInput(text).content !== text;
   // Turns suppressed as GENUINE SILENCE — see emitReadyCodexTurns for the full
   // rationale. Tracked by object identity across this function's two loops so
   // the terminal can carry positive silence evidence for a durable/async caller.
@@ -23866,6 +23871,10 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       adoptMode,
       apiOnly: lastInitConfig?.apiOnly === true,
     });
+    // A wake without one unique launching topic gets no new delivery privilege:
+    // keep the existing unrouted fold/local-suppression behavior in every mode.
+    const monitorHasRoutedReplyAnchor = turn.isBackgroundWake === true
+      && turn.backgroundWakeUnrouted !== true && !!turn.replyAnchorTurnId;
     let monitorNeedsInput = false;
     let monitorMarkerAttribution: {
       turnId: string;
@@ -23915,9 +23924,9 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
           cache.set(path, drained);
         }
         const finalText = trailingAssistantText(drained.events, turn.assistantUuids, replyDeliveryMode() === 'transcript'
-          ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: hasTrailingBridgeSentinelLine }
+          ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: endsWithBridgeControlLine }
           : {});
-        monitorNeedsInput = parseTrailingBridgeNeedsInput(finalText).needsInput;
+        monitorNeedsInput = monitorHasRoutedReplyAnchor && parseTrailingBridgeNeedsInput(finalText).needsInput;
       }
     }
 
@@ -24139,9 +24148,15 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     const assistantText = foldReplyText ? foldReplyText.text : adoptMode
       ? joinAssistantText(matched)
       : trailingAssistantText(drained.events, turn.assistantUuids, replyDeliveryMode() === 'transcript'
-        ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: hasTrailingBridgeSentinelLine }
+        ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: endsWithBridgeControlLine }
         : {});
-    const needsInputFinal = monitorWakeDeliveryCandidate
+    // Terminal and non-Monitor background wakes already deliver under
+    // transcript. Recognize the same trailer there only to keep protocol text
+    // out of chat; this does not widen the non-terminal Monitor fold predicate.
+    const needsInputProtocolEligible = (monitorWakeDeliveryCandidate && monitorHasRoutedReplyAnchor)
+      || (!adoptMode && lastInitConfig?.apiOnly !== true && replyDeliveryMode() === 'transcript'
+        && turn.isBackgroundWake === true && turn.backgroundWakeUnrouted !== true);
+    const needsInputFinal = needsInputProtocolEligible
       ? parseTrailingBridgeNeedsInput(assistantText)
       : { needsInput: false, content: assistantText };
     if (assistantText.length === 0) {
@@ -24166,7 +24181,20 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       finalText: needsInputFinal.needsInput ? needsInputFinal.content : assistantText,
       forwardLocalFinal: zeroPromptTerminalSync() || needsInputFinal.needsInput,
     }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
-    const outputMarkers = requiresHttpResult ? explicitReplyMarkers.filter(isFinalBridgeSendMarker) : markers;
+    let outputMarkers = requiresHttpResult ? explicitReplyMarkers.filter(isFinalBridgeSendMarker) : markers;
+    if (!requiresHttpResult && monitorMarkerAttribution) {
+      // Exact final-marker suppression ignores timestamps. After re-anchoring a
+      // Monitor wake to its launching turn, using the full marker history would
+      // therefore let a pre-wake final swallow this wake's new needs-input reply.
+      // Use the same window/session/thread/attempt-filtered set as attribution.
+      outputMarkers = monitorMarkerAttribution.markers.map(marker =>
+        // The filter above deliberately admits attempt-less rolling-upgrade
+        // markers. Normalize only this gate's view so exact-turn dedup applies;
+        // notification and persisted marker evidence retain the original shape.
+        marker.dispatchAttempt === undefined && sendDedupDispatchAttempt !== undefined
+          ? { ...marker, dispatchAttempt: sendDedupDispatchAttempt }
+          : marker);
+    }
     if (shouldSuppressBridgeEmit(gateInput, nextBoundaryMs, outputMarkers, adoptMode, replyDeliveryMode())) {
       // Completed turn whose output went out via `botmux send` (or deliberate
       // silence) — see the codex bridge's twin for why this must arm here.
@@ -24220,7 +24248,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // content — shouldSuppressBridgeEmit(adoptMode) already refuses to interpret
     // the sentinel, so stripping here would break that contract.
     const postText = bridgePostText(needsInputFinal.needsInput ? needsInputFinal.content : assistantText, adoptMode);
-    if (monitorWakeDeliveryCandidate && !needsInputFinal.needsInput && needsInputFinal.content !== assistantText) {
+    if (needsInputProtocolEligible && !needsInputFinal.needsInput && needsInputFinal.content !== assistantText) {
       // A recognised bare control line carries no user-visible request. It does
       // not authorise the needs-input bypass, but must never leak as chat text.
       nothingToSendTurns.add(turn);

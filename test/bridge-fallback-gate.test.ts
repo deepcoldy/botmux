@@ -499,6 +499,10 @@ describe('parseTrailingBridgeNeedsInput', () => {
     const text = `Already sent the request\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`;
     expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: false, content: text });
   });
+
+  it('citation-only metadata is not a visible request', () => {
+    expect(parseTrailingBridgeNeedsInput(`${memoryCitation()}\n${BRIDGE_NEEDS_INPUT_SENTINEL}`).needsInput).toBe(false);
+  });
 });
 
 describe('bridgePostText (adopt sentinel contract — codex #791 blocker)', () => {

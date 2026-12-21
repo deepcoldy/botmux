@@ -404,9 +404,10 @@ interface PendingBackgroundWake {
   anchor: BackgroundTaskAnchor | null;
   nonTerminalMonitor: boolean;
   hasAssistantActivity: boolean;
-  /** Wall-clock start of the native wake, before any text-less tool calls.
-   * The first visible assistant block may arrive later; explicit send markers
-   * produced by those leading tools still belong to this turn's send window. */
+  /** Event time of the first native wake, before any text-less tool calls.
+   * The first visible assistant block or a batched transcript ingest may arrive
+   * later; explicit send markers produced by those leading tools still belong
+   * to this turn's send window. */
   startedAtMs: number;
   /** Sticky anchor that already received at least one `onActivity` CoT event. */
   emittedAnchorCot?: BackgroundTaskAnchor;
@@ -3215,7 +3216,7 @@ export class BridgeTurnQueue {
         anchor: liveAnchor ? { ...liveAnchor } : null,
         nonTerminalMonitor: isNonTerminalMon,
         hasAssistantActivity: false,
-        startedAtMs: Date.now(),
+        startedAtMs: atMs ?? Date.now(),
         monitorTaskIds: new Set(isNonTerminalMon ? [notice.taskId] : []),
         pendingToolUseIds: new Set(),
       };
