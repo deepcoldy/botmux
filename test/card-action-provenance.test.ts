@@ -7,6 +7,7 @@ import {
   MemoryCardActionProvenanceStore,
   SqliteCardActionProvenanceStore,
 } from '../src/core/plugins/card-action-provenance.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
 describe('card action provenance store (memory)', () => {
   it('records, reads and refreshes the same owner by message id', () => {
@@ -185,5 +186,32 @@ describe('card action provenance store (sqlite)', () => {
     expect(store.prune(now, CARD_ACTION_PROVENANCE_TTL_MS)).toBe(1);
     expect(store.get('om_sqlite_expired')).toBeUndefined();
     expect(store.get('om_sqlite_fresh')).toBeDefined();
+  });
+
+  it('opens an initialized WAL database without blocking when another connection holds a write transaction (#5870)', () => {
+    dir = mkdtempSync(join(tmpdir(), 'botmux-card-provenance-wal-lock-'));
+    const dbPath = join(dir, 'provenance.sqlite');
+    const seed = SqliteCardActionProvenanceStore.open(dbPath);
+    seed.record({ messageId: 'om_live', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send' });
+    seed.close();
+
+    // Hold an active SQLite write lock from a second connection. Because the
+    // database is already in WAL mode with schema ready and no expired rows,
+    // `open()` + initial `prune()` must stay read-only and return immediately
+    // without blocking on busy_timeout or throwing SQLITE_BUSY.
+    const writer = openDatabaseSyncOrThrow(dbPath);
+    writer.exec('BEGIN IMMEDIATE');
+    try {
+      const startedAt = Date.now();
+      store = SqliteCardActionProvenanceStore.open(dbPath);
+      const elapsedMs = Date.now() - startedAt;
+      expect(elapsedMs).toBeLessThan(2_000);
+      expect(store.get('om_live')).toMatchObject({ pluginId: 'demo', source: 'cli-send' });
+      // No expired rows: prune skips DELETE and does not block on writer's lock.
+      expect(store.prune()).toBe(0);
+    } finally {
+      try { writer.exec('ROLLBACK'); } catch { /* ignore */ }
+      try { writer.close(); } catch { /* ignore */ }
+    }
   });
 });
