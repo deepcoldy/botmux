@@ -1114,6 +1114,11 @@ export class BridgeTurnQueue {
    *  turns, or before this queue existed, have no entry: their wake stays an
    *  ordinary local turn. */
   private backgroundTaskAnchors = new Map<string, BackgroundTaskAnchor>();
+  /** Background task id → genuine terminal-typed local turn that launched it.
+   *  Used only to prove that every Monitor notice in an otherwise unrouted wake
+   *  shares one local reply context. Unknown, restored, Lark-anchored, or mixed
+   *  provenance must fail closed rather than borrow the most recent local turn. */
+  private backgroundTaskLocalTurns = new Map<string, string>();
   /** Background wake armed by the `<task-notification>`s that opened the next
    *  turn and have not yet produced the visible text that synthesises its
    *  headless turn. Claude may answer several notices in one turn, so this
@@ -1556,6 +1561,7 @@ export class BridgeTurnQueue {
   resetBackgroundTasks(): void {
     this.backgroundTaskMeta.clear();
     this.backgroundTaskAnchors.clear();
+    this.backgroundTaskLocalTurns.clear();
     this.pendingBackgroundWake = undefined;
   }
 
@@ -3088,13 +3094,26 @@ export class BridgeTurnQueue {
         : !running && this.pendingBackgroundWake?.anchor
           ? this.pendingBackgroundWake.anchor
           : undefined;
-    if (!anchor) return;
+    const localTurnId = running?.isLocal === true
+      && running.isScheduled !== true && running.isBackgroundWake !== true
+      && running.backgroundWakeUnrouted !== true
+      && running.turnId.startsWith('local-') && !running.turnId.startsWith('local-headless-')
+      ? running.turnId
+      : undefined;
     for (const launch of launches) {
+      // A fresh launch replaces any older same-id provenance. Only a genuine
+      // user-typed local turn is eligible; scheduled/headless/unknown launches
+      // deliberately leave no local delivery capability behind.
       this.backgroundTaskAnchors.delete(launch.taskId);
-      this.backgroundTaskAnchors.set(launch.taskId, { ...anchor });
+      this.backgroundTaskLocalTurns.delete(launch.taskId);
+      if (anchor) this.backgroundTaskAnchors.set(launch.taskId, { ...anchor });
+      else if (localTurnId) this.backgroundTaskLocalTurns.set(launch.taskId, localTurnId);
     }
     while (this.backgroundTaskAnchors.size > BACKGROUND_TASK_ANCHORS_MAX) {
       this.backgroundTaskAnchors.delete(this.backgroundTaskAnchors.keys().next().value!);
+    }
+    while (this.backgroundTaskLocalTurns.size > BACKGROUND_TASK_ANCHORS_MAX) {
+      this.backgroundTaskLocalTurns.delete(this.backgroundTaskLocalTurns.keys().next().value!);
     }
   }
 
@@ -3202,6 +3221,7 @@ export class BridgeTurnQueue {
     }
     const isNonTerminalMon = this.isNonTerminalMonitorNotice(ev, notice);
     if (!opensTurn) {
+      this.recordCollectingMonitorWakeTask(notice.taskId, isNonTerminalMon);
       this.unrouteCollectingWake(this.backgroundTaskAnchors.get(notice.taskId));
       if (!isNonTerminalMon) this.disarmCollectingMonitorWake();
       return;
@@ -3274,8 +3294,19 @@ export class BridgeTurnQueue {
       }
       return;
     }
+    if (notice) this.recordCollectingMonitorWakeTask(notice.taskId, isNonTerminalMon);
     this.unrouteCollectingWake(anchor);
     if (!isNonTerminalMon) this.disarmCollectingMonitorWake();
+  }
+
+  /** Include every qualifying Monitor notice folded into an already-synthesised
+   *  wake in its provenance set. Otherwise a later Lark/other-local notice could
+   *  inherit the opening notice's terminalLocal delivery privilege. */
+  private recordCollectingMonitorWakeTask(taskId: string, isNonTerminalMonitor: boolean): void {
+    const running = this.collecting?.closedByDurationMarker ? null : this.collecting;
+    if (!running?.wakeNonTerminalMonitor || !isNonTerminalMonitor) return;
+    running.monitorWakeTaskIds ??= new Set();
+    running.monitorWakeTaskIds.add(taskId);
   }
 
   /** A notice folded into the collecting wake turn whose launch anchor differs
@@ -3300,6 +3331,28 @@ export class BridgeTurnQueue {
   private disarmCollectingMonitorWake(): void {
     const running = this.collecting?.closedByDurationMarker ? null : this.collecting;
     if (running?.wakeNonTerminalMonitor) delete running.wakeNonTerminalMonitor;
+  }
+
+  /** Return the existing terminalLocal reply context for an otherwise unrouted
+   *  non-terminal Monitor wake ONLY when every contributing Monitor was launched
+   *  by that same genuine local turn. A single Lark-anchored, unknown, restored,
+   *  or differently-local task removes the capability. This is deliberately
+   *  evaluated after ingest so mid-turn mixed-source notices cannot inherit the
+   *  first notice's local privilege. */
+  localMonitorWakeReplyContext(turn: BridgePendingTurn): string | undefined {
+    const localTurnId = turn.replyContextTurnId;
+    if (turn.wakeNonTerminalMonitor !== true || turn.backgroundWakeUnrouted !== true
+      || turn.isBackgroundWake === true || turn.replyAnchorTurnId
+      || turn.isLocal !== true || turn.userUuid || turn.isScheduled === true
+      || !localTurnId?.startsWith('local-') || localTurnId.startsWith('local-headless-')) {
+      return undefined;
+    }
+    if (!turn.monitorWakeTaskIds?.size) return undefined;
+    for (const taskId of turn.monitorWakeTaskIds) {
+      if (this.backgroundTaskAnchors.has(taskId)) return undefined;
+      if (this.backgroundTaskLocalTurns.get(taskId) !== localTurnId) return undefined;
+    }
+    return localTurnId;
   }
 
   /** Distinct Lark turns that the given (still running) background tasks

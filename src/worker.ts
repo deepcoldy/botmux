@@ -23872,10 +23872,17 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       adoptMode,
       apiOnly: lastInitConfig?.apiOnly === true,
     });
-    // A wake without one unique launching topic gets no new delivery privilege:
-    // keep the existing unrouted fold/local-suppression behavior in every mode.
+    // A wake without one unique launching topic gets no new Lark-topic delivery
+    // privilege. Zero-prompt may still use terminalLocal with the queue-proven
+    // local provenance checked below; mixed-anchor routing stays closed.
     const monitorHasRoutedReplyAnchor = turn.isBackgroundWake === true
       && turn.backgroundWakeUnrouted !== true && !!turn.replyAnchorTurnId;
+    // An otherwise unrouted wake may use terminalLocal only when the queue
+    // proves every contributing Monitor came from that same local turn. Do not
+    // relax mixed-anchor send/transcript routing, or guess from recency.
+    const monitorNeedsInputDeliveryAllowed = monitorHasRoutedReplyAnchor
+      || (monitorWakeDeliveryCandidate && zeroPromptTerminalSync()
+        && bridgeQueue?.localMonitorWakeReplyContext(turn) !== undefined);
     let monitorNeedsInput = false;
     let monitorMarkerAttribution: {
       turnId: string;
@@ -23927,7 +23934,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         const finalText = trailingAssistantText(drained.events, turn.assistantUuids, replyDeliveryMode() === 'transcript'
           ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: endsWithBridgeControlLine }
           : {});
-        monitorNeedsInput = monitorHasRoutedReplyAnchor && parseTrailingBridgeNeedsInput(finalText).needsInput;
+        monitorNeedsInput = monitorNeedsInputDeliveryAllowed && parseTrailingBridgeNeedsInput(finalText).needsInput;
       }
     }
 
@@ -24154,7 +24161,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // Terminal and non-Monitor background wakes already deliver under
     // transcript. Recognize the same trailer there only to keep protocol text
     // out of chat; this does not widen the non-terminal Monitor fold predicate.
-    const needsInputProtocolEligible = (monitorWakeDeliveryCandidate && monitorHasRoutedReplyAnchor)
+    const needsInputProtocolEligible = (monitorWakeDeliveryCandidate && monitorNeedsInputDeliveryAllowed)
       || (!adoptMode && lastInitConfig?.apiOnly !== true && replyDeliveryMode() === 'transcript'
         && turn.isBackgroundWake === true && turn.backgroundWakeUnrouted !== true);
     const needsInputFinal = needsInputProtocolEligible
