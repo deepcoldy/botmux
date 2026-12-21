@@ -61,6 +61,8 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
     'o3',
     'Doubao_1_8',
     'DeepSeek-V4-Pro',
+    'DeepSeek-V4.1-Flash',
+    'GLM-5.4',
     'kimi-k2.6',
   ],
   'pi': undefined,
