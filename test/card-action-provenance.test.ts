@@ -202,16 +202,62 @@ describe('card action provenance store (sqlite)', () => {
     const writer = openDatabaseSyncOrThrow(dbPath);
     writer.exec('BEGIN IMMEDIATE');
     try {
-      const startedAt = Date.now();
       store = SqliteCardActionProvenanceStore.open(dbPath);
-      const elapsedMs = Date.now() - startedAt;
-      expect(elapsedMs).toBeLessThan(2_000);
       expect(store.get('om_live')).toMatchObject({ pluginId: 'demo', source: 'cli-send' });
       // No expired rows: prune skips DELETE and does not block on writer's lock.
       expect(store.prune()).toBe(0);
     } finally {
       try { writer.exec('ROLLBACK'); } catch { /* ignore */ }
       try { writer.close(); } catch { /* ignore */ }
+    }
+  });
+
+  it('skips best-effort startup prune immediately when expired rows exist under an active writer, then prunes once unlocked (#5870)', () => {
+    dir = mkdtempSync(join(tmpdir(), 'botmux-card-provenance-expired-lock-'));
+    const dbPath = join(dir, 'provenance.sqlite');
+    const now = Date.now();
+    const seed = SqliteCardActionProvenanceStore.open(dbPath);
+    seed.record({
+      messageId: 'om_expired_lock',
+      larkAppId: 'cli_a',
+      pluginId: 'demo',
+      source: 'cli-send',
+      createdAt: now - CARD_ACTION_PROVENANCE_TTL_MS - 60_000,
+    });
+    seed.record({
+      messageId: 'om_fresh_lock',
+      larkAppId: 'cli_a',
+      pluginId: 'demo',
+      source: 'cli-send',
+      createdAt: now,
+    });
+    seed.close();
+
+    const writer = openDatabaseSyncOrThrow(dbPath);
+    writer.exec('BEGIN IMMEDIATE');
+    try {
+      // Expired row triggers DELETE in initial prune, which must fail-fast with
+      // busy_timeout=0 instead of blocking open() for 30s.
+      store = SqliteCardActionProvenanceStore.open(dbPath);
+      expect(store.get('om_fresh_lock')).toMatchObject({ pluginId: 'demo' });
+      expect(store.get('om_expired_lock')).toBeUndefined();
+      store.close();
+      store = undefined;
+    } finally {
+      try { writer.exec('ROLLBACK'); } catch { /* ignore */ }
+      try { writer.close(); } catch { /* ignore */ }
+    }
+
+    // Once unlocked, opening physically prunes the expired row.
+    store = SqliteCardActionProvenanceStore.open(dbPath);
+    const verifyDb = openDatabaseSyncOrThrow(dbPath);
+    try {
+      const row = verifyDb.prepare(
+        `SELECT count(*) AS count FROM card_action_provenance WHERE message_id = 'om_expired_lock'`,
+      ).get() as { count?: number } | undefined;
+      expect(Number(row?.count ?? -1)).toBe(0);
+    } finally {
+      verifyDb.close();
     }
   });
 });

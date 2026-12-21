@@ -189,10 +189,28 @@ export class SqliteCardActionProvenanceStore implements CardActionProvenanceStor
       throw err;
     }
     const store = new SqliteCardActionProvenanceStore(db);
-    try { store.prune(); } catch (err) {
-      logger.warn(`[card-provenance] initial prune failed: ${(err as Error)?.message ?? String(err)}`);
-    }
+    store.pruneBestEffortOnOpen();
     return store;
+  }
+
+  /**
+   * Best-effort startup retention sweep with `busy_timeout=0` so expired rows
+   * under an active cross-process writer skip immediately instead of stalling
+   * `open()` for 30s; steady-state `busy_timeout` is restored in `finally`.
+   */
+  private pruneBestEffortOnOpen(): void {
+    try {
+      this.db.exec('PRAGMA busy_timeout=0;');
+      this.prune();
+    } catch (err) {
+      logger.warn(`[card-provenance] initial prune failed: ${(err as Error)?.message ?? String(err)}`);
+    } finally {
+      try {
+        this.db.exec(`PRAGMA busy_timeout=${SQLITE_BUSY_TIMEOUT_MS};`);
+      } catch (restoreErr) {
+        logger.warn(`[card-provenance] restore busy_timeout after initial prune failed: ${(restoreErr as Error)?.message ?? String(restoreErr)}`);
+      }
+    }
   }
 
   private stmt(key: string, sql: string): StatementLike {
