@@ -85,7 +85,10 @@ import {
 import { shouldAcceptAntigravityDiscoveredSessionId } from '../../src/services/antigravity-bridge-decision.js';
 import {
   antigravityDeferredPreservedFinalSuppressed,
+  antigravityFoldedSuccessorFinalCoversCandidate,
   antigravityPreviewSuppressedByFinalSend,
+  buildAntigravityDeferredPreservedBatch,
+  resolveAntigravityFoldedSuccessorFinalDelivery,
   shouldDeferAntigravityPreservedFinal,
   shouldEmitAntigravityBackgroundReply,
 } from '../../src/services/antigravity-background-reply.js';
@@ -928,7 +931,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'drainAntigravityTranscript') return drainAntigravityTranscript;
     if (key === 'shouldAcceptAntigravityDiscoveredSessionId') return shouldAcceptAntigravityDiscoveredSessionId;
     if (key === 'antigravityDeferredPreservedFinalSuppressed') return antigravityDeferredPreservedFinalSuppressed;
+    if (key === 'antigravityFoldedSuccessorFinalCoversCandidate') return antigravityFoldedSuccessorFinalCoversCandidate;
     if (key === 'antigravityPreviewSuppressedByFinalSend') return antigravityPreviewSuppressedByFinalSend;
+    if (key === 'buildAntigravityDeferredPreservedBatch') return buildAntigravityDeferredPreservedBatch;
+    if (key === 'resolveAntigravityFoldedSuccessorFinalDelivery') return resolveAntigravityFoldedSuccessorFinalDelivery;
     if (key === 'shouldDeferAntigravityPreservedFinal') return shouldDeferAntigravityPreservedFinal;
     if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
     if (key === 'findCompletedAntigravityTurnIdsPaired') return findCompletedAntigravityTurnIdsPaired;
