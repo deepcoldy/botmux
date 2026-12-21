@@ -2412,7 +2412,7 @@ describe('renderWikiL1Index', () => {
         'summary: "新版持久化协调围栏方案"',
         'aliases:',
         '  - "coord-fence"',
-        '  - "SSOPS-Fence"',
+        '  - "Alpha-Fence"',
         'status: active',
         'review_after: 2027-03-21',
         'owners:',
@@ -2443,9 +2443,35 @@ describe('renderWikiL1Index', () => {
       'utf8',
     );
 
-    // Alias-only query ("ssops-fence") matches the active page even though neither title nor filename contains it.
-    const byAlias = renderWikiL1Index(root, { relevantEntities: ['ssops-fence'] });
+    // Alias-only query ("alpha-fence") matches the active page even though neither title nor filename contains it.
+    const byAlias = renderWikiL1Index(root, { relevantEntities: ['alpha-fence'] });
     expect(byAlias[0]).toBe('[decision] decisions/new-fence.md — 新版持久化协调围栏方案');
+
+    // Exact alias match (+100) on a superseded redirect page outranks a weak summary-only mention (+20)
+    // on an active page so the supersession pointer is never crowded out under tight budgets.
+    writeFileSync(
+      join(root, 'topics', 'unrelated-mention.md'),
+      [
+        '---',
+        'title: "General Architecture Notes"',
+        'type: topic',
+        'updated: 2026-12-21',
+        'summary: "顺带提到旧围栏历史背景"',
+        'status: active',
+        '---',
+        '',
+        '# General Architecture Notes',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const exactRetiredVsWeakActive = renderWikiL1Index(root, { relevantEntities: ['旧围栏'] });
+    expect(exactRetiredVsWeakActive[0]).toBe(
+      '[decision] decisions/old-fence.md — [superseded -> decisions/new-fence.md] 旧版协调围栏方案',
+    );
+    expect(exactRetiredVsWeakActive[1]).toBe(
+      '[topic] topics/unrelated-mention.md — 顺带提到旧围栏历史背景',
+    );
 
     // When both active and superseded pages share an alias ("coord-fence"), active ranks first and
     // superseded preserves the standard `[type] relPath — ` prefix with a `[superseded -> ...]` marker.
@@ -2617,8 +2643,8 @@ describe('lintCompiledWiki frontmatter v2 contract', () => {
           'updated: 2026-12-21',
           'summary: "x"',
           'aliases:',
-          '  - "SSOPS"',
-          '  - " ssops "',
+          '  - "Alpha"',
+          '  - " alpha "',
         ],
         expectMatch: /duplicate frontmatter alias/,
       },

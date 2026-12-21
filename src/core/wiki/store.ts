@@ -982,9 +982,9 @@ export function renderWikiL1Index(
       if (a.candidate.isFormal !== b.candidate.isFormal) {
         return a.candidate.isFormal ? -1 : 1;
       }
+      if (b.score !== a.score) return b.score - a.score;
       const statusDiff = STATUS_RANK[a.candidate.status] - STATUS_RANK[b.candidate.status];
       if (statusDiff !== 0) return statusDiff;
-      if (b.score !== a.score) return b.score - a.score;
       return compareAscii(a.candidate.relPath, b.candidate.relPath);
     });
 
