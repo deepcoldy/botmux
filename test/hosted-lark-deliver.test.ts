@@ -369,6 +369,76 @@ describe('direct and hosted dispatcher parity', () => {
     expect(handlers.handleNewTopic.mock.calls[0]?.[1].turnSourceRef).toBeUndefined();
   });
 
+  it('replays a grant-approved message with its own platform turn instead of the approver click turn', async () => {
+    // The requester's message arrived with its own platform turn and was held
+    // for a grant. The approver's card click then replays it.
+    const heldEventId = 'evt_held_for_grant';
+    const heldMessageId = 'om_held_for_grant';
+    const requesterGrantId = 'grant-held-requester-0001';
+    const heldRaw = messageEvent(heldEventId, heldMessageId, 'authorize');
+    const heldFixture = envelopeFor(heldRaw, { messageId: heldMessageId });
+    hostedTurnProvenance.capture({
+      appId: APP_ID,
+      eventId: heldEventId,
+      eventType: 'im.message.receive_v1',
+      messageId: heldMessageId,
+      bodySha256: heldFixture.envelope.bodySha256,
+      generation: 7,
+      incarnation: 3,
+      turnProof: issueHostedTurnProofForTest({
+        appId: APP_ID,
+        eventId: heldEventId,
+        eventType: 'im.message.receive_v1',
+        messageId: heldMessageId,
+        bodySha256: heldFixture.envelope.bodySha256,
+        hostedGeneration: 7,
+        hostedIncarnation: 3,
+        turnGrantId: requesterGrantId,
+      }),
+      turnGrantId: requesterGrantId,
+    });
+    // The SDK hands processMessageEvent the header and event fields merged.
+    const heldMessageData = { schema: '2.0', ...heldRaw.header as object, ...heldRaw.event as object };
+
+    const handlers: TestHandlers = makeHandlers(async () => {
+      handlers.replayMessageEvent!(heldMessageData);
+      return undefined;
+    });
+    startHostedRuntime(handlers);
+    const clickEventId = 'evt_grant_approve_click';
+    const grantCardMessageId = 'om_card_test';
+    const approverGrantId = 'grant-approver-click-0001';
+    const clickFixture = envelopeFor(cardEvent(clickEventId), { messageId: grantCardMessageId });
+    clickFixture.envelope.turnProof = issueHostedTurnProofForTest({
+      appId: APP_ID,
+      eventId: clickEventId,
+      eventType: 'card.action.trigger',
+      messageId: grantCardMessageId,
+      bodySha256: clickFixture.envelope.bodySha256,
+      hostedGeneration: 7,
+      hostedIncarnation: 3,
+      turnGrantId: approverGrantId,
+    });
+    clickFixture.envelope.turnGrantId = approverGrantId;
+    const clickBody = marshalHostedTestEnvelope(clickFixture.envelope, clickFixture.eventBytes);
+    expect((await deliverHostedLarkEnvelope(APP_ID, parseHostedLarkEnvelope(clickBody))).status).toBe('accepted');
+    await waitForNewTopic(handlers);
+
+    const [replayedData, replayedRouting] = handlers.handleNewTopic.mock.calls[0]!;
+    expect(replayedData.message.message_id).toBe(heldMessageId);
+    expect(replayedRouting.turnSourceRef).toBeUndefined();
+    // An absent turnSourceRef alone would also pass if the replay lost every
+    // platform turn. Bind the dispatched turn the way the daemon does to show the
+    // credential request gets the requester's own turn, found by message id.
+    const sessionId = 'grant-replay-session';
+    hostedTurnProvenance.bindForDispatch(
+      { appId: APP_ID, sessionId, turnId: heldMessageId, dispatchAttempt: 1 },
+      replayedRouting.turnSourceRef,
+    );
+    expect(hostedTurnProvenance.resolveTurn(APP_ID, sessionId, heldMessageId)?.turnGrantId).toBe(requesterGrantId);
+    hostedTurnProvenance.clearSession(sessionId);
+  });
+
   it('waits for durable primary persistence, reports duplicates, and retries enqueue failures', async () => {
     installBot(true);
     const enqueuePrimary = vi.fn();
