@@ -332,6 +332,39 @@ describe('direct topic launches', () => {
       messageId: h.root, targetChatId: chat, followThreadEpoch: 'e1', dispatchId: 'launch',
     }));
   });
+
+  it('attributes the follow binding to the same fresh turn as the launch request', async () => {
+    const h = harness('into', { freshTurnId: 'om_old_turn' });
+    const record = vi.fn(() => true);
+    const launchRequests: any[] = [];
+    let contextCalls = 0;
+    // Entry snapshot reads the old turn; the launch-time ancestor re-read sees
+    // a rotated turn. The binding must align with the launch request, not the
+    // stale entry snapshot.
+    h.state.resolveSessionContext = () => {
+      contextCalls += 1;
+      return { sessionId: 'source', turnId: contextCalls === 1 ? 'om_old_turn' : 'om_new_turn' };
+    };
+    Object.assign(h.state, {
+      isAbsolute: () => true, createDispatchLaunchId: () => 'launch',
+      canonicalizeDispatchLaunchKickoff: vi.fn(), resolveCliDispatchSourceCredential: vi.fn(),
+      createDispatchLaunchOperationStore: vi.fn(), sharedLaunchStage: vi.fn(), dispatchLaunchInspection: vi.fn(),
+      requireSessionById: async (sessionId: string) => ({ sessionId, chatId: 'oc_chat', larkAppId: 'cli_source', followThreadEpoch: 'e1' }),
+      createCliAdapterSync: vi.fn(), createDispatchModelDetector: vi.fn(),
+      resolveDispatchLaunchSpec: async () => ({ ok: true, requested: { model: 'm' }, effective: { model: 'm' } }),
+      recordDispatchFollowThread: record,
+      createDispatchLaunchSourceCoordinator: () => ({
+        prepare: async (request: any) => { launchRequests.push(request); return { ok: true, operation: { state: 'prepared' } }; },
+        start: async () => ({ ok: true, operation: { state: 'awaiting_proof', rootMessageId: h.root } }),
+      }),
+    });
+    await h.command(['--chat-id', 'oc_other', '--into', h.root, '--repo', '/repo',
+      '--bot-app', 'cli_target', '--brief', 'task']);
+    expect(launchRequests[0]!.source.turnId).toBe('om_new_turn');
+    expect(record).toHaveBeenCalledWith(expect.objectContaining({
+      sourceTurnId: 'om_new_turn', dispatchId: 'launch',
+    }));
+  });
 });
 
 describe('multi-topic-off legacy publish fallback', () => {

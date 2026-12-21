@@ -75,6 +75,7 @@ function writeFollowAt(input: FollowAtInput, mode: 'dispatch' | 'replay'): boole
     mkdirSync(crossChatFollowThreadDir(input.dataDir), { recursive: true });
     return withFileLockSync(filePath, () => {
       let latest: BridgeSendMarker | undefined;
+      let receiptExists = false;
       if (existsSync(filePath)) {
         for (const line of readFileSync(filePath, 'utf-8').split('\n')) {
           if (!line.trim()) continue;
@@ -85,6 +86,10 @@ function writeFollowAt(input: FollowAtInput, mode: 'dispatch' | 'replay'): boole
             && record.targetChatId === input.targetChatId
             && record.followThreadEpoch === input.followThreadEpoch
             && (record.messageId === canonicalRoot || record.targetRootMessageId === canonicalRoot)) {
+            if (record.messageId === input.messageId
+              || (input.dispatchId !== undefined && record.deliveryId === input.dispatchId)) {
+              receiptExists = true;
+            }
             // Direct launches share a topic root even across distinct operations.
             if (mode === 'dispatch' && (input.dispatchId
               ? record.deliveryId === input.dispatchId
@@ -93,7 +98,26 @@ function writeFollowAt(input: FollowAtInput, mode: 'dispatch' | 'replay'): boole
           }
         }
       }
-      if (latest?.crossChatFollowThread === 'off') return true;
+      if (latest?.crossChatFollowThread === 'off') {
+        // The off tombstone stays authoritative for routing. But a receipt that
+        // lands during/after it still carries a parent->root mapping worth
+        // keeping: persist it alias-only so a later explicit reopen can expand
+        // an old parent to the root (e.g. after the topic root is withdrawn).
+        // Alias markers are skipped by selection, so off is never weakened.
+        if (receiptExists) return true;
+        return appendCrossChatFollowThreadBindingUnlocked(input.dataDir, input.sessionId, {
+          sentAtMs: input.sentAtMs,
+          deliveryKind: 'detoured_send',
+          messageId: input.messageId,
+          ...(input.dispatchId ? { deliveryId: input.dispatchId } : {}),
+          targetChatId: input.targetChatId,
+          ...(input.targetRootMessageId ? { targetRootMessageId: input.targetRootMessageId } : {}),
+          crossChatFollowThread: 'at',
+          followThreadAliasOnly: true,
+          followThreadEpoch: input.followThreadEpoch,
+          ...(input.sourceTurnId ? { turnId: input.sourceTurnId } : {}),
+        });
+      }
       if (latest && mode === 'replay') {
         // The append order is authoritative for one canonical root. Never
         // revive a later off tombstone, replace an already-attributed binding,

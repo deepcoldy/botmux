@@ -427,6 +427,28 @@ describe('cross-chat dispatch follow-up', () => {
     expect(resolveCrossChatFollowedThread({ dataDir, larkAppId: sourceSession.larkAppId, chatId: local.chatId,
       candidateRootIds: ['om_root'], sessions: [h.ds.session] })).toBeNull();
   });
+
+  it('keeps an off-period receipt as an alias so a later reopen expands the old parent', () => {
+    const oldParent = 'om_old_parent';
+    // Off is persisted before the receipt's binding lands.
+    persistCrossChatFollowThreadOffBeforeProvider({ dataDir, sessionId: sourceSession.sessionId,
+      targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, followThreadEpoch: sourceSession.followThreadEpoch });
+    // The late receipt arrives while off is authoritative.
+    expect(recordDispatchFollowThread({ dataDir, sessionId: sourceSession.sessionId,
+      followThreadEpoch: sourceSession.followThreadEpoch, sourceTurnId: 'om_old_turn',
+      targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, messageId: oldParent, sentAtMs: 1000 })).toBe(true);
+    // Off still blocks routing before the explicit reopen.
+    expect(resolve(oldParent)).toBeNull();
+    // Explicit at reopen bound to the same root.
+    expect(recordCrossChatFollowThreadBinding(dataDir, sourceSession.sessionId, {
+      sentAtMs: 5000, deliveryKind: 'detoured_send', targetChatId: local.chatId,
+      targetRootMessageId: local.rootMessageId, messageId: 'om_reopen',
+      crossChatFollowThread: 'at', followThreadEpoch: sourceSession.followThreadEpoch,
+    })).toBe(true);
+    // The withdrawn root leaves only the old parent; its alias mapping must
+    // expand to the root and route to the reopen owner.
+    expect(resolve(oldParent)).toMatchObject({ sourceReceiptMessageId: 'om_reopen' });
+  });
 });
 
 describe('dispatch user IPC end-to-end identity binding', () => {

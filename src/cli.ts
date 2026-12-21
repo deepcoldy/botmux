@@ -20848,10 +20848,21 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const followDirectDispatch = (sentAtMs: number, messageId: string, binding: { targetRootMessageId: string } | { dispatchId: string }) => {
+  const snapshotSourceTurnId = dispatchContext?.sessionId === sid ? dispatchTurnId : undefined;
+  const followDirectDispatch = (
+    sentAtMs: number, messageId: string,
+    binding: { targetRootMessageId: string } | { dispatchId: string },
+    // A direct launch re-resolves the ancestor turn for its launch request.
+    // Pass that exact turn so the follow binding attributes the same operation;
+    // omit for the prime writes that only have the entry snapshot.
+    alignedLaunchTurnId?: string,
+  ) => {
+    const sourceTurnId = typeof alignedLaunchTurnId === 'string'
+      ? alignedLaunchTurnId
+      : snapshotSourceTurnId;
     if (targetChatId !== s.chatId && !recordDispatchFollowThread({
       dataDir: resolveDataDir(), sessionId: sid, followThreadEpoch: s.followThreadEpoch,
-      sourceTurnId: dispatchContext?.sessionId === sid ? dispatchTurnId : undefined,
+      sourceTurnId,
       targetChatId, messageId, sentAtMs, ...binding,
     })) {
       console.warn(`[dispatch] follow binding failed session=${sid} message=${messageId}`);
@@ -20912,7 +20923,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     // Direct launches bypass the daemon kickoff post. Their only Lark anchor
     // is the topic root (kickoffTurnId belongs to the source conversation).
     if ((operation.state === 'awaiting_proof' || operation.state === 'delivery_unknown') && operation.rootMessageId) {
-      followDirectDispatch(sentAtMs, operation.rootMessageId, { dispatchId });
+      // Attribute the binding to the exact turn put into the launch request;
+      // never borrow the caller's turn across an explicit --session-id.
+      const launchBindingTurnId = origin.sessionId === sid ? sourceTurnId : undefined;
+      followDirectDispatch(sentAtMs, operation.rootMessageId, { dispatchId }, launchBindingTurnId);
     }
     const launchStage = sharedLaunchStage(prepared.operation.state, operation.state);
     return {
