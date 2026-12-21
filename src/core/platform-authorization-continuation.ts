@@ -35,6 +35,10 @@ interface Wait {
   refresh: () => Promise<boolean>;
   completeCard: () => Promise<void>;
   autoContinue: boolean;
+  /** Whether normal polling has begun; deferred delivery activates on its first successful card write. */
+  activated: boolean;
+  /** Exact register() input identities whose card writes have not settled yet. */
+  pendingDeliveries?: Set<object>;
   ready?: boolean;
   refreshed?: boolean;
   cardRendered?: boolean;
@@ -43,6 +47,19 @@ interface Wait {
 }
 
 type RetiredContinuationState = 'completed' | 'terminated';
+interface RetiredContinuation {
+  at: number;
+  state: RetiredContinuationState;
+  /** A non-auto completion card is not evidence of a submitted continuation. */
+  submitted: boolean;
+}
+
+interface RegistrationInput extends Omit<Wait, 'until' | 'humanAt' | 'lastInputAt' | 'activated' | 'pendingDeliveries'> {
+  humanAt?: number | undefined;
+  lastInputAt?: string | undefined;
+  /** Hold polling until start() confirms that this delivery actually wrote its card. */
+  deferStart?: boolean;
+}
 
 /** A bounded, process-local authorization wait. Persistence is deliberately not
  * added: after a restart there is no automatic continuation, matching the safe
@@ -60,15 +77,21 @@ export function createPlatformAuthorizationContinuation(deps: {
    *   a late duplicate delivery stays suppressed without creating a fresh wait.
    * - `terminated`: superseded, expired, dispatch_unknown, or abandoned without
    *   confirmed submission; a late duplicate must neither report armed nor re-arm. */
-  const retired = new Map<string, { at: number; state: RetiredContinuationState }>();
+  const retired = new Map<string, RetiredContinuation>();
   const CONTINUED_RETENTION_MS = 24 * 60 * 60_000;
   const keyOf = (wait: Pick<Wait, 'ds' | 'turnId' | 'requestId'>) =>
     JSON.stringify([wait.ds.larkAppId, wait.ds.session.sessionId, wait.turnId, wait.requestId]);
 
-  function retire(key: string, state: RetiredContinuationState): void {
+  function retire(key: string, state: RetiredContinuationState, submitted = false): void {
     if (closed) return;
-    if (retired.get(key)?.state === 'completed') return;
-    retired.set(key, { at: now(), state });
+    const previous = retired.get(key);
+    // Completed is never downgraded to terminated or a weaker completion kind.
+    if (previous?.state === 'completed') return;
+    retired.set(key, { at: now(), state, submitted: state === 'completed' && submitted });
+  }
+
+  function retiredResult(input: Pick<Wait, 'autoContinue'>, entry: RetiredContinuation | undefined): boolean {
+    return entry?.state === 'completed' && (!input.autoContinue || entry.submitted);
   }
 
   function current(wait: Wait): boolean {
@@ -81,12 +104,13 @@ export function createPlatformAuthorizationContinuation(deps: {
     } catch { return false; }
   }
 
-  function drop(wait: Wait, retireState?: RetiredContinuationState): void {
+  function drop(wait: Wait, retireState?: RetiredContinuationState, submitted = false): void {
     if (wait.timer) clearTimeout(wait.timer);
     wait.timer = undefined;
+    wait.pendingDeliveries?.clear();
     const key = keyOf(wait);
     if (waits.get(key) === wait) waits.delete(key);
-    if (retireState) retire(key, retireState);
+    if (retireState) retire(key, retireState, submitted);
   }
 
   function schedule(wait: Wait, delay: number): void {
@@ -143,16 +167,16 @@ export function createPlatformAuthorizationContinuation(deps: {
       reserve: async () => current(wait),
       onDispatch: dispatchOutcome => {
         dispatchedOutcome = dispatchOutcome;
-        retire(keyOf(wait), dispatchOutcome === 'submitted' ? 'completed' : 'terminated');
+        retire(keyOf(wait), dispatchOutcome === 'submitted' ? 'completed' : 'terminated', dispatchOutcome === 'submitted');
       },
     });
     if (outcome === 'submitted') {
-      drop(wait, 'completed');
+      drop(wait, 'completed', true);
       logger.info(`[platform-auth] continuation ${wait.ds.session.sessionId.slice(0, 8)} request=${wait.requestId}: ${outcome}`);
       return;
     }
     if (outcome === 'dispatch_unknown' || dispatchedOutcome !== undefined) {
-      drop(wait, dispatchedOutcome === 'submitted' ? 'completed' : 'terminated');
+      drop(wait, dispatchedOutcome === 'submitted' ? 'completed' : 'terminated', dispatchedOutcome === 'submitted');
       logger.info(`[platform-auth] continuation ${wait.ds.session.sessionId.slice(0, 8)} request=${wait.requestId}: ${outcome}`);
       return;
     }
@@ -205,31 +229,37 @@ export function createPlatformAuthorizationContinuation(deps: {
   }
 
   return {
-    register(input: Omit<Wait, 'until' | 'humanAt' | 'lastInputAt'> & {
-      humanAt?: number | undefined;
-      lastInputAt?: string | undefined;
-    }): boolean {
+    register(input: RegistrationInput): boolean {
       // shutdown is terminal for this controller. In particular, a Lark card
       // delivery that resolves after close must not arm a fresh timer.
       if (closed) return false;
       const nowMs = now();
       for (const [key, entry] of retired) if (nowMs - entry.at >= CONTINUED_RETENTION_MS) retired.delete(key);
       for (const wait of [...waits.values()]) if (nowMs >= wait.until) drop(wait, 'terminated');
+      const { deferStart = false, ...registration } = input;
       const wait: Wait = {
-        ...input,
+        ...registration,
         humanAt: input.humanAt ?? input.ds.lastHumanMessageAt,
         lastInputAt: input.lastInputAt ?? input.ds.lastCliInputTurnId,
         until: nowMs + PLATFORM_AUTHORIZATION_WAIT_MS,
+        activated: !deferStart,
+        ...(deferStart ? { pendingDeliveries: new Set<object>([input]) } : {}),
       };
       const key = keyOf(wait);
       const existing = waits.get(key);
       if (existing) {
-        if (current(existing)) return true;
+        if (current(existing)) {
+          // A schedule/manual wait lacks the attended identity refresh contract;
+          // never let an attended duplicate inherit or upgrade that false promise.
+          if (input.autoContinue && !existing.autoContinue) return false;
+          if (deferStart) (existing.pendingDeliveries ??= new Set<object>()).add(input);
+          return true;
+        }
         drop(existing, 'terminated');
         return false;
       }
       const prev = retired.get(key);
-      if (prev) return prev.state === 'completed';
+      if (prev) return retiredResult(input, prev);
       if (wait.humanAt !== input.ds.lastHumanMessageAt || wait.lastInputAt !== input.ds.lastCliInputTurnId
         || !wait.isCurrent()) return false;
       // A newer request for the same blocked turn supersedes older request ids;
@@ -239,8 +269,56 @@ export function createPlatformAuthorizationContinuation(deps: {
           && other.turnId === wait.turnId) drop(other, 'terminated');
       }
       waits.set(key, wait);
+      // A deferred delivery has no poll timer, but still expires autonomously so
+      // a permanently hung card write cannot retain the request indefinitely.
+      schedule(wait, wait.activated ? PLATFORM_AUTHORIZATION_POLL_MS[0] : PLATFORM_AUTHORIZATION_WAIT_MS);
+      return waits.get(key) === wait;
+    },
+    /** Lark beforeWrite fence for one in-flight card registration. */
+    registrationCurrent(input: RegistrationInput): boolean {
+      if (closed) return false;
+      const key = keyOf(input);
+      const wait = waits.get(key);
+      if (!wait) return retiredResult(input, retired.get(key));
+      return wait.pendingDeliveries?.has(input) === true && current(wait);
+    },
+    /** Confirm one exact card delivery. A held Wait starts on its first successful
+     * delivery; concurrent duplicates only release their own registration lease. */
+    start(input: RegistrationInput): boolean {
+      if (closed) return false;
+      const key = keyOf(input);
+      const wait = waits.get(key);
+      if (!wait) return retiredResult(input, retired.get(key));
+      const pending = wait.pendingDeliveries;
+      if (!pending?.has(input)) return false;
+      pending.delete(input);
+      if (!current(wait)) {
+        drop(wait, 'terminated');
+        return false;
+      }
+      if (wait.activated) return true;
+      // If the registering delivery failed but a duplicate succeeded, the live
+      // Wait must use the successful delivery's callbacks (especially its card).
+      wait.ds = input.ds;
+      wait.openId = input.openId;
+      wait.isCurrent = input.isCurrent;
+      wait.status = input.status;
+      wait.refresh = input.refresh;
+      wait.completeCard = input.completeCard;
+      wait.autoContinue = input.autoContinue;
+      wait.activated = true;
       schedule(wait, PLATFORM_AUTHORIZATION_POLL_MS[0]);
       return waits.get(key) === wait;
+    },
+    /** Roll back only this delivery's registration. Never use close() here:
+     * the production controller is shared by every bot and session. */
+    cancel(input: RegistrationInput): boolean {
+      const key = keyOf(input);
+      const wait = waits.get(key);
+      const pending = wait?.pendingDeliveries;
+      if (!wait || !pending?.delete(input)) return false;
+      if (!wait.activated && pending.size === 0) drop(wait);
+      return true;
     },
     close(): void {
       closed = true;

@@ -30,12 +30,16 @@ describe('platform authorization continuation', () => {
     vi.useRealTimers();
   });
 
-  function register(status: () => Promise<CredentialRequestStatusResult>, more: Record<string, unknown> = {}) {
-    return controller.register({
+  function registration(status: () => Promise<CredentialRequestStatusResult>, more: Record<string, unknown> = {}) {
+    return {
       ds, openId: 'ou_alice', turnId: 'om_turn', requestId: 'cr_1',
       isCurrent: () => true, status, refresh, completeCard, autoContinue: true,
       ...more,
-    } as any);
+    } as any;
+  }
+
+  function register(status: () => Promise<CredentialRequestStatusResult>, more: Record<string, unknown> = {}) {
+    return controller.register(registration(status, more));
   }
 
   it('polls 2s, then 3s, then 5s; ready refreshes and continues exactly once', async () => {
@@ -294,5 +298,84 @@ describe('platform authorization continuation', () => {
     const status = vi.fn(async () => ready());
     expect(register(status)).toBe(false);
     expect(controller.size()).toBe(0);
+  });
+
+  it('holds a deferred delivery, rolls it back without a new tombstone, and preserves superseded tombstones', async () => {
+    const oldStatus = vi.fn(async () => pending());
+    expect(controller.register(registration(oldStatus, { requestId: 'cr_old' }))).toBe(true);
+    const nextStatus = vi.fn(async () => ready());
+    const next = registration(nextStatus, { requestId: 'cr_new', deferStart: true });
+    expect(controller.register(next)).toBe(true);
+    expect(controller.size()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(oldStatus).not.toHaveBeenCalled();
+    expect(nextStatus).not.toHaveBeenCalled();
+    expect(controller.cancel(next)).toBe(true);
+    expect(controller.size()).toBe(0);
+    expect(register(oldStatus, { requestId: 'cr_old' })).toBe(false);
+
+    // Cancelling the undelivered card must not tombstone its own request id.
+    const retry = registration(nextStatus, { requestId: 'cr_new', deferStart: true });
+    expect(controller.register(retry)).toBe(true);
+    expect(controller.start(retry)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(nextStatus).toHaveBeenCalledOnce();
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
+  it('starts a surviving duplicate with its own card callbacks after the first delivery fails', async () => {
+    const firstStatus = vi.fn(async () => ready());
+    const secondStatus = vi.fn(async () => ready());
+    const firstCard = vi.fn(async () => undefined);
+    const secondCard = vi.fn(async () => undefined);
+    const first = registration(firstStatus, { deferStart: true, completeCard: firstCard });
+    const second = registration(secondStatus, { deferStart: true, completeCard: secondCard });
+    expect(controller.register(first)).toBe(true);
+    expect(controller.register(second)).toBe(true);
+    expect(controller.cancel(first)).toBe(true);
+    expect(controller.size()).toBe(1);
+
+    expect(controller.start(second)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(firstStatus).not.toHaveBeenCalled();
+    expect(secondStatus).toHaveBeenCalledOnce();
+    expect(firstCard).not.toHaveBeenCalled();
+    expect(secondCard).toHaveBeenCalledOnce();
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
+  it('does not cancel an already activated wait when a duplicate delivery fails', async () => {
+    const status = vi.fn(async () => ready());
+    const original = registration(status, { deferStart: true });
+    expect(controller.register(original)).toBe(true);
+    expect(controller.start(original)).toBe(true);
+    const duplicate = registration(vi.fn(async () => ready()), { deferStart: true });
+    expect(controller.register(duplicate)).toBe(true);
+    expect(controller.cancel(duplicate)).toBe(true);
+    expect(controller.size()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(status).toHaveBeenCalledOnce();
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a completed duplicate truthful without creating another wait', async () => {
+    const status = vi.fn(async () => ready());
+    const first = registration(status, { deferStart: true });
+    expect(controller.register(first)).toBe(true);
+    expect(controller.start(first)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+    expect(controller.size()).toBe(0);
+
+    const duplicate = registration(status, { deferStart: true });
+    expect(controller.register(duplicate)).toBe(true);
+    expect(controller.registrationCurrent(duplicate)).toBe(true);
+    expect(controller.start(duplicate)).toBe(true);
+    expect(controller.size()).toBe(0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(status).toHaveBeenCalledOnce();
+    expect(continueAfter).toHaveBeenCalledOnce();
   });
 });
