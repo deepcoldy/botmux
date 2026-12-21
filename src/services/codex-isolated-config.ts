@@ -152,8 +152,27 @@ export function seedIsolatedCodexHome(opts: {
     }
   }
   if (firstProvision || seedConfig) {
-    for (const file of [CODEX_AGENTS_FILE, CODEX_AGENTS_OVERRIDE_FILE]) {
-      seedIsolatedCodexAgents(codexHome, hostCodexAgentsPath(opts.hostHome, file), file, opts.log);
+    // Codex loads AGENTS.override.md before AGENTS.md and uses the first
+    // non-empty file exclusively. If this home already has ANY instruction
+    // entry (a custom AGENTS.md, an override, or a symlink/FIFO), auto-adding
+    // the missing file could silently change which instructions win — e.g. a
+    // late config seed for an old bot that already has a custom AGENTS.md
+    // would seed an override that shadows it. Treat the existing group as a
+    // customization barrier: auto-seed only when neither file exists; adding
+    // or refreshing instructions for an established bot goes through the
+    // explicit Dashboard re-sync. lstat keeps dangling symlinks/FIFOs as bars.
+    const instructionEntryPresent = [CODEX_AGENTS_FILE, CODEX_AGENTS_OVERRIDE_FILE].some((file) => {
+      try {
+        lstatSync(join(codexHome, file));
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+      }
+    });
+    if (!instructionEntryPresent) {
+      for (const file of [CODEX_AGENTS_FILE, CODEX_AGENTS_OVERRIDE_FILE]) {
+        seedIsolatedCodexAgents(codexHome, hostCodexAgentsPath(opts.hostHome, file), file, opts.log);
+      }
     }
   }
   return codexHome;
@@ -317,11 +336,13 @@ export type CodexConfigResyncResult =
     agentsOverrideBackupPath?: string | null;
   };
 
-/** Read a regular file without following a leaf symlink; null when absent. */
+/** Read a regular file without following a leaf symlink; null when absent.
+ * O_NONBLOCK keeps a FIFO target from blocking the open: the subsequent
+ * fstat rejects non-regular files and the caller reports target_not_regular. */
 function readRegularFileNoFollow(path: string): Buffer | null | 'not_regular' {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return null;

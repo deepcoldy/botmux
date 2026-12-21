@@ -55,6 +55,41 @@ describe('isolated Codex override instructions', () => {
     expect(existsSync(join(t.codex, 'AGENTS.override.md'))).toBe(false);
   });
 
+  it('does not auto-seed override when a late config seed meets a pre-existing custom AGENTS.md', () => {
+    const t = fixture();
+    // Old bot: codex dir exists with a custom base, but config.toml was never seeded.
+    mkdirSync(t.codex, { recursive: true });
+    writeFileSync(join(t.codex, 'AGENTS.md'), 'bot custom base');
+    writeFileSync(t.hostAgentsPath, 'host base');
+    writeFileSync(t.hostAgentsOverridePath, 'host override');
+    t.seed();
+    expect(readFileSync(join(t.codex, 'config.toml'), 'utf8')).toBe('model = "host"\n');
+    expect(readFileSync(join(t.codex, 'AGENTS.md'), 'utf8')).toBe('bot custom base');
+    expect(existsSync(join(t.codex, 'AGENTS.override.md'))).toBe(false);
+  });
+
+  it('does not auto-seed AGENTS.md when a late config seed meets a pre-existing custom override', () => {
+    const t = fixture();
+    mkdirSync(t.codex, { recursive: true });
+    writeFileSync(join(t.codex, 'AGENTS.override.md'), 'bot custom override');
+    writeFileSync(t.hostAgentsPath, 'host base');
+    writeFileSync(t.hostAgentsOverridePath, 'host override');
+    t.seed();
+    expect(readFileSync(join(t.codex, 'AGENTS.override.md'), 'utf8')).toBe('bot custom override');
+    expect(existsSync(join(t.codex, 'AGENTS.md'))).toBe(false);
+  });
+
+  it('still seeds both instruction files when a late config seed finds no existing instruction entry', () => {
+    const t = fixture();
+    // codex dir pre-exists (auth-created) but holds no instruction file and no config.
+    mkdirSync(t.codex, { recursive: true });
+    writeFileSync(t.hostAgentsPath, 'host base');
+    writeFileSync(t.hostAgentsOverridePath, 'host override');
+    t.seed();
+    expect(readFileSync(join(t.codex, 'AGENTS.md'), 'utf8')).toBe('host base');
+    expect(readFileSync(join(t.codex, 'AGENTS.override.md'), 'utf8')).toBe('host override');
+  });
+
   it('backs up and replaces both instruction files only during explicit resync', () => {
     const t = fixture();
     writeFileSync(t.hostAgentsPath, 'base v1');
@@ -188,6 +223,38 @@ describe('isolated Codex override instructions', () => {
     expect(run.stdout).toContain('SEED_OK');
     // The FIFO must not have been copied as a regular file into the bot home.
     expect(existsSync(join(t.codex, file))).toBe(false);
+  },
+  );
+
+  it.each(process.platform === 'win32' ? [] : ['config.toml', 'AGENTS.md', 'AGENTS.override.md'])(
+    'resync rejects a bot-side FIFO target without blocking (%s)',
+    target => {
+    const t = fixture();
+    writeFileSync(t.hostAgentsPath, 'host base');
+    writeFileSync(t.hostAgentsOverridePath, 'host override');
+    mkdirSync(t.codex, { recursive: true });
+    execFileSync('mkfifo', [join(t.codex, target)]);
+    const childScript = join(t.root, 'resync-fifo-child.ts');
+    const modulePath = join(process.cwd(), 'src/services/codex-isolated-config.ts');
+    writeFileSync(childScript, `
+      import { join } from 'node:path';
+      import { resyncIsolatedCodexConfig } from ${JSON.stringify(modulePath)};
+      const [root, target] = process.argv.slice(2);
+      const host = join(root, 'host', '.codex');
+      const r = resyncIsolatedCodexConfig({
+        botHome: join(root, 'bot'),
+        hostConfigPath: join(host, 'config.toml'),
+        hostAgentsPath: join(host, 'AGENTS.md'),
+        hostAgentsOverridePath: join(host, 'AGENTS.override.md'),
+        expectedHostAgents: true,
+        expectedHostAgentsOverride: true,
+      });
+      console.log('RESULT', r.ok ? 'ok' : r.error);
+    `);
+    const run = spawnSyncTsScript(childScript, [t.root, target], { timeout: 8000, encoding: 'utf8' });
+    expect(run.error, run.stderr || 'child timed out or failed').toBeUndefined();
+    expect(run.status, run.stderr || '').toBe(0);
+    expect(run.stdout).toContain('RESULT target_not_regular_file');
   },
   );
 });
