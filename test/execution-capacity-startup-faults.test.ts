@@ -172,7 +172,7 @@ describe('independent capacity startup adversarial controls', () => {
     const a = await start(1), b = enqueue(2); await finish(a, 1);
     const { openDatabaseSyncOrThrow } = await import('../src/services/sqlite-compat.js');
     native = openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
-    native.exec("CREATE TRIGGER adversarial_commit_fault BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT, 'ADV_INITIAL_COMMIT_FAILURE'); END");
+    native.exec("CREATE TRIGGER adversarial_commit_fault BEFORE UPDATE ON execution_capacity_records BEGIN SELECT RAISE(ABORT, 'ADV_INITIAL_COMMIT_FAILURE'); END");
     expect(() => resumeExecutionCapacityQueue()).toThrow('ADV_INITIAL_COMMIT_FAILURE');
     expect(b.worker).toBeNull(); expect(record(b).phase).toBe('waiting_for_capacity');
     native.exec('DROP TRIGGER adversarial_commit_fault');
@@ -190,14 +190,14 @@ describe('independent capacity startup adversarial controls', () => {
     a.session.status = 'closed'; store.updateSession(a.session);
     reopen();
     const originalHousekeeping = store.runExecutionCapacityHousekeeping;
-    const originalRead = store.readExecutionCapacityState;
+    const originalRead = store.readExecutionCapacityRecord;
     let failNextRead = false, injected = false;
     const batchSpy = vi.spyOn(store, 'runExecutionCapacityHousekeeping').mockImplementation((...args) => {
       const result = originalHousekeeping(...args); // real reservation transaction COMMIT completes
       if (!injected) failNextRead = true;
       return result;
     });
-    const readSpy = vi.spyOn(store, 'readExecutionCapacityState').mockImplementation((...args) => {
+    const readSpy = vi.spyOn(store, 'readExecutionCapacityRecord').mockImplementation((...args) => {
       const result = originalRead(...args);
       if (failNextRead) { failNextRead = false; injected = true; throw new Error('ADV_POST_COMMIT_READ_FAILURE'); }
       return result;

@@ -30,6 +30,9 @@ vi.mock('../src/core/session-controller.js', async original => ({
 import { registerBot, getBot } from '../src/bot-registry.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import * as store from '../src/services/session-store.js';
+import * as capacity from '../src/services/execution-capacity.js';
+import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
+import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { logger } from '../src/utils/logger.js';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import { forkWorker, sendWorkerInput, initWorkerPool, setActiveSessionsRegistry, closeSession,
@@ -108,7 +111,7 @@ describe('administrator exact-token stop recovery', () => {
   it('retains the exact token on a SQLite release failure and permits a new authoritative recovery attempt', async () => {
     const {a,b,w,token} = await active(); const pending = recover(a);
     native = new DatabaseSync(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
-    native.exec("CREATE TRIGGER reject_admin_release BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT, 'admin-release-write-fault'); END");
+    native.exec("CREATE TRIGGER reject_admin_release BEFORE UPDATE ON execution_capacity_records BEGIN SELECT RAISE(ABORT, 'admin-release-write-fault'); END");
     exited(w,0); await vi.advanceTimersByTimeAsync(0);
     const result = await pending;
     expect(result.ok).toBe(false); expect(result.error).toContain('admin-release-write-fault');
@@ -225,6 +228,147 @@ describe('administrator exact-token stop recovery', () => {
     const {a,w,token}=await active(); const result=await recover(a,'stale-token');
     expect(result.capacityRecovery?.released).toBe(false); expect(record(a).token).toBe(token);
     expect(a.worker).toBe(w); expect(vi.mocked(w.send).mock.calls.some(c=>(c[0] as any).type==='close')).toBe(false);
+  });
+  it('successor commits between a tokenless close read and teardown write stay untouched', async () => {
+    vi.setSystemTime(1_800_000_000_000);
+    const {b}=await active();
+    expect(record(b).workerGeneration).toBeUndefined();
+    let injected=false;
+    const original=store.readExecutionCapacityRecord;
+    const spy=vi.spyOn(store,'readExecutionCapacityRecord').mockImplementation((app,sid)=>{
+      const snapshot=original(app,sid);
+      if (!injected && sid===b.session.sessionId && snapshot?.phase==='cancelled' && !snapshot.token
+        && snapshot.workerGeneration===undefined && snapshot.ownerEpoch===undefined) {
+        injected=true;
+        store.mutateExecutionCapacity(APP,state=>{
+          const successor=state.records[sid]!;
+          successor.ownerEpoch='successor-owner';
+          successor.phase='waiting_for_capacity';
+          successor.reason='successor-preipc';
+          successor.backgroundTasks=undefined;
+          successor.detachedBackgroundTasks=3;
+          successor.pending.push({id:'successor-pending',kind:'input',turnId:'successor-turn',payload:{content:'must-not-cancel'},state:'prepared',admittedAt:Date.now()});
+        });
+      }
+      return snapshot;
+    });
+    try { await closeSession(b.session.sessionId,{awaitWorkerExit:false}); } finally { spy.mockRestore(); }
+    const after=record(b);
+    expect(injected).toBe(true);
+    expect(after.ownerEpoch).toBe('successor-owner');
+    expect(after.phase).toBe('waiting_for_capacity');
+    expect(after.reason).toBe('successor-preipc');
+    expect(after.backgroundTasks).toBeUndefined();
+    expect(after.detachedBackgroundTasks).toBe(3);
+    expect(after.pending.map(item=>item.id)).toEqual(['successor-pending']);
+    expect(after.history.some(item=>item.id==='successor-pending')).toBe(false);
+  });
+  it('final delivery releasing the token during remote close still reaches bounded teardown', async () => {
+    vi.setSystemTime(1_800_000_000_000);
+    const {a,w}=await active();
+    a.session.backendType='riff'; a.session.riffParentTaskId='task-capacity-close-race';
+    a.initConfig={...a.initConfig!,backendType:'riff',backendConfig:{baseUrl:'https://riff.invalid',jwt:'fixture'}};
+    store.updateSession(a.session);
+    const pending=closeSession(a.session.sessionId,{awaitWorkerExit:false});
+    const closeRequest=vi.mocked(w.send).mock.calls.map(call=>call[0] as any).find(message=>message.type==='close'&&message.requestId);
+    if (!closeRequest) throw new Error('close request was not sent to the fixture worker');
+    terminal(w,a,'first');
+    const ledger=new TurnSendLedger(dataDir);
+    try { await ledger.execute({larkAppId:APP,sessionId:a.session.sessionId,turnId:'first'},'final','close race final',async()=> 'om-close-race-final'); }
+    finally { ledger.close(); }
+    w.emit('message',{type:'explicit_reply_observed',sessionId:a.session.sessionId,turnId:'first',messageId:'om-close-race-final',responseKind:'final',deliveryKind:'current_session_send'});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(record(a).token).toBeUndefined();
+    w.emit('message',{type:'close_result',requestId:closeRequest.requestId,ok:true,taskId:'task-capacity-close-race'});
+    await vi.advanceTimersByTimeAsync(0);
+    exited(w,0); await vi.advanceTimersByTimeAsync(0); await pending;
+    expect(store.getOwnedSession(a.session.sessionId)?.status).toBe('closed');
+    expect(record(a).backgroundTasks).toBe(0);
+    expect(record(a).detachedBackgroundTasks).toBeUndefined();
+    expect(record(a).phase).toBe('cancelled');
+    const now=Date.now(),old=now-25*60*60_000,iso=new Date(old).toISOString();
+    const row=store.getOwnedSession(a.session.sessionId)!;row.closedAt=iso;row.lastMessageAt=iso;row.createdAt=iso;store.updateSession(row);
+    store.mutateExecutionCapacity(APP,state=>{const r=state.records[a.session.sessionId]!;r.lastProgressAt=old;r.lastDeliveredAt=old;r.reservedAt=old;if(r.lastCompletedTurn)r.lastCompletedTurn.completedAt=old;for(const h of r.history){h.admittedAt=old;h.terminalAt=old;}});
+    capacity.reconcileExecutionCapacityStaleSlots({botId:APP,policy:resolveExecutionConcurrencyPolicy(),bootId:'adv-close',now:now+365*24*60*60_000,inspect:()=>({hasLiveWorker:false})});
+    expect(store.readExecutionCapacityRecord(APP,a.session.sessionId)).toBeUndefined();
+    expect(store.getOwnedSession(a.session.sessionId)?.executionCapacity).toBeUndefined();
+  });
+  it('production close proves zero for an already tokenless delivered turn and later expires it', async () => {
+    vi.setSystemTime(1_800_000_000_000);
+    const {a,w}=await active();
+    terminal(w,a,'first');
+    const ledger=new TurnSendLedger(dataDir);
+    try { await ledger.execute({larkAppId:APP,sessionId:a.session.sessionId,turnId:'first'},'final','tokenless final',async()=> 'om-tokenless-final'); }
+    finally { ledger.close(); }
+    w.emit('message',{type:'explicit_reply_observed',sessionId:a.session.sessionId,turnId:'first',messageId:'om-tokenless-final',responseKind:'final',deliveryKind:'current_session_send'});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(record(a).token).toBeUndefined();
+    expect(record(a).backgroundTasks).toBeUndefined();
+    const pending=closeSession(a.session.sessionId,{awaitWorkerExit:false});
+    await vi.advanceTimersByTimeAsync(0);
+    exited(w,0); await vi.advanceTimersByTimeAsync(0); await pending;
+    expect(store.getOwnedSession(a.session.sessionId)?.status).toBe('closed');
+    expect(record(a).backgroundTasks).toBe(0);
+    expect(record(a).detachedBackgroundTasks).toBeUndefined();
+    expect(record(a).phase).toBe('cancelled');
+    const now=Date.now(),old=now-25*60*60_000,iso=new Date(old).toISOString();
+    const row=store.getOwnedSession(a.session.sessionId)!;row.closedAt=iso;row.lastMessageAt=iso;row.createdAt=iso;store.updateSession(row);
+    store.mutateExecutionCapacity(APP,state=>{const r=state.records[a.session.sessionId]!;r.lastProgressAt=old;r.lastDeliveredAt=old;r.reservedAt=old;if(r.lastCompletedTurn)r.lastCompletedTurn.completedAt=old;for(const h of r.history){h.admittedAt=old;h.terminalAt=old;}});
+    capacity.reconcileExecutionCapacityStaleSlots({botId:APP,policy:resolveExecutionConcurrencyPolicy(),bootId:'adv-close',now:now+365*24*60*60_000,inspect:()=>({hasLiveWorker:false})});
+    expect(store.readExecutionCapacityRecord(APP,a.session.sessionId)).toBeUndefined();
+    expect(store.getOwnedSession(a.session.sessionId)?.executionCapacity).toBeUndefined();
+  });
+  it('production close expires a never-started queued session with an undefined generation', async () => {
+    vi.setSystemTime(1_800_000_000_000);
+    const {b}=await active();
+    expect(record(b).phase).toBe('waiting_for_capacity');
+    expect(record(b).workerGeneration).toBeUndefined();
+    await closeSession(b.session.sessionId,{awaitWorkerExit:false});
+    expect(record(b).phase).toBe('cancelled');
+    expect(record(b).backgroundTasks).toBe(0);
+    capacity.flushExecutionCapacityTerminals(APP);
+    expect(record(b).history.every(h=>h.terminalAcknowledged)).toBe(true);
+    const now=Date.now(),old=now-25*60*60_000,iso=new Date(old).toISOString();
+    const row=store.getOwnedSession(b.session.sessionId)!;row.closedAt=iso;row.lastMessageAt=iso;row.createdAt=iso;store.updateSession(row);
+    store.mutateExecutionCapacity(APP,state=>{const r=state.records[b.session.sessionId]!;r.lastProgressAt=old;r.lastDeliveredAt=old;r.reservedAt=old;if(r.lastCompletedTurn)r.lastCompletedTurn.completedAt=old;for(const h of r.history){h.admittedAt=old;h.terminalAt=old;}});
+    capacity.reconcileExecutionCapacityStaleSlots({botId:APP,policy:resolveExecutionConcurrencyPolicy(),bootId:'adv-close',now:now+365*24*60*60_000,inspect:()=>({hasLiveWorker:false})});
+    expect(store.readExecutionCapacityRecord(APP,b.session.sessionId)).toBeUndefined();
+    expect(store.getOwnedSession(b.session.sessionId)?.executionCapacity).toBeUndefined();
+  });
+  it('tokenless close checks a live capacity workerPid when the Session PID projection is missing', async () => {
+    vi.setSystemTime(1_800_000_000_000);
+    const {a,w}=await active();
+    terminal(w,a,'first');
+    const ledger=new TurnSendLedger(dataDir);
+    try { await ledger.execute({larkAppId:APP,sessionId:a.session.sessionId,turnId:'first'},'final','pid fallback final',async()=> 'om-pid-fallback-final'); }
+    finally { ledger.close(); }
+    w.emit('message',{type:'explicit_reply_observed',sessionId:a.session.sessionId,turnId:'first',messageId:'om-pid-fallback-final',responseKind:'final',deliveryKind:'current_session_send'});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(record(a).token).toBeUndefined();
+    store.updateSessionPid(a.session.sessionId,null);
+    store.mutateExecutionCapacity(APP,state=>{state.records[a.session.sessionId]!.workerPid=process.pid;});
+    sessions.delete(activeSessionKey(a));
+    expect((await closeSession(a.session.sessionId,{awaitWorkerExit:false})).ok).toBe(true);
+    expect(record(a).backgroundTasks).toBeUndefined();
+    expect(record(a).reason).not.toBe('execution_teardown_confirmed');
+  });
+  it('disabled capacity still reclaims an old closed record after a fresh pool start', async () => {
+    vi.setSystemTime(1_800_000_000_000);
+    const a=make(55);
+    const now=Date.now(),old=now-25*60*60_000,iso=new Date(old).toISOString();
+    store.closeSession(a.session.sessionId);
+    const row=store.getOwnedSession(a.session.sessionId)!;row.closedAt=iso;row.lastMessageAt=iso;row.createdAt=iso;store.updateSession(row);
+    store.mutateExecutionCapacity(APP,state=>{state.records[a.session.sessionId]={
+      sessionId:a.session.sessionId,initiator:'disabled-cleanup',phase:'idle',backgroundTasks:0,order:state.nextOrder++,pending:[],inFlight:[],lastProgressAt:old,
+      history:[{id:'disabled-old',kind:'input',turnId:'disabled-old',payload:{content:'done'},state:'terminal',admittedAt:old,terminalAt:old}],
+    };});
+    configure({enabled:false});
+    sessions.clear();
+    initWorkerPool({larkAppId:APP,sessionReply:async()=> 'om_fixture_reply',getSessionWorkingDir:()=>dataDir,getActiveCount:()=>0,closeSession:()=>{}});
+    setActiveSessionsRegistry(sessions);
+    resumeExecutionCapacityQueue();
+    expect(store.readExecutionCapacityRecord(APP,a.session.sessionId)).toBeUndefined();
+    expect(spawned).not.toHaveBeenCalled();
   });
 });
 

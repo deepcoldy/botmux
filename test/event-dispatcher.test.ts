@@ -472,6 +472,7 @@ beforeEach(() => {
   mockResolveCurrentChatBotOpenIds.mockReset().mockResolvedValue({ ok: false, error: 'live_membership_unavailable', message: 'default_no_resolution' });
   mockListThreadMessages.mockReset().mockResolvedValue([]);
   mockGetMessageDetail.mockReset().mockResolvedValue({ items: [] });
+  mockResolveMessageSenderUnionId.mockReset().mockResolvedValue(null);
   mockResolveUnionIdFromOpenId.mockReset().mockResolvedValue(null);
   mockResolveUnionIdFromOpenIdStrict.mockReset().mockResolvedValue({ status: 'unavailable' });
   mockIsSubstituteEnabledForChat.mockReset().mockReturnValue(true);
@@ -18654,6 +18655,68 @@ describe('im.message.updated_v1 — 编辑消息补 @（延迟首次 @）', () =
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
   });
 
+  it('uses the message sender union_id for an updated mention outside contact visibility', async () => {
+    const messageId = 'om_updated_mention';
+    mockGetMessageDetail.mockResolvedValueOnce({ items: [makeReadbackItem({ messageId, mentioned: true })] });
+    mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_message_sender');
+
+    await capturedHandlers['im.message.updated_v1']({
+      ...makeUpdatedEvent(messageId, 'evt-updated-mention'),
+      operator: { operator_id: { open_id: 'ou_operator', union_id: 'on_operator' } },
+    });
+    await flushEventWork();
+
+    expect(mockResolveMessageSenderUnionId).toHaveBeenCalledWith(MY_APP_ID, messageId);
+    expect(mockResolveUnionIdFromOpenId).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic.mock.calls[0][0].sender.sender_id).toEqual({
+      open_id: USER_OPEN_ID, union_id: 'on_message_sender',
+    });
+  });
+
+  it('ignores the update event when the readback has no row matching the event message', async () => {
+    const eventMessageId = 'om_updated_mismatch';
+    // 回读首行是另一条消息（多 item/合并转发畸形响应）：不得把事件 A 派成消息 B。
+    mockGetMessageDetail.mockResolvedValueOnce({
+      items: [makeReadbackItem({ messageId: 'om_other_row', mentioned: true, senderOpenId: 'ou_row_sender' })],
+    });
+    mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_event_sender');
+
+    await capturedHandlers['im.message.updated_v1']({
+      ...makeUpdatedEvent(eventMessageId, 'evt-updated-mismatch'),
+      operator: { operator_id: { open_id: 'ou_operator' } },
+    });
+    await flushEventWork();
+
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    // 精确选行失败后在身份补齐之前即返回，不触发任何身份查询。
+    expect(mockResolveMessageSenderUnionId).not.toHaveBeenCalled();
+    expect(mockResolveUnionIdFromOpenId).not.toHaveBeenCalled();
+  });
+
+  it('dispatches the matching row when a multi-item readback lists the requested message after another row', async () => {
+    const messageId = 'om_updated_multi';
+    mockGetMessageDetail.mockResolvedValueOnce({
+      items: [
+        makeReadbackItem({ messageId: 'om_forwarded_row', mentioned: false, senderOpenId: 'ou_other' }),
+        makeReadbackItem({ messageId, mentioned: true }),
+      ],
+    });
+    mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_message_sender');
+
+    await capturedHandlers['im.message.updated_v1']({
+      ...makeUpdatedEvent(messageId, 'evt-updated-multi'),
+      operator: { operator_id: { open_id: 'ou_operator' } },
+    });
+    await flushEventWork();
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic.mock.calls[0][0].message.message_id).toBe(messageId);
+    expect(handlers.handleNewTopic.mock.calls[0][0].sender.sender_id).toEqual({
+      open_id: USER_OPEN_ID, union_id: 'on_message_sender',
+    });
+  });
+
   it('edit should retain platform team member talk eligibility', async () => {
     const unionId = 'on_edit_member';
     mockResolveUnionIdFromOpenId.mockResolvedValue(unionId);
@@ -19977,6 +20040,44 @@ describe('im.message.receive_v1 — mention late-resolution reverify', () => {
     const warned = logger.warn.mock.calls.map(([message]) => String(message)).join('\n');
     expect(warned).toContain('om-race-giveup'.substring(0, 12));
     expect(warned).toContain('放弃');
+  });
+
+  it('uses the message sender union_id when the mention resolves on a delayed readback', async () => {
+    const messageId = 'om_late_mention';
+    await capturedHandlers['im.message.receive_v1'](raceEvent(messageId, 'chat-race'));
+    await settle();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention(messageId, 'chat-race', MY_OPEN_ID));
+    mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_late_sender');
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+
+    expect(mockResolveMessageSenderUnionId).toHaveBeenCalledWith(MY_APP_ID, messageId);
+    expect(mockResolveUnionIdFromOpenId).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic.mock.calls[0][0].sender.sender_id).toEqual({
+      open_id: USER_OPEN_ID, union_id: 'on_late_sender',
+    });
+  });
+
+  it('retries without dispatching when the reverify readback has no matching row', async () => {
+    const messageId = 'om_reverify_mismatch';
+    await capturedHandlers['im.message.receive_v1'](raceEvent(messageId, 'chat-race'));
+    await settle();
+    // 回读首行是另一条消息且恰好 @ 本 bot：旧代码取 items[0] 会把消息 B 派发出去。
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om_other_row', 'chat-race', MY_OPEN_ID));
+
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(1);
+    expect(mockResolveMessageSenderUnionId).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    // 无匹配行按 retry 处理：进入下一档重试，而不是放弃或派发错消息。
+    await vi.advanceTimersByTimeAsync(7_000 - 2_500);
+    await settle();
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(2);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
   it('resolves the sender union_id and p2p chat type before replaying the REST row', async () => {

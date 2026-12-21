@@ -20,7 +20,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import type { BotConfig } from '../bot-registry.js';
 import { config } from '../config.js';
 import { sanitizeWikiSingleLine } from '../core/wiki/inbox-format.js';
-import { lintCompiledWiki } from '../core/wiki/index.js';
+import { extractWikiFrontmatterV2Fields, lintCompiledWiki, type WikiFrontmatterV2Fields } from '../core/wiki/index.js';
 import { parseWikiFrontmatter } from '../core/wiki/linter.js';
 import { canonicalWikiRealpath, sameCanonicalWikiPath } from '../core/wiki/store.js';
 import { WIKI_DIR_TO_PAGE_TYPE, WIKI_PAGE_DIRS, WIKI_PAGE_TYPES } from '../core/wiki/types.js';
@@ -222,6 +222,7 @@ export interface BotMemoryExistingPageSnapshot {
   bodyChars: number;
   body: string;
   sources: string[];
+  v2?: WikiFrontmatterV2Fields;
   /** True only when the model received the complete untruncated body of this page. */
   fullBodyIncluded?: boolean;
 }
@@ -1297,6 +1298,7 @@ function snapshotExistingFormalPages(canonicalRoot: string): {
         BOT_MEMORY_MAX_OP_SUMMARY_CHARS,
       );
       const sources = __botMemoryCompilerBridge.extractValidSources(fm) ?? [];
+      const v2 = extractWikiFrontmatterV2Fields(fm);
       allPages.push({
         path: file.relPath,
         category: expectedType,
@@ -1307,6 +1309,7 @@ function snapshotExistingFormalPages(canonicalRoot: string): {
         bodyChars: Array.from(body.trim()).length,
         body,
         sources,
+        ...(Object.keys(v2).length > 0 ? { v2 } : {}),
         fullBodyIncluded: false,
       });
     }
@@ -1537,7 +1540,14 @@ function validatePlannedPagesForProposal(
       mkdirSync(dirname(abs), { recursive: true, mode: 0o700 });
       writeFileSync(abs, w.rendered, { encoding: 'utf8', mode: 0o600 });
     }
-    const report = lintCompiledWiki(stagingRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
+    // Staging contains only this proposal's planned writes, not untouched pages
+    // already in the canonical wiki (e.g. an existing superseded_by target).
+    // Disable whole-graph cross-page checks here; canonical-root lint (with
+    // rollback) enforces full cross-page lifecycle invariants on apply.
+    const report = lintCompiledWiki(stagingRoot, {
+      maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES,
+      crossPage: false,
+    });
     const blockingIssues = bridge.lintReportIssues(report).filter((issue) => {
       if (issue.code === 'gate_4') return true;
       if (issue.file && plannedSet.has(issue.file)) {
@@ -2169,6 +2179,7 @@ async function runSingleCompileBatch(
               updated: dateStr,
               summary: finalSummary,
               sources: mergedSources,
+              v2: existing.v2,
               body: finalBody,
             });
             if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
@@ -2439,6 +2450,7 @@ async function runSingleCompileBatch(
                 updated: dateStr,
                 summary: finalSummary,
                 sources: mergedSources,
+                v2: existing.v2,
                 body: finalBody,
               });
               if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {

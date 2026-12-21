@@ -282,6 +282,9 @@ describe('ensureServerThenReapOrphanTmuxServers (multi-socket orchestrator)', ()
       platform: 'darwin',
       uid: process.getuid(),
       probeOwner: (name) => { probes.push(name); const o = state.get(key(name))!; return o; },
+      socketFilePresent: () => true,
+      startTicks: () => null,
+      isBotmuxListener: () => false,
       bootstrap: (name, session) => {
         booted.push(`${name ?? 'default'}:${session}`);
         const after = opts.sockets.find(s => s.name === name)?.afterBootstrapPid;
@@ -367,6 +370,8 @@ describe('ensureServerThenReapOrphanTmuxServers (multi-socket orchestrator)', ()
       uid: process.getuid(),
       probeOwner: () => ownerState.kind === 'down' ? { kind: 'down' } : { kind: 'reachable', pid: ownerState.pid },
       listeningServerPids: () => [200],
+      socketFilePresent: () => false,
+      startTicks: (p) => (p === 200 ? 1000 : null),
       isBotmuxListener: (p) => p === 200,
       recreateSocket: (pid) => { recreated.push(pid); ownerState = { kind: 'reachable', pid }; },
       bootstrap: () => { booted.push('boot'); return true; },
@@ -403,6 +408,8 @@ describe('ensureServerThenReapOrphanTmuxServers (multi-socket orchestrator)', ()
         };
       })(),
       listeningServerPids: () => [200],
+      socketFilePresent: () => false,
+      startTicks: (p) => (p === 200 ? 1000 : null),
       isBotmuxListener: (p) => p === 200,
       recreateSocket: (pid) => { recreated.push(pid); }, // server never comes back
       bootstrap: () => { booted.push('boot'); return true; },

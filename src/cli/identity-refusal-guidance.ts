@@ -20,6 +20,10 @@ const GUIDANCE: Record<IdentityRefusalReason, { cause: string; next: string }> =
     cause: 'daemon 无法从本机连接识别出发起命令的进程（/proc 不可读，或命令经由代理/隔离环境转发）。',
     next: '在会话 CLI 里直接运行该命令；仍失败请把这几行报错发给 Bot 管理员。不是授权问题，不用重新授权。',
   },
+  peer_scan_timeout: {
+    cause: 'daemon 暂时未能在时限内完成本机连接的唯一持有者检查，当前命令未执行。',
+    next: '稍后重试同一命令；持续出现请把这几行报错发给 Bot 管理员。不是授权问题，不用重新授权。',
+  },
   lineage_unproven: {
     cause: 'daemon 没能证明这条命令属于会话当前正在执行的轮次（常见于后台任务或上一轮遗留进程里调用、轮次已结束、CLI 正在重启）。',
     next: '在当前轮次里由 CLI 直接执行。可先运行 `botmux execution current --json`：它也失败，说明当前没有可证明的轮次，重发一条消息再试。不是授权问题，不用重新授权。',

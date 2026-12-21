@@ -6,6 +6,7 @@
  * so what is pinned here is the command's own behaviour: what it sends, where,
  * and what it refuses — not the receiving daemon's /repo handling.
  */
+import { crossChatFollowThreadPath } from '../src/services/cross-chat-follow-thread-store.js';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -27,6 +28,7 @@ const WORKTREE = '/work/feature-wt';
 
 interface Run {
   status: number | null;
+  follow?: unknown;
   stdout: string;
   stderr: string;
   calls: string[];
@@ -104,7 +106,9 @@ async function dispatch(args: string[], options: { rootChat?: string } = {}): Pr
     const captured = existsSync(capture) ? JSON.parse(readFileSync(capture, 'utf8')) : { reads: [], writes: [] };
     let json: any;
     try { json = JSON.parse(result.stdout.trim().split('\n').at(-1) ?? ''); } catch { json = undefined; }
-    return { ...result, calls, ...captured, json, registry: JSON.parse(readFileSync(registryPath, 'utf8')) };
+    const file = crossChatFollowThreadPath(data, 'current');
+    const follow = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8').trim()) : undefined;
+    return { ...result, follow, calls, ...captured, json, registry: JSON.parse(readFileSync(registryPath, 'utf8')) };
   } finally { server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); rmSync(root, { recursive: true, force: true }); }
 }
 
@@ -134,6 +138,8 @@ describe('dispatch --into --repo --standby', () => {
     expect(fresh.status, fresh.stderr).toBe(0);
     expect(into.status, into.stderr).toBe(0);
     expect(textOf(into.writes[0]!)).toBe(textOf(fresh.writes[0]!));
+    expect(fresh.follow).toMatchObject({ targetRootMessageId: NEW_SEED, messageId: 'om_prime_sent' });
+    expect(into.follow).toMatchObject({ targetRootMessageId: TARGET_ROOT, messageId: 'om_prime_sent' });
     expect(fresh.writes[0]!.path.message_id).toBe(NEW_SEED);
   });
 

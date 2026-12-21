@@ -45,6 +45,9 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // cases need a no-op default; tests asserting trigger timing inject a spy.
   if (!('cliAutoTitlePoller' in scope)) scope.cliAutoTitlePoller = { trigger: () => {}, dispose: () => {} };
   if (!('scheduleStreamingCardTitlePatch' in scope)) scope.scheduleStreamingCardTitlePatch = () => false;
+  if (!('latestWorkerRestartEpisodes' in scope)) scope.latestWorkerRestartEpisodes = new WeakMap();
+  if (!('isPreRestartExit' in scope)) scope.isPreRestartExit = loadWorkerPoolFunction('isPreRestartExit', scope);
+  if (!('noteWorkerRestartEpisode' in scope)) scope.noteWorkerRestartEpisode = loadWorkerPoolFunction('noteWorkerRestartEpisode', scope);
   // The local_process_attestation clause shares the card launch-model resolver;
   // extracted clauses cannot see worker-pool's module imports, so wire the real
   // pure helper like the other src bindings below.

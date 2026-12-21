@@ -14,12 +14,23 @@
  *
  * Run:  pnpm vitest run test/user-token-cross-process-callback.test.ts
  */
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import './helpers/require-fenced-data-dir.js';
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
+import { existsSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+
+const fsControl = vi.hoisted(() => ({ onUnlink: undefined as (() => void) | undefined }));
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    unlinkSync: vi.fn((path: string) => {
+      fsControl.onUnlink?.();
+      actual.unlinkSync(path);
+    }),
+  };
+});
 
 let tempDir: string;
 
@@ -40,15 +51,21 @@ const APP_SECRET = 'secret';
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'user-token-crossproc-'));
+  fsControl.onUnlink = undefined;
   vi.resetModules();
 });
 
 afterEach(() => {
+  fsControl.onUnlink = undefined;
   rmSync(tempDir, { recursive: true, force: true });
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
-  syncBuiltinESMExports();
+});
+
+afterAll(async () => {
+  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+  vi.mocked(unlinkSync).mockImplementation(actual.unlinkSync);
 });
 
 describe('tryHandleCallbackUrl across module instances', () => {
@@ -158,8 +175,7 @@ describe('tryHandleCallbackUrl across module instances', () => {
 
     let nested: ReturnType<typeof b.tryHandleCallbackUrl> | undefined;
     let reentered = false;
-    const actualUnlink = fs.unlinkSync;
-    vi.spyOn(fs, 'unlinkSync').mockImplementation(path => {
+    fsControl.onUnlink = () => {
       // At the first real unlink, the atomic claimant has already moved the
       // pending file away; a read-then-delete claimant has not. Re-enter here
       // with a different module instance to make that distinction observable.
@@ -167,9 +183,7 @@ describe('tryHandleCallbackUrl across module instances', () => {
         reentered = true;
         nested = b.tryHandleCallbackUrl(callback, { expectedAppId: APP_ID });
       }
-      return actualUnlink(path);
-    });
-    syncBuiltinESMExports();
+    };
     const first = await a.tryHandleCallbackUrl(callback, { expectedAppId: APP_ID });
     const second = await nested;
     expect(first?.message).toContain('✅');

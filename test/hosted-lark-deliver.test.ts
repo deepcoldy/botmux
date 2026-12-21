@@ -27,8 +27,10 @@ import {
 import {
   __resetEventClaimsForTest,
   createLarkEventDispatcherRuntime,
+  rawMessageIngressAnchor,
   type EventHandlers,
 } from '../src/im/lark/event-dispatcher.js';
+import { serializeByAnchor, __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
 import { startLarkConnection } from '../src/im/lark/transport/connection.js';
 import { deliverHostedLarkEnvelope } from '../src/im/lark/transport/hosted-connection.js';
 import {
@@ -56,6 +58,7 @@ import {
 import { logger } from '../src/utils/logger.js';
 import { uploadHostedImageBuffer } from '../src/utils/hosted-lark-upload.js';
 import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
+import { registerHostedSchedule } from '../src/platform/hosted-schedule-client.js';
 import { hostedTurnGolden, issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
 import { inspectHostedTurnProof } from '../src/im/lark/hosted/turn-proof.js';
 import {
@@ -240,6 +243,102 @@ async function waitForNewTopic(handlers: TestHandlers): Promise<void> {
   expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
 }
 
+async function waitForNewTopicCalls(handlers: TestHandlers, count: number): Promise<void> {
+  for (let attempt = 0; attempt < 100 && handlers.handleNewTopic.mock.calls.length < count; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  expect(handlers.handleNewTopic).toHaveBeenCalledTimes(count);
+}
+
+/** Capture one held requester message with its own platform turn. */
+function captureHeldTurn(messageId: string, eventId: string, grantId: string) {
+  const raw = messageEvent(eventId, messageId, 'authorize');
+  const fixture = envelopeFor(raw, { messageId });
+  hostedTurnProvenance.capture({
+    appId: APP_ID,
+    eventId,
+    eventType: 'im.message.receive_v1',
+    messageId,
+    bodySha256: fixture.envelope.bodySha256,
+    generation: 7,
+    incarnation: 3,
+    turnProof: issueHostedTurnProofForTest({
+      appId: APP_ID,
+      eventId,
+      eventType: 'im.message.receive_v1',
+      messageId,
+      bodySha256: fixture.envelope.bodySha256,
+      hostedGeneration: 7,
+      hostedIncarnation: 3,
+      turnGrantId: grantId,
+    }),
+    turnGrantId: grantId,
+  });
+  return { raw, message: raw.event.message as Record<string, unknown>, data: { schema: '2.0', ...raw.header as object, ...raw.event as object } };
+}
+
+/** Deliver an approver card click carrying its own platform turn. */
+async function deliverApproverClick(grantId: string): Promise<void> {
+  const clickEventId = `evt_click_${grantId}`;
+  const cardMessageId = `om_card_${grantId}`;
+  const clickRaw = cardEvent(clickEventId);
+  const clickFixture = envelopeFor(clickRaw, { messageId: cardMessageId });
+  clickFixture.envelope.turnProof = issueHostedTurnProofForTest({
+    appId: APP_ID,
+    eventId: clickEventId,
+    eventType: 'card.action.trigger',
+    messageId: cardMessageId,
+    bodySha256: clickFixture.envelope.bodySha256,
+    hostedGeneration: 7,
+    hostedIncarnation: 3,
+    turnGrantId: grantId,
+  });
+  clickFixture.envelope.turnGrantId = grantId;
+  const body = marshalHostedTestEnvelope(clickFixture.envelope, clickFixture.eventBytes);
+  const result = await deliverHostedLarkEnvelope(APP_ID, parseHostedLarkEnvelope(body));
+  expect(result.status).toBe('accepted');
+}
+
+/** Bind a dispatched turn the way the daemon does (no candidate ref, so the
+ *  store looks the source up by message id) and drive the real schedule
+ *  registration client, returning the outbound register body. */
+async function scheduleRegisterBodyForTurn(
+  sessionId: string,
+  turnId: string,
+  scheduleId: string,
+): Promise<Record<string, unknown>> {
+  const boundRef = hostedTurnProvenance.bindForDispatch(
+    { appId: APP_ID, sessionId, turnId, dispatchAttempt: 1 },
+    undefined,
+  );
+  expect(boundRef).toBeTruthy();
+  const source = hostedTurnProvenance.sourceGrant(boundRef!);
+  const bodies: Array<Record<string, unknown>> = [];
+  const http = {
+    post: vi.fn(async (_url: string, body: Record<string, unknown>) => {
+      bodies.push(body);
+      return { status: 200, json: { ok: true, subjectUnionId: body.unionId } };
+    }),
+  };
+  const result = await registerHostedSchedule(
+    {
+      appId: APP_ID,
+      scheduleId,
+      unionId: 'un_requester',
+      ...(source?.turnProof !== undefined ? { turnProof: source.turnProof } : {}),
+      turnGrantId: source!.turnGrantId,
+    },
+    {
+      platformUrl: PLATFORM_URL,
+      binding: { platformUrl: PLATFORM_URL, machineToken: 'test-machine-token' },
+      http: http as unknown as Parameters<typeof registerHostedSchedule>[1]['http'],
+    },
+  );
+  expect(result.ok).toBe(true);
+  expect(bodies).toHaveLength(1);
+  return bodies[0]!;
+}
+
 function businessSnapshot(handlers: TestHandlers): unknown {
   const [method, call] = handlers.handleNewTopic.mock.calls.length > 0
     ? ['handleNewTopic', handlers.handleNewTopic.mock.calls[0]]
@@ -367,6 +466,172 @@ describe('direct and hosted dispatcher parity', () => {
     expect((await deliverHostedLarkEnvelope(APP_ID, parseHostedLarkEnvelope(body))).status).toBe('accepted');
     await waitForNewTopic(handlers);
     expect(handlers.handleNewTopic.mock.calls[0]?.[1].turnSourceRef).toBeUndefined();
+  });
+
+  it('replays a grant-approved message with its own platform turn instead of the approver click turn', async () => {
+    // The requester's message arrived with its own platform turn and was held
+    // for a grant. The approver's card click then replays it.
+    const heldEventId = 'evt_held_for_grant';
+    const heldMessageId = 'om_held_for_grant';
+    const requesterGrantId = 'grant-held-requester-0001';
+    const heldRaw = messageEvent(heldEventId, heldMessageId, 'authorize');
+    const heldFixture = envelopeFor(heldRaw, { messageId: heldMessageId });
+    hostedTurnProvenance.capture({
+      appId: APP_ID,
+      eventId: heldEventId,
+      eventType: 'im.message.receive_v1',
+      messageId: heldMessageId,
+      bodySha256: heldFixture.envelope.bodySha256,
+      generation: 7,
+      incarnation: 3,
+      turnProof: issueHostedTurnProofForTest({
+        appId: APP_ID,
+        eventId: heldEventId,
+        eventType: 'im.message.receive_v1',
+        messageId: heldMessageId,
+        bodySha256: heldFixture.envelope.bodySha256,
+        hostedGeneration: 7,
+        hostedIncarnation: 3,
+        turnGrantId: requesterGrantId,
+      }),
+      turnGrantId: requesterGrantId,
+    });
+    // The SDK hands processMessageEvent the header and event fields merged.
+    const heldMessageData = { schema: '2.0', ...heldRaw.header as object, ...heldRaw.event as object };
+
+    const handlers: TestHandlers = makeHandlers(async () => {
+      handlers.replayMessageEvent!(heldMessageData);
+      return undefined;
+    });
+    startHostedRuntime(handlers);
+    const clickEventId = 'evt_grant_approve_click';
+    const grantCardMessageId = 'om_card_test';
+    const approverGrantId = 'grant-approver-click-0001';
+    const clickFixture = envelopeFor(cardEvent(clickEventId), { messageId: grantCardMessageId });
+    clickFixture.envelope.turnProof = issueHostedTurnProofForTest({
+      appId: APP_ID,
+      eventId: clickEventId,
+      eventType: 'card.action.trigger',
+      messageId: grantCardMessageId,
+      bodySha256: clickFixture.envelope.bodySha256,
+      hostedGeneration: 7,
+      hostedIncarnation: 3,
+      turnGrantId: approverGrantId,
+    });
+    clickFixture.envelope.turnGrantId = approverGrantId;
+    const clickBody = marshalHostedTestEnvelope(clickFixture.envelope, clickFixture.eventBytes);
+    expect((await deliverHostedLarkEnvelope(APP_ID, parseHostedLarkEnvelope(clickBody))).status).toBe('accepted');
+    await waitForNewTopic(handlers);
+
+    const [replayedData, replayedRouting] = handlers.handleNewTopic.mock.calls[0]!;
+    expect(replayedData.message.message_id).toBe(heldMessageId);
+    expect(replayedRouting.turnSourceRef).toBeUndefined();
+    // An absent turnSourceRef alone would also pass if the replay lost every
+    // platform turn. Bind the dispatched turn the way the daemon does to show the
+    // replay resolves to the requester's own turn, found by message id.
+    const sessionId = 'grant-replay-session';
+    const boundRef = hostedTurnProvenance.bindForDispatch(
+      { appId: APP_ID, sessionId, turnId: heldMessageId, dispatchAttempt: 1 },
+      replayedRouting.turnSourceRef,
+    );
+    expect(hostedTurnProvenance.resolveTurn(APP_ID, sessionId, heldMessageId)?.turnGrantId).toBe(requesterGrantId);
+    // The remaining production consumer of a bound turn is hosted schedule
+    // registration, which still sends turnProof/turnGrantId to the platform.
+    // Drive the real client and assert the outbound request names the
+    // requester's grant rather than the approver click's grant.
+    const source = hostedTurnProvenance.sourceGrant(boundRef!);
+    expect(source?.turnGrantId).toBe(requesterGrantId);
+    const scheduleBodies: Array<Record<string, unknown>> = [];
+    const scheduleHttp = {
+      post: vi.fn(async (_url: string, body: Record<string, unknown>) => {
+        scheduleBodies.push(body);
+        return { status: 200, json: { ok: true, subjectUnionId: body.unionId } };
+      }),
+    };
+    const registerResult = await registerHostedSchedule(
+      {
+        appId: APP_ID,
+        scheduleId: 'sch_grant_replay',
+        unionId: 'un_requester',
+        ...(source?.turnProof !== undefined ? { turnProof: source.turnProof } : {}),
+        turnGrantId: source!.turnGrantId,
+      },
+      {
+        platformUrl: PLATFORM_URL,
+        binding: { platformUrl: PLATFORM_URL, machineToken: 'test-machine-token' },
+        http: scheduleHttp as unknown as Parameters<typeof registerHostedSchedule>[1]['http'],
+      },
+    );
+    expect(registerResult.ok).toBe(true);
+    expect(scheduleBodies).toHaveLength(1);
+    expect(scheduleBodies[0]?.turnGrantId).toBe(requesterGrantId);
+    expect(scheduleBodies[0]?.unionId).toBe('un_requester');
+    expect(scheduleBodies[0]?.turnGrantId).not.toBe(approverGrantId);
+    hostedTurnProvenance.clearSession(sessionId);
+  });
+
+  it('keeps the replay outside the approver context when the anchor queue is busy', async () => {
+    // The replay chains behind an in-flight task on the same anchor. The exit
+    // scope must survive that serializer chain, not only the empty-queue path.
+    __resetAnchorQueues();
+    const held = captureHeldTurn('om_busy_held', 'evt_busy_held', 'grant-busy-requester');
+    const anchor = rawMessageIngressAnchor(APP_ID, held.message);
+    let releasePredecessor: () => void = () => {};
+    const predecessorWork = vi.fn(() => new Promise<void>(resolve => { releasePredecessor = resolve; }));
+    const predecessorTail = serializeByAnchor(anchor, predecessorWork);
+
+    const handlers: TestHandlers = makeHandlers(async () => {
+      handlers.replayMessageEvent!(held.data);
+      return undefined;
+    });
+    startHostedRuntime(handlers);
+    await deliverApproverClick('grant-busy-approver');
+
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(predecessorWork).toHaveBeenCalledOnce();
+    releasePredecessor();
+    await predecessorTail;
+    await waitForNewTopic(handlers);
+
+    const [, routing] = handlers.handleNewTopic.mock.calls[0]!;
+    expect(routing.turnSourceRef).toBeUndefined();
+    const body = await scheduleRegisterBodyForTurn('s-busy', 'om_busy_held', 'sch_busy');
+    expect(body.turnGrantId).toBe('grant-busy-requester');
+    expect(body.turnGrantId).not.toBe('grant-busy-approver');
+    hostedTurnProvenance.clearSession('s-busy');
+    __resetAnchorQueues();
+  });
+
+  it('binds every replayed message to its own turn when several are replayed', async () => {
+    __resetAnchorQueues();
+    const first = captureHeldTurn('om_multi_1', 'evt_multi_1', 'grant-multi-1');
+    const second = captureHeldTurn('om_multi_2', 'evt_multi_2', 'grant-multi-2');
+    const handlers: TestHandlers = makeHandlers(async () => {
+      // Mirrors the card handler loop: each held message is replayed in order.
+      handlers.replayMessageEvent!(first.data);
+      handlers.replayMessageEvent!(second.data);
+      return undefined;
+    });
+    startHostedRuntime(handlers);
+    await deliverApproverClick('grant-multi-approver');
+
+    await waitForNewTopicCalls(handlers, 2);
+    const [firstData, firstRouting] = handlers.handleNewTopic.mock.calls[0]!;
+    const [secondData, secondRouting] = handlers.handleNewTopic.mock.calls[1]!;
+    expect(firstData.message.message_id).toBe('om_multi_1');
+    expect(secondData.message.message_id).toBe('om_multi_2');
+    expect(firstRouting.turnSourceRef).toBeUndefined();
+    expect(secondRouting.turnSourceRef).toBeUndefined();
+
+    const firstBody = await scheduleRegisterBodyForTurn('s-multi', 'om_multi_1', 'sch_multi_1');
+    const secondBody = await scheduleRegisterBodyForTurn('s-multi', 'om_multi_2', 'sch_multi_2');
+    expect(firstBody.turnGrantId).toBe('grant-multi-1');
+    expect(secondBody.turnGrantId).toBe('grant-multi-2');
+    expect(firstBody.turnGrantId).not.toBe(secondBody.turnGrantId);
+    expect(firstBody.turnGrantId).not.toBe('grant-multi-approver');
+    expect(secondBody.turnGrantId).not.toBe('grant-multi-approver');
+    hostedTurnProvenance.clearSession('s-multi');
+    __resetAnchorQueues();
   });
 
   it('waits for durable primary persistence, reports duplicates, and retries enqueue failures', async () => {

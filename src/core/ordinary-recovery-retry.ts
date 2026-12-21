@@ -101,6 +101,7 @@ export async function retryOrdinaryRecoveryNotice(
     failedTurnRecovery: ds.session.failedTurnRecovery,
   };
   let marked = false;
+  let admitted = false;
   try {
     // Inherit the original turn's exact destination (thread / quote / sender)
     // so the answer and any follow-up card land where the question was asked.
@@ -157,7 +158,7 @@ export async function retryOrdinaryRecoveryNotice(
     const accepted = willUseLiveWorker
       ? sendWorkerInput(ds, replayed, turnId, {
         trustedCaller: recoveredCaller, atMostOnce: true, failedTurnResendOf: logicalTurnId,
-        onDeferred: () => { deferred = true; handoff.deferred(); },
+        onDeferred: () => { admitted = true; deferred = true; handoff.deferred(); },
       })
       : forkWorker(ds, replayed, {
         resume: ds.hasHistory, turnId, trustedCaller: recoveredCaller, atMostOnce: true,
@@ -165,6 +166,7 @@ export async function retryOrdinaryRecoveryNotice(
         deferDuringDeviceIsolation: false,
         onAdmission: admission => {
           rejected = admission === 'rejected';
+          if (admission === 'accepted' || admission === 'deferred') admitted = true;
           if (admission === 'accepted') handoff.accepted();
           else if (admission === 'deferred') { deferred = true; handoff.deferred(); }
           else handoff.rejected();
@@ -174,13 +176,27 @@ export async function retryOrdinaryRecoveryNotice(
       if (!deferred) handoff.rejected();
       throw new Error('worker refused the re-delivery');
     }
+    admitted = true;
     if (willUseLiveWorker && !deferred) handoff.accepted();
     rememberLastCliInput(ds, userPrompt, replayed, turnId);
     const settled = updateOrdinaryRecoveryNotice(ds, logicalTurnId, entry => {
       if (entry.retried?.turnId === turnId) entry.retried.state = 'accepted';
     }) ?? findOrdinaryRecoveryNotice(ds, logicalTurnId) ?? record;
     return { ok: true, turnId, record: settled };
-  } catch {
+  } catch (error) {
+    if (admitted) {
+      // Admission owns the input now. Metadata failure must not authorize another send.
+      logger.error(`[${ds.session.sessionId.slice(0, 8)}] Could not persist admitted recovery retry: ${error instanceof Error ? error.message : String(error)}`);
+      // The worker already accepted the turn, so settle the live fence to
+      // `accepted` and make the card drop its retry button. If this write also
+      // fails, the durable `attempting` fence stays and remains fail-closed.
+      try {
+        updateOrdinaryRecoveryNotice(ds, logicalTurnId, entry => {
+          if (entry.retried?.turnId === turnId) entry.retried.state = 'accepted';
+        });
+      } catch { /* the attempting fence still blocks a second dispatch */ }
+      return { ok: true, turnId, record: findOrdinaryRecoveryNotice(ds, logicalTurnId) ?? record };
+    }
     // Nothing reached the CLI: restore the runtime routing and release the
     // fence so the button can be pressed again.
     ds.activeInteractiveTurn = previous.active;

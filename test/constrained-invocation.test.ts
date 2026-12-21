@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InvocationService } from '../src/services/constrained-invocation/service.js';
-import { parseInvocation, matchesSchema } from '../src/services/constrained-invocation/contract.js';
+import { checkSchema, parseInvocation, matchesSchema } from '../src/services/constrained-invocation/contract.js';
 import { assertConstrainedRuntime } from '../src/services/constrained-invocation/codex-profile.js';
 import { modelOnlyCapabilities } from '../src/services/constrained-invocation/adapters.js';
 import { nativeUsage, isolatedCatalog, isolatedInvocationEnv } from '../src/services/constrained-invocation/codex-runtime.js';
@@ -39,6 +39,26 @@ describe('constrained invocation contract', () => {
     expect(() => parseInvocation({ ...request(), outputSchema: { type: 'number', enum: [Number.POSITIVE_INFINITY] } })).toThrow('invalid_schema_enum');
     expect(() => parseInvocation({ ...request(), outputSchema: { type: 'number', enum: [Number.NEGATIVE_INFINITY] } })).toThrow('invalid_schema_enum');
     expect(() => parseInvocation({ ...request(), outputSchema: { type: 'number', enum: [0, 1.5, -2] } })).not.toThrow();
+    // Sparse array holes in required / enum must never bypass programmatic checkSchema (#5712).
+    const sparseRequired: string[] = [];
+    sparseRequired[0] = 'a';
+    sparseRequired.length = 2;
+    expect(() => checkSchema({
+      type: 'object',
+      additionalProperties: false,
+      properties: { a: { type: 'string' }, b: { type: 'number' } },
+      required: sparseRequired,
+    })).toThrow('schema_requires_all_properties');
+    const sparseEnum: string[] = ['x'];
+    sparseEnum[2] = 'y';
+    expect(() => checkSchema({ type: 'string', enum: sparseEnum })).toThrow('invalid_schema_enum');
+    expect(() => parseInvocation({ ...request(), outputSchema: { type: 'string', enum: sparseEnum } })).toThrow('invalid_schema_enum');
+    expect(() => checkSchema({
+      type: 'object',
+      additionalProperties: false,
+      properties: { a: { type: 'string' }, b: { type: 'number' } },
+      required: ['a', 'b'],
+    })).not.toThrow();
     expect(matchesSchema(1.5, { type: 'number', enum: [0, 1.5, -2] })).toBe(true);
     expect(matchesSchema({ content: 5 }, schema)).toBe(false);
     expect(matchesSchema({ content: 'ok', extra: true }, schema)).toBe(false);

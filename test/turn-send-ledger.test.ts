@@ -442,6 +442,41 @@ describe('TurnSendLedger', () => {
     }
   });
 
+  it('prunes expired scheduled rejection tombstones with their older completed receipts', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-turn-send-ledger-'));
+    try {
+      const ledger = new TurnSendLedger(dataDir);
+      const completedKey = { ...key, turnId: 'schedule-result:completed' };
+      const rejectedKey = { ...key, turnId: 'schedule-result:rejected' };
+      const eventAtMs = Date.now();
+      await ledger.execute(completedKey, 'final', 'done', async () => 'om_done', {
+        scheduleResultEventAtMs: eventAtMs,
+      });
+      await expect(ledger.execute(rejectedKey, 'final', 'rejected', async () => {
+        throw new Error('definite rejection');
+      }, { fenced: true, noSideEffect: () => true, scheduleResultEventAtMs: eventAtMs + 1 }))
+        .rejects.toThrow('definite rejection');
+      expect(ledger.inspect({ sessionId: key.sessionId, turnId: rejectedKey.turnId })[0])
+        .toMatchObject({ state: 'rejected', rejectedAtMs: eventAtMs + 1 });
+
+      const future = eventAtMs + 31 * 24 * 60 * 60_000;
+      await ledger.withReceiptLock(completedKey, async () => {
+        const busy = await ledger.pruneCompleted(future);
+        expect(busy).toEqual({ removed: 0, retained: 2 });
+        expect(existsSync(ledger.recordPath(completedKey))).toBe(true);
+        expect(existsSync(ledger.recordPath(rejectedKey))).toBe(true);
+      });
+
+      const result = await ledger.pruneCompleted(future);
+
+      expect(result).toEqual({ removed: 2, retained: 0 });
+      expect(existsSync(ledger.recordPath(completedKey))).toBe(false);
+      expect(existsSync(ledger.recordPath(rejectedKey))).toBe(false);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('runs automatic completed-record pruning at most once per day', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-turn-send-ledger-'));
     try {

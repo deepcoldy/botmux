@@ -46,9 +46,10 @@ describe('check-vitest-partition checker', () => {
       result.counts.bunCollected + result.counts.registeredFixtures,
     );
     // 合并 resolution：计数与签入名单一致（本 PR 的边界登记不改变该关系），
-    // 并保留上游 sanity 下限防止名单意外塌缩（合并后规模 ≥ master 的 371）。
+    // 并保留非零下限防止名单意外塌缩；真实 deferral 集合与名单必须逐项相等，
+    // 而不是靠一个会阻止迁移的历史文件数下限证明分区健康。
     expect(result.counts.allowlist).toBe(loadVitestOnlyAllowlist().length);
-    expect(result.counts.allowlist).toBeGreaterThan(300);
+    expect(result.counts.allowlist).toBeGreaterThan(0);
     expect(REGISTERED_CHILD_PROCESS_FIXTURES.map((entry) => entry.file)).toContain(
       'test/fixtures/bridge-marker-upsert-lock-race.test.ts',
     );

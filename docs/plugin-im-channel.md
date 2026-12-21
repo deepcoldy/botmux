@@ -1,6 +1,6 @@
 # IM 通道插件：最小 Core 契约
 
-本页描述 Phase 1 的通用宿主能力。它用于把 IM transport、平台 ACL、外部会话映射和投递状态放到受信插件中；Agent Session、Worker 和 Turn 仍由 dedicated core-only 进程负责。现有内置飞书、企微、钉钉行为不因这些新增字段改变。
+本页描述通用宿主能力。它用于把 IM transport、平台 ACL、外部会话映射和投递状态放到受信插件中；Agent Session、Worker 和 Turn 仍由 dedicated core-only 进程负责。现有内置飞书、企微行为不因这些新增字段改变；DingTalk 已由 `@botmux-ai/plugin-dingtalk` 通过本扩展点提供，存量迁移见 [钉钉通道迁移](dingtalk-migration.md)。
 
 ## 1. 包结构与 manifest
 
@@ -123,6 +123,6 @@ GET /api/plugins/dashboard-summaries
 - 摘要轮询和 roster 由 SPA 全局持有，页面切换/卸载不清空；登出、401/403 或失去宿主权限时立即清空摘要和 roster，停止代次内旧响应不能重新写回。
 - 摘要不把插件 Session 合入 Lark 会话列表。企微完整会话、终端和 onboarding 聚合属于后续阶段。
 
-## 6. Phase 1 边界
+## 6. 分阶段边界
 
-本阶段只增加通用接口、公开 SDK、回归测试和发布接线。内置钉钉实现仍在原路径运行；本阶段不删除它，不改变 weixin-bridge，也不要求现有插件声明新字段。Phase 2 才在独立插件仓迁移具体平台代码。
+Phase 1 只增加通用接口、公开 SDK、回归测试和发布接线，当时没有改变内置钉钉、weixin-bridge 或既有插件字段。Phase 2 在独立插件仓迁移具体平台代码；Phase 3 已移除主仓内置钉钉运行时与专用 Dashboard 管理面，保留只读迁移 shim，并要求旧配置由官方插件原位接管。上述通用契约保持不变。

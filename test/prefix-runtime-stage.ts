@@ -29,7 +29,7 @@ const facts=()=>({state:store.readExecutionCapacityState(APP),sqlitePath:join(st
 const validate=async(path:string,dir:string)=>({ok:true,manifest:await readAndValidateManifest(path,dir)});
 if(spec.stage==='seed'){
  let blocker:DatabaseSync|undefined;
- const outcome=await runWorkflow(dag,{runNode:pool.runNode,resolveBotSnapshot:snapshot,validateManifest:async(path,dir)=>{const result=await validate(path,dir);blocker=new DatabaseSync(join(store.sessionStoreSqliteDir(APP),'sessions.db'));blocker.exec("CREATE TRIGGER reject_half_release BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT,'half-release-fault'); END");return result;}},{baseDir});
+ const outcome=await runWorkflow(dag,{runNode:pool.runNode,resolveBotSnapshot:snapshot,validateManifest:async(path,dir)=>{const result=await validate(path,dir);blocker=new DatabaseSync(join(store.sessionStoreSqliteDir(APP),'sessions.db'));blocker.exec("CREATE TRIGGER reject_half_release BEFORE UPDATE ON execution_capacity_records BEGIN SELECT RAISE(ABORT,'half-release-fault'); END");return result;}},{baseDir});
  const faulted=facts();blocker?.exec('DROP TRIGGER reject_half_release');blocker?.close();
  if(spec.control) await new Promise(r=>setTimeout(r,1200));
  writeFileSync(spec.output,JSON.stringify({stage:spec.stage,outcome,faulted,...facts()},null,2));

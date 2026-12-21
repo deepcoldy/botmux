@@ -67,6 +67,7 @@ function liveSession(sessionId: string, capability: string, turnId: string | und
 function messageDetail(chatId: string, senderId = 'cli_app') {
   return { items: [{
     message_id: 'om_root',
+    thread_id: 'omt_verified',
     chat_id: chatId,
     create_time: String(Date.parse('2026-10-20T00:00:30.000Z')),
     sender: { id: senderId, id_type: 'app_id', sender_type: 'app' },
@@ -109,7 +110,7 @@ describe('POST /api/sessions/:sessionId/deferred-topic', () => {
     expect(commit).toMatchObject({ status: 200, json: { ok: true, state: 'bound', rootMessageId: 'om_root' } });
     expect(detail).toHaveBeenCalledWith('cli_app', 'om_root', expect.objectContaining({ userCardContent: false }));
     expect(readDeferredTopicBinding(dataDir!, 'sess-a')).toMatchObject({
-      sessionId: 'sess-a', turnId: TURN, chatId: 'oc_sess-a', larkAppId: 'cli_app', rootMessageId: 'om_root',
+      sessionId: 'sess-a', turnId: TURN, chatId: 'oc_sess-a', larkAppId: 'cli_app', rootMessageId: 'om_root', threadId: 'omt_verified',
     });
     expect(await post('sess-a', { originCapability: CAP_A, action: 'peek' }))
       .toMatchObject({ status: 200, json: { state: 'bound', rootMessageId: 'om_root' } });

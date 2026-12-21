@@ -169,6 +169,8 @@ import { uncollectedTurnsNeedingNotice } from '../src/services/structured-uncoll
 import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evidence.js';
 import type { TranscriptEvent } from '../src/services/claude-transcript.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
+import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 
 const APP = 'app_test';
 const SESSION = 'sid-silent-hol-0001';
@@ -2332,6 +2334,86 @@ describe('pre-prompt-ready native wake owns its working+idle card episode', () =
       expect(patchedStatuses()).toContain('idle');
     } finally {
       if (scope.screenUpdateTimer) clearInterval(scope.screenUpdateTimer);
+      killWorker(ds);
+    }
+  });
+
+  it('rejects delayed old-S ready before the native-owned closing reaches the daemon', async () => {
+    const S = SILENT_HOST;
+    const episodeId = 'native-wake:delayed-old-ready';
+    const ds = setupDs({
+      streamCardId: undefined, streamCardPending: false,
+      currentTurnId: S, lastScreenStatus: 'working',
+    });
+    armSilentScheduledTurn(ds, S);
+    (ds.worker as any).emit('message', { type: 'turn_terminal', sessionId: SESSION, turnId: S, status: 'completed' });
+    (ds.worker as any).emit('message', {
+      type: 'direct_submit_started', at: Date.now(), nativeWake: true,
+      episodePropagation: true, directSubmitId: episodeId,
+    });
+    const caller = { requestUserOpenId: 'owner', requestLarkAppId: APP, senderType: 'user' as const };
+    const authority = new ActiveTurnAuthority();
+    authority.reserve({ turnId: S, caller });
+    authority.markStarted({ turnId: S, caller });
+    const scope: Record<string, any> = {
+      activeNativeWakeEpisodeId: episodeId,
+      activeNativeWakeReadinessRevision: 7,
+      promptReadinessRevision: 7,
+      isPromptReady: false, isFlushing: false,
+      durableTurnInFlight: false, preserveActiveTurnAuthorityForReady: false,
+      lastInitConfig: { cliId: 'claude-code' }, effectiveBackendType: 'tmux',
+      activeTurnAuthority: authority, releaseActiveTurnAuthority: () => authority.clear(),
+      currentBotmuxTurnId: undefined, currentBotmuxDispatchAttempt: undefined,
+      pendingMessages: [], pendingRawInputs: [], pendingAdoptMessages: [], pendingSessionRename: null, pendingInjections: [],
+      queuedTurnAdvanceConsumedForPrompt: undefined, queuedTypeAheadTurns: [], promptReadyEdges: 0,
+      ptyOutputGeneration: { snapshot: () => 1 }, decideQueuedReadyTransition,
+      inflightInputs: { onTurnComplete() {}, takeStartedCarryOver: () => [] },
+      backgroundTaskTracker: { pendingTurnAgents: () => 0 },
+      structuredBridgeIs: (id: string) => id === 'claude-code',
+      spawnArgvInitialPromptBusy: false, spawnArgvNeedsWorkingSeed: false,
+      renderer: { snapshot: () => ({ content: 'native own closing' }) },
+      idleDetector: { isStartupPending: () => false, adoptPromptReady() {}, reset() {} },
+      freshnessInputQueue: { onPromptReady() {} },
+      isCodexAppCliId: () => false, hasStructuredLifecycleBlock: () => false,
+      releaseInterruptedStructuredBridgeOnFirstPrompt() {}, bridgeQueue: { cliQueueDrained() {} },
+      currentCodexObservedPid() {}, currentInputDeliveryQuarantine: () => false,
+      holdForNativeSessionFork: () => false, probeStartupBlocker: () => false,
+      readyGate: { shouldHold: () => false },
+      publishScreenStatus() {}, classifyScreenUsageLimit: (_content: string, status: string) => ({ status }),
+      classifyUsageLimitWithNativeEvidence: () => ({ status: 'idle' }),
+      projectedRuntimeScreenStatus: () => 'idle', backgroundWaitPayload: () => ({}), modelRequestPayload: () => ({}),
+      modelRequestClock: { lastServedAt: () => 0, lastActivityAt: () => 0, boundClaudeSessionId: () => undefined },
+      flushPending() {}, log() {}, awaitingFirstPrompt: false, cliSpawnGeneration: 1,
+      traexFirstPromptViewportRejects: () => false, currentPostTerminalInputFence: () => false,
+      spawnArgvTurnStartGateHolds: () => false, syncQueuedTurnsFromMarkerDisk: () => false,
+      shouldFlushInjectionsFirst: () => false,
+      stopStructuredStartGraceRecheck() {}, stopBusyPatternIdleProbe() {}, judgeClaudeBridgeTurn() {},
+      settleSessionRenameOnPrompt() {}, releaseRawInputRestartGate() {}, maybeEmitWorkflowTranscriptOutput() {},
+      refreshBackgroundWait() {}, settleRestartAttemptOnReady() {}, advanceQueuedTypeAheadTurn() {},
+      send: (message: any) => { (ds.worker as any).emit('message', message); },
+    };
+    try {
+      loadWorkerFunction('publishScreenStatus', scope)('working', {
+        force: true, clearTurnId: true, directSubmit: true,
+        directSubmitId: episodeId, nativeWake: true, at: Date.now(),
+      });
+      await flushMicrotasks();
+      expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+      vi.mocked(updateMessage).mockClear();
+      const ready = loadWorkerFunction('markPromptReady', scope);
+
+      ready('screen');
+      await flushMicrotasks();
+      expect(scope.isPromptReady).toBe(false);
+      expect(scope.activeNativeWakeEpisodeId).toBe(episodeId);
+      expect(patchedStatuses()).toEqual([]);
+
+      ready('screen', { nativeWakeReadyEvidence: { episodeId, revision: 7 } });
+      await flushMicrotasks();
+      expect(scope.isPromptReady).toBe(true);
+      expect(scope.activeNativeWakeEpisodeId).toBeUndefined();
+      expect(patchedStatuses()).toEqual(['idle']);
+    } finally {
       killWorker(ds);
     }
   });

@@ -105,18 +105,23 @@ describe('inbound trusted caller union-id repair', () => {
 });
 
 describe('message sender union-id response parser', () => {
-  it('accepts only a human union-id sender', () => {
+  it('selects the exact human sender when a response also contains forwarded messages', () => {
     expect(messageSenderUnionIdFromDetail({
-      items: [{ sender: { sender_type: 'user', id_type: 'union_id', id: 'on_verified_sender' } }],
-    })).toBe('on_verified_sender');
+      items: [
+        { message_id: 'om_forwarded', sender: { sender_type: 'user', id_type: 'union_id', id: 'on_other' } },
+        { message_id: 'om_original', sender: { sender_type: 'user', id_type: 'union_id', id: 'on_verified_sender' } },
+      ],
+    }, 'om_original')).toBe('on_verified_sender');
   });
 
   it.each([
-    [{ items: [{ sender: { sender_type: 'bot', id_type: 'union_id', id: 'on_bot' } }] }],
-    [{ items: [{ sender: { sender_type: 'user', id_type: 'open_id', id: 'ou_user' } }] }],
-    [{ items: [{ sender: { sender_type: 'user', id_type: 'union_id', id: 'ou_wrong_kind' } }] }],
+    [{ items: [{ message_id: 'om_forwarded', sender: { sender_type: 'user', id_type: 'union_id', id: 'on_other' } }] }],
+    [{ items: [{ sender: { sender_type: 'user', id_type: 'union_id', id: 'on_unbound' } }] }],
+    [{ items: [{ message_id: 'om_original', sender: { sender_type: 'bot', id_type: 'union_id', id: 'on_bot' } }] }],
+    [{ items: [{ message_id: 'om_original', sender: { sender_type: 'user', id_type: 'open_id', id: 'ou_user' } }] }],
+    [{ items: [{ message_id: 'om_original', sender: { sender_type: 'user', id_type: 'union_id', id: 'ou_wrong_kind' } }] }],
     [{ items: [] }],
   ])('rejects an untrusted or malformed response', detail => {
-    expect(messageSenderUnionIdFromDetail(detail)).toBeNull();
+    expect(messageSenderUnionIdFromDetail(detail, 'om_original')).toBeNull();
   });
 });

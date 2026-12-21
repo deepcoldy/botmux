@@ -436,6 +436,12 @@ export interface CodexBridgeEvent {
   publicCommentary?: string;
   /** Antigravity 在新输入边界交付上一轮后台等待期间已生成的正文。 */
   antigravityBackgroundProgress?: true;
+  /** Clean supersession linkage: the successor user record points at the abort
+   * record, which points back with antigravityFoldedTo. The queue uses the pair
+   * to persist fold lineage without guessing from neighbouring array slots. */
+  antigravityFoldedFrom?: string;
+  /** On a superseded-host abort, the exact successor user UUID. */
+  antigravityFoldedTo?: string;
   /** Antigravity planner text accompanying tool calls; progress, never a terminal. */
   antigravityProgress?: true;
   /** For kind 'cot' (Codex): the model called a tool here, but the call's
@@ -494,8 +500,16 @@ export type CodexCotEntry =
      *  原样写成回复开头的独立状态段；解析自未截断的原始 arguments（≤2000），
      *  供导出回收精确剥离。其它 CLI 不带此键。 */
     toolDescription?: string;
+    /** Doubao 对无 description 的已知工具，由完整 arguments 或 tool_result
+     *  确定性构造的单行导出状态锚点。只在 Doubao 解析器内生成。 */
+    toolExportAnchor?: string;
   }
-  | { kind: 'tool_result'; id: string; result: string };
+  | {
+    kind: 'tool_result'; id: string; result: string;
+    /** manage_environment 的设备名在截断前从完整结果 JSON 提取，交由
+     *  DoubaoToolState 按 tool_call_id 关联到待完成的调用。 */
+    toolExportAnchor?: string;
+  };
 
 /** Per-entry truncation caps for the CoT tool timeline (same rationale and
  *  values as claude-transcript's): args/outputs can be hundreds of KB, the

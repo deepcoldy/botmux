@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { readPluginRegistry } from '../../services/plugin-registry-store.js';
-import { isStandaloneBinary } from '../self-spawn.js';
+import { isAotBinary, isStandaloneBinary } from '../self-spawn.js';
+import { AOT_EXTERNAL_SERVICE_SUBCOMMAND } from './external-service-entry.js';
 import { ensurePluginServicePreload } from './supervisor-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './paths.js';
 import type { InstalledPluginRecord } from './types.js';
@@ -23,7 +24,11 @@ function invocation(record: InstalledPluginRecord, action: 'installed' | 'check'
   // or a nested botmux call enters Bun's CLI. A preload clears it after bootstrap,
   // exactly like plugin service processes (see service-manager.ts).
   const bootstrapArgs: string[] = [];
-  if (isStandaloneBinary() || process.env.BUN_BE_BUN === '1') {
+  if (isAotBinary()) {
+    // AOT has no Bun CLI. The hidden entry loads the external main module and
+    // preserves legacy cwd dotenv behavior without BUN_BE_BUN or a preload.
+    bootstrapArgs.push(AOT_EXTERNAL_SERVICE_SUBCOMMAND, '--dotenv');
+  } else if (isStandaloneBinary() || process.env.BUN_BE_BUN === '1') {
     bootstrapArgs.push('--preload', ensurePluginServicePreload());
     env.BUN_BE_BUN = '1';
   }

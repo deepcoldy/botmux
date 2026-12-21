@@ -4614,7 +4614,8 @@ describe('loadAllSessionsSnapshot()', () => {
     seedFile('sessions-appGone.json', { g1: row('g1') });
     seedStore('appA', { a1: row('a1') });
 
-    expect(loadAllSessionsSnapshot({ dataDir: tempDir }).unmigratedAppIds).toEqual(['appB', 'appGone']);
+    const unmigrated = loadAllSessionsSnapshot({ dataDir: tempDir }).unmigratedAppIds;
+    expect([...unmigrated].sort()).toEqual(['appB', 'appGone']);
     expect(loadAllSessionsSnapshot({ dataDir: tempDir, knownAppIds: new Set(['appA', 'appB']) }).unmigratedAppIds)
       .toEqual(['appB']);
     // The bot this process runs under is always known, even if not configured.

@@ -813,13 +813,18 @@ function isStaleEarlyTerminalKey(
  *  `/cot show` (`ds.cotForced`) overrides both switches for one turn —
  *  apiOnly and private replies stay hard blocks for this public channel. */
 export function cotEnabled(ds: DaemonSession, mode: TurnReplyCardMode = 'legacy'): boolean {
+  return cotAllowed(ds, mode, false);
+}
+
+// A click overrides only the bot's automatic display preference, never chat exclusions.
+function cotAllowed(ds: DaemonSession, mode: TurnReplyCardMode, manual: boolean): boolean {
   if (isSilentMessageListenerSession(ds.session)) return false;
   try {
     const cfg = getBot(ds.larkAppId).config;
     if (cfg.apiOnly === true) return false;
     if (privateReplyEnabled(ds.session)) return false;
     if (ds.cotForced) return true;
-    return (mode === 'legacy' ? cfg.cotEnabled !== false : cfg.replyCardNativeCot === true)
+    return (mode === 'legacy' ? manual || cfg.cotEnabled !== false : cfg.replyCardNativeCot === true)
       && !(ds.chatId && cfg.noCotChats?.includes(ds.chatId));
   } catch {
     return false;
@@ -1876,6 +1881,11 @@ type ThinkingUpdate = Extract<WorkerToDaemon, { type: 'thinking_update' }>;
 // Keep just the current card's already bounded, cumulative snapshot. It
 // outlives lastThinkingUpdate (cleared at terminal), never the daemon session.
 interface AppDetails {
+  opened?: boolean;
+  /** A real card click authorized continued streaming while cotEnabled is off.
+   *  Automatic display never sets this, so turning the switch off stops the
+   * implicit pump even for a bubble the auto path created. */
+  manual?: boolean;
   token: string;
   msg: ThinkingUpdate;
   generation: DaemonSession['workerGeneration'];
@@ -1894,7 +1904,7 @@ function staleDetailsUpdate(ds: DaemonSession, msg: ThinkingUpdate): boolean {
 }
 
 function acceptsDetails(ds: DaemonSession, msg: ThinkingUpdate): boolean {
-  if (!cotEnabled(ds)) return false;
+  if (!cotAllowed(ds, 'legacy', true)) return false;
   return (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId) === 'codex-app'
     && ds.session.status === 'active' && !ds.session.headless && !ds.adoptedFrom && !ds.session.adoptedFrom
     && !ds.initConfig?.adoptMode && msg.turnId.startsWith('om_')
@@ -1910,22 +1920,46 @@ function currentDetails(ds: DaemonSession): AppDetails | undefined {
     && details.placement === JSON.stringify(cotPlacement(ds, details.msg))) return details;
 }
 
-export function deferCodexAppDetails(ds: DaemonSession, msg: ThinkingUpdate): 'native' | 'refresh' | 'deferred' {
+export function deferCodexAppDetails(ds: DaemonSession, msg: ThinkingUpdate, waitingForCard = false): 'native' | 'refresh' | 'deferred' {
   if (staleDetailsUpdate(ds, msg)) return 'deferred';
   if (!acceptsDetails(ds, msg) || ds.cotForced) return 'native';
   const key = turnKeyOf(msg);
   if (earlyTerminals.get(ds)?.has(key) || retiredKeys.get(ds)?.includes(key)) return 'deferred';
   if (!hasVisibleCotEntries(msg.entries, cotThinkingEnabled(ds), shouldStripCotSentinels(ds))) return 'deferred';
   const previous = currentDetails(ds);
+  if (!waitingForCard && cotEnabled(ds)) {
+    if (!previous?.opened) appDetails.delete(ds);
+    else if (previous.msg.entries.length) previous.msg = { ...msg, entries: [] };
+    return 'native';
+  }
   const count = msg.entries.filter(entry => entry.kind === 'tool_call').length;
   const opened = hasCotMessageForTurn(ds, msg);
   if (previous && turnKeyOf(previous.msg) === key) {
     previous.count = count;
-    if (opened) return 'native';
+    if (opened) {
+      // The switch was turned off after an automatic bubble opened. The auto
+      // path carries no click authority, so reveal the manual entry and repaint
+      // the card instead of streaming implicitly (the publish gate rejects it).
+      if (!cotEnabled(ds) && !previous.manual) {
+        previous.msg = msg;
+        return 'refresh';
+      }
+      return 'native';
+    }
     previous.msg = msg;
     return 'deferred';
   }
-  if (opened) return 'native';
+  if (opened) {
+    // The immediate auto path discarded the snapshot, but a native bubble already
+    // exists. Rebuild the bounded snapshot so switching the master off still
+    // leaves a clickable entry, and ask for a card repaint.
+    if (!cotEnabled(ds)) {
+      appDetails.set(ds, { msg, token: randomUUID(), count, opened: true, manual: false, generation: ds.workerGeneration, cardTurn: ds.streamCardTurnGeneration ?? 0,
+        chatId: ds.chatId, sessionId: ds.session.sessionId, placement: JSON.stringify(cotPlacement(ds, msg)) });
+      return 'refresh';
+    }
+    return 'native';
+  }
   appDetails.set(ds, { msg, token: randomUUID(), count, generation: ds.workerGeneration, cardTurn: ds.streamCardTurnGeneration ?? 0,
     chatId: ds.chatId, sessionId: ds.session.sessionId, placement: JSON.stringify(cotPlacement(ds, msg)) });
   return 'refresh';
@@ -1936,18 +1970,39 @@ export function codexAppDetailsButton(ds: DaemonSession): { token: string; count
   if (details) return { token: details.token, count: details.count };
 }
 
-export function openCodexAppDetails(ds: DaemonSession, token: string): 'unavailable' | 'existing' | 'opening' {
+export function openCodexAppDetails(
+  ds: DaemonSession, token: string, opts: { manual?: boolean } = {},
+): 'unavailable' | 'existing' | 'opening' {
+  // A real card click defaults to explicit authority; the starting-card
+  // settlement auto-open passes { manual: false } and must not inherit it.
+  const manual = opts.manual ?? true;
   const details = currentDetails(ds);
   if (!details || details.token !== token) return 'unavailable';
   const { msg } = details;
   const key = turnKeyOf(msg);
   const state = recentStates.get(ds)?.get(key);
-  if (state) return state.disabled ? 'unavailable' : 'existing';
+  if (state) {
+    if (state.disabled) return 'unavailable';
+    // Clicking an already-open bubble still grants the off-switch continuation
+    // authority; otherwise later implicit updates stay blocked.
+    if (manual) {
+      // The worker may be waiting on a long tool call. Drain the latest
+      // cumulative snapshot into the live stream without waiting for more IPC.
+      if (msg.entries.length && states.get(ds) === state && !state.settled && !state.finishStatus) {
+        if (!publishThinkingUpdate(ds, msg, 'legacy', () => currentDetails(ds)?.token === token, true)) return 'unavailable';
+        details.msg = { ...msg, entries: [] };
+      }
+      details.manual = true;
+    }
+    return 'existing';
+  }
   if (retiredKeys.get(ds)?.includes(key)) return 'unavailable';
-  // Only a click or a failed card delivery for this exact snapshot may
-  // create a terminal bubble. A late worker event has no such authority.
+  // Only a click or the starting card settling with automatic display enabled
+  // can open a terminal snapshot. Late worker events cannot.
   if (!publishThinkingUpdate(ds, msg, 'legacy', () => currentDetails(ds)?.token === token, true)) return 'unavailable';
   // The native pump now owns the entries. Only keep the button identity.
+  details.opened = true;
+  details.manual = manual;
   details.msg = { ...msg, entries: [] };
   return 'opening';
 }
@@ -1975,8 +2030,11 @@ function publishThinkingUpdate(
   if (isGroupJoinStatusTurn(ds, msg.turnId)
     || isSilentScheduledTurn(ds, msg.turnId) || ds.session.hiddenThinkingTurns?.includes(msg.turnId)) return false;
   retireSupersededCotMarkers(ds, msg);
-  if (!cotEnabled(ds, mode)) return false;
   const key = turnKeyOf(msg);
+  if (!cotEnabled(ds, mode)) {
+    const details = mode === 'legacy' && currentDetails(ds);
+    if (!details || turnKeyOf(details.msg) !== key || (!explicit && !details.manual)) return false;
+  }
   let state = states.get(ds);
   if (state?.turnKey !== key && (retiredKeys.get(ds)?.includes(key) || recentStates.get(ds)?.has(key))) return true;
   // A turn/attempt that already finalized before ever emitting thinking must
