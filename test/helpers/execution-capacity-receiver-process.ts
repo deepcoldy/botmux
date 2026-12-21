@@ -41,6 +41,9 @@ async function main(): Promise<void> {
   const registry = join(config.session.dataDir, 'dashboard-daemons');
   mkdirSync(registry, { recursive: true });
   writeFileSync(join(registry, `${app}.json`), JSON.stringify(descriptor));
+  // Test-only slow-start hook: exercise the composed per-test timeout budget.
+  const readyDelayMs = Number(process.env.READY_DELAY_MS ?? 0);
+  if (Number.isFinite(readyDelayMs) && readyDelayMs > 0) await new Promise(r => setTimeout(r, readyDelayMs));
   process.send?.({ kind: 'ready', descriptor });
   process.on('message', async (message: unknown) => {
     const wire = message as { kind?: string };
