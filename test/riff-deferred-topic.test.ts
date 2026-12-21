@@ -85,6 +85,15 @@ it('a late lookup cannot redirect an already bound run', async () => {
   expect(binding).toEqual(first);
 });
 
+it('never re-points a verified topic when a later relay reports another id', async () => {
+  const bound = { sessionId: row.sessionId, chatId: row.chatId, larkAppId: app, rootMessageId: 'om_root',
+    turnId: 'schedule:task:run', routingAnchor: 'schedule-run:task:run', threadId: 'omt_native',
+    createdAt: new Date().toISOString() };
+  const binding = await relay({ ...root, thread_id: 'omt_other' },
+    () => writeDeferredTopicBinding(config.session.dataDir, bound));
+  expect(binding).toEqual(bound);
+});
+
 it('only fills a missing topic on replay of the same root', async () => {
   const original = await relay({ ...root, thread_id: undefined });
   vi.advanceTimersByTime(1000);
