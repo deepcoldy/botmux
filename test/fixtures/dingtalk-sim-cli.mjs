@@ -17,7 +17,7 @@ const transport = {
   request(input, init) {
     const url = new URL(input);
     assert.ok(endpoints.has(url.pathname)); assert.equal(url.origin, `https://${endpoints.get(url.pathname)}`);
-    assert.equal(init.redirect, 'error'); assert.equal(init.method, 'POST');
+    assert.equal(init.redirect, 'error'); assert.equal(init.method, 'POST', `${url.pathname}: ${JSON.stringify(init)}`);
     return fetch(base + url.pathname + url.search, init);
   },
   socketFactory(input, options) {
