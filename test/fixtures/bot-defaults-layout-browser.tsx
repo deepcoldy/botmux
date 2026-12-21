@@ -8,7 +8,6 @@ import {publishProviderRoster} from '../../src/dashboard/web/provider-roster.js'
 const wecom = new URLSearchParams(location.hash.split('?')[1]).get('provider') === 'wecom';
 publishProviderRoster('lark', wecom ? 0 : 2);
 publishProviderRoster('wecom', wecom ? 1 : 0);
-publishProviderRoster('dingtalk', 0);
 
 createRoot(document.getElementById('app-root')!).render(
   <div style={{display: 'flex', flexDirection: 'column', height: '100%'}}>

@@ -331,7 +331,7 @@ describe('IM channel plugin manifest and Dashboard summary boundary', () => {
     try {
       // A deep link has no Overview mounted: the SPA synchronizer still loads.
       await sync.refresh();
-      publishProviderRosters({ lark: 0, wecom: 0, dingtalk: 0 });
+      publishProviderRosters({ lark: 0, wecom: 0 });
       expect(pluginDashboardSummarySnapshot()).toEqual([validSummary]);
       expect(deploymentProvider()).toBe('channel-demo');
       expect(deploymentSupports('createSession')).toBe(false);
@@ -388,7 +388,7 @@ describe('IM channel plugin manifest and Dashboard summary boundary', () => {
 
   it('adds generic overview cards without granting Lark capabilities', () => {
     clearPluginProviderRoster();
-    publishProviderRosters({ lark: 0, wecom: 0, dingtalk: 0 });
+    publishProviderRosters({ lark: 0, wecom: 0 });
     publishPluginProviderRoster([validSummary]);
     expect(providerRosterSnapshot().hasPluginBots).toBe(true);
     expect(deploymentProvider()).toBe('channel-demo');

@@ -3,7 +3,6 @@
 import { controlCsrfHeaders } from '../control-csrf.js';
 import { LARK_COPY, larkProvider } from './lark.js';
 import { wecomProvider } from './wecom.js';
-import { dingtalkProvider } from './dingtalk.js';
 import {
   PROVIDER_LABEL_SLOTS,
   SESSION_CAPABILITIES,
@@ -24,7 +23,6 @@ type ProviderInput = Record<string, any> | null | undefined;
 const PROVIDERS: Readonly<Record<string, ProviderDescriptor>> = {
   lark: larkProvider,
   wecom: wecomProvider,
-  dingtalk: dingtalkProvider,
 };
 
 const NO_SESSION_CAPABILITIES: SessionCapabilitySet = Object.fromEntries(
@@ -87,7 +85,6 @@ export function providerOf(row: ProviderInput): ProviderKind {
   const provider = row?.provider;
   if (!provider || provider === 'lark' || provider === 'feishu') return 'lark';
   if (provider === 'wecom') return 'wecom';
-  if (provider === 'dingtalk') return 'dingtalk';
   return 'unknown';
 }
 

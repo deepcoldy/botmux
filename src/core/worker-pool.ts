@@ -117,7 +117,7 @@ import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome }
 import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
 import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
 import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
-import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
+import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
 import { executionDisplayTurnId, sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
@@ -1877,8 +1877,10 @@ import { clearAllSessionIdentities, collectProvenIdentityContents } from './cli-
 import {
   identityBindingAllowsProven,
   larkToolBindingEffective,
+  larkToolIdentityEnabled,
   type IdentityStorageModel,
 } from './lark-tool-binding.js';
+import { isSchedulePrivateSessionChatId } from './types.js';
 import { larkToolDelegationTurnIds } from './lark-tool-delegation.js';
 import { sessionAuthRequests } from './session-auth-requests.js';
 import { REMOTE_ADMISSION_RESTORE_TIMEOUT_MS } from './shutdown-budgets.js';
@@ -4800,7 +4802,7 @@ function ordinaryTurnRecoveryEligible(
     && ds.session.status === 'active'
     && !isSharedAdoptSession(ds)
     && !ds.session.vcMeetingReceiver
-    && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly });
+    && larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly });
 }
 
 /** Turns the semantic (ordinary-turn) recovery owns: a Lark inbound message
@@ -5900,7 +5902,7 @@ function readonlyTaskContinuationEligible(
     && !ds.session.vcMeetingReceiver
     && !ds.session.deferredScheduleRun
     && !ds.session.externalTriggerTopicless
-    && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly });
+    && larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly });
 }
 
 const OPEN_TASK_CONTINUATION_STATUSES = new Set([
@@ -28164,6 +28166,8 @@ export function settleOfflineReconciledQueuedActivation(
       isDurableArgvCli: opts.isDurableArgvCli,
       isRawInput: effective.isRawInput,
       backingMode: opts.backingMode,
+      deploymentActivationConsumed: contract.phase === 'reconciling' && effective.dispatchAttempt === undefined
+        && deploymentActivationConsumed(ds.session, effective.turnId),
       hasContract: contract.hasContract,
       turnId: effective.turnId,
       contractPhase: contract.phase,
@@ -31327,7 +31331,7 @@ function forkWorkerPrepared(
       // session (apiOnly bot or HTTP virtual chat). SEPARATE leak from the
       // init-message larkAppSecret — the spawned CLI env carries it directly from
       // botCfg. Empty it here too so no secret reaches the worker/sandbox.
-      LARK_APP_SECRET: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? undefined : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+      LARK_APP_SECRET: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? undefined : larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
       ...((botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
     } as NodeJS.ProcessEnv,
   });
@@ -31736,9 +31740,9 @@ function forkWorkerPrepared(
     // withholding it removes the capability rather than gating a tamperable flag
     // the sandboxed agent could flip. The worker then physically cannot dial
     // Feishu (uploader/cred-write are also skipped downstream on the same test).
-    larkAppSecret: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? '' : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+    larkAppSecret: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? '' : larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
     ...(botCfg.larkTransport?.mode === 'hosted' ? { larkHosted: true as const } : {}),
-    ...(botCfg.larkTransport?.mode !== 'hosted' && botCfg.clientAssertion && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
+    ...(botCfg.larkTransport?.mode !== 'hosted' && botCfg.clientAssertion && larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
       ? { larkClientAssertion: botCfg.clientAssertion }
       : {}),
     apiOnly: botCfg.apiOnly,
@@ -32773,7 +32777,10 @@ function setupWorkerHandlers(
     // synthetic id would get stored as streamCardId and later scheduleCardPatch
     // → updateMessage would still dial Feishu). Dashboard/web-terminal state is
     // still updated before these guards, so the terminal view is unaffected.
-    if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })) return true;
+    const apiOnly = getBot(ds.larkAppId).config.apiOnly;
+    const explicitPrivateResult = opts?.allowExplicitScheduledFinal && apiOnly !== true
+      && isSchedulePrivateSessionChatId(ds.chatId) && scheduledResultDeliveryForTurn(ds.session, turnId);
+    if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly }) && !explicitPrivateResult) return true;
     if (!opts?.allowExplicitScheduledFinal && scheduledResultDeliveryForTurn(ds.session, turnId)) return true;
     // An explicit protected final is the receipt-only equivalent of `botmux
     // send`, not automatic terminal UI. Silent fixed-topic/chat runs may deliver
@@ -48767,7 +48774,7 @@ function forkAdoptWorkerUnmetered(
       LARK_APP_ID: botCfg.larkAppId,
       // Withhold the real secret from the adopt worker's CLI env for a
       // no-transport session — same rationale as forkWorker above.
-      LARK_APP_SECRET: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? undefined : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+      LARK_APP_SECRET: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? undefined : larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
       ...((botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
     } as NodeJS.ProcessEnv,
   });
@@ -48986,9 +48993,9 @@ function forkAdoptWorkerUnmetered(
     // withholding it removes the capability rather than gating a tamperable flag
     // the sandboxed agent could flip. The worker then physically cannot dial
     // Feishu (uploader/cred-write are also skipped downstream on the same test).
-    larkAppSecret: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? '' : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+    larkAppSecret: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? '' : larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
     ...(botCfg.larkTransport?.mode === 'hosted' ? { larkHosted: true as const } : {}),
-    ...(botCfg.larkTransport?.mode !== 'hosted' && botCfg.clientAssertion && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
+    ...(botCfg.larkTransport?.mode !== 'hosted' && botCfg.clientAssertion && larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
       ? { larkClientAssertion: botCfg.clientAssertion }
       : {}),
     apiOnly: botCfg.apiOnly,

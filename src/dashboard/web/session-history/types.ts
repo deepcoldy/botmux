@@ -211,6 +211,8 @@ export interface HistoryMessageItem {
 
 export interface HistoryState {
   sessionId: string;
+  source?: 'local';
+  hint?: 'local_history_unavailable';
   loading: boolean;
   loadingMore?: boolean;
   loadMoreFailed?: boolean;

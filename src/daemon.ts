@@ -114,6 +114,7 @@ import { hasOncallGroupChat, oncallPrivateIntakeEnabled } from './services/oncal
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from './core/schedule-result-targets.js';
+import { isSchedulePrivateSessionChatId } from './core/types.js';
 import { scheduledTaskExecutionChatMatches } from './core/schedule-execution-target.js';
 import { buildZeroPromptInput, zeroPromptInjectionForBot, sessionPromptInjection, assertCodexAppAdoptPromptInjection, type PromptInjection } from './core/prompt-injection.js';
 import { plannedOpeningBackendType } from './core/opening-backend.js';
@@ -6899,7 +6900,8 @@ async function sessionReply(
     chatId: ds?.chatId ?? anchor,
     apiOnly: getBot(appId).config.apiOnly,
   });
-  if (!transportAllowed) {
+  if (getBot(appId).config.apiOnly === true
+    || (!transportAllowed && !isSchedulePrivateSessionChatId(ds?.chatId ?? anchor))) {
     logger.debug(`[lark-transport] suppressed reply for no-transport session (app=${appId} anchor=${anchor.substring(0, 16)})`);
     return '';
   }
@@ -6922,6 +6924,10 @@ async function sessionReply(
         .digest('hex')
         .slice(0, 32)}`;
     }
+  }
+  if (!transportAllowed) {
+    logger.debug(`[lark-transport] suppressed reply for no-chat session (app=${appId} anchor=${anchor.substring(0, 16)})`);
+    return '';
   }
   const hookContext = ds ? {
     sessionId: ds.session.sessionId,

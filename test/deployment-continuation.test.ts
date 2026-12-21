@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { settleOfflineReconciledQueuedActivation } from '../src/core/worker-pool.js';
+import { SessionController } from '../src/core/session-controller.js';
+import type { DaemonSession } from '../src/core/types.js';
+import { SessionContractStore } from '../src/services/session-contract-store.js';
+import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { config } from '../src/config.js';
 import * as store from '../src/services/session-store.js';
 import type { Session } from '../src/types.js';
@@ -33,6 +38,39 @@ afterEach(() => {
 });
 
 describe('native-consumed deployment continuation with real SQLite', () => {
+  it('records only the current opening receipt before ACK and waits for activation to drain', () => {
+    Object.assign(row, { queuedActivationPending: true, queuedActivationToken: 'activation', queuedActivationTurnId: receipt.turnId });
+    store.updateSession(row);
+    const consume = (token: string) => recordDeploymentContinuation(row, { ...receipt, queuedActivationToken: token }, context, persist);
+    expect(arm()).toBe(false);
+    expect(consume('other')).toBe(false);
+    expect(consume('activation')).toBe(true);
+    expect(deploymentContinuationCandidate(row)).toBeUndefined();
+    store.init('app_test'); row = store.getOwnedSession(row.sessionId)!;
+    expect(deploymentContinuationCandidate(row)).toBeUndefined();
+    delete row.queuedActivationPending; delete row.queuedActivationToken; delete row.queuedActivationTurnId;
+    store.updateSession(row);
+    store.init('app_test'); row = store.getOwnedSession(row.sessionId)!;
+    expect(deploymentContinuationCandidate(row)?.turnId).toBe(receipt.turnId);
+  });
+
+  it.each([
+    { queuedActivationTurnId: 'om_new' }, { queuedActivationDispatchAttempt: 2 },
+    { queuedActivationRawInput: '/clear' }, { cancelledActivationTurnIds: [receipt.turnId] },
+  ])('rejects activation receipts with a different owner or a stop %j', patch => {
+    Object.assign(row, { queuedActivationPending: true, queuedActivationToken: 'activation', queuedActivationTurnId: receipt.turnId }, patch);
+    expect(recordDeploymentContinuation(row, { ...receipt, queuedActivationToken: 'activation' }, context, persist)).toBe(false);
+  });
+
+  it('a stop before activation ACK fences a delayed history match across reload', () => {
+    Object.assign(row, { queuedActivationPending: true, queuedActivationToken: 'activation', queuedActivationTurnId: receipt.turnId });
+    store.updateSession(row);
+    cancelDeploymentContinuation(row, persist, receipt.turnId, true);
+    store.init('app_test'); row = store.getOwnedSession(row.sessionId)!;
+    delete row.queuedActivationPending;
+    expect(recordDeploymentContinuation(row, { ...receipt, queuedActivationToken: 'activation' }, context, persist)).toBe(false);
+  });
+
   it('survives reload, claims once, and continues with the original caller without replaying the prompt', () => {
     expect(arm()).toBe(true);
     store.init('app_test'); row = store.getOwnedSession(row.sessionId)!;
@@ -44,8 +82,11 @@ describe('native-consumed deployment continuation with real SQLite', () => {
     expect(JSON.stringify(input)).not.toContain('ou_not_sender');
     store.init('app_test'); row = store.getOwnedSession(row.sessionId)!;
     expect(deploymentContinuationCandidate(row)).toBeUndefined();
-    // The resumed native CLI confirms consumption; a later deployment can continue again.
-    expect(arm()).toBe(true);
+    // The predecessor's duplicate receipt cannot make a second claim possible.
+    expect(arm()).toBe(false);
+    row.workerGeneration = 2;
+    store.updateSession(row);
+    expect(recordDeploymentContinuation(row, receipt, { ...context, workerGeneration: 2 }, persist)).toBe(true);
     expect(deploymentContinuationCandidate(row)?.state).toBe('running');
   });
 
@@ -105,11 +146,193 @@ describe('native-consumed deployment continuation with real SQLite', () => {
   });
 
   it('a stale authority writer cannot replace a newer stop', () => {
-    arm(); const stale = structuredClone(row); const before = stale.deploymentContinuation;
+    arm(); const stale = structuredClone(row);
+    const before = deploymentContinuationCandidate(stale)!;
     cancelDeploymentContinuation(row, persist);
-    stale.deploymentContinuation = { ...before!, state: 'claimed' };
-    expect(() => store.updateDeploymentContinuation(stale, before)).toThrow('authority changed');
+    expect(() => claimDeploymentContinuation(stale, before,
+      previous => store.updateDeploymentContinuation(stale, previous))).toThrow('authority changed');
+    expect(stale.deploymentContinuation).toEqual(before);
   });
+});
+
+describe('deployment execution ownership', () => {
+  function acceptedExecution() {
+    const contracts = new SessionContractStore(directory, 'app_test');
+    const ds = { larkAppId: 'app_test', chatId: 'oc_chat', cliReadyGeneration: 0, session: row,
+      initConfig: { cliId: 'codex', backendType: 'tmux', cliSessionId: row.cliSessionId,
+        resume: true, prompt: '' } } as unknown as DaemonSession;
+    const controller = new SessionController(ds, contracts);
+    const ref = controller.ref;
+    const { worker: old } = controller.bindWorker(1);
+    const identity = { backend: 'tmux', physicalId: 'previous', proof: 'process_start' as const,
+      nativeSessionId: receipt.nativeSessionId };
+    const source = controller.bindRuntime('source', old, identity).ref;
+    const execution = controller.admitInput(receipt.turnId);
+    contracts.bindQueuedExecution(ref, execution, source);
+    contracts.apply(ref, { type: 'execution_phase', runtime: source, execution, phase: 'accepted' });
+    return { contracts, ds, controller, ref, source, execution, old, identity };
+  }
+
+  it.each([true, false])('reconciles a lost ACK only with matching native evidence (same token %s)', sameToken => {
+    const s = acceptedExecution();
+    Object.assign(row, { queuedActivationPending: true, queuedActivationTurnId: receipt.turnId,
+      queuedActivationInput: { content: 'opening' }, queuedActivationToken: 'first' });
+    store.updateSession(row);
+    expect(recordDeploymentContinuation(row, { ...receipt, queuedActivationToken: 'first' }, context, persist)).toBe(true);
+    s.controller.workerLost(s.old);
+    s.contracts.close();
+    if (!sameToken) {
+      row.queuedActivationToken = 'next';
+      store.updateSession(row);
+    }
+    vi.advanceTimersByTime(10_000);
+    store.init('app_test'); row = store.getOwnedSession(row.sessionId)!;
+    const ds = { session: row, chatId: 'oc_chat', larkAppId: 'app_test', worker: null } as DaemonSession;
+    expect(settleOfflineReconciledQueuedActivation(ds, {
+      isCodexApp: false, isRemoteBackend: false, backingMode: 'cold_restore',
+    })).toBe(sameToken ? 'settled_empty' : 'not_applicable');
+    expect(!!deploymentContinuationCandidate(row)).toBe(sameToken);
+  });
+
+  function coldResume(disconnected = false) {
+    const { contracts, ds, controller, ref, source, execution, old, identity } = acceptedExecution();
+    arm();
+    if (disconnected) controller.workerLost(old);
+    ds.initConfig!.deploymentContinuation = claimDeploymentContinuation(row, deploymentContinuationCandidate(row)!, persist)!;
+    row.workerGeneration = 2;
+    const { worker } = controller.bindWorker(2);
+    const current = () => contracts.execution(ref, execution.executionId)!;
+    const report = (nativeSessionId: string | undefined, physicalId = 'next') =>
+      controller.bindReportedRuntime({ type: 'runtime_binding', bindingId: 'next',
+        identity: { ...identity, physicalId, nativeSessionId }, deploymentContinuationTurnId: receipt.turnId }, worker).ref;
+    return { contracts, ds, controller, ref, source, execution, worker, current, report };
+  }
+
+  it('continues after explicit worker loss, but a second boot cannot repeat an unacknowledged transfer', () => {
+    const s = coldResume(true);
+    try {
+      expect(s.current().phase).toBe('reconciling');
+      const target = s.report(receipt.nativeSessionId);
+      expect(s.current()).toMatchObject({ runtime: target, phase: 'accepted' });
+      vi.advanceTimersByTime(15_000);
+      s.controller.workerLost(s.worker);
+      row.workerGeneration = 3;
+      const { worker } = s.controller.bindWorker(3);
+      s.controller.bindReportedRuntime({ type: 'runtime_binding', bindingId: 'third',
+        identity: { backend: 'tmux', physicalId: 'third', proof: 'process_start', nativeSessionId: receipt.nativeSessionId },
+        deploymentContinuationTurnId: receipt.turnId }, worker);
+      expect(s.current().runtime).toEqual(target);
+      expect(deploymentContinuationCandidate(row)).toBeUndefined();
+    } finally { s.contracts.close(); }
+  });
+
+  it('transfers a lost accepted execution through a launcher-to-leaf continuation chain', () => {
+    // Codex launches through a launcher PID that resolves to the real CLI leaf
+    // in-process. Codex keeps the attempt bound to the runtime it was submitted
+    // under (it does not reattach predecessor executions), so after workerLoss
+    // the reconciling marker sits on the leaf survivor while attempt.runtime
+    // still names the now-retiring launcher.
+    const contracts = new SessionContractStore(directory, 'app_test');
+    const ds = { larkAppId: 'app_test', chatId: 'oc_chat', cliReadyGeneration: 0, session: row,
+      initConfig: { cliId: 'codex', backendType: 'tmux', cliSessionId: row.cliSessionId,
+        resume: true, prompt: '' } } as unknown as DaemonSession;
+    const controller = new SessionController(ds, contracts);
+    const ref = controller.ref;
+    const { worker: old } = controller.bindWorker(1);
+    const launcherIdentity = { backend: 'tmux' as const, physicalId: 'launcher',
+      proof: 'process_start' as const, nativeSessionId: receipt.nativeSessionId };
+    const launcher = controller.bindRuntime('launcher', old, launcherIdentity).ref;
+    const execution = controller.admitInput(receipt.turnId);
+    contracts.bindQueuedExecution(ref, execution, launcher);
+    contracts.apply(ref, { type: 'execution_phase', runtime: launcher, execution, phase: 'accepted' });
+    const leaf = controller.bindRuntime('leaf', old,
+      { ...launcherIdentity, physicalId: 'leaf' }, undefined, 'launcher').ref;
+    try {
+      expect(contracts.execution(ref, execution.executionId)?.runtime).toEqual(launcher);
+      expect(contracts.runtime(ref, launcher.runtimeId)?.phase).toBe('retiring');
+      controller.workerLost(old);
+      expect(contracts.execution(ref, execution.executionId)?.phase).toBe('reconciling');
+      expect(contracts.runtime(ref, leaf.runtimeId)).toMatchObject({ phase: 'unresolved', reason: 'worker_disconnected' });
+      arm();
+      ds.initConfig!.deploymentContinuation = claimDeploymentContinuation(row, deploymentContinuationCandidate(row)!, persist)!;
+      row.workerGeneration = 2;
+      const { worker } = controller.bindWorker(2);
+      const target = controller.bindReportedRuntime({ type: 'runtime_binding', bindingId: 'next',
+        identity: { backend: 'tmux', physicalId: 'cold', proof: 'process_start', nativeSessionId: receipt.nativeSessionId },
+        deploymentContinuationTurnId: receipt.turnId }, worker).ref;
+      expect(contracts.execution(ref, execution.executionId)).toMatchObject({ phase: 'accepted', runtime: target });
+    } finally {
+      contracts.close();
+    }
+  });
+
+  // 源码结构护栏(K2)：冷恢复续跑提示的重报位于 flushPending 巨型闭包内，没有可导出的行为 seam；
+  // 该重报若不在当前 binding 的 ALS 作用域里发布，launcher->leaf 重绑后元数据会盖旧 binding id，
+  // 被 daemon admitsRegistration 拒绝，提示超时零写入。只能钉住调用点的作用域包裹这一不变量。
+  it('publishes the cold-resume re-report inside the current binding scope', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/worker.ts'), 'utf8').replace(/\s+/g, ' ');
+    const gateStart = source.indexOf('Cold-resume note lacked a current execution grant');
+    const reportLog = source.indexOf('Cold-resume binding failed');
+    expect(gateStart).toBeGreaterThan(-1);
+    expect(reportLog).toBeGreaterThan(gateStart);
+    const gate = source.slice(gateStart, reportLog);
+    expect(gate).toContain('workerSessionEventScope.run(binding, () => publishRuntimeContract(binding))');
+  });
+
+  it('moves one accepted execution on proof, rejects stale events and keeps ordinary submissions blocked', () => {
+    const s = coldResume();
+    try {
+      const scope = new WorkerSessionEventScope(s.ref, s.worker);
+      const binding = scope.beginRuntime();
+      scope.noteAdmission(s.current());
+      const target = s.report(undefined);
+      scope.assign(binding.bindingId, target);
+      binding.identity = { proof: 'process_start', physicalId: 'next', backend: 'tmux', nativeSessionId: receipt.nativeSessionId };
+      expect(s.current().runtime).toEqual(s.source);
+      expect(scope.canSubmitDeploymentNote(receipt.turnId, receipt.nativeSessionId)).toBe(false);
+      vi.advanceTimersByTime(1000);
+      s.report(receipt.nativeSessionId);
+      expect(s.current()).toMatchObject({ phase: 'accepted', runtime: target, ref: s.execution });
+      const revision = s.current().revision;
+      s.report(receipt.nativeSessionId);
+      expect(s.current().revision).toBe(revision);
+      const late = s.contracts.apply(s.ref, { type: 'execution_terminal', execution: s.execution,
+        runtime: s.source, status: 'succeeded', evidence: 'late' });
+      expect(late.decision).toBe('stale');
+      scope.noteAdmission(s.current());
+      expect(scope.canSubmit(receipt.turnId)).toBe(false);
+      expect(scope.canSubmitDeploymentNote(receipt.turnId, 'other')).toBe(false);
+      expect(scope.canSubmitDeploymentNote(receipt.turnId, receipt.nativeSessionId)).toBe(true);
+      scope.enterTurn(receipt.turnId);
+      scope.recordSubmission(receipt.turnId);
+      scope.noteAdmission(s.current());
+      expect(scope.canSubmitDeploymentNote(receipt.turnId, receipt.nativeSessionId)).toBe(false);
+      expect(scope.canSubmit(receipt.turnId)).toBe(false);
+    } finally { s.contracts.close(); }
+  });
+
+  it.each(['stop', 'superseded', 'terminal', 'ambiguous', 'expired', 'wrong-native', 'same-process', 'rpc', 'submitting', 'unproven loss', 'final output'])(
+    'does not transfer a %s execution', scenario => {
+      const s = coldResume();
+      try {
+        if (scenario === 'stop') cancelDeploymentContinuation(row, persist);
+        if (scenario === 'superseded') s.ds.activeInteractiveTurn = { turnId: 'om_new', caller };
+        if (scenario === 'terminal') s.contracts.apply(s.ref, { type: 'execution_terminal', execution: s.execution,
+          runtime: s.source, status: 'succeeded', evidence: 'native_terminal' });
+        if (scenario === 'ambiguous') s.controller.admitInput(receipt.turnId, 2);
+        if (scenario === 'expired') vi.advanceTimersByTime(25 * 60 * 60_000);
+        if (scenario === 'rpc') s.ds.initConfig!.codexRpcInput = true;
+        if (scenario === 'unproven loss') s.contracts.apply(s.ref, { type: 'execution_terminal', execution: s.execution,
+          runtime: s.source, status: 'reconciling', evidence: 'observer_loss' });
+        if (scenario === 'final output') s.contracts.apply(s.ref, { type: 'execution_output', execution: s.execution,
+          output: { availability: 'available', content: 'done', completeness: 'final' } });
+        if (scenario === 'submitting') s.contracts.apply(s.ref, { type: 'execution_phase', execution: s.execution,
+          runtime: s.source, phase: 'submitting' });
+        s.report(scenario === 'wrong-native' ? 'other' : receipt.nativeSessionId, scenario === 'same-process' ? 'previous' : 'next');
+        expect(s.current().runtime).toEqual(s.source);
+      } finally { s.contracts.close(); }
+    },
+  );
 });
 
 it('real worker stop removes a queued restart note while preserving a newer input', () => {
