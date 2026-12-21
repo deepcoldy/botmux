@@ -313,16 +313,21 @@ import {
 } from '../cli/current-execution.js';
 import { isBytedcliIdentityRegion, isBytedcliOverseasRegion } from '../platform/bytedcli-grant-regions.js';
 import { GRANT_WAIT_CAP_MS, PROVIDER_AUTH_REQUEST_ROUTE_BUDGET_MS, GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
-import { resolveDaemonCurrentExecution } from './current-execution.js';
+import { resolveDaemonCurrentExecution, resolveDaemonCurrentExecutionWithProof } from './current-execution.js';
 import { configuredCliExecutionMode, sessionCliExecutionInfo } from './cli-execution-mode.js';
 import { getDashboardAdminOpenIds, effectiveBotDisplayName } from '../bot-registry.js';
 import {
   attestCurrentExecutionLoopbackPeer,
   attestPreDispatchGitPeer,
   attestSessionProcessLoopbackPeer,
+  captureExecutionRuntimeIdentity,
+  currentExecutionPeerAttestationStableAfterOriginRotation,
   currentTurnPeerAttestationStable,
+  executionRuntimeIdentityMatches,
   resolveDaemonCurrentActor,
   resolveLoopbackPeerProcesses,
+  type CurrentExecutionPeerAttestation,
+  type CurrentTurnPeerAttestationInput,
   type LoopbackPeerResolution,
 } from './current-actor-attestation.js';
 import {
@@ -427,6 +432,7 @@ import { groupContextSettingsStorePath } from '../services/group-context-setting
 import { buildSafeInsightConversation, buildSafeInsightOverview, buildSafeInsightReport, buildSafeInsightTurnDetail } from '../services/insight/report.js';
 import type { InsightConversationRole, InsightDetail, InsightSeverity, SafeSpanTag } from '../services/insight/types.js';
 import { parseSessionTurnsPage, readSessionTurns } from '../services/session-turns.js';
+import { readLocalSessionHistory } from '../dashboard/session-history-local.js';
 import { readRawConfig, findEntryIndex, requireConfigPath, rmwBotEntry, currentBotConfigInvariantContext } from '../services/config-store.js';
 import {
   findQuotaFallbackCycle,
@@ -2743,13 +2749,14 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     return jsonRes(res, 403, blocked('peer_unresolved'));
   }
   let proofRefusal: string | undefined;
-  const document = resolveDaemonCurrentExecution({
+  const executionInput: CurrentTurnPeerAttestationInput = {
     sessionId, peer: peer.peer, findSession: findActiveBySessionId,
     onRefusal: reason => { proofRefusal = reason; },
-  });
+  };
+  const { document, proof: executionProof } = resolveDaemonCurrentExecutionWithProof(executionInput);
   // Without a live-turn speaker proof, `as` cannot select another principal.
   if (!document && requestedAs !== undefined) return jsonRes(res, 403, blocked('as_unavailable'));
-  if (document) {
+  if (document && executionProof) {
     const ds = findActiveBySessionId(sessionId);
     if (!ds) return jsonRes(res, 403, blocked('lineage_unproven'));
     if (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true || document.turnId.startsWith('trg_runas_internal_')) {
@@ -2832,8 +2839,15 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     const dataDir = config.session.dataDir;
     const currentPolicy = () => getBot(liveAppId).config.triggerUserAuth;
     const worker = ds.worker;
-    const originCapability = ds.managedTurnOrigin?.capability;
     const callerOpenId = initialOrigin?.callerOpenId;
+    const relayEpisode = peer.current ? ds.protectedLoopbackProxyAttestation : undefined;
+    // The origin's capability token is not compared: the worker republishes
+    // the same turn's origin with a new token (for example when the CLI prompt
+    // becomes ready or input is written to the CLI), and that is still this
+    // execution. Re-run the peer proof instead so a runtime rebind cannot
+    // inherit the old request's authority. A relay's HMAC is a 10-second
+    // request proof, already checked at entry; long grant waits instead retain
+    // its exact episode key.
     const executionStillCurrent = () => {
       if (strictExport()) return false;
       const origin = ds.managedTurnOrigin;
@@ -2841,8 +2855,10 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         || worker.killed || worker.connected === false || ds.workerGeneration !== document.workerGeneration
         || !origin || origin.turnId !== document.turnId
         || (origin.identityTurnId ?? origin.turnId) !== identityTurnId
-        || origin.capability !== originCapability || origin.callerOpenId !== callerOpenId
+        || origin.callerOpenId !== callerOpenId
         || origin.dispatchAttempt !== document.dispatchAttempt) return false;
+      if ((peer.current && (!relayEpisode || ds.protectedLoopbackProxyAttestation !== relayEpisode))
+        || !currentExecutionPeerAttestationStableAfterOriginRotation(executionProof, executionInput, attestCurrentExecutionLoopbackPeer)) return false;
       if (botActorOwnerRequired && (currentLarkToolDelegation(dataDir, sessionId, identityTurnId)
         || !hasConfiguredBotOwnerAttestation(origin.trustedCaller)
         || !sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, origin), botActorOwner))) return false;
@@ -2861,7 +2877,10 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       const requiresCodebase = tool === 'codebase' || needsCodebase || codebase === true;
       const exchangeUrl = policy?.gitTokenExchangeUrl;
       const webhookExecutionStillCurrent = (): boolean => {
-        if (peer.current?.() === false || !executionStillCurrent() || !callerOpenId) return false;
+        // executionStillCurrent already retains the relay episode. Re-checking
+        // peer.current() here would incorrectly expire long exchanges at the
+        // HMAC request proof's 10-second age boundary.
+        if (!executionStillCurrent() || !callerOpenId) return false;
         try {
           const livePolicy = currentPolicy();
           if (!capabilityOn(livePolicy, 'bytecloud') || (requiresCodebase && livePolicy?.gitTokenExchangeUrl !== exchangeUrl)) return false;
@@ -7665,6 +7684,11 @@ function trackSessionAuthorization(
   timer = setTimeout(tick, 2_000).unref();
 }
 
+interface ExecutionPeerProof {
+  frozen: CurrentExecutionPeerAttestation;
+  input: CurrentTurnPeerAttestationInput;
+}
+
 /**
  * `botmux auth request --provider`, sent by the bytedcli wrapper when a
  * command needs the requester's own Meego or ByteCloud login. The caller has
@@ -7673,7 +7697,8 @@ function trackSessionAuthorization(
  * privately and answers with a message that does not carry it.
  */
 async function handleProviderAuthRequest(
-  res: ServerResponse, ds: DaemonSession, sessionId: string, provider: unknown, tenant: unknown, unattended?: unknown, as?: unknown, internal?:{cfg:BotConfig;openId:string;current:()=>boolean},
+  res: ServerResponse, ds: DaemonSession, sessionId: string, provider: unknown, tenant: unknown, unattended?: unknown, as?: unknown,
+  internal?: { cfg: BotConfig; openId: string; current: () => boolean }, executionPeer?: ExecutionPeerProof,
 ): Promise<void> {
   if (!(AUTH_PROVIDERS.includes(provider as AuthProvider) || provider === 'lark-cli')
     || tenant !== undefined && (provider !== 'meego' || !MEEGO_TENANTS.includes(tenant as MeegoTenant))) {
@@ -7767,16 +7792,29 @@ async function handleProviderAuthRequest(
   const worker = ds.worker;
   const generation = ds.workerGeneration;
   const { turnId: executionTurnId, capability, dispatchAttempt } = origin;
+  const runtimeIdentity = captureExecutionRuntimeIdentity(ds);
+  const executionRuntimeStillCurrent = () => executionPeer
+    ? currentExecutionPeerAttestationStableAfterOriginRotation(executionPeer.frozen, executionPeer.input, attestCurrentExecutionLoopbackPeer)
+    : runtimeIdentity
+      ? executionRuntimeIdentityMatches(ds, runtimeIdentity)
+      // Legacy isolated sessions without any runtime-root proof cannot tell a
+      // benign rotation from a rebind. Keep the old exact-token fence there.
+      : ds.managedTurnOrigin?.capability === capability;
   const dataDir = config.session.dataDir;
   const currentPolicy = () => internal?internalToolCredentialPolicy(getBot(ds.larkAppId).config,provider==='lark-cli'?'lark-cli':'bytedcli'):getBot(ds.larkAppId).config.triggerUserAuth;
+  // Neither check below compares the origin's capability token when a runtime
+  // proof exists: the worker republishes the same turn's origin with a new
+  // token (for example when the CLI prompt becomes ready or input is written
+  // to the CLI), while a runtime rebind changes the proof instead.
   const botActorOwnerExecutionStillCurrent = () => {
     if(internal&&!internal.current())return false;
+    if (!executionRuntimeStillCurrent()) return false;
     if (!botActorOwner) return true;
     const live = ds.managedTurnOrigin;
     return findActiveBySessionId(sessionId) === ds && ds.session.status === 'active' && ds.worker === worker
       && !!worker && !worker.killed && worker.connected !== false && ds.workerGeneration === generation
       && !!live && live.turnId === executionTurnId && (live.identityTurnId ?? live.turnId) === turnId
-      && live.capability === capability && live.dispatchAttempt === dispatchAttempt
+      && live.dispatchAttempt === dispatchAttempt
       && live.callerOpenId === originCallerOpenId
       && !getLarkToolDelegation(dataDir, sessionId, turnId)
       && sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, live), botActorOwner);
@@ -7784,11 +7822,12 @@ async function handleProviderAuthRequest(
   if (bound) {
     const executionStillCurrent = () => {
       if(internal&&!internal.current())return false;
+      if (!executionRuntimeStillCurrent()) return false;
       const live = ds.managedTurnOrigin;
       if (findActiveBySessionId(sessionId) !== ds || ds.session.status !== 'active' || ds.worker !== worker
         || !worker || worker.killed || worker.connected === false || ds.workerGeneration !== generation
         || !live || live.turnId !== executionTurnId || (live.identityTurnId ?? live.turnId) !== turnId
-        || live.capability !== capability || live.dispatchAttempt !== dispatchAttempt || live.callerOpenId !== originCallerOpenId
+        || live.dispatchAttempt !== dispatchAttempt || live.callerOpenId !== originCallerOpenId
         || (!!botActorOwner && (!!getLarkToolDelegation(dataDir, sessionId, turnId)
           || !sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, live), botActorOwner)))
         || identityStorageModelForDaemonSession(ds) !== 'proven') return false;
@@ -8183,6 +8222,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     //    let a partial/stale tuple fall through to the host path.
     const presentsOriginTuple = 'originCapability' in body || 'originTurnId' in body
       || 'originDispatchAttempt' in body;
+    let providerExecutionPeer: ExecutionPeerProof | undefined;
     if (presentsOriginTuple) {
       if (body.originCapability !== origin.capability || body.originTurnId !== origin.turnId
         || body.originDispatchAttempt !== origin.dispatchAttempt) {
@@ -8197,16 +8237,16 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
         onRefusal: detail => { peerResolveDetail = detail; },
       });
       let proofRefusal: string | undefined;
-      const attested = peer.ok
-        ? attestCurrentExecutionLoopbackPeer({
-            sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId,
-            onRefusal: reason => { proofRefusal = reason; },
-          })
-        : null;
-      if (!peer.ok || !attested) {
+      const executionInput: CurrentTurnPeerAttestationInput | undefined = peer.ok ? {
+        sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId,
+        onRefusal: reason => { proofRefusal = reason; },
+      } : undefined;
+      const attested = executionInput ? attestCurrentExecutionLoopbackPeer(executionInput) : null;
+      if (!peer.ok || !attested || !executionInput) {
         const diag = describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal });
         return denyCurrentActor(`execution_${diag.reason}`, diag.detail);
       }
+      providerExecutionPeer = { frozen: attested, input: executionInput };
     }
     const executor = {appId:ds.larkAppId,sessionId:params.sessionId,turnId:origin.turnId,workerGeneration:ds.workerGeneration!};
     const internalAuthority = resolveRegisteredInternalTaskAuthority(executor);
@@ -8234,7 +8274,8 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     const sourceCfg=getBot(ds.larkAppId).config;
     const cfg=internalOrigin?{...sourceCfg,triggerUserAuth:internalToolCredentialPolicy(sourceCfg,body.provider==='lark-cli'||body.provider===undefined?'lark-cli':'bytedcli')}:sourceCfg;
     if (action === 'auth-request' && 'provider' in body) {
-      return await handleProviderAuthRequest(res, ds, params.sessionId, body.provider, body.tenant, body.unattended, body.as,internalOrigin?{cfg,openId:internalOrigin.userOpenId,current:internalCurrent}:undefined);
+      return await handleProviderAuthRequest(res, ds, params.sessionId, body.provider, body.tenant, body.unattended, body.as,
+        internalOrigin ? { cfg, openId: internalOrigin.userOpenId, current: internalCurrent } : undefined, providerExecutionPeer);
     }
     // Only the daemon's verified, turn-bound dispatch can supply a delegated
     // human. The CLI still cannot choose a user or an application.
@@ -11382,6 +11423,7 @@ setSessionHistoryLiveObserver(observation => {
 });
 
 const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
+  readLocalHistory: (session, params) => readLocalSessionHistory(session, params, config.session.dataDir),
   findSessionRecord: sessionId => findSessionRecord(sessionId),
   resolveAppId: session => session.larkAppId || cachedLarkAppId || undefined,
   isTransportEnabled: (session, appId) => {

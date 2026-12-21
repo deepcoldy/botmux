@@ -455,6 +455,117 @@ describe('worker final-output topic transport', () => {
     expect(rearmScheduledSettlement).toHaveBeenCalledWith(ds, turnId);
   });
 
+  it('passes a routed receipt-only plugin final through the private suppression gate; the protected arm then rejects the synthetic anchor (#5832)', async () => {
+    const taskId = 'private_task_5828';
+    const turnId = `schedule:${taskId}:00000000-0000-4000-8000-000000000001`;
+    const privateChatId = `schedule-private:${taskId}`;
+    ds.chatId = privateChatId;
+    ds.chatType = 'p2p';
+    ds.scope = 'chat';
+    (ds.session as any).chatId = privateChatId;
+    (ds.session as any).chatType = 'p2p';
+    ds.session.scope = 'chat';
+    ds.session.rootMessageId = privateChatId;
+    ds.session.protectedResults = true;
+    ds.session.scheduledRun = { taskId, runId: 'run-private', turnId,
+      resultDelivery: { users: ['ou_scheduler'], chats: [] } };
+    ds.scheduledTurnCallers = new Map([[turnId, {
+      requestUserOpenId: 'ou_scheduler', requestUserUnionId: 'on_scheduler',
+      requestLarkAppId: APP, senderType: 'user', source: 'schedule_creator', taskId,
+    }]]);
+    activeSessions.clear(); activeSessions.set(activeSessionKey(ds), ds);
+    beginReplyTargetTurn(ds, undefined, turnId);
+    mkdirSync(join(home, 'outbound'));
+    const delivery = parseTrustedResultDelivery({ schemaVersion: 1, deliveryId: 'delivery_private_route_001',
+      readPolicy: 'receipt-only', markdown: 'SYNTHETIC_PRIVATE_ROUTE_RESULT' }, home);
+    const artifact = new PluginResultArtifactStore({ dataDir: config.session.dataDir }).create({
+      pluginId: 'data-mcp', delivery, ownerUnionId: 'on_scheduler', ownerOpenId: 'ou_scheduler',
+      larkAppId: APP, sessionId: ds.session.sessionId, turnId,
+    });
+    const sent: any[] = [];
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: (message: any) => {
+        sent.push(message);
+        if (message.type === 'plugin_result_delivery_check') {
+          setImmediate(() => worker.emit('message', {
+            type: 'plugin_result_delivery_check_result', requestId: message.requestId, current: true,
+          }));
+        }
+        return true;
+      }, stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+    worker.emit('message', { type: 'plugin_result_delivery', requestId: 'private_delivery',
+      sessionId: ds.session.sessionId, pluginId: 'data-mcp', turnId,
+      callerOpenId: 'ou_scheduler', callerUnionId: 'on_scheduler', deliveryId: delivery.deliveryId,
+      viewToken: artifact.viewToken, expiresAt: artifact.expiresAt, fileCount: 0,
+      responseKind: 'final', readPolicy: 'receipt-only' });
+    await waitFor(() => sent.some(message => message.type === 'plugin_result_delivery_result'));
+    // The PR's new explicitPrivateResult branch must clear the suppression gate
+    // for a routed receipt-only final. It must NOT be rejected as suppressed.
+    const result = sent.find(message => message.type === 'plugin_result_delivery_result'
+      && message.requestId === 'private_delivery');
+    expect(result?.error).not.toBe('delivery_suppressed_for_turn');
+    // NOTE: the receipt-only protected arm then keys ProtectedResultStore by
+    // ds.chatId, whose context validator only accepts oc_ ids. The synthetic
+    // schedule-private anchor is rejected there (protected_result_invalid_context),
+    // a pre-existing limitation of that plugin arm on master, not introduced here.
+    // The real scheduled final/reply route (sessionReply -> sendScheduledResult)
+    // delivers to the frozen recipient and is covered separately.
+    expect(result?.ok).toBe(false);
+    expect(result?.error).toBe('plugin_result_delivery_failed');
+    // The protected store fails before any provider send, so nothing reaches the
+    // virtual anchor or a recipient through this arm.
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(JSON.stringify(sent)).not.toContain('schedule-private');
+  });
+
+  it('suppresses a receipt-only plugin final for a private scheduled execution without an explicit route', async () => {
+    const taskId = 'private_task_noroute';
+    const turnId = `schedule:${taskId}:00000000-0000-4000-8000-000000000002`;
+    const privateChatId = `schedule-private:${taskId}`;
+    ds.chatId = privateChatId;
+    ds.chatType = 'p2p';
+    ds.scope = 'chat';
+    (ds.session as any).chatId = privateChatId;
+    (ds.session as any).chatType = 'p2p';
+    ds.session.scope = 'chat';
+    ds.session.rootMessageId = privateChatId;
+    ds.session.protectedResults = true;
+    ds.session.scheduledRun = { taskId, runId: 'run-private-noroute', turnId };
+    ds.scheduledTurnCallers = new Map([[turnId, {
+      requestUserOpenId: 'ou_scheduler', requestUserUnionId: 'on_scheduler',
+      requestLarkAppId: APP, senderType: 'user', source: 'schedule_creator', taskId,
+    }]]);
+    activeSessions.clear(); activeSessions.set(activeSessionKey(ds), ds);
+    beginReplyTargetTurn(ds, undefined, turnId);
+    mkdirSync(join(home, 'outbound'));
+    const delivery = parseTrustedResultDelivery({ schemaVersion: 1, deliveryId: 'delivery_private_noroute_1',
+      readPolicy: 'receipt-only', markdown: 'SYNTHETIC_PRIVATE_NO_ROUTE' }, home);
+    const artifact = new PluginResultArtifactStore({ dataDir: config.session.dataDir }).create({
+      pluginId: 'data-mcp', delivery, ownerUnionId: 'on_scheduler', ownerOpenId: 'ou_scheduler',
+      larkAppId: APP, sessionId: ds.session.sessionId, turnId,
+    });
+    const sent: any[] = [];
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: (message: any) => { sent.push(message); return true; },
+      stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+    worker.emit('message', { type: 'plugin_result_delivery', requestId: 'private_no_route',
+      sessionId: ds.session.sessionId, pluginId: 'data-mcp', turnId,
+      callerOpenId: 'ou_scheduler', callerUnionId: 'on_scheduler', deliveryId: delivery.deliveryId,
+      viewToken: artifact.viewToken, expiresAt: artifact.expiresAt, fileCount: 0,
+      responseKind: 'final', readPolicy: 'receipt-only' });
+    await waitFor(() => sent.some(message => message.type === 'plugin_result_delivery_result'));
+    expect(sent).toContainEqual(expect.objectContaining({
+      type: 'plugin_result_delivery_result', requestId: 'private_no_route', ok: false,
+      error: 'delivery_suppressed_for_turn',
+    }));
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.reply).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['sentinel terminal', 'nothing_to_send' as const],
     ['ordinary terminal', undefined],

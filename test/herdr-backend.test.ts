@@ -3387,6 +3387,34 @@ describe('HERDR spawn publishes a usable CLI PID', () => {
       expect(be.getChildPid()).toBe(21);
     } finally { be.kill(); }
   });
+  it('resolves the real CLI launched through a wrapper cliBin (claude-botmux execs claude)', () => {
+    setManagedLaunchResponses('claude', [{ match: a => a.includes('process-info'), reply: () => JSON.stringify({
+      result: { process_info: { shell_pid: 10, foreground_processes: [
+        { pid: 20, argv: ['/bin/helper', 'claude'] },
+        { pid: 21, argv: ['/usr/local/bin/claude', '--session-id', 'sid-1'] },
+      ] } },
+    }) }]);
+    const be = new HerdrBackend(SESSION);
+    try {
+      const wrapper = '/home/test/.claude/bin/claude-botmux';
+      be.spawn(wrapper, ['--session-id', 'sid-1'], { cwd: '/tmp', cols: 80, rows: 24, env: {}, cliBin: wrapper });
+      expect(be.getChildPid()).toBe(21);
+    } finally { be.kill(); }
+  });
+  it('prefers a foreground process named after the wrapper, as before', () => {
+    setManagedLaunchResponses('claude', [{ match: a => a.includes('process-info'), reply: () => JSON.stringify({
+      result: { process_info: { shell_pid: 10, foreground_processes: [
+        { pid: 20, argv: ['/home/test/.claude/bin/claude-botmux'] },
+        { pid: 21, argv: ['/usr/local/bin/claude'] },
+      ] } },
+    }) }]);
+    const be = new HerdrBackend(SESSION);
+    try {
+      const wrapper = '/home/test/.claude/bin/claude-botmux';
+      be.spawn(wrapper, [], { cwd: '/tmp', cols: 80, rows: 24, env: {}, cliBin: wrapper });
+      expect(be.getChildPid()).toBe(20);
+    } finally { be.kill(); }
+  });
   it.each(['claude', 'codex'])('resolves reattached %s', cli => {
     setHerdrResponses([
       { match: a => a[0] === 'session' && a[1] === 'list', reply: () => EXISTING_SESSION_REPLY },

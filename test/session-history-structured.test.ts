@@ -709,6 +709,23 @@ describe('media proxy MIME sniffing, anti-XSS headers, and anti-IDOR checks', ()
 });
 
 describe('session history routes: compatibility, pagination, reactions, merge-forward & auth', () => {
+  it('reads a private schedule execution locally without querying Feishu or its cache', async () => {
+    const session = { sessionId: 'schedule-local', chatId: 'schedule-private:abcdef12:run', larkAppId: 'cli_test', scope: 'chat' as const };
+    const local = { ok: true, source: 'local', scope: 'chat', messages: [{ messageId: 'local-output', content: 'Sync completed' }], hasMore: false };
+    const readLocalHistory = vi.fn(() => local);
+    const list = vi.fn(async () => { throw new Error('virtual anchor reached Feishu'); });
+    const cache = { read: vi.fn(async () => { throw new Error('virtual anchor reached Feishu cache'); }) };
+    const res = makeMockRes();
+    await handleSessionHistoryGet(makeMockReq('/api/sessions/schedule-local/history?cache=prefer'), res.res, session.sessionId, {
+      findSessionRecord: () => session, resolveAppId: () => 'cli_test', isTransportEnabled: () => true,
+      readBotInfosRaw: () => [], getSelfIdentity: () => undefined, errorText: String,
+      readLocalHistory, listSessionMessagesPage: list, historyCache: cache,
+    } as unknown as SessionHistoryRouteDeps);
+    expect(res.status).toBe(200);
+    expect(res.json()).toEqual(local);
+    expect(readLocalHistory).toHaveBeenCalledWith(session, expect.any(URLSearchParams));
+    expect(list).not.toHaveBeenCalled(); expect(cache.read).not.toHaveBeenCalled();
+  });
   it('rejects an invalid bound page token as a client error without reading history', async () => {
     const session: SessionHistorySessionRecord = {
       sessionId: 'sess-invalid-cursor',

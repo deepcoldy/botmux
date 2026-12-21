@@ -1446,6 +1446,8 @@ describe('Advisor picker settings (bots.json claudeAdvisorButton / claudeAdvisor
 });
 
 describe('Codex App details card action', () => {
+  beforeEach(() => { vi.mocked(getBot).mockReturnValue(botWith({ cotEnabled: false })); });
+  afterEach(() => { vi.mocked(getBot).mockReturnValue(botWith({})); });
   it('requires a current authorized click and sends only one native bubble after completion', async () => {
     expect(sensitiveCardActionMeta('open_execution_details')).toBeDefined();
     const ds = makeDs({ sessionOverrides: { cliId: 'codex-app' }, currentTurnId: 'om_task', streamCardNonce: 'abc' });
