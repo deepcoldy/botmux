@@ -1118,6 +1118,8 @@ export interface DaemonSession {
    *  the CLI transcript after worker restart; unlike Session.model it follows
    *  in-session `/model` switches. */
   activeModel?: string;
+  /** Only the matching restart observer may use this live snapshot as a switch receipt. */
+  codexAppRestartRuntime?: { attemptId: string; model: string; reasoningEffort?: string };
   /** True when `activeModel` was only re-seeded from pre-spawn transcript/DB
    *  history (not a live post-spawn turn), so statusline validation prefers the
    *  new launch model over the historical seed. */
