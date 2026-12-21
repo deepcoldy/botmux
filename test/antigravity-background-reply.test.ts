@@ -5,8 +5,10 @@ import { join } from 'node:path';
 import {
   AntigravityBackgroundReplyPreview,
   antigravityDeferredPreservedFinalSuppressed,
+  antigravityFoldedSuccessorFinalCoversCandidate,
   antigravityPreviewSuppressedByFinalSend,
-  hasAntigravityFoldedSuccessorDeliveredFinal,
+  buildAntigravityDeferredPreservedBatch,
+  resolveAntigravityFoldedSuccessorFinalDelivery,
   isAntigravityBackgroundReply,
   isAntigravityOrdinaryProgress,
   shouldDeferAntigravityPreservedFinal,
@@ -2435,7 +2437,9 @@ describe('publishAntigravityBackgroundReply production entry (#5304)', () => {
   });
 });
 
-describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred preserved suppression)', () => {
+describe('resolveAntigravityFoldedSuccessorFinalDelivery (folded batch deferred preserved settlement)', () => {
+  const hasFoldedSuccessor = (input: Parameters<typeof resolveAntigravityFoldedSuccessorFinalDelivery>[0]) =>
+    resolveAntigravityFoldedSuccessorFinalDelivery(input) !== undefined;
   const baseScope = {
     sessionId: 'sid-folded',
     chatId: 'oc_test',
@@ -2444,6 +2448,7 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
   };
   const hostTurn = {
     turnId: 'om_turn_a',
+    antigravityFoldedChainId: 'folded-chain-1',
     markTimeMs: 1_000_000,
     started: true,
     terminalStatus: 'ambiguous' as const,
@@ -2451,12 +2456,14 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
   };
   const midTurn = {
     turnId: 'om_turn_b',
+    antigravityFoldedChainId: 'folded-chain-1',
     markTimeMs: 1_050_000,
     started: true,
     terminalStatus: 'completed' as const,
   };
   const finalTurn = {
     turnId: 'om_turn_c',
+    antigravityFoldedChainId: 'folded-chain-1',
     markTimeMs: 1_100_000,
     started: true,
     terminalStatus: 'completed' as const,
@@ -2493,7 +2500,7 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
   };
 
   it('suppresses a superseded host turn when it sent own-thread progress and a folded successor delivered final', () => {
-    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+    expect(hasFoldedSuccessor({
       ...baseScope,
       turn: hostTurn,
       precedingTurns: [],
@@ -2503,7 +2510,7 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
   });
 
   it('suppresses an intermediate folded turn whose progress was still stamped with the superseded host turnId', () => {
-    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+    expect(hasFoldedSuccessor({
       ...baseScope,
       turn: midTurn,
       precedingTurns: [hostTurn],
@@ -2513,7 +2520,7 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
   });
 
   it('fails closed when the superseded host had zero explicit botmux send markers (never swallows an unsent conclusion)', () => {
-    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+    expect(hasFoldedSuccessor({
       ...baseScope,
       turn: hostTurn,
       precedingTurns: [],
@@ -2537,7 +2544,7 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
       targetChatId: 'oc_other',
     };
     for (const marker of [dispatchReport, terminalIndependent, crossChatProgress]) {
-      expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+      expect(hasFoldedSuccessor({
         ...baseScope,
         turn: hostTurn,
         precedingTurns: [],
@@ -2559,7 +2566,7 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
       targetRootMessageId: 'om_other_root',
     };
     for (const badFinal of [otherChatFinal, otherTopicFinal]) {
-      expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+      expect(hasFoldedSuccessor({
         ...baseScope,
         turn: hostTurn,
         precedingTurns: [],
@@ -2570,7 +2577,7 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
   });
 
   it('fails closed on endedWithError, failed/aborted successor, non-send modes, and non-superseded turns', () => {
-    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+    expect(hasFoldedSuccessor({
       ...baseScope,
       turn: hostTurn,
       precedingTurns: [],
@@ -2578,14 +2585,14 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
       markers: [hostProgress, successorFinal],
       endedWithError: true,
     })).toBe(false);
-    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+    expect(hasFoldedSuccessor({
       ...baseScope,
       turn: hostTurn,
       precedingTurns: [],
       followingTurns: [{ ...finalTurn, terminalStatus: 'failed' }],
       markers: [hostProgress, successorFinal],
     })).toBe(false);
-    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+    expect(hasFoldedSuccessor({
       ...baseScope,
       adoptMode: true,
       turn: hostTurn,
@@ -2593,7 +2600,7 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
       followingTurns: [finalTurn],
       markers: [hostProgress, successorFinal],
     })).toBe(false);
-    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+    expect(hasFoldedSuccessor({
       ...baseScope,
       zeroPrompt: true,
       turn: hostTurn,
@@ -2601,7 +2608,7 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
       followingTurns: [finalTurn],
       markers: [hostProgress, successorFinal],
     })).toBe(false);
-    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+    expect(hasFoldedSuccessor({
       ...baseScope,
       replyDelivery: 'transcript',
       turn: hostTurn,
@@ -2609,7 +2616,7 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
       followingTurns: [finalTurn],
       markers: [hostProgress, successorFinal],
     })).toBe(false);
-    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+    expect(hasFoldedSuccessor({
       ...baseScope,
       turn: { ...hostTurn, terminalStatus: 'completed', terminalErrorCode: undefined },
       precedingTurns: [],
@@ -2618,7 +2625,392 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
     })).toBe(false);
   });
 
-  it('suppresses accumulated Waiting placeholders from folded Turn A + Turn B in live worker settlement when Turn C delivers final', () => {
+  it('accepts root-owned activity for a later superseded host in the same chain', () => {
+    expect(hasFoldedSuccessor({
+      ...baseScope,
+      turn: {
+        ...midTurn,
+        terminalStatus: 'ambiguous' as const,
+        terminalErrorCode: 'antigravity_turn_superseded',
+      },
+      precedingTurns: [hostTurn],
+      followingTurns: [finalTurn],
+      markers: [midProgressUnderHost, successorFinal],
+    })).toBe(true);
+  });
+
+  it('fails closed without queue-proven lineage or when final/activity belongs to another chain', () => {
+    expect(hasFoldedSuccessor({
+      ...baseScope,
+      turn: { ...hostTurn, antigravityFoldedChainId: undefined },
+      precedingTurns: [],
+      followingTurns: [{ ...finalTurn, antigravityFoldedChainId: undefined }],
+      markers: [hostProgress, successorFinal],
+    })).toBe(false);
+    expect(hasFoldedSuccessor({
+      ...baseScope,
+      turn: hostTurn,
+      precedingTurns: [],
+      followingTurns: [{ ...finalTurn, antigravityFoldedChainId: 'folded-chain-2' }],
+      markers: [hostProgress, successorFinal],
+    })).toBe(false);
+    expect(hasFoldedSuccessor({
+      ...baseScope,
+      turn: midTurn,
+      precedingTurns: [{ ...hostTurn, antigravityFoldedChainId: 'folded-chain-2' }],
+      followingTurns: [finalTurn],
+      markers: [midProgressUnderHost, successorFinal],
+    })).toBe(false);
+    expect(hasFoldedSuccessor({
+      ...baseScope,
+      turn: hostTurn,
+      precedingTurns: [],
+      followingTurns: [finalTurn],
+      markers: [{ ...hostProgress, turnId: 'om_other_chain_activity' }, successorFinal],
+    })).toBe(false);
+  });
+
+  it('fails closed on the current or an earlier intermediate structured_turn_aborted', () => {
+    expect(hasFoldedSuccessor({
+      ...baseScope,
+      turn: { ...midTurn, terminalStatus: 'ambiguous' as const, terminalErrorCode: 'structured_turn_aborted' },
+      precedingTurns: [hostTurn],
+      followingTurns: [finalTurn],
+      markers: [midProgressUnderHost, successorFinal],
+    })).toBe(false);
+    expect(hasFoldedSuccessor({
+      ...baseScope,
+      turn: midTurn,
+      precedingTurns: [hostTurn, {
+        turnId: 'om_turn_aborted_between', antigravityFoldedChainId: 'folded-chain-1', started: true,
+        terminalStatus: 'ambiguous' as const, terminalErrorCode: 'structured_turn_aborted',
+      }],
+      followingTurns: [finalTurn],
+      markers: [midProgressUnderHost, successorFinal],
+    })).toBe(false);
+  });
+
+  it('rejects activity that landed only after the latest successor final', () => {
+    expect(hasFoldedSuccessor({
+      ...baseScope,
+      turn: hostTurn,
+      precedingTurns: [],
+      followingTurns: [finalTurn],
+      markers: [{ ...hostProgress, sentAtMs: successorFinal.sentAtMs + 1 }, successorFinal],
+    })).toBe(false);
+  });
+
+  it('covers a candidate only with the successor final complete content fingerprint', () => {
+    const candidate = '完整结论：构建失败，需要回滚。';
+    const exactFinal = { ...successorFinal, ...buildBridgeSendMarkerContent(candidate) };
+    const delivery = resolveAntigravityFoldedSuccessorFinalDelivery({
+      ...baseScope,
+      turn: hostTurn,
+      precedingTurns: [],
+      followingTurns: [finalTurn],
+      markers: [hostProgress, exactFinal],
+    });
+    expect(delivery).toBeDefined();
+    expect(antigravityFoldedSuccessorFinalCoversCandidate(candidate, delivery)).toBe(true);
+    expect(antigravityFoldedSuccessorFinalCoversCandidate('另一条从未投递的结论', delivery)).toBe(false);
+    expect(antigravityFoldedSuccessorFinalCoversCandidate(candidate, resolveAntigravityFoldedSuccessorFinalDelivery({
+      ...baseScope,
+      turn: hostTurn,
+      precedingTurns: [],
+      followingTurns: [finalTurn],
+      markers: [hostProgress, successorFinal],
+    }))).toBe(false);
+
+    const longCandidate = `完整正文${'x'.repeat(4_500)}`;
+    const truncatedLegacyFinal = {
+      ...successorFinal,
+      ...buildBridgeSendMarkerContent(longCandidate),
+      contentHash: undefined,
+    };
+    expect(antigravityFoldedSuccessorFinalCoversCandidate(longCandidate, {
+      finalMarkers: [truncatedLegacyFinal], latestFinalSentAtMs: successorFinal.sentAtMs,
+    })).toBe(false);
+  });
+
+  it('delivers a unique host conclusion while suppressing only the exactly covered sibling candidate', () => {
+    vi.useFakeTimers({ now: 1_797_845_800_000 });
+    const h = rig();
+    const covered = '已覆盖结论：域名问题已经答复。';
+    const unique = '独有结论：构建产物校验失败，必须回滚。';
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = false;
+      const turnAMarkedAt = Date.now();
+      h.queue.mark('om_mixed_host', '检查构建并答复域名问题', turnAMarkedAt);
+      h.append(user('检查构建并答复域名问题'), running, answer(covered));
+      vi.advanceTimersByTime(2_000);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-unique' },
+        answer(unique),
+      );
+      vi.advanceTimersByTime(2_000);
+      h.queue.mark('om_mixed_successor', '继续处理', Date.now());
+      h.append(user('继续处理'));
+      vi.advanceTimersByTime(1_000);
+      h.markers([
+        {
+          sessionId: 'sid-background', turnId: 'om_mixed_host', responseKind: 'progress',
+          messageId: 'om_mixed_progress', sentAtMs: turnAMarkedAt + 500,
+          deliveryKind: 'current_session_send', targetChatId: 'oc_test', targetRootMessageId: 'om_root',
+          ...buildBridgeSendMarkerContent('一条与两个候选都无关的 progress'),
+        },
+        {
+          sessionId: 'sid-background', turnId: 'om_mixed_successor', responseKind: 'final',
+          messageId: 'om_mixed_final', sentAtMs: Date.now(),
+          deliveryKind: 'current_session_send', targetChatId: 'oc_test', targetRootMessageId: 'om_root',
+          ...buildBridgeSendMarkerContent(covered),
+        },
+      ]);
+      h.append(answer('BOTMUX_NOTHING_TO_SEND'));
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      h.settle();
+
+      const delivered = h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg.type === 'absorbed_reply' || msg.type === 'final_output');
+      expect(delivered).toEqual([expect.objectContaining({
+        type: 'absorbed_reply', turnId: 'om_mixed_host', answer: unique, antigravityPreservedFinal: true,
+      })]);
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals({ turnId: 'om_mixed_host' })).toEqual([]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('cleans each candidate before combining and drops only visible-empty sources', () => {
+    const citation = '<oai-mem-citation><citation_entries></citation_entries><rollout_ids></rollout_ids></oai-mem-citation>';
+    const batch = buildAntigravityDeferredPreservedBatch([
+      { uuid: 'first', timestampMs: 1, kind: 'cot', text: 'FIRST_VISIBLE\nBOTMUX_NOTHING_TO_SEND' },
+      { uuid: 'sentinel-only', timestampMs: 2, kind: 'cot', text: 'BOTMUX_NOTHING_TO_SEND' },
+      { uuid: 'citation-only', timestampMs: 3, kind: 'cot', text: citation },
+      { uuid: 'last', timestampMs: 4, kind: 'cot', text: 'SECOND_VISIBLE' },
+    ]);
+    expect(batch).toMatchObject({
+      text: 'FIRST_VISIBLE\n\nSECOND_VISIBLE',
+      assistantMessage: 'FIRST_VISIBLE\n\nSECOND_VISIBLE',
+      antigravityBackgroundProgress: true,
+    });
+    expect(buildAntigravityDeferredPreservedBatch([
+      { uuid: 'sentinel-only', timestampMs: 1, kind: 'cot', text: 'BOTMUX_NOTHING_TO_SEND' },
+      { uuid: 'citation-only', timestampMs: 2, kind: 'cot', text: citation },
+    ])).toBeUndefined();
+  });
+
+  function stageVisibleEmptyIntermediate(
+    h: ReturnType<typeof rig>, namespace: string, texts: [string, string], finalBody: string,
+  ): string {
+    h.scope.replyDeliveryMode = () => 'send';
+    h.scope.lastInitConfig.followUpReply = false;
+    const a = `om_${namespace}_a`;
+    const b = `om_${namespace}_b`;
+    const c = `om_${namespace}_c`;
+    const aAt = Date.now();
+    h.queue.mark(a, `${namespace} A`, aAt);
+    h.append(user(`${namespace} A`), running);
+    vi.advanceTimersByTime(1_000);
+    h.queue.mark(b, `${namespace} B`, Date.now());
+    h.append(
+      user(`${namespace} B`),
+      { type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: native/${namespace}-1` },
+      answer(texts[0]),
+    );
+    vi.advanceTimersByTime(1_000);
+    h.append(
+      { type: 'SYSTEM_MESSAGE', content: `<SYSTEM_MESSAGE>\n[Message] sender=native/${namespace}-1 content=Task finished\n</SYSTEM_MESSAGE>` },
+      { type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: native/${namespace}-2` },
+      answer(texts[1]),
+    );
+    vi.advanceTimersByTime(1_000);
+    h.queue.mark(c, `${namespace} C`, Date.now());
+    h.append(user(`${namespace} C`));
+    h.markers([
+      {
+        sessionId: 'sid-background', turnId: a, responseKind: 'progress',
+        messageId: `om_${namespace}_activity`, sentAtMs: aAt + 1_100,
+        deliveryKind: 'current_session_send', targetChatId: 'oc_test', targetRootMessageId: 'om_root',
+      },
+      {
+        sessionId: 'sid-background', turnId: c, responseKind: 'final',
+        messageId: `om_${namespace}_final`, sentAtMs: Date.now(),
+        deliveryKind: 'current_session_send', targetChatId: 'oc_test', targetRootMessageId: 'om_root',
+        ...buildBridgeSendMarkerContent(finalBody),
+      },
+    ]);
+    h.append(answer('BOTMUX_NOTHING_TO_SEND'));
+    h.scope.screen = '? for shortcuts';
+    h.scope.newTask = false;
+    h.tick();
+    vi.advanceTimersByTime(1_000);
+    h.tick();
+    return b;
+  }
+
+  it('retains only the visible source on combined IPC failure and clears both after retry', () => {
+    vi.useFakeTimers({ now: 1_797_845_950_000 });
+    const h = rig();
+    const citation = '<oai-mem-citation><citation_entries></citation_entries><rollout_ids></rollout_ids></oai-mem-citation>';
+    try {
+      const b = stageVisibleEmptyIntermediate(h, 'mixed_ipc', ['MIXED_VISIBLE\nBOTMUX_NOTHING_TO_SEND', citation], 'UNRELATED');
+      const preview = h.scope.antigravityBackgroundReplyPreview;
+      expect(preview.peekDeferredPreservedFinals({ turnId: b })).toHaveLength(2);
+      h.scope.send.mockImplementationOnce(() => { throw new Error('mixed batch IPC failure'); });
+      expect(() => h.settle()).toThrow('mixed batch IPC failure');
+      expect(preview.peekDeferredPreservedFinals({ turnId: b }).map((candidate: any) => candidate.text))
+        .toEqual(['MIXED_VISIBLE\nBOTMUX_NOTHING_TO_SEND']);
+      h.scope.send.mockClear();
+      h.settle();
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg.type === 'absorbed_reply' && msg.turnId === b))
+        .toEqual([expect.objectContaining({ answer: 'MIXED_VISIBLE' })]);
+      expect(preview.peekDeferredPreservedFinals({ turnId: b })).toEqual([]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('retires visible-empty sources when the cleaned whole batch is covered', () => {
+    vi.useFakeTimers({ now: 1_797_846_050_000 });
+    const h = rig();
+    const citation = '<oai-mem-citation><citation_entries></citation_entries><rollout_ids></rollout_ids></oai-mem-citation>';
+    try {
+      const b = stageVisibleEmptyIntermediate(h, 'covered_empty', ['COVERED_VISIBLE', citation], 'COVERED_VISIBLE');
+      h.settle();
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg.type === 'absorbed_reply' && msg.turnId === b)).toEqual([]);
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals({ turnId: b })).toEqual([]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('retires a batch whose sources all become visible-empty', () => {
+    vi.useFakeTimers({ now: 1_797_846_150_000 });
+    const h = rig();
+    const citation = '<oai-mem-citation><citation_entries></citation_entries><rollout_ids></rollout_ids></oai-mem-citation>';
+    try {
+      const b = stageVisibleEmptyIntermediate(h, 'all_empty', ['BOTMUX_NOTHING_TO_SEND', citation], 'UNRELATED');
+      h.settle();
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg.type === 'absorbed_reply' && msg.turnId === b)).toEqual([]);
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals({ turnId: b })).toEqual([]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('does not expose a non-final candidate trailing sentinel inside a combined worker reply', () => {
+    vi.useFakeTimers({ now: 1_797_845_850_000 });
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = false;
+      const aAt = Date.now();
+      h.queue.mark('om_batch_sentinel_a', 'batch A', aAt);
+      h.append(user('batch A'), running, answer('A_WAIT'));
+      vi.advanceTimersByTime(1_000);
+      h.queue.mark('om_batch_sentinel_b', 'batch B', Date.now());
+      h.append(
+        user('batch B'),
+        { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-b1' },
+        answer('B_FIRST_VISIBLE\nBOTMUX_NOTHING_TO_SEND'),
+      );
+      vi.advanceTimersByTime(1_000);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-b1 content=Task finished\n</SYSTEM_MESSAGE>' },
+        { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-b2' },
+        answer('B_SECOND_VISIBLE'),
+      );
+      vi.advanceTimersByTime(1_000);
+      h.queue.mark('om_batch_sentinel_c', 'batch C', Date.now());
+      h.append(user('batch C'));
+      h.markers([
+        {
+          sessionId: 'sid-background', turnId: 'om_batch_sentinel_a', responseKind: 'progress',
+          messageId: 'om_batch_activity', sentAtMs: aAt + 1_100,
+          deliveryKind: 'current_session_send', targetChatId: 'oc_test', targetRootMessageId: 'om_root',
+        },
+        {
+          sessionId: 'sid-background', turnId: 'om_batch_sentinel_c', responseKind: 'final',
+          messageId: 'om_batch_final', sentAtMs: Date.now(),
+          deliveryKind: 'current_session_send', targetChatId: 'oc_test', targetRootMessageId: 'om_root',
+          ...buildBridgeSendMarkerContent('UNRELATED_SUCCESSOR_FINAL'),
+        },
+      ]);
+      h.append(answer('BOTMUX_NOTHING_TO_SEND'));
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      h.settle();
+
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg.type === 'absorbed_reply' && msg.turnId === 'om_batch_sentinel_b'))
+        .toEqual([expect.objectContaining({ answer: 'B_FIRST_VISIBLE\n\nB_SECOND_VISIBLE' })]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('does not repost a combined carrier already delivered verbatim as the successor final', () => {
+    vi.useFakeTimers({ now: 1_797_845_900_000 });
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = false;
+      const aAt = Date.now();
+      h.queue.mark('om_exact_batch_a', 'exact batch A', aAt);
+      h.append(user('exact batch A'), running, answer('EXACT_FIRST'));
+      vi.advanceTimersByTime(1_000);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-exact-2' },
+        answer('EXACT_SECOND'),
+      );
+      vi.advanceTimersByTime(1_000);
+      h.queue.mark('om_exact_batch_b', 'exact batch B', Date.now());
+      h.append(user('exact batch B'));
+      h.markers([
+        {
+          sessionId: 'sid-background', turnId: 'om_exact_batch_a', responseKind: 'progress',
+          messageId: 'om_exact_activity', sentAtMs: aAt + 500,
+          deliveryKind: 'current_session_send', targetChatId: 'oc_test', targetRootMessageId: 'om_root',
+        },
+        {
+          sessionId: 'sid-background', turnId: 'om_exact_batch_b', responseKind: 'final',
+          messageId: 'om_exact_final', sentAtMs: Date.now(),
+          deliveryKind: 'current_session_send', targetChatId: 'oc_test', targetRootMessageId: 'om_root',
+          ...buildBridgeSendMarkerContent('EXACT_FIRST\n\nEXACT_SECOND'),
+        },
+      ]);
+      h.append(answer('BOTMUX_NOTHING_TO_SEND'));
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      h.settle();
+
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg.type === 'absorbed_reply' && msg.turnId === 'om_exact_batch_a'))
+        .toEqual([]);
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals({ turnId: 'om_exact_batch_a' }))
+        .toEqual([]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('coalesces unproven waiting placeholders without dropping text after a same-chain successor final', () => {
     vi.useFakeTimers({ now: 1_797_845_750_000 });
     const h = rig();
     try {
@@ -2655,8 +3047,6 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
         user('顺便问下域名成本'),
         { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-send-b' },
         answer('Answered the domain question via botmux; waiting for task-3.'),
-        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-send-b content=Task finished\n</SYSTEM_MESSAGE>' },
-        answer('BOTMUX_NOTHING_TO_SEND'),
       );
       expect(h.scope.send).not.toHaveBeenCalled();
 
@@ -2703,22 +3093,55 @@ describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred pre
         },
       ]);
       h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-3 content=Task finished\n</SYSTEM_MESSAGE>' },
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-send-b content=Task finished\n</SYSTEM_MESSAGE>' },
         { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-4 content=Task finished\n</SYSTEM_MESSAGE>' },
         answer('BOTMUX_NOTHING_TO_SEND'),
       );
+      const foldedTurns = h.queue.peek();
+      const foldedChainId = foldedTurns[0]?.antigravityFoldedChainId;
+      expect(typeof foldedChainId).toBe('string');
+      expect(foldedTurns.map(turn => ({ turnId: turn.turnId, chainId: turn.antigravityFoldedChainId }))).toEqual([
+        { turnId: 'om_folded_a', chainId: foldedChainId },
+        { turnId: 'om_folded_b', chainId: foldedChainId },
+        { turnId: 'om_folded_c', chainId: foldedChainId },
+      ]);
 
       h.scope.screen = '? for shortcuts';
       h.scope.newTask = false;
       h.tick();
       vi.advanceTimersByTime(1000);
       h.tick();
+
+      // A failed combined IPC must retain every source candidate. The restored
+      // queue then retries the same batch without dropping or splitting it.
+      h.scope.send.mockImplementationOnce(() => { throw new Error('injected combined IPC failure'); });
+      expect(() => h.settle()).toThrow('injected combined IPC failure');
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals({ turnId: 'om_folded_a' }))
+        .toHaveLength(3);
+      h.scope.send.mockClear();
       h.settle();
 
-      // None of Turn A's, Turn B's, or Turn C's deferred English waiting placeholders may leak.
-      const leakedReplies = h.scope.send.mock.calls
+      // A's three unproven waiting texts share one lossless carrier; B's unique
+      // answer remains visible. C's own exact final suppresses its waiting text.
+      const deliveredPreserved = h.scope.send.mock.calls
         .map(([msg]: any[]) => msg)
         .filter((msg: any) => msg?.type === 'absorbed_reply' || msg?.type === 'final_output');
-      expect(leakedReplies).toEqual([]);
+      expect(deliveredPreserved.map((msg: any) => msg.turnId)).toEqual(['om_folded_a', 'om_folded_b']);
+      expect(deliveredPreserved[0]).toMatchObject({
+        type: 'absorbed_reply',
+        answer: [
+          'Waiting for SCM build 1.0.0.16 (~6 min).',
+          'Waiting for SCM build 1.0.0.17 (240s timer).',
+          'Waiting for SCM build 1.0.0.19 (390s timer).',
+        ].join('\n\n'),
+        antigravityPreservedFinal: true,
+      });
+      expect(deliveredPreserved[1]).toMatchObject({
+        type: 'absorbed_reply',
+        answer: 'Answered the domain question via botmux; waiting for task-3.',
+        antigravityPreservedFinal: true,
+      });
       expect(h.terminals).toContainEqual({ turnId: 'om_folded_c', status: 'completed' });
     } finally {
       h.close();

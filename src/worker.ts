@@ -9,8 +9,10 @@ import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authori
 import {
   AntigravityBackgroundReplyPreview,
   antigravityDeferredPreservedFinalSuppressed,
+  antigravityFoldedSuccessorFinalCoversCandidate,
   antigravityPreviewSuppressedByFinalSend,
-  hasAntigravityFoldedSuccessorDeliveredFinal,
+  buildAntigravityDeferredPreservedBatch,
+  resolveAntigravityFoldedSuccessorFinalDelivery,
   shouldDeferAntigravityPreservedFinal,
   shouldEmitAntigravityBackgroundReply,
 } from './services/antigravity-background-reply.js';
@@ -30940,26 +30942,29 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
           ? candidateFinalPostContent
           : undefined;
         const deliveryScope = { chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId };
-        const foldedSuccessorFinalDelivered = typeof hasAntigravityFoldedSuccessorDeliveredFinal === 'function'
-          && hasAntigravityFoldedSuccessorDeliveredFinal({
-            turn,
-            precedingTurns: ready.slice(0, i),
-            followingTurns: foldedTailTurns,
-            markers,
-            endedWithError: antigravityTailEndedWithError,
-            adoptMode,
-            zeroPrompt: lastInitConfig?.promptInjection === 'none',
-            replyDelivery: deliveryMode,
-            sessionId,
-            ...deliveryScope,
-          });
+        const foldedSuccessorFinalDelivery = typeof resolveAntigravityFoldedSuccessorFinalDelivery === 'function'
+          ? resolveAntigravityFoldedSuccessorFinalDelivery({
+              turn,
+              precedingTurns: ready.slice(0, i),
+              followingTurns: foldedTailTurns,
+              markers,
+              endedWithError: antigravityTailEndedWithError,
+              adoptMode,
+              zeroPrompt: lastInitConfig?.promptInjection === 'none',
+              replyDelivery: deliveryMode,
+              sessionId,
+              ...deliveryScope,
+            })
+          : undefined;
+        const deferredCandidatesToDeliver: CodexBridgeEvent[] = [];
         for (const deferredCandidate of deferredPreservedFinals) {
-          if (antigravityDeferredPreservedFinalSuppressed({
+          const coveredByFoldedSuccessor = typeof antigravityFoldedSuccessorFinalCoversCandidate === 'function'
+            && antigravityFoldedSuccessorFinalCoversCandidate(deferredCandidate.text, foldedSuccessorFinalDelivery);
+          if (coveredByFoldedSuccessor || antigravityDeferredPreservedFinalSuppressed({
             ...turn,
             candidateText: deferredCandidate.text,
             turnFinalText: turn.finalText,
             foldedHostFinalDelivered: foldedHostFinalMarkers.length > 0,
-            foldedSuccessorFinalDelivered,
             supersededFinalDelivered: supersededFinalMarkers.length > 0,
             markers,
             nextBoundaryMs,
@@ -30972,34 +30977,98 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
             continue;
           }
           const deferredVisibleText = bridgePostText(deferredCandidate.text, adoptMode);
+          if (!deferredVisibleText.trim()) {
+            // Sentinel/citation-only preservation has no user-visible body to
+            // recover. Retire it independently of whether a batch is formed.
+            antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
+            continue;
+          }
           if (willEmitFinalPostContent !== undefined && deferredVisibleText === willEmitFinalPostContent) {
             // Do not clear before the authoritative final's IPC succeeds below.
             sameTextDeferredPreservedFinals.push(deferredCandidate);
             continue;
           }
-          const preview = antigravityBackgroundReplyPreview.take(turn, deferredCandidate, {
-            sessionId,
-            ...deliveryScope,
-            adoptMode,
-            replyDelivery: deliveryMode,
-            markers,
-            nextBoundaryMs,
-            recoverExpiredPreservedFinal: true,
+          deferredCandidatesToDeliver.push(deferredCandidate);
+        }
+        const deliverDeferredCandidates = (candidates: readonly CodexBridgeEvent[]) => {
+          for (const deferredCandidate of candidates) {
+            const deferredVisibleText = bridgePostText(deferredCandidate.text, adoptMode);
+            const preview = antigravityBackgroundReplyPreview.take(turn, deferredCandidate, {
+              sessionId,
+              ...deliveryScope,
+              adoptMode,
+              replyDelivery: deliveryMode,
+              markers,
+              nextBoundaryMs,
+              recoverExpiredPreservedFinal: true,
+            });
+            if (preview) {
+              // A successful IPC handoff is positive settlement. If send throws,
+              // retain the candidate so the restored turn can retry it.
+              send({ ...preview, antigravityPreservedFinal: true });
+              antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
+              continue;
+            }
+            // Undefined take is not delivery evidence. Retire only an acknowledged
+            // delivery or an existing authoritative-final handoff; otherwise leave
+            // the candidate recoverable instead of silently dropping its last copy.
+            if (antigravityBackgroundReplyPreview.hasAcknowledgedText?.(turn, deferredVisibleText, Date.now(), deliveryScope)
+              || antigravityBackgroundReplyPreview.hasFinalHandoffText?.(turn, deferredVisibleText, deliveryScope)) {
+              antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
+            }
+          }
+        };
+        if (foldedSuccessorFinalDelivery && deferredCandidatesToDeliver.length > 1
+          && typeof buildAntigravityDeferredPreservedBatch === 'function') {
+          // Do not re-post an individually acknowledged/handoff candidate as part
+          // of a combined carrier while recovering an interrupted settlement.
+          const unacknowledged = deferredCandidatesToDeliver.filter(deferredCandidate => {
+            const visible = bridgePostText(deferredCandidate.text, adoptMode);
+            const settled = antigravityBackgroundReplyPreview.hasAcknowledgedText?.(
+              turn, visible, Date.now(), deliveryScope,
+            ) || antigravityBackgroundReplyPreview.hasFinalHandoffText?.(turn, visible, deliveryScope);
+            if (settled) antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
+            return !settled;
           });
-          if (preview) {
-            // A successful IPC handoff is positive settlement. If send throws,
-            // retain the candidate so the restored turn can retry it.
-            send({ ...preview, antigravityPreservedFinal: true });
-            antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
-            continue;
+          const batch = buildAntigravityDeferredPreservedBatch(unacknowledged);
+          if (!batch) {
+            deliverDeferredCandidates(unacknowledged);
+          } else if (typeof antigravityFoldedSuccessorFinalCoversCandidate === 'function'
+            && antigravityFoldedSuccessorFinalCoversCandidate(batch.text, foldedSuccessorFinalDelivery)) {
+            // Individual parts may not match the final separately while their
+            // lossless combination does. Positive whole-batch proof suppresses
+            // every source before any new IPC; otherwise delivery stays fail-open.
+            for (const deferredCandidate of unacknowledged) {
+              antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
+            }
+          } else {
+            const batchVisibleText = bridgePostText(batch.text, adoptMode);
+            const preview = antigravityBackgroundReplyPreview.take(turn, batch, {
+              sessionId,
+              ...deliveryScope,
+              adoptMode,
+              replyDelivery: deliveryMode,
+              markers,
+              nextBoundaryMs,
+              recoverExpiredPreservedFinal: true,
+            });
+            if (preview) {
+              // Atomic at the deferred-store level: every source candidate is
+              // cleared only after the single combined carrier's IPC succeeds.
+              send({ ...preview, antigravityPreservedFinal: true });
+              for (const deferredCandidate of unacknowledged) {
+                antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
+              }
+            } else if (antigravityBackgroundReplyPreview.hasAcknowledgedText?.(
+              turn, batchVisibleText, Date.now(), deliveryScope,
+            ) || antigravityBackgroundReplyPreview.hasFinalHandoffText?.(turn, batchVisibleText, deliveryScope)) {
+              for (const deferredCandidate of unacknowledged) {
+                antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
+              }
+            }
           }
-          // Undefined take is not delivery evidence. Retire only an acknowledged
-          // delivery or an existing authoritative-final handoff; otherwise leave
-          // the candidate recoverable instead of silently dropping its last copy.
-          if (antigravityBackgroundReplyPreview.hasAcknowledgedText?.(turn, deferredVisibleText, Date.now(), deliveryScope)
-            || antigravityBackgroundReplyPreview.hasFinalHandoffText?.(turn, deferredVisibleText, deliveryScope)) {
-            antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
-          }
+        } else {
+          deliverDeferredCandidates(deferredCandidatesToDeliver);
         }
       }
     }
