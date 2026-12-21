@@ -595,3 +595,31 @@ describe('isRuntimeOnlyLegacyCard unknown container own-text (round 5 correction
     expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
   });
 });
+
+describe('isRuntimeOnlyLegacyCard own/children/property (round 6)', () => {
+  const card = (elements: unknown[], header?: unknown) => JSON.stringify({ schema: '2.0', header, body: { elements } });
+  const reply = { tag: 'markdown', content: 'PUBLIC_PEER_REPLY' };
+  const pureStatus = '💭 **处理中 · 12.0s**';
+  it('pure-status own text still vetoes when a child has a reply', () => {
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'custom_widget', text: pureStatus, elements: [reply] },
+    ]))).toBe(false);
+  });
+  it('does not return true for a textless div whose elements carry a reply', () => {
+    expect(isRuntimeOnlyLegacyCard(card([{ tag: 'div', elements: [reply] }]))).toBe(false);
+  });
+  it.each([
+    ['property.content', { tag: 'markdown', property: { content: 'PUBLIC_PROPERTY' } }],
+    ['property.elements', { tag: 'markdown', property: { elements: [reply] } }],
+    ['unknown property container', { tag: 'custom_widget', property: { content: 'PUBLIC_PC' }, elements: [{ tag: 'button' }] }],
+  ])('treats %s as authored', (_name, element) => {
+    expect(isRuntimeOnlyLegacyCard(card([element]))).toBe(false);
+  });
+  it('still skips a pure status leaf and a process-only container', () => {
+    expect(isRuntimeOnlyLegacyCard(card([{ tag: 'markdown', content: pureStatus }]))).toBe(true);
+    expect(isRuntimeOnlyLegacyCard(card([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: pureStatus },
+      { tag: 'div', element_id: 'botmux_turn_process', elements: [{ tag: 'markdown', content: 'LOG' }] },
+    ]))).toBe(true);
+  });
+});

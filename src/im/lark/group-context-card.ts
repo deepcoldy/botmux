@@ -434,22 +434,41 @@ function cardChildNodes(node: CardNode): CardNode[] {
   if (node.body && typeof node.body === 'object' && Array.isArray((node.body as CardNode).elements)) {
     children.push(...((node.body as CardNode).elements as CardNode[]));
   }
+  // Normalized CardKit nests runs under property.elements.
+  if (node.property && typeof node.property === 'object'
+      && Array.isArray((node.property as CardNode).elements)) {
+    children.push(...((node.property as CardNode).elements as CardNode[]));
+  }
   return children;
 }
 
+/** Direct text owned by THIS node (does not aggregate descendants). Includes
+ *  the normalized CardKit `property.content` form the projector already reads. */
 function directText(node: CardNode): string {
   if (typeof node.content === 'string') return node.content;
   if (typeof node.text === 'string') return node.text;
   if (node.text && typeof node.text === 'object' && typeof (node.text as CardNode).content === 'string') {
     return (node.text as CardNode).content as string;
   }
+  if (node.property && typeof node.property === 'object'
+      && typeof (node.property as CardNode).content === 'string') {
+    return (node.property as CardNode).content as string;
+  }
+  if (node.property && typeof node.property === 'object'
+      && (node.property as CardNode).text && typeof ((node.property as CardNode).text as CardNode).content === 'string') {
+    return (((node.property as CardNode).text as CardNode).content as string);
+  }
   return '';
 }
 
-/** Classify one card subtree as runtime/process-only. A node's OWN direct text
- *  is authoritative: if it carries non-status text, it is authored even when it
- *  also contains runtime-looking buttons (the custom_widget leak). Nodes with
- *  no own text are classified by their recognized kind / children. */
+/** Classify one card subtree as runtime/process-only. The conservative rule:
+ *   - definitive runtime controls / runtime-id subtrees are runtime;
+ *   - media/data carriers are authored unless a runtime-id ancestor caught them;
+ *   - non-status own text vetoes immediately;
+ *   - a pure-status own text still requires every child to be runtime;
+ *   - no own text + children => recurse (including div/note/unknown containers);
+ *   - only an empty text leaf is runtime; other empty/unknown leaves fail
+ *     closed (unverified) so authored content is never dropped. */
 function subtreeIsRuntimeOnly(node: CardNode): boolean {
   if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
   const id = typeof node.element_id === 'string' ? node.element_id : '';
@@ -461,15 +480,15 @@ function subtreeIsRuntimeOnly(node: CardNode): boolean {
   if (typeof node.tag === 'string' && MEDIA_OR_DATA_TAG.test(node.tag)) return false;
 
   const own = directText(node).trim();
-  if (own) return isPureStatusText(own);
+  const statusOwn = own ? isPureStatusText(own) : false;
+  if (own && !statusOwn) return false;
 
-  if (typeof node.tag === 'string' && TEXT_CARRIER_TAG.test(node.tag)) return true;
-  // Lark note blocks wrap notation text; with no direct text, inspect children.
   const kids = cardChildNodes(node);
   if (kids.length) return kids.every(subtreeIsRuntimeOnly);
-  // Unknown textless leaf: cannot prove authored content, but do not claim it is
-  // runtime either; stay fail-closed (mark unverified) to avoid dropping.
-  return false;
+
+  if (statusOwn) return true;
+  // Empty text carrier leaf is runtime; any other empty/unknown leaf fails closed.
+  return typeof node.tag === 'string' && TEXT_CARRIER_TAG.test(node.tag) && own === '';
 }
 
 /** Counting-only guard for LEGACY runtime cards that predate purpose markers:
@@ -498,7 +517,7 @@ export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
     const id = typeof element.element_id === 'string' ? element.element_id : '';
     if (id && RUNTIME_ID.test(id)) signal = true;
     if (element.tag === 'collapsible_panel' && isLegacyProcess(element)) signal = true;
-    if (element.tag === 'markdown' && isPureStatusText(renderedText(element))) signal = true;
+    if (isPureStatusText(directText(element))) signal = true;
     if (!subtreeIsRuntimeOnly(element)) return false;
   }
   return signal;
