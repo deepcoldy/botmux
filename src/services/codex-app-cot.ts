@@ -195,6 +195,60 @@ function rawReasoningText(item: Record<string, unknown>): string {
   return summary || (typeof item.text === 'string' ? item.text : '');
 }
 
+function stripSyntheticCapEllipsis(text: string): string {
+  return text.endsWith('…') ? text.slice(0, -1) : text;
+}
+
+function countNonWhitespace(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (!/\s/.test(text[i])) count += 1;
+  }
+  return count;
+}
+
+function alignNonWhitespacePrefix(prefix: string, target: string): number | undefined {
+  let targetIdx = 0;
+  for (let i = 0; i < prefix.length; i++) {
+    const ch = prefix[i];
+    if (/\s/.test(ch)) continue;
+    while (targetIdx < target.length && /\s/.test(target[targetIdx])) {
+      targetIdx += 1;
+    }
+    if (targetIdx >= target.length || target[targetIdx] !== ch) {
+      return undefined;
+    }
+    targetIdx += 1;
+  }
+  return targetIdx;
+}
+
+function recoverNormalizedTail(
+  streamedFull: string,
+  emitted: number,
+  normalized: string,
+  aligned: string,
+): string | undefined {
+  if (!normalized) return undefined;
+  const streamedBase = stripSyntheticCapEllipsis(streamedFull);
+  const capPoisoned =
+    (streamedFull.endsWith('…') || aligned.endsWith('…')) &&
+    countNonWhitespace(stripSyntheticCapEllipsis(normalized)) > countNonWhitespace(streamedBase);
+  const alignmentFailed =
+    !normalized.startsWith(streamedFull) && !aligned.startsWith(streamedFull);
+  if (!capPoisoned && !alignmentFailed) return undefined;
+
+  // Verify the entire streamed content (excluding a cap ellipsis when cap-poisoned)
+  // is a non-whitespace prefix of the authoritative normalized text so we never
+  // overwrite unrelated streamed content or duplicate already-emitted characters.
+  if (alignNonWhitespacePrefix(capPoisoned ? streamedBase : streamedFull, normalized) === undefined) {
+    return undefined;
+  }
+  const offset = alignNonWhitespacePrefix(streamedFull.slice(0, emitted), normalized);
+  if (offset === undefined) return undefined;
+  return normalized.slice(offset).trim();
+}
+
 interface TextStreamState {
   full: string;
   emitted: number;
@@ -280,12 +334,21 @@ export class CodexAppCotCollector {
       // leading whitespace that never entered the stream. Only when that
       // coordinate differs (the stream preserved a later block's leading
       // spaces as internal separators) fall back to the global-trim
-      // stream-coordinate candidate. If neither aligns, keep the streamed prefix
-      // rather than drop its separators or completion-only tail.
+      // stream-coordinate candidate. If long leading whitespace in a legacy
+      // unindexed stream poisoned the shared cap or broke literal alignment,
+      // safely align the already-emitted non-whitespace prefix onto the
+      // cap-safe normalized candidate so real tail content is preserved.
       if (normalized && normalized.startsWith(state.full)) {
         state.full = normalized;
-      } else if (aligned && aligned.startsWith(state.full)) {
-        state.full = aligned;
+      } else {
+        const recovered = recoverNormalizedTail(state.full, state.emitted, normalized, aligned);
+        if (recovered !== undefined) {
+          this.streams.delete(key);
+          return recovered ? [{ kind, text: recovered }] : [];
+        }
+        if (aligned && aligned.startsWith(state.full)) {
+          state.full = aligned;
+        }
       }
     } else {
       // No stream: the cap-safe trimmed candidate is the whole answer; the raw
@@ -299,7 +362,9 @@ export class CodexAppCotCollector {
   }
 
   private streamReady(key: string, kind: 'thinking' | 'text', delta: string): CotEntry[] {
+    const prevFull = this.streams.get(key)?.full ?? '';
     const state = this.appendStream(key, delta);
+    if (state.full === prevFull) return [];
     const pending = state.full.slice(state.emitted);
     const boundary = readyTextBoundary(pending, /\s$/.test(delta));
     if (boundary === 0) return [];

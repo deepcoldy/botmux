@@ -410,6 +410,88 @@ describe('CodexAppCotCollector', () => {
     expect(text).not.toContain('…');
   });
 
+  it('recovers the real tail on legacy unindexed streams when a later block has over-long leading whitespace (#5813)', () => {
+    // Exact #5813 repro: unindexed deltas with 3000 leading spaces in block 2.
+    const collector = new CodexAppCotCollector();
+    const entries = [
+      ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'First.' }),
+      ...collector.observe('item/reasoning/summaryTextDelta', {
+        itemId: 'r',
+        delta: `\n\n${' '.repeat(3_000)}Second.`,
+      }),
+      ...collector.observe('item/completed', {
+        item: { id: 'r', type: 'reasoning', summary: ['First.', `${' '.repeat(3_000)}Second.`] },
+      }),
+    ];
+    expect(entries.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .toEqual(['First.', 'Second.']);
+
+    // Multi-delta whitespace flooding after hitting cap must not prematurely emit "…"
+    // and must still recover a single-character real tail.
+    const flooded = new CodexAppCotCollector();
+    const floodedEntries = [
+      ...flooded.observe('item/reasoning/summaryTextDelta', { itemId: 'r2', delta: 'First.' }),
+      ...flooded.observe('item/reasoning/summaryTextDelta', { itemId: 'r2', delta: `\n\n${' '.repeat(3_000)}` }),
+      ...Array.from({ length: 20 }, () =>
+        flooded.observe('item/reasoning/summaryTextDelta', { itemId: 'r2', delta: ' '.repeat(100) }),
+      ).flat(),
+      ...flooded.observe('item/reasoning/summaryTextDelta', { itemId: 'r2', delta: 'X' }),
+      ...flooded.observe('item/completed', {
+        item: { id: 'r2', type: 'reasoning', summary: ['First.', `${' '.repeat(3_000)}X`] },
+      }),
+    ];
+    expect(floodedEntries.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .toEqual(['First.', 'X']);
+
+    // Unindexed stream with no explicit newline separator and non-sentence block 1.
+    const noNewline = new CodexAppCotCollector();
+    const noNewlineEntries = [
+      ...noNewline.observe('item/reasoning/summaryTextDelta', { itemId: 'r3', delta: 'First' }),
+      ...noNewline.observe('item/reasoning/summaryTextDelta', {
+        itemId: 'r3',
+        delta: `${' '.repeat(3_000)}Second.`,
+      }),
+      ...noNewline.observe('item/completed', {
+        item: { id: 'r3', type: 'reasoning', summary: ['First', `${' '.repeat(3_000)}Second.`] },
+      }),
+    ];
+    expect(noNewlineEntries.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .toEqual(['First', 'Second.']);
+
+    // Unindexed CJK multi-block with over-long padding stays inside byte cap and keeps CJK tail.
+    const cjkBody = '思'.repeat(1_000);
+    const cjkCollector = new CodexAppCotCollector();
+    const cjkEntries = [
+      ...cjkCollector.observe('item/reasoning/summaryTextDelta', { itemId: 'r4', delta: '第一段。' }),
+      ...cjkCollector.observe('item/reasoning/summaryTextDelta', {
+        itemId: 'r4',
+        delta: `\n\n${'　'.repeat(1_500)}${cjkBody}`,
+      }),
+      ...cjkCollector.observe('item/completed', {
+        item: { id: 'r4', type: 'reasoning', summary: ['第一段。', `${'　'.repeat(1_500)}${cjkBody}`] },
+      }),
+    ];
+    const cjkTexts = cjkEntries.filter(entry => entry.kind === 'thinking').map(entry => entry.text);
+    expect(cjkTexts[0]).toBe('第一段。');
+    expect(cjkTexts[1]).toContain('思思思');
+    for (const entry of cjkEntries) {
+      expect(normalizeCodexAppCotMarker({ turnId: 'om_1', entries: [entry] }))
+        .toEqual({ turnId: 'om_1', entries: [entry] });
+    }
+
+    // Divergent authoritative completion must not duplicate or overwrite unrelated streamed text.
+    const divergent = new CodexAppCotCollector();
+    const divergentEntries = [
+      ...divergent.observe('item/reasoning/summaryTextDelta', { itemId: 'r5', delta: 'Original.' }),
+      ...divergent.observe('item/reasoning/summaryTextDelta', { itemId: 'r5', delta: `\n\n${' '.repeat(3_000)}` }),
+      ...divergent.observe('item/completed', {
+        item: { id: 'r5', type: 'reasoning', summary: ['Completely rewritten summary.'] },
+      }),
+    ];
+    expect(divergentEntries.filter(entry => entry.kind === 'thinking').map(entry => entry.text))
+      .not.toContain('Completely rewritten summary.');
+  });
+
   it('never drops an authoritative tail when a streamed prefix contains whitespace separators', () => {
     const stripWs = (value: string) => value.replace(/\s+/g, '');
     const texts = [
