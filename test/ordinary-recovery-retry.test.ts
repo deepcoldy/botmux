@@ -345,6 +345,22 @@ describe('accepted retry bookkeeping failure', () => {
     expect(next.toast.content).toBe(t('card.action.retry_recovery_already'));
     expect(dispatches).toBe(1);
     expect(admitted).toBeDefined();
+    // The live card settles to "retried" instead of keeping an active retry button.
+    expect(first.card?.data).toEqual({ retried: 'ou_asker' });
+  });
+
+  it('still keeps the fence when the best-effort accepted settle write also fails', async () => {
+    const ds = session(notice(), true);
+    rememberMock.mockImplementationOnce(() => { throw new Error('injected metadata failure'); });
+    // Fence persist (first notice update) succeeds; every later notice write fails.
+    persistNoticeMock
+      .mockImplementationOnce(() => {})
+      .mockImplementation(() => { throw new Error('injected settle failure'); });
+    const first = await click(ds, 'ou_asker');
+    const next = await click(ds, 'ou_asker');
+    expect(first.toast.type).toBe('success');
+    expect(next.toast.content).toBe(t('card.action.retry_recovery_already'));
+    expect(sendWorkerInputMock).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -187,6 +187,14 @@ export async function retryOrdinaryRecoveryNotice(
     if (admitted) {
       // Admission owns the input now. Metadata failure must not authorize another send.
       logger.error(`[${ds.session.sessionId.slice(0, 8)}] Could not persist admitted recovery retry: ${error instanceof Error ? error.message : String(error)}`);
+      // The worker already accepted the turn, so settle the live fence to
+      // `accepted` and make the card drop its retry button. If this write also
+      // fails, the durable `attempting` fence stays and remains fail-closed.
+      try {
+        updateOrdinaryRecoveryNotice(ds, logicalTurnId, entry => {
+          if (entry.retried?.turnId === turnId) entry.retried.state = 'accepted';
+        });
+      } catch { /* the attempting fence still blocks a second dispatch */ }
       return { ok: true, turnId, record: findOrdinaryRecoveryNotice(ds, logicalTurnId) ?? record };
     }
     // Nothing reached the CLI: restore the runtime routing and release the
