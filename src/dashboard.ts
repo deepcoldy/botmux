@@ -200,7 +200,7 @@ import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.j
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
 import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
 import { handleBytedcliFailureReportsApi } from './dashboard/bytedcli-failure-reports-api.js';
-import { localSessionHistoryAllowed } from './dashboard/session-history-local.js';
+import { localSessionHistoryAllowed, localHistoryResponsePermitted } from './dashboard/session-history-local.js';
 import { handleBytedcliConfigApi } from './dashboard/bytedcli-config-api.js';
 import { handleFeedbackExtensionApi } from './dashboard/feedback-extension-api.js';
 import { getFeedbackStorage, closeFeedbackStorage } from './services/feedback-storage.js';
@@ -8540,10 +8540,8 @@ const server = createServer(async (req, res) => {
       const historyBody = await upstream.text();
       // A stale/missing aggregate row must not let the Feishu-history capability
       // widen into native local transcripts after the owning daemon resolves it.
-      if (!legacyAuthed) {
-        let local = false;
-        try { local = JSON.parse(historyBody).source === 'local'; } catch { /* preserve the upstream error */ }
-        if (local) return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
+      if (!localHistoryResponsePermitted(historyBody, legacyAuthed)) {
+        return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
       }
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(historyBody);

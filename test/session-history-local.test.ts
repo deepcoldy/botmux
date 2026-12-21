@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleSessionHistoryGet, type SessionHistoryRouteDeps, type SessionHistorySessionRecord } from '../src/dashboard/session-history-structured.js';
-import { localSessionHistoryAllowed, readLocalSessionHistory } from '../src/dashboard/session-history-local.js';
+import { localSessionHistoryAllowed, localHistoryResponsePermitted, readLocalSessionHistory } from '../src/dashboard/session-history-local.js';
 import { recordSessionTurnInput, stageSessionTurnInbound } from '../src/services/session-turns.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
@@ -128,6 +128,14 @@ describe('private scheduled execution history', () => {
     expect(localSessionHistoryAllowed(session().chatId, false)).toBe(false);
     expect(localSessionHistoryAllowed(session().chatId, true)).toBe(true);
     expect(localSessionHistoryAllowed('oc_real', false)).toBe(true);
+  });
+
+  it('rechecks the upstream source for a stale aggregate row and passes non-local/error bodies through', () => {
+    expect(localHistoryResponsePermitted(JSON.stringify({ source: 'local', messages: [] }), false)).toBe(false);
+    expect(localHistoryResponsePermitted(JSON.stringify({ source: 'local' }), true)).toBe(true);
+    expect(localHistoryResponsePermitted(JSON.stringify({ ok: true, messages: [] }), false)).toBe(true);
+    expect(localHistoryResponsePermitted('not-json', false)).toBe(true);
+    expect(localHistoryResponsePermitted(JSON.stringify({ source: 'feishu' }), false)).toBe(true);
   });
 
   it('returns local history through the real handler without resolving Feishu transport or app identity', async () => {

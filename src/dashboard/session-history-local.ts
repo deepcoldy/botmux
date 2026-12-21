@@ -11,6 +11,19 @@ export function localSessionHistoryAllowed(chatId: string | undefined, legacyAut
   return !isSchedulePrivateSessionChatId(chatId) || legacyAuthed;
 }
 
+/** Defense-in-depth for a stale/missing aggregate row: if the owning daemon
+ * resolved the session as a private local-history source, a non-host caller must
+ * not receive it even when the aggregator had no chatId for the pre-check.
+ * Unparseable/non-local upstream bodies are passed through unchanged. */
+export function localHistoryResponsePermitted(bodyText: string, legacyAuthed: boolean): boolean {
+  if (legacyAuthed) return true;
+  try {
+    return (JSON.parse(bodyText) as { source?: unknown })?.source !== 'local';
+  } catch {
+    return true;
+  }
+}
+
 export class InvalidLocalHistoryCursorError extends Error {}
 
 /** Read only the execution session's safe projection. Recipient chats and
