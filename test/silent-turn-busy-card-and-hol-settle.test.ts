@@ -362,6 +362,30 @@ describe('idle trailing-frame card-post fence', () => {
     }).toEqual({ posts: 0, recalls: 0 });
   });
 
+  it.each([
+    ['a newer current turn', { currentTurnId: 'om_new_human', frameTurnId: undefined }],
+    ['an explicit other frame turn', { currentTurnId: VISIBLE_TURN, frameTurnId: 'om_other_turn' }],
+  ])('still creates the idle card when the terminal belongs to %s', async (_label, { currentTurnId, frameTurnId }) => {
+    const ds = setupDs({
+      streamCardId: undefined,
+      streamCardPending: false,
+      currentTurnId,
+      lastTurnTerminalTurnId: VISIBLE_TURN,
+      lastTurnTerminalStatus: 'completed',
+      lastScreenStatus: 'working',
+      initConfig: { backendType: 'tmux' } as any,
+    });
+    sessionReplyMock.mockClear();
+
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'fresh prompt ready', status: 'idle', turnId: frameTurnId,
+    });
+    await flushMicrotasks();
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    killWorker(ds);
+  });
+
   it('directSubmit working immediately restores visible card delivery after a silent schedule', async () => {
     const ds = setupDs({
       streamCardId: undefined,
