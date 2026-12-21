@@ -1506,6 +1506,10 @@ describe('OnlyLoops ACP transport', () => {
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
       let promptId = null;
+      // Keep the loop alive after stdin EOF: otherwise the peer can exit 0 via
+      // EOF before the SIGTERM handler records, which made the sigterm log line
+      // a load-dependent assertion rather than a stable reap observation.
+      setInterval(() => {}, 60_000);
       process.on('SIGTERM', () => {
         appendFileSync(logPath, 'sigterm\\n');
         process.exit(0);
@@ -1581,6 +1585,69 @@ describe('OnlyLoops ACP transport', () => {
       expect(Date.now() - started).toBeLessThan(1_500);
     } finally {
       await silentSession.close();
+    }
+  });
+
+  it('delivers session/cancel to a briefly stalled reader before SIGTERM, proving the drain wait is required (#5682)', async () => {
+    // A fast peer usually consumes cancel before an immediate SIGTERM even when
+    // teardown skips the drain wait, so the ordering test alone cannot kill that
+    // mutant. Pause stdin briefly after prompt: without the wait, end()+SIGTERM
+    // wins and the peer records only sigterm; with the 150ms bounded grace the
+    // pause elapses and cancel is consumed first. The 40ms pause stays well under
+    // the grace so the assertion is deterministic under normal CI scheduling.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-cancel-slow-'));
+    tempDirs.push(dir);
+    const logPath = join(dir, 'cancel-slow.log');
+    const bin = makeFakeOnlyLoopsBin(`
+      import { appendFileSync } from 'node:fs';
+      import readline from 'node:readline';
+      const logPath = ${JSON.stringify(logPath)};
+      const rl = readline.createInterface({ input: process.stdin });
+      const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+      let promptId = null;
+      setInterval(() => {}, 60_000);
+      process.on('SIGTERM', () => {
+        appendFileSync(logPath, 'sigterm\\n');
+        process.exit(0);
+      });
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+        } else if (msg.method === 'session/new') {
+          send({ id: msg.id, result: { sessionId: 'fl-cancel-slow' } });
+        } else if (msg.method === 'session/prompt') {
+          promptId = msg.id;
+          send({ method: 'session/update', params: { sessionId: 'fl-cancel-slow', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } } } });
+          process.stdin.pause();
+          setTimeout(() => process.stdin.resume(), 40);
+        } else if (msg.method === 'session/cancel') {
+          appendFileSync(logPath, 'cancel\\n');
+          if (promptId !== null) {
+            send({ id: promptId, result: { stopReason: 'cancelled' } });
+          }
+        }
+      });
+    `);
+
+    const session = new OnlyLoopsAcpSession({ executable: bin, cwd: dir, env: process.env });
+    try {
+      let promptRunning!: () => void;
+      const runningPromise = new Promise<void>(r => { promptRunning = r; });
+      const abort = new AbortController();
+      const pending = session.prompt(
+        'slow task',
+        { onText: () => promptRunning() },
+        abort.signal,
+      );
+      await runningPromise;
+      abort.abort();
+      await expect(pending).rejects.toThrow(/OnlyLoops ACP cancelled/);
+      const events = readFileSync(logPath, 'utf8').trim().split('\n');
+      expect(events[0]).toBe('cancel');
+      expect(events).toContain('sigterm');
+    } finally {
+      await session.close();
     }
   });
 });
