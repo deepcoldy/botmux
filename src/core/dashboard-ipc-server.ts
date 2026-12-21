@@ -2876,7 +2876,10 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       const requiresCodebase = tool === 'codebase' || needsCodebase || codebase === true;
       const exchangeUrl = policy?.gitTokenExchangeUrl;
       const webhookExecutionStillCurrent = (): boolean => {
-        if (peer.current?.() === false || !executionStillCurrent() || !callerOpenId) return false;
+        // executionStillCurrent already retains the relay episode. Re-checking
+        // peer.current() here would incorrectly expire long exchanges at the
+        // HMAC request proof's 10-second age boundary.
+        if (!executionStillCurrent() || !callerOpenId) return false;
         try {
           const livePolicy = currentPolicy();
           if (!capabilityOn(livePolicy, 'bytecloud') || (requiresCodebase && livePolicy?.gitTokenExchangeUrl !== exchangeUrl)) return false;

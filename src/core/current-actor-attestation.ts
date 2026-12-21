@@ -575,6 +575,10 @@ export function captureExecutionRuntimeIdentity(ds: DaemonSession): ExecutionRun
   if (!attestation || attestation.workerGeneration !== ds.workerGeneration) return undefined;
   const cli = attestation.cliPid !== undefined && !!attestation.cliProcStart;
   const engine = attestation.enginePid !== undefined && !!attestation.engineProcStart;
+  // A half-reported root is contradictory evidence, not an engine-only root.
+  // Never silently discard it and downgrade to the other, complete root.
+  if ((attestation.cliPid !== undefined || attestation.cliProcStart !== undefined) && !cli) return undefined;
+  if ((attestation.enginePid !== undefined || attestation.engineProcStart !== undefined) && !engine) return undefined;
   if (!cli && !engine) return undefined;
   return {
     ...(cli ? { cliPid: attestation.cliPid, cliProcStart: attestation.cliProcStart } : {}),
@@ -586,7 +590,12 @@ export function executionRuntimeIdentityMatches(
   ds: DaemonSession, frozen: ExecutionRuntimeIdentity,
 ): boolean {
   const live = captureExecutionRuntimeIdentity(ds);
-  return !!live && sameExecutionRuntimeIdentity(frozen, live);
+  if (!live || !sameExecutionRuntimeIdentity(frozen, live)) return false;
+  // The daemon's cached fields describe an episode, not current liveness. A
+  // tuple-authenticated caller has no host peer to re-walk, so re-read every
+  // frozen runtime root and fail closed on exit, PID reuse or unreadable proc.
+  return (frozen.cliPid === undefined || readProcStart(frozen.cliPid, '/proc') === frozen.cliProcStart)
+    && (frozen.enginePid === undefined || readProcStart(frozen.enginePid, '/proc') === frozen.engineProcStart);
 }
 
 /** Re-run the peer attestation and confirm the live turn is byte-for-byte the

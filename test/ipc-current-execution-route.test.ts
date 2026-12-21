@@ -627,6 +627,58 @@ describe('POST /api/current-execution', () => {
     } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });
 
+  it.skipIf(process.platform !== 'linux')('keeps a relay Webhook exchange alive past the request HMAC age limit', async () => {
+    const { ds, botConfig, dataDir, attest } = await startProvenPlatformTurn();
+    attest.mockRestore();
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const turnId = 'trg_runas_webhook_relay_expiry';
+    ds.managedTurnOrigin.turnId = turnId;
+    botConfig.triggerUserAuth.gitTokenExchangeUrl = 'https://code.example.test/exchange';
+    const secret = 'ab'.repeat(32);
+    ds.protectedLoopbackProxyAttestation = { secret, workerGeneration: ds.workerGeneration };
+    const credentials = await import('../src/core/webhook-tool-credential.js');
+    let started!: () => void;
+    const starting = new Promise<void>(resolve => { started = resolve; });
+    let resume!: () => void;
+    const held = new Promise<void>(resolve => { resume = resolve; });
+    vi.spyOn(await import('../src/platform/platform-http.js'), 'postJson').mockImplementation(async () => {
+      started();
+      await held;
+      return { status: 200, json: { code: 0, data: { code_base_token: 'exchange.token.value' } } };
+    });
+    const raw = JSON.stringify({ sessionId: ds.session.sessionId, tool: 'codebase' });
+    const token = createProtectedLoopbackProxyAttestation(secret, {
+      sessionId: ds.session.sessionId, serviceId: 'current-execution-identity',
+      workerGeneration: ds.workerGeneration, turnId,
+      dispatchAttempt: ds.managedTurnOrigin.dispatchAttempt,
+      peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid)! },
+      method: 'POST', path: '/api/current-execution-identity',
+      headers: { 'content-type': 'application/json' }, body: Buffer.from(raw),
+    });
+    try {
+      expect(await credentials.bindWebhookToolCredential(
+        'proof', ds.larkAppId, ds.managedTurnOrigin.callerOpenId, 'on_caller', turnId,
+        async () => ({ status: 200, json: { jwt: 'header.payload.signature', username: 'caller', expiresAt: now + 3_600_000 } }),
+        { machineId: 'test-machine', machineToken: 'test-token', platformUrl: 'https://platform.example.test' },
+      )).toBe(true);
+      const requested = fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
+        method: 'POST', headers: { 'content-type': 'application/json', [PROTECTED_LOOPBACK_ATTESTATION_HEADER]: token }, body: raw,
+      });
+      await starting;
+      now += 11_000;
+      ds.managedTurnOrigin = { ...ds.managedTurnOrigin, capability: 'cb'.repeat(32) };
+      resume();
+      const response = await requested;
+      expect(response.status).toBe(200);
+      expect(JSON.stringify(await response.json())).toContain('exchange.token.value');
+    } finally {
+      resume();
+      credentials.clearWebhookToolCredential(turnId);
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('waits for a publication still in flight instead of refusing the first call', async () => {
     const ds = session();
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);

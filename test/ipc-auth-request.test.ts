@@ -2422,6 +2422,39 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       expect(platformRequest).not.toHaveBeenCalled();
     });
 
+    it('does not keep a renewed platform JWT after the attested runtime root exits', async () => {
+      await publishExpiringByteCloud();
+      const runtime = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+      onTestFinished(() => runtime.kill());
+      await new Promise<void>(resolve => runtime.once('spawn', resolve));
+      seedProviderRuntimeRoot(runtime.pid);
+      const fresh = cloudJwt(Date.now() + 3_600_000);
+      let started!: () => void;
+      const starting = new Promise<void>(resolve => { started = resolve; });
+      let finish!: () => void;
+      const held = new Promise<void>(resolve => { finish = resolve; });
+      requestGrant.mockImplementationOnce(async () => {
+        started();
+        await held;
+        return byteCloudGrant(fresh);
+      });
+      const pending = ask({ provider: 'bytedcli' });
+      await starting;
+      const exited = new Promise<void>(resolve => runtime.once('exit', resolve));
+      runtime.kill();
+      await exited;
+      // The cached PID:starttime is unchanged; only a live procfs recheck can
+      // distinguish this dead runtime from a benign same-runtime rotation.
+      session.managedTurnOrigin = { ...session.managedTurnOrigin!, capability: 'cb'.repeat(32) };
+      finish();
+
+      const response = await pending;
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'unavailable' });
+      expect(currentByteCloud()).not.toContain(fresh);
+      expect(platformRequest).not.toHaveBeenCalled();
+    });
+
     it('uses the existing platform authorization flow when renewal reports authorization is required', async () => {
       await publishExpiringByteCloud();
       requestGrant.mockResolvedValue({ ok: false, reason: 'not_authorized', error: 'credential_reauth_required' });
