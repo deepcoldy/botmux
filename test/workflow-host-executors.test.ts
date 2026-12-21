@@ -479,11 +479,11 @@ describe('botmuxScheduleExecutor invoke()', () => {
     await expect(botmuxScheduleReconciler.readOnlyLookup!(idemKey, undefined)).resolves.toMatchObject({
       found: true,
       externalRefs: { taskId: idemKey },
-      evidence: { source: 'getTask', externalRefs: { taskId: idemKey } },
+      evidence: { source: 'getRuntimeTask', externalRefs: { taskId: idemKey } },
     });
     await expect(botmuxScheduleReconciler.readOnlyLookup!('missing', undefined)).resolves.toMatchObject({
       found: false,
-      evidence: { source: 'getTask', returned: 'undefined' },
+      evidence: { source: 'getRuntimeTask', returned: 'undefined' },
     });
     await expect(botmuxScheduleReconciler.readOnlyLookup!(idemKey, input)).resolves.toMatchObject({
       found: true,
