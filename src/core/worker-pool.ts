@@ -117,7 +117,7 @@ import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome }
 import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
 import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
 import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
-import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
+import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
 import { executionDisplayTurnId, sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
@@ -1401,7 +1401,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(commentary?.length ? { commentary: commentary.slice() } : {}),
     ...(toolActivity ? { toolActivity } : {}),
     ...(taskProgress ? { taskProgress } : {}),
-    ...(isCodexAppCliId(resolvedCli) ? { executionDetails: codexAppDetailsButton(ds) } : {}),
+    ...(isCodexAppCliId(resolvedCli) && !cotEnabled(ds) ? { executionDetails: codexAppDetailsButton(ds) } : {}),
     ...(commandButtons ? { commandButtons } : {}),
     ...(advisorNote ? { advisorNote } : {}),
     ...(advisorControl ? { advisorControl } : {}),
@@ -1852,7 +1852,8 @@ import { admitScheduledInput } from './scheduled-input-admission.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from './scheduled-send.js';
 import { findScheduleRunTrigger } from '../services/schedule-run-log-store.js';
 import { inheritActiveTurnFinalSuppression, isTriggerFinalSuppressed } from './trigger-final-suppression.js';
-import { writeDeferredTopicBinding } from './deferred-topic-binding.js';
+import { deferredTopicRootFactsFromDetail } from './deferred-topic-claim.js';
+import { readDeferredTopicBinding, writeDeferredTopicBinding } from './deferred-topic-binding.js';
 import {
   currentDeviceIsolationFreezeLease,
   deferWorkerSpawnDuringDeviceIsolation,
@@ -1877,8 +1878,10 @@ import { clearAllSessionIdentities, collectProvenIdentityContents } from './cli-
 import {
   identityBindingAllowsProven,
   larkToolBindingEffective,
+  larkToolIdentityEnabled,
   type IdentityStorageModel,
 } from './lark-tool-binding.js';
+import { isSchedulePrivateSessionChatId } from './types.js';
 import { larkToolDelegationTurnIds } from './lark-tool-delegation.js';
 import { sessionAuthRequests } from './session-auth-requests.js';
 import { REMOTE_ADMISSION_RESTORE_TIMEOUT_MS } from './shutdown-budgets.js';
@@ -4406,7 +4409,7 @@ function clearQoderLiveMetadata(ds: DaemonSession): void {
  *  waiting-only ticks reuse the cached usage snapshot. */
 export function refreshStreamingCardUsage(
   ds: DaemonSession,
-  options?: { stateChange?: boolean; onSettled?: (delivered: boolean) => void },
+  options?: { stateChange?: boolean; onSettled?: (delivered: boolean) => void; statusOverride?: StreamStatus },
 ): void {
   const liveUsage = liveUsagePublicationShouldRun(ds);
   // Dashboard SSE is useful exactly when a Feishu card is unavailable too.
@@ -4427,6 +4430,7 @@ export function refreshStreamingCardUsage(
   }
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
+  const renderStatus = options?.statusOverride ?? ds.lastScreenStatus ?? 'working';
   const cardJson = buildStreamingCard(
     ds.session.sessionId,
     sessionAnchorId(ds),
@@ -4437,7 +4441,7 @@ export function refreshStreamingCardUsage(
     liveReadableTerminalUrlFor(ds),
     streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
-    ds.lastScreenStatus ?? 'working',
+    renderStatus,
     effectiveCliId,
     ds.displayMode ?? 'hidden',
     ds.streamCardNonce,
@@ -4468,12 +4472,12 @@ export function refreshStreamingCardUsage(
     ds.session.streamMoreActionsPinned === true,
     getBot(ds.larkAppId).config,
   );
-  // A caller waiting for delivery does not make this a status correction: like
-  // every repaint here it may show work again, so the post-terminal idle receipt
-  // goes (scheduleCardPatch keeps it only for writes that settle it themselves).
+  // A caller waiting for delivery does not make this a status correction. A
+  // details-only terminal compensation passes an explicit status so it cannot
+  // accidentally show work again; other repaints retain the existing behavior.
   if (options?.onSettled) postTerminalCardSettles.delete(ds);
   scheduleCardPatch(ds, cardJson, undefined, {
-    visibleStatus: waiting && !usage ? effectiveCardRenderStatus(ds) : ds.lastScreenStatus ?? 'working',
+    visibleStatus: options?.statusOverride ?? (waiting && !usage ? effectiveCardRenderStatus(ds) : renderStatus),
     ...(options?.onSettled ? { onSettled: options.onSettled } : {}),
   });
 }
@@ -4799,7 +4803,7 @@ function ordinaryTurnRecoveryEligible(
     && ds.session.status === 'active'
     && !isSharedAdoptSession(ds)
     && !ds.session.vcMeetingReceiver
-    && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly });
+    && larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly });
 }
 
 /** Turns the semantic (ordinary-turn) recovery owns: a Lark inbound message
@@ -5899,7 +5903,7 @@ function readonlyTaskContinuationEligible(
     && !ds.session.vcMeetingReceiver
     && !ds.session.deferredScheduleRun
     && !ds.session.externalTriggerTopicless
-    && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly });
+    && larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly });
 }
 
 const OPEN_TASK_CONTINUATION_STATUSES = new Set([
@@ -7961,9 +7965,45 @@ function isStreamingCardParkedOrPending(ds: DaemonSession): boolean {
   );
 }
 
-// A newer repaint may replace a queued button PATCH. Keep the fallback
-// with the card until delivery, not with a single queued render.
-const pendingDetailsButton = new WeakMap<DaemonSession, { cardId?: string; token: string; owns: () => boolean }>();
+// The initial POST can be followed by a terminal PATCH before the observer runs.
+const awaitingDetailsCard = new WeakMap<DaemonSession, string>();
+// Scheduling a button is not delivery: latest-wins can replace it or the write
+// can fail. Keep the last button actually confirmed on each live card so a
+// later event can restore the manual entry without opening a native bubble.
+const confirmedDetailsButton = new WeakMap<DaemonSession, { cardId: string; token: string }>();
+const inFlightDetailsButton = new WeakMap<DaemonSession, { cardId: string; token?: string }>();
+
+function hasConfirmedDetailsButton(ds: DaemonSession, cardId: string, token: string): boolean {
+  const inFlight = inFlightDetailsButton.get(ds);
+  // A newer no-button write makes the previous confirmed render stale even
+  // before that write settles. Likewise, a queued replacement is the state the
+  // user is about to see and must win over the older confirmation.
+  if (inFlight?.cardId === cardId && inFlight.token !== token) return false;
+  if (ds.pendingCardId === cardId && ds.pendingCardJson !== undefined && !ds.pendingCardJson.includes(token)) return false;
+  const confirmed = confirmedDetailsButton.get(ds);
+  return confirmed?.cardId === cardId && confirmed.token === token;
+}
+
+function hasDetailsButtonPatchPending(ds: DaemonSession, cardId: string, token: string): boolean {
+  // latest-wins: a queued body supersedes the in-flight body for this decision.
+  // Only when no same-card body is queued may the in-flight write suppress a repaint.
+  if (ds.pendingCardId === cardId && ds.pendingCardJson !== undefined) return ds.pendingCardJson.includes(token);
+  const inFlight = inFlightDetailsButton.get(ds);
+  return inFlight?.cardId === cardId && inFlight.token === token;
+}
+
+function refreshDetailsButton(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'thinking_update' }>): void {
+  // Terminal corrections retain ownership of the idle/interrupted state, but
+  // not of whether the manual button is present. Preserve that exact status
+  // while compensating the content instead of letting a repaint show work again.
+  const statusOverride = frameMatchesCompletedTurn(ds, msg)
+    ? effectiveCardRenderStatus(ds, msg.turnId)
+    : undefined;
+  refreshStreamingCardUsage(ds, {
+    stateChange: true,
+    ...(statusOverride !== undefined ? { statusOverride } : {}),
+  });
+}
 
 /** Defer Codex App's native bubble only when a usable main card can offer it. */
 function deferToStreamingCard(
@@ -7976,29 +8016,45 @@ function deferToStreamingCard(
   const posting = ds.streamCardId === CARD_POSTING_SENTINEL
     || (ds.streamCardPending && ds.streamCardPendingTurnId === msg.turnId);
   if (!posting && !hasCard()) return false;
-  const display = deferCodexAppDetails(ds, msg);
-  if (display !== 'refresh') return display === 'deferred';
+  const pending = posting && pendingStartingCardPublication(ds, { waitForSettlement: true });
+  const display = deferCodexAppDetails(ds, msg, !!pending);
+  if (display !== 'refresh') {
+    if (display === 'deferred' && !pending && !cotEnabled(ds) && hasCard()) {
+      const cardId = ds.streamCardId!;
+      const token = codexAppDetailsButton(ds)?.token;
+      // A failed or superseded button PATCH must not make the retained snapshot
+      // unreachable. Coalesce with an existing same-token write and never turn
+      // this recovery into an implicit native publication.
+      if (token && !hasConfirmedDetailsButton(ds, cardId, token)
+        && !hasDetailsButtonPatchPending(ds, cardId, token)) {
+        refreshDetailsButton(ds, msg);
+      }
+    }
+    return display === 'deferred';
+  }
 
   // The first POST may already have rendered without the button. Don't
   // block IPC or let a late POST repaint a successor card.
   const token = codexAppDetailsButton(ds)?.token;
   if (!token) return true;
-  const pending = posting && pendingStartingCardPublication(ds, { waitForSettlement: true });
   if (posting && !pending && !hasCard()) return false;
-  pendingDetailsButton.set(ds, { token, owns });
   if (!pending) {
     refreshStreamingCardUsage(ds, { stateChange: true });
     return true;
   }
+  awaitingDetailsCard.set(ds, token);
   void pending.then(() => {
-    const details = pendingDetailsButton.get(ds);
-    // POST reconciliation can already have queued the terminal card with
-    // this button. Never repaint it as working or race its delivery.
-    if (details?.token !== token || details.cardId || !owns() || codexAppDetailsButton(ds)?.token !== token) return;
-    if (hasCard()) return refreshStreamingCardUsage(ds, { stateChange: true });
-    // The terminal may already have cleared lastThinkingUpdate.
-    pendingDetailsButton.delete(ds);
-    openCodexAppDetails(ds, token);
+    if (!owns() || codexAppDetailsButton(ds)?.token !== token) return;
+    const cardId = ds.streamCardId;
+    const needsRefresh = awaitingDetailsCard.get(ds) === token
+      && !(cardId && hasConfirmedDetailsButton(ds, cardId, token))
+      && !(cardId && hasDetailsButtonPatchPending(ds, cardId, token));
+    awaitingDetailsCard.delete(ds);
+    if (cotEnabled(ds)) {
+      openCodexAppDetails(ds, token, { manual: false });
+    } else if (needsRefresh && hasCard()) {
+      refreshDetailsButton(ds, msg);
+    }
   }).catch(error => logger.warn(`[${tag(ds)}] execution details refresh skipped: ${String(error)}`));
   return true;
 }
@@ -11905,9 +11961,6 @@ export function scheduleCardPatch(
   if (streamingStatusCardSuppressed(ds, turnId)) return false;
   const cardId = opts?.detachedCard?.cardId ?? ds.streamCardId;
   if (!cardId || cardId === CARD_POSTING_SENTINEL) return false;
-  const details = pendingDetailsButton.get(ds);
-  if (details && !details.cardId && !opts?.detachedCard && !isStreamingCardParkedOrPending(ds)
-    && codexAppDetailsButton(ds)?.token === details.token) details.cardId = cardId;
   const userOnSettled = opts?.onSettled;
   const dedupRetry = opts?.dedupRetry;
   if (!userOnSettled && !dedupRetry) postTerminalCardSettles.delete(ds);
@@ -11995,8 +12048,10 @@ function flushCardPatch(ds: DaemonSession): void {
     inFlightStreamingCardPatchVisibleStatus.delete(ds);
   }
   let patchSucceeded = false;
-  const details = pendingDetailsButton.get(ds);
   let writeStarted = false;
+  const detailsToken = codexAppDetailsButton(ds)?.token;
+  const patchDetailsToken = detailsToken && json.includes(detailsToken) ? detailsToken : undefined;
+  inFlightDetailsButton.set(ds, { cardId, ...(patchDetailsToken ? { token: patchDetailsToken } : {}) });
   updateMessage(appId, cardId, json, { beforeWrite: () => {
     if (!writeFence?.()) throw new Error('Streaming-card PATCH no longer owns its original card');
     writeStarted = true;
@@ -12005,17 +12060,6 @@ function flushCardPatch(ds: DaemonSession): void {
       patchSucceeded = true;
     })
     .catch(err => {
-      // A repaint can retry a transient failure, but cannot deliver a button
-      // to a withdrawn or expired card. It may even own the first button.
-      const takeDetailsToken = (lostCard: boolean) => {
-        const queued = ds.pendingCardId === cardId;
-        if (!writeStarted || (queued && !lostCard)) return;
-        const pending = pendingDetailsButton.get(ds);
-        if (!pending || pending.cardId !== cardId || !pending.owns()) return;
-        if (pending !== details && !(queued && pendingStreamingCardPatchFence.get(ds)?.())) return;
-        pendingDetailsButton.delete(ds);
-        return pending.token;
-      };
       if (err instanceof MessageWithdrawnError
         || err instanceof MessageUpdateExpiredError
         || isStreamingCardTargetBlockedError(err)) {
@@ -12026,6 +12070,7 @@ function flushCardPatch(ds: DaemonSession): void {
         // the current card from the publication proof.
         forgetPublishedStreamingCardIdentity(ds, cardId);
         forgetStreamCardDisplayTarget(ds, cardId);
+        if (confirmedDetailsButton.get(ds)?.cardId === cardId) confirmedDetailsButton.delete(ds);
         // Only clear streamCardId when the withdrawn message is still the
         // active one. With auto-recall a new turn may have advanced
         // ds.streamCardId past `cardId` while this PATCH was in flight (the
@@ -12034,22 +12079,16 @@ function flushCardPatch(ds: DaemonSession): void {
         // forget the live new card and trigger a duplicate POST on the next
         // screen_update.
         if (writeFence?.() && ds.streamCardId === cardId && !isStreamingCardParkedOrPending(ds)) {
-          const token = reason === 'topic-blocked' ? undefined : takeDetailsToken(true);
           logger.warn(`[${tag(ds)}] Stream card ${reason}, clearing reference`);
           clearDedupReconcileRetryTimer(ds, cardId);
           invalidateTurnStreamingCardPostSlot(ds);
           ds.streamCardId = undefined;
           if (visibleStreamingCardStatus.get(ds)?.cardId === cardId) visibleStreamingCardStatus.delete(ds);
           persistStreamCardState(ds);
-          if (token) openCodexAppDetails(ds, token);
         } else {
           logger.debug(`[${tag(ds)}] Stale card ${cardId.substring(0, 12)} ${reason} (current: ${ds.streamCardId?.substring(0, 12) ?? 'none'})`);
         }
         return;
-      }
-      if (details && writeFence?.() && !isStreamingCardParkedOrPending(ds)) {
-        const token = takeDetailsToken(false);
-        if (token) openCodexAppDetails(ds, token);
       }
       const response = typeof err === 'object' && err !== null
         ? (err as { response?: { status?: unknown; data?: { code?: unknown; msg?: unknown; log_id?: unknown; logId?: unknown } } }).response
@@ -12074,12 +12113,20 @@ function flushCardPatch(ds: DaemonSession): void {
       ds.cardPatchInFlight = false;
       ds.cardPatchInFlightMessageId = undefined;
       inFlightStreamingCardPatchVisibleStatus.delete(ds);
+      inFlightDetailsButton.delete(ds);
       const confirmedDelivery = patchSucceeded && writeFence?.() === true;
       // Update confirmed visible status BEFORE invoking `onSettled` so
       // callbacks such as `settleStaleBusyCardStatus`'s direct-submit repaint
       // read the settled `'idle'` state instead of stale `'starting'`.
       if (confirmedDelivery) {
         clearDedupReconcileRetryTimer(ds, cardId);
+        if (patchDetailsToken) confirmedDetailsButton.set(ds, { cardId, token: patchDetailsToken });
+        else if (confirmedDetailsButton.get(ds)?.cardId === cardId) confirmedDetailsButton.delete(ds);
+      } else if (writeStarted && !patchDetailsToken && confirmedDetailsButton.get(ds)?.cardId === cardId) {
+        // A buttonless write may have reached Feishu even when its ACK or the
+        // final ownership fence failed. The old confirmation is now unknown;
+        // a pre-write rejection (writeStarted=false) remains safe to reuse.
+        confirmedDetailsButton.delete(ds);
       }
       if (confirmedDelivery && patchVisibleStatus !== undefined && ds.streamCardId === cardId) {
         const wasStarting = visibleStreamingCardStatus.get(ds)?.cardId === cardId
@@ -12088,9 +12135,6 @@ function flushCardPatch(ds: DaemonSession): void {
         if (wasStarting && patchVisibleStatus === 'working') {
           syncUsageRefreshTimer(ds);
         }
-      }
-      if (confirmedDelivery && details && details.cardId === cardId && pendingDetailsButton.get(ds) === details) {
-        pendingDetailsButton.delete(ds);
       }
       onSettled?.(confirmedDelivery);
       // A re-render can queue the exact same state while this PATCH is in
@@ -18200,7 +18244,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   const w = ds.worker;
   trackLifecycleRetirement(ds, w);
   const suspendedCapacity = ds.session.executionCapacity
-    ? sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId] : undefined;
+    ? sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId) : undefined;
   const suspendedReceipt = suspendedCapacity?.token
     ? executionCapacityRecoveryReceipt(suspendedCapacity, sessionStore.getOwnedSession(ds.session.sessionId)) : undefined;
   if (!suspendBackingVerifier(ds)) {
@@ -19694,7 +19738,7 @@ async function closeSessionBody(
   };
   const capacityAppId = ds?.larkAppId ?? stored?.larkAppId ?? '';
   const capacityRecord = (ds?.session.executionCapacity ?? stored?.executionCapacity)
-    ? sessionStore.readExecutionCapacityState(capacityAppId)?.records[sessionId] : undefined;
+    ? sessionStore.readExecutionCapacityRecord(capacityAppId, sessionId) : undefined;
   const closeCapacity = capacityRecord?.token
     ? { token: capacityRecord.token, generation: capacityRecord.workerGeneration, pid: capacityRecord.workerPid ?? stored?.pid,
       receipt: executionCapacityRecoveryReceipt(capacityRecord, sessionStore.getOwnedSession(sessionId)) } : undefined;
@@ -20123,21 +20167,27 @@ async function closeSessionBody(
         opts?.onExecutionStopped?.();
       }
     }
-    if (workerExitProven && closeCapacity && isOwnedClose && !prepared.residual) {
+    if (workerExitProven && (closeCapacity || capacityRecord) && isOwnedClose && !prepared.residual) {
       const target = persistentBackendTargetForSession(ds ?? { session: closedSnapshot, larkAppId: capacityAppId } as DaemonSession);
       // Worker exit is not backend absence: tmux/adopt/remote work can outlive it.
       const backingAbsent = !target || (target.backendType === 'tmux'
         ? TmuxBackend.probeSessionForTeardown(target.sessionName, target.socketName)
         : probePersistentBackendTarget(target)) === 'missing';
       const workers = [...retiringWorkersForSession(sessionId), ...(closingWorker ? [closingWorker] : [])];
+      const pid = closeCapacity?.pid ?? capacityRecord?.workerPid ?? internalClosePidSnapshot;
       const noWorker = workers.every(worker => worker.exitCode != null || worker.signalCode != null)
-        && (!closeCapacity.pid || !defaultPidLiveness(closeCapacity.pid));
-      const spawnBoundOrJoined = !closeCapacity.receipt.spawnAttempted || closeCapacity.receipt.workerPid !== undefined
-        || (!!closingWorker && closeWorkerGeneration === closeCapacity.generation);
-      if (backingAbsent && noWorker && spawnBoundOrJoined) {
-        const current = sessionStore.readExecutionCapacityState(capacityAppId)?.records[sessionId];
-        const stopReceipt = current?.token ? refreshExecutionCapacityCloseReceipt(
-          current, sessionStore.getOwnedSession(sessionId), closeCapacity.receipt) : undefined;
+        && (!pid || !defaultPidLiveness(pid));
+      if (!backingAbsent || !noWorker) return;
+      const expectedGeneration = closeCapacity?.generation ?? capacityRecord?.workerGeneration;
+      const expectedOwnerEpoch = closeCapacity ? closeCapacity.receipt.ownerEpoch : capacityRecord?.ownerEpoch;
+      const current = sessionStore.readExecutionCapacityRecord(capacityAppId, sessionId);
+      if (current?.token) {
+        if (!closeCapacity) return;
+        const spawnBoundOrJoined = !closeCapacity.receipt.spawnAttempted || closeCapacity.receipt.workerPid !== undefined
+          || (!!closingWorker && closeWorkerGeneration === closeCapacity.generation);
+        if (!spawnBoundOrJoined) return;
+        const stopReceipt = refreshExecutionCapacityCloseReceipt(
+          current, sessionStore.getOwnedSession(sessionId), closeCapacity.receipt);
         if (!stopReceipt) return;
         const administrative = capacityAdministrativeStops.get(closeCapacity.token);
         if (administrative) { administrative.confirmed = true; administrative.stopReceipt = stopReceipt; return; }
@@ -20145,7 +20195,15 @@ async function closeSessionBody(
           closeCapacity.generation, closeCapacity.token, stopReceipt);
         if (ds) observeCapacity(ds, release);
         else if (release()) queueMicrotask(drainExecutionCapacityQueue);
+        return;
       }
+      // Final delivery can release the token before or during close. The same
+      // physical teardown still proves background work is gone. expectedToken=null
+      // and the exact original generation/owner prevent targeting a successor.
+      if (!current || current.workerGeneration !== expectedGeneration || current.ownerEpoch !== expectedOwnerEpoch
+        || sessionStore.getOwnedSession(sessionId)?.status !== 'closed') return;
+      releaseExecutionCapacityAfterTeardown(capacityAppId, sessionId, expectedGeneration, null,
+        undefined, { expectedOwnerEpoch });
     }
   };
   const runClosedLifecycle = async (workerExitProven: boolean): Promise<void> => {
@@ -21938,7 +21996,7 @@ export function sendWorkerSessionInput(
       if (!current(queued)) { abort(queued); return; }
       if (!assistantTransferInputDeliveryAllowed(ds, annotated, 'worker session input after bootstrap')) { abort(queued); return; }
       if (annotated.type === 'message' && capacityRequired && annotated.turnId) {
-        const record = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+        const record = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
         if (!record?.token || !capacityOwner || capacityOwner.token !== record.token
           || capacityOwner.ownerEpoch !== record.ownerEpoch || record.phase === 'reconciliation_required') {
           abort(queued); return;
@@ -25829,7 +25887,7 @@ const executionCapacityPublished = new WeakMap<DaemonSession, string>();
 function refreshExecutionCapacityOwner(ds: DaemonSession, records?: ExecutionCapacityState['records']): void {
   const id = ds.session.sessionId;
   if (executionCapacitySessionOwners.get(id) !== ds) return;
-  const record = records ? records[id] : sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[id];
+  const record = records ? records[id] : sessionStore.readExecutionCapacityRecord(ds.larkAppId, id);
   // An earlier cancellation can be followed by a fresh admission before
   // housekeeping. Drop only the old carriers, never the new live owner.
   if (!record?.token && !record?.pending.length && !executionCapacityObservations.get(ds)?.length) {
@@ -25876,7 +25934,7 @@ function flushCapacityObservations(ds: DaemonSession): void {
   try {
     while (pending.length) {
       const entry = pending[0];
-      const record = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+      const record = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
       // A late observation may never borrow a successor's reservation.
       if (record?.token === entry.token && record.ownerEpoch === entry.ownerEpoch && !capacityAdministrativeStops.has(entry.token)
           && entry.observe(entry.ownerEpoch)) queueMicrotask(drainExecutionCapacityQueue);
@@ -25967,6 +26025,10 @@ export function __testOnly_setExecutionCapacityRestoreSnapshotHook(
 export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): void {
   const appId = callbacks?.larkAppId ?? sessions.find(session => session.larkAppId)?.larkAppId;
   if (!appId || (!executionPolicyFor(appId).enabled && !sessions.some(session => session.executionCapacity))) return;
+  // Complete legacy cutover before any recovery receipt is hashed. Otherwise
+  // migration-time compaction makes the first snapshot stale and can leave the
+  // initial restore behind a recovery fence until another daemon restart.
+  if (sessionStore.executionCapacityNeedsMigration(appId)) sessionStore.mutateExecutionCapacity(appId, () => undefined);
   const state = sessionStore.readExecutionCapacityState(appId);
   if (!state) return;
   for (const initial of Object.values(state.records)) {
@@ -26006,7 +26068,7 @@ export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): vo
       } else if (birth === undefined && !target && !defaultPidLiveness(fence.workerPid)
         && !findActiveBySessionId(session.sessionId)?.worker && retiringWorkersForSession(session.sessionId).length === 0) {
         const current = sessionStore.getOwnedSession(session.sessionId);
-        const currentRecord = sessionStore.readExecutionCapacityState(appId)?.records[session.sessionId];
+        const currentRecord = sessionStore.readExecutionCapacityRecord(appId, session.sessionId);
         if (current && currentRecord) ptyTerminal = proveClaudePtyTerminal(current, currentRecord);
         // Recheck after filesystem observation; PID reuse or a live worker is
         // inconclusive and must retain the reservation.
@@ -26052,7 +26114,7 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
   if (!callbacks) return;
   let notice = claimed;
   if (!notice) {
-    const pending = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+    const pending = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
     if (pending?.phase !== 'waiting_for_capacity' || pending.queueNotice?.state !== 'pending') return;
     try { notice = claimExecutionCapacityQueueNotice(ds.larkAppId, ds.session.sessionId); }
     catch (error) {
@@ -26112,9 +26174,11 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
   const policy = executionPolicyFor(appId);
   executionCapacityDrainRunning = true;
   try {
-    if (!policy.enabled && !executionCapacityDriverReceiver() && ![...executionCapacitySessionOwners.values()].some(ds => ds.session.executionCapacity)) {
+    if (!policy.enabled && !executionCapacityDriverReceiver() && ![...executionCapacitySessionOwners.values()].some(ds => ds.session.executionCapacity)
+      && Object.keys(sessionStore.readExecutionCapacityState(appId)?.records ?? {}).length === 0) {
       // Disabling admission policy does not cancel durable result obligations,
-      // including those restored without a live session/worker owner.
+      // including those restored without a live session/worker owner. Only an
+      // early-return candidate reads the durable inventory; empty stores skip.
       flushExecutionCapacityTerminals(appId);
       return;
     }
@@ -28123,6 +28187,8 @@ export function settleOfflineReconciledQueuedActivation(
       isDurableArgvCli: opts.isDurableArgvCli,
       isRawInput: effective.isRawInput,
       backingMode: opts.backingMode,
+      deploymentActivationConsumed: contract.phase === 'reconciling' && effective.dispatchAttempt === undefined
+        && deploymentActivationConsumed(ds.session, effective.turnId),
       hasContract: contract.hasContract,
       turnId: effective.turnId,
       contractPhase: contract.phase,
@@ -31286,7 +31352,7 @@ function forkWorkerPrepared(
       // session (apiOnly bot or HTTP virtual chat). SEPARATE leak from the
       // init-message larkAppSecret — the spawned CLI env carries it directly from
       // botCfg. Empty it here too so no secret reaches the worker/sandbox.
-      LARK_APP_SECRET: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? undefined : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+      LARK_APP_SECRET: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? undefined : larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
       ...((botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
     } as NodeJS.ProcessEnv,
   });
@@ -31695,9 +31761,9 @@ function forkWorkerPrepared(
     // withholding it removes the capability rather than gating a tamperable flag
     // the sandboxed agent could flip. The worker then physically cannot dial
     // Feishu (uploader/cred-write are also skipped downstream on the same test).
-    larkAppSecret: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? '' : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+    larkAppSecret: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? '' : larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
     ...(botCfg.larkTransport?.mode === 'hosted' ? { larkHosted: true as const } : {}),
-    ...(botCfg.larkTransport?.mode !== 'hosted' && botCfg.clientAssertion && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
+    ...(botCfg.larkTransport?.mode !== 'hosted' && botCfg.clientAssertion && larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
       ? { larkClientAssertion: botCfg.clientAssertion }
       : {}),
     apiOnly: botCfg.apiOnly,
@@ -32732,7 +32798,10 @@ function setupWorkerHandlers(
     // synthetic id would get stored as streamCardId and later scheduleCardPatch
     // → updateMessage would still dial Feishu). Dashboard/web-terminal state is
     // still updated before these guards, so the terminal view is unaffected.
-    if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })) return true;
+    const apiOnly = getBot(ds.larkAppId).config.apiOnly;
+    const explicitPrivateResult = opts?.allowExplicitScheduledFinal && apiOnly !== true
+      && isSchedulePrivateSessionChatId(ds.chatId) && scheduledResultDeliveryForTurn(ds.session, turnId);
+    if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly }) && !explicitPrivateResult) return true;
     if (!opts?.allowExplicitScheduledFinal && scheduledResultDeliveryForTurn(ds.session, turnId)) return true;
     // An explicit protected final is the receipt-only equivalent of `botmux
     // send`, not automatic terminal UI. Silent fixed-topic/chat runs may deliver
@@ -40900,11 +40969,24 @@ function setupWorkerHandlers(
         // Defense in depth for the remote stdout relay: prove the claimed
         // message actually exists in this run's target chat before persisting
         // the host-side binding. This fences fabricated/cross-chat message ids.
-        const claimedChatId = await getMessageChatId(ds.larkAppId, msg.rootMessageId);
-        if (claimedChatId !== ds.chatId) {
+        const detail = await getTopicMessageDetail(ds.larkAppId, msg.rootMessageId, {
+          userCardContent: false, timeoutMs: 10_000,
+        }).catch(() => null);
+        const facts = deferredTopicRootFactsFromDetail(detail, msg.rootMessageId);
+        if (!facts?.chatId || facts.chatId !== ds.chatId) {
           logger.warn(`[${t}] Dropped deferred topic binding outside target chat`);
           break;
         }
+        if (ds.worker !== worker || ds.session.status === 'closed'
+          || ds.session.deferredScheduleRun?.turnId !== msg.turnId) break;
+        // Another relay can finish during the GET. Never redirect a bound run
+        // or erase its verified link when a worker replays an incomplete receipt.
+        const existing = readDeferredTopicBinding(config.session.dataDir, ds.session.sessionId);
+        const threadId = facts.isReply ? undefined : facts.threadId;
+        if (existing && (existing.rootMessageId !== msg.rootMessageId
+          || existing.turnId !== run.turnId || existing.routingAnchor !== run.routingAnchor
+          || existing.larkAppId !== ds.larkAppId || existing.chatId !== ds.chatId
+          || existing.threadId || !threadId)) break;
         writeDeferredTopicBinding(config.session.dataDir, {
           sessionId: ds.session.sessionId,
           turnId: run.turnId,
@@ -40912,7 +40994,8 @@ function setupWorkerHandlers(
           larkAppId: ds.larkAppId,
           routingAnchor: run.routingAnchor,
           rootMessageId: msg.rootMessageId,
-          createdAt: new Date().toISOString(),
+          ...(threadId ? { threadId } : {}),
+          createdAt: existing?.createdAt ?? new Date().toISOString(),
         });
         logger.info(`[${t}] Deferred topic root recorded ${msg.rootMessageId.substring(0, 12)}`);
         break;
@@ -45188,7 +45271,7 @@ function setupWorkerHandlers(
     const preReadyExit = !startupState.ready;
     const retiredRuntimeExit = code === WORKER_EXIT_RUNTIME_RETIRED;
     if (ds.session.executionCapacity && !transferRetirement && !lifecycleRetirement && ds.worker === worker) {
-      const receipt = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+      const receipt = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
       const target = persistentBackendTargetForSession(ds);
       const backingAbsent = !target || (target.backendType === 'tmux'
         ? TmuxBackend.probeSessionForTeardown(target.sessionName, target.socketName)
@@ -48726,7 +48809,7 @@ function forkAdoptWorkerUnmetered(
       LARK_APP_ID: botCfg.larkAppId,
       // Withhold the real secret from the adopt worker's CLI env for a
       // no-transport session — same rationale as forkWorker above.
-      LARK_APP_SECRET: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? undefined : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+      LARK_APP_SECRET: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? undefined : larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
       ...((botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
     } as NodeJS.ProcessEnv,
   });
@@ -48945,9 +49028,9 @@ function forkAdoptWorkerUnmetered(
     // withholding it removes the capability rather than gating a tamperable flag
     // the sandboxed agent could flip. The worker then physically cannot dial
     // Feishu (uploader/cred-write are also skipped downstream on the same test).
-    larkAppSecret: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? '' : larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
+    larkAppSecret: (botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? '' : larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
     ...(botCfg.larkTransport?.mode === 'hosted' ? { larkHosted: true as const } : {}),
-    ...(botCfg.larkTransport?.mode !== 'hosted' && botCfg.clientAssertion && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
+    ...(botCfg.larkTransport?.mode !== 'hosted' && botCfg.clientAssertion && larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
       ? { larkClientAssertion: botCfg.clientAssertion }
       : {}),
     apiOnly: botCfg.apiOnly,

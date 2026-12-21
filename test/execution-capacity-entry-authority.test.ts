@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -50,8 +51,7 @@ const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value
 function note(step: string, value: Record<string, unknown>) { evidence.push({ step, ...structuredClone(value) }); }
 function committed(ds: DaemonSession) {
   observer ??= openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'), { readOnly: true });
-  const hit = observer.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string };
-  return JSON.parse(hit.value).records[ds.session.sessionId];
+  return readIndependentCapacityLedger(observer).records[ds.session.sessionId];
 }
 function make(label: string, history = false): DaemonSession {
   const n = ++nextRow;

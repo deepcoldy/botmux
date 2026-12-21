@@ -361,7 +361,7 @@ describe('Bot 配置列表滚动', () => {
     try {
       await openBotPage(page, '?bot=local_assistant&tab=common');
       await page.locator('#bd-panel-common .bd-tile').first().waitFor();
-      // 真实错误横幅由 dingtalk.error 驱动；这里直接挂同构可选子节点，
+      // 同构的可选错误横幅子节点，覆盖页面工具区存在时的高度与滚动。
       // 专门钉死 flex 布局对「多一个可选块」的容纳（旧 grid 按位置数行会放错行）。
       await page.evaluate(() => {
         const section = document.querySelector('.page.bot-defaults-page')!;

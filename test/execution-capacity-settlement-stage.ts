@@ -73,7 +73,7 @@ function pool(hold = false) {
   } } });
 }
 const validate = async (path: string, dir: string) => ({ ok: true, manifest: await readAndValidateManifest(path, dir) });
-const sqlFault = () => { const db = new DatabaseSync(join(store.sessionStoreSqliteDir(APP), 'sessions.db')); db.exec("CREATE TRIGGER settlement_release_fault BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT,'settlement-release-fault'); END"); return db; };
+const sqlFault = () => { const db = new DatabaseSync(join(store.sessionStoreSqliteDir(APP), 'sessions.db')); db.exec("CREATE TRIGGER settlement_release_fault BEFORE UPDATE ON execution_capacity_records BEGIN SELECT RAISE(ABORT,'settlement-release-fault'); END"); return db; };
 const dropFault = (db?: DatabaseSync) => { db?.exec('DROP TRIGGER settlement_release_fault'); db?.close(); };
 const safety = setTimeout(() => { for (const child of children) if (child.connected) child.send({ type: 'close' }); setTimeout(() => { save({ safetyExpired: true, ...facts() }); process.exit(1); }, 300); }, 15000);
 

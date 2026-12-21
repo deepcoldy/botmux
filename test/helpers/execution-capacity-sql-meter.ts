@@ -75,8 +75,9 @@ export class ExecutionCapacitySqlMeter {
         const fullScan = /\bFROM\s+["`\[]?sessions["`\]]?(?:\s|$)/i.test(normalized) && /^SELECT\b/i.test(normalized) && !/\bWHERE\b|\bLIMIT\b/i.test(normalized);
         if (fullScan) { frame.counts.fullSessionScans++; frame.counts.fullSessionRows += Array.isArray(result) ? result.length : 0; }
         const mutatingMethod = method === 'run' || method === 'exec';
-        const upsert = mutatingMethod && /^INSERT\b.*\bINTO\s+["`\[]?executing_session_capacity\b/i.test(normalized);
-        const otherCapacityWrite = mutatingMethod && /^(?:UPDATE|DELETE)\s+(?:FROM\s+)?["`\[]?executing_session_capacity\b/i.test(normalized);
+        const capTable = '(?:executing_session_capacity|execution_capacity_(?:meta|records|history))';
+        const upsert = mutatingMethod && new RegExp(`^INSERT\\b.*\\bINTO\\s+["\`\\[]?${capTable}\\b`, 'i').test(normalized);
+        const otherCapacityWrite = mutatingMethod && new RegExp(`^(?:UPDATE|DELETE)\\s+(?:FROM\\s+)?["\`\\[]?${capTable}\\b`, 'i').test(normalized);
         const update = mutatingMethod && /^UPDATE\s+["`\[]?sessions\b/i.test(normalized);
         const insert = mutatingMethod && /^INSERT\b.*\bINTO\s+["`\[]?sessions\b/i.test(normalized);
         const changes = method === 'run' ? Number((result as { changes?: unknown })?.changes ?? 0) : undefined;
@@ -95,6 +96,7 @@ export class ExecutionCapacitySqlMeter {
             if (state.records) ledger = { records: Object.keys(state.records).length,
               unknownNotices: Object.values(state.records).filter((r: any) => r.queueNotice?.state === 'unknown').length,
               pendingNotices: Object.values(state.records).filter((r: any) => r.queueNotice?.state === 'pending').length };
+            else if (typeof state.sessionId === 'string') ledger = { sessionId: state.sessionId, phase: state.phase };
           }
         }
         frame.trace.push({ sequence: ++this.sequence, type: 'sql', method, sql: normalized, transaction, ...(changes === undefined ? {} : { changes }), ...(fullScan ? { rows: Array.isArray(result) ? result.length : null } : {}), ...(ledger ? { ledger } : {}) });
