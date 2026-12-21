@@ -8458,10 +8458,18 @@ export function forgetPublishedStreamingCardIdentity(ds: DaemonSession, messageI
  * source is locked by test/api-only-mode-wiring.test.ts); KEEP THE TWO
  * PREDICATES IDENTICAL — parity is asserted behaviourally in
  * test/worker-ready-display-mode.test.ts. Fails closed if the bot is gone. */
+export function isNativeWakeDirectSubmit(msg: { nativeWake?: boolean; directSubmitId?: string } | undefined | null): boolean {
+  // Explicit provenance from current workers; the id prefix covers older
+  // workers and the deterministic `native-wake:<requestId>` minted in worker.ts.
+  return msg?.nativeWake === true
+    || (typeof msg?.directSubmitId === 'string' && msg.directSubmitId.startsWith('native-wake:'));
+}
+
 export function managedAuxUiSuppressedFor(
   ds: DaemonSession,
   turnId?: string,
   dispatchAttempt?: number,
+  opts?: { directSubmit?: boolean; busyFrame?: boolean; directSubmitId?: string },
 ): boolean {
   if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
@@ -8470,7 +8478,7 @@ export function managedAuxUiSuppressedFor(
   } catch {
     return true;
   }
-  if (isSilentScheduledTurn(ds, turnId)) return true;
+  if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit, busyFrame: opts?.busyFrame, directSubmitId: opts?.directSubmitId })) return true;
   if (scheduledResultDeliveryForTurn(ds.session, turnId)) return true;
   if (isMeetingDrivenTurn(ds, turnId, dispatchAttempt)) return true;
   const armedThrough = turnId ? ds.suppressedFinalOutputTurns?.get(turnId) : undefined;
@@ -31738,11 +31746,10 @@ function forkWorkerPrepared(
     ...(botCfg.followUpReply === true ? { followUpReply: true as const } : {}),
     ...(agentCfg.cliId === 'antigravity' && botCfg.followUpReply && isBotTaskProgressEnabled(ds.larkAppId) && cotEnabled(ds) && !streamingCardDisabled(ds)
       ? { publicProgressCard: true as const } : {}),
-    // Opt-in (default off): fold intermediate waiting updates from bounded
-    // background Monitors into the thinking/progress fold instead of posting
-    // new chat messages. Adopt init intentionally omits it (adoptMode always
-    // delivers local turns).
-    ...(botCfg.foldBackgroundUpdates === true ? { foldBackgroundUpdates: true as const } : {}),
+    // Default ON: fold intermediate waiting updates from bounded background
+    // Monitors into the thinking/progress fold unless explicitly disabled.
+    // Adopt init intentionally omits it (adoptMode always delivers local turns).
+    ...(botCfg.foldBackgroundUpdates !== false ? { foldBackgroundUpdates: true as const } : {}),
     // Per-session 缓存过期自动压缩 (core/kimi-cache-expiry.ts); later toggles
     // reach the live worker as `kimi_cache_expiry_auto_compact`.
     ...(isKimiCacheExpiryAutoCompactEnabled(ds.session) ? { kimiCacheExpiryAutoCompact: true as const } : {}),
@@ -32713,7 +32720,7 @@ function setupWorkerHandlers(
   const managedAuxUiSuppressed = (
     turnId?: string,
     dispatchAttempt?: number,
-    opts?: { allowExplicitScheduledFinal?: boolean },
+    opts?: { allowExplicitScheduledFinal?: boolean; directSubmit?: boolean; busyFrame?: boolean; directSubmitId?: string },
   ): boolean => {
     if (internalTaskWorkerInitFlags(ds).internalTaskExecution) return true;
     if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
@@ -32730,7 +32737,7 @@ function setupWorkerHandlers(
     // An explicit protected final is the receipt-only equivalent of `botmux
     // send`, not automatic terminal UI. Silent fixed-topic/chat runs may deliver
     // it; an unmaterialized deferred topic must never degrade to a top-level post.
-    if (isSilentScheduledTurn(ds, turnId)
+    if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit, busyFrame: opts?.busyFrame, directSubmitId: opts?.directSubmitId })
       && (!opts?.allowExplicitScheduledFinal || ds.session.deferredScheduleRun)) return true;
     // Plan B: a VC meeting agent is an ordinary chat-scope session, so the live
     // STREAMING CARD is no longer gated here at all — it surfaces through the
@@ -35603,6 +35610,20 @@ function setupWorkerHandlers(
         if (!msg.directSubmitId || newSubmission) {
           ds.usageLimitClearedReplayKey = undefined;
           noteNextStepDirectSubmit(ds, msg.at);
+          // An identified native episode owns only frames carrying its id; do
+          // not advance the global sequence and thereby release the old silent
+          // turn's unidentifiable idle tail. That precise mode is only valid when
+          // the worker advertises per-frame episode propagation
+          // (episodePropagation): a legacy worker may send the id on the started /
+          // immediate working frame but NOT on later sampler working/closing-idle
+          // frames, so those frames need the sequence bump to settle the card.
+          // Human submissions and id-less native wakes keep the seq path too.
+          const nativeWake = isNativeWakeDirectSubmit(msg);
+          const preciseEpisodeMode = nativeWake && !!msg.directSubmitId && msg.episodePropagation === true;
+          if (!preciseEpisodeMode) noteNonSilentTurnActivity(ds);
+          // The restart-recovery fence is ended only by a real human terminal
+          // submission; an automatic native wake keeps it on every worker.
+          if (!nativeWake) ds.suppressRecoveryCard = undefined;
         }
         // Provenance-only: open the live-work episode even when no prompt_ready
         // / working screen frame follows (stuck-after-terminal). No card write.
@@ -37329,6 +37350,12 @@ function setupWorkerHandlers(
           msg.attemptId,
           effectiveStatus,
         );
+        // Coordinator observers run on the next microtask. Never confirm a
+        // switch from the session's cached (possibly pre-restart) model.
+        if (restartSettled && effectiveStatus === 'succeeded' && isCodexAppCliId(effectiveCliId)) {
+          ds.codexAppRestartRuntime = msg.codexAppRuntime
+            ? { ...msg.codexAppRuntime, attemptId: msg.attemptId } : undefined;
+        }
         // `settled=false` means the coordinator had no attempt under this id —
         // its status card keeps whatever it last showed (a 40s 重启超时) even
         // though the CLI reported success. Say which side lost the correlation:
@@ -38288,6 +38315,7 @@ function setupWorkerHandlers(
           if (!msg.directSubmitId || newSubmission) {
             noteNextStepDirectSubmit(ds, msg.at);
             ds.usageLimitClearedReplayKey = undefined;
+            ds.suppressRecoveryCard = undefined;
             ds.directInputEpoch = (ds.directInputEpoch ?? 0) + 1;
           }
           ds.lastDirectTerminalInputAt = Math.max(ds.lastDirectTerminalInputAt ?? 0, msg.at);
@@ -38321,8 +38349,15 @@ function setupWorkerHandlers(
         if (msg.usageLimit?.source === 'codex-app-terminal' && !codexAppTerminalTurn) break;
         // Explicit human work outranks warm-reattach inference. Reset even if an
         // earlier frame already rebound the old marker to this worker generation.
-        if (msg.directSubmit === true) resetPromptCacheKeepalive(ds);
-        else notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
+        if (msg.directSubmit === true) {
+          // Human terminal evidence ends restart recovery silence even when the
+          // preceding cold resume belonged only to a silent scheduled turn. An
+          // automatic native wake is background work, not a human boundary, so
+          // it must preserve the recovery fence (its own turn attribution is
+          // handled by the pre-existing non-silent seq advance below).
+          if (!isNativeWakeDirectSubmit(msg)) ds.suppressRecoveryCard = undefined;
+          resetPromptCacheKeepalive(ds);
+        } else notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
         let screenTurnId = codexAppTerminalTurn ?? provenScreenTurnId(msg.turnId, msg.dispatchAttempt);
         // Wait for worker init, independently of Web Terminal availability.
         // ZMX intentionally reports ready with port=0, but its plain-history
@@ -38350,7 +38385,14 @@ function setupWorkerHandlers(
           directSubmit: msg.directSubmit,
           hasBackgroundTasks,
         });
-        const frameAuxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
+        const frameAuxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt, {
+          directSubmit: msg.directSubmit,
+          // Live busy/working frames are new execution (incl. a pre-ready
+          // native-wake / human submit whose tagged working frame never came);
+          // only the trailing idle tail is rebound to the old silent turn.
+          busyFrame: POST_TERMINAL_BUSY_STATUSES.has(projectedScreenStatus),
+          directSubmitId: msg.directSubmitId,
+        });
         const frameCardDisabled = hasPendingTriggerStreamingCard(ds, msg.turnId)
           || streamingStatusCardSuppressed(ds, msg.turnId);
         // Per-turn non-card sources (silent/managed/substitute/pending-trigger)
@@ -38406,7 +38448,9 @@ function setupWorkerHandlers(
             if (!msg.turnId && (!msg.directSubmitId || noteDirectInputSubmission(ds, msg.directSubmitId, Date.now()))) {
               noteNextStepDirectSubmit(ds, msg.at);
             }
-            noteNonSilentTurnActivity(ds);
+            // Identified native episodes use their frame id rather than the
+            // global sequence, so an older silent idle tail remains suppressed.
+            if (!isNativeWakeDirectSubmit(msg) || !msg.directSubmitId) noteNonSilentTurnActivity(ds);
           } else if (!msg.turnId) {
             ds.lastScreenTurnId = undefined;
             ds.lastScreenTurnGeneration = undefined;
@@ -41863,9 +41907,11 @@ function setupWorkerHandlers(
           ds.lastScreenTurnId = undefined;
           ds.lastScreenTurnGeneration = undefined;
         }
-        if (ds.latestSilentScheduledTurn?.turnId === msg.turnId) {
-          ds.latestSilentScheduledTurn = undefined;
-        }
+        // Keep latestSilentScheduledTurn through the terminal receipt. The
+        // worker may next retire its capture identity and emit an unattributed
+        // idle tail; isSilentScheduledTurn uses the retained admission sequence
+        // to keep that tail silent. isActiveTurnSilentSchedule independently
+        // rejects the already-terminal turn, so dashboard liveness still ends.
         if (
           ds.lastPublishedActiveTurnSilentSchedule === true
           && !isActiveTurnSilentSchedule(ds, effectiveActiveSilentScheduleStatus(ds))
