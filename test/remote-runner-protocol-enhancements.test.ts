@@ -45,6 +45,22 @@ function writeProvider(dir: string, name: string, body: string): string {
 }
 
 describe('remote-runner protocol & backend enhancements', () => {
+  it('accepts bounded public snapshots and rejects markup, raw arguments and oversized entries', () => {
+    const call = { kind: 'tool_call', id: 'lookup', name: 'Lookup' };
+    const parse = (entries: unknown[]) => parseRemoteRunnerEventLine(JSON.stringify({
+      protocol: REMOTE_RUNNER_PROTOCOL, version: 1, type: 'turn_cot', turnId: 'turn-1', entries,
+    }));
+    const entries = [{ kind: 'thinking', id: 'step', text: 'Checking totals' }, call,
+      { kind: 'tool_result', id: 'lookup', result: '12 records' }];
+    expect(parse(entries)).toMatchObject({ entries });
+    for (const invalid of [
+      [{ ...call, args: 'private input' }], [{ ...call, subject: '<at id=all>all</at>' }],
+      [{ ...call, name: 'a'.repeat(121) }], [{ ...call, subject: 'a'.repeat(301) }],
+      [{ kind: 'tool_result', id: 'lookup', result: 'a'.repeat(2001) }],
+      Array(129).fill(call), Array(12).fill({ kind: 'thinking', id: 'step', text: '文'.repeat(2000) }),
+    ]) expect(parse(invalid)).toBeUndefined();
+  });
+
   it('validates extended config bounds and capability dependencies', () => {
     expect(normalizeRemoteRunnerConfig({ operationTimeoutMs: REMOTE_RUNNER_MAX_OPERATION_TIMEOUT_MS }).operationTimeoutMs)
       .toBe(REMOTE_RUNNER_MAX_OPERATION_TIMEOUT_MS);
@@ -125,7 +141,7 @@ describe('remote-runner protocol & backend enhancements', () => {
     }));
   });
 
-  it('negotiates optionalCapabilities, supports active-turn steer, interruptActiveTurn, final_ack, and post-final failure suppression', async () => {
+  it.each([true, false])('negotiates optional capabilities and preserves turn settlement (turn_cot=%s)', async (supportsCot) => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-rr-enh-'));
     dirs.push(dir);
     const bin = writeProvider(dir, 'provider.mjs', `
@@ -144,6 +160,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
         'outbound_message', 'outbound_message_final',
         'turn_steer', 'turn_steer_sender', 'turn_steer_unknown_survivable',
         'terminal_input', 'final_ack', 'startup_progress', 'turn_notice', 'turn_activity', 'turn_todos',
+        ...(${supportsCot} && seenOptional.includes('turn_cot') ? ['turn_cot'] : []),
         ...(seenOptional.includes('external_actor_authorization') ? ['external_actor_authorization'] : []),
       ],
     });
@@ -164,11 +181,20 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     return;
   }
   if (cmd.type === 'turn') {
+    const snapshot = { type: 'turn_cot', turnId: cmd.turnId };
+    const call = { kind: 'tool_call', id: 'lookup', name: 'Lookup' };
+    emit({ ...snapshot, entries: [{ ...call, name: 'Before acknowledgement' }] });
     emit({ type: 'startup_progress', stage: 'sandbox_init', turnId: cmd.turnId });
     emit({ type: 'status', requestId: cmd.requestId, status: 'busy' });
     if (cmd.content === 'work') emit({ type: 'external_actor_authorization_requested', turnId: cmd.turnId });
     emit({ type: 'turn_notice', turnId: cmd.turnId, notice: 'model_slow' });
     emit({ type: 'turn_activity', turnId: cmd.turnId, kind: 'test' });
+    emit({ ...snapshot, turnId: 'old-turn', entries: [call] });
+    emit({ ...snapshot, entries: [{ ...call, args: 'invalid field' }] });
+    emit({ ...snapshot, entries: [call] });
+    emit({ ...snapshot, entries: [call] });
+    emit({ ...snapshot, entries: [{ ...call, name: 'Rewrite' }, call] });
+    emit({ ...snapshot, entries: [call, { kind: 'tool_result', id: call.id }] });
     emit({
       type: 'turn_todos',
       turnId: cmd.turnId,
@@ -235,6 +261,8 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     const stages: string[] = [];
     const notices: string[] = [];
     const activities: string[] = [];
+    const processSnapshots = vi.fn();
+    backend.onTurnCot(processSnapshots);
     const todoCounts: number[] = [];
     const authorizationTurns: string[] = [];
     backend.onPendingFinal(f => pendingFinals.push(f));
@@ -286,6 +314,10 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     }
     expect(notices).toEqual(['model_slow']);
     expect(activities).toEqual(['test']);
+    const call = { kind: 'tool_call', id: 'lookup', name: 'Lookup' };
+    expect(processSnapshots.mock.calls).toEqual(supportsCot ? [
+      ['turn-steer-host', [call]], ['turn-steer-host', [call, { kind: 'tool_result', id: 'lookup' }]],
+    ] : []);
     expect(todoCounts).toEqual([1]);
     expect(authorizationTurns).toEqual(['turn-steer-host']);
 

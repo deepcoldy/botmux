@@ -18568,6 +18568,8 @@ async function cmdSend(
                 // Durable owner evidence for crash-recovery attribution (R26 P2-2).
                 ...(pluginCardActionId ? { senderPluginId: pluginCardActionId } : {}) }
             : { kind: 'progress', text }, {
+            // Remote outbound progress needs a real message ID for its provider receipt.
+            forceVisible: remoteRunnerOutbound && effectiveResponseKind === 'progress',
             beforeEffect: async () => { await revalidateIsolatedOriginBeforeEffect(); revalidateVcMeetingManagedSend(); },
             beforeCreate: async () => {
               const port = findDaemon(appId)?.ipcPort ?? resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);

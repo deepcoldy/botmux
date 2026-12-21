@@ -601,7 +601,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     });
   });
 
-  it.each((['traex', 'pi', 'doubao'] as const).flatMap(cliId => [
+  it.each((['traex', 'pi', 'doubao', 'remote-runner'] as const).flatMap(cliId => [
     'legacy', 'api-only', 'adopt', 'headless', 'remote', 'document', 'vc', 'scheduled', 'non-lark',
   ].map(entry => ({ cliId, entry }))))('keeps $cliId $entry on the established path', ({ cliId, entry }) => {
     const ds = session();
@@ -621,7 +621,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(existsSync(new TurnReplyCardStore(dir).directory)).toBe(false);
   });
 
-  it.each((['grok', 'traex', 'pi', 'doubao'] as const).flatMap(cliId =>
+  it.each((['grok', 'traex', 'pi', 'doubao', 'remote-runner'] as const).flatMap(cliId =>
     (['completed', 'failed', 'cancelled', 'ambiguous', 'superseded'] as const).map(phase => ({ cliId, phase })),
   ))('settles $cliId as $phase and isolates later turns', async ({ cliId, phase }) => {
     const ds = session();
@@ -932,7 +932,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(patched).toContain('README.md');
   });
 
-  it.each(['claude-code', 'codex', 'grok', 'traex', 'pi', 'kimi', 'doubao'] as const)('keeps sandboxed %s turns entirely on the default path', async cliId => {
+  it.each(['claude-code', 'codex', 'grok', 'traex', 'pi', 'kimi', 'doubao', 'remote-runner'] as const)('keeps sandboxed %s turns entirely on the default path', async cliId => {
     const ds = session();
     ds.session.cliId = cliId;
     ds.session.sandbox = true;

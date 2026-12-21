@@ -58629,6 +58629,21 @@ async function spawnCliBody(
     if (backend !== observedBackend || turnId !== currentBotmuxTurnId) return;
     send({ type: 'external_authorization_requested', turnId });
   }));
+  backend.onTurnCot?.(bindSessionRuntimeCallback((turnId, snapshot) => {
+    if (backend !== observedBackend || turnId !== currentBotmuxTurnId) return;
+    const entries = snapshot.map((entry): CotEntry => {
+      switch (entry.kind) {
+        case 'thinking': return { kind: 'thinking', text: entry.text };
+        case 'tool_call': return { ...entry, args: '' };
+        case 'tool_result': return { ...entry, result: entry.result ?? '' };
+      }
+    });
+    send({
+      type: 'thinking_update', turnId, entries,
+      ...(sessionId ? { sessionId } : {}),
+      ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+    });
+  }));
   backend.onTurnActivity?.(bindSessionRuntimeCallback((kind) => {
     if (backend !== observedBackend) return;
     send({

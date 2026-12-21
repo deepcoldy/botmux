@@ -331,3 +331,13 @@ provider 按现有协议先 ACK `status: busy`，可发 `progress`，最后发 `
 无历史的 command scratch 只有在没有持久 provider 快照时才按无绑定处理；已经启动过 provider、保留 remoteBackendState 的空首轮/恢复记录仍是已有会话，不因此拒绝 detach。该判定只用于下放路由，不改变原 /resume 的空壳恢复口径。
 
 绑定提交约束由 provider 启动时的 opt-in 政策统一决定，普通消息和下放命令的 final 都先验证 usage 再发布绑定；不再维护逐 turn 的绑定命令标记。已接纳控制输入的类型只包含 content 与 trustedCaller，不能借此覆盖其它 CLI sidecar 或控制元数据。
+
+## 动态回复卡的执行过程
+
+设置 `replyCardMode: "unified"` 后，符合动态卡条件的 remote-runner 会话可原地更新进度和最终正文。即使 provider 只支持已有的外发协议，也可使用动态卡。要在执行过程面板里显示工具记录，provider 应在宿主的 `hello.optionalCapabilities` 含有 `turn_cot` 时声明同名能力，并在本轮 `status: "busy"` 确认后发送累计快照。例如：
+
+```json
+{"protocol":"botmux.remote-runner","version":1,"type":"turn_cot","turnId":"om_example","entries":[{"kind":"thinking","id":"step-1","text":"正在核对订单数量。"},{"kind":"tool_call","id":"lookup-1","name":"订单查询","subject":"今日订单"},{"kind":"tool_result","id":"lookup-1","result":"共 12 笔"}]}
+```
+
+后续快照保留已有条目及顺序，在末尾追加。工具结果沿用调用 ID。`thinking.text` 是写给用户的进度说明；所有字段都只可包含可公开的摘要，provider 必须在发送前移除凭据、原始工具参数、私有推理及敏感结果。每次最多 128 项，整行最多 64 KiB。工具名、可选主题、进度说明和可选结果的长度上限分别为 120、300、2,000 和 2,000 个 UTF-16 单元。无效快照被丢弃，正常的 final 结算可继续。
