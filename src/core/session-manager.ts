@@ -6874,6 +6874,11 @@ export async function executeScheduledTask(
           sessionStore.closeSession(staged.session.sessionId);
           throw err;
         }
+        // The staged candidate may carry the automatic attempt's hide marker.
+        // Reconcile it with THIS retry's trigger so a dashboard/manual resume
+        // restores progress feedback (and an automatic retry keeps it hidden).
+        applyProgressPolicy(staged.session);
+        sessionStore.updateSession(staged.session);
         try {
           if (!(await persistDispatch(staged))) {
             if (activeSessions.get(stagedKey) === staged) activeSessions.delete(stagedKey);

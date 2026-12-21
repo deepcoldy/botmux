@@ -1909,6 +1909,24 @@ describe('executeScheduledTask — live-session injection', () => {
     expect(sendWorkerInputMock).toHaveBeenCalledOnce();
   });
 
+  it('clears the hide marker on a dashboard resume of a staged same-turn candidate', async () => {
+    const turnId = 'schedule:task0001:33333333-4444-5555-6666-777777777777';
+    const runId = 'run-staged-isolation';
+    const existing = liveSession('idle');
+    existing.initialStartPending = true;
+    existing.session.hiddenThinkingTurns = [turnId];
+    existing.session.scheduledRun = { taskId: 'task0001', runId, turnId, trigger: 'scheduler', silent: false } as any;
+    const active = new Map([[sessionKey(ROOT, APP), existing]]);
+    const task = baseTask({ scope: 'thread', rootMessageId: ROOT, untilDone: { status: 'open', attempts: 1 } });
+    // Manual/dashboard retry reuses the staged candidate's run/turn.
+    await executeScheduledTask(task, active, refreshCliVersion, undefined,
+      { trigger: 'dashboard', runId, turnId, onBeforeDispatch: () => true });
+    expect(existing.session.hiddenThinkingTurns ?? []).not.toContain(turnId);
+    expect(existing.initialStartPending).toBe(false);
+    expect(forkWorkerMock).toHaveBeenCalledOnce();
+    expect(forkWorkerMock.mock.calls[0]?.[2]).toBe(turnId);
+  });
+
   it('busy session: arms only the queued scheduled turn without hushing the user turn', async () => {
     const active = new Map<string, DaemonSession>();
     const existing = liveSession('working');
