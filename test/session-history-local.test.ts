@@ -130,6 +130,27 @@ describe('private scheduled execution history', () => {
     } finally { ledger.close(); }
   });
 
+  it('shares latest-publication settlement after a definite rejection and a later success', async () => {
+    const record = session();
+    const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+    record.scheduledRun = { taskId: 'abcdef12', runId: 'run', turnId, resultDelivery: { users: ['ou_target'], chats: [] } };
+    const ledger = new TurnSendLedger(root);
+    const key = (content: string) => ({ sessionId: record.sessionId, larkAppId: record.larkAppId!,
+      turnId: scheduleResultTargetTurnId(turnId, { kind: 'user', id: 'ou_target' }, content) });
+    const eventAtMs = Date.now();
+    try {
+      await ledger.execute(key('first'), 'final', 'first', async () => 'om_first', { scheduleResultEventAtMs: eventAtMs });
+      await expect(ledger.execute(key('second'), 'final', 'second', async () => {
+        throw new Error('definite rejection');
+      }, { fenced: true, noSideEffect: () => true, scheduleResultEventAtMs: eventAtMs + 1 })).rejects.toThrow('definite rejection');
+      expect(JSON.stringify(readHistory(record))).toContain('未确认');
+      expect(JSON.stringify(readHistory(record))).not.toContain('已确认');
+
+      await ledger.execute(key('third'), 'final', 'third', async () => 'om_third', { scheduleResultEventAtMs: eventAtMs + 2 });
+      expect(JSON.stringify(readHistory(record))).toContain('已确认');
+    } finally { ledger.close(); }
+  });
+
   it('keeps local transcripts behind host authority while ordinary Feishu history retains its existing access', () => {
     expect(localSessionHistoryAllowed(session().chatId, false)).toBe(false);
     expect(localSessionHistoryAllowed(session().chatId, true)).toBe(true);

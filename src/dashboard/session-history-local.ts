@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
 import { buildSafeInsightConversation } from '../services/insight/report.js';
 import { readSessionTurns } from '../services/session-turns.js';
-import { TurnSendLedger } from '../services/turn-send-ledger.js';
-import { scheduleResultTargetKeyPrefix } from '../core/schedule-result-ledger-key.js';
+import { settleScheduledSend } from '../core/scheduled-send.js';
 import { isSchedulePrivateSessionChatId } from '../core/types.js';
 import type { ResolvedTranscriptPath } from '../services/transcript-resolver.js';
 import type { StructuredHistoryMessage, SessionHistorySessionRecord } from './session-history-structured.js';
@@ -103,21 +102,14 @@ export function readLocalSessionHistory(
   }
   const runs = Object.values(session.scheduledRuns ?? (session.scheduledRun ? { current: session.scheduledRun } : {})).slice(-100);
   if (runs.length && session.larkAppId) {
-    const ledger = new TurnSendLedger(dataDir);
     try {
-      const receipts = ledger.inspect({ sessionId: session.sessionId, larkAppId: session.larkAppId });
       for (const run of runs) {
-        const route = run.resultDelivery;
-        const targets = route ? [...route.users.map(id => ({ kind: 'user' as const, id })), ...route.chats.map(id => ({ kind: 'chat' as const, id }))] : [];
-        const delivered = targets.length > 0 && targets.every(target => {
-          const matches = receipts.filter(receipt => receipt.turnId.startsWith(`${scheduleResultTargetKeyPrefix(run.turnId, target)}:`));
-          return matches.length > 0 && matches.every(receipt => receipt.state === 'completed');
-        });
-        append(`${run.turnId}:delivery`, `结果投递：${delivered ? '已确认' : '未确认'}${run.silent ? '（静默任务）' : ''}`, 'system');
+        const settlement = settleScheduledSend(dataDir, session, run.turnId);
+        append(`${run.turnId}:delivery`, `结果投递：${settlement.state === 'delivered' ? '已确认' : '未确认'}${run.silent ? '（静默任务）' : ''}`, 'system');
       }
     } catch {
       append('delivery-unavailable', '结果投递记录暂不可读取', 'system');
-    } finally { ledger.close(); }
+    }
   }
   const end = before ?? messages.length;
   if (end > messages.length) throw new InvalidLocalHistoryCursorError('invalid_page_token');

@@ -49,7 +49,11 @@ export interface TurnSendLedgerRecord extends TurnSendLedgerKey {
   version: 1;
   /** A provider call may have committed before its response/receipt was saved.
    * Shared by explicit sends and the opted-in ordinary bridge publisher. */
-  publication?: { fingerprint: string; providerUuid: string; startedAtMs: number };
+  publication?: { fingerprint: string; providerUuid: string; startedAtMs: number; scheduleResultEventAtMs?: number };
+  /** Definite no-side-effect rejection of one scheduled per-target publication.
+   * Unlike the aggregate failure sidecar, this survives beside older completed
+   * content keys and orders exactly against their deliveredAtMs event times. */
+  scheduleResultRejected?: { rejectedAtMs: number };
   nonIdempotentSequence?: {
     fingerprint: string;
     target: string;
@@ -106,6 +110,10 @@ export type TurnSendLedgerInspection = Pick<TurnSendLedgerKey, 'larkAppId' | 'se
       state: 'completed';
       messageId: string;
       deliveredAtMs: number;
+    }
+  | {
+      state: 'rejected';
+      rejectedAtMs: number;
     }
   | {
       state: 'incomplete' | 'in_flight';
@@ -235,6 +243,54 @@ export class TurnSendLedger {
     }
   }
 
+  /** Serialize a multi-record publication group under a synthetic key. The
+   * inner execute still takes its own per-content receipt lock. */
+  async withReceiptLock<T>(key: TurnSendLedgerKey, write: () => Promise<T>): Promise<T> {
+    this.ensureSessionDirectory(key);
+    return withFileLock(this.recordPath(key), write, { maxWaitMs: 60_000 });
+  }
+
+  private scheduleResultEventReservationPath(key: TurnSendLedgerKey): string {
+    return join(this.sessionDirectory(key.sessionId), `.schedule-result-event-${this.id(key)}.json`);
+  }
+
+  /** Reserve a durable per-target event order in a short critical section. This
+   * lock is deliberately separate from the publication lock held during provider
+   * I/O, so a local no-send outcome can be ordered without waiting for that I/O. */
+  async reserveScheduleResultEventAtMs(key: TurnSendLedgerKey): Promise<number> {
+    if (!key.turnId.endsWith(':serialization')) throw new Error('Invalid scheduled-result event reservation key');
+    this.ensureSessionDirectory(key);
+    const path = this.scheduleResultEventReservationPath(key);
+    return withFileLock(path, async () => {
+      let reserved = 0;
+      if (existsSync(path)) {
+        const stat = lstatSync(path);
+        if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Unsafe scheduled-result event reservation');
+        const value = JSON.parse(readFileSync(path, 'utf8')) as { version?: unknown; lastEventMs?: unknown };
+        if (value.version !== 1 || !Number.isSafeInteger(value.lastEventMs) || (value.lastEventMs as number) <= 0) {
+          throw new Error('Invalid scheduled-result event reservation');
+        }
+        reserved = value.lastEventMs as number;
+      }
+      let observed = 0;
+      const prefix = key.turnId.slice(0, -':serialization'.length);
+      for (const recordPath of this.recordPaths()) {
+        const record = this.readPath(recordPath);
+        if (!record.turnId.startsWith(`${prefix}:`)) continue;
+        if (record.final) observed = Math.max(observed, record.final.deliveredAtMs);
+        if (record.scheduleResultRejected) observed = Math.max(observed, record.scheduleResultRejected.rejectedAtMs);
+        if (record.publication) {
+          observed = Math.max(observed, record.publication.scheduleResultEventAtMs ?? record.publication.startedAtMs);
+        }
+      }
+      const eventAtMs = Math.max(Date.now(), reserved + 1, observed + 1);
+      atomicWriteFileSync(path, JSON.stringify({ version: 1, lastEventMs: eventAtMs }), {
+        mode: 0o600, durable: true, followTargetSymlink: false,
+      });
+      return eventAtMs;
+    }, { maxWaitMs: 60_000 });
+  }
+
   requiresOriginalImReply(key: TurnSendLedgerKey): boolean {
     return this.handoffFenced(key) && readFileSync(this.handoffFencePath(key), 'utf8') === 'v1-im\n';
   }
@@ -303,8 +359,15 @@ export class TurnSendLedger {
     const sequence = record.nonIdempotentSequence;
     if (record.publication && (!/^[a-f0-9]{64}$/.test(record.publication.fingerprint)
       || !/^[A-Za-z0-9_-]{1,50}$/.test(record.publication.providerUuid)
-      || !Number.isFinite(record.publication.startedAtMs))) {
+      || !Number.isFinite(record.publication.startedAtMs)
+      || (record.publication.scheduleResultEventAtMs !== undefined
+        && (!Number.isSafeInteger(record.publication.scheduleResultEventAtMs)
+          || record.publication.scheduleResultEventAtMs <= 0)))) {
       throw new Error('Invalid turn-send publication record');
+    }
+    if (record.scheduleResultRejected && (!Number.isSafeInteger(record.scheduleResultRejected.rejectedAtMs)
+      || record.scheduleResultRejected.rejectedAtMs <= 0 || record.final || sequence)) {
+      throw new Error('Invalid scheduled-result rejection record');
     }
     if (sequence && (
       !sequence.fingerprint
@@ -415,6 +478,9 @@ export class TurnSendLedger {
       ...identity, state: 'in_flight', target: record.publication.providerUuid,
       stepCount: 1, completedSteps: 0, inFlightStep: 1,
     };
+    if (!sequence && record.scheduleResultRejected) return {
+      ...identity, state: 'rejected', rejectedAtMs: record.scheduleResultRejected.rejectedAtMs,
+    };
     if (!sequence) throw new Error('Invalid empty turn-send ledger record');
     return {
       ...identity,
@@ -482,11 +548,21 @@ export class TurnSendLedger {
     const cutoffMs = nowMs - TURN_SEND_LEDGER_COMPLETED_RETENTION_MS;
     let removed = 0;
     let retained = 0;
-    for (const path of this.recordPaths()) {
+    const paths = this.recordPaths();
+    const rejectedPaths = new Set<string>();
+    for (const path of paths) {
+      const record = this.readPath(path);
+      if (record.scheduleResultRejected && !record.final && !record.publication) rejectedPaths.add(path);
+    }
+    // Completed bodies are pruned before rejection tombstones. A newer rejection
+    // therefore never disappears while an older completed body remains visible.
+    for (const path of paths) {
+      if (rejectedPaths.has(path)) continue;
       try {
         await withFileLock(path, async () => {
           if (!existsSync(path)) return;
           const record = this.readPath(path);
+          if (record.scheduleResultRejected && !record.final && !record.publication) return;
           if (existsSync(this.retainedFinalPath(record))) { retained++; return; }
           if (record.final && record.final.deliveredAtMs <= cutoffMs) {
             // Only a scheduled turn's still-uncertain protected arm needs the
@@ -513,6 +589,51 @@ export class TurnSendLedger {
         if (!(error instanceof FileLockTimeoutError)) throw error;
         // A live send owns this record. Retain it and let a later sweep retry;
         // maintenance must never wait behind the delivery correctness path.
+        retained++;
+      }
+    }
+    for (const path of rejectedPaths) {
+      try {
+        if (!existsSync(path)) continue;
+        const snapshot = this.readPath(path);
+        const separator = snapshot.turnId.lastIndexOf(':');
+        if (separator < 0) throw new Error('Invalid scheduled-result rejection key');
+        const targetPrefix = snapshot.turnId.slice(0, separator);
+        const serializationKey = { larkAppId: snapshot.larkAppId, sessionId: snapshot.sessionId,
+          turnId: `${targetPrefix}:serialization` };
+        await withFileLock(this.recordPath(serializationKey), async () => {
+          if (!existsSync(path)) return;
+          const record = this.readPath(path);
+          const rejected = record.scheduleResultRejected;
+          if (!rejected || record.final || record.publication || record.nonIdempotentSequence) return;
+          if (existsSync(this.retainedFinalPath(record)) || rejected.rejectedAtMs > cutoffMs) {
+            retained++;
+            return;
+          }
+          // Do not delete the newer rejection while an older completed body is
+          // still visible (including a busy record retained by the first pass).
+          // The target lock also prevents an older in-flight publication from
+          // recovering into that empty window before this tombstone is removed.
+          const hasOlderCompleted = this.inspect({ larkAppId: record.larkAppId, sessionId: record.sessionId })
+            .some(candidate => candidate.state === 'completed'
+              && candidate.turnId.startsWith(`${targetPrefix}:`)
+              && candidate.deliveredAtMs <= rejected.rejectedAtMs);
+          if (hasOlderCompleted) {
+            retained++;
+            return;
+          }
+          await withFileLock(path, async () => {
+            const current = this.readPath(path);
+            if (current.final || current.publication || current.nonIdempotentSequence
+              || current.scheduleResultRejected?.rejectedAtMs !== rejected.rejectedAtMs) return;
+            unlinkSync(path);
+            rmSync(this.handoffFencePath(current), { force: true });
+            rmSync(this.scheduleFailurePath(current), { force: true });
+            removed++;
+          }, { maxWaitMs: 0 });
+        }, { maxWaitMs: 0 });
+      } catch (error) {
+        if (!(error instanceof FileLockTimeoutError)) throw error;
         retained++;
       }
     }
@@ -626,8 +747,12 @@ export class TurnSendLedger {
     kind: TurnSendKind,
     renderedContent: string,
     dispatch: (providerUuid?: string) => Promise<string>,
-    options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string; identityInput?: TurnRequestIdentityInput } = {},
+    options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string; identityInput?: TurnRequestIdentityInput; scheduleResultEventAtMs?: number } = {},
   ): Promise<TurnSendLedgerResult> {
+    if (options.scheduleResultEventAtMs !== undefined
+      && (!Number.isSafeInteger(options.scheduleResultEventAtMs) || options.scheduleResultEventAtMs <= 0)) {
+      throw new Error('Invalid scheduled-result publication event time');
+    }
     this.ensureSessionDirectory(key);
     return withFileLock(this.recordPath(key), async () => {
       const record = this.read(key) ?? { ...key, version: 1 as const };
@@ -672,6 +797,8 @@ export class TurnSendLedger {
         ? this.fingerprint(options.legacyRenderedContent)
         : undefined;
       const publication = record.publication;
+      const scheduleResultEventAtMs = options.scheduleResultEventAtMs === undefined ? undefined
+        : publication?.scheduleResultEventAtMs ?? publication?.startedAtMs ?? options.scheduleResultEventAtMs;
       // True when the recovery is grounded in a pre-identity-schema-v2
       // publication fingerprint (upgrade-era in-flight send retried with the
       // new identity). The recovered message is the OLD delivery; callers must
@@ -777,7 +904,9 @@ export class TurnSendLedger {
       options.beforeDispatch?.();
       if (kind === 'final' && (publication || options.fenced || this.handoffFenced(key))) {
         if (!providerUuid || !/^[A-Za-z0-9_-]{1,50}$/.test(providerUuid)) throw new Error('Invalid final provider UUID');
-        record.publication ??= { fingerprint, providerUuid, startedAtMs: Date.now() };
+        record.publication ??= { fingerprint, providerUuid, startedAtMs: Date.now(),
+          ...(options.scheduleResultEventAtMs === undefined
+            ? {} : { scheduleResultEventAtMs: options.scheduleResultEventAtMs }) };
         this.write(key, record);
       }
       const sentAtMs = record.publication?.startedAtMs ?? Date.now();
@@ -789,7 +918,12 @@ export class TurnSendLedger {
           // timed-out call was rejected. Preserve the earlier uncertainty.
           if (publication) throw new FinalPublicationUnknownError();
           delete record.publication;
-          if (!record.final && !record.nonIdempotentSequence) rmSync(this.recordPath(key), { force: true });
+          if (kind === 'final' && options.scheduleResultEventAtMs !== undefined) {
+            // Keep a per-publication tombstone. Removing this content key would
+            // leave only an older completed body and falsely settle delivered.
+            record.scheduleResultRejected = { rejectedAtMs: scheduleResultEventAtMs ?? options.scheduleResultEventAtMs };
+            this.write(key, record);
+          } else if (!record.final && !record.nonIdempotentSequence) rmSync(this.recordPath(key), { force: true });
           else this.write(key, record);
         }
         throw error;
@@ -812,7 +946,7 @@ export class TurnSendLedger {
         record.final = {
           fingerprint: finalFingerprint,
           messageId,
-          deliveredAtMs: Date.now(),
+          deliveredAtMs: scheduleResultEventAtMs ?? Date.now(),
           ...(normalizedSentAtMs !== undefined ? { sentAtMs: normalizedSentAtMs } : {}),
           ...(options.sentAtMs === undefined && normalizedSentAtMs !== undefined
             ? { sentAtMsDerived: true as const }
@@ -825,6 +959,7 @@ export class TurnSendLedger {
             ? { absorbedSettlementIneligible: true as const }
             : {}),
         };
+        delete record.scheduleResultRejected;
         delete record.publication;
         this.write(key, record);
       }
