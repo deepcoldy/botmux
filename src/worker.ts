@@ -63928,7 +63928,20 @@ function frozenImReplyTurn(turnId: string): boolean {
     && new TurnSendLedger(dataDir).requiresOriginalImReply({ larkAppId: appId, sessionId, turnId }));
 }
 
+/** Episode id (the direct-submit id) of the latest unmanaged direct submission.
+ *  Stamped onto subsequent screen_update frames so the daemon can bind a
+ *  pre-prompt-ready native/human episode's working+closing-idle to its own card
+ *  instead of rebinding an older silent turn's delayed idle tail. Cleared when a
+ *  managed/structured turn identity is matched (that turn owns frames via turnId). */
+let activeSubmissionEpisodeId: string | undefined;
+
 function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin): void {
+  // Propagate the active submission episode onto screen frames that lack an
+  // explicit one. Frames already carrying an episode (e.g. a source-specific
+  // path) keep their own provenance.
+  if (msg.type === 'screen_update' && !msg.submissionEpisode && activeSubmissionEpisodeId) {
+    msg = { ...msg, submissionEpisode: activeSubmissionEpisodeId };
+  }
   if (msg.type === 'turn_progress' && typeof noteTurnInactivityActivity === 'function') {
     noteTurnInactivityActivity(
       msg.turnId,
@@ -68168,6 +68181,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           directSubmitId = directSubmitBindingTracker.startSubmission(now);
         }
       }
+      // A managed/structured submission owns its frames via turnId, so drop any
+      // prior unmanaged episode binding. An unmanaged direct submit (human web
+      // terminal or automatic native wake) opens an episode whose id is stamped
+      // on the following screen frames until a managed turn replaces it.
+      if (submitted) activeSubmissionEpisodeId = undefined;
+      else if (directSubmit) activeSubmissionEpisodeId = directSubmitId;
       const at = msg.at ?? now;
       if (directSubmit) send({ type: 'direct_submit_started', at, ...(nativeWake ? { nativeWake: true } : {}), ...(directSubmitId ? { directSubmitId } : {}) });
       if (wasPromptReady) {

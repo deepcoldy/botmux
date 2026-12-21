@@ -3870,6 +3870,14 @@ export type WorkerToDaemonBase =
       directSubmitId?: string;
       /** The direct submit is an automatic Claude native wake, not a human input. */
       nativeWake?: boolean;
+      /**
+       * Execution-episode identity (the originating direct-submit id) stamped on
+       * frames produced by that submission. Lets the daemon distinguish a new
+       * episode's working+closing-idle from a prior silent turn's delayed idle tail
+       * when turnId capture was retired. Absent on older workers; inference then
+       * falls back to seq/status heuristics.
+       */
+      submissionEpisode?: string;
       /** Direct submission time, independent of when this frame arrives. */
       at?: number;
       /** The main turn has ended but this many background tasks it launched are

@@ -156,7 +156,7 @@ export function isSilentScheduledTurn(
   ds: DaemonSession,
   turnId?: string,
   now = Date.now(),
-  opts?: { directSubmit?: boolean; busyFrame?: boolean },
+  opts?: { directSubmit?: boolean; busyFrame?: boolean; episodeId?: string; activeEpisodeId?: string },
 ): boolean {
   const run = turnId ? ds.session?.scheduledRuns?.[turnId]
     ?? (ds.session?.scheduledRun?.turnId === turnId ? ds.session.scheduledRun : undefined) : undefined;
@@ -177,6 +177,15 @@ export function isSilentScheduledTurn(
   // the earlier stale-post-terminal gate, not by this idle-tail rebinding.
   if (!turnId) {
     if (opts?.directSubmit === true || opts?.busyFrame === true) return false;
+    // Explicit per-frame episode identity (new worker). A frame carrying the
+    // newest submission episode belongs to that live episode (working or its
+    // closing idle) and must not be rebound to the prior silent turn. A frame
+    // carrying an older episode is that prior turn's delayed stale tail and is
+    // kept silent so it cannot PATCH the new episode's card. Frames without an
+    // episode (older worker) fall back to seq/status inference below.
+    if (opts?.episodeId && opts?.activeEpisodeId) {
+      return opts.episodeId !== opts.activeEpisodeId;
+    }
     return hasTrailingUnattributedSilentSchedule(ds, now);
   }
   const armedAt = ds.silentScheduledTurns?.get(turnId);
