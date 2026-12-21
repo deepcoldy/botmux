@@ -36,6 +36,16 @@ const RECEIVER = 'receiver_policy_target';
 const SECRET = 'receiver-policy-fixture-secret';
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
+// The bounded waits below compose inside a single vitest test body. The unit
+// project default testTimeout is 30s, shorter than startup + token clearance
+// alone (25s + 15s); on a loaded shard the outer timeout killed the test before
+// the inner wait could emit its diagnostic. Give this real-subprocess file the
+// same 120s ceiling as the other execution-capacity suites.
+const RECEIVER_STARTUP_TIMEOUT_MS = 25_000;
+const RECEIVER_SNAPSHOT_TIMEOUT_MS = 10_000;
+const RECEIVER_TOKEN_CLEAR_TIMEOUT_MS = 15_000;
+const FILE_TEST_TIMEOUT_MS = 120_000;
+vi.setConfig({ testTimeout: FILE_TEST_TIMEOUT_MS });
 let baseDir: string;
 let child: ChildProcess | undefined;
 let childExit: Promise<number | null> | undefined;
@@ -49,12 +59,16 @@ function configureReceiverLocally(enabled: boolean): void {
     executionConcurrency: { enabled, totalPerBot: 1, defaultPerInitiator: 1 } });
 }
 
-async function startReceiver(enabled: boolean): Promise<void> {
+async function startReceiver(enabled: boolean, options: { readyDelayMs?: number } = {}): Promise<void> {
   childErrors = '';
   child = spawnTsScript(join(process.cwd(), 'test/helpers/execution-capacity-receiver-process.ts'),
     [RECEIVER, baseDir, SECRET, enabled ? '1' : '0'], {
       cwd: process.cwd(),
-      env: { ...process.env, SESSION_DATA_DIR: dataDir },
+      env: {
+        ...process.env,
+        SESSION_DATA_DIR: dataDir,
+        ...(options.readyDelayMs ? { READY_DELAY_MS: String(options.readyDelayMs) } : {}),
+      },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
   child.stdout?.resume();
@@ -77,7 +91,7 @@ async function startReceiver(enabled: boolean): Promise<void> {
     const timer = setTimeout(() => {
       cleanup();
       reject(new Error(`receiver startup timed out: ${childErrors}`));
-    }, 25_000);
+    }, RECEIVER_STARTUP_TIMEOUT_MS);
     const cleanup = (): void => {
       clearTimeout(timer);
       child?.off('message', onMessage);
@@ -112,7 +126,7 @@ async function receiverState(): Promise<ExecutionCapacityState | undefined> {
   if (!child?.connected) throw new Error('receiver snapshot requires its owned process');
   const id = `${Date.now()}:${Math.random()}`;
   return await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { child!.off('message', listen); reject(new Error('receiver snapshot timed out')); }, 10_000);
+    const timer = setTimeout(() => { child!.off('message', listen); reject(new Error('receiver snapshot timed out')); }, RECEIVER_SNAPSHOT_TIMEOUT_MS);
     const listen = (message: any): void => {
       if (message?.kind !== 'snapshot') return;
       clearTimeout(timer);
@@ -123,8 +137,6 @@ async function receiverState(): Promise<ExecutionCapacityState | undefined> {
     child!.send({ kind: 'snapshot', id });
   });
 }
-
-const RECEIVER_TOKEN_CLEAR_TIMEOUT_MS = 15_000;
 
 async function waitForReceiverTokensCleared(): Promise<void> {
   let lastState: ExecutionCapacityState | undefined;
@@ -240,6 +252,42 @@ describe('receiver-owned policy and recovery installation', () => {
         requests.push(request);
         const capacity = botmuxExecutionCapacityPort(RECEIVER);
         return successfulRunNode(capacity)(request);
+      },
+    }, { baseDir, authorizedArtifacts: true, frozenBotSnapshots: snapshots,
+      chatBinding: { larkAppId: SOURCE, chatId: 'oc_receiver_policy' } });
+
+    expect(outcome).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
+    expect(requests).toHaveLength(1);
+    expect(requests[0].executionCapacityGrant).toMatchObject({ receiverBot: RECEIVER });
+    await waitForReceiverTokensCleared();
+  });
+
+  // Regression for the composed-budget P2: the unit project's 30s testTimeout
+  // could preempt the 25s startup + 15s token-clear waits under load, so the
+  // inner diagnostic never printed. This body deliberately spends >30s across
+  // slow startup and a slow worker that keeps the token held; with the file's
+  // 120s ceiling it must still finish and observe clearance. Removing the
+  // file-level testTimeout override makes this fail at the 30s cap.
+  it('survives slow startup plus a long-held token within the composed timeout', async () => {
+    await startReceiver(true, { readyDelayMs: 10_000 });
+    const runId = 'slow-startup-composed-budget';
+    const dag = goalDag(runId);
+    const snapshots = goalSnapshots();
+    authorize(runId, dag, snapshots);
+    const provider = nativeExternalLeaseProvider();
+    const requests: RunNodeRequest[] = [];
+    const { botmuxExecutionCapacityPort } = await import('../src/workflows/v3/botmux-execution-capacity.js');
+    const outcome = await runWorkflow(dag, {
+      resolveBotSnapshot: selector => snapshots.get(selector ?? '')!,
+      attemptLeaseProvider: provider,
+      validateManifest,
+      runNode: async request => {
+        requests.push(request);
+        const capacity = botmuxExecutionCapacityPort(RECEIVER);
+        const result = await successfulRunNode(capacity)(request);
+        // Keep the capacity token held well past the old 30s per-test cap.
+        await sleep(22_000);
+        return result;
       },
     }, { baseDir, authorizedArtifacts: true, frozenBotSnapshots: snapshots,
       chatBinding: { larkAppId: SOURCE, chatId: 'oc_receiver_policy' } });
