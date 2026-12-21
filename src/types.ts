@@ -287,8 +287,11 @@ export interface TurnParticipant {
 export interface SubstituteOwnerTurnPolicy {
   /** True only for the machine-wide personal-substitute path. */
   personal: boolean;
-  /** Frozen substitute signature; undefined inherits the steward signature. */
+  /** Frozen substitute signature; personal undefined means the fixed AI Twin
+   * default, legacy undefined may inherit the steward signature. */
   ownerSendSignature?: string;
+  /** Provider/open chat aliases persisted for owner-echo evidence. */
+  personalBridge?: { providerChatId: string; openChatId?: string };
 }
 
 export interface ReplyTargetEntry {
@@ -1364,6 +1367,9 @@ export interface Session {
   /** Session created for owner-identity substitute replies. Missing per-turn
    * owner policy in this session is unknown and must fail closed. */
   substituteOwnerSession?: boolean;
+  /** Authenticated personal-bridge origin. Bot chat metadata and message
+   * reactions are unavailable when the selected Bot is not in the chat. */
+  substitutePersonalBridge?: true;
   /** Bounded exact destination captured at inbound turn start. Codex App copies
    * this into its durable dispatch ledger after any intervening awaits. */
   turnReplyContexts?: Record<string, FrozenSessionReplyContext>;
@@ -1520,6 +1526,18 @@ export interface Session {
    * `cli-server.json`). Dynamic port and CSRF token are never persisted here.
    */
   sharedServer?: import('./core/existing-app-server.js').SharedServerBinding;
+  /** Frozen at ordinary-topic creation for Antigravity `existingAppServer.newTopics: "create"`;
+   *  input stays in the activation journal until `CreateConversation` commits and binds `sharedServer`. */
+  antigravitySharedOpening?: {
+    serverFile: string;
+    home?: string;
+    cwd?: string;
+    title?: string;
+    projectRouteRevision?: number;
+    phase?: 'creating' | 'created';
+    conversationId?: string;
+    pendingDefaults?: Pick<Session, 'model' | 'reasoningEffort'>;
+  };
   /** Frozen at ordinary-topic creation; input stays in the activation journal. */
   sharedThreadOpening?: {
     endpoint: string;
@@ -1577,6 +1595,14 @@ export interface Session {
     pendingSharedResumeImportGeneration?: number;
     pendingForkSession?: boolean;
     projectImportPending?: boolean;
+    /** A persisted opening marks the new snapshot shape. Its presence tells
+     * rollback to restore this whole group explicitly, including undefined
+     * fields whose keys disappear during the SQLite JSON round trip. Legacy
+     * snapshots without an opening keep their previous field semantics. */
+    antigravitySharedOpening?: Session['antigravitySharedOpening'];
+    sharedServer?: Session['sharedServer'];
+    lastTurn?: Session['lastTurn'];
+    lastHumanMessageAt?: Session['lastHumanMessageAt'];
     hasHistory: boolean;
   };
   /**
@@ -2114,13 +2140,27 @@ export interface PersonalSubstituteTurnEvidence {
     openId?: string;
     userId?: string;
     unionId?: string;
+    name?: string;
     senderType?: string;
+    isSelf?: boolean;
   };
   /** Mention-stripped authored text before prefix removal. */
   gateText: string;
   /** Full immutable keyword projection, including post title and link text. */
   keywordText: string;
   hasAttachments?: boolean;
+  /** Authenticated personal-bridge evidence; replaces Bot chat-trust lookups. */
+  bridge?: {
+    external: boolean;
+    chatMode: 'group' | 'topic' | 'direct';
+    chatName?: string;
+    providerMessageId: string;
+    openMessageId?: string;
+    providerChatId: string;
+    openChatId?: string;
+    /** Preferred routing alias, retained when openChatId is absent. */
+    chatId?: string;
+  };
 }
 
 export interface SubstituteTrigger {
@@ -3520,7 +3560,7 @@ export type WorkerToDaemonBase =
    *  targets): it opens the daemon's live-work episode without depending on a
    *  ready→working screen edge, so a later working frame is never mistaken for
    *  stale residue. Carries no status and never repaints the card by itself. */
-  | { type: 'direct_submit_started'; directSubmitId?: string; at?: number }
+  | { type: 'direct_submit_started'; directSubmitId?: string; at?: number; /** Automatic Claude native wake, not a human terminal submission. */ nativeWake?: boolean; /** New worker propagates the directSubmitId onto later sampler frames of this episode; absent on legacy workers. */ episodePropagation?: boolean }
   /** A live native terminal turn in a zero-injection session. Freeze its
    * reply destination before newer IM inputs can replace the sender. */
   | { type: 'terminal_turn_started'; turnId: string; startedAtMs: number; replyContextTurnId?: string }
@@ -3799,6 +3839,8 @@ export type WorkerToDaemonBase =
        *  (fresh spawn or adopted attach; omitted on warm persistent reattach). */
       traeHome?: string;
       persistentReattach?: true;
+      /** Live runtime reported by this Codex App spawn before prompt readiness. */
+      codexAppRuntime?: { model: string; reasoningEffort?: string };
       appliedModelPin?: import('./services/codex-model-selection.js').CodexModelPinApplied;
       topicEffort?: { model: string; effort: import('./services/codex-reasoning-effort.js').CodexReasoningEffort; variant: 'standard' | 'max' };
       attemptId: string;
@@ -3833,6 +3875,8 @@ export type WorkerToDaemonBase =
       directSubmit?: boolean;
       /** Same physical submission as direct_submit_started, even if its working frame arrives late. */
       directSubmitId?: string;
+      /** The direct submit is an automatic Claude native wake, not a human input. */
+      nativeWake?: boolean;
       /** Direct submission time, independent of when this frame arrives. */
       at?: number;
       /** The main turn has ended but this many background tasks it launched are

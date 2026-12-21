@@ -70,6 +70,12 @@ describe('reply-card runtime eligibility and recovery', () => {
     vi.stubEnv('BOTMUX_SANDBOX', undefined);
     dir = mkdtempSync(join(tmpdir(), 'botmux-reply-runtime-'));
     config.session.dataDir = dir;
+    // Publication observation is only wired in history mode; these cases
+    // assert that wiring, so establish an explicit history setting.
+    writeFileSync(join(dir, 'group-context-settings.json'), JSON.stringify({
+      schemaVersion: 1,
+      configs: { oc_mode: { enabled: true, mode: 'history', maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 } },
+    }));
     bot = { config: { larkAppId: 'app_mode', cliId: 'claude-code', replyCardMode: 'unified' } } as ReturnType<typeof getBot>;
     vi.mocked(getBot).mockReturnValue(bot);
     vi.mocked(updateMessage).mockReset();

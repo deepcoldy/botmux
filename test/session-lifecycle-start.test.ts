@@ -3104,6 +3104,10 @@ describe('host memory pressure worker admission', () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-durable-import-settlement-'));
     const previousDataDir = process.env.SESSION_DATA_DIR;
     const targetId = allowed ? 'durable-resume-target' : 'durable-missing-target';
+    const previousOpening = {
+      serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+      home: REPO, cwd: REPO, title: 'Original shared opening', projectRouteRevision: 4,
+    };
     const sessionReply = vi.fn(async () => 'om_reply');
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1 });
     try {
@@ -3123,6 +3127,10 @@ describe('host memory pressure worker admission', () => {
         cliSessionId: 'previous-cli',
         title: 'Original session',
         projectRouteRevision: 4,
+        antigravitySharedOpening: previousOpening,
+        sharedServer: undefined,
+        lastTurn: undefined,
+        lastHumanMessageAt: undefined,
         hasHistory: false,
       };
       ds.initConfig = { cliId: 'qodercli', readIsolation: true, backendType: 'pty' } as any;
@@ -3163,6 +3171,10 @@ describe('host memory pressure worker admission', () => {
         expect(ds.session.cliSessionId).toBe('previous-cli');
         expect(ds.session.title).toBe('Original session');
         expect(ds.session.projectRouteRevision).toBe(4);
+        expect(ds.session.antigravitySharedOpening).toEqual(previousOpening);
+        expect(vi.mocked(sessionStore.updateSession).mock.calls.at(-1)?.[1]).toEqual({
+          antigravitySharedBindingTransition: expect.objectContaining({ expectedCliSessionId: targetId }),
+        });
         expect(ds.session.pendingSharedResumeImport).toBeUndefined();
         expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
         expect(ds.hasHistory).toBe(false);
@@ -15308,15 +15320,21 @@ describe('folded-turn reply relay', () => {
     expect(inits.map(init => init?.followUpReply)).toEqual(Array(3).fill(followUpReply ? true : undefined));
   });
 
-  it.each([true, false])('hands foldBackgroundUpdates=%s to primary workers and omits it from adopt workers', foldBackgroundUpdates => {
+  it.each([undefined, true, false])('resolves foldBackgroundUpdates=%s for Claude Code and Codex primary workers and omits it from adopt workers', foldBackgroundUpdates => {
     vi.mocked(getBot).mockImplementation(() => defaultBot({ foldBackgroundUpdates }));
     initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
-    const fresh = makeDs(claudeSession);
-    expect(forkWorker(fresh, 'hello', false)).toBe(true);
+    const primarySessions = [
+      claudeSession,
+      { session: { ...makeDs().session, cliId: 'codex' } } as Partial<DaemonSession>,
+    ];
+    for (const session of primarySessions) {
+      const fresh = makeDs(session);
+      expect(forkWorker(fresh, 'hello', false)).toBe(true);
+      expect(fresh.initConfig?.foldBackgroundUpdates).toBe(foldBackgroundUpdates === false ? undefined : true);
+    }
     const adoptedDs = makeDs({ adoptedFrom: { tmuxTarget: 'adopt-switch:0.0', originalCliPid: 23456, sessionId: 'adopted-native', cliId: 'claude-code', cwd: REPO } });
     forkMock.mockImplementationOnce(() => makeFakeWorker());
     expect(forkAdoptWorker(adoptedDs)).toBe('accepted');
-    expect(fresh.initConfig?.foldBackgroundUpdates).toBe(foldBackgroundUpdates ? true : undefined);
     expect(adoptedDs.initConfig?.foldBackgroundUpdates).toBeUndefined();
   });
 

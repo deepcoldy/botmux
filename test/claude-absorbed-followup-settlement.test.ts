@@ -105,9 +105,16 @@ function runFixtureScript(
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolveRun, rejectRun) => {
     const compiled = compiledFixtures.get(script);
+    const childEnv = { ...env };
+    // A developer running this suite from inside a managed topic carries hosted
+    // forwarding markers. They are not part of the fixture and would make the
+    // spawned direct CLI conflict with its own local configuration.
+    for (const key of ['BOTMUX_RIFF_HOST_TOOLS', 'BOTMUX_RIFF_HOST_BINDING', 'BOTMUX_LARK_HOSTED', 'BOTMUX_READ_ISOLATION']) {
+      delete childEnv[key];
+    }
     const child = compiled && nodeExecutable
-      ? spawn(nodeExecutable, [compiled, ...args], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] })
-      : spawnTsScript(script, args, { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      ? spawn(nodeExecutable, [compiled, ...args], { cwd: repo, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] })
+      : spawnTsScript(script, args, { cwd: repo, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
     liveChildren.add(child);
     let stdout = '';
     let stderr = '';

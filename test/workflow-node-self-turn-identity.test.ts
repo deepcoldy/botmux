@@ -23,7 +23,8 @@ vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn: vi.fn() },
 }));
 
-vi.mock('../src/core/worker-pool.js', () => ({
+vi.mock('../src/core/worker-pool.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/core/worker-pool.js')>()),
   codexAppCleanInputAcceptedForSession: vi.fn(() => false),
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn((_ds: unknown, _prompt: unknown, turnId: unknown) => { order.push(`fork:${String(typeof turnId === 'object' ? (turnId as any).turnId : turnId)}`); }),

@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { LarkDocumentDeliveryStore } from '../src/core/lark-document-delivery-store.js';
+import * as atomicWrite from '../src/utils/atomic-write.js';
 import { deliverLarkDocument, executeTrackedLarkDocument, finalizeLarkDocumentDelivery } from '../src/core/lark-document-delivery.js';
 import { resolveLarkDocumentRecipient } from '../src/core/lark-document-recipient.js';
-import * as atomicWrite from '../src/utils/atomic-write.js';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'lark-delivery-')); });
@@ -228,14 +228,17 @@ describe('delivery recovery after partial state writes', () => {
     // Inject the write failure at the atomic-write seam: chmod(0500) does not
     // prevent root from writing, so permission bits cannot exercise this path
     // reliably in root-run development and CI containers.
+    // Real timers: the fake-timer + single-microtask drain in the bun shim leaves
+    // the post-create journal chain unsettled, while the scenario needs no clock
+    // control. The short delay only keeps execute genuinely asynchronous.
     const t = setup(); let creates = 0, journalUnavailable = false;
     const actualWrite = atomicWrite.atomicWriteFileSync;
-    const writeSpy = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((path, value, options) => {
-      const candidate = JSON.parse(String(value)) as { kind?: string; status?: string };
+    const writeSpy = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args: Parameters<typeof atomicWrite.atomicWriteFileSync>) => {
+      const candidate = JSON.parse(String(args[1])) as { kind?: string; status?: string };
       if (journalUnavailable && candidate.kind === 'creation' && candidate.status === 'created') {
         throw new Error('injected creation journal outage');
       }
-      return actualWrite(path, value, options);
+      return actualWrite(...args);
     });
     t.deps.execute = async () => {
       creates++;
@@ -263,12 +266,12 @@ describe('delivery recovery after partial state writes', () => {
   });  it('does not recreate after a new daemon process loses an unpersisted host receipt', async () => {
     const t = setup(); let journalUnavailable = false;
     const actualWrite = atomicWrite.atomicWriteFileSync;
-    const writeSpy = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((path, value, options) => {
-      const candidate = JSON.parse(String(value)) as { kind?: string; status?: string };
+    const writeSpy = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args: Parameters<typeof atomicWrite.atomicWriteFileSync>) => {
+      const candidate = JSON.parse(String(args[1])) as { kind?: string; status?: string };
       if (journalUnavailable && candidate.kind === 'creation' && candidate.status === 'created') {
         throw new Error('injected creation journal outage');
       }
-      return actualWrite(path, value, options);
+      return actualWrite(...args);
     });
     t.deps.execute = async () => {
       journalUnavailable = true;

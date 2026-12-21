@@ -64,7 +64,7 @@ function useGitShim(env: Record<string, string>): void {
     '  if [ -n "$WT_TEST_FETCH_LOG" ]; then echo "$3" >> "$WT_TEST_FETCH_LOG"; fi',
     '  if [ -n "$WT_TEST_FETCH_HOLD_READY" ] && [ ! -e "$WT_TEST_FETCH_HOLD_READY" ]; then',
     '    touch "$WT_TEST_FETCH_HOLD_READY"',
-    '    i=0; while [ ! -e "$WT_TEST_FETCH_HOLD_GO" ] && [ "$i" -lt 500 ]; do i=$((i+1)); sleep 0.01; done',
+    '    while [ ! -e "$WT_TEST_FETCH_HOLD_GO" ]; do sleep 0.01; done',
     '  fi',
     '  if [ -n "$WT_TEST_BRANCH_ON_FETCH" ] && [ "$3" = "$WT_TEST_BRANCH_ON_FETCH" ]; then',
     `    "${real}" branch "$3" "$WT_TEST_BRANCH_AT"`,
@@ -174,8 +174,33 @@ function useGitShim(env: Record<string, string>): void {
     '  touch "$WT_TEST_SECOND_ADD_READY"',
     '  i=0; while [ ! -e "$WT_TEST_CLEANUP_DONE" ] && [ "$i" -lt 500 ]; do i=$((i+1)); sleep 0.01; done',
     'fi',
+    // Git writes a linked worktree HEAD with the null OID before finishing the
+    // registration. Hold that real transient state until another fetch has
+    // observed it, then let the real add complete.
+    'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_NULL_HEAD_TARGET" ] && [ -n "$WT_TEST_NULL_HEAD_TARGET" ]; then',
+    `  mkdir -p "$WT_TEST_NULL_HEAD_METADATA"`,
+    `  printf "%s/.git\\n" "$add_target" > "$WT_TEST_NULL_HEAD_METADATA/gitdir"`,
+    '  printf "../..\\n" > "$WT_TEST_NULL_HEAD_METADATA/commondir"',
+    '  printf "0000000000000000000000000000000000000000\\n" > "$WT_TEST_NULL_HEAD_METADATA/HEAD"',
+    '  touch "$WT_TEST_NULL_HEAD_READY"',
+    '  i=0; while [ ! -e "$WT_TEST_NULL_HEAD_FETCH_FAILED" ] && [ "$i" -lt 3000 ]; do i=$((i+1)); sleep 0.01; done',
+    '  rm -f "$WT_TEST_NULL_HEAD_METADATA/HEAD" "$WT_TEST_NULL_HEAD_METADATA/gitdir" "$WT_TEST_NULL_HEAD_METADATA/commondir"',
+    '  rmdir "$WT_TEST_NULL_HEAD_METADATA"',
+    'fi',
     // Fail after planning/branch creation but before git registers a checkout.
     'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_FAIL_ADD_TARGET" ] && [ -n "$WT_TEST_FAIL_ADD_TARGET" ]; then exit 1; fi',
+    'if [ "$1" = fetch ] && [ -n "$WT_TEST_FETCH_RESULT_LOG" ]; then',
+    '  fetch_stderr="$WT_TEST_FETCH_RESULT_LOG.$$.stderr"',
+    '  if [ -n "$WT_TEST_FETCH_ENV_LOG" ]; then printf "LC_ALL=%s LANGUAGE=%s\\n" "${LC_ALL-}" "${LANGUAGE-}" >> "$WT_TEST_FETCH_ENV_LOG"; fi',
+    `  "${real}" "$@" 2> "$fetch_stderr"`,
+    '  status=$?',
+    '  printf "%s\\n" "$status" >> "$WT_TEST_FETCH_RESULT_LOG"',
+    '  if [ -n "$WT_TEST_FETCH_STDERR_LOG" ]; then cat "$fetch_stderr" >> "$WT_TEST_FETCH_STDERR_LOG"; fi',
+    '  cat "$fetch_stderr" >&2',
+    '  rm -f "$fetch_stderr"',
+    '  if [ "$status" -ne 0 ] && [ -n "$WT_TEST_NULL_HEAD_FETCH_FAILED" ]; then touch "$WT_TEST_NULL_HEAD_FETCH_FAILED"; fi',
+    '  exit "$status"',
+    'fi',
     `exec "${real}" "$@"`,
   ].join('\n') + '\n', { mode: 0o755 });
   vi.stubEnv('PATH', `${dir}:${process.env.PATH}`);
@@ -462,6 +487,57 @@ describe('createRepoWorktree concurrency', () => {
     expect(readFileSync(join(brokenAdmin, 'HEAD'), 'utf8')).toBe(`${nullOid}\n`);
   }, 15_000);
 
+  it('retries a fetch that observes the transient null HEAD of a concurrent worktree add', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance');
+    const upstreamHead = git(upstream, 'rev-parse', 'HEAD');
+    const firstTarget = join(tempRoot, 'repo-wt-null-head-first');
+    const nullHeadReady = join(tempRoot, 'null-head.ready');
+    const nullHeadFetchFailed = join(tempRoot, 'null-head-fetch.failed');
+    const fetchResultLog = join(tempRoot, 'fetch-results.log');
+    const fetchStderrLog = join(tempRoot, 'fetch-stderr.log');
+    const fetchEnvLog = join(tempRoot, 'fetch-env.log');
+    useGitShim({
+      WT_TEST_NULL_HEAD_TARGET: firstTarget,
+      WT_TEST_NULL_HEAD_METADATA: join(repo, '.git', 'worktrees', 'repo-wt-null-head-first'),
+      WT_TEST_NULL_HEAD_READY: nullHeadReady,
+      WT_TEST_NULL_HEAD_FETCH_FAILED: nullHeadFetchFailed,
+      WT_TEST_FETCH_RESULT_LOG: fetchResultLog,
+      WT_TEST_FETCH_STDERR_LOG: fetchStderrLog,
+      WT_TEST_FETCH_ENV_LOG: fetchEnvLog,
+      // Simulate a translated caller locale. The retry classification must not
+      // depend on the host having English git diagnostics.
+      LC_ALL: 'zh_CN.UTF-8',
+      LANGUAGE: 'zh_CN',
+    });
+
+    const first = createRepoWorktree(repo, { slug: 'null-head-first', strictFetch: true });
+    await vi.waitFor(() => expect(existsSync(nullHeadReady)).toBe(true), { timeout: 30_000, interval: 10 });
+    const second = createRepoWorktree(repo, { slug: 'null-head-second', strictFetch: true });
+    const [firstResult, secondResult] = await Promise.allSettled([first, second]);
+
+    expect(firstResult.status).toBe('fulfilled');
+    expect(secondResult.status).toBe('fulfilled');
+    expect(existsSync(nullHeadFetchFailed)).toBe(true);
+    expect(readFileSync(fetchStderrLog, 'utf8')).toContain('fatal: bad object worktrees/repo-wt-null-head-first/HEAD');
+    expect(readFileSync(fetchStderrLog, 'utf8')).toContain('did not send all necessary objects');
+    const fetchResults = readFileSync(fetchResultLog, 'utf8').trim().split('\n');
+    expect(fetchResults[0]).toBe('0');
+    expect(fetchResults.length).toBeGreaterThanOrEqual(3);
+    expect(fetchResults.at(-1)).toBe('0');
+    // Failure notification and HEAD cleanup belong to different shim processes;
+    // any number of bounded transient retries is valid under load.
+    expect(fetchResults.slice(1, -1).every(status => status === '1')).toBe(true);
+    // Every classified fetch must run in the forced C locale even though the
+    // caller requested zh_CN, so the English error signatures stay stable.
+    const fetchEnvs = readFileSync(fetchEnvLog, 'utf8').trim().split('\n');
+    expect(fetchEnvs.length).toBeGreaterThanOrEqual(fetchResults.length);
+    expect(fetchEnvs.every(line => line === 'LC_ALL=C LANGUAGE=C')).toBe(true);
+    for (const result of [firstResult, secondResult]) {
+      expect(git((result as PromiseFulfilledResult<{ path: string }>).value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+    }
+  }, 45_000);
+
   it('retains a registered failed checkout and gives its retry a fresh slot', async () => {
     const { repo } = makeUpstreamAndClone();
     const hook = join(repo, '.git', 'hooks', 'post-checkout');
@@ -567,24 +643,37 @@ describe('createRepoWorktree concurrency', () => {
       : 0);
 
     const first = createRepoWorktree(repo, { slug: 'burst' });
-    await vi.waitFor(() => expect(existsSync(holdReady)).toBe(true), { timeout: 5_000, interval: 10 });
-    const rest = Array.from({ length: 5 }, () => createRepoWorktree(repo, { slug: 'burst' }));
-    // Every creation records requestedAt immediately before its
-    // `rev-parse --git-common-dir` call. Wait for all six (the holder plus the
-    // five queued ones) before releasing the first fetch; a fixed delay cannot
-    // prove the queued requests reached that timestamp under load.
-    await vi.waitFor(() => expect(commonDirCalls()).toBeGreaterThanOrEqual(6), { timeout: 5_000, interval: 5 });
-    writeFileSync(holdGo, '');
-    await Promise.all([first, ...rest]);
-    // The first fetch started before any of the others asked, so the second
-    // lock holder fetches once; its start timestamp then postdates every
-    // remaining request's requestedAt, so they all skip it. Exactly two.
-    const burst = fetches().length;
-    expect(burst).toBe(2);
+    const rest: Array<ReturnType<typeof createRepoWorktree>> = [];
+    try {
+      await vi.waitFor(() => expect(existsSync(holdReady)).toBe(true), { timeout: 30_000, interval: 10 });
+      rest.push(...Array.from({ length: 5 }, () => createRepoWorktree(repo, { slug: 'burst' })));
+      // Every creation records requestedAt immediately before its
+      // `rev-parse --git-common-dir` call. Wait for all six (the holder plus the
+      // five queued ones) before releasing the first fetch; a fixed delay cannot
+      // prove the queued requests reached that timestamp under load.
+      await vi.waitFor(() => expect(commonDirCalls()).toBeGreaterThanOrEqual(6), { timeout: 30_000, interval: 5 });
+      // The stamp comparison is deliberately strict. Cross a millisecond
+      // boundary after the final request so the second fetch cannot share its
+      // timestamp and conservatively trigger another fetch.
+      const allRequestedAt = Date.now();
+      await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(allRequestedAt), { timeout: 5_000, interval: 1 });
+      writeFileSync(holdGo, '');
+      await Promise.all([first, ...rest]);
+      // The first fetch started before any of the others asked, so the second
+      // lock holder fetches once; its start timestamp then postdates every
+      // remaining request's requestedAt, so they all skip it. Exactly two.
+      const burst = fetches().length;
+      expect(burst).toBe(2);
 
-    await createRepoWorktree(repo, { slug: 'later' });
-    expect(fetches()).toHaveLength(burst + 1);
-  });
+      await createRepoWorktree(repo, { slug: 'later' });
+      expect(fetches()).toHaveLength(burst + 1);
+    } finally {
+      // Never leave the real git process trapped in its barrier after a failed
+      // readiness wait or assertion.
+      if (!existsSync(holdGo)) writeFileSync(holdGo, '');
+      await Promise.allSettled([first, ...rest]);
+    }
+  }, 60_000);
 
   it('keeps a branch someone creates while botmux fetches it, even when the checkout then fails', async () => {
     const { repo } = makeUpstreamAndClone();

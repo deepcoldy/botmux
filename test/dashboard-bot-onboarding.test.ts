@@ -1020,6 +1020,153 @@ describe('BotOnboardingManager', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('Dashboard 克隆托管源到直连目标时不继承托管绑定，也不改动源 Bot', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-clone-direct-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    const source = {
+      larkAppId: 'cli_dashboard_hosted_source',
+      cliId: 'codex',
+      allowedUsers: ['owner@example.com'],
+      larkTransport: {
+        mode: 'hosted',
+        platformUrl: 'https://source-platform.example.com',
+        hostedBotId: 'hb_source',
+        credentialRef: '/source/hosted-credential.json',
+      },
+    };
+    writeFileSync(botsJsonPath, JSON.stringify([source], null, 2));
+    userGetMock.mockResolvedValueOnce({
+      code: 0,
+      data: { user: { union_id: 'on_clone_target_owner', name: 'Clone target owner' } },
+    });
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      registerApp: async () => ({
+        ok: true,
+        appId: 'cli_dashboard_clone_direct',
+        appSecret: 'target-secret',
+        brand: 'feishu',
+        userOpenId: 'ou_clone_target_owner',
+      }),
+      validateCredentials: async () => ({ ok: true }),
+      automateOpenPlatform: async () => autoOk(),
+    });
+
+    const job = manager.start({
+      registrationMode: 'sdk',
+      cloneSourceAppId: source.larkAppId,
+      workingDir: dir,
+    });
+    await job.done;
+
+    expect(manager.get(job.id)).toMatchObject({ status: 'completed', addedBotIndex: 1 });
+    const rows = JSON.parse(readFileSync(botsJsonPath, 'utf8'));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toEqual(source);
+    expect(rows[1]).toMatchObject({
+      larkAppId: 'cli_dashboard_clone_direct',
+      larkAppSecret: 'target-secret',
+      cliId: 'codex',
+      allowedUsers: ['on_clone_target_owner'],
+    });
+    expect(rows[1]).not.toHaveProperty('larkTransport');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('Dashboard 克隆托管源后独立注册新托管身份，不复用或解绑源身份', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-clone-hosted-'));
+    const botsJsonPath = join(dir, 'bots.json');
+    const source = {
+      larkAppId: 'cli_dashboard_hosted_source',
+      cliId: 'codex',
+      allowedUsers: ['creator@corp.com'],
+      larkTransport: {
+        mode: 'hosted',
+        platformUrl: 'https://source-platform.example.com',
+        hostedBotId: 'hb_source',
+        credentialRef: '/source/hosted-credential.json',
+      },
+    };
+    writeFileSync(botsJsonPath, JSON.stringify([source], null, 2));
+    const validateCredentials = vi.fn(async () => ({ ok: true as const }));
+    const stopBot = vi.fn(async () => ({ ok: true }));
+    const startBot = vi.fn(async () => ({ ok: true }));
+    const hosted = new HostedEnrollmentService({
+      botsJsonPath,
+      readBinding: () => ({
+        platformUrl: 'https://target-platform.example.com', machineId: 'machine_target', machineToken: 'machine-token',
+      }),
+      exchange: async () => ({ hbt: 'hbt-target' }),
+      isRunning: () => false,
+      stopBot,
+      startBot,
+    });
+    let createBotDraft: Record<string, unknown> | undefined;
+    const manager = new BotOnboardingManager({
+      botsJsonPath,
+      createApp: async () => ({
+        ok: true,
+        appId: 'cli_clonehosted',
+        appSecret: 'target-secret',
+        brand: 'feishu',
+        sessionFile: '/tmp/feishu-session.json',
+        sessionSource: 'botmux_cache',
+        sessionIdentity: {
+          userId: 'u_1', userName: 'Creator', email: 'creator@corp.com', tenantId: 't_1', tenantName: 'Example',
+        },
+      }),
+      validateCredentials,
+      automateOpenPlatform: async () => autoOk(),
+      createHostedHandoff: async () => ({
+        handoffUrl: 'https://target-platform.example.com/hosted-bots?claimId=hocl_clone',
+        expiresAt: '2026-12-21T13:00:00Z',
+      }),
+      applyHostedEnrollment: (request, local) => {
+        createBotDraft = local.createBot;
+        // 最终注册会覆盖 transport；必须在覆盖前检查克隆草稿没有源绑定。
+        expect(createBotDraft).not.toHaveProperty('larkTransport');
+        return hosted.apply(request, local);
+      },
+    });
+
+    const job = manager.start({
+      sessionMode: 'reuse',
+      accessMode: 'hosted',
+      cloneSourceAppId: source.larkAppId,
+      workingDir: dir,
+    });
+    await job.done;
+    expect(manager.get(job.id)).toMatchObject({
+      status: 'needs_hosted_enrollment', appId: 'cli_clonehosted',
+    });
+    expect(validateCredentials).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))).toEqual([source]);
+
+    await manager.applyHostedEnrollment({
+      ...hostedRequest('cli_clonehosted'),
+      platformUrl: 'https://target-platform.example.com',
+      hostedBotId: 'hb_clone_target',
+    });
+
+    expect(createBotDraft).not.toHaveProperty('larkTransport');
+    expect(manager.get(job.id)).toMatchObject({
+      status: 'completed', transportMode: 'hosted', hostedBotId: 'hb_clone_target',
+    });
+    const rows = JSON.parse(readFileSync(botsJsonPath, 'utf8'));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toEqual(source);
+    expect(rows[1].larkTransport).toMatchObject({
+      mode: 'hosted',
+      platformUrl: 'https://target-platform.example.com',
+      hostedBotId: 'hb_clone_target',
+    });
+    expect(rows[1].larkTransport.credentialRef).not.toBe(source.larkTransport.credentialRef);
+    expect(stopBot).not.toHaveBeenCalled();
+    expect(startBot).toHaveBeenCalledWith('cli_clonehosted');
+    expect(startBot).not.toHaveBeenCalledWith(source.larkAppId);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it('rejects an invalid next generation produced by cloning a pending source and leaves the job cancellable', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-next-generation-'));
     const botsJsonPath = join(dir, 'bots.json');

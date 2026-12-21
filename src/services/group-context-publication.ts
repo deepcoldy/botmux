@@ -4,6 +4,7 @@ import { logger } from '../utils/logger.js';
 import { readGroupContextDeliveryBinding, type GroupContextDeliveryBinding } from './group-context-delivery-store.js';
 import { groupContextEpoch } from './group-context-prompt.js';
 import { getGroupContextMessage } from './group-context-store.js';
+import { getGroupContextSettings } from './group-context-settings-store.js';
 
 /** Authorship comes from an exact native turn binding, never the sending bot. */
 export function readGroupContextAuthorOrigin(input: {
@@ -51,6 +52,8 @@ export async function patchPublishedGroupCard(
   // at the same post-lookup position as the pre-sharing write guard, while the
   // PATCH acknowledgement is still returned.
   const receipt = await updateMessage(appId, messageId, content, { returnAcknowledgement: true, ...(beforeWrite ? { beforeWrite } : {}) });
+  const sharing = getGroupContextSettings(appId, chatId);
+  if (!sharing.enabled || sharing.mode === 'progress') return;
   // A patch cannot move a message. Some callers only know the session routing
   // anchor (which may be a chat id), so retain the acknowledged destination.
   let previous: ReturnType<typeof getGroupContextMessage>;

@@ -55,7 +55,7 @@ describe('real Bun runner shard execution', () => {
     files['test/nested/example.spec.ts'] = passing;
     files['test/ignored.e2e.ts'] = 'throw new Error("e2e must not run")';
     files['test/e2e-browser/ignored.test.ts'] = 'throw new Error("browser must not run")';
-    files['test/deferred.test.ts'] = "import { vi } from 'vitest'; vi." + "resetModules(); throw new Error('deferred must not run');";
+    files['test/deferred.test.ts'] = "import { vi } from 'vitest'; vi." + "doUnmock('./x.js'); throw new Error('deferred must not run');";
     const dir = fixture(files);
     const reports = [];
     for (const index of [1, 2, 3, 4]) {
@@ -354,7 +354,7 @@ test('hangs only in its clean isolated retry', async () => {
   it('fails closed when an explicit --files-from target is deferred/absent instead of silently skipping it (R3 guard-eligibility hole)', async () => {
     const dir = fixture({
       'test/pass.test.ts': passing,
-      'test/deferred.test.ts': "import { vi } from 'vitest'; vi." + "hoisted(); throw new Error('deferred must not run');",
+      'test/deferred.test.ts': "import { vi } from 'vitest'; vi." + "doUnmock('./x.js'); throw new Error('deferred must not run');",
     });
     const listFile = join(dir, 'targets.txt');
     writeFileSync(listFile, 'test/pass.test.ts\ntest/deferred.test.ts\n');

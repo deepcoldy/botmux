@@ -170,6 +170,18 @@ describe('listChatMessages', () => {
 });
 
 describe('listChatMessagesUntil', () => {
+  it('strict progress scans use only the native thread, stop at the exact cursor and reject a missing middle page', async () => {
+    const { listChatMessagesUntil } = await import('../src/im/lark/client.js');
+    const options = { threadId: 'omt_x', requireCompletePages: true, stopAfter: (item: any) => item.message_id === 'm066' };
+    expect(ids(await listChatMessagesUntil('cli_x', 'oc_x', options))).toEqual(range(66, 130));
+    expect(state.listCalls).toHaveLength(2);
+    for (const call of state.listCalls) expect(call).toMatchObject({ container_id_type: 'thread', container_id: 'omt_x' });
+    state.listCalls = [];
+    state.itemsMissingAtListCall = 2;
+    await expect(listChatMessagesUntil('cli_x', 'oc_x', options)).rejects.toThrow();
+    expect(state.listCalls).toHaveLength(2);
+  });
+
   it('默认 page_size=50；不给 stopAfter 则翻完全部页，返回全量正序', async () => {
     const { listChatMessagesUntil } = await import('../src/im/lark/client.js');
     const out = await listChatMessagesUntil('cli_x', 'oc_1');

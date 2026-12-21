@@ -72,7 +72,7 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
 
       - name: Sync version from git tag to package.json
@@ -401,7 +401,7 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
 
       - name: Upgrade npm for Trusted Publishing
@@ -767,7 +767,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         if: matrix.glibc_baseline == ''
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       # Only the darwin leg installs here (linux installs inside the glibc-baseline
       # container). herdr-core is fetched and verified by the compile script.
       - if: matrix.glibc_baseline == ''
@@ -803,8 +803,15 @@ jobs:
         # fails SHA256 verification rather than shipping a broken binary.
         run: |
           mkdir -p dist-bin
+          host_arch="$(node -p 'process.arch')"
           for t in ${{ matrix.targets }}; do
-            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}"
+            compile_mode=()
+            if [ "$t" != "bun-darwin-${host_arch}" ]; then
+              # Bun 1.5 AOT only supports the native OS/arch. Keep the
+              # cross-compiled cell on the legacy JIT runtime explicitly.
+              compile_mode=(--no-aot)
+            fi
+            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}" "${compile_mode[@]}"
           done
 
       - name: Verify Mach-O signatures on every darwin binary
@@ -954,11 +961,14 @@ jobs:
             -e MATRIX_TARGETS="${{ matrix.targets }}" \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             node:22-alpine sh -euc '
-              apk add --no-cache libstdc++ binutils >/dev/null
+              # python3 supplies the single-CPU affinity fallback for AOT on Alpine;
+              # libstdc++ supports optional canvas and binutils supplies readelf.
+              # No node-gyp / native PTY toolchain is required.
+              apk add --no-cache python3 libstdc++ binutils >/dev/null
 
               # setup-bun does not support musl, and npm ships musl builds of bun
               # (@oven/bun-linux-{x64,aarch64}-musl), so npm is the way in.
-              node scripts/ci-net-retry.mjs npm i -g bun@1.4.4 --loglevel=error
+              node scripts/ci-net-retry.mjs npm i -g bun@1.5.0 --loglevel=error
               echo "bun $(bun --version) on $(uname -m)"
 
               node scripts/ci-net-retry.mjs bun install --frozen-lockfile

@@ -1,7 +1,11 @@
 #!/usr/bin/env bun
 /**
  * `bun run verify:binary` — compile the host-arch single-file binary and smoke it.
- * Pass `--experimental-code-splitting` to smoke the opt-in chunked bundle.
+ * Defaults to Bun 1.5 AOT. Pass --no-aot for the legacy JIT comparison, --trim
+ * for the experimental size reduction, and --explain[=text|trim|…] for AOT
+ * diagnostics. Pass --experimental-code-splitting to smoke the chunked bundle,
+ * or --mixed to also build a JIT comparison and exercise JIT↔AOT crash and
+ * supervisor-recovery replay for both plugin environment policies.
  *
  * WHY THIS EXISTS: local development runs `node dist/*.js` (source form) 100% of
  * the time, while users run a `bun build --compile` executable where `__dirname`
@@ -52,6 +56,14 @@ if (typeof Bun === 'undefined') {
 const argv = process.argv.slice(2);
 const keep = argv.includes('--keep');
 const splitting = argv.includes('--experimental-code-splitting');
+const aot = !argv.includes('--no-aot');
+const trim = argv.includes('--trim');
+const explain = argv.filter(arg => arg === '--explain' || arg.startsWith('--explain='));
+const mixed = argv.includes('--mixed');
+if (mixed && (!aot || trim || splitting || explain.length > 0)) {
+  console.error('❌ --mixed requires the default flat, untrimmed AOT build without --explain.');
+  process.exit(2);
+}
 
 /** The only target this machine can both compile correctly and execute. */
 const hostPlatform = process.platform === 'darwin' ? 'darwin' : 'linux';
@@ -90,14 +102,17 @@ if (!existsSync(join(DIST, 'cli.js'))) {
 
 const outDir = join(REPO_ROOT, 'dist-bin', splitting ? 'split' : '');
 mkdirSync(outDir, { recursive: true });
-const out = join(outDir, `botmux-${hostPlatform}-${hostArch}`);
+const out = join(outDir, `botmux-${hostPlatform}-${hostArch}${aot ? '' : '-jit'}${trim ? '-trim' : ''}`);
 
 const version = localVersion();
-console.log(`▶ compiling ${hostTarget} (version=${version}) …`);
+console.log(`▶ compiling ${hostTarget} (version=${version}; aot=${aot}; trim=${trim}) …`);
 
 const compileStart = Date.now();
 const buildArgs = [join(REPO_ROOT, 'scripts', 'build-bun-binary.mjs'), '--target', hostTarget, '--out', out];
 if (splitting) buildArgs.push('--experimental-code-splitting');
+if (!aot) buildArgs.push('--no-aot');
+if (trim) buildArgs.push('--trim');
+buildArgs.push(...explain);
 const compile = spawnSync(
   process.execPath,
   buildArgs,
@@ -119,8 +134,30 @@ const smoke = spawnSync('node', [join(REPO_ROOT, 'scripts', 'smoke-bun-binary.mj
 });
 const smokeSecs = ((Date.now() - smokeStart) / 1000).toFixed(1);
 
+let jitOut;
+if (mixed && smoke.status === 0) {
+  jitOut = `${out}-jit`;
+  console.log('▶ compiling the JIT comparison for mixed-mode lifecycle smoke …');
+  const jitCompile = spawnSync(process.execPath, [
+    join(REPO_ROOT, 'scripts', 'build-bun-binary.mjs'),
+    '--target', hostTarget, '--out', jitOut, '--no-aot',
+  ], { cwd: REPO_ROOT, stdio: 'inherit', env: { ...process.env, BOTMUX_VERIFY_BAKED_VERSION: version } });
+  if (jitCompile.status !== 0) {
+    console.error(`❌ mixed-mode JIT compile failed (exit ${jitCompile.status}).`);
+    process.exit(1);
+  }
+  const mixedSmoke = spawnSync('node', [join(REPO_ROOT, 'scripts', 'smoke-bun-mixed-runtime.mjs'), jitOut, out], {
+    cwd: REPO_ROOT, stdio: 'inherit',
+  });
+  if (mixedSmoke.status !== 0) {
+    console.error('❌ mixed JIT↔AOT lifecycle smoke failed.');
+    process.exit(1);
+  }
+}
+
 if (!keep) {
   try { rmSync(out); } catch { /* best effort — a 170MB artifact, not worth failing over */ }
+  if (jitOut) try { rmSync(jitOut); } catch { /* best effort */ }
 }
 
 if (smoke.status !== 0) {

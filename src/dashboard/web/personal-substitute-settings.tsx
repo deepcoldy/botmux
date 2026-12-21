@@ -1,10 +1,12 @@
 import type React from 'react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { FieldTitle, ToggleRow } from './dashboard-components.js';
+import { ModalDialog } from './modal-dialog.js';
 import { resolveSubstituteTarget, type SubstituteTargetResolution } from './substitute-target-api.js';
 import { useT } from './react-hooks.js';
 import type { SubstituteTarget } from '../../bot-registry.js';
 import {
+  DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES,
   PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES,
   PERSONAL_SUBSTITUTE_PREFIX_MAX,
@@ -46,8 +48,9 @@ export type PersonalSubstituteSettingsValue = Required<Omit<
 };
 
 type BridgeStatus = {
-  kind: 'idle' | 'checking' | 'ready' | 'unavailable';
+  kind: 'idle' | 'checking' | 'ready' | 'degraded' | 'unavailable';
   count: number;
+  inboundCount: number;
 };
 
 type MigrationStatus = {
@@ -114,20 +117,20 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
       ? source.targetBotAppId.trim()
       : null,
     enableGroup: source.enableGroup !== false,
-    enableDm: source.enableDm === true,
+    enableDm: source.enableDm !== false,
     chatScope: source.chatScope === 'allowlist' || source.chatScope === 'blocklist' ? source.chatScope : 'all',
     chats: stringList(source.chats),
     excludedChats: stringList(source.excludedChats),
     allowExternal: source.allowExternal === true,
     targets: parseTargets(source.targets),
-    replyMode: source.replyMode === 'quote' ? 'quote' : 'thread',
+    replyMode: source.replyMode === 'thread' ? 'thread' : 'quote',
     topicGroups: source.topicGroups !== false,
     topicActiveSessionTrigger: source.topicActiveSessionTrigger !== false,
     disableControlCard: source.disableControlCard === true,
     requireMention: source.requireMention !== false,
     triggerPrefixes: stringList(source.triggerPrefixes, [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES]),
     groupRequirePrefix: source.groupRequirePrefix !== false,
-    dmRequirePrefix: source.dmRequirePrefix === true,
+    dmRequirePrefix: source.dmRequirePrefix !== false,
     keywords: stringList(source.keywords),
     trustedSenderOpenIds: stringList(source.trustedSenderOpenIds),
     ignoredSenderOpenIds: stringList(source.ignoredSenderOpenIds),
@@ -147,7 +150,9 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
     pauseCommand: typeof source.pauseCommand === 'string' ? source.pauseCommand : '',
     resumeCommand: typeof source.resumeCommand === 'string' ? source.resumeCommand : '',
     customPrompt: typeof source.customPrompt === 'string' ? source.customPrompt : '',
-    ownerSendSignature: typeof source.ownerSendSignature === 'string' ? source.ownerSendSignature : '',
+    ownerSendSignature: typeof source.ownerSendSignature === 'string'
+      ? source.ownerSendSignature
+      : DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
     readOnlyTools: source.readOnlyTools !== false,
     botOptions: parseBotOptions(source.botOptions),
     defaultOwnerTarget: parseTargets([source.defaultOwnerTarget])[0] ?? null,
@@ -369,9 +374,13 @@ export function PersonalSubstituteSettingsEditor(props: {
   const selectedTargetRef = useRef(props.value.targetBotAppId);
   selectedTargetRef.current = draft.targetBotAppId;
   const [presenceDraft, setPresenceDraft] = useState(String(props.value.ownerPresencePauseMinutes));
-  const [bridge, setBridge] = useState<BridgeStatus>({ kind: 'idle', count: 0 });
+  const [bridge, setBridge] = useState<BridgeStatus>({ kind: 'idle', count: 0, inboundCount: 0 });
   const [migration, setMigration] = useState<MigrationStatus>(null);
   const [migrationPolicyEdited, setMigrationPolicyEdited] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const advancedTitleId = useId();
+  const advancedDescriptionId = useId();
+  const advancedDialogId = useId();
 
   function makeTargetRow(target: SubstituteTarget, autoOwnerSource?: OwnerDefaultSource): PersonalSubstituteTargetRow {
     const idField = targetIdField(target);
@@ -430,11 +439,11 @@ export function PersonalSubstituteSettingsEditor(props: {
   useEffect(() => {
     const targetBotAppId = draft.targetBotAppId;
     if (!targetBotAppId) {
-      setBridge({ kind: 'idle', count: 0 });
+      setBridge({ kind: 'idle', count: 0, inboundCount: 0 });
       return;
     }
     const controller = new AbortController();
-    setBridge({ kind: 'checking', count: 0 });
+    setBridge({ kind: 'checking', count: 0, inboundCount: 0 });
     void (async () => {
       try {
         const query = new URLSearchParams({ platform: 'lark', appId: targetBotAppId });
@@ -443,12 +452,18 @@ export function PersonalSubstituteSettingsEditor(props: {
           bridges?: Array<{ ready?: boolean; authenticated?: boolean; capabilities?: string[] }>;
         } | null;
         if (controller.signal.aborted) return;
-        const count = response.ok && body ? (body.bridges ?? []).filter(item =>
+        const sendBridges = response.ok && body ? (body.bridges ?? []).filter(item =>
           item.ready === true && item.authenticated === true && item.capabilities?.includes('send') === true,
-        ).length : 0;
-        setBridge({ kind: count > 0 ? 'ready' : 'unavailable', count });
+        ) : [];
+        const count = sendBridges.length;
+        const inboundCount = sendBridges.filter(item => item.capabilities?.includes('inbound') === true).length;
+        setBridge({
+          kind: count === 0 ? 'unavailable' : inboundCount === 0 ? 'degraded' : 'ready',
+          count,
+          inboundCount,
+        });
       } catch {
-        if (!controller.signal.aborted) setBridge({ kind: 'unavailable', count: 0 });
+        if (!controller.signal.aborted) setBridge({ kind: 'unavailable', count: 0, inboundCount: 0 });
       }
     })();
     return () => controller.abort();
@@ -549,6 +564,26 @@ export function PersonalSubstituteSettingsEditor(props: {
     }
     return options;
   }, [draft.botOptions, draft.targetBotAppId]);
+  const advancedSummary = [
+    tr(draft.replyMode === 'quote'
+      ? 'settings.personalSubstituteReplyModeQuote'
+      : 'settings.personalSubstituteReplyModeThread'),
+    tr(draft.chatScope === 'allowlist'
+      ? 'settings.personalSubstituteChatScopeAllowlist'
+      : draft.chatScope === 'blocklist'
+        ? 'settings.personalSubstituteChatScopeBlocklist'
+        : 'settings.personalSubstituteChatScopeAllShort'),
+    tr(draft.requireMention && draft.groupRequirePrefix
+      ? 'settings.personalSubstituteAdvancedMentionPrefix'
+      : draft.requireMention
+        ? 'settings.personalSubstituteAdvancedMention'
+        : draft.groupRequirePrefix
+          ? 'settings.personalSubstituteAdvancedPrefix'
+          : 'settings.personalSubstituteAdvancedNoMentionPrefix'),
+    tr(draft.readOnlyTools
+      ? 'settings.personalSubstituteAdvancedReadOnly'
+      : 'settings.personalSubstituteAdvancedReadOnlyOff'),
+  ].join(' · ');
 
   const listField = (
     field: 'chats' | 'excludedChats' | 'triggerPrefixes' | 'keywords' | 'trustedSenderOpenIds' | 'ignoredSenderOpenIds',
@@ -809,16 +844,37 @@ export function PersonalSubstituteSettingsEditor(props: {
               data-testid="personal-substitute-bridge"
               data-bridge-state={bridge.kind}
               data-bridge-count={bridge.count}
+              data-bridge-inbound-count={bridge.inboundCount}
               role="status"
             >
               <span aria-hidden="true" />
-              <p>
-                {bridge.kind === 'checking'
-                  ? tr('settings.personalSubstituteBridgeChecking')
-                  : bridge.kind === 'ready'
-                    ? tr('settings.personalSubstituteBridgeReady', { count: bridge.count })
-                    : tr('settings.personalSubstituteBridgeUnavailable')}
-              </p>
+              {bridge.kind === 'checking' ? (
+                <p>{tr('settings.personalSubstituteBridgeChecking')}</p>
+              ) : (
+                <div className="personal-substitute-bridge-channels">
+                  <div className={`personal-substitute-bridge-channel ${bridge.count > 0 ? 'is-ready' : 'is-unavailable'}`} data-channel="send">
+                    <strong>{tr('settings.personalSubstituteBridgeSendLabel')}</strong>
+                    <span>
+                      {bridge.count > 0
+                        ? tr('settings.personalSubstituteBridgeSendReady', { count: bridge.count })
+                        : tr('settings.personalSubstituteBridgeSendUnavailable')}
+                    </span>
+                  </div>
+                  <div className={`personal-substitute-bridge-channel ${bridge.inboundCount > 0 ? 'is-ready' : 'is-unavailable'}`} data-channel="inbound">
+                    <strong>{tr('settings.personalSubstituteBridgeInboundLabel')}</strong>
+                    <span>
+                      {bridge.inboundCount > 0
+                        ? tr('settings.personalSubstituteBridgeInboundReady', { count: bridge.inboundCount })
+                        : tr('settings.personalSubstituteBridgeInboundUnavailable')}
+                    </span>
+                  </div>
+                  {bridge.kind === 'degraded' ? (
+                    <p className="personal-substitute-bridge-inbound-warning" data-testid="personal-substitute-bridge-inbound-warning">
+                      {tr('settings.personalSubstituteBridgeInboundDegraded')}
+                    </p>
+                  ) : null}
+                </div>
+              )}
             </div>
           ) : (
             <p className="settings-help">{tr('settings.personalSubstituteTargetIdleHelp')}</p>
@@ -868,13 +924,86 @@ export function PersonalSubstituteSettingsEditor(props: {
           ) : null}
         </fieldset>
 
-        <fieldset className="personal-substitute-group personal-substitute-group-scopes" data-group="scopes">
-          <legend>{tr('settings.personalSubstituteScopesGroup')}</legend>
-          <p className="settings-help">{tr('settings.personalSubstituteScopesGroupHelp')}</p>
+        <fieldset className="personal-substitute-group personal-substitute-group-core" data-group="core">
+          <legend>{tr('settings.personalSubstituteCoreGroup')}</legend>
+          <p className="settings-help">{tr('settings.personalSubstituteCoreGroupHelp')}</p>
           <div className="personal-substitute-toggle-grid">
             <ToggleRow title={tr('settings.personalSubstituteEnableGroup')} checked={draft.enableGroup} disabled={controlsDisabled} dataAction="personal-substitute-enable-group" onChange={enableGroup => patch({ enableGroup })} />
             <ToggleRow title={tr('settings.personalSubstituteEnableDm')} checked={draft.enableDm} disabled={controlsDisabled} dataAction="personal-substitute-enable-dm" onChange={enableDm => patch({ enableDm })} />
             <ToggleRow title={tr('settings.personalSubstituteAllowExternal')} help={tr('settings.personalSubstituteAllowExternalHelp')} checked={draft.allowExternal} disabled={controlsDisabled} dataAction="personal-substitute-allow-external" onChange={allowExternal => patch({ allowExternal })} />
+          </div>
+          {listField('triggerPrefixes', tr('settings.personalSubstituteTriggerPrefixes'), tr('settings.personalSubstituteTriggerPrefixesHelp'), '/ai\n!ai')}
+          <label className="personal-substitute-field">
+            <FieldTitle help={tr('settings.personalSubstituteSignatureHelp')}>{tr('settings.personalSubstituteSignature')}</FieldTitle>
+            <textarea rows={2} maxLength={OWNER_SEND_SIGNATURE_MAX} data-testid="personal-substitute-signature" aria-label={tr('settings.personalSubstituteSignature')} value={draft.ownerSendSignature} disabled={controlsDisabled} onChange={event => {
+              const nextValue = event.currentTarget.value;
+              patch({ ownerSendSignature: nextValue });
+            }} />
+          </label>
+        </fieldset>
+      </div>
+
+      <div className="personal-substitute-advanced-launcher">
+        <div>
+          <strong>{tr('settings.personalSubstituteAdvancedSummaryTitle')}</strong>
+          <p className="settings-help" data-testid="personal-substitute-advanced-summary">{advancedSummary}</p>
+        </div>
+        <button
+          type="button"
+          className="secondary"
+          data-testid="personal-substitute-advanced-open"
+          data-action="open-personal-substitute-advanced"
+          aria-haspopup="dialog"
+          aria-controls={advancedDialogId}
+          aria-expanded={advancedOpen}
+          disabled={controlsDisabled}
+          onClick={() => setAdvancedOpen(true)}
+        >
+          {tr('settings.personalSubstituteAdvancedOpen')}
+        </button>
+      </div>
+
+      <ModalDialog
+        id={advancedDialogId}
+        open={advancedOpen}
+        className="personal-substitute-advanced-dialog"
+        data-testid="personal-substitute-advanced"
+        data-state={advancedOpen ? 'open' : 'closed'}
+        aria-modal="true"
+        aria-labelledby={advancedTitleId}
+        aria-describedby={advancedDescriptionId}
+        onClose={() => setAdvancedOpen(false)}
+        onRequestClose={() => setAdvancedOpen(false)}
+        onOpen={dialog => {
+          const body = dialog.querySelector<HTMLElement>('.personal-substitute-advanced-body');
+          if (body) body.scrollTop = 0;
+        }}
+      >
+        <div className="personal-substitute-advanced-header">
+          <div>
+            <h2 id={advancedTitleId}>{tr('settings.personalSubstituteAdvancedTitle')}</h2>
+            <p id={advancedDescriptionId} className="settings-help">{tr('settings.personalSubstituteAdvancedHelp')}</p>
+          </div>
+          <button
+            type="button"
+            className="icon-button personal-substitute-advanced-close"
+            data-testid="personal-substitute-advanced-close"
+            data-action="close-personal-substitute-advanced"
+            aria-label={tr('settings.personalSubstituteAdvancedClose')}
+            title={tr('settings.personalSubstituteAdvancedClose')}
+            autoFocus
+            onClick={() => setAdvancedOpen(false)}
+          >
+            <span aria-hidden="true">×</span>
+          </button>
+        </div>
+        <div className="personal-substitute-advanced-body">
+          <div className="personal-substitute-policy-grid">
+
+        <fieldset className="personal-substitute-group personal-substitute-group-scopes" data-group="scopes">
+          <legend>{tr('settings.personalSubstituteScopesGroup')}</legend>
+          <p className="settings-help">{tr('settings.personalSubstituteScopesGroupHelp')}</p>
+          <div className="personal-substitute-toggle-grid">
             <ToggleRow title={tr('settings.personalSubstituteTopicGroups')} checked={draft.topicGroups} disabled={controlsDisabled} dataAction="personal-substitute-topic-groups" onChange={topicGroups => patch({ topicGroups })} />
             <ToggleRow title={tr('settings.personalSubstituteTopicActive')} checked={draft.topicActiveSessionTrigger} disabled={controlsDisabled || !draft.topicGroups} dataAction="personal-substitute-topic-active" onChange={topicActiveSessionTrigger => patch({ topicActiveSessionTrigger })} />
             <ToggleRow title={tr('settings.personalSubstituteDisableControlCard')} checked={draft.disableControlCard} disabled={controlsDisabled} dataAction="personal-substitute-disable-control-card" onChange={disableControlCard => patch({ disableControlCard })} />
@@ -1036,7 +1165,6 @@ export function PersonalSubstituteSettingsEditor(props: {
           <ToggleRow title={tr('settings.personalSubstituteRequireMention')} checked={draft.requireMention} disabled={controlsDisabled} dataAction="personal-substitute-require-mention" onChange={requireMention => patch({ requireMention })} />
           <ToggleRow title={tr('settings.personalSubstituteGroupPrefix')} checked={draft.groupRequirePrefix} disabled={controlsDisabled} dataAction="personal-substitute-group-prefix" onChange={groupRequirePrefix => patch({ groupRequirePrefix })} />
           <ToggleRow title={tr('settings.personalSubstituteDmPrefix')} checked={draft.dmRequirePrefix} disabled={controlsDisabled} dataAction="personal-substitute-dm-prefix" onChange={dmRequirePrefix => patch({ dmRequirePrefix })} />
-          {listField('triggerPrefixes', tr('settings.personalSubstituteTriggerPrefixes'), tr('settings.personalSubstituteTriggerPrefixesHelp'), '/ai\n!ai')}
           {listField('keywords', tr('settings.personalSubstituteKeywords'), tr('settings.personalSubstituteKeywordsHelp'))}
         </fieldset>
 
@@ -1108,20 +1236,21 @@ export function PersonalSubstituteSettingsEditor(props: {
               patch({ customPrompt: nextValue });
             }} />
           </label>
-          <label className="personal-substitute-field">
-            <FieldTitle help={tr('settings.personalSubstituteSignatureHelp')}>{tr('settings.personalSubstituteSignature')}</FieldTitle>
-            <textarea rows={2} maxLength={OWNER_SEND_SIGNATURE_MAX} data-testid="personal-substitute-signature" aria-label={tr('settings.personalSubstituteSignature')} value={draft.ownerSendSignature} disabled={controlsDisabled} onChange={event => {
-              const nextValue = event.currentTarget.value;
-              patch({ ownerSendSignature: nextValue });
-            }} />
-          </label>
           <ToggleRow title={tr('settings.personalSubstituteReadOnlyTools')} help={tr('settings.personalSubstituteReadOnlyToolsHelp')} checked={draft.readOnlyTools} disabled={controlsDisabled} dataAction="personal-substitute-read-only" onChange={readOnlyTools => patch({ readOnlyTools })} />
           {draft.readOnlyTools ? <p className="settings-help">{tr('settings.personalSubstituteExternalReadOnlyHelp')}</p> : null}
           {draft.readOnlyTools && selectedBot && !selectedBot.readOnlySupported ? (
             <p className="hint-warn-inline" data-testid="personal-substitute-read-only-warning">{tr('settings.personalSubstituteReadOnlyTargetWarning')}</p>
           ) : null}
         </fieldset>
-      </div>
+          </div>
+        </div>
+        <footer className="personal-substitute-advanced-footer">
+          <p className="settings-help">{tr('settings.personalSubstituteAdvancedFooter')}</p>
+          <button type="button" className="secondary" data-action="close-personal-substitute-advanced-footer" onClick={() => setAdvancedOpen(false)}>
+            {tr('settings.personalSubstituteAdvancedDone')}
+          </button>
+        </footer>
+      </ModalDialog>
 
       <div className="personal-substitute-validation" data-testid="personal-substitute-validation" data-validation={validation ?? 'valid'} aria-live="polite">
         {validation === 'presence' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePresenceInvalid', { max: PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES })}</p> : null}

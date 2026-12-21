@@ -61,25 +61,31 @@ describe('machine baseline views', () => {
   afterEach(() => { delete process.env.SE_HOST_SECRET_TOKEN; delete process.env.GITHUB_TOKEN; delete process.env.SE_PLAIN; });
 
   it('masks credentials, lists redacted host names, and reveals on request', () => {
-    process.env.SE_HOST_SECRET_TOKEN = 'host-secret-sentinel-0000';
-    process.env.GITHUB_TOKEN = 'gh-sentinel';
-    process.env.SE_PLAIN = 'plain-value';
-    const view = globalSessionEnvView({ baseEnv: {
-      PATH: process.env.PATH ?? '',
-      SE_HOST_SECRET_TOKEN: process.env.SE_HOST_SECRET_TOKEN,
-      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
-      SE_PLAIN: process.env.SE_PLAIN,
-    } });
-    const json = JSON.stringify(view);
-    expect(json).not.toContain('host-secret-sentinel');
-    expect(json).not.toContain('gh-sentinel');
-    expect(view.redactedHostKeys).toContain('GITHUB_TOKEN');
-    expect(view.rows.find(r => r.key === 'SE_HOST_SECRET_TOKEN')).toMatchObject({ source: 'host', masked: true });
-    expect(view.rows.find(r => r.key === 'SE_PLAIN')).toMatchObject({ value: 'plain-value' });
-    expect(view.rows.filter(r => r.key.startsWith('BOTMUX'))).toEqual([]);
-    expect(revealSessionEnvValue('SE_HOST_SECRET_TOKEN')).toBe('host-secret-sentinel-0000');
-    // viewers without reveal rights see nothing readable
-    expect(JSON.stringify(globalSessionEnvView({ maskAll: true }))).not.toContain('plain-value');
+    const botmuxAmbient = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('BOTMUX')));
+    for (const key of Object.keys(botmuxAmbient)) delete process.env[key];
+    try {
+      process.env.SE_HOST_SECRET_TOKEN = 'host-secret-sentinel-0000';
+      process.env.GITHUB_TOKEN = 'gh-sentinel';
+      process.env.SE_PLAIN = 'plain-value';
+      const view = globalSessionEnvView({ baseEnv: {
+        PATH: process.env.PATH ?? '',
+        SE_HOST_SECRET_TOKEN: process.env.SE_HOST_SECRET_TOKEN,
+        GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+        SE_PLAIN: process.env.SE_PLAIN,
+      } });
+      const json = JSON.stringify(view);
+      expect(json).not.toContain('host-secret-sentinel');
+      expect(json).not.toContain('gh-sentinel');
+      expect(view.redactedHostKeys).toContain('GITHUB_TOKEN');
+      expect(view.rows.find(r => r.key === 'SE_HOST_SECRET_TOKEN')).toMatchObject({ source: 'host', masked: true });
+      expect(view.rows.find(r => r.key === 'SE_PLAIN')).toMatchObject({ value: 'plain-value' });
+      expect(view.rows.filter(r => r.key.startsWith('BOTMUX'))).toEqual([]);
+      expect(revealSessionEnvValue('SE_HOST_SECRET_TOKEN')).toBe('host-secret-sentinel-0000');
+      // viewers without reveal rights see nothing readable
+      expect(JSON.stringify(globalSessionEnvView({ maskAll: true }))).not.toContain('plain-value');
+    } finally {
+      Object.assign(process.env, botmuxAmbient);
+    }
   });
 
   it('bot view applies the global layer under the bot layer and the identity lock', () => {

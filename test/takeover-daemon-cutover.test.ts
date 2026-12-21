@@ -72,6 +72,7 @@ const composeDispatcher = loadFunctions<{
     payload: { data: Event; ctx: RoutingContext; ownsSession: boolean }, capMs: number): Promise<void>;
 }>('../src/im/lark/event-dispatcher.ts', [
   'messageTriggerKey', 'isMessageTriggerClaimed', 'dispatchHumanMessageViaHandlers',
+  'dispatchHumanMessageViaHandlersInner',
 ]);
 
 function barrier<T>() {
@@ -172,6 +173,7 @@ function fixture(entry: Entry, route: Route) {
   });
   const trigger = (app: string, id: string) => `${app}:${id}`;
   const { dispatchHumanMessageViaHandlers: dispatch } = composeDispatcher({
+    personalSubstituteDispatchClaims: new WeakMap(),
     getAllBots: () => [],
     oncallPrivateIntakeEnabled: () => false,
     hasTriggeredMessage: (app: string, id: string) => triggered.has(trigger(app, id)),

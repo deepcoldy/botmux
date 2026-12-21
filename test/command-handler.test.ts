@@ -11771,6 +11771,77 @@ describe('handleCommand', () => {
       }
     });
 
+    it('consumes an unstarted Antigravity opening for process adopt and restores it on rejection', async () => {
+      const bot = defaultGetBot();
+      vi.mocked(getBot).mockReturnValue({
+        ...bot,
+        config: { ...bot.config, cliId: 'antigravity', existingAppServer: undefined },
+      } as any);
+      vi.mocked(validateAdoptTarget).mockReturnValue(true);
+      const opening = {
+        serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+        home: '/home/test', cwd: '/repo', title: 'Unstarted opening', projectRouteRevision: 1,
+      };
+      const target = {
+        source: 'tmux' as const,
+        tmuxTarget: 'fork:0.0',
+        cliPid: 4242,
+        sessionId: 'native-process-target',
+        cliId: 'antigravity' as const,
+        cwd: '/repo',
+        paneCols: 80,
+        paneRows: 24,
+      };
+      const makeOpeningDs = () => makeDaemonSession({
+        workingDir: '/repo', hasHistory: false,
+        session: makeSession({
+          cliId: 'antigravity', workingDir: '/repo', antigravitySharedOpening: structuredClone(opening),
+        }),
+      });
+
+      try {
+        const ds = makeOpeningDs();
+        const deps = makeDeps(ds);
+        vi.mocked(sessionStore.updateSession).mockClear();
+        await startAdoptSession(target, ds, deps, LARK_APP_ID);
+
+        expect(forkAdoptWorker).toHaveBeenCalledWith(ds);
+        expect(ds.session.cliSessionId).toBe('native-process-target');
+        expect(ds.session.antigravitySharedOpening).toBeUndefined();
+        expect(vi.mocked(sessionStore.updateSession).mock.calls[0]?.[1]).toEqual({
+          antigravitySharedBindingTransition: expect.objectContaining({ expectedCliSessionId: undefined }),
+        });
+
+        const rejected = makeOpeningDs();
+        const rejectedDeps = makeDeps(rejected);
+        vi.mocked(forkAdoptWorker).mockReturnValueOnce('rejected');
+        vi.mocked(sessionStore.updateSession).mockClear();
+        await startAdoptSession(target, rejected, rejectedDeps, LARK_APP_ID);
+
+        expect(rejected.session.cliSessionId).toBeUndefined();
+        expect(rejected.session.antigravitySharedOpening).toEqual(opening);
+        expect(rejected.session.adoptedFrom).toBeUndefined();
+        expect(rejected.adoptedFrom).toBeUndefined();
+        expect(vi.mocked(sessionStore.updateSession).mock.calls.at(-1)?.[1]).toEqual({
+          antigravitySharedBindingTransition: expect.objectContaining({ expectedCliSessionId: 'native-process-target' }),
+        });
+
+        const failed = makeOpeningDs();
+        const failedDeps = makeDeps(failed);
+        vi.mocked(forkAdoptWorker).mockImplementationOnce(() => { throw new Error('adopt spawn failed'); });
+        vi.mocked(sessionStore.updateSession)
+          .mockImplementationOnce(() => {})
+          .mockImplementationOnce(() => { throw new Error('rollback write failed'); });
+        await expect(startAdoptSession(target, failed, failedDeps, LARK_APP_ID)).rejects.toThrow(
+          /adopt spawn failed[\s\S]*rollback write failed/,
+        );
+        expect(failed.session.cliSessionId).toBe('native-process-target');
+        expect(failed.session.antigravitySharedOpening).toBeUndefined();
+      } finally {
+        vi.mocked(getBot).mockImplementation(defaultGetBot as any);
+      }
+    });
+
     it('refuses a host-only AtomCode import before mutating a sandboxed session or announcing success', async () => {
       const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-adopt-isolated-missing-'));
       const previousDataDir = process.env.SESSION_DATA_DIR;
@@ -17047,6 +17118,51 @@ describe('Codex App /effort command', () => {
       ROOT_ID,
       t('cmd.effort.task_not_submitted', { task: '复查结果' }),
     );
+  });
+
+  it('confirms /modelpin from the matching Codex App restart without another turn', async () => {
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({
+      ...defaultGetBot(id), config: { ...defaultGetBot(id).config, cliId: 'codex-app' },
+    })) as any);
+    const ds = makeDaemonSession({
+      worker: { killed: false, send: vi.fn() } as any, workerReady: true, cliReady: true, lastScreenStatus: 'idle',
+      session: makeSession({ cliId: 'codex-app', backendType: 'pty', codexProfile: 'fixture' }),
+      activeModel: 'old-model', activeReasoningEffort: 'high',
+    });
+    const deps = makeDeps(ds);
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin gpt-6.3-astra medium'), deps, LARK_APP_ID);
+    const request = vi.mocked(requestSessionRestart).mock;
+    const observer = request.calls.at(-1)![1];
+    const attemptId = request.results.at(-1)!.value.attemptId;
+    const replies = vi.mocked(deps.sessionReply).mock.calls;
+    expect(replies).toHaveLength(1);
+    ds.codexAppRestartRuntime = { attemptId, model: 'gpt-6.3-astra', reasoningEffort: 'medium' };
+    await observer.notify('succeeded', attemptId);
+    expect(replies).toHaveLength(2);
+    expect(replies[1][1]).toContain('✅');
+    expect(replies[1][1]).toContain('gpt-6.3-astra');
+    expect(replies[1][1]).toContain('medium');
+    await observer.notify('succeeded', 'unrelated');
+    expect(replies).toHaveLength(2);
+    ds.codexAppRestartRuntime = { attemptId, model: 'different-model', reasoningEffort: 'high' };
+    await observer.notify('succeeded', attemptId);
+    expect(replies.at(-1)![1]).toContain('⚠️');
+    expect(replies.at(-1)![1]).toContain('different-model');
+    expect(replies.at(-1)![1]).toContain('high');
+    ds.workerReady = false;
+    await observer.notify('succeeded', attemptId);
+    ds.workerReady = true;
+    const currentPin = ds.session.modelPin!;
+    ds.session.modelPin = { ...currentPin, model: 'another' };
+    await observer.notify('succeeded', attemptId);
+    ds.session.modelPin = currentPin;
+    deps.activeSessions.clear();
+    await observer.notify('succeeded', attemptId);
+    deps.activeSessions.set(sessionKey(ROOT_ID, LARK_APP_ID), ds);
+    ds.session.modelPin = undefined;
+    await observer.notify('failed', attemptId);
+    await observer.notify('succeeded', attemptId);
+    expect(replies).toHaveLength(3);
   });
 
   it('hot-switches AtomCode /modelpin live, rolls back on invalid, and falls back to restart on unavailable', async () => {

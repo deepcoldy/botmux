@@ -210,13 +210,13 @@ jobs:
         if: steps.binary-gate.outputs.docs_only == 'true'
         run: node scripts/audit-public-domains.mjs
 
-      # Bun is the package manager (packageManager: bun@1.4.4). No dependency
+      # Bun is the package manager (packageManager: bun@1.5.0). No dependency
       # lifecycle scripts are required: interactive terminals use Bun.Terminal,
       # and herdr-core is fetched later only as a pinned, verified release asset.
       - uses: ./.github/actions/setup-bun
         if: steps.binary-gate.outputs.docs_only != 'true'
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - if: steps.binary-gate.outputs.docs_only != 'true'
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       # Partition completeness gate (R2/R3 review fixes): file-set reconciliation
@@ -451,7 +451,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1)
@@ -719,7 +719,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
@@ -969,7 +969,7 @@ jobs:
         # gate is byte-for-byte the same compatibility boundary as release.
         # herdr-core is fully static on Linux and needs no source toolchain.
         run: |
-          scripts/build-linux-glibc-baseline.sh \
+          BOTMUX_MIXED_SMOKE=1 scripts/build-linux-glibc-baseline.sh \
             bun-linux-x64 dist-bin/botmux-linux-x64 \
             "0.0.0-ci.${{ github.run_number }}"
 
@@ -1027,11 +1027,12 @@ jobs:
             -e CI_RUN_NUMBER="${{ github.run_number }}" \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             node:22-alpine sh -euc '
-              # libstdc++ supports the optional canvas binding; binutils supplies
-              # readelf for the native relay experiment. No PTY toolchain is used.
-              apk add --no-cache libstdc++ binutils >/dev/null
+              # python3 supplies the single-CPU affinity fallback for AOT on Alpine;
+              # libstdc++ supports optional canvas and binutils supplies readelf.
+              # No node-gyp / native PTY toolchain is required.
+              apk add --no-cache python3 libstdc++ binutils >/dev/null
 
-              node scripts/ci-net-retry.mjs npm i -g bun@1.4.4 --loglevel=error
+              node scripts/ci-net-retry.mjs npm i -g bun@1.5.0 --loglevel=error
               echo "bun $(bun --version) on $(uname -m)"
 
               node scripts/ci-net-retry.mjs bun install --frozen-lockfile
@@ -1172,7 +1173,7 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
 
       # One macOS runner emits both arches. Each target's pinned herdr-core
       # archive is downloaded and SHA256-verified by the build script; Bun.Terminal
@@ -1204,8 +1205,15 @@ jobs:
         # testing a different artifact than the one that ships.
         run: |
           mkdir -p dist-bin
+          host_arch="$(node -p 'process.arch')"
           for t in bun-darwin-x64 bun-darwin-arm64; do
-            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}"
+            compile_mode=()
+            if [ "$t" != "bun-darwin-${host_arch}" ]; then
+              # Bun 1.5 AOT only supports the native OS/arch. Keep the
+              # cross-compiled cell on the legacy JIT runtime explicitly.
+              compile_mode=(--no-aot)
+            fi
+            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}" "${compile_mode[@]}"
           done
 
       - name: Prove each binary really is the arch it is named after

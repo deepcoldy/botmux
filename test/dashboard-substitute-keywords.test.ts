@@ -5,7 +5,8 @@ import { SubstituteModeSection } from '../src/dashboard/web/bot-defaults-page.js
 import { sendJson } from '../src/dashboard/web/dashboard-api.js';
 import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 
-vi.mock('../src/dashboard/web/dashboard-api.js', () => ({
+vi.mock('../src/dashboard/web/dashboard-api.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/dashboard/web/dashboard-api.js')>()),
   sendJson: vi.fn(),
   requestJson: vi.fn(),
 }));

@@ -292,6 +292,7 @@ import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
+import { groupContextBlocksHistory } from './services/group-context-settings-store.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
@@ -510,7 +511,7 @@ import {
   upsertBridgeReplyMarker,
   withBridgeReplyMarkerLock,
 } from './services/bridge-reply-marker.js';
-import { effectiveCrossChatFollowThreadMode, ensureCrossChatFollowThreadAtBinding, persistCrossChatFollowThreadOffBeforeProvider } from './services/cross-chat-follow-thread-store.js';
+import { recordDispatchFollowThread, effectiveCrossChatFollowThreadMode, ensureCrossChatFollowThreadAtBinding, persistCrossChatFollowThreadOffBeforeProvider } from './services/cross-chat-follow-thread-store.js';
 import { recordSessionTurnReplies, type SessionTurnReply } from './services/session-turns.js';
 import {
   buildRelayedTurnReplyPortCandidates,
@@ -12316,6 +12317,10 @@ async function cmdHistory(rest: string[]): Promise<void> {
   // be refused even from a normal turn (env gate above can't see the argument).
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: appId }, 'history');
   await assertAssistantPeerSessionOrExit(s, 'history');
+  if (groupContextBlocksHistory(appId, s.chatId, resolveDataDir())) {
+    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取群历史。请用户补充必要信息。');
+    process.exit(1);
+  }
 
   const validScopes = new Set(['session', 'thread', 'chat', 'ambient']);
   if (!validScopes.has(scopeArg)) {
@@ -12509,6 +12514,10 @@ async function cmdQuoted(rest: string[]): Promise<void> {
   const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup });
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
+  if (groupContextBlocksHistory(appId, quotedSession.chatId, resolveDataDir())) {
+    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取引用或下载附件。请用户补充必要信息。');
+    process.exit(1);
+  }
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到
   // bot 所在任何群/私聊里别人的消息）。
   const chatLocked = remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
@@ -12530,6 +12539,7 @@ async function cmdQuoted(rest: string[]): Promise<void> {
       decorate: message => decorateSessionCliLinkRefResult({
         sessionId: sid, appId, sourceType: 'quoted', sourceId: message.messageId, value: message,
       }),
+      isChatBlocked: chatId => groupContextBlocksHistory(appId, chatId ?? '', resolveDataDir()),
     });
     const result = await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: quotedSession.chatId, work: read });
     if (readOptions.batch) {
@@ -20834,6 +20844,27 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     process.exit(1);
   }
 
+  const snapshotSourceTurnId = dispatchContext?.sessionId === sid ? dispatchTurnId : undefined;
+  const followDirectDispatch = (
+    sentAtMs: number, messageId: string,
+    binding: { targetRootMessageId: string } | { dispatchId: string },
+    // A direct launch re-resolves the ancestor turn for its launch request.
+    // Pass that exact turn so the follow binding attributes the same operation;
+    // omit for the prime writes that only have the entry snapshot.
+    alignedLaunchTurnId?: string,
+  ) => {
+    const sourceTurnId = typeof alignedLaunchTurnId === 'string'
+      ? alignedLaunchTurnId
+      : snapshotSourceTurnId;
+    if (targetChatId !== s.chatId && !recordDispatchFollowThread({
+      dataDir: resolveDataDir(), sessionId: sid, followThreadEpoch: s.followThreadEpoch,
+      sourceTurnId,
+      targetChatId, messageId, sentAtMs, ...binding,
+    })) {
+      console.warn(`[dispatch] follow binding failed session=${sid} message=${messageId}`);
+    }
+  };
+
   const launchTarget = async (target: { appId: string; role?: string }, shared?: { runId: string; root: string; brief: string; launchedAt: number }) => {
     const startTopic = shared ? { rootMessageId: shared.root, workingDir: repo!, shared: true as const } : topicStart;
     const targetDaemon = findDaemon(target.appId);
@@ -20881,9 +20912,18 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const prepared = await coordinator.prepare(request);
     if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
     if (startTopic) await assertDispatchOriginLive();
+    const sentAtMs = performance.timeOrigin + performance.now();
     const started = await coordinator.start(dispatchId);
     if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
     const operation = started.operation;
+    // Direct launches bypass the daemon kickoff post. Their only Lark anchor
+    // is the topic root (kickoffTurnId belongs to the source conversation).
+    if ((operation.state === 'awaiting_proof' || operation.state === 'delivery_unknown') && operation.rootMessageId) {
+      // Attribute the binding to the exact turn put into the launch request;
+      // never borrow the caller's turn across an explicit --session-id.
+      const launchBindingTurnId = origin.sessionId === sid ? sourceTurnId : undefined;
+      followDirectDispatch(sentAtMs, operation.rootMessageId, { dispatchId }, launchBindingTurnId);
+    }
     const launchStage = sharedLaunchStage(prepared.operation.state, operation.state);
     return {
       success: operation.state === 'awaiting_proof',
@@ -21162,7 +21202,9 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         throw new Error(`dispatch_chat_mismatch: ${intoRoot} is not in ${targetChatId}`);
       }
       const prime = buildRepoPrimeText({ path: repo!, bots });
+      const sentAtMs = performance.timeOrigin + performance.now();
       const primeId = await replyMessage(appId, intoRoot, prime.text, 'text', true, undefined, undefined, dispatchWriteOptions);
+      followDirectDispatch(sentAtMs, primeId, { targetRootMessageId: intoRoot });
       console.log(JSON.stringify({
         success: true,
         sourceSessionId: sid,
@@ -21301,7 +21343,9 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     let primeId: string | undefined;
     if (repo) {
       const prime = buildRepoPrimeText({ path: repo, bots });
+      const sentAtMs = performance.timeOrigin + performance.now();
       primeId = await replyMessage(appId, seedId, prime.text, 'text', true, undefined, undefined, dispatchWriteOptions);
+      followDirectDispatch(sentAtMs, primeId, { targetRootMessageId: seedId });
     }
 
     // 3. Brief kickoff — reply_in_thread @-ing the bots so each spawns its own
@@ -25697,6 +25741,7 @@ if (__entrySubcommand) {
     process.exit(process.exitCode ?? 0);
   }
   else if (__entrySubcommand === 'plugin-supervisor') await import('./index-plugin-supervisor.js');
+  else if (__entrySubcommand === 'plugin-supervisor-swap') await import('./index-plugin-supervisor-swap.js');
   else if (__entrySubcommand === 'zellij-socket-probe') {
     (await import('./adapters/backend/zellij-socket-probe.js')).runZellijSocketProbe(process.argv.slice(3));
   }
@@ -26893,7 +26938,13 @@ switch (command) {
     break;
   }
   case '--version':
-  case '-v':      console.log(getVersion()); break;
+  case '-v':
+    if (process.env.BOTMUX_INSTALL_PROBE === '1') {
+      await (await import('./core/plugins/standalone-update-handoff.js'))
+        .completeStandalonePluginSupervisorSwapAfterInstallProbe();
+    }
+    console.log(getVersion());
+    break;
   case '__terminal-smoke': {
     try {
       const { runBunTerminalSmoke } = await import('./cli/terminal-smoke.js');

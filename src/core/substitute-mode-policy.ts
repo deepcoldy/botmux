@@ -9,6 +9,9 @@ export type SubstituteChatTrust = 'internal' | 'external' | 'unknown';
 export interface SubstituteReadOnlyTurnPolicy {
   external: boolean;
   trust: SubstituteChatTrust;
+  /** Authenticated bridge evidence is revalidated per inbound turn by the daemon;
+   * workers must not try to re-prove a chat the Bot cannot see. */
+  source?: 'im-user-bridge';
 }
 
 export interface SubstituteReadOnlySessionMarker extends SubstituteReadOnlyTurnPolicy {
@@ -22,16 +25,19 @@ export function freezeSubstituteSessionPolicy(
     substituteReadOnly?: SubstituteReadOnlySessionMarker;
     substituteTranscriptDelivery?: boolean;
     substituteOwnerSession?: boolean;
+    substitutePersonalBridge?: true;
   },
   trigger: {
     readOnly?: SubstituteReadOnlyTurnPolicy;
     replyAsOwner?: boolean;
+    personalEvidence?: { bridge?: unknown };
   } | undefined,
 ): void {
   if (!trigger) return;
   if (trigger.readOnly) session.substituteReadOnly = { schemaVersion: 1, ...trigger.readOnly };
   if (trigger.replyAsOwner || trigger.readOnly) session.substituteTranscriptDelivery = true;
   if (trigger.replyAsOwner) session.substituteOwnerSession = true;
+  if (trigger.personalEvidence?.bridge) session.substitutePersonalBridge = true;
 }
 
 export function substituteReadOnlySupportReason(

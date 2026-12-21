@@ -26,6 +26,10 @@ export class DingTalkSim {
           response.end('{"ok":true}');
           return;
         }
+        // WebSocket handshakes are legitimate GET upgrades, not DingTalk JSON
+        // API calls. Bun 1.5 exposes them through the same request listener;
+        // leave those to WebSocketServer instead of asserting POST and a body.
+        if (request.headers.upgrade?.toLowerCase() === 'websocket') return;
         assert.equal(request.method, 'POST');
         let raw = ''; for await (const chunk of request) { raw += chunk; assert.ok(raw.length < 65536); }
         const body = JSON.parse(raw);

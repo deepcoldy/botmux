@@ -47,10 +47,15 @@ export function makeNativeEmbedPlugin({ hcAsset, skiaNode = null, nativeStatusRe
       if (skiaNode) {
         build.onLoad({ filter: /@napi-rs[\\/]canvas[\\/]js-binding\.js$/ }, (args) => {
           const original = readFileSync(args.path, 'utf8');
+          // This file is CommonJS (`module` / `require` below). An ESM file
+          // import here worked in JIT bundles but AOT rejects the mixed module
+          // systems (TS100106). Static require embeds the native, while
+          // require.resolve yields its runtime /$bunfs path for canvas's loader.
           const preamble = `
-            import skiaPath from ${JSON.stringify(skiaNode)} with { type: 'file' };
+            const embeddedSkiaPath = require.resolve(${JSON.stringify(skiaNode)});
+            require(${JSON.stringify(skiaNode)});
             if (!process.env.NAPI_RS_NATIVE_LIBRARY_PATH) {
-              process.env.NAPI_RS_NATIVE_LIBRARY_PATH = skiaPath;
+              process.env.NAPI_RS_NATIVE_LIBRARY_PATH = embeddedSkiaPath;
             }
           `;
           return { contents: preamble + '\n' + original, loader: 'js' };

@@ -9,7 +9,7 @@ type Store = {
   schemaVersion: 1;
   paused: Record<string, string[]>;
   ownerSpokeAt: Record<string, Record<string, number>>;
-  ownerMessages: Record<string, Record<string, { chatId: string; sentAt: number }>>;
+  ownerMessages: Record<string, Record<string, { chatId: string; chatIds?: string[]; sentAt: number }>>;
 };
 
 const EMPTY: Store = { schemaVersion: 1, paused: {}, ownerSpokeAt: {}, ownerMessages: {} };
@@ -57,6 +57,8 @@ function normalize(raw: unknown): Store {
         if (!value || typeof value !== 'object' || Array.isArray(value)) invalid();
         const entry = value as Record<string, unknown>;
         if (typeof entry.chatId !== 'string' || !entry.chatId
+            || (entry.chatIds !== undefined && (!Array.isArray(entry.chatIds)
+              || entry.chatIds.some(chatId => typeof chatId !== 'string' || !chatId)))
             || typeof entry.sentAt !== 'number' || !Number.isSafeInteger(entry.sentAt) || entry.sentAt < 0) invalid();
       }
     }
@@ -85,9 +87,19 @@ function normalize(raw: unknown): Store {
       const entries = Object.entries(messages).flatMap(([messageId, value]) => {
         if (!messageId || !value || typeof value !== 'object' || Array.isArray(value)) return [];
         const entry = value as Record<string, unknown>;
-        return typeof entry.chatId === 'string' && entry.chatId
-          && typeof entry.sentAt === 'number' && Number.isSafeInteger(entry.sentAt) && entry.sentAt >= 0
-          ? [[messageId, { chatId: entry.chatId, sentAt: entry.sentAt }] as const] : [];
+        if (typeof entry.chatId !== 'string' || !entry.chatId
+          || typeof entry.sentAt !== 'number' || !Number.isSafeInteger(entry.sentAt) || entry.sentAt < 0) return [];
+        const chatIds = [...new Set([
+          entry.chatId,
+          ...(Array.isArray(entry.chatIds)
+            ? entry.chatIds.filter((chatId): chatId is string => typeof chatId === 'string' && !!chatId)
+            : []),
+        ])];
+        return [[messageId, {
+          chatId: entry.chatId,
+          ...(chatIds.length > 1 ? { chatIds } : {}),
+          sentAt: entry.sentAt,
+        }] as const];
       });
       if (entries.length) ownerMessages[appId] = Object.fromEntries(entries);
     }
@@ -103,10 +115,11 @@ function readStore(): Store {
     return value;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return lastValid.get(path) ?? structuredClone(EMPTY);
+      const cached = lastValid.get(path);
+      return cached ? structuredClone(cached) : structuredClone(EMPTY);
     }
     const cached = lastValid.get(path);
-    if (cached) return cached;
+    if (cached) return structuredClone(cached);
     // A cold process cannot prove that an existing malformed/unreadable store
     // was unpaused. Fail the personal route instead of manufacturing EMPTY.
     throw new Error('personal_substitute_state_unavailable', { cause: error });
@@ -151,11 +164,25 @@ export function notePersonalSubstituteOwnerSpoke(
   eventAt: number,
   now = Date.now(),
 ): void {
+  notePersonalSubstituteOwnerSpokeAliases(larkAppId, [chatId], eventAt, now);
+}
+
+/** Freeze every alias before one store mutation. A retry must never observe the
+ * current event's timestamp on only a subset of its authenticated chat aliases. */
+export function notePersonalSubstituteOwnerSpokeAliases(
+  larkAppId: string,
+  chatIds: readonly string[],
+  eventAt: number,
+  now = Date.now(),
+): void {
   const at = Math.max(0, Math.min(now, Number.isSafeInteger(eventAt) ? eventAt : now));
+  const chats = [...new Set(chatIds.filter(Boolean))];
+  if (chats.length === 0) return;
   mutate(store => {
     const byBot = store.ownerSpokeAt[larkAppId] ?? {};
-    if ((byBot[chatId] ?? -1) >= at) return;
-    byBot[chatId] = at;
+    for (const chatId of chats) {
+      if ((byBot[chatId] ?? -1) < at) byBot[chatId] = at;
+    }
     const entries = Object.entries(byBot)
       .filter(([, timestamp]) => now - timestamp <= PRESENCE_RETENTION_MS)
       .sort((a, b) => b[1] - a[1])
@@ -171,21 +198,39 @@ export function personalSubstituteOwnerSpokeAt(larkAppId: string, chatId: string
 
 /** Persist the provider-returned message ID after a successful owner send. This
  * remains valid when a later config edit changes the signature. */
-function persistPersonalSubstituteOwnerMessage(
+function persistPersonalSubstituteOwnerMessageAliases(
   larkAppId: string,
-  chatId: string,
-  messageId: string,
+  chatIds: readonly string[],
+  messageIds: readonly string[],
   sentAt: number,
 ): void {
   mutate(store => {
     const messages = store.ownerMessages[larkAppId] ?? {};
-    messages[messageId] = { chatId, sentAt };
+    for (const messageId of messageIds) {
+      const existing = messages[messageId];
+      const aliases = [...new Set([...chatIds, existing?.chatId, ...(existing?.chatIds ?? [])]
+        .filter((value): value is string => !!value))];
+      messages[messageId] = {
+        chatId: aliases[0],
+        ...(aliases.length > 1 ? { chatIds: aliases } : {}),
+        sentAt,
+      };
+    }
     const entries = Object.entries(messages)
       .filter(([, entry]) => sentAt - entry.sentAt <= OWNER_MESSAGE_RETENTION_MS)
       .sort((a, b) => b[1].sentAt - a[1].sentAt)
       .slice(0, MAX_OWNER_MESSAGES_PER_BOT);
     store.ownerMessages[larkAppId] = Object.fromEntries(entries);
   });
+}
+
+function persistPersonalSubstituteOwnerMessage(
+  larkAppId: string,
+  chatId: string,
+  messageId: string,
+  sentAt: number,
+): void {
+  persistPersonalSubstituteOwnerMessageAliases(larkAppId, [chatId], [messageId], sentAt);
 }
 
 export function notePersonalSubstituteOwnerMessage(
@@ -207,6 +252,32 @@ export function notePersonalSubstituteOwnerMessage(
   pendingOwnerMessages.delete(key);
 }
 
+export function notePersonalSubstituteOwnerMessageAliases(
+  larkAppId: string,
+  chatIds: readonly string[],
+  messageIds: readonly string[],
+  now = Date.now(),
+): void {
+  const chats = [...new Set(chatIds.filter(Boolean))];
+  const messages = [...new Set(messageIds.filter(Boolean))];
+  if (!larkAppId || chats.length === 0 || messages.length === 0) return;
+  const keys: string[] = [];
+  // Fence the complete cross-product before the first disk write. A failure
+  // cannot leave a later provider/open alias executable as an unsigned echo.
+  for (const chatId of chats) {
+    for (const messageId of messages) {
+      const key = ownerMessageKey(larkAppId, chatId, messageId);
+      keys.push(key);
+      pendingOwnerMessages.set(key, { larkAppId, chatId, messageId, sentAt: now });
+    }
+  }
+  while (pendingOwnerMessages.size > MAX_PENDING_OWNER_MESSAGES) {
+    pendingOwnerMessages.delete(pendingOwnerMessages.keys().next().value!);
+  }
+  persistPersonalSubstituteOwnerMessageAliases(larkAppId, chats, messages, now);
+  for (const key of keys) pendingOwnerMessages.delete(key);
+}
+
 export function isPersonalSubstituteOwnerMessage(
   larkAppId: string,
   chatId: string,
@@ -224,7 +295,8 @@ export function isPersonalSubstituteOwnerMessage(
     }
     return true;
   }
-  if (readStore().ownerMessages[larkAppId]?.[messageId]?.chatId === chatId) return true;
+  const persisted = readStore().ownerMessages[larkAppId]?.[messageId];
+  if (persisted && (persisted.chatId === chatId || persisted.chatIds?.includes(chatId))) return true;
   const journalPath = join(config.session.dataDir, 'output-delivery-journals', `${larkAppId}.db`);
   if (!existsSync(journalPath)) return false;
   return outputDeliveryJournal(config.session.dataDir, larkAppId).hasDeliveredOwnerMessage(chatId, messageId);

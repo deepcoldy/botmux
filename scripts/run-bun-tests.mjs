@@ -27,13 +27,14 @@
 // --timings-output records per-file JUnit time plus its share of batch startup,
 // preserving total wall time and the existing merge schema.
 //
-// A subset of files cannot run here yet: `vi.doMock` / `vi.doUnmock` /
-// `vi.resetModules`, the `importOriginal` / `importActual` mock-factory callbacks,
-// and `vi.hoisted` are module-registry or transform semantics, not missing
-// functions. `test/bun-test-shim.ts` deliberately does NOT fake them — a fake
-// would report success while silently not mocking (or, for `hoisted`, run the
-// factory too late), which is worse than the current red. Those files keep running
-// under vitest until they are rewritten to use dependency injection.
+// A subset of files cannot run here yet: `vi.doMock` / `vi.doUnmock` still
+// re-point the module registry mid-file, and Vitest's globalSetup `inject`
+// channel is unavailable. Bun 1.5 covers hoisted vi.mock/jest.mock, vi.hoisted,
+// vi.resetModules, importOriginal/importActual and per-file mock isolation.
+// `test/bun-test-shim.ts` deliberately does NOT fake the remaining registry
+// APIs — a fake would report success while silently not mocking, which is worse
+// than the current red. Those files keep running under vitest until Bun supports
+// them or they are rewritten to use dependency injection.
 //
 // The exclusion list is COMPUTED, never hardcoded: a stale literal list would
 // quietly start skipping files (or fail on files that have since been fixed).

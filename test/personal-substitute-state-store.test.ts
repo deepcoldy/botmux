@@ -5,9 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   isPersonalSubstituteChatPaused,
   notePersonalSubstituteOwnerSpoke,
+  notePersonalSubstituteOwnerSpokeAliases,
   personalSubstituteOwnerSpokeAt,
   setPersonalSubstituteChatPaused,
   notePersonalSubstituteOwnerMessage,
+  notePersonalSubstituteOwnerMessageAliases,
   isPersonalSubstituteOwnerMessage,
 } from '../src/services/personal-substitute-state-store.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -43,11 +45,50 @@ describe('personal substitute per-chat state store', () => {
     expect(personalSubstituteOwnerSpokeAt('cli_a', 'oc_1')).toBe(NOW);
   });
 
+  it('updates every owner-presence alias in one mutation', () => {
+    notePersonalSubstituteOwnerSpokeAliases('cli_a', ['oc_1', '70001', 'oc_1'], NOW, NOW);
+    expect(personalSubstituteOwnerSpokeAt('cli_a', 'oc_1')).toBe(NOW);
+    expect(personalSubstituteOwnerSpokeAt('cli_a', '70001')).toBe(NOW);
+  });
+
+  it('does not expose the first alias when a later alias encounters a write fault', () => {
+    const path = join(dir, 'personal-substitute-state.json');
+    notePersonalSubstituteOwnerSpoke('cli_seed', 'oc_seed', NOW, NOW);
+    // Controlled interleaving without module mocks: an atomic implementation
+    // consumes this iterable before its only write. A per-alias loop performs
+    // the first write before iteration resumes and therefore leaves half state.
+    const faultAliases = {
+      filter(predicate: (value: string) => boolean) {
+        return [...faultAliases].filter(predicate);
+      },
+      *[Symbol.iterator]() {
+        yield 'oc_first';
+        rmSync(path, { force: true });
+        mkdirSync(path);
+        yield '70002';
+      },
+    } as unknown as readonly string[];
+    expect(() => notePersonalSubstituteOwnerSpokeAliases('cli_fault', faultAliases, NOW, NOW)).toThrow();
+    rmSync(path, { recursive: true });
+    expect(personalSubstituteOwnerSpokeAt('cli_fault', 'oc_first')).toBeUndefined();
+    expect(personalSubstituteOwnerSpokeAt('cli_fault', '70002')).toBeUndefined();
+  });
+
   it('persists provider message IDs as signature-independent echo evidence', () => {
     notePersonalSubstituteOwnerMessage('cli_a', 'oc_1', 'om_owner_answer', NOW);
     expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_1', 'om_owner_answer')).toBe(true);
     expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_other', 'om_owner_answer')).toBe(false);
     expect(isPersonalSubstituteOwnerMessage('cli_b', 'oc_1', 'om_owner_answer')).toBe(false);
+  });
+
+  it('merges provider/open chat aliases for the same message without losing either echo key', () => {
+    notePersonalSubstituteOwnerMessage('cli_a', 'oc_1', '80001', NOW);
+    notePersonalSubstituteOwnerMessage('cli_a', '70001', '80001', NOW);
+    expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_1', '80001')).toBe(true);
+    expect(isPersonalSubstituteOwnerMessage('cli_a', '70001', '80001')).toBe(true);
+    expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_other', '80001')).toBe(false);
+    const persisted = JSON.parse(readFileSync(join(dir, 'personal-substitute-state.json'), 'utf-8'));
+    expect(persisted.ownerMessages.cli_a['80001'].chatIds).toEqual(['70001', 'oc_1']);
   });
 
   it('keeps a volatile echo fence after write failure and heals storage on read', () => {
@@ -61,6 +102,25 @@ describe('personal substitute per-chat state store', () => {
     expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_1', 'om_write_failed')).toBe(true);
     const persisted = JSON.parse(readFileSync(path, 'utf-8'));
     expect(persisted.ownerMessages.cli_a.om_write_failed).toEqual({ chatId: 'oc_1', sentAt: NOW });
+  });
+
+  it('pre-fences every alias before a batch write and heals the complete set after failure', () => {
+    const path = join(dir, 'personal-substitute-state.json');
+    mkdirSync(path);
+    expect(() => notePersonalSubstituteOwnerMessageAliases(
+      'cli_a', ['oc_1', '70001'], ['80001', 'om_owner'], NOW,
+    )).toThrow();
+    for (const chatId of ['oc_1', '70001']) {
+      for (const messageId of ['80001', 'om_owner']) {
+        expect(isPersonalSubstituteOwnerMessage('cli_a', chatId, messageId)).toBe(true);
+      }
+    }
+    rmSync(path, { recursive: true });
+    for (const chatId of ['oc_1', '70001']) {
+      for (const messageId of ['80001', 'om_owner']) {
+        expect(isPersonalSubstituteOwnerMessage('cli_a', chatId, messageId)).toBe(true);
+      }
+    }
   });
 
   it('uses a delivered output-journal receipt as cold-restart echo evidence', async () => {

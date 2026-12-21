@@ -3,8 +3,8 @@ import { readFileSync, writeFileSync, createWriteStream, createReadStream, mkdir
 import { tmpdir } from 'node:os';
 import { dirname, extname, basename, join } from 'node:path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { pipeline } from 'node:stream/promises';
-import { Readable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
+import { finished, pipeline } from 'node:stream/promises';
 import type { Client } from '@larksuiteoapi/node-sdk';
 import { createDetachedLarkClient, getBotClient, getBotUploadClient, getAllBots, getBot, formatLarkError, LarkTransportDisabledError, type BotConfig } from '../../bot-registry.js';
 import { loadBotConfigs, LARK_REQUEST_TIMEOUT_MS } from '../../bot-registry.js';
@@ -336,6 +336,25 @@ export async function assertMessageWriteAllowed(
   await assertMessageTopicAvailable(larkAppId, messageId, lookup);
 }
 
+/**
+ * Read-only topic probe for callers that deliberately skip the visible banner
+ * reply (quiet scheduled follow-ups) but must still preserve the legacy
+ * withdrawn-root fallback. Never throws. `blocked` means the provider
+ * definitively reports the root withdrawn/deleted; `unknown` covers check or
+ * network failures whose state cannot be confirmed.
+ */
+export async function probeMessageTopicAvailability(
+  larkAppId: string, messageId: string,
+): Promise<'available' | 'blocked' | 'unknown'> {
+  try {
+    await assertMessageTopicAvailable(larkAppId, messageId, lookupWriteTopic);
+    return 'available';
+  } catch (err) {
+    if (err instanceof TopicSendError && err.code === 'TOPIC_SEND_BLOCKED') return 'blocked';
+    return 'unknown';
+  }
+}
+
 function withdrawnWriteError(larkAppId: string, messageId: string): Error {
   return getBot(larkAppId)?.config?.topicUnavailablePolicy === 'stop'
     ? new TopicSendError('TOPIC_SEND_BLOCKED', `消息 ${messageId} 已撤回，停止发送；不要更换目标。`)
@@ -348,7 +367,9 @@ async function recordPublishedGroupContext(larkAppId: string, data: any, body: s
   replyTargetId?: string): Promise<void> {
   const groupId = chatId ?? data?.chat_id
     ?? (groupContextAuthorOrigin?.appId === larkAppId ? groupContextAuthorOrigin.chatId : undefined);
-  if (typeof groupId !== 'string' || !getGroupContextSettings(larkAppId, groupId).enabled) return;
+  if (typeof groupId !== 'string') return;
+  const sharing = getGroupContextSettings(larkAppId, groupId);
+  if (!sharing.enabled || sharing.mode === 'progress') return;
   try {
     // Lazy import avoids a parser/client initialization cycle and costs nothing
     // in the default-off path. Only successfully published group content enters.
@@ -3151,42 +3172,91 @@ async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadD
     if (!stream || (typeof stream.pipe !== 'function' && typeof stream[Symbol.asyncIterator] !== 'function')) {
       throw new Error('Resource download did not return a readable stream');
     }
-    // Normalize a legacy pipe-only readable (v1 stream, no async iterator) into
-    // a modern Readable before iteration. pipeline() consumed both shapes; keep
-    // that compatibility. wrap() only adapts the stream — it never touches `fd`,
-    // whose sole owner stays writeViaRename.
-    const iterable: AsyncIterable<unknown> = typeof stream[Symbol.asyncIterator] === 'function'
-      ? stream
-      : new Readable().wrap(stream);
     // Drain the stream onto the pinned descriptor with raw callback writes.
     // Do not hand `fd` to a WriteStream: pipeline() destroys it on error and
     // closes the descriptor despite autoClose:false, which would double-close
     // (and potentially close a recycled fd belonging to another operation).
+    let legacySink: Writable | undefined;
     const cancel = () => {
       try { stream.destroy?.(); } catch { /* The caller's signal already records cancellation. */ }
+      if (legacySink && !legacySink.destroyed) {
+        const reason = signal?.reason;
+        legacySink.destroy(reason instanceof Error
+          ? reason
+          : Object.assign(new Error('Resource download aborted'), { name: 'AbortError' }));
+      }
     };
     signal?.addEventListener('abort', cancel, { once: true });
     let position = 0;
     try {
       signal?.throwIfAborted();
-      for await (const chunk of iterable) {
-        signal?.throwIfAborted();
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
-        if (maxBytes !== undefined && position + buffer.length > maxBytes) {
-          throw new ResourceTooLargeError(maxBytes, position + buffer.length);
+      if (typeof stream[Symbol.asyncIterator] === 'function') {
+        for await (const chunk of stream) {
+          signal?.throwIfAborted();
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
+          if (maxBytes !== undefined && position + buffer.length > maxBytes) {
+            throw new ResourceTooLargeError(maxBytes, position + buffer.length);
+          }
+          await fdWriteAll(fd, buffer, position);
+          position += buffer.length;
         }
-        await fdWriteAll(fd, buffer, position);
-        position += buffer.length;
+      } else {
+        // Readable.wrap() needs a legacy stream's read() protocol; a pipe-only
+        // EventEmitter has no such method and otherwise hangs forever. Consume
+        // its pipe directly with a backpressured Writable over the SAME fd.
+        // finished() leaves source cancellation to the guarded catch below:
+        // pipeline() would destroy the source first and could mask write errors.
+        let activeWrite: Promise<void> | undefined;
+        const sink = new Writable({
+          write(chunk: Buffer | Uint8Array | string, _encoding, callback) {
+            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
+            if (maxBytes !== undefined && position + buffer.length > maxBytes) {
+              callback(new ResourceTooLargeError(maxBytes, position + buffer.length));
+              return;
+            }
+            activeWrite = fdWriteAll(fd, buffer, position);
+            activeWrite.then(() => {
+              position += buffer.length;
+              callback();
+            }, callback);
+          },
+        });
+        legacySink = sink;
+        const onSourceError = (error: Error) => sink.destroy(error);
+        const onPrematureClose = () => {
+          if (sink.writableEnded || sink.destroyed) return;
+          sink.destroy(Object.assign(new Error('Resource download stream closed before end'), {
+            code: 'ERR_STREAM_PREMATURE_CLOSE',
+          }));
+        };
+        stream.once('error', onSourceError);
+        stream.once('close', onPrematureClose);
+        stream.once('aborted', onPrematureClose);
+        try {
+          stream.pipe(sink);
+          await finished(sink);
+        } catch (error) {
+          // finished() may reject as soon as the source fails, while fdWriteAll
+          // still owns an in-flight partial write. Do not let writeViaRename
+          // close/reuse that numeric fd until the write has actually settled.
+          if (activeWrite) await activeWrite.catch(() => undefined);
+          throw error;
+        } finally {
+          stream.removeListener('error', onSourceError);
+          stream.removeListener('close', onPrematureClose);
+          stream.removeListener('aborted', onPrematureClose);
+          legacySink = undefined;
+        }
       }
       signal?.throwIfAborted();
     } catch (error) {
-      // Abrupt for-await tears down the wrap ADAPTER, but Readable.wrap() never
-      // propagates that back to a pipe-only SOURCE (verified on Node/Bun): the
-      // underlying network stream keeps emitting and holds its listeners. Cancel
-      // it explicitly, mirroring pipeline()'s destroy-on-error. No error arg: the
-      // download already rejects with the original reason, and a sourced 'error'
-      // event without a listener could itself crash the process. Idempotent for
-      // modern streams, whose iterator return already destroyed them.
+      // Abrupt iteration or a legacy sink failure does not reliably cancel a
+      // pipe-only SOURCE: its network stream may keep emitting and holding
+      // listeners. Cancel it explicitly, mirroring pipeline()'s destroy-on-error.
+      // No error arg: the download already rejects with the original reason, and
+      // a sourced 'error' event without a listener could itself crash the process.
+      // This is idempotent for modern streams, whose iterator return already
+      // destroyed them.
       //
       // Teardown must run inside its own guard: a throwing destroy() (e.g. an
       // already-closed socket) would otherwise replace the real download error,
@@ -3880,6 +3950,7 @@ function messageListRequestPageSize(limit: number): number {
 }
 
 interface MessagePageScan {
+  requireCompletePages?: boolean;
   containerType: 'thread' | 'chat';
   containerId: string;
   /** page_size sent on every request (already within the API max of 50). */
@@ -3913,6 +3984,7 @@ interface MessagePageScan {
  */
 async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerator<any[], void, void> {
   let pageToken: string | undefined;
+  const visited = scan.requireCompletePages ? new Set<string>() : undefined;
   do {
     scan.signal?.throwIfAborted();
     if (scan.beforePage) {
@@ -3941,6 +4013,11 @@ async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerat
     }
 
     pageToken = res.data?.page_token;
+    if (visited) {
+      if (!Array.isArray(res.data?.items) || (res.data.has_more && !pageToken)
+          || (pageToken && (visited.has(pageToken) || !res.data.items.length))) throw new Error('Incomplete message page');
+      if (pageToken) visited.add(pageToken);
+    }
     const protection = new ProtectedResultStore(config.session.dataDir);
     yield (res.data?.items ?? []).map((item: unknown) => protection.redactMessage(
       item, scan.containerType === 'chat' ? scan.containerId : undefined,
@@ -4241,6 +4318,8 @@ export async function listSessionMessagesPage(
 }
 
 export interface ChatMessageScanOptions {
+  requireCompletePages?: boolean;
+  threadId?: string;
   /** Lark page size per request. Clamped to the API max of 50. */
   pageSize?: number;
   /** 每页请求的 HTTP 超时（透传给 Axios）；不设置时保持 SDK 默认行为。 */
@@ -4274,7 +4353,8 @@ export async function listChatMessagesUntil(
   const pageSize = Math.min(Math.max(rawPageSize, 1), LARK_MESSAGE_LIST_MAX_PAGE);
 
   for await (const items of iterateMessagePages(c, {
-    containerType: 'chat', containerId: chatId, pageSize, errorAction: 'list chat messages',
+    containerType: options.threadId ? 'thread' : 'chat', containerId: options.threadId ?? chatId, pageSize, errorAction: 'list chat messages',
+    requireCompletePages: options.requireCompletePages,
     timeoutMs: options.timeoutMs,
     signal: options.signal,
     startTimeMs: options.startTimeMs,

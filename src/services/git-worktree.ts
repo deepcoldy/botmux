@@ -92,9 +92,12 @@ function gitCommandError(e: any, args: string[]): GitWorktreeCommandError {
   return new GitWorktreeCommandError(message, args, stderr);
 }
 
-async function git(args: string[], cwd: string, timeoutMs = 10_000): Promise<string> {
+async function git(args: string[], cwd: string, timeoutMs = 10_000, extraEnv?: NodeJS.ProcessEnv): Promise<string> {
   try {
-    const { stdout } = await execFileP('git', args, { cwd, timeout: timeoutMs, encoding: 'utf-8' });
+    const { stdout } = await execFileP('git', args, {
+      cwd, timeout: timeoutMs, encoding: 'utf-8',
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
+    });
     return stdout.trim();
   } catch (e: any) {
     throw gitCommandError(e, args);
@@ -415,10 +418,13 @@ async function fetchWithInitializingHeadRecovery(
   remoteBranch: string,
 ): Promise<void> {
   const args = ['fetch', 'origin', remoteBranch];
+  // The classifier matches English Git diagnostics. Pin both variables so a
+  // translated caller locale cannot hide the transient null-HEAD signature.
+  const cLocaleEnv = { LC_ALL: 'C', LANGUAGE: 'C' };
   let recoveryDeadline = 0;
   for (;;) {
     try {
-      await git(args, repo, FETCH_TIMEOUT_MS);
+      await git(args, repo, FETCH_TIMEOUT_MS, cLocaleEnv);
       return;
     } catch (error) {
       const ref = badInitializingWorktreeHead(error);
