@@ -148,6 +148,9 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     h.promptReadinessRevision = 8;
     const evidence = loadWorkerFunction('currentNativeWakeReadyEvidence', h)();
     expect(evidence).toEqual({ episodeId, revision: 7 });
+    // An idle callback captured before the busy/write invalidation is stale even
+    // though the episode itself is still current; a fresh callback may close it.
+    expect(loadWorkerFunction('idleReadinessEvidenceIsCurrent', h)(7, evidence)).toBe(false);
     expect(loadWorkerFunction('idleReadinessEvidenceIsCurrent', h)(8, evidence)).toBe(true);
     ready('screen', { nativeWakeReadyEvidence: evidence });
     expect(h.isPromptReady).toBe(true);

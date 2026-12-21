@@ -6018,7 +6018,11 @@ function idleReadinessEvidenceIsCurrent(
   revision: number,
   evidence: NativeWakeReadyEvidence | undefined,
 ): boolean {
-  if (revision !== promptReadinessRevision) return false;
+  // Only native-episode callbacks need the captured live-revision fence. For
+  // ordinary callbacks, a post-terminal terminal may legitimately revoke ready
+  // while this callback awaits the renderer; markPromptReady owns that fence and
+  // its static-screen recheck, so rejecting here would strand the last idle edge.
+  if (evidence && revision !== promptReadinessRevision) return false;
   if (evidence) {
     // A named terminal may legitimately close the episode while its idle
     // callback is in flight. A later submission changes the revision or id;
