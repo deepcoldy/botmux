@@ -895,15 +895,22 @@ class AcpConnection {
           if (!exited) kill('SIGKILL');
         }
       } else {
-        if (!exited) kill('SIGTERM');
+        // `exited` tracks only the top-level guard/leader close; tool descendants
+        // can stay in the owned process group after the leader exits (including
+        // when the ACK-less peer self-exits during the drain wait). Signal the
+        // whole group unconditionally — kill() swallows ESRCH for an empty group —
+        // and keep the SIGKILL backstop ungated so SIGTERM-resistant descendants
+        // are reaped as well, rather than trusting the leader's close to retire
+        // the rest of the group.
+        kill('SIGTERM');
         const killTimer = setTimeout(() => {
-          if (!exited) kill('SIGKILL');
+          kill('SIGKILL');
         }, SIGKILL_GRACE_MS);
         try {
           await this.closed;
         } finally {
           clearTimeout(killTimer);
-          if (!exited) kill('SIGKILL');
+          kill('SIGKILL');
         }
       }
     })();

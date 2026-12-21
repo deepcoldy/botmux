@@ -1,5 +1,6 @@
 import { spawnTsScript } from './helpers/ts-runner.js';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1647,6 +1648,76 @@ describe('OnlyLoops ACP transport', () => {
       expect(events[0]).toBe('cancel');
       expect(events).toContain('sigterm');
     } finally {
+      await session.close();
+    }
+  });
+
+  it('reaps SIGTERM-resistant in-group descendants when an ACK-less peer exits during the cancel drain (#5682)', async () => {
+    // The leader (`/bin/sh` guard + CLI) can close during the drain wait while
+    // tool descendants remain in the owned process group. Gating the group
+    // SIGTERM/SIGKILL on the leader's `exited` flag leaks those descendants.
+    // Spawn three SIGTERM-ignoring children up front; only the group SIGKILL
+    // backstop can retire them, so this fails on the gated-teardown regression
+    // and passes once the group signals are unconditional.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-cancel-desc-'));
+    tempDirs.push(dir);
+    const pidPath = join(dir, 'desc-pids.txt');
+    const bin = makeFakeOnlyLoopsBin(`
+      import { spawn } from 'node:child_process';
+      import { appendFileSync } from 'node:fs';
+      import readline from 'node:readline';
+      const pidPath = ${JSON.stringify(pidPath)};
+      const rl = readline.createInterface({ input: process.stdin });
+      const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+      // Ignores SIGTERM and stays alive; must be retired by the SIGKILL backstop.
+      const hold = "process.on('SIGTERM',()=>{});setInterval(()=>{},1000);";
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+        } else if (msg.method === 'session/new') {
+          send({ id: msg.id, result: { sessionId: 'fl-cancel-desc' } });
+        } else if (msg.method === 'session/prompt') {
+          const pids = [];
+          for (let i = 0; i < 3; i++) {
+            pids.push(spawn(process.execPath, ['-e', hold], { stdio: 'ignore' }).pid);
+          }
+          appendFileSync(pidPath, pids.join('\\n') + '\\n');
+          send({ method: 'session/update', params: { sessionId: 'fl-cancel-desc', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } } } });
+        } else if (msg.method === 'session/cancel') {
+          // ACK-less: no cancelled result; the peer exits inside the drain window.
+          setTimeout(() => process.exit(0), 20);
+        }
+      });
+    `);
+
+    const session = new OnlyLoopsAcpSession({ executable: bin, cwd: dir, env: process.env });
+    let descendantPids: number[] = [];
+    try {
+      let promptRunning!: () => void;
+      const runningPromise = new Promise<void>(r => { promptRunning = r; });
+      const abort = new AbortController();
+      const pending = session.prompt('desc task', { onText: () => promptRunning() }, abort.signal);
+      await runningPromise;
+      await vi.waitFor(() => expect(existsSync(pidPath)).toBe(true), { timeout: 2_000 });
+      descendantPids = readFileSync(pidPath, 'utf8').trim().split('\n').map(Number).filter(Boolean);
+      expect(descendantPids).toHaveLength(3);
+      abort.abort();
+      await expect(pending).rejects.toThrow(/OnlyLoops ACP cancelled/);
+      await vi.waitFor(() => {
+        for (const pid of descendantPids) {
+          let stat = 'gone';
+          try {
+            stat = execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+          } catch { /* process already reaped */ }
+          // gone, or a zombie (Z)/dead (X): no longer executing in the group.
+          expect(stat === 'gone' || /^[ZX]/.test(stat)).toBe(true);
+        }
+      }, { timeout: 2_000, interval: 30 });
+    } finally {
+      for (const pid of descendantPids) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* already reaped */ }
+      }
       await session.close();
     }
   });
