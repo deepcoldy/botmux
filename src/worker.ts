@@ -6006,6 +6006,33 @@ const directSubmitBindingTracker = new DirectSubmitBindingTracker();
 /** Emission-scoped identity for an automatic native wake that has not yet
  * acquired a named transcript turn. Only untagged frames inherit this id. */
 let activeNativeWakeEpisodeId: string | undefined;
+type NativeWakeReadyEvidence = { episodeId: string; revision: number };
+let activeNativeWakeReadinessRevision: number | undefined;
+
+function currentNativeWakeReadyEvidence(): NativeWakeReadyEvidence | undefined {
+  if (!activeNativeWakeEpisodeId || activeNativeWakeReadinessRevision === undefined) return undefined;
+  return { episodeId: activeNativeWakeEpisodeId, revision: activeNativeWakeReadinessRevision };
+}
+
+function idleReadinessEvidenceIsCurrent(
+  revision: number,
+  evidence: NativeWakeReadyEvidence | undefined,
+): boolean {
+  // Only native-episode callbacks need the captured live-revision fence. For
+  // ordinary callbacks, a post-terminal terminal may legitimately revoke ready
+  // while this callback awaits the renderer; markPromptReady owns that fence and
+  // its static-screen recheck, so rejecting here would strand the last idle edge.
+  if (evidence && revision !== promptReadinessRevision) return false;
+  if (evidence) {
+    // A named terminal may legitimately close the episode while its idle
+    // callback is in flight. A later submission changes the revision or id;
+    // the unchanged current revision keeps this terminal-owned ready valid.
+    if (activeNativeWakeEpisodeId === undefined) return true;
+    return evidence.episodeId === activeNativeWakeEpisodeId
+      && evidence.revision === activeNativeWakeReadinessRevision;
+  }
+  return activeNativeWakeEpisodeId === undefined;
+}
 
 function sendTerminalTurnStarted(turn: {
   turnId: string; markTimeMs?: number; replyContextTurnId?: string;
@@ -39779,11 +39806,15 @@ function recoverBareShellLaunchFromPty(observedBackend: SessionBackend): boolean
   return true;
 }
 
-function markPromptReadyFromPty(observedBackend: SessionBackend, source: IdleEvidenceSource = 'screen'): void {
+function markPromptReadyFromPty(
+  observedBackend: SessionBackend,
+  source: IdleEvidenceSource = 'screen',
+  nativeWakeReadyEvidence?: NativeWakeReadyEvidence,
+): void {
   if (!recoverBareShellLaunchFromPty(observedBackend)) return;
   postSessionStartPromptEvidenceInFlight = true;
   try {
-    markPromptReady(source);
+    markPromptReady(source, { nativeWakeReadyEvidence });
   } finally {
     postSessionStartPromptEvidenceInFlight = false;
   }
@@ -40433,7 +40464,10 @@ function holdForNativeSessionFork(): boolean {
   return true;
 }
 
-function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceConfirmed?: boolean }): void {
+function markPromptReady(source?: IdleEvidenceSource, opts?: {
+  promptEvidenceConfirmed?: boolean;
+  nativeWakeReadyEvidence?: NativeWakeReadyEvidence;
+}): void {
   // Entry-time first-prompt state. The normal authoritative first-ready edge
   // (including source-less transcript-final / Herdr / external idle calls)
   // arrives while awaitingFirstPrompt is still true. Timeout/gate forced paths
@@ -40458,6 +40492,14 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (workerSessionEventScope && !hasCurrentSessionRuntime()) {
     warnPromptReadySkipped('turn-authority-missing');
     return;
+  }
+  if (activeNativeWakeEpisodeId && !isPromptReady) {
+    const evidence = opts?.nativeWakeReadyEvidence;
+    if (!evidence || evidence.episodeId !== activeNativeWakeEpisodeId
+      || evidence.revision !== activeNativeWakeReadinessRevision) {
+      log('Ignoring prompt-ready from a superseded native submission episode');
+      return;
+    }
   }
   // Screen probes and timeout fallbacks must honor the same startup evidence
   // as quiescence; a skeleton composer is not a ready CLI.
@@ -47538,6 +47580,8 @@ function setupAdoptIdleDetection(cfg: Extract<DaemonToWorker, { type: 'init' }>,
   idleDetector = new IdleDetector(adoptIdleAdapter(cfg));
   wireIdleDetectorBusyTransition(idleDetector, `${label} adopt mode`);
   idleDetector.onIdle(bindSessionObservation(async (evidenceSource) => {
+    const readinessRevision = promptReadinessRevision;
+    const nativeWakeReadyEvidence = currentNativeWakeReadyEvidence();
     const idleBackend = backend;
     if ((evidenceSource === 'external' || currentPostTerminalInputFence())
       && cliAdapter?.postTerminalPromptFence === true
@@ -47558,18 +47602,23 @@ function setupAdoptIdleDetection(cfg: Extract<DaemonToWorker, { type: 'init' }>,
       && cliAdapter?.postTerminalPromptFence === true) {
       drainBridges();
       if (idleBackend && postTerminalPromptFenceHolds(evidenceSource, idleBackend)) return;
-      markPromptReady();
+      if (idleReadinessEvidenceIsCurrent(readinessRevision, nativeWakeReadyEvidence)) {
+        markPromptReady(undefined, { nativeWakeReadyEvidence });
+      }
       return;
     }
     if (evidenceSource === 'program-status') {
       drainBridges();
-      if (idleBackend) markPromptReadyFromPty(idleBackend);
-      else markPromptReady();
+      if (!idleReadinessEvidenceIsCurrent(readinessRevision, nativeWakeReadyEvidence)) return;
+      if (idleBackend) markPromptReadyFromPty(idleBackend, 'program-status', nativeWakeReadyEvidence);
+      else markPromptReady(undefined, { nativeWakeReadyEvidence });
       return;
     }
     if (idleBackend && deferPromptReadyWhileBusy(`${label} adopt-idle`, idleBackend)) return;
     drainBridges();
-    markPromptReady();
+    if (idleReadinessEvidenceIsCurrent(readinessRevision, nativeWakeReadyEvidence)) {
+      markPromptReady(undefined, { nativeWakeReadyEvidence });
+    }
   }));
 }
 
@@ -57887,15 +57936,24 @@ async function spawnCliBody(
       try { codexBridgeDrainAndMaybeEmit(); } catch (err: any) { log(`Codex bridge emit error: ${err.message}`); }
     }
   };
-  const markReadyFromEvidence = (evidenceSource?: string): void => {
-    if (evidenceSource === 'screen') markPromptReadyFromPty(observedBackend);
+  const markReadyFromEvidence = (
+    evidenceSource: string | undefined,
+    readinessRevision: number,
+    nativeWakeReadyEvidence: NativeWakeReadyEvidence | undefined,
+  ): void => {
+    if (!idleReadinessEvidenceIsCurrent(readinessRevision, nativeWakeReadyEvidence)) return;
+    if (evidenceSource === 'screen') markPromptReadyFromPty(observedBackend, 'screen', nativeWakeReadyEvidence);
     // OSC 7501 done/idle/error is a real prompt edge. It has to take the PTY
     // path so the post-SessionStart fence accepts it, and it must not fall
     // through to the footer veto below: Claude's ❯ stays up while busy.
-    else if (evidenceSource === 'program-status') markPromptReadyFromPty(observedBackend, evidenceSource);
-    else markPromptReady();
+    else if (evidenceSource === 'program-status') markPromptReadyFromPty(observedBackend, evidenceSource, nativeWakeReadyEvidence);
+    else markPromptReady(undefined, { nativeWakeReadyEvidence });
   };
-  const drainBridgesThenMarkReady = (evidenceSource?: string): void => {
+  const drainBridgesThenMarkReady = (
+    evidenceSource: string | undefined,
+    readinessRevision: number,
+    nativeWakeReadyEvidence: NativeWakeReadyEvidence | undefined,
+  ): void => {
     if (bridgeJsonlPath) {
       try { bridgeIngest(); } catch (err: any) { log(`Bridge ingest error: ${err.message}`); }
     }
@@ -57925,7 +57983,7 @@ async function spawnCliBody(
         try { codexBridgeDrainAndMaybeEmit(); } catch (err: any) { log(`Codex bridge emit error: ${err.message}`); }
       }
       if (openClaudeLifecycleTurn() === undefined && !bridgeQueue.hasActiveOrQueuedHead?.()) {
-        markReadyFromEvidence(savedSource);
+        markReadyFromEvidence(savedSource, readinessRevision, nativeWakeReadyEvidence);
       }
     };
     if (maybeHoldOpenClaudeTurn(source, observedBackend, onBoundedRelease)) {
@@ -57975,7 +58033,7 @@ async function spawnCliBody(
       return;
     }
     drainBridges({ skipClaudeIngest: true });
-    markReadyFromEvidence(evidenceSource);
+    markReadyFromEvidence(evidenceSource, readinessRevision, nativeWakeReadyEvidence);
   };
   // Claude redraws its prompt (and its hooks report done) while the records
   // that close the turn — its final blocks, an API error that cut the stream,
@@ -58010,6 +58068,8 @@ async function spawnCliBody(
     wireIdleDetectorBusyTransition(idleDetector, `${cliName()} PTY`);
     idleDetector.onIdle(bindSessionObservation(async (evidenceSource) => {
       log(`Prompt detected (idle) source=${evidenceSource}`);
+      const readinessRevision = promptReadinessRevision;
+      const nativeWakeReadyEvidence = currentNativeWakeReadyEvidence();
       // Snapshot-only backends (ZMX) must complete one authoritative refresh
       // before a turn is declared idle, or a final burst lands after finalize.
       const idleBackend = backend;
@@ -58069,7 +58129,7 @@ async function spawnCliBody(
           }
           return;
         }
-        markReadyFromEvidence(evidenceSource);
+        markReadyFromEvidence(evidenceSource, readinessRevision, nativeWakeReadyEvidence);
         return;
       }
       // Pi/OMP/EBSD transcript finals can also precede clearing their busy
@@ -58133,7 +58193,7 @@ async function spawnCliBody(
       }
       ptyIdleSettle.request(() => {
         if (backend !== observedBackend) return;
-        drainBridgesThenMarkReady(evidenceSource);
+        drainBridgesThenMarkReady(evidenceSource, readinessRevision, nativeWakeReadyEvidence);
       });
     }));
   }
@@ -58174,11 +58234,13 @@ async function spawnCliBody(
           return;
         }
         log(`Herdr agent ${status} — draining bridges before marking prompt ready`);
+        const readinessRevision = promptReadinessRevision;
+        const nativeWakeReadyEvidence = currentNativeWakeReadyEvidence();
         // The stop hook behind this status can beat the transcript write of the
         // turn's final assistant line; settle (bounded) so that answer is not lost.
         transcriptSettle.request(() => {
           if (backend !== observedBackend) return;
-          drainBridgesThenMarkReady(status === 'done' ? 'herdr-done' : 'herdr-idle');
+          drainBridgesThenMarkReady(status === 'done' ? 'herdr-done' : 'herdr-idle', readinessRevision, nativeWakeReadyEvidence);
         });
       } else if (status === 'working') {
         if (typeof cancelAllIdleTranscriptSettles === 'function') cancelAllIdleTranscriptSettles();
@@ -68353,6 +68415,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       const at = msg.at ?? now;
       if (directSubmit) {
         activeNativeWakeEpisodeId = nativeWake ? directSubmitId : undefined;
+        if (nativeWake) {
+          activeNativeWakeReadinessRevision = promptReadinessRevision;
+          // The submission itself is the lifecycle fence: readiness callbacks
+          // queued by the predecessor must not close this new episode after an
+          // await or a delayed detector notification.
+          idleDetector?.reset();
+          idleTranscriptSettle?.cancel();
+          if (typeof cancelAllIdleTranscriptSettles === 'function') cancelAllIdleTranscriptSettles();
+        }
         if (nativeWake && directSubmitId && typeof directSubmitBindingTracker !== 'undefined') {
           directSubmitBindingTracker.noteSubmission(directSubmitId, now);
         }
