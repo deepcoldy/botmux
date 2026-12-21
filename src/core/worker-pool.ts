@@ -24225,6 +24225,10 @@ function isForkRefusedByScratch(ds: DaemonSession, cliId: string): boolean {
     && sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged) === 'scratch';
 }
 
+function isAntigravityAcpEnv(env: Readonly<Record<string, string>> | undefined): boolean {
+  try { return antigravityTransport(env) === 'acp'; } catch { return false; }
+}
+
 /** True when this session can be byte-level forked via a CLI-native primitive.
  *  Refuses a plain `codex` session that is
  *  running in Hybrid RPC mode (its live thread lives in the app-server, not a
@@ -24237,6 +24241,9 @@ export function isForkCapableSession(ds: DaemonSession): boolean {
     && !ds.session.existingAppServerEndpoint && !ds.session.pendingForkSession
     && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode && ds.session.projectImportSource !== 'adopt';
   if (cliId === 'antigravity' && isRemoteBackendSession(ds)) return false;
+  // ACP transport has no fork primitive (the adapter throws at spawn); refuse at
+  // the gate. Check live bot env and the spawn-time frozen env, like codex RPC.
+  if (cliId === 'antigravity' && (isAntigravityAcpEnv(botCfg.env) || isAntigravityAcpEnv(ds.initConfig?.env))) return false;
   if (ds.session.sharedServer) return false;
   // agy writes its fork receipt to --log-file under ~/.gemini; the scratch
   // overlay keeps that write out of the host path the worker tails. Qoder's

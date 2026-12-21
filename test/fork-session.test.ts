@@ -332,6 +332,26 @@ describe('isForkCapableSession', () => {
     expect(isForkCapableSession(ds)).toBe(false);
   });
 
+  it('refuses Antigravity ACP transport at the gate (live or frozen env); terminal stays forkable', () => {
+    const mockEnv = (env?: Record<string, string>) => vi.mocked(getBot).mockReturnValue({
+      config: { cliId: 'antigravity', larkAppId: 'cli_app_test', env },
+      botName: 'TestBot',
+    } as any);
+    mockEnv({ AGY_BOTMUX_TRANSPORT: 'acp' });
+    const ds = makeSourceDs({ cliId: 'antigravity' });
+    expect(isForkCapableSession(ds)).toBe(false);
+    expect(forkCapabilityError(ds)).toBe('fork_unsupported_backend');
+    // Spawn-time env still ACP after the live config flipped back to terminal.
+    mockEnv({ AGY_BOTMUX_TRANSPORT: 'terminal' });
+    const frozen = makeSourceDs({ cliId: 'antigravity' }, {
+      initConfig: { type: 'init', env: { AGY_BOTMUX_TRANSPORT: 'acp' } } as any,
+    });
+    expect(isForkCapableSession(frozen)).toBe(false);
+    expect(isForkCapableSession(ds)).toBe(true);
+    mockEnv(undefined);
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'antigravity' }))).toBe(true);
+  });
+
   it('refuses a non-forkable CLI (e.g. opencode)', () => {
     const ds = makeSourceDs({ cliId: 'opencode' });
     expect(isForkCapableSession(ds)).toBe(false);
