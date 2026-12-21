@@ -20,12 +20,18 @@ function exercise(options: { archive?: boolean; failFinish?: boolean }) {
   mkdirSync(cwd); mkdirSync(data); mkdirSync(archive);
   try {
     // Only this temporary cwd can be polluted by the old fixture. Source and
-    // dependencies stay read-only; Git metadata is a private copy, not a link.
+    // dependencies stay read-only; Git metadata is an isolated empty repo in
+    // cwd rather than a recursive copy of the repository's `.git` object store
+    // (hundreds of MB on CI checkouts, which caused massive synchronous disk
+    // I/O across all 3 tests and pushed bun shards past the 120s timeout; #5846).
     for (const name of ['src', 'test', 'scripts', 'node_modules']) symlinkSync(join(source, name), join(cwd, name), 'dir');
     for (const name of ['package.json', 'vitest.config.ts', 'tsconfig.json', 'tsconfig.typecheck.json']) {
       if (existsSync(join(source, name))) symlinkSync(join(source, name), join(cwd, name));
     }
-    if (existsSync(join(source, '.git'))) cpSync(join(source, '.git'), join(cwd, '.git'), { recursive: true });
+    if (existsSync(join(source, '.git'))) {
+      const gitInit = spawnSync('git', ['init', '-q'], { cwd, stdio: 'pipe' });
+      if (gitInit.status !== 0) mkdirSync(join(cwd, '.git'), { recursive: true });
+    }
     const env: NodeJS.ProcessEnv = { ...process.env, BOTMUX_NO_CLAIM: '1', SESSION_DATA_DIR: data };
     delete env.BIRTH_DIAGNOSTIC_EVIDENCE;
     if (options.archive) env.BIRTH_DIAGNOSTIC_EVIDENCE = archive;
@@ -64,9 +70,10 @@ export default { ...original, test: { ...original.test, projects } };\n`);
       '--reporter=json', `--outputFile=${output}`];
     const started = Date.now();
     // Nested Vitest starts a real receiver and joins every child. Under a full
-    // CI shard the normal cases crossed the old 45s line by <1s while the fault
-    // control completed at 44.5s; keep a real but comfortable process bound.
-    const observed = spawnSync('bun', args, { cwd, env, timeout: 90000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+    // 12-shard self-hosted CI burst, cold startup + nested Bun/Vitest scheduling
+    // can stretch past 90s even without copying `.git`; keep a real but
+    // comfortable bound well inside the outer 180s test timeout (#5846).
+    const observed = spawnSync('bun', args, { cwd, env, timeout: 150000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
     const proof = process.env.ORDINARY_CAPACITY_EVIDENCE;
     if (proof) {
       const directory = join(proof, 'hygiene-nested', options.failFinish ? 'failure' : options.archive ? 'archive' : 'default');
@@ -80,7 +87,7 @@ export default { ...original, test: { ...original.test, projects } };\n`);
       if (options.archive) cpSync(archive, join(directory, 'explicit-evidence'), { recursive: true });
     }
     if (observed.error) {
-      throw new Error(`nested receiver runner failed: ${observed.error.message}\nstdout:\n${observed.stdout ?? ''}\nstderr:\n${observed.stderr ?? ''}`, { cause: observed.error });
+      throw new Error(`nested receiver runner failed after ${Date.now() - started}ms: ${observed.error.message}\nstdout:\n${observed.stdout ?? ''}\nstderr:\n${observed.stderr ?? ''}`, { cause: observed.error });
     }
     if (observed.signal || observed.status === null) throw new Error('nested native fixture did not reach a terminal exit');
     const exit = observed.status;
@@ -108,7 +115,7 @@ export default { ...original, test: { ...original.test, projects } };\n`);
 }
 
 describe('birth correlation fixture ownership and cleanup', () => {
-  it('default real receiver lifecycle leaves no cwd or owned temporary data', () => exercise({}), 120000);
-  it('explicit evidence archives the actual receiver data without retaining its working directory', () => exercise({ archive: true }), 120000);
-  it('a real finish failure still joins the receiver and cleans only its owned temporary data', () => exercise({ failFinish: true }), 120000);
+  it('default real receiver lifecycle leaves no cwd or owned temporary data', () => exercise({}), 180000);
+  it('explicit evidence archives the actual receiver data without retaining its working directory', () => exercise({ archive: true }), 180000);
+  it('a real finish failure still joins the receiver and cleans only its owned temporary data', () => exercise({ failFinish: true }), 180000);
 });
