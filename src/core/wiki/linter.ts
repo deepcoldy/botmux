@@ -20,6 +20,7 @@ import {
   WIKI_DIR_TO_PAGE_TYPE,
   WIKI_INBOX_MAX_LINES,
   WIKI_L1_HARD_MAX_LINES,
+  WIKI_PAGE_STATUSES,
   type WikiLintReport,
   type WikiPageType,
 } from './types.js';
@@ -55,6 +56,7 @@ export interface ReferenceLinkDefinition {
 
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const EXTERNAL_URL_RE = /^(?:https?|mailto|tel|data):/i;
+const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const MAX_MARKDOWN_LINK_NESTING = 64;
@@ -1184,6 +1186,150 @@ function classifyLinkTarget(
  * - Gate 4: Zero secret leaks across ALL `.md` files (including `inbox/`)
  * - Gate 5: Zero raw private IM identifiers across ALL `.md` files (when `strictPrivacy !== false`)
  */
+function isNonEmptySingleLineString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && !CONTROL_CHAR_RE.test(value);
+}
+
+function validateOptionalV2Frontmatter(
+  fm: Record<string, unknown>,
+  pageRelPath: string,
+  canonicalRoot: string,
+  pushError: (message: string, code: string, file?: string) => void,
+): void {
+  if (fm.aliases !== undefined) {
+    if (!Array.isArray(fm.aliases) || !fm.aliases.every(isNonEmptySingleLineString)) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "aliases" must be an array of non-empty single-line strings`,
+        'gate_1',
+        pageRelPath,
+      );
+    } else {
+      const seen = new Set<string>();
+      for (const alias of fm.aliases) {
+        const key = alias.trim().toLowerCase();
+        if (seen.has(key)) {
+          pushError(
+            `Gate 1: ${pageRelPath}: duplicate frontmatter alias "${alias.trim()}"`,
+            'gate_1',
+            pageRelPath,
+          );
+          break;
+        }
+        seen.add(key);
+      }
+    }
+  }
+
+  if (fm.status !== undefined) {
+    if (
+      typeof fm.status !== 'string' ||
+      !(WIKI_PAGE_STATUSES as readonly string[]).includes(fm.status)
+    ) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "status" must be one of ${WIKI_PAGE_STATUSES.join(', ')} (got ${JSON.stringify(fm.status)})`,
+        'gate_1',
+        pageRelPath,
+      );
+    }
+  }
+
+  if (fm.superseded_by !== undefined) {
+    if (fm.status !== 'superseded') {
+      pushError(
+        `Gate 1: ${pageRelPath}: frontmatter "superseded_by" is only valid when "status" is "superseded"`,
+        'gate_1',
+        pageRelPath,
+      );
+    }
+    if (!isNonEmptySingleLineString(fm.superseded_by)) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "superseded_by" must be a non-empty relative markdown path`,
+        'gate_1',
+        pageRelPath,
+      );
+    } else {
+      const rawTarget = fm.superseded_by.trim();
+      const hasInvalidSyntax =
+        rawTarget.startsWith('/') ||
+        rawTarget.includes('\\') ||
+        WINDOWS_DRIVE_RE.test(rawTarget) ||
+        URI_SCHEME_RE.test(rawTarget) ||
+        rawTarget.includes('#') ||
+        rawTarget.includes('?') ||
+        rawTarget.split('/').some((segment) => segment === '..') ||
+        !rawTarget.toLowerCase().endsWith('.md');
+      if (hasInvalidSyntax) {
+        pushError(
+          `Gate 1: ${pageRelPath}: frontmatter "superseded_by" must be a safe wiki-root-relative .md path (got ${JSON.stringify(fm.superseded_by)})`,
+          'gate_1',
+          pageRelPath,
+        );
+      } else {
+        const resolvedTarget = resolve(canonicalRoot, rawTarget);
+        if (!isPathInsideRoot(resolvedTarget, canonicalRoot)) {
+          pushError(
+            `Gate 1: ${pageRelPath}: frontmatter "superseded_by" escapes wiki root (${JSON.stringify(fm.superseded_by)})`,
+            'gate_1',
+            pageRelPath,
+          );
+        } else if (toPosix(relative(canonicalRoot, resolvedTarget)) === pageRelPath) {
+          pushError(
+            `Gate 1: ${pageRelPath}: frontmatter "superseded_by" cannot reference itself`,
+            'gate_1',
+            pageRelPath,
+          );
+        }
+      }
+    }
+  } else if (fm.status === 'superseded') {
+    pushError(
+      `Gate 1: ${pageRelPath}: frontmatter "status: superseded" requires "superseded_by"`,
+      'gate_1',
+      pageRelPath,
+    );
+  }
+
+  if (fm.assumptions !== undefined) {
+    if (!Array.isArray(fm.assumptions) || !fm.assumptions.every(isNonEmptySingleLineString)) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "assumptions" must be an array of non-empty single-line strings`,
+        'gate_1',
+        pageRelPath,
+      );
+    }
+  }
+
+  if (fm.review_after !== undefined) {
+    if (typeof fm.review_after !== 'string' || !isValidCalendarIsoDate(fm.review_after.trim())) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "review_after" must be a valid YYYY-MM-DD date`,
+        'gate_1',
+        pageRelPath,
+      );
+    }
+  }
+
+  if (fm.owners !== undefined) {
+    if (!Array.isArray(fm.owners) || !fm.owners.every(isNonEmptySingleLineString)) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "owners" must be an array of non-empty single-line strings`,
+        'gate_1',
+        pageRelPath,
+      );
+    }
+  }
+
+  if (fm.scope !== undefined) {
+    if (!isNonEmptySingleLineString(fm.scope)) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "scope" must be a non-empty single-line string`,
+        'gate_1',
+        pageRelPath,
+      );
+    }
+  }
+}
+
 function readWikiFileWithLimit(
   absPath: string,
   maxFileBytes: number,
@@ -1376,6 +1522,7 @@ export function lintCompiledWiki(
         );
       }
     }
+    validateOptionalV2Frontmatter(fm, page.relPath, canonicalRoot, pushError);
   }
 
   for (const note of inboxNotes) {

@@ -26,6 +26,14 @@ export const WIKI_DIR_TO_PAGE_TYPE: Readonly<Record<string, WikiPageType>> = {
   patterns: 'pattern',
 };
 
+export const WIKI_PAGE_STATUSES = [
+  'active',
+  'superseded',
+  'deprecated',
+] as const;
+
+export type WikiPageStatus = (typeof WIKI_PAGE_STATUSES)[number];
+
 export const WIKI_INBOX_KINDS = [
   'entity',
   'topic',
@@ -66,6 +74,14 @@ export interface WikiFrontmatter {
   updated: string;
   summary: string;
   sources?: string[];
+  /** Optional v2 fields (100% backward-compatible with v1 formal pages). */
+  aliases?: string[];
+  status?: WikiPageStatus;
+  superseded_by?: string;
+  assumptions?: string[];
+  review_after?: string;
+  owners?: string[];
+  scope?: string;
 }
 
 export interface WikiInboxNoteInput {
