@@ -1202,7 +1202,7 @@ export function HistoryModal(props: {
             <span className="term-modal-title">
               <span dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name: botDisplayName(row), larkAppId: row.larkAppId, size: 'sm' }))} />
               <strong title={sessionTitleTooltip(row)}>{sessionDisplayTitle(row).slice(0, 60)}</strong>
-              <span className="history-scope-tag">{t('sessions.history.title')}</span>
+              <span className="history-scope-tag">{t(props.state.source === 'local' ? 'sessions.history.localTitle' : 'sessions.history.title')}</span>
             </span>
             <span className="term-modal-actions">
               <IconActionButton id="history-close" icon={ICON.close} label={t('sessions.dismiss')} onClick={handleClose} />
@@ -1233,7 +1233,7 @@ export function HistoryModal(props: {
                     </button>
                   </div>
                 ) : null}
-                <div>{t('sessions.history.empty')}</div>
+                <div>{t(props.state.hint === 'local_history_unavailable' ? 'sessions.history.localUnavailable' : 'sessions.history.empty')}</div>
               </div>
             ) : null}
             {!props.state.loading && props.state.messages.length > 0 ? (

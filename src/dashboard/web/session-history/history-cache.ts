@@ -43,6 +43,8 @@ function stateForCache(
     : undefined;
   return {
     sessionId,
+    ...(state.source ? { source: state.source } : {}),
+    ...(state.hint ? { hint: state.hint } : {}),
     loading: false,
     loadingMore: false,
     deferredCardCount: deferredCardIds ? deferredCardIds.length : (state.deferredCardCount ?? 0),
