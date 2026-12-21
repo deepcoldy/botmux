@@ -69,9 +69,9 @@ import { FLEET_DAEMON_KILL_TIMEOUT_MS } from './shutdown-budgets.js';
  * members are addressable by `start-member` / `stop-member`, and only they are
  * added or removed by {@link FleetSupervisor.reconcileGroup}.
  */
-export type FleetMemberGroup = 'wecom' | 'dingtalk';
+export type FleetMemberGroup = 'wecom';
 
-export const FLEET_MEMBER_GROUPS: readonly FleetMemberGroup[] = ['wecom', 'dingtalk'];
+export const FLEET_MEMBER_GROUPS: readonly FleetMemberGroup[] = ['wecom'];
 
 /** Delay between cold-start spawns when the fleet boots more than
  *  {@link START_STAGGER_MIN} bots at once. See `start()` for why. */

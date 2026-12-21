@@ -18,10 +18,6 @@ export interface ProviderRosterSnapshot {
   hasWecomBots: boolean;
   /** 已确认只有企业微信机器人：隐藏飞书专属的入口。 */
   onlyWecom: boolean;
-  /** Optional for callers supplying the legacy two-provider snapshot. */
-  dingtalkKnown?: boolean;
-  hasDingtalkBots?: boolean;
-  onlyDingtalk?: boolean;
   /** Read-only plugin summaries, keyed by the host-owned pluginId. */
   pluginsKnown: boolean;
   hasPluginBots: boolean;
@@ -38,9 +34,6 @@ let snapshot: ProviderRosterSnapshot = {
   hasLarkBots: false,
   hasWecomBots: false,
   onlyWecom: false,
-  dingtalkKnown: false,
-  hasDingtalkBots: false,
-  onlyDingtalk: false,
   pluginsKnown: false,
   hasPluginBots: false,
   pluginProviders,
@@ -50,19 +43,14 @@ const listeners = new Set<() => void>();
 function recompute(): void {
   const larkCount = counts.lark;
   const wecomCount = counts.wecom;
-  const dingtalkCount = counts.dingtalk;
   const hasPluginBots = Object.values(pluginProviders).some(provider => provider.count > 0);
-  const loaded = larkCount !== undefined
-    && (wecomCount !== undefined || dingtalkCount !== undefined || pluginsKnown);
+  const loaded = larkCount !== undefined && (wecomCount !== undefined || pluginsKnown);
   const next: ProviderRosterSnapshot = {
     loaded,
     wecomKnown: wecomCount !== undefined,
     hasLarkBots: !!larkCount,
     hasWecomBots: !!wecomCount,
-    onlyWecom: loaded && larkCount === 0 && !!wecomCount && !dingtalkCount && !hasPluginBots,
-    dingtalkKnown: dingtalkCount !== undefined,
-    hasDingtalkBots: !!dingtalkCount,
-    onlyDingtalk: loaded && larkCount === 0 && !wecomCount && !!dingtalkCount && !hasPluginBots,
+    onlyWecom: loaded && larkCount === 0 && !!wecomCount && !hasPluginBots,
     pluginsKnown,
     hasPluginBots,
     pluginProviders,
@@ -78,13 +66,13 @@ function recompute(): void {
  * 发布某个平台的机器人数量。数量只来自完整的名册来源：飞书 `/api/bots` 与名称快照，
  * 企业微信名单与看板快照里的连接数；从会话行推不出来，也不该推。
  */
-export function publishProviderRoster(provider: ProviderId, count: number): void {
+export function publishProviderRoster(provider: 'lark' | 'wecom', count: number): void {
   publishProviderRosters({ [provider]: count });
 }
 
 /** One board snapshot is one publication, never an intermediate platform mix. */
-export function publishProviderRosters(nextCounts: Partial<Record<ProviderId, number>>): void {
-  for (const provider of ['lark', 'wecom', 'dingtalk'] as const) {
+export function publishProviderRosters(nextCounts: Partial<Record<'lark' | 'wecom', number>>): void {
+  for (const provider of ['lark', 'wecom'] as const) {
     const count = nextCounts[provider];
     if (count !== undefined && Number.isSafeInteger(count) && count >= 0) counts[provider] = count;
   }
@@ -127,11 +115,6 @@ export function wecomConnectionCountFromSnapshot(body: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
-export function dingtalkConnectionCountFromSnapshot(body: unknown): number {
-  const value = (body as { dingtalkConnectionCount?: unknown } | null)?.dingtalkConnectionCount;
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0;
-}
-
 export function providerRosterSnapshot(): ProviderRosterSnapshot {
   return snapshot;
 }
@@ -152,7 +135,6 @@ export function useProviderRoster(): ProviderRosterSnapshot {
 export function deploymentProvider(state = providerRosterSnapshot()): ProviderId {
   if (state.loaded && !state.hasLarkBots) {
     if (state.hasWecomBots) return 'wecom';
-    if (state.hasDingtalkBots) return 'dingtalk';
     const plugin = Object.entries(state.pluginProviders)[0];
     if (plugin) return plugin[0];
   }
@@ -168,7 +150,6 @@ export function deploymentAdditionalProviders(state = providerRosterSnapshot()):
   const present: ProviderId[] = [];
   if (state.hasLarkBots) present.push('lark');
   if (state.hasWecomBots) present.push('wecom');
-  if (state.hasDingtalkBots) present.push('dingtalk');
   for (const [id, provider] of Object.entries(state.pluginProviders)) {
     if (provider.count > 0) present.push(id);
   }

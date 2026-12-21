@@ -55,7 +55,7 @@ export function withBotDefaultsQuery(hash: string, patch: BotDefaultsQueryPatch)
   return `${path}${query ? `?${query}` : ''}`;
 }
 
-/** 不带 tab 的 Bot 配置页 hash：`#/bot-defaults?bot=<appId>`（企微 / 钉钉带 provider）。 */
+/** 不带 tab 的 Bot 配置页 hash：`#/bot-defaults?bot=<appId>`（企微带 provider）。 */
 export function botDefaultsConfigHash(input: { bot?: string | null; provider?: string | null } = {}): string {
   const params = new URLSearchParams();
   if (input.provider) params.set('provider', input.provider);
