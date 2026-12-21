@@ -246,8 +246,22 @@ describe('OpenCode argv-baked first prompt start gate', () => {
 
     // Let the fake paint the cold-start composer as soon as the CLI spawns.
     await waitForLog(logs, child, 'Spawning fresh CLI', BOOT_TIMEOUT_MS);
-    await waitFor(() => existsSync(argvFile), Boolean, EVENT_TIMEOUT_MS, 'fake opencode argv');
-    const argv = JSON.parse(readFileSync(argvFile, 'utf8')) as string[];
+    // 原子 rename 已消除半截文件窗口；这里仍等到成功解析为数组，作为对任何
+    // 读到瞬态内容的兜底（与同作者 #5884/#5589 的加固一致，预算对齐 30s）。
+    const argv = await waitFor(
+      () => {
+        if (!existsSync(argvFile)) return null;
+        try {
+          const parsed = JSON.parse(readFileSync(argvFile, 'utf8'));
+          return Array.isArray(parsed) ? parsed as string[] : null;
+        } catch {
+          return null;
+        }
+      },
+      (parsed): parsed is string[] => parsed !== null,
+      EVENT_TIMEOUT_MS,
+      'fake opencode argv',
+    );
     const promptArgIndex = argv.indexOf('--prompt');
     if (longOpening) {
       expect(promptArgIndex).toBe(-1);
