@@ -1,6 +1,7 @@
 import { bytecloudExportBlocked, forgetBytedcliSessionPolicyReader } from './bytedcli-strict-session.js';
 import { ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
 import { bytedcliInvocationRoot } from './bytedcli-invocation-audit.js';
+import { bytedcliAuditCommitLockRoot } from './bytedcli-audit-lock.js';
 /**
  * Session credential handoff for trigger-user CLI authentication.
  *
@@ -3010,6 +3011,8 @@ function installBytedcliAuditWrapper(binDir: string, dataDir: string, sessionId:
   real: string, governed: boolean, canonicalPaths: boolean): void {
   const root = canonicalPathNearest(bytedcliInvocationRoot(dataDir, sessionId));
   ensureBytedcliPrivateDirectory(root);
+  // Create the shared lock on the host before any sandbox bind is compiled.
+  ensureBytedcliPrivateDirectory(canonicalPathNearest(bytedcliAuditCommitLockRoot(dataDir)));
   const runtime = resolveBytedcliAuditRunnerRuntime();
   let executable = real;
   if (governed) {

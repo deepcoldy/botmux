@@ -20,6 +20,12 @@ function avatarMarkup(leading: unknown): string {
   return renderToStaticMarkup(leading as React.ReactElement);
 }
 
+function headerAvatarMarkup(root: ReactTestRenderer['root']): string {
+  const slot = root.find(node => node.type === 'div' && node.props.className === 'bd-avatar-slot');
+  const htmlNode = slot.find(node => typeof node.props.dangerouslySetInnerHTML?.__html === 'string');
+  return htmlNode.props.dangerouslySetInnerHTML.__html as string;
+}
+
 describe('bot switcher avatars', () => {
   let renderer: ReactTestRenderer | undefined;
 
@@ -37,7 +43,7 @@ describe('bot switcher avatars', () => {
     vi.unstubAllGlobals();
   });
 
-  it('gives every #bd-bot-selector option a fallback orb avatar and keeps the trigger avatar', async () => {
+  it('gives every #bd-bot-selector option a fallback orb avatar and renders the selected avatar in .bd-avatar-slot', async () => {
     await act(async () => { renderer = TestRenderer.create(createElement(BotDefaultsPage)); });
     const selector = renderer!.root.findAllByType(DropdownMenu)
       .find(node => node.props.id === 'bd-bot-selector')!;
@@ -53,10 +59,21 @@ describe('bot switcher avatars', () => {
       const markup = avatarMarkup(option.leading);
       expect(markup).toContain('orb-avatar orb-avatar-sm');
       expect(markup).not.toContain('orb-img');
+      const bot = larkBots.find(item => `lark:${item.larkAppId}` === option.value)!;
+      expect(markup).toContain(botAvatarHtml({ name: bot.botName, larkAppId: bot.larkAppId, size: 'sm' }));
     }
 
-    // 收起态触发按钮原本就有头像，继续保留。
-    expect(renderToStaticMarkup(selector.props.label)).toContain('orb-avatar');
+    // 融合顶栏下收起态触发按钮使用纯文本「切换」，当前选中 Bot 的头像展示在 .bd-avatar-slot 中。
+    expect(renderToStaticMarkup(selector.props.label)).toBe('切换');
+    const alphaAvatar = headerAvatarMarkup(renderer!.root);
+    expect(alphaAvatar).toBe(botAvatarHtml({ name: 'Alpha Bot', larkAppId: 'cli_alpha', dot: 'ok' }));
+    expect(alphaAvatar).toContain('orb-avatar');
+    expect(alphaAvatar).not.toContain('orb-img');
+
+    await act(async () => { await selector.props.onChange('lark:cli_beta'); });
+    const betaAvatar = headerAvatarMarkup(renderer!.root);
+    expect(betaAvatar).toBe(botAvatarHtml({ name: 'Beta Bot', larkAppId: 'cli_beta', dot: 'ok' }));
+    expect(betaAvatar).not.toBe(alphaAvatar);
   });
 
   it('leaves avatar-less dropdown options without a leading node', async () => {

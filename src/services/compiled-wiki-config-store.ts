@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { getBot, getLoadedConfigPath, loadBotConfigs } from '../bot-registry.js';
@@ -6,6 +6,7 @@ import { createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/reg
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
 import {
+  normalizeProtectedMcpCapabilities,
   protectedMcpHomePaths,
   type ProtectedMcpCapabilityConfigMap,
 } from '../core/protected-mcp-capabilities.js';
@@ -16,7 +17,75 @@ import {
 } from '../core/wiki/index.js';
 import { collectCompiledWikiCliCredentialRoots } from '../core/wiki/cli-credential-roots.js';
 import { readGlobalConfig } from '../global-config.js';
+import { readBoundedFileSync } from '../utils/bounded-file.js';
 import { rmwBotEntry } from './config-store.js';
+
+const GLOBAL_COMPILED_WIKI_MAX_BYTES = 2 * 1024 * 1024;
+
+export type GlobalCompiledWikiStatus =
+  | {
+      status: 'ok';
+      compiledWiki?: CompiledWikiConfig;
+      protectedMcpCapabilities?: ProtectedMcpCapabilityConfigMap;
+    }
+  | { status: 'missing'; compiledWiki?: undefined; protectedMcpCapabilities?: undefined }
+  | { status: 'unreadable'; compiledWiki?: undefined; protectedMcpCapabilities?: undefined };
+
+/**
+ * Tri-state reader for the host global config (`BOTMUX_GLOBAL_CONFIG_FILE` or
+ * `<homeDir>/.botmux/config.json`) distinguishing `ok`, `missing` (`ENOENT` /
+ * `ENOTDIR`), and `unreadable` (invalid env path, permission error, oversized,
+ * non-regular file, or malformed JSON).
+ */
+export function readGlobalCompiledWikiStatus(opts?: {
+  homeDir?: string;
+  maxBytes?: number;
+}): GlobalCompiledWikiStatus {
+  const configured = process.env.BOTMUX_GLOBAL_CONFIG_FILE?.trim();
+  let configPath: string;
+  if (configured) {
+    if (!isAbsolute(configured)) return { status: 'unreadable' };
+    configPath = configured;
+  } else {
+    configPath = join(opts?.homeDir ?? homedir(), '.botmux', 'config.json');
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(configPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'missing' };
+    return { status: 'unreadable' };
+  }
+
+  let buf: Buffer | undefined;
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { status: 'unreadable' };
+    buf = readBoundedFileSync(fd, opts?.maxBytes ?? GLOBAL_COMPILED_WIKI_MAX_BYTES);
+  } catch {
+    return { status: 'unreadable' };
+  } finally {
+    closeSync(fd);
+  }
+  if (!buf) return { status: 'unreadable' };
+
+  try {
+    const parsed: unknown = JSON.parse(buf.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { status: 'unreadable' };
+    }
+    const record = parsed as Record<string, unknown>;
+    return {
+      status: 'ok',
+      compiledWiki: normalizeCompiledWikiConfig(record.compiledWiki),
+      protectedMcpCapabilities: normalizeProtectedMcpCapabilities(record.protectedMcpCapabilities),
+    };
+  } catch {
+    return { status: 'unreadable' };
+  }
+}
 
 function isHomeOrRootOrAncestor(candidate: string, homeDir: string): boolean {
   const norm = (p: string): string => {
@@ -169,6 +238,88 @@ export function resolveDashboardCompiledWikiHostDenyRoots(
   return [...new Set(roots)];
 }
 
+export interface BotCompiledWikiChangedEvent {
+  larkAppId: string;
+  previous: CompiledWikiConfig | null;
+  next: CompiledWikiConfig | null;
+  phase: 'before' | 'after';
+  homeDir: string;
+  dataDir: string;
+  stateDir?: string;
+  lockWaitMs?: number;
+  wikiLockHeld?: boolean;
+  stateLockHeld?: boolean;
+}
+
+export type BotCompiledWikiChangedListener = (
+  event: BotCompiledWikiChangedEvent,
+) => void | Promise<void>;
+
+export interface BotCompiledWikiTransitionContext {
+  larkAppId: string;
+  previous: CompiledWikiConfig | null;
+  next: CompiledWikiConfig | null;
+  homeDir: string;
+  dataDir: string;
+  stateDir?: string;
+  lockWaitMs?: number;
+  wikiLockHeld?: boolean;
+  stateLockHeld?: boolean;
+}
+
+export type BotCompiledWikiTransitionWrapper = <T>(
+  ctx: BotCompiledWikiTransitionContext,
+  proceed: () => Promise<T>,
+) => Promise<T>;
+
+const botCompiledWikiChangedListeners = new Set<BotCompiledWikiChangedListener>();
+const botCompiledWikiTransitionWrappers = new Set<BotCompiledWikiTransitionWrapper>();
+
+/**
+ * Registers an around-hook transaction wrapper invoked whenever a bot's
+ * `compiledWiki` root changes via `updateBotCompiledWikiConfig`. Allows the
+ * memory subsystem to abort in-flight compiles and hold `wikiLock(oldRoot)`
+ * across the entire `rmwBotEntry` transaction without lock-order inversion.
+ */
+export function registerBotCompiledWikiTransitionWrapper(
+  wrapper: BotCompiledWikiTransitionWrapper,
+): () => void {
+  botCompiledWikiTransitionWrappers.add(wrapper);
+  return () => {
+    botCompiledWikiTransitionWrappers.delete(wrapper);
+  };
+}
+
+/**
+ * Registers a listener invoked whenever a bot's `compiledWiki` binding changes
+ * via `updateBotCompiledWikiConfig` (covering both `/api/bot-memory/*` and the
+ * legacy `PUT /api/bot-compiled-wiki` route).
+ */
+export function onBotCompiledWikiChanged(listener: BotCompiledWikiChangedListener): () => void {
+  botCompiledWikiChangedListeners.add(listener);
+  return () => {
+    botCompiledWikiChangedListeners.delete(listener);
+  };
+}
+
+export async function notifyBotCompiledWikiChanged(event: BotCompiledWikiChangedEvent): Promise<void> {
+  for (const listener of [...botCompiledWikiChangedListeners]) {
+    await listener(event);
+  }
+}
+
+async function runWithCompiledWikiTransitionWrappers<T>(
+  ctx: BotCompiledWikiTransitionContext,
+  proceed: () => Promise<T>,
+): Promise<T> {
+  const wrappers = [...botCompiledWikiTransitionWrappers];
+  const invoke = (idx: number): Promise<T> => {
+    if (idx >= wrappers.length) return proceed();
+    return wrappers[idx]!(ctx, () => invoke(idx + 1));
+  };
+  return invoke(0);
+}
+
 /**
  * Dashboard-only per-bot `compiledWiki` writer. Deliberately excluded from
  * `bot-config-store.ts`'s `CONFIG_FIELDS`: remote chat `/config set` cannot
@@ -180,9 +331,13 @@ export async function updateBotCompiledWikiConfig(
   opts?: {
     homeDir?: string;
     dataDir?: string;
+    stateDir?: string;
+    lockWaitMs?: number;
     loadedBotsConfigPath?: string;
     protectedMcpCapabilities?: ProtectedMcpCapabilityConfigMap;
     extraDenyRoots?: readonly string[];
+    wikiLockHeld?: boolean;
+    stateLockHeld?: boolean;
   },
 ): Promise<{ ok: true; compiledWiki: CompiledWikiConfig | null } | { ok: false; reason: string }> {
   let candidate: unknown;
@@ -249,20 +404,84 @@ export async function updateBotCompiledWikiConfig(
     }
   }
 
-  const result = await rmwBotEntry(larkAppId, entry => {
-    if (normalized) {
-      entry.compiledWiki = normalized;
-    } else {
-      delete entry.compiledWiki;
-    }
-    return { write: true, result: undefined };
-  });
-  if (!result.ok) return { ok: false, reason: result.reason };
+  const effectiveHomeDir = opts?.homeDir ?? homedir();
+  const effectiveDataDir = opts?.dataDir ?? config.session.dataDir;
 
-  if (normalized) {
-    bot.config.compiledWiki = normalized;
-  } else {
-    delete bot.config.compiledWiki;
+  const executeWrite = async (wrappedByHooks: boolean): Promise<
+    { ok: true; compiledWiki: CompiledWikiConfig | null } | { ok: false; reason: string }
+  > => {
+    // R3-P1-03: Read live `previous` and evaluate `rootChanged` strictly INSIDE the lock.
+    const previous = bot.config.compiledWiki ? { ...bot.config.compiledWiki } : null;
+    const rootChanged = (previous?.root ?? null) !== (normalized?.root ?? null);
+    const effectiveWikiLockHeld = opts?.wikiLockHeld === true || wrappedByHooks;
+    const effectiveStateLockHeld = opts?.stateLockHeld === true || wrappedByHooks;
+
+    if (rootChanged) {
+      await notifyBotCompiledWikiChanged({
+        larkAppId,
+        previous,
+        next: normalized ? { ...normalized } : null,
+        phase: 'before',
+        homeDir: effectiveHomeDir,
+        dataDir: effectiveDataDir,
+        stateDir: opts?.stateDir,
+        lockWaitMs: opts?.lockWaitMs,
+        wikiLockHeld: effectiveWikiLockHeld,
+        stateLockHeld: effectiveStateLockHeld,
+      });
+    }
+
+    const result = await rmwBotEntry(larkAppId, entry => {
+      if (normalized) {
+        entry.compiledWiki = normalized;
+      } else {
+        delete entry.compiledWiki;
+      }
+      return { write: true, result: undefined };
+    });
+    if (!result.ok) return { ok: false, reason: result.reason };
+
+    if (normalized) {
+      bot.config.compiledWiki = normalized;
+    } else {
+      delete bot.config.compiledWiki;
+    }
+
+    if (rootChanged) {
+      await notifyBotCompiledWikiChanged({
+        larkAppId,
+        previous,
+        next: normalized ? { ...normalized } : null,
+        phase: 'after',
+        homeDir: effectiveHomeDir,
+        dataDir: effectiveDataDir,
+        stateDir: opts?.stateDir,
+        lockWaitMs: opts?.lockWaitMs,
+        wikiLockHeld: effectiveWikiLockHeld,
+        stateLockHeld: effectiveStateLockHeld,
+      });
+    }
+    return { ok: true, compiledWiki: normalized };
+  };
+
+  // R3-P1-03: Unconditionally invoke registered transition wrappers whenever locks are not
+  // already held, avoiding any stale pre-lock `previous` / `rootChanged` decision.
+  if ((!opts?.wikiLockHeld || !opts?.stateLockHeld) && botCompiledWikiTransitionWrappers.size > 0) {
+    const initialPrevious = bot.config.compiledWiki ? { ...bot.config.compiledWiki } : null;
+    return runWithCompiledWikiTransitionWrappers(
+      {
+        larkAppId,
+        previous: initialPrevious,
+        next: normalized ? { ...normalized } : null,
+        homeDir: effectiveHomeDir,
+        dataDir: effectiveDataDir,
+        stateDir: opts?.stateDir,
+        lockWaitMs: opts?.lockWaitMs,
+        wikiLockHeld: opts?.wikiLockHeld === true,
+        stateLockHeld: opts?.stateLockHeld === true,
+      },
+      () => executeWrite(true),
+    );
   }
-  return { ok: true, compiledWiki: normalized };
+  return executeWrite(false);
 }

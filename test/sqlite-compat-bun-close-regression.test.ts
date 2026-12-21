@@ -99,6 +99,7 @@ describe.skipIf(!['darwin', 'linux'].includes(process.platform))('native Bun SQL
         database.exec('COMMIT');
         assert.deepEqual(select.all(), [{ value: 1 }, { value: 2 }]);
         assert.deepEqual(select.get(), { value: 1 });
+        assert.equal(database.prepare('SELECT value FROM probe WHERE value = -1').get(), undefined);
         database.exec('BEGIN IMMEDIATE');
         insert.run(3);
         assert.throws(() => insert.run(1));

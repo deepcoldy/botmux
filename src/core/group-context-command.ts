@@ -147,7 +147,12 @@ export async function runGroupContextSlashCommand(
   }
 
   const enabled = parsed.action === 'on';
-  const settings = await setGroupContextSettings(input.chatId, { enabled }, deps.dataDir);
+  // A fresh opt-in gets the count-only progress mode by default. An already
+  // enabled group (including legacy records without an explicit mode) keeps its
+  // existing effective mode on an idempotent `on`; do not silently migrate it.
+  const patch: Partial<GroupContextSettings> = { enabled };
+  if (enabled && !current.enabled) patch.mode = 'progress';
+  const settings = await setGroupContextSettings(input.chatId, patch, deps.dataDir);
   return {
     kind: 'updated',
     enabled,

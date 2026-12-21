@@ -1,6 +1,6 @@
 import type { HistoryMessageItem, HistoryState } from './types.js';
 
-export const SESSION_HISTORY_CACHE_MAX_SESSIONS = 12;
+export const SESSION_HISTORY_CACHE_MAX_SESSIONS = 32;
 export const SESSION_HISTORY_CACHE_MAX_MESSAGES = 80;
 export const SESSION_HISTORY_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 
@@ -43,6 +43,8 @@ function stateForCache(
     : undefined;
   return {
     sessionId,
+    ...(state.source ? { source: state.source } : {}),
+    ...(state.hint ? { hint: state.hint } : {}),
     loading: false,
     loadingMore: false,
     deferredCardCount: deferredCardIds ? deferredCardIds.length : (state.deferredCardCount ?? 0),
@@ -50,6 +52,9 @@ function stateForCache(
       ? { deferredCardIds }
       : {}),
     messages,
+    ...(typeof state.historyRevision === 'number' ? { historyRevision: state.historyRevision } : {}),
+    ...(typeof state.activityAt === 'number' ? { activityAt: state.activityAt } : {}),
+    ...(state.needsRevalidate ? { needsRevalidate: true } : {}),
     ...(state.ownerOpenId ? { ownerOpenId: state.ownerOpenId } : {}),
     ...(state.scope ? { scope: state.scope } : {}),
     ...(!clearCursor && state.hasMore && state.pageToken

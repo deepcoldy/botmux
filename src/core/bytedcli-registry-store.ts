@@ -16,6 +16,12 @@ export interface BytedcliRegistrySnapshot extends BytedcliRegistryVersion {
   readonly activationGeneration: number;
   readonly activationRevision: string;
 }
+export interface BytedcliRegistryHistoryEntry {
+  readonly revision: string;
+  /** Empty when the private version envelope cannot be safely read. */
+  readonly createdAt: string;
+  readonly valid: boolean;
+}
 interface Version extends BytedcliRegistryVersion { readonly schema:'botmux.bytedcli-registry-version.v1' }
 interface Active { schema:'botmux.bytedcli-registry-active.v1';revision:string;generation?:number }
 interface ActiveSnapshot { revision:string;generation:number;activationRevision:string }
@@ -153,8 +159,21 @@ export class BytedcliRegistryStore {
     }
     return this.snapshot(active!);
   }
-  history() {this.prepare();return readdirSync(this.versions).filter(n=>/^[a-f0-9]{64}\.json$/.test(n)).map(n=>{
-    const row=this.version(n.slice(0,-5));return {revision:row.revision,createdAt:row.createdAt};
+  history():BytedcliRegistryHistoryEntry[] {this.prepare();return readdirSync(this.versions).filter(n=>/^[a-f0-9]{64}\.json$/.test(n)).map(n=>{
+    const revision=n.slice(0,-5);
+    try {
+      const row=this.version(revision);return {revision,createdAt:row.createdAt,valid:true};
+    } catch {
+      // Historical content may no longer satisfy current validation. Keep its
+      // identity visible without weakening active reads or rollback validation.
+      let createdAt='';
+      try {
+        const row=readPrivate(join(this.versions,n),BYTEDCLI_REGISTRY_MAX_BYTES+4096,this.io) as Partial<Version>|null;
+        if(row?.schema==='botmux.bytedcli-registry-version.v1'&&row.revision===revision
+          &&typeof row.createdAt==='string'&&row.createdAt.length<=64&&Number.isFinite(Date.parse(row.createdAt)))createdAt=row.createdAt;
+      } catch { /* Unsafe or unreadable history remains visible without metadata. */ }
+      return {revision,createdAt,valid:false};
+    }
   }).sort((a,b)=>b.createdAt.localeCompare(a.createdAt));}
   inspectVersion(revision:string):BytedcliRegistryVersion {this.prepare();return this.version(revision);}
   apply(raw:unknown,expectedRevision:string,beforeActivate?:()=>void,expectedActivationRevision?:string):BytedcliRegistrySnapshot {

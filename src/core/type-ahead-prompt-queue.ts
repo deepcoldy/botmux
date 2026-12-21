@@ -1,5 +1,6 @@
 import type { DaemonSession } from './types.js';
 import type { TypeAheadDeliveryReceipt } from './session-wait-state.js';
+import { deliveryAttemptCurrent } from './message-delivery.js';
 
 function normalizedTurnIds(turnIds: readonly string[]): string[] {
   // Every live queued turn may fire a hook. Never silently evict a live
@@ -135,22 +136,38 @@ export function dropTypeAheadPromptTurn(ds: DaemonSession, turnId: string): void
  * candidates; their next admission atomically replaces the old sidecar, while
  * the store's TTL/cap bound handles eventual disk cleanup.
  */
-export function reconcileTypeAheadPromptTurns(ds: DaemonSession, turnIds: readonly string[]): void {
+export function reconcileTypeAheadPromptTurns(
+  ds: DaemonSession,
+  turnIds: readonly string[],
+  dispatchAttempts?: Readonly<Record<string, number | null>>,
+): void {
   const next = normalizedTurnIds(turnIds);
   const live = new Set(next);
+  // A snapshot from an older attempt must not delete the newer attempt's queue
+  // membership, claimed state or write receipt. Unknown/aged-out rows retain the
+  // legacy behavior because there is no newer attempt to protect.
+  const preserveUnmatchedTurn = (turnId: string): boolean =>
+    !deliveryAttemptCurrent(ds, turnId, dispatchAttempts?.[turnId] ?? undefined);
   if (ds.typeAheadClaimedTurnIds) {
     for (const turnId of [...ds.typeAheadClaimedTurnIds]) {
-      if (!live.has(turnId)) forgetClaimedTypeAheadTurn(ds, turnId);
+      if (!live.has(turnId) && !preserveUnmatchedTurn(turnId)) forgetClaimedTypeAheadTurn(ds, turnId);
     }
   }
+  const candidates = new Set([
+    ...ds.typeAheadPromptTurnIds ?? [],
+    ...ds.typeAheadClaimedTurnIds ?? [],
+    ...ds.typeAheadWriteIdByTurnId?.keys() ?? [],
+  ]);
+  const preserved = [...candidates].filter(preserveUnmatchedTurn);
+  const reconciled = normalizedTurnIds([...next, ...preserved]);
   ds.typeAheadPromptTurnIds = ds.typeAheadClaimedTurnIds?.size
-    ? next.filter(turnId => !ds.typeAheadClaimedTurnIds!.has(turnId))
-    : next;
+    ? reconciled.filter(turnId => !ds.typeAheadClaimedTurnIds!.has(turnId))
+    : reconciled;
   const evidenced = new Set([
     ...ds.typeAheadDeliveryByTurnId?.keys() ?? [],
     ...ds.typeAheadWriteIdByTurnId?.keys() ?? [],
   ]);
   for (const turnId of evidenced) {
-    if (!live.has(turnId)) forgetTypeAheadWrite(ds, turnId);
+    if (!live.has(turnId) && !preserveUnmatchedTurn(turnId)) forgetTypeAheadWrite(ds, turnId);
   }
 }

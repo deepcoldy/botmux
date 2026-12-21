@@ -18,15 +18,17 @@
  * running exactly as before. Only those hosts pay for the larger process
  * (about 15-45 MB resident, against 1 MB for `cat`).
  */
-import { isStandaloneBinary } from '../../core/self-spawn.js';
+import { isAotBinary, isStandaloneBinary } from '../../core/self-spawn.js';
 
 /** How to run a JavaScript snippet with the runtime executing this process. */
 interface PipeRelayRuntime {
   execPath: string;
   /** Exported before exec: makes the executable act as a plain runtime. */
   env: Readonly<Record<string, string>>;
-  /** Placed before `-e`. */
+  /** Placed before the executable's own entry. */
   flags: readonly string[];
+  /** Runtime eval arguments, or Botmux's hidden AOT streaming entry. */
+  entrypoint: readonly string[];
 }
 
 /** Bun would otherwise load `.env*` and bunfig.toml (whose `preload` runs
@@ -40,10 +42,14 @@ const RELAY_SCRIPT = 'process.stdin.pipe(process.stdout)';
 
 function currentPipeRelayRuntime(): PipeRelayRuntime {
   const execPath = process.execPath;
-  // A compiled botmux binary contains Bun; BUN_BE_BUN skips the botmux CLI.
-  if (isStandaloneBinary()) return { execPath, env: { BUN_BE_BUN: '1' }, flags: BUN_ISOLATION_FLAGS };
-  if (process.versions.bun) return { execPath, env: {}, flags: BUN_ISOLATION_FLAGS };
-  return { execPath, env: {}, flags: [] };
+  // AOT has no Bun CLI and is already built without dotenv/bunfig autoload.
+  if (isAotBinary()) return { execPath, env: {}, flags: [], entrypoint: ['__tmux-pipe-relay'] };
+  // A JIT standalone botmux binary contains Bun; BUN_BE_BUN skips the botmux CLI.
+  if (isStandaloneBinary()) {
+    return { execPath, env: { BUN_BE_BUN: '1' }, flags: BUN_ISOLATION_FLAGS, entrypoint: ['-e', RELAY_SCRIPT] };
+  }
+  if (process.versions.bun) return { execPath, env: {}, flags: BUN_ISOLATION_FLAGS, entrypoint: ['-e', RELAY_SCRIPT] };
+  return { execPath, env: {}, flags: [], entrypoint: ['-e', RELAY_SCRIPT] };
 }
 
 function shq(value: string): string {
@@ -57,7 +63,7 @@ export function pipePaneShellCommand(fifoPath: string): string {
     'cd /',
     'unset NODE_OPTIONS BUN_OPTIONS',
     ...Object.entries(runtime.env).map(([key, value]) => `export ${key}=${shq(value)}`),
-    `exec ${[runtime.execPath, ...runtime.flags, '-e', RELAY_SCRIPT].map(shq).join(' ')}`,
+    `exec ${[runtime.execPath, ...runtime.flags, ...runtime.entrypoint].map(shq).join(' ')}`,
   ].join(' && ');
   // Ask the `cat` this shell resolves: it is the one that would run. stdin is
   // redirected so a cat that ignored --version could not consume pane output.

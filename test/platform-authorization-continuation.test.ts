@@ -1,0 +1,198 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPlatformAuthorizationContinuation } from '../src/core/platform-authorization-continuation.js';
+import type { CredentialRequestStatusResult } from '../src/platform/credential-request-client.js';
+
+const ready = (): CredentialRequestStatusResult => ({ ok: true, requestId: 'cr_1', status: 'ready', expiresAt: 2_000_000 });
+const pending = (): CredentialRequestStatusResult => ({ ok: true, requestId: 'cr_1', status: 'pending', expiresAt: 2_000_000 });
+
+describe('platform authorization continuation', () => {
+  let controller: ReturnType<typeof createPlatformAuthorizationContinuation>;
+  let continueAfter: ReturnType<typeof vi.fn>;
+  let ds: any;
+  let refresh: ReturnType<typeof vi.fn>;
+  let completeCard: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(100_000);
+    continueAfter = vi.fn(async () => 'submitted');
+    controller = createPlatformAuthorizationContinuation({ continueAfter: continueAfter as any });
+    ds = {
+      larkAppId: 'cli_bot', session: { sessionId: 'sess_1', status: 'active' },
+      lastHumanMessageAt: 90_000, lastCliInputTurnId: 'om_turn',
+    };
+    refresh = vi.fn(async () => true);
+    completeCard = vi.fn(async () => undefined);
+  });
+
+  afterEach(() => {
+    controller.close();
+    vi.useRealTimers();
+  });
+
+  function register(status: () => Promise<CredentialRequestStatusResult>, more: Record<string, unknown> = {}) {
+    return controller.register({
+      ds, openId: 'ou_alice', turnId: 'om_turn', requestId: 'cr_1',
+      isCurrent: () => true, status, refresh, completeCard, autoContinue: true,
+      ...more,
+    } as any);
+  }
+
+  it('polls 2s, then 3s, then 5s; ready refreshes and continues exactly once', async () => {
+    const observedAt: number[] = [];
+    const status = vi.fn(async () => {
+      observedAt.push(Date.now());
+      return observedAt.length < 3 ? pending() : ready();
+    });
+    expect(register(status)).toBe(true);
+    expect(register(status)).toBe(true); // same triple shares the active wait
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(observedAt).toEqual([102_000]);
+    expect(refresh).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(observedAt).toEqual([102_000, 105_000]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(observedAt).toEqual([102_000, 105_000, 110_000]);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(continueAfter).toHaveBeenCalledOnce();
+    expect(controller.size()).toBe(0);
+
+    // A late duplicate delivery after cleanup cannot create another sequence.
+    expect(register(status)).toBe(true);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(status).toHaveBeenCalledTimes(3);
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
+  it('keeps retryable continuation outcomes on the same single-flight wait', async () => {
+    continueAfter.mockResolvedValueOnce('turn_in_progress').mockResolvedValueOnce('submitted');
+    const status = vi.fn(async () => ready());
+    register(status);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+    expect(controller.size()).toBe(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(status).toHaveBeenCalledOnce(); // ready is retained; no status re-poll
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(continueAfter).toHaveBeenCalledTimes(2);
+    expect(controller.size()).toBe(0);
+  });
+
+  it('a schedule precheck refreshes its completion card but never dispatches a turn', async () => {
+    register(async () => ready(), { autoContinue: false });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(continueAfter).not.toHaveBeenCalled();
+  });
+
+  it.each(['cancelled', 'expired'] as const)('stops on %s without refreshing or continuing', async statusValue => {
+    const status = vi.fn(async (): Promise<CredentialRequestStatusResult> =>
+      ({ ok: true, requestId: 'cr_1', status: statusValue, expiresAt: 2_000_000 }));
+    register(status);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(status).toHaveBeenCalledOnce();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it('stops permanently on an old-platform 404', async () => {
+    const status = vi.fn(async (): Promise<CredentialRequestStatusResult> => ({ ok: false, reason: 'not_deployed' }));
+    register(status);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(status).toHaveBeenCalledOnce();
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it('retries an indeterminate transport failure but never treats it as authorization', async () => {
+    const status = vi.fn()
+      .mockResolvedValueOnce({ ok: false, reason: 'failed', detail: 'socket' })
+      .mockResolvedValueOnce(ready());
+    register(status);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
+  it('expires the wait at five minutes even while the platform remains pending', async () => {
+    const status = vi.fn(async () => pending());
+    register(status);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(status).toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a newer CLI turn', (session: any) => { session.lastCliInputTurnId = 'om_new'; }],
+    ['new human input', (session: any) => { session.lastHumanMessageAt = 101_000; }],
+    ['session close', (session: any) => { session.session.status = 'closed'; }],
+    ['a queued follow-up', (session: any) => { session.pendingPrompt = 'new work'; }],
+    ['a lost session fence', () => undefined],
+  ])('stops on %s before a ready answer can continue', async (_label, mutate) => {
+    const status = vi.fn(async () => ready());
+    const current = _label === 'a lost session fence' ? vi.fn(() => true) : undefined;
+    register(status, current ? { isCurrent: current } : {});
+    if (_label === 'a lost session fence') current!.mockReturnValue(false);
+    else mutate(ds);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(status).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it('rechecks the turn after the asynchronous credential refresh', async () => {
+    refresh.mockImplementation(async () => { ds.lastHumanMessageAt += 1; });
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(completeCard).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+  });
+
+  it('does not render done or continue when refresh explicitly returns false', async () => {
+    refresh.mockResolvedValue(false);
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(completeCard).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it('close is terminal and rejects every later registration', async () => {
+    const status = vi.fn(async () => ready());
+    controller.close();
+    expect(register(status)).toBe(false);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(status).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it('fails closed when refresh fails and when shutdown disposes the timer', async () => {
+    refresh.mockRejectedValueOnce(new Error('grant unavailable'));
+    const first = vi.fn(async () => ready());
+    register(first);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+
+    controller.resetForTest(); // test-only reset permits reusing this controller
+    refresh.mockResolvedValue(true);
+    const second = vi.fn(async () => ready());
+    register(second);
+    controller.close();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(second).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+  });
+});

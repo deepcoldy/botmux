@@ -1,0 +1,98 @@
+import { describe, expect, it } from 'vitest';
+import {
+  normalizePersonalSubstituteConfig,
+  parsePersonalSubstitutePrefixText,
+  PERSONAL_SUBSTITUTE_PROMPT_MAX,
+} from '../src/core/personal-substitute-config.js';
+
+describe('personalSubstitute config', () => {
+  it('defaults a missing block to disabled and preserves explicit safe values', () => {
+    expect(normalizePersonalSubstituteConfig(undefined)).toBeUndefined();
+    expect(normalizePersonalSubstituteConfig({ enabled: false })).toEqual({ enabled: false });
+    expect(normalizePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner', name: 'Owner' }],
+      triggerPrefixes: ['/assist', '!assist'],
+      customPrompt: 'First line\nSecond line\twith detail',
+      ownerPresencePauseMinutes: 30,
+    }, { strict: true })).toMatchObject({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner', name: 'Owner' }],
+      triggerPrefixes: ['/assist', '!assist'],
+      ownerPresencePauseMinutes: 30,
+    });
+  });
+
+  it('rejects an enabled global policy without its unique target Bot on every read', () => {
+    for (const options of [{}, { strict: true }]) {
+      expect(() => normalizePersonalSubstituteConfig({ enabled: true }, options))
+        .toThrow('personalSubstitute_target_required');
+    }
+  });
+
+  it('takes blank pause/resume commands as explicitly disabled', () => {
+    expect(normalizePersonalSubstituteConfig({
+      enabled: true, targetBotAppId: 'cli_target', pauseCommand: '', resumeCommand: '',
+    }, { strict: true })).toEqual({ enabled: true, targetBotAppId: 'cli_target' });
+  });
+
+  it('distinguishes an omitted signature from an explicitly cleared one', () => {
+    expect(normalizePersonalSubstituteConfig({ enabled: false }, { strict: true }))
+      .not.toHaveProperty('ownerSendSignature');
+    expect(normalizePersonalSubstituteConfig({ enabled: false, ownerSendSignature: '' }, { strict: true }))
+      .toEqual({ enabled: false, ownerSendSignature: '' });
+    expect(normalizePersonalSubstituteConfig({ enabled: false, ownerSendSignature: ' 本条消息由AI回答\r\n' }, { strict: true }))
+      .toEqual({ enabled: false, ownerSendSignature: '本条消息由AI回答' });
+  });
+
+  it('rejects built-in commands and pause/resume collisions instead of shadowing them', () => {
+    for (const triggerPrefixes of [['/stop'], ['/resume'], ['/substitute']]) {
+      expect(() => normalizePersonalSubstituteConfig({
+        enabled: true, targetBotAppId: 'cli_target', triggerPrefixes,
+      }, { strict: true })).toThrow('personalSubstitute_trigger_conflict');
+    }
+    expect(() => normalizePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      triggerPrefixes: ['/ai'],
+      pauseCommand: '/ai',
+    }, { strict: true })).toThrow('personalSubstitute_pauseCommand_conflict');
+    expect(() => normalizePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      pauseCommand: '/same',
+      resumeCommand: '/same',
+    }, { strict: true })).toThrow(/conflict/);
+  });
+
+  it('accepts dashboard comma/whitespace prefix syntax without fuzzy command matches', () => {
+    expect(parsePersonalSubstitutePrefixText('/ai, !ai，/Assist  /ai')).toEqual(['/ai', '!ai', '/assist']);
+    expect(() => normalizePersonalSubstituteConfig({
+      enabled: true, targetBotAppId: 'cli_target', triggerPrefixes: [],
+    }, { strict: true })).toThrow('personalSubstitute_prefix_required');
+  });
+
+  it('bounds custom prompts and rejects hidden controls while allowing multiline text', () => {
+    const base = { enabled: false, customPrompt: 'safe\nprompt' };
+    expect(normalizePersonalSubstituteConfig(base, { strict: true })?.customPrompt).toBe('safe\nprompt');
+    expect(normalizePersonalSubstituteConfig({
+      enabled: false, customPrompt: 'first\r\nsecond\rthird',
+    }, { strict: true })?.customPrompt).toBe('first\nsecond\nthird');
+    expect(() => normalizePersonalSubstituteConfig({
+      enabled: false, customPrompt: 'bad\u0000prompt',
+    }, { strict: true })).toThrow('invalid_personalSubstitute_customPrompt');
+    expect(() => normalizePersonalSubstituteConfig({
+      enabled: false, customPrompt: 'x'.repeat(PERSONAL_SUBSTITUTE_PROMPT_MAX + 1),
+    }, { strict: true })).toThrow('invalid_personalSubstitute_customPrompt');
+  });
+
+  it('refuses a malformed authority block instead of treating it as absent', () => {
+    expect(() => normalizePersonalSubstituteConfig({ enabled: true, targetBotAppId: 'cli_target', allowExternal: 'yes' }))
+      .toThrow('invalid_personalSubstitute_allowExternal');
+    for (const value of [null, 'enabled', []]) {
+      expect(() => normalizePersonalSubstituteConfig(value)).toThrow('invalid_personalSubstitute');
+    }
+  });
+});

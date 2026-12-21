@@ -10,6 +10,15 @@ import { withAntigravityAcpState } from './antigravity-acp-state.js';
 
 type JsonObject = Record<string, unknown>;
 
+/**
+ * Bounded fallback grace after `session/cancel` for peers that never answer with
+ * a cancelled-prompt result. The normal path waits for that ACK (a deterministic
+ * proof the frame was read); this cap only covers ACK-less peers. A local NDJSON
+ * frame is consumed within a few event-loop turns, and the cap stays well below
+ * the 1s SIGKILL escalation so cancellation latency is bounded.
+ */
+const CANCEL_ACK_GRACE_MS = 150;
+
 /** Live control handle for injecting mid-turn guidance into an active Antigravity ACP turn. */
 export interface AntigravityAcpController {
   /**
@@ -406,13 +415,44 @@ async function runAntigravityAcpProcess(opts: AntigravityAcpOptions, signal: Abo
   child.stdin.on('error', () => fail(new Error('Antigravity ACP input closed')));
   child.once('error', () => fail(new Error('Antigravity ACP spawn failed')));
   child.once('close', () => { if (!closing) fail(new Error('Antigravity ACP process exited')); });
+  let cancelAck: Promise<void> | undefined;
+  let resolveCancelAck: (() => void) | undefined;
+  let cancelAckListener: ((chunk: Buffer) => void) | undefined;
   /** Cancellation is never retried as a new prompt. */
   const abort = (): void => {
     acceptingSteers = false;
     setupDone = true;
     rejectBufferedSteers();
     if (sessionId && prompting && !closing) {
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })}\n`);
+      // The cancelled-prompt result is the deterministic proof the peer read
+      // session/cancel. Watch stdout on a private listener: fail() detaches the
+      // pending RPCs and the main parser stops after failure/closing, so the ACK
+      // would otherwise be discarded before the drain wait resolves.
+      cancelAck = new Promise<void>(resolve => { resolveCancelAck = resolve; });
+      const ackDecoder = new StringDecoder('utf8');
+      let ackBuffer = '';
+      cancelAckListener = (chunk: Buffer): void => {
+        ackBuffer += ackDecoder.write(chunk);
+        // Bound a non-newline-spamming peer during the short drain window.
+        if (Buffer.byteLength(ackBuffer, 'utf8') > 4 * 1024 * 1024) ackBuffer = '';
+        let newline: number;
+        while ((newline = ackBuffer.indexOf('\n')) >= 0) {
+          const line = ackBuffer.slice(0, newline);
+          ackBuffer = ackBuffer.slice(newline + 1);
+          if (!line.trim()) continue;
+          try {
+            const frame = JSON.parse(line) as unknown;
+            if (object(frame) && typeof frame.id === 'number' && object(frame.result)
+              && frame.result.stopReason === 'cancelled') {
+              resolveCancelAck?.();
+            }
+          } catch { /* the drain watcher ignores partial/non-JSON lines */ }
+        }
+      };
+      child.stdout.on('data', cancelAckListener);
+      try {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })}\n`);
+      } catch { /* process-group teardown reaps the peer regardless */ }
     }
     fail(new Error('Antigravity ACP cancelled'));
   };
@@ -500,6 +540,18 @@ async function runAntigravityAcpProcess(opts: AntigravityAcpOptions, signal: Abo
     rejectBufferedSteers();
     signal.removeEventListener('abort', abort);
     fail(new Error('Antigravity ACP closed'));
+    if (cancelAck) {
+      // Wait for the cancel ACK (proof the frame was read) or a bounded grace so
+      // an ACK-less peer still gets a chance to consume the frame before SIGTERM.
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        cancelAck,
+        closed,
+        new Promise<void>(resolve => { drainTimer = setTimeout(resolve, CANCEL_ACK_GRACE_MS); }),
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
+      if (cancelAckListener) child.stdout.removeListener('data', cancelAckListener);
+    }
     child.stdin.end();
     /** Reap only the process group created by spawnOwnedModelProcess. */
     const kill = (kind: NodeJS.Signals): void => { if (child.pid) { try { process.kill(-child.pid, kind); } catch { /* Already exited. */ } } };

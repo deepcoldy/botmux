@@ -22,7 +22,7 @@ const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
 const tmuxSessions = new Set<string>();
 const GENERATION_READY_TIMEOUT_MS = 60_000;
-const TEST_TIMEOUT_MS = 90_000;
+const TEST_TIMEOUT_MS = 150_000;
 
 async function stopChild(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
@@ -53,21 +53,22 @@ async function waitFor(
   // These are IPC/rollout synchronization barriers, not the desync race
   // itself (the no-replay assertions are final-state). The 12s default was
   // exceeded by pure scheduler starvation on the saturated self-hosted pool
-  // (issue #3745, PR #5560 run 50254785585: an 8s model-load helper RPC
-  // timed out and two migrating 12s barriers failed); the file now also runs
-  // in the Bun serial tail, and 30s keeps a load-tolerant margin while the
-  // 90s per-test outer budget still bounds a real hang.
-  timeoutMs = 30_000,
+  // (issue #3745, PR #5560 run 50254785585, #5791, #5854: real PTY type-ahead
+  // and restart convergence crossed 30s on saturated 12-shard Bun runners);
+  // align the default with GENERATION_READY_TIMEOUT_MS (60s) while the 150s
+  // per-test outer budget still bounds a real hang.
+  timeoutMs = 60_000,
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
     if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`worker exited before ${description}\n${logs.join('')}`);
+      throw new Error(`worker exited before ${description} after ${Date.now() - startedAt}ms\n${logs.join('')}`);
     }
     await new Promise(resolveWait => setTimeout(resolveWait, 25));
   }
-  throw new Error(`timed out waiting for ${description}\n${logs.join('')}`);
+  throw new Error(`timed out waiting for ${description} after ${Date.now() - startedAt}ms\n${logs.join('')}`);
 }
 
 function rolloutLine(value: unknown): string {
@@ -461,9 +462,18 @@ setInterval(() => {
     expect(afterRestart).toHaveLength(7);
     // Auto exact resume keeps the delivered catalogue; ordinary TraeX retains
     // its existing first-message refresh behavior after a process restart.
-    expect(afterRestart[6]!.text).toBe(autoReselect !== undefined
+    // With no skills configured the prompt channel may still append the
+    // canonical EMPTY revocation block on a replacement resume; catalog
+    // rendering is covered by dedicated unit tests, so normalize that suffix
+    // here to keep this PTY desync/quarantine assertion focused on ordering.
+    const stripEmptyCatalogRefresh = (text: string) => text.replace(
+      /\n\n<botmux_skills_refresh>[\s\S]*?<botmux_skills mode="priority"><\/botmux_skills>[\s\S]*?<\/botmux_skills_refresh>/g,
+      '',
+    );
+    const expectedRecovered = autoReselect !== undefined
       ? 'fresh input after recovery'
-      : firstSubmission.text.replace(/^first prompt/, 'fresh input after recovery'));
+      : firstSubmission.text.replace(/^first prompt/, 'fresh input after recovery');
+    expect(stripEmptyCatalogRefresh(afterRestart[6]!.text)).toBe(stripEmptyCatalogRefresh(expectedRecovered));
     expect(afterRestart[6]!.pid).not.toBe(recoveredSubmissions[5]!.pid);
   }, TEST_TIMEOUT_MS);
 });

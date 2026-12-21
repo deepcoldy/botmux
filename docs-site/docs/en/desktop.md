@@ -21,7 +21,7 @@ It's a good fit when:
 
 Both sides share **the same `~/.botmux`**: bot configuration (`bots.json`), sessions, logs, and fleet state are identical. Moving between the CLI and the desktop app requires no reconfiguration, and agents/terminals work out of the box with `botmux`.
 
-But **only one side can manage the bots at a time**. When the app opens it first identifies which install is running the fleet: an older locatable packaged CLI is aligned to the app runtime on first launch; a source checkout or a newer CLI is followed instead; a runtime whose launcher cannot be located requires a manual align/takeover. See [What happens when the app opens](#what-happens-when-the-app-opens).
+But **only one side can manage the bots at a time**. When the app opens it first identifies which install is running the fleet: an older locatable packaged CLI is aligned to the app runtime on first launch; a source checkout or a newer CLI is followed instead; a runtime whose launcher cannot be located requires a manual align/takeover. See [What happens when the app opens](#what-happens-when-the-app-opens-alignment--cli-coexistence).
 
 ## Install
 

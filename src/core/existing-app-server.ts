@@ -1,17 +1,50 @@
 /**
- * Validation shared by BotConfig loading and worker launch for the experimental
- * "attach a Codex TUI to an already-running App Server" mode.
+ * Validation shared by BotConfig loading and worker launch for attaching a
+ * local CLI TUI to an already-running external shared server:
  *
- * The endpoint is intentionally local-only. A BotMux configuration must never
- * turn a chat message into a client of an arbitrary network-hosted app-server:
- * credentials, query/hash components, and non-loopback WebSocket hosts are all
- * rejected. Unix sockets are the normal production route for a Codex App
- * Server on the same development machine.
+ * - Codex (`cliId: "codex"` / `"codex-app"`): fixed local `endpoint`
+ *   (`unix://...` or `ws://127.0.0.1:<port>`).
+ * - Antigravity (`cliId: "antigravity"`): discovery `serverFile`
+ *   (default `~/.gemini/antigravity-cli/daemon/cli-server.json`), from which
+ *   dynamic loopback `port` and `csrfToken` are read at runtime and never
+ *   persisted.
  */
 
-export interface ExistingAppServerConfig {
+export const DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE = '~/.gemini/antigravity-cli/daemon/cli-server.json';
+
+export interface CodexExistingAppServerConfig {
   endpoint: string;
   newTopics?: 'create';
+}
+
+export interface AntigravityExistingAppServerConfig {
+  serverFile: string;
+  newTopics?: 'create';
+}
+
+export interface SharedServerBinding {
+  transport: 'agy-connect';
+  serverFile: string;
+  /** Effective CLI HOME frozen at lookup/commit time. `serverFile` is usually
+   *  ~/relative, so retaining only that string would let a later env edit move
+   *  both discovery and the thin client to a different server. */
+  home: string;
+}
+
+export type ExistingAppServerConfig =
+  | CodexExistingAppServerConfig
+  | AntigravityExistingAppServerConfig;
+
+export function isCodexExistingAppServerConfig(
+  cfg: ExistingAppServerConfig | undefined,
+): cfg is CodexExistingAppServerConfig {
+  return !!cfg && 'endpoint' in cfg && typeof cfg.endpoint === 'string';
+}
+
+export function isAntigravityExistingAppServerConfig(
+  cfg: ExistingAppServerConfig | undefined,
+): cfg is AntigravityExistingAppServerConfig {
+  return !!cfg && 'serverFile' in cfg && typeof cfg.serverFile === 'string';
 }
 
 function endpointError(label: string, message: string): Error {
@@ -90,17 +123,73 @@ export function normalizeExistingAppServerEndpoint(
   throw endpointError(label, 'only unix:// and ws://127.0.0.1:<port> endpoints are allowed');
 }
 
+/**
+ * Validate a local Antigravity `cli-server.json` discovery file path without
+ * probing disk liveness (the user may start `agy server` / `agy remote-control`
+ * after BotMux loads configuration).
+ */
+export function normalizeAntigravityServerFile(
+  raw: unknown,
+  label = 'existingAppServer.serverFile',
+): string {
+  if (raw === undefined) return DEFAULT_ANTIGRAVITY_CLI_SERVER_FILE;
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw endpointError(label, 'must be a non-empty string');
+  }
+  if (/[\u0000-\u001F\u007F]/.test(raw)) {
+    throw endpointError(label, 'must not contain control characters');
+  }
+  if (raw !== raw.trim()) {
+    throw endpointError(label, 'must not have leading or trailing whitespace');
+  }
+  if (raw.includes('\\')) {
+    throw endpointError(label, 'must use forward slashes (/) without backslashes');
+  }
+  const serverFile = raw;
+  if (!serverFile.startsWith('/') && !serverFile.startsWith('~/')) {
+    throw endpointError(label, 'must be an absolute path or start with ~/');
+  }
+  const segments = serverFile.replace(/^~\//, '').split('/');
+  if (segments.some(seg => seg === '..')) {
+    throw endpointError(label, 'must not contain parent directory traversal (..)');
+  }
+  if (!serverFile.endsWith('.json')) {
+    throw endpointError(label, 'must point to a .json discovery file (e.g. cli-server.json)');
+  }
+  return serverFile;
+}
+
 export function normalizeExistingAppServerConfig(
   raw: unknown,
   label = 'existingAppServer',
+  cliId?: string,
 ): ExistingAppServerConfig | undefined {
   if (raw === undefined) return undefined;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw endpointError(label, 'must be an object with an endpoint field');
+    throw endpointError(
+      label,
+      cliId === 'antigravity'
+        ? 'must be an object (optional serverFile field)'
+        : 'must be an object with an endpoint field',
+    );
   }
-  const value = raw as { endpoint?: unknown; newTopics?: unknown };
+  const value = raw as { endpoint?: unknown; serverFile?: unknown; newTopics?: unknown };
   if (value.newTopics !== undefined && value.newTopics !== 'create') {
     throw endpointError(label, 'newTopics must be create when enabled');
+  }
+
+  if (cliId === 'antigravity') {
+    if (value.endpoint !== undefined) {
+      throw endpointError(label, 'antigravity existingAppServer uses serverFile (not endpoint)');
+    }
+    return {
+      serverFile: normalizeAntigravityServerFile(value.serverFile, `${label}.serverFile`),
+      ...(value.newTopics === 'create' ? { newTopics: 'create' as const } : {}),
+    };
+  }
+
+  if (value.serverFile !== undefined) {
+    throw endpointError(label, 'serverFile is supported only for cliId "antigravity"');
   }
   return {
     endpoint: normalizeExistingAppServerEndpoint(value.endpoint, `${label}.endpoint`),

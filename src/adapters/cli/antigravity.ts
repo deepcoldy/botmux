@@ -22,7 +22,7 @@ import { discoverAntigravitySessions } from '../../services/resumable-session-di
 import { findAntigravityConversationId, findAntigravityConversationIdByPid } from '../../services/antigravity-discovery.js';
 import { antigravityLiveBinaryIsOnDiskReady } from '../../services/antigravity-live-binary.js';
 import { AntigravitySessionLog, forkAntigravitySession } from '../../services/antigravity-session-fork.js';
-import { isAntigravityThinkingModel } from '../../services/codex-reasoning-effort.js';
+import { antigravityModelDisallowsEffortFlag } from '../../services/codex-reasoning-effort.js';
 import {
   drainAntigravityTranscript,
   antigravityFullTranscriptPath,
@@ -405,15 +405,167 @@ function isEmptyComposerRow(row: string): boolean {
   return new RegExp(`^${EMPTY_COMPOSER_ROW.source}$`).test(row);
 }
 
+const ANTIGRAVITY_CTX_USAGE_SOURCE = 'ctx[ \\t]+(?:\\d+(?:\\.\\d+)?%|\\d+(?:\\.\\d+)?[kKmMgG]?\\/\\d+(?:\\.\\d+)?[kKmMgG]?)';
+const ANTIGRAVITY_DIVIDER_ROW_RE = new RegExp(`^(?:[─━]+|[─━]{2,}[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]+[─━]{2,})$`);
+const ANTIGRAVITY_BOUNDARY_DIVIDER_ROW_RE = new RegExp(`^(?:[─━]{4,}|[─━]{2,}[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]+[─━]{2,})$`);
+const ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE = new RegExp(`^${ANTIGRAVITY_CTX_USAGE_SOURCE}$`);
+
+/** Matches both plain box-drawing dividers (`────`) and Antigravity's bottom
+ *  prompt divider with an embedded context usage indicator (e.g. `──── ctx 27% ──`
+ *  or `──── ctx 420k/1M ──`). */
+function isAntigravityDividerRow(row: string, opts?: { minPureRuleChars?: number }): boolean {
+  return opts?.minPureRuleChars === 4
+    ? ANTIGRAVITY_BOUNDARY_DIVIDER_ROW_RE.test(row)
+    : ANTIGRAVITY_DIVIDER_ROW_RE.test(row);
+}
+
+/** Matches a composer/status-strip separator row in both box-drawing-preserved
+ *  captures and `rawSnapshot()` captures where box-drawing bars were stripped
+ *  to blanks (or bare `ctx …` when the context indicator is enabled). */
+function isAntigravityComposerSeparatorRow(row: string): boolean {
+  return row === '' || isAntigravityDividerRow(row) || ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(row);
+}
+
+/** Hard boundary while walking INSIDE the composer block toward the `>`
+ *  prompt: only an intact box rule is unambiguous. A rawSnapshot() capture has
+ *  already turned the bottom rule into a blank or bare `ctx …` row, but a
+ *  draft continuation can be exactly such a row too — treating those as
+ *  boundaries would let a draft be swallowed and classify a non-empty composer
+ *  as empty. They are therefore traversed as composer content and left to the
+ *  {@link isEmptyComposerRow} check. */
+function isAntigravityComposerBlockBoundaryRow(row: string): boolean {
+  return isAntigravityDividerRow(row);
+}
+
+/** Rule row directly ABOVE the composer `>` (the top rule). In preserved
+ *  captures it is an intact box rule; in rawSnapshot it collapses to a blank.
+ *  A bare `ctx …` row is NEVER a top rule — the context indicator only rides the
+ *  BOTTOM rule — so it is newer output that must stop the skip (otherwise an
+ *  interrupted notice buried above a ctx line would be misread as adjacent). */
+function isAntigravityTopRuleRow(row: string): boolean {
+  return row === '' || isAntigravityDividerRow(row);
+}
+
+/** Skip the single bottom-rule slot directly adjacent to the ready/busy footer
+ *  (or to the status strip, when invoked from the strip fallback). In preserved
+ *  captures the rule is one intact box row (plain or carrying `ctx …`); several
+ *  consecutive intact box rows are all safe to consume because draft text can
+ *  never be pure box characters. In `rawSnapshot()` captures that rule degrades
+ *  to one blank row or one bare `ctx …` token; such a degraded row is accepted
+ *  AT MOST ONCE, as the unique slot, and never again — anything above it is
+ *  composer/draft content (a draft can itself be a blank or `ctx 27%` line). */
+function skipAntigravityBottomDividerRows(rows: readonly string[], cursor: number): number {
+  let pos = cursor;
+  let slotConsumed = false;
+  while (pos > 0) {
+    const row = rows[pos - 1]!;
+    if (isAntigravityDividerRow(row)) {
+      pos--;
+      slotConsumed = true;
+      continue;
+    }
+    if (!slotConsumed && (row === '' || ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(row))) {
+      pos--;
+      slotConsumed = true;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
 // Native agy errors end at an empty composer without the normal shortcuts
 // footer. Error ID anchors this to the CLI's error layout, rather than any
 // bare `>` in tool output, a draft or a permission menu.
-const ERROR_COMPOSER_PATTERN = new RegExp(`(?:^|\\n)[ \\t]*Error ID:[ \\t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \\t]*\\r?\\n[─━ \\t\\r\\n]*${EMPTY_COMPOSER_ROW.source}[ \\t]*(?:\\r?\\n[─━ \\t]*)*$`);
+const ERROR_COMPOSER_TAIL_ROW = `(?:[─━ \\t]*|[─━]{2,}[ \\t]+${ANTIGRAVITY_CTX_USAGE_SOURCE}[ \\t]+[─━]{2,}[ \\t]*)`;
+const ERROR_COMPOSER_PATTERN = new RegExp(`(?:^|\\n)[ \\t]*Error ID:[ \\t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \\t]*\\r?\\n[─━ \\t\\r\\n]*${EMPTY_COMPOSER_ROW.source}[ \\t]*(?:\\r?\\n${ERROR_COMPOSER_TAIL_ROW})*$`);
+
+/** Structural fallback for the footerless native error composer after
+ *  rawSnapshot() removed the box rules. The preserved regex needs visible box
+ *  characters; here the bottom rule survives only as a blank row or one bare
+ *  `ctx …` row.
+ *
+ *  The raw text is lossy and cannot always distinguish an empty composer with a
+ *  ctx rule from an indented ctx draft followed by a plain rule (both collapse
+ *  to the same `>` + `ctx …` tail). We therefore accept the ctx tail only when
+ *  the composer row itself is a deterministic native empty-composer placeholder
+ *  (the four mode hints). A bare `>` plus a bare-ctx tail stays fail-closed. A
+ *  plain rule collapses to a blank tail, which is unambiguous and accepted. */
+function matchRawAntigravityErrorComposer(plain: string): { id: string; index: number } | undefined {
+  if (!plain.includes('Error ID:')) return undefined;
+  const lines = plain.split('\n');
+  const offsets: number[] = new Array(lines.length);
+  let offset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    offsets[i] = offset;
+    offset += lines[i]!.length + 1;
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^[ \t]*Error ID:[ \t]*([a-zA-Z0-9][a-zA-Z0-9-]*)[ \t]*$/.exec(lines[i]!);
+    if (!m) continue;
+    // Locate the composer block. A native placeholder may wrap across several
+    // rows on a narrow pane; join up to 3 trimmed rows and reuse the same strict
+    // empty-composer matcher as the preserved path.
+    let composerStart = -1;
+    let composerEnd = -1;
+    const searchLimit = Math.min(lines.length, i + 8);
+    for (let j = i + 1; j < searchLimit && composerStart < 0; j++) {
+      const first = lines[j]!.trim();
+      if (first === '') continue;
+      if (!isEmptyComposerRow(first)) {
+        let matched = false;
+        for (let span = 2; span <= 3 && j + span - 1 < lines.length; span++) {
+          const block = lines.slice(j, j + span).map(line => line.trim()).join('\n');
+          if (isEmptyComposerRow(block)) {
+            composerStart = j;
+            composerEnd = j + span - 1;
+            matched = true;
+            break;
+          }
+        }
+        if (matched) break;
+        // A non-blank, non-rule row that cannot start a composer block means
+        // we have left the error layout; stop looking.
+        if (!/^[─━\s]*$/.test(lines[j]!)) break;
+      } else {
+        composerStart = j;
+        composerEnd = j;
+      }
+    }
+    if (composerStart < 0) continue;
+    const composerIsPlaceholder = lines[composerStart]!.trim() !== '>';
+    const tail = lines.slice(composerEnd + 1).map(line => line.trim());
+    let end = tail.length;
+    while (end > 0 && tail[end - 1] === '') end--;
+    const nonEmpty = tail.slice(0, end).filter(line => line !== '');
+    if (nonEmpty.length > 1) continue;
+    if (nonEmpty.length === 1) {
+      if (!ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(nonEmpty[0]!)) continue;
+      // Bare `>` + bare ctx is the irreducible ambiguity; only a native
+      // placeholder on the composer row proves the composer is empty.
+      if (!composerIsPlaceholder) continue;
+    }
+    return { id: m[1]!, index: offsets[i]! };
+  }
+  return undefined;
+}
+
+function findAntigravityErrorComposer(plain: string): { id: string; index: number } | undefined {
+  const match = ERROR_COMPOSER_PATTERN.exec(plain);
+  if (match) return { id: match[1]!, index: match.index };
+  return matchRawAntigravityErrorComposer(plain);
+}
+
+function testAntigravityErrorComposer(plain: string): boolean {
+  return findAntigravityErrorComposer(plain) !== undefined;
+}
+
+const ANTIGRAVITY_BUSY_FOOTER_RE = /^[ \t]*esc to cancel(?:\s|$)/im;
 
 /** An agy task footer is positive work evidence; unrelated PTY/syslog output
  * alone is not proof that a native quota refusal recovered. */
 export function isAntigravityWorkingScreen(screen: string): boolean {
-  return /(?:^|\n)[ \t]*esc to cancel(?:\s|$)/i.test(stripAnsiScreenText(screen));
+  return ANTIGRAVITY_BUSY_FOOTER_RE.test(stripAnsiScreenText(screen));
 }
 
 const PROACTIVE_FEEDBACK_HEADER_RE = /^How's the CLI experience so far\?/i;
@@ -443,10 +595,33 @@ export function isAntigravityProactiveFeedbackScreen(screen: string): boolean {
   let end = rows.length;
   while (end > 0 && rows[end - 1] === '') end--;
   if (end === 0 || !/^\? for shortcuts(?:\s|$)/.test(rows[end - 1]!)) return false;
+  // Consume the single bottom-rule slot directly above the footer first. In
+  // rawSnapshot that rule can collapse to a bare `ctx …` row; this is the ONLY
+  // position where a bare ctx is a legitimate separator. Above the slot, a bare
+  // ctx is composer/draft or quoted output and must stop the match — otherwise
+  // a quoted survey header/options in scrollback plus a ctx-shaped draft would
+  // read as the live widget and trigger a spurious Escape.
+  const firstCandidate = skipAntigravityBottomDividerRows(rows, end - 1) - 1;
   let sawOptions = false;
-  for (let i = end - 2, visited = 0; i >= 0 && visited < 12; i--, visited++) {
+  // When a `● …` status-strip head is crossed going up, the next row above it is
+  // the composer/survey-bottom rule (a SECOND rule slot in strip layouts). In
+  // rawSnapshot that slot collapses to a bare ctx row; consume exactly that one
+  // row. Any further bare ctx above it is composer/draft text and must stop.
+  let pendingSlotAboveStrip = false;
+  for (let i = firstCandidate, visited = 0; i >= 0 && visited < 12; i--, visited++) {
     const row = rows[i]!;
-    if (row === '' || /^[─━]+$/.test(row)) continue;
+    if (pendingSlotAboveStrip) {
+      pendingSlotAboveStrip = false;
+      // Only an intact rule or its blank raw collapse is the slot divider. A
+      // bare ctx row is ambiguous with a ctx draft and must block the match.
+      if (isAntigravityDividerRow(row) || row === '') continue;
+      // No rule slot there; evaluate this row normally below.
+    }
+    if (/^●\s+\S/.test(row)) {
+      pendingSlotAboveStrip = true;
+      continue;
+    }
+    if (isAntigravityTopRuleRow(row)) continue;
     // Layouts with a background task/subagent strip place a bounded `● …`
     // status row (and its wrapped continuations) between the composer/survey
     // and the footer. Skip only that native strip; arbitrary model output
@@ -484,17 +659,22 @@ const MAX_FOOTER_TAIL_SCAN_ROWS = 4;
  *  返回状态条之前的游标位置；若当前尾部并非状态条则返回 `undefined`。 */
 function skipAntigravityStatusStripBefore(rows: readonly string[], cursor: number): number | undefined {
   let stripEnd = cursor;
-  while (stripEnd > 0 && /^[─━]*$/.test(rows[stripEnd - 1]!)) stripEnd--;
+  while (stripEnd > 0 && isAntigravityComposerSeparatorRow(rows[stripEnd - 1]!)) stripEnd--;
   if (stripEnd === 0 || stripEnd === cursor) return undefined;
   let stripStart = stripEnd;
   while (
     stripStart > 0
-    && !/^[─━]*$/.test(rows[stripStart - 1]!)
+    && !isAntigravityComposerSeparatorRow(rows[stripStart - 1]!)
     && stripEnd - stripStart < MAX_FOOTER_STATUS_STRIP_ROWS
   ) {
     stripStart--;
   }
-  if (stripStart === 0 || !/^[─━]*$/.test(rows[stripStart - 1]!)) return undefined;
+  // The upper boundary must be a real rule: an intact box divider, or the blank
+  // its collapse leaves in rawSnapshot. A bare `ctx …` row is NOT accepted
+  // here — in raw it is indistinguishable from a ctx-shaped draft sitting
+  // directly above a `●` draft, and consuming it as a slot would release the
+  // write fence over a non-empty composer.
+  if (stripStart === 0 || !isAntigravityTopRuleRow(rows[stripStart - 1]!)) return undefined;
   const stripRows = rows.slice(stripStart, stripEnd);
   if (stripRows.length === 0 || !/^●\s+\S/.test(stripRows[0]!)) return undefined;
   if (stripRows.some(row => /^[>⎿]/.test(row))) return undefined;
@@ -542,10 +722,12 @@ export function parseAntigravityFooterEvidence(screen: string): AntigravityFoote
   const hasValidFooterBoundary = (idx: number): boolean => {
     if (idx <= 0) return false;
     const aboveFooter = rows[idx - 1]!;
-    if (/^[─━]{4,}$/.test(aboveFooter)) return true;
-    // PTY rawSnapshot 会把盒画分隔线清成空行；无可见分隔线时，必须有正向原生空输入框证据，
-    // 绝不把普通正文或权限提示后的空行误当成页脚边界。
-    if (aboveFooter !== '') return false;
+    if (isAntigravityDividerRow(aboveFooter, { minPureRuleChars: 4 })) return true;
+    // PTY rawSnapshot strips box-drawing dividers to blanks (or bare `ctx …`
+    // when the context indicator is enabled); without visible rule characters,
+    // require positive native empty-composer evidence so prose/dialogs never
+    // spoof a footer boundary.
+    if (aboveFooter !== '' && !ANTIGRAVITY_STRIPPED_CTX_DIVIDER_RE.test(aboveFooter)) return false;
     return readyComposerRowAbove(rows.slice(0, idx).concat('? for shortcuts').join('\n')) !== undefined;
   };
 
@@ -569,7 +751,7 @@ export function parseAntigravityFooterEvidence(screen: string): AntigravityFoote
   let stoppedAtAmbiguousCount = false;
   while (nextIdx < end) {
     const nextRow = rows[nextIdx]!;
-    if (/^[─━]+$/.test(nextRow) || /^[>●⎿]/.test(nextRow)) break;
+    if (isAntigravityDividerRow(nextRow) || /^[>●⎿]/.test(nextRow)) break;
     const startsWithNativeField = ANTIGRAVITY_FOOTER_WRAP_CONT_RE.test(nextRow);
     const startsWithNativeText = ANTIGRAVITY_FOOTER_WRAP_TEXT_RE.test(nextRow);
     const nextCounts = extractAntigravityFooterCountFields([nextRow]);
@@ -592,7 +774,7 @@ export function parseAntigravityFooterEvidence(screen: string): AntigravityFoote
   if (trailingRows.length > 1) return { visibleCounts };
   if (trailingRows.length === 1) {
     const trailing = trailingRows[0]!;
-    if (/^[─━]*$/.test(trailing) || /^[>⎿]/.test(trailing)) return { visibleCounts };
+    if (trailing === '' || isAntigravityDividerRow(trailing) || /^[>⎿]/.test(trailing)) return { visibleCounts };
     if (footerRows.length > 1
       && (sawTextContinuation || !/^●\s+\S/.test(trailing))) return { visibleCounts };
   }
@@ -628,13 +810,13 @@ const ANTIGRAVITY_QUOTA_BANNER_RE = /^⚠(?:️)?[ \t]*(?:[A-Za-z][A-Za-z0-9-]*[
  *  own footerless quota/error/composer layout (never model/tool output). */
 export function extractAntigravityErrorComposerKey(screen: string): `composer:${string}` | undefined {
   const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
-  const match = ERROR_COMPOSER_PATTERN.exec(plain);
+  const match = findAntigravityErrorComposer(plain);
   if (!match || /esc to cancel/i.test(plain)) return undefined;
   const rows = plain.slice(0, match.index).trimEnd().split('\n');
   for (let i = rows.length - 1; i >= Math.max(0, rows.length - 8); i--) {
     const row = rows[i]!;
     if (ANTIGRAVITY_QUOTA_BANNER_RE.test(row)) {
-      return `composer:${match[1]!}`;
+      return `composer:${match.id}`;
     }
     if (/^[ \t]*(?:⚠|Error ID:|>|●)/.test(row)) return undefined;
   }
@@ -671,14 +853,17 @@ function readyComposerRowAbove(plain: string): number | undefined {
   skipBlankRows();
   if (end === 0 || !/^\? for shortcuts(?:\s|$)/.test(rows[--end])) return undefined;
   const matchComposerAbove = (cursor: number): number | undefined => {
-    let pos = cursor;
-    while (pos > 0 && /^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    let pos = skipAntigravityBottomDividerRows(rows, cursor);
     const composerEnd = pos;
     // A wrapped placeholder ends above the separator; walk back only within
     // that composer block, without consuming earlier output or a draft prompt.
-    while (pos > 0 && !rows[pos - 1]!.startsWith('>') && !/^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    while (pos > 0 && !rows[pos - 1]!.startsWith('>') && !isAntigravityComposerBlockBoundaryRow(rows[pos - 1]!)) pos--;
     if (pos === 0 || !isEmptyComposerRow(rows.slice(--pos, composerEnd).join('\n'))) return undefined;
-    while (pos > 0 && /^[─━]*$/.test(rows[pos - 1]!)) pos--;
+    // The empty-composer check already passed; skip the TOP rule above `>` so
+    // the returned index points at the row beyond it (interruption notice).
+    // Only the intact rule or its raw blank collapse is skipped — never a bare
+    // ctx content line, which would hide newer output between the notice and rule.
+    while (pos > 0 && isAntigravityTopRuleRow(rows[pos - 1]!)) pos--;
     return pos - 1;
   };
   const direct = matchComposerAbove(end);
@@ -729,7 +914,7 @@ export function isAntigravityInterruptedScreen(screen: string): boolean {
 export function isAntigravityIdleComposerScreen(screen: string): boolean {
   const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
   if (/esc to cancel/i.test(plain)) return false;
-  return readyComposerRowAbove(plain) !== undefined || ERROR_COMPOSER_PATTERN.test(plain);
+  return readyComposerRowAbove(plain) !== undefined || testAntigravityErrorComposer(plain);
 }
 
 /** Whether the visible composer input row is EMPTY in either the idle
@@ -746,7 +931,7 @@ export function isAntigravityEmptyComposerScreen(screen: string): boolean {
   // an EMPTY composer via the Error ID + separators + bare '>' row (the same
   // evidence isAntigravityIdleComposerScreen accepts). A draft in the error
   // composer does not match the empty-row anchor.
-  if (ERROR_COMPOSER_PATTERN.test(plain)) return true;
+  if (testAntigravityErrorComposer(plain)) return true;
   // Normalise the busy footer to the ready footer so the existing composer-row
   // walker can validate the empty prompt row above it (same trick as
   // hasAntigravitySideQuestionComposer).
@@ -1018,6 +1203,7 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
       flushTrailingFinal: ctx.flushTrailingFinal,
       expectedTrailingFinal: ctx.expectedTrailingFinal,
       adoptMode: ctx.adoptMode,
+      sharedServerMode: ctx.sharedServerMode,
       ...(ctx.knownScheduledTaskIds?.size ? { knownScheduledTaskIds: ctx.knownScheduledTaskIds } : {}),
     },
   ),
@@ -1033,7 +1219,7 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
         : undefined;
     },
   },
-  spawn: { sessionId: 'cli', baseline: 'birth-aware' },
+  spawn: { sessionId: 'cli', baseline: 'birth-aware', appServerShare: true },
 };
 
 function antigravityVersionAtLeast(
@@ -1079,6 +1265,13 @@ export function supportsAntigravityFeedbackSurveySetting(version: string | undef
   return antigravityVersionAtLeast(version, 1, 5, 12);
 }
 
+/** Antigravity 1.6.0+ introduced the shared local CLI server (`agy server` /
+ *  `agy remote-control` publishing `daemon/cli-server.json`) and `--server`
+ *  thin-client attachment. Older or unknown versions fail closed. */
+export function supportsAntigravitySharedServer(version: string | undefined): boolean {
+  return antigravityVersionAtLeast(version, 1, 6, 0);
+}
+
 /** 找回被进程级 `--settings` 遮蔽的用户 Antigravity statusLine 命令。
  *  读取 `~/.gemini/antigravity-cli/settings.json` 中的 `statusLine`：
  *  仅当未显式禁用（`enabled !== false`）、未指定非 command 类型、且 `command` 非空时返回。
@@ -1119,6 +1312,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   let cachedBin: string | undefined;
   let sessionLog: AntigravitySessionLog | undefined;
   let stateDir: string | undefined;
+  let sharedServerAttached = false;
   let awaitNativeStreamLog = false;
   let writesSinceLaunch = 0;
   let bracketedPasteSupported = false;
@@ -1181,6 +1375,14 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   } | undefined => {
     const fromLog = sessionLog?.read().currentId;
     if (fromLog) return { sessionId: fromLog.toLowerCase(), source: 'native-log' };
+    // Thin `--server` clients do NOT hold `presence/<id>.lock` fds in their own
+    // `/proc/<pid>/fd` (the shared server daemon owns the lock). Never probe
+    // procfs or workspace summaries; anchor directly on the bound conversationId.
+    if (sharedServerAttached) {
+      return knownCliSessionId
+        ? { sessionId: knownCliSessionId.toLowerCase(), source: 'native-log' }
+        : undefined;
+    }
     // On a fresh launch (`!reattach && !(resume && resumeSessionId)`), buildArgs
     // always wires a process-scoped `--log-file` and agy creates no conversation
     // until the first prompt is submitted, while startup `ListConversations` can
@@ -1243,7 +1445,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       });
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir }) {
+    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, sharedThreadDefaults, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir, antigravitySharedServer }) {
       submitSeq += 1;
       pendingUnconfirmedSubmit = undefined;
       lastConfirmedSubmitAtMs = 0;
@@ -1256,13 +1458,26 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
       // A fresh process starts with an empty composer; a reattached one keeps it.
       if (!reattach) fragmentFenceWriteId = undefined;
+      sharedServerAttached = antigravitySharedServer === true;
       awaitNativeStreamLog = !reattach && !(resume && resumeSessionId);
       writesSinceLaunch = 0;
       lateLogGrace = undefined;
       stateDir = antigravityStateDir;
       submitLedger = new AntigravitySubmitLedger(stateBrainDir());
-      const args = disableCliBypass ? [] : ['--dangerously-skip-permissions'];
-      if (antigravityStateName && !reattach) {
+      if (sharedServerAttached && (!resume || !resumeSessionId)) {
+        throw new Error('Antigravity shared server attachment requires an explicit conversationId');
+      }
+      if (sharedServerAttached && cliVersion !== undefined && !supportsAntigravitySharedServer(cliVersion)) {
+        throw new Error(`Antigravity shared server attachment requires agy >= 1.6.0 (found ${cliVersion})`);
+      }
+      const args: string[] = [];
+      if (sharedServerAttached) {
+        args.push('--server');
+      }
+      if (!disableCliBypass) {
+        args.push('--dangerously-skip-permissions');
+      }
+      if (!sharedServerAttached && antigravityStateName && !reattach) {
         args.push('--app_data_dir', antigravityStateName);
       }
       sessionLog = new AntigravitySessionLog(sessionId, undefined, { startAtEnd: !reattach });
@@ -1284,16 +1499,23 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       } else {
         knownCliSessionId = undefined;
       }
-      if (model && typeof model === 'string' && model.trim()) {
-        args.push('--model', model.trim());
+      // Shared-server sessions never fall back to normal bot/agent defaults:
+      // only an unconsumed `sharedThreadDefaults` snapshot from first-attach
+      // `newTopics: "create"` may pass `--model`/`--effort`. After ACK clears
+      // `sharedThreadDefaults`, restarts leave the server-side model untouched,
+      // and a partial snapshot (e.g. effort-only) never mixes in bot `model`.
+      const effectiveModel = sharedServerAttached ? sharedThreadDefaults?.model : model;
+      const effectiveReasoningEffort = sharedServerAttached ? sharedThreadDefaults?.reasoningEffort : reasoningEffort;
+      if (effectiveModel && typeof effectiveModel === 'string' && effectiveModel.trim()) {
+        args.push('--model', effectiveModel.trim());
       }
       // Final wire guard: the launch resolver normally strips effort for
-      // -thinking ids, but a stale worker snapshot from an older daemon could
-      // still carry one. agy hard-rejects the flag for these model ids, so never
-      // emit it here regardless of the caller's effort value.
-      if (reasoningEffort && (reasoningEffort === 'low' || reasoningEffort === 'medium' || reasoningEffort === 'high')
-          && !isAntigravityThinkingModel(model)) {
-        args.push('--effort', reasoningEffort);
+      // `-thinking` ids and parenthesized-tier labels (`Gemini 4 Hydrogen (Low)`),
+      // but a stale worker snapshot could still carry one. agy rejects or drops
+      // `--effort` for these model names, so never emit it here.
+      if (effectiveReasoningEffort && (effectiveReasoningEffort === 'low' || effectiveReasoningEffort === 'medium' || effectiveReasoningEffort === 'high')
+          && !antigravityModelDisallowsEffortFlag(effectiveModel)) {
+        args.push('--effort', effectiveReasoningEffort);
       }
       // statusLine（agy >= 1.5.8）：通过进程级 --settings 临时注入，不修改用户
       // ~/.gemini/antigravity-cli/settings.json；stack_with_default=true 保留
@@ -1451,7 +1673,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           const preWritePlain = stripAnsiScreenText(preWriteScreen).replace(/\r\n/g, '\n');
           preWriteScreenKey = preWritePlain;
           preWriteCancelScreen = isAntigravityInterruptedScreen(preWriteScreen)
-            || ERROR_COMPOSER_PATTERN.test(preWritePlain);
+            || testAntigravityErrorComposer(preWritePlain);
         }
       } catch { /* no baseline: probe-side cancel evidence still applies */ }
       const initialCid = activeSessionId(pty) ?? knownCliSessionId;
@@ -1757,7 +1979,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
 
     completionPattern: undefined,
     readyPattern: new RegExp(`\\? for shortcuts|${ERROR_COMPOSER_PATTERN.source}`),
-    busyPattern: /esc to cancel/,
+    busyPattern: ANTIGRAVITY_BUSY_FOOTER_RE,
     // agy records Enter in history.jsonl immediately while a turn is running:
     // Queue mode parks the message until turn end (Auto-flush), while
     // Queued Messages = send-immediately forwards it into the active
@@ -1781,7 +2003,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           const screen = getCurrentScreen?.();
           if (!screen) return false;
           const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
-          if (!(isAntigravityInterruptedScreen(screen) || ERROR_COMPOSER_PATTERN.test(plain))) {
+          if (!(isAntigravityInterruptedScreen(screen) || testAntigravityErrorComposer(plain))) {
             return false;
           }
           // The same cancel/error viewport that was already on screen before
@@ -1913,7 +2135,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       try {
         const screen = getCurrentScreen?.();
         const plain = screen ? stripAnsiScreenText(screen).replace(/\r\n/g, '\n') : '';
-        if (screen && (isAntigravityInterruptedScreen(screen) || ERROR_COMPOSER_PATTERN.test(plain))) return false;
+        if (screen && (isAntigravityInterruptedScreen(screen) || testAntigravityErrorComposer(plain))) return false;
         // The composer also accepts type-ahead between live tool calls. Only
         // use it to dismiss work already present before a cold resume.
         if (screen && coldResumeTail?.conversationId === effectiveCid && coldResumeTail.step === step

@@ -1708,11 +1708,17 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         cotEntries: [{ kind: 'tool_call' as const, id: 'read1', name: 'Read', args: '{}', subject: 'README.md' }] }] : []),
       { uuid: 'user2', timestampMs: 10_002, kind: 'user', text: 'second input' },
     ]);
-    await vi.waitFor(() => expect(store.read(key)?.phase).toBe('superseded'), { timeout: 3000 });
+    // Wait for the whole superseded-card publication to settle: phase is
+    // persisted before the card PATCH and tools land in a later write, so
+    // reading lastCard/tools immediately after phase can race under shard load.
+    await vi.waitFor(() => {
+      const settled = store.read(key);
+      expect(settled?.phase).toBe('superseded');
+      expect(settled?.lastCard).toContain('已由后续消息接续');
+      expect(settled?.tools).toHaveLength(activity ? 1 : 0);
+    }, { timeout: 5000 });
     const first = store.read(key)!;
-    expect(first.lastCard).toContain('已由后续消息接续');
     expect(first.lastCard).not.toContain('stop_turn');
-    expect(first.tools).toHaveLength(activity ? 1 : 0);
     expect(store.read({ ...key, turnId: 'om_second' })).toEqual(secondBefore);
     expect(ds.replyCardRunningTurnId).toBe('om_second');
     expect(ds.worker!.send).not.toHaveBeenCalled();
@@ -1728,7 +1734,10 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     ds.worker!.emit('message', { type: 'final_output', sessionId: ds.session.sessionId, turnId: final.turnId,
       kind: 'bridge', content: final.finalText, lastUuid: 'merged-final' });
     ds.worker!.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: final.turnId, status: 'completed' });
-    await vi.waitFor(() => expect(store.read({ ...key, turnId: 'om_second' })).toMatchObject({ phase: 'completed', finalText: 'Merged answer.' }));
+    await vi.waitFor(
+      () => expect(store.read({ ...key, turnId: 'om_second' })).toMatchObject({ phase: 'completed', finalText: 'Merged answer.' }),
+      { timeout: 5_000, interval: 50 },
+    );
     expect(store.read(key)?.phase).toBe('superseded');
     expect(sessionReply).toHaveBeenCalledTimes(2);
   });

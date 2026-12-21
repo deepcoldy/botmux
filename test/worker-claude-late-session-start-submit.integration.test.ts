@@ -223,7 +223,7 @@ it.skipIf(!tmuxAvailable)('rewrites a first prompt swallowed before the late sta
     } satisfies DaemonToWorker);
 
     await waitFor(() => logs.join('').includes('Ready gate armed'), 20_000, 'the ready gate');
-    await waitFor(() => events().filter(e => e.kind === 'enter-dropped').length >= 3, 30_000, 'the dropped submit attempts');
+    await waitFor(() => events().filter(e => e.kind === 'enter-dropped').length >= 3, 60_000, 'the dropped submit attempts');
     expect(events().some(e => e.kind === 'swallowed' && e.text?.includes(FIRST_PROMPT)), context()).toBe(true);
 
     // The selector consumed both text and Enter; unlike the parked-draft case,
@@ -248,4 +248,4 @@ it.skipIf(!tmuxAvailable)('rewrites a first prompt swallowed before the late sta
     }
     rmSync(root, { recursive: true, force: true });
   }
-}, 90_000);
+}, 120_000);

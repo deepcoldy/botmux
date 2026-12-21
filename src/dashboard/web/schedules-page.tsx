@@ -59,6 +59,8 @@ import {
 } from './schedules-helpers.js';
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
 import { fetchWorkCalendars, type WorkCalendarOption } from './work-calendars-api.js';
+import { projectScheduleRunSessions, scheduleRunSessionLocation } from '../../services/schedule-run-sessions.js';
+import type { ScheduleRunSession } from '../../services/schedule-run-log-store.js';
 
 export {
   buildExpressionFromVisual,
@@ -179,6 +181,7 @@ type ScheduleRunLogEntry = {
   errorCode?: string;
   error?: string;
   targetResults?: ScheduleTargetRunResult[];
+  sessions?: ScheduleRunSession[];
 };
 type ScheduleRunHistoryPreview = {
   logs: ScheduleRunLogEntry[];
@@ -890,6 +893,7 @@ function ScheduleRunLogDialog(props: {
 
   const selected = logs.find(entry => entry.id === selectedId) ?? logs[0] ?? null;
   const selectedTargetResults = scheduleRunTargetResults(selected);
+  const selectedSessions = projectScheduleRunSessions(selected?.sessions) ?? [];
   const dispatchedTargetCount = selectedTargetResults.filter(
     result => result.outcome === 'model_dispatched',
   ).length;
@@ -1084,6 +1088,27 @@ function ScheduleRunLogDialog(props: {
                       </div>
                       </>}
                     </dl>
+                    {!schedule?.wecom ? (
+                      <section className="schedule-run-log-sessions" aria-labelledby="schedule-run-log-sessions-title">
+                        <h3 id="schedule-run-log-sessions-title">{tr('schedules.logs.sessions')}</h3>
+                        {selectedSessions.length ? <ul>
+                          {selectedSessions.map(session => {
+                            const location = scheduleRunSessionLocation(session);
+                            const title = chatDisplayTitle({ chatId: session.chatId }) ?? session.chatId;
+                            return <li key={session.sessionId}>
+                              <a href={`#/sessions?session=${encodeURIComponent(session.sessionId)}`} onClick={closeDialog}>
+                                <span>{tr('schedules.logs.sessionId')}</span> <code>{session.sessionId}</code>
+                              </a>
+                              <span>{tr(`schedules.logs.location.${location.kind}`)}{location.kind !== 'background' ? ` · ${title}` : ''}</span>
+                              {location.kind === 'thread' && session.rootMessageId ? <code>{session.rootMessageId}</code> : null}
+                              {location.href ? <a className="schedule-run-log-session-jump" href={location.href} target="_blank" rel="noopener noreferrer">
+                                {tr(location.kind === 'thread' ? 'schedules.logs.openTopic' : 'schedules.logs.openChat')}
+                              </a> : null}
+                            </li>;
+                          })}
+                        </ul> : <p>{tr('schedules.logs.sessionsUnavailable')}</p>}
+                      </section>
+                    ) : null}
                     {selectedTargetResults.length > 0 ? (
                       <section className="schedule-run-log-targets" aria-labelledby="schedule-run-log-targets-title">
                         <h3 id="schedule-run-log-targets-title">{tr('schedules.logs.targetResults')}</h3>

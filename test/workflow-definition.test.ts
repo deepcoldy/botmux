@@ -67,6 +67,13 @@ function tripPlannerFixture(): unknown {
 // ─── parseWorkflowDefinition ──────────────────────────────────────────────
 
 describe('parseWorkflowDefinition', () => {
+  it.each(['__proto__', 'constructor', 'prototype'])('rejects reserved node id %s', (id) => {
+    const raw = JSON.parse(
+      `{"workflowId":"wf-proto","version":3,"nodes":{"ok":{"type":"subagent","bot":"codex","prompt":"ok"},${JSON.stringify(id)}:{"type":"subagent","bot":"codex","prompt":"x"}}}`,
+    );
+    expect(() => parseWorkflowDefinition(raw)).toThrow(/reserved prototype key/);
+  });
+
   it('accepts the trip-planner fixture', () => {
     const def = parseWorkflowDefinition(tripPlannerFixture());
     expect(def.workflowId).toBe('trip-planner');
@@ -816,5 +823,79 @@ describe('validateLoopBlocks direct (returns body set)', () => {
   it('returns empty set when no loops', () => {
     const def = parseWorkflowDefinition(tripPlannerFixture());
     expect(validateLoopBlocks(def).size).toBe(0);
+  });
+});
+
+describe('prototype-key and inherited-property hardening (#5725)', () => {
+  it.each(['__proto__', 'constructor', 'prototype'])(
+    'rejects reserved key %s in node depends, loop references, and params',
+    (reserved) => {
+      // 1. subagent depends
+      expect(() =>
+        parseWorkflowDefinition({
+          workflowId: 'wf',
+          version: 3,
+          nodes: {
+            root: { type: 'subagent', bot: 'codex', prompt: 'r' },
+            a: { type: 'subagent', bot: 'codex', prompt: 'a', depends: ['root', reserved] },
+          },
+        }),
+      ).toThrow(/reserved prototype key/);
+
+      // 2. loop.body / terminate.node / output.from
+      const withBadBody = loopFixture();
+      withBadBody.nodes['review-loop'].body = ['implement', 'review', 'reviewDecision', reserved];
+      expect(() => parseWorkflowDefinition(withBadBody)).toThrow(/reserved prototype key/);
+
+      const withBadTerm = loopFixture();
+      withBadTerm.nodes['review-loop'].terminate.node = reserved;
+      expect(() => parseWorkflowDefinition(withBadTerm)).toThrow(/reserved prototype key/);
+
+      const withBadOutput = loopFixture();
+      withBadOutput.nodes['review-loop'].output = { from: reserved };
+      expect(() => parseWorkflowDefinition(withBadOutput)).toThrow(/reserved prototype key/);
+
+      // 3. params record (including JSON.parse'd own "__proto__" key)
+      const rawParams = JSON.parse(
+        `{"workflowId":"wf","version":3,"params":{"city":{"type":"string"},${JSON.stringify(reserved)}:{"type":"string"}},"nodes":{"a":{"type":"subagent","bot":"codex","prompt":"x"}}}`,
+      );
+      expect(() => parseWorkflowDefinition(rawParams)).toThrow(/reserved prototype key/);
+    },
+  );
+
+  it.each(['toString', 'valueOf', 'hasOwnProperty'])(
+    'rejects Object.prototype method name %s in depends and loop.body as unknown node instead of crashing topologicalOrder',
+    (inherited) => {
+      expect(() =>
+        parseWorkflowDefinition({
+          workflowId: 'wf',
+          version: 3,
+          nodes: {
+            root: { type: 'subagent', bot: 'codex', prompt: 'r' },
+            a: { type: 'subagent', bot: 'codex', prompt: 'a', depends: ['root', inherited] },
+          },
+        }),
+      ).toThrow(new RegExp(`depends on unknown node '${inherited}'`));
+
+      const badLoop = loopFixture();
+      badLoop.nodes['review-loop'].body = ['implement', 'review', 'reviewDecision', inherited];
+      expect(() => parseWorkflowDefinition(badLoop)).toThrow(
+        new RegExp(`body references unknown node '${inherited}'`),
+      );
+    },
+  );
+
+  it('still parses valid params and produces deterministic topologicalOrder', () => {
+    const def = parseWorkflowDefinition({
+      workflowId: 'wf',
+      version: 3,
+      params: { city: { type: 'string', required: true } },
+      nodes: {
+        root: { type: 'subagent', bot: 'codex', prompt: 'r' },
+        a: { type: 'subagent', bot: 'codex', prompt: 'a', depends: ['root'] },
+      },
+    });
+    expect(Object.keys(def.params ?? {})).toEqual(['city']);
+    expect(topologicalOrder(def)).toEqual(['root', 'a']);
   });
 });

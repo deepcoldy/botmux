@@ -157,3 +157,21 @@ it('never publishes a DB executable when copying fails after a partial write',()
  expect(existsSync(target)).toBe(false);
  expect(bytedcliTrustedHostLayout().dbRuntime?.stillCurrent()).toBe(true);expect(readFileSync(target,'utf8')).toBe(code);
 });
+it.each(['missing','untrusted-doas'])('protects configured GDPR cache/identity dirs even when DoAs is %s',mode=>{
+ const root=mkdtempSync(join(tmpdir(),'broker-gdpr-dirs-'));roots.push(root);vi.stubEnv('HOME',root);
+ const machineFile=join(root,'gdpr.jwt');writeFileSync(machineFile,'e30.x.y',{mode:0o600});
+ const doasTmp=join(root,'doastmp');const uid=process.getuid?.()??'unknown';
+ const cache=join(doasTmp,`doas-${uid}`);const identity=join(root,'identity');
+ mkdirSync(cache,{recursive:true,mode:0o700});mkdirSync(identity,{recursive:true,mode:0o700});
+ vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_MACHINE_FILE',machineFile);
+ vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR',doasTmp);
+ vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR',identity);
+ if(mode==='missing') vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_BIN',join(root,'no-doas'));
+ else { const bin=join(root,'doas');writeFileSync(bin,'#!/bin/sh\n',{mode:0o700});chmodSync(bin,0o777);vi.stubEnv('BOTMUX_BYTEDCLI_GDPR_DOAS_BIN',bin); }
+ const layout=bytedcliTrustedHostLayout();
+ expect(layout.gdprDoas).toBeUndefined();
+ expect(layout.credentialRoots).toContain(cache);
+ expect(layout.credentialRoots).toContain(identity);
+ expect(layout.protectedRoots).toContain(cache);
+ expect(layout.protectedRoots).toContain(identity);
+});

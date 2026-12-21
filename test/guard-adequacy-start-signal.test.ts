@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -63,9 +64,7 @@ async function ready(predicate: () => boolean, why: string, bound = 5000) {
   if (!predicate()) throw new Error(`fixture setup did not reach ${why}`);
 }
 function sqlState(db: DatabaseSyncLike) {
-  if (!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='executing_session_capacity'").get()) return undefined;
-  const row = db.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string } | undefined;
-  return row ? JSON.parse(row.value) : undefined;
+  return readIndependentCapacityLedger(db);
 }
 function events() { return readJournal(join(runDir, 'journal.ndjson')); }
 function aPrepared(): ExecutionCapacityPreparation | undefined {

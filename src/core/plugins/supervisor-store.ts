@@ -14,6 +14,7 @@ export const pluginSupervisorDir = () => join(botmuxHome(), 'plugin-supervisor')
 export const pluginSupervisorStatePath = () => join(pluginSupervisorDir(), 'state.json');
 export const pluginSupervisorDesiredPath = () => join(pluginSupervisorDir(), 'desired.json');
 export const pluginSupervisorResultPath = () => join(pluginSupervisorDir(), 'result.json');
+export const pluginSupervisorSwapJournalPath = () => join(pluginSupervisorDir(), 'update-handoff.json');
 export const pluginServiceName = (id: string) => `botmux-plugin-${assertValidPluginId(id)}`;
 
 /** Present only in hosts that enforce externalParentEnv at the final spawn
@@ -56,7 +57,7 @@ export interface PluginServiceSpec extends FleetBotSpec {
 export interface PluginSupervisorDesired {
   revision: string;
   target: string;
-  services: Record<string, { spec: PluginServiceSpec; running: boolean }>;
+  services: Record<string, { spec: PluginServiceSpec; running: boolean; intentRevision?: string }>;
 }
 
 export interface PluginSupervisorResult {
@@ -68,8 +69,7 @@ export interface PluginSupervisorResult {
 }
 
 /** Corrupt state is uncertainty, never evidence that a service is stopped. */
-export function readPluginSupervisorDesired(): PluginSupervisorDesired {
-  const file = pluginSupervisorDesiredPath();
+export function readPluginSupervisorDesired(file = pluginSupervisorDesiredPath()): PluginSupervisorDesired {
   if (!existsSync(file)) return { revision: '', target: '', services: {} };
   const value = JSON.parse(readFileSync(file, 'utf8')) as PluginSupervisorDesired;
   if (!value || typeof value.revision !== 'string' || typeof value.target !== 'string'
@@ -79,7 +79,8 @@ export function readPluginSupervisorDesired(): PluginSupervisorDesired {
   if (value.target) assertValidPluginId(value.target);
   for (const [id, item] of Object.entries(value.services)) {
     if (item?.spec?.name !== pluginServiceName(id) || !item.spec.external
-      || typeof item.running !== 'boolean' || typeof item.spec.external.command !== 'string') {
+      || typeof item.running !== 'boolean' || typeof item.spec.external.command !== 'string'
+      || (item.intentRevision !== undefined && typeof item.intentRevision !== 'string')) {
       throw new Error(`plugin_supervisor_invalid_spec:${id}`);
     }
     externalEnvInheritance(item.spec.external.envInheritance);

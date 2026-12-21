@@ -402,7 +402,11 @@ describe('Stop lifecycle decisions', () => {
     stewardTopic('human'); await post('botmux send --response-kind final --no-mention "收到，我看过了。"');
     const result = await stop(); expect(result.decision).toBe('continue');
     expect(result.reason).toContain('thread=oc_steward/omt_human');
-    for (const option of ['--state done', '--state waiting', '--waiting-on', '--state accept', '--state active']) expect(result.reason).toContain(option);
+    for (const option of ['--state done', '--state decide', '--state waiting', '--waiting-on', '--state accept', '--state active']) expect(result.reason).toContain(option);
+    // owner 本人卡点必须导向 decide，waiting 只留给外部/依赖，旧的冲突口径不得回流。
+    expect(result.reason).toContain('owner 本人确认');
+    expect(result.reason).toContain('外部第三方');
+    expect(result.reason).not.toContain('等 owner 确认或拍板用');
     expect(await stop()).toEqual({});
   });
 
@@ -445,7 +449,22 @@ describe('Stop lifecycle decisions', () => {
     await post('botmux send --response-kind final "收到，已确认收到。"'); expect(await stop()).toEqual({});
     await post('botmux send --response-kind final "等 owner 确认"');
     const result = await stop(); expect(result.decision).toBe('continue'); expect(result.reason).toContain(`#${item.seq}`); expect(result.reason).toContain('重开原项');
+    expect(result.reason).toContain('待 owner 拍板、确认或需 owner 亲手操作转 decide');
+    expect(result.reason).toContain('等外部第三方或前置依赖才用 waiting');
+    expect(result.reason).not.toContain('待拍板用 waiting');
     expect(await stop()).toEqual({});
+  });
+
+  it('routes the unsynced-update nudge to decide for owner blocks and waiting only for external/deps', async () => {
+    stewardTopic('update');
+    bind('active', [{ kind: 'thread', ref: 'oc_steward/omt_update' }]);
+    await post('lark-cli docs +update --doc x');
+    const result = await stop();
+    expect(result.decision).toBe('continue');
+    expect(result.reason).toContain('本轮未同步');
+    expect(result.reason).toContain('卡在 owner 本人确认、拍板选方向或亲手操作转 decide');
+    expect(result.reason).toContain('只有等外部第三方或前置依赖才用 waiting');
+    expect(result.reason).not.toContain('等 owner 确认 waiting');
   });
 });
 

@@ -8,7 +8,7 @@ import { writeRunnerInput } from './runner-input.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { AntigravitySessionLog } from '../../services/antigravity-session-fork.js';
-import { isAntigravityThinkingModel } from '../../services/codex-reasoning-effort.js';
+import { antigravityModelDisallowsEffortFlag } from '../../services/codex-reasoning-effort.js';
 import type { CliAdapter } from './types.js';
 
 /** Create a framed-input adapter with no history polling or native TUI injection. */
@@ -39,9 +39,10 @@ export function createAntigravityAcpAdapter(pathOverride?: string): CliAdapter {
       if (workingDir) args.push('--cwd', workingDir);
       if (resume && resumeSessionId) args.push('--native-session-id', resumeSessionId);
       if (model?.trim()) args.push('--model', model.trim());
-      // Wire-level guard mirrors the terminal adapter: -thinking ids reject
-      // standalone --effort even if a stale snapshot still carries a level.
-      if (reasoningEffort && !isAntigravityThinkingModel(model)) args.push('--effort', reasoningEffort);
+      // Wire-level guard mirrors the terminal adapter: -thinking ids and
+      // parenthesized-tier labels reject standalone --effort even if a stale
+      // snapshot still carries a level.
+      if (reasoningEffort && !antigravityModelDisallowsEffortFlag(model)) args.push('--effort', reasoningEffort);
       return args;
     },
     resumeRequiresCliSessionId: true,

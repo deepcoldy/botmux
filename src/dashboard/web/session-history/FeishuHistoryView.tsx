@@ -395,6 +395,11 @@ export interface FeishuHistoryViewProps {
   loadMoreFailed?: boolean;
   onLoadMore?: () => void;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  /** Prevents a hidden/zero-height first paint from auto-loading an older page. */
+  initialPinCompleteRef?: React.RefObject<boolean>;
+  /** Bumps when the initial bottom pin completes; triggers a re-check so a short
+   *  page that never scrolls after pin still auto-loads older messages. */
+  initialPinVersion?: number;
   userBridge?: UserBridgeInfo | null;
   onReply?: (target: UserBridgeReplyTarget) => void;
   onReactionsChange?: (messageId: string, reactions: HistoryReaction[]) => void;
@@ -446,15 +451,29 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
     if (props.loadMoreFailed) autoLoadFailedRef.current = true;
   }, [props.loadingMore, props.loadMoreFailed, props.messages]);
 
+  const maybeAutoLoadMore = useCallback(() => {
+    const body = props.scrollContainerRef?.current;
+    if (!body) return;
+    if (body.scrollTop > 160 || !props.hasMore || props.loadingMore
+      || props.initialPinCompleteRef?.current === false
+      || props.loadMoreFailed || autoLoadFailedRef.current || autoLoadPendingRef.current) return;
+    requestLoadMore();
+  }, [
+    props.hasMore,
+    props.loadingMore,
+    props.loadMoreFailed,
+    props.initialPinCompleteRef,
+    props.scrollContainerRef,
+    requestLoadMore,
+  ]);
+
   useEffect(() => {
     const body = props.scrollContainerRef?.current;
     if (!body || !props.onLoadMore) return undefined;
     let frame: number | null = null;
     const check = () => {
       frame = null;
-      if (body.scrollTop > 160 || !props.hasMore || props.loadingMore
-        || props.loadMoreFailed || autoLoadFailedRef.current || autoLoadPendingRef.current) return;
-      requestLoadMore();
+      maybeAutoLoadMore();
     };
     const onScroll = () => {
       if (frame !== null) return;
@@ -465,7 +484,16 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
       body.removeEventListener('scroll', onScroll);
       if (frame !== null) window.cancelAnimationFrame(frame);
     };
-  }, [props.hasMore, props.loadingMore, props.loadMoreFailed, props.onLoadMore, props.scrollContainerRef, requestLoadMore]);
+  }, [props.onLoadMore, props.scrollContainerRef, maybeAutoLoadMore]);
+
+  // The initial pin flips a ref (no render) and a short page may never emit a
+  // scroll event afterwards. Re-run the near-top check when the reactive pin
+  // version advances, on the next frame so the pin's scroll position is applied.
+  useEffect(() => {
+    if (!props.onLoadMore) return undefined;
+    const frame = window.requestAnimationFrame(() => maybeAutoLoadMore());
+    return () => window.cancelAnimationFrame(frame);
+  }, [props.initialPinVersion, props.onLoadMore, maybeAutoLoadMore]);
 
   const handleManualLoadMore = useCallback(() => {
     autoLoadFailedRef.current = false;

@@ -24,10 +24,12 @@ import {
 } from '../../services/qoder-permission-mode.js';
 
 /** Bot 配置页的分类 tab。放在这个轻量模块里：⌘K 索引（入口包）要按它生成条目，页面本身很重。 */
-export type BotDefaultsTab = 'common' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
+export type BotDefaultsTab = 'overview' | 'common' | 'memory' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
 
 export const BOT_DEFAULTS_TABS: readonly BotDefaultsTab[] = [
+  'overview',
   'common',
+  'memory',
   'oncall',
   'sessions',
   'security',
@@ -38,9 +40,11 @@ export const BOT_DEFAULTS_TABS: readonly BotDefaultsTab[] = [
 /**
  * 导航条 role="tablist" 里的纯页内配置分类（顺序即显示顺序）。
  * Oncall 值班是独立工作台入口，不在 tablist 内：它仍保留在 {@link BOT_DEFAULTS_TABS}
- * 中，供路由解析、深链归一化、⌘K 索引与区块登记表使用。
+ * 中，供路由解析、深链归一化、⌘K 索引与区块登记表使用。旧 memory 分类也只留在这里，
+ * 供旧链接归一到高级里的长期记忆折叠区。
  */
 export const BOT_DEFAULTS_CONFIG_TABS: readonly BotDefaultsTab[] = [
+  'overview',
   'common',
   'sessions',
   'security',
@@ -49,7 +53,9 @@ export const BOT_DEFAULTS_CONFIG_TABS: readonly BotDefaultsTab[] = [
 ];
 
 export const BOT_DEFAULTS_TAB_LABEL_KEYS: Readonly<Record<BotDefaultsTab, string>> = {
+  overview: 'botDefaults.tabOverview',
   common: 'botDefaults.tabCommon',
+  memory: 'botDefaults.tabMemory',
   oncall: 'botDefaults.tabOncall',
   sessions: 'botDefaults.tabSessions',
   security: 'botDefaults.tabSecurity',
@@ -393,11 +399,23 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   { id: 'prompt-injection', tab: 'advanced', titleKey: 'botDefaults.promptInjection', fieldKeys: ['botDefaults.promptInjectionToggle'] },
   { id: 'reply-delivery', tab: 'advanced', titleKey: 'botDefaults.replyDelivery', tile: 'prompt-injection', fieldKeys: ['botDefaults.replyDeliveryTranscript', 'botDefaults.topicUnavailablePolicy'] },
+  { id: 'bot-memory', tab: 'advanced', titleKey: 'botMemory.title', aliasKeys: ['botDefaults.tabMemory', 'botMemory.alias'] },
   {
     id: 'compiled-wiki',
     tab: 'advanced',
-    titleKey: 'botDefaults.compiledWiki',
+    titleKey: 'botDefaults.compiledWikiOverride',
+    aliasKeys: ['botDefaults.compiledWiki'],
     fieldKeys: ['botDefaults.compiledWikiRoot', 'botDefaults.compiledWikiMaxLines', 'botDefaults.compiledWikiMaxBytes'],
+  },
+  {
+    id: 'advanced-traces',
+    tab: 'advanced',
+    titleKey: 'botDefaults.executionTraces',
+    aliasKeys: ['oncallBoard.traces'],
+    fieldKeys: [
+      'ocTrace.record', 'botDefaults.oncallTraceDirField', 'ocTrace.scope', 'ocTrace.groupRegex',
+      'ocTrace.includePrivate', 'botDefaults.oncallTraceBytedcli',
+    ],
   },
   { id: 'sender-tag', tab: 'advanced', titleKey: 'botDefaults.senderTag', fieldKeys: ['botDefaults.senderTagInject', 'botDefaults.senderTagHideEmail'] },
   {
@@ -501,7 +519,7 @@ export function findBotDefaultsSection(id: string | null | undefined): BotDefaul
  * 区块（仅国内飞书 + 启用工作目录的 Bot 显示该 Tab）。但国际版 Lark（brand='lark'）/
  * apiOnly 形态下 Oncall Tab 被过滤，同一组控件仍由 WorkingDirSection 的非 flat 分支渲染在
  * Common 的 Working Directory 格子里。深链解析与落点查找用这组 id / 字段键把这些迁移项
- * 分流回 working-dir；企微 / 钉钉的能力表 `autoStart:false`，控件本就不渲染，不做回退。
+ * 分流回 working-dir；企微的能力表 `autoStart:false`，控件本就不渲染，不做回退。
  */
 export const ONCALL_AUTOMATION_SECTION_IDS = ['oncall-owner-group-follow', 'oncall-auto-start'] as const;
 
@@ -1057,6 +1075,11 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
   const fields = (value?: object | null) => Boolean(value && Object.keys(value).length);
   const follow = bot.ownerGroupFollow;
   const legacyAutomation = bot.apiOnly || bot.brand === 'lark';
+  const tracesModified = text(bot.defaultOncall?.traceDir) || text(bot.defaultOncall?.traceGroupNameRegex)
+    || bot.defaultOncall?.traceGroupNameRegexEnabled === true
+    || (bot.defaultOncall?.traceScope != null && bot.defaultOncall.traceScope !== 'oncall_only')
+    || bot.defaultOncall?.traceScopeInvalid === true
+    || bot.defaultOncall?.traceIncludePrivate === true;
   const nonDefault = [
     ['agent', text(bot.model) || bot.reasoningEffort || bot.serviceTier || bot.modelBackendVariant != null
       || bot.codexProfile || bot.codexRpcInput != null || bot.wrapperCli || bot.cliLaunchMode || bot.cliRuntime
@@ -1073,11 +1096,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || text(bot.groupJoinStatusCardBody) || text(bot.autoStartOnGroupJoinPrompt) || text(bot.autoStartOnGroupJoinSeed)
       || bot.groupJoinCommandEnabled || text(bot.groupJoinCommand)],
     ['role', text(bot.teamRole)],
-    ['oncall-traces', text(bot.defaultOncall?.traceDir) || text(bot.defaultOncall?.traceGroupNameRegex)
-      || bot.defaultOncall?.traceGroupNameRegexEnabled === true
-      || (bot.defaultOncall?.traceScope != null && bot.defaultOncall.traceScope !== 'oncall_only')
-      || bot.defaultOncall?.traceScopeInvalid === true
-      || bot.defaultOncall?.traceIncludePrivate === true],
+    ['oncall-traces', tracesModified],
+    ['advanced-traces', tracesModified],
     ['oncall-feedback', fields(bot.feedback)],
     ['oncall-self-improve', bot.oncallSelfImprovement != null],
     ['session-mode', (bot.p2pMode != null && bot.p2pMode !== 'chat') || bot.chatManagerEnabled
@@ -1115,7 +1135,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || text(bot.disabledPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
       || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
-      || bot.followUpReply || bot.foldBackgroundUpdates || bot.privateCard || bot.writableTerminalLinkInCard
+      || bot.followUpReply || bot.foldBackgroundUpdates === false || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')
       || bot.replyCardActions || bot.replyCardNextStep === false || (bot.replyCardRecap !== undefined && bot.replyCardRecap !== (bot.replyCardRecapDefault ?? true)) || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false || bot.cotShowThinking === false
       || bot.replyCardShowTools === false || bot.replyCardNativeCot
@@ -1137,6 +1157,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['herdr', fields(bot.herdr)],
     ['codex-app-display', bot.codexAppCleanInput || bot.codexBrowser || bot.codexBrowserAutoApproveOrigins || fields(bot.noProgressNotify)],
     ['prompt-injection', bot.promptInjection === 'none'],
+    ['bot-memory', !!bot.compiledWiki],
     ['compiled-wiki', !!bot.compiledWiki],
     ['reply-delivery', bot.topicUnavailablePolicy === 'stop'
       || (bot.replyDelivery != null && bot.replyDelivery !== (bot.replyDeliveryDefault ?? 'send'))],
@@ -1464,35 +1485,8 @@ export async function fetchBotDefaults(): Promise<LoadBotsResult> {
   }
 }
 
-export type SubstituteTargetResolution = {
-  input?: string;
-  ok?: boolean;
-  appId?: string;
-  openId?: string;
-  name?: string;
-  avatarUrl?: string;
-  reason?: 'cross_app_open_id' | 'not_visible' | 'resolve_failed' | 'unresolvable';
-};
-
-export async function resolveSubstituteTarget(
-  larkAppId: string,
-  target: BotSubstituteTarget,
-): Promise<{ ok: false; error: string } | { ok: true; resolution: SubstituteTargetResolution }> {
-  try {
-    const r = await fetch(`/api/bots/${encodeURIComponent(larkAppId)}/substitute-targets/resolve`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ target }),
-    });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      return { ok: false, error: body?.error ? `HTTP ${r.status}: ${body.error}` : `HTTP ${r.status}` };
-    }
-    return { ok: true, resolution: body?.resolution ?? {} };
-  } catch (e: any) {
-    return { ok: false, error: e?.message ?? String(e) };
-  }
-}
+export { resolveSubstituteTarget } from './substitute-target-api.js';
+export type { SubstituteTargetResolution } from './substitute-target-api.js';
 
 /** Machine-wide prompt-cache default from GET /api/settings; null when unset
  *  or unreadable (the bot section then resolves against built-in defaults). */

@@ -47,6 +47,39 @@ describe('deferred fresh-topic botmux send routing', () => {
     };
   }
 
+  for (const topicTitle of [undefined, 'Daily report']) {
+    it(`records the native topic for a ${topicTitle ? 'title' : 'message'} root before any reply`, async () => {
+      const opts = makeOptions({
+        sendRoot: async (_body: string, _type: string, _uuid: string, observe: (id: string) => void) => {
+          observe('omt_daily');
+          return 'om_daily';
+        },
+        sendTitleSeed: async (_title: string, _uuid: string, observe: (id: string) => void) => {
+          observe('omt_daily');
+          return 'om_daily';
+        },
+      });
+      Object.assign(opts.session.deferredScheduleRun, { topicTitle });
+      await dispatchDeferredTopicSend(opts);
+      expect(readDeferredTopicBinding(dataDir, SESSION_ID)).toMatchObject({
+        rootMessageId: 'om_daily', threadId: 'omt_daily',
+      });
+    });
+  }
+
+  it('ignores a non-native topic without losing the root', async () => {
+    const opts = makeOptions({
+      sendRoot: async (_body: string, _type: string, _uuid: string, observe: (id: string) => void) => {
+        observe('om_wrong');
+        return 'om_daily';
+      },
+    });
+    await dispatchDeferredTopicSend(opts);
+    const binding = readDeferredTopicBinding(dataDir, SESSION_ID);
+    expect(binding?.rootMessageId).toBe('om_daily');
+    expect(binding?.threadId).toBeUndefined();
+  });
+
   it('uses the first alert as the root and persists an idempotent binding', async () => {
     const opts = makeOptions();
     const result = await dispatchDeferredTopicSend(opts);
@@ -57,7 +90,7 @@ describe('deferred fresh-topic botmux send routing', () => {
       rootMessageId: 'om_alert_root',
       materializedNow: true,
     });
-    expect(opts.sendRoot).toHaveBeenCalledWith('service is down', 'text', SESSION_ID);
+    expect(opts.sendRoot).toHaveBeenCalledWith('service is down', 'text', SESSION_ID, expect.any(Function));
     expect(opts.sendTitleSeed).not.toHaveBeenCalled();
     expect(readDeferredTopicBinding(dataDir, SESSION_ID)).toMatchObject({
       sessionId: SESSION_ID,
@@ -80,7 +113,7 @@ describe('deferred fresh-topic botmux send routing', () => {
     });
     const result = await dispatchDeferredTopicSend(opts);
 
-    expect(opts.sendTitleSeed).toHaveBeenCalledWith('发布巡检告警', SESSION_ID);
+    expect(opts.sendTitleSeed).toHaveBeenCalledWith('发布巡检告警', SESSION_ID, expect.any(Function));
     expect(opts.replyRoot).toHaveBeenCalledWith('om_title_root', 'service is down', 'text', 'alert-uuid');
     expect(result).toMatchObject({
       handled: true,

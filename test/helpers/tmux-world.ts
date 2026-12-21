@@ -51,6 +51,8 @@ export interface TmuxWorld {
   /** Per-command override: a failure, a literal stdout, or undefined (default). */
   override?: (args: string[], via: 'sync' | 'async') => TmuxFailure | string | undefined;
   inCopyMode?: boolean;
+  paneWidth?: number;
+  paneHeight?: number;
   serverPid: string;
   /** Async calls are parked here instead of answered while `holdAsync` is set. */
   holdAsync?: boolean;
@@ -77,6 +79,8 @@ function paneFields(world: TmuxWorld): Record<string, string> {
     pane_dead: dead ? '1' : '0',
     pane_dead_status: dead ? (world.pane as { dead: string }).dead : '',
     pane_in_mode: world.inCopyMode ? '1' : '0',
+    pane_width: String(world.paneWidth ?? 160),
+    pane_height: String(world.paneHeight ?? 50),
     alternate_on: '0',
   };
 }

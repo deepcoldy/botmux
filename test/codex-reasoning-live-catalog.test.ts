@@ -263,10 +263,73 @@ describe('launch-time gate', () => {
 
   it('wordings differ between confirmed-unsupported and unconfirmed resume drops', () => {
     const unsupported = codexAppResumeEffortPreservedNotice({ model: 'gpt-5.6-terra', wanted: 'ultra', actual: 'high' });
-    expect(unsupported).toContain('不适用');
     const unconfirmed = codexAppResumeEffortPreservedNotice({ model: 'gpt-5.6-terra', wanted: 'ultra', actual: 'high', unconfirmed: true });
-    expect(unconfirmed).toContain('尚未确认');
+    expect(unconfirmed).not.toBe(unsupported);
+    for (const notice of [unsupported, unconfirmed]) {
+      for (const value of ['gpt-5.6-terra', 'ultra', 'high']) expect(notice).toContain(value);
+    }
     expect(unconfirmed).not.toContain('不适用');
+  });
+
+  it('logs the unconfirmed label for the runner fresh-fallback drop marker', async () => {
+    // Second worker log site: the runner forwards the authoritative gate's
+    // verdict as launch_reasoning_dropped, including unconfirmed. The handler
+    // must not relabel it as a static-table verdict.
+    const log = vi.fn();
+    const send = vi.fn();
+    const scope = {
+      lastInitConfig: { cliId: 'codex-app' },
+      resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice,
+      codexAppResumeEffortPreservedNotice, isCodexReasoningEffort, isCodexAppCliId,
+      loadCodexServiceTierCatalog: async () => [],
+      isRemoteBackendType, log, send, currentBotmuxTurnId: 'turn',
+    };
+    const marker = loadWorkerFunction<(...args: any[]) => Promise<boolean>>('handleTrustedCodexAppMarker', scope);
+    expect(await marker('launch_reasoning_dropped', {
+      model: 'gpt-5.6-terra', effort: 'ultra', supported: [], catalog: false, unconfirmed: true,
+    })).toBe(true);
+    expect(log).toHaveBeenCalledOnce();
+    const line = String(log.mock.calls[0][0]);
+    expect(line).toContain('could not be confirmed');
+    expect(line).toContain('unconfirmed catalog');
+    expect(line).not.toContain('is not supported');
+    expect(line).not.toContain('static table');
+    expect(send).toHaveBeenCalledOnce();
+    // Build the expectation from the real notice helper so the assertion guards
+    // WHICH notice branch is selected without pinning its Chinese wording.
+    const expectedDrop = { effort: 'ultra' as const, supported: [] as const, catalog: false, unconfirmed: true as const };
+    expect(send.mock.calls[0][0].message)
+      .toBe(codexReasoningEffortDroppedNotice('gpt-5.6-terra', expectedDrop));
+  });
+
+  it('phrases an unconfirmed direct-launch drop as could-not-confirm, not unsupported', async () => {
+    // First worker log site (codexLaunchReasoningEffort): a custom wrapper whose
+    // required catalogue cannot attest the model is an unconfirmed verdict.
+    const log = vi.fn();
+    const send = vi.fn();
+    const gate = loadWorkerFunction<(cfg: any, cliBin: string, env: NodeJS.ProcessEnv) => Promise<string | undefined>>(
+      'codexLaunchReasoningEffort',
+      {
+        resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice,
+        loadCodexServiceTierCatalog: vi.fn(async () => []),
+        isRemoteBackendType,
+        selectionKeyForBot: vi.fn(() => 'codex'),
+        isTtadkWrapper: vi.fn(() => false),
+        detectTtadkCodexCapabilities: vi.fn(async () => null),
+        log, send, currentBotmuxTurnId: 'turn',
+      },
+    );
+    const cfg = {
+      cliId: 'codex', wrapperCli: 'unregistered-custom-wrapper',
+      model: 'gpt-5.6-terra', reasoningEffort: 'ultra', backendType: 'tmux',
+    };
+    await expect(gate(cfg, '/fixture/codex', {})).resolves.toBeUndefined();
+    expect(log).toHaveBeenCalledOnce();
+    const line = String(log.mock.calls[0][0]);
+    expect(line).toContain('could not be confirmed');
+    expect(line).toContain('unconfirmed catalog');
+    expect(line).not.toContain('is not supported');
+    expect(line).not.toContain('static table');
   });
 
   it('drops ultra for gpt-5.5 at the launch gate even though the keep-rule is permissive', async () => {

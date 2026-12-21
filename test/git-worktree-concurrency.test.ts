@@ -62,9 +62,20 @@ function useGitShim(env: Record<string, string>): void {
     '#!/bin/sh',
     'if [ "$1" = fetch ]; then',
     '  if [ -n "$WT_TEST_FETCH_LOG" ]; then echo "$3" >> "$WT_TEST_FETCH_LOG"; fi',
+    '  if [ -n "$WT_TEST_FETCH_HOLD_READY" ] && [ ! -e "$WT_TEST_FETCH_HOLD_READY" ]; then',
+    '    touch "$WT_TEST_FETCH_HOLD_READY"',
+    '    while [ ! -e "$WT_TEST_FETCH_HOLD_GO" ]; do sleep 0.01; done',
+    '  fi',
     '  if [ -n "$WT_TEST_BRANCH_ON_FETCH" ] && [ "$3" = "$WT_TEST_BRANCH_ON_FETCH" ]; then',
     `    "${real}" branch "$3" "$WT_TEST_BRANCH_AT"`,
     '  fi',
+    'fi',
+    // Records that a creation has passed its requestedAt timestamp (the
+    // timestamp is taken immediately before this call). The burst test waits
+    // for every queued creation to reach this point before releasing the held
+    // fetch, instead of relying on a fixed sleep.
+    'if [ "$1" = rev-parse ] && [ "$2" = --git-common-dir ] && [ -n "$WT_TEST_COMMON_DIR_LOG" ]; then',
+    '  echo cd >> "$WT_TEST_COMMON_DIR_LOG"',
     'fi',
     // Move a just-created branch before the old implementation can read its
     // OID back. The fixed implementation resolved the start OID beforehand.
@@ -115,8 +126,67 @@ function useGitShim(env: Record<string, string>): void {
     '  touch "$WT_TEST_SECOND_ADD_READY"',
     '  i=0; while [ ! -e "$WT_TEST_CLEANUP_DONE" ] && [ "$i" -lt 500 ]; do i=$((i+1)); sleep 0.01; done',
     'fi',
+    // Git writes a linked worktree HEAD with the null OID before finishing the
+    // registration. Hold that real transient state until another fetch has
+    // observed it, then let the real add complete.
+    'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_NULL_HEAD_TARGET" ] && [ -n "$WT_TEST_NULL_HEAD_TARGET" ]; then',
+    `  mkdir -p "$WT_TEST_NULL_HEAD_METADATA"`,
+    `  printf "%s/.git\\n" "$add_target" > "$WT_TEST_NULL_HEAD_METADATA/gitdir"`,
+    '  printf "../..\\n" > "$WT_TEST_NULL_HEAD_METADATA/commondir"',
+    '  printf "0000000000000000000000000000000000000000\\n" > "$WT_TEST_NULL_HEAD_METADATA/HEAD"',
+    '  touch "$WT_TEST_NULL_HEAD_READY"',
+    '  i=0; while [ ! -e "$WT_TEST_NULL_HEAD_FETCH_FAILED" ] && [ "$i" -lt 3000 ]; do i=$((i+1)); sleep 0.01; done',
+    '  rm -f "$WT_TEST_NULL_HEAD_METADATA/HEAD" "$WT_TEST_NULL_HEAD_METADATA/gitdir" "$WT_TEST_NULL_HEAD_METADATA/commondir"',
+    '  rmdir "$WT_TEST_NULL_HEAD_METADATA"',
+    'fi',
     // Fail after planning/branch creation but before git registers a checkout.
     'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_FAIL_ADD_TARGET" ] && [ -n "$WT_TEST_FAIL_ADD_TARGET" ]; then exit 1; fi',
+    // Simulate a concurrent sibling `git worktree add` mid-registration: an
+    // empty commondir file exists during the first attempt (real git aborts in
+    // get_worktrees() before touching our target), then vanishes before retry.
+    'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_COMMONDIR_RACE_TARGET" ] && [ -n "$WT_TEST_COMMONDIR_RACE_TARGET" ]; then',
+    '  if [ -n "$WT_TEST_ADD_ATTEMPT_LOG" ]; then printf "1\\n" >> "$WT_TEST_ADD_ATTEMPT_LOG"; fi',
+    '  if [ -n "$WT_TEST_ADD_ENV_LOG" ]; then printf "LC_ALL=%s LC_MESSAGES=%s LANGUAGE=%s LC_CTYPE=%s\\n" "${LC_ALL-}" "${LC_MESSAGES-}" "${LANGUAGE-}" "${LC_CTYPE-}" >> "$WT_TEST_ADD_ENV_LOG"; fi',
+    '  if [ ! -e "$WT_TEST_COMMONDIR_RACE_DONE" ]; then',
+    '    mkdir -p "$WT_TEST_COMMONDIR_RACE_METADATA"',
+    '    printf "%s/.git\\n" "$WT_TEST_COMMONDIR_RACE_METADATA" > "$WT_TEST_COMMONDIR_RACE_METADATA/gitdir"',
+    '    : > "$WT_TEST_COMMONDIR_RACE_METADATA/commondir"',
+    '  fi',
+    '  add_stderr="$WT_TEST_ADD_RESULT_LOG.$$.stderr"',
+    `  "${real}" "$@" 2> "$add_stderr"`,
+    '  status=$?',
+    '  if [ -n "$WT_TEST_ADD_RESULT_LOG" ]; then printf "%s\\n" "$status" >> "$WT_TEST_ADD_RESULT_LOG"; fi',
+    '  if [ -n "$WT_TEST_ADD_STDERR_LOG" ]; then cat "$add_stderr" >> "$WT_TEST_ADD_STDERR_LOG"; fi',
+    '  cat "$add_stderr" >&2',
+    '  rm -f "$add_stderr"',
+    '  if [ "$status" -ne 0 ] && [ "$WT_TEST_COMMONDIR_RACE_PERSIST" != "1" ] && [ ! -e "$WT_TEST_COMMONDIR_RACE_DONE" ]; then',
+    '    rm -f "$WT_TEST_COMMONDIR_RACE_METADATA/commondir" "$WT_TEST_COMMONDIR_RACE_METADATA/gitdir"',
+    '    rmdir "$WT_TEST_COMMONDIR_RACE_METADATA" 2>/dev/null || true',
+    '    touch "$WT_TEST_COMMONDIR_RACE_DONE"',
+    '  fi',
+    '  exit "$status"',
+    'fi',
+    'if [ "$1" = fetch ] && [ -n "$WT_TEST_FETCH_RESULT_LOG" ]; then',
+    '  fetch_stderr="$WT_TEST_FETCH_RESULT_LOG.$$.stderr"',
+    '  if [ -n "$WT_TEST_FETCH_ENV_LOG" ]; then printf "LC_ALL=%s LANGUAGE=%s\\n" "${LC_ALL-}" "${LANGUAGE-}" >> "$WT_TEST_FETCH_ENV_LOG"; fi',
+    `  "${real}" "$@" 2> "$fetch_stderr"`,
+    '  status=$?',
+    '  printf "%s\\n" "$status" >> "$WT_TEST_FETCH_RESULT_LOG"',
+    '  if [ -n "$WT_TEST_FETCH_STDERR_LOG" ]; then cat "$fetch_stderr" >> "$WT_TEST_FETCH_STDERR_LOG"; fi',
+    '  cat "$fetch_stderr" >&2',
+    '  rm -f "$fetch_stderr"',
+    '  if [ "$status" -ne 0 ] && [ -n "$WT_TEST_NULL_HEAD_FETCH_FAILED" ]; then touch "$WT_TEST_NULL_HEAD_FETCH_FAILED"; fi',
+    '  exit "$status"',
+    'fi',
+    // Delay the post-failure registry probe once the race is resolved (DONE is
+    // touched by the failed-add branch), so a deadline-bound probe can be tested.
+    // The arm marker gates the one-shot delay; the done marker is touched only
+    // after the sleep finishes, so a deadline-killed probe never creates it.
+    'if [ "$1" = worktree ] && [ "$2" = list ] && [ "$3" = --porcelain ] && [ -n "$WT_TEST_LIST_DELAY_SECS" ] && [ -e "$WT_TEST_COMMONDIR_RACE_DONE" ] && [ -n "$WT_TEST_LIST_DELAY_MARKER" ] && [ ! -e "$WT_TEST_LIST_DELAY_MARKER" ]; then',
+    '  touch "$WT_TEST_LIST_DELAY_MARKER"',
+    '  sleep "$WT_TEST_LIST_DELAY_SECS"',
+    '  if [ -n "$WT_TEST_LIST_DONE_MARKER" ]; then touch "$WT_TEST_LIST_DONE_MARKER"; fi',
+    'fi',
     `exec "${real}" "$@"`,
   ].join('\n') + '\n', { mode: 0o755 });
   vi.stubEnv('PATH', `${dir}:${process.env.PATH}`);
@@ -177,6 +247,57 @@ describe('createRepoWorktree concurrency', () => {
       }
     }
   });
+
+  it('retries a fetch that observes the transient null HEAD of a concurrent worktree add', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance');
+    const upstreamHead = git(upstream, 'rev-parse', 'HEAD');
+    const firstTarget = join(tempRoot, 'repo-wt-null-head-first');
+    const nullHeadReady = join(tempRoot, 'null-head.ready');
+    const nullHeadFetchFailed = join(tempRoot, 'null-head-fetch.failed');
+    const fetchResultLog = join(tempRoot, 'fetch-results.log');
+    const fetchStderrLog = join(tempRoot, 'fetch-stderr.log');
+    const fetchEnvLog = join(tempRoot, 'fetch-env.log');
+    useGitShim({
+      WT_TEST_NULL_HEAD_TARGET: firstTarget,
+      WT_TEST_NULL_HEAD_METADATA: join(repo, '.git', 'worktrees', 'repo-wt-null-head-first'),
+      WT_TEST_NULL_HEAD_READY: nullHeadReady,
+      WT_TEST_NULL_HEAD_FETCH_FAILED: nullHeadFetchFailed,
+      WT_TEST_FETCH_RESULT_LOG: fetchResultLog,
+      WT_TEST_FETCH_STDERR_LOG: fetchStderrLog,
+      WT_TEST_FETCH_ENV_LOG: fetchEnvLog,
+      // Simulate a translated caller locale. The retry classification must not
+      // depend on the host having English git diagnostics.
+      LC_ALL: 'zh_CN.UTF-8',
+      LANGUAGE: 'zh_CN',
+    });
+
+    const first = createRepoWorktree(repo, { slug: 'null-head-first', strictFetch: true });
+    await vi.waitFor(() => expect(existsSync(nullHeadReady)).toBe(true), { timeout: 30_000, interval: 10 });
+    const second = createRepoWorktree(repo, { slug: 'null-head-second', strictFetch: true });
+    const [firstResult, secondResult] = await Promise.allSettled([first, second]);
+
+    expect(firstResult.status).toBe('fulfilled');
+    expect(secondResult.status).toBe('fulfilled');
+    expect(existsSync(nullHeadFetchFailed)).toBe(true);
+    expect(readFileSync(fetchStderrLog, 'utf8')).toContain('fatal: bad object worktrees/repo-wt-null-head-first/HEAD');
+    expect(readFileSync(fetchStderrLog, 'utf8')).toContain('did not send all necessary objects');
+    const fetchResults = readFileSync(fetchResultLog, 'utf8').trim().split('\n');
+    expect(fetchResults[0]).toBe('0');
+    expect(fetchResults.length).toBeGreaterThanOrEqual(3);
+    expect(fetchResults.at(-1)).toBe('0');
+    // Failure notification and HEAD cleanup belong to different shim processes;
+    // any number of bounded transient retries is valid under load.
+    expect(fetchResults.slice(1, -1).every(status => status === '1')).toBe(true);
+    // Every classified fetch must run in the forced C locale even though the
+    // caller requested zh_CN, so the English error signatures stay stable.
+    const fetchEnvs = readFileSync(fetchEnvLog, 'utf8').trim().split('\n');
+    expect(fetchEnvs.length).toBeGreaterThanOrEqual(fetchResults.length);
+    expect(fetchEnvs.every(line => line === 'LC_ALL=C LANGUAGE=C')).toBe(true);
+    for (const result of [firstResult, secondResult]) {
+      expect(git((result as PromiseFulfilledResult<{ path: string }>).value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+    }
+  }, 45_000);
 
   it('retains a registered failed checkout and gives its retry a fresh slot', async () => {
     const { repo } = makeUpstreamAndClone();
@@ -265,22 +386,196 @@ describe('createRepoWorktree concurrency', () => {
     expect(results.filter(r => r.status === 'rejected').map(r => String((r as PromiseRejectedResult).reason))).toEqual([]);
   }, 60_000);
 
+  it('retries worktree add when a concurrent sibling briefly leaves an empty commondir metadata file (#5853)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const target = join(tempRoot, 'repo-wt-commondir-race');
+    const raceMetadata = join(repo, '.git', 'worktrees', 'repo-wt-sibling-race');
+    const raceDone = join(tempRoot, 'commondir-race.done');
+    const addResultLog = join(tempRoot, 'add-results.log');
+    const addStderrLog = join(tempRoot, 'add-stderr.log');
+    const addEnvLog = join(tempRoot, 'add-env.log');
+    useGitShim({
+      LC_ALL: 'zh_CN.UTF-8',
+      LANGUAGE: 'zh_CN:zh',
+      WT_TEST_COMMONDIR_RACE_TARGET: target,
+      WT_TEST_COMMONDIR_RACE_METADATA: raceMetadata,
+      WT_TEST_COMMONDIR_RACE_DONE: raceDone,
+      WT_TEST_ADD_RESULT_LOG: addResultLog,
+      WT_TEST_ADD_STDERR_LOG: addStderrLog,
+      WT_TEST_ADD_ENV_LOG: addEnvLog,
+    });
+
+    const created = await createRepoWorktree(repo, { slug: 'commondir race' });
+    expect(created.branch).toBe('wt/commondir-race');
+    expect(created.path).toBe(target);
+    expect(registeredWorktrees(repo)).toContain(realpathSync(target));
+    expect(git(target, 'branch', '--show-current')).toBe('wt/commondir-race');
+
+    const results = readFileSync(addResultLog, 'utf8').trim().split('\n');
+    expect(results).toEqual(['128', '0']);
+    expect(readFileSync(addStderrLog, 'utf8')).toMatch(/fatal: failed to read .*worktrees\/repo-wt-sibling-race\/commondir:/);
+    const envs = readFileSync(addEnvLog, 'utf8').trim().split('\n');
+    expect(envs).toEqual([
+      'LC_ALL= LC_MESSAGES=C LANGUAGE=C LC_CTYPE=zh_CN.UTF-8',
+      'LC_ALL= LC_MESSAGES=C LANGUAGE=C LC_CTYPE=zh_CN.UTF-8',
+    ]);
+  }, 30_000);
+
+  it('fails after bounded retries when sibling worktree commondir corruption persists (#5853)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const target = join(tempRoot, 'repo-wt-commondir-broken');
+    const raceMetadata = join(repo, '.git', 'worktrees', 'repo-wt-sibling-broken');
+    const raceDone = join(tempRoot, 'commondir-broken.done');
+    const addResultLog = join(tempRoot, 'broken-results.log');
+    const listCountLog = join(tempRoot, 'broken-list-count.log');
+    useGitShim({
+      WT_TEST_COMMONDIR_RACE_TARGET: target,
+      WT_TEST_COMMONDIR_RACE_METADATA: raceMetadata,
+      WT_TEST_COMMONDIR_RACE_DONE: raceDone,
+      WT_TEST_COMMONDIR_RACE_PERSIST: '1',
+      WT_TEST_ADD_RESULT_LOG: addResultLog,
+      WT_TEST_LIST_COUNT: listCountLog,
+      WT_TEST_FAIL_LIST_CALL: '0',
+    });
+
+    await expect(createRepoWorktree(repo, { slug: 'commondir broken' })).rejects.toThrow(/commondir/);
+    const results = readFileSync(addResultLog, 'utf8').trim().split('\n');
+    expect(results).toEqual(['128']);
+    // Bounded retries on `worktree list --porcelain` ran during both the safety
+    // probe and failure cleanup without re-running `worktree add` on an unknown
+    // registry state.
+    expect(Number(readFileSync(listCountLog, 'utf8').trim())).toBeGreaterThanOrEqual(8);
+  }, 30_000);
+
+  it('preserves every non-message locale category inside the checkout hook when forcing C messages (#5878)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const hookLog = join(tempRoot, 'hook-locale.log');
+    // A real post-checkout hook records the effective locale environment it
+    // inherits. LC_ALL is the caller's unified locale; forcing LC_MESSAGES=C
+    // must not revert COLLATE/NUMERIC/TIME/MONETARY to LANG.
+    writeFileSync(
+      join(repo, '.git', 'hooks', 'post-checkout'),
+      [
+        '#!/bin/sh',
+        '{',
+        '  echo "LC_ALL=${LC_ALL-<unset>}"',
+        '  echo "LC_CTYPE=${LC_CTYPE-<unset>}"',
+        '  echo "LC_COLLATE=${LC_COLLATE-<unset>}"',
+        '  echo "LC_NUMERIC=${LC_NUMERIC-<unset>}"',
+        '  echo "LC_TIME=${LC_TIME-<unset>}"',
+        '  echo "LC_MONETARY=${LC_MONETARY-<unset>}"',
+        '  echo "LC_MESSAGES=${LC_MESSAGES-<unset>}"',
+        `} > "${hookLog}"`,
+        'exit 0',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    vi.stubEnv('LC_ALL', 'zh_CN.UTF-8');
+    vi.stubEnv('LANG', 'C.UTF-8');
+
+    const created = await createRepoWorktree(repo, { slug: 'locale preserve' });
+    expect(created.branch).toBe('wt/locale-preserve');
+
+    const seen = Object.fromEntries(
+      readFileSync(hookLog, 'utf8').trim().split('\n').map(line => {
+        const eq = line.indexOf('=');
+        return [line.slice(0, eq), line.slice(eq + 1)];
+      }),
+    );
+    // LC_ALL is removed so LC_MESSAGES=C wins; each category it used to cover
+    // is materialized to its effective value instead of falling back to LANG.
+    expect(seen.LC_ALL).toBe('<unset>');
+    expect(seen.LC_MESSAGES).toBe('C');
+    for (const category of ['LC_CTYPE', 'LC_COLLATE', 'LC_NUMERIC', 'LC_TIME', 'LC_MONETARY']) {
+      expect(seen[category]).toBe('zh_CN.UTF-8');
+    }
+  }, 30_000);
+
+  it('cuts the registry probe to the remaining deadline and starts no add afterwards (#5878)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    vi.stubEnv('BOTMUX_WORKTREE_CREATE_TIMEOUT_MS', '1000');
+    const target = join(tempRoot, 'repo-wt-deadline');
+    const raceMetadata = join(repo, '.git', 'worktrees', 'repo-wt-sibling-deadline');
+    const raceDone = join(tempRoot, 'deadline.done');
+    const addAttemptLog = join(tempRoot, 'deadline-add-attempts.log');
+    const listDelayMarker = join(tempRoot, 'list-delay.armed');
+    // Touched only after the shim's delayed sleep finishes. If the probe inherits
+    // the deadline it is killed mid-sleep, so this marker must never appear.
+    const listDoneMarker = join(tempRoot, 'list-delay.done');
+    useGitShim({
+      WT_TEST_COMMONDIR_RACE_TARGET: target,
+      WT_TEST_COMMONDIR_RACE_METADATA: raceMetadata,
+      WT_TEST_COMMONDIR_RACE_DONE: raceDone,
+      WT_TEST_ADD_ATTEMPT_LOG: addAttemptLog,
+      // Longer than the 1000ms creation budget; gated on DONE + a one-shot
+      // marker so only the post-failure probe is delayed.
+      WT_TEST_LIST_DELAY_SECS: '1.5',
+      WT_TEST_LIST_DELAY_MARKER: listDelayMarker,
+      WT_TEST_LIST_DONE_MARKER: listDoneMarker,
+    });
+
+    // The probe inherits the remaining deadline and is cut off before the
+    // delayed list returns; the original metadata error is rethrown and no
+    // second `worktree add` is launched past the deadline.
+    await expect(createRepoWorktree(repo, { slug: 'deadline' })).rejects.toThrow(/commondir/);
+    const attempts = readFileSync(addAttemptLog, 'utf8').trim().split('\n').filter(Boolean);
+    expect(attempts).toEqual(['1']);
+    // Pins deadline propagation into the probe itself: without it the delayed
+    // list would run to completion and create this marker (the post-probe
+    // deadline check alone would still suppress the second add).
+    expect(existsSync(listDoneMarker)).toBe(false);
+  }, 30_000);
+
   it('lets a burst of queued creations share one base fetch, while a later creation fetches again', async () => {
     const { repo } = makeUpstreamAndClone();
     const fetchLog = join(tempRoot, 'fetches.log');
-    useGitShim({ WT_TEST_FETCH_LOG: fetchLog });
+    const commonDirLog = join(tempRoot, 'common-dir.log');
+    const holdReady = join(tempRoot, 'fetch-hold.ready');
+    const holdGo = join(tempRoot, 'fetch-hold.go');
+    useGitShim({
+      WT_TEST_FETCH_LOG: fetchLog,
+      WT_TEST_COMMON_DIR_LOG: commonDirLog,
+      WT_TEST_FETCH_HOLD_READY: holdReady,
+      WT_TEST_FETCH_HOLD_GO: holdGo,
+    });
     const fetches = () => (existsSync(fetchLog) ? readFileSync(fetchLog, 'utf-8').trim().split('\n') : []);
+    const commonDirCalls = () => (existsSync(commonDirLog)
+      ? readFileSync(commonDirLog, 'utf-8').trim().split('\n').filter(Boolean).length
+      : 0);
 
-    await Promise.all(Array.from({ length: 6 }, () => createRepoWorktree(repo, { slug: 'burst' })));
-    // The first holder's fetch started before the others asked; the second
-    // started after all of them, so it serves every remaining one.
-    const burst = fetches().length;
-    expect(burst).toBeGreaterThanOrEqual(1);
-    expect(burst).toBeLessThanOrEqual(2);
+    const first = createRepoWorktree(repo, { slug: 'burst' });
+    const rest: Array<ReturnType<typeof createRepoWorktree>> = [];
+    try {
+      await vi.waitFor(() => expect(existsSync(holdReady)).toBe(true), { timeout: 30_000, interval: 10 });
+      rest.push(...Array.from({ length: 5 }, () => createRepoWorktree(repo, { slug: 'burst' })));
+      // Every creation records requestedAt immediately before its
+      // `rev-parse --git-common-dir` call. Wait for all six (the holder plus the
+      // five queued ones) before releasing the first fetch; a fixed delay cannot
+      // prove the queued requests reached that timestamp under load.
+      await vi.waitFor(() => expect(commonDirCalls()).toBeGreaterThanOrEqual(6), { timeout: 30_000, interval: 5 });
+      // The stamp comparison is deliberately strict. Cross a millisecond
+      // boundary after the final request so the second fetch cannot share its
+      // timestamp and conservatively trigger another fetch.
+      const allRequestedAt = Date.now();
+      await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(allRequestedAt), { timeout: 5_000, interval: 1 });
+      writeFileSync(holdGo, '');
+      await Promise.all([first, ...rest]);
+      // The first fetch started before any of the others asked, so the second
+      // lock holder fetches once; its start timestamp then postdates every
+      // remaining request's requestedAt, so they all skip it. Exactly two.
+      const burst = fetches().length;
+      expect(burst).toBe(2);
 
-    await createRepoWorktree(repo, { slug: 'later' });
-    expect(fetches()).toHaveLength(burst + 1);
-  });
+      await createRepoWorktree(repo, { slug: 'later' });
+      expect(fetches()).toHaveLength(burst + 1);
+    } finally {
+      // Never leave the real git process trapped in its barrier after a failed
+      // readiness wait or assertion.
+      if (!existsSync(holdGo)) writeFileSync(holdGo, '');
+      await Promise.allSettled([first, ...rest]);
+    }
+  }, 60_000);
 
   it('keeps a branch someone creates while botmux fetches it, even when the checkout then fails', async () => {
     const { repo } = makeUpstreamAndClone();

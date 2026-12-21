@@ -259,7 +259,7 @@ describe('correlated async answer adversarial production probes', () => {
       getStrictOwnerOpenId: () => undefined,
       beginReplyTargetTurn, identityPublicationConflicted: () => false,
       identityModelForPublication: () => 'proven', localeForBot: () => 'en',
-      triggerUserAuthEnabledFor: () => true, streamingCardDisabledFor: () => false,
+      triggerUserAuthEnabledFor: () => true, startTurnReceivedReaction: () => undefined,
     });
     Object.assign(scope.askSession, { scope: 'thread', activeInteractiveTurn: {
       turnId: 'om_original', caller: { senderType: 'user', requestLarkAppId: 'app', requestUserOpenId: 'ou_other' },

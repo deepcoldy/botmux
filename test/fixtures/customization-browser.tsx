@@ -13,6 +13,6 @@ if (roster.lark !== undefined) publishProviderRoster('lark', roster.lark);
 if (roster.wecom !== undefined) publishProviderRoster('wecom', roster.wecom);
 (window as unknown as {__publishRoster: typeof publishProviderRoster}).__publishRoster = publishProviderRoster;
 // 应用里的 main 带着给侧栏外壳用的宽度补偿，夹具没有外壳，这里把宽度与外边距复原。
-createRoot(document.getElementById('root')!).render(<main style={{padding: 24, width: 'auto', marginRight: 0}}><CustomizationPage /></main>);
+createRoot(document.getElementById('root')!).render(<main style={{padding: 24, width: 'auto', marginRight: 0, height: '100vh', boxSizing: 'border-box', flex: 'none'}}><CustomizationPage /></main>);
 const modalRoot = document.body.appendChild(document.createElement('div'));
 createRoot(modalRoot).render(<ConfirmModalRoot />);

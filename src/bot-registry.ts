@@ -1,4 +1,5 @@
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
+import { antigravityTransport } from './services/antigravity-transport.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
 import {
   isQoderPermissionModeAllowed,
@@ -1390,6 +1391,38 @@ export interface OncallChat {
   chatId: string;
   /** Default working directory used for every new topic spawned in this chat. */
   workingDir: string;
+}
+
+/**
+ * Canonicalize raw `oncallChats` from bots.json / a committed RMW snapshot to
+ * the in-memory {@link OncallChat} shape: drop entries that are not objects
+ * with string `chatId`/`workingDir` and keep only those two fields (strips
+ * legacy extra keys). This is the single normalization boundary shared by
+ * `loadBotConfigs`, the mtime disk refresh, and post-commit memory publish, so
+ * a raw committed snapshot can never bypass loader filtering (#5885 review).
+ */
+export function normalizeOncallChats(raw: unknown): OncallChat[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OncallChat[] = [];
+  for (const c of raw) {
+    if (c && typeof c === 'object'
+      && typeof (c as { chatId?: unknown }).chatId === 'string'
+      && typeof (c as { workingDir?: unknown }).workingDir === 'string') {
+      out.push({ chatId: (c as { chatId: string }).chatId, workingDir: (c as { workingDir: string }).workingDir });
+    }
+  }
+  return out;
+}
+
+/**
+ * Canonicalize the auto-bind tombstone list to strings only. Mirrors the
+ * `loadBotConfigs` filter; a missing/non-array field normalizes to `[]` so a
+ * post-commit publish always represents the authoritative empty list instead
+ * of skipping the in-memory update (#5885 review).
+ */
+export function normalizeAutoboundChats(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((x): x is string => typeof x === 'string');
 }
 
 /**
@@ -2804,12 +2837,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   followUpReply?: boolean;
   /**
-   * Opt-in (default off): when the AI watches a long-running background task
-   * (CI, builds, logs), keep intermediate waiting updates inside the
-   * thinking/progress fold instead of posting new chat messages; the initial
-   * reply, user-actionable questions, and the final report when the task
-   * finishes/fails/times out are still sent normally. Persisted only when
-   * true; pushed live to running workers via `set_fold_background_updates`.
+   * Default ON: when the AI watches a long-running background task (CI, builds,
+   * logs), keep intermediate waiting updates inside the thinking/progress fold
+   * instead of posting new chat messages; the initial reply, user-actionable
+   * questions, and the final report when the task finishes/fails/times out are
+   * still sent normally. Only explicit false is persisted; true/absent both mean
+   * enabled. Changes are pushed live via `set_fold_background_updates`.
    */
   foldBackgroundUpdates?: boolean;
   /**
@@ -4016,16 +4049,8 @@ function refreshRegisteredOncallChatsFromDisk(): void {
     const chats = new Map<string, OncallChat>();
     for (const entry of raw) {
       if (!entry || typeof entry.larkAppId !== 'string') continue;
-      const botChats: OncallChat[] = [];
-      if (Array.isArray(entry.oncallChats)) {
-        for (const chat of entry.oncallChats) {
-          if (chat && typeof chat.chatId === 'string' && typeof chat.workingDir === 'string') {
-            const normalized = { chatId: chat.chatId, workingDir: chat.workingDir };
-            botChats.push(normalized);
-            chats.set(normalized.chatId, normalized);
-          }
-        }
-      }
+      const botChats = normalizeOncallChats(entry.oncallChats);
+      for (const chat of botChats) chats.set(chat.chatId, chat);
       byAppId.set(entry.larkAppId, botChats);
     }
 
@@ -5149,6 +5174,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     const existingAppServer = normalizeExistingAppServerConfig(
       entry.existingAppServer,
       `Bot config [${i}].existingAppServer`,
+      entryCliId,
     );
     // Malformed input throws instead of degrading to off: an operator who typo'd
     // a tool name would otherwise believe a credential boundary is enforced
@@ -5177,11 +5203,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       }
     }
     if (existingAppServer) {
-      if (entryCliId !== 'codex' && entryCliId !== 'codex-app') {
-        throw new Error(`Bot config [${i}]: existingAppServer is supported only for cliId "codex" or "codex-app"`);
+      if (entryCliId !== 'codex' && entryCliId !== 'codex-app' && entryCliId !== 'antigravity') {
+        throw new Error(`Bot config [${i}]: existingAppServer is supported only for cliId "codex", "codex-app", or "antigravity"`);
       }
       if (entry.codexRpcInput === true) {
         throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with codexRpcInput`);
+      }
+      if (entryCliId === 'antigravity') {
+        // Match worker parsing byte-for-byte; no validator-only normalization.
+        const transport = antigravityTransport(entry.env);
+        if (transport !== 'terminal') {
+          throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with AGY_BOTMUX_TRANSPORT=${entry.env?.AGY_BOTMUX_TRANSPORT}`);
+        }
       }
       if (typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim()) {
         throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with wrapperCli`);
@@ -5199,12 +5232,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
 
     let oncallChats: OncallChat[] | undefined;
     if (Array.isArray(entry.oncallChats)) {
-      oncallChats = entry.oncallChats
-        .filter((c: any) => c && typeof c.chatId === 'string' && typeof c.workingDir === 'string')
-        .map((c: any) => ({
-          chatId: c.chatId,
-          workingDir: c.workingDir,
-        }));
+      oncallChats = normalizeOncallChats(entry.oncallChats);
     }
 
     let allowedChatGroups: string[] | undefined;
@@ -5249,8 +5277,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
 
     let defaultOncallAutoboundChats: string[] | undefined;
     if (Array.isArray(entry.defaultOncallAutoboundChats)) {
-      defaultOncallAutoboundChats = entry.defaultOncallAutoboundChats
-        .filter((x: any): x is string => typeof x === 'string');
+      defaultOncallAutoboundChats = normalizeAutoboundChats(entry.defaultOncallAutoboundChats);
     }
 
     // Shared normalizer (with substitute-mode-store): keeps a disabled config's
@@ -6073,7 +6100,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true || undefined,
       goalStatusCard: entry.goalStatusCard === true || undefined,
       followUpReply: entry.followUpReply === true || undefined,
-      foldBackgroundUpdates: entry.foldBackgroundUpdates === true || undefined,
+      foldBackgroundUpdates: entry.foldBackgroundUpdates === false ? false : undefined,
       privateCard: entry.privateCard === true || undefined,
       replyCardActions: entry.replyCardActions === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).

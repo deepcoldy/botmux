@@ -194,6 +194,7 @@ export function classifyOfflineColdRestoreSettlement(input: {
   hasContract: boolean;
   turnId?: string;
   contractPhase?: ExecutionPhase;
+  deploymentActivationConsumed?: boolean;
 }): 'settle_offline' | 'defer_to_fork' {
   if (!input.queuedActivationPending || input.isCodexApp || input.isRemoteBackend) {
     return 'defer_to_fork';
@@ -201,11 +202,9 @@ export function classifyOfflineColdRestoreSettlement(input: {
   if (input.backingMode !== 'cold_restore') {
     return 'defer_to_fork';
   }
-  if (input.isDurableArgvCli && !input.isRawInput
-    && !isExecutionPhaseConfirmedBeyondSubmitting(input.contractPhase)) {
-    return 'defer_to_fork';
-  }
-  if (!input.hasContract || !input.turnId || !isExecutionPhaseConfirmedBeyondSubmitting(input.contractPhase)) {
+  const confirmedByHistory = input.deploymentActivationConsumed && input.contractPhase === 'reconciling'
+    && !input.isRawInput && !input.isDurableArgvCli;
+  if (!input.hasContract || !input.turnId || (!confirmedByHistory && !isExecutionPhaseConfirmedBeyondSubmitting(input.contractPhase))) {
     return 'defer_to_fork';
   }
   return 'settle_offline';

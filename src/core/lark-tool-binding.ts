@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { isHeadlessSessionChatId, larkTransportEnabled } from './types.js';
+import { isHeadlessSessionChatId, isSchedulePrivateSessionChatId, larkTransportEnabled } from './types.js';
 import { isRemoteBackendId } from './remote-cli-ids.js';
 import { normalizeBrand, type Brand } from '../im/lark/lark-hosts.js';
 import { applyLoginShellPathShim, findRealToolBinary, sessionIdentityDataDir, sessionIdentityBinDir, sessionVisiblePath } from './cli-identity.js';
@@ -93,7 +93,7 @@ export function sessionAccessKeyHeader(sessionId: string, env: NodeJS.ProcessEnv
  * a Lark bot can use that bot's tools without acquiring a chat transport. */
 export function larkToolIdentityEnabled(config: { chatId: string; apiOnly?: boolean; headless?: { id: string; source: string } }): boolean {
   return config.apiOnly !== true
-    && (larkTransportEnabled(config) || !!config.headless
+    && (larkTransportEnabled(config) || isSchedulePrivateSessionChatId(config.chatId) || !!config.headless
       && config.headless.source === 'cli' && isHeadlessId(config.headless.id)
       && headlessChatId(config.headless.id) === config.chatId);
 }
@@ -105,6 +105,7 @@ export interface LarkToolBindingFacts {
   headless?: { id: string; source: string };
   adoptMode?: boolean;
   existingAppServerEndpoint?: string;
+  sharedServer?: unknown;
   /** The backend the session actually runs on, not the bot's default. */
   backendType: import('../adapters/backend/types.js').BackendType;
 }
@@ -120,7 +121,7 @@ export type WorkflowLarkBindingMode = boolean | 'v3-ephemeral';
  * Old/adopt/remote sessions, external app-servers and ordinary workflow workers
  * do not use it. A daemon-registered v3 ephemeral attempt is the sole exception. */
 export function larkToolBindingEffective(config: LarkToolBindingFacts, workflow: WorkflowLarkBindingMode = false): boolean {
-  return !(workflow === true || config.adoptMode || config.existingAppServerEndpoint
+  return !(workflow === true || config.adoptMode || config.existingAppServerEndpoint || config.sharedServer
     || isRemoteBackendId(config.backendType) || !larkToolIdentityEnabled(config));
 }
 

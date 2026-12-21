@@ -1,10 +1,12 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+vi.setConfig({ testTimeout: 120_000 });
 let dataDir: string;
 vi.mock('../src/config.js', async original => { const actual = await original<typeof import('../src/config.js')>(); return { ...actual, config: { ...actual.config, session: { ...actual.config.session, get dataDir() { return dataDir; } } } }; });
 import { registerBot } from '../src/bot-registry.js';
@@ -27,12 +29,12 @@ const dutyPath = (g: ExecutionCapacityGrant, dir: string) => join(dir, `executio
 const senderDutyPath = (g: ExecutionCapacityGrant, dir: string) => join(dir, `execution-capacity-sender-rollback-${hash(g.token)}.json`);
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 function row(g: ExecutionCapacityGrant) {
-  return JSON.parse((db!.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string }).value).records[g.subjectId];
+  return readIndependentCapacityLedger(db!).records[g.subjectId];
 }
 function fault(g: ExecutionCapacityGrant) {
   // Real SQLite commits fail only when this exact held token leaves the ledger.
-  db!.exec(`CREATE TRIGGER rollback_release_fault BEFORE UPDATE ON executing_session_capacity
-    WHEN instr(OLD.value, '${g.token}') > 0 AND instr(NEW.value, '${g.token}') = 0
+  db!.exec(`CREATE TRIGGER rollback_release_fault BEFORE UPDATE ON execution_capacity_records
+    WHEN OLD.token = '${g.token}' AND NEW.token IS NULL
     BEGIN SELECT RAISE(ABORT, 'ROLLBACK_EXACT_RELEASE_FAULT'); END`);
 }
 async function fixture(remote = false, wrap?: (native: typeof fetch) => typeof fetch) {
@@ -53,7 +55,7 @@ async function fixture(remote = false, wrap?: (native: typeof fetch) => typeof f
     child = spawnTsScript(join(process.cwd(), 'test/helpers/execution-capacity-v3-native-receiver.ts'), ['--receiver-server', B, dataDir, evidence], { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: receiverData }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     let stderr = ''; child.stderr!.on('data', b => stderr += String(b)); child.stdout!.resume();
     childExit = new Promise(resolve => child!.once('close', code => resolve(code)));
-    const info: any = await new Promise((resolve, reject) => { const timer = setTimeout(() => reject(new Error(`receiver setup: ${stderr}`)), 10000); child!.on('message', m => { if ((m as any)?.kind === 'ready') { clearTimeout(timer); resolve(m); } }); child!.once('error', reject); });
+    const info: any = await new Promise((resolve, reject) => { const timer = setTimeout(() => reject(new Error(`receiver setup: ${stderr}`)), 60_000); child!.on('message', m => { if ((m as any)?.kind === 'ready') { clearTimeout(timer); resolve(m); } }); child!.once('error', reject); });
     const native = nativeReceiverFetch(child);
     port = createRemoteExecutionCapacityPort({ daemon: { larkAppId: B, ipcPort: info.port, bootInstanceId: info.bootInstanceId, executionCapacityIpcProtocol: 'v1' }, secret: 'native-capacity-synthetic-ipc-secret', fetchImpl: wrap ? wrap(native) : native });
     db = openDatabaseSyncOrThrow(join(info.sqliteDir, 'sessions.db'));

@@ -86,6 +86,7 @@ let dir: string;
 beforeEach(async () => {
   renewed = null;
   __resetUnattendedNoticesForTest();
+  __resetPlatformAuthorizationRequestForTest();
   __resetPlatformScopeFallbackForTest();
   vi.mocked(generateBotAuthUrl).mockClear();
   (await import('../src/services/person-directory.js')).__resetPersonDirectoryForTest();
@@ -742,11 +743,45 @@ describe('unattended turns (scheduled and background)', () => {
       expect(platformRequest).not.toHaveBeenCalled();
     });
 
+    it('probes platform-backed capabilities at creation and delivers the direct in-place precheck card', async () => {
+      const inPlaceDelivery = vi.fn(async () => undefined);
+      await offerAuthorizationAtCreation({
+        botConfig: { larkAppId: 'cli_bot', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
+          triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, credentialSource: 'auto', capabilities: ['bytecloud'] }) } as any,
+        openId: ALICE, locale: 'zh', sendDirect: send,
+        requestContext: { sessionId: SESSION, turnId: TURN, inPlaceDelivery },
+      });
+      expect(platformRequest).toHaveBeenCalledTimes(1);
+      expect(platformRequest.mock.calls[0]![0]).toMatchObject({
+        sessionId: SESSION, turnId: TURN, skipDm: true, tools: ['bytedcli'],
+      });
+      expect(inPlaceDelivery).toHaveBeenCalledWith({
+        requestId: 'cr_1', authorizeUrl: 'https://platform.example.test/credentials?request=cr_1',
+        tools: ['bytedcli'],
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(requestGrant).not.toHaveBeenCalled();
+    });
+
+    it('does not probe or pop a card when trigger-user authorization is disabled', async () => {
+      const inPlaceDelivery = vi.fn(async () => undefined);
+      await offerAuthorizationAtCreation({
+        botConfig: { larkAppId: 'cli_bot', larkAppSecret: 's', brand: 'feishu',
+          triggerUserAuth: parseTriggerUserAuthConfig({ enabled: false, credentialSource: 'platform', capabilities: ['bytecloud'] }) } as any,
+        openId: ALICE, locale: 'zh', sendDirect: send,
+        requestContext: { sessionId: SESSION, turnId: TURN, inPlaceDelivery },
+      });
+      expect(platformRequest).not.toHaveBeenCalled();
+      expect(inPlaceDelivery).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    });
+
     it.each(['[reason=platform_timeout]', '[reason=platform_unreachable]', '[reason=platform_unavailable]', undefined])(
-      'an outage or nothing published (%s) gets nothing', async reason => {
+      'creation asks the platform again after an outage or missing publication (%s)', async reason => {
         await offer(() => reason && `BOTMUX_IDENTITY_MODE='denied'\n${reason}`);
+        expect(platformRequest).toHaveBeenCalledTimes(1);
         expect(send).not.toHaveBeenCalled();
-        expect(platformRequest).not.toHaveBeenCalled();
+        expect(requestGrant).not.toHaveBeenCalled();
       });
   });
 
@@ -960,16 +995,22 @@ describe('unattended turns (scheduled and background)', () => {
       expect(send).toHaveBeenCalledTimes(1);
     });
 
-    it('requests no platform grant, and a platform-sourced credential is not judged', async () => {
+    it('platform-backed creation probes readiness without requesting a local grant or sending a card when covered', async () => {
       bytedcliJwts.clear();
       const requestGrant = vi.fn(async () => ({ ok: false, reason: 'network', error: 'x' }) as any);
       __setPlatformCredentialDepsForTest({
         readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
         resolveUnionId: async () => 'on_alice', requestGrant,
       });
-      await offer(['bytecloud'], 'auto');
-      expect(requestGrant).not.toHaveBeenCalled();
-      expect(send).not.toHaveBeenCalled();
+      const platformRequest = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
+        .mockResolvedValue({ ok: true, status: 'ready', requestId: 'cr_creation' });
+      try {
+        await offer(['bytecloud'], 'auto');
+        expect(platformRequest).toHaveBeenCalledTimes(1);
+        expect(platformRequest.mock.calls[0]![0]).toMatchObject({ tools: ['bytedcli'] });
+        expect(requestGrant).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+      } finally { platformRequest.mockRestore(); }
     });
   });
 });

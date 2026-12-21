@@ -239,15 +239,15 @@ describe('dispatch launch versioned codecs', () => {
     })).toThrow('invalid target-default topic launch');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), launchIdentity: { ...identity, backendType: 'riff' },
-    })).toThrow('Invalid enum value');
+    })).toThrow('Invalid option: expected one of');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), state: 'awaiting_proof', rootMessageId: 'r', targetSessionId: 's',
       kickoffTurnId: 't', workerGeneration: 0,
-    })).toThrow('greater than 0');
+    })).toThrow('expected number to be >0');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), state: 'awaiting_proof', rootMessageId: 'r', targetSessionId: 's',
       kickoffTurnId: 't', workerGeneration: Number.MAX_SAFE_INTEGER + 1,
-    })).toThrow('less than or equal');
+    })).toThrow('expected number to be <=');
   });
 
   it('pins target-default invariants: null override requires a topic start without caller delegation', () => {
@@ -309,7 +309,7 @@ describe('dispatch launch versioned codecs', () => {
       ...common, state: 'created', effectiveOverride: prepared.effectiveOverride,
     })).toThrow('Unrecognized key');
     expect(() => parseDispatchLaunchOperation({ ...common, state: 'prepared' }))
-      .toThrow('Required');
+      .toThrow('expected object, received undefined');
     expect(() => parseDispatchLaunchOperation({
       ...prepared, state: 'prepared', rootMessageId: 'root',
     })).toThrow('Unrecognized key');

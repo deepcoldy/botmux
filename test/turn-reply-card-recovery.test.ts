@@ -26,15 +26,33 @@ vi.mock('../src/services/group-context-runtime.js', () => ({ observePublishedGro
 const key = { larkAppId: 'app_probe', sessionId: 'session_probe', turnId: 'om_probe' };
 const input = { mode: 'unified' as const, chatId: 'oc_probe', rootId: 'om_root' };
 
+const realSetTimeout = globalThis.setTimeout;
 // Let actual filesystem callbacks settle without entering the fake timer queue.
 async function yieldIO() { for (let i = 0; i < 10; i++) await stat(tmpdir()); }
 
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(r => resolve=r); return {promise,resolve}; }
+// Under high-load Bun shards, cached stat(tmpdir()) can burn 300 tight iterations
+// in ~100ms before concurrent file-lock threadpool I/O finishes (#4083). Keep a
+// zero-sleep fast path for the first 40 rounds, then interleave a 5ms real timer
+// yield bounded by a 15s real wall-clock deadline.
 async function drain<T>(p: Promise<T>): Promise<T> {
- let done=false; const watched=p.finally(()=>{done=true});
- for(let i=0;i<300 && !done;i++){ await yieldIO(); await vi.advanceTimersByTimeAsync(50); }
- if(!done) throw new Error('probe clock drain timed out');
- return watched;
+  let done = false; const watched = p.finally(() => { done = true; });
+  const startedAt = performance.now();
+  const maxWallMs = 15_000;
+  let iterations = 0;
+  for (; iterations < 2_000 && !done; iterations++) {
+    await yieldIO();
+    await vi.advanceTimersByTimeAsync(50);
+    if (done) break;
+    if (iterations >= 40) {
+      if (performance.now() - startedAt >= maxWallMs) break;
+      await new Promise<void>(resolve => realSetTimeout(resolve, 5));
+    }
+  }
+  if (!done) {
+    throw new Error(`probe clock drain timed out (iterations=${iterations}, elapsedMs=${Math.round(performance.now() - startedAt)})`);
+  }
+  return watched;
 }
 describe('reply-card recovery under partial writes and overlapping writers', () => {
  let dir: string; let store: TurnReplyCardStore; let io: TurnReplyCardTransport;

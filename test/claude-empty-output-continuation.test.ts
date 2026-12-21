@@ -40,6 +40,7 @@ import {
   hasTrailingBridgeSentinelLine,
   isBridgeNothingToSendFinal,
   isFinalBridgeSendMarker,
+  parseTrailingBridgeNeedsInput,
   shouldSuppressBridgeEmit,
 } from '../src/services/bridge-fallback-gate.js';
 import {
@@ -318,6 +319,7 @@ function createEmptyOutputHarness(opts: { durationMarkerSeen?: boolean } = {}): 
     trailingAssistantText,
     isClaudeMemoryToolUse,
     hasTrailingBridgeSentinelLine,
+    parseTrailingBridgeNeedsInput,
     bridgeGateInputForTurn,
     usageLimitTracker: { noteTurnCompleted: () => {} },
     isBridgeNothingToSendFinal,

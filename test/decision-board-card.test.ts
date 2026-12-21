@@ -13,6 +13,7 @@ import {
   DECISION_CARD_ACTION_PICK,
   DECISION_CARD_NOTE_FIELD,
   buildDecisionCard,
+  decisionCardHash,
 } from '../src/core/decision-board/card.js';
 import { handleDecisionCardAction, setDecisionCardService } from '../src/core/decision-board/card-action.js';
 import { DECISION_CARD_MAX_OPTIONS, normalizeStewardConfig, type StewardConfig } from '../src/core/decision-board/model.js';
@@ -66,6 +67,86 @@ function makeService(locale: 'zh' | 'en' = 'zh'): DecisionBoardService {
       isCardGone: error => error instanceof GoneError,
     },
   });
+}
+
+/** 飞书已按 uuid 受理新卡、但响应可能丢失；同 uuid 重试只回放到首次受理的消息与内容。 */
+function useReplayingCardTransport() {
+  service.close();
+  const base = makeService();
+  const deps = (base as any).deps as DecisionBoardServiceDeps;
+  base.close();
+  const attempts: Array<{ chatId: string; card: any; uuid: string }> = [];
+  const physical = new Map<string, { chatId: string; card: any; messageId: string; uuid: string }>();
+  const byMessageId = new Map<string, { chatId: string; card: any; messageId: string; uuid: string }>();
+  let drop: { gate: Promise<void>; release: () => void } | undefined;
+  let replayGate: { gate: Promise<void>; release: () => void; entered: () => void } | undefined;
+  const trackedDeps: DecisionBoardServiceDeps = {
+    ...deps,
+    cards: {
+      ...deps.cards,
+      sendCard: async (chatId: string, cardJson: string, uuid: string) => {
+        const card = JSON.parse(cardJson);
+        attempts.push({ chatId, card, uuid });
+        const replay = physical.get(uuid);
+        if (replay) {
+          if (replayGate) {
+            const gate = replayGate;
+            replayGate = undefined;
+            gate.entered();
+            await gate.gate;
+          }
+          return replay.messageId;
+        }
+        const messageId = `om_card_${sent.length + 1}`;
+        const accepted = { chatId, card, messageId, uuid };
+        physical.set(uuid, accepted);
+        byMessageId.set(messageId, accepted);
+        sent.push(accepted);
+        const interrupted = drop;
+        drop = undefined;
+        if (interrupted) {
+          await interrupted.gate;
+          throw new Error('response lost after the card was accepted');
+        }
+        return messageId;
+      },
+      updateCard: async (messageId: string, cardJson: string) => {
+        await updateImpl(messageId);
+        const card = JSON.parse(cardJson);
+        updated.push({ messageId, card });
+        const current = byMessageId.get(messageId);
+        if (current) current.card = card;
+      },
+    },
+  };
+  const makeTracked = () => {
+    const next = new DecisionBoardService(trackedDeps);
+    (next.cards as any).deps.retryDelays = [];
+    return next;
+  };
+  service = makeTracked();
+  return {
+    attempts,
+    byMessageId,
+    restart(): void {
+      service.close();
+      service = makeTracked();
+    },
+    dropNextResponse(): () => void {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      drop = { gate, release };
+      return release;
+    },
+    gateReplayNext(): { release: () => void; entered: Promise<void> } {
+      let release!: () => void;
+      let enter!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const entered = new Promise<void>(resolve => { enter = resolve; });
+      replayGate = { gate, release, entered: enter };
+      return { release, entered };
+    },
+  };
 }
 
 beforeEach(() => {
@@ -639,7 +720,7 @@ describe('点击：选项改过之后', () => {
 });
 
 describe('半途失败与恢复', () => {
-  it('发卡失败：留下待发记录，之后任意一次同步（只改进展）补发；补发沿用同一个飞书去重键', async () => {
+  it('发卡失败：留下待发记录，之后任意一次同步（只改进展）补发；补发沿用同一个飞书去重键并对齐最新内容', async () => {
     const attempts: string[] = [];
     let fail = true;
     service.close();
@@ -752,10 +833,10 @@ describe('半途失败与恢复', () => {
 });
 
 describe('开关与管家群变化', () => {
-  it('关掉开关后：已发的卡收成只有链接，点了不写入；打开后下次变化恢复成能点的卡', async () => {
+  it('关掉开关后：已发的卡收成只有链接，点了不写入；打开后同轮内变化原地恢复成能点的卡', async () => {
     const seq = await addDecide();
     steward = { enabled: true, chatId: 'oc_steward', decisionCards: false };
-    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'closed' } }, { sessionId: 's' });
+    await service.cli({ action: 'set', ref: String(seq), fields: { progress: '关开关期间' } }, { sessionId: 's' });
     await service.cardsIdle();
     expect(callbackButtons(currentCard())).toHaveLength(0);
     const res = click(sent[0]!.card, { key: 'A' });
@@ -763,7 +844,7 @@ describe('开关与管家群变化', () => {
     expect(callbackButtons(res.card)).toHaveLength(0);
     expect(service.store().listBatches(APP)).toHaveLength(0);
     steward = { enabled: true, chatId: 'oc_steward' };
-    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await service.cli({ action: 'set', ref: String(seq), fields: { progress: '开开关恢复' } }, { sessionId: 's' });
     await service.cardsIdle();
     expect(pickButtons(currentCard())).toHaveLength(2);
     expect(sent).toHaveLength(1);
@@ -800,21 +881,1255 @@ describe('开关与管家群变化', () => {
   });
 });
 
+describe('跨轮重入待拍板沉底重发', () => {
+  it('decide → active → decide：先写新卡记录再收起旧卡，旧卡不泄露新一轮现状且无按钮，同轮后续修改仍原地更新', async () => {
+    const currentAtUpdate: Array<string | undefined> = [];
+    updateImpl = async () => { currentAtUpdate.push(service.store().getCard(APP, 1)?.messageId); };
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(sent).toHaveLength(1);
+
+    await service.cli({
+      action: 'set',
+      ref: String(seq),
+      fields: { state: 'decide', summary: '第二轮专属现状', question: '第二轮怎么定？' },
+      options: ['A=继续推进', 'B=暂缓'],
+    }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    expect(updated.at(-1)!.messageId).toBe('om_card_1');
+    // 严格先落新 messageId，再 PATCH 收起旧卡
+    expect(currentAtUpdate.at(-1)).toBe('om_card_2');
+    const retired = updated.at(-1)!.card;
+    expect(retired.header?.template).toBe('grey');
+    expect(cardText(retired)).toContain('已发起新一轮拍板，见下方');
+    expect(cardText(retired)).not.toContain('第二轮专属现状');
+    expect(callbackButtons(retired)).toHaveLength(0);
+    expect(linkButtons(retired)).toHaveLength(0);
+
+    // 同处于第二轮 decide 内改选项，仍原地更新新卡不重复发
+    await service.cli({ action: 'set', ref: String(seq), options: ['A=继续推进', 'B=暂缓', 'C=拆分'] }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(sent).toHaveLength(2);
+    expect(updated.at(-1)!.messageId).toBe('om_card_2');
+    expect(pickButtons(updated.at(-1)!.card)).toHaveLength(3);
+  });
+
+  it('同 key add 跨轮重入待拍板同样触发沉底重发，英文文案不绑定群聊措辞', async () => {
+    service.close();
+    service = makeService('en');
+    const first = await service.cli({
+      action: 'add', title: 'PR #2', fields: { key: 'pr:demo/repo#2', summary: 'Round 1', question: 'Ship?' },
+      options: ['A=Yes', 'B=No'], noChat: 'test',
+    }, { sessionId: 's' }) as { item: { seq: number } };
+    await service.cardsIdle();
+    await service.cli({ action: 'set', ref: String(first.item.seq), fields: { state: 'waiting' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    await service.cli({
+      action: 'add', title: 'PR #2', fields: { key: 'pr:demo/repo#2', state: 'decide', summary: 'Round 2 secret', question: 'Ship v2?' },
+      options: ['A=Ship', 'B=Hold'],
+    }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    const retired = updated.at(-1)!.card;
+    expect(cardText(retired)).toContain('A new decision round has been posted below');
+    expect(cardText(retired)).not.toContain('Round 2 secret');
+    expect(callbackButtons(retired)).toHaveLength(0);
+    expect(linkButtons(retired)).toHaveLength(0);
+  });
+
+  it('重发失败：保留旧卡记录不写空占位，重试与后续同步沿用同一幂等 uuid 并在成功后收起旧卡', async () => {
+    const attempts: string[] = [];
+    let failSend = false;
+    service.close();
+    const base = makeService();
+    const deps = (base as any).deps;
+    base.close();
+    service = new DecisionBoardService({ ...deps, cards: { ...deps.cards, sendCard: async (chatId: string, card: string, uuid: string) => {
+      attempts.push(uuid);
+      if (failSend) throw new Error('network timeout');
+      return deps.cards.sendCard(chatId, card, uuid);
+    } } });
+    (service.cards as any).deps.retryDelays = [10, 10];
+
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    const updatesBeforeReenter = updated.length;
+
+    failSend = true;
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide', question: '第二轮？' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    // 失败时旧卡记录保留且未提前收起
+    expect(sent).toHaveLength(1);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
+    expect(updated).toHaveLength(updatesBeforeReenter);
+
+    // 恢复网络后，一次无关进展更新应继承 reenter；沿用同一个 uuid 回放后还要 PATCH 到最新内容
+    failSend = false;
+    await service.cli({ action: 'set', ref: String(seq), fields: { progress: '补充进展' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(attempts).toHaveLength(3);
+    expect(attempts[2]).toBe(attempts[1]);
+    expect(updated.at(-1)!.messageId).toBe('om_card_1');
+    expect(cardText(updated.at(-1)!.card)).toContain('已发起新一轮拍板，见下方');
+    service.cards!.stop();
+  });
+
+  it('进程重启对账：按持久化 stateAt > createdAt 补发新一轮卡片，重复对账不重发', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    const cardBefore = service.store().getCard(APP, seq)!;
+
+    // 模拟重入待拍板时发卡失败后进程重启（时间推进使 stateAt > rec.createdAt）
+    sendImpl = async () => { throw new Error('crash before send'); };
+    service.store().updateItem(APP, seq, { state: 'decide', question: '重启后补发' }, 's', cardBefore.createdAt + 1_000);
+    service.cards!.stop();
+    service.close();
+
+    sendImpl = async () => {};
+    service = makeService();
+    await service.reconcileCards();
+    await service.reconcileCards();
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    expect(updated.at(-1)!.messageId).toBe('om_card_1');
+    expect(cardText(updated.at(-1)!.card)).toContain('已发起新一轮拍板，见下方');
+  });
+
+  it('收起旧卡失败不影响新卡落库；误点旧卡（即使同选项指纹）仍被 messageId 拦截并返回无按钮折叠卡', async () => {
+    const seq = await addDecide();
+    const round1Card = sent[0]!.card;
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    // 模拟旧卡超 14 天无法 PATCH
+    updateImpl = async messageId => { if (messageId === 'om_card_1') throw new GoneError('expired'); };
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+
+    // 即使第二轮与第一轮选项指纹完全相同，点旧卡 om_card_1 仍被拒写
+    const res = click(round1Card, { key: 'A', messageId: 'om_card_1' });
+    expect(res.toast!.type).toBe('warning');
+    expect(res.toast!.content).toContain('过期');
+    expect(res.toast!.content).not.toContain('管家群');
+    expect(callbackButtons(res.card)).toHaveLength(0);
+    expect(linkButtons(res.card)).toHaveLength(0);
+    expect(cardText(res.card)).toContain('已发起新一轮拍板，见下方');
+    expect(service.store().listBatches(APP)).toHaveLength(0);
+  });
+
+  it('发送窗口竞态：新卡未落库时，点旧卡（即使同选项指纹）被跨轮拦截；抢先点新卡被放行且不被误收起', async () => {
+    const seq = await addDecide();
+    const round1Card = sent[0]!.card;
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let releaseSend!: () => void;
+    let inFlightCard: any;
+    service.close();
+    const base = makeService();
+    const deps = (base as any).deps;
+    base.close();
+    service = new DecisionBoardService({ ...deps, cards: { ...deps.cards, sendCard: async (chatId: string, card: string, uuid: string) => {
+      inFlightCard = JSON.parse(card);
+      await new Promise<void>(resolve => { releaseSend = resolve; });
+      const messageId = `om_card_${sent.length + 1}`;
+      sent.push({ chatId, card: inFlightCard, messageId, uuid });
+      return messageId;
+    } } });
+
+    // 第二轮保持完全相同的选项与问题（askKey 相同），但新卡尚在 sendCard 飞行中、未写 putCard
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await new Promise(r => setTimeout(r, 0));
+    expect(inFlightCard).toBeDefined();
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
+
+    // Half A：点第一轮旧卡 om_card_1，必须按轮次拒绝并收起，绝不能写入第二轮
+    const oldClick = click(round1Card, { key: 'A', messageId: 'om_card_1' });
+    expect(oldClick.toast!.type).toBe('warning');
+    expect(oldClick.toast!.content).toContain('过期');
+    expect(callbackButtons(oldClick.card)).toHaveLength(0);
+    expect(cardText(oldClick.card)).toContain('已发起新一轮拍板，见下方');
+    expect(service.store().listBatches(APP)).toHaveLength(0);
+
+    // Half B：用户在新卡 om_card_2 刚到达客户端、putCard 尚未落库时抢先点击新卡，必须放行
+    const newClick = click(inFlightCard, { key: 'A', messageId: 'om_card_2' });
+    expect(newClick.toast!.type).toBe('success');
+    expect(newClick.deliver).toBeDefined();
+    expect(cardText(newClick.card)).toContain('正在交给管家');
+    expect(service.store().listBatches(APP)).toHaveLength(1);
+
+    // 放行 sendCard 与 deliver，确认新卡落库、旧卡收起、且最终状态刷新到新卡
+    releaseSend();
+    await newClick.deliver!();
+    await service.cardsIdle();
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    expect(updated.some(u => u.messageId === 'om_card_1' && cardText(u.card).includes('已发起新一轮拍板，见下方'))).toBe(true);
+    expect(updated.some(u => u.messageId === 'om_card_2' && cardText(u.card).includes('已交给管家'))).toBe(true);
+  });
+
+  it('阻塞 PATCH 期间连续切换状态（active → decide → active → decide）：排队同步只重发一张新卡', async () => {
+    const seq = await addDecide();
+    let releasePatch!: () => void;
+    let blockedOnce = false;
+    updateImpl = async messageId => {
+      if (!blockedOnce && messageId === 'om_card_1') {
+        blockedOnce = true;
+        await new Promise<void>(resolve => { releasePatch = resolve; });
+      }
+    };
+
+    // 触发 active 的原地 PATCH 并阻塞
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await new Promise(r => setTimeout(r, 0));
+    expect(blockedOnce).toBe(true);
+
+    // 在 PATCH 阻塞期间连续切换多轮，最终停在第三轮 decide
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide', question: '第二轮' } }, { sessionId: 's' });
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide', question: '第三轮' } }, { sessionId: 's' });
+
+    releasePatch();
+    await service.cardsIdle();
+
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(cardText(sent[1]!.card)).toContain('第三轮');
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    expect(updated.filter(u => u.messageId === 'om_card_1').at(-1)!.card.header?.template).toBe('grey');
+  });
+
+  it('同毫秒跨轮切换后重启对账：依靠单调轮次标识补发新卡，不依赖时间戳递增', async () => {
+    const seq = await addDecide();
+    const cardBefore = service.store().getCard(APP, seq)!;
+    // 与 cardBefore.createdAt 处于完全同一毫秒完成 decide → active → decide，且未发新卡即重启
+    service.store().updateItem(APP, seq, { state: 'active' }, 's', cardBefore.createdAt);
+    service.store().updateItem(APP, seq, { state: 'decide', question: '同毫秒第二轮' }, 's', cardBefore.createdAt);
+    expect(service.store().getItem(APP, seq)!.stateAt).toBe(cardBefore.createdAt);
+    service.close();
+
+    service = makeService();
+    await service.reconcileCards();
+    await service.reconcileCards();
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(cardText(sent[1]!.card)).toContain('同毫秒第二轮');
+    expect(updated.at(-1)!.messageId).toBe('om_card_1');
+    expect(cardText(updated.at(-1)!.card)).toContain('已发起新一轮拍板，见下方');
+  });
+
+  it('换群：仅改管家群配置不主动发卡；改选项触发换群发卡失败后，重启 reconcile 沿用同一 uuid 补发并收起旧卡', async () => {
+    const attempts: string[] = [];
+    let failSend = false;
+    service.close();
+    const base = makeService();
+    const deps = (base as any).deps;
+    base.close();
+    const makeTracked = () => new DecisionBoardService({ ...deps, cards: { ...deps.cards, sendCard: async (chatId: string, card: string, uuid: string) => {
+      attempts.push(uuid);
+      if (failSend) throw new Error('network timeout');
+      return deps.cards.sendCard(chatId, card, uuid);
+    } } });
+    service = makeTracked();
+
+    const seq = await addDecide();
+    steward = { enabled: true, chatId: 'oc_new' };
+
+    // 仅改管家群后只改进展或执行启动对账，不主动往新群发卡
+    await service.cli({ action: 'set', ref: String(seq), fields: { progress: '仅改配置后的进展' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    await service.reconcileCards();
+    expect(sent).toHaveLength(1);
+    expect(service.store().getCard(APP, seq)?.chatId).toBe('oc_steward');
+
+    // 同轮内改选项触发换群发卡，但首次发送失败
+    failSend = true;
+    await service.cli({ action: 'set', ref: String(seq), options: ['A=合', 'B=不合', 'C=拆'] }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(sent).toHaveLength(1);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
+    expect(service.store().getCard(APP, seq)?.pendingChatId).toBe('oc_new');
+
+    // 进程重启后 reconcileCards（create: false）应补发到 oc_new，沿用同一 uuid，并收起旧群卡片
+    service.cards!.stop();
+    service.close();
+    failSend = false;
+    service = makeTracked();
+    await service.reconcileCards();
+    expect(sent.map(s => [s.chatId, s.messageId])).toEqual([['oc_steward', 'om_card_1'], ['oc_new', 'om_card_2']]);
+    expect(attempts).toHaveLength(3);
+    expect(attempts[2]).toBe(attempts[1]);
+    expect(service.store().getCard(APP, seq)?.pendingChatId).toBeUndefined();
+    const oldCard = updated.filter(u => u.messageId === 'om_card_1').at(-1)!.card;
+    expect(cardText(oldCard)).toContain('管家群换了');
+    expect(cardText(oldCard)).not.toContain('已发起新一轮拍板，见下方');
+  });
+
+  it('旧卡点击收起文案按原因区分：换群提示已移至新群，同轮失效替换给通用过期提示，不误导「见下方」', async () => {
+    const seq = await addDecide();
+    const round1Card = sent[0]!.card;
+
+    // 1. 同轮因卡片失效（isCardGone）替换出 om_card_2 后，点旧卡 om_card_1
+    updateImpl = async messageId => { if (messageId === 'om_card_1') throw new GoneError('gone'); };
+    await service.cli({ action: 'set', ref: String(seq), options: ['A=合', 'B=再等'] }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    const goneClick = click(round1Card, { key: 'A', messageId: 'om_card_1' });
+    expect(goneClick.toast!.type).toBe('warning');
+    expect(callbackButtons(goneClick.card)).toHaveLength(0);
+    expect(linkButtons(goneClick.card)).toHaveLength(0);
+    expect(cardText(goneClick.card)).toContain('这张卡片已过期');
+    expect(cardText(goneClick.card)).not.toContain('已发起新一轮拍板，见下方');
+
+    // 2. 换群到 oc_new 后，点旧群 om_card_2
+    updateImpl = async () => {};
+    const oldGroupCard = sent[1]!.card;
+    steward = { enabled: true, chatId: 'oc_new' };
+    await service.cli({ action: 'set', ref: String(seq), options: ['A=合', 'B=再等等'] }, { sessionId: 's' });
+    await service.cardsIdle();
+    const movedClick = click(oldGroupCard, { key: 'A', messageId: 'om_card_2' });
+    expect(movedClick.toast!.type).toBe('warning');
+    expect(callbackButtons(movedClick.card)).toHaveLength(0);
+    expect(cardText(movedClick.card)).toContain('管家群换了');
+    expect(cardText(movedClick.card)).not.toContain('已发起新一轮拍板，见下方');
+  });
+
+  it('同毫秒跨轮 + 同选项 + 上一轮存在未处理决定：新一轮卡片不串显旧决定，点击同选项不误去重', async () => {
+    const sameMs = 1_800_000_000_000;
+    const { item } = service.store().addItem(APP, {
+      title: '同毫秒决定隔离', summary: '现状', question: '合不合？',
+      options: [{ key: 'A', label: '合' }, { key: 'B', label: '不合' }],
+      noChatReason: 'test',
+    }, 's', sameMs);
+    const seq = item.seq;
+    await service.cards!.sync(seq, { create: true });
+    await service.cardsIdle();
+    expect(sent).toHaveLength(1);
+
+    // 第一轮在同一毫秒提交选项 A 且保持未处理（handledAt 为空）
+    service.store().submitCard(APP, {
+      seq, choice: 'A', text: '', submitter: 'owner', nonce: 'r1-card', verify: () => {},
+    }, sameMs);
+
+    // 同一毫秒内完成 decide → active → decide（问题和选项完全不变）
+    service.store().updateItem(APP, seq, { state: 'active' }, 's', sameMs);
+    service.store().updateItem(APP, seq, { state: 'decide' }, 's', sameMs);
+    await service.cards!.sync(seq, { create: true });
+    await service.cardsIdle();
+
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    // 第二轮卡片不得串显第一轮的「已选 A」
+    expect(cardText(sent[1]!.card)).not.toContain('已选');
+
+    // 在第二轮新卡上点击相同选项 A，必须新建批次 #2，不得命中第一轮未处理决定的去重分支
+    const res = click(sent[1]!.card, { key: 'A', messageId: 'om_card_2' });
+    expect(res.toast!.type).toBe('success');
+    expect(res.toast!.content).not.toContain('已经交给管家');
+    expect(service.store().listBatches(APP)).toHaveLength(2);
+  });
+
+  it('换群发送结果未知后目标再变更：先找回并退休中间卡，再收敛到最终群', async () => {
+    let failSend = false;
+    service.close();
+    const base = makeService();
+    const deps = (base as any).deps;
+    base.close();
+    const makeTracked = () => new DecisionBoardService({ ...deps, cards: { ...deps.cards, sendCard: async (chatId: string, card: string, uuid: string) => {
+      if (failSend) throw new Error('network timeout');
+      return deps.cards.sendCard(chatId, card, uuid);
+    } } });
+    service = makeTracked();
+
+    // 场景 1：A → B 结果未知 → 改群 C；先按原 uuid 对齐 B，再补发 C，B 不留可点孤儿卡
+    const seq1 = await addDecide();
+    steward = { enabled: true, chatId: 'oc_b' };
+    failSend = true;
+    await service.cli({ action: 'set', ref: String(seq1), options: ['A=合', 'B=拆'] }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(service.store().getCard(APP, seq1)?.pendingChatId).toBe('oc_b');
+
+    steward = { enabled: true, chatId: 'oc_c' };
+    failSend = false;
+    service.cards!.stop();
+    await service.reconcileCards();
+    expect(sent.map(s => [s.chatId, s.messageId])).toEqual([
+      ['oc_steward', 'om_card_1'], ['oc_b', 'om_card_2'], ['oc_c', 'om_card_3'],
+    ]);
+    expect(service.store().getCard(APP, seq1)?.chatId).toBe('oc_c');
+    expect(service.store().getCard(APP, seq1)?.pendingChatId).toBeUndefined();
+    expect(cardText(updated.filter(u => u.messageId === 'om_card_1').at(-1)!.card)).toContain('管家群换了');
+    expect(callbackButtons(updated.filter(u => u.messageId === 'om_card_2').at(-1)!.card)).toHaveLength(0);
+
+    // 场景 2：C → D 结果未知后切回 C；同样先找回并退休 D，再恢复原群活卡
+    steward = { enabled: true, chatId: 'oc_d' };
+    failSend = true;
+    await service.cli({ action: 'set', ref: String(seq1), options: ['A=合', 'B=拆', 'C=等'] }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(service.store().getCard(APP, seq1)?.pendingChatId).toBe('oc_d');
+
+    steward = { enabled: true, chatId: 'oc_c' };
+    failSend = false;
+    service.cards!.stop();
+    await service.reconcileCards();
+    expect(sent.map(s => s.chatId)).toEqual(['oc_steward', 'oc_b', 'oc_c', 'oc_d', 'oc_c']);
+    expect(service.store().getCard(APP, seq1)?.chatId).toBe('oc_c');
+    expect(service.store().getCard(APP, seq1)?.pendingChatId).toBeUndefined();
+    expect(callbackButtons(updated.filter(u => u.messageId === 'om_card_4').at(-1)!.card)).toHaveLength(0);
+  });
+
+  it('旧库历史卡：无法确认为当前轮的旧按钮保守拒绝；确认为当前轮刷新后回填 round，后续同毫秒跨轮可正常重发', async () => {
+    const sameMs = 1_800_000_000_000;
+    const { item } = service.store().addItem(APP, {
+      title: '旧库历史卡', summary: '现状', question: '定不定？',
+      options: [{ key: 'A', label: '定' }, { key: 'B', label: '不定' }],
+      noChatReason: 'test',
+    }, 's', sameMs);
+    const seq = item.seq;
+    // 模拟旧构建迁移后 board_cards 存在 round 为 NULL 的历史卡片，且 createdAt 与 stateAt 同毫秒
+    service.store().putCard(APP, { seq, chatId: 'oc_steward', messageId: 'om_legacy', hash: 'legacy_hash' }, sameMs);
+    expect(service.store().getCard(APP, seq)?.round).toBeUndefined();
+
+    // 构造不含 round/chat 的旧构建按钮回调
+    const ask = pickButtons(service.cards!.render(seq)!.card)[0].behaviors[0].value.ask;
+    const legacyValue = { action: DECISION_CARD_ACTION_PICK, app: APP, seq: String(seq), ask, key: 'A' };
+
+    // 缺少 messageId 且无 round 的旧按钮保守拒绝
+    const noMsgClick = service.cardClick({ operatorOpenId: OWNER, value: legacyValue });
+    expect(noMsgClick.toast!.type).toBe('warning');
+    expect(service.store().listBatches(APP)).toHaveLength(0);
+
+    // reconcile 确认为当前轮并成功刷新后，原地补齐 round 且不重发新卡
+    await service.reconcileCards();
+    expect(sent).toHaveLength(0);
+    const refreshedLegacy = updated.at(-1)!;
+    expect(refreshedLegacy.messageId).toBe('om_legacy');
+    const backfilledRound = service.store().getCard(APP, seq)?.round;
+    expect(backfilledRound).toBe(service.store().stateRound(APP, seq));
+
+    // createdAt === stateAt：即使已回填 round，延迟到达的原始无 round 旧按钮仍被拒绝，且不会把活卡误收起
+    const delayedOldClick = service.cardClick({ operatorOpenId: OWNER, value: legacyValue, messageId: 'om_legacy' });
+    expect(delayedOldClick.toast!.type).toBe('warning');
+    expect(service.store().listBatches(APP)).toHaveLength(0);
+    expect(pickButtons(delayedOldClick.card)).toHaveLength(2);
+    expect(cardText(delayedOldClick.card)).not.toContain('已过期');
+
+    // 同一消息刷新后的新版按钮携带正确 round，可正常提交
+    const freshClick = click(refreshedLegacy.card, { key: 'A', messageId: 'om_legacy' });
+    expect(freshClick.toast!.type).toBe('success');
+    expect(service.store().listBatches(APP)).toHaveLength(1);
+
+    // 回填 round 后，即使在同一毫秒发生 decide → active → decide，reconcile 也能识别跨轮并重发新卡
+    service.store().updateItem(APP, seq, { state: 'active' }, 's', sameMs);
+    service.store().updateItem(APP, seq, { state: 'decide' }, 's', sameMs);
+    await service.reconcileCards();
+    expect(sent.map(s => s.messageId)).toEqual(['om_card_1']);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
+    expect(cardText(updated.filter(u => u.messageId === 'om_legacy').at(-1)!.card)).toContain('已发起新一轮拍板，见下方');
+
+    // 历史卡 createdAt > stateAt：正常同轮旧按钮（无 round）仍可正常提交
+    const { item: item2 } = service.store().addItem(APP, {
+      title: '旧库历史卡2', summary: '现状', question: '定不定？',
+      options: [{ key: 'A', label: '定' }, { key: 'B', label: '不定' }],
+      noChatReason: 'test',
+    }, 's', sameMs);
+    service.store().putCard(APP, { seq: item2.seq, chatId: 'oc_steward', messageId: 'om_legacy_2', hash: 'legacy_hash_2' }, sameMs + 10);
+    const ask2 = pickButtons(service.cards!.render(item2.seq)!.card)[0].behaviors[0].value.ask;
+    const legacyOk = service.cardClick({
+      operatorOpenId: OWNER,
+      value: { action: DECISION_CARD_ACTION_PICK, app: APP, seq: String(item2.seq), ask: ask2, key: 'A' },
+      messageId: 'om_legacy_2',
+    });
+    expect(legacyOk.toast!.type).toBe('success');
+    expect(service.store().listBatches(APP)).toHaveLength(2);
+  });
+});
+
+describe('发送响应丢失与配置竞态', () => {
+  it('首轮占位发送已受理但响应丢失后跨轮：原 uuid 回放后强制对齐，旧物理卡不冒充新轮活卡', async () => {
+    const transport = useReplayingCardTransport();
+    const release = transport.dropNextResponse();
+    const res = await service.cli({
+      action: 'add', title: '跨轮响应丢失', fields: { question: '第一轮怎么定？' },
+      options: ['A=方案一', 'B=方案二'], noChat: 'test',
+    }, { sessionId: 's' }) as { item: { seq: number } };
+    const seq = res.item.seq;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(transport.attempts).toHaveLength(1);
+
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cli({
+      action: 'set', ref: String(seq), fields: { state: 'decide', question: '第二轮怎么定？' },
+    }, { sessionId: 's' });
+    release();
+    await service.cardsIdle();
+    await service.reconcileCards();
+
+    const rec = service.store().getCard(APP, seq)!;
+    const live = transport.byMessageId.get(rec.messageId)!;
+    expect(live.card).toEqual(service.cards!.render(seq)!.card);
+    expect(click(live.card, { key: 'A', messageId: rec.messageId }).toast?.type).toBe('success');
+  });
+
+  it('首轮占位发送响应丢失后同轮改选项：沿用原 uuid 回放后强制刷新，物理卡可点新选项', async () => {
+    const transport = useReplayingCardTransport();
+    const release = transport.dropNextResponse();
+    const res = await service.cli({
+      action: 'add', title: '同轮内容响应丢失', fields: { question: '选哪个？' },
+      options: ['A=方案一', 'B=方案二'], noChat: 'test',
+    }, { sessionId: 's' }) as { item: { seq: number } };
+    const seq = res.item.seq;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(transport.attempts).toHaveLength(1);
+
+    await service.cli({ action: 'set', ref: String(seq), options: ['A=方案一', 'B=方案二', 'C=方案三'] }, { sessionId: 's' });
+    release();
+    await service.cardsIdle();
+    await service.reconcileCards();
+
+    const rec = service.store().getCard(APP, seq)!;
+    const live = transport.byMessageId.get(rec.messageId)!;
+    expect(pickButtons(live.card).map(button => button.behaviors[0].value.key)).toEqual(['A', 'B', 'C']);
+    expect(live.card).toEqual(service.cards!.render(seq)!.card);
+    expect(click(live.card, { key: 'C', messageId: rec.messageId }).toast?.type).toBe('success');
+  });
+
+  it('替换新卡发送响应丢失后同轮改选项：替换路径也不会把旧内容登记成最新 hash', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    const transport = useReplayingCardTransport();
+    const release = transport.dropNextResponse();
+
+    await service.cli({
+      action: 'set', ref: String(seq), fields: { state: 'decide', question: '第二轮选哪个？' },
+    }, { sessionId: 's' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(transport.attempts).toHaveLength(1);
+    await service.cli({ action: 'set', ref: String(seq), options: ['A=方案一', 'B=方案二', 'C=方案三'] }, { sessionId: 's' });
+    release();
+    await service.cardsIdle();
+    await service.reconcileCards();
+
+    const rec = service.store().getCard(APP, seq)!;
+    const live = transport.byMessageId.get(rec.messageId)!;
+    expect(pickButtons(live.card).map(button => button.behaviors[0].value.key)).toEqual(['A', 'B', 'C']);
+    expect(live.card).toEqual(service.cards!.render(seq)!.card);
+    expect(click(live.card, { key: 'C', messageId: rec.messageId }).toast?.type).toBe('success');
+  });
+
+  it('首轮发送结果未知后离开待拍板：重启沿用持久 uuid 找回并退休实体卡', async () => {
+    const transport = useReplayingCardTransport();
+    const release = transport.dropNextResponse();
+    const res = await service.cli({
+      action: 'add', title: '响应丢失后结束', fields: { question: '要选吗？' },
+      options: ['A=方案一', 'B=方案二'], noChat: 'test',
+    }, { sessionId: 's' }) as { item: { seq: number } };
+    const seq = res.item.seq;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(transport.attempts).toHaveLength(1);
+
+    // 直接写存储模拟另一入口完成状态变更，不额外排一次卡片同步；首次发送失败后就重启。
+    service.store().updateItem(APP, seq, { state: 'active' }, 's');
+    release();
+    await service.cardsIdle();
+    transport.restart();
+    await service.reconcileCards();
+    await service.reconcileCards();
+
+    const physical = transport.byMessageId.get('om_card_1')!;
+    expect(callbackButtons(physical.card)).toHaveLength(0);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
+    expect(service.store().getCard(APP, seq)?.sendUuid).toBeUndefined();
+    expect(transport.attempts.map(attempt => attempt.uuid)).toEqual([transport.attempts[0]!.uuid, transport.attempts[0]!.uuid]);
+  });
+
+  it('退休卡延迟 PATCH 失败：未确认标记跨重启驱动重试，成功后对账不再重复 PATCH', async () => {
+    const seq = await addDecide();
+    const originalMessageId = sent[0]!.messageId;
+    setDecisionCardService(service);
+    steward = { enabled: true, chatId: 'oc_b' };
+    (service.cards as any).deps.retryDelays = [];
+    const value = pickButtons(sent[0]!.card)[0]!.behaviors[0].value;
+    const out = await handleDecisionCardAction({
+      operator: { open_id: OWNER, union_id: 'on_owner' }, action: { value },
+      context: { open_message_id: originalMessageId },
+    } as any, APP);
+    expect(out.afterAck).toBeUndefined();
+    expect(callbackButtons(out.card.data)).toHaveLength(0);
+
+    updateImpl = async () => { throw new Error('deferred PATCH failed'); };
+    await out.afterCardPatch(false);
+    await service.cardsIdle();
+    service.close();
+    service = makeService();
+    (service.cards as any).deps.retryDelays = [];
+    setDecisionCardService(service);
+
+    updated.length = 0;
+    updateImpl = async () => {};
+    await service.reconcileCards();
+    expect(updated.map(entry => entry.messageId)).toEqual([originalMessageId]);
+    expect(callbackButtons(updated[0]!.card)).toHaveLength(0);
+    await service.reconcileCards();
+    expect(updated).toHaveLength(1);
+  });
+
+  it('退休卡 PATCH 确认成功：对应 token 清除，对账不重复写，切回原群仍能恢复', async () => {
+    const seq = await addDecide();
+    const originalMessageId = sent[0]!.messageId;
+    setDecisionCardService(service);
+    steward = { enabled: true, chatId: 'oc_b' };
+    const value = pickButtons(sent[0]!.card)[0]!.behaviors[0].value;
+    const out = await handleDecisionCardAction({
+      operator: { open_id: OWNER, union_id: 'on_owner' }, action: { value },
+      context: { open_message_id: originalMessageId },
+    } as any, APP);
+
+    sent[0]!.card = out.card.data;
+    await out.afterCardPatch(true);
+    expect(service.store().getCard(APP, seq)?.renderToken).toBeUndefined();
+    updated.length = 0;
+    await service.reconcileCards();
+    expect(updated).toHaveLength(0);
+
+    steward = { enabled: true, chatId: 'oc_steward' };
+    await service.reconcileCards();
+    expect(updated.map(entry => entry.messageId)).toEqual([originalMessageId]);
+    expect(pickButtons(updated[0]!.card)).toHaveLength(2);
+  });
+
+  it('同 hash 的 A → B → A → B：迟到旧确认不能清掉新一代 renderToken', async () => {
+    const seq = await addDecide();
+    const originalMessageId = sent[0]!.messageId;
+    const originalValue = pickButtons(sent[0]!.card)[0]!.behaviors[0].value;
+    setDecisionCardService(service);
+    const request = () => handleDecisionCardAction({
+      operator: { open_id: OWNER, union_id: 'on_owner' }, action: { value: originalValue },
+      context: { open_message_id: originalMessageId },
+    } as any, APP);
+
+    steward = { enabled: true, chatId: 'oc_b' };
+    const first = await request();
+    steward = { enabled: true, chatId: 'oc_steward' };
+    await service.reconcileCards();
+    expect(service.store().getCard(APP, seq)?.renderToken).toBeUndefined();
+
+    steward = { enabled: true, chatId: 'oc_b' };
+    const second = await request();
+    expect(second.card.data).toEqual(first.card.data);
+    (service.cards as any).deps.retryDelays = [];
+    updateImpl = async () => { throw new Error('second deferred PATCH failed'); };
+    await second.afterCardPatch(false);
+    await service.cardsIdle();
+    // 第一次回调迟到的成功确认，不得把第二次同内容请求的 token 清掉。
+    await first.afterCardPatch(true);
+
+    service.close();
+    service = makeService();
+    (service.cards as any).deps.retryDelays = [];
+    setDecisionCardService(service);
+    updated.length = 0;
+    updateImpl = async () => {};
+    await service.reconcileCards();
+    expect(updated.map(entry => entry.messageId)).toEqual([originalMessageId]);
+    expect(callbackButtons(updated[0]!.card)).toHaveLength(0);
+  });
+
+  it('sendUuid 恢复时实体卡已永久失效：作废旧身份并用新 uuid 另发活卡', async () => {
+    const transport = useReplayingCardTransport();
+    const release = transport.dropNextResponse();
+    const res = await service.cli({
+      action: 'add', title: '恢复时旧卡已撤回', fields: { question: '要选吗？' },
+      options: ['A=方案一', 'B=方案二'], noChat: 'test',
+    }, { sessionId: 's' }) as { item: { seq: number } };
+    const seq = res.item.seq;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    release();
+    await service.cardsIdle();
+
+    updateImpl = async messageId => { if (messageId === 'om_card_1') throw new GoneError('gone'); };
+    await service.reconcileCards();
+
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(transport.attempts).toHaveLength(3);
+    expect(transport.attempts[1]!.uuid).toBe(transport.attempts[0]!.uuid);
+    expect(transport.attempts[2]!.uuid).not.toBe(transport.attempts[0]!.uuid);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    expect(service.store().getCard(APP, seq)?.sendUuid).toBeUndefined();
+    expect(service.store().getCard(APP, seq)?.renderToken).toBeUndefined();
+    expect(pickButtons(transport.byMessageId.get('om_card_2')!.card)).toHaveLength(2);
+    await service.reconcileCards();
+    expect(sent).toHaveLength(2);
+  });
+
+  it('跨轮替换发送受理丢失后在恢复前离开 decide：旧卡退休使用中性 replaced 而非提示新一轮在下方 (#5797)', async () => {
+    const transport = useReplayingCardTransport();
+    const seq = await addDecide();
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1']);
+
+    // 离开 decide → 再重新进入 decide 触发跨轮重发，但本次新卡发送响应丢失（服务端已受理生成 om_card_2）
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    const release = transport.dropNextResponse();
+    await service.cli({
+      action: 'set', ref: String(seq),
+      fields: { state: 'decide', question: '第二轮要选吗？' },
+      options: ['A=继续', 'B=回滚'],
+    }, { sessionId: 's' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    release();
+    await service.cardsIdle();
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
+    expect(service.store().getCard(APP, seq)?.sendUuid).toBeTruthy();
+
+    // 恢复前事项再次离开 decide（变为 active），随后触发重启/对账进入 sendUuid 恢复块
+    service.store().updateItem(APP, seq, { state: 'active' });
+    await service.reconcileCards();
+
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    expect(service.store().getCard(APP, seq)?.sendUuid).toBeUndefined();
+    const newCard = transport.byMessageId.get('om_card_2')!.card;
+    const oldCard = transport.byMessageId.get('om_card_1')!.card;
+    expect(callbackButtons(newCard)).toHaveLength(0);
+    expect(callbackButtons(oldCard)).toHaveLength(0);
+    // 语义断言：旧卡必须是「replaced」退休形态，而不是「superseded」；不钉具体文案。
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+    expect(oldCard).not.toEqual(service.cards!.render(seq, 'superseded')!.card);
+  });
+
+  it('sendUuid 恢复补发在途时事项离开 decide：发卡返回后复核状态，旧卡用中性 replaced 而非 superseded (#5797)', async () => {
+    const transport = useReplayingCardTransport();
+    const seq = await addDecide();
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1']);
+
+    // 先离开 decide 再重入，产生第二轮；第二轮重发被受理但响应丢失：记录仍指 om_card_1，sendUuid 已落库。
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    const releaseLost = transport.dropNextResponse();
+    await service.cli({
+      action: 'set', ref: String(seq),
+      fields: { state: 'decide', question: '第二轮要选吗？' },
+      options: ['A=继续', 'B=回滚'],
+    }, { sessionId: 's' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    releaseLost();
+    await service.cardsIdle();
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_1');
+    expect(service.store().getCard(APP, seq)?.sendUuid).toBeTruthy();
+
+    // 恢复补发沿用同一 uuid 回放 om_card_2：在补发请求在途期间把事项改成 active。
+    const replayGate = transport.gateReplayNext();
+    const reconcile = service.reconcileCards();
+    await replayGate.entered;
+    service.store().updateItem(APP, seq, { state: 'active' });
+    replayGate.release();
+    await reconcile;
+
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    const oldCard = transport.byMessageId.get('om_card_1')!.card;
+    // 语义断言：返回后复核把 superseded 降级为 replaced；不钉具体文案。
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+    expect(oldCard).not.toEqual(service.cards!.render(seq, 'superseded')!.card);
+  });
+
+  it('renderToken 恢复 PATCH 遇永久失效：不再卡死旧 messageId，直接以新身份替换', async () => {
+    const seq = await addDecide();
+    const originalMessageId = sent[0]!.messageId;
+    const oldValue = pickButtons(sent[0]!.card)[0]!.behaviors[0].value;
+    await service.cli({ action: 'set', ref: String(seq), options: ['A=合', 'B=不合', 'C=拆开'] }, { sessionId: 's' });
+    await service.cardsIdle();
+    setDecisionCardService(service);
+    const out = await handleDecisionCardAction({
+      operator: { open_id: OWNER, union_id: 'on_owner' }, action: { value: oldValue },
+      context: { open_message_id: originalMessageId },
+    } as any, APP);
+
+    updateImpl = async messageId => { if (messageId === originalMessageId) throw new GoneError('gone'); };
+    await out.afterCardPatch(false);
+    await service.cardsIdle();
+
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(service.store().getCard(APP, seq)?.messageId).toBe('om_card_2');
+    expect(service.store().getCard(APP, seq)?.sendUuid).toBeUndefined();
+    expect(service.store().getCard(APP, seq)?.renderToken).toBeUndefined();
+    expect(pickButtons(sent[1]!.card).map(button => button.behaviors[0].value.key)).toEqual(['A', 'B', 'C']);
+    await service.reconcileCards();
+    expect(sent).toHaveLength(2);
+  });
+
+  it('A → B 发送在途时配置改到 C：B 成功后仍保留最新 pending，reconcile 续发到 C', async () => {
+    const seq = await addDecide();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    sendImpl = () => gate;
+
+    steward = { enabled: true, chatId: 'oc_b' };
+    await service.cli({ action: 'set', ref: String(seq), options: ['A=合', 'B=拆'] }, { sessionId: 's' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(service.store().getCard(APP, seq)?.pendingChatId).toBe('oc_b');
+
+    steward = { enabled: true, chatId: 'oc_c' };
+    release();
+    await service.cardsIdle();
+    await service.reconcileCards();
+
+    expect(sent.map(entry => entry.chatId)).toEqual(['oc_steward', 'oc_b', 'oc_c']);
+    expect(service.store().getCard(APP, seq)?.chatId).toBe('oc_c');
+    expect(service.store().getCard(APP, seq)?.pendingChatId).toBeUndefined();
+    const intermediate = updated.filter(entry => entry.messageId === 'om_card_2').at(-1)!;
+    expect(callbackButtons(intermediate.card)).toHaveLength(0);
+  });
+
+  it('配置临时切到 B 时点击仍登记的 A 卡：退休 hash 落库，切回 A 后 reconcile 恢复按钮', async () => {
+    const seq = await addDecide();
+    const originalMessageId = sent[0]!.messageId;
+    steward = { enabled: true, chatId: 'oc_b' };
+
+    const retired = click(sent[0]!.card, { key: 'A', messageId: originalMessageId });
+    expect(callbackButtons(retired.card)).toHaveLength(0);
+    expect(service.store().listBatches(APP)).toHaveLength(0);
+
+    steward = { enabled: true, chatId: 'oc_steward' };
+    updated.length = 0;
+    await service.reconcileCards();
+
+    expect(updated.map(entry => entry.messageId)).toEqual([originalMessageId]);
+    expect(pickButtons(updated[0]!.card).map(button => button.behaviors[0].value.key)).toEqual(['A', 'B']);
+  });
+
+  it('普通跨轮首发在途离开 decide（直接改库）：旧卡退休改用中性 replaced，新卡立即对齐收起按钮 (#5830)', async () => {
+    const seq = await addDecide();
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1']);
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(resolve => { enteredSend = resolve; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    // 第二轮进入 decide，触发普通跨轮首发（非 sendUuid 恢复路径）并在发卡在途挂起。
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    // 在途直接写库离开 decide（不额外触发 cli 同步）。
+    service.store().updateItem(APP, seq, { state: 'active' });
+    releaseSend();
+    await reenter;
+    await service.cardsIdle();
+
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    const oldCard = updated.filter(entry => entry.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+    expect(oldCard).not.toEqual(service.cards!.render(seq, 'superseded')!.card);
+    const newCard = updated.filter(entry => entry.messageId === 'om_card_2').at(-1)!.card;
+    expect(callbackButtons(newCard)).toHaveLength(0);
+    expect(newCard).toEqual(service.cards!.render(seq)!.card);
+  });
+
+  it('普通跨轮首发在途经 cli 离开 decide：旧卡退休同样使用 replaced 且不留 superseded 文案 (#5830)', async () => {
+    const seq = await addDecide();
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1']);
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(resolve => { enteredSend = resolve; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    // 在途经 cli 改回 active（同一 seq 串行链上排队同步）。
+    const leaveDecide = service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    releaseSend();
+    await Promise.all([reenter, leaveDecide]);
+    await service.cardsIdle();
+
+    expect(sent.map(entry => entry.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    const oldCard = updated.filter(entry => entry.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+    expect(oldCard).not.toEqual(service.cards!.render(seq, 'superseded')!.card);
+    const newCardUpdates = updated.filter(entry => entry.messageId === 'om_card_2');
+    expect(newCardUpdates).toHaveLength(1);
+    expect(callbackButtons(newCardUpdates[0]!.card)).toHaveLength(0);
+  });
+
+  it('普通跨轮首发在途双跳 decide→active→decide：对齐卡按钮轮次与落库 round 一致，当前按钮可点 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(resolve => { enteredSend = resolve; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    service.store().updateItem(APP, seq, { state: 'active' });
+    service.store().updateItem(APP, seq, { state: 'decide' });
+    releaseSend();
+    await reenter;
+    await service.cardsIdle();
+
+    const aligned = updated.filter(entry => entry.messageId === 'om_card_2').at(-1)!.card;
+    const btn = pickButtons(aligned)[0]!;
+    const buttonRound = btn.behaviors[0].value.round as string;
+    expect(callbackButtons(aligned).length).toBeGreaterThan(0);
+    const status = service.cards!.cardStatus(seq, 'om_card_2', { round: buttonRound, chatId: 'oc_steward' });
+    expect(status).toBe('current');
+  });
+
+  it('普通跨轮首发对齐 PATCH 瞬时失败：仍落盘新 messageId 与发送前 hash，下次同步收敛 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(resolve => { enteredSend = resolve; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+    let alignmentAttempts = 0;
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2' && alignmentAttempts === 0) {
+        alignmentAttempts += 1;
+        throw new Error('transient 500');
+      }
+      alignmentAttempts += 1;
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    service.store().updateItem(APP, seq, { state: 'active' });
+    releaseSend();
+    await reenter;
+    await service.cardsIdle();
+
+    // 对齐 PATCH 失败也必须落盘 messageId（不丢消息句柄），hash 仍是实际发送的发送前卡片（与线上实体一致）。
+    const rec = service.store().getCard(APP, seq)!;
+    expect(rec.messageId).toBe('om_card_2');
+    expect(rec.hash).toBe(decisionCardHash(sent.at(-1)!.card));
+    expect(rec.hash).not.toBe(service.cards!.render(seq)!.hash);
+    // 下次同步按最新状态收敛：把新卡刷成非待拍板形态，且瞬态失败不触发额外发卡。
+    expect(sent.map(e => e.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    await service.cards.sync(seq, { create: false });
+    await service.cardsIdle();
+    const lastOnNew = updated.filter(e => e.messageId === 'om_card_2').at(-1)!.card;
+    expect(callbackButtons(lastOnNew)).toHaveLength(0);
+  });
+
+  it('普通跨轮首发对齐 PATCH 在途再次跨轮：落库 round 与对齐卡同快照，后续同步补发新卡并退休旧卡 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(r => { enteredSend = r; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(r => { releaseSend = r; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    let enteredPatch!: () => void;
+    const patchEntered = new Promise<void>(r => { enteredPatch = r; });
+    let releasePatch!: () => void;
+    const patchGate = new Promise<void>(r => { releasePatch = r; });
+    let patchGated = false;
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2' && !patchGated) {
+        patchGated = true;
+        enteredPatch();
+        await patchGate;
+      }
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    // 发送在途改同轮 question（不新增 state 轮次），制造返回后的对齐 PATCH。
+    service.store().updateItem(APP, seq, { question: '在途改了问题吗' });
+    releaseSend();
+    await patchEntered;
+    // 对齐 PATCH 在途再跨一轮 decide→active→decide（第三轮）。
+    service.store().updateItem(APP, seq, { state: 'active' });
+    service.store().updateItem(APP, seq, { state: 'decide' });
+    releasePatch();
+    await reenter;
+    await service.cardsIdle();
+
+    // 落库 round 必须停在对齐卡所属的第二轮，而不是 PATCH 返回后的第三轮。
+    const recAfterPost = service.store().getCard(APP, seq)!;
+    expect(recAfterPost.messageId).toBe('om_card_2');
+    await service.cards.sync(seq, { create: false });
+    await service.cardsIdle();
+
+    expect(sent.map(e => e.messageId)).toEqual(['om_card_1', 'om_card_2', 'om_card_3']);
+    expect(service.store().getCard(APP, seq)!.messageId).toBe('om_card_3');
+    // om_card_2 作为被顶替的第二轮卡被退休，om_card_1 也已在首轮重发时退休。
+    const retired2 = updated.filter(e => e.messageId === 'om_card_2').at(-1)!.card;
+    expect(retired2).toEqual(service.cards!.render(seq, 'superseded')!.card);
+  });
+
+  it('普通跨轮首发对齐 PATCH 永久失效且仍在 decide：作废死身份并以新 uuid 补发新卡 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(r => { enteredSend = r; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(r => { releaseSend = r; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2') throw new GoneError('gone');
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    // 发送在途同轮漂移，触发对齐 PATCH；事项始终留在 decide。
+    service.store().updateItem(APP, seq, { question: '在途改了问题吗' });
+    releaseSend();
+    await reenter;
+    await service.cardsIdle();
+
+    expect(sent.map(e => e.messageId)).toEqual(['om_card_1', 'om_card_2', 'om_card_3']);
+    const rec = service.store().getCard(APP, seq)!;
+    expect(rec.messageId).toBe('om_card_3');
+    expect(rec.sendUuid).toBeUndefined();
+    // 上一张旧卡仍被正常退休，没有因为失效分支漏掉。
+    const oldCard = updated.filter(e => e.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'superseded')!.card);
+  });
+
+  it('普通跨轮首发对齐 PATCH 永久失效且已离开 decide：退休旧卡并删除失效记录，不补发 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(r => { enteredSend = r; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(r => { releaseSend = r; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2') throw new GoneError('gone');
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    // 发送在途直接离开 decide：返回后的对齐 PATCH 对一张已漂移的卡执行并被判永久失效。
+    service.store().updateItem(APP, seq, { state: 'active' });
+    releaseSend();
+    await reenter;
+    await service.cardsIdle();
+
+    expect(sent.map(e => e.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(service.store().getCard(APP, seq)).toBeUndefined();
+    const oldCard = updated.filter(e => e.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+  });
+
+  it('退休 PATCH 在途离开 decide：旧卡退休文案收敛为中性 replaced，记录删除且不补发 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(r => { enteredSend = r; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(r => { releaseSend = r; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    let enteredRetire!: () => void;
+    const retireEntered = new Promise<void>(r => { enteredRetire = r; });
+    let releaseRetire!: () => void;
+    const retireGate = new Promise<void>(r => { releaseRetire = r; });
+    let retireGated = false;
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2') throw new GoneError('gone');
+      if (messageId === 'om_card_1' && !retireGated) {
+        retireGated = true;
+        enteredRetire();
+        await retireGate;
+      }
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    service.store().updateItem(APP, seq, { question: '在途改了问题吗' });
+    releaseSend();
+    await retireEntered;
+
+    const leave = service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    for (let i = 0; i < 50 && service.store().getItem(APP, seq)?.state !== 'active'; i++) await new Promise(r => setTimeout(r, 10));
+    expect(service.store().getItem(APP, seq)?.state).toBe('active');
+    releaseRetire();
+    await leave;
+    await reenter;
+    await service.cardsIdle();
+
+    expect(sent.map(e => e.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(service.store().getCard(APP, seq)).toBeUndefined();
+    const oldCard = updated.filter(e => e.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+  });
+
+  it('退休 PATCH 在途换群：永久失效后的补发落到退休结束后的最新群 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(r => { enteredSend = r; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(r => { releaseSend = r; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    let enteredRetire!: () => void;
+    const retireEntered = new Promise<void>(r => { enteredRetire = r; });
+    let releaseRetire!: () => void;
+    const retireGate = new Promise<void>(r => { releaseRetire = r; });
+    let retireGated = false;
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2') throw new GoneError('gone');
+      if (messageId === 'om_card_1' && !retireGated) {
+        retireGated = true;
+        enteredRetire();
+        await retireGate;
+      }
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    service.store().updateItem(APP, seq, { question: '在途改了问题吗' });
+    releaseSend();
+    await retireEntered;
+    steward = { enabled: true, chatId: 'oc_b' };
+    releaseRetire();
+    await reenter;
+    await service.cardsIdle();
+
+    expect(sent.map(e => e.chatId)).toEqual(['oc_steward', 'oc_steward', 'oc_b']);
+    // 留在旧群 oc_steward 的旧卡退休文案收敛为 moved，而不是指向空的 superseded。
+    const oldCard = updated.filter(e => e.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'moved')!.card);
+    expect(oldCard).not.toEqual(service.cards!.render(seq, 'superseded')!.card);
+  });
+
+  it('退休在途同时换群并离开 decide：中性 replaced 优先于 moved，旧卡不留空指向 (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(r => { enteredSend = r; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(r => { releaseSend = r; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    let enteredRetire!: () => void;
+    const retireEntered = new Promise<void>(r => { enteredRetire = r; });
+    let releaseRetire!: () => void;
+    const retireGate = new Promise<void>(r => { releaseRetire = r; });
+    let retireGated = false;
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2') throw new GoneError('gone');
+      if (messageId === 'om_card_1' && !retireGated) {
+        retireGated = true;
+        enteredRetire();
+        await retireGate;
+      }
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    service.store().updateItem(APP, seq, { question: '在途改了问题吗' });
+    releaseSend();
+    await retireEntered;
+    // 退休 PATCH 在途同时换群并离开 decide。
+    steward = { enabled: true, chatId: 'oc_b' };
+    const leave = service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    for (let i = 0; i < 50 && service.store().getItem(APP, seq)?.state !== 'active'; i++) await new Promise(r => setTimeout(r, 10));
+    releaseRetire();
+    await leave;
+    await reenter;
+    await service.cardsIdle();
+
+    expect(sent.map(e => e.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    expect(service.store().getCard(APP, seq)).toBeUndefined();
+    const oldCard = updated.filter(e => e.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+  });
+
+  it('退休原因三轮耗尽仍反复漂移：最后补一次始终安全的中性 replaced (#5830)', async () => {
+    const seq = await addDecide();
+    await service.cli({ action: 'set', ref: String(seq), fields: { state: 'active' } }, { sessionId: 's' });
+    await service.cardsIdle();
+
+    let enteredSend!: () => void;
+    const sendEntered = new Promise<void>(r => { enteredSend = r; });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(r => { releaseSend = r; });
+    sendImpl = async () => { enteredSend(); await sendGate; };
+
+    // 每次退休 PATCH 落定前翻转状态，制造 superseded/replaced 反复漂移；第 4 次（兜底）不再翻转。
+    let retireCalls = 0;
+    updateImpl = async messageId => {
+      if (messageId === 'om_card_2') throw new GoneError('gone');
+      if (messageId === 'om_card_1') {
+        retireCalls += 1;
+        if (retireCalls <= 3) {
+          const cur = service.store().getItem(APP, seq)!.state;
+          service.store().updateItem(APP, seq, { state: cur === 'decide' ? 'active' : 'decide' });
+        }
+      }
+    };
+
+    const reenter = service.cli({ action: 'set', ref: String(seq), fields: { state: 'decide' } }, { sessionId: 's' });
+    await sendEntered;
+    service.store().updateItem(APP, seq, { question: '在途改了问题吗' });
+    releaseSend();
+    await reenter;
+    await service.cardsIdle();
+
+    expect(sent.map(e => e.messageId)).toEqual(['om_card_1', 'om_card_2']);
+    // 三轮后状态停在 active（第 3 次翻转 decide→active），gone 分支删记录不补发。
+    expect(service.store().getCard(APP, seq)).toBeUndefined();
+    const oldCard = updated.filter(e => e.messageId === 'om_card_1').at(-1)!.card;
+    expect(oldCard).toEqual(service.cards!.render(seq, 'replaced')!.card);
+  });
+});
+
 describe('存储迁移', () => {
   it('没有卡片列的旧库：打开时补列，旧数据照常读写', () => {
     const store = DecisionBoardStore.open(dir);
     store.addItem(APP, { title: '旧事项', question: 'q', options: [{ key: 'A', label: 'a' }] });
+    store.putCard(APP, { seq: 1, chatId: 'oc_x', messageId: 'om_0', hash: 'h0' });
     store.close();
     const db = openDatabaseSyncOrThrow(join(dir, 'decision-board.sqlite'));
-    db.exec('ALTER TABLE board_batches DROP COLUMN source; ALTER TABLE board_decisions DROP COLUMN superseded_by; DROP TABLE board_cards;');
+    db.exec('ALTER TABLE board_batches DROP COLUMN source; ALTER TABLE board_decisions DROP COLUMN superseded_by; ALTER TABLE board_cards DROP COLUMN round; ALTER TABLE board_cards DROP COLUMN pending_chat_id; ALTER TABLE board_cards DROP COLUMN send_uuid; ALTER TABLE board_cards DROP COLUMN render_token;');
     db.close();
     const reopened = DecisionBoardStore.open(dir);
     const draft = reopened.putDraft(APP, 1, 'owner', { choice: 'A', baseRev: 1 })!;
     const res = reopened.submit(APP, { author: 'owner', nonce: 'n', items: [{ seq: 1, draftUpdatedAt: draft.updatedAt }] });
     expect(res.batch.source).toBeUndefined();
     expect(reopened.pendingDecisions(APP)).toHaveLength(1);
-    reopened.putCard(APP, { seq: 1, chatId: 'oc_x', messageId: 'om_1', hash: 'h' });
-    expect(reopened.getCard(APP, 1)?.messageId).toBe('om_1');
+    expect(reopened.getCard(APP, 1)?.messageId).toBe('om_0');
+    expect(reopened.getCard(APP, 1)?.round).toBeUndefined();
+    reopened.putCard(APP, { seq: 1, chatId: 'oc_x', messageId: 'om_1', hash: 'h', round: 'e:1', pendingChatId: 'oc_y', sendUuid: 'uuid-1', renderToken: 'render-1' });
+    expect(reopened.getCard(APP, 1)).toMatchObject({ messageId: 'om_1', round: 'e:1', pendingChatId: 'oc_y', sendUuid: 'uuid-1', renderToken: 'render-1' });
     reopened.close();
   });
 });

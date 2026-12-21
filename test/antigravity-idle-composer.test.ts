@@ -5,8 +5,12 @@ import { join } from 'node:path';
 import {
   createAntigravityAdapter,
   extractAntigravityErrorComposerKey,
+  hasAntigravitySideQuestionComposer,
+  isAntigravityEmptyComposerScreen,
   isAntigravityIdleComposerScreen,
   isAntigravityInterruptedScreen,
+  isAntigravityProactiveFeedbackScreen,
+  isAntigravityReadyComposerScreen,
 } from '../src/adapters/cli/antigravity.js';
 
 // Tail captured from a live agy 1.2.13 pane after /close + resume: the turn
@@ -188,6 +192,271 @@ describe('Antigravity idle-composer viewport classifier', () => {
     // Must not mistake an Interrupted notice with a drafted composer or active `esc to cancel` as interrupted-ready.
     expect(isAntigravityInterruptedScreen(interruptedWithDaemonStrip.replace('\n>\n', '\n> drafted follow-up\n'))).toBe(false);
     expect(isAntigravityInterruptedScreen(interruptedWithDaemonStrip.replace('? for shortcuts', 'esc to cancel'))).toBe(false);
+  });
+
+  it('recognizes idle, ready, interrupted, empty, side-question, error and survey screens with ctx-indicator dividers', () => {
+    const idleWithCtx = [
+      '▸ Thought for 5s, 446 tokens',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────── ctx 27% ──',
+      '? for shortcuts                                          auto · Gemini Neon · high',
+      '',
+    ].join('\n');
+    expect(isAntigravityIdleComposerScreen(idleWithCtx)).toBe(true);
+    expect(isAntigravityReadyComposerScreen(idleWithCtx)).toBe(true);
+    expect(isAntigravityEmptyComposerScreen(idleWithCtx)).toBe(true);
+    expect(isAntigravityIdleComposerScreen(idleWithCtx.replace('ctx 27%', 'ctx 420k/1M'))).toBe(true);
+    // Stripped rawSnapshot form where box-drawing rules collapse to spaces.
+    expect(isAntigravityIdleComposerScreen(idleWithCtx.replace(/─+/g, ''))).toBe(true);
+
+    const busyWithCtx = idleWithCtx.replace('? for shortcuts', 'esc to cancel');
+    expect(hasAntigravitySideQuestionComposer(busyWithCtx)).toBe(true);
+    expect(isAntigravityEmptyComposerScreen(busyWithCtx)).toBe(true);
+    expect(isAntigravityIdleComposerScreen(busyWithCtx)).toBe(false);
+
+    const interruptedWithCtxAndStrip = [
+      '● Bash(git status) (ctrl+o to expand)',
+      '  ⎿  Interrupted · What should Antigravity CLI do instead?',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────── ctx 42% ──',
+      '● npm run dev',
+      '────────────────────────────────────────────────────────────────────────',
+      '? for shortcuts   auto · Gemini Neon · high · 1 task(s) · /tasks',
+      '',
+    ].join('\n');
+    expect(isAntigravityInterruptedScreen(interruptedWithCtxAndStrip)).toBe(true);
+    // rawSnapshot collapses the ctx divider to a bare `ctx 42%` row directly above
+    // the `●` strip. That text is identical to a ctx draft followed by a `●`
+    // draft bullet, so the release decision stays fail-closed in the lossy raw
+    // form; the preserved (box-intact) layout above is the authoritative path.
+    expect(isAntigravityInterruptedScreen(interruptedWithCtxAndStrip.replace(/─+/g, ''))).toBe(false);
+
+    const quotaWithCtx = QUOTA_ERROR_SCREEN.replace(
+      '\n>\n────────────────────────\n',
+      '\n>\n──────────────── ctx 27% ──\n',
+    );
+    expect(isAntigravityIdleComposerScreen(quotaWithCtx)).toBe(true);
+    expect(extractAntigravityErrorComposerKey(quotaWithCtx)).toBe('composer:native-error-fixture');
+
+    const surveyWithCtx = [
+      "How's the CLI experience so far? Help us improve:",
+      '[1] Great  [2] Good  [3] Bad  [0] Dismiss',
+      '────────────────────────────────────────────────────────────── ctx 27% ──',
+      '? for shortcuts                                          auto · Gemini Neon · high',
+    ].join('\n');
+    expect(isAntigravityProactiveFeedbackScreen(surveyWithCtx)).toBe(true);
+  });
+
+  it('does not treat prose mentioning "esc to cancel" as a busy footer in ready-composer checks', () => {
+    const idleQuotingEsc = [
+      'Check whether the footer shows ? for shortcuts instead of esc to cancel.',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────── ctx 27% ──',
+      '? for shortcuts                                          auto · Gemini Neon · high',
+      '',
+    ].join('\n');
+    expect(isAntigravityReadyComposerScreen(idleQuotingEsc)).toBe(true);
+    expect(createAntigravityAdapter().busyPattern!.test(idleQuotingEsc)).toBe(false);
+  });
+
+  // Mirror src/utils/terminal-renderer.ts cleanBoxDrawing(): box runs become a
+  // single collapsed space and trailing spaces are trimmed (leading space from
+  // the left rule run survives). This is the input rawSnapshot() feeds the
+  // classifiers on the PTY fallback path.
+  const toRawSnapshot = (screen: string): string => screen
+    .split('\n')
+    .map(line => line.replace(/[─━│┌┐└┘├┤┬┴┼╭╮╯╰]/g, ' ').replace(/  +/g, ' ').trimEnd())
+    .join('\n');
+
+  it('keeps ctx-shaped draft lines non-empty across rawSnapshot, divider and strip layouts', () => {
+    const topRule = '────────────────────────────────────────────────────────────────────────';
+    const plainBottom = '────────────────────────────────────────────────────────────────────────';
+    const ctxBottom = '────────────────────────────────────────────────────────────── ctx 27% ──';
+    const readyFooter = '? for shortcuts                                          auto · Gemini Neon · high';
+    const busyFooter = 'esc to cancel · 1 task(s) · /tasks      auto · Gemini Neon';
+
+    for (const draftLine of ['ctx 27%', 'ctx 420k/1M']) {
+      for (const bottomRule of [plainBottom, ctxBottom]) {
+        // Direct composer: draft line sits above the single bottom rule.
+        const draftReady = [topRule, '>', draftLine, bottomRule, readyFooter, ''].join('\n');
+        for (const screen of [draftReady, toRawSnapshot(draftReady)]) {
+          expect(isAntigravityEmptyComposerScreen(screen)).toBe(false);
+          expect(isAntigravityReadyComposerScreen(screen)).toBe(false);
+          expect(isAntigravityIdleComposerScreen(screen)).toBe(false);
+          expect(hasAntigravitySideQuestionComposer(screen)).toBe(false);
+        }
+        // Busy footer still normalizes to the empty-composer check.
+        const draftBusy = [topRule, '>', draftLine, bottomRule, busyFooter].join('\n');
+        expect(isAntigravityEmptyComposerScreen(draftBusy)).toBe(false);
+        expect(isAntigravityEmptyComposerScreen(toRawSnapshot(draftBusy))).toBe(false);
+
+        // Status-strip layout: composer rule, bounded ● strip, strip rule, footer.
+        const draftStrip = [topRule, '>', draftLine, bottomRule, '● npm run dev', plainBottom, readyFooter, ''].join('\n');
+        for (const screen of [draftStrip, toRawSnapshot(draftStrip)]) {
+          expect(isAntigravityEmptyComposerScreen(screen)).toBe(false);
+          expect(isAntigravityIdleComposerScreen(screen)).toBe(false);
+        }
+      }
+    }
+
+    // Positive controls: a genuinely EMPTY composer must still read empty after
+    // raw stripping, in both direct and strip layouts and both footer states.
+    for (const bottomRule of [plainBottom, ctxBottom]) {
+      const emptyReady = [topRule, '>', bottomRule, readyFooter, ''].join('\n');
+      expect(isAntigravityEmptyComposerScreen(emptyReady)).toBe(true);
+      expect(isAntigravityEmptyComposerScreen(toRawSnapshot(emptyReady))).toBe(true);
+
+      const emptyBusy = [topRule, '>', bottomRule, busyFooter].join('\n');
+      expect(isAntigravityEmptyComposerScreen(emptyBusy)).toBe(true);
+      expect(isAntigravityEmptyComposerScreen(toRawSnapshot(emptyBusy))).toBe(true);
+
+      const emptyStrip = [topRule, '>', bottomRule, '● npm run dev', plainBottom, readyFooter, ''].join('\n');
+      expect(isAntigravityEmptyComposerScreen(emptyStrip)).toBe(true);
+      // Raw: a PLAIN slot-2 rule collapses to a blank (safe). A CTX slot-2
+      // collapses to a bare ctx directly above the `●` strip, which collides
+      // with a ctx draft + `●` draft and stays fail-closed.
+      const slot2IsCtx = bottomRule === ctxBottom;
+      expect(isAntigravityEmptyComposerScreen(toRawSnapshot(emptyStrip))).toBe(!slot2IsCtx);
+      expect(isAntigravityIdleComposerScreen(toRawSnapshot(emptyStrip))).toBe(!slot2IsCtx);
+    }
+  });
+
+  it('handles the rawSnapshot native error composer with fail-closed ctx ambiguity', () => {
+    const banner = 'Individual quota reached. Please upgrade your subscription. Resets in 124h24m15s.';
+    const errorHead = ['⚠ ' + banner, 'Error ID: native-error-fixture', '────────────────────────'];
+
+    // Plain bottom rule strips to a blank tail: unambiguous empty composer.
+    const rawPlainError = toRawSnapshot([...errorHead, '>', '────────────────────────', ''].join('\n'));
+    expect(isAntigravityEmptyComposerScreen(rawPlainError)).toBe(true);
+    expect(isAntigravityIdleComposerScreen(rawPlainError)).toBe(true);
+    expect(extractAntigravityErrorComposerKey(rawPlainError)).toBe('composer:native-error-fixture');
+
+    // Bare `>` + one bare-ctx tail is irreducible: it is identical raw text to
+    // an indented ctx draft followed by a plain rule. Fail closed (do not release).
+    const rawCtxRuleBarePrompt = toRawSnapshot([...errorHead, '>', '──────────────── ctx 27% ──', ''].join('\n'));
+    expect(isAntigravityEmptyComposerScreen(rawCtxRuleBarePrompt)).toBe(false);
+    expect(isAntigravityIdleComposerScreen(rawCtxRuleBarePrompt)).toBe(false);
+    expect(extractAntigravityErrorComposerKey(rawCtxRuleBarePrompt)).toBeUndefined();
+
+    // An indented / tab-indented ctx draft + plain rule must not read as empty.
+    for (const draft of [' ctx 27%', '\tctx 27%']) {
+      const indentedDraft = toRawSnapshot([...errorHead, '>', draft, '────────────────────────', ''].join('\n'));
+      expect(isAntigravityEmptyComposerScreen(indentedDraft)).toBe(false);
+      expect(extractAntigravityErrorComposerKey(indentedDraft)).toBeUndefined();
+    }
+
+    // Two tail rows (ctx draft + ctx rule) stay rejected.
+    const draftWithRule = toRawSnapshot([...errorHead, '>', 'ctx 27%', '──────────────── ctx 27% ──', ''].join('\n'));
+    expect(isAntigravityEmptyComposerScreen(draftWithRule)).toBe(false);
+    expect(extractAntigravityErrorComposerKey(draftWithRule)).toBeUndefined();
+
+    // The four native mode placeholders are deterministic empty-composer evidence,
+    // so a raw ctx bottom rule after a placeholder is accepted (P2-3).
+    const placeholders = [
+      '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+      '> Accept-edits mode: file edits auto-approved (shift+tab to cycle)',
+      '> Plan mode: research & plan only (shift+tab to cycle)',
+      '> Best-of-N mode: fork into parallel arms and pick a winner (shift+tab to cycle)',
+    ];
+    for (const placeholder of placeholders) {
+      const rawPlaceholderCtx = toRawSnapshot([...errorHead, placeholder, '──────────────── ctx 27% ──', ''].join('\n'));
+      expect(isAntigravityEmptyComposerScreen(rawPlaceholderCtx)).toBe(true);
+      expect(isAntigravityIdleComposerScreen(rawPlaceholderCtx)).toBe(true);
+      expect(extractAntigravityErrorComposerKey(rawPlaceholderCtx)).toBe('composer:native-error-fixture');
+    }
+  });
+
+  it('does not let a newer bare ctx line hide the interruption notice from the top-rule skip', () => {
+    const rule = '────────────────────────';
+    const screen = [
+      '  ⎿  Interrupted · What should Antigravity CLI do instead?',
+      'ctx 27%',
+      rule,
+      '>',
+      rule,
+      '? for shortcuts   auto · Gemini Neon · high',
+      '',
+    ].join('\n');
+    // The ctx line is newer output between the notice and the top rule, so the
+    // notice is no longer adjacent to the composer and must not release input.
+    expect(isAntigravityInterruptedScreen(screen)).toBe(false);
+    expect(isAntigravityInterruptedScreen(toRawSnapshot(screen))).toBe(false);
+    // Control: ordinary newer text behaves the same.
+    expect(isAntigravityInterruptedScreen(screen.replace('ctx 27%', 'newer response'))).toBe(false);
+  });
+
+  it('does not read a quoted survey plus a ctx draft as the live survey widget', () => {
+    const topRule = '────────────────────────────────────────────────────────────────────────';
+    const bottomRule = '────────────────────────────────────────────────────────────────────────';
+    const ctxBottom = '────────────────────────────────────────────────────────────── ctx 27% ──';
+    const footer = '? for shortcuts                                          auto · Gemini Neon · high';
+    const header = "How's the CLI experience so far? Help us improve:";
+    const options = '[1] Great  [2] Good  [3] Bad  [0] Dismiss';
+
+    // Survey text quoted in scrollback, then a real composer holding a ctx draft.
+    for (const bottom of [bottomRule, ctxBottom]) {
+      const quotedDraft = [header, options, topRule, '>', 'ctx 27%', bottom, footer, ''].join('\n');
+      expect(isAntigravityProactiveFeedbackScreen(quotedDraft)).toBe(false);
+      expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(quotedDraft))).toBe(false);
+    }
+    // A newer ctx line between the options and the bottom rule is content too.
+    const optionsThenCtx = [header, options, 'ctx 27%', bottomRule, footer, ''].join('\n');
+    expect(isAntigravityProactiveFeedbackScreen(optionsThenCtx)).toBe(false);
+    expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(optionsThenCtx))).toBe(false);
+
+    // Positive control: the real widget (options directly over the ctx/plain
+    // bottom rule) still matches, including after rawSnapshot stripping.
+    for (const bottom of [bottomRule, ctxBottom]) {
+      const live = [header, options, bottom, footer, ''].join('\n');
+      expect(isAntigravityProactiveFeedbackScreen(live)).toBe(true);
+      expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(live))).toBe(true);
+    }
+
+    // With a background status strip there are TWO rule slots: the strip↔footer
+    // rule and the composer/survey↔strip rule (the ctx indicator lives in the
+    // latter). Preserved always recognizes the live widget. In rawSnapshot a
+    // PLAIN slot-2 collapses to a blank (safe), while a CTX slot-2 survives as
+    // a bare ctx directly above the `●` strip and is ambiguous with a ctx draft
+    // + `●` draft, so it stays fail-closed.
+    const stripRow = '● npm run dev';
+    for (const slot2 of [bottomRule, ctxBottom]) {
+      for (const withComposer of [false, true]) {
+        const rows = [header, options];
+        if (withComposer) rows.push('>');
+        rows.push(slot2, stripRow, bottomRule, footer, '');
+        const liveStrip = rows.join('\n');
+        expect(isAntigravityProactiveFeedbackScreen(liveStrip)).toBe(true);
+        expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(liveStrip))).toBe(slot2 !== ctxBottom);
+      }
+    }
+    // Quoted survey + a ctx DRAFT above the strip must still be rejected even
+    // though the slot-2 divider is structurally consumed.
+    const quotedDraftStrip = [
+      'quoted survey:', header, options, '>', 'ctx 27%', ctxBottom, stripRow, bottomRule, footer, '',
+    ].join('\n');
+    expect(isAntigravityProactiveFeedbackScreen(quotedDraftStrip)).toBe(false);
+    expect(isAntigravityProactiveFeedbackScreen(toRawSnapshot(quotedDraftStrip))).toBe(false);
+  });
+
+  it('recognizes wrapped native placeholders in a rawSnapshot ctx error page', () => {
+    const banner = '⚠ Individual quota reached. Resets in 124h24m15s.';
+    const rule = '────────────────────────';
+    const ctx = '──────────────── ctx 27% ──';
+    const wrapped = [
+      ['> Auto mode: edits & safe commands', 'auto-approved (shift+tab to cycle)'],
+      ['> Accept-edits mode: file edits auto-approved', '(shift+tab to cycle)'],
+      ['> Plan mode: research & plan only', '(shift+tab to cycle)'],
+      ['> Best-of-N mode: fork into parallel arms', 'and pick a winner (shift+tab to cycle)'],
+    ];
+    for (const [line1, line2] of wrapped) {
+      const raw = toRawSnapshot([banner, 'Error ID: native-error-fixture', rule, line1, line2, ctx, ''].join('\n'));
+      expect(isAntigravityEmptyComposerScreen(raw)).toBe(true);
+      expect(isAntigravityIdleComposerScreen(raw)).toBe(true);
+      expect(extractAntigravityErrorComposerKey(raw)).toBe('composer:native-error-fixture');
+    }
   });
 });
 

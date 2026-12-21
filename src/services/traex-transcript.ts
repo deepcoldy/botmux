@@ -50,6 +50,7 @@ import {
 import { homedir } from 'node:os';
 import { nativeGoalFromEvent, type NativeGoalState } from './native-goal-state.js';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
+import { boundedPublicCommentary } from './codex-app-cot.js';
 import { isTraexQuotaError, TRAEX_QUOTA_ERROR_CODE } from './traex-quota.js';
 import { isTraexModelAccessError, TRAEX_MODEL_ACCESS_ERROR_CODE } from './traex-model-access.js';
 import { isTraexToolImageUploadError, TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE } from './traex-tool-image-recovery.js';
@@ -1001,6 +1002,14 @@ function recoverTraexEmptyFinal(
  * rollout on attach just to surface advisory runtime identity. */
 const TRAEX_RUNTIME_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 
+// Missing timestamps are tolerated for recovery, but cannot prove a public
+// update belongs to this worker lifetime.
+function publicUpdate(item: { phase?: unknown; delivery?: unknown; questions?: unknown }, timestamp: unknown, text: string): string | undefined {
+  if (item.phase !== 'commentary' || item.delivery === 'async' || item.questions != null
+    || typeof timestamp !== 'string' || !Number.isFinite(Date.parse(timestamp))) return;
+  return boundedPublicCommentary(text);
+}
+
 function eventTimestampMs(value: unknown): number {
   const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
   return Number.isFinite(parsed) ? parsed : Date.now();
@@ -1334,6 +1343,8 @@ export function drainTraexRollout(
         if (agentText) {
           const pending = traexPendingAgentState(path, sourceTurnId);
           rememberTraexAgentItem(pending, payload.item, agentText, displayIndex !== undefined, base.uuid);
+          const publicCommentary = displayIndex !== undefined && publicUpdate(payload.item, obj.timestamp, agentText);
+          if (sourceTurnId && publicCommentary) events.push({ ...base, kind: 'cot', text: '', sourceTurnId, publicCommentary });
         }
       }
       continue;
@@ -1352,6 +1363,8 @@ export function drainTraexRollout(
       && typeof payload.message === 'string'
       && payload.message.length > 0) {
       const pending = traexPendingAgentState(path, sourceTurnId);
+      const publicCommentary = publicUpdate(payload, obj.timestamp, payload.message);
+      if (sourceTurnId && publicCommentary) events.push({ ...base, kind: 'cot', text: '', sourceTurnId, publicCommentary });
       if (payload.phase === 'final_answer') pending.lastFinalAnswer = payload.message;
       else if (typeof payload.phase !== 'string' || payload.phase.length === 0) {
         pending.lastAgentMessageNoPhase = payload.message;

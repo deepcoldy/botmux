@@ -235,10 +235,13 @@ export function inputForcesSerialTurn(
     queueAfterActiveTurn?: true;
     trustedCaller?: Pick<TrustedCaller, 'taskContinuation'>;
   },
-  activeCaller?: Pick<TrustedCaller, 'taskContinuation'>,
+  activeCaller?: Pick<TrustedCaller, 'taskContinuation' | 'source'>,
 ): boolean {
   return input.queueAfterActiveTurn === true
     || !!input.trustedCaller?.taskContinuation
+    // A scheduled creator and a human may have the same open_id, but
+    // their process proofs and turn authority must never be shared.
+    || activeCaller?.source === 'schedule_creator'
     || !!activeCaller?.taskContinuation;
 }
 
@@ -667,12 +670,36 @@ export function isHeldBotInput(item: PendingCliInput): boolean {
     && !(item.turnId && parseScheduledTurnId(item.turnId) !== null);
 }
 
-/** A held bot input waits for the CLI's VISIBLE turn, not for the CLI to go
- *  fully idle: once the main turn has closed and only background work keeps
- *  the CLI busy (Claude Code reports OSC 7501 `working` while a background
- *  Bash / Agent / Monitor runs), a write starts a turn of its own — exactly
- *  what an ordinary message gets. The other type-ahead gates still apply. */
-export function heldBotInputAllowsTypeAhead(
+/** A schedule run (automatic, manual or legacy ownerless) queued behind the
+ *  active turn. Runs with a delivery owner of their own (durable attempt,
+ *  continuation, activation, meeting, Codex App, at-most-once, failed-turn
+ *  recovery) are not included and keep their own rules. A schedule's recovery
+ *  run keeps the schedule creator as its caller; its run marker names the
+ *  turn it recovers. */
+export function isQueuedScheduleRun(item: PendingCliInput): boolean {
+  return item.queueAfterActiveTurn === true
+    && !!item.turnId && parseScheduledTurnId(item.turnId) !== null
+    && !item.scheduledRun?.recoveryOfTurnId
+    && isPromotableScheduleItem(item)
+    && !hasHardPromotionBarrier(item);
+}
+
+/** Queued inputs that wait for the CLI's VISIBLE turn, not for the CLI to go
+ *  fully idle: a held bot→bot input and a queued schedule run. Once the main
+ *  turn has closed and only background work keeps the CLI busy (Claude Code
+ *  reports OSC 7501 `working` while a background Bash / Agent / Monitor runs,
+ *  for hours if the task is a long wait), a write starts a turn of its own —
+ *  exactly what an ordinary message gets. A schedule that waited for full
+ *  idle instead never ran, and every input queued behind it but not allowed
+ *  to pass it (a callerless dispatch report, and a human behind that) waited
+ *  with it. Group serial inputs and workflow handoffs keep the prompt-ready
+ *  wait. */
+export function waitsForVisibleTurnOnly(item: PendingCliInput): boolean {
+  return isHeldBotInput(item) || isQueuedScheduleRun(item);
+}
+
+/** The other type-ahead gates still apply at that boundary. */
+export function visibleTurnInputAllowsTypeAhead(
   adapterSupportsTypeAhead: boolean,
   durableTurnInFlight: boolean,
   next: PendingCliInput | undefined,
@@ -683,7 +710,7 @@ export function heldBotInputAllowsTypeAhead(
     && adapterSupportsTypeAhead
     && !durableTurnInFlight
     && !directRpcTurnInFlight
-    && !!next && isHeldBotInput(next);
+    && !!next && waitsForVisibleTurnOnly(next);
 }
 
 /** Compare the bounded source human with the candidate using the same

@@ -270,6 +270,42 @@ describe('loopback peer refusal diagnostics across IPC routes', () => {
     )).toBe(true);
   });
 
+  it('classifies scan budget exhaustion as a transient public reason without exposing host details', async () => {
+    await withLinuxPlatform(async () => {
+      vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockImplementationOnce(async (input) => {
+        input.onRefusal?.('scan_budget_exceeded');
+        return { ok: false, reason: 'peer_unresolved' };
+      });
+      const larkTool = await postLarkToolIdentity({ mode: 'user' });
+      expect(larkTool.status).toBe(403);
+      expect(await larkTool.json()).toEqual({
+        ok: false,
+        error: 'current_execution_unverified',
+        reason: 'peer_scan_timeout',
+      });
+
+      vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockImplementationOnce(async (input) => {
+        input.onRefusal?.('scan_budget_exceeded');
+        return { ok: false, reason: 'peer_unresolved' };
+      });
+      const identity = await fetch(`http://127.0.0.1:${ipc!.port}${CURRENT_EXECUTION_IDENTITY_ROUTE}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'diag-session-01', tool: 'lark-cli', as: 'ou_sender' }),
+      });
+      expect(identity.status).toBe(403);
+      const body = await identity.json();
+      expect(body).toMatchObject({
+        status: 'blocked',
+        error: 'current_execution_unverified',
+        reason: 'peer_scan_timeout',
+      });
+      expect(JSON.stringify(body)).not.toContain('scan_budget_exceeded');
+      expect(JSON.stringify(body)).not.toMatch(/pid|fd|proc|load|\d+ms/i);
+      expect(warnMessages().some(line => line.includes('peer_unresolved: scan_budget_exceeded'))).toBe(true);
+    });
+  });
+
   it('propagates low-level peer_unresolved detail on current-execution-identity without changing 403 contract', async () => {
     vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockImplementationOnce(async (input) => {
       input.onRefusal?.('no_socket_holder(fd_eacces=4)');

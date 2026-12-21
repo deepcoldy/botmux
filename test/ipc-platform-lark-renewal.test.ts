@@ -107,8 +107,14 @@ describe('same-turn platform Lark identity renewal', () => {
     requestGrant.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     const first = askIdentity();
     await vi.waitFor(() => expect(requestGrant).toHaveBeenCalledTimes(2));
+    const proofs = attestation.attestCurrentExecutionLoopbackPeer.mock.calls.length;
     const second = askIdentity();
-    await vi.waitFor(() => expect(attestation.attestCurrentExecutionLoopbackPeer).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => {
+      // The second caller must enter the route, but additional runtime
+      // rechecks are allowed and it must not start another grant.
+      expect(attestation.attestCurrentExecutionLoopbackPeer.mock.calls.length).toBeGreaterThan(proofs);
+      expect(requestGrant).toHaveBeenCalledTimes(2);
+    });
     expect(requestGrant).toHaveBeenLastCalledWith({ tool: 'lark-cli', unionId, appId: botAppId, sessionId, turnId }, expect.anything());
     finish(renewedGrant());
     const [firstResponse, secondResponse] = await Promise.all([first, second]);
@@ -153,7 +159,7 @@ describe('same-turn platform Lark identity renewal', () => {
         originCapability: ds.managedTurnOrigin!.capability, originDispatchAttempt: ds.managedTurnOrigin!.dispatchAttempt }),
     });
     expect(await response.json()).toMatchObject({ ok: true, provider: 'lark-cli', status: 'ready' });
-    expect(platformRequest).toHaveBeenCalledExactlyOnceWith({ unionId, appId: botAppId, tools: ['lark-cli'], sessionId, turnId,
+    expect(platformRequest).toHaveBeenCalledExactlyOnceWith({ unionId, appId: botAppId, tools: ['lark-cli'], sessionId, turnId, skipDm: true,
       replyAnchor: { replyToMessageId: turnId } });
     expect(requestGrant).toHaveBeenCalledTimes(3);
     expect((await askIdentity()).body.env).toContain(replacement);

@@ -1,5 +1,35 @@
 # Tool result presentation
 
+## Codex App execution details
+
+For a regular Codex App turn with a live Feishu status card, execution
+details follow the bot-level `cotEnabled` master switch (default on).
+
+- **`cotEnabled` on (default):** visible activity is streamed automatically
+  into a native execution message in the same conversation; the status card
+  does not show a duplicate "View execution details" entry.
+- **`cotEnabled` off:** nothing is published automatically. Once there is
+  visible activity, the status card shows **View execution details**. The
+  first click publishes one native execution message with the retained events
+  and the message keeps receiving new events while the task runs. A first
+  click after completion, failure or cancellation shows the retained events
+  and closes the message with the corresponding status. Repeated clicks do
+  not post another copy. The count refers to visible tool records, which may
+  group several calls.
+
+Turning the switch off mid-turn stops the automatic implicit stream; the card
+reveals the manual entry and a click grants continuation for the retained
+turn. Turning it back on resumes automatic streaming. The manual entry still
+respects `apiOnly`, private replies, silent listener sessions, `noCotChats`
+and hidden turns. Anyone who can read that conversation can see the message.
+
+The button uses the current turn's bounded event snapshot in daemon memory.
+Use it before the next turn, worker replacement or daemon restart. The usual
+visibility settings still apply. Turns without a status card and explicit
+`/cot show` requests retain their existing delivery behavior.
+
+## Tool result visibility
+
 `cotEnabled` remains the process-display master switch. The optional bot setting
 `thinkingCardToolResult: false` omits tool result bodies while retaining tool
 calls and their completion status. Missing or `true` keeps the default behavior.

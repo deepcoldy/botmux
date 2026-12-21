@@ -188,9 +188,14 @@ Bot 级开关 `scheduleCreateByTalkers`（Dashboard「授权与额度」同步�
   最多 `scheduleTalkerMaxTasks`（1–100，缺省 5）个存活（active/paused）任务。每人配额由
   `createDirect` 在同一个 `BEGIN IMMEDIATE` 事务内最终判定；相同 id + canonical input 的
   replay 先于配额计数返回，因此响应丢失后的重试不会被自己刚创建的任务挡住。
+- **群内创建人身份**：宿主从当前真人消息取得同一发送人的两种 ID。回复记录只有
+  `open_id` 时，优先按本轮原始消息查发送人，不能用话题根或引用消息代替。
+  同 Bot、原群、单一目标且有创建轮次的 direct 任务使用宿主记录的身份绑定，
+  每次按该应用的 `open_id` 实时检查群成员资格，无需通讯录可见范围。
+  本地身份记录冲突时拒绝。私聊、缺少创建依据或目标改变时仍要求通讯录反查。
 - **到点复核（fail-closed）**：每次执行进入队列前、以及等待 precondition/admission 后实际派发前，
-  都重新检查：开关仍开、authority 控制人与 task owner 一致且无 claim、`union_id` 仍解析回同一
-  `open_id`、本人仍可在目标群 `canTalk`、群聊时仍是群成员。第二道复核不依赖
+  都重新检查：开关仍开、authority 控制人与 task owner 一致且无 claim、创建人身份符合上述规则、
+  本人仍可在目标群 `canTalk`、群聊时仍是群成员。第二道复核不依赖
   `triggerUserAuth` 是否开启；异步身份/成员查询结束后还会重读开关并复查 talk，凭据发布完成后
   再复核一次。任一不满足即拒跑，**不**发认领卡（认领卡会把任务交给管理员接手，与「不借到别人权限」
   相悖）。关闭开关 = 所有此类任务停止触发，再打开即恢复。创建路由在成员查询结束后、提交前也复查
