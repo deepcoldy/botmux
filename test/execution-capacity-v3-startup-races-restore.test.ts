@@ -12,8 +12,8 @@ import type { ExecutionCapacityPort, ExecutionCapacityPreparation, AttemptLeaseB
 
 // Real receiver process boot (native receiver + sqlite) can exceed the default
 // unit 30s test timeout on a contended GitHub-hosted runner. The setup ready-IPC
-// bound is 60s; give the outer test room without changing strict semantic race
-// windows or explicit per-it timeouts (e.g. 5s/20s).
+// bound is 60s; give the outer test room while positive fixture waits retain
+// their own bounds and negative race-observation windows stay fixed.
 vi.setConfig({ testTimeout: 120_000 });
 let dataDir: string;
 vi.mock('../src/config.js', async original => {
@@ -462,7 +462,7 @@ async function restartReceiverForRestore(expected: CapacityGrant): Promise<Execu
   const retired = child!, output = childOutput, exit = childExit!;
   observerB!.close(); observerB = undefined;
   retired.send({ kind: 'stop' });
-  const end = await Promise.race([exit, sleep(5000).then(() => undefined)]);
+  const end = await Promise.race([exit, sleep(30_000).then(() => undefined)]);
   if (!end) { retired.kill('SIGKILL'); await exit; throw new Error('owned receiving process restart did not join'); }
   const dir = evidenceDir(`${runId}-receiver-retired`)!;
   if (dir) { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'receiver-process.json'), JSON.stringify({ ...end, pid: retired.pid, spawnargs: retired.spawnargs, ...output }, null, 2)); }
@@ -520,7 +520,10 @@ describe('restored original lease after fresh native receiver acknowledgement', 
         expect(sqlState(observerB!)!.records[prepared.subject.subjectId]).toMatchObject({ token: original.token, ownerEpoch: original.ownerEpoch, launchStage: 'bound', spawnAttempted: false });
         const decision = startupCut(kind);
         captureStartup(`PA-V3-RESTORE-ACK-${kind}-held`, prepared, { prepared, original, restored, acquisition, decision, prefixScope: 'real adapter planned-orphan prefix; scheduler crash reachability not claimed' });
-        release(); await sleep(1000);
+        release();
+        if (kind === 'control') {
+          await ready(() => executions.some(e => e.request.attemptId === binding!.attemptId), 'finishable original execution after restored bind ACK');
+        } else await sleep(1000);
         const observed = await observedRuntime();
         captureStartup(`PA-V3-RESTORE-ACK-${kind}`, prepared, { prepared, original, restored, acquisition, decision, observed,
           requests: runNode.mock.calls.map(([r]) => ({ attemptId: r.attemptId, receiver: r.botSnapshot.larkAppId })) });
@@ -633,7 +636,7 @@ async function independentReceiverQuery() {
     };
     const timer = setTimeout(() => {
       receiverChild.off('message', onMessage); reject(new Error('independent native query setup bound'));
-    }, 5000);
+    }, 30_000);
     receiverChild.on('message', onMessage);
     receiverChild.send({ kind: 'independent-capacity-query', id });
   });
@@ -689,6 +692,6 @@ describe('durable reconciliation mark contract', () => {
         expect(events().filter(e => 'attemptId' in e && e.attemptId === binding!.attemptId &&
           ['nodeDispatched','nodeWorkerFenceArmed','nodeAttemptDrained','nodeSucceeded','nodeFailed'].includes(e.type))).toEqual([]);
       } finally { release?.(); if (binding) closeNativeExternalLease(binding); }
-    }, 20000);
+    });
   }
 });

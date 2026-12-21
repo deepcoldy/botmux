@@ -319,6 +319,34 @@ async function reuseWorktreeForBranch(
  * bounded failed-add cleanup. Checkout never runs under the repository lock. */
 const REPO_CREATION_LOCK_BASE_WAIT_MS = 180_000;
 const FETCH_TIMEOUT_MS = 30_000;
+const TRANSIENT_HEAD_FETCH_MAX_ATTEMPTS = 8;
+
+/** `worktree add` briefly publishes a null-OID HEAD before finishing the
+ * registration. Fetch uses every worktree HEAD as a local "have"; seeing that
+ * intermediate value aborts pack negotiation even though the ref being fetched
+ * is healthy. Only retry that exact pair of errors: persistent corruption still
+ * fails after a bounded backoff, and unrelated fetch errors surface at once. */
+function isTransientWorktreeHeadFetchError(error: unknown): boolean {
+  return error instanceof GitWorktreeCommandError
+    && /^fatal: bad object worktrees\/[^\r\n]+\/HEAD\r?$/m.test(error.stderr)
+    && /^error: .* did not send all necessary objects\r?$/m.test(error.stderr);
+}
+
+async function fetchWithTransientWorktreeHeadRetry(repo: string, remoteBranch: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await git(['fetch', 'origin', remoteBranch], repo, FETCH_TIMEOUT_MS);
+      return;
+    } catch (error) {
+      if (attempt >= TRANSIENT_HEAD_FETCH_MAX_ATTEMPTS || !isTransientWorktreeHeadFetchError(error)) throw error;
+      // Checkout stays outside the repository lock so hooks and large working
+      // copies remain concurrent. The null-HEAD window is only the registration
+      // prologue; a short bounded backoff lets that prologue finish without
+      // serializing the checkout itself.
+      await new Promise(resolveDelay => setTimeout(resolveDelay, Math.min(25 * 2 ** (attempt - 1), 400)));
+    }
+  }
+}
 
 interface RepoCreationLock {
   /** The repository's git common dir, shared by all of its worktrees. */
@@ -376,7 +404,7 @@ async function fetchOriginBranch(
   // its historical timestamp semantics.
   if (!forceFetch && lastStartedAt > lock.requestedAt) return;
   const startedAt = Date.now();
-  await git(['fetch', 'origin', remoteBranch], repo, FETCH_TIMEOUT_MS);
+  await fetchWithTransientWorktreeHeadRetry(repo, remoteBranch);
   try {
     writeFileSync(stamp, String(startedAt));
   } catch (e) {
