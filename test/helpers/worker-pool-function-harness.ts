@@ -35,6 +35,7 @@ import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js'
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
+import { isProviderRecoveryCli } from '../../src/services/provider-recovery-policy.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { scheduledResultDeliveryForTurn } from '../../src/core/schedule-result-delivery.js';
 import { hasPendingSessionTurns } from '../../src/core/session-turn-queue.js';
@@ -193,6 +194,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'bridgePostText') return bridgePostText;
   if (key === 'sessionAnchorId') return sessionAnchorId;
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
+  if (key === 'isProviderRecoveryCli') return isProviderRecoveryCli;
   // The absorbed_reply success path retires a card commentary note once the
   // same text is delivered standalone. Source-sliced delivery harnesses use
   // minimal ds fixtures without commentary state; no-op the helper here (the

@@ -15912,7 +15912,7 @@ function resetAntigravityNativeQuotaLog(): void {
   antigravityNativeQuotaLog = undefined;
   lastWrittenAntigravityLogInputSequence = undefined;
   lastWrittenAntigravityLogGeneration = undefined;
-  consumedAntigravityExecutorErrorKeys.clear();
+  consumedAntigravityExecutorErrorKeys?.clear();
 }
 
 function antigravityExecutorErrorLogEligible(): boolean {
