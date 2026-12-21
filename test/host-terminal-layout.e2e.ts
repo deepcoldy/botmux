@@ -194,6 +194,45 @@ describe('management terminal layout', () => {
       await page.locator('.terminal-follow-badge').waitFor({ state: 'visible' });
       await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)));
       expect(tmux('display-message', '-p', '-t', target.session, '#{window_width}x#{window_height}')).toBe('250x70');
+
+      // 触屏滚动不能在 touchstart 时抢先缩小真实窗口，否则外层溢出会在手势分类前消失。
+      const desktopPage = page;
+      const touchContext = await browser.newContext({ viewport: { width: 390, height: 700 }, hasTouch: true });
+      try {
+        page = await touchContext.newPage();
+        await page.addInitScript(() => { (window as any).liveHostTerminal = true; });
+        await page.goto(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+        await mountTerminalPage();
+        await page.evaluate(value => (window as any).workspace.open(value), target);
+        await verifyFit();
+        tmux('resize-window', '-t', target.session, '-x', '200', '-y', '60');
+        await expect.poll(() => page.evaluate(() => (window as any).workspace.activeView.term.rows)).toBe(61);
+        await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 400)));
+        const before = await page.evaluate(() => {
+          const view = (window as any).workspace.activeView;
+          return { scrollTop: view.element.scrollTop, overflow: view.element.scrollHeight - view.element.clientHeight };
+        });
+        expect(before.overflow).toBeGreaterThan(0);
+        expect(before.scrollTop).toBeGreaterThan(0);
+        const bounds = await page.locator('.host-terminal-view').boundingBox();
+        const x = bounds!.x + bounds!.width / 2;
+        const y = bounds!.y + bounds!.height / 2;
+        const cdp = await touchContext.newCDPSession(page);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+        await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 180)));
+        const paneAfterTouchStart = tmux('display-message', '-p', '-t', target.session, '#{pane_width}x#{pane_height}').trim();
+        for (let i = 1; i <= 5; i++) {
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y + i * 20 }] });
+          await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 20)));
+        }
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        const after = await page.evaluate(() => (window as any).workspace.activeView.element.scrollTop);
+        expect(paneAfterTouchStart).toBe('200x60');
+        expect(after).toBeLessThan(before.scrollTop);
+      } finally {
+        await touchContext.close();
+        page = desktopPage;
+      }
     } finally {
       manager.shutdown();
       await new Promise<void>(resolve => server.close(() => resolve()));

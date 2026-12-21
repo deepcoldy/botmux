@@ -243,6 +243,8 @@ export class HostTerminalView {
   private touchY: number | null = null;
   private touchX = 0;
   private touchCarry = 0;
+  /** fixed 网格的 touch 先区分手势：无移动 touchend 才是点按接管。 */
+  private touchTapEligible = false;
   /**
    * 下一段 xterm 合成输入来自手势（边界交还的 wheel / touchScroll），而非真实键盘。
    * 这类导航字节（鼠标上报或合成方向键）不得触发 fixedGridFollow 回底。在事件任务内
@@ -393,8 +395,14 @@ export class HostTerminalView {
       if (movedY) el.scrollTop = nextTop;
       if (movedX) el.scrollLeft = nextLeft;
     }, { capture: true, passive: false });
-    // 点到这个终端 = 开始用它：抢回 PTY 尺寸（别的端可能正按它们的尺寸在用）。
-    this.element.addEventListener('pointerdown', () => this.claimSize(), { capture: true, passive: true });
+    // 鼠标点按立即接管；touch 先等手势分类，避免滚动前的 pointerdown 缩小真实窗口。
+    this.element.addEventListener('pointerdown', (event) => {
+      if (this.info?.fixedSize && event.pointerType === 'touch') {
+        this.touchTapEligible = true;
+        return;
+      }
+      this.claimSize();
+    }, { capture: true, passive: true });
     // 浏览器右键菜单会盖住终端程序自己的右键菜单（herdr / tmux 开了鼠标时右键是给它们的），
     // 手机长按也会弹系统菜单。默认屏蔽；按住 Shift 右键仍是浏览器菜单（复制 / 检查等逃生口）。
     this.element.addEventListener('contextmenu', (e) => {
@@ -566,7 +574,8 @@ export class HostTerminalView {
   private installTouchSupport(): void {
     const el = this.element;
     el.addEventListener('touchstart', (e) => {
-      if (e.touches.length !== 1) { this.touchY = null; return; }
+      if (e.touches.length !== 1) { this.touchY = null; this.touchTapEligible = false; return; }
+      this.touchTapEligible = this.info?.fixedSize === true;
       this.touchY = e.touches[0].clientY;
       this.touchX = e.touches[0].clientX;
       this.touchCarry = 0;
@@ -576,6 +585,11 @@ export class HostTerminalView {
       const t = e.touches[0];
       const dy = this.touchY - t.clientY;
       const dx = this.touchX - t.clientX;
+      if (this.info?.fixedSize && (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01)) {
+        this.touchTapEligible = false;
+        // 也取消 pointerdown / 首帧适配留下的尾随请求，不能让它在手势途中改窗。
+        if (this.resizeTimer !== null) { clearTimeout(this.resizeTimer); this.resizeTimer = null; }
+      }
       this.touchY = t.clientY;
       this.touchX = t.clientX;
       // 固定原生网格：按实际位移同时分流横 / 纵轴（自然对角手势带纵向漂移也能横向平移）。
@@ -607,7 +621,14 @@ export class HostTerminalView {
       this.markGestureNavigation();
       this.touchScroll(lines, this.touchX, t.clientY);
     }, { passive: false });
-    el.addEventListener('touchend', () => { this.touchY = null; }, { passive: true });
+    el.addEventListener('touchend', () => {
+      const tap = this.touchTapEligible;
+      this.touchTapEligible = false;
+      this.touchY = null;
+      // 无移动的真实点按仍然接管；滚动过则绝不补发这次 claim。
+      if (tap && this.info?.fixedSize) this.claimSize();
+    }, { passive: true });
+    el.addEventListener('touchcancel', () => { this.touchTapEligible = false; this.touchY = null; }, { passive: true });
   }
 
   /** lines > 0：手指上推、看更新的内容；< 0：下拉看历史。 */

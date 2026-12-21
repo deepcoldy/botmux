@@ -123,7 +123,15 @@ interface ManagedResize {
   client: Client;
   cols: number;
   rows: number;
+  seq: number;
+  /** 已由某次 poll 重新排入操作队列，避免每个 tick 重复入队。 */
+  queued: boolean;
 }
+
+type ManagedOperation =
+  | { kind: 'resize'; request: ManagedResize; retry: boolean; fallback: boolean }
+  | { kind: 'input'; client: Client; data: Buffer }
+  | { kind: 'poll' };
 
 interface HostTerminal {
   id: string;
@@ -150,9 +158,16 @@ interface HostTerminal {
   idleTimer: NodeJS.Timeout | null;
   /** 固定原生网格的窗口尺寸轮询句柄（仅 fixedSize）。 */
   sizeTimer: NodeJS.Timeout | null;
-  /** 尺寸探测与调整共用一个串行入口，避免较早的探测结果覆盖新的网格。 */
-  sizeSyncInFlight: boolean;
-  pendingResize: ManagedResize | null;
+  /** 尺寸探测、resize 与其后的真实用户输入共用一个保序队列。 */
+  managedOps: ManagedOperation[];
+  managedProcessing: boolean;
+  managedPollPending: boolean;
+  /** 失败的前台意图留到后续 poll 重试；每端只保留最新一次。 */
+  managedRetries: Map<Client, ManagedResize>;
+  /** 每端最新意图在确认后仍保留：较新端 hidden/断开时可回退到仍可见端。 */
+  managedIntents: Map<Client, ManagedResize>;
+  inFlightResize: ManagedResize | null;
+  resizeSeq: number;
   /** 轮询 tmux 窗口尺寸所需的探测目标（仅 fixedSize）。 */
   sizeProbe: NativeSizeProbe | null;
   lastRedrawAt: number;
@@ -282,9 +297,9 @@ export function hostLoginEnv(shell: string, base: NodeJS.ProcessEnv = process.en
 
 interface ExecResult { ok: boolean; stdout: string; stderr: string; missing: boolean }
 
-function run(file: string, args: string[], env?: NodeJS.ProcessEnv): Promise<ExecResult> {
+function run(file: string, args: string[], env?: NodeJS.ProcessEnv, timeoutMs = LIST_TIMEOUT_MS): Promise<ExecResult> {
   return new Promise((resolve) => {
-    execFile(file, args, { timeout: LIST_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env }, (err, stdout, stderr) => {
+    execFile(file, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, env }, (err, stdout, stderr) => {
       const code = (err as NodeJS.ErrnoException | null)?.code;
       resolve({ ok: !err, stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), missing: code === 'ENOENT' });
     });
@@ -510,6 +525,10 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     if (term.stallTimer) clearTimeout(term.stallTimer);
     if (term.sizeTimer) clearInterval(term.sizeTimer);
     term.sizeTimer = null;
+    term.managedOps.length = 0;
+    term.managedRetries.clear();
+    term.managedIntents.clear();
+    term.inFlightResize = null;
     flush(term);
     for (const c of term.clients) {
       sendControl(c.ws, { t: 'exit', code: exit?.code ?? null, signal: exit?.signal ?? null });
@@ -706,8 +725,13 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       stallTimer: null,
       idleTimer: null,
       sizeTimer: null,
-      sizeSyncInFlight: false,
-      pendingResize: null,
+      managedOps: [],
+      managedProcessing: false,
+      managedPollPending: false,
+      managedRetries: new Map(),
+      managedIntents: new Map(),
+      inFlightResize: null,
+      resizeSeq: 0,
       sizeProbe: spec.sizeProbe ?? null,
       lastRedrawAt: 0,
       exited: false,
@@ -725,51 +749,193 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
 
   /**
    * worker 或本机 tmux 客户端也能调整窗口。轮询让网页跟随这类外部变化；网页发起的调整
-   * 走同一个串行入口，直接读取确认结果。
+   * 与紧随其后的真实用户输入走同一个串行队列，避免输入在旧网格上先执行。
    */
   function startFixedSizeWatch(term: HostTerminal): void {
     const intervalMs = deps.fixedSizePollMs ?? FIXED_SIZE_POLL_MS;
-    const tick = (): void => { void syncManagedSize(term); };
+    const tick = (): void => { queueManagedPoll(term); };
     term.sizeTimer = setInterval(tick, intervalMs);
     term.sizeTimer.unref?.();
   }
 
-  async function syncManagedSize(term: HostTerminal): Promise<void> {
-    const probe = term.sizeProbe;
-    if (term.exited || !probe || term.sizeSyncInFlight) return;
-    term.sizeSyncInFlight = true;
-    const request = term.pendingResize;
-    term.pendingResize = null;
-    try {
-      const read = request ? readNativeSize : deps.readManagedSize ?? readNativeSize;
-      const result = await read(probe);
-      if (term.exited) return;
-      let next = result.ok ? parseManagedTmuxSize(result.stdout) : null;
-      // 探测期间用户可能连发多次尺寸，或已经把页面切到后台。只提交仍有效的请求。
-      if (next && request && !term.pendingResize && term.clients.has(request.client) && !request.client.hidden) {
-        const paneRows = Math.max(1, request.rows - next.statusRows);
-        if (request.cols !== next.cols || paneRows + next.statusRows !== next.rows) {
-          const resized = await run(probe.bin, [
-            ...probe.prefix, 'resize-window', '-t', next.windowId,
-            '-x', String(request.cols), '-y', String(paneRows),
-          ], tmuxListEnv());
-          if (term.exited) return;
-          // tmux 可以拒绝请求，或在此期间切换窗口。以实际的活动窗口为准。
-          const actual = await readNativeSize(probe);
-          if (term.exited) return;
-          next = actual.ok ? parseManagedTmuxSize(actual.stdout) : null;
-          if (!resized.ok) logger.debug(`[host-terminal] tmux resize failed for ${term.id}`);
-        }
+  function managedResizeValid(term: HostTerminal, request: ManagedResize): boolean {
+    return term.clients.has(request.client) && !request.client.hidden;
+  }
+
+  function managedSizeMatches(next: ReturnType<typeof parseManagedTmuxSize>, request: ManagedResize): boolean {
+    return next?.cols === request.cols && next.rows === request.rows;
+  }
+
+  /** 没发生尺寸广播时，逐端撤销浏览器的乐观尺寸；hidden 端回前台后也能重新 fit。 */
+  function confirmManagedRequests(term: HostTerminal, requests: ManagedResize[]): void {
+    const confirmed = new Set<Client>();
+    for (const request of requests) {
+      if (confirmed.has(request.client) || !term.clients.has(request.client)) continue;
+      confirmed.add(request.client);
+      sendControl(request.client.ws, { t: 'size', cols: term.cols, rows: term.rows });
+    }
+  }
+
+  function queueManagedResize(term: HostTerminal, client: Client, cols: number, rows: number): void {
+    const request: ManagedResize = { client, cols, rows, seq: ++term.resizeSeq, queued: false };
+    term.managedIntents.set(client, request);
+    // 新的用户意图取代上次失败留下的重试；队列里的旧重试会在取出时识别并跳过。
+    term.managedRetries.delete(client);
+    request.queued = true;
+    term.managedOps.push({ kind: 'resize', request, retry: false, fallback: false });
+    void processManagedQueue(term);
+  }
+
+  function queueManagedInput(term: HostTerminal, client: Client, data: Buffer): void {
+    term.managedOps.push({ kind: 'input', client, data });
+    void processManagedQueue(term);
+  }
+
+  function latestManagedIntent(term: HostTerminal): ManagedResize | undefined {
+    return [...term.managedIntents.values()]
+      .filter(request => managedResizeValid(term, request))
+      .sort((a, b) => b.seq - a.seq)[0];
+  }
+
+  /** hidden/disconnect/visible 或 attempt 状态变化后，重新选择最近仍可见端。 */
+  function queueManagedFallback(term: HostTerminal): void {
+    const candidate = latestManagedIntent(term);
+    if (!candidate || candidate.queued || term.inFlightResize === candidate) return;
+    // 另一个 attempt 仍可能改窗，必须先让它完成；没有 attempt 且网格已一致则无需重排。
+    if (!term.inFlightResize && candidate.cols === term.cols && candidate.rows === term.rows) return;
+    candidate.queued = true;
+    term.managedOps.push({ kind: 'resize', request: candidate, retry: false, fallback: true });
+    void processManagedQueue(term);
+  }
+
+  function queueManagedPoll(term: HostTerminal): void {
+    if (term.exited || !term.sizeProbe || term.managedProcessing || term.managedPollPending) return;
+    const retries = [...term.managedRetries.values()].sort((a, b) => a.seq - b.seq);
+    for (const request of retries) {
+      if (!managedResizeValid(term, request)) {
+        term.managedRetries.delete(request.client);
+        continue;
       }
-      if (next && (next.cols !== term.cols || next.rows !== term.rows)) {
-        applySize(term, next.cols, next.rows);
-      } else if (request) {
-        // 回给请求端实际尺寸，失败时也能撤销浏览器的乐观记录。
-        sendControl(request.client.ws, { t: 'size', cols: term.cols, rows: term.rows });
+      if (request.queued) continue;
+      request.queued = true;
+      term.managedOps.push({ kind: 'resize', request, retry: true, fallback: false });
+    }
+    term.managedPollPending = true;
+    term.managedOps.push({ kind: 'poll' });
+    void processManagedQueue(term);
+  }
+
+  async function attemptManagedResize(
+    term: HostTerminal,
+    request: ManagedResize,
+  ): Promise<{ next: ReturnType<typeof parseManagedTmuxSize>; retry: boolean; applied: boolean }> {
+    const probe = term.sizeProbe!;
+    const initial = await readNativeSize(probe);
+    if (term.exited) return { next: null, retry: false, applied: false };
+    let next = initial.ok ? parseManagedTmuxSize(initial.stdout) : null;
+    // 首个异步边界后重新校验：尚未执行时，失效请求绝不能落地或发布。
+    if (!managedResizeValid(term, request)) return { next, retry: false, applied: false };
+    if (!next || managedSizeMatches(next, request)) return { next, retry: !next, applied: false };
+    const paneRows = Math.max(1, request.rows - next.statusRows);
+    const resized = await run(probe.bin, [
+      ...probe.prefix, 'resize-window', '-t', next.windowId,
+      '-x', String(request.cols), '-y', String(paneRows),
+    ], tmuxListEnv());
+    if (term.exited) return { next: null, retry: false, applied: true };
+    // tmux 可以拒绝请求，或在此期间切换窗口。以实际的活动窗口为准。
+    const actual = await readNativeSize(probe);
+    if (term.exited) return { next: null, retry: false, applied: true };
+    next = actual.ok ? parseManagedTmuxSize(actual.stdout) : null;
+    if (!resized.ok) logger.debug(`[host-terminal] tmux resize failed for ${term.id}`);
+    return { next, retry: managedResizeValid(term, request) && !managedSizeMatches(next, request), applied: true };
+  }
+
+  async function processManagedQueue(term: HostTerminal): Promise<void> {
+    if (term.exited || !term.sizeProbe || term.managedProcessing) return;
+    term.managedProcessing = true;
+    try {
+      while (!term.exited && term.managedOps.length > 0) {
+        const op = term.managedOps[0];
+        if (op.kind === 'input') {
+          term.managedOps.shift();
+          // 断线前尚未越过 resize 屏障的输入不得迟到写入 successor / 新主控端。
+          if (term.clients.has(op.client)) {
+            setOwner(term, op.client);
+            term.proc.write(op.data);
+            pty.nudgeRead(term.proc);
+          }
+          continue;
+        }
+        if (op.kind === 'poll') {
+          term.managedOps.shift();
+          term.managedPollPending = false;
+          const probe = term.sizeProbe;
+          const result = await (deps.readManagedSize ?? readNativeSize)(probe);
+          if (term.exited) return;
+          const next = result.ok ? parseManagedTmuxSize(result.stdout) : null;
+          if (next && (next.cols !== term.cols || next.rows !== term.rows)) await applyManagedSizeAndSettle(term, next);
+          continue;
+        }
+
+        // 只合并“连续”的 resize。输入会把批次切开，因此后来的 resize 不能越过较早输入。
+        const batch: Array<Extract<ManagedOperation, { kind: 'resize' }>> = [];
+        while (term.managedOps[0]?.kind === 'resize') {
+          batch.push(term.managedOps.shift() as Extract<ManagedOperation, { kind: 'resize' }>);
+        }
+        const candidates: ManagedResize[] = [];
+        for (const item of batch) {
+          if (item.fallback) {
+            const previous = item.request;
+            previous.queued = false;
+            const latest = latestManagedIntent(term);
+            if (!latest) continue;
+            if (latest !== previous && (latest.queued || term.inFlightResize === latest)) continue;
+            // 回退槽位在出队时重新选择；较新端重新 visible 时，在同一位置执行它。
+            item.request = latest;
+            latest.queued = true;
+          }
+          const request = item.request;
+          request.queued = false;
+          const retryCurrent = item.retry && term.managedRetries.get(request.client) === request;
+          if (item.retry && !retryCurrent) continue; // 已被新的用户意图取代
+          if (item.retry || term.managedRetries.get(request.client) === request) {
+            term.managedRetries.delete(request.client);
+          }
+          candidates.push(request);
+        }
+        const request = candidates
+          .filter(candidate => managedResizeValid(term, candidate))
+          .sort((a, b) => b.seq - a.seq)[0];
+        if (!request) {
+          confirmManagedRequests(term, batch.map(item => item.request));
+          continue;
+        }
+        term.inFlightResize = request;
+        const outcome = await attemptManagedResize(term, request);
+        term.inFlightResize = null;
+        if (term.exited) return;
+        if (managedResizeValid(term, request) || outcome.applied) {
+          if (outcome.next && (outcome.next.cols !== term.cols || outcome.next.rows !== term.rows)) {
+            await applyManagedSizeAndSettle(term, outcome.next);
+          } else {
+            confirmManagedRequests(term, batch.map(item => item.request));
+          }
+        } else {
+          // 尚未执行就失效的请求不发布其结果，仅回送当前真实网格并选择回退。
+          confirmManagedRequests(term, batch.map(item => item.request));
+        }
+        if (outcome.retry && managedResizeValid(term, request)
+          && term.managedIntents.get(request.client) === request) {
+          // 本次失败先放行后续输入；下一个 poll 再试，避免 tmux 故障把输入永久堵住。
+          term.managedRetries.set(request.client, request);
+        }
+        const latest = latestManagedIntent(term);
+        if (!managedResizeValid(term, request) || (latest && latest !== request)) queueManagedFallback(term);
       }
     } finally {
-      term.sizeSyncInFlight = false;
-      if (!term.exited && term.pendingResize) void syncManagedSize(term);
+      term.inFlightResize = null;
+      term.managedProcessing = false;
+      if (!term.exited && term.managedOps.length > 0) void processManagedQueue(term);
     }
   }
 
@@ -780,6 +946,35 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     term.rows = rows;
     try { term.proc.resize(cols, rows); } catch { /* pty gone */ }
     for (const other of term.clients) sendControl(other.ws, { t: 'size', cols, rows });
+  }
+
+  async function readManagedKernelSize(term: HostTerminal): Promise<{ cols: number; rows: number } | null> {
+    const probe = term.sizeProbe!;
+    const ttyResult = await run(probe.bin, [
+      ...probe.prefix, 'display-message', '-p', '-t', probe.targetArg, '#{pane_tty}',
+    ], tmuxListEnv(), 250);
+    const tty = ttyResult.stdout.trim();
+    if (!ttyResult.ok || !tty.startsWith('/dev/')) return null;
+    const result = await run('stty', [process.platform === 'darwin' ? '-f' : '-F', tty, 'size'], tmuxListEnv(), 250);
+    const match = result.ok ? result.stdout.trim().match(/^(\d+) (\d+)$/) : null;
+    return match ? { rows: Number(match[1]), cols: Number(match[2]) } : null;
+  }
+
+  async function applyManagedSizeAndSettle(
+    term: HostTerminal,
+    next: NonNullable<ReturnType<typeof parseManagedTmuxSize>>,
+  ): Promise<void> {
+    applySize(term, next.cols, next.rows);
+    // window/display-message 与 attach ioctl 都可能先于 pane 内核 winsize 更新。
+    // 直接读取 pane_tty 的真实几何，确认 shell 看到的尺寸后再释放排队输入。
+    const expected = { cols: next.cols, rows: Math.max(1, next.rows - next.statusRows) };
+    const deadline = Date.now() + 1_000;
+    for (;;) {
+      const actual = await readManagedKernelSize(term);
+      if (term.exited || (actual?.cols === expected.cols && actual.rows === expected.rows)) return;
+      if (Date.now() >= deadline) return; // tmux/stty 异常时有界放行，不把输入永久堵住。
+      await new Promise<void>(resolve => { const timer = setTimeout(resolve, 20); timer.unref?.(); });
+    }
   }
 
   function isAuthed(req: IncomingMessage): boolean {
@@ -916,6 +1111,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     if (isBinary) {
       const data = Array.isArray(raw) ? Buffer.concat(raw) : Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
       if (data.length === 0) return;
+      if (term.sizeProbe) { queueManagedInput(term, c, data); return; }
       setOwner(term, c);
       term.proc.write(data);
       // Bun 下 PTY 读端空闲时是 20ms 一轮的重试；刚写了输入，回显马上就到，催一下。
@@ -927,6 +1123,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     if (msg.t === 'in') {
       const data = Buffer.from(msg.d, 'base64');
       if (data.length === 0) return;
+      if (term.sizeProbe) { queueManagedInput(term, c, data); return; }
       setOwner(term, c);
       term.proc.write(data);
       pty.nudgeRead(term.proc);
@@ -945,8 +1142,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       if (term.sizeProbe && c.hidden) return;
       setOwner(term, c);
       if (term.sizeProbe) {
-        term.pendingResize = { client: c, cols: msg.cols, rows: msg.rows };
-        void syncManagedSize(term);
+        queueManagedResize(term, c, msg.cols, msg.rows);
       } else if (msg.cols === term.cols && msg.rows === term.rows) {
         // 没变也回给发起者：它的乐观尺寸可能和真实 PTY 对不上，让它对齐。
         sendControl(c.ws, { t: 'size', cols: term.cols, rows: term.rows });
@@ -955,7 +1151,11 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       }
     } else if (msg.t === 'visibility') {
       c.hidden = msg.hidden;
-      if (msg.hidden) handOffOwner(term, c);
+      if (msg.hidden) {
+        handOffOwner(term, c);
+        if (term.sizeProbe) queueManagedFallback(term);
+      }
+      if (!msg.hidden && term.sizeProbe) queueManagedFallback(term);
       if (!msg.hidden && c.stale) resync(term, c);
       updateBackpressure(term);
     }
@@ -964,6 +1164,9 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
   function detach(term: HostTerminal, c: Client): void {
     if (!term.clients.delete(c)) return;
     if (term.exited) return;
+    term.managedRetries.delete(c);
+    term.managedIntents.delete(c);
+    if (term.sizeProbe) queueManagedFallback(term);
     // 主控端走了：交给最合适的那个，总得有一端应答终端查询。
     if (term.owner === c) setOwner(term, pickOwner(term, null));
     updateBackpressure(term);
