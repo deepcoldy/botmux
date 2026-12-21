@@ -1672,6 +1672,45 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     expect(dm).not.toHaveBeenCalled();
   });
 
+  it('refuses ordinary local adoption after the runtime rebinds during the mint', async () => {
+    const policy = { enabled: true, tools: ['bytedcli'], credentialSource: 'local' } as const;
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret', triggerUserAuth: policy,
+    }, resolvedBlockedUsers: [] } as any);
+    session.reportedIdentityModel.model = 'proven';
+    cliIdentity.writeSessionIdentity(config.session.dataDir, 'host-session', {
+      tool: 'bytedcli', mode: 'denied', turnId: 'om_host', openId: 'ou_host',
+      message: 'probe\n[reason=provider_unavailable]',
+    }, 'proven');
+    onTestFinished(() => cliIdentity.forgetProvenIdentityContent(config.session.dataDir, 'host-session'));
+    vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockResolvedValue({ state: 'authorized' });
+    let entered!: () => void;
+    let release!: (value: { cloudJwt: string }) => void;
+    const minting = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(bytedcliAuth, 'mintBytedcliJwts').mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    const replacement = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    unrelatedProcess = replacement;
+    await new Promise<void>(resolve => replacement.once('spawn', resolve));
+    const replacementStart = readAttestedProcessStartIdentity(replacement.pid!);
+    const pending = hostPost('auth-request', { scopes: undefined, provider: 'bytedcli' });
+    await minting;
+    session.localProcessAttestation = {
+      ...session.localProcessAttestation,
+      cliPid: replacement.pid,
+      cliProcStart: replacementStart,
+    };
+    session.managedTurnOrigin = { ...session.managedTurnOrigin, capability: 'cb'.repeat(32) };
+    release({ cloudJwt: 'stale-host-jwt' });
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
+    expect(cliIdentity.recallProvenIdentityContent(config.session.dataDir, 'host-session', 'om_host', 'bytedcli'))
+      .not.toContain('stale-host-jwt');
+  });
+
   it('refreshes the current turn identity after the host device grant completes', async () => {
     const requestId = (await (await hostPost('auth-request')).json()).requestId;
     poll.mockResolvedValue({ status: 'ready', token: 'host-user-token' });
@@ -1810,6 +1849,46 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'delivered', delivery: 'dm' });
     expect(dm).toHaveBeenCalledOnce();
     expect(dm.mock.calls[0][1]).toBe('ou_boundowner');
+  });
+
+  it('refuses ordinary origin-tuple local adoption after a runtime rebind', async () => {
+    const policy = { enabled: true, tools: ['bytedcli'], credentialSource: 'local' } as const;
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret', triggerUserAuth: policy,
+    }, resolvedBlockedUsers: [] } as any);
+    seedProviderRuntimeRoot();
+    session.reportedIdentityModel.model = 'proven';
+    cliIdentity.writeSessionIdentity(config.session.dataDir, 'auth-session', {
+      tool: 'bytedcli', mode: 'denied', turnId: 'om_turn', openId: 'ou_sender',
+      message: 'probe\n[reason=provider_unavailable]',
+    }, 'proven');
+    onTestFinished(() => cliIdentity.forgetProvenIdentityContent(config.session.dataDir, 'auth-session'));
+    vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockResolvedValue({ state: 'authorized' });
+    let entered!: () => void;
+    let release!: (value: { cloudJwt: string }) => void;
+    const minting = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(bytedcliAuth, 'mintBytedcliJwts').mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    const replacement = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    onTestFinished(() => replacement.kill());
+    await new Promise<void>(resolve => replacement.once('spawn', resolve));
+    const replacementStart = readAttestedProcessStartIdentity(replacement.pid!);
+    const pending = ask({ provider: 'bytedcli' });
+    await minting;
+    session.localProcessAttestation = {
+      ...session.localProcessAttestation,
+      cliPid: replacement.pid,
+      cliProcStart: replacementStart,
+    };
+    session.managedTurnOrigin = { ...session.managedTurnOrigin, capability: 'cb'.repeat(32) };
+    release({ cloudJwt: 'stale-origin-jwt' });
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
+    expect(cliIdentity.recallProvenIdentityContent(config.session.dataDir, 'auth-session', 'om_turn', 'bytedcli'))
+      .not.toContain('stale-origin-jwt');
   });
 
   it('group: DMs the link to this turn\'s sender; the agent and the group never see it', async () => {

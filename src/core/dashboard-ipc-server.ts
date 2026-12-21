@@ -7804,8 +7804,8 @@ async function handleProviderAuthRequest(
   // to the CLI), while a runtime rebind changes the proof instead.
   const botActorOwnerExecutionStillCurrent = () => {
     if(internal&&!internal.current())return false;
-    if (!botActorOwner) return true;
     if (!executionRuntimeStillCurrent()) return false;
+    if (!botActorOwner) return true;
     const live = ds.managedTurnOrigin;
     return findActiveBySessionId(sessionId) === ds && ds.session.status === 'active' && ds.worker === worker
       && !!worker && !worker.killed && worker.connected !== false && ds.workerGeneration === generation
