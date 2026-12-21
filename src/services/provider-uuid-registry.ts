@@ -19,8 +19,10 @@
  * binding is atomically get-or-created before the provider dispatch:
  *   • a deleted ledger record or a new process still recovers the original
  *     UUID for the same logical request (no duplicate provider effect);
- *   • concurrent retries converge on the first persisted UUID
- *     (`INSERT … ON CONFLICT DO NOTHING` + authoritative SELECT);
+ *   • concurrent retries converge on the first persisted live UUID
+ *     (`INSERT … ON CONFLICT DO UPDATE WHERE created_at > 0 AND created_at < cutoff`
+ *     + authoritative SELECT: live rows stay first-writer-wins, while rows
+ *     expired under the unified TTL policy refresh atomically);
  *   • A/B requests with different plugin dimensions get different keys and
  *     therefore different UUIDs (the R19 providerUuidCollision stays closed).
  *
@@ -70,7 +72,10 @@ export interface ProviderUuidBinding {
 
 export interface BindProviderUuidInput {
   lineageKey: string;
-  /** Candidate UUID for a new lineage; ignored when the key already exists. */
+  /**
+   * Candidate UUID for a new lineage (or an expired lineage refreshed under
+   * the unified TTL policy); ignored when a live binding already exists.
+   */
   providerUuid: string;
   ledgerId?: string;
   currentFingerprint?: string;
@@ -80,10 +85,12 @@ export interface BindProviderUuidInput {
 
 export interface ProviderUuidRegistryStore {
   /**
-   * Atomic first-writer-wins get-or-create. Returns the authoritative
-   * binding: the newly inserted row for a fresh lineage, or the pre-existing
-   * row for a concurrent/earlier bind (the caller MUST dispatch with the
-   * returned `providerUuid` so retries dedupe at the provider).
+   * Atomic first-writer-wins get-or-create for live lineages. Returns the
+   * authoritative binding: the newly inserted row for a fresh lineage, a
+   * refreshed row when an existing binding has expired under the unified TTL
+   * policy (`createdAt > 0 && now - createdAt > PROVIDER_UUID_REGISTRY_TTL_MS`),
+   * or the pre-existing live row for a concurrent/earlier bind (the caller MUST
+   * dispatch with the returned `providerUuid` so retries dedupe at the provider).
    */
   bindOrGet(input: BindProviderUuidInput): ProviderUuidBinding;
   /** Read a live (non-expired) binding; undefined when absent/expired. */
@@ -164,7 +171,8 @@ const BIND_INSERT_SQL = `
     legacy_fingerprint = excluded.legacy_fingerprint,
     created_at = excluded.created_at,
     last_used_at = excluded.last_used_at
-  WHERE provider_uuid_lineage.created_at < ?
+  WHERE provider_uuid_lineage.created_at > 0
+    AND provider_uuid_lineage.created_at < ?
 `;
 
 const BIND_SELECT_SQL = `

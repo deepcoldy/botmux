@@ -600,4 +600,61 @@ describe('SqliteProviderUuidRegistry', () => {
       holder.proc.kill('SIGTERM');
     }
   }, 30_000);
+
+  it('aligns Memory and SQLite bindOrGet/get expiry semantics on non-positive createdAt and exact TTL boundary (#4949 R3)', () => {
+    const dbPath = join(dir, 'ttl-parity.sqlite');
+    const sqlite = SqliteProviderUuidRegistry.open(dbPath);
+    stores.push(sqlite);
+    const memory = new MemoryProviderUuidRegistry();
+    const now = Date.now();
+
+    for (const [label, store] of [['memory', memory], ['sqlite', sqlite]] as const) {
+      // Non-positive timestamps (0 and -1) are treated as non-expiring by
+      // isProviderUuidBindingExpired: both get() and bindOrGet() must preserve
+      // the existing binding.
+      for (const nonPositive of [0, -1]) {
+        const key = `non-positive-${nonPositive}`;
+        store.bindOrGet({ lineageKey: key, providerUuid: 'bts_old', ledgerId: 'L', createdAt: nonPositive });
+        expect(store.get(key, now)?.providerUuid, `${label} get(${nonPositive})`).toBe('bts_old');
+        const kept = store.bindOrGet({ lineageKey: key, providerUuid: 'bts_new', ledgerId: 'L', createdAt: now });
+        expect(kept.providerUuid, `${label} bindOrGet(${nonPositive})`).toBe('bts_old');
+        expect(store.get(key, now)?.providerUuid, `${label} post-bind get(${nonPositive})`).toBe('bts_old');
+      }
+
+      // Exact TTL boundary (now - createdAt === TTL): still live -> keep existing.
+      const exactKey = 'exact-ttl';
+      store.bindOrGet({
+        lineageKey: exactKey,
+        providerUuid: 'bts_exact',
+        ledgerId: 'L',
+        createdAt: now - PROVIDER_UUID_REGISTRY_TTL_MS,
+      });
+      expect(store.get(exactKey, now)?.providerUuid, `${label} get(exact TTL)`).toBe('bts_exact');
+      const keptExact = store.bindOrGet({
+        lineageKey: exactKey,
+        providerUuid: 'bts_exact_new',
+        ledgerId: 'L',
+        createdAt: now,
+      });
+      expect(keptExact.providerUuid, `${label} bindOrGet(exact TTL)`).toBe('bts_exact');
+
+      // 1ms past TTL (now - createdAt === TTL + 1): expired -> refresh atomically.
+      const expiredKey = 'expired-ttl-plus-1';
+      store.bindOrGet({
+        lineageKey: expiredKey,
+        providerUuid: 'bts_stale',
+        ledgerId: 'L',
+        createdAt: now - PROVIDER_UUID_REGISTRY_TTL_MS - 1,
+      });
+      expect(store.get(expiredKey, now), `${label} get(TTL+1ms)`).toBeUndefined();
+      const refreshed = store.bindOrGet({
+        lineageKey: expiredKey,
+        providerUuid: 'bts_fresh',
+        ledgerId: 'L',
+        createdAt: now,
+      });
+      expect(refreshed.providerUuid, `${label} bindOrGet(TTL+1ms)`).toBe('bts_fresh');
+      expect(store.get(expiredKey, now)?.providerUuid, `${label} post-refresh get(TTL+1ms)`).toBe('bts_fresh');
+    }
+  });
 });
