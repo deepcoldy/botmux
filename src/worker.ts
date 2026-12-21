@@ -313,7 +313,7 @@ import {
   type ClaudeOpenTurnObservation,
   type ClaudeOpenTurnEvaluateAction,
 } from './services/claude-open-turn-watchdog.js';
-import { antigravitySupersededHostDeferIndex, attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasDeliveredFinalBridgeMarker, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
+import { antigravitySupersededHostDeferIndex, attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, bridgeSendMarkerCoversOwnThread, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasDeliveredFinalBridgeMarker, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, parseTrailingBridgeNeedsInput, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage, type AbsorbedTurnCoverage } from './core/turn-absorption.js';
 import { buildSubmitMessagePreview } from './services/submit-notification.js';
 import {
@@ -20043,12 +20043,12 @@ function readSendMarkers(): BridgeSendMarker[] {
 
 function attributableExplicitReplyMarkersForTurnWindow(
   turnId: string,
-  turn: { markTimeMs: number | undefined; isLocal: boolean | undefined },
+  turn: { markTimeMs: number | undefined; isLocal: boolean | undefined; allowLocalBackgroundWake?: boolean },
   nextBoundaryMs: number | undefined,
   markers: readonly BridgeSendMarker[],
   adoptMode: boolean,
 ): BridgeSendMarker[] {
-  if (adoptMode || turn.isLocal || turn.markTimeMs === undefined) return [];
+  if (adoptMode || (turn.isLocal && turn.allowLocalBackgroundWake !== true) || turn.markTimeMs === undefined) return [];
   const lower = turn.markTimeMs;
   const upper = nextBoundaryMs ?? Number.POSITIVE_INFINITY;
   return markers.filter(marker => marker.sentAtMs >= lower && marker.sentAtMs < upper
@@ -23848,17 +23848,90 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // structured terminal below owns retry/attention; never leak the raw
     // provider error through transcript fallback (regardless of send markers).
     if (turn.terminalOutcome && turn.terminalOutcome.status !== 'completed') continue;
+    // A turn folded into the running one (mid-turn system reminder) starts
+    // inside that turn and shares its reply, so it must not cut the host's
+    // send window short — the next boundary is the next turn of its own.
+    const nextOwnTurn = ready.slice(i + 1).find(next => !next.absorbedIntoTurnId);
+    const nextBoundaryMs = nextOwnTurn ? nextOwnTurn.markTimeMs : nextPendingMarkTimeMs;
+    const path = turn.sourceJsonlPath ?? bridgeJsonlPath;
+    let drained: ReturnType<typeof drainTranscript> | undefined;
+
+    // A Monitor wake can carry two deterministic kinds of user-visible output:
+    // an explicit botmux send marker, or a trailing BOTMUX_NEEDS_INPUT protocol
+    // line in its assistant final. Discover both BEFORE the fold gate. Marker
+    // attribution uses the launching Lark turn's exact identity: the synthetic
+    // local-headless id never appears in the CLI's send credentials.
+    const monitorWakeDeliveryCandidate = isSuppressedNonTerminalMonitorWake(turn, {
+      enabled: true,
+      adoptMode,
+      apiOnly: lastInitConfig?.apiOnly === true,
+    });
+    let monitorNeedsInput = false;
+    let monitorMarkerAttribution: {
+      turnId: string;
+      dispatchAttempt?: number;
+      markers: BridgeSendMarker[];
+    } | undefined;
+    if (monitorWakeDeliveryCandidate) {
+      if (turn.replyAnchorTurnId && turn.markTimeMs !== undefined) {
+        const attributable = attributableExplicitReplyMarkersForTurnWindow(
+          turn.replyAnchorTurnId,
+          {
+            markTimeMs: turn.markTimeMs,
+            isLocal: turn.isLocal,
+            allowLocalBackgroundWake: true,
+          },
+          nextBoundaryMs,
+          markers,
+          adoptMode,
+        );
+        monitorMarkerAttribution = {
+          turnId: turn.replyAnchorTurnId,
+          ...(turn.replyAnchorDispatchAttempt !== undefined
+            ? { dispatchAttempt: turn.replyAnchorDispatchAttempt }
+            : {}),
+          markers: attributable.filter(marker => {
+            if (marker.terminalIndependent === true) return false;
+            if (marker.sessionId !== undefined && marker.sessionId !== sessionId) return false;
+            if (marker.targetSessionId !== undefined && marker.targetSessionId !== sessionId) return false;
+            if (turn.replyAnchorDispatchAttempt !== undefined) {
+              // Attempt-less legacy markers remain compatible; an explicit old
+              // attempt must never be re-labelled as the current retry.
+              if (marker.dispatchAttempt !== undefined
+                && marker.dispatchAttempt !== turn.replyAnchorDispatchAttempt) return false;
+            } else if (marker.dispatchAttempt !== undefined) return false;
+            return bridgeSendMarkerCoversOwnThread({
+              sessionId,
+              chatId,
+              rootMessageId: lastInitConfig?.rootMessageId,
+            }, marker);
+          }),
+        };
+      }
+      if (path) {
+        drained = cache.get(path);
+        if (!drained) {
+          drained = drainTranscript(path, 0);
+          cache.set(path, drained);
+        }
+        const finalText = trailingAssistantText(drained.events, turn.assistantUuids, replyDeliveryMode() === 'transcript'
+          ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: hasTrailingBridgeSentinelLine }
+          : {});
+        monitorNeedsInput = parseTrailingBridgeNeedsInput(finalText).needsInput;
+      }
+    }
+
+    const monitorHasExplicitReplies = (monitorMarkerAttribution?.markers.length ?? 0) > 0;
+
     // Opt-in `foldBackgroundUpdates`: mute routine non-terminal Monitor
     // mid-stream wake replies in both zero-injection and transcript delivery
     // modes while keeping their progress visible in the launching turn's CoT
     // folding area. First-turn finals, terminal/expiry/persistent wakes,
     // human turns, scheduled turns, adoptMode, apiOnly, and failures never
-    // match this predicate.
-    if (!sentTerminalTurnStarts.has(turn) && isSuppressedNonTerminalMonitorWake(turn, {
-      enabled: foldBackgroundUpdatesEnabled(),
-      adoptMode,
-      apiOnly: lastInitConfig?.apiOnly === true,
-    })) {
+    // match this predicate. Explicit sends and structured needs-input finals
+    // are deliverable output, not routine waiting chatter.
+    if (!sentTerminalTurnStarts.has(turn) && monitorWakeDeliveryCandidate
+      && foldBackgroundUpdatesEnabled() && !monitorNeedsInput && !monitorHasExplicitReplies) {
       suppressedMonitorWakes.add(turn);
       if (!turn.rateLimited && turn.assistantUuids.length > 0) {
         usageLimitTracker.noteTurnCompleted('answered');
@@ -23866,11 +23939,6 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       log(`Bridge final suppressed for turn ${turn.turnId.substring(0, 8)} (non-terminal Monitor mid-stream wake)`);
       continue;
     }
-    // A turn folded into the running one (mid-turn system reminder) starts
-    // inside that turn and shares its reply, so it must not cut the host's
-    // send window short — the next boundary is the next turn of its own.
-    const nextOwnTurn = ready.slice(i + 1).find(next => !next.absorbedIntoTurnId);
-    const nextBoundaryMs = nextOwnTurn ? nextOwnTurn.markTimeMs : nextPendingMarkTimeMs;
     // Built-in scheduled turns MUST NOT run this pre-text gate: without
     // finalText the gate treats "any in-window marker" as already-delivered
     // (empty final is covered by a single progress send), so a turn that sent
@@ -23888,7 +23956,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     if (turn.backgroundWakeUnrouted === true && !adoptMode && !zeroPromptTerminalSync() && replyDeliveryMode() === 'transcript') {
       log(`Background wake ${turn.turnId.substring(0, 8)} not forwarded: its task notifications resolve to no single launching Lark turn`);
     }
-    if (!turn.isScheduled && !forwardBackgroundWake && turn.isLocal && !zeroPromptTerminalSync() && shouldSuppressBridgeEmit({ markTimeMs: turn.markTimeMs, isLocal: turn.isLocal, isScheduled: turn.isScheduled }, nextBoundaryMs, markers, adoptMode, replyDeliveryMode())) {
+    if (!turn.isScheduled && !forwardBackgroundWake && !monitorNeedsInput && !monitorHasExplicitReplies && turn.isLocal && !zeroPromptTerminalSync() && shouldSuppressBridgeEmit({ markTimeMs: turn.markTimeMs, isLocal: turn.isLocal, isScheduled: turn.isScheduled }, nextBoundaryMs, markers, adoptMode, replyDeliveryMode())) {
       log(`Bridge fallback suppressed for turn ${turn.turnId.substring(0, 8)} (local-typed)`);
       continue;
     }
@@ -23898,18 +23966,20 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // still publish its marker before turn_terminal so daemon auto mode can
     // PATCH the actual visible reply instead of mistaking the turn for bodyless.
     const isLateRecovery = bridgeQueue.isLateUnobservedRecovery?.(turn) === true;
-    const sendDedupTurnId = isLateRecovery && turn.replyAnchorTurnId ? turn.replyAnchorTurnId : turn.turnId;
+    const sendDedupTurnId = monitorMarkerAttribution?.turnId
+      ?? (isLateRecovery && turn.replyAnchorTurnId ? turn.replyAnchorTurnId : turn.turnId);
+    const sendDedupDispatchAttempt = monitorMarkerAttribution?.dispatchAttempt ?? turn.dispatchAttempt;
     const carrierGateInput = {
       markTimeMs: turn.markTimeMs,
       isLocal: turn.isLocal,
       isScheduled: turn.isScheduled,
-      forwardLocalFinal: zeroPromptTerminalSync(),
+      forwardLocalFinal: zeroPromptTerminalSync() || monitorNeedsInput,
+      ...(monitorMarkerAttribution ? { allowLocalBackgroundWake: true } : {}),
     };
-    const windowMarkers = attributableExplicitReplyMarkersForTurnWindow(
+    const windowMarkers = monitorMarkerAttribution?.markers ?? attributableExplicitReplyMarkersForTurnWindow(
       sendDedupTurnId, carrierGateInput, nextBoundaryMs, markers, adoptMode,
     );
     const requiresHttpResult = managedClaudeHttpOutput && !turn.isLocal && !turn.isScheduled;
-    const path = turn.sourceJsonlPath ?? bridgeJsonlPath;
     const httpMembers = requiresHttpResult && path && turn.turnId.startsWith('trg_') && turn.dispatchAttempt === undefined
       ? turn.absorbedTurns?.filter(member =>
         !member.isLocal && !member.isScheduled && member.turnId.startsWith('trg_')
@@ -23928,7 +23998,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         && (!marker.targetSessionId || marker.targetSessionId === sessionId)
         && hasDeliveredFinalBridgeMarker({
           ...carrierGateInput, sessionId, chatId, rootMessageId: lastInitConfig?.rootMessageId,
-          turnId: sendDedupTurnId, dispatchAttempt: turn.dispatchAttempt,
+          turnId: sendDedupTurnId, dispatchAttempt: sendDedupDispatchAttempt,
         }, [marker]);
     }) : windowMarkers;
     const explicitFinalMarker = [...explicitReplyMarkers].reverse().find(isFinalBridgeSendMarker);
@@ -23942,10 +24012,16 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         }
       }
     }
+    if (explicitReplyMarkers.length > 0 && turn.isLocal && zeroPromptTerminalSync()
+      && deferredTerminalTurnStarts.delete(turn)) {
+      // An explicit send may leave no transcript final to trigger the usual JIT
+      // start below. Register its reply context before attribution and terminal.
+      sendTerminalTurnStarted(turn);
+    }
     notifyExplicitRepliesObserved(
       sendDedupTurnId,
       explicitReplyMarkers,
-      turn.dispatchAttempt,
+      sendDedupDispatchAttempt,
     );
     const shared = turn.absorbedHttpFinal;
     if (requiresHttpResult && !explicitFinalMarker && turn.assistantUuids.length === 0
@@ -23962,10 +24038,12 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     }
 
     if (!path) continue;
-    let drained = cache.get(path);
     if (!drained) {
-      drained = drainTranscript(path, 0);
-      cache.set(path, drained);
+      drained = cache.get(path);
+      if (!drained) {
+        drained = drainTranscript(path, 0);
+        cache.set(path, drained);
+      }
     }
     const absorbedHost = turn.absorbedIntoTurnId
       ? ready.find(candidate => candidate.turnId === turn.absorbedIntoTurnId)
@@ -24063,6 +24141,9 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       : trailingAssistantText(drained.events, turn.assistantUuids, replyDeliveryMode() === 'transcript'
         ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: hasTrailingBridgeSentinelLine }
         : {});
+    const needsInputFinal = monitorWakeDeliveryCandidate
+      ? parseTrailingBridgeNeedsInput(assistantText)
+      : { needsInput: false, content: assistantText };
     if (assistantText.length === 0) {
       // All this turn said went out live as replies to the messages folded
       // into it: that is its output, so it settles as answered, with no final.
@@ -24074,14 +24155,16 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     }
     const lastUuid = foldReplyText ? foldReplyText.lastUuid : turn.assistantUuids[turn.assistantUuids.length - 1];
 
-    const gateTurn = sendDedupTurnId === turn.turnId ? turn : { ...turn, turnId: sendDedupTurnId };
+    const gateTurn = sendDedupTurnId === turn.turnId && sendDedupDispatchAttempt === turn.dispatchAttempt
+      ? turn
+      : { ...turn, turnId: sendDedupTurnId, dispatchAttempt: sendDedupDispatchAttempt };
     const gateInput = bridgeGateInputForTurn(sessionId, gateTurn, {
       markTimeMs: turn.markTimeMs,
       isLocal: turn.isLocal,
       isScheduled: turn.isScheduled,
       ...(forwardBackgroundWake ? { isBackgroundWake: true } : {}),
-      finalText: assistantText,
-      forwardLocalFinal: zeroPromptTerminalSync(),
+      finalText: needsInputFinal.needsInput ? needsInputFinal.content : assistantText,
+      forwardLocalFinal: zeroPromptTerminalSync() || needsInputFinal.needsInput,
     }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
     const outputMarkers = requiresHttpResult ? explicitReplyMarkers.filter(isFinalBridgeSendMarker) : markers;
     if (shouldSuppressBridgeEmit(gateInput, nextBoundaryMs, outputMarkers, adoptMode, replyDeliveryMode())) {
@@ -24136,7 +24219,13 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // only channel, and it may legitimately output that literal string as
     // content — shouldSuppressBridgeEmit(adoptMode) already refuses to interpret
     // the sentinel, so stripping here would break that contract.
-    const postText = bridgePostText(assistantText, adoptMode);
+    const postText = bridgePostText(needsInputFinal.needsInput ? needsInputFinal.content : assistantText, adoptMode);
+    if (monitorWakeDeliveryCandidate && !needsInputFinal.needsInput && needsInputFinal.content !== assistantText) {
+      // A recognised bare control line carries no user-visible request. It does
+      // not authorise the needs-input bypass, but must never leak as chat text.
+      nothingToSendTurns.add(turn);
+      continue;
+    }
     if (!adoptMode && postText.trim().length === 0) continue;
 
     if (turn.isLocal && !turn.isScheduled && !forwardBackgroundWake && !zeroPromptTerminalSync()) {
@@ -24179,6 +24268,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         lastUuid,
         turnId: turn.turnId,
         ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+        ...(needsInputFinal.needsInput && turn.replyAnchorTurnId ? { replyTurnId: turn.replyAnchorTurnId } : {}),
         kind: 'local-turn-headless',
       });
       noteFinalCarried(postText.trim().length <= LOCAL_TURN_ASSISTANT_MAX);

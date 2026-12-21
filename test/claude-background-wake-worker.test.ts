@@ -5,7 +5,7 @@
  * (Lark turn launches `run_in_background` Bash; its `<task-notification>`
  * later wakes the main thread, which answers on its own).
  */
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,7 @@ import * as localFailureModule from '../src/services/local-turn-failure.js';
 import type { TranscriptEvent } from '../src/services/claude-transcript.js';
 import { t } from '../src/i18n/index.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import claudeAskHook from '../src/core/ask-hook/claude-code.js';
 
 const FIXTURE = new URL('./fixtures/claude-background-wake/wake-after-lark-turn.jsonl', import.meta.url);
 const LARK_PROMPT = '<user_message>盯一下 PR 的 CI，跑完告诉我结果</user_message>';
@@ -293,6 +294,7 @@ describe('worker foldBackgroundUpdates: non-terminal Monitor mid-stream gating &
     scope.observePendingMonitorWakeCotActivity = loadWorkerFunction('observePendingMonitorWakeCotActivity', scope);
     scope.flushPendingMonitorWakeCotOnTextlessComplete = loadWorkerFunction('flushPendingMonitorWakeCotOnTextlessComplete', scope);
     scope.notifyTerminalTurnStarted = loadWorkerFunction('notifyTerminalTurnStarted', scope);
+    scope.notifyExplicitRepliesObserved = loadWorkerFunction('notifyExplicitRepliesObserved', scope);
     scope.attributableExplicitReplyMarkersForTurnWindow = loadWorkerFunction('attributableExplicitReplyMarkersForTurnWindow', scope);
     scope.setFoldBackgroundUpdatesLive = loadWorkerFunction('setFoldBackgroundUpdatesLive', scope);
     scope.resetFoldBackgroundUpdatesStateForInit = loadWorkerFunction('resetFoldBackgroundUpdatesStateForInit', scope);
@@ -495,8 +497,12 @@ describe('worker foldBackgroundUpdates: non-terminal Monitor mid-stream gating &
         ev.notice('n1', 5_000, '<task-notification>\n<task-id>m1</task-id>\n<result>tick</result>\n</task-notification>'),
         ev.text('w1', 5_200, 'tick reply'),
         ev.duration('dw1', 5_300),
+        ev.notice('n2', 6_000, '<task-notification>\n<task-id>m1</task-id>\n<result>literal token check</result>\n</task-notification>'),
+        ev.text('w2', 6_200, 'adopted literal\nBOTMUX_NEEDS_INPUT'),
+        ev.duration('dw2', 6_300),
       ]);
       expect(h.finals().map(f => f.content)).toContain('tick reply');
+      expect(h.finals().map(f => f.content)).toContain('adopted literal\nBOTMUX_NEEDS_INPUT');
     }
 
     // 2. Live API error on a non-terminal Monitor wake MUST still surface user_notify (with JIT terminal_turn_started in zero-prompt).
@@ -823,5 +829,279 @@ describe('worker foldBackgroundUpdates: non-terminal Monitor mid-stream gating &
     const finalIdx = hRollback.sent.findIndex(m => m.type === 'final_output' && m.turnId === 'local-headless-w1');
     expect(startIdx).toBeGreaterThanOrEqual(0);
     expect(finalIdx).toBeGreaterThan(startIdx);
+  });
+
+  it.each([
+    { label: 'send', replyDelivery: 'send' as const, zeroPrompt: false },
+    { label: 'transcript', replyDelivery: 'transcript' as const, zeroPrompt: false },
+    { label: 'zero-prompt', replyDelivery: 'transcript' as const, zeroPrompt: true },
+  ])('$label: a structured needs-input final is always visible while routine Monitor waits keep their fold behavior', ({ replyDelivery, zeroPrompt }) => {
+    const base = Date.now() + 1_000;
+    const ev = makeTurnEvents(base);
+    const question = 'CI credentials were rejected. Should I rotate the token?';
+    const routineQuestionMark = 'CI is still running; next poll in 30s?';
+    for (const foldBackgroundUpdates of [false, true]) {
+      const h = createHarness({ replyDelivery, zeroPrompt, foldBackgroundUpdates });
+      h.queue.mark('om_main', 'watch credentials', base, 'watch credentials', 1);
+      h.feed([
+        ev.user('u-main', 100, 'watch credentials'),
+        ev.monitorAck('ack-monitor', 200, 'm1', false),
+        ev.text('a-main', 300, 'watching'),
+        ev.duration('d-main', 400),
+      ]);
+      h.feed([
+        ev.notice('n-routine', 5_000, '<task-notification>\n<task-id>m1</task-id>\n<result>job still running</result>\n</task-notification>'),
+        ev.toolUse('w-routine-tool', 5_050, 'tu-routine-log', 'Bash', { command: 'read CI log' }),
+        ev.toolResult('w-routine-result', 5_075, 'tu-routine-log', 'ordinary CI log\nBOTMUX_NEEDS_INPUT'),
+        ev.text('w-routine', 5_100, routineQuestionMark),
+        ev.duration('d-routine', 5_200),
+      ]);
+      h.feed([
+        ev.notice('n-needs-input', 6_000, '<task-notification>\n<task-id>m1</task-id>\n<result>credential rejected; job still running</result>\n</task-notification>'),
+        ev.text('w-needs-input', 6_100, `${question}\nBOTMUX_NEEDS_INPUT`),
+        ev.duration('d-needs-input', 6_200),
+      ]);
+
+      const wakeFinals = h.finals().filter(msg => String(msg.turnId).startsWith('local-headless-'));
+      const routine = wakeFinals.find(msg => msg.turnId === 'local-headless-w-routine');
+      if (foldBackgroundUpdates || replyDelivery === 'send') expect(routine).toBeUndefined();
+      else expect(routine?.content).toBe(routineQuestionMark);
+
+      const needsInput = wakeFinals.find(msg => msg.turnId === 'local-headless-w-needs-input');
+      expect(needsInput?.content).toBe(question);
+      expect(String(needsInput?.content)).not.toContain('BOTMUX_NEEDS_INPUT');
+      expect(h.terminals.some(t => t.turnId === 'local-headless-w-needs-input')).toBe(true);
+      if (zeroPrompt) {
+        const start = h.sent.findIndex(msg => msg.type === 'terminal_turn_started' && msg.turnId === 'local-headless-w-needs-input');
+        const final = h.sent.findIndex(msg => msg === needsInput);
+        expect(start).toBeGreaterThanOrEqual(0);
+        expect(final).toBeGreaterThan(start);
+        expect(h.terminalStarts().filter(msg => msg.turnId === 'local-headless-w-needs-input')).toHaveLength(1);
+      } else {
+        expect(needsInput?.replyTurnId).toBe('om_main');
+      }
+    }
+  });
+
+  it.each([
+    { label: 'send', replyDelivery: 'send' as const, zeroPrompt: false },
+    { label: 'transcript', replyDelivery: 'transcript' as const, zeroPrompt: false },
+    { label: 'zero-prompt', replyDelivery: 'transcript' as const, zeroPrompt: true },
+  ])('$label: an explicit attention send is attributed once, suppresses duplicate fallback, and releases the folded wake', ({ replyDelivery, zeroPrompt }) => {
+    const base = Date.now() + 1_000;
+    const ev = makeTurnEvents(base);
+    const sendMarkers: gateModule.BridgeSendMarker[] = [];
+    const h = createHarness({ replyDelivery, zeroPrompt, foldBackgroundUpdates: true, sendMarkers });
+    h.queue.mark('om_main', 'watch deploy', base, 'watch deploy', 1);
+    h.feed([
+      ev.user('u-main', 100, 'watch deploy'),
+      ev.monitorAck('ack-monitor', 200, 'm1', false),
+      ev.text('a-main', 300, 'watching'),
+      ev.duration('d-main', 400),
+    ]);
+    sendMarkers.push({
+      sentAtMs: base + 5_150,
+      turnId: 'om_main',
+      dispatchAttempt: 1,
+      messageId: 'om_attention',
+      responseKind: 'final',
+      deliveryKind: 'current_session_send',
+      targetChatId: 'oc_chat',
+      targetRootMessageId: 'om_root',
+      taskDelivery: 'blocked',
+      previewText: 'Deploy is blocked; please rotate the token.',
+    });
+    h.feed([
+      ev.notice('n-attention', 5_000, '<task-notification>\n<task-id>m1</task-id>\n<result>authorization failed; job still running</result>\n</task-notification>'),
+      ev.text('w-attention', 5_200, 'BOTMUX_NOTHING_TO_SEND'),
+      ev.duration('d-attention', 5_300),
+    ]);
+
+    const observed = h.sent.filter(msg => msg.type === 'explicit_reply_observed' && msg.messageId === 'om_attention');
+    expect(observed).toHaveLength(1);
+    expect(observed[0]).toMatchObject({
+      turnId: 'om_main', dispatchAttempt: 1, responseKind: 'final', taskDelivery: 'blocked',
+    });
+    expect(h.finals().some(msg => msg.turnId === 'local-headless-w-attention')).toBe(false);
+    expect(h.terminals.some(t => t.turnId === 'local-headless-w-attention')).toBe(true);
+    if (zeroPrompt) {
+      const start = h.sent.findIndex(msg => msg.type === 'terminal_turn_started' && msg.turnId === 'local-headless-w-attention');
+      const attribution = h.sent.findIndex(msg => msg === observed[0]);
+      expect(start).toBeGreaterThanOrEqual(0);
+      expect(attribution).toBeGreaterThan(start);
+      expect(h.terminalStarts().filter(msg => msg.turnId === 'local-headless-w-attention')).toHaveLength(1);
+    }
+  });
+
+  it.each([
+    { label: 'send', replyDelivery: 'send' as const, zeroPrompt: false },
+    { label: 'transcript', replyDelivery: 'transcript' as const, zeroPrompt: false },
+    { label: 'zero-prompt', replyDelivery: 'transcript' as const, zeroPrompt: true },
+  ])('$label: native AskUserQuestion keeps its Ask card/answer channel without a folded text duplicate or premature terminal', ({ replyDelivery, zeroPrompt }) => {
+    const base = Date.now() + 1_000;
+    const ev = makeTurnEvents(base);
+    const question = 'Rotate the rejected token?';
+    const toolInput = {
+      questions: [{
+        question,
+        multiSelect: false,
+        options: [{ label: 'Rotate' }, { label: 'Keep waiting' }],
+      }],
+    };
+    const parsed = claudeAskHook.parseQuestions({
+      hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_input: toolInput,
+    });
+    expect(parsed?.questions).toHaveLength(1);
+    expect(parsed?.questions[0]).toMatchObject({ prompt: question, multiSelect: false });
+    const directive = JSON.parse(claudeAskHook.formatAnswer([['Rotate']], parsed!));
+    expect(directive.hookSpecificOutput.updatedInput.answers[question]).toBe('Rotate');
+
+    const h = createHarness({ replyDelivery, zeroPrompt, foldBackgroundUpdates: true });
+    h.queue.mark('om_main', 'watch native ask', base, 'watch native ask', 1);
+    h.feed([
+      ev.user('u-main', 100, 'watch native ask'),
+      ev.monitorAck('ack-monitor', 200, 'm1', false),
+      ev.text('a-main', 300, 'watching'),
+      ev.duration('d-main', 400),
+    ]);
+    h.feed([
+      ev.notice('n-native-ask', 5_000, '<task-notification>\n<task-id>m1</task-id>\n<result>token rejected; job still running</result>\n</task-notification>'),
+      ev.toolUse('w-native-ask', 5_100, 'tu-native-ask', 'AskUserQuestion', toolInput),
+    ], false);
+    h.emitReadyTurns({ explicitTerminalOnly: true });
+
+    // The blocking native hook owns the visible card and answer backfill. The
+    // still-running Monitor micro-turn has no final and must not close its CoT.
+    expect(h.finals().some(msg => msg.turnId === 'local-headless-w-native-ask')).toBe(false);
+    expect(h.terminals.some(t => t.turnId === 'local-headless-w-native-ask')).toBe(false);
+    expect(h.terminalStarts().some(msg => msg.turnId === 'local-headless-w-native-ask')).toBe(false);
+
+    h.feed([
+      ev.toolResult('w-native-answer', 5_200, 'tu-native-ask', 'Rotate'),
+      ev.text('w-native-continuation', 5_300, 'Token rotation requested; continuing to monitor.'),
+      ev.duration('d-native-ask', 5_400),
+    ]);
+    expect(h.finals().filter(msg => String(msg.content).includes(question))).toHaveLength(0);
+  });
+
+  it.each([
+    { label: 'send', replyDelivery: 'send' as const, zeroPrompt: false },
+    { label: 'transcript', replyDelivery: 'transcript' as const, zeroPrompt: false },
+    { label: 'zero-prompt', replyDelivery: 'transcript' as const, zeroPrompt: true },
+  ])('$label: an attention send during text-less tool work still belongs to the Monitor wake window', ({ replyDelivery, zeroPrompt }) => {
+    const base = Date.now() + 1_000;
+    vi.useFakeTimers();
+    try {
+      const ev = makeTurnEvents(base);
+      const sendMarkers: gateModule.BridgeSendMarker[] = [];
+      const h = createHarness({ replyDelivery, zeroPrompt, foldBackgroundUpdates: true, sendMarkers });
+      vi.setSystemTime(base);
+      h.queue.mark('om_main', 'watch tool-only send', base, 'watch tool-only send', 1);
+      vi.setSystemTime(base + 400);
+      h.feed([
+        ev.user('u-main', 100, 'watch tool-only send'),
+        ev.monitorAck('ack-monitor', 200, 'm1', false),
+        ev.text('a-main', 300, 'watching'),
+        ev.duration('d-main', 400),
+      ]);
+      vi.setSystemTime(base + 5_000);
+      h.feed([
+        ev.notice('n-attention', 5_000, '<task-notification>\n<task-id>m1</task-id>\n<result>authorization failed; job still running</result>\n</task-notification>'),
+        ev.toolUse('w-tool', 5_050, 'tu-send', 'Bash', { command: 'botmux send --attention ...' }),
+        ev.toolResult('w-result', 5_100, 'tu-send', 'sent'),
+      ], false);
+      vi.setSystemTime(base + 5_150);
+      sendMarkers.push({
+        sentAtMs: Date.now(), turnId: 'om_main', dispatchAttempt: 1,
+        messageId: 'om_early_attention', responseKind: 'final',
+        deliveryKind: 'current_session_send', targetChatId: 'oc_chat', targetRootMessageId: 'om_root',
+        taskDelivery: 'blocked', previewText: 'Please rotate the token.',
+      });
+      vi.setSystemTime(base + 5_200);
+      h.feed([
+        ev.text('w-final', 5_200, 'BOTMUX_NOTHING_TO_SEND'),
+        ev.duration('w-duration', 5_300),
+      ]);
+
+      const observed = h.sent.filter(msg => msg.type === 'explicit_reply_observed' && msg.messageId === 'om_early_attention');
+      expect(observed).toHaveLength(1);
+      expect(h.terminals.filter(t => t.turnId === 'local-headless-w-final')).toHaveLength(1);
+      expect(h.finals().some(msg => msg.turnId === 'local-headless-w-final')).toBe(false);
+      if (zeroPrompt) {
+        const starts = h.terminalStarts().filter(msg => msg.turnId === 'local-headless-w-final');
+        expect(starts).toHaveLength(1);
+        expect(h.sent.indexOf(starts[0]!)).toBeLessThan(h.sent.indexOf(observed[0]!));
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { label: 'send', replyDelivery: 'send' as const, zeroPrompt: false },
+    { label: 'transcript', replyDelivery: 'transcript' as const, zeroPrompt: false },
+    { label: 'zero-prompt', replyDelivery: 'transcript' as const, zeroPrompt: true },
+  ])('$label: cross-topic and stale-attempt markers neither release nor reattribute a routine folded wake', ({ replyDelivery, zeroPrompt }) => {
+    const base = Date.now() + 1_000;
+    vi.useFakeTimers();
+    try {
+      const ev = makeTurnEvents(base);
+      for (const scenario of ['cross-topic', 'stale-attempt'] as const) {
+        vi.setSystemTime(base);
+        const sendMarkers: gateModule.BridgeSendMarker[] = [];
+        const h = createHarness({ replyDelivery, zeroPrompt, foldBackgroundUpdates: true, sendMarkers });
+        const attempt = scenario === 'stale-attempt' ? 2 : 1;
+        h.queue.mark('om_main', `watch ${scenario}`, base, `watch ${scenario}`, attempt);
+        h.feed([
+          ev.user(`u-main-${scenario}`, 100, `watch ${scenario}`),
+          ev.monitorAck(`ack-monitor-${scenario}`, 200, 'm1', false),
+          ev.text(`a-main-${scenario}`, 300, 'watching'),
+          ev.duration(`d-main-${scenario}`, 400),
+        ]);
+        vi.setSystemTime(base + 5_000);
+        h.feed([
+          ev.notice(`n-routine-${scenario}`, 5_000, '<task-notification>\n<task-id>m1</task-id>\n<result>still running</result>\n</task-notification>'),
+          ev.text(`w-routine-${scenario}`, 5_000, 'routine waiting'),
+        ], false);
+        vi.setSystemTime(base + 5_100);
+        sendMarkers.push({
+          sentAtMs: Date.now(), turnId: 'om_main', dispatchAttempt: scenario === 'stale-attempt' ? 1 : attempt,
+          messageId: `om_${scenario}`, responseKind: 'progress',
+          deliveryKind: scenario === 'cross-topic' ? 'detoured_send' : 'current_session_send',
+          targetChatId: scenario === 'cross-topic' ? 'oc_other' : 'oc_chat',
+          targetRootMessageId: scenario === 'cross-topic' ? 'om_other' : 'om_root',
+          contentLength: 1, previewText: 'x',
+        });
+        vi.setSystemTime(base + 5_200);
+        h.feed([ev.duration(`w-duration-${scenario}`, 5_200)]);
+        const turnId = `local-headless-w-routine-${scenario}`;
+        expect(h.finals().some(msg => msg.turnId === turnId)).toBe(false);
+        expect(h.terminals.some(t => t.turnId === turnId)).toBe(false);
+        expect(h.sent.some(msg => msg.type === 'explicit_reply_observed' && msg.messageId === `om_${scenario}`)).toBe(false);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { label: 'transcript', zeroPrompt: false },
+    { label: 'zero-prompt', zeroPrompt: true },
+  ])('$label: a bare needs-input control line stays silent with folding off', ({ zeroPrompt }) => {
+    const base = Date.now() + 1_000;
+    const ev = makeTurnEvents(base);
+    const h = createHarness({ replyDelivery: 'transcript', zeroPrompt, foldBackgroundUpdates: false });
+    h.queue.mark('om_main', 'watch bare token', base, 'watch bare token', 1);
+    h.feed([
+      ev.user('u-main', 100, 'watch bare token'),
+      ev.monitorAck('ack-monitor', 200, 'm1', false),
+      ev.text('a-main', 300, 'watching'),
+      ev.duration('d-main', 400),
+      ev.notice('n-token', 5_000, '<task-notification>\n<task-id>m1</task-id>\n<result>still running</result>\n</task-notification>'),
+      ev.text('w-token', 5_100, 'BOTMUX_NEEDS_INPUT'),
+      ev.duration('w-duration', 5_200),
+    ]);
+    expect(h.finals().some(msg => msg.turnId === 'local-headless-w-token')).toBe(false);
+    expect(h.finals().some(msg => String(msg.content).includes('BOTMUX_NEEDS_INPUT'))).toBe(false);
   });
 });

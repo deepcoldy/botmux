@@ -4,6 +4,7 @@ import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import {
   BRIDGE_NOTHING_TO_SEND_SENTINEL,
   BRIDGE_NO_REPLY_SENTINEL_LEGACY,
+  BRIDGE_NEEDS_INPUT_SENTINEL,
   buildBridgeSendMarkerContent,
   buildBridgeSendPreviewText,
   bridgeGateInputForTurn,
@@ -13,6 +14,7 @@ import {
   hasUserVisibleText,
   isBridgeSendCompletionNarration,
   isBridgeNothingToSendFinal,
+  parseTrailingBridgeNeedsInput,
   shouldEmitEmptyCompletedBridgeFallback,
   shouldEmitFailedBridgeFallback,
   shouldSuppressStructuredFallback,
@@ -468,6 +470,34 @@ describe('stripTrailingBridgeSentinelLine', () => {
     // prose + repeated / mixed tokens → just the prose (all tokens peeled)
     expect(stripTrailingBridgeSentinelLine(`answer\n${NEW}\n${OLD}`)).toBe('answer');
     expect(stripTrailingBridgeSentinelLine(`answer\n\n${NEW}\n${NEW}`)).toBe('answer');
+  });
+});
+
+describe('parseTrailingBridgeNeedsInput', () => {
+  it('accepts only a visible request followed by the standalone trailing token', () => {
+    expect(parseTrailingBridgeNeedsInput(`Rotate the token?\n${BRIDGE_NEEDS_INPUT_SENTINEL}`))
+      .toEqual({ needsInput: true, content: 'Rotate the token?' });
+    expect(parseTrailingBridgeNeedsInput(`Choose an option without a question mark\n\n  ${BRIDGE_NEEDS_INPUT_SENTINEL}  \n`))
+      .toEqual({ needsInput: true, content: 'Choose an option without a question mark' });
+    expect(parseTrailingBridgeNeedsInput(`Request\n${BRIDGE_NEEDS_INPUT_SENTINEL}\n${BRIDGE_NEEDS_INPUT_SENTINEL}`))
+      .toEqual({ needsInput: true, content: 'Request' });
+  });
+
+  it('does not infer input from prose, inline tokens, non-trailing tokens, or an empty request', () => {
+    for (const text of [
+      'Credentials were rejected. Should I rotate the token?',
+      `Routine log mentions ${BRIDGE_NEEDS_INPUT_SENTINEL} inline`,
+      `${BRIDGE_NEEDS_INPUT_SENTINEL}\nThis explanation makes the token non-trailing`,
+      BRIDGE_NEEDS_INPUT_SENTINEL,
+      ` \n${BRIDGE_NEEDS_INPUT_SENTINEL}`,
+    ]) {
+      expect(parseTrailingBridgeNeedsInput(text).needsInput).toBe(false);
+    }
+  });
+
+  it('does not reinterpret the existing silence sentinel as a request', () => {
+    const text = `Already sent the request\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`;
+    expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: false, content: text });
   });
 });
 
