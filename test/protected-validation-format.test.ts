@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { projectProtectedValidationStatus } from '../src/core/plugins/mcp/result-egress-policy.js';
+import { projectLegacyDataMcpValidationStatus as projectProtectedValidationStatus } from '../src/core/plugins/mcp/compat/data-mcp-validation.js';
 
 // Every SQL, literal and identifier in these fixtures is independently synthetic.
 const vectors = JSON.parse(readFileSync(new URL('./fixtures/protected-validation-adversarial.json', import.meta.url), 'utf8')) as Array<{

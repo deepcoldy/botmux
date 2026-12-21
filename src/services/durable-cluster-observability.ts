@@ -23,6 +23,10 @@ import {
   type DurableSessionCapacitySnapshot,
 } from './durable-session-retention.js';
 import {
+  readDurableQueueRetentionStatus,
+  type DurableQueueRetentionStatus,
+} from './durable-queue-retention.js';
+import {
   DURABLE_SCHEDULE_FIRE_GC_LEASE_KEY,
   DURABLE_SCHEDULE_FIRE_PREFIX,
   DURABLE_SCHEDULE_UNADMITTED_TIMEOUT_DEFAULT_MS,
@@ -202,6 +206,8 @@ export interface ClusterDurableQueuesSummary {
     oldestAmbiguousAt?: number;
     oldestAmbiguousAgeMs?: number;
   };
+  /** Persisted telemetry from the latest cluster-wide terminal queue retention GC sweep. */
+  retentionGc?: DurableQueueRetentionStatus;
 }
 
 export interface ClusterDegradedSection {
@@ -1428,16 +1434,25 @@ export function buildClusterQueuesSummary(
 }
 
 export async function summarizeDurableCoordinationQueues(
-  store: Pick<DurableCoordinationStore, 'readCoordinationQueueStats'>,
+  store: Pick<
+    DurableCoordinationStore,
+    'readCoordinationQueueStats' | 'readAuxiliaryState' | 'pruneTerminalCoordinationRecords' | 'readStoreTime'
+  >,
   options?: { signal?: AbortSignal },
 ): Promise<ClusterDurableQueuesSummary> {
   if (typeof store.readCoordinationQueueStats !== 'function') {
     return emptyQueuesSummary();
   }
   if (options?.signal?.aborted) throw abortReasonError(options.signal);
-  const stats = await store.readCoordinationQueueStats();
+  const [stats, retentionGc] = await Promise.all([
+    store.readCoordinationQueueStats(),
+    readDurableQueueRetentionStatus(store, options),
+  ]);
   if (options?.signal?.aborted) throw abortReasonError(options.signal);
-  return buildClusterQueuesSummary(stats);
+  return {
+    ...buildClusterQueuesSummary(stats),
+    retentionGc,
+  };
 }
 
 export async function collectClusterOverview(input: {
@@ -1950,6 +1965,22 @@ export function formatClusterMetricsPrometheus(
       'gauge',
       [{ labels: {}, value: q.alertLevel === 'critical' ? 2 : q.alertLevel === 'warning' ? 1 : 0 }],
     );
+    if (q.retentionGc?.lastInboxDeleted !== undefined) {
+      pushMetric(
+        'botmux_cluster_durable_queue_gc_last_deleted',
+        'Completed inbox rows deleted in the most recent durable queue retention GC pass.',
+        'gauge',
+        [{ labels: { table: 'inbox' }, value: q.retentionGc.lastInboxDeleted }],
+      );
+    }
+    if (q.retentionGc?.lastSweepAt !== undefined) {
+      pushMetric(
+        'botmux_cluster_durable_queue_gc_last_sweep_timestamp_seconds',
+        'Unix timestamp in seconds of the most recent durable queue retention GC pass.',
+        'gauge',
+        [{ labels: {}, value: Math.floor(q.retentionGc.lastSweepAt / 1000) }],
+      );
+    }
   }
 
   return `${lines.join('\n')}\n`;

@@ -25,6 +25,7 @@ export interface BytedcliCredentialLease {
   readonly accountFingerprint: string; readonly source: 'machine' | 'local' | 'platform';
   /** Obtained from official userinfo for this exact lease, never caller env. */
   readonly accountUsername?: string;
+  readonly accountEmail?: string;
   readonly stillCurrent: (signal?: AbortSignal) => Promise<BytedcliExecErrorCode | undefined>;
 }
 export interface BytedcliLeaseResolver {
@@ -134,7 +135,8 @@ export class BytedcliCredentialResolver implements BytedcliLeaseResolver {
         return undefined;
       };
       const code = await stillCurrent(); if (code) throw new BytedcliBrokerError(code);
-      return Object.freeze({ jwt: grant.jwt, kind: 'actor', region: 'cn', expiresAt, accountFingerprint: fingerprint, accountUsername: info.username, source: 'platform', stillCurrent });
+      return Object.freeze({ jwt: grant.jwt, kind: 'actor', region: 'cn', expiresAt, accountFingerprint: fingerprint,
+        accountUsername: info.username, accountEmail: info.email.toLowerCase(), source: 'platform', stillCurrent });
     }
     const home = this.deps.localHome(actor.credentialOpenId);
     const frozenRequest = actor.source === 'auto' ? { ...request, recheck: async () => {
@@ -170,7 +172,7 @@ export class BytedcliCredentialResolver implements BytedcliLeaseResolver {
     const stillCurrent = (signal?: AbortSignal) => kind === 'machine'
       ? machineQueue(JSON.stringify([home, profile]), () => current(signal))
       : this.deps.localQueue(openId!, () => current(signal));
-    return Object.freeze({ jwt, kind, region: 'cn', expiresAt, accountFingerprint: fingerprint, accountUsername: info.username,
+    return Object.freeze({ jwt, kind, region: 'cn', expiresAt, accountFingerprint: fingerprint, accountUsername: info.username, accountEmail: info.email.toLowerCase(),
       source: kind === 'machine' ? 'machine' : 'local', stillCurrent });
   }
 }

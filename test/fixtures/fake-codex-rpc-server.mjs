@@ -60,6 +60,7 @@ const port = m ? Number(m[1]) : 0;
 const HANG_TURN = process.env.FAKE_HANG_TURN === '1';
 const TURN_ERROR_CODE = process.env.FAKE_TURN_ERROR_CODE || 'fake_failed';
 const TURN_ERROR_MESSAGE = process.env.FAKE_TURN_ERROR_MESSAGE || 'fake failure';
+const TURN_ERROR_INFO = process.env.FAKE_TURN_ERROR_INFO || '';
 const HANG_TURN_NOTIFY = process.env.FAKE_HANG_TURN_NOTIFY === '1';
 const TERMINAL_BEFORE_RESPONSE = process.env.FAKE_TERMINAL_BEFORE_RESPONSE === '1';
 const ERROR_AFTER_STARTED = process.env.FAKE_ERROR_AFTER_STARTED === '1';
@@ -102,7 +103,8 @@ wss.on('connection', (ws) => {
       id: nativeTurnId,
       ...(status ? { status } : {}),
       ...(status === 'failed'
-        ? { error: { code: TURN_ERROR_CODE, message: TURN_ERROR_MESSAGE } }
+        ? { error: { code: TURN_ERROR_CODE, message: TURN_ERROR_MESSAGE,
+          ...(TURN_ERROR_INFO ? { codex_error_info: TURN_ERROR_INFO } : {}) } }
         : {}),
     };
     const completed = JSON.stringify({

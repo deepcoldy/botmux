@@ -123,7 +123,7 @@ export class WecomDashboard {
 
   /** `/api/wecom/*`, including the session read a hint on `/events` asks for. */
   handleConnectionsApi(req: IncomingMessage, res: ServerResponse, url: URL, deps: Parameters<typeof handleWecomConnectionsApi>[3]): Promise<boolean> {
-    return handleWecomConnectionsApi(req, res, url, { ...deps, sessions: () => this.readSessions() });
+    return handleWecomConnectionsApi(req, res, url, { ...deps, sessions: () => this.readSessions(), schedules: this.sessions });
   }
 
   /**

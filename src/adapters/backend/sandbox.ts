@@ -1,4 +1,5 @@
 import { executableDirectoryPath, executableLinks } from '../../utils/executable-links.js';
+import { existingBytedcliAuditSandboxRoots } from '../../core/bytedcli-invocation-audit.js';
 import { mountsAtOrUnder } from '../../utils/mounts.js';
 export { mountsAtOrUnder } from '../../utils/mounts.js';
 /**
@@ -1724,6 +1725,8 @@ export function prepareDirectSandbox(opts: {
       return null;
     }
   }
+
+  for (const root of existingBytedcliAuditSandboxRoots(opts.dataDir, opts.sessionId)) args.push('--bind', root, root);
 
   // Authoritative child env via bwrap --setenv (works on pty AND tmux — the
   // tmux backend only forwards a fixed whitelist).

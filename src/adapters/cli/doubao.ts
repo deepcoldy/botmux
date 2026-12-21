@@ -40,7 +40,7 @@ const DOUBAO_SESSION_ID = /^\d{10,24}$/;
 
 /** `--effort` values accepted by doubao 2.36 (`none|minimal|low|medium|high|xhigh|max`).
  *  botmux's `ultra` has no equivalent and is dropped rather than failing the launch. */
-const DOUBAO_EFFORTS = new Set(DOUBAO_REASONING_EFFORTS);
+const DOUBAO_EFFORTS: Set<string> = new Set(DOUBAO_REASONING_EFFORTS);
 
 /**
  * Composer evidence. The `❯  Ask Doubao to do anything` placeholder and the
@@ -98,12 +98,18 @@ function readTail(path: string, maxBytes: number, size: number): string {
   return buf.toString('utf-8');
 }
 
+/** Last non-empty line of a submitted prompt, whitespace-trimmed. */
+export function doubaoSubmitLastLine(content: string): string | undefined {
+  const lines = content.replace(/\r\n?/g, '\n').split('\n').map(line => line.trim()).filter(Boolean);
+  return lines.at(-1);
+}
+
 /** Last non-empty line of a submitted prompt — the fingerprint looked up in the
  *  native per-turn log. Bounded so a huge envelope stays a cheap substring test. */
+export const DOUBAO_FINGERPRINT_MAX_CHARS = 200;
 export function doubaoSubmitFingerprint(content: string): string | undefined {
-  const lines = content.replace(/\r\n?/g, '\n').split('\n').map(line => line.trim()).filter(Boolean);
-  const last = lines.at(-1);
-  return last ? last.slice(-200) : undefined;
+  const last = doubaoSubmitLastLine(content);
+  return last ? last.slice(-DOUBAO_FINGERPRINT_MAX_CHARS) : undefined;
 }
 
 /** Ownership is a standalone envelope line, before per-turn context or user
@@ -247,11 +253,30 @@ export function findDoubaoSessionForSubmit(
     });
     return complete && matches.size === 1 ? [...matches][0] : undefined;
   }
-  const fingerprint = doubaoSubmitFingerprint(content);
-  if (!fingerprint) return undefined;
+  // `content` is the EXACT bytes this submission was delivered as (the caller
+  // passes the Tab-expanded body for the literal path and the raw body for the
+  // paste path), so we match only that one form — never a candidate that was not
+  // actually written.
+  const sourceLastLine = doubaoSubmitLastLine(content);
+  if (!sourceLastLine) return undefined;
+  // Only a line LONGER than the cap was actually truncated to a 200-char suffix.
+  // An exact-200 line is the whole line and must be matched whole, not treated
+  // as a suffix that permits a prefix (otherwise `prefix + <200 chars>` peers bind).
+  const truncated = sourceLastLine.length > DOUBAO_FINGERPRINT_MAX_CHARS;
+  const fingerprint = sourceLastLine.slice(-DOUBAO_FINGERPRINT_MAX_CHARS);
   const matches = new Set<string>();
   const complete = forEachDoubaoAssignment(roots, sinceMs, (sid, assignment, st) => {
-    if (readTail(assignment, window, st.size).includes(fingerprint)) matches.add(sid);
+    const tail = readTail(assignment, window, st.size);
+    if (tail.split('\n').some(rawLine => {
+      if (truncated) {
+        // Suffix window may start mid-line; it must reach the line end. trimEnd
+        // uses JS whitespace semantics so NBSP/U+3000 trailing padding counts.
+        return rawLine.trimEnd().endsWith(fingerprint);
+      }
+      // Whole short line: exact equality after trimming both ends (same trim
+      // semantics as the source), rejecting any prefix/suffix.
+      return rawLine.trim() === sourceLastLine;
+    })) matches.add(sid);
   });
   return complete && matches.size === 1 ? [...matches][0] : undefined;
 }
@@ -513,6 +538,45 @@ export function parseDoubaoModelListJson(stdout: string): string[] | null {
   return values.length > 0 ? values : null;
 }
 
+/** Parse the per-model reasoning levels (`efforts`) and default (`default_effort`)
+ *  Doubao 2.41.1+ advertises in `model list --json`. Levels are filtered to the
+ *  BotMux Doubao vocabulary and de-duplicated in advertised order; malformed
+ *  entries are ignored. Returns undefined when the field is absent/unusable so
+ *  callers fall back to the static DOUBAO_REASONING_EFFORTS set. */
+export function parseDoubaoModelEfforts(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const allowed = new Set<string>(DOUBAO_REASONING_EFFORTS);
+  const seen = new Set<string>();
+  const efforts: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const effort = item.trim();
+    if (!effort || !allowed.has(effort) || seen.has(effort)) continue;
+    seen.add(effort);
+    efforts.push(effort);
+  }
+  return efforts.length > 0 ? efforts : undefined;
+}
+
+function parseDoubaoDefaultEffort(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const effort = value.trim();
+  return DOUBAO_EFFORTS.has(effort) ? effort : undefined;
+}
+
+/** Resolve the authoritative launch value for one raw model row, using the same
+ *  id-first / unique-name fallback rules as {@link parseDoubaoModelListJson}. */
+function doubaoModelCandidate(
+  record: { id?: unknown; name?: unknown },
+  ids: ReadonlySet<string>,
+  nameCounts: ReadonlyMap<string, number>,
+): string {
+  const id = typeof record.id === 'string' ? record.id.trim() : '';
+  if (id) return id;
+  const name = typeof record.name === 'string' ? record.name.trim() : '';
+  return name && !ids.has(name) && nameCounts.get(name) === 1 ? name : '';
+}
+
 /** Preserve names separately from the ID-only launch contract. Conflicting
  * labels for one ID remain unlabeled rather than guessing its identity. */
 export function parseDoubaoModelCapabilitiesJson(stdout: string): DebugModelCapabilities[] | null {
@@ -526,19 +590,42 @@ export function parseDoubaoModelCapabilitiesJson(stdout: string): DebugModelCapa
     const { id, name } = entry as { id?: unknown; name?: unknown };
     return typeof name !== 'string' || !name.trim() || typeof id === 'string' && !!id.trim();
   });
+  const ids = new Set<string>();
+  const nameCounts = new Map<string, number>();
+  for (const entry of entries) {
+    if (typeof entry !== 'object' || entry === null) continue;
+    const record = entry as { id?: unknown; name?: unknown };
+    const id = typeof record.id === 'string' ? record.id.trim() : '';
+    if (id) ids.add(id);
+    const name = typeof record.name === 'string' ? record.name.trim() : '';
+    if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
   const namesByValue = new Map<string, Set<string>>();
+  // First occurrence wins, matching parseDoubaoModelListJson's dedupe order.
+  const capabilitiesByValue = new Map<string, { efforts?: string[]; defaultEffort?: string }>();
   for (const entry of entries) {
     if (!entry || typeof entry !== 'object') continue;
-    const { id, name } = entry as { id?: unknown; name?: unknown };
-    if (typeof name !== 'string' || !name.trim()) continue;
-    const value = typeof id === 'string' && id.trim() ? id.trim() : name.trim();
-    const names = namesByValue.get(value) ?? new Set<string>();
-    names.add(name.trim());
-    namesByValue.set(value, names);
+    const record = entry as { id?: unknown; name?: unknown; efforts?: unknown; default_effort?: unknown };
+    const name = typeof record.name === 'string' && record.name.trim() ? record.name.trim() : '';
+    const value = doubaoModelCandidate(record, ids, nameCounts);
+    if (name && value) {
+      const names = namesByValue.get(value) ?? new Set<string>();
+      names.add(name);
+      namesByValue.set(value, names);
+    }
+    if (!value || capabilitiesByValue.has(value)) continue;
+    const efforts = parseDoubaoModelEfforts(record.efforts);
+    const defaultEffort = parseDoubaoDefaultEffort(record.default_effort);
+    if (efforts || defaultEffort) {
+      capabilitiesByValue.set(value, { ...(efforts ? { efforts } : {}), ...(defaultEffort ? { defaultEffort } : {}) });
+    }
   }
   return values.map(slug => {
     const names = [...(namesByValue.get(slug) ?? [])];
+    const capability = capabilitiesByValue.get(slug);
     return { slug, serviceTiers: [],
+      ...(capability?.efforts ? { reasoningEfforts: capability.efforts } : {}),
+      ...(capability?.defaultEffort ? { defaultReasoningEffort: capability.defaultEffort } : {}),
       ...(!nameAliasesComplete ? { nameAliasesComplete: false } : {}),
       ...(names.length === 1 ? { displayName: names[0]! } : names.length > 1 ? { aliases: names } : {}) };
   });
@@ -675,6 +762,42 @@ export const doubaoBridgeSpec: StructuredBridgeSpec = {
   },
 };
 
+/** Tab stops used when normalising a Tab indentation before literal delivery. */
+export const DOUBAO_TAB_EXPAND_WIDTH = 4;
+
+/** Expand Tab characters to spaces up to the next {@link DOUBAO_TAB_EXPAND_WIDTH}
+ *  column stop (LF resets the column).
+ *
+ *  Why this exists: on Doubao 2.41.1 the composer silently drops a raw Tab byte
+ *  (real-PTY probe: `ab<Tab>cd` renders `abcd`), so a Tab can never be typed
+ *  verbatim. Routing Tab-bearing text through bracketed paste instead makes a
+ *  4+ line code block collapse into an opaque `[Pasted text #N +M lines]`
+ *  chip, which the #4562 ownership guard must not submit and which wedges the
+ *  session. Expanding to spaces lets the same text take the proven literal
+ *  multi-line path; leading indentation survives exactly. Receipt and
+ *  fingerprint matching whitespace-normalise, so the native assignment record
+ *  still proves ownership. */
+export function expandDoubaoTabsToSpaces(content: string, tabWidth: number = DOUBAO_TAB_EXPAND_WIDTH): string {
+  if (!content.includes('\t')) return content;
+  const width = Number.isSafeInteger(tabWidth) && tabWidth > 0 ? tabWidth : DOUBAO_TAB_EXPAND_WIDTH;
+  let out = '';
+  let column = 0;
+  for (const ch of content) {
+    if (ch === '\t') {
+      const spaces = width - (column % width);
+      out += ' '.repeat(spaces);
+      column += spaces;
+    } else if (ch === '\n') {
+      out += ch;
+      column = 0;
+    } else {
+      out += ch;
+      column += 1;
+    }
+  }
+  return out;
+}
+
 export function createDoubaoAdapter(pathOverride?: string, deps: {
   now?: () => number;
   /** Clock for the post-Enter receipt wait (tests run it virtually). */
@@ -759,11 +882,17 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       // Receipt source, fixed before any byte is written. A fresh launch finds
       // its session through the per-launch capture id; a bound one checks only
       // what its own assignment.md gains after this baseline.
+      //
+      // `correlationContent` is the exact body the chosen transport delivers:
+      // the literal path expands Tab to spaces, the paste path keeps the raw
+      // body. The fresh fingerprint lookup must match only that delivered form,
+      // never a candidate (raw vs expanded) that was not actually written.
+      let correlationContent = submittedContent;
       let receipt: () => SubmitRecheckResult = () => false;
       if (launchCapture) {
         receipt = () => {
           const sid = findDoubaoSessionForSubmit(
-            submittedContent,
+            correlationContent,
             launchCapture.sinceMs ?? startedAt - 2000,
             undefined,
             launchCapture.windowBytes,
@@ -806,20 +935,29 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
         ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS
         : (parseTestMsEnv('BOTMUX_TEST_DOUBAO_SUBMIT_RECEIPT_BUDGET_MS') ?? DOUBAO_SUBMIT_RECEIPT_BUDGET_MS);
       // Doubao's native key parser inserts printable text synchronously; LF is
-      // Ctrl+J (newline). Control-bearing text (Tab, …) must not be interpreted
-      // as terminal keys and goes through the bracketed-paste path below.
+      // Ctrl+J (newline). Control-bearing text (other than Tab, which is
+      // expanded below) must not be interpreted as terminal keys and goes
+      // through the bracketed-paste path.
       const literalContent = submittedContent.replace(/\r\n?/g, '\n');
-      if (!/[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(literalContent)) {
+      // A raw Tab is swallowed by the 2.41.1 composer and Tab-bearing text is
+      // otherwise forced into bracketed paste, where 4+ lines fold into the
+      // opaque chip the #4562 guard parks. Expand Tab to spaces first so code
+      // indentation rides the literal multi-line path (verified on real PTY).
+      const deliveryContent = expandDoubaoTabsToSpaces(literalContent);
+      if (!/[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(deliveryContent)) {
+        // Literal transport writes the Tab-expanded bytes; correlate that exact
+        // form so an un-delivered raw-Tab candidate cannot bind a peer session.
+        correlationContent = deliveryContent;
         let sent: void | boolean;
         if (pty.submitUnbracketedText) {
           // tmux-pipe: body and the named submit key in one confirmed backend
           // op (tmux 3.8 escapes control bytes in paste buffers to caret notation).
-          sent = pty.submitUnbracketedText(literalContent, submitKeyName);
+          sent = pty.submitUnbracketedText(deliveryContent, submitKeyName);
         } else if (pty.sendUnbracketedText && pty.sendSpecialKeys) {
-          sent = literalContent.length === 0 || pty.sendUnbracketedText(literalContent);
+          sent = deliveryContent.length === 0 || pty.sendUnbracketedText(deliveryContent);
           if (sent !== false) sent = pty.sendSpecialKeys(submitKeyName);
         } else if (!pty.sendText && (pty.captureViewportAsync || pty.captureCurrentScreen)
-          && literalContent.length > 0) {
+          && deliveryContent.length > 0) {
           // Bare byte stream with screen capture: the raw PTY backend handle
           // the worker builds for Doubao (write + renderer snapshot only).
           // Send the body and the mode-selected submit key as two ordered
@@ -830,12 +968,12 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
           // draft-parked recheck/quarantine keep the duplicate/replacement
           // guards; the content-evidence gate stays on the paste path below,
           // where control bytes require a framed paste.
-          sent = pty.write(literalContent);
+          sent = pty.write(deliveryContent);
           if (sent !== false) sent = pty.write(submitByte);
         } else {
           // Single literal write for transports whose text channel carries the
           // whole body (legacy sendText handles), and for an empty body.
-          const input = `${literalContent}${submitByte}`;
+          const input = `${deliveryContent}${submitByte}`;
           sent = pty.sendText ? pty.sendText(input) : pty.write(input);
         }
         if (sent === false) return { submitted: false, recheck: receipt };

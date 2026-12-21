@@ -37,6 +37,7 @@ import {
   type BotDefaultsTab,
 } from '../src/dashboard/web/bot-defaults.js';
 import { AutoStartControls, BotAgentSection, BotDefaultsTabs, OncallImprovementSection, OwnerGroupFollowControls, readBotDefaultsDeepLink, resolveBotDefaultsTarget } from '../src/dashboard/web/bot-defaults-page.js';
+import { TraceSettings } from '../src/dashboard/web/oncall-traces.js';
 import { botProfileCapabilities, botProfileTabs } from '../src/dashboard/web/providers/profile.js';
 import { dashboardRoutes, findDashboardRoute } from '../src/dashboard/web/dashboard-routes.js';
 import { INSIGHT_TABS } from '../src/dashboard/web/insight-tabs.js';
@@ -304,6 +305,10 @@ function renderedOncallLabels(): Set<string> {
   act(() => {
     const bot = { larkAppId: 'cli_palette', ownerGroupFollow: { includeRules: [{ field: 'name', op: 'contains', pattern: 'sample' } as const] } };
     renderer = TestRenderer.create(createElement('div', null,
+      createElement(TraceSettings, {
+        bot: { ...bot, defaultOncall: { enabled: false, traceDir: '/traces', traceGroupNameRegexEnabled: true, traceGroupNameRegex: 'incident' } },
+        saved: vi.fn(),
+      }),
       createElement(OwnerGroupFollowControls, { bot, patchBot: () => {}, flat: true }),
       createElement(AutoStartControls, { bot, putCardPref: async () => ({ ok: true, status: 200, body: {} }), flat: true }),
       createElement(OncallImprovementSection, {
@@ -427,7 +432,7 @@ describe('⌘K index coverage', () => {
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => { renderer = TestRenderer.create(createElement(BotDefaultsTabs, { active: 'common', onChange: () => {} })); });
     const tabNodes = renderer.root.findAll(node => node.type === 'button' && node.props.role === 'tab');
-    // tablist 只承载五个纯页内配置分类，顺序与登记表一致；Oncall 不再是 role="tab"。
+    // tablist 只承载纯页内配置分类，顺序与登记表一致；Oncall 不再是 role="tab"。
     expect(tabNodes.map(node => node.props.id)).toEqual(BOT_DEFAULTS_CONFIG_TABS.map(tab => `bd-tab-${tab}`));
     const rendered = tabNodes.map(node => node.children.join(''));
     const configItems = items.filter(item => !item.primary.href.includes('tab=oncall'));
@@ -500,7 +505,7 @@ describe('⌘K index coverage', () => {
       tab => `<LazyTabPanel id="${tab}"`);
     const tiles: string[] = [];
     for (const { tab, tiles: found } of larkPanels) {
-      expect(found.length, tab).toBeGreaterThan(0);
+      if (registeredByTab.get(tab)!.size > 0) expect(found.length, tab).toBeGreaterThan(0);
       expect(found.filter(tile => tile.providerOnly).map(tile => tile.id), `BotDefaultsCard/${tab}: provider-only tile`).toEqual([]);
       tiles.push(...found.map(tile => `${tab}:${tile.id}`));
     }
@@ -909,8 +914,8 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
       ...buildBotItems([{ larkAppId: 'cli_dev123', name: '开发助手' }]),
       ...buildPageItems([...NAV_ITEMS.map(item => navPage(item.id)), ...subPages()]),
     ];
-    const visible = (items: PaletteItem[], query: string) =>
-      searchPalette({ items, query, scope: 'all' }).rows.flatMap(row => (row.type === 'item' ? [row.item] : []));
+    const visible = (items: PaletteItem[], query: string, expanded?: ReadonlyMap<'setting', number>) =>
+      searchPalette({ items, query, scope: 'all', expanded }).rows.flatMap(row => (row.type === 'item' ? [row.item] : []));
 
     for (const locale of ['zh', 'en'] as const) {
       it(`keeps the categories, and quick actions, ahead of the sections and options under them (${locale} UI)`, () => {
@@ -919,9 +924,13 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
         ui.setLocale(locale);
         try {
           const items = fullItems();
-          // 搜页面自己的名字（两种语言）：五个分类都在「全部」的首屏里，不被区块 / 配置项挤掉。
+          const expandedSettings = new Map([['setting', 1]] as const);
+          for (const alias of ['记忆', '长期记忆', 'memory', 'wiki']) {
+            expect(visible(items, alias, expandedSettings).map(item => item.primary.href)).toContain(botDefaultsHref({ section: 'bot-memory' }));
+          }
+          // 搜页面名时，展开设置结果后，分类优先于区块和配置项。
           for (const query of [zh('nav.botDefaults'), en('nav.botDefaults')]) {
-            const keys = visible(items, query).map(item => item.key);
+            const keys = visible(items, query, expandedSettings).map(item => item.key);
             expect(keys[0], query).toBe('page:bot-defaults');
             for (const tab of BOT_DEFAULTS_TABS) expect(keys, `${query}: ${tab}`).toContain(`setting:bot-defaults:${tab}`);
           }

@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   MAX_SCHEDULE_RUN_LOG_ENTRIES,
   MAX_SCHEDULE_RUN_LOG_ERROR_BYTES,
+  appendMissingScheduleRunLogs,
   appendScheduleRunLog,
   findScheduleRunTrigger,
   markScheduleRunLogFailed,
@@ -60,6 +61,35 @@ function entry(
 }
 
 describe('schedule-run-log-store', () => {
+  it('persists actual session locations through failure corrections and recovery without changing history', () => {
+    const sessions = [{ sessionId: 'actual-session', chatId: 'oc_one', scope: 'thread' as const,
+      rootMessageId: 'om_actual', larkThreadId: 'omt_actual' }];
+    appendScheduleRunLog({ ...entry('located'), sessions: sessions.map(location => ({ ...location, prompt: 'secret' })) }, APP_ID, dataDir);
+    appendScheduleRunLog(entry('legacy'), APP_ID, dataDir);
+    expect(markScheduleRunLogFailed(TASK_ID, 'located', { errorCode: 'schedule_send_rejected', error: 'send refused' }, APP_ID, dataDir)).toBe(true);
+    appendMissingScheduleRunLogs(TASK_ID, [entry('located', { sessions: [] })], APP_ID, dataDir);
+    const logs = queryScheduleRunLogs(TASK_ID, {}, APP_ID, dataDir).logs;
+    expect(logs.map(log => log.id)).toEqual(['legacy', 'located']);
+    expect(logs[0].sessions).toBeUndefined();
+    expect(logs[1]).toMatchObject({ outcome: 'error', sessions });
+    expect(logs[1].sessions?.[0]).not.toHaveProperty('prompt');
+  });
+
+  it('recovers one task atomically without replacing existing receipts or changing ordinary appends', () => {
+    appendScheduleRunLog(entry('first'), APP_ID, dataDir);
+    expect(() => appendMissingScheduleRunLogs(TASK_ID, [
+      entry('second'), entry('foreign', { taskId: OTHER_TASK_ID }),
+    ], APP_ID, dataDir)).toThrow();
+    expect(queryScheduleRunLogs(TASK_ID, {}, APP_ID, dataDir).total).toBe(1);
+    const pending = [entry('first', { outcome: 'error' }), entry('second'), entry('second'), entry('third')];
+    appendMissingScheduleRunLogs(TASK_ID, pending, APP_ID, dataDir);
+    appendMissingScheduleRunLogs(TASK_ID, pending, APP_ID, dataDir);
+    expect(queryScheduleRunLogs(TASK_ID, {}, APP_ID, dataDir).logs)
+      .toEqual([entry('third'), entry('second'), entry('first')]);
+    appendScheduleRunLog(entry('third'), APP_ID, dataDir);
+    expect(queryScheduleRunLogs(TASK_ID, {}, APP_ID, dataDir).total).toBe(4);
+  });
+
   it('uses a hashed task filename and private directory/file modes', () => {
     const stored = appendScheduleRunLog(entry('run-1'), APP_ID, dataDir);
     const path = scheduleRunLogPath(TASK_ID, APP_ID, dataDir);
@@ -184,20 +214,14 @@ describe('schedule-run-log-store', () => {
 
   it('persists optional per-chat results while keeping legacy records compatible', () => {
     appendScheduleRunLog(entry('legacy'), APP_ID, dataDir);
-    const stored = appendScheduleRunLog({
-      ...entry('multi-target-error', {
-        outcome: 'error',
-        errorCode: 'model_dispatch_error',
-        targetResults: [
-          { chatId: 'oc_one', outcome: 'model_dispatched' },
-          { chatId: 'oc_two', outcome: 'error', error: '错'.repeat(1_000) },
-        ],
-      }),
+    const unfiltered = {
+      ...entry('multi-target-error', { outcome: 'error', errorCode: 'model_dispatch_error' }),
       targetResults: [
-        { chatId: 'oc_one', outcome: 'model_dispatched', modelOutput: 'must not persist' },
-        { chatId: 'oc_two', outcome: 'error', error: '错'.repeat(1_000), stack: 'secret stack' },
+        { chatId: 'oc_one', outcome: 'model_dispatched' as const, modelOutput: 'must not persist' },
+        { chatId: 'oc_two', outcome: 'error' as const, error: '错'.repeat(1_000), stack: 'secret stack' },
       ],
-    } as ScheduleRunLogEntry, APP_ID, dataDir);
+    };
+    const stored = appendScheduleRunLog(unfiltered, APP_ID, dataDir);
 
     expect(stored.targetResults?.[0]).toEqual({
       chatId: 'oc_one',
@@ -215,10 +239,10 @@ describe('schedule-run-log-store', () => {
 
   it('ignores records with malformed per-chat results', () => {
     const path = scheduleRunLogPath(TASK_ID, APP_ID, dataDir);
-    const malformed = entry('malformed-targets') as ScheduleRunLogEntry & {
-      targetResults: unknown;
+    const malformed = {
+      ...entry('malformed-targets'),
+      targetResults: [{ chatId: 'oc_one', outcome: 'precondition_skipped' }],
     };
-    malformed.targetResults = [{ chatId: 'oc_one', outcome: 'precondition_skipped' }];
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, `${JSON.stringify(malformed)}\n`, { mode: 0o600 });
 

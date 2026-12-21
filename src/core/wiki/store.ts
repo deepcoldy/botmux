@@ -3,12 +3,15 @@ import {
   closeSync,
   constants,
   existsSync,
+  fstatSync,
+  fsyncSync,
   linkSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
@@ -17,35 +20,32 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { formatWikiInboxMarkdown, sanitizeWikiSingleLine } from './inbox-format.js';
 import { lintCompiledWiki, parseWikiFrontmatter } from './linter.js';
 import { buildWikiTemplateBundle } from './templates.js';
 import {
-  countWikiLines,
   truncateUtf8Bytes,
   WIKI_DIR_TO_PAGE_TYPE,
-  WIKI_INBOX_KINDS,
-  WIKI_INBOX_MAX_LINES,
   WIKI_L1_DEFAULT_MAX_LINES,
   WIKI_L1_HARD_MAX_BYTES,
   WIKI_L1_HARD_MAX_LINES,
   WIKI_PAGE_DIRS,
   WIKI_PAGE_TYPES,
   WIKI_TEMPLATES,
-  type WikiInboxKind,
+  type RenderedWikiInboxNote,
   type WikiInboxNoteInput,
   type WikiInboxNoteResult,
   type WikiInitResult,
   type WikiPageType,
   type WikiTemplateId,
+  type WriteWikiInboxNoteOptions,
 } from './types.js';
 
 const RENDER_L1_DEFAULT_MAX_BYTES = 1600;
 const MAX_SLUG_LENGTH = 32;
-const MAX_INBOX_REFS = 16;
 const MAX_COLLISION_ATTEMPTS = 32;
 const SINGLE_LINE_CONTROL_RE = /[\x00-\x1f\x7f]/g;
-const BODY_CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
-const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})/;
+const sanitizeSingleLine = sanitizeWikiSingleLine;
 
 function compareAscii(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -55,8 +55,30 @@ function toPosix(pathStr: string): string {
   return pathStr.split(sep).join('/');
 }
 
+/** Resolve canonical on-disk casing (using `realpathSync.native` on macOS/Windows). */
+export function canonicalWikiRealpath(targetPath: string): string {
+  return typeof realpathSync.native === 'function'
+    ? realpathSync.native(targetPath)
+    : realpathSync(targetPath);
+}
+
+/** Compare two canonical wiki paths, accounting for case-insensitive Darwin/Windows volumes. */
+export function sameCanonicalWikiPath(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    return a.toLowerCase() === b.toLowerCase();
+  }
+  return false;
+}
+
+function taggedWikiError(code: string, message: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(message), { code });
+}
+
 function isPathInsideRoot(candidateAbs: string, rootAbs: string): boolean {
-  const rel = relative(rootAbs, candidateAbs);
+  const rel = process.platform === 'darwin' || process.platform === 'win32'
+    ? relative(rootAbs.toLowerCase(), candidateAbs.toLowerCase())
+    : relative(rootAbs, candidateAbs);
   if (rel === '') return true;
   if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../')) {
     return false;
@@ -124,14 +146,17 @@ function ensureSafeSubdir(
   canonicalRoot: string,
   relPosixDir: string,
   createIfMissing: boolean,
+  onCreated?: (relDir: string, absDir: string) => void,
 ): string {
   const segments = relPosixDir.split('/').filter((seg) => seg.length > 0 && seg !== '.');
   let current = canonicalRoot;
+  let relCursor = '';
   for (const segment of segments) {
     if (segment === '..') {
       throw new Error(`Refusing parent traversal inside wiki: ${relPosixDir}`);
     }
     current = join(current, segment);
+    relCursor = relCursor ? `${relCursor}/${segment}` : segment;
     const st = tryLstat(current);
     if (st) {
       if (st.isSymbolicLink()) {
@@ -142,6 +167,7 @@ function ensureSafeSubdir(
       }
     } else if (createIfMissing) {
       mkdirSync(current);
+      onCreated?.(relCursor, current);
     } else {
       continue;
     }
@@ -257,20 +283,6 @@ function writeFileAtomicallyNoFollow(
   }
 }
 
-function sanitizeSingleLine(value: unknown): string {
-  if (typeof value !== 'string') return '';
-  return value.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim();
-}
-
-function sanitizeMultilineBody(value: unknown): string {
-  if (typeof value !== 'string') return '';
-  return value
-    .replace(/\r\n?/g, '\n')
-    .replace(BODY_CONTROL_RE, '')
-    .replace(/\t/g, '  ')
-    .trim();
-}
-
 function toSlug(raw: string): string {
   const ascii = raw
     .toLowerCase()
@@ -283,62 +295,6 @@ function toSlug(raw: string): string {
   return `u-${hash}`;
 }
 
-function resolveDatePrefix(createdAt?: string): string {
-  if (createdAt === undefined) {
-    const now = new Date();
-    const y = now.getUTCFullYear();
-    const m = String(now.getUTCMonth() + 1).padStart(2, '0');
-    const d = String(now.getUTCDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-  const cleaned = sanitizeSingleLine(createdAt);
-  const match = ISO_DATE_PREFIX_RE.exec(cleaned);
-  if (match) {
-    const year = Number(match[1]);
-    const month = Number(match[2]);
-    const day = Number(match[3]);
-    const probe = new Date(Date.UTC(year, month - 1, day));
-    if (
-      probe.getUTCFullYear() === year &&
-      probe.getUTCMonth() === month - 1 &&
-      probe.getUTCDate() === day
-    ) {
-      return `${match[1]}-${match[2]}-${match[3]}`;
-    }
-    throw new Error(`Invalid createdAt date: ${cleaned}`);
-  }
-  const parsedMs = Date.parse(cleaned);
-  if (Number.isNaN(parsedMs)) {
-    throw new Error(`Invalid createdAt date: ${cleaned}`);
-  }
-  const parsed = new Date(parsedMs);
-  const y = parsed.getUTCFullYear();
-  const m = String(parsed.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(parsed.getUTCDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-function compactExcessBlankLines(lines: readonly string[]): string[] {
-  const compacted: string[] = [];
-  let prevBlank = true;
-  for (const line of lines) {
-    const isBlank = line.trim().length === 0;
-    if (isBlank) {
-      if (!prevBlank) {
-        compacted.push('');
-        prevBlank = true;
-      }
-    } else {
-      compacted.push(line);
-      prevBlank = false;
-    }
-  }
-  while (compacted.length > 0 && compacted[compacted.length - 1] === '') {
-    compacted.pop();
-  }
-  return compacted;
-}
-
 /**
  * Initializes a new Compiled Wiki directory from pure TypeScript starter templates,
  * creates all canonical directories, rejects symlinked roots/subdirectories/targets
@@ -347,7 +303,15 @@ function compactExcessBlankLines(lines: readonly string[]): string[] {
  */
 export function initCompiledWiki(
   wikiDir: string,
-  opts?: { template?: WikiTemplateId; overwrite?: boolean; now?: Date },
+  opts?: {
+    template?: WikiTemplateId;
+    overwrite?: boolean;
+    now?: Date;
+    maxFileBytes?: number;
+    onRootReady?: (canonicalRoot: string, createdRootDir: boolean) => void;
+    onSubdirCreated?: (relDir: string, absDir: string) => void;
+    onFileWritten?: (relPath: string, absPath: string) => void;
+  },
 ): WikiInitResult {
   const template: WikiTemplateId = opts?.template ?? 'personal';
   const overwrite = opts?.overwrite === true;
@@ -385,8 +349,9 @@ export function initCompiledWiki(
   }
 
   const canonicalRoot = ensureSafeWikiRootDir(wikiDir, true)!;
+  opts?.onRootReady?.(canonicalRoot, !existingCanonicalRoot);
   for (const dirName of requiredDirs) {
-    ensureSafeSubdir(canonicalRoot, dirName, true);
+    ensureSafeSubdir(canonicalRoot, dirName, true, opts?.onSubdirCreated);
   }
 
   for (const relPath of relPaths) {
@@ -396,9 +361,13 @@ export function initCompiledWiki(
       bundle.files[relPath] ?? '',
       overwrite,
     );
+    opts?.onFileWritten?.(relPath, join(canonicalRoot, ...relPath.split('/')));
   }
 
-  const lint = lintCompiledWiki(canonicalRoot);
+  const lint = lintCompiledWiki(
+    canonicalRoot,
+    opts?.maxFileBytes !== undefined ? { maxFileBytes: opts.maxFileBytes } : undefined,
+  );
   return {
     root: canonicalRoot,
     template,
@@ -408,198 +377,299 @@ export function initCompiledWiki(
 }
 
 /**
+ * Deterministically serialize an inbox note and compute its full UTF-8 SHA-256
+ * digest and filename stem without touching the filesystem.
+ */
+export function renderWikiInboxNote(input: WikiInboxNoteInput): RenderedWikiInboxNote {
+  const formatted = formatWikiInboxMarkdown(input);
+  const sourceSlug = toSlug(formatted.source);
+  const entitySlug = toSlug(formatted.entity);
+  const baseStem = `${formatted.datePrefix}-${sourceSlug}-${entitySlug}`;
+  const digest = createHash('sha256').update(formatted.content, 'utf8').digest('hex');
+  return {
+    content: formatted.content,
+    markdown: formatted.markdown,
+    sha256: digest,
+    lineCount: formatted.lineCount,
+    headerLineCount: formatted.headerLineCount,
+    maxLines: formatted.maxLines,
+    truncated: formatted.truncated,
+    datePrefix: formatted.datePrefix,
+    baseStem,
+  };
+}
+
+/**
  * Atomically writes a zero-conflict inbox staging note via an exclusive temp file
  * (`O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`, mode `0o600`) linked atomically to a
- * collision-free filename inside a symlink-verified `inbox/` directory, enforcing the
+ * collision-free filename inside a dirfd-pinned `inbox/` directory, enforcing the
  * hard `<= 50`-line budget and sanitizing control characters.
+ *
+ * Security / TOCTOU: opens `wikiDir` and `inbox/` with `O_NOFOLLOW | O_DIRECTORY`,
+ * records `(dev, ino)` via `fstatSync`, verifies `realpathSync.native` against the
+ * pinned root (and optional `expectedRoot` / `validateRoot`), anchors file ops
+ * through `/proc/self/fd/<fd>` on Linux, and re-verifies directory identity before
+ * staging, publication, and temp-file cleanup (skipping unlink if mismatched).
  */
 export function writeWikiInboxNote(
   wikiDir: string,
   input: WikiInboxNoteInput,
-  opts?: { publishLink?: (tmpPath: string, candidatePath: string) => void },
+  opts?: WriteWikiInboxNoteOptions,
 ): WikiInboxNoteResult {
-  const source = sanitizeSingleLine(input?.source);
-  const entity = sanitizeSingleLine(input?.entity);
-  const title = sanitizeSingleLine(input?.title);
-  const body = sanitizeMultilineBody(input?.body);
-
-  if (!source) {
-    throw new Error('Wiki inbox note requires a non-empty "source"');
-  }
-  if (!entity) {
-    throw new Error('Wiki inbox note requires a non-empty "entity"');
-  }
-  if (!title) {
-    throw new Error('Wiki inbox note requires a non-empty "title"');
-  }
-  if (!body) {
-    throw new Error('Wiki inbox note requires a non-empty "body"');
-  }
-
-  const kind: WikiInboxKind = input.kind ?? 'topic';
-  if (!(WIKI_INBOX_KINDS as readonly string[]).includes(kind)) {
-    throw new Error(
-      `Invalid wiki inbox kind "${String(kind)}"; expected one of: ${WIKI_INBOX_KINDS.join(', ')}`,
+  const rendered = renderWikiInboxNote(input);
+  const absRoot = validateWikiDirArg(wikiDir);
+  const createRoot = opts?.createRoot !== false;
+  const noFollowFlag = constants.O_NOFOLLOW ?? 0;
+  const dirFlag = constants.O_DIRECTORY ?? 0;
+  if (
+    opts?.expectedRoot &&
+    (constants.O_NOFOLLOW === undefined || constants.O_DIRECTORY === undefined)
+  ) {
+    throw taggedWikiError(
+      'wiki_inbox_write_failed',
+      'Platform lacks O_NOFOLLOW/O_DIRECTORY support required for pinned wiki inbox writes',
     );
   }
+  const dirOpenFlags = constants.O_RDONLY | dirFlag | noFollowFlag;
 
-  let confidence: 'low' | 'medium' | 'high' | undefined;
-  if (input.confidence !== undefined) {
-    if (
-      input.confidence !== 'low' &&
-      input.confidence !== 'medium' &&
-      input.confidence !== 'high'
-    ) {
-      throw new Error(
-        `Invalid wiki inbox confidence "${String(input.confidence)}"; expected low, medium, or high`,
-      );
+  const existingRoot = tryLstat(absRoot);
+  if (!existingRoot) {
+    if (!createRoot) {
+      throw taggedWikiError('wiki_root_missing', `Wiki root directory does not exist: ${absRoot}`);
     }
-    confidence = input.confidence;
+    mkdirSync(absRoot, { recursive: true });
+  } else if (existingRoot.isSymbolicLink()) {
+    throw taggedWikiError('wiki_root_denied', `Refusing to operate on symlinked wiki root: ${absRoot}`);
+  } else if (!existingRoot.isDirectory()) {
+    throw taggedWikiError('wiki_root_invalid', `Wiki root path exists and is not a directory: ${absRoot}`);
   }
 
-  const rawRefs = Array.isArray(input.refs)
-    ? input.refs.map((entry) => sanitizeSingleLine(entry)).filter((entry) => entry.length > 0)
-    : [];
-  const refsTruncated = rawRefs.length > MAX_INBOX_REFS;
-  const refs = refsTruncated ? rawRefs.slice(0, MAX_INBOX_REFS) : rawRefs;
-
-  const datePrefix = resolveDatePrefix(input.createdAt);
-
-  const buildHeaderLines = (truncatedFlag: boolean): string[] => {
-    const header: string[] = [
-      '---',
-      `title: ${JSON.stringify(title)}`,
-      `source: ${JSON.stringify(source)}`,
-      `entity: ${JSON.stringify(entity)}`,
-      `kind: ${kind}`,
-      `created: ${datePrefix}`,
-    ];
-    if (confidence !== undefined) {
-      header.push(`confidence: ${confidence}`);
+  let rootFd: number;
+  try {
+    rootFd = openSync(absRoot, dirOpenFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      throw taggedWikiError('wiki_root_missing', `Wiki root directory does not exist: ${absRoot}`);
     }
-    if (refs.length > 0) {
-      header.push(`refs: ${JSON.stringify(refs)}`);
+    if (code === 'ELOOP' || tryLstat(absRoot)?.isSymbolicLink()) {
+      throw taggedWikiError('wiki_root_denied', `Refusing to operate on symlinked wiki root: ${absRoot}`);
     }
-    if (truncatedFlag) {
-      header.push('truncated: true');
+    if (code === 'ENOTDIR') {
+      throw taggedWikiError('wiki_root_invalid', `Wiki root path exists and is not a directory: ${absRoot}`);
     }
-    header.push('---', '', `# ${title}`, '');
-    return header;
-  };
-
-  const initialBodyLines = body.split('\n');
-  let truncated = refsTruncated;
-  let headerLines = buildHeaderLines(truncated);
-  let selectedBodyLines = initialBodyLines;
-
-  if (headerLines.length + selectedBodyLines.length > WIKI_INBOX_MAX_LINES) {
-    selectedBodyLines = compactExcessBlankLines(initialBodyLines);
+    throw err;
   }
 
-  if (headerLines.length + selectedBodyLines.length > WIKI_INBOX_MAX_LINES) {
-    truncated = true;
-    headerLines = buildHeaderLines(true);
-    const availableBodyLines = Math.max(0, WIKI_INBOX_MAX_LINES - headerLines.length);
-    if (availableBodyLines === 0) {
-      selectedBodyLines = [];
-    } else if (availableBodyLines === 1) {
-      selectedBodyLines = ['... (truncated)'];
-    } else {
-      const kept = selectedBodyLines.slice(0, availableBodyLines - 1);
-      while (kept.length > 0 && kept[kept.length - 1]?.trim() === '') {
-        kept.pop();
+  let inboxFd: number | undefined;
+  try {
+    const rootStat = fstatSync(rootFd);
+    if (!rootStat.isDirectory()) {
+      throw taggedWikiError('wiki_root_invalid', `Wiki root path is not a directory: ${absRoot}`);
+    }
+    const canonicalRoot = canonicalWikiRealpath(absRoot);
+    const verifyRoot = (): void => {
+      const liveRootFdStat = fstatSync(rootFd);
+      if (!liveRootFdStat.isDirectory() || liveRootFdStat.dev !== rootStat.dev || liveRootFdStat.ino !== rootStat.ino) {
+        throw taggedWikiError('wiki_root_changed', `Wiki root descriptor changed during write: ${canonicalRoot}`);
       }
-      selectedBodyLines = [...kept, '... (truncated)'];
+      if (process.platform === 'linux') {
+        const fdPath = canonicalWikiRealpath(`/proc/self/fd/${rootFd}`);
+        if (!sameCanonicalWikiPath(fdPath, canonicalRoot)) {
+          throw taggedWikiError('wiki_root_changed', `Wiki root moved or was replaced during write: ${canonicalRoot}`);
+        }
+      }
+      const absLstat = lstatSync(absRoot);
+      if (absLstat.isSymbolicLink() || !absLstat.isDirectory() || absLstat.dev !== rootStat.dev || absLstat.ino !== rootStat.ino) {
+        throw taggedWikiError('wiki_root_changed', `Wiki root path was replaced during write: ${absRoot}`);
+      }
+      if (!sameCanonicalWikiPath(canonicalWikiRealpath(absRoot), canonicalRoot)) {
+        throw taggedWikiError('wiki_root_changed', `Wiki root canonical path changed during write: ${absRoot}`);
+      }
+    };
+    verifyRoot();
+
+    if (opts?.expectedRoot) {
+      if (
+        rootStat.dev !== opts.expectedRoot.dev ||
+        rootStat.ino !== opts.expectedRoot.ino ||
+        !sameCanonicalWikiPath(canonicalRoot, opts.expectedRoot.canonicalPath)
+      ) {
+        throw taggedWikiError('wiki_root_changed', `Wiki root identity no longer matches pinned root: ${canonicalRoot}`);
+      }
     }
-  }
-
-  const finalLines = [...headerLines, ...selectedBodyLines].slice(0, WIKI_INBOX_MAX_LINES);
-  const content = `${finalLines.join('\n')}\n`;
-  const lineCount = countWikiLines(content);
-
-  const canonicalRoot = ensureSafeWikiRootDir(wikiDir, true)!;
-  const inboxDir = ensureSafeSubdir(canonicalRoot, 'inbox', true);
-
-  const sourceSlug = toSlug(source);
-  const entitySlug = toSlug(entity);
-  const baseStem = `${datePrefix}-${sourceSlug}-${entitySlug}`;
-
-  const noFollowFlag = constants.O_NOFOLLOW ?? 0;
-  const openFlags = constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | noFollowFlag;
-
-  // Stage full note content to an exclusive 0o600 temp file inside verified inboxDir,
-  // then publish atomically via hard link + unlink so readers never see partial writes
-  // and concurrent writers never overwrite each other.
-  const tmpPath = join(
-    inboxDir,
-    `.tmp-inbox-${process.pid}-${randomBytes(6).toString('hex')}.tmp`,
-  );
-  const tmpFd = openSync(tmpPath, openFlags, 0o600);
-  try {
-    writeFileSync(tmpFd, content, 'utf8');
-  } catch (writeErr) {
-    closeSync(tmpFd);
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Best-effort cleanup of temp file.
+    if (opts?.validateRoot && !opts.validateRoot(canonicalRoot)) {
+      throw taggedWikiError('wiki_root_denied', `Wiki root denied by host policy: ${canonicalRoot}`);
     }
-    throw writeErr;
-  }
-  closeSync(tmpFd);
 
-  const publishLink = opts?.publishLink ?? linkSync;
-  let lastError: unknown;
-  try {
-    for (let attempt = 0; attempt < MAX_COLLISION_ATTEMPTS; attempt += 1) {
-      const filename =
-        attempt === 0
-          ? `${baseStem}.md`
-          : `${baseStem}-${randomBytes(3).toString('hex')}.md`;
-      const candidatePath = join(inboxDir, filename);
-
+    const rootAnchor = process.platform === 'linux' ? `/proc/self/fd/${rootFd}` : canonicalRoot;
+    const inboxPath = join(canonicalRoot, 'inbox');
+    const inboxAnchorInput = join(rootAnchor, 'inbox');
+    const openInbox = (): number => {
       try {
-        publishLink(tmpPath, candidatePath);
-        return {
-          path: candidatePath,
-          filename,
-          lineCount,
-          truncated,
-        };
+        return openSync(inboxAnchorInput, dirOpenFlags);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
-        if (code === 'EEXIST') {
-          lastError = err;
-          continue;
-        }
-        if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOSYS') {
-          // Atomic no-replace publication is required: a plain rename would
-          // overwrite a pre-existing deterministic inbox note (forced EPERM on
-          // link() is indistinguishable from "target exists" on some FS), and
-          // O_EXCL + in-place write exposes a 0-byte window. Fail closed rather
-          // than risk overwriting another note; the fully-written temp stays
-          // hidden under its .tmp- name and is removed by the outer finally.
-          throw new Error(
-            `Unable to atomically publish inbox note via hard link (${code}); `
-            + 'the wiki inbox filesystem must support hard links for safe zero-conflict writes',
-          );
+        if (code === 'ENOENT') {
+          verifyRoot();
+          try {
+            mkdirSync(inboxAnchorInput);
+          } catch (mkErr) {
+            if ((mkErr as NodeJS.ErrnoException)?.code !== 'EEXIST') throw mkErr;
+          }
+          return openSync(inboxAnchorInput, dirOpenFlags);
         }
         throw err;
       }
-    }
-  } finally {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Best-effort cleanup of temp file.
-    }
-  }
+    };
 
-  throw new Error(
-    `Unable to allocate unique inbox note filename for "${baseStem}" after ${MAX_COLLISION_ATTEMPTS} attempts: ${
-      lastError instanceof Error ? lastError.message : String(lastError)
-    }`,
-  );
+    try {
+      inboxFd = openInbox();
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP' || tryLstat(inboxPath)?.isSymbolicLink()) {
+        throw taggedWikiError('wiki_inbox_write_failed', 'Refusing to traverse symlinked directory inside wiki: inbox');
+      }
+      if (code === 'ENOTDIR') {
+        throw taggedWikiError('wiki_inbox_write_failed', 'Expected directory inside wiki, found non-directory: inbox');
+      }
+      throw err;
+    }
+
+    const inboxStat = fstatSync(inboxFd);
+    if (!inboxStat.isDirectory()) {
+      throw taggedWikiError('wiki_inbox_write_failed', 'Expected directory inside wiki, found non-directory: inbox');
+    }
+    const verifyPinnedDirs = (): void => {
+      verifyRoot();
+      const liveInboxFdStat = fstatSync(inboxFd!);
+      if (!liveInboxFdStat.isDirectory() || liveInboxFdStat.dev !== inboxStat.dev || liveInboxFdStat.ino !== inboxStat.ino) {
+        throw taggedWikiError('wiki_root_changed', 'Wiki inbox descriptor changed during write');
+      }
+      if (process.platform === 'linux') {
+        const fdPath = canonicalWikiRealpath(`/proc/self/fd/${inboxFd!}`);
+        if (!sameCanonicalWikiPath(fdPath, inboxPath)) {
+          throw taggedWikiError('wiki_root_changed', 'Wiki inbox moved or was replaced during write');
+        }
+      }
+      const inboxLstat = lstatSync(inboxPath);
+      if (inboxLstat.isSymbolicLink() || !inboxLstat.isDirectory() || inboxLstat.dev !== inboxStat.dev || inboxLstat.ino !== inboxStat.ino) {
+        throw taggedWikiError('wiki_root_changed', 'Refusing to write into replaced or symlinked inbox directory');
+      }
+      const realInbox = canonicalWikiRealpath(inboxPath);
+      if (!sameCanonicalWikiPath(realInbox, inboxPath) || !isPathInsideRoot(realInbox, canonicalRoot)) {
+        throw taggedWikiError('wiki_root_changed', 'Wiki inbox resolves outside pinned wiki root');
+      }
+    };
+    verifyPinnedDirs();
+
+    // Residual Darwin TOCTOU boundary: Node/Bun lacks native openat/linkat (avoiding fragile FFI);
+    // Linux anchors via /proc/self/fd/<fd>, while Darwin relies on O_NOFOLLOW plus pre/post fstat dev+ino checks.
+    // Cross-process recovery intentionally avoids persisting dev/ino because they change across remounts/reboots.
+    const inboxAnchor = process.platform === 'linux' ? `/proc/self/fd/${inboxFd}` : inboxPath;
+    const openFlags = constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | noFollowFlag;
+
+    // Stage full note content to an exclusive 0o600 temp file inside verified inboxDir,
+    // then publish atomically via hard link + unlink so readers never see partial writes
+    // and concurrent writers never overwrite each other.
+    const tmpName = `.tmp-inbox-${process.pid}-${randomBytes(6).toString('hex')}.tmp`;
+    const tmpAnchoredPath = join(inboxAnchor, tmpName);
+    const tmpLogicalPath = join(inboxPath, tmpName);
+    let tmpStat: Stats | undefined;
+    const safeCleanupTmp = (): void => {
+      try {
+        verifyPinnedDirs();
+        const st = lstatSync(tmpAnchoredPath);
+        if (
+          !st.isSymbolicLink() &&
+          st.isFile() &&
+          (!tmpStat || (st.dev === tmpStat.dev && st.ino === tmpStat.ino))
+        ) {
+          unlinkSync(tmpAnchoredPath);
+        }
+      } catch {
+        // Directory identity changed or temp file already removed/replaced:
+        // skip cleanup rather than unlinking inside an unverified directory.
+      }
+    };
+
+    const tmpFd = openSync(tmpAnchoredPath, openFlags, 0o600);
+    try {
+      tmpStat = fstatSync(tmpFd);
+      writeFileSync(tmpFd, rendered.content, 'utf8');
+      fsyncSync(tmpFd);
+    } catch (writeErr) {
+      closeSync(tmpFd);
+      safeCleanupTmp();
+      throw writeErr;
+    }
+    closeSync(tmpFd);
+
+    const publishLink = opts?.publishLink ?? linkSync;
+    const useLogicalPublishPaths = typeof opts?.publishLink === 'function' && !opts.expectedRoot;
+    let lastError: unknown;
+    try {
+      verifyPinnedDirs();
+      opts?.beforePublish?.({ inboxDir: inboxPath, tmpPath: tmpLogicalPath });
+      for (let attempt = 0; attempt < MAX_COLLISION_ATTEMPTS; attempt += 1) {
+        const filename =
+          attempt === 0
+            ? `${rendered.baseStem}.md`
+            : `${rendered.baseStem}-${randomBytes(3).toString('hex')}.md`;
+        const candidateAnchoredPath = join(inboxAnchor, filename);
+        const candidateLogicalPath = join(inboxPath, filename);
+
+        verifyPinnedDirs();
+        const liveTmp = lstatSync(tmpAnchoredPath);
+        if (
+          liveTmp.isSymbolicLink() ||
+          !liveTmp.isFile() ||
+          (tmpStat && (liveTmp.dev !== tmpStat.dev || liveTmp.ino !== tmpStat.ino))
+        ) {
+          throw taggedWikiError('wiki_root_changed', 'Staged wiki inbox temp file changed before publish');
+        }
+
+        try {
+          publishLink(
+            useLogicalPublishPaths ? tmpLogicalPath : tmpAnchoredPath,
+            useLogicalPublishPaths ? candidateLogicalPath : candidateAnchoredPath,
+          );
+          return {
+            path: candidateLogicalPath,
+            filename,
+            lineCount: rendered.lineCount,
+            truncated: rendered.truncated,
+            contentSha256: rendered.sha256,
+          };
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'EEXIST') {
+            lastError = err;
+            continue;
+          }
+          if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOSYS') {
+            throw new Error(
+              `Unable to atomically publish inbox note via hard link (${code}); `
+              + 'the wiki inbox filesystem must support hard links for safe zero-conflict writes',
+            );
+          }
+          throw err;
+        }
+      }
+    } finally {
+      safeCleanupTmp();
+    }
+
+    throw taggedWikiError(
+      'slug_exhausted',
+      `Unable to allocate unique inbox note filename for "${rendered.baseStem}" after ${MAX_COLLISION_ATTEMPTS} attempts: ${
+        lastError instanceof Error ? lastError.message : String(lastError)
+      }`,
+    );
+  } finally {
+    if (inboxFd !== undefined) closeSync(inboxFd);
+    closeSync(rootFd);
+  }
 }
 
 interface L1Candidate {
@@ -724,9 +794,45 @@ function resolveFiniteLimit(
  * matching `relevantEntities` first while strictly respecting `maxLines` (default 200)
  * and UTF-8 `maxBytes` (default 1600).
  */
+function readStoreFileWithOptionalLimit(absPath: string, maxFileBytes: number | undefined): string | undefined {
+  if (maxFileBytes === undefined) {
+    return readFileSync(absPath, 'utf8');
+  }
+  let fd: number;
+  try {
+    fd = openSync(
+      absPath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return undefined;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxFileBytes) return undefined;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, maxFileBytes + 1);
+    const scratch = Buffer.allocUnsafe(chunkSize);
+    for (;;) {
+      const remaining = maxFileBytes + 1 - total;
+      const n = readSync(fd, scratch, 0, Math.min(chunkSize, remaining), null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxFileBytes) return undefined;
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function renderWikiL1Index(
   wikiDir: string,
-  opts?: { maxLines?: number; maxBytes?: number; relevantEntities?: readonly string[] },
+  opts?: { maxLines?: number; maxBytes?: number; relevantEntities?: readonly string[]; maxFileBytes?: number },
 ): string[] {
   const maxLines = resolveFiniteLimit(
     opts?.maxLines,
@@ -738,6 +844,10 @@ export function renderWikiL1Index(
     RENDER_L1_DEFAULT_MAX_BYTES,
     WIKI_L1_HARD_MAX_BYTES,
   );
+  const maxFileBytes =
+    typeof opts?.maxFileBytes === 'number' && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes > 0
+      ? Math.floor(opts.maxFileBytes)
+      : undefined;
   if (maxLines === 0 || maxBytes === 0) {
     return [];
   }
@@ -759,7 +869,8 @@ export function renderWikiL1Index(
     const expectedType = WIKI_DIR_TO_PAGE_TYPE[dirName]!;
     const dirAbs = join(canonicalRoot, dirName);
     for (const file of collectSafeMarkdownUnder(dirAbs, canonicalRoot)) {
-      const content = readFileSync(file.absPath, 'utf8');
+      const content = readStoreFileWithOptionalLimit(file.absPath, maxFileBytes);
+      if (content === undefined) continue;
       const parsed = parseWikiFrontmatter(content);
       const fm = parsed.ok ? parsed.data : undefined;
       const stem = basename(file.relPath, '.md');
@@ -789,7 +900,8 @@ export function renderWikiL1Index(
   const inboxDir = join(canonicalRoot, 'inbox');
   for (const file of collectSafeMarkdownUnder(inboxDir, canonicalRoot)) {
     if (file.relPath.toLowerCase() === 'inbox/readme.md') continue;
-    const content = readFileSync(file.absPath, 'utf8');
+    const content = readStoreFileWithOptionalLimit(file.absPath, maxFileBytes);
+    if (content === undefined) continue;
     const parsed = parseWikiFrontmatter(content);
     const fm = parsed.ok ? parsed.data : undefined;
     const stem = basename(file.relPath, '.md');

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { matchesSubstituteKeywords } from '../src/services/substitute-keywords.js';
+import { matchesSubstituteKeywords, substituteKeywordText } from '../src/services/substitute-keywords.js';
 
 describe('substitute keyword matching', () => {
   it('keeps mention-only behavior when keywords are undefined', () => {
@@ -41,6 +41,22 @@ describe('substitute keyword matching', () => {
     expect(matchesSubstituteKeywords(['独立卡'], { content })).toBe(true);
     expect(matchesSubstituteKeywords(['INCIDENT'], { content })).toBe(true);
     expect(matchesSubstituteKeywords(['oncall', 'hidden-keyword'], { content })).toBe(false);
+  });
+
+  it('keeps one complete immutable projection for post titles, body text and link labels', () => {
+    const content = JSON.stringify({ zh_cn: {
+      title: 'URGENT incident',
+      content: [[
+        { tag: 'text', text: '/ai answer' },
+        { tag: 'a', text: 'runbook link', href: 'https://example.com/hidden' },
+      ]],
+    } });
+    const projection = substituteKeywordText({ content });
+    expect(projection).toContain('URGENT incident');
+    expect(projection).toContain('/ai answer');
+    expect(projection).toContain('runbook link');
+    expect(projection).not.toContain('hidden');
+    expect(matchesSubstituteKeywords(['URGENT'], { content })).toBe(true);
   });
 
   it('matches and rejects keywords inside a non-English-locale post', () => {

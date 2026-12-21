@@ -221,13 +221,28 @@ function saveStrict(sessionId: string, file: AsyncTriggerFile): void {
  *  `ownerLarkAppId` is REQUIRED — it stamps the owning bot so cross-bot lookups
  *  can be rejected fail-closed (an unstamped file would be un-attributable and
  *  therefore un-servable). Pass '' only in tests that deliberately exercise the
- *  legacy-unstamped path. */
+ *  legacy-unstamped path.
+ *
+ *  Serialized under the per-session file lock against settlement and binding
+ *  writers so concurrent or re-entrant calls cannot interleave-clobber sibling
+ *  results, overwrite another owner's file, clobber a corrupt/unreadable file,
+ *  or downgrade an existing trigger (terminal, steer-parked, absorption-bound,
+ *  or already pending) back to bare `pending`. */
 export function recordPending(sessionId: string, triggerId: string, createdAt: number, ownerLarkAppId: string): void {
-  const file = load(sessionId);
-  if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
-  file.results[triggerId] = { status: 'pending', createdAt };
-  file.latestTriggerId = triggerId;
-  save(sessionId, file);
+  try {
+    ensureDir();
+    withFileLockSync(getFilePath(sessionId), () => {
+      const file = loadStrict(sessionId);
+      if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) return;
+      if (file.results[triggerId] !== undefined) return;
+      if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
+      file.results[triggerId] = { status: 'pending', createdAt };
+      file.latestTriggerId = triggerId;
+      save(sessionId, file);
+    });
+  } catch (err) {
+    logger.debug(`Failed to persist pending async trigger ${triggerId} for ${sessionId}: ${err}`);
+  }
 }
 
 export interface AsyncTriggerSettledTransition {

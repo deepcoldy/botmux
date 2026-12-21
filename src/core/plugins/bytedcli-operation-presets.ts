@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
-import { BYTEDCLI_OPERATION_CATALOG } from '../bytedcli-operation-catalog.js';
+import { getBytedcliOperationCatalog } from '../bytedcli-operation-catalog.js';
 import type { BotConfig } from '../../bot-registry.js';
 import { invalidateGlobalConfigCache, readGlobalConfig, type GlobalConfig } from '../../global-config.js';
 import { readPluginBytedcliPresetRegistry, type PluginBytedcliPresetRegistry } from '../../services/plugin-registry-store.js';
@@ -49,6 +49,7 @@ export function readPluginBytedcliOperationPresets(
 ): PluginBytedcliOperationPresetsSnapshot {
   const presets: AvailableBytedcliOperationPreset[] = [];
   const issues: Array<PluginBytedcliOperationPresetsSnapshot['issues'][number]> = [];
+  const catalog = getBytedcliOperationCatalog();
   for (const pluginId of resolveEffectivePluginIds(bot, global)) {
     const issue = (code: PluginBytedcliOperationPresetsSnapshot['issues'][number]['code']) => { if (issues.length < 64) issues.push(Object.freeze({ pluginId, code })); };
     const installed = registry.plugins[pluginId];
@@ -62,7 +63,7 @@ export function readPluginBytedcliOperationPresets(
       if (presets.length + contribution.presets.length > 64) { issue('too_many_presets'); continue; }
       for (const preset of contribution.presets) {
         const revision = 'sha256:' + createHash('sha256').update(JSON.stringify([pluginId, installed.version, preset])).digest('base64url');
-        const machineWriteExceptions = BYTEDCLI_OPERATION_CATALOG.filter(row => row.effect === 'write' && preset.policy.rules[row.id] === 'machine').map(row => row.id);
+        const machineWriteExceptions = catalog.filter(row => row.effect === 'write' && preset.policy.rules[row.id] === 'machine').map(row => row.id);
         presets.push(Object.freeze({ ...preset, pluginId, pluginName: pluginId, pluginVersion: installed.version, revision, machineWriteExceptions: Object.freeze(machineWriteExceptions) }));
       }
     } catch { issue('invalid_contribution'); }

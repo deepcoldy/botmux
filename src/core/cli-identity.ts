@@ -1,4 +1,7 @@
 import { bytecloudExportBlocked, forgetBytedcliSessionPolicyReader } from './bytedcli-strict-session.js';
+import { ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
+import { bytedcliInvocationRoot } from './bytedcli-invocation-audit.js';
+import { bytedcliAuditCommitLockRoot } from './bytedcli-audit-lock.js';
 /**
  * Session credential handoff for trigger-user CLI authentication.
  *
@@ -43,7 +46,7 @@ import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import type { BytedcliGrantRegion, BytedcliPublishedRegionState, BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
 import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../utils/child-env.js';
-import { resolveEntrySpawn } from './self-spawn.js';
+import { resolveEntrySpawn, isStandaloneBinary } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isUsableOpenId } from '../utils/user-token.js';
@@ -1905,6 +1908,8 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
  * interception) before any identity is resolved.
  */
 export interface NativeBytedcliCapabilities {
+  /** The audit supervisor supplies fd 3 for token-free identity observations. */
+  auditObserved?: boolean;
   /** Meego calls run natively. */
   meego?: boolean;
   /** Everything except Meego runs natively. */
@@ -1928,7 +1933,7 @@ function bytedcliNativePassthrough(realBinaryPath: string, native: NativeBytedcl
   const condition = native.meego
     ? '[ -z "$__botmux_sc_unknown" ] && [ "$__botmux_sc_w1" = meego ]'
     : '[ -z "$__botmux_sc_unknown" ] && [ "$__botmux_sc_w1" != meego ] && { [ -z "$__botmux_sc_login" ] || [ -z "$__botmux_sc_websess" ]; }';
-  return [`if ${condition}; then ${refuseBotmuxAs('exit')}; exec ${shellSingleQuote(realBinaryPath)} "$@"; fi`];
+  return [`if ${condition}; then ${refuseBotmuxAs('exit')}; ${native.auditObserved ? '__botmux_audit_mode=machine; __botmux_audit_open=; __botmux_audit_turn=; ' : ''}exec ${shellSingleQuote(realBinaryPath)} "$@"; fi`];
 }
 
 export function renderIdentityWrapper(
@@ -2035,7 +2040,7 @@ export function renderIdentityWrapper(
     'fi',
     'unset __botmux_live __botmux_live_caller __botmux_key __botmux_live_identity __botmux_published_mode __botmux_turn_mismatch',
   ];
-  return [
+  const lines = [
     '#!/bin/sh',
     IDENTITY_WRAPPER_MARKER,
     '# Loads the identity the daemon holds for the CURRENT turn, then execs the',
@@ -2047,6 +2052,13 @@ export function renderIdentityWrapper(
     // Definitions only. The scan, the auth request and the Meego helpers run at
     // the exec site below, after identity resolution where it applies.
     ...BYTEDCLI_AUTH_REQUEST_FN,
+    ...(tool === 'bytedcli' && nativeCapabilities.auditObserved ? [
+      '__botmux_audit_mode=none; __botmux_audit_open=; __botmux_audit_turn=',
+      '__botmux_audit_exec() {',
+      '  printf "%s\\n%s\\n%s\\n" "$__botmux_audit_mode" "$__botmux_audit_open" "$__botmux_audit_turn" >&3',
+      '  exec "$@"',
+      '}',
+    ] : []),
     ...(isBytecloudFamily ? [...BYTEDCLI_SCAN_FN, ...BYTECLOUD_CLEAN_RUN_FN] : []),
     ...(tool === 'bytedcli' ? ['__botmux_requested_region=', '__botmux_codebase=', '__botmux_followup_region=', ...BYTEDCLI_REGION_FREE_FN] : []),
     ...(governsMeego ? BYTEDCLI_MEEGO_FN : []),
@@ -2087,6 +2099,9 @@ export function renderIdentityWrapper(
     '  __botmux_live_caller=',
     '  __botmux_live_identity=',
     ...resolveBlock.map(line => `  ${line}`),
+    ...(tool === 'bytedcli' && nativeCapabilities.auditObserved ? [
+      `  __botmux_audit_mode=$${MODE_VAR}; __botmux_audit_open=$${OPEN_ID_VAR}; __botmux_audit_turn=$${TURN_VAR}`,
+    ] : []),
     '}',
     ...(isBytecloudFamily ? [
       '__botmux_scan "$@"',
@@ -2366,7 +2381,12 @@ export function renderIdentityWrapper(
     `unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
     `exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     '',
-  ].join('\n');
+  ];
+  return (tool === 'bytedcli' && nativeCapabilities.auditObserved
+    ? lines.map(line => line.includes('__botmux_run_clean') && line.includes(shellSingleQuote(realBinaryPath))
+      ? line.replace('__botmux_run_clean', 'printf "%s\\n%s\\n%s\\n" "$__botmux_audit_mode" "$__botmux_audit_open" "$__botmux_audit_turn" >&3; __botmux_run_clean')
+      : line.replaceAll(`exec ${shellSingleQuote(realBinaryPath)}`, `__botmux_audit_exec ${shellSingleQuote(realBinaryPath)}`))
+    : lines).join('\n');
 }
 
 /**
@@ -2963,6 +2983,48 @@ export function installIdentityWrapper(
   return path;
 }
 
+export interface BytedcliAuditRunnerRuntime {
+  readonly spawn: { command: string; args: string[] };
+  /** Interpreter + source/compiled module surfaces needed by a fresh-root sandbox. */
+  readonly readOnlyPaths: readonly string[];
+}
+
+/** Resolve the audit runner and its sandbox mount contract in one place. */
+export function resolveBytedcliAuditRunnerRuntime(moduleDir = dirname(fileURLToPath(import.meta.url))): BytedcliAuditRunnerRuntime {
+  const runner = moduleDir.endsWith('/src/core')
+    ? { command: process.execPath, args: [...(typeof (globalThis as { Bun?: unknown }).Bun === 'undefined'
+      ? ['--import', createRequire(import.meta.url).resolve('tsx')] : []), resolve(moduleDir, '../bytedcli-audit-runner.ts')] }
+    : resolveEntrySpawn('bytedcli-audit-runner', resolve(moduleDir, '..'));
+  const readOnlyPaths = [canonicalPathNearest(dirname(process.execPath))];
+  if (!isStandaloneBinary()) {
+    // `moduleDir` is <root>/src/core or <root>/dist/core. Mount the real module
+    // root and the real dependency target separately: node_modules may itself be
+    // a symlink outside the source checkout (notably shared worktrees).
+    const installRoot = canonicalPathNearest(resolve(moduleDir, '../..'));
+    readOnlyPaths.push(installRoot, canonicalPathNearest(join(installRoot, 'node_modules')));
+  }
+  return { spawn: runner, readOnlyPaths: [...new Set(readOnlyPaths)] };
+}
+
+/** The helper still execs the real CLI; its supervisor observes exit and identity. */
+function installBytedcliAuditWrapper(binDir: string, dataDir: string, sessionId: string, appId: string,
+  real: string, governed: boolean, canonicalPaths: boolean): void {
+  const root = canonicalPathNearest(bytedcliInvocationRoot(dataDir, sessionId));
+  ensureBytedcliPrivateDirectory(root);
+  // Create the shared lock on the host before any sandbox bind is compiled.
+  ensureBytedcliPrivateDirectory(canonicalPathNearest(bytedcliAuditCommitLockRoot(dataDir)));
+  const runtime = resolveBytedcliAuditRunnerRuntime();
+  let executable = real;
+  if (governed) {
+    executable = join(binDir, '.bytedcli-identity');
+    atomicWriteFileSync(executable, readFileSync(join(binDir, 'bytedcli'), 'utf8'), { mode: 0o755 });
+  }
+  const command = [runtime.spawn.command, ...runtime.spawn.args, root, sessionId, appId, governed ? 'user' : 'native', executable]
+    .map(value => sessionVisiblePath(value, canonicalPaths)).map(shellSingleQuote).join(' ');
+  atomicWriteFileSync(join(binDir, 'bytedcli'), ['#!/bin/sh', governed ? IDENTITY_WRAPPER_MARKER : '# botmux bytedcli invocation audit wrapper',
+    `exec ${command} "$@"`, ''].join('\n'), { mode: 0o755 });
+}
+
 /**
  * Git credential helper, so a push is attributed to the person who asked for it.
  *
@@ -3478,6 +3540,12 @@ export function prepareTriggerUserCliEnv(
   // Lark binding owns lark-cli). Git attribution is an independent opt-in and
   // must still be installed; otherwise an explicit request silently falls back
   // to the host's author/committer.
+  //
+  // Contract: when identity policy is off / no governed tools, this path must
+  // leave the real binary and any operator-provided shim untouched. Invocation
+  // auditing for governed bytedcli sessions is attached in the wrapping loop
+  // below; installing an observation wrapper here would change the off-policy
+  // execution PATH and break the native/operator-shim contract.
   if (!policy?.enabled || (!policy.tools.length && !gitCommitIdentity) || !sessionDataDir) return [];
   const canonicalPaths = options?.canonicalPaths === true;
   sessionDataDir = sessionVisiblePath(sessionDataDir, canonicalPaths);
@@ -3580,7 +3648,10 @@ export function prepareTriggerUserCliEnv(
       }
       const realInSession = sessionVisiblePath(real, canonicalPaths);
       installIdentityWrapper(wrapperDir, tool, realInSession, model, identityResolver,
-        { meego: !capabilities.has('meego'), bytecloud: !capabilities.has('bytecloud'), ...(brokerClient ? { brokerClient } : {}) }, commandName);
+        { meego: !capabilities.has('meego'), bytecloud: !capabilities.has('bytecloud'),
+          ...(tool === 'bytedcli' && !strictBroker ? { auditObserved: true } : {}), ...(brokerClient ? { brokerClient } : {}) }, commandName);
+      if (tool === 'bytedcli' && !strictBroker) installBytedcliAuditWrapper(wrapperDir, sessionDataDir, sessionId,
+        execution?.appId ?? '', realInSession, true, canonicalPaths);
       installedAny = true;
       log(`[trigger-user-auth] wrapping ${commandName} -> ${realInSession}`);
     } catch (e) {
@@ -3590,6 +3661,10 @@ export function prepareTriggerUserCliEnv(
       log(`[trigger-user-auth] WARN could not wrap ${tool}: ${(e as Error).message}`);
     }
   }
+  // Do not install an observation-only bytedcli wrapper when bytedcli is not a
+  // governed identity tool: that would alter the native/operator-shim PATH
+  // contract (e.g. lark-cli-only or capability-off sessions). Governed bytedcli
+  // auditing is attached inside the wrapping loop above.
   if (missingTools.length) {
     log(`[trigger-user-auth] WARN governed tool(s) missing from host daemon PATH (${missingTools.join(', ')}); `
       + `calls will exit ${IDENTITY_DENIED_EXIT_CODE} instead of falling back to host credentials — `

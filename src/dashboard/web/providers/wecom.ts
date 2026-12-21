@@ -112,6 +112,8 @@ export const wecomProvider: ProviderDescriptor = {
       'session-mode': { only: ['botDefaults.groupP2p', 'botDefaults.groupRegular'] },
       'slash-commands': { only: ['botDefaults.customPassthrough'] },
       'sender-tag': { hidden: ['botDefaults.senderTagHideEmail'] },
+      // 「原话题被撤回或失效时」策略是飞书话题语义，企微配置页不渲染该行。
+      'reply-delivery': { hidden: ['botDefaults.topicUnavailablePolicy'] },
       role: { hidden: ['botDefaults.profileRoles'] },
     },
     ownFormSections: ['session-mode'],

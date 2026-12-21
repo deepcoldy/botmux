@@ -28,6 +28,36 @@ const key = { larkAppId: 'cli_test', sessionId: 'sid_reply', turnId: 'om_turn' }
 const presentation = { showProcess: true, showToolResults: true, canStop: true };
 
 describe('real CLI send into a running reply card', () => {
+  it.each(['codex', 'codex-app', 'traex'])('retains a visible %s progress summary across direct progress sends', async cliId => {
+    const root = mkdtempSync(join(tmpdir(), 'codex-direct-summary-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId, replyCardMode: 'unified', taskProgressInCard: true,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId, chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      for (const text of ['isolated the issue', 'running checks']) {
+        const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'progress', text], {
+          cwd: fileURLToPath(new URL('..', import.meta.url)),
+          env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+            BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+          timeout: 30_000,
+        });
+        expect(result.status, String(result.stderr)).toBe(0);
+      }
+      const card = JSON.parse(store.read(key)!.lastCard!);
+      const visible = card.body.elements.filter((e: any) => e.expanded !== false);
+      expect(JSON.stringify(visible)).toMatch(/running checks.*isolated the issue/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 75_000);
+
   it.concurrent.each([
     { cliId: 'traex', timing: 'first', unified: true },
     { cliId: 'traex', timing: 'final', unified: true },

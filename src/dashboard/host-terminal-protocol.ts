@@ -41,6 +41,8 @@ export interface HostTerminalInfo {
   createdAt: number;
   cols: number;
   rows: number;
+  /** Managed tmux windows keep their native grid; viewers scroll rather than resize it. */
+  fixedSize?: boolean;
   /** 当前连着的浏览器数。 */
   clients: number;
 }

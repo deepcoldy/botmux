@@ -1069,6 +1069,44 @@ describe('global dashboard config', () => {
     });
   });
 
+  it('keeps only well-formed, unambiguous bot-turn follow-up grants and bounds their limits', () => {
+    const grant = { id: 'workers', appIds: ['cli_worker', 'cli_worker'], controllerUnionId: 'on_admin' };
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      scheduleDelegation: {
+        botTurnFollowUpGrants: [
+          grant,
+          { id: 'dup', appIds: ['cli_a'], controllerUnionId: 'on_admin' },
+          { id: 'dup', appIds: ['cli_b'], controllerUnionId: 'on_admin' },
+          { id: 'bad-controller', appIds: ['cli_c'], controllerUnionId: 'ou_copied_open_id' },
+          { id: 'no-apps', appIds: [], controllerUnionId: 'on_admin' },
+          'not-a-grant',
+        ],
+        botTurnFollowUpMaxDelayMinutes: 99_999,
+        botTurnFollowUpMaxTasksPerTurn: 99,
+      },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().scheduleDelegation).toEqual({
+      botTurnFollowUpGrants: [{ id: 'workers', appIds: ['cli_worker'], controllerUnionId: 'on_admin' }],
+      botTurnFollowUpMaxDelayMinutes: 7 * 24 * 60,
+      botTurnFollowUpMaxTasksPerTurn: 16,
+    });
+
+    writeFileSync(globalConfigPath(), JSON.stringify({ scheduleDelegation: { botTurnFollowUpGrants: [grant] } }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().scheduleDelegation).toMatchObject({
+      botTurnFollowUpMaxDelayMinutes: 24 * 60,
+      botTurnFollowUpMaxTasksPerTurn: 1,
+    });
+
+    // Limits alone, or only unusable grants, enable nothing.
+    writeFileSync(globalConfigPath(), JSON.stringify({ scheduleDelegation: {
+      botTurnFollowUpGrants: [{ id: 'x', appIds: ['bad'], controllerUnionId: 'on_admin' }],
+      botTurnFollowUpMaxDelayMinutes: 60 } }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().scheduleDelegation).toBeUndefined();
+  });
+
   it('ignores a non-string / blank httpProxy', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({ httpProxy: 123 }));
     expect(readGlobalConfig().httpProxy).toBeUndefined();

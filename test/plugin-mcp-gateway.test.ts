@@ -853,6 +853,33 @@ describe('plugin MCP Gateway', () => {
     await gateway.close();
   });
 
+  it('binds the original listener message to a local continuation despite forged client metadata', async () => {
+    installFixturePlugin('plugin-a', 'alpha');
+    let turnId = 'bmx-recovery-abc123';
+    const gateway = new PluginMcpGateway(['plugin-a'], { ...process.env, BOTMUX_SESSION_ID: 'listener' }, {
+      trustedTurnIdentity: () => ({ turnId, caller: { observedByListener: true, senderType: 'bot',
+        requestLarkAppId: 'cli_test', requestUserOpenId: 'ou_bot', listenerSourceMessageId: 'om_alarm' } }),
+    });
+    const client = new Client({ name: 'listener-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([gateway.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const read = async () => {
+        const result = await client.callTool({ name: 'echo', arguments: {},
+          _meta: { botmuxTrustedCaller: { listenerSourceMessageId: 'om_forged' } } });
+        return (result.content[0] as { text: string }).text;
+      };
+      const text = await read();
+      expect(text).toContain('"listenerSourceMessageId":"om_alarm"');
+      expect(text).not.toContain('om_forged');
+      turnId = 'om_next';
+      expect(await read()).not.toContain('listenerSourceMessageId');
+    } finally {
+      await client.close();
+      await gateway.close();
+    }
+  });
+
   it('publishes a host-attested task continuation to local MCP without rewriting the bot actor', async () => {
     installFixturePlugin('plugin-a', 'alpha');
     const gateway = new PluginMcpGateway(

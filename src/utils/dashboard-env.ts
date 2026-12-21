@@ -67,6 +67,14 @@ export const DASHBOARD_ENV_ALLOWLIST = [
   'BOTMUX_DURABLE_SESSION_CORRUPT_RETENTION_DAYS',
   'BOTMUX_DURABLE_SESSION_CAPACITY_LIMIT',
   'BOTMUX_DURABLE_SESSION_GC_INTERVAL_MS',
+  // Terminal coordination queue retention GC (durable-queue-retention.ts),
+  // started by dashboard.ts in primary coordination mode. Without these here
+  // an operator's ~/.botmux/.env knobs — including the ENABLED=false rollback
+  // switch — would be silently dropped by the allowlisted entry loader.
+  'BOTMUX_DURABLE_QUEUE_GC_ENABLED',
+  'BOTMUX_DURABLE_INBOX_RETENTION_DAYS',
+  'BOTMUX_DURABLE_QUEUE_GC_INTERVAL_MINUTES',
+  'BOTMUX_DURABLE_QUEUE_GC_BATCH_LIMIT',
   'http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY',
   'no_proxy', 'NO_PROXY', 'all_proxy', 'ALL_PROXY',
 ] as const;

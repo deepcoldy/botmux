@@ -429,6 +429,62 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // (~7.3x) — cross-file cold-start contention, not a wrong/absent signal.
   // Keep the 15s deadline intact and remove sibling overlap instead.
   'test/worker-pi-cot.integration.test.ts',
+  // TraeX auto-model suites spawn a real Worker + node-pty + fake TraeX CLI +
+  // app-server RPC tree per case and share one heavy fixture helper. Under the
+  // self-hosted pool's 30/30 slot saturation their cold-start herds stretch
+  // the attribution/readiness windows; each file passes alone and the victim
+  // migrates between cases/shards (issue #5518).
+  // input-queue: run 50171389068 bun 4/12 (job 154720068208) the "attribution
+  // timeout with off native status" case died at 38.9s on "timeout: first
+  // attribution expired" while the worker re-armed the 2s quarantine recheck
+  // ("unattributed same-text receipt — keeping TRAE draft quarantine") for
+  // 34s; runs 50227364307 (job 154910528435, two more occurrences) and
+  // 50237641710 (job 154942357073, 37.7s) recurred. The same contention family
+  // stretched the warm "healthy running follow-ups" burst past its 1.5s budget
+  // (2.5-4.1s vs 0.25-0.76s alone, run 50168543004). Keep the attribution
+  // fallback assertion and remove sibling process-tree overlap.
+  'test/traex-auto-model-input-queue.integration.test.ts',
+  // capacity-policy: same job 154720068208, the all-high allowlist walk
+  // completed core->backup->last (launch/order assertions passed) but the
+  // immediate notice count saw one "120%" load notice instead of two at
+  // 13.3s: under herd contention one hop's display-only load read took the
+  // load-less fallback, so the per-hop percentage count is contention-sensitive
+  // even though model order/identity are correct. Run 50237641710's
+  // capacity-recovery sibling (job 154942356940) then timed out at 48s on the
+  // preferred-model relaunch; both go green on a single-job rerun.
+  'test/traex-auto-model-capacity-policy.integration.test.ts',
+  'test/traex-auto-model-capacity-recovery.integration.test.ts',
+  // traex-terminal-pty-desync.repro spawns the same real Worker + node-pty +
+  // fake TraeX tree with several long restart/reselect cases (~98s measured)
+  // and tight 12s IPC-delivery barriers. On PR #5560 head c66bfaf its parallel
+  // shard failed twice under the 30/30 self-hosted saturation with migrating
+  // barrier timeouts (run 50254785585 jobs 155003222362 / rerun 155023520854,
+  // issue #3745): "timed out waiting for type-ahead into an already-started
+  // native successor" and "healthy corrections delivered before the active
+  // turn completes", alongside an 8s model-load helper RPC timeout. The final
+  // quarantine/no-replay assertions never failed; this is cold-start herd
+  // starvation, so remove sibling overlap with the same serial tail.
+  'test/traex-terminal-pty-desync.repro.integration.test.ts',
+  // worker-dsh-turn spawns a real Worker + PTY + dsh-runner + fake dsh server;
+  // the happy file alone is ~54s (6/6) and its single final_output gate is a
+  // 30s wall budget. Under the shard cold-start herd the dsh-runner can stall
+  // after "CLI PID marker written" with no prompt-ready until that budget
+  // fires ("worker dsh timeout", test line 72). Recurred on hosted run
+  // 50311157263 bun 7/12 (issue #5591, job 155190650320, 30384ms) and again
+  // on run 50277743564 attempt 3 bun 7/12 (job 155287712671, 30174ms) while
+  // the same file passes in isolation and on a single-job rerun. The
+  // final_output IPC is already deterministic; this is sibling process-tree
+  // starvation, so remove overlap with the serial tail instead of raising the
+  // deadline.
+  'test/worker-dsh-turn.integration.test.ts',
+  // worker-agy-acp spawns a real Worker + Antigravity ACP app-server; its ACP
+  // condition wait is a tight 20s wall budget. Under the shard cold-start herd
+  // the worker can finish init/HTTP/CLI spawn but the ACP handshake stalls
+  // past that budget ("Worker ACP condition timed out", test line 68) on
+  // hosted run 50368458021 bun 8/12 jobs 155388944492 / rerun 155403927373,
+  // while the same file passes 4/4 serially on the merged tree. Same sibling
+  // process-tree starvation as worker-dsh-turn; pin to the serial tail.
+  'test/worker-agy-acp.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))

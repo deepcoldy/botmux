@@ -207,6 +207,14 @@ export class CodexAppTurnDispatchQueue {
     return true;
   }
 
+  /** Older runners omit the reply id. Never guess across overlapping writes. */
+  noticeOwner(replyTurnId?: unknown): { turnId: string; dispatchAttempt?: number } | undefined {
+    const entry = replyTurnId === undefined
+      ? (this.queue.length === 1 ? this.queue[0] : undefined)
+      : typeof replyTurnId === 'string' ? this.findByTurnId(replyTurnId) : undefined;
+    if (entry) return { turnId: entry.turnId, dispatchAttempt: entry.dispatchAttempt };
+  }
+
   size(): number {
     return this.queue.length;
   }

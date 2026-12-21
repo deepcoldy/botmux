@@ -6,6 +6,7 @@ import {
 } from '../src/dashboard/web/bot-defaults.js';
 import { BdTabGrid, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
 import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
+import { DropdownField } from '../src/dashboard/web/field-controls.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 import { botDefaultsPayload, sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
@@ -26,6 +27,19 @@ const maple: BotDefaultsRow = {
 };
 
 describe('Bot settings summaries', () => {
+  it('keeps retained trace rules discoverable without marking the working directory modified', () => {
+    for (const rule of [
+      { traceGroupNameRegexEnabled: true },
+      { traceGroupNameRegex: 'incident', traceGroupNameRegexEnabled: false },
+      { traceScope: 'all_chats' as const },
+      { traceIncludePrivate: true },
+    ]) {
+      expect(botModifiedSectionIds({ ...maple, defaultOncall: { enabled: false, ...rule } })).toEqual(new Set(['oncall-traces']));
+    }
+    expect(botModifiedSectionIds({ ...maple, defaultOncall: { enabled: false, traceScope: 'oncall_only', traceIncludePrivate: false } }))
+      .toEqual(new Set());
+  });
+
   it('keeps dormant document delivery discoverable as a modified identity setting', () => {
     expect(botModifiedSectionIds({ ...maple, larkBotDocumentDelivery: true, triggerUserAuth: { enabled: false } }))
       .toEqual(new Set(['trigger-user-auth']));
@@ -259,6 +273,24 @@ describe('BotDefaultsPage summary and filters', () => {
     });
   }
 
+  it('keeps memory active across bots without the general configuration filter', async () => {
+    await mount();
+    const request = vi.mocked(globalThis.fetch);
+    expect(request.mock.calls.some(([url]) => String(url).endsWith('/memory'))).toBe(false);
+    await click({ id: 'bd-tab-memory' });
+    expect(renderer.root.findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(0);
+    expect(tile('bot-memory')).toBeDefined();
+    await act(async () => {
+      await renderer.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!
+        .props.onChange(`lark:${maple.larkAppId}`);
+    });
+    expect(renderer.root.findByProps({ id: 'bd-tab-memory' }).props['aria-selected']).toBe(true);
+    expect(request.mock.calls.map(([url]) => String(url)).filter(url => url.endsWith('/memory')))
+      .toEqual([cedar, maple].map(bot => `/api/bots/${bot.larkAppId}/memory`));
+    await click({ id: 'bd-tab-common' });
+    expect(renderer.root.findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(1);
+  });
+
   it('does not call an enabled but unread oncall schedule paused', async () => {
     const enabled: BotDefaultsRow = {
       ...cedar,
@@ -290,7 +322,22 @@ describe('BotDefaultsPage summary and filters', () => {
     expect(request.mock.calls.some(([url]) => String(url).includes('/oncall-self-improvement'))).toBe(true);
   });
 
+  it('opens trace settings from Common for an ordinary Feishu bot without saving a working directory', async () => {
+    await mount();
+    await click({ 'data-action': 'open-traces' });
+    expect(tile('oncall-traces').props.hidden).toBe(false);
+    expect(tile('oncall-traces').findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
+    expect(tile('oncall-traces').findByProps({ 'data-input': 'traceEnabled' }).props.checked).toBe(false);
+    expect(vi.mocked(globalThis.fetch).mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+  });
+
   it('shows automation, feedback and traces only on their respective Oncall pages', async () => {
+    const oncallCedar: BotDefaultsRow = { ...cedar, defaultOncall: { enabled: true, workingDir: '/projects/demo' } };
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path === '/api/bots') return Response.json({ bots: [oncallCedar, maple] });
+      if (path === '/api/agents') return Response.json({ agents: [], links: {} });
+      return Response.json({ ok: true });
+    }));
     await mount();
     await click({ id: 'bd-tab-oncall' });
     const panel = renderer.root.findByProps({ id: 'bd-panel-oncall' });
@@ -320,6 +367,88 @@ describe('BotDefaultsPage summary and filters', () => {
     }
   });
 
+  it('shows standalone trace header for an ordinary bot and returns to full Oncall workbench via open-oncall', async () => {
+    await mount();
+    await click({ id: 'bd-tab-oncall' });
+    const panel = renderer.root.findByProps({ id: 'bd-panel-oncall' });
+    await click({ 'data-oncall-page': 'traces' });
+    expect(panel.findByProps({ className: 'oc-board' }).props['data-standalone-traces']).toBe('true');
+    expect(panel.findAllByProps({ 'data-oncall-page': 'feedback' })).toHaveLength(0);
+    await click({ 'data-action': 'open-oncall' });
+    expect(panel.findByProps({ className: 'oc-board' }).props['data-standalone-traces']).toBeUndefined();
+    await click({ 'data-oncall-page': 'feedback' });
+    expect(tile('oncall-feedback').props.hidden).toBe(false);
+  });
+
+  it('preserves traces landing across real Oncall bot dropdown switches between ordinary and Oncall-enabled bots', async () => {
+    const oncallSpruce: BotDefaultsRow = {
+      larkAppId: 'demo-spruce', botName: 'Spruce', cliId: 'codex',
+      defaultOncall: { enabled: true, workingDir: '/projects/spruce' },
+    };
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path === '/api/bots') return Response.json({ bots: [cedar, maple, oncallSpruce] });
+      if (path === '/api/agents') return Response.json({ agents: [], links: {} });
+      return Response.json({ ok: true });
+    }));
+    await mount();
+    await click({ 'data-action': 'open-traces' });
+    const board = () => renderer.root.findByProps({ className: 'oc-board' });
+    const switchOncallBot = (id: string) => act(async () => {
+      renderer.root.findAllByType(DropdownField).find(field => field.props.dataInput === 'oncallBot')!.props.onChange(id);
+    });
+
+    expect(board().props['data-oc-page']).toBe('traces');
+    expect(board().props['data-standalone-traces']).toBe('true');
+
+    // Ordinary Bot A -> Ordinary Bot B: stays on standalone traces.
+    await switchOncallBot(maple.larkAppId);
+    expect(board().props['data-oc-page']).toBe('traces');
+    expect(board().props['data-standalone-traces']).toBe('true');
+    expect(board().findAllByType('nav')).toHaveLength(0);
+
+    // Ordinary Bot B -> Oncall-enabled Bot C: stays on traces with full 6-tab nav.
+    await switchOncallBot(oncallSpruce.larkAppId);
+    expect(board().props['data-oc-page']).toBe('traces');
+    expect(board().props['data-standalone-traces']).toBeUndefined();
+    expect(board().findAll(node => typeof node.props['data-oncall-page'] === 'string')).toHaveLength(6);
+
+    // Oncall-enabled Bot C -> Ordinary Bot A: stays on standalone traces.
+    await switchOncallBot(cedar.larkAppId);
+    expect(board().props['data-oc-page']).toBe('traces');
+    expect(board().props['data-standalone-traces']).toBe('true');
+    expect(board().findAllByType('nav')).toHaveLength(0);
+
+    // Leaving traces via open-oncall and returning to Bot Config clears the traces landing target
+    // so switching back to Oncall is not pulled back to traces.
+    await click({ 'data-action': 'open-oncall' });
+    expect(board().props['data-oc-page']).toBe('home');
+    await act(async () => {
+      board().findByProps({ className: 'oc-crumb' }).findByProps({ className: 'oc-link' }).props.onClick();
+    });
+    expect(renderer.root.findByProps({ id: 'bd-panel-overview' }).props.hidden).toBe(false);
+    await click({ id: 'bd-tab-oncall' });
+    expect(board().props['data-oc-page']).toBe('home');
+  });
+
+  it('resets and hides the Oncall search bar when entering standalone traces and returning home', async () => {
+    await mount();
+    await click({ id: 'bd-tab-oncall' });
+    await click({ 'data-action': 'oncall-search' });
+    const panel = () => renderer.root.findByProps({ id: 'bd-panel-oncall' });
+    expect(panel().findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(1);
+
+    // Re-enter standalone traces via Common -> open-traces (bypasses OncallWorkbench's open()).
+    await click({ id: 'bd-tab-common' });
+    await click({ 'data-action': 'open-traces' });
+    expect(panel().findByProps({ className: 'oc-board' }).props['data-standalone-traces']).toBe('true');
+    expect(panel().findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(0);
+
+    // Returning to Oncall home must not resurrect a stale open search bar.
+    await click({ 'data-action': 'open-oncall' });
+    expect(panel().findByProps({ className: 'oc-board' }).props['data-oc-page']).toBe('home');
+    expect(panel().findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(0);
+  });
+
   it('selects an Oncall tab-only link without scrolling to the sticky tab button', async () => {
     const scrollIntoView = vi.fn();
     const tabButton = { scrollIntoView, style: {}, offsetWidth: 100, classList: { add: vi.fn(), remove: vi.fn() } };
@@ -340,6 +469,17 @@ describe('BotDefaultsPage summary and filters', () => {
     await act(async () => { for (const frame of frames) frame(0); });
     expect(tabButton.classList.add).toHaveBeenCalledWith('palette-target-flash');
     expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+
+  it('starts a settings search in Overview and filters both Model & Directory columns', async () => {
+    vi.stubGlobal('location', { hash: '#/bot-defaults?bot=demo-cedar' });
+    await mount();
+    expect(renderer.root.findByProps({ id: 'bd-tab-overview' }).props['aria-selected']).toBe(true);
+    await input(t('botDefaults.sectionRole'));
+    expect(renderer.root.findByProps({ id: 'bd-tab-common' }).props['aria-selected']).toBe(true);
+    expect(tile('role').props.hidden).toBe(false);
+    expect(tile('working-dir').props.hidden).toBe(true);
+    expect(tile('agent').props.hidden).toBe(true);
   });
 
   it('matches titles and translated field labels, combines filters and clears no results', async () => {

@@ -49,8 +49,12 @@ export function frozenSessionSandboxMode(raw: unknown): SandboxMode {
  * and a persistent pane that warm-reconnects may keep a different profile
  * than a fresh spawn would resolve. Undefined until the first report of this
  * daemon process — then the env/frozen inference stands. Display only — never
- * feeds a spawn decision. A typo'd env value (which makes the worker refuse
- * to start) falls back to the frozen mode.
+ * feeds a spawn decision. It may feed a capability pre-check (e.g. the /fork
+ * gate in isForkCapableSession), but any such use must keep the same
+ * precedence as resolveLocalSandboxMode (env force first) and apply the
+ * remote-backend bypass (isRemoteBackendSession) itself where that applies.
+ * A typo'd env value (which makes the worker refuse to start) falls back to
+ * the frozen mode.
  */
 export function sessionCardSandboxMode(
   frozen: unknown,

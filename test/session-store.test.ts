@@ -427,7 +427,7 @@ afterEach(() => {
 });
 
 describe('native Codex model preference persistence', () => {
-  it('restores inherited protected tool snapshots from SQLite independently of later source changes', () => {
+  it('keeps inherited protected tool snapshots immutable across later whole-row writes', () => {
     const source = createSession('oc_source', 'om_source', 'protected source');
     source.sandbox = true; source.protectedResults = true;
     source.protectedResultTools = { 'data-plugin': ['query', 'export'] };
@@ -440,11 +440,13 @@ describe('native Codex model preference persistence', () => {
     expect(recovered.protectedResults).toBe(true);
     expect(recovered.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
     const parent = getSession(source.sessionId)!;
-    expect(parent.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export', 'new_source_tool'] });
+    // Once sandbox/protection is frozen, ordinary whole-row writes cannot
+    // rewrite the policy. Only the dedicated migration transaction may do so.
+    expect(parent.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
     recovered.protectedResultTools!['data-plugin'].push('recovered_only'); updateSession(recovered);
     init('test-app');
-    expect(getSession(child.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export', 'recovered_only'] });
-    expect(getSession(source.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export', 'new_source_tool'] });
+    expect(getSession(child.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
+    expect(getSession(source.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
   });
   it('keeps a native choice through a real SQLite store reopen', () => {
     const session = createSession('chat-model', 'root-model', 'native model');

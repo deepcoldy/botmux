@@ -24,6 +24,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 
 const mocks = vi.hoisted(() => {
@@ -47,7 +48,9 @@ const mocks = vi.hoisted(() => {
     isHumanOpenId: vi.fn(async () => true),
     deleteMessage: vi.fn(async () => true),
     sendEphemeralCard: vi.fn(async () => 'om_ephemeral'),
-    addReaction: vi.fn(async () => 'reaction_received'),
+    addReaction: vi.fn(async (_appId: string, _messageId: string, _emoji: string) => 'reaction_received'),
+    removeReaction: vi.fn(async (_appId: string, _messageId: string, _reactionId: string) => {}),
+    maybeCreateDefaultWorktree: vi.fn(),
     getChatMode: vi.fn(async () => 'group' as 'group' | 'topic' | 'p2p'),
     getChatName: vi.fn(async () => null as string | null),
     getChatNameAndMode: vi.fn(async () => ({ name: null, mode: 'group' as const })),
@@ -133,6 +136,7 @@ vi.mock('../src/im/lark/client.js', async () => {
     deleteMessage: mocks.deleteMessage,
     sendEphemeralCard: mocks.sendEphemeralCard,
     addReaction: mocks.addReaction,
+    removeReaction: mocks.removeReaction,
     getChatMode: mocks.getChatMode,
     getChatModeStrict: mocks.getChatMode,
     getChatName: mocks.getChatName,
@@ -209,6 +213,11 @@ vi.mock('../src/services/project-scanner.js', async () => {
 });
 
 
+vi.mock('../src/services/default-worktree.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/default-worktree.js')>(),
+  maybeCreateDefaultWorktree: mocks.maybeCreateDefaultWorktree,
+}));
+
 vi.mock('../src/im/lark/card-handler.js', async () => {
   const actual = await vi.importActual<any>('../src/im/lark/card-handler.js');
   return { ...actual, runAutoWorktreeCommit: mocks.runAutoWorktreeCommit };
@@ -224,7 +233,7 @@ vi.mock('../src/services/grant-store.js', async () => {
   return { ...actual, consumeQuota: mocks.consumeQuota };
 });
 
-import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot } from '../src/bot-registry.js';
+import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { sessionAnchorId, sessionKey } from '../src/core/types.js';
@@ -240,6 +249,7 @@ import {
   __testOnly_handleThreadReply as handleThreadReply,
   __testOnly_onQueuedActivationSubmitted as onQueuedActivationSubmitted,
   __testOnly_prewarmDocCommentSession as prewarmDocCommentSession,
+  __testOnly_pollWatchedDocComments as pollWatchedDocComments,
   __testOnly_releaseQueuedActivationReservation as releaseQueuedActivationReservation,
   __testOnly_resolveRootlessTopicReply as resolveRootlessTopicReply,
   __testOnly_resetDocCommentClaims as resetDocCommentClaims,
@@ -249,6 +259,7 @@ import {
   admitQueuedActivationTail,
   hasQueuedActivationAdmissionGate,
   reserveQueuedActivationTailAdmission,
+  __testOnly_finishTurnReactions as finishTurnReactions,
 } from '../src/core/worker-pool.js';
 import { __testOnly_resetSessionTurnQueues, runSessionTurn } from '../src/core/session-turn-queue.js';
 import { readSessionTurns, recordSessionTurnInput, stageSessionTurnInbound } from '../src/services/session-turns.js';
@@ -1134,6 +1145,7 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
   afterEach(() => {
+    mocks.addReaction.mockResolvedValue('reaction_received');
     rmSync(crossRefPath(), { force: true });
   });
 
@@ -3176,6 +3188,95 @@ describe('/rename production routing — must not pre-create a session (review P
 
 
 
+  it.each(['accepted', 'deferred', 'rejected', 'pre-ready exit', 'closed', 'card on', 'silent'] as const)(
+    'adds the first DM receipt only for an admitted auto-worktree fork (%s)',
+    async outcome => {
+      const dir = makeRepoFixtureDir();
+      const bot = registerBot({
+        larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER],
+        defaultWorkingDir: dir, defaultWorkingDirAutoWorktree: true,
+        disableStreamingCard: outcome !== 'card on', silentTurnReactions: outcome === 'silent',
+      });
+      bot.resolvedAllowedUsers = [OWNER];
+      const worktreeReady = deferred();
+      mocks.maybeCreateDefaultWorktree.mockImplementationOnce(async () => {
+        await worktreeReady.promise;
+        return { dir };
+      });
+      const { runAutoWorktreeCommit } = await vi.importActual<typeof import('../src/im/lark/card-handler.js')>(
+        '../src/im/lark/card-handler.js',
+      );
+      let worktreeCommit: Promise<void> | undefined;
+      mocks.runAutoWorktreeCommit.mockImplementationOnce(async deps => {
+        worktreeCommit = runAutoWorktreeCommit(deps);
+        await worktreeCommit;
+      });
+
+      const messageId = 'om_worktree_dm_opening';
+      const data = makeEventData(messageId, 'hello');
+      data.message.chat_type = 'p2p';
+      await handleThreadReply(data, { ...makeCtx(messageId, messageId), chatType: 'p2p' });
+      const ds = activeSessions.get(sessionKey(messageId, APP))!;
+      expect(ds?.pendingRepo).toBe(true);
+      expect(worktreeCommit).toBeDefined();
+      expect(mocks.addReaction).not.toHaveBeenCalled();
+
+      const reactionReady = deferred();
+      mocks.addReaction.mockImplementation(async () => {
+        await reactionReady.promise;
+        return 'reaction_received';
+      });
+      const worker = Object.assign(new EventEmitter(), { killed: false });
+      mocks.forkWorker.mockImplementationOnce((owner, _input, _resume, opts) => {
+        if (outcome === 'deferred' || outcome === 'rejected') {
+          opts?.onAdmission?.(outcome);
+          return outcome === 'deferred';
+        }
+        owner.worker = worker;
+        opts?.onAdmission?.('accepted');
+        return true;
+      });
+      worktreeReady.resolve();
+      await worktreeCommit;
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+
+      if (outcome === 'rejected' || outcome === 'card on' || outcome === 'silent') {
+        reactionReady.resolve();
+        expect(mocks.addReaction).not.toHaveBeenCalled();
+        expect(ds.pendingRepo).toBe(outcome === 'rejected');
+        return;
+      }
+      if (outcome === 'deferred') {
+        expect(mocks.addReaction).not.toHaveBeenCalled();
+        ds.worker = worker as unknown as DaemonSession['worker'];
+        mocks.forkWorker.mock.calls[0]?.[3]?.onAdmission?.('accepted');
+      }
+      expect(mocks.addReaction.mock.calls).toEqual([[APP, messageId, 'GoGoGo']]);
+      if (outcome === 'pre-ready exit') {
+        worker.emit('close');
+        reactionReady.resolve();
+        await vi.waitFor(() => expect(mocks.removeReaction).toHaveBeenCalledWith(APP, messageId, 'reaction_received'));
+        expect(mocks.addReaction).toHaveBeenCalledTimes(1);
+        expect(ds.pendingAckReactions).toEqual([]);
+        return;
+      }
+
+      const finishing = finishTurnReactions(ds, {
+        turnId: messageId, delivered: true, owns: () => ds.session.status === 'active',
+      });
+      if (outcome === 'closed') ds.session.status = 'closed';
+      await Promise.resolve();
+      expect(mocks.removeReaction).not.toHaveBeenCalled();
+      expect(mocks.addReaction).toHaveBeenCalledTimes(1);
+      reactionReady.resolve();
+      await finishing;
+      expect(mocks.removeReaction.mock.calls).toEqual([[APP, messageId, 'reaction_received']]);
+      expect(mocks.addReaction.mock.calls).toEqual(outcome === 'closed'
+        ? [[APP, messageId, 'GoGoGo']]
+        : [[APP, messageId, 'GoGoGo'], [APP, messageId, 'DONE']]);
+    },
+  );
+
   it('`/topic here` and `/topic worktree` use the same current-directory variants', async () => {
     const currentDir = makeRepoFixtureDir();
     const bot = registerBot({
@@ -5023,6 +5124,58 @@ describe('document comment canonical ownership and single-flight delivery', () =
   }
 
   it.each([
+    { label: 'owner mentions bot', authorOpenId: OWNER, mentionsSelf: true, allowed: true },
+    { label: 'non-owner mentions bot', authorOpenId: 'ou_other', mentionsSelf: true, allowed: false },
+    { label: 'owner without bot mention', authorOpenId: OWNER, mentionsSelf: false, allowed: false },
+  ])('delivers edit authority into the actual CLI turn: $label', async ({ label, authorOpenId, mentionsSelf, allowed }) => {
+    for (const cliId of ['claude-code', 'codex-app'] as const) {
+      const sub = docSub(`doc-edit-${cliId}-${label.replaceAll(' ', '-')}`);
+      const ds = seedThreadSession(sub.sessionAnchor, 'comment authority');
+      ds.session.cliId = cliId;
+      const bot = getBot(APP);
+      bot.config.codexAppCleanInput = true;
+      const send = vi.fn();
+      ds.worker = { killed: false, send } as any;
+      bindSubToSession(sub, ds);
+      try {
+        await expect(handleDocComment({ ...docCtx(sub, `edit-${cliId}`), authorOpenId, mentionsSelf })).resolves.toBe(true);
+        const messages = send.mock.calls.map(([message]) => message).filter(message => message.type === 'message');
+        expect(messages).toHaveLength(1);
+        const message = messages[0];
+        const expected = allowed ? '本轮允许修改' : '本轮不允许修改';
+        const forbidden = allowed ? '本轮不允许修改' : '本轮允许修改';
+        expect(message.content).toContain(expected);
+        expect(message.content).not.toContain(forbidden);
+        if (cliId === 'codex-app') {
+          const entries = Object.entries(message.codexAppInput?.additionalContext ?? {})
+            .filter(([key]) => key === 'botmux_application_context' || key.startsWith('botmux_application_context_'))
+            .sort(([a], [b]) => a.localeCompare(b));
+          expect(entries.length).toBeGreaterThan(0);
+          expect(entries.every(([, value]) => (value as any).kind === 'application')).toBe(true);
+          const trusted = entries.map(([, value]) => (value as any).value).join('');
+          expect(trusted).toContain(expected);
+          expect(trusted).not.toContain(forbidden);
+        }
+      } finally { removeDocSubscription(config.session.dataDir, APP, sub.fileToken); }
+    }
+  });
+
+  it('delivers null reply_id when only a comment id was supplied', async () => {
+    const sub = docSub('doc-missing-reply-id');
+    const ds = seedThreadSession(sub.sessionAnchor, 'missing reply id');
+    const send = vi.fn();
+    ds.worker = { killed: false, send } as any;
+    bindSubToSession(sub, ds);
+    try {
+      await expect(handleDocComment({ ...docCtx(sub, 'missing-reply'), replyId: undefined, authorOpenId: OWNER, mentionsSelf: true })).resolves.toBe(true);
+      const messages = send.mock.calls.map(([message]) => message).filter(message => message.type === 'message');
+      expect(messages).toHaveLength(1);
+      expect(messages[0].content).toContain('"reply_id": null');
+      expect(messages[0].content).toContain('"comment_id": "comment-missing-reply"');
+    } finally { removeDocSubscription(config.session.dataDir, APP, sub.fileToken); }
+  });
+
+  it.each([
     { name: 'author', authorOpenId: OWNER, adopt: false },
     { name: 'unknown author', authorOpenId: undefined, adopt: false },
     { name: 'adopted input', authorOpenId: OWNER, adopt: true },
@@ -5497,6 +5650,43 @@ describe('document comment canonical ownership and single-flight delivery', () =
     expect(attempts).toEqual([sub.sessionAnchor, sessionAnchorId(rebound)]);
     expect(getDocSubscription(config.session.dataDir, APP, fileToken)?.pendingDocCommentDeliveries).toBeUndefined();
     removeDocSubscription(config.session.dataDir, APP, fileToken);
+  });
+  it.each([true, false, undefined])('preserves saved mention authority on replay: %s', async mentionsSelf => {
+    const fileToken = `doc-pending-authority-${String(mentionsSelf)}-${Date.now()}`;
+    const sub = docSub(fileToken);
+    sub.commentTriggerMode = 'mention-only';
+    putDocSubscription(config.session.dataDir, APP, {
+      ...sub,
+      pendingDocCommentDeliveries: [{ commentId: 'comment-pending', replyId: 'reply-pending', text: 'edit',
+        authorOpenId: OWNER, ...(mentionsSelf === undefined ? {} : { mentionsSelf }), queuedAt: 1 }],
+    });
+    const { decideDocCommentEdit } = await import('../src/core/doc-comment-edit-authority.js');
+    const deliver = vi.fn(async (_ctx: any) => true);
+    try {
+      await retryPendingDocCommentDeliveries(APP, deliver);
+      expect(deliver).toHaveBeenCalledTimes(1);
+      const ctx = deliver.mock.calls[0]![0];
+      expect(ctx.mentionsSelf).toBe(mentionsSelf === true);
+      expect(decideDocCommentEdit({ ownerOpenId: OWNER, authorOpenId: ctx.authorOpenId, mentionsSelf: ctx.mentionsSelf }).canEdit)
+        .toBe(mentionsSelf === true);
+      expect(decideDocCommentEdit({ ownerOpenId: 'ou_new_owner', authorOpenId: ctx.authorOpenId, mentionsSelf: ctx.mentionsSelf }).canEdit)
+        .toBe(false);
+    } finally { removeDocSubscription(config.session.dataDir, APP, fileToken); }
+  });
+  it('computes polling mentions from each exact reply, as the event path does', async () => {
+    const fileToken = `doc-poll-authority-${Date.now()}`;
+    const sub = docSub(fileToken);
+    putDocSubscription(config.session.dataDir, APP, { ...sub, pollBaselineReady: true, pollCursorAt: 1, pollCursorReplyId: '1' });
+    getBot(APP).botOpenId = 'ou_doc_bot';
+    const deliver = vi.fn(async (_ctx: any) => true);
+    const list = vi.fn(async () => [{ commentId: 'comment-poll', isSolved: false, replies: [
+      { replyId: '2', userId: OWNER, text: 'first', mentions: ['ou_doc_bot'], createdAt: 2 },
+      { replyId: '3', userId: OWNER, text: 'second', mentions: ['ou_other_bot'], createdAt: 3 },
+    ] }]);
+    try {
+      await pollWatchedDocComments(APP, { list, deliver });
+      expect(deliver.mock.calls.map(([ctx]) => [ctx.replyId, ctx.mentionsSelf])).toEqual([['2', true], ['3', false]]);
+    } finally { removeDocSubscription(config.session.dataDir, APP, fileToken); }
   });
   it('does not re-execute an accepted --all pending marker after restart', async () => {
     const fileToken = `doc-accepted-marker-${Date.now()}`;

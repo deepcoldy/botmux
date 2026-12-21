@@ -39,6 +39,21 @@ const machinePolicy = () => Object.freeze({ globalRevision: 'explicit', botPolic
 }) });
 const machineAuthority = (authority: any) => ({ ...authority, actor: undefined, executionIdentity: 'machine', operationPolicy: machinePolicy() });
 describe('bounded host business execution', () => {
+  it.each(['machine', 'actor'])('records the actual %s lease account, session and result, without tokens', async kind => {
+    const s = setup({ lease: { accountUsername: 'verified.account', accountEmail: 'verified@example.test', source: kind === 'machine' ? 'machine' : 'platform' } });
+    const response = await s.executor.execute(s.request(read(), 'audit-account', { authority: { ...s.authority, executionIdentity: kind } }));
+    expect(response.outcome).toBe('completed');
+    expect(s.audit.at(-1)).toMatchObject({ sessionId: 'session', executionMode: 'mixed', executionIdentity: kind,
+      accountUsername: 'verified.account', accountEmail: 'verified@example.test', success: true, dispatched: true });
+    expect(s.audit.at(-1).actorOpenId).toBe(kind === 'actor' ? 'ou_person' : undefined);
+    expect(JSON.stringify(s.audit)).not.toContain('active-secret'); await s.executor.close();
+  });
+  it('records credential acquisition failures without claiming that an account was used', async () => {
+    const s = setup({ dependencies: { leases: { machine: async () => { throw new BytedcliBrokerError('machine_auth_required'); }, actor: async () => { throw new Error('unexpected'); } } } });
+    expect((await s.executor.execute(s.request())).errorCode).toBe('machine_auth_required');
+    expect(s.audit.at(-1)).toMatchObject({ executionIdentity: 'none', success: false, dispatched: false, errorCode: 'machine_auth_required' });
+    expect(s.dispatches).toHaveLength(0); await s.executor.close();
+  });
   it.each(['credentials', 'execution', 'output_validation'] as const)('reports safe timing when %s exhausts the request deadline', async stage => {
     vi.useFakeTimers(); const warning = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     let release!: () => void; const gate = new Promise<void>(resolve => release = resolve);

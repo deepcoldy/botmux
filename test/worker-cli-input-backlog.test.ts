@@ -126,6 +126,21 @@ describe('a woken worker typing its first message into the CLI', () => {
     }
   });
 
+  it('reports only non-replayable durable attempt identity and distinguishes retries', () => {
+    const h = wokenClaudeWorker();
+    h.scope.cliSubmissionInFlight = { item: { turnId: 'om_durable', dispatchAttempt: 2 } };
+    // A replayable durable attempt belongs to the receiver's next attempt, not
+    // to the non-replay retirement path.
+    expect(h.scope.cliInputBacklog()).toEqual({ pending: true });
+    h.scope.cliSubmissionInFlight.item.noReplay = true;
+    expect(h.scope.cliInputBacklog()).toEqual({
+      pending: true, writingTurnId: 'om_durable', writingDispatchAttempt: 2,
+    });
+    expect(h.scope.cliInputBacklogKey(h.scope.cliInputBacklog())).not.toBe(
+      h.scope.cliInputBacklogKey({ pending: true, writingTurnId: 'om_durable', writingDispatchAttempt: 3 }),
+    );
+  });
+
   it('sends the backlog ahead of whatever message reports on it', async () => {
     const h = wokenClaudeWorker();
     h.scope.publishedCliInputBacklog = h.scope.cliInputBacklogKey({ pending: false });

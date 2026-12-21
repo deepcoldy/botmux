@@ -1,5 +1,9 @@
 import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
+import { BOT_MEMORY_PROPOSAL_ACTION, buildBotMemoryProposalCard } from './bot-memory-card.js';
+import { approveBotMemoryProposal, BotMemoryError, getBotMemoryProposal, rejectBotMemoryProposal } from '../../services/bot-memory.js';
+import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
+import { resolveDashboardOrigin } from '../../core/workbench-link.js';
 import { getOncallImprovementRuntime } from '../../services/oncall-improvement/runtime.js';
 import { recentRepoChoices } from '../../core/recent-repo-choices.js';
 import { answerDispatchTaskConsent, TASK_CONSENT_ACTION } from './dispatch-task-consent.js';
@@ -34,10 +38,11 @@ import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
 import { replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
-import { getBot, getAllBots, getOwnerOpenId } from '../../bot-registry.js';
+import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getStrictOwnerOpenId } from '../../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
 import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_PROMPT_FIELD } from './next-step-card.js';
 import { noteReplyCardTurnStarted } from '../../core/reply-card-turn-start.js';
+import { observeAutoWorktreeOpeningReaction } from '../../core/turn-reaction-receipt.js';
 import {
   advancePendingStreamingCardTurn,
   invalidateTurnStreamingCardPostSlot,
@@ -50,13 +55,14 @@ import { writeSessionModelPin, recordTurnExplicitMention, updateOnlyLoopsEffort,
 import { failedTurnRewindInFlight } from '../../core/failed-turn-rewind.js';
 import { messageMentionsBot } from './message-parser.js';
 import { validateModelPin } from '../../core/model-pin.js';
-import { canOperate, canTalk, canRunDaemonCommand, humanCanRunDaemonCommand } from './event-dispatcher.js';
+import { canOperate, canTalk, canRunDaemonCommand, humanCanRunDaemonCommand, isKnownPeerBot } from './event-dispatcher.js';
 import { isBotAdmin } from './grant-owner.js';
 import { CLI_RUNTIME_UPGRADE_ACTION, handleCliRuntimeUpgradeClick } from '../../core/cli-runtime-update.js';
 import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmux-upgrade.js';
-import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, resolveUserUnionId as defaultResolveUserUnionId } from './client.js';
+import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, findChatUserMember, resolveUserUnionId as defaultResolveUserUnionId } from './client.js';
 import { buildSessionCard, buildStreamingCard, buildTuiPromptCard, buildTuiPromptProcessingCard, buildGrantResultCard, buildGrantRequesterNoticeCard, getCliDisplayName, truncateContent, buildConfigCard, buildConfigQuotaCard, buildConfigTextCard, CONFIG_UNSET, buildRepoSelectCard, frozenIdleLabel, STREAMING_CARD_PATCH_VERSION } from './card-builder.js';
-import type { GrantCardDelivery } from './card-builder.js';
+import type { GrantCardDelivery, GrantTargetEntry } from './card-builder.js';
+import { normalizeGrantTargetIdentity, normalizeGrantTargetName, type GrantTargetIdentity } from './grant-target.js';
 import { codexServiceTierBadge } from '../../services/codex-service-tier.js';
 import {
   findConfigField,
@@ -97,7 +103,7 @@ import { readGlobalConfig } from '../../global-config.js';
 import { handleSessionTagCardAction, SESSION_TAG_ACTIONS } from '../../services/session-tag.js';
 import { listOnlineDaemons } from '../../utils/daemon-discovery.js';
 import { fetchDaemonIpc } from '../../core/daemon-ipc-auth.js';
-import { recordObservedBots } from '../../services/observed-bots-store.js';
+import { recordObservedBots, listObservedBots } from '../../services/observed-bots-store.js';
 import type { V3GateCardHandlerDeps } from './v3-gate-card-handler.js';
 import type { V3BlockedCardHandlerDeps } from './v3-blocked-card-handler.js';
 import type { V3LoopGrantCardHandlerDeps } from './v3-loop-grant-card-handler.js';
@@ -110,6 +116,7 @@ import {
   sensitiveCardActionMeta,
 } from './card-action-routes.js';
 import { handleAskCardAction, isAskCardAction } from './ask-card.js';
+import { readDropdownFormButton } from './ask-form-elements.js';
 import {
   handleCompletionProposalAction,
   isCompletionProposalAction,
@@ -125,6 +132,7 @@ import { CLEANUP_SESSION_WORKTREE_ACTION, handleSessionWorktreeCleanupAction } f
 import { recordCreatedWorktree } from '../../services/botmux-worktree-store.js';
 import { ttadkConfigModelChoices } from '../../setup/cli-selection.js';
 import { logger } from '../../utils/logger.js';
+import { handleBytedcliDailyCardAction } from './bytedcli-daily-card-handler.js';
 import { buildRestartStatusCard, restartStatusCardNotifier } from '../../core/restart-status-card.js';
 import * as sessionStore from '../../services/session-store.js';
 import { applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled } from '../../core/idle-auto-compact.js';
@@ -148,7 +156,7 @@ import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
-import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
+import { buildPendingRawFollowUp, claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
 import { publishAttentionPatch, publishClosedSessionPatch, announcePendingRepoSession } from '../../core/session-activity.js';
 import { fallbackTurnId, rehomeReplyTargetState, inheritTurnReplyRouting, voiceSummarySourceTurnId } from '../../core/reply-target.js';
 import { sendWorkerIpc } from '../../core/worker-ipc.js';
@@ -188,6 +196,7 @@ import { runWorktreeCleanupJob, scrubWorktreeCleanupError } from '../../core/wor
 import { isRemoteBackendSession, resolvePairedSpawnBackendType } from '../../core/persistent-backend.js';
 import { sessionConfiguredRuntimeDisplayName } from '../../core/cli-runtime-display.js';
 import { worktreeSlugFromContextAI } from '../../services/worktree-slug-ai.js';
+import { openCodexAppDetails } from './cot-message.js';
 import { t, localeForBot, isLocale, type Locale } from '../../i18n/index.js';
 import { agentManagedNoteSuffix } from '../../services/agent-managed-config-note.js';
 import { SCHEDULE_IDENTITY_ACTION_PREFIX } from './schedule-identity-claim-card.js';
@@ -203,6 +212,7 @@ import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOw
 import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
+import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-runtime.js';
 import { isSharedAdoptSession } from '../../core/shared-adopt.js';
 import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
 
@@ -684,8 +694,56 @@ function duplicateMultiWorktreeChildNames(repoPaths: string[], projects: Project
   return [...dupes];
 }
 
+/** 解析授权卡目标。新卡的 human/bot 是入站时已确认的事实，直接沿用；没有字段的旧卡
+ *  依次用通讯录、群成员、observed/cross-ref 补全。41050/接口失败一律是 unknown，不等于 bot。 */
+async function resolveGrantCardTargets(
+  larkAppId: string,
+  chatId: string,
+  targets: string[],
+  names: string[],
+  rawIdentities: unknown,
+  allowGroupLookup: boolean,
+): Promise<GrantTargetEntry[]> {
+  const identityHints = Array.isArray(rawIdentities) ? rawIdentities : [];
+  let observed: ReturnType<typeof listObservedBots> = [];
+  try {
+    observed = listObservedBots(config.session.dataDir, larkAppId, chatId);
+  } catch { /* best-effort display/identity resolution */ }
+
+  return Promise.all(targets.map(async (openId, index): Promise<GrantTargetEntry> => {
+    const hint = normalizeGrantTargetIdentity(identityHints[index]);
+    let name = normalizeGrantTargetName(names[index], openId);
+    const observedEntry = observed.find(bot => bot.openId === openId);
+    if (hint !== 'unknown') {
+      if (hint === 'bot') name ??= normalizeGrantTargetName(observedEntry?.name, openId);
+      return { openId, ...(name ? { name } : {}), identity: hint };
+    }
+
+    let identity: GrantTargetIdentity = 'unknown';
+    if (await isHumanOpenId(larkAppId, openId).catch(() => false)) identity = 'human';
+    // 通讯录 41050 后走 /members：命中既给出真实 name，也证明是真人；真人证据优先于花名册。
+    if (identity === 'unknown' && allowGroupLookup) {
+      const member = await findChatUserMember(larkAppId, chatId, openId).catch(() => null);
+      if (member) {
+        identity = 'human';
+        name ??= normalizeGrantTargetName(member.name, openId);
+      }
+    }
+    if (identity === 'unknown' && observedEntry) {
+      identity = 'bot';
+      name ??= normalizeGrantTargetName(observedEntry.name, openId);
+    }
+    if (identity === 'unknown') {
+      try {
+        if (isKnownPeerBot(config.session.dataDir, larkAppId, openId)) identity = 'bot';
+      } catch { /* unknown remains unknown */ }
+    }
+    return { openId, ...(name ? { name } : {}), identity };
+  }));
+}
+
 /** 转投私聊的申请卡被拒后，回原会话告知申请人（fire-and-forget，不阻塞 callback）。
- *  群里 bot 申请人只写名字不 @，避免唤醒对方 bot 拉空会话（与授权成功通知同一口径）。 */
+ *  群里确知 bot 的申请人只写名字不 @；真人或无名 unknown 的渲染兜底统一由 card-builder 决定。 */
 function notifyGrantRequesterInOrigin(
   larkAppId: string,
   chatId: string,
@@ -693,13 +751,11 @@ function notifyGrantRequesterInOrigin(
   delivery: GrantCardDelivery,
   targets: string[],
   names: string[],
+  identities: unknown,
   loc?: Locale,
 ): void {
   void (async () => {
-    const humanFlags = delivery === 'dm_group'
-      ? await Promise.all(targets.map(id => isHumanOpenId(larkAppId, id).catch(() => false)))
-      : targets.map(() => true);
-    const entries = targets.map((id, i) => ({ openId: id, name: names[i] || undefined, isBot: !humanFlags[i] }));
+    const entries = await resolveGrantCardTargets(larkAppId, chatId, targets, names, identities, delivery === 'dm_group');
     await sendMessage(larkAppId, chatId, buildGrantRequesterNoticeCard(outcome, delivery, entries, loc), 'interactive');
   })().catch(err => logger.warn(`grant requester notice (${outcome}) failed: ${err}`));
 }
@@ -1003,25 +1059,9 @@ export async function commitRepoSelection(
         return false;
       }
       if (pendingRawInput && hasBufferedInput && wrappedInput) {
-        ds.pendingFollowUpInput = {
-          userPrompt: ds.pendingCodexAppText !== undefined || ds.pendingCodexAppFollowUps
-            ? [ds.pendingCodexAppText ?? '', ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n')
-            : pendingPrompt || ds.pendingFollowUps?.join('\n\n') || '',
-          cliInput: wrappedInput.content,
-          ...(typeof ds.pendingPromptEnqueuedAt === 'number'
-            && Number.isFinite(ds.pendingPromptEnqueuedAt) && ds.pendingPromptEnqueuedAt >= 0
-            ? { enqueuedAt: ds.pendingPromptEnqueuedAt }
-            : {}),
-          ...((ds.pendingFollowUpTurnIds?.at(-1) ?? ds.pendingFollowUpTurnId)
-            ? { turnId: ds.pendingFollowUpTurnIds?.at(-1) ?? ds.pendingFollowUpTurnId }
-            : {}),
-          ...(effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true && wrappedInput.codexAppInput
-            ? { codexAppInput: wrappedInput.codexAppInput }
-            : {}),
-          ...(wrappedInput.displayText ? { displayText: wrappedInput.displayText } : {}),
-          ...(wrappedInput.localImages?.length ? { localImages: wrappedInput.localImages } : {}),
-          codexAppInputGateFrozen: true,
-        };
+        ds.pendingFollowUpInput = buildPendingRawFollowUp(
+          ds, wrappedInput, effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true,
+        );
       }
       if (pendingRawInput) rememberLastCliInput(ds, pendingRawInput, pendingRawInput, ds.pendingRawTurnId ?? ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId);
       else if (hasBufferedInput && wrappedInput) rememberLastCliInput(ds, pendingPrompt, wrappedInput, ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId);
@@ -1039,14 +1079,15 @@ export async function commitRepoSelection(
           selfBot.botOpenId,
         ));
       }
-      const forkAccepted = forkWorker(
-        ds,
-        openingInput,
-        !emptyStart && !pendingRawInput && pendingTurnId ? {
-          turnId: pendingTurnId,
-          ...(ds.pendingTrustedCaller ? { trustedCaller: ds.pendingTrustedCaller } : {}),
-        } : false,
-      ) !== false;
+      const opening = !emptyStart && !pendingRawInput && pendingTurnId ? {
+        turnId: pendingTurnId,
+        ...(ds.pendingTrustedCaller ? { trustedCaller: ds.pendingTrustedCaller } : {}),
+      } : false;
+      const sourceMessageId = opening && ds.session.pendingRepoSetup?.mode === 'auto_worktree'
+        ? ds.session.turnReplyContexts?.[opening.turnId]?.sourceMessageId : undefined;
+      const forkAccepted = (opening && sourceMessageId
+        ? forkWorker(ds, openingInput, opening, observeAutoWorktreeOpeningReaction(ds, sourceMessageId, opening.turnId, sessionStillActive))
+        : forkWorker(ds, openingInput, opening)) !== false;
       if (!forkAccepted) return false;
       initialUserTurnAccepted = true;
       ds.pendingRepo = false;
@@ -1354,6 +1395,16 @@ export async function runAutoWorktreeCommit(deps: {
     redactPaths ? scrubWorktreeNoticeText(larkAppId, message, baseDir, undefined, literalPaths) : message;
   const notifyForAudience = async (message: string, ...literalPaths: Array<string | undefined>): Promise<unknown> =>
     notify(scrubForAudience(message, ...literalPaths));
+  const preparationTurnId = ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId;
+  const publishPreparationStage = async (stage: 'worktree_preparing' | 'session_starting'): Promise<boolean> => {
+    if (!preparationTurnId) return false;
+    try {
+      const { updateTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+      return await updateTurnReplyPreparationStage(ds, preparationTurnId, stage, anchor);
+    } catch {
+      return false; // preparation visuals never block session startup
+    }
+  };
   // Freeze the worker's sandbox decision on the session BEFORE the first
   // git/notice await: the fail-closed gate below and the later fork must consume
   // ONE snapshot. A dashboard `PUT /api/bot-sandbox` toggle landing during the
@@ -1374,8 +1425,20 @@ export async function runAutoWorktreeCommit(deps: {
   // during the up-to-30s build) — commitRepoSelection's forkWorker is what would
   // otherwise emit session.spawned, far too late.
   announcePendingRepoSession(ds);
+  // Hoisted so the fail-closed catch can terminalize the stage card it created.
+  let worktreeStageVisible = false;
   try {
     const { maybeCreateDefaultWorktree } = await import('../../services/default-worktree.js');
+    // The worktree stage is the unified-card replacement for the ordinary
+    // "creating worktree" notice, so the explicit notify=false opt-out must
+    // suppress it too; the session_starting stage still belongs to the turn card.
+    const worktreeNotifyEnabled = (() => {
+      try { return getBot(larkAppId).config.defaultWorkingDirAutoWorktreeNotify !== false; }
+      catch { return true; }
+    })();
+    worktreeStageVisible = worktreeNotifyEnabled
+      ? await publishPreparationStage('worktree_preparing')
+      : false;
     let committedUnderTargetLock = false;
     const commitCreated = async (creation: { path: string }) => {
       if (!ds.pendingRepo) return;
@@ -1396,6 +1459,8 @@ export async function runAutoWorktreeCommit(deps: {
     const wt = await maybeCreateDefaultWorktree(larkAppId, baseDir, {
       isBotDefaultDir: true, title, prompt, locale: localeForBot(larkAppId), notify: notifyForAudience, force, worktreePath, branch, reuseExisting,
       redactPaths,
+      suppressCreatingNotice: worktreeStageVisible,
+      suppressFailureNotice: worktreeStageVisible,
       ...(reuseExisting && worktreePath ? { commitCreated } : {}),
       // The gate consumes the session's FROZEN decision (recorded above before
       // any await), never live bot config — see freezeSessionSandboxDecision.
@@ -1418,6 +1483,7 @@ export async function runAutoWorktreeCommit(deps: {
       logger.info(`[${tag(ds)}] auto-worktree completion ignored — pendingRepo already consumed (session taken over)`);
       return;
     }
+    await publishPreparationStage('session_starting');
     // Commit even on fallback (wt.dir === baseDir) — the session must still start.
     // commitRepoSelection has its own /close + generation guards and, for a
     // pendingRepo session, folds any messages buffered during creation (pendingPrompt
@@ -1468,12 +1534,36 @@ export async function runAutoWorktreeCommit(deps: {
         logger.info(`[${tag(ds)}] auto-worktree fail-closed ignored — pendingRepo already consumed (session taken over): ${e.reason}`);
         return;
       }
-      logger.warn(`[${tag(ds)}] auto-worktree fail-closed (oncall sandbox, session refused): ${e.reason}`);
+      logger.warn(`[${tag(ds)}] auto-worktree fail-closed (${e.cause}, stage=${e.stage}, reason=${e.reasonCode}, session refused): ${e.reason}`);
       try {
-        await notifyForAudience(redactPaths
-          ? t('worktree.auto_fail_closed_safe', { error: e.reason }, localeForBot(larkAppId))
-          : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, localeForBot(larkAppId)),
-          baseDir, ...attachedWorktreePaths(e));
+        const locale = localeForBot(larkAppId);
+        const stage = t(`worktree.failure_stage.${e.stage ?? 'unknown'}`, undefined, locale);
+        const cause = e.cause ?? 'sandbox';
+        const errorSummary = e.stderrSummary || e.reason;
+        const message = cause === 'bot_config'
+          ? t('worktree.auto_fail_closed_policy', { stage, error: errorSummary }, locale)
+          : cause === 'unknown'
+            ? t('worktree.auto_fail_closed_unknown', { stage, error: errorSummary }, locale)
+            : redactPaths
+              ? t('worktree.auto_fail_closed_safe', { error: e.reason }, locale)
+              : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, locale);
+        // If the preparing card was published, terminalize THAT card with the
+        // refusal (one message) instead of leaving it stuck on "preparing" and
+        // posting a second text notice. Fall back to the text notice when no
+        // card is visible or the terminal PATCH fails.
+        let cardSettled = false;
+        if (worktreeStageVisible && preparationTurnId) {
+          try {
+            const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+            const safeMessage = scrubForAudience(message, baseDir, ...attachedWorktreePaths(e));
+            cardSettled = await settleTurnReplyPreparationStage(ds, preparationTurnId, anchor, safeMessage, {
+              owns: () => ds.pendingRepo === true,
+            });
+          } catch { cardSettled = false; }
+        }
+        if (!cardSettled && ds.pendingRepo) {
+          await notifyForAudience(message, baseDir, ...attachedWorktreePaths(e));
+        }
       } catch { /* notices are best-effort — never mask the refusal */ }
       // Re-check AFTER the await: the pendingRepo guard above only proves we
       // owned the session when the notice STARTED. A notifier adoption (etc.)
@@ -1504,6 +1594,23 @@ export async function runAutoWorktreeCommit(deps: {
     // when the forced /tw flow never had a repo picker card.
     const error = e instanceof Error ? e.message : String(e);
     logger.error(`[${tag(ds)}] auto-worktree commit failed (session recoverable on next message): ${error}`);
+    const failureNotice = t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId));
+    let preparationSettled = false;
+    if (worktreeStageVisible && preparationTurnId) {
+      try {
+        // Forced /tw and commit failures use the SAME visible preparation card.
+        // The session remains recoverable, so close the stale stage as ambiguous
+        // rather than leaving "preparing" forever or blocking a later final.
+        const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+        preparationSettled = await settleTurnReplyPreparationStage(
+          ds,
+          preparationTurnId,
+          anchor,
+          scrubForAudience(failureNotice, baseDir, ...attachedWorktreePaths(e)),
+          { phase: 'ambiguous', owns: () => ds.pendingRepo === true },
+        );
+      } catch { preparationSettled = false; }
+    }
     if (force && ds.pendingRepo) {
       // 显式 worktree（`/tw` 或头部 `/repo wt`）失败 fail closed：会话停在 pendingRepo，而这条
       // 路径从没发过选仓卡，所以把下一步说清楚——在话题内发 `/repo …` 选仓即可，消息已暂存。
@@ -1512,10 +1619,12 @@ export async function runAutoWorktreeCommit(deps: {
         // Same known-path list as the fail-closed branch: baseDir (which may
         // contain spaces and appear verbatim in a raw git error) plus any paths
         // structurally attached to the error.
-        await notifyForAudience(
-          t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId)),
-          baseDir, ...attachedWorktreePaths(e),
-        );
+        if (!preparationSettled) {
+          await notifyForAudience(
+            failureNotice,
+            baseDir, ...attachedWorktreePaths(e),
+          );
+        }
         await notifyForAudience(t('daemon.choose_repo_no_card', undefined, localeForBot(larkAppId)));
       } catch { /* best-effort */ }
     }
@@ -1758,6 +1867,7 @@ export function nextStepNoticeText(prompt: string): string {
 function cardClickTurnToastKey(reason: string): string {
   switch (reason) {
     case 'invalid_prompt': return 'card.next_step.invalid_prompt';
+    case 'stale_next_step': return 'card.next_step.stale';
     case 'expired': return 'card.click_turn.expired';
     case 'replayed': return 'card.click_turn.replayed';
     case 'no_identity': return 'card.click_turn.no_identity';
@@ -1941,6 +2051,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   if (value?.action?.startsWith('external_actor_authorization_') && deps.externalAuthorizationCardAction && larkAppId) {
     return deps.externalAuthorizationCardAction(data, larkAppId);
   }
+  if (value?.action?.startsWith('bytedcli_daily_')) {
+    return handleBytedcliDailyCardAction(data);
+  }
 
   // Check ALLOWED_USERS for sensitive actions.
   // Use the receiving bot's allowedUsers — the operator open_id in card actions
@@ -1960,11 +2073,99 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const result = runtime.decide({ id: value.proposalId, version: value.version, owner: operatorOpenId,
       decision: value.decision, card: { nonce: value.nonce, messageId: cardMessageId } });
     if (result === 'invalid_proposal' || result === 'superseded') return refused;
+    if (result === 'wiki_notes_confirmation_required') {
+      return {
+        toast: {
+          type: 'warning',
+          content: english
+            ? 'Review the full Wiki Markdown and approve in Dashboard'
+            : '请在 Dashboard 查看完整 Wiki 笔记 Markdown 后再批准',
+        },
+      };
+    }
     return {
       toast: { type: 'info', content: english ? 'Decision recorded' : '已记录操作' },
       afterAck: async () => {
         if (result === 'approved') runtime.processApplies();
         await runtime.refreshCard(value.proposalId);
+      },
+    };
+  }
+  if (value?.action === BOT_MEMORY_PROPOSAL_ACTION) {
+    const english = !!(larkAppId && localeForBot(larkAppId) === 'en');
+    const refused = { toast: { type: 'warning', content: english ? 'Owner required or card expired' : '仅主人可操作，或卡片已失效' } };
+    if (
+      !larkAppId
+      || !operatorOpenId
+      || !cardMessageId
+      || typeof value.proposalId !== 'string'
+      || typeof value.nonce !== 'string'
+      || (value.decision !== 'approve' && value.decision !== 'reject')
+    ) return refused;
+    const owner = getStrictOwnerOpenId(larkAppId);
+    if (!owner || operatorOpenId !== owner) return refused;
+    const memoryOpts = {
+      dataDir: config.session.dataDir,
+      listSessions: () => sessionStore.listSessionsStrict(),
+    };
+    const proposalId = value.proposalId;
+    const nonce = value.nonce;
+    const decision = value.decision;
+    const proposal = getBotMemoryProposal(larkAppId, proposalId, memoryOpts);
+    if (
+      !proposal
+      || proposal.status !== 'pending'
+      || !proposal.cardMessageId
+      || cardMessageId !== proposal.cardMessageId
+      || nonce !== proposal.nonce
+    ) return refused;
+    const resolveOpts = {
+      ...memoryOpts,
+      resolvedBy: `lark:${operatorOpenId}`,
+      cardNonce: nonce,
+      cardMessageId,
+    };
+    const refreshFallbackCard = async () => {
+      try {
+        const latest = getBotMemoryProposal(larkAppId, proposalId, memoryOpts);
+        if (!latest?.cardMessageId) return;
+        let botName = larkAppId;
+        try { botName = effectiveBotDisplayName(getBot(larkAppId), larkAppId); } catch { /* fallback to appId */ }
+        const path = `/#/bot-defaults?bot=${encodeURIComponent(larkAppId)}&tab=memory`;
+        const login = buildPlatformDashboardLoginUrl(path);
+        const origin = resolveDashboardOrigin();
+        const dashboardUrl = login?.startsWith('https://')
+          ? login
+          : (origin && /^https?:\/\//.test(origin) ? origin + path : undefined);
+        const cardJson = buildBotMemoryProposalCard(latest, { botName, english, dashboardUrl });
+        await updateMessage(larkAppId, latest.cardMessageId, cardJson);
+      } catch (refreshErr) {
+        logger.warn(`[bot-memory] fallback card refresh failed (${larkAppId}/${proposalId}): ${refreshErr instanceof Error ? refreshErr.message : String(refreshErr)}`);
+      }
+    };
+    return {
+      toast: {
+        type: 'info',
+        content: decision === 'approve'
+          ? (english ? 'Applying memory changes…' : '正在应用记忆变更…')
+          : (english ? 'Proposal rejected' : '已忽略本次记忆提案'),
+      },
+      afterAck: async () => {
+        try {
+          if (decision === 'approve') {
+            await approveBotMemoryProposal(larkAppId, proposalId, resolveOpts);
+          } else {
+            await rejectBotMemoryProposal(larkAppId, proposalId, resolveOpts);
+          }
+        } catch (err) {
+          const code = err instanceof BotMemoryError ? err.code : 'unknown';
+          logger.warn(`[bot-memory] card decision failed (${larkAppId}/${proposalId}, ${decision}, ${code}): ${err instanceof Error ? err.message : String(err)}`);
+          // approveBotMemoryProposal already fires onResolved when marking conflict;
+          // only fall back here for non-conflict errors to avoid duplicate updateMessage calls.
+          if (code !== 'proposal_conflict') {
+            await refreshFallbackCard();
+          }
+        }
       },
     };
   }
@@ -2188,6 +2389,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       ? value.delivery
       : undefined;
     const originChatName = typeof value.chat_name === 'string' ? value.chat_name : undefined;
+    const names: string[] = Array.isArray(value.target_names)
+      ? value.target_names.map((name: unknown) => typeof name === 'string' ? name : '')
+      : [];
+    // 新版申请卡透传的已确认身份；旧卡无此字段，逐项进入三态补全而不是默认 bot。
+    const targetIdentities: unknown = value.target_identities;
     // 全部 target 都得仍 pending 且 nonce 匹配，否则视为整卡失效。
     if (!targets.length || !grantChatId || !nonce || !targets.every(tt => checkNonce(larkAppId, grantChatId, tt, nonce))) {
       return { toast: { type: 'error', content: t('card.grant.toast_expired', undefined, loc) } };
@@ -2222,8 +2428,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'error', content: t('card.grant.toast_unsaved', undefined, loc) } };
       }
       if (delivery) {
-        const denyNames: string[] = Array.isArray(value.target_names) ? value.target_names : [];
-        notifyGrantRequesterInOrigin(larkAppId, grantChatId, 'deny', delivery, targets, denyNames, loc);
+        notifyGrantRequesterInOrigin(larkAppId, grantChatId, 'deny', delivery, targets, names, targetIdentities, loc);
       }
       return JSON.parse(buildGrantResultCard('deny', loc));
     }
@@ -2247,9 +2452,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     // 授权（talk-only）：grant_chat 写本群 chatGrants，grant_global 写全局 globalGrants，
     // 两者都绝不碰 allowedUsers（operate 只由 bots.json 配）。逐个落库，统计成功/失败。
     const kind = value.action === 'grant_global' ? 'global' as const : 'chat' as const;
-    const names: string[] = Array.isArray(value.target_names) ? value.target_names : [];
     const idToName = new Map<string, string>();
-    targets.forEach((tt, i) => idToName.set(tt, names[i] ?? ''));
+    const idToIdentity = new Map<string, unknown>();
+    targets.forEach((tt, i) => {
+      idToName.set(tt, names[i] ?? '');
+      idToIdentity.set(tt, Array.isArray(targetIdentities) ? targetIdentities[i] : undefined);
+    });
     // 先核销整张卡的 nonce（内存 + 磁盘）再落授权：核销落不了盘就不授权，否则旧 nonce 会在
     // daemon 重启后复活，迟到的回调能再授权一次、把额度和有效期重置。
     const claim = claimPendingGrant(larkAppId, grantChatId, targets, nonce);
@@ -2300,31 +2508,32 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     // 留着的话 isThrottled 会挡住失败 target 后续的自助申请直到 pending 过期（已落盘，重启也清不掉）。
     // 失败 target 可重新走 /grant 或自助申请；失败清单下面在原线程明确告知 owner，
     // 不做「撤卡 + 静默失败 + pending 永久卡住」。
-    // 一次查通讯录判定哪些 grantee 是真人（vs bot），结果同时供下面两处复用：
-    //   1. observed 花名册自动登记（只收 bot，剔真人）；
-    //   2. 通知卡 @ 渲染（只 @ 真人，bot 用纯文本名字 —— 见下方注释）。
-    // 缺 contact 读权限/查询瞬时失败 → 一律按 bot 处理（false）：登记侧沿用历史「全部登记」回退，
-    // 通知侧则把对方当 bot 不 @（宁可少 @ 一次真人，也不误唤醒 bot 拉空会话）。
-    const humanFlags = await Promise.all(granted.map(id => isHumanOpenId(larkAppId, id).catch(() => false)));
-    // /grant @bot 成功后顺带把「bot」目标登记进 observed 花名册（等价内部跑一次 /introduce），
-    // 授权 + 可点名一步到位。写的是 observed-bots-store（让本 daemon 能 @ 回对方），不影响
-    // isKnownPeerBot 接收闸（那查的是 cross-ref，两套独立存储），零额外路由权。best-effort。
-    // 真人**不**登记：查通讯录确认是真人就剔除，避免污染 <available_bots> 误导模型。
+    // 新卡直接沿用入站已确认身份；旧卡在这里补查。三态结果同时供花名册和 @ 渲染：
+    // 只有 identity==='bot' 才登记/纯文本，human 必 @，unknown 永不写 observed-bots。
+    const notifyTargets = await resolveGrantCardTargets(
+      larkAppId,
+      grantChatId,
+      granted,
+      granted.map(id => idToName.get(id) ?? ''),
+      granted.map(id => idToIdentity.get(id)),
+      delivery !== 'dm_p2p',
+    );
+    // /grant @bot 成功后顺带登记真实 bot 名。真人、unknown 以及 masked/空名字都不写入，
+    // 避免 41050 把真人连同 ou_… 占位名污染进 <available_bots>。
     try {
-      const botEntries = granted
-        .map((id, i) => ({ id, human: humanFlags[i] }))
-        .filter(x => !x.human)
-        .map(x => ({ openId: x.id, name: idToName.get(x.id) ?? '' }));
+      const botEntries = notifyTargets
+        .filter(target => target.identity === 'bot')
+        .map(target => ({ openId: target.openId, name: normalizeGrantTargetName(target.name, target.openId) ?? '' }))
+        .filter(target => target.name.length > 0);
       const skipped = granted.length - botEntries.length;
-      if (skipped > 0) logger.debug(`grant auto-introduce: skipped ${skipped} confirmed human target(s)`);
+      if (skipped > 0) logger.debug(`grant auto-introduce: skipped ${skipped} human/unknown/unnamed target(s)`);
       if (botEntries.length > 0) {
         recordObservedBots(config.session.dataDir, larkAppId, grantChatId, botEntries, 'introduce');
       }
     } catch (err) {
       logger.warn(`grant auto-introduce (observed) failed (grant still applied): ${err}`);
     }
-    // 通知卡的 grantee 渲染参数：bot 只用纯文本名字（不 <at>，否则唤醒对方 bot 误拉空会话），真人 @ 点名。
-    const notifyTargets = granted.map((id, i) => ({ openId: id, name: idToName.get(id) || undefined, isBot: !humanFlags[i] }));
+    // card-builder 对确认真人始终输出原生 <at>；确认 bot 只用纯文本，不能唤醒对方拉空会话。
     // 授权成功后：**就地 patch 原卡**为终态（正文直接 @ 被授权人 + 额度/有效期），这一张卡既是
     // 「已授权」结果态、又 ping 到被授权人——无需再单独发通知卡、也无需撤回原卡（申晗 2026-07-31
     // 反馈：直接在原卡更新即可）。同步返回该 body 即完成 in-place patch，避免 deleteMessage 与
@@ -2498,8 +2707,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       toast: { type: 'info', content: t('card.click_turn.pending', undefined, loc) },
       afterAck: () => accepted.run().then(async result => {
         const failed = result && typeof result === 'object' && 'ok' in result && result.ok === false;
-        const failureKey = failed && 'reason' in result && result.reason === 'expired'
-          ? 'card.click_turn.expired' : 'card.click_turn.delivery_failed';
+        const failureKey = failed && 'reason' in result && (result.reason === 'stale_next_step' || result.reason === 'expired')
+          ? cardClickTurnToastKey(result.reason) : 'card.click_turn.delivery_failed';
         try {
           if (nextStep && accepted.anchorId) {
             // Stays in the session's own thread, like the reply it came from.
@@ -2518,7 +2727,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     };
   }
 
-  if (isAskCardAction(value?.action)) {
+  if (isAskCardAction(value?.action) || readDropdownFormButton(action?.name)) {
     return handleAskCardAction(data, { larkAppId });
   }
 
@@ -4225,7 +4434,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (strictMode === 'p2p') {
         return reject(t('cmd.substitute.unsupported', undefined, loc));
       }
-      if (strictMode === 'topic' && getBot(receivedAppId).config.substituteMode?.topicGroups === false) {
+      if (strictMode === 'topic' && resolveEffectiveSubstituteMode(receivedAppId)?.topicGroups === false) {
         return reject(t('cmd.substitute.topic_disabled', undefined, loc));
       }
 
@@ -4250,7 +4459,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         if (!canOperate(receivedAppId, receivedChatId, operatorOpenId)) {
           return { ok: false, key: 'cmd.substitute.owner_only' };
         }
-        const liveCfg = getBot(receivedAppId).config.substituteMode;
+        const liveCfg = resolveEffectiveSubstituteMode(receivedAppId);
         if (liveCfg?.enabled !== true) return { ok: false, key: 'cmd.substitute.unsupported' };
         if (liveCfg.excludedChats?.includes(receivedChatId)) {
           return { ok: false, key: 'cmd.substitute.blocked' };
@@ -4814,9 +5023,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         await sessionReply(
           rootId,
           t(
-            ds.session.existingAppServerEndpoint
-              ? 'cmd.detach.existing_app_server_success'
-              : 'cmd.detach.success',
+            ds.session.sharedServer?.transport === 'agy-connect'
+              ? 'cmd.detach.antigravity_shared_server_success'
+              : ds.session.existingAppServerEndpoint
+                ? 'cmd.detach.existing_app_server_success'
+                : 'cmd.detach.success',
             undefined,
             locDs,
           ),
@@ -5080,7 +5291,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         await sessionReply(rootId, t('cmd.detach.residual', undefined, locDs));
         return;
       }
-      await sessionReply(rootId, t('card.action.disconnected', undefined, locDs));
+      await sessionReply(
+        rootId,
+        t(
+          ds.session.sharedServer?.transport === 'agy-connect'
+            ? 'cmd.detach.antigravity_shared_server_success'
+            : ds.session.existingAppServerEndpoint
+              ? 'cmd.detach.existing_app_server_success'
+              : 'card.action.disconnected',
+          undefined,
+          locDs,
+        ),
+      );
       logger.info(`[${tag(ds)}] Disconnected (adopt) via card button`);
     }
 
@@ -6501,6 +6723,21 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: 'success', content: t('card.action.compact_sent', { cliName: sessionCliDisplayName(ds) }, locDs) } };
     }
 
+    if (actionType === 'open_execution_details') {
+      const loc = localeForBot(ds?.larkAppId ?? larkAppId);
+      const rejected = () => ({ toast: { type: 'warning' as const, content: t('card.action.details_unavailable', undefined, loc) } });
+      if (!ds || !operatorOpenId || ds.larkAppId !== larkAppId || ds.session.status !== 'active'
+        || isSessionTransferring(ds) || isStreamingCardParkedOrPending(ds)
+        || rootId !== sessionAnchorId(ds) || value.session_id !== ds.session.sessionId
+        || !cardMessageId || cardMessageId !== ds.streamCardId || !ds.streamCardNonce || value.card_nonce !== ds.streamCardNonce
+        || (data.context?.open_chat_id && data.context.open_chat_id !== ds.chatId)
+        || typeof value.detail_token !== 'string') return rejected();
+      const result = openCodexAppDetails(ds, value.detail_token);
+      if (result === 'unavailable') return rejected();
+      return { toast: { type: 'info' as const, content: t(result === 'opening'
+        ? 'card.action.details_opening' : 'card.action.details_existing', undefined, loc) } };
+    }
+
     // bots.json streamingCardCommandButtons: type one configured slash command
     // into the live CLI, same raw passthrough as 「压缩」. The card names the
     // button by position + fingerprint; the command comes from live config.
@@ -7163,7 +7400,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!selected.threadId) return;
 
     const botCfg = getBot(ds.larkAppId).config;
-    if (botCfg.cliId !== 'codex-app' && !botCfg.existingAppServer) return;
+    const { isCodexExistingAppServerConfig } = await import('../../core/existing-app-server.js');
+    if (botCfg.cliId !== 'codex-app' && !isCodexExistingAppServerConfig(botCfg.existingAppServer)) return;
 
     const { listCodexAppThreads } = await import('../../services/codex-app-threads.js');
     let threads: Awaited<ReturnType<typeof listCodexAppThreads>>;
@@ -7202,6 +7440,106 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'error', content: t('cmd.codex_app_adopt.zero_injection_unsupported', undefined, localeForBot(ds.larkAppId)) } };
       }
       throw err;
+    }
+    if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
+    return;
+  }
+
+  // Handle Antigravity shared-server conversation select card
+  if (action?.value?.key === 'antigravity_shared_conv_select' && option) {
+    const rootId = action?.value?.root_id;
+    if (!rootId) return;
+
+    const sKey = larkAppId ? sessionKey(rootId, larkAppId) : rootId;
+    const ds = activeSessions.get(sKey);
+    if (!ds) return;
+    const sourceSession = ds.session;
+    if (isSessionTransferring(ds)) {
+      return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
+    }
+
+    if (!canOperate(ds.larkAppId, ds.chatId, operatorOpenId)) {
+      logger.info(`antigravity_shared_conv_select blocked for non-operator user: ${operatorOpenId} (chat=${ds.chatId})`);
+      return { toast: { type: 'error', content: t('card.grant.toast_no_repo_perm', undefined, localeForBot(ds.larkAppId)) } };
+    }
+
+    if (
+      ds.session.sharedServer
+      || ds.session.existingAppServerEndpoint
+      || ds.adoptedFrom
+      || ds.session.adoptedFrom
+    ) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.already_attached', undefined, localeForBot(ds.larkAppId)));
+      if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
+      return;
+    }
+
+    let selected: { conversationId: string };
+    try { selected = JSON.parse(option); } catch { return; }
+    if (!selected.conversationId) return;
+
+    const botCfg = getBot(ds.larkAppId).config;
+    const { isAntigravityExistingAppServerConfig } = await import('../../core/existing-app-server.js');
+    if (botCfg.cliId !== 'antigravity' || !isAntigravityExistingAppServerConfig(botCfg.existingAppServer)) return;
+
+    const { antigravitySharedBindingForSession } = await import('../../core/command-handler.js');
+    let sourceBinding: ReturnType<typeof antigravitySharedBindingForSession>;
+    try {
+      sourceBinding = antigravitySharedBindingForSession(ds, botCfg);
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, localeForBot(ds.larkAppId)));
+      return;
+    }
+    const { AgyCliServerClient } = await import('../../services/antigravity-shared-server.js');
+    const client = new AgyCliServerClient({
+      serverFile: sourceBinding.serverFile,
+      home: sourceBinding.home,
+    });
+    let target: Awaited<ReturnType<typeof client.getConversation>>;
+    try {
+      target = await client.getConversation(selected.conversationId);
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, localeForBot(ds.larkAppId)));
+      return;
+    }
+    if (
+      ds.session !== sourceSession
+      || ds.session.status !== 'active'
+      || activeSessions.get(sKey) !== ds
+      || isSessionTransferring(ds)
+    ) {
+      return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
+    }
+    if (
+      ds.session.sharedServer
+      || ds.session.existingAppServerEndpoint
+      || ds.adoptedFrom
+      || ds.session.adoptedFrom
+    ) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.already_attached', undefined, localeForBot(ds.larkAppId)));
+      if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
+      return;
+    }
+    if (!target) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.conversation_not_found', { conversationId: selected.conversationId }, localeForBot(ds.larkAppId)));
+      if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
+      return;
+    }
+
+    const { startAntigravitySharedConversationSession } = await import('../../core/command-handler.js');
+    try {
+      await startAntigravitySharedConversationSession(
+        target,
+        ds,
+        { activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan },
+        larkAppId,
+        sourceBinding,
+      );
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.start_failed', {
+        error: err?.message ?? String(err),
+      }, localeForBot(ds.larkAppId)));
+      return;
     }
     if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
     return;

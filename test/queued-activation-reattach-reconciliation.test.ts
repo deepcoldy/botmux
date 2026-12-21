@@ -11,9 +11,12 @@ import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { registerSessionContractPrimary } from '../src/core/session-contract-primary.js';
 import { controllerForSession, readPersistedExecutionContract } from '../src/core/session-controller.js';
 import { SessionEventGateway } from '../src/core/session-event-gateway.js';
-import { buildFollowUpCliInput, prepareFollowUpReforkInput, restoreActiveSessions } from '../src/core/session-manager.js';
+import { buildFollowUpCliInput, buildNewTopicCliInput, prepareFollowUpReforkInput, restoreActiveSessions } from '../src/core/session-manager.js';
+import { clearRoleCache, updateTeamRole, writeRoleInjectMode } from '../src/core/role-resolver.js';
+import * as transcripts from '../src/services/transcript-resolver.js';
+import * as costs from '../src/core/cost-calculator.js';
 import * as workerPool from '../src/core/worker-pool.js';
-import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { activeSessionKey, sessionKey, type DaemonSession } from '../src/core/types.js';
 import {
   classifyOfflineColdRestoreSettlement,
   classifyQueuedActivationInitPlan,
@@ -1062,6 +1065,340 @@ describe('WorkerSessionEventScope.inspectSubmissionGate & flushPending defense-i
     expect(events).toEqual(['ack']);
     await Promise.resolve();
     expect(events).toEqual(['ack', 'followup', 'redrive']);
+  });
+});
+
+describe('compact role through activation and restart', () => {
+  afterEach(() => clearRoleCache());
+  function setup(overrides: Partial<DaemonSession['session']> = {}, transcriptKind: 'claude' | 'codex' = 'claude') {
+    const path = join(createIsolatedDataDir(), 'native.jsonl');
+    writeFileSync(path, '');
+    let compactionSeq = 0;
+    const cliId = transcriptKind === 'codex' ? 'codex' as const : 'claude-code' as const;
+    vi.spyOn(transcripts, 'resolveSessionTranscriptPath').mockReturnValue({ path, kind: transcriptKind });
+    updateTeamRole(APP, { role: 'QUEUE_ROLE', injectMode: 'compact' });
+    const session = makeSession({ cliId, backendType: 'tmux', cliSessionId: 'claude-native', ...overrides });
+    const { sessionId, chatId } = session;
+    const identity = { sessionId, chatId, larkAppId: APP };
+    const read = () => sessionStore.getSessionFresh(sessionId)!;
+    const follow = (turnId: string) => buildFollowUpCliInput('follow', sessionId, { ...identity, turnId, cliId });
+    const compact = () => writeFileSync(path, `${JSON.stringify(transcriptKind === 'codex'
+      ? { type: 'compacted', id: `boundary-${++compactionSeq}` }
+      : { type: 'system', subtype: 'compact_boundary', uuid: `boundary-${++compactionSeq}` })}\n`, { flag: 'a' });
+    const worker = makeFakeWorker();
+    const ds = makeDaemonSession(session, { worker, hasHistory: true });
+    workerPool.__testOnly_setupWorkerHandlers(ds, worker);
+    const message = worker.listeners('message')[0];
+    const dispatch = (turnId: string) => {
+      const input = follow(turnId);
+      expect(workerPool.sendWorkerInput(ds, input, turnId)).toBe(true);
+      return input;
+    };
+    const start = (turnId: string) => message({ type: 'turn_execution_started', turnId, startedAtMs: Date.now() });
+    return { ds, identity, compact, read, follow, dispatch, start, message, path };
+  }
+
+  it('distinguishes a delayed input from a truncated transcript', async () => {
+    const { ds, path, compact, read, dispatch, follow, start, message } = setup({
+      compactRoleReceipt: { cliId: 'claude-code', count: 0 },
+    });
+    vi.useFakeTimers();
+    compact();
+    const old = follow('om_old');
+    await vi.advanceTimersByTimeAsync(90_000);
+    compact();
+    dispatch('om_new');
+    await message({ type: 'turn_input_committed', turnId: 'om_new' });
+    await start('om_new');
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(workerPool.sendWorkerInput(ds, old, 'om_old')).toBe(true);
+    await message({ type: 'turn_input_committed', turnId: 'om_old' });
+    await start('om_old');
+    expect(read().compactRoleReceipt?.count).toBe(2);
+    expect(follow('om_ordinary').content).not.toContain('QUEUE_ROLE');
+    writeFileSync(path, '');
+    expect(dispatch('om_short').content).not.toContain('QUEUE_ROLE');
+    await start('om_short');
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    compact();
+    expect(follow('om_after_reset').content).toContain('QUEUE_ROLE');
+  });
+
+  it('clamps a late stale observation to the reset count before checkpointing', async () => {
+    const { path, compact, read, follow, dispatch, start } = setup({
+      compactRoleReceipt: { cliId: 'claude-code', count: 5 },
+    });
+    // The persisted checkpoint predates a transcript reset; the new file holds 3.
+    for (let i = 0; i < 3; i++) compact();
+    dispatch('om_stale'); // frozen observation count 3
+    compact(); compact(); // file advances to 5; the current turn confirms it
+    dispatch('om_current');
+    await start('om_current');
+    expect(read().compactRoleReceipt?.count).toBe(5);
+    // Reset lands after the stale payload was assembled but before its start.
+    writeFileSync(path, '');
+    await start('om_stale');
+    // The stale 3 must not become the baseline over the reset count 0.
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    compact();
+    expect(follow('om_after_reset').content).toContain('QUEUE_ROLE');
+  });
+
+  it('does not raise the baseline with a frozen high observation after rebaseline', async () => {
+    const { path, compact, read, follow, dispatch, start } = setup({
+      compactRoleReceipt: { cliId: 'claude-code', count: 5 },
+    });
+    for (let i = 0; i < 5; i++) compact();
+    dispatch('om_old_high'); // frozen observation count 5
+    writeFileSync(path, ''); // transcript resets
+    dispatch('om_rebase'); // fresh observation count 0
+    await start('om_rebase');
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    await start('om_old_high'); // late stale start must not raise the checkpoint
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    compact(); // one genuine new compaction in the reset transcript
+    expect(follow('om_next').content).toContain('QUEUE_ROLE');
+  });
+
+  it('delivers a compaction that follows a transcript reset before rebaseline', async () => {
+    const { path, compact, dispatch, start, read, follow } = setup({
+      compactRoleReceipt: { cliId: 'claude-code', count: 5 },
+    });
+    writeFileSync(path, '');
+    compact();
+    expect(dispatch('om_first_after_reset').content).toContain('QUEUE_ROLE');
+    await start('om_first_after_reset');
+    expect(read().compactRoleReceipt?.count).toBe(1);
+    expect(follow('om_ordinary').content).not.toContain('QUEUE_ROLE');
+    compact();
+    expect(follow('om_after_second_compaction').content).toContain('QUEUE_ROLE');
+  });
+
+  it('does not consume a post-reset compaction that arrived after an old-epoch dispatch', async () => {
+    const { path, compact, dispatch, start, read, follow } = setup({
+      compactRoleReceipt: { cliId: 'claude-code', count: 5 },
+    });
+    for (let i = 0; i < 5; i++) compact();
+    dispatch('om_before_reset');
+    writeFileSync(path, '');
+    compact();
+    await start('om_before_reset');
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    expect(follow('om_after_reset').content).toContain('QUEUE_ROLE');
+  });
+
+  it('does not consume a new compaction after a second reset within the same numeric epoch', async () => {
+    const { path, compact, dispatch, start, read, follow } = setup({
+      compactRoleReceipt: { cliId: 'claude-code', count: 5 },
+    });
+    writeFileSync(path, '');
+    compact(); compact();
+    dispatch('om_first_reset');
+    writeFileSync(path, '');
+    compact();
+    await start('om_first_reset');
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    expect(follow('om_after_second_reset').content).toContain('QUEUE_ROLE');
+  });
+
+  it.each(['claude', 'codex'] as const)('detects a reset even when the replacement regrows to the same count (%s)', async transcriptKind => {
+    const { identity, path, compact, dispatch, start, read, follow } = setup({}, transcriptKind);
+    compact();
+    const input = dispatch('om_before_replacement');
+    expect(input.compactRole?.boundary).toBe('boundary-1');
+    writeFileSync(path, '');
+    compact();
+    expect(costs.getSessionCompactionObservation({
+      cliId: transcriptKind === 'codex' ? 'codex' : 'claude-code',
+      sessionId: identity.sessionId, cliSessionId: 'claude-native', fresh: true,
+    })?.boundaries).toEqual(['boundary-2']);
+    await start('om_before_replacement');
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    expect(follow('om_after_replacement').content).toContain('QUEUE_ROLE');
+  });
+
+  it.each(['claude', 'codex'] as const)('rejects an incrementally rebuilt transcript larger than the old offset (%s)', async transcriptKind => {
+    const { path, compact, dispatch, start, read, follow } = setup({}, transcriptKind);
+    compact();
+    dispatch('om_before_large_rebuild');
+    writeFileSync(path, '');
+    compact(); compact();
+    await start('om_before_large_rebuild');
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    expect(follow('om_after_large_rebuild').content).toContain('QUEUE_ROLE');
+  });
+
+  it('does not consume a compaction that happened after dispatch but before execution', async () => {
+    const { compact, read, follow, dispatch, start, message } = setup();
+    vi.useFakeTimers();
+    compact();
+    expect(dispatch('om_base').content).not.toContain('QUEUE_ROLE');
+    await message({ type: 'turn_input_committed', turnId: 'om_base' });
+    expect(read().compactRoleReceipt).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(90_000);
+    compact();
+    await start('om_base');
+    expect(read().compactRoleReceipt?.count).toBe(1);
+    expect(follow('om_discarded').content).toContain('QUEUE_ROLE');
+    expect(dispatch('om_next').content).toContain('QUEUE_ROLE');
+    expect(dispatch('om_concurrent').content).toContain('QUEUE_ROLE');
+    await message({ type: 'turn_input_rejected', turnId: 'om_concurrent', reason: 'cancelled' });
+    await start('om_next');
+    expect(read().compactRoleReceipt?.count).toBe(2);
+    expect(follow('om_after').content).not.toContain('QUEUE_ROLE');
+  });
+
+  it('handles cancellation, SQLite rollback and late native thread binding without a timer', async () => {
+    const { ds, compact, read, dispatch, start, message } = setup({ cliSessionId: undefined,
+      compactRoleReceipt: { cliId: 'claude-code', count: 0 } });
+    vi.useFakeTimers();
+    compact();
+    expect(dispatch('om_stop').content).toContain('QUEUE_ROLE');
+    await message({ type: 'turn_input_committed', turnId: 'om_stop' });
+    await message({ type: 'turn_terminal', turnId: 'om_stop', sessionId: ds.session.sessionId,
+      status: 'cancelled', errorCode: 'stopped_before_start' });
+    expect(dispatch('om_retry').content).toContain('QUEUE_ROLE');
+    await message({ type: 'turn_input_committed', turnId: 'om_retry' });
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('SQLITE_BUSY_TEST'); });
+    try { await start('om_retry'); }
+    finally { sessionStore.__testOnly_setBeforeRowPersist(undefined); }
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    expect(ds.session.compactRoleReceipt?.count).toBe(1);
+    ds.session.cliSessionId = 'late-thread';
+    sessionStore.updateSession(ds.session);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(read().compactRoleReceipt?.count).toBe(1);
+    expect(dispatch('om_bound').content).not.toContain('QUEUE_ROLE');
+    await start('om_bound');
+    expect(read().compactRoleReceipt?.nativeId).toBe('late-thread');
+  });
+
+  it('does not recheck the local compaction count if the active backend is remote at start', async () => {
+    const { ds, dispatch, start, read } = setup({ compactRoleReceipt: { cliId: 'claude-code', count: 2 } });
+    dispatch('om_short');
+    ds.initConfig = { cliId: 'claude-code', backendType: 'remote-runner' } as DaemonSession['initConfig'];
+    const reread = vi.spyOn(costs, 'getSessionCompactionCount');
+    await start('om_short');
+    expect(read().compactRoleReceipt?.count).toBe(2);
+    expect(reread).not.toHaveBeenCalled();
+  });
+
+  function bindOpeningWorker(cold: DaemonSession, worker: ReturnType<typeof makeFakeWorker>) {
+    worker.emit('message', { type: 'worker_ipc_ready' });
+    const init = worker.sent.find((m: any) => m.type === 'init');
+    const controller = controllerForSession(cold, true)!;
+    const scope = new WorkerSessionEventScope(init.sessionContract.session, init.sessionContract.worker);
+    const binding = scope.beginRuntime();
+    controller.reserveBinding(binding.bindingId, init.sessionContract.worker);
+    const runtime = controller.bindRuntime(binding.bindingId, init.sessionContract.worker, {
+      backend: 'tmux', physicalId: 'pid:8102:boot:1', nativeSessionId: cold.session.sessionId, proof: 'process_start',
+    });
+    scope.assign(binding.bindingId, runtime.ref);
+    const metadata = loadWorkerFunction<(msg: any) => any>('sessionEventMetadata', { workerSessionEventScope: scope });
+    const emit = (type: string, input = init, rawWithFollowUp = false) => scope.run(binding, () => worker.emit('message', metadata({
+      type, turnId: rawWithFollowUp ? input.turnId : input.followUpTurnId ?? input.turnId,
+      ...(rawWithFollowUp ? { rawWithFollowUp: true } : {}), dispatchAttempt: input.dispatchAttempt, startedAtMs: Date.now(),
+    })), input.sessionCommand?.execution);
+    return { init, emit };
+  }
+
+  it.each(['daemon', 'repo card'])('checkpoints the buffered opening after a native slash cold start via %s', async entry => {
+    const { ds, read, compact, follow } = setup();
+    const turnId = 'om_follow';
+    const worker = makeFakeWorker();
+    workerPool.__testOnly_setWorkerSpawner(() => worker);
+    const cold = makeDaemonSession(ds.session, {
+      pendingRawInput: '/goal start', pendingRawTurnId: entry === 'daemon' ? turnId : 'om_raw',
+      pendingFollowUps: ['first task', 'addition'], pendingFollowUpTurnIds: ['om_first', turnId],
+      pendingFollowUpTurnId: entry === 'daemon' ? turnId : undefined,
+      pendingRepo: entry === 'repo card',
+    });
+    if (entry === 'daemon') {
+      const { __testOnly_forkReservedInitialRawSession } = await import('../src/daemon.js');
+      __testOnly_forkReservedInitialRawSession(cold, []);
+    } else {
+      const { commitRepoSelection } = await import('../src/im/lark/card-handler.js');
+      vi.spyOn(await import('../src/core/session-manager.js'), 'getAvailableBots').mockResolvedValue([]);
+      expect(await commitRepoSelection({
+        ds: cold, rootId: cold.session.rootMessageId, larkAppId: APP,
+        activeSessions: new Map([[activeSessionKey(cold), cold]]), sessionReply: vi.fn(async () => 'om_reply'),
+      }, '/tmp', 'repo', { suppressConfirmReply: true })).toBe(true);
+    }
+    const { emit } = bindOpeningWorker(cold, worker);
+    emit('prompt_ready');
+    const raw = await vi.waitFor(() => {
+      const sent = worker.sent.find((m: any) => m.type === 'raw_input');
+      expect(sent).toBeDefined();
+      return sent;
+    });
+    expect(raw.content).toBe('/goal start');
+    expect(raw.turnId).toBe(entry === 'daemon' ? turnId : 'om_raw');
+    expect(raw.followUpContent).toContain('QUEUE_ROLE');
+    expect(raw.followUpTurnId).toBe(turnId);
+    // The literal slash write starts first. Its id can match the buffered
+    // opening even though the opening is still waiting for Enter.
+    vi.useFakeTimers();
+    emit('turn_execution_started', raw, true);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(read().compactRoleReceipt).toBeUndefined();
+    emit('turn_execution_started', raw);
+    await vi.waitFor(() => expect(read().compactRoleReceipt?.count).toBe(0));
+    expect(follow('om_before').content).not.toContain('QUEUE_ROLE');
+    compact();
+    const after = follow('om_after');
+    expect(after.content).toContain('QUEUE_ROLE');
+    expect(workerPool.sendWorkerInput(cold, after, 'om_after')).toBe(true);
+    const next = worker.sent.find((m: any) => m.type === 'message' && m.turnId === 'om_after');
+    expect(next).toBeDefined();
+    emit('turn_input_committed', next);
+    emit('turn_execution_started', next);
+    await vi.waitFor(() => expect(read().compactRoleReceipt?.count).toBe(1));
+    expect(follow('om_ordinary').content).not.toContain('QUEUE_ROLE');
+  });
+
+  it('does not reclaim a revoked mixed-caller turn from the buffered message list', async () => {
+    const { ds } = setup();
+    const { __testOnly_forkReservedInitialRawSession } = await import('../src/daemon.js');
+    workerPool.__testOnly_setWorkerSpawner(() => makeFakeWorker());
+    const cold = makeDaemonSession(ds.session, {
+      pendingRawInput: '/goal start', pendingFollowUps: ['a', 'b'], pendingFollowUpTurnIds: ['om_a', 'om_b'],
+    });
+    __testOnly_forkReservedInitialRawSession(cold, []);
+    expect(cold.pendingFollowUpInput?.cliInput).toContain('QUEUE_ROLE');
+    expect(cold.pendingFollowUpInput?.turnId).toBeUndefined();
+  });
+
+  it.each([true, false])('records the opening only on actual start (turn id known at build: %s)', async known => {
+    const { ds, identity, read, compact, follow } = setup();
+    const turnId = 'om_open';
+    const input = buildNewTopicCliInput('hello', identity.sessionId, 'claude-code', undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, { ...identity, turnId: known ? turnId : undefined });
+    const worker = makeFakeWorker();
+    workerPool.__testOnly_setWorkerSpawner(() => worker);
+    expect(input.compactRole?.count).toBe(0);
+    const cold = makeDaemonSession(ds.session);
+    expect(workerPool.forkWorker(cold, input, { resume: false, turnId })).toBe(true);
+    const { init, emit } = bindOpeningWorker(cold, worker);
+    expect(init?.turnId).toBe(turnId);
+    emit('turn_input_committed');
+    expect(read().compactRoleReceipt).toBeUndefined();
+    compact();
+    emit('turn_execution_started');
+    await vi.waitFor(() => expect(read().compactRoleReceipt?.count).toBe(0));
+    expect(follow('om_after').content).toContain('QUEUE_ROLE');
+  });
+
+  it('clears the saved count on a real mode change, not when a draft is abandoned', async () => {
+    const { identity, compact, read, follow, dispatch, start } = setup({ compactRoleReceipt: { cliId: 'claude-code', count: 0 } });
+    compact();
+    writeRoleInjectMode(APP, identity.chatId, 'every');
+    follow('om_draft');
+    expect(read().compactRoleReceipt?.count).toBe(0);
+    dispatch('om_every');
+    await start('om_every');
+    expect(read().compactRoleReceipt).toBeUndefined();
+    writeRoleInjectMode(APP, identity.chatId, 'compact');
+    expect(follow('om_back').content).not.toContain('QUEUE_ROLE');
   });
 });
 

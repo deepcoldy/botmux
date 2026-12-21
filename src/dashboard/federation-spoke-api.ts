@@ -32,6 +32,7 @@ import { loadBotConfigs, getBot, type BotConfig } from '../bot-registry.js';
 import { ensureDashboardLarkClient } from './lark-client.js';
 import { setBotCapability, clearBotCapability } from '../services/bot-profile-store.js';
 import { MAX_ROLE_BYTES, TeamRoleReadError, readTeamRoleInjectMode, readTeamRoleForDisplay, updateTeamRole, withTeamRoleLock } from '../core/role-resolver.js';
+import { isRoleInjectMode } from '../core/role-inject-mode.js';
 import { setBotOwner } from '../services/bot-owner-store.js';
 import { setDeploymentOwner } from '../services/deployment-identity.js';
 import { createPairing, getPairingStatus, consumePairing } from '../services/pairing-store.js';
@@ -430,13 +431,13 @@ export async function handleFederationSpokeApi(
         const conditional = body?.expectedRole !== undefined || body?.expectedInjectMode !== undefined;
         const mode = body?.injectMode;
         const expectedMode = body?.expectedInjectMode;
-        if (conditional && (typeof body.expectedRole !== 'string' || (expectedMode !== 'once' && expectedMode !== 'every'))) {
+        if (conditional && (typeof body.expectedRole !== 'string' || !isRoleInjectMode(expectedMode))) {
           jsonRes(res, 409, { ok: false, error: 'role_changed' });
           return true;
         }
         try {
           const value = updateTeamRole(larkAppId, {
-            role: String(body?.role ?? ''), ...(mode === 'once' || mode === 'every' ? { injectMode: mode } : {}),
+            role: String(body?.role ?? ''), ...(isRoleInjectMode(mode) ? { injectMode: mode } : {}),
           }, conditional ? { role: body.expectedRole, injectMode: expectedMode } : undefined, dataDir);
           if (!value) {
             jsonRes(res, 409, { ok: false, error: 'role_changed' });

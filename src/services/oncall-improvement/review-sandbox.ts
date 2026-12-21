@@ -35,7 +35,7 @@ export function canonicalReviewPath(path: string): string {
   }
 }
 
-const cliHomes = ['.claude', '.claude.json', '.codex', '.trae', '.qoder', '.atomcode'];
+const cliHomes = ['.claude', '.claude.json', '.codex', '.trae', '.qoder', '.atomcode', '.gemini'];
 
 // Review evidence never needs host authentication material. These roots are
 // ceilings for user grants (including an ancestor grant such as /etc), and the
@@ -172,6 +172,8 @@ export async function reviewSandboxArgs(input: ReviewSandboxInput, disableUserns
     return [...spec.args, '--bind', work, '/work', '--dir', home, '--bind', profileCopy, profile,
       ...['settings.json', 'config.toml', 'traecli.toml', 'api-key'].flatMap(file =>
         ['--ro-bind-try', join(profileCopy, file), join(profile, file)]),
+      ...(input.cliId === 'antigravity' ? ['hooks.json', 'mcp_config.json'].flatMap(file =>
+        ['--ro-bind', join(profileCopy, 'config', file), join(profile, 'config', file)]) : []),
       ...executableCarveOuts.flatMap(path => ['--ro-bind', path, path]), ...mounts,
       ...(isolated.stdinFile ? ['--perms', '0600', '--file', '5', isolated.stdinFile] : []),
       '--setenv', 'TMPDIR', '/tmp', '--'];

@@ -16,6 +16,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CODEX_REASONING_EFFORTS,
   cliModelMayKeepReasoningEffort,
+  codexAppResumeAppliesPinnedEffort,
+  codexAppResumeEffortPreservedNotice,
+  isCodexReasoningEffort,
   codexAppResumeRestoresReasoningEffort,
   codexReasoningEffortDroppedNotice,
   codexReasoningEffortsForModel,
@@ -36,7 +39,7 @@ import { resolveDispatchLaunchOverride } from '../src/core/dispatch-launch-contr
 import { isRemoteBackendType } from '../src/core/persistent-backend.js';
 import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import * as sessionStore from '../src/services/session-store.js';
-import type { CliAdapter } from '../src/adapters/cli/types.js';
+import { isCodexAppCliId, type CliAdapter } from '../src/adapters/cli/types.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const SIX = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -216,6 +219,129 @@ describe('launch-time gate', () => {
     expect(codexAppResumeRestoresReasoningEffort({
       cliId: 'codex', resume: true, cliSessionId: 'thread-1',
     })).toBe(false);
+  });
+
+  it('runs the live gate only for a codex-app resume that pins an effort', () => {
+    // The worker skip condition keys off this predicate: a model-effort resume
+    // override sends the level via settings/update and must be catalogue-gated.
+    const base = { cliId: 'codex-app', resume: true, cliSessionId: 'thread-1' } as const;
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, codexAppResumePin: 'model-effort' })).toBe(true);
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, codexAppResumePin: 'model' })).toBe(false);
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, codexAppResumePin: undefined })).toBe(false);
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, codexAppResumePin: null })).toBe(false);
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, resume: false, codexAppResumePin: 'model-effort' })).toBe(false);
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, cliSessionId: undefined, codexAppResumePin: 'model-effort' })).toBe(false);
+    // Forks never carry --resume-pin / settings-update, so they must not probe or notify.
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, forkSession: true, codexAppResumePin: 'model-effort' })).toBe(false);
+    expect(codexAppResumeAppliesPinnedEffort({ cliId: 'codex', resume: true, cliSessionId: 't', codexAppResumePin: 'model-effort' })).toBe(false);
+  });
+
+  it('defers user notification until the runner confirms the preserved level', async () => {
+    const cfg = { cliId: 'codex-app', model: 'gpt-5.5', reasoningEffort: 'ultra' };
+    const send = vi.fn();
+    const scope = {
+      lastInitConfig: cfg, resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice,
+      codexAppResumeEffortPreservedNotice, isCodexReasoningEffort, isCodexAppCliId,
+      loadCodexServiceTierCatalog: async () => [{ slug: cfg.model, reasoningEfforts: FOUR }],
+      isRemoteBackendType, log: vi.fn(), send, currentBotmuxTurnId: 'turn',
+    };
+    const gate = loadWorkerFunction<(...args: any[]) => Promise<string | undefined>>('codexLaunchReasoningEffort', scope);
+    expect(await gate(cfg, 'codex', {}, { notify: false })).toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
+    const marker = loadWorkerFunction<(...args: any[]) => Promise<boolean>>('handleTrustedCodexAppMarker', scope);
+    for (const actual of ['high', undefined]) {
+      expect(await marker('pin_effort_downgraded', { model: cfg.model, wanted: 'ultra', actual })).toBe(true);
+      expect(send).toHaveBeenCalledExactlyOnceWith({
+        type: 'user_notify', turnId: 'turn',
+        message: codexAppResumeEffortPreservedNotice({ model: cfg.model, wanted: 'ultra', actual }),
+      });
+      const message = send.mock.calls[0][0].message;
+      for (const value of [cfg.model, 'ultra', actual].filter(Boolean)) expect(message).toContain(value);
+      send.mockClear();
+    }
+  });
+
+  it('wordings differ between confirmed-unsupported and unconfirmed resume drops', () => {
+    const unsupported = codexAppResumeEffortPreservedNotice({ model: 'gpt-5.6-terra', wanted: 'ultra', actual: 'high' });
+    const unconfirmed = codexAppResumeEffortPreservedNotice({ model: 'gpt-5.6-terra', wanted: 'ultra', actual: 'high', unconfirmed: true });
+    expect(unconfirmed).not.toBe(unsupported);
+    for (const notice of [unsupported, unconfirmed]) {
+      for (const value of ['gpt-5.6-terra', 'ultra', 'high']) expect(notice).toContain(value);
+    }
+    expect(unconfirmed).not.toContain('不适用');
+  });
+
+  it('logs the unconfirmed label for the runner fresh-fallback drop marker', async () => {
+    // Second worker log site: the runner forwards the authoritative gate's
+    // verdict as launch_reasoning_dropped, including unconfirmed. The handler
+    // must not relabel it as a static-table verdict.
+    const log = vi.fn();
+    const send = vi.fn();
+    const scope = {
+      lastInitConfig: { cliId: 'codex-app' },
+      resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice,
+      codexAppResumeEffortPreservedNotice, isCodexReasoningEffort, isCodexAppCliId,
+      loadCodexServiceTierCatalog: async () => [],
+      isRemoteBackendType, log, send, currentBotmuxTurnId: 'turn',
+    };
+    const marker = loadWorkerFunction<(...args: any[]) => Promise<boolean>>('handleTrustedCodexAppMarker', scope);
+    expect(await marker('launch_reasoning_dropped', {
+      model: 'gpt-5.6-terra', effort: 'ultra', supported: [], catalog: false, unconfirmed: true,
+    })).toBe(true);
+    expect(log).toHaveBeenCalledOnce();
+    const line = String(log.mock.calls[0][0]);
+    expect(line).toContain('could not be confirmed');
+    expect(line).toContain('unconfirmed catalog');
+    expect(line).not.toContain('is not supported');
+    expect(line).not.toContain('static table');
+    expect(send).toHaveBeenCalledOnce();
+    // Build the expectation from the real notice helper so the assertion guards
+    // WHICH notice branch is selected without pinning its Chinese wording.
+    const expectedDrop = { effort: 'ultra' as const, supported: [] as const, catalog: false, unconfirmed: true as const };
+    expect(send.mock.calls[0][0].message)
+      .toBe(codexReasoningEffortDroppedNotice('gpt-5.6-terra', expectedDrop));
+  });
+
+  it('phrases an unconfirmed direct-launch drop as could-not-confirm, not unsupported', async () => {
+    // First worker log site (codexLaunchReasoningEffort): a custom wrapper whose
+    // required catalogue cannot attest the model is an unconfirmed verdict.
+    const log = vi.fn();
+    const send = vi.fn();
+    const gate = loadWorkerFunction<(cfg: any, cliBin: string, env: NodeJS.ProcessEnv) => Promise<string | undefined>>(
+      'codexLaunchReasoningEffort',
+      {
+        resolveCodexLaunchReasoningEffort, codexReasoningEffortDroppedNotice,
+        loadCodexServiceTierCatalog: vi.fn(async () => []),
+        isRemoteBackendType,
+        selectionKeyForBot: vi.fn(() => 'codex'),
+        isTtadkWrapper: vi.fn(() => false),
+        detectTtadkCodexCapabilities: vi.fn(async () => null),
+        log, send, currentBotmuxTurnId: 'turn',
+      },
+    );
+    const cfg = {
+      cliId: 'codex', wrapperCli: 'unregistered-custom-wrapper',
+      model: 'gpt-5.6-terra', reasoningEffort: 'ultra', backendType: 'tmux',
+    };
+    await expect(gate(cfg, '/fixture/codex', {})).resolves.toBeUndefined();
+    expect(log).toHaveBeenCalledOnce();
+    const line = String(log.mock.calls[0][0]);
+    expect(line).toContain('could not be confirmed');
+    expect(line).toContain('unconfirmed catalog');
+    expect(line).not.toContain('is not supported');
+    expect(line).not.toContain('static table');
+  });
+
+  it('drops ultra for gpt-5.5 at the launch gate even though the keep-rule is permissive', async () => {
+    // R2 P2: the resume-pin path must run this gate. The keep-rule's non-direct
+    // verdict can still vouch for ultra on gpt-5.5, but the full capability
+    // table (and the live catalogue) only advertises the common four, so the
+    // launch resolver drops ultra rather than persisting it.
+    const decision = await resolveCodexLaunchReasoningEffort({
+      cliId: 'codex-app', model: 'gpt-5.5', effort: 'ultra', loadCatalog: undefined,
+    });
+    expect(decision.effort).toBeUndefined();
+    expect(decision.dropped).toMatchObject({ effort: 'ultra', supported: ['low', 'medium', 'high', 'xhigh'] });
   });
 
   it('passes the common four through without asking the catalogue', async () => {

@@ -1,7 +1,7 @@
 import type { DaemonSession } from '../../core/types.js';
 import type { BotConfig } from '../../bot-registry.js';
 import { tracePromptDefaults } from '../../utils/oncall-trace-prompts.js';
-import { isOncallTraceEligible } from '../../services/oncall-trace.js';
+import { isOncallPromptEligible, isOncallTraceEligible } from '../../services/oncall-trace.js';
 import { recordTraceOrigin, type Signal, type TraceReportContext } from '../../services/oncall-trace-report.js';
 import { parseApiMessage, parseEventMessage, extractResources, type MessageResource } from './message-parser.js';
 import { getMessageDetail } from './client.js';
@@ -65,9 +65,23 @@ export function flushOncallOrigin(ds: Target, ctx: TraceReportContext) {
     .catch(() => logger.warn('[oncall-trace] Unable to archive inbound signal'));
 }
 
-export function oncallReportHint(bot: BotConfig, chatId: string, chatType: string | undefined, reminder = false) {
+/** Whether inbound daemon routing may stage origin.json for this chat type
+ *  and routing context. Actual collection eligibility is still gated by
+ *  stageOncallOrigin / isOncallTraceEligible and protected-result checks. */
+export function canRememberOncallOrigin(
+  chatType: string | undefined,
+  ctx: { crossChatThreadFollowUp?: unknown; completionProposalContinuation?: unknown; oncallPrivateIntake?: unknown },
+): boolean {
+  return (chatType === 'group' || chatType === 'p2p')
+    && !ctx.crossChatThreadFollowUp
+    && !ctx.completionProposalContinuation
+    && !ctx.oncallPrivateIntake;
+}
+
+export function oncallReportHint(bot: BotConfig, chatId: string, chatType: string | undefined,
+  reminder = false, chatDisplayName?: string) {
   if (bot.promptInjection === 'none' || bot.protectedResults || chatType !== 'group'
-    || !isOncallTraceEligible(bot, { chatId, chatType })) return '';
+    || !isOncallPromptEligible(bot, { chatId, chatType, chatDisplayName })) return '';
   const key = reminder ? 'followUp' : 'initial';
   return (bot.oncallTracePrompts?.[key] ?? tracePromptDefaults[key]) + '\n';
 }

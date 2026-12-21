@@ -2,9 +2,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CompactCodexProgress } from '../src/services/codex-app-progress.js';
 import { CodexBridgeQueue, CodexMidTurnReplyCollector, STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { shouldSuppressStructuredFallback, structuredFallbackKind, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
-import { CODEX_AUTH_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE, CODEX_TASK_FAILED_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, codexTaskFailureCode, drainCodexRollout, codexSessionIdFromRolloutPath, findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId, codexHistorySidIsOwned, isCodexRateLimitEvent, isExactCodexOutputLimitError, splitCodexEventsByCutoff, extractLastCodexTurn, scanCodexThreadSettings, readLatestCodexRuntime, codexCotEntriesFromResponseItem, type CodexBridgeEvent } from '../src/services/codex-transcript.js';
+import { codexRolloutFailureCode, CODEX_AUTH_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE, CODEX_TASK_FAILED_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, codexTaskFailureCode, drainCodexRollout, codexSessionIdFromRolloutPath, findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId, codexHistorySidIsOwned, isCodexRateLimitEvent, isExactCodexOutputLimitError, splitCodexEventsByCutoff, extractLastCodexTurn, scanCodexThreadSettings, readLatestCodexRuntime, codexCotEntriesFromResponseItem, type CodexBridgeEvent } from '../src/services/codex-transcript.js';
 
 import { codexEventsWithStableIds } from '../src/services/codex-rollout-replay.js';
 
@@ -691,6 +692,22 @@ describe('extractLastCodexTurn', () => {
   });
 });
 
+it('classifies structured native server failures without retrying free text or rejected requests', () => {
+  const error = { codex_error_info: 'internal_server_error', message: 'High demand, please try later.' };
+  expect(codexRolloutFailureCode(error)).toBe(CODEX_UPSTREAM_ERROR_CODE);
+  expect(codexRolloutFailureCode({ codexErrorInfo: 'internalServerError' })).toBe(CODEX_UPSTREAM_ERROR_CODE);
+  expect(codexRolloutFailureCode(error.message)).toBe(CODEX_TASK_FAILED_ERROR_CODE);
+  expect(codexRolloutFailureCode({ ...error, message: 'Unauthorized' })).toBe(CODEX_AUTH_ERROR_CODE);
+  expect(codexRolloutFailureCode({ ...error, message: '429 Too Many Requests' })).toBe(CODEX_RATE_LIMIT_ERROR_CODE);
+  expect(codexRolloutFailureCode({ ...error, message: 'invalid_request' })).toBe(CODEX_INVALID_REQUEST_ERROR_CODE);
+});
+
+it.each(['model_not_found', 'model_not_available', 'model_unavailable'])('keeps %s ahead of structured internal_server_error promotion', code => {
+  expect(codexRolloutFailureCode({
+    code, codex_error_info: 'internal_server_error', message: 'High demand, please try later.',
+  })).toBe(CODEX_MODEL_UNAVAILABLE_ERROR_CODE);
+});
+
 describe('codexTaskFailureCode (shared Codex-family failure classifier)', () => {
   it('keeps the exact output-limit discriminator separate from the shared classifier', () => {
     const exact = 'model output limit exceeded: max_output_tokens';
@@ -990,6 +1007,157 @@ describe('drainCodexRollout', () => {
       { kind: 'tool_call', id: 'native-2', name: 'shell', subject: "code --list-extensions --show-versions 2>/dev/null | rg -i 'openai|codex|chatgpt|continue|cline' | head -35" },
       { kind: 'tool_result', id: 'native-2', result: 'passed' },
     ]);
+  });
+
+  it.each(['exec_command', 'exec'])('preserves a deferred %s failure and its late diagnostic across polls', name => {
+    const call = name === 'exec_command'
+      ? { type: 'function_call', name, arguments: '{"cmd":"npm test"}' }
+      : { type: 'custom_tool_call', name, input: 'await tools.exec_command({ cmd: "npm test" })' };
+    writeFileSync(path, ev(userResponseItem('test')) + ev({ type: 'response_item', payload: { ...call, call_id: 'run' } }));
+    const first = drainTimeline(path, 0);
+    appendFileSync(path, ev({ type: 'response_item', payload: { call_id: 'run', type: call.type + '_output',
+      output: JSON.stringify({ output: 'progress\\n'.repeat(500) + 'Error: tail cause', metadata: { exit_code: 1 } }),
+    } }) + ev(assistantFinalResponseItem('done')));
+    const event = drainTimeline(path, first.newOffset).events.find(e => e.toolCompletion);
+    expect(event?.cotExitCode).toBe(1);
+    expect(event?.cotEntries?.at(-1)).toMatchObject({ id: 'run', result: expect.stringContaining('Error: tail cause') });
+  });
+
+  it.each(['custom_tool_call', 'function_call'])('ignores application exit_code in %s output across polls', type => {
+    writeFileSync(path, ev(userResponseItem('lookup')) + ev({ type: 'response_item', payload: {
+      type, name: 'catalog_lookup', call_id: 'lookup', arguments: '{}', input: '{}',
+    } }));
+    const first = drainTimeline(path, 0);
+    appendFileSync(path, ev({ type: 'response_item', payload: {
+      type: type + '_output', call_id: 'lookup', output: '{"output":"not found","metadata":{"exit_code":1}}',
+    } }));
+    for (const start of [0, first.newOffset]) {
+      const event = drainTimeline(path, start).events.find(e => e.cotEntries?.[0]?.kind === 'tool_result');
+      expect(event?.cotEntries?.[0]).toMatchObject({ result: 'not found' });
+      expect(event?.cotExitCode).toBeUndefined();
+    }
+  });
+
+  it.each([
+    ['function_call', ''], ['function_call', 'Error: stdin failed'],
+    ['custom_tool_call', ''], ['custom_tool_call', 'Error: stdin failed'],
+  ])('keeps direct write_stdin failures across polls without keystrokes (%s, %s)', (type, output) => {
+    const args = JSON.stringify({ session_id: 123, chars: 'private-keystrokes' });
+    writeFileSync(path, ev(userResponseItem('run')) + ev({ type: 'response_item', payload: {
+      type, name: 'write_stdin', call_id: 'stdin',
+      ...(type === 'function_call' ? { arguments: args } : { input: args }),
+    } }));
+    const first = drainTimeline(path, 0);
+    appendFileSync(path, ev({ type: 'response_item', payload: {
+      type: type + '_output', call_id: 'stdin', output: JSON.stringify({ output, metadata: { exit_code: 1 } }),
+    } }));
+    for (const start of [0, first.newOffset]) {
+      const events = drainTimeline(path, start).events;
+      const event = events.find(e => e.cotEntries?.[0]?.kind === 'tool_result');
+      expect(event?.cotExitCode).toBe(1);
+      expect(event?.cotEntries).toEqual([{ kind: 'tool_result', id: 'stdin', result: output }]);
+      const compact = new CompactCodexProgress(60_000, () => 1, 'codex');
+      const projected = events.flatMap(e => compact.project(e.cotEntries ?? [], e.cotExitCode));
+      expect(projected.at(-1)).toMatchObject({ id: 'stdin', compactStatus: 'failed' });
+      expect(JSON.stringify(events.flatMap(e => e.cotEntries))).not.toContain('private-keystrokes');
+    }
+  });
+
+  function mixedWrapper(commandIndex: number) {
+    const calls = ['tools.web__run({ query: "info" })'];
+    calls.splice(commandIndex, 0, 'tools.exec_command({ cmd: "npm test" })');
+    return ev(userResponseItem('check')) + ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call', name: 'exec', call_id: 'mixed',
+      input: 'await Promise.all([' + calls.join(', ') + '])',
+    } }) + ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call_output', call_id: 'mixed', output: '{"output":"Error: failed","metadata":{"exit_code":1}}',
+    } });
+  }
+
+  it.each([0, 1])('keeps wrapper status and output on command at index %i', index => {
+    writeFileSync(path, mixedWrapper(index) + ev(assistantFinalResponseItem('done')));
+    const event = drainTimeline(path, 0).events.find(e => e.toolCompletion);
+    expect(event?.cotExitCode).toEqual({ ['mixed:' + index]: 1 });
+    expect(event?.cotEntries?.[2 * index + 1]).toMatchObject({ id: 'mixed:' + index, result: 'Error: failed' });
+    expect(event?.cotEntries?.[2 * (1 - index) + 1]).toMatchObject({ id: 'mixed:' + (1 - index), result: '' });
+  });
+
+  it.each(['mixed', 'native', 'stdin-only'])('keeps wrapped write_stdin failures without exposing keystrokes (%s)', mode => {
+    const stdin = 'tools.write_stdin({ session_id: 7, chars: "private-keystrokes" })';
+    const input = mode === 'stdin-only' ? 'await ' + stdin
+      : 'await Promise.allSettled([tools.web__run({}), tools.exec_command({ cmd: "sleep 1" }), ' + stdin + '])';
+    writeFileSync(path, ev(userResponseItem('run')) + ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call', name: 'exec', call_id: 'wrapped', input,
+    } }));
+    const first = drainTimeline(path, 0);
+    appendFileSync(path, ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call_output', call_id: 'wrapped', output: '{"output":"Error: stdin failed","metadata":{"exit_code":1}}',
+    } }) + (mode === 'native' ? ev({ type: 'event_msg', payload: { type: 'item_completed', item: {
+      type: 'CommandExecution', id: 'native-sleep', command: ['bash', '-lc', 'sleep 1'], exit_code: 0, stdout: '',
+    } } }) : '') + ev(assistantFinalResponseItem('done')));
+    const id = mode === 'native' ? 'wrapped:2' : 'wrapped';
+    for (const events of [drainTimeline(path, 0).events, [...first.events, ...drainTimeline(path, first.newOffset).events]]) {
+      const entries = events.flatMap(e => e.cotEntries ?? []);
+      expect(JSON.stringify(entries)).not.toContain('private-keystrokes');
+      const event = events.find(e => e.cotEntries?.some(entry => entry.kind === 'tool_result' && entry.id === id));
+      expect(event?.cotExitCode).toEqual(mode === 'stdin-only' ? 1 : { [id]: 1 });
+      expect(entries).toContainEqual({ kind: 'tool_result', id, result: 'Error: stdin failed' });
+      const compact = new CompactCodexProgress(60_000, () => 1, 'codex');
+      const projected = events.flatMap(e => compact.project(e.cotEntries ?? [], e.cotExitCode));
+      expect(projected).toContainEqual(expect.objectContaining({ id, compactStatus: 'failed' }));
+    }
+  });
+
+  it.each(['write_stdin', 'exec_command', 'shell', 'shell_command'])('keeps a shared exit code on the wrapper with a second %s', name => {
+    const input = 'await Promise.allSettled([tools.exec_command({ cmd: "npm test" }), tools.web__run({}), '
+      + 'tools.' + name + '({})])';
+    writeFileSync(path, ev(userResponseItem('run')) + ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call', name: 'exec', call_id: 'batch', input,
+    } }) + ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call_output', call_id: 'batch', output: '{"output":"Error: npm test failed","metadata":{"exit_code":1}}',
+    } }) + ev(assistantFinalResponseItem('done')));
+    const event = drainTimeline(path, 0).events.find(e => e.toolCompletion);
+    expect(event?.cotExitCode).toEqual({ batch: 1 });
+    expect(event?.cotEntries).toMatchObject([
+      { kind: 'tool_call', id: 'batch', name: 'exec', args: '' },
+      { kind: 'tool_result', id: 'batch', result: 'Error: npm test failed' },
+      { kind: 'tool_call', id: 'batch:1', name: 'web__run' },
+      { kind: 'tool_result', id: 'batch:1', result: '' },
+    ]);
+  });
+
+  it('does not repeat a matched native failure on a remaining stdin poll', () => {
+    const error = 'Error: earlier exec failed';
+    writeFileSync(path, ev(userResponseItem('run')) + ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call', name: 'exec', call_id: 'batch',
+      input: 'await Promise.allSettled([tools.exec_command({ cmd: "false" }), tools.write_stdin({ session_id: 7 })])',
+    } }) + ev({ type: 'event_msg', payload: { type: 'item_completed', item: {
+      type: 'CommandExecution', id: 'native-false', command: ['bash', '-lc', 'false'], exit_code: 1, stderr: error,
+    } } }));
+    const first = drainTimeline(path, 0);
+    appendFileSync(path, ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call_output', call_id: 'batch', output: JSON.stringify({ output: error, metadata: { exit_code: 1 } }),
+    } }) + ev(assistantFinalResponseItem('done')));
+    for (const events of [drainTimeline(path, 0).events, [...first.events, ...drainTimeline(path, first.newOffset).events]]) {
+      const compact = new CompactCodexProgress(60_000, () => 1, 'codex');
+      const projected = events.flatMap(e => compact.project(e.cotEntries ?? [], e.cotExitCode));
+      expect(projected.filter(e => e.kind === 'tool_result' && e.compactStatus === 'failed'))
+        .toEqual([expect.objectContaining({ id: 'native-false' })]);
+      const poll = events.find(e => e.cotEntries?.some(entry => entry.kind === 'tool_call' && entry.name === 'write_stdin'));
+      expect(poll?.cotExitCode).toBeUndefined();
+      expect(poll?.cotEntries?.[1]).toMatchObject({ kind: 'tool_result', result: '' });
+    }
+  });
+
+  it('does not transfer command failure to web after native deduplication', () => {
+    writeFileSync(path, mixedWrapper(0) + ev({ type: 'event_msg', payload: { type: 'item_completed', item: {
+      type: 'CommandExecution', id: 'native-test', command: ['bash', '-lc', 'npm test'], exit_code: 1, stderr: 'Error: failed',
+    } } }) + ev(assistantFinalResponseItem('done')));
+    const events = drainTimeline(path, 0).events;
+    const web = events.find(e => e.cotEntries?.some(entry => entry.kind === 'tool_call' && entry.name === 'web__run'));
+    expect(web?.cotEntries).toMatchObject([{ kind: 'tool_call', name: 'web__run' }, { kind: 'tool_result', result: '' }]);
+    expect(web?.cotExitCode).toBeUndefined();
+    expect(events.find(e => e.cotEntries?.some(entry => entry.kind === 'tool_call' && entry.id === 'native-test'))?.cotExitCode).toBe(1);
   });
 
   it('preserves non-exec custom tools', () => {
@@ -1734,6 +1902,31 @@ describe('drainCodexRollout', () => {
     expect(r.events).toHaveLength(1);
     expect(r.events[0].kind).toBe('user');
     expect(r.events[0].text).toBe('actual prompt');
+  });
+
+  it('passes native and wrapped shell exit codes to the display observer without changing raw entries', () => {
+    const now = Date.parse('2026-04-29T07:00:00.000Z');
+    const q = new CodexBridgeQueue(() => now);
+    q.mark('lark-turn', 'test', now);
+    const seen: unknown[] = [];
+    q.setCotObserver((entries, turn, code) => {
+      for (const entry of entries) if (entry.kind === 'tool_result') seen.push([turn.turnId, entry, code]);
+    });
+    writeFileSync(path, [
+      userResponseItem('test'),
+      { type: 'event_msg', payload: { type: 'item_completed', item: {
+        type: 'CommandExecution', id: 'a', command: ['npm', 'test'], exit_code: 2, stderr: 'Error' } } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'shell', call_id: 'b', arguments: '{"command":"ls"}' } },
+      { type: 'response_item', payload: { type: 'function_call_output', call_id: 'b', output: '{"output":"done","metadata":{"exit_code":0}}' } },
+      { type: 'response_item', payload: { type: 'function_call', name: 'shell', call_id: 'c', arguments: '{"command":"false"}' } },
+      { type: 'response_item', payload: { type: 'function_call_output', call_id: 'c', output: '{"output":"","metadata":{"exit_code":1}}' } },
+    ].map(ev).join(''));
+    q.ingest(drainCodexRollout(path, 0).events);
+    expect(seen).toEqual([
+      ['lark-turn', { kind: 'tool_result', id: 'a', result: 'Error' }, 2],
+      ['lark-turn', { kind: 'tool_result', id: 'b', result: 'done' }, 0],
+      ['lark-turn', { kind: 'tool_result', id: 'c', result: '' }, 1],
+    ]);
   });
 
   it('emits cot events for reasoning summaries and tool calls between the turn boundaries', () => {

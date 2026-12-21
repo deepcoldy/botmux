@@ -3,7 +3,8 @@
  * turn: a background job, a detached script, a notification turn nobody sent,
  * a scheduled run without a registered executor. It is the latest person a
  * turn of this session ran as, else the bot owner. Every use re-checks the
- * person's live operate admission. `BOTMUX_AS` still requires a live-turn speaker proof.
+ * person's live admission: operate, or on a hosted bot talk in the session's
+ * chat. `BOTMUX_AS` still requires a live-turn speaker proof.
  *
  * Credentials are published under the pseudo turn `session:<open_id>` in the
  * proven store, the same way a registered background job publishes its own.
@@ -13,7 +14,9 @@ import { getBot, getOwnerOpenId, type BotConfig } from '../bot-registry.js';
 import { normalizeActorEmail } from '../cli/current-actor.js';
 import { localeForBot } from '../i18n/index.js';
 import { resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
-import { canOperate } from '../im/lark/event-dispatcher.js';
+import { findCurrentChatUserMembers } from '../im/lark/client.js';
+import { canOperate, evaluateRecoveryTalk, type ChatKind } from '../im/lark/event-dispatcher.js';
+import { personOf } from '../services/person-directory.js';
 import * as sessionStore from '../services/session-store.js';
 import { credentialSourceOf, type IdentityRouteTool } from '../services/trigger-user-auth.js';
 import type { Session } from '../types.js';
@@ -42,24 +45,71 @@ function configuredSessionPrincipalOpenId(
   return session.identityPrincipalOpenId ?? getOwnerOpenId(larkAppId);
 }
 
-function sessionPrincipalAdmission(larkAppId: string, chatId: string | undefined, openId: string): boolean {
-  try { return canOperate(larkAppId, chatId, openId); }
-  catch { return false; }
+interface SessionPrincipalAdmission {
+  allowed: boolean;
+  requiresMembership: boolean;
+  sourceChatId?: string;
 }
 
-/** The latest session principal only while that person still passes the bot's live operate gate. */
+function sessionPrincipalAdmissionSync(
+  larkAppId: string, chatId: string | undefined, openId: string, chatType: ChatKind | undefined,
+  allowUnprovenMembership: boolean,
+): SessionPrincipalAdmission {
+  try {
+    if (canOperate(larkAppId, chatId, openId)) return { allowed: true, requiresMembership: false };
+    if (getBot(larkAppId).config.larkTransport?.mode !== 'hosted') return { allowed: false, requiresMembership: false };
+    const person = personOf(openId);
+    const { verdict, sourceChatId, sourceChatType } = evaluateRecoveryTalk(
+      larkAppId, chatId, openId, undefined, person?.appId === larkAppId ? person.unionId : undefined, chatType,
+    );
+    if (!verdict.allowed) return { allowed: false, requiresMembership: false };
+    const requiresMembership = sourceChatType !== 'p2p'
+      && (verdict.reason === 'allowedChatGroup' || verdict.reason === 'oncall' || verdict.reason === 'chatGrant');
+    return {
+      allowed: allowUnprovenMembership || !requiresMembership,
+      requiresMembership,
+      sourceChatId,
+    };
+  } catch { return { allowed: false, requiresMembership: false }; }
+}
+
+async function sessionPrincipalAdmission(
+  larkAppId: string, chatId: string | undefined, openId: string, chatType: ChatKind | undefined,
+): Promise<boolean> {
+  const initial = sessionPrincipalAdmissionSync(larkAppId, chatId, openId, chatType, true);
+  if (!initial.allowed) return false;
+  if (!initial.requiresMembership) return true;
+  // evaluateTalk normally runs on an inbound message, whose existence proves
+  // current membership. A detached call has no such proof. Chat-wide and
+  // per-chat grants must not keep minting credentials after the person leaves;
+  // team/global permissions stay chat-independent, and a p2p source has no roster.
+  if (!initial.sourceChatId) return false;
+  try {
+    if (!(await findCurrentChatUserMembers(larkAppId, initial.sourceChatId, [openId])).has(openId)) return false;
+  } catch { return false; }
+  // Membership awaited: policy, blocklists and the talk source may have changed
+  // in the meantime. Never bring the pre-await verdict back as current authority.
+  return sessionPrincipalAdmissionSync(larkAppId, chatId, openId, chatType, true).allowed;
+}
+
+/** Synchronous daemon publication fallback. Offline chat-dependent talk legs
+ *  are handled by the async IPC resolvers, which can prove current membership. */
 export function sessionPrincipalOpenId(
-  session: Pick<Session, 'identityPrincipalOpenId' | 'chatId'>, larkAppId: string, chatId = session.chatId,
+  session: Pick<Session, 'identityPrincipalOpenId' | 'chatId' | 'chatType'>, larkAppId: string,
+  chatId = session.chatId, chatType = session.chatType,
 ): string | undefined {
   const openId = configuredSessionPrincipalOpenId(session, larkAppId);
-  return openId && sessionPrincipalAdmission(larkAppId, chatId, openId) ? openId : undefined;
+  return openId && sessionPrincipalAdmissionSync(larkAppId, chatId, openId, chatType, false).allowed ? openId : undefined;
 }
 
 interface SessionPrincipalContext {
   ds?: DaemonSession; session: Session; larkAppId: string; botConfig: BotConfig; openId: string; turnId: string;
+  chatId: string | undefined; chatType: ChatKind | undefined;
 }
 
-function sessionPrincipalContext(sessionDataDir: string, sessionId: string, as?: string, tool?: IdentityRouteTool): SessionPrincipalContext | null {
+function sessionPrincipalContextSnapshot(
+  sessionDataDir: string, sessionId: string, as?: string, tool?: IdentityRouteTool,
+): SessionPrincipalContext | null {
   const ds = findActiveBySessionId(sessionId);
   const session = ds?.session ?? sessionStore.getOwnedSession(sessionId);
   if (!session || session.status !== 'active' || sandboxBoolValue(session.sandbox)
@@ -80,16 +130,35 @@ function sessionPrincipalContext(sessionDataDir: string, sessionId: string, as?:
   }
   if ((ds?.reportedIdentityModel ? identityStorageModelForDaemonSession(ds) : readIdentityLayout(sessionDataDir, sessionId)) !== 'proven') return null;
   const chatId = ds?.chatId ?? session.chatId;
+  const chatType = ds?.chatType ?? session.chatType;
   const openId = as ?? configuredSessionPrincipalOpenId(session, larkAppId);
-  if (!openId?.startsWith('ou_') || !sessionPrincipalAdmission(larkAppId, chatId, openId)) return null;
-  return { ds, session, larkAppId, botConfig, openId, turnId: sessionPrincipalTurnId(openId) };
+  if (!openId?.startsWith('ou_')) return null;
+  return {
+    ds, session, larkAppId, botConfig, openId, turnId: sessionPrincipalTurnId(openId),
+    chatId, chatType,
+  };
 }
 
-function sessionPrincipalContextStillCurrent(input: {
+async function sessionPrincipalContext(
+  sessionDataDir: string, sessionId: string, as?: string, tool?: IdentityRouteTool,
+): Promise<SessionPrincipalContext | null> {
+  const ctx = sessionPrincipalContextSnapshot(sessionDataDir, sessionId, as, tool);
+  if (!ctx || !await sessionPrincipalAdmission(ctx.larkAppId, ctx.chatId, ctx.openId, ctx.chatType)) return null;
+  // The roster lookup was asynchronous. Re-read every synchronous gate and the
+  // identity tuple so a principal/chat/session replacement during that wait
+  // cannot authenticate itself with the old snapshot.
+  const current = sessionPrincipalContextSnapshot(sessionDataDir, sessionId, as, tool);
+  return current?.openId === ctx.openId && current.ds === ctx.ds
+    && current.session.sessionId === ctx.session.sessionId
+    && current.chatId === ctx.chatId && current.chatType === ctx.chatType ? current : null;
+}
+
+async function sessionPrincipalContextStillCurrent(input: {
   sessionDataDir: string; sessionId: string; tool?: IdentityRouteTool; as?: string;
-}, ctx: SessionPrincipalContext): boolean {
-  const current = sessionPrincipalContext(input.sessionDataDir, input.sessionId, input.as, input.tool);
-  return current?.openId === ctx.openId && current.ds === ctx.ds;
+}, ctx: SessionPrincipalContext): Promise<boolean> {
+  const current = await sessionPrincipalContext(input.sessionDataDir, input.sessionId, input.as, input.tool);
+  return current?.openId === ctx.openId && current.ds === ctx.ds
+    && current.chatId === ctx.chatId && current.chatType === ctx.chatType;
 }
 
 function strictBytecloud(sessionDataDir: string, sessionId: string, larkAppId: string): boolean {
@@ -129,7 +198,7 @@ function publishSessionPrincipal(sessionDataDir: string, sessionId: string, ctx:
 export async function resolveSessionPrincipalIdentity(input: {
   sessionDataDir: string; sessionId: string; tool: IdentityRouteTool; as?: string;
 }): Promise<{ larkAppId: string; identityTurnId: string; env: string } | null> {
-  const ctx = sessionPrincipalContext(input.sessionDataDir, input.sessionId, input.as, input.tool);
+  const ctx = await sessionPrincipalContext(input.sessionDataDir, input.sessionId, input.as, input.tool);
   if (!ctx) return null;
   const strict = () => input.tool !== 'lark-cli' && strictBytecloud(input.sessionDataDir, input.sessionId, ctx.larkAppId);
   if (strict()) return null;
@@ -140,7 +209,7 @@ export async function resolveSessionPrincipalIdentity(input: {
     recallProvenIdentityContent(input.sessionDataDir, input.sessionId, ctx.turnId, referenceTool), ctx.openId)) {
     await publishSessionPrincipal(input.sessionDataDir, input.sessionId, ctx);
   }
-  if (strict() || !sessionPrincipalContextStillCurrent(input, ctx)) return null;
+  if (strict() || !await sessionPrincipalContextStillCurrent(input, ctx)) return null;
   const env = current();
   return env ? { larkAppId: ctx.larkAppId, identityTurnId: ctx.turnId, env } : null;
 }
@@ -148,7 +217,7 @@ export async function resolveSessionPrincipalIdentity(input: {
 /** The session principal as a Git actor: the email the platform issued for, else the directory's. */
 export async function resolveSessionPrincipalActor(sessionDataDir: string, sessionId: string): Promise<
   { email: string; chatId: string; turnId: string } | { error: string }> {
-  const ctx = sessionPrincipalContext(sessionDataDir, sessionId);
+  const ctx = await sessionPrincipalContext(sessionDataDir, sessionId);
   if (!ctx) return { error: 'session has no principal' };
   const chatId = ctx.ds?.chatId ?? ctx.session.chatId;
   if (!chatId) return { error: 'session has no chat' };
@@ -162,7 +231,7 @@ export async function resolveSessionPrincipalActor(sessionDataDir: string, sessi
     if (identity?.openId === ctx.openId) email = identity.email;
   }
   if (!email) return { error: `principal ${ctx.openId} has no email from the platform or the contact directory` };
-  if (!sessionPrincipalContextStillCurrent({ sessionDataDir, sessionId }, ctx)) return { error: 'session principal admission changed' };
+  if (!await sessionPrincipalContextStillCurrent({ sessionDataDir, sessionId }, ctx)) return { error: 'session principal admission changed' };
   try { return { email: normalizeActorEmail(email), chatId, turnId: ctx.turnId }; }
   catch { return { error: `principal ${ctx.openId} has an unusable email` }; }
 }
@@ -171,13 +240,13 @@ export async function resolveSessionPrincipalActor(sessionDataDir: string, sessi
 export async function resolveSessionPrincipalLarkUser(input: {
   sessionDataDir: string; sessionId: string; botAppToken: ResolveBoundLarkUserCredentialInput['botAppToken'];
 }): Promise<BoundLarkUserCredential | null> {
-  const ctx = sessionPrincipalContext(input.sessionDataDir, input.sessionId, undefined, 'lark-cli');
+  const ctx = await sessionPrincipalContext(input.sessionDataDir, input.sessionId, undefined, 'lark-cli');
   if (!ctx) return null;
   const resolved = await resolveBoundLarkUserCredential({
     bot: ctx.botConfig, openId: ctx.openId, sessionId: input.sessionId, turnId: ctx.turnId, delegated: false,
     botAppToken: input.botAppToken,
   });
-  if (!sessionPrincipalContextStillCurrent(input, ctx)) return null;
+  if (!await sessionPrincipalContextStillCurrent(input, ctx)) return null;
   if (!resolved.ok && resolved.reason === 'platform' && definitelyNotAuthorized(resolved.error)) {
     await askPlatformToAuthorize({ botConfig: ctx.botConfig, openId: ctx.openId, sessionId: input.sessionId, turnId: ctx.turnId });
   }

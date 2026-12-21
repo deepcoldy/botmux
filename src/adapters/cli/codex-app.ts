@@ -55,7 +55,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       return [(cachedCodexBin ??= resolveCommandEntry(rawCodexBin))];
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
+    buildArgs({ sessionId, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, codexAppResumePin, codexAppResumePinGateDrop, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
       const args = [
         runnerArgv0('codex-app-runner', resolveRunnerPath('codex-app-runner.js', { testOverrideEnv: 'BOTMUX_TEST_CODEX_APP_RUNNER_PATH' })),
         '--session-id', sessionId,
@@ -84,6 +84,14 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       // app-server thread/start (model + config.model_reasoning_effort).
       pushOpt(args, '--model', model && model.trim() ? model.trim() : undefined);
       pushOpt(args, '--reasoning-effort', reasoningEffort);
+      if (resume && resumeSessionId && !forkSession && model && codexAppResumePin) {
+        args.push('--resume-pin', codexAppResumePin);
+        // Worker gate verdict for a rejected effort; runner honors it for
+        // notices/fallback instead of re-running a weaker second gate.
+        if (codexAppResumePinGateDrop) {
+          args.push('--resume-pin-gate-drop', JSON.stringify(codexAppResumePinGateDrop));
+        }
+      }
       // Only a missing-thread resume fallback probes in the runner. Fresh
       // starts were already judged by the worker; successful resumes use the
       // thread's persisted effort and must not probe at all.
@@ -122,7 +130,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         content,
         undefined,
         context?.turnId,
-        context?.codexAppSteerable,
+        context?.upgradeSteerToken ? { upgradeSteerToken: context.upgradeSteerToken } : context?.codexAppSteerable,
         context?.trustedCaller,
       );
     },
@@ -137,7 +145,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         content,
         codexAppInput,
         context?.turnId,
-        context?.codexAppSteerable,
+        context?.upgradeSteerToken ? { upgradeSteerToken: context.upgradeSteerToken } : context?.codexAppSteerable,
         context?.trustedCaller,
       );
     },

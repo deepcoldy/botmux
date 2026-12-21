@@ -155,7 +155,7 @@ export type AskResult =
        *  worker or turn that asked changed before the answer was returned, so
        *  the answer is not applied. */
       failureCode?: 'card_delivery_failed' | 'claimant_gone' | 'answer_undelivered' | 'cli_resolved' | 'execution_ended'
-        | 'permission_origin_changed' | 'click_only_card_not_interactive';
+        | 'permission_origin_changed' | 'click_only_card_not_interactive' | 'user_cancelled';
       cliOutcome?: CliPermissionOutcome;
       selected: null;
       by: null;
@@ -165,7 +165,7 @@ export type AskResult =
 
 const ASK_FAILURE_CODES: ReadonlySet<string> = new Set([
   'card_delivery_failed', 'claimant_gone', 'answer_undelivered', 'cli_resolved', 'execution_ended',
-  'permission_origin_changed', 'click_only_card_not_interactive',
+  'permission_origin_changed', 'click_only_card_not_interactive', 'user_cancelled',
 ]);
 function askNullableStringArray(value: unknown, questionCount?: number): boolean {
   return value === undefined || (Array.isArray(value) && value.every(item => item === null || typeof item === 'string')
@@ -226,6 +226,8 @@ export interface AskJsonOutput {
   /** Present only for `--timeout-default`: true when nobody answered and the preset key was
    *  applied (then `timedOut` is also true and the exit code is 125). */
   defaultApplied?: boolean;
+  /** Present when the user cancelled a dropdown form. No answer was submitted. */
+  cancelled?: true;
 }
 
 /** Feishu card header colours accepted by `--template`. */
@@ -253,8 +255,8 @@ export interface AskCardShell {
   template?: AskCardTemplate;
   /** Caller Markdown shown above the question, `<at>` tags already removed. */
   bodyMarkdown?: string;
-  /** `row`: the options become one row of buttons at the bottom; a click answers. */
-  layout?: 'row';
+  /** `row` answers on click; `dropdown` renders choices and inputs in one cancellable form. */
+  layout?: 'row' | 'dropdown';
   /** Option key applied when the deadline passes with no answer (result stays `timedOut`). */
   timeoutDefaultKey?: string;
 }

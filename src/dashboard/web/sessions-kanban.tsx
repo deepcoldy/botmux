@@ -71,6 +71,7 @@ export interface SessionsKanbanCallbacks {
   onInterrupt?: (row: any, button?: HTMLButtonElement) => void;
   onDetails: (row: any) => void;
   onHistory: (row: any) => void;
+  onPreloadHistory?: (row: any) => void;
   onMoveRows: (moves: SessionsKanbanMove[]) => void;
   /** 卡片唯一的「终端」入口：页面侧按身份决定开可操作终端还是只读终端。 */
   onOpenTerminal?: (row: any, button: HTMLButtonElement) => void;
@@ -676,6 +677,9 @@ function KanbanCardBase(props: {
       draggable={sessionSupports(row, 'board')}
       onClick={event => props.onCardClick(row, event)}
       onKeyDown={event => props.onCardKeyDown(row, event)}
+      onMouseEnter={() => callbacks.onPreloadHistory?.(row)}
+      onFocus={() => callbacks.onPreloadHistory?.(row)}
+      onPointerDown={() => callbacks.onPreloadHistory?.(row)}
       onDragStart={event => props.onDragStartCard(row, event)}
     >
       <div className="kanban-card-head">
@@ -796,6 +800,7 @@ const KanbanCard = memo(KanbanCardBase, (prev, next) => {
     || a.onDetails !== b.onDetails
     || a.onToggleSelect !== b.onToggleSelect
     || a.onHistory !== b.onHistory
+    || a.onPreloadHistory !== b.onPreloadHistory
     || a.onOpenTerminal !== b.onOpenTerminal
     || a.onRename !== b.onRename
     || a.onRestart !== b.onRestart

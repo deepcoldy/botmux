@@ -1,0 +1,1299 @@
+import type React from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { FieldTitle, ToggleRow } from './dashboard-components.js';
+import { ModalDialog } from './modal-dialog.js';
+import { resolveSubstituteTarget, type SubstituteTargetResolution } from './substitute-target-api.js';
+import { useT } from './react-hooks.js';
+import type { SubstituteTarget } from '../../bot-registry.js';
+import {
+  DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+  DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES,
+  PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES,
+  PERSONAL_SUBSTITUTE_PREFIX_MAX,
+  PERSONAL_SUBSTITUTE_PROMPT_MAX,
+  parsePersonalSubstitutePrefixText,
+  validatePersonalSubstituteCommandConflicts,
+  type PersonalSubstituteGlobalConfig,
+} from '../../core/personal-substitute-config.js';
+import { OWNER_SEND_SIGNATURE_MAX } from '../../core/owner-send-signature.js';
+
+export interface PersonalSubstituteBotOption {
+  larkAppId: string;
+  botName: string | null;
+  cliId: string;
+  online: boolean;
+  legacyReplyAsOwner: boolean;
+  readOnlySupported: boolean;
+  defaultOwnerTarget?: SubstituteTarget;
+}
+
+export type PersonalSubstituteSaveConfig = Omit<PersonalSubstituteGlobalConfig, 'targetBotAppId'> & {
+  targetBotAppId: string | null;
+};
+
+export type PersonalSubstituteSettingsValue = Required<Omit<
+  PersonalSubstituteGlobalConfig,
+  'targetBotAppId' | 'dutyMode'
+>> & {
+  targetBotAppId: string | null;
+  dutyMode: {
+    enabled: boolean;
+    until?: number;
+    allowMentionWithoutPrefix: boolean;
+    allowDmWithoutPrefix: boolean;
+  };
+  botOptions: PersonalSubstituteBotOption[];
+  defaultOwnerTarget: SubstituteTarget | null;
+  legacyOwnerBotAppIds: string[];
+};
+
+type BridgeStatus = {
+  kind: 'idle' | 'checking' | 'ready' | 'degraded' | 'unavailable';
+  count: number;
+  inboundCount: number;
+};
+
+type MigrationStatus = {
+  kind: 'pending' | 'success' | 'partial' | 'error';
+  failedBotAppIds?: string[];
+  detail?: string;
+} | null;
+
+const TARGET_ID_FIELDS = ['openId', 'userId', 'unionId', 'email', 'appId'] as const;
+type TargetIdField = typeof TARGET_ID_FIELDS[number];
+
+function stringList(raw: unknown, fallback: string[] = []): string[] {
+  if (!Array.isArray(raw)) return [...fallback];
+  return raw.filter((value): value is string => typeof value === 'string');
+}
+
+function parseTargets(raw: unknown): SubstituteTarget[] {
+  if (!Array.isArray(raw)) return [];
+  const targets: SubstituteTarget[] = [];
+  for (const value of raw) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const source = value as Record<string, unknown>;
+    const target: SubstituteTarget = {};
+    for (const field of [...TARGET_ID_FIELDS, 'name', 'avatarUrl'] as const) {
+      if (typeof source[field] === 'string') target[field] = source[field] as string;
+    }
+    if (TARGET_ID_FIELDS.some(field => !!target[field]?.trim())) targets.push(target);
+  }
+  return targets;
+}
+
+function parseBotOptions(raw: unknown): PersonalSubstituteBotOption[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((value): PersonalSubstituteBotOption[] => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+    const source = value as Record<string, unknown>;
+    if (typeof source.larkAppId !== 'string' || !source.larkAppId) return [];
+    const defaultOwnerTarget = parseTargets([source.defaultOwnerTarget])[0];
+    return [{
+      larkAppId: source.larkAppId,
+      botName: typeof source.botName === 'string' ? source.botName : null,
+      cliId: typeof source.cliId === 'string' ? source.cliId : '',
+      online: source.online === true,
+      legacyReplyAsOwner: source.legacyReplyAsOwner === true,
+      readOnlySupported: source.readOnlySupported === true,
+      ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
+    }];
+  });
+}
+
+/** Friendly, fully editable projection of the machine-wide policy. Runtime-only
+ * bot metadata stays beside (never inside) the payload returned for saving. */
+export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstituteSettingsValue {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw as Record<string, unknown>
+    : {};
+  const duty = source.dutyMode && typeof source.dutyMode === 'object' && !Array.isArray(source.dutyMode)
+    ? source.dutyMode as Record<string, unknown>
+    : {};
+  const ownerPresence = source.ownerPresencePauseMinutes;
+  return {
+    enabled: source.enabled === true,
+    targetBotAppId: typeof source.targetBotAppId === 'string' && source.targetBotAppId.trim()
+      ? source.targetBotAppId.trim()
+      : null,
+    enableGroup: source.enableGroup !== false,
+    enableDm: source.enableDm !== false,
+    chatScope: source.chatScope === 'allowlist' || source.chatScope === 'blocklist' ? source.chatScope : 'all',
+    chats: stringList(source.chats),
+    excludedChats: stringList(source.excludedChats),
+    allowExternal: source.allowExternal === true,
+    targets: parseTargets(source.targets),
+    replyMode: source.replyMode === 'thread' ? 'thread' : 'quote',
+    topicGroups: source.topicGroups !== false,
+    topicActiveSessionTrigger: source.topicActiveSessionTrigger !== false,
+    disableControlCard: source.disableControlCard === true,
+    requireMention: source.requireMention !== false,
+    triggerPrefixes: stringList(source.triggerPrefixes, [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES]),
+    groupRequirePrefix: source.groupRequirePrefix !== false,
+    dmRequirePrefix: source.dmRequirePrefix !== false,
+    keywords: stringList(source.keywords),
+    trustedSenderOpenIds: stringList(source.trustedSenderOpenIds),
+    ignoredSenderOpenIds: stringList(source.ignoredSenderOpenIds),
+    ignoreMentionsBetweenTargets: source.ignoreMentionsBetweenTargets === true,
+    dutyMode: {
+      enabled: duty.enabled === true,
+      ...(Number.isSafeInteger(duty.until) && (duty.until as number) >= 0 ? { until: duty.until as number } : {}),
+      allowMentionWithoutPrefix: duty.allowMentionWithoutPrefix !== false,
+      allowDmWithoutPrefix: duty.allowDmWithoutPrefix === true,
+    },
+    ownerPresencePauseMinutes: Number.isSafeInteger(ownerPresence)
+      && (ownerPresence as number) >= 0
+      && (ownerPresence as number) <= PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES
+      ? ownerPresence as number
+      : 0,
+    explicitPrefixBypassesPresencePause: source.explicitPrefixBypassesPresencePause !== false,
+    pauseCommand: typeof source.pauseCommand === 'string' ? source.pauseCommand : '',
+    resumeCommand: typeof source.resumeCommand === 'string' ? source.resumeCommand : '',
+    customPrompt: typeof source.customPrompt === 'string' ? source.customPrompt : '',
+    ownerSendSignature: typeof source.ownerSendSignature === 'string'
+      ? source.ownerSendSignature
+      : DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+    readOnlyTools: source.readOnlyTools !== false,
+    botOptions: parseBotOptions(source.botOptions),
+    defaultOwnerTarget: parseTargets([source.defaultOwnerTarget])[0] ?? null,
+    legacyOwnerBotAppIds: stringList(source.legacyOwnerBotAppIds).filter(Boolean),
+  };
+}
+
+function normalizedList(values: string[]): string[] {
+  return [...new Set(values
+    .flatMap(value => value.split(/[\r\n,，;；]+/u))
+    .map(value => value.trim())
+    .filter(Boolean))];
+}
+
+function normalizedTargets(targets: SubstituteTarget[]): SubstituteTarget[] {
+  return targets.flatMap((source): SubstituteTarget[] => {
+    const target: SubstituteTarget = {};
+    for (const field of [...TARGET_ID_FIELDS, 'name', 'avatarUrl'] as const) {
+      const value = source[field]?.trim();
+      if (value) target[field] = value;
+    }
+    return TARGET_ID_FIELDS.some(field => !!target[field]) ? [target] : [];
+  });
+}
+
+/** Build the complete known config. Null targets and blank command overrides
+ * are intentional wire values: the settings writer removes those persisted
+ * fields after merging, so omission would incorrectly retain the old value. */
+export function personalSubstituteConfigForSave(
+  value: PersonalSubstituteSettingsValue,
+  ownerPresencePauseMinutes = value.ownerPresencePauseMinutes,
+): PersonalSubstituteSaveConfig {
+  return {
+    enabled: value.enabled,
+    targetBotAppId: value.targetBotAppId,
+    enableGroup: value.enableGroup,
+    enableDm: value.enableDm,
+    chatScope: value.chatScope,
+    chats: normalizedList(value.chats),
+    excludedChats: normalizedList(value.excludedChats),
+    allowExternal: value.allowExternal,
+    targets: normalizedTargets(value.targets),
+    replyMode: value.replyMode,
+    topicGroups: value.topicGroups,
+    topicActiveSessionTrigger: value.topicActiveSessionTrigger,
+    disableControlCard: value.disableControlCard,
+    requireMention: value.requireMention,
+    triggerPrefixes: parsePersonalSubstitutePrefixText(value.triggerPrefixes.join('\n')),
+    groupRequirePrefix: value.groupRequirePrefix,
+    dmRequirePrefix: value.dmRequirePrefix,
+    keywords: normalizedList(value.keywords),
+    trustedSenderOpenIds: normalizedList(value.trustedSenderOpenIds),
+    ignoredSenderOpenIds: normalizedList(value.ignoredSenderOpenIds),
+    ignoreMentionsBetweenTargets: value.ignoreMentionsBetweenTargets,
+    dutyMode: {
+      enabled: value.dutyMode.enabled,
+      ...(value.dutyMode.until !== undefined ? { until: value.dutyMode.until } : {}),
+      allowMentionWithoutPrefix: value.dutyMode.allowMentionWithoutPrefix,
+      allowDmWithoutPrefix: value.dutyMode.allowDmWithoutPrefix,
+    },
+    ownerPresencePauseMinutes,
+    explicitPrefixBypassesPresencePause: value.explicitPrefixBypassesPresencePause,
+    pauseCommand: value.pauseCommand.trim(),
+    resumeCommand: value.resumeCommand.trim(),
+    customPrompt: value.customPrompt,
+    ownerSendSignature: value.ownerSendSignature,
+    readOnlyTools: value.readOnlyTools,
+  };
+}
+
+function targetIdField(target: SubstituteTarget): TargetIdField {
+  // Preserve the user's editable resolver input across a save/reload. Otherwise
+  // an email + resolved openId row would appear to bounce back to Open ID.
+  if (target.email?.trim()) return 'email';
+  if (target.appId?.trim()) return 'appId';
+  return TARGET_ID_FIELDS.find(field => !!target[field]?.trim()) ?? 'openId';
+}
+
+type OwnerDefaultSource = 'bot' | 'deployment';
+type TargetRowResolution = {
+  ok: boolean;
+  name?: string;
+  avatarUrl?: string;
+  appId?: string;
+  reason?: SubstituteTargetResolution['reason'];
+  detail?: string;
+};
+type PersonalSubstituteTargetRow = {
+  key: number;
+  idField: TargetIdField;
+  idValue: string;
+  name: string;
+  persisted: SubstituteTarget;
+  originalIdField?: TargetIdField;
+  autoOwnerSource?: OwnerDefaultSource;
+  /** Refresh started but has not confirmed this automatic identity yet. */
+  autoOwnerInvalid?: boolean;
+  resolving?: boolean;
+  resolution?: TargetRowResolution;
+};
+
+function defaultOwnerFor(
+  value: PersonalSubstituteSettingsValue,
+  targetBotAppId: string | null = value.targetBotAppId,
+): { target: SubstituteTarget; source: OwnerDefaultSource } | null {
+  if (!targetBotAppId) return null;
+  const bot = value.botOptions.find(option => option.larkAppId === targetBotAppId);
+  if (bot?.defaultOwnerTarget) return { target: bot.defaultOwnerTarget, source: 'bot' };
+  return value.defaultOwnerTarget ? { target: value.defaultOwnerTarget, source: 'deployment' } : null;
+}
+
+function autoOwnerKey(targetBotAppId: string, target: SubstituteTarget): string {
+  return `${targetBotAppId}\0${TARGET_ID_FIELDS.map(field => target[field]?.trim() ?? '').join('\0')}`;
+}
+
+function sameTargetIdentity(target: SubstituteTarget, defaultTarget: SubstituteTarget): boolean {
+  const exact = TARGET_ID_FIELDS.every(field =>
+    (target[field]?.trim() ?? '') === (defaultTarget[field]?.trim() ?? ''));
+  if (exact) return true;
+  // Resolving an automatic unionId adds its app-scoped openId. Conversely,
+  // resolving a declared openId+unionId pair may retain only the openId. Keep
+  // that row marked automatic across the save response, but never ignore a
+  // conflicting identifier or an unrelated App ID / email / userId.
+  if (target.appId || target.email || target.userId) return false;
+  if (defaultTarget.unionId && target.unionId === defaultTarget.unionId) {
+    return !defaultTarget.openId || !target.openId || target.openId === defaultTarget.openId;
+  }
+  if (defaultTarget.openId && target.openId === defaultTarget.openId) {
+    return (!defaultTarget.unionId && !target.unionId)
+      || (!!defaultTarget.unionId && (!target.unionId || target.unionId === defaultTarget.unionId));
+  }
+  return false;
+}
+
+/** Convert one stable editor row to the persisted identity. Editing the selected
+ * field drops every previously resolved person ID/avatar until the new value is
+ * resolved; otherwise a changed email could silently save the previous owner. */
+function targetForRow(row: PersonalSubstituteTargetRow): SubstituteTarget | null {
+  const idValue = row.idValue.trim();
+  if (!idValue) return null;
+  const name = row.name.trim();
+  if (row.idField === 'appId') return { appId: idValue, ...(name ? { name } : {}) };
+  const idEdited = row.persisted[row.idField]?.trim() !== idValue
+    || (row.originalIdField !== undefined && row.originalIdField !== row.idField);
+  const target: SubstituteTarget = idEdited ? {} : { ...row.persisted };
+  if (idEdited) {
+    for (const field of TARGET_ID_FIELDS) delete target[field];
+    delete target.avatarUrl;
+  }
+  target[row.idField] = idValue;
+  if (name) target.name = name;
+  else delete target.name;
+  return target;
+}
+
+function dateTimeLocalValue(epoch?: number): string {
+  if (epoch === undefined) return '';
+  const date = new Date(epoch);
+  if (!Number.isFinite(date.getTime())) return '';
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function listText(values: string[]): string {
+  return values.join('\n');
+}
+
+export function retargetPersonalSubstituteSettings(
+  value: PersonalSubstituteSettingsValue,
+  targetBotAppId: string | null,
+): PersonalSubstituteSettingsValue {
+  const previousDefault = defaultOwnerFor(value);
+  // Automatic ownership is a ROW property, not a property of the whole list.
+  // Remove only the old automatic row even when the user appended other people;
+  // otherwise its portable unionId would incorrectly survive into the new Bot.
+  const hadAutomaticOwner = value.targets.some(target =>
+    !!previousDefault && sameTargetIdentity(target, previousDefault.target));
+  const targets = value.targets.flatMap(target => {
+    if (previousDefault && sameTargetIdentity(target, previousDefault.target)) return [];
+    const next = { ...target };
+    delete next.openId;
+    // union/user/email identities can be revalidated in the target app. A row
+    // whose only authority was the old app's Open ID must not survive a switch.
+    return TARGET_ID_FIELDS.some(field => !!next[field]?.trim()) ? [next] : [];
+  });
+  const next = {
+    ...value,
+    targetBotAppId,
+    targets,
+    trustedSenderOpenIds: [],
+    ignoredSenderOpenIds: [],
+  };
+  const nextDefault = defaultOwnerFor(next);
+  if ((hadAutomaticOwner || targets.length === 0) && nextDefault) {
+    next.targets = [{ ...nextDefault.target }, ...targets];
+  }
+  return next;
+}
+
+export function PersonalSubstituteSettingsEditor(props: {
+  value: PersonalSubstituteSettingsValue;
+  disabled: boolean;
+  saving: boolean;
+  onSave(config: PersonalSubstituteSaveConfig): Promise<void> | void;
+  /** Applies the authoritative settings document returned by migration. */
+  onMigrationComplete?(settings: unknown): void;
+}) {
+  const tr = useT();
+  const [draft, setDraft] = useState<PersonalSubstituteSettingsValue>(props.value);
+  const targetSequence = useRef(0);
+  const resolveEpochs = useRef(new Map<number, number>());
+  const resolutionInFlight = useRef(new Map<number, string>());
+  const ownerRefreshEpoch = useRef(0);
+  const invalidAutoOwners = useRef(new Set<string>());
+  const [targetRows, setTargetRows] = useState<PersonalSubstituteTargetRow[]>(() => rowsFromValue(props.value));
+  const targetRowsRef = useRef(targetRows);
+  targetRowsRef.current = targetRows;
+  const [ownerRefresh, setOwnerRefresh] = useState<{ kind: 'idle' | 'refreshing' | 'error'; detail?: string }>({ kind: 'idle' });
+  const selectedTargetRef = useRef(props.value.targetBotAppId);
+  selectedTargetRef.current = draft.targetBotAppId;
+  const [presenceDraft, setPresenceDraft] = useState(String(props.value.ownerPresencePauseMinutes));
+  const [bridge, setBridge] = useState<BridgeStatus>({ kind: 'idle', count: 0, inboundCount: 0 });
+  const [migration, setMigration] = useState<MigrationStatus>(null);
+  const [migrationPolicyEdited, setMigrationPolicyEdited] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const advancedTitleId = useId();
+  const advancedDescriptionId = useId();
+  const advancedDialogId = useId();
+
+  function makeTargetRow(target: SubstituteTarget, autoOwnerSource?: OwnerDefaultSource): PersonalSubstituteTargetRow {
+    const idField = targetIdField(target);
+    const hasResolvedIdentity = !!(target.openId || target.userId || target.unionId || target.appId);
+    return {
+      key: ++targetSequence.current,
+      idField,
+      idValue: target[idField] ?? '',
+      name: target.name ?? '',
+      persisted: { ...target },
+      originalIdField: idField,
+      autoOwnerSource,
+      ...(hasResolvedIdentity && (target.name || target.avatarUrl)
+        ? { resolution: { ok: true, name: target.name, avatarUrl: target.avatarUrl, appId: target.appId } }
+        : {}),
+    };
+  }
+
+  function rowsFromValue(value: PersonalSubstituteSettingsValue): PersonalSubstituteTargetRow[] {
+    const owner = defaultOwnerFor(value);
+    const targets = value.targets.length ? value.targets : owner ? [owner.target] : [];
+    return targets.map(target => {
+      const autoOwnerSource = owner && sameTargetIdentity(target, owner.target) ? owner.source : undefined;
+      const row = makeTargetRow(target, autoOwnerSource);
+      if (autoOwnerSource && value.targetBotAppId && owner) {
+        const rowInvalid = invalidAutoOwners.current.has(autoOwnerKey(value.targetBotAppId, target));
+        const defaultInvalid = invalidAutoOwners.current.has(autoOwnerKey(value.targetBotAppId, owner.target));
+        if (rowInvalid || defaultInvalid) row.autoOwnerInvalid = true;
+      }
+      return row;
+    });
+  }
+
+  function invalidateAutoOwners(rows: PersonalSubstituteTargetRow[]): PersonalSubstituteTargetRow[] {
+    return rows.map(row => row.autoOwnerSource ? { ...row, autoOwnerInvalid: true } : row);
+  }
+
+  function updateTargetRows(update: (rows: PersonalSubstituteTargetRow[]) => PersonalSubstituteTargetRow[]): void {
+    // Any explicit row edit wins over an older owner refresh. In particular, a
+    // delete must not be undone by a response that was already in flight.
+    ownerRefreshEpoch.current += 1;
+    setOwnerRefresh({ kind: 'idle' });
+    setMigrationPolicyEdited(true);
+    setTargetRows(update);
+  }
+
+  useEffect(() => {
+    ownerRefreshEpoch.current += 1;
+    setDraft(props.value);
+    setTargetRows(rowsFromValue(props.value));
+    setOwnerRefresh({ kind: 'idle' });
+    setPresenceDraft(String(props.value.ownerPresencePauseMinutes));
+    setMigrationPolicyEdited(false);
+  }, [props.value]);
+
+  useEffect(() => {
+    const targetBotAppId = draft.targetBotAppId;
+    if (!targetBotAppId) {
+      setBridge({ kind: 'idle', count: 0, inboundCount: 0 });
+      return;
+    }
+    const controller = new AbortController();
+    setBridge({ kind: 'checking', count: 0, inboundCount: 0 });
+    void (async () => {
+      try {
+        const query = new URLSearchParams({ platform: 'lark', appId: targetBotAppId });
+        const response = await fetch(`/api/im-user-bridge/status?${query}`, { cache: 'no-store', signal: controller.signal });
+        const body = await response.json().catch(() => null) as {
+          bridges?: Array<{ ready?: boolean; authenticated?: boolean; capabilities?: string[] }>;
+        } | null;
+        if (controller.signal.aborted) return;
+        const sendBridges = response.ok && body ? (body.bridges ?? []).filter(item =>
+          item.ready === true && item.authenticated === true && item.capabilities?.includes('send') === true,
+        ) : [];
+        const count = sendBridges.length;
+        const inboundCount = sendBridges.filter(item => item.capabilities?.includes('inbound') === true).length;
+        setBridge({
+          kind: count === 0 ? 'unavailable' : inboundCount === 0 ? 'degraded' : 'ready',
+          count,
+          inboundCount,
+        });
+      } catch {
+        if (!controller.signal.aborted) setBridge({ kind: 'unavailable', count: 0, inboundCount: 0 });
+      }
+    })();
+    return () => controller.abort();
+  }, [draft.targetBotAppId]);
+
+  const patch = (value: Partial<PersonalSubstituteSettingsValue>) => {
+    setMigrationPolicyEdited(true);
+    setDraft(current => ({ ...current, ...value }));
+  };
+  const patchDuty = (value: Partial<PersonalSubstituteSettingsValue['dutyMode']>) => {
+    setMigrationPolicyEdited(true);
+    setDraft(current => ({ ...current, dutyMode: { ...current.dutyMode, ...value } }));
+  };
+  const controlsDisabled = props.disabled || props.saving || migration?.kind === 'pending';
+  const parsedPresence = /^\d+$/u.test(presenceDraft.trim()) ? Number(presenceDraft.trim()) : Number.NaN;
+  const presenceValid = Number.isSafeInteger(parsedPresence)
+    && parsedPresence >= 0 && parsedPresence <= PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES;
+  const candidate = personalSubstituteConfigForSave({
+    ...draft,
+    targets: targetRows.flatMap(row => {
+      const target = targetForRow(row);
+      return target ? [target] : [];
+    }),
+  }, presenceValid ? parsedPresence : Number.NaN);
+  const savedConfig = personalSubstituteConfigForSave(props.value);
+  const dirty = JSON.stringify(candidate) !== JSON.stringify(savedConfig);
+  // Target selection and its automatic app-scoped identity cleanup are not a
+  // policy edit. Only an explicit form edit supplies a full migration candidate.
+  const migrationConfigDirty = JSON.stringify({ ...candidate, targetBotAppId: null })
+    !== JSON.stringify({ ...savedConfig, targetBotAppId: null });
+  const openIdsValid = (['trustedSenderOpenIds', 'ignoredSenderOpenIds'] as const).every(field =>
+    normalizedList(draft[field]).every(value => value.startsWith('ou_')));
+  let commandError: string | null = null;
+  try {
+    validatePersonalSubstituteCommandConflicts({
+      enabled: candidate.enabled,
+      triggerPrefixes: candidate.triggerPrefixes,
+      groupRequirePrefix: candidate.groupRequirePrefix,
+      dmRequirePrefix: candidate.dmRequirePrefix,
+      pauseCommand: candidate.pauseCommand || undefined,
+      resumeCommand: candidate.resumeCommand || undefined,
+    });
+  } catch (error) {
+    commandError = error instanceof Error ? error.message : String(error);
+  }
+  const selectedBot = draft.botOptions.find(bot => bot.larkAppId === draft.targetBotAppId);
+  const hasMatchableTarget = (candidate.targets ?? [])
+    .some(target => !!(target.openId || target.userId || target.unionId));
+  const hasUnresolvedEmail = targetRows.some(row =>
+    row.idField === 'email' && !!row.idValue.trim() && !targetForRow(row)?.openId);
+  const targetsResolving = targetRows.some(row => row.resolving === true);
+  const ownerIdentityUncertain = ownerRefresh.kind === 'refreshing'
+    || targetRows.some(row => row.autoOwnerInvalid === true);
+  const validation = !presenceValid
+    ? 'presence'
+    : !openIdsValid
+      ? 'openIds'
+      : ownerIdentityUncertain
+        ? 'ownerRefresh'
+        : candidate.enabled && !candidate.targetBotAppId
+        ? 'target'
+        : candidate.enabled && targetsResolving
+          ? 'resolving'
+          : candidate.enabled && hasUnresolvedEmail
+            ? 'targetResolution'
+            : candidate.enabled && !hasMatchableTarget
+              ? 'targets'
+              : candidate.enabled && candidate.readOnlyTools !== false && selectedBot?.readOnlySupported === false
+                ? 'readOnly'
+                : commandError
+                  ? 'commands'
+                  : null;
+  const migrationFeedback: React.ReactNode = migration?.kind === 'success' ? (
+    <p className="hint-ok" role="status">{tr('settings.personalSubstituteMigrationSuccess')}</p>
+  ) : migration?.kind === 'partial' ? (
+    <p className="hint-warn-inline" role="alert" data-testid="personal-substitute-migration-partial">
+      {tr('settings.personalSubstituteMigrationPartial', {
+        count: migration.failedBotAppIds?.length ?? 0,
+        ids: migration.failedBotAppIds?.join(', ') ?? '',
+      })}
+    </p>
+  ) : migration?.kind === 'error' ? (
+    <p className="hint-warn-inline" role="alert">
+      {tr('settings.personalSubstituteMigrationFailed', { detail: migration.detail ?? '' })}
+    </p>
+  ) : null;
+  const botOptions = useMemo(() => {
+    const options = [...draft.botOptions];
+    if (draft.targetBotAppId && !options.some(bot => bot.larkAppId === draft.targetBotAppId)) {
+      options.push({
+        larkAppId: draft.targetBotAppId,
+        botName: null,
+        cliId: '',
+        online: false,
+        legacyReplyAsOwner: false,
+        readOnlySupported: false,
+      });
+    }
+    return options;
+  }, [draft.botOptions, draft.targetBotAppId]);
+  const advancedSummary = [
+    tr(draft.replyMode === 'quote'
+      ? 'settings.personalSubstituteReplyModeQuote'
+      : 'settings.personalSubstituteReplyModeThread'),
+    tr(draft.chatScope === 'allowlist'
+      ? 'settings.personalSubstituteChatScopeAllowlist'
+      : draft.chatScope === 'blocklist'
+        ? 'settings.personalSubstituteChatScopeBlocklist'
+        : 'settings.personalSubstituteChatScopeAllShort'),
+    tr(draft.requireMention && draft.groupRequirePrefix
+      ? 'settings.personalSubstituteAdvancedMentionPrefix'
+      : draft.requireMention
+        ? 'settings.personalSubstituteAdvancedMention'
+        : draft.groupRequirePrefix
+          ? 'settings.personalSubstituteAdvancedPrefix'
+          : 'settings.personalSubstituteAdvancedNoMentionPrefix'),
+    tr(draft.readOnlyTools
+      ? 'settings.personalSubstituteAdvancedReadOnly'
+      : 'settings.personalSubstituteAdvancedReadOnlyOff'),
+  ].join(' · ');
+
+  const listField = (
+    field: 'chats' | 'excludedChats' | 'triggerPrefixes' | 'keywords' | 'trustedSenderOpenIds' | 'ignoredSenderOpenIds',
+    label: string,
+    help: string,
+    placeholder?: string,
+  ) => (
+    <label className="personal-substitute-field">
+      <FieldTitle help={help}>{label}</FieldTitle>
+      <textarea
+        rows={3}
+        data-testid={`personal-substitute-${field}`}
+        data-input={`personalSubstitute.${field}`}
+        aria-label={label}
+        value={listText(draft[field])}
+        placeholder={placeholder}
+        disabled={controlsDisabled}
+        onChange={event => {
+          const nextValue = event.currentTarget.value;
+          patch({ [field]: [nextValue] });
+        }}
+      />
+    </label>
+  );
+
+  async function resolveTargetRow(key: number): Promise<void> {
+    const row = targetRows.find(candidateRow => candidateRow.key === key);
+    if (!row || controlsDisabled) return;
+    const idValue = row.idValue.trim();
+    if (!idValue) {
+      setTargetRows(rows => rows.map(current => current.key === key
+        ? { ...current, resolving: false, resolution: undefined }
+        : current));
+      return;
+    }
+    const targetBotAppId = selectedTargetRef.current;
+    if (!targetBotAppId) {
+      setTargetRows(rows => rows.map(current => current.key === key
+        ? { ...current, resolving: false, resolution: { ok: false, reason: 'unresolvable' } }
+        : current));
+      return;
+    }
+    const signature = `${targetBotAppId}\0${row.idField}\0${idValue}`;
+    if (resolutionInFlight.current.get(key) === signature) return;
+    resolutionInFlight.current.set(key, signature);
+    const epoch = (resolveEpochs.current.get(key) ?? 0) + 1;
+    resolveEpochs.current.set(key, epoch);
+    setTargetRows(rows => rows.map(current => current.key === key
+      ? { ...current, resolving: true, resolution: undefined }
+      : current));
+    const input: SubstituteTarget = { [row.idField]: idValue };
+    if (row.name.trim()) input.name = row.name.trim();
+    const result = await resolveSubstituteTarget(targetBotAppId, input);
+    if (resolutionInFlight.current.get(key) === signature) resolutionInFlight.current.delete(key);
+    if (resolveEpochs.current.get(key) !== epoch || selectedTargetRef.current !== targetBotAppId) return;
+    const currentRow = targetRowsRef.current.find(candidateRow => candidateRow.key === key);
+    if (!currentRow || currentRow.idField !== row.idField || currentRow.idValue.trim() !== idValue) return;
+    setTargetRows(rows => rows.map(current => {
+      if (current.key !== key || current.idField !== row.idField || current.idValue.trim() !== idValue) return current;
+      if (!result.ok) {
+        return { ...current, resolving: false, resolution: { ok: false, reason: 'resolve_failed', detail: result.error } };
+      }
+      const entry = result.resolution;
+      if (entry?.ok !== true) {
+        return { ...current, resolving: false, resolution: { ok: false, reason: entry?.reason ?? 'unresolvable' } };
+      }
+      if (entry.appId) {
+        const name = entry.name ?? current.name;
+        return {
+          ...current,
+          name,
+          persisted: { appId: entry.appId, ...(name.trim() ? { name: name.trim() } : {}) },
+          originalIdField: 'appId',
+          resolving: false,
+          resolution: { ok: true, name: entry.name, appId: entry.appId },
+        };
+      }
+      if (entry.openId) {
+        const name = entry.name ?? current.name;
+        const persisted: SubstituteTarget = { openId: entry.openId, [current.idField]: idValue };
+        if (name.trim()) persisted.name = name.trim();
+        if (entry.avatarUrl) persisted.avatarUrl = entry.avatarUrl;
+        return {
+          ...current,
+          name,
+          persisted,
+          originalIdField: current.idField,
+          resolving: false,
+          resolution: { ok: true, name: entry.name ?? current.name, avatarUrl: entry.avatarUrl },
+        };
+      }
+      if (current.idField === 'userId') {
+        const persisted: SubstituteTarget = { userId: idValue };
+        if (current.name.trim()) persisted.name = current.name.trim();
+        return { ...current, persisted, originalIdField: 'userId', resolving: false, resolution: { ok: true, name: current.name } };
+      }
+      return { ...current, resolving: false, resolution: { ok: false, reason: 'unresolvable' } };
+    }));
+    if (result.ok && result.resolution?.ok === true) setMigrationPolicyEdited(true);
+  }
+
+  async function refreshOwnerIdentity(): Promise<void> {
+    const targetBotAppId = selectedTargetRef.current;
+    if (!targetBotAppId || controlsDisabled || ownerRefresh.kind === 'refreshing') return;
+    const epoch = ++ownerRefreshEpoch.current;
+    setOwnerRefresh({ kind: 'refreshing' });
+    const owner = defaultOwnerFor(draft, targetBotAppId);
+    if (owner) invalidAutoOwners.current.add(autoOwnerKey(targetBotAppId, owner.target));
+    for (const row of targetRowsRef.current) {
+      if (!row.autoOwnerSource) continue;
+      const target = targetForRow(row);
+      if (target) invalidAutoOwners.current.add(autoOwnerKey(targetBotAppId, target));
+    }
+    setTargetRows(rows => invalidateAutoOwners(rows));
+    try {
+      const response = await fetch('/api/settings', { cache: 'no-store' });
+      const body = await response.json().catch(() => null) as { settings?: unknown } | null;
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const settings = body?.settings && typeof body.settings === 'object' && !Array.isArray(body.settings)
+        ? body.settings as Record<string, unknown>
+        : {};
+      const fresh = parsePersonalSubstituteSettings(settings.personalSubstitute);
+      const owner = defaultOwnerFor(fresh, targetBotAppId);
+      if (!owner) throw new Error(tr('settings.personalSubstituteOwnerUnavailable'));
+      if (selectedTargetRef.current !== targetBotAppId || ownerRefreshEpoch.current !== epoch) return;
+      for (const key of invalidAutoOwners.current) {
+        if (key.startsWith(`${targetBotAppId}\0`)) invalidAutoOwners.current.delete(key);
+      }
+      setDraft(current => ({
+        ...current,
+        botOptions: fresh.botOptions,
+        defaultOwnerTarget: fresh.defaultOwnerTarget,
+      }));
+      updateTargetRows(rows => [
+        makeTargetRow(owner.target, owner.source),
+        ...rows.filter(row => !row.autoOwnerSource),
+      ]);
+      setOwnerRefresh({ kind: 'idle' });
+    } catch (error) {
+      if (selectedTargetRef.current === targetBotAppId && ownerRefreshEpoch.current === epoch) {
+        setOwnerRefresh({ kind: 'error', detail: error instanceof Error ? error.message : String(error) });
+      }
+    }
+  }
+
+  function targetResolutionText(resolution: TargetRowResolution): string {
+    if (resolution.ok) return tr(resolution.appId
+      ? 'settings.personalSubstituteAppIdResolved'
+      : 'settings.personalSubstituteTargetResolved');
+    switch (resolution.reason) {
+      case 'cross_app_open_id': return tr('settings.personalSubstituteResolveCrossApp');
+      case 'not_visible': return tr('settings.personalSubstituteResolveNotVisible');
+      case 'resolve_failed': return tr('settings.personalSubstituteResolveFailed');
+      default: return tr('settings.personalSubstituteResolveUnresolvable');
+    }
+  }
+
+  async function migrateLegacy(): Promise<void> {
+    const targetBotAppId = draft.targetBotAppId;
+    if (!targetBotAppId || controlsDisabled || validation !== null || !props.onMigrationComplete) return;
+    ownerRefreshEpoch.current += 1;
+    setOwnerRefresh({ kind: 'idle' });
+    setMigration({ kind: 'pending' });
+    try {
+      const response = await fetch('/api/settings/personal-substitute/migrate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          targetBotAppId,
+          ...(migrationPolicyEdited && migrationConfigDirty ? { config: candidate } : {}),
+          ...(migration?.kind === 'partial' ? { retryBotAppIds: migration.failedBotAppIds ?? [] } : {}),
+        }),
+      });
+      const body = await response.json().catch(() => ({})) as {
+        ok?: boolean;
+        settings?: unknown;
+        failedBotAppIds?: unknown;
+        error?: unknown;
+        detail?: unknown;
+      };
+      if (!response.ok || body.ok === false || !body.settings) {
+        throw new Error(String(body.detail ?? body.error ?? `HTTP ${response.status}`));
+      }
+      const failedBotAppIds = Array.isArray(body.failedBotAppIds)
+        ? body.failedBotAppIds.filter((value): value is string => typeof value === 'string')
+        : [];
+      props.onMigrationComplete(body.settings);
+      setMigration(failedBotAppIds.length
+        ? { kind: 'partial', failedBotAppIds }
+        : { kind: 'success' });
+    } catch (error) {
+      setMigration({ kind: 'error', detail: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  return (
+    <div
+      className="settings-personal-substitute"
+      data-testid="personal-substitute-settings"
+      aria-busy={props.saving || migration?.kind === 'pending'}
+    >
+      <p className="settings-help">{tr('settings.personalSubstituteIntro')}</p>
+      <ToggleRow
+        title={tr('settings.personalSubstituteEnabled')}
+        help={tr('settings.personalSubstituteEnabledHelp')}
+        checked={draft.enabled}
+        disabled={controlsDisabled}
+        dataAction="toggle-personal-substitute"
+        onChange={enabled => patch({ enabled })}
+      />
+
+      <div className="personal-substitute-policy-grid">
+        <fieldset className="personal-substitute-group personal-substitute-group-target" data-group="target">
+          <legend>{tr('settings.personalSubstituteTargetGroup')}</legend>
+          <p className="settings-help">{tr('settings.personalSubstituteTargetGroupHelp')}</p>
+          <div className="settings-field-row">
+            <FieldTitle help={tr('settings.personalSubstituteTargetHelp')}>{tr('settings.personalSubstituteTarget')}</FieldTitle>
+            <select
+              data-testid="personal-substitute-target"
+              data-action="select-personal-substitute-target"
+              aria-label={tr('settings.personalSubstituteTarget')}
+              value={draft.targetBotAppId ?? ''}
+              disabled={controlsDisabled}
+              onChange={event => {
+                setMigration(null);
+                ownerRefreshEpoch.current += 1;
+                setOwnerRefresh({ kind: 'idle' });
+                const targetBotAppId = event.currentTarget.value || null;
+                const targets = targetRows.flatMap(row => {
+                  const target = targetForRow(row);
+                  return target ? [target] : [];
+                });
+                const next = retargetPersonalSubstituteSettings({ ...draft, targets }, targetBotAppId);
+                setDraft(next);
+                setTargetRows(rowsFromValue(next));
+              }}
+            >
+              <option value="">{tr('settings.personalSubstituteTargetPlaceholder')}</option>
+              {botOptions.map(bot => (
+                <option key={bot.larkAppId} value={bot.larkAppId}>
+                  {[bot.botName || bot.larkAppId, bot.cliId].filter(Boolean).join(' · ')}
+                </option>
+              ))}
+            </select>
+          </div>
+          {selectedBot ? (
+            <div className="personal-substitute-bot-meta" data-testid="personal-substitute-target-meta">
+              <span className={selectedBot.online ? 'is-ready' : 'is-warning'}>
+                {selectedBot.online ? tr('settings.personalSubstituteOnline') : tr('settings.personalSubstituteOffline')}
+              </span>
+              <span>{selectedBot.readOnlySupported ? tr('settings.personalSubstituteReadOnlySupported') : tr('settings.personalSubstituteReadOnlyUnsupported')}</span>
+              {selectedBot.legacyReplyAsOwner ? <span>{tr('settings.personalSubstituteLegacyShort')}</span> : null}
+            </div>
+          ) : null}
+          {draft.targetBotAppId ? (
+            <div
+              className={`personal-substitute-bridge-status is-${bridge.kind}`}
+              data-testid="personal-substitute-bridge"
+              data-bridge-state={bridge.kind}
+              data-bridge-count={bridge.count}
+              data-bridge-inbound-count={bridge.inboundCount}
+              role="status"
+            >
+              <span aria-hidden="true" />
+              {bridge.kind === 'checking' ? (
+                <p>{tr('settings.personalSubstituteBridgeChecking')}</p>
+              ) : (
+                <div className="personal-substitute-bridge-channels">
+                  <div className={`personal-substitute-bridge-channel ${bridge.count > 0 ? 'is-ready' : 'is-unavailable'}`} data-channel="send">
+                    <strong>{tr('settings.personalSubstituteBridgeSendLabel')}</strong>
+                    <span>
+                      {bridge.count > 0
+                        ? tr('settings.personalSubstituteBridgeSendReady', { count: bridge.count })
+                        : tr('settings.personalSubstituteBridgeSendUnavailable')}
+                    </span>
+                  </div>
+                  <div className={`personal-substitute-bridge-channel ${bridge.inboundCount > 0 ? 'is-ready' : 'is-unavailable'}`} data-channel="inbound">
+                    <strong>{tr('settings.personalSubstituteBridgeInboundLabel')}</strong>
+                    <span>
+                      {bridge.inboundCount > 0
+                        ? tr('settings.personalSubstituteBridgeInboundReady', { count: bridge.inboundCount })
+                        : tr('settings.personalSubstituteBridgeInboundUnavailable')}
+                    </span>
+                  </div>
+                  {bridge.kind === 'degraded' ? (
+                    <p className="personal-substitute-bridge-inbound-warning" data-testid="personal-substitute-bridge-inbound-warning">
+                      {tr('settings.personalSubstituteBridgeInboundDegraded')}
+                    </p>
+                  ) : null}
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="settings-help">{tr('settings.personalSubstituteTargetIdleHelp')}</p>
+          )}
+
+          {draft.legacyOwnerBotAppIds.length ? (
+            <div className="personal-substitute-migration" data-testid="personal-substitute-legacy-warning">
+              <strong>{tr('settings.personalSubstituteLegacyTitle')}</strong>
+              <p>{tr('settings.personalSubstituteLegacyHelp', { count: draft.legacyOwnerBotAppIds.length })}</p>
+              <ul>
+                {draft.legacyOwnerBotAppIds.map(appId => {
+                  const bot = draft.botOptions.find(option => option.larkAppId === appId);
+                  return <li key={appId}><code>{bot?.botName ? `${bot.botName} (${appId})` : appId}</code></li>;
+                })}
+              </ul>
+              <button
+                type="button"
+                className="secondary"
+                data-action="migrate-personal-substitute"
+                data-testid="personal-substitute-migrate"
+                disabled={controlsDisabled || !draft.targetBotAppId || validation !== null || !props.onMigrationComplete}
+                onClick={() => void migrateLegacy()}
+              >
+                {migration?.kind === 'pending'
+                  ? tr('settings.personalSubstituteMigrating')
+                  : tr('settings.personalSubstituteMigrate')}
+              </button>
+              {migrationFeedback}
+            </div>
+          ) : null}
+          {!draft.legacyOwnerBotAppIds.length && migrationFeedback ? (
+            <div className="personal-substitute-migration" data-testid="personal-substitute-migration-result">
+              {migrationFeedback}
+              {migration?.kind === 'partial' ? (
+                <button
+                  type="button"
+                  className="secondary"
+                  data-action="migrate-personal-substitute"
+                  data-testid="personal-substitute-migrate"
+                  disabled={controlsDisabled || !draft.targetBotAppId || validation !== null || !props.onMigrationComplete}
+                  onClick={() => void migrateLegacy()}
+                >
+                  {tr('settings.personalSubstituteMigrate')}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </fieldset>
+
+        <fieldset className="personal-substitute-group personal-substitute-group-core" data-group="core">
+          <legend>{tr('settings.personalSubstituteCoreGroup')}</legend>
+          <p className="settings-help">{tr('settings.personalSubstituteCoreGroupHelp')}</p>
+          <div className="personal-substitute-toggle-grid">
+            <ToggleRow title={tr('settings.personalSubstituteEnableGroup')} checked={draft.enableGroup} disabled={controlsDisabled} dataAction="personal-substitute-enable-group" onChange={enableGroup => patch({ enableGroup })} />
+            <ToggleRow title={tr('settings.personalSubstituteEnableDm')} checked={draft.enableDm} disabled={controlsDisabled} dataAction="personal-substitute-enable-dm" onChange={enableDm => patch({ enableDm })} />
+            <ToggleRow title={tr('settings.personalSubstituteAllowExternal')} help={tr('settings.personalSubstituteAllowExternalHelp')} checked={draft.allowExternal} disabled={controlsDisabled} dataAction="personal-substitute-allow-external" onChange={allowExternal => patch({ allowExternal })} />
+          </div>
+          {listField('triggerPrefixes', tr('settings.personalSubstituteTriggerPrefixes'), tr('settings.personalSubstituteTriggerPrefixesHelp'), '/ai\n!ai')}
+          <label className="personal-substitute-field">
+            <FieldTitle help={tr('settings.personalSubstituteSignatureHelp')}>{tr('settings.personalSubstituteSignature')}</FieldTitle>
+            <textarea rows={2} maxLength={OWNER_SEND_SIGNATURE_MAX} data-testid="personal-substitute-signature" aria-label={tr('settings.personalSubstituteSignature')} value={draft.ownerSendSignature} disabled={controlsDisabled} onChange={event => {
+              const nextValue = event.currentTarget.value;
+              patch({ ownerSendSignature: nextValue });
+            }} />
+          </label>
+        </fieldset>
+      </div>
+
+      <div className="personal-substitute-advanced-launcher">
+        <div>
+          <strong>{tr('settings.personalSubstituteAdvancedSummaryTitle')}</strong>
+          <p className="settings-help" data-testid="personal-substitute-advanced-summary">{advancedSummary}</p>
+        </div>
+        <button
+          type="button"
+          className="secondary"
+          data-testid="personal-substitute-advanced-open"
+          data-action="open-personal-substitute-advanced"
+          aria-haspopup="dialog"
+          aria-controls={advancedDialogId}
+          aria-expanded={advancedOpen}
+          disabled={controlsDisabled}
+          onClick={() => setAdvancedOpen(true)}
+        >
+          {tr('settings.personalSubstituteAdvancedOpen')}
+        </button>
+      </div>
+
+      <ModalDialog
+        id={advancedDialogId}
+        open={advancedOpen}
+        className="personal-substitute-advanced-dialog"
+        data-testid="personal-substitute-advanced"
+        data-state={advancedOpen ? 'open' : 'closed'}
+        aria-modal="true"
+        aria-labelledby={advancedTitleId}
+        aria-describedby={advancedDescriptionId}
+        onClose={() => setAdvancedOpen(false)}
+        onRequestClose={() => setAdvancedOpen(false)}
+        onOpen={dialog => {
+          const body = dialog.querySelector<HTMLElement>('.personal-substitute-advanced-body');
+          if (body) body.scrollTop = 0;
+        }}
+      >
+        <div className="personal-substitute-advanced-header">
+          <div>
+            <h2 id={advancedTitleId}>{tr('settings.personalSubstituteAdvancedTitle')}</h2>
+            <p id={advancedDescriptionId} className="settings-help">{tr('settings.personalSubstituteAdvancedHelp')}</p>
+          </div>
+          <button
+            type="button"
+            className="icon-button personal-substitute-advanced-close"
+            data-testid="personal-substitute-advanced-close"
+            data-action="close-personal-substitute-advanced"
+            aria-label={tr('settings.personalSubstituteAdvancedClose')}
+            title={tr('settings.personalSubstituteAdvancedClose')}
+            autoFocus
+            onClick={() => setAdvancedOpen(false)}
+          >
+            <span aria-hidden="true">×</span>
+          </button>
+        </div>
+        <div className="personal-substitute-advanced-body">
+          <div className="personal-substitute-policy-grid">
+
+        <fieldset className="personal-substitute-group personal-substitute-group-scopes" data-group="scopes">
+          <legend>{tr('settings.personalSubstituteScopesGroup')}</legend>
+          <p className="settings-help">{tr('settings.personalSubstituteScopesGroupHelp')}</p>
+          <div className="personal-substitute-toggle-grid">
+            <ToggleRow title={tr('settings.personalSubstituteTopicGroups')} checked={draft.topicGroups} disabled={controlsDisabled} dataAction="personal-substitute-topic-groups" onChange={topicGroups => patch({ topicGroups })} />
+            <ToggleRow title={tr('settings.personalSubstituteTopicActive')} checked={draft.topicActiveSessionTrigger} disabled={controlsDisabled || !draft.topicGroups} dataAction="personal-substitute-topic-active" onChange={topicActiveSessionTrigger => patch({ topicActiveSessionTrigger })} />
+            <ToggleRow title={tr('settings.personalSubstituteDisableControlCard')} checked={draft.disableControlCard} disabled={controlsDisabled} dataAction="personal-substitute-disable-control-card" onChange={disableControlCard => patch({ disableControlCard })} />
+          </div>
+          <div className="personal-substitute-two-column">
+            <div className="settings-field-row">
+              <FieldTitle>{tr('settings.personalSubstituteChatScope')}</FieldTitle>
+              <select aria-label={tr('settings.personalSubstituteChatScope')} data-testid="personal-substitute-chat-scope" value={draft.chatScope} disabled={controlsDisabled} onChange={event => {
+                const nextValue = event.currentTarget.value as PersonalSubstituteSettingsValue['chatScope'];
+                patch({ chatScope: nextValue });
+              }}>
+                <option value="all">{tr('settings.personalSubstituteChatScopeAll')}</option>
+                <option value="allowlist">{tr('settings.personalSubstituteChatScopeAllowlist')}</option>
+                <option value="blocklist">{tr('settings.personalSubstituteChatScopeBlocklist')}</option>
+              </select>
+            </div>
+            <div className="settings-field-row">
+              <FieldTitle>{tr('settings.personalSubstituteReplyMode')}</FieldTitle>
+              <select aria-label={tr('settings.personalSubstituteReplyMode')} data-testid="personal-substitute-reply-mode" value={draft.replyMode} disabled={controlsDisabled} onChange={event => {
+                const nextValue = event.currentTarget.value as 'thread' | 'quote';
+                patch({ replyMode: nextValue });
+              }}>
+                <option value="thread">{tr('settings.personalSubstituteReplyModeThread')}</option>
+                <option value="quote">{tr('settings.personalSubstituteReplyModeQuote')}</option>
+              </select>
+            </div>
+            {listField('chats', tr('settings.personalSubstituteChats'), tr('settings.personalSubstituteChatsHelp'), 'oc_xxx\noc_yyy')}
+            {listField('excludedChats', tr('settings.personalSubstituteExcludedChats'), tr('settings.personalSubstituteExcludedChatsHelp'), 'oc_xxx\noc_yyy')}
+          </div>
+
+          <div className="personal-substitute-targets">
+            <FieldTitle help={tr('settings.personalSubstituteTargetsHelp')}>{tr('settings.personalSubstituteTargets')}</FieldTitle>
+            <p className="settings-help">{tr('settings.personalSubstituteTargetsRuntimeHelp')}</p>
+            {targetRows.map((row, index) => (
+              <div
+                className="personal-substitute-target-row"
+                data-testid={`personal-substitute-target-row-${index}`}
+                data-id-field={row.idField}
+                data-auto-owner={row.autoOwnerSource ?? ''}
+                key={row.key}
+              >
+                <select
+                  aria-label={`${tr('settings.personalSubstituteTargetIdType')} ${index + 1}`}
+                  data-input={`personalSubstitute.targets.${index}.type`}
+                  value={row.idField}
+                  disabled={controlsDisabled}
+                  onChange={event => {
+                    const nextField = event.currentTarget.value as TargetIdField;
+                    resolveEpochs.current.set(row.key, (resolveEpochs.current.get(row.key) ?? 0) + 1);
+                    resolutionInFlight.current.delete(row.key);
+                    updateTargetRows(rows => rows.map(current => current.key === row.key ? {
+                      ...current,
+                      idField: nextField,
+                      idValue: current.persisted[nextField] ?? '',
+                      autoOwnerSource: undefined,
+                      autoOwnerInvalid: undefined,
+                      resolving: false,
+                      resolution: undefined,
+                    } : current));
+                  }}
+                >
+                  {TARGET_ID_FIELDS.map(field => <option key={field} value={field}>{tr(`settings.personalSubstituteTargetType.${field}`)}</option>)}
+                </select>
+                <input
+                  type="text"
+                  aria-label={`${tr('settings.personalSubstituteTargetIdValue')} ${index + 1}`}
+                  data-input={`personalSubstitute.targets.${index}.id`}
+                  value={row.idValue}
+                  disabled={controlsDisabled}
+                  onChange={event => {
+                    const nextValue = event.currentTarget.value;
+                    resolveEpochs.current.set(row.key, (resolveEpochs.current.get(row.key) ?? 0) + 1);
+                    resolutionInFlight.current.delete(row.key);
+                    updateTargetRows(rows => rows.map(current => current.key === row.key ? {
+                      ...current,
+                      idValue: nextValue,
+                      autoOwnerSource: undefined,
+                      autoOwnerInvalid: undefined,
+                      resolving: false,
+                      resolution: undefined,
+                    } : current));
+                  }}
+                  onBlur={() => { if (row.idValue.trim()) void resolveTargetRow(row.key); }}
+                />
+                <input
+                  type="text"
+                  aria-label={`${tr('settings.personalSubstituteTargetName')} ${index + 1}`}
+                  data-input={`personalSubstitute.targets.${index}.name`}
+                  placeholder={tr('settings.personalSubstituteTargetNamePlaceholder')}
+                  value={row.name}
+                  disabled={controlsDisabled}
+                  onChange={event => {
+                    const nextValue = event.currentTarget.value;
+                    updateTargetRows(rows => rows.map(current => current.key === row.key ? {
+                      ...current,
+                      name: nextValue,
+                      ...(current.resolution?.ok ? { resolution: { ...current.resolution, name: nextValue } } : {}),
+                    } : current));
+                  }}
+                />
+                <button
+                  type="button"
+                  className="secondary personal-substitute-target-resolve"
+                  data-action="personal-substitute-target-resolve"
+                  data-testid={`personal-substitute-target-resolve-${index}`}
+                  disabled={controlsDisabled || !draft.targetBotAppId || !row.idValue.trim() || row.resolving}
+                  onClick={() => void resolveTargetRow(row.key)}
+                >
+                  {row.resolving ? tr('settings.personalSubstituteTargetResolving') : tr('settings.personalSubstituteTargetResolve')}
+                </button>
+                <button type="button" className="icon-button" data-action="personal-substitute-target-remove" aria-label={`${tr('settings.personalSubstituteTargetRemove')} ${index + 1}`} disabled={controlsDisabled} onClick={() => updateTargetRows(rows => rows.filter(current => current.key !== row.key))}>
+                  <span aria-hidden="true">×</span>
+                </button>
+                {row.autoOwnerSource || row.resolving || row.resolution ? (
+                  <div
+                    className={`personal-substitute-target-resolution ${row.resolution?.ok === false ? 'is-error' : 'is-ok'}`}
+                    data-testid={`personal-substitute-target-resolution-${index}`}
+                    data-resolution={row.resolving ? 'resolving' : row.resolution?.ok === false ? 'error' : 'ok'}
+                    role={row.resolution?.ok === false ? 'alert' : 'status'}
+                  >
+                    {row.resolution?.avatarUrl ? <img src={row.resolution.avatarUrl} alt="" /> : null}
+                    <span>
+                      {row.autoOwnerSource
+                        ? tr(row.autoOwnerSource === 'bot'
+                          ? 'settings.personalSubstituteAutoOwnerBot'
+                          : 'settings.personalSubstituteAutoOwnerDeployment')
+                        : row.resolving
+                          ? tr('settings.personalSubstituteTargetResolving')
+                          : targetResolutionText(row.resolution!)}
+                    </span>
+                    {row.resolution?.detail ? <small>{row.resolution.detail}</small> : null}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+            <div className="personal-substitute-target-actions">
+              <button type="button" className="secondary" data-action="refresh-personal-substitute-owner" disabled={controlsDisabled || !draft.targetBotAppId || ownerRefresh.kind === 'refreshing'} onClick={() => void refreshOwnerIdentity()}>
+                {ownerRefresh.kind === 'refreshing'
+                  ? tr('settings.personalSubstituteOwnerRefreshing')
+                  : tr('settings.personalSubstituteOwnerRefresh')}
+              </button>
+              <button type="button" className="secondary" data-action="personal-substitute-target-add" disabled={controlsDisabled} onClick={() => updateTargetRows(rows => [...rows, makeTargetRow({ openId: '' })])}>
+                {tr('settings.personalSubstituteTargetAdd')}
+              </button>
+            </div>
+            {ownerRefresh.kind === 'error' ? <p className="hint-warn-inline" role="alert">{tr('settings.personalSubstituteOwnerRefreshFailed', { detail: ownerRefresh.detail ?? '' })}</p> : null}
+          </div>
+
+          <div className="personal-substitute-two-column">
+            {listField('trustedSenderOpenIds', tr('settings.personalSubstituteTrustedSenders'), tr('settings.personalSubstituteTrustedSendersHelp'), 'ou_xxx')}
+            {listField('ignoredSenderOpenIds', tr('settings.personalSubstituteIgnoredSenders'), tr('settings.personalSubstituteIgnoredSendersHelp'), 'ou_xxx')}
+          </div>
+          <ToggleRow title={tr('settings.personalSubstituteIgnoreMutual')} help={tr('settings.personalSubstituteIgnoreMutualHelp')} checked={draft.ignoreMentionsBetweenTargets} disabled={controlsDisabled} dataAction="personal-substitute-ignore-mutual" onChange={ignoreMentionsBetweenTargets => patch({ ignoreMentionsBetweenTargets })} />
+        </fieldset>
+
+        <fieldset className="personal-substitute-group" data-group="triggers">
+          <legend>{tr('settings.personalSubstituteTriggersGroup')}</legend>
+          <p className="settings-help">{tr('settings.personalSubstituteTriggersGroupHelp')}</p>
+          <ToggleRow title={tr('settings.personalSubstituteRequireMention')} checked={draft.requireMention} disabled={controlsDisabled} dataAction="personal-substitute-require-mention" onChange={requireMention => patch({ requireMention })} />
+          <ToggleRow title={tr('settings.personalSubstituteGroupPrefix')} checked={draft.groupRequirePrefix} disabled={controlsDisabled} dataAction="personal-substitute-group-prefix" onChange={groupRequirePrefix => patch({ groupRequirePrefix })} />
+          <ToggleRow title={tr('settings.personalSubstituteDmPrefix')} checked={draft.dmRequirePrefix} disabled={controlsDisabled} dataAction="personal-substitute-dm-prefix" onChange={dmRequirePrefix => patch({ dmRequirePrefix })} />
+          {listField('keywords', tr('settings.personalSubstituteKeywords'), tr('settings.personalSubstituteKeywordsHelp'))}
+        </fieldset>
+
+        <fieldset className="personal-substitute-group" data-group="duty">
+          <legend>{tr('settings.personalSubstituteDutyGroup')}</legend>
+          <p className="settings-help">{tr('settings.personalSubstituteDutyGroupHelp')}</p>
+          <ToggleRow title={tr('settings.personalSubstituteDutyEnabled')} checked={draft.dutyMode.enabled} disabled={controlsDisabled} dataAction="personal-substitute-duty-enabled" onChange={enabled => patchDuty({ enabled })} />
+          <label className="personal-substitute-field">
+            <FieldTitle help={tr('settings.personalSubstituteDutyUntilHelp')}>{tr('settings.personalSubstituteDutyUntil')}</FieldTitle>
+            <input
+              type="datetime-local"
+              data-testid="personal-substitute-duty-until"
+              aria-label={tr('settings.personalSubstituteDutyUntil')}
+              value={dateTimeLocalValue(draft.dutyMode.until)}
+              disabled={controlsDisabled}
+              onChange={event => {
+                const raw = event.currentTarget.value;
+                const until = raw ? Date.parse(raw) : undefined;
+                patchDuty({ until: until !== undefined && Number.isSafeInteger(until) && until >= 0 ? until : undefined });
+              }}
+            />
+          </label>
+          <ToggleRow title={tr('settings.personalSubstituteDutyMentionBypass')} checked={draft.dutyMode.allowMentionWithoutPrefix} disabled={controlsDisabled || !draft.dutyMode.enabled} dataAction="personal-substitute-duty-mention-bypass" onChange={allowMentionWithoutPrefix => patchDuty({ allowMentionWithoutPrefix })} />
+          <ToggleRow title={tr('settings.personalSubstituteDutyDmBypass')} checked={draft.dutyMode.allowDmWithoutPrefix} disabled={controlsDisabled || !draft.dutyMode.enabled} dataAction="personal-substitute-duty-dm-bypass" onChange={allowDmWithoutPrefix => patchDuty({ allowDmWithoutPrefix })} />
+          <label className="personal-substitute-field">
+            <FieldTitle help={tr('settings.personalSubstitutePresenceHelp')}>{tr('settings.personalSubstitutePresence')}</FieldTitle>
+            <input
+              type="number"
+              min={0}
+              max={PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES}
+              step={1}
+              data-testid="personal-substitute-presence"
+              aria-label={tr('settings.personalSubstitutePresence')}
+              value={presenceDraft}
+              disabled={controlsDisabled}
+              onChange={event => {
+                const nextValue = event.currentTarget.value;
+                setMigrationPolicyEdited(true);
+                setPresenceDraft(nextValue);
+              }}
+            />
+          </label>
+          <ToggleRow title={tr('settings.personalSubstitutePresencePrefixBypass')} checked={draft.explicitPrefixBypassesPresencePause} disabled={controlsDisabled} dataAction="personal-substitute-presence-prefix-bypass" onChange={explicitPrefixBypassesPresencePause => patch({ explicitPrefixBypassesPresencePause })} />
+          <div className="personal-substitute-two-column">
+            <label className="personal-substitute-field">
+              <FieldTitle help={tr('settings.personalSubstitutePauseCommandHelp')}>{tr('settings.personalSubstitutePauseCommand')}</FieldTitle>
+              <input type="text" maxLength={PERSONAL_SUBSTITUTE_PREFIX_MAX} data-testid="personal-substitute-pause-command" aria-label={tr('settings.personalSubstitutePauseCommand')} value={draft.pauseCommand} disabled={controlsDisabled} onChange={event => {
+                const nextValue = event.currentTarget.value;
+                patch({ pauseCommand: nextValue });
+              }} />
+            </label>
+            <label className="personal-substitute-field">
+              <FieldTitle help={tr('settings.personalSubstituteResumeCommandHelp')}>{tr('settings.personalSubstituteResumeCommand')}</FieldTitle>
+              <input type="text" maxLength={PERSONAL_SUBSTITUTE_PREFIX_MAX} data-testid="personal-substitute-resume-command" aria-label={tr('settings.personalSubstituteResumeCommand')} value={draft.resumeCommand} disabled={controlsDisabled} onChange={event => {
+                const nextValue = event.currentTarget.value;
+                patch({ resumeCommand: nextValue });
+              }} />
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset className="personal-substitute-group personal-substitute-group-safety" data-group="safety">
+          <legend>{tr('settings.personalSubstituteSafetyGroup')}</legend>
+          <p className="settings-help">{tr('settings.personalSubstituteSafetyGroupHelp')}</p>
+          <label className="personal-substitute-field">
+            <FieldTitle help={tr('settings.personalSubstituteCustomPromptHelp')}>{tr('settings.personalSubstituteCustomPrompt')}</FieldTitle>
+            <textarea rows={5} maxLength={PERSONAL_SUBSTITUTE_PROMPT_MAX} data-testid="personal-substitute-custom-prompt" aria-label={tr('settings.personalSubstituteCustomPrompt')} value={draft.customPrompt} disabled={controlsDisabled} onChange={event => {
+              const nextValue = event.currentTarget.value;
+              patch({ customPrompt: nextValue });
+            }} />
+          </label>
+          <ToggleRow title={tr('settings.personalSubstituteReadOnlyTools')} help={tr('settings.personalSubstituteReadOnlyToolsHelp')} checked={draft.readOnlyTools} disabled={controlsDisabled} dataAction="personal-substitute-read-only" onChange={readOnlyTools => patch({ readOnlyTools })} />
+          {draft.readOnlyTools ? <p className="settings-help">{tr('settings.personalSubstituteExternalReadOnlyHelp')}</p> : null}
+          {draft.readOnlyTools && selectedBot && !selectedBot.readOnlySupported ? (
+            <p className="hint-warn-inline" data-testid="personal-substitute-read-only-warning">{tr('settings.personalSubstituteReadOnlyTargetWarning')}</p>
+          ) : null}
+        </fieldset>
+          </div>
+        </div>
+        <footer className="personal-substitute-advanced-footer">
+          <p className="settings-help">{tr('settings.personalSubstituteAdvancedFooter')}</p>
+          <button type="button" className="secondary" data-action="close-personal-substitute-advanced-footer" onClick={() => setAdvancedOpen(false)}>
+            {tr('settings.personalSubstituteAdvancedDone')}
+          </button>
+        </footer>
+      </ModalDialog>
+
+      <div className="personal-substitute-validation" data-testid="personal-substitute-validation" data-validation={validation ?? 'valid'} aria-live="polite">
+        {validation === 'presence' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePresenceInvalid', { max: PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES })}</p> : null}
+        {validation === 'openIds' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteOpenIdsInvalid')}</p> : null}
+        {validation === 'ownerRefresh' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteOwnerRefreshSaveBlocked')}</p> : null}
+        {validation === 'target' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteTargetRequired')}</p> : null}
+        {validation === 'resolving' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteTargetResolving')}</p> : null}
+        {validation === 'targetResolution' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteEmailResolutionRequired')}</p> : null}
+        {validation === 'targets' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteTargetsRequired')}</p> : null}
+        {validation === 'commands' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteCommandsInvalid', { detail: commandError ?? '' })}</p> : null}
+      </div>
+      <div className="personal-substitute-actions">
+        <span className="settings-help" data-testid="personal-substitute-draft-state">
+          {props.saving
+            ? tr('settings.personalSubstituteSaving')
+            : dirty
+              ? tr('settings.personalSubstituteUnsaved')
+              : tr('settings.personalSubstituteSaved')}
+        </span>
+        {dirty ? (
+          <button type="button" className="secondary" data-action="reset-personal-substitute" disabled={controlsDisabled} onClick={() => {
+            ownerRefreshEpoch.current += 1;
+            setDraft(props.value);
+            setTargetRows(rowsFromValue(props.value));
+            setOwnerRefresh({ kind: 'idle' });
+            setPresenceDraft(String(props.value.ownerPresencePauseMinutes));
+            setMigrationPolicyEdited(false);
+          }}>
+            {tr('settings.personalSubstituteReset')}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="primary"
+          data-action="save-personal-substitute"
+          data-testid="personal-substitute-save"
+          data-save-state={props.saving ? 'saving' : dirty ? 'dirty' : 'saved'}
+          disabled={controlsDisabled || !dirty || validation !== null || targetsResolving}
+          onClick={() => { if (!controlsDisabled && dirty && validation === null && !targetsResolving) void props.onSave(candidate); }}
+        >
+          {props.saving ? tr('settings.personalSubstituteSaving') : tr('settings.personalSubstituteSave')}
+        </button>
+      </div>
+    </div>
+  );
+}

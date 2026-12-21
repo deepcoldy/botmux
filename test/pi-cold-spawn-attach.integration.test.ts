@@ -76,6 +76,10 @@ describe('Pi cold spawn first attach', () => {
         piSessionStateHostFile: stateFile,
         piSessionStateScratchMappings: undefined,
         piBridgeSessionDir: undefined,
+        // attachStructuredBridgeAtSpawn resolves the native session dir through
+        // bridgeNativeSessionDir; this pi harness pins piBridgeSessionDir to
+        // undefined, so the stub preserves that exact value.
+        bridgeNativeSessionDir: () => undefined,
         codexBridgeRolloutPath: undefined,
         codexBridgePendingSessionId: undefined,
         piPendingSessionFile: undefined,

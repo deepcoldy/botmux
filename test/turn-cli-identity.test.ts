@@ -92,6 +92,7 @@ import * as scheduler from '../src/core/scheduler.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import { executeScheduledTaskForTargets, ScheduleTargetExecutionError } from '../src/services/schedule-target-executor.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
+import { safeCollectScheduleRunSessions } from '../src/services/schedule-run-sessions.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { config } from '../src/config.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
@@ -270,6 +271,33 @@ describe('publishTurnCliIdentity — withholding removes, never inherits', () =>
     expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
     expect(body).toContain('https://example.com/lark-device');
     expect(body).toContain('[reason=not_authorized]');
+  });
+
+  it('platform-bound refusals lead with the auto-continuing card while local refusals keep /login', async () => {
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async () => 'on_bob_platform',
+      requestGrant: async () => ({ ok: false, reason: 'not_authorized', error: 'authorization required' }),
+    });
+    try {
+      const platformConfig = botConfig({ enabled: true, capabilities: ['lark-user'], credentialSource: 'platform' });
+      const person = 'ou_bob_platform';
+      await publish(platformConfig, person, 'turn-platform-card', false);
+      const platformBody = identityBody('lark-cli', 'turn-platform-card');
+      expect(platformBody).toContain('[reason=platform_not_authorized]');
+      expect(platformBody).toContain('一键前往平台授权');
+      expect(platformBody).toContain('授权后自动继续');
+      expect(platformBody.indexOf('一键前往平台授权')).toBeLessThan(platformBody.indexOf('/login'));
+
+      // Default source is auto: remove the binding to exercise the genuinely
+      // local deployment rather than another platform-bound refusal.
+      __setPlatformCredentialDepsForTest(null);
+      await publish(botConfig(), BOB, 'turn-local-login', false);
+      const localBody = identityBody('lark-cli', 'turn-local-login');
+      expect(localBody).toContain('/login');
+      expect(localBody).not.toContain('一键前往平台授权');
+      expect(localBody).not.toContain('授权后自动继续');
+    } finally { __setPlatformCredentialDepsForTest(null); }
   });
 
   // A group member opening someone else's device link authorizes as
@@ -708,6 +736,7 @@ describe('target daemon consumes signed message authority', () => {
       getBot: () => ({ config: botConfig({ enabled: true, tools: ['bytedcli'] }) }),
       dispatchConsentCardAvailable: async () => true,
       loadOrCreateDispatchReportBindingSecret: () => secret,
+      personOf: () => undefined,
       resolveTargetAppOpenId, evaluateTalk: (_app: string, chat?: string, _user?: string, botUnion?: string, humanUnion?: string) => ({
         allowed: options.talk !== false && (!!chat || options.botAccess !== false)
           && (!options.taskConsent || (!botUnion && humanUnion === 'on_alice')),
@@ -719,9 +748,10 @@ describe('target daemon consumes signed message authority', () => {
       },
       publishTurnCliIdentity, trackTurnIdentityPublication, noteSenderUnionId, localeForBot: () => 'en',
       clearRestoredLapses, unattendedTask, isUnattendedIdentityTurnId, allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId,
-      // This harness never configures an ownerOpenId; non-owner turns do not
-      // evaluate the owner-only fence, and an owner fixture would be unresolved.
+      // Non-owner turns do not evaluate the owner-only fence. Ownerless
+      // schedule tests opt into a current bot owner explicitly below.
       getStrictOwnerOpenId: () => undefined,
+      getOwnerOpenId: vi.fn((): string | undefined => undefined),
       logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() },
       // A session whose worker has not reported yet publishes under the
       // fail-closed single default; tests set ds.reportedModel to stage that.
@@ -755,7 +785,8 @@ describe('target daemon consumes signed message authority', () => {
       isAssistantOwnerOfChat: vi.fn((_app: string, _chat: string, _type: string, _openId?: string): boolean => false),
       talkerScheduleRuntimeDeps: undefined as any,
       noteScheduledIdentityRestored: vi.fn(),
-      // No bot owner is configured here: the principal is whoever a turn recorded.
+      // Session fallback for non-scheduled turns. Ownerless schedules use only
+      // getOwnerOpenId + canOperate and must never consult this function.
       sessionPrincipalOpenId: (session: { identityPrincipalOpenId?: string }, appId: string, chatId: string) => {
         const openId = session.identityPrincipalOpenId;
         return openId && scopeValues.canOperate(appId, chatId, openId) ? openId : undefined;
@@ -771,9 +802,13 @@ describe('target daemon consumes signed message authority', () => {
       getDashboardAdminOpenIds: () => [ALICE],
       canOperate: vi.fn((_appId: string, _chatId: string, openId?: string) => openId === ALICE),
       scheduleAuthorityStore: undefined as any,
-      sessionStore: { updateSession: vi.fn() },
+      // The extracted scheduler callback collects execution-session locations;
+      // bind the real best-effort helper and an empty session read so the
+      // location metadata path cannot swallow the injected run-log mock.
+      safeCollectScheduleRunSessions,
+      sessionStore: { updateSession: vi.fn(), listSessions: () => [] },
       // noteTurnReceived's reaction bookkeeping: a card-on session stops there.
-      streamingCardDisabledFor: () => false,
+      startTurnReceivedReaction: () => undefined,
       // This harness isolates identity; Oncall acceptance has no configured source.
       registerOncallTurn: () => {},
       // noteTurnReceived records admission time for the Codex family; bind the
@@ -1072,28 +1107,85 @@ describe('target daemon consumes signed message authority', () => {
     expect(h.scopeValues.canOperate).toHaveBeenCalledWith(APP, 'oc_chat', ALICE, 'on_alice');
   });
 
-  it('runs an ownerless scheduled turn as the currently admitted session principal', async () => {
+  it('runs an ownerless scheduled turn as the bot owner, never the talk-only session principal', async () => {
     const h = await targetHarness();
+    h.scopeValues.getOwnerOpenId.mockReturnValue(ALICE);
     directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
-    bytedcliJwts.set(ALICE, { cloudJwt: 'principal-alice' });
+    h.ds.session.identityPrincipalOpenId = BOB;
+    const principal = vi.fn(() => BOB);
+    h.scopeValues.sessionPrincipalOpenId = principal;
+    bytedcliJwts.set(ALICE, { cloudJwt: 'schedule-bot-owner' });
+    bytedcliJwts.set(BOB, { cloudJwt: 'talk-only-last-speaker' });
     await h.run(firstScheduledTurn);
-    expect(identityBody('bytedcli', firstScheduledTurn)).toContain("BOTMUX_IDENTITY_MODE='denied'");
-    h.ds.session.identityPrincipalOpenId = ALICE;
-    await h.run(nextScheduledTurn);
-    expect(identityBody('bytedcli', nextScheduledTurn)).toContain('principal-alice');
+    const env = identityBody('bytedcli', firstScheduledTurn);
+    expect(env).toContain('schedule-bot-owner');
+    expect(env).not.toContain('talk-only-last-speaker');
+    expect(principal).not.toHaveBeenCalled();
+    expect(h.scopeValues.canOperate).toHaveBeenCalledWith(APP, 'oc_chat', ALICE);
     expect(h.scopeValues.noteScheduledIdentityRestored).not.toHaveBeenCalled();
   });
 
-  it('withholds an ownerless schedule fallback when the session principal lost operate access', async () => {
+  it('withholds an ownerless schedule with no bot owner instead of using the talk-only principal', async () => {
     const h = await targetHarness();
     directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
-    h.ds.session.identityPrincipalOpenId = ALICE;
-    h.scopeValues.canOperate.mockReturnValue(false);
-    bytedcliJwts.set(ALICE, { cloudJwt: 'revoked-principal-alice' });
+    h.ds.session.identityPrincipalOpenId = BOB;
+    const principal = vi.fn(() => BOB);
+    h.scopeValues.sessionPrincipalOpenId = principal;
+    bytedcliJwts.set(BOB, { cloudJwt: 'talk-only-without-owner' });
     await h.run(firstScheduledTurn);
     const env = identityBody('bytedcli', firstScheduledTurn);
     expect(env).toContain("BOTMUX_IDENTITY_MODE='denied'");
-    expect(env).not.toContain('revoked-principal-alice');
+    expect(env).not.toContain('talk-only-without-owner');
+    expect(principal).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['schedule', firstScheduledTurn],
+    ['no-sender', 'bgnotify-principal-revocation'],
+  ] as const)('withholds a %s fallback when admission is lost before the credential write', async (kind, turnId) => {
+    const h = await targetHarness();
+    if (kind === 'schedule') {
+      h.scopeValues.getOwnerOpenId.mockReturnValue(ALICE);
+      directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
+      h.ds.session.identityPrincipalOpenId = BOB;
+    } else {
+      h.ds.session.identityPrincipalOpenId = ALICE;
+    }
+    bytedcliJwts.set(ALICE, { cloudJwt: `revoked-${kind}-before-write` });
+    let checks = 0;
+    h.scopeValues.canOperate.mockImplementation(() => ++checks < 3);
+    await h.run(turnId);
+    expect(published('bytedcli', turnId)).toBe(false);
+    expect(checks).toBeGreaterThanOrEqual(3);
+  });
+
+  it('withholds an ownerless schedule if the bot owner changes during publication', async () => {
+    const h = await targetHarness();
+    directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
+    bytedcliJwts.set(ALICE, { cloudJwt: 'replaced-schedule-owner' });
+    let checks = 0;
+    h.scopeValues.getOwnerOpenId.mockImplementation(() => ++checks < 3 ? ALICE : BOB);
+    await h.run(firstScheduledTurn);
+    expect(published('bytedcli', firstScheduledTurn)).toBe(false);
+    expect(checks).toBeGreaterThanOrEqual(3);
+  });
+
+  it('withholds an ownerless schedule when the bot owner loses operate, never falling to a talk-only principal', async () => {
+    const h = await targetHarness();
+    h.scopeValues.getOwnerOpenId.mockReturnValue(ALICE);
+    directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
+    h.ds.session.identityPrincipalOpenId = BOB;
+    const principal = vi.fn(() => BOB);
+    h.scopeValues.sessionPrincipalOpenId = principal;
+    h.scopeValues.canOperate.mockReturnValue(false);
+    bytedcliJwts.set(ALICE, { cloudJwt: 'revoked-schedule-owner' });
+    bytedcliJwts.set(BOB, { cloudJwt: 'talk-only-after-owner-revoked' });
+    await h.run(firstScheduledTurn);
+    const env = identityBody('bytedcli', firstScheduledTurn);
+    expect(env).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(env).not.toContain('revoked-schedule-owner');
+    expect(env).not.toContain('talk-only-after-owner-revoked');
+    expect(principal).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1823,6 +1915,42 @@ describe('target daemon consumes signed message authority', () => {
     });
   };
 
+  it('refuses a destination change while waiting for group admission', async () => {
+    const h = await targetHarness();
+    enableTalkerPolicy(h);
+    const { task, authority } = talkerSchedule(h);
+    Object.assign(task, { creatorChatId: 'oc_chat', chatType: 'topic_group' });
+    Object.assign(authority, { targetTurnId: 'om_create', runtimeRootRepairProvenance: 'authority' });
+    const publish = vi.fn();
+    h.scopeValues.publishTurnCliIdentity = publish;
+    h.scopeValues.findCurrentChatUserMembers = async () => {
+      h.scopeValues.scheduleAuthorityStore.getRecord = () => ({
+        ...authority, task: { ...task, resultDelivery: { users: [], chats: ['oc_other'] } },
+      });
+      return new Set(['ou_alice_target']);
+    };
+    await expect(h.run(firstScheduledTurn)).rejects.toThrow(/authority changed/);
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it('publishes the original group creator without a Contact lookup and rechecks membership', async () => {
+    const h = await targetHarness();
+    enableTalkerPolicy(h);
+    const { task, authority } = talkerSchedule(h);
+    Object.assign(task, { creatorChatId: 'oc_chat', chatType: 'topic_group' });
+    Object.assign(authority, { targetTurnId: 'om_create', runtimeRootRepairProvenance: 'authority' });
+    h.resolveTargetAppOpenId.mockResolvedValue({ status: 'definitive' });
+    const membership = vi.fn(async () => new Set(['ou_alice_target']));
+    h.scopeValues.findCurrentChatUserMembers = membership;
+    bytedcliJwts.set('ou_alice_target', { cloudJwt: 'group-creator' });
+    await h.run(firstScheduledTurn);
+    expect(identityBody('bytedcli', firstScheduledTurn)).toContain('group-creator');
+    expect(h.resolveTargetAppOpenId).not.toHaveBeenCalled();
+    expect(membership).toHaveBeenCalledWith(APP, 'oc_chat', ['ou_alice_target']);
+    membership.mockResolvedValue(new Set());
+    await expect(h.run(nextScheduledTurn)).rejects.toThrow(/no longer a target chat member/);
+  });
+
   it('publishes a talker task as its creator while the policy holds', async () => {
     const h = await targetHarness();
     enableTalkerPolicy(h);
@@ -1885,7 +2013,7 @@ describe('target daemon consumes signed message authority', () => {
       h.scopeValues.evaluateTalk = () => ({ allowed: false });
     }, /can no longer talk/],
     ['the creator left the group', (h: Awaited<ReturnType<typeof targetHarness>>) => {
-      h.scopeValues.listChatMemberOpenIds = async () => [];
+      h.scopeValues.findCurrentChatUserMembers = async () => new Set();
     }, /no longer a target chat member/],
   ] as const)('refuses a talker scheduled turn when %s', async (_label, arrange, expected) => {
     const h = await targetHarness();

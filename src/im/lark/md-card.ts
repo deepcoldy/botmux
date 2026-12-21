@@ -408,6 +408,7 @@ export type LocalHomeLinkMode = 'filesystem' | 'lexical' | 'disabled';
 export interface CardUsageSnapshot {
   modelPin?: ReturnType<typeof import('../../core/model-pin.js').modelPinView>;
   commentary?: readonly string[];
+  toolActivity?: import('../../services/task-progress-activity.js').ToolActivity;
   /** 旁路提取的话题内任务步骤与关联子话题 / 原生 Subagent 进度（受开关与 >=N 步门控控制）。 */
   taskProgress?: import('../../services/session-task-progress.js').SessionTaskProgressSnapshot;
   context: {
@@ -473,6 +474,7 @@ export interface CardUsageSnapshot {
   /** bots.json `streamingCardCommandButtons` this session can run (a Claude
    *  Code session botmux launched). Rides the snapshot like the toggles above
    *  so every live-card call site gets it. Index = position in the bot config. */
+  executionDetails?: { token: string; count: number };
   commandButtons?: { label: string; digest: string }[];
   /** Latest `/advisor` result in this conversation (bots.json `claudeAdvisorButton`
    *  on): advisor on with its display name, or the CLI's own words when it

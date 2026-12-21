@@ -43,6 +43,7 @@ import * as sessionControl from './bridge/session-control.js';
 import * as inbound from './bridge/inbound.js';
 import * as results from './bridge/results.js';
 import * as tickLoop from './bridge/tick.js';
+import * as schedules from './bridge/schedules.js';
 import { recoverTopicWorkerIntents } from './bridge/topic-agent.js';
 
 export type {
@@ -144,6 +145,11 @@ export class WecomBridge {
   readonly pendingStopMarks = new Map<string, WecomPendingStopMarks>();
   /** Tasks (`streamId`) currently marked `stopRequested` only by pending off-lane `/stop` fast paths. Memory only. */
   readonly pendingTaskStops = new Map<string, WecomPendingTaskStop>();
+  /** Last queued whole-group /revoke per chat. The serial lane decides every
+   * earlier one first. Schedules run off the lane and must not overtake it. */
+  readonly pendingGroupRevocations = new Map<string, AbortSignal>();
+  /** Only outstanding schedule POSTs, by run id. Recovery requests stay independent. */
+  readonly pendingScheduleAdmissions = new Map<string, { chatId: string; controller: AbortController }>();
   /** Deterministic synthetic Worker message ids whose `receive` admission is
    *  still queued/running. The tick retry sweep must not enqueue a second
    *  admission for the same durable `pendingWorker` intent. Memory only. */
@@ -292,6 +298,14 @@ export class WecomBridge {
     return tickLoop.tick.call(this);
   }
 
+  scheduleGroups(): schedules.ScheduleGroup[] {
+    return schedules.scheduleGroups(this);
+  }
+
+  executeSchedule(input: schedules.ScheduleExecution): Promise<void> {
+    return schedules.executeSchedule(this, input);
+  }
+
   receiveCardEvent(event: WecomCardEvent): Promise<void> {
     return cardEvents.receiveCardEvent.call(this, event);
   }
@@ -326,6 +340,7 @@ export class WecomBridge {
 
   halt(): void {
     this.halted = true;
+    for (const pending of this.pendingScheduleAdmissions.values()) pending.controller.abort();
   }
 
   /** The signed request can confirm the paired owner, never pick a chat or supply content. */

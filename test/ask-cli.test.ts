@@ -749,7 +749,8 @@ describe('botmux ask — atomic input form CLI', () => {
     { response: { kind: 'answered', answers: [[], [], []], by: 'ou_actual', comment: 'Stop; need more evidence', timedOut: false }, status: 0, inputs: [null, null, null] },
     { response: { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true }, status: 124, inputs: null },
     { response: { kind: 'invalidated', reason: 'cancelled', selected: null, by: null, comment: null, timedOut: false }, status: 3, inputs: null },
-  ])('preserves form result and acknowledges the original request: $response.kind', async ({ response, status, inputs }) => {
+    { response: { kind: 'invalidated', reason: 'user_cancelled', failureCode: 'user_cancelled', selected: null, by: null, comment: null, timedOut: false }, status: 3, inputs: null, cancelled: true },
+  ])('preserves form result and acknowledges the original request: $response.kind', async ({ response, status, inputs, cancelled }) => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-ask-form-cli-')); tempDirs.push(dataDir);
     const file = join(dataDir, 'form.json'); writeFileSync(file, JSON.stringify(questions));
     const requests: any[] = [];
@@ -765,7 +766,9 @@ describe('botmux ask — atomic input form CLI', () => {
       writeFileSync(join(registry, 'cli_test.json'), JSON.stringify({ larkAppId: 'cli_test', ipcPort: (server.address() as AddressInfo).port, lastHeartbeat: Date.now() }));
       const result = await runAsk(dataDir, ['ask', 'buttons', '--questions-file', file, '--answerer=ou_actual', '--json']);
       expect(result.status).toBe(status);
-      expect(JSON.parse(result.stdout)).toMatchObject({ inputs, answers: response.kind === 'answered' ? response.answers : null, selected: null, comment: response.comment });
+      const stdoutJson = JSON.parse(result.stdout);
+      expect(stdoutJson).toMatchObject({ inputs, answers: response.kind === 'answered' ? response.answers : null, selected: null, comment: response.comment });
+      expect(stdoutJson.cancelled).toBe(cancelled === true ? true : undefined);
       expect(strayPosts).toEqual([]);
       expect(requests).toHaveLength(2);
       expect(requests[0]).toMatchObject({ originKind: 'explicit', answererOpenId: 'ou_actual', questions: [questions[0], { ...questions[1], input: { ...questions[1].input, required: true, maxLength: 1000 } }, { ...questions[2], input: { ...questions[2].input, maxLength: 1000 } }] });

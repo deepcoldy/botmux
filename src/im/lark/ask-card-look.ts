@@ -161,6 +161,11 @@ export function optionControls(q: AskQuestion, questionIndex: number, selected: 
     const keys = q.options.filter(o => selected.has(o.key)).map(o => o.key);
     return { truncated: q.options.some(o => o.description), elements: [{
       tag: q.multiSelect ? 'multi_select_static' : 'select_static', name: pickName(questionIndex), width: 'fill',
+      // Feishu defaults multi_select_static.required to true, which blocks the
+      // form submit callback (including the Cancel button) when a multi-select is
+      // left empty. The server explicitly allows an empty multi (with the empty
+      // submit confirmation), so opt out of the client-side required gate.
+      ...(q.multiSelect ? { required: false as const } : {}),
       placeholder: plain(t('card.ask.pick_placeholder', undefined, locale)),
       options: q.options.map(o => {
         const shown = recommendedLabel(o.label || o.key).label.trim() || o.key;
@@ -287,6 +292,7 @@ export function settledHeader(ask: PendingAsk, result: AskResult, locale: Locale
     return permissionAnswerAllows(result) ? askHeader(t('card.ask.header.permission_allowed', undefined, locale), 'green')
       : askHeader(t('card.ask.header.permission_denied', undefined, locale), 'grey');
   }
+  const cancelled = result.kind === 'invalidated' && result.failureCode === 'user_cancelled';
   // A caller title stays after settlement as it was; the colour changes and the status is a
   // tag next to it.
   if (ask.title !== undefined) {
@@ -294,12 +300,13 @@ export function settledHeader(ask: PendingAsk, result: AskResult, locale: Locale
     const [status, color] = result.kind === 'answered' ? ['card.ask.header.tag_answered', 'green']
       : result.kind === 'timedOut' ? result.defaultApplied === true ? ['card.ask.header.tag_timed_out_default', 'neutral']
         : ['card.ask.header.timed_out', 'neutral']
-        : ['card.ask.header.invalidated', 'neutral'];
+        : [cancelled ? 'card.ask.header.cancelled' : 'card.ask.header.invalidated', 'neutral'];
     return askHeader(ask.title, result.kind === 'answered' ? 'green' : 'grey', undefined,
       [{ tag: 'text_tag', text: plain(t(status, undefined, locale)), color }]);
   }
   const title = result.kind === 'answered' ? t('card.ask.header.answered', undefined, locale)
-    : permissionHeadline ?? t(result.kind === 'timedOut' ? 'card.ask.header.timed_out' : 'card.ask.header.invalidated', undefined, locale);
+    : permissionHeadline ?? t(result.kind === 'timedOut' ? 'card.ask.header.timed_out'
+      : cancelled ? 'card.ask.header.cancelled' : 'card.ask.header.invalidated', undefined, locale);
   // `--timeout-default` without `--title`: the default title, plus the same status tag a titled card gets.
   const defaultTag = result.kind === 'timedOut' && result.defaultApplied === true
     ? [{ tag: 'text_tag', text: plain(t('card.ask.header.tag_timed_out_default', undefined, locale)), color: 'neutral' }]
@@ -600,6 +607,7 @@ export function shellPendingFooterLine(
 /** Plain-language reason on an invalidated shell card; internal failure codes are never shown. */
 export function shellInvalidatedText(result: Extract<AskResult, { kind: 'invalidated' }>, locale: Locale): string {
   const code = result.failureCode ?? result.reason;
+  if (code === 'user_cancelled') return t('card.ask.header.cancelled', undefined, locale);
   if (code === 'claimant_gone' || code === 'execution_ended') return t('card.ask.shell.invalidated_claimant_gone', undefined, locale);
   if (code === 'answer_undelivered') return t('card.ask.shell.invalidated_answer_undelivered', undefined, locale);
   return t('card.ask.shell.invalidated', undefined, locale);

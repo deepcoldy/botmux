@@ -1,4 +1,5 @@
 import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -175,6 +176,9 @@ describe('bot configuration page requests', () => {
     const selector = page.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
     const larkOption = selector.props.options.find((option: { value: string }) => option.value === 'lark:cli_lark') as { hint?: string };
     expect(larkOption?.hint).toContain(`${t('provider.lark')} · claude`);
+    const wecomOption = selector.props.options.find((option: { value: string }) => option.value === 'wecom:cfg') as { leading?: unknown };
+    expect(wecomOption?.leading).toBeTruthy();
+    expect(renderToStaticMarkup(wecomOption!.leading as React.ReactElement)).toContain('orb-avatar orb-avatar-sm');
   });
 
   it('shows the translated empty state when there is no bot at all', async () => {

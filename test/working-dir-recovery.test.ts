@@ -39,6 +39,7 @@ import {
   answerRestartWithoutWorkingDir,
   onlyUnstartedOpeningHolds,
   publishWorkingDirRecovery,
+  publishWorkingDirRecoveryConfirmation,
   workingDirRecoveryPending,
 } from '../src/core/working-dir-recovery.js';
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
@@ -80,7 +81,7 @@ describe('publishWorkingDirRecovery', () => {
     const ds = makeDs();
     const { deps, sessionReply } = makeDeps();
 
-    await publishWorkingDirRecovery(ds, GONE, deps, { turnId: 'om_turn' });
+    expect(await publishWorkingDirRecoveryConfirmation(ds, GONE, deps, { turnId: 'om_turn' })).toBe(true);
 
     expect(sessionReply).toHaveBeenCalledTimes(1);
     const [anchor, card, msgType, appId, turnId] = sessionReply.mock.calls[0]!;
@@ -130,14 +131,14 @@ describe('publishWorkingDirRecovery', () => {
     await publishWorkingDirRecovery(ds, GONE, deps, { turnId: 'om_first' });
     sessionReply.mockClear();
 
-    await publishWorkingDirRecovery(ds, GONE, deps, { turnId: 'om_second' });
+    expect(await publishWorkingDirRecoveryConfirmation(ds, GONE, deps, { turnId: 'om_second' })).toBe(true);
     expect(sessionReply).toHaveBeenCalledTimes(1);
     expect(sessionReply.mock.calls[0]![1]).toContain('仍不存在');
     expect(sessionReply.mock.calls[0]![2]).toBe('text');
 
     sessionReply.mockClear();
-    await publishWorkingDirRecovery(ds, GONE, deps, { turnId: 'schedule:abc:123' });
-    await publishWorkingDirRecovery(ds, GONE, deps, {});
+    expect(await publishWorkingDirRecoveryConfirmation(ds, GONE, deps, { turnId: 'schedule:abc:123' })).toBe(false);
+    expect(await publishWorkingDirRecoveryConfirmation(ds, GONE, deps, {})).toBe(false);
     expect(sessionReply).not.toHaveBeenCalled();
   });
 
@@ -157,7 +158,7 @@ describe('publishWorkingDirRecovery', () => {
     const { deps, sessionReply } = makeDeps();
     sessionReply.mockImplementationOnce(async () => { throw new Error('230025 card too long'); });
 
-    await publishWorkingDirRecovery(ds, GONE, deps, { turnId: 'om_turn' });
+    expect(await publishWorkingDirRecoveryConfirmation(ds, GONE, deps, { turnId: 'om_turn' })).toBe(true);
 
     expect(sessionReply).toHaveBeenCalledTimes(2);
     expect(sessionReply.mock.calls[1]![1]).toContain('/cd <路径>');
@@ -199,7 +200,7 @@ describe('publishWorkingDirRecovery', () => {
     const ds = makeDs({ chatId: 'headless_abc' } as any);
     const { deps, sessionReply } = makeDeps();
 
-    await publishWorkingDirRecovery(ds, GONE, deps, { turnId: 'om_turn' });
+    expect(await publishWorkingDirRecoveryConfirmation(ds, GONE, deps, { turnId: 'om_turn' })).toBe(false);
 
     expect(sessionReply).not.toHaveBeenCalled();
   });

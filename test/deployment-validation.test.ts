@@ -68,6 +68,73 @@ console.log(JSON.stringify({schemaVersion:1,runId:c.runId,candidateBuildId:c.can
 }
 
 describe('deployment claim handoff', () => {
+  it('accepts default automatic chat binding through a semantic Bot config input and still rejects permission changes', async () => {
+    const f=fixture();const botsFile=join(f.root,'bots.json');
+    const bots=[{larkAppId:'cli_primary',defaultOncall:{enabled:true,workingDir:'~/work'},oncallChats:[],defaultOncallAutoboundChats:[]},
+      {larkAppId:'cli_test',allowedUsers:['owner@example.test']}];
+    writeFileSync(botsFile,JSON.stringify(bots));
+    Object.assign(f.config.deploymentValidation.providers[0]!,{botConfigInputs:[{path:botsFile,primaryAppId:'cli_primary',testAppId:'cli_test'}]});
+    writeFileSync(f.configFile,JSON.stringify(f.config));
+    const permit=await verifyDeploymentValidation({...f,phase:'verify'});
+    bots[0]!.oncallChats!.push({chatId:'oc_new',workingDir:'~/work'} as never);
+    bots[0]!.defaultOncallAutoboundChats!.push('oc_new' as never);writeFileSync(botsFile,JSON.stringify(bots,null,2));
+    expect(()=>permit.assertCurrent()).not.toThrow();
+    bots[1]!.allowedUsers=['other@example.test'];writeFileSync(botsFile,JSON.stringify(bots));
+    expect(()=>permit.assertCurrent()).toThrow('deployment_validation_changed');
+  });
+
+  it('holds semantic Bot configuration across a provider run and rejects sensitive changes before returning a permit',async()=>{
+    for(const permission of [false,true]){
+      const f=fixture({permission},`import {readFileSync,writeFileSync} from 'node:fs';
+let raw='';for await(const chunk of process.stdin)raw+=chunk;const c=JSON.parse(raw),file=c.parameters.botFile;
+const bots=JSON.parse(readFileSync(file));bots[0].oncallChats.push({chatId:'oc_new',workingDir:'~/work'});
+bots[0].defaultOncallAutoboundChats.push('oc_new');if(c.parameters.permission)bots[1].allowedUsers=['other@example.test'];
+writeFileSync(file,JSON.stringify(bots));console.log(JSON.stringify({schemaVersion:1,runId:c.runId,candidateBuildId:c.candidate.buildId,status:'passed',cases:[{id:'business',status:'passed'}]}));`);
+      const botsFile=join(f.root,'bots.json');writeFileSync(botsFile,JSON.stringify([
+        {larkAppId:'cli_primary',defaultOncall:{enabled:true,workingDir:'~/work'},oncallChats:[],defaultOncallAutoboundChats:[]},
+        {larkAppId:'cli_test',allowedUsers:['owner@example.test']}]));
+      Object.assign(f.config.deploymentValidation.providers[0]!,{parameters:{permission,botFile:botsFile},
+        botConfigInputs:[{path:botsFile,primaryAppId:'cli_primary',testAppId:'cli_test'}]});
+      writeFileSync(f.configFile,JSON.stringify(f.config));
+      const result=verifyDeploymentValidation({...f,phase:'verify'});
+      if(permission)await expect(result).rejects.toThrow('deployment_validation_changed');
+      else expect((await result).report.status).toBe('passed');
+    }
+  });
+  it('keeps watching a Bot config anchor even when its optional carrier provider is blocked', async () => {
+    const f = fixture();
+    const botsFile = join(f.root, 'bots.json');
+    const bots = [
+      { larkAppId: 'cli_primary', defaultOncall: { enabled: true, workingDir: '~/work' }, oncallChats: [], defaultOncallAutoboundChats: [] },
+      { larkAppId: 'cli_test', allowedUsers: ['owner@example.test'] },
+    ];
+    writeFileSync(botsFile, JSON.stringify(bots));
+    // The carrier provider cannot resolve its suite, so it is recorded blocked
+    // because required is false. Its Bot config input is still a security anchor.
+    Object.assign(f.config.deploymentValidation.providers[0]!, {
+      required: false, suiteFile: join(f.root, 'missing-suite.mjs'),
+      botConfigInputs: [{ path: botsFile, primaryAppId: 'cli_primary', testAppId: 'cli_test' }],
+    });
+    writeFileSync(f.configFile, JSON.stringify(f.config));
+    const permit = await verifyDeploymentValidation({ ...f, phase: 'verify' });
+    expect(permit.report.providers[0]?.status).toBe('blocked');
+    bots[1]!.allowedUsers = ['other@example.test'];
+    writeFileSync(botsFile, JSON.stringify(bots));
+    expect(() => permit.assertCurrent()).toThrow('deployment_validation_changed');
+  });
+  it('fails closed when a declared Bot config baseline is invalid even for an optional provider', async () => {
+    const f = fixture();
+    const botsFile = join(f.root, 'bots.json');
+    // Parsable but missing the declared test Bot, so the semantic snapshot rejects it.
+    writeFileSync(botsFile, JSON.stringify([{ larkAppId: 'cli_primary' }]));
+    Object.assign(f.config.deploymentValidation.providers[0]!, {
+      required: false,
+      botConfigInputs: [{ path: botsFile, primaryAppId: 'cli_primary', testAppId: 'cli_test' }],
+    });
+    writeFileSync(f.configFile, JSON.stringify(f.config));
+    await expect(verifyDeploymentValidation({ ...f, phase: 'verify' }))
+      .rejects.toThrow('deployment_validation_file_unavailable');
+  });
   it('supports a bounded deployment-process window without changing the machine config', async () => {
     const f = handoffFixture(), previous = process.env.BOTMUX_DEPLOYMENT_REUSE_CLAIM_MS;
     delete (f.config.deploymentValidation as { reuseClaimForMs?: number }).reuseClaimForMs;

@@ -78,6 +78,17 @@ export function readLarkToolBinding(path: string): LarkToolBinding {
   return value;
 }
 
+/** This process's bound-session access key for `sessionId`, as the request
+ * header the daemon accepts as proof of session membership. */
+export function sessionAccessKeyHeader(sessionId: string, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const path = env.BOTMUX_LARK_TOOL_BINDING;
+  if (!path) return {};
+  try {
+    const binding = readLarkToolBinding(path);
+    return binding.sessionId === sessionId ? { 'x-botmux-lark-session': binding.accessKey } : {};
+  } catch { return {}; }
+}
+
 /** Tool identity is independent of chat delivery. A local headless runner on
  * a Lark bot can use that bot's tools without acquiring a chat transport. */
 export function larkToolIdentityEnabled(config: { chatId: string; apiOnly?: boolean; headless?: { id: string; source: string } }): boolean {
@@ -94,6 +105,7 @@ export interface LarkToolBindingFacts {
   headless?: { id: string; source: string };
   adoptMode?: boolean;
   existingAppServerEndpoint?: string;
+  sharedServer?: unknown;
   /** The backend the session actually runs on, not the bot's default. */
   backendType: import('../adapters/backend/types.js').BackendType;
 }
@@ -109,7 +121,7 @@ export type WorkflowLarkBindingMode = boolean | 'v3-ephemeral';
  * Old/adopt/remote sessions, external app-servers and ordinary workflow workers
  * do not use it. A daemon-registered v3 ephemeral attempt is the sole exception. */
 export function larkToolBindingEffective(config: LarkToolBindingFacts, workflow: WorkflowLarkBindingMode = false): boolean {
-  return !(workflow === true || config.adoptMode || config.existingAppServerEndpoint
+  return !(workflow === true || config.adoptMode || config.existingAppServerEndpoint || config.sharedServer
     || isRemoteBackendId(config.backendType) || !larkToolIdentityEnabled(config));
 }
 

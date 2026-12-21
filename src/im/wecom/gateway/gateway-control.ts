@@ -4,7 +4,13 @@ import { loadDashboardSecret } from '../../../dashboard/auth.js';
 import { dashboardSecretPath } from '../../../core/dashboard-secret.js';
 import {
   WECOM_GATEWAY_CONTROL_PATHS,
+  isWecomScheduleRequest,
+  wecomScheduleConnectionId,
+  wecomScheduleFailure,
   type WecomOnboardingTipsRequest,
+  type WecomScheduleControlRequest,
+  type WecomScheduleRequest,
+  type WecomScheduleResult,
   type WecomSessionControlRequest,
   type WecomTerminalAuthorization,
   type WecomTerminalAuthorizeRequest,
@@ -18,6 +24,7 @@ export async function startWecomGatewayControl(options: {
   coreIdentity: string;
   secret?: string;
   verifyCoreBoot?: (bootId: string) => Promise<boolean>;
+  schedules?: (request: WecomScheduleRequest) => WecomScheduleResult | Promise<WecomScheduleResult>;
   coreAction: (sessionId: string, operation: WecomSessionOperation, expectedCoreBootId?: string) => Promise<WecomSessionActionResult>;
 }): Promise<{
   port: number;
@@ -41,6 +48,7 @@ export async function startWecomGatewayControl(options: {
         WECOM_GATEWAY_CONTROL_PATHS.peer,
         WECOM_GATEWAY_CONTROL_PATHS.terminalAuthorize,
         WECOM_GATEWAY_CONTROL_PATHS.onboardingTips,
+        WECOM_GATEWAY_CONTROL_PATHS.schedules,
       ].includes(req.url ?? '')) {
         return reply(404, { ok: false });
       }
@@ -50,13 +58,14 @@ export async function startWecomGatewayControl(options: {
       }
       const verified = await verifyDaemonRequest(req, secret, nonces, {
         // Peer requests carry a whole group reply (up to 100k characters) for
-        // bot-to-bot mentions; the small session-control/terminal payloads keep 8 KiB.
-        maxBodyBytes: req.url === WECOM_GATEWAY_CONTROL_PATHS.peer ? BODY_LIMIT_BYTES : 8192,
+        // bot-to-bot mentions; a schedule prompt may carry 8k Unicode characters.
+        maxBodyBytes: req.url === WECOM_GATEWAY_CONTROL_PATHS.peer ? BODY_LIMIT_BYTES
+          : req.url === WECOM_GATEWAY_CONTROL_PATHS.schedules ? 64 * 1024 : 8192,
       });
       if (!verified.ok) {
         return reply(verified.httpStatus, { ok: false, error: 'unauthorized' });
       }
-      let body: WecomSessionControlRequest & Partial<WecomOnboardingTipsRequest>;
+      let body: WecomSessionControlRequest & Partial<WecomOnboardingTipsRequest & WecomScheduleControlRequest>;
       try {
         body = JSON.parse(verified.bodyRaw);
       } catch {
@@ -73,6 +82,30 @@ export async function startWecomGatewayControl(options: {
         }
         const ok = await options.bridge.sendOnboardingTips(body.ownerHash).catch(() => false);
         return reply(ok ? 200 : 409, { ok });
+      }
+      if (req.url === WECOM_GATEWAY_CONTROL_PATHS.schedules) {
+        const { connectionId, botId } = options.bridge.options;
+        if (!options.schedules || !connectionId
+          || body.connectionId !== wecomScheduleConnectionId(connectionId, botId, options.coreIdentity)
+          || !isWecomScheduleRequest(body.request)) {
+          return reply(400, { ok: false, error: 'wecom_schedule_invalid_request' });
+        }
+        let dispatched = false;
+        try {
+          if (!body.expectedCoreBootId || typeof body.expectedCoreBootId !== 'string'
+            || !await options.verifyCoreBoot?.(body.expectedCoreBootId)
+            || options.bridge.halted || options.bridge.poisoned) {
+            return reply(409, { ok: false, error: 'wecom_schedule_unavailable' });
+          }
+          dispatched = true;
+          const result = await options.schedules(body.request);
+          if (result.ok) return reply(200, result);
+          return reply(409, wecomScheduleFailure(body.request, result.error));
+        } catch {
+          // Cleanup can throw after SQLite COMMIT, before a receipt is returned.
+          return reply(409, dispatched ? wecomScheduleFailure(body.request)
+            : { ok: false, error: 'wecom_schedule_unavailable' });
+        }
       }
       if (req.url === WECOM_GATEWAY_CONTROL_PATHS.terminalAuthorize) {
         // Unvalidated wire input: terminalAuthorization allows only an exact match with a live task.

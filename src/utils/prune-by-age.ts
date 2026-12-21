@@ -26,7 +26,13 @@ export interface PruneByAgeOptions {
 
 export function pruneFilesByAge(options: PruneByAgeOptions): number {
   const { dir, maxAgeMs, suffix, now = () => Date.now() } = options;
-  const retainMin = Math.max(0, options.retainMin ?? 1);
+  if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0) return 0;
+  const rawRetain = options.retainMin ?? 1;
+  // retainMin 是「至少保留最新 N 个」的整数下限：非有限或负数无法解释为
+  // 安全下限，直接不删（不能回退成 1/0 而删掉本应保留的文件）；正小数
+  // 向上取整，避免 floor 少保留（如 1.5 应留 2 个、0.5 应留 1 个）。
+  if (!Number.isFinite(rawRetain) || rawRetain < 0) return 0;
+  const retainMin = Math.ceil(rawRetain);
   let names: string[];
   try {
     names = readdirSync(dir, { withFileTypes: true })
@@ -37,13 +43,16 @@ export function pruneFilesByAge(options: PruneByAgeOptions): number {
   }
   if (names.length <= retainMin) return 0;
 
+  const currentNow = now();
+  if (!Number.isFinite(currentNow)) return 0;
+
   const aged = names
     .map(name => ({ name, mtime: statSafe(join(dir, name)) }))
     .filter((x): x is { name: string; mtime: number } => x.mtime !== undefined)
     .sort((a, b) => b.mtime - a.mtime); // 新→旧
 
   let removed = 0;
-  const cutoff = now() - maxAgeMs;
+  const cutoff = currentNow - maxAgeMs;
   // 前 retainMin 个无论多旧都保留；其余超过年龄的删除。
   for (let i = retainMin; i < aged.length; i += 1) {
     if (aged[i].mtime >= cutoff) continue;

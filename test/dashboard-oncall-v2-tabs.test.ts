@@ -7,7 +7,7 @@ it('exposes the new workspace only for Feishu and keeps the existing handoff sec
   const section = findBotDefaultsSection('oncall-self-improve')!;
   expect(parseBotDefaultsTab('oncall')).toBe('oncall');
   const lark = botProfileCapabilities('lark');
-  expect(botProfileTabs(lark).slice(0, 3)).toEqual(['common', 'oncall', 'sessions']);
+  expect(botProfileTabs(lark).slice(0, 5)).toEqual(['overview', 'common', 'memory', 'oncall', 'sessions']);
   expect(botProfileSectionSupported(lark, section)).toBe(true);
   for (const kind of ['wecom', 'dingtalk'] as const) {
     const caps = botProfileCapabilities(kind);
@@ -24,6 +24,9 @@ it.each([
   ['botDefaults.ownerGroupFollowTestName', 'oncall-owner-group-follow'],
   ['botDefaults.autoStartExcludedChats', 'oncall-auto-start'],
   ['botDefaults.groupJoinCommandField', 'oncall-auto-start'],
+  ['ocTrace.scope', 'oncall-traces'],
+  ['ocTrace.groupRegex', 'oncall-traces'],
+  ['ocTrace.includePrivate', 'oncall-traces'],
 ])('takes %s to its Oncall card, including older Working Directory links', (field, id) => {
   const section = findBotDefaultsSection(id)!;
   expect(section.fieldKeys).toContain(field);
@@ -34,5 +37,16 @@ it.each([
       vi.stubGlobal('location', { hash: `#/bot-defaults?tab=common&section=${sectionId}&field=${field}` });
       expect(readBotDefaultsDeepLink()).toMatchObject({ tab: 'oncall', section: { id }, field });
     }
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it.each(['working-dir', 'oncall-traces'])('maps the legacy regex switch deep link from %s to scope', sectionId => {
+  try {
+    vi.stubGlobal('location', {
+      hash: `#/bot-defaults?tab=common&section=${sectionId}&field=ocTrace.groupRegexEnabled`,
+    });
+    expect(readBotDefaultsDeepLink()).toMatchObject({
+      tab: 'oncall', section: { id: 'oncall-traces' }, field: 'ocTrace.scope',
+    });
   } finally { vi.unstubAllGlobals(); }
 });

@@ -290,9 +290,12 @@ export const VITEST_MAX_TARGETED_CHANGED_FILES = 20;
 
 /**
  * Maximum total targeted Vitest files allowed before automatically falling back
- * to `vitest_mode=full` (high fan-out guard).
+ * to `vitest_mode=full` (high fan-out guard). Calibrated against the real
+ * reverse-dependency graph for representative dashboard pages; the count grows
+ * as dashboard/history tests are added, so this is raised with headroom rather
+ * than letting a single new reachable test flip a leaf-page change to full.
  */
-export const VITEST_MAX_TARGETED_TESTS = 120;
+export const VITEST_MAX_TARGETED_TESTS = 140;
 
 /**
  * Conservative full-suite trigger rules for Vitest (`test (1..2/2)`).

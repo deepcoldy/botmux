@@ -6,6 +6,7 @@ import { BytedcliBrokerError, type BytedcliChildResult } from './bytedcli-broker
 import type { BytedcliCredentialLease } from './bytedcli-broker-credentials.js';
 import type { SkillApiDescriptor } from './bytedcli-skill-api.js';
 import { bytedcliHostNetworkEnvironment } from './bytedcli-host-network.js';
+import { parseBytedcliHostApiProxyRoutes, parseBytedcliHostApiDirectRoutes, type BytedcliHostApiProxyRoute, type BytedcliHostApiDirectRoute } from './bytedcli-host-api-proxy.js';
 import { safeDutyPlan } from './bytedcli-duty-plan.js';
 import { parseBytedcliUpstreamDiagnostics, type BytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
 import type { IncomingHttpHeaders } from 'node:http';
@@ -245,8 +246,12 @@ function dutyCodeFailure(data: any): boolean {
 export const BYTEDCLI_ERROR_BODY_TIMEOUT_MS = 5000;
 /** Frozen daemon networking only. Never consult Agent/process env at dispatch.
  * Node HTTPS does not follow redirects. A fresh agent prevents shared cookies. */
-export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>, stillCurrent: () => boolean, requestTransport: typeof httpsRequest = httpsRequest): BytedcliHostApiRunner {
+export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>, stillCurrent: () => boolean, requestTransport: typeof httpsRequest = httpsRequest,
+  apiProxyRoutes: readonly BytedcliHostApiProxyRoute[] = [], apiDirectRoutes: readonly BytedcliHostApiDirectRoute[] = []): BytedcliHostApiRunner {
   const env = bytedcliHostNetworkEnvironment(network);
+  const routes = new Map(parseBytedcliHostApiProxyRoutes(JSON.stringify(apiProxyRoutes)).map(route => [route.hostname, route.proxy]));
+  const direct = new Map(parseBytedcliHostApiDirectRoutes(JSON.stringify(apiDirectRoutes)).map(route => [route.hostname, route.family]));
+  if ([...direct.keys()].some(host => routes.has(host))) throw new BytedcliBrokerError('executor_unavailable');
   const proxy = env.https_proxy ?? env.HTTPS_PROXY ?? env.http_proxy ?? env.HTTP_PROXY ?? '';
   const noProxy = (env.no_proxy ?? env.NO_PROXY ?? '').split(',').map(value => value.trim().toLowerCase()).filter(Boolean);
   const proxyUrl = proxy ? new URL(proxy) : undefined;
@@ -255,6 +260,9 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
     ...(env.NODE_EXTRA_CA_CERTS ? [readFileSync(env.NODE_EXTRA_CA_CERTS, 'utf8')] : [])]);
   const proxyFor = (url: string) => {
     const target = new URL(url); const host = target.hostname.toLowerCase();
+    const dedicated = routes.get(host);
+    if (dedicated) return dedicated;
+    if (direct.has(host)) return '';
     return noProxy.some(rule => rule === '*' || rule === host || rule === `${host}:${target.port || '443'}`
       || rule.startsWith('.') && host.endsWith(rule)) ? '' : proxy;
   };
@@ -273,7 +281,9 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
         let upstream: BytedcliUpstreamDiagnostics | undefined;
         const fail = (error: unknown) => reject(new BytedcliBrokerError(
           error instanceof BytedcliBrokerError ? error.code : 'upstream_failed', upstream));
-        const request = requestTransport(api.url, { method: api.method, headers, agent, ca: [...ca], rejectUnauthorized: true, signal: input.signal }, response => {
+        const family = direct.get(new URL(api.url).hostname.toLowerCase());
+        const request = requestTransport(api.url, { method: api.method, headers, agent, ca: [...ca], rejectUnauthorized: true, signal: input.signal,
+          ...(family ? { family } : {}) }, response => {
           upstream = upstreamDiagnostics(response.statusCode, response.headers, undefined, lease.jwt);
           if (api.dutyPlan && response.statusCode === 404) {
             response.destroy();
@@ -282,7 +292,7 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
           }
           const httpOk = !!response.statusCode && response.statusCode >= 200 && response.statusCode < 300;
           const chunks: Buffer[] = []; let size = 0;
-          const sse = httpOk && api.id === 'skill-api.mindai.tasks.events';
+          const sse = httpOk && api.responseMode === 'sse';
           let sseTimer: ReturnType<typeof setTimeout> | undefined;
           let errorBodyTimer: ReturnType<typeof setTimeout> | undefined;
           const clearErrorBodyTimer = () => { if (errorBodyTimer) { clearTimeout(errorBodyTimer); errorBodyTimer = undefined; } };

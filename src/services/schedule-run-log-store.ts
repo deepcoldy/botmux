@@ -18,6 +18,8 @@ import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { config } from '../config.js';
+import type { ScheduledTask } from '../types.js';
+import { projectScheduleRunSessions } from './schedule-run-sessions.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 
@@ -39,6 +41,23 @@ export interface ScheduleRunTargetResult {
   error?: string;
 }
 
+/** Actual execution sessions, independent of result-delivery recipients. */
+export interface ScheduleRunSession {
+  sessionId: string;
+  chatId: string;
+  scope: 'thread' | 'chat';
+  rootMessageId?: string;
+  larkThreadId?: string;
+  brand?: 'feishu' | 'lark';
+  /**
+   * Display-only evidence that a chat-scope session's exact root is a
+   * materialized deferred topic (its reply-thread alias / binding). Internal
+   * routing scope stays 'chat'; this only corrects the log's landing label.
+   * Derived from host session evidence, never from client input.
+   */
+  topicBound?: boolean;
+}
+
 export interface ScheduleRunLogEntry {
   id: string;
   taskId: string;
@@ -55,6 +74,8 @@ export interface ScheduleRunLogEntry {
   error?: string;
   /** Per-chat dispatch results for multi-chat tasks. Absent on legacy records. */
   targetResults?: ScheduleRunTargetResult[];
+  /** Frozen execution locations. Absent on records written before this field. */
+  sessions?: ScheduleRunSession[];
   /** `trigger: 'message'` only: the Lark message id that fired this run. */
   triggerMessageId?: string;
   /** Preserve dispatch facts while late delivery observations correct the row. */
@@ -222,6 +243,7 @@ function projectEntry(value: unknown, expectedTaskId?: string): ScheduleRunLogEn
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const raw = value as Record<string, unknown>;
   const targetResults = projectTargetResults(raw.targetResults);
+  const sessions = projectScheduleRunSessions(raw.sessions);
   const baseline = raw.deliveryFailureBaseline as ScheduleRunLogEntry['deliveryFailureBaseline'];
   const baselineTargets = baseline ? projectTargetResults(baseline.targetResults) : undefined;
   if (
@@ -262,6 +284,7 @@ function projectEntry(value: unknown, expectedTaskId?: string): ScheduleRunLogEn
       ? { error: truncateUtf8(raw.error, MAX_SCHEDULE_RUN_LOG_ERROR_BYTES) }
       : {}),
     ...(targetResults !== undefined ? { targetResults } : {}),
+    ...(sessions ? { sessions } : {}),
     ...(typeof raw.triggerMessageId === 'string' ? { triggerMessageId: raw.triggerMessageId } : {}),
     ...(baseline ? { deliveryFailureBaseline: { outcome: baseline.outcome,
       ...(baseline.errorCode !== undefined ? { errorCode: baseline.errorCode } : {}),
@@ -306,17 +329,57 @@ export function appendScheduleRunLog(
   dataDir: string = config.session.dataDir,
 ): ScheduleRunLogEntry {
   const normalized = normalizeEntry(entry);
-  const path = scheduleRunLogPath(normalized.taskId, appId, dataDir);
+  appendEntries(normalized.taskId, [normalized], appId, dataDir, false);
+  return normalized;
+}
+
+/** If clearing a committed batch keeps failing, never insert a trimmed
+ * receipt again. Native claims are serial and always settle as dispatched or
+ * failed. Their ordinal, unlike wall time, survives a host clock reset. */
+export function retainedNativeScheduleLogs(task: ScheduledTask, entry?: ScheduleRunLogEntry) {
+  const completed = (task.runStats?.dispatched ?? 0) + (task.runStats?.failed ?? 0);
+  const runNumber = completed + (task.lastStatus === 'running' ? 1 : 0);
+  const pending = (task.nativePendingLogs ?? []).filter(row => row.runNumber > runNumber - MAX_SCHEDULE_RUN_LOG_ENTRIES);
+  if (entry && !pending.some(row => row.id === entry.id)) pending.push({ ...entry, runNumber });
+  return pending;
+}
+
+/** Recover a single task's oldest-first receipts in one locked rewrite.
+ * A crash between committing the file and clearing the pending batch must
+ * neither duplicate a receipt nor displace newer retained records. */
+export function appendMissingScheduleRunLogs(
+  taskId: string,
+  pending: readonly ScheduleRunLogEntry[],
+  appId: string,
+  dataDir: string = config.session.dataDir,
+): void {
+  const batch = pending.map(entry => {
+    if (entry.taskId !== taskId) throw new Error('[schedule-run-log] task mismatch');
+    return normalizeEntry(entry);
+  });
+  appendEntries(taskId, batch, appId, dataDir, true);
+}
+
+function appendEntries(
+  taskId: string, incoming: ScheduleRunLogEntry[], appId: string, dataDir: string, deduplicate: boolean,
+): void {
+  const path = scheduleRunLogPath(taskId, appId, dataDir);
   ensurePrivateDirectory(dirname(path));
-  return withFileLockSync(path, () => {
-    const entries = readEntries(path, normalized.taskId);
-    entries.push(normalized);
+  withFileLockSync(path, () => {
+    const entries = readEntries(path, taskId);
+    const known = deduplicate ? new Set(entries.map(entry => entry.id)) : undefined;
+    const before = entries.length;
+    for (const entry of incoming) {
+      if (known?.has(entry.id)) continue;
+      entries.push(entry);
+      known?.add(entry.id);
+    }
+    if (before === entries.length) return;
     const retained = entries.slice(-MAX_SCHEDULE_RUN_LOG_ENTRIES);
     atomicWriteFileSync(path, serialize(retained), {
       mode: 0o600,
       followTargetSymlink: false,
     });
-    return normalized;
   });
 }
 

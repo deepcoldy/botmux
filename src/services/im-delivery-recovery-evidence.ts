@@ -4,8 +4,9 @@ import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { findCodexRolloutBySessionId } from './codex-transcript.js';
-import { bridgePostText, hasTrailingBridgeSentinelLine, hasUserVisibleText, isBridgeNothingToSendFinal,
-  isBridgeSendCompletionNarration, type BridgeSendMarker } from './bridge-fallback-gate.js';
+import { bridgePostText, containsMemoryCitationTag, hasTrailingBridgeSentinelLine, hasUserVisibleText,
+  isBridgeNothingToSendFinal, isBridgeSendCompletionNarration, stripTrailingMemoryCitation,
+  type BridgeSendMarker } from './bridge-fallback-gate.js';
 import { scrubSecrets } from './insight/scrub.js';
 import type { ImDeliveryRecoveryFact, ImDeliveryRecoveryInput } from './im-delivery-recovery-summary.js';
 import type { SessionTurnInbound } from './session-turns.js';
@@ -154,7 +155,9 @@ const unsafeFinalPatterns = [
   /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/,
   /!\[|<img\b|<image\b|file:\/\/|(?:^|[\s("'\x60])(?:~\/|\/(?:home|Users|private|tmp|var|data\d*)\/)/i,
   /-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+\S+|(?:^|\n)\s*(?:authorization|set-cookie|cookie)\s*:|<redacted>/i,
-  /\bBOTMUX_[A-Z0-9_]+\b|<\/?(?:oai-mem-citation|botmux[-_:]|analysis\b|tool_call\b|user_message\b)/i,
+  // Internal control/envelope markers (memory citation tags are checked via
+  // the shared containsMemoryCitationTag helper below).
+  /\bBOTMUX_[A-Z0-9_]+\b|<\/?(?:botmux[-_:]|analysis\b|tool_call\b|user_message\b)/i,
   /\[(?:[^\]\n]*truncated[^\]\n]*|已截断)\]|output truncated|输出已截断/i,
   /^\s*[{[]|^(?:route|routing|路由)(?:\s*[:：=→]|\s+)/i,
   /^(?:\x60+)?(?:generic|alert_rca|business_qa|design_review|code_review|other|none|null|undefined|done|no[_ ]reply|silence|ok|ack)(?:\x60+)?[.!。]?$/i,
@@ -172,12 +175,14 @@ function nativeAnswer(message: {
   if (part?.type !== 'output_text' || typeof part.text !== 'string' || part.truncated
     || (part.annotations !== undefined && (!Array.isArray(part.annotations) || part.annotations.length))) return;
   const raw = part.text;
-  if (raw.length > 1500 || isBridgeNothingToSendFinal(raw) || hasTrailingBridgeSentinelLine(raw)) return;
+  if (raw.length > 1500 || isBridgeNothingToSendFinal(raw)
+    || hasTrailingBridgeSentinelLine(stripTrailingMemoryCitation(raw))) return;
   const text = bridgePostText(raw, false).trim();
   if (!hasUserVisibleText(text) || isBridgeSendCompletionNarration(text) || scrubSecrets(text) !== text) return;
-  // Plain visible prose only; no attachments, control records, terminal output
-  // truncation markers, or operational secrets (even if the model mislabelled them).
-  if (unsafeFinalPatterns.some(pattern => pattern.test(text))) return;
+  // Plain visible prose only; no attachments, control records, residual
+  // memory-citation tags, terminal output truncation markers, or operational
+  // secrets (even if the model mislabelled them).
+  if (containsMemoryCitationTag(text) || unsafeFinalPatterns.some(pattern => pattern.test(text))) return;
   return { id: message.id, text };
 }
 

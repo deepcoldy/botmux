@@ -194,16 +194,29 @@ describe('schedules-helpers pure logic', () => {
   });
 
   it.each([
-    ONCE_RULE,
-    '2027-06-15T10:00:45.123Z',
-    '2027-06-15 10:00:45 GMT+1300 (local time)',
-  ])('preserves the explicit instant when rebuilding an unchanged one-shot rule: %s', rule => {
+    [ONCE_RULE, '2027-06-15T05:00'],
+    ['2027-06-15T10:00:45.123Z', '2027-06-15T18:00'],
+    ['2027-06-15 10:00:45 GMT+1300 (local time)', '2027-06-15T05:00'],
+  ])('preserves the explicit instant when rebuilding an unchanged one-shot rule: %s', (rule, browserDateTime) => {
     vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(-480);
     const state = parseExpressionToVisual(rule)!;
-    expect(state.onceDateTime).toBe('2027-06-15T10:00');
+    expect(state.onceDateTime).toBe(browserDateTime);
     expect(buildExpressionFromVisual(state)).toBe(rule);
     expect(buildExpressionFromVisual({ ...state, onceDateTime: '2027-06-16T11:30' }))
       .toBe('2027-06-16T11:30+08:00');
+  });
+
+  it('edits an existing instant relative to its browser-local wall time, not its source offset', () => {
+    // January in America/Los_Angeles is UTC-08:00. The source instant is first
+    // shown as 17:00 on the previous local day, so an edit to 18:00 adds one hour.
+    vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(480);
+    const original = '2030-01-02T09:00+08:00';
+    const state = parseExpressionToVisual(original)!;
+    expect(state.onceDateTime).toBe('2030-01-01T17:00');
+    expect(buildExpressionFromVisual(state)).toBe(original);
+    const edited = buildExpressionFromVisual({ ...state, onceDateTime: '2030-01-01T18:00' });
+    expect(edited).toBe('2030-01-01T18:00-08:00');
+    expect(Date.parse(edited) - Date.parse(original)).toBe(3_600_000);
   });
 
   it('orders Sunday last in weekly output and computes exact interval preview instants', () => {
@@ -533,9 +546,9 @@ describe('ScheduleFormModal clone, visual builder, and dirty-close guard', () =>
     const onceTab = modeTab(tr('schedules.builder.modeOnce'));
     expect(onceTab.props['aria-selected']).toBe(true);
     act(() => onceTab.props.onClick());
-    expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
+    expect(scheduleInput.props.value).toBe('2027-06-15T05:00+08:00');
     act(() => root.findByType('form').props.onSubmit({ preventDefault() {} }));
-    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ schedule: '2027-06-15T10:00+08:00' }));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ schedule: '2027-06-15T05:00+08:00' }));
   });
 
   it.each([
@@ -554,10 +567,10 @@ describe('ScheduleFormModal clone, visual builder, and dirty-close guard', () =>
   it('switches away from one-shot and back using the browser offset', async () => {
     const { modeTab, scheduleInput } = await renderOnceBuilder();
     act(() => modeTab(tr('schedules.builder.modeDaily')).props.onClick());
-    expect(scheduleInput.props.value).toBe('0 10 * * *');
+    expect(scheduleInput.props.value).toBe('0 5 * * *');
 
     act(() => modeTab(tr('schedules.builder.modeOnce')).props.onClick());
-    expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
+    expect(scheduleInput.props.value).toBe('2027-06-15T05:00+08:00');
   });
 
   it('uses the browser offset when editing a one-shot date/time, even after changing it back', async () => {
@@ -566,8 +579,8 @@ describe('ScheduleFormModal clone, visual builder, and dirty-close guard', () =>
     act(() => dateTime.props.onChange({ target: { value: '2027-06-16T11:30' } }));
     expect(scheduleInput.props.value).toBe('2027-06-16T11:30+08:00');
 
-    act(() => dateTime.props.onChange({ target: { value: '2027-06-15T10:00' } }));
-    expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
+    act(() => dateTime.props.onChange({ target: { value: '2027-06-15T05:00' } }));
+    expect(scheduleInput.props.value).toBe('2027-06-15T05:00+08:00');
   });
 
   it('uses the browser offset after clearing and re-entering the same date/time', async () => {
@@ -577,8 +590,8 @@ describe('ScheduleFormModal clone, visual builder, and dirty-close guard', () =>
     const { builder, scheduleInput } = await renderOnceBuilder();
     const dateTime = builder.findByProps({ type: 'datetime-local' });
     act(() => dateTime.props.onChange({ target: { value: '' } }));
-    act(() => dateTime.props.onChange({ target: { value: '2027-06-15T10:00' } }));
-    expect(scheduleInput.props.value).toBe('2027-06-15T10:00+08:00');
+    act(() => dateTime.props.onChange({ target: { value: '2027-06-15T05:00' } }));
+    expect(scheduleInput.props.value).toBe('2027-06-15T05:00+08:00');
   });
 
   it('requires explicit confirmation before cloning tasks with non-copyable forward config', async () => {

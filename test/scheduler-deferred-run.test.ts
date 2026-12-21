@@ -20,7 +20,8 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { config } from '../src/config.js';
 import type { ScheduleExecutionContext } from '../src/core/scheduler.js';
-import type { ScheduledTask } from '../src/types.js';
+import type { ScheduledTask, Session } from '../src/types.js';
+import * as sessionStore from '../src/services/session-store.js';
 import * as scheduler from '../src/core/scheduler.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
@@ -216,6 +217,33 @@ describe('deferred scheduled run lifecycle', () => {
     await flush();
     expect(calls).toHaveLength(4);
     expect(calls.slice(2).every(call => call.runId !== runId)).toBe(true);
+  });
+
+  it('releases only the exact unsent target and preserves sibling acceptance and worker ownership', async () => {
+    const task = addTwoTargetTask();
+    const { callback } = makeDaemonCallback({ action: chat => chat === 'oc_a' ? 'dispatch' : 'defer' });
+    scheduler.setExecuteCallback(callback);
+    scheduler.runNow(task.id);
+    await flush();
+    const parked = scheduler.getRuntimeTask(task.id, APP)!.deferredRun!;
+    const { runId, targetTurnIds: turns } = parked;
+    const turn = turns!.oc_b;
+    const admit = () => scheduler.markDeferredTargetDispatching(task.id, runId, 'oc_b', turn, APP);
+    const release = () => scheduler.releaseUnsentDeferredTarget(task.id, runId, 'oc_b', turn, APP);
+    expect(admit()).toBe(true);
+    expect(scheduler.releaseUnsentDeferredTarget(task.id, 'old-run', 'oc_b', turn, APP)).toBe(false);
+    expect(scheduler.releaseUnsentDeferredTarget(task.id, runId, 'oc_b', 'old-turn', APP)).toBe(false);
+    expect(release()).toBe(true);
+    expect(scheduler.getRuntimeTask(task.id, APP)!.deferredRun).toMatchObject({
+      targets: { oc_a: 'dispatched', oc_b: 'waiting' }, acceptedTargets: { oc_a: turns!.oc_a },
+      targetTurnIds: turns, additionalPrompt: 'extra-context',
+    });
+    expect(admit()).toBe(true);
+    expect(scheduler.markDeferredTargetHeld(task.id, runId, 'oc_b', turn, APP)).toBe(true);
+    expect(release()).toBe(false);
+    expect(scheduler.recoverDeferredRunOnStartup(task.id, APP)).toBe(true);
+    expect(release()).toBe(false);
+    expect(scheduler.getRuntimeTask(task.id, APP)!.deferredRun!.targets.oc_b).toBe('ambiguous');
   });
 
   it('marks an in-flight target ambiguous on restart and refuses automatic replay', async () => {
@@ -751,6 +779,11 @@ describe('deferred scheduled run lifecycle', () => {
     scheduler.runNow(task.id);
     await flush();
     const parked = scheduler.getRuntimeTask(task.id, APP)!.deferredRun!;
+    const executionSessions = Object.entries(parked.targetTurnIds!).map(([chatId, turnId]) => ({
+      sessionId: `session-${chatId}`, larkAppId: APP, chatId, scope: 'thread',
+      rootMessageId: `om_${chatId}`, scheduledRun: { taskId: task.id, runId: parked.runId, turnId },
+    } as Session));
+    vi.spyOn(sessionStore, 'listSessions').mockReturnValue(executionSessions);
     for (const [chatId, turnId] of Object.entries(parked.targetTurnIds!)) {
       scheduler.noteWorkerRuntimeAccepted(task.id, parked.runId, chatId, turnId, APP);
     }
@@ -764,9 +797,34 @@ describe('deferred scheduled run lifecycle', () => {
     expect(logs[0]).toMatchObject({
       outcome: 'model_dispatched', precondition: 'passed', additionalPrompt: true,
       targetResults: [{ chatId: 'oc_a', outcome: 'model_dispatched' }, { chatId: 'oc_b', outcome: 'model_dispatched' }],
+      sessions: executionSessions.map(session => ({ sessionId: session.sessionId, chatId: session.chatId,
+        scope: 'thread', rootMessageId: session.rootMessageId })),
     });
     await vi.advanceTimersByTimeAsync(30_000);
     expect(queryScheduleRunLogs(task.id, {}, APP).logs.filter(entry => entry.id === parked.runId)).toHaveLength(1);
+  });
+
+  it('still writes the accepted run log when session location collection throws', async () => {
+    const task = addTwoTargetTask();
+    const { callback } = makeDaemonCallback({ action: () => 'defer' });
+    scheduler.setExecuteCallback(async (current, context) => callback(current, context));
+    scheduler.runNow(task.id);
+    await flush();
+    const parked = scheduler.getRuntimeTask(task.id, APP)!.deferredRun!;
+    // The auxiliary location read fails hard; the base execution log must survive.
+    vi.spyOn(sessionStore, 'listSessions').mockImplementation(() => {
+      throw new Error('session store unavailable');
+    });
+    for (const [chatId, turnId] of Object.entries(parked.targetTurnIds!)) {
+      scheduler.noteWorkerRuntimeAccepted(task.id, parked.runId, chatId, turnId, APP);
+    }
+    vi.useFakeTimers({ now: new Date(Date.parse(parked.since) + 30_000) });
+    scheduler.startScheduler();
+    await vi.advanceTimersByTimeAsync(5_000);
+    const logs = queryScheduleRunLogs(task.id, {}, APP).logs.filter(entry => entry.id === parked.runId);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({ outcome: 'model_dispatched', precondition: 'passed' });
+    expect(logs[0].sessions).toBeUndefined();
   });
 
   describe('private result task', () => {

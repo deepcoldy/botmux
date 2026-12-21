@@ -12,7 +12,8 @@ import { patchReplyCardWithAuditRedaction, replyCardSandboxBlocked } from './tur
 import { TurnReplyCardStore, replyCardIsTerminal, type TurnReplyCardTransport } from '../services/turn-reply-card.js';
 import { buildTurnReplyCard, replyCardPresentation } from '../im/lark/turn-reply-card.js';
 import { getSession } from '../services/session-store.js';
-import { readRenderableSessionTaskProgress } from './task-progress-display.js';
+import { supportsTaskSummary } from '../services/task-progress-activity.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
 import { askPresentation, type AskPresentation } from '../im/lark/ask-card-look.js';
 import { MessageWithdrawnError, replyMessage, sendMessage, uploadFile } from '../im/lark/client.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
@@ -118,10 +119,13 @@ export async function publishReplyCardAsk(ask: PendingAsk, result?: AskResult, c
     render: record => {
       const cfg = getBot(ask.larkAppId).config;
       const sess = (() => { try { return getSession(record.sessionId); } catch { return undefined; } })();
+      const cliId = sess?.cliLaunchSnapshot?.cliId ?? sess?.cliId ?? cfg.cliId;
+      const hidden = sess?.hiddenThinkingTurns?.includes(record.turnId);
       const taskProgress = readRenderableSessionTaskProgress({
         larkAppId: ask.larkAppId,
         sessionId: record.sessionId,
-        cliId: sess?.cliLaunchSnapshot?.cliId ?? sess?.cliId ?? cfg.cliId,
+        cliId,
+        planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
         cliSessionId: sess?.cliSessionId,
         cwd: sess?.workingDir,
       });
@@ -129,6 +133,7 @@ export async function publishReplyCardAsk(ask: PendingAsk, result?: AskResult, c
         ...replyCardPresentation(cfg, ask.chatId), locale: localeForBot(ask.larkAppId),
         canStop: replyCardPresentation(cfg, ask.chatId).canStop && cfg.codexRpcInput !== true,
         showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
+        codexSummary: supportsTaskSummary(cliId) && !hidden && isBotTaskProgressEnabled(ask.larkAppId),
         ...(taskProgress ? { taskProgress } : {}),
       });
     },

@@ -78,7 +78,7 @@ export function parseAddress(raw: string): { family: 4 | 6; value: bigint; bits:
 
 export function addressMatches(address: string, cidr: string): boolean {
   const a = parseAddress(address), c = parseAddress(cidr);
-  return a.family === c.family && (a.value >> BigInt((c.family === 4 ? 32 : 128) - c.bits)) === (c.value >> BigInt((c.family === 4 ? 32 : 128) - c.bits));
+  return a.family === c.family && a.bits >= c.bits && (a.value >> BigInt((c.family === 4 ? 32 : 128) - c.bits)) === (c.value >> BigInt((c.family === 4 ? 32 : 128) - c.bits));
 }
 export function networkZone(address: string): 'public' | 'private' {
   const a = parseAddress(address);
@@ -90,7 +90,7 @@ export function parseSandboxNetworkPolicy(raw: unknown): SandboxNetworkPolicy {
   if (obj.version !== 1) throw new Error('sandboxNetworkPolicy.version must be 1');
   const zone = (rawZone: unknown, label: string): NetworkZone => {
     const z = object(rawZone, ['mode', 'rules'], label);
-    if (!['allow', 'block', 'allowlist', 'denylist'].includes(String(z.mode))) throw new Error(`${label}: invalid mode`);
+    if (typeof z.mode !== 'string' || !['allow', 'block', 'allowlist', 'denylist'].includes(z.mode)) throw new Error(`${label}: invalid mode`);
     const mode = z.mode as NetworkMode;
     if (z.rules !== undefined && (!Array.isArray(z.rules) || z.rules.length > 256)) throw new Error(`${label}: rules must be an array (max 256)`);
     if ((mode === 'allow' || mode === 'block') && z.rules !== undefined) throw new Error(`${label}: rules require a list mode`);
@@ -214,9 +214,11 @@ export function mergeProtectedHttpEgressNetworkPolicy(
         continue;
       }
       zone.rules ??= [];
-      if (zone.rules.some(rule => sameNetworkRule(rule, directDeny))) continue;
-      if (zone.mode === 'allowlist') zone.rules.unshift(directDeny);
-      else zone.rules.push(directDeny);
+      if (zone.mode === 'allowlist') {
+        zone.rules = [directDeny, ...zone.rules.filter(rule => !sameNetworkRule(rule, directDeny))];
+      } else if (!zone.rules.some(rule => sameNetworkRule(rule, directDeny))) {
+        zone.rules.push(directDeny);
+      }
     }
   });
   return parseSandboxNetworkPolicy(merged);

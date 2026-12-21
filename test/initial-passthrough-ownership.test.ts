@@ -46,4 +46,16 @@ describe('raw-passthrough cold-start ownership', () => {
     expect(call).toMatch(/ownerOpenId:\s*isForeignBotSender\s*\?\s*undefined\s*:/);
     expect(call).toMatch(/ownerUnionId:\s*isForeignBotSender\s*\?\s*undefined\s*:/);
   });
+  // 源码结构护栏(K3)：冷启动漏传 substituteTrigger 会让 createSession 的首条持久化记录就没有只读权威。
+  // startInitialPassthroughSession 是没有导出 seam 的 daemon 闭包；这里只钉「完整 trigger 必须进入创建 intent」，
+  // 首条记录的可恢复字段由 substitute-session-birth.test.ts 用真实 SQLite 重开验证。
+  it('passes the complete substitute trigger into the cold-start session birth intent', () => {
+    const coldStart = fnRegion('startInitialPassthroughSession');
+    const create = coldStart.indexOf('sessionStore.createSession(');
+    const trigger = coldStart.indexOf('substituteTrigger,', create);
+    const createEnd = coldStart.indexOf('});', trigger);
+    expect(create).toBeGreaterThanOrEqual(0);
+    expect(trigger).toBeGreaterThan(create);
+    expect(createEnd).toBeGreaterThan(trigger);
+  });
 });

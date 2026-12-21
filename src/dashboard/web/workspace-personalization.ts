@@ -76,8 +76,10 @@ export const CAPABILITY_CATALOG: readonly CapabilityDescriptor[] = [
   capability('extensions', 'plugins', ['插件', '扩展', 'plugin', 'extension']),
   capability('extensions', 'terminal', ['命令行', '宿主', 'shell', 'tmux', 'command line']),
   capability('extensions', 'authorizations', ['授权人员', '授权', '撤权', '凭据', 'bytedcli', 'lark-cli', 'credential', 'authorization', 'revoke', 'auth users']),
+  capability('extensions', 'bytedcli-config', ['bytedcli', '命令声明', '命令配置', 'command registry', 'parameters']),
   capability('observability', 'monitoring', ['告警', '值班', '健康', 'alert', 'health', 'on-call', 'status'], '#/monitor-room'),
   capability('observability', 'insights', ['趋势', '数据', '报表', 'analytics', 'trend', 'report']),
+  capability('observability', 'bytedcli-audit', ['bytedcli', '审计', '命令记录', '身份', 'audit', 'identity', 'invocations']),
   capability('observability', 'usage', ['消耗', '成本', '账单', 'token', 'cost', 'billing']),
   capability('observability', 'feedback', ['问题', '建议', '评价', 'rating', 'suggestion', 'issue']),
 ];

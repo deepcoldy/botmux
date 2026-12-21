@@ -2,7 +2,7 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { Buffer } from 'node:buffer';
 import { createConnection, type Socket } from 'node:net';
-import type { KeyObject } from 'node:crypto';
+import { createHash, type KeyObject } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { CodexAppTurnInput } from './types.js';
 import { dutyDeliveryInstruction, dutyInputContext, dutySteerBatch, guidanceReceipt, isHistoryInput } from './utils/duty-steering.js';
@@ -51,6 +51,7 @@ import type { CodexServiceTier } from './services/codex-service-tier.js';
 import {
   isCodexReasoningEffort,
   resolveCodexLaunchReasoningEffort,
+  type CodexAppPinGateDrop,
 } from './services/codex-reasoning-effort.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { CodexAppCotCollector, prepareCodexAppCotMarker, prepareCodexCommentaryMarker } from './services/codex-app-cot.js';
@@ -79,6 +80,10 @@ interface Args {
   controlLocatorPath?: string;
   threadId?: string;
   strictResume?: boolean;
+  resumePin?: 'model' | 'model-effort';
+  /** Worker authoritative gate verdict for a rejected pin effort; used for
+   *  notices only, never re-adjudicated by this runner's weaker gate. */
+  resumePinGateDrop?: CodexAppPinGateDrop;
   forkThread?: boolean;
   disableCliBypass?: boolean;
   botName?: string;
@@ -160,6 +165,7 @@ interface ActiveTurn {
   startResponsePending?: boolean;
   /** New steer admission is closed (completion seen or a definite rejection). */
   steeringClosed?: boolean;
+  finalAnswerStarted?: true;
   /** A terminal `turn/completed` payload observed while a start/steer response
    * is still in flight. It may be canonical or non-canonical; once that RPC
    * barrier clears, the former settles directly and the latter reconciles from
@@ -204,6 +210,7 @@ interface QueuedInput {
    * runner is idle). Never inferred here — copied verbatim from the decoded
    * control line's `codexAppSteerable`. */
   codexAppSteerable?: true;
+  upgradeSteerToken?: string;
   /** Wall-clock at which the runner dequeued this control line. Used as the real
    * final's startedAtMs for a multi-member steered group so an early
    * botmux-send marker cannot suppress the true answer. */
@@ -305,6 +312,23 @@ function parseArgs(argv: string[]): Args {
     else if (key === '--cwd' && val !== undefined) { out.cwd = val; i++; }
     else if (key === '--thread-id' && val !== undefined) { out.threadId = val; i++; }
     else if (key === '--fork-thread') out.forkThread = true;
+    else if (key === '--resume-pin' && (val === 'model' || val === 'model-effort')) { out.resumePin = val; i++; }
+    else if (key === '--resume-pin-gate-drop' && val !== undefined) {
+      try {
+        const drop = JSON.parse(val) as Partial<CodexAppPinGateDrop>;
+        if (drop && typeof drop.effort === 'string' && Array.isArray(drop.supported)
+          && typeof drop.catalog === 'boolean') {
+          out.resumePinGateDrop = {
+            effort: drop.effort,
+            supported: drop.supported.filter((x): x is string => typeof x === 'string'),
+            catalog: drop.catalog,
+            ...(typeof drop.model === 'string' ? { model: drop.model } : {}),
+            ...(drop.unconfirmed === true ? { unconfirmed: true } : {}),
+          };
+        }
+      } catch { /* malformed verdict: data stays gated by args.reasoningEffort */ }
+      i++;
+    }
     else if (key === '--strict-resume') out.strictResume = true;
     else if (key === '--disable-cli-bypass') out.disableCliBypass = true;
     else if (key === '--bot-name' && val !== undefined) { out.botName = val; i++; }
@@ -875,6 +899,9 @@ function reportThreadRuntime(id: string, settings: JsonObject): void {
 }
 let effortUpdateTail: Promise<void> = Promise.resolve();
 const queue: QueuedInput[] = [];
+// Upgrade follow-ups have no retry attempt. Keep their ids until runner
+// replacement so a duplicate cannot emit another final after settlement.
+const upgradeSteerReplyIds = new Set<string>();
 let inputBuffer = '';
 let processing = false;
 /** At most one pre-final Lark `turn/steer` admission runs at a time (checkpoint:
@@ -928,12 +955,27 @@ function privateIntermediateOutput(turn: ActiveTurn | null | undefined): boolean
   return !!turn?.dutyGuided || isDutyTurn(replyOwner(turn)?.replyTurnId);
 }
 
+// Bind the PTY frame to this authenticated connection, native turn and owner.
+// Recheck at admission: a delayed frame cannot become a new turn or a Goal steer.
+function upgradeSteerToken(turn: ActiveTurn | null): string | undefined {
+  const owner = replyOwner(turn);
+  if (!controlAccepted || controlAcceptanceCount < 2 || !controlChallenge || !runnerReady
+      || !threadId || !turn?.serverStarted || !turn.canonicalNativeTurnId
+      || turn.canonicalNativeTurnId !== nativeActiveTurnId || turn.accepted?.length !== 1
+      || turn.finalAnswerStarted || turn.completionSeen || turn.reconciliation || turn.pendingCompletions.length > 0
+      || !owner?.replyTurnId?.startsWith('om_') || !canSteer(turn, owner.input)) return;
+  return createHash('sha256').update(JSON.stringify([
+    controlChallenge, threadId, turn.epoch, turn.canonicalNativeTurnId, owner.replyTurnId,
+  ])).digest('hex');
+}
+
 function emitRunnerState(
   busy = processing || queue.length > 0 || nativeActiveTurnId !== undefined || compactBlocksNativeTurn(),
   tracksTurn = activeTurn !== null,
 ): void {
   const activeReplyTurnId = replyOwner(activeTurn)?.replyTurnId;
   const appServerProcess = client?.executionIdentity;
+  const token = busy && tracksTurn && queue.length === 0 ? upgradeSteerToken(activeTurn) : undefined;
   emitMarker('state', {
     busy,
     atMs: Date.now(),
@@ -942,6 +984,7 @@ function emitRunnerState(
     // authentication alone never releases a prompt.
     acceptingInput: runnerReady,
     emitsTerminalRateLimit: true,
+    ...(token ? { upgradeSteerV1: token, upgradeSteerChallenge: controlChallenge } : {}),
     ...(runnerReady && threadId ? { sideQuestionThreadId: threadId, supportsCompact: !compactUncertain } : {}),
     ...(busy && tracksTurn && activeReplyTurnId ? { activeReplyTurnId } : {}),
     ...(client?.processIdentity ? { processIdentity: client.processIdentity } : {}),
@@ -1090,9 +1133,11 @@ function emitTurnActivity(turn: ActiveTurn, phase: 'submitted' | 'progress' | 'c
   const atMs = Date.now();
   if (!force && atMs - turn.lastActivityMarkerAtMs < TURN_ACTIVITY_MARKER_MIN_INTERVAL_MS) return;
   turn.lastActivityMarkerAtMs = atMs;
+  const replyTurnId = phase === 'progress' ? replyOwner(turn)?.replyTurnId : undefined;
   emitMarker('activity', {
     phase,
     atMs,
+    ...(replyTurnId ? { replyTurnId } : {}),
     ...(turn.nativeTurnId ? { turnId: turn.nativeTurnId } : {}),
   });
 }
@@ -2119,6 +2164,10 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
     return;
   }
 
+  if ((msg.method === 'item/started' || msg.method === 'item/completed')
+      && item?.type === 'agentMessage' && item.phase === 'final_answer' && item.delivery !== 'async') {
+    turn.finalAnswerStarted = true;
+  }
   publishTurnThinking(turn, msg.method, params);
 
   if (msg.method === 'item/started') {
@@ -2299,18 +2348,63 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
           throw new Error('Unverified Codex App fork identity');
         }
         forkPending = false;
-      } else if (strictThreadResume && resumedThreadId !== threadId) {
+      } else if ((strictThreadResume || args.resumePin) && resumedThreadId !== threadId) {
         throw new Error(`Strict resume expected thread ${threadId}, received ${resumedThreadId}`);
       }
       threadId = resumedThreadId;
       currentModel = resumed.model;
+      // Resume restores the original provider. Only an explicit session pin
+      // may replace its settings, before the first turn can be dispatched.
+      const pinnedModel = method === 'thread/resume' && args.resumePin ? args.model?.trim() : undefined;
+      const effort = args.resumePin === 'model-effort' ? args.reasoningEffort : undefined;
+      if (pinnedModel && (pinnedModel !== resumed.model || (effort && effort !== resumed.reasoningEffort))) {
+        try {
+          await client.request('thread/settings/update', {
+            threadId: resumedThreadId, model: pinnedModel, ...(effort ? { effort } : {}),
+          }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/settings/update') });
+        } catch (error) {
+          // Preserve the active-writer classification: the outer handler maps
+          // CodexAppActiveWriterError to exit 75 so the daemon parks and keeps
+          // the thread. Wrapping it as a plain Error would degrade to exit 1
+          // and a generic crash restart that can lose the thread protection.
+          if (isActiveWriterConflict(error)) {
+            throw new CodexAppActiveWriterError(resumedThreadId, error);
+          }
+          // Keep the startup-timeout type: main maps it to exit 2. Wrapping it
+          // in a plain Error makes the exit depend on the watchdog/timer order,
+          // which under Bun occasionally loses the race and exits 1. A timeout
+          // is not a missing thread, so it still never triggers fresh fallback.
+          if (error instanceof AppServerRequestTimeoutError) throw error;
+          // A settings failure must never be treated as a missing thread.
+          throw new Error('Could not apply Codex App session model pin', { cause: error });
+        }
+        currentModel = pinnedModel;
+      }
+      // An idle app-server reconnect must preserve newer interactive edits.
+      args.resumePin = undefined;
       threadReady = true;
       // A bootstrap-only opening deliberately persists no title. Its daemon-side
       // awaiting-content marker re-arms naming on the next runner generation;
       // ordinary/legacy resume has no groupJoinPrompt and remains untouched.
       if (args.groupJoinPrompt) pendingThreadTitle = { threadId: resumedThreadId, attempts: 0 };
       emitMarker('thread', { threadId: resumedThreadId });
-      reportThreadRuntime(resumedThreadId, resumed);
+      reportThreadRuntime(resumedThreadId, pinnedModel && effort ? { reasoningEffort: effort } : resumed);
+      // The worker live gate rejected the pinned effort. Report only after a
+      // successful resume so a failed resume cannot produce a false notice;
+      // include the thread's actual preserved level and the gate reason.
+      // One-shot (cleared for idle reconnects).
+      if (pinnedModel && args.resumePinGateDrop) {
+        const drop = args.resumePinGateDrop;
+        emitMarker('pin_effort_downgraded', {
+          threadId: resumedThreadId,
+          wanted: drop.effort,
+          // resumed.model predates the successful settings/update above.
+          model: pinnedModel,
+          ...(typeof resumed.reasoningEffort === 'string' ? { actual: resumed.reasoningEffort } : {}),
+          ...(drop.unconfirmed ? { unconfirmed: true } : {}),
+        });
+        args.resumePinGateDrop = undefined;
+      }
       return resumedThreadId;
     } catch (err: any) {
       // A transport error or timeout is an ambiguous acceptance boundary. It
@@ -2322,9 +2416,11 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
       writeLine(`[codex-app] resume failed, starting a fresh thread: ${err?.message ?? err}`);
       threadId = undefined;
       threadReady = false;
-      // The worker deliberately skipped its gate for this resume. Now that the
-      // fallback is known to be a REAL fresh start, judge the level before the
-      // thread/start below consumes it.
+      // Judge any level still present in argv through the fallback gate. The
+      // resume-pin drop verdict (args.resumePinGateDrop) is NOT re-fed here:
+      // the worker's authoritative gate already rejected it, and this
+      // runner's differently-configured gate must not reverse an `unconfirmed`
+      // drop. The descriptor notice is emitted after thread/start commits.
       await gateMissingThreadFallbackReasoningEffort();
     }
   }
@@ -2357,10 +2453,26 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
   const startedThreadId = String(started.thread.id);
   threadId = startedThreadId;
   currentModel = started.model;
+  args.resumePin = undefined;
   threadReady = true;
   pendingThreadTitle = { threadId: startedThreadId, attempts: 0 };
   emitMarker('thread', { threadId: startedThreadId });
   reportThreadRuntime(startedThreadId, started);
+  // A worker gate verdict for a resume-pin effort survived the missing-thread
+  // fallback. Emit the fresh-thread notice only after thread/start committed,
+  // using the FIRST gate's reason (including unconfirmed) — never re-adjudicate
+  // through this runner's weaker gate. One-shot.
+  if (args.resumePinGateDrop) {
+    const drop = args.resumePinGateDrop;
+    emitMarker('launch_reasoning_dropped', {
+      model: drop.model ?? args.model ?? '',
+      effort: drop.effort,
+      supported: [...drop.supported],
+      catalog: drop.catalog,
+      ...(drop.unconfirmed ? { unconfirmed: true } : {}),
+    });
+    args.resumePinGateDrop = undefined;
+  }
   return startedThreadId;
 }
 
@@ -2440,17 +2552,25 @@ function emitLifecycle(event: JsonObject): void {
  * failure final — guessing a final would advance the worker FIFO past a turn
  * whose true disposition is unknown.
  */
+interface SteerLifecycleTarget {
+  appTurnId: string;
+  replyTurnId?: string;
+}
+
 function fenceUnknown(
   operation: 'turn/start' | 'turn/steer',
   category: 'transport' | 'rpc' | 'protocol',
   turn: ActiveTurn | null,
+  steer: readonly SteerLifecycleTarget[] = [],
 ): void {
   if (generationFenced) return;
   generationFenced = true;
   cancelUserInputRequests();
   cancelAsyncUserInputRequests();
   if (turn) turn.phase = 'fenced';
-  emitLifecycle({ kind: 'unknown_outcome', operation, category });
+  for (const target of steer.length ? steer : [undefined]) {
+    emitLifecycle({ kind: 'unknown_outcome', operation, category, ...target });
+  }
   emitLifecycle({ kind: 'fatal', operation, category });
   writeLine(`[codex-app] fenced generation on unknown ${operation} outcome (${category})`);
 }
@@ -2746,6 +2866,8 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   const head = batch?.at(-1) ?? queue[0];
   if (!head || (!batch && isHistoryInput(head.replyTurnId)) || (turn.dutyGuided && !batch && !head.replyTurnId?.startsWith('om_'))
     || !canSteer(turn, head, !!batch)) return false;
+  if (head.upgradeSteerToken && (batch || !head.replyTurnId?.startsWith('om_')
+      || head.upgradeSteerToken !== upgradeSteerToken(turn))) return false;
   steerAdmitting = true;
   const expectedTurnId = turn.canonicalNativeTurnId!;
   const replyTurnId = head.replyTurnId;
@@ -2784,13 +2906,15 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
     turn.dutyGuided = true;
   }
   if (built.structured && requestClientId) built.params.clientUserMessageId = requestClientId;
-  // steer_attempt/steer_accepted share appTurnId (the canonical native id) so the
-  // worker can correlate them; replyTurnId selects the follow-up's reply routing.
-  emitLifecycle({
-    kind: 'steer_attempt',
-    appTurnId: expectedTurnId,
-    ...(replyTurnId ? { replyTurnId } : {}),
-  });
+  // Every batch member gets an exact lifecycle identity. The last member keeps
+  // the legacy chat acknowledgement; earlier members use deliveryOnly below.
+  const steerTargets: SteerLifecycleTarget[] = (batch ?? [head]).flatMap(input =>
+    input.replyTurnId ? [{ appTurnId: expectedTurnId, replyTurnId: input.replyTurnId }] : []);
+  const lifecycleTargets: readonly SteerLifecycleTarget[] = steerTargets.length
+    ? steerTargets : [{ appTurnId: expectedTurnId }];
+  const outcomeTargets: readonly SteerLifecycleTarget[] = !batch && head.upgradeSteerToken
+    ? [{ appTurnId: expectedTurnId }] : lifecycleTargets;
+  for (const target of lifecycleTargets) emitLifecycle({ kind: 'steer_attempt', ...target });
   let result: any;
   try {
     const { input, clientUserMessageId, additionalContext } = built.params;
@@ -2812,7 +2936,9 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
       // phrases): the head did NOT land. Do not shift/append. Close steering;
       // once this native turn completes the head starts its own turn.
       turn.steeringClosed = true;
-      emitLifecycle({ kind: 'steer_rejected_fallback', appTurnId: expectedTurnId, category: 'definite_rejection' });
+      for (const target of outcomeTargets) {
+        emitLifecycle({ kind: 'steer_rejected_fallback', ...target, category: 'definite_rejection' });
+      }
       // A completion buffered while this steer was in flight must settle now.
       // terminalCompletion may be non-canonical (PR broadened it), so route by
       // identity exactly like resumeBufferedGroupCompletion — but WITHOUT its
@@ -2836,7 +2962,7 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
     // Unknown outcome (transport/timeout/generic rpc/protocol): fence — never
     // guess a final for a turn whose acceptance is in doubt.
     const category = err instanceof AppServerRpcError ? 'rpc' : 'transport';
-    fenceUnknown('turn/steer', category, turn);
+    fenceUnknown('turn/steer', category, turn, outcomeTargets);
     if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
     return false;
   }
@@ -2844,7 +2970,7 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   if (result?.turnId !== expectedTurnId) {
     turn.steerInFlight = undefined;
     steerAdmitting = false;
-    fenceUnknown('turn/steer', 'protocol', turn);
+    fenceUnknown('turn/steer', 'protocol', turn, outcomeTargets);
     if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
     return false;
   }
@@ -2855,7 +2981,7 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   if (batch ? batch.some((item, index) => queue[index] !== item) : queue[0] !== head) {
     turn.steerInFlight = undefined;
     steerAdmitting = false;
-    fenceUnknown('turn/steer', 'protocol', turn);
+    fenceUnknown('turn/steer', 'protocol', turn, outcomeTargets);
     if (!turn.completed) { turn.completed = true; turn.resolveDone(); }
     return false;
   }
@@ -2870,11 +2996,13 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   publishInterruptTarget();
   turn.steerInFlight = undefined;
   steerAdmitting = false;
-  emitLifecycle({
-    kind: 'steer_accepted',
-    appTurnId: expectedTurnId,
-    ...(replyTurnId ? { replyTurnId } : {}),
-  });
+  for (const target of lifecycleTargets) {
+    emitLifecycle({
+      kind: 'steer_accepted',
+      ...target,
+      ...(batch && target.replyTurnId !== replyTurnId ? { deliveryOnly: true as const } : {}),
+    });
+  }
   // A completion may have arrived while this steer was in flight (barrier): settle
   // now that the group is final. Otherwise chain the next queued follow-up.
   if (!resumeBufferedGroupCompletion(turn)) void tryAdmitSteer();
@@ -3324,6 +3452,19 @@ async function drainQueue(): Promise<void> {
       // and starting the next queued input would submit against a poisoned FIFO.
       // The signed fatal already tore the generation down; stop draining.
       if (generationFenced) break;
+      // A stale target or a definite rejection must settle behind its owner.
+      // Ambiguous outcomes are fenced above and must never synthesize a final.
+      if (queue[0].upgradeSteerToken) {
+        const rejected = queue.shift()!;
+        const now = Date.now();
+        emitFinalMarker({
+          turnId: rejected.replyTurnId,
+          content: t('codex.upgrade_steer_rejected', undefined, args.locale === 'zh' ? 'zh' : 'en'),
+          errorCode: 'codex_app_turn_failed', startedAtMs: rejected.receivedAtMs ?? now, completedAtMs: now,
+        });
+        if (!queue.length) settleRunnerState();
+        continue;
+      }
       // Goal gate (B3): while an autonomous Goal continuation is native-busy,
       // only a daemon-authorized steerable head may enter it (as a Goal-steer
       // root). A missing/false-flag head must stay serial — leave it in the
@@ -3453,7 +3594,9 @@ function enqueueLine(line: string): void {
         effortUpdateTail = effortUpdateTail.then(() => updateReasoningEffort(decoded.requestId, decoded.effort, targetThreadId, targetTurnId, deadline));
         return;
       }
-      if (decoded?.type === 'message' && typeof decoded.content === 'string') {
+      const targeted = decoded?.type === 'upgrade_steer';
+      if (targeted && (typeof decoded.upgradeSteerToken !== 'string' || !/^[a-f0-9]{64}$/.test(decoded.upgradeSteerToken))) return;
+      if ((decoded?.type === 'message' || targeted) && typeof decoded.content === 'string') {
         const codexAppInput = isCodexAppTurnInput(decoded.codexAppInput)
           ? decoded.codexAppInput
           : undefined;
@@ -3470,11 +3613,16 @@ function enqueueLine(line: string): void {
         // `true` for an eligible human input or correlated answer. Any other value is
         // treated as absent → forced serial, never a silent steer authorization.
         const codexAppSteerable = decoded.codexAppSteerable === true;
+        if (targeted && replyTurnId?.startsWith('om_')) {
+          if (upgradeSteerReplyIds.has(replyTurnId)) return;
+          upgradeSteerReplyIds.add(replyTurnId);
+        }
         queue.push({
           content: decoded.content,
           codexAppInput,
           ...(replyTurnId ? { replyTurnId } : {}),
           ...(codexAppSteerable ? { codexAppSteerable: true } : {}),
+          ...(targeted ? { upgradeSteerToken: decoded.upgradeSteerToken } : {}),
           receivedAtMs: Date.now(),
         });
         // If a steerable group is active, opportunistically steer this head into

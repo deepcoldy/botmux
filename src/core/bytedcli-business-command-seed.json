@@ -1,0 +1,7744 @@
+[
+  {
+    "id": "api-test.rpc-call.picko-troubleshoot",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "picko_id": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,19}$"
+            },
+            "entity_id": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,19}$"
+            },
+            "scene": {
+              "type": "string",
+              "enum": [
+                "manual_check"
+              ]
+            }
+          },
+          "required": [
+            "picko_id",
+            "entity_id",
+            "scene"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_dump"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "PickoTroubleShoot"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_dump/PickoTroubleShoot/manual_check; closed JSON; lf/prod/default/CN; permission ticket forbidden",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_dump"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "PickoTroubleShoot"
+          ]
+        },
+        {
+          "$op": "or",
+          "args": [
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "type",
+                  "args": [
+                    {
+                      "$op": "at",
+                      "args": [
+                        {
+                          "$op": "json",
+                          "args": [
+                            {
+                              "$op": "coalesce",
+                              "args": [
+                                {
+                                  "$get": [
+                                    "values",
+                                    "--body"
+                                  ]
+                                },
+                                ""
+                              ]
+                            },
+                            {
+                              "onError": null
+                            }
+                          ]
+                        },
+                        "scene"
+                      ]
+                    }
+                  ]
+                },
+                "undefined"
+              ]
+            },
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "json",
+                      "args": [
+                        {
+                          "$op": "coalesce",
+                          "args": [
+                            {
+                              "$get": [
+                                "values",
+                                "--body"
+                              ]
+                            },
+                            ""
+                          ]
+                        },
+                        {
+                          "onError": null
+                        }
+                      ]
+                    },
+                    "scene"
+                  ]
+                },
+                "manual_check"
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            false
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        {
+          "$op": "and",
+          "args": [
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-role"
+                  ]
+                }
+              ]
+            },
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-reason"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "api-test.rpc-call.picko-troubleshoot-ticket",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "picko_id": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,19}$"
+            },
+            "entity_id": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,19}$"
+            },
+            "scene": {
+              "type": "string",
+              "enum": [
+                "manual_check"
+              ]
+            }
+          },
+          "required": [
+            "picko_id",
+            "entity_id",
+            "scene"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body",
+      "--create-permission-ticket",
+      "--permission-role",
+      "--permission-reason"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_dump"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "PickoTroubleShoot"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_dump/PickoTroubleShoot/manual_check; closed JSON; lf/prod/default/CN; permission ticket required (write)",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_dump"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "PickoTroubleShoot"
+          ]
+        },
+        {
+          "$op": "or",
+          "args": [
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "type",
+                  "args": [
+                    {
+                      "$op": "at",
+                      "args": [
+                        {
+                          "$op": "json",
+                          "args": [
+                            {
+                              "$op": "coalesce",
+                              "args": [
+                                {
+                                  "$get": [
+                                    "values",
+                                    "--body"
+                                  ]
+                                },
+                                ""
+                              ]
+                            },
+                            {
+                              "onError": null
+                            }
+                          ]
+                        },
+                        "scene"
+                      ]
+                    }
+                  ]
+                },
+                "undefined"
+              ]
+            },
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "json",
+                      "args": [
+                        {
+                          "$op": "coalesce",
+                          "args": [
+                            {
+                              "$get": [
+                                "values",
+                                "--body"
+                              ]
+                            },
+                            ""
+                          ]
+                        },
+                        {
+                          "onError": null
+                        }
+                      ]
+                    },
+                    "scene"
+                  ]
+                },
+                "manual_check"
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            true
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "id": "api-test.rpc-call.picko-size",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "picko_id": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,19}$"
+            },
+            "debug_scene": {
+              "type": "string",
+              "enum": [
+                "picko_size"
+              ]
+            }
+          },
+          "required": [
+            "picko_id",
+            "debug_scene"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_dump"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "Debug"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_dump/Debug/picko_size; closed JSON; lf/prod/default/CN; permission ticket forbidden",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_dump"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "Debug"
+          ]
+        },
+        {
+          "$op": "or",
+          "args": [
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "type",
+                  "args": [
+                    {
+                      "$op": "at",
+                      "args": [
+                        {
+                          "$op": "json",
+                          "args": [
+                            {
+                              "$op": "coalesce",
+                              "args": [
+                                {
+                                  "$get": [
+                                    "values",
+                                    "--body"
+                                  ]
+                                },
+                                ""
+                              ]
+                            },
+                            {
+                              "onError": null
+                            }
+                          ]
+                        },
+                        "debug_scene"
+                      ]
+                    }
+                  ]
+                },
+                "undefined"
+              ]
+            },
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "json",
+                      "args": [
+                        {
+                          "$op": "coalesce",
+                          "args": [
+                            {
+                              "$get": [
+                                "values",
+                                "--body"
+                              ]
+                            },
+                            ""
+                          ]
+                        },
+                        {
+                          "onError": null
+                        }
+                      ]
+                    },
+                    "debug_scene"
+                  ]
+                },
+                "picko_size"
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            false
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        {
+          "$op": "and",
+          "args": [
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-role"
+                  ]
+                }
+              ]
+            },
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-reason"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
+    "id": "api-test.rpc-call.picko-size-ticket",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "picko_id": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,19}$"
+            },
+            "debug_scene": {
+              "type": "string",
+              "enum": [
+                "picko_size"
+              ]
+            }
+          },
+          "required": [
+            "picko_id",
+            "debug_scene"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body",
+      "--create-permission-ticket",
+      "--permission-role",
+      "--permission-reason"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_dump"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "Debug"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_dump/Debug/picko_size; closed JSON; lf/prod/default/CN; permission ticket required (write)",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_dump"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "Debug"
+          ]
+        },
+        {
+          "$op": "or",
+          "args": [
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "type",
+                  "args": [
+                    {
+                      "$op": "at",
+                      "args": [
+                        {
+                          "$op": "json",
+                          "args": [
+                            {
+                              "$op": "coalesce",
+                              "args": [
+                                {
+                                  "$get": [
+                                    "values",
+                                    "--body"
+                                  ]
+                                },
+                                ""
+                              ]
+                            },
+                            {
+                              "onError": null
+                            }
+                          ]
+                        },
+                        "debug_scene"
+                      ]
+                    }
+                  ]
+                },
+                "undefined"
+              ]
+            },
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "json",
+                      "args": [
+                        {
+                          "$op": "coalesce",
+                          "args": [
+                            {
+                              "$get": [
+                                "values",
+                                "--body"
+                              ]
+                            },
+                            ""
+                          ]
+                        },
+                        {
+                          "onError": null
+                        }
+                      ]
+                    },
+                    "debug_scene"
+                  ]
+                },
+                "picko_size"
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            true
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "id": "api-test.rpc-call.picko-is-online",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "picko_id": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,19}$"
+            },
+            "debug_scene": {
+              "type": "string",
+              "enum": [
+                "picko_is_online"
+              ]
+            }
+          },
+          "required": [
+            "picko_id",
+            "debug_scene"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_dump"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "Debug"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_dump/Debug/picko_is_online; closed JSON; lf/prod/default/CN; permission ticket forbidden",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_dump"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "Debug"
+          ]
+        },
+        {
+          "$op": "or",
+          "args": [
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "type",
+                  "args": [
+                    {
+                      "$op": "at",
+                      "args": [
+                        {
+                          "$op": "json",
+                          "args": [
+                            {
+                              "$op": "coalesce",
+                              "args": [
+                                {
+                                  "$get": [
+                                    "values",
+                                    "--body"
+                                  ]
+                                },
+                                ""
+                              ]
+                            },
+                            {
+                              "onError": null
+                            }
+                          ]
+                        },
+                        "debug_scene"
+                      ]
+                    }
+                  ]
+                },
+                "undefined"
+              ]
+            },
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "json",
+                      "args": [
+                        {
+                          "$op": "coalesce",
+                          "args": [
+                            {
+                              "$get": [
+                                "values",
+                                "--body"
+                              ]
+                            },
+                            ""
+                          ]
+                        },
+                        {
+                          "onError": null
+                        }
+                      ]
+                    },
+                    "debug_scene"
+                  ]
+                },
+                "picko_is_online"
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            false
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        {
+          "$op": "and",
+          "args": [
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-role"
+                  ]
+                }
+              ]
+            },
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-reason"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
+    "id": "api-test.rpc-call.picko-is-online-ticket",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "picko_id": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,19}$"
+            },
+            "debug_scene": {
+              "type": "string",
+              "enum": [
+                "picko_is_online"
+              ]
+            }
+          },
+          "required": [
+            "picko_id",
+            "debug_scene"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body",
+      "--create-permission-ticket",
+      "--permission-role",
+      "--permission-reason"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_dump"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "Debug"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_dump/Debug/picko_is_online; closed JSON; lf/prod/default/CN; permission ticket required (write)",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_dump"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "Debug"
+          ]
+        },
+        {
+          "$op": "or",
+          "args": [
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "type",
+                  "args": [
+                    {
+                      "$op": "at",
+                      "args": [
+                        {
+                          "$op": "json",
+                          "args": [
+                            {
+                              "$op": "coalesce",
+                              "args": [
+                                {
+                                  "$get": [
+                                    "values",
+                                    "--body"
+                                  ]
+                                },
+                                ""
+                              ]
+                            },
+                            {
+                              "onError": null
+                            }
+                          ]
+                        },
+                        "debug_scene"
+                      ]
+                    }
+                  ]
+                },
+                "undefined"
+              ]
+            },
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "json",
+                      "args": [
+                        {
+                          "$op": "coalesce",
+                          "args": [
+                            {
+                              "$get": [
+                                "values",
+                                "--body"
+                              ]
+                            },
+                            ""
+                          ]
+                        },
+                        {
+                          "onError": null
+                        }
+                      ]
+                    },
+                    "debug_scene"
+                  ]
+                },
+                "picko_is_online"
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            true
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "id": "api-test.rpc-call.picko-export-pids",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "flush_id": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "debug_scene": {
+              "type": "string",
+              "enum": [
+                "export_pids"
+              ]
+            }
+          },
+          "required": [
+            "flush_id",
+            "debug_scene"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_dump"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "Debug"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_dump/Debug/export_pids; closed JSON; lf/prod/default/CN; permission ticket forbidden",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_dump"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "Debug"
+          ]
+        },
+        {
+          "$op": "or",
+          "args": [
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "type",
+                  "args": [
+                    {
+                      "$op": "at",
+                      "args": [
+                        {
+                          "$op": "json",
+                          "args": [
+                            {
+                              "$op": "coalesce",
+                              "args": [
+                                {
+                                  "$get": [
+                                    "values",
+                                    "--body"
+                                  ]
+                                },
+                                ""
+                              ]
+                            },
+                            {
+                              "onError": null
+                            }
+                          ]
+                        },
+                        "debug_scene"
+                      ]
+                    }
+                  ]
+                },
+                "undefined"
+              ]
+            },
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "json",
+                      "args": [
+                        {
+                          "$op": "coalesce",
+                          "args": [
+                            {
+                              "$get": [
+                                "values",
+                                "--body"
+                              ]
+                            },
+                            ""
+                          ]
+                        },
+                        {
+                          "onError": null
+                        }
+                      ]
+                    },
+                    "debug_scene"
+                  ]
+                },
+                "export_pids"
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            false
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        {
+          "$op": "and",
+          "args": [
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-role"
+                  ]
+                }
+              ]
+            },
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-reason"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
+    "id": "api-test.rpc-call.picko-export-pids-ticket",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "flush_id": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "debug_scene": {
+              "type": "string",
+              "enum": [
+                "export_pids"
+              ]
+            }
+          },
+          "required": [
+            "flush_id",
+            "debug_scene"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body",
+      "--create-permission-ticket",
+      "--permission-role",
+      "--permission-reason"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_dump"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "Debug"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_dump/Debug/export_pids; closed JSON; lf/prod/default/CN; permission ticket required (write)",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_dump"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "Debug"
+          ]
+        },
+        {
+          "$op": "or",
+          "args": [
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "type",
+                  "args": [
+                    {
+                      "$op": "at",
+                      "args": [
+                        {
+                          "$op": "json",
+                          "args": [
+                            {
+                              "$op": "coalesce",
+                              "args": [
+                                {
+                                  "$get": [
+                                    "values",
+                                    "--body"
+                                  ]
+                                },
+                                ""
+                              ]
+                            },
+                            {
+                              "onError": null
+                            }
+                          ]
+                        },
+                        "debug_scene"
+                      ]
+                    }
+                  ]
+                },
+                "undefined"
+              ]
+            },
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "json",
+                      "args": [
+                        {
+                          "$op": "coalesce",
+                          "args": [
+                            {
+                              "$get": [
+                                "values",
+                                "--body"
+                              ]
+                            },
+                            ""
+                          ]
+                        },
+                        {
+                          "onError": null
+                        }
+                      ]
+                    },
+                    "debug_scene"
+                  ]
+                },
+                "export_pids"
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            true
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "id": "api-test.rpc-call.picko-user-email",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "record_id": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,19}$"
+            },
+            "debug_scene": {
+              "type": "string",
+              "enum": [
+                "get_lark_email_by_user_id"
+              ]
+            }
+          },
+          "required": [
+            "record_id",
+            "debug_scene"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_picko_service"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "Debug"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_picko_service/Debug/get_lark_email_by_user_id; closed JSON; lf/prod/default/CN; permission ticket forbidden",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_picko_service"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "Debug"
+          ]
+        },
+        {
+          "$op": "or",
+          "args": [
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "type",
+                  "args": [
+                    {
+                      "$op": "at",
+                      "args": [
+                        {
+                          "$op": "json",
+                          "args": [
+                            {
+                              "$op": "coalesce",
+                              "args": [
+                                {
+                                  "$get": [
+                                    "values",
+                                    "--body"
+                                  ]
+                                },
+                                ""
+                              ]
+                            },
+                            {
+                              "onError": null
+                            }
+                          ]
+                        },
+                        "debug_scene"
+                      ]
+                    }
+                  ]
+                },
+                "undefined"
+              ]
+            },
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "json",
+                      "args": [
+                        {
+                          "$op": "coalesce",
+                          "args": [
+                            {
+                              "$get": [
+                                "values",
+                                "--body"
+                              ]
+                            },
+                            ""
+                          ]
+                        },
+                        {
+                          "onError": null
+                        }
+                      ]
+                    },
+                    "debug_scene"
+                  ]
+                },
+                "get_lark_email_by_user_id"
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            false
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "branch"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-version"
+                  ]
+                },
+                ""
+              ]
+            },
+            "master"
+          ]
+        },
+        {
+          "$op": "and",
+          "args": [
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-role"
+                  ]
+                }
+              ]
+            },
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-reason"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
+    "id": "api-test.rpc-call.picko-user-email-ticket",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "record_id": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,19}$"
+            },
+            "debug_scene": {
+              "type": "string",
+              "enum": [
+                "get_lark_email_by_user_id"
+              ]
+            }
+          },
+          "required": [
+            "record_id",
+            "debug_scene"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body",
+      "--create-permission-ticket",
+      "--permission-role",
+      "--permission-reason"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_picko_service"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "Debug"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_picko_service/Debug/get_lark_email_by_user_id; closed JSON; lf/prod/default/CN; permission ticket required (write)",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_picko_service"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "Debug"
+          ]
+        },
+        {
+          "$op": "or",
+          "args": [
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "type",
+                  "args": [
+                    {
+                      "$op": "at",
+                      "args": [
+                        {
+                          "$op": "json",
+                          "args": [
+                            {
+                              "$op": "coalesce",
+                              "args": [
+                                {
+                                  "$get": [
+                                    "values",
+                                    "--body"
+                                  ]
+                                },
+                                ""
+                              ]
+                            },
+                            {
+                              "onError": null
+                            }
+                          ]
+                        },
+                        "debug_scene"
+                      ]
+                    }
+                  ]
+                },
+                "undefined"
+              ]
+            },
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "json",
+                      "args": [
+                        {
+                          "$op": "coalesce",
+                          "args": [
+                            {
+                              "$get": [
+                                "values",
+                                "--body"
+                              ]
+                            },
+                            ""
+                          ]
+                        },
+                        {
+                          "onError": null
+                        }
+                      ]
+                    },
+                    "debug_scene"
+                  ]
+                },
+                "get_lark_email_by_user_id"
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            true
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "branch"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-version"
+                  ]
+                },
+                ""
+              ]
+            },
+            "master"
+          ]
+        },
+        true
+      ]
+    }
+  },
+  {
+    "id": "api-test.rpc-call.picko-membership",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "biz_code": {
+              "enum": [
+                1000
+              ]
+            },
+            "entity_type": {
+              "enum": [
+                3
+              ]
+            },
+            "search_type": {
+              "enum": [
+                0
+              ]
+            },
+            "conditions": {
+              "type": "object",
+              "properties": {
+                "entity_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[1-9]\\d{0,19}$",
+                    "format": {
+                      "kind": "decimal",
+                      "maximum": "9223372036854775807"
+                    }
+                  },
+                  "minItems": 1,
+                  "maxItems": 1
+                },
+                "picko_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[1-9]\\d{0,19}$",
+                    "format": {
+                      "kind": "decimal",
+                      "maximum": "9223372036854775807"
+                    }
+                  },
+                  "minItems": 1,
+                  "maxItems": 1
+                }
+              },
+              "required": [
+                "entity_ids",
+                "picko_ids"
+              ],
+              "additionalProperties": false
+            },
+            "time_filter_type": {
+              "enum": [
+                0
+              ]
+            },
+            "page_type": {
+              "enum": [
+                0
+              ]
+            },
+            "page_size": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "page_num": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "data_priority": {
+              "enum": [
+                0
+              ]
+            },
+            "code_list": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "pick_id",
+                  "entity_id",
+                  "record_id",
+                  "entity_status",
+                  "entity_end_time"
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 5,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "biz_code",
+            "entity_type",
+            "search_type",
+            "conditions",
+            "time_filter_type",
+            "page_type",
+            "page_size",
+            "page_num",
+            "data_priority",
+            "code_list"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_picko_service"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "Search"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_picko_service/Search; closed JSON; lf/prod/default/CN; permission ticket forbidden",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_picko_service"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "Search"
+          ]
+        },
+        true,
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            false
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        {
+          "$op": "and",
+          "args": [
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-role"
+                  ]
+                }
+              ]
+            },
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-reason"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "normalize": {
+      "values": {
+        "--body": {
+          "$op": "stringify",
+          "args": [
+            {
+              "$op": "json",
+              "args": [
+                {
+                  "$op": "coalesce",
+                  "args": [
+                    {
+                      "$get": [
+                        "values",
+                        "--body"
+                      ]
+                    },
+                    ""
+                  ]
+                },
+                {
+                  "lossless": true,
+                  "stringPaths": [
+                    [
+                      "conditions",
+                      "entity_ids",
+                      "*"
+                    ],
+                    [
+                      "conditions",
+                      "picko_ids",
+                      "*"
+                    ]
+                  ],
+                  "maxLength": 65536
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "outputValues": {
+        "--body": {
+          "$op": "stringify",
+          "args": [
+            {
+              "$op": "json",
+              "args": [
+                {
+                  "$op": "coalesce",
+                  "args": [
+                    {
+                      "$get": [
+                        "values",
+                        "--body"
+                      ]
+                    },
+                    ""
+                  ]
+                }
+              ]
+            },
+            {
+              "integerPaths": [
+                [
+                  "conditions",
+                  "entity_ids",
+                  "*"
+                ],
+                [
+                  "conditions",
+                  "picko_ids",
+                  "*"
+                ]
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
+    "id": "api-test.rpc-call.picko-membership-ticket",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "biz_code": {
+              "enum": [
+                1000
+              ]
+            },
+            "entity_type": {
+              "enum": [
+                3
+              ]
+            },
+            "search_type": {
+              "enum": [
+                0
+              ]
+            },
+            "conditions": {
+              "type": "object",
+              "properties": {
+                "entity_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[1-9]\\d{0,19}$",
+                    "format": {
+                      "kind": "decimal",
+                      "maximum": "9223372036854775807"
+                    }
+                  },
+                  "minItems": 1,
+                  "maxItems": 1
+                },
+                "picko_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[1-9]\\d{0,19}$",
+                    "format": {
+                      "kind": "decimal",
+                      "maximum": "9223372036854775807"
+                    }
+                  },
+                  "minItems": 1,
+                  "maxItems": 1
+                }
+              },
+              "required": [
+                "entity_ids",
+                "picko_ids"
+              ],
+              "additionalProperties": false
+            },
+            "time_filter_type": {
+              "enum": [
+                0
+              ]
+            },
+            "page_type": {
+              "enum": [
+                0
+              ]
+            },
+            "page_size": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "page_num": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "data_priority": {
+              "enum": [
+                0
+              ]
+            },
+            "code_list": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "pick_id",
+                  "entity_id",
+                  "record_id",
+                  "entity_status",
+                  "entity_end_time"
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 5,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "biz_code",
+            "entity_type",
+            "search_type",
+            "conditions",
+            "time_filter_type",
+            "page_type",
+            "page_size",
+            "page_num",
+            "data_priority",
+            "code_list"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body",
+      "--create-permission-ticket",
+      "--permission-role",
+      "--permission-reason"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_picko_service"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "Search"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_picko_service/Search; closed JSON; lf/prod/default/CN; permission ticket required (write)",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_picko_service"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "Search"
+          ]
+        },
+        true,
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            true
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        true
+      ]
+    },
+    "normalize": {
+      "values": {
+        "--body": {
+          "$op": "stringify",
+          "args": [
+            {
+              "$op": "json",
+              "args": [
+                {
+                  "$op": "coalesce",
+                  "args": [
+                    {
+                      "$get": [
+                        "values",
+                        "--body"
+                      ]
+                    },
+                    ""
+                  ]
+                },
+                {
+                  "lossless": true,
+                  "stringPaths": [
+                    [
+                      "conditions",
+                      "entity_ids",
+                      "*"
+                    ],
+                    [
+                      "conditions",
+                      "picko_ids",
+                      "*"
+                    ]
+                  ],
+                  "maxLength": 65536
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "outputValues": {
+        "--body": {
+          "$op": "stringify",
+          "args": [
+            {
+              "$op": "json",
+              "args": [
+                {
+                  "$op": "coalesce",
+                  "args": [
+                    {
+                      "$get": [
+                        "values",
+                        "--body"
+                      ]
+                    },
+                    ""
+                  ]
+                }
+              ]
+            },
+            {
+              "integerPaths": [
+                [
+                  "conditions",
+                  "entity_ids",
+                  "*"
+                ],
+                [
+                  "conditions",
+                  "picko_ids",
+                  "*"
+                ]
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "api-test.rpc-call.picko-package-info",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "pick_ids": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[1-9]\\d{0,19}$",
+                "format": {
+                  "kind": "decimal",
+                  "maximum": "9223372036854775807"
+                }
+              },
+              "minItems": 1,
+              "maxItems": 1
+            },
+            "page_size": {
+              "enum": [
+                1
+              ]
+            },
+            "page_num": {
+              "enum": [
+                1
+              ]
+            },
+            "no_need_entity_num": {
+              "enum": [
+                true
+              ]
+            },
+            "need_draft": {
+              "enum": [
+                false
+              ]
+            },
+            "biz_code": {
+              "enum": [
+                1000
+              ]
+            }
+          },
+          "required": [
+            "pick_ids",
+            "page_size",
+            "page_num",
+            "no_need_entity_num",
+            "need_draft",
+            "biz_code"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_picko_service"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "GetPicko"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_picko_service/GetPicko; closed JSON; lf/prod/default/CN; permission ticket forbidden",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_picko_service"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "GetPicko"
+          ]
+        },
+        true,
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            false
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        {
+          "$op": "and",
+          "args": [
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-role"
+                  ]
+                }
+              ]
+            },
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-reason"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "normalize": {
+      "values": {
+        "--body": {
+          "$op": "stringify",
+          "args": [
+            {
+              "$op": "json",
+              "args": [
+                {
+                  "$op": "coalesce",
+                  "args": [
+                    {
+                      "$get": [
+                        "values",
+                        "--body"
+                      ]
+                    },
+                    ""
+                  ]
+                },
+                {
+                  "lossless": true,
+                  "stringPaths": [
+                    [
+                      "pick_ids",
+                      "*"
+                    ]
+                  ],
+                  "maxLength": 65536
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "outputValues": {
+        "--body": {
+          "$op": "stringify",
+          "args": [
+            {
+              "$op": "json",
+              "args": [
+                {
+                  "$op": "coalesce",
+                  "args": [
+                    {
+                      "$get": [
+                        "values",
+                        "--body"
+                      ]
+                    },
+                    ""
+                  ]
+                }
+              ]
+            },
+            {
+              "integerPaths": [
+                [
+                  "pick_ids",
+                  "*"
+                ]
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
+    "id": "api-test.rpc-call.picko-package-info-ticket",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "pick_ids": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[1-9]\\d{0,19}$",
+                "format": {
+                  "kind": "decimal",
+                  "maximum": "9223372036854775807"
+                }
+              },
+              "minItems": 1,
+              "maxItems": 1
+            },
+            "page_size": {
+              "enum": [
+                1
+              ]
+            },
+            "page_num": {
+              "enum": [
+                1
+              ]
+            },
+            "no_need_entity_num": {
+              "enum": [
+                true
+              ]
+            },
+            "need_draft": {
+              "enum": [
+                false
+              ]
+            },
+            "biz_code": {
+              "enum": [
+                1000
+              ]
+            }
+          },
+          "required": [
+            "pick_ids",
+            "page_size",
+            "page_num",
+            "no_need_entity_num",
+            "need_draft",
+            "biz_code"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body",
+      "--create-permission-ticket",
+      "--permission-role",
+      "--permission-reason"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_picko_service"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "GetPicko"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_picko_service/GetPicko; closed JSON; lf/prod/default/CN; permission ticket required (write)",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_picko_service"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "GetPicko"
+          ]
+        },
+        true,
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            true
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        true
+      ]
+    },
+    "normalize": {
+      "values": {
+        "--body": {
+          "$op": "stringify",
+          "args": [
+            {
+              "$op": "json",
+              "args": [
+                {
+                  "$op": "coalesce",
+                  "args": [
+                    {
+                      "$get": [
+                        "values",
+                        "--body"
+                      ]
+                    },
+                    ""
+                  ]
+                },
+                {
+                  "lossless": true,
+                  "stringPaths": [
+                    [
+                      "pick_ids",
+                      "*"
+                    ]
+                  ],
+                  "maxLength": 65536
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "outputValues": {
+        "--body": {
+          "$op": "stringify",
+          "args": [
+            {
+              "$op": "json",
+              "args": [
+                {
+                  "$op": "coalesce",
+                  "args": [
+                    {
+                      "$get": [
+                        "values",
+                        "--body"
+                      ]
+                    },
+                    ""
+                  ]
+                }
+              ]
+            },
+            {
+              "integerPaths": [
+                [
+                  "pick_ids",
+                  "*"
+                ]
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "api-test.rpc-call.assign-info",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "assign_id": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "assign_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.search.assign_manager"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "GetAssignInfo"
+        ]
+      }
+    ],
+    "condition": "ecom.search.assign_manager/GetAssignInfo; closed JSON; lf/prod/default/CN; permission ticket forbidden",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.search.assign_manager"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "GetAssignInfo"
+          ]
+        },
+        true,
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            false
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        {
+          "$op": "and",
+          "args": [
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-role"
+                  ]
+                }
+              ]
+            },
+            {
+              "$op": "not",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--permission-reason"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
+    "id": "api-test.rpc-call.assign-info-ticket",
+    "path": [
+      "api-test",
+      "rpc-call"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--idl-source": {
+        "type": "string",
+        "enum": [
+          "bam",
+          "branch"
+        ]
+      },
+      "--idl-version": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "assign_id": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "assign_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--request-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--connect-timeout": {
+        "type": "string",
+        "enum": [
+          "60000"
+        ]
+      },
+      "--create-permission-ticket": true,
+      "--permission-role": {
+        "type": "string",
+        "enum": [
+          "brn::iam:::role:ms.interface_tester_func.cn"
+        ]
+      },
+      "--permission-reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--idl-source",
+      "--idl-version",
+      "--body",
+      "--create-permission-ticket",
+      "--permission-role",
+      "--permission-reason"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.search.assign_manager"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "GetAssignInfo"
+        ]
+      }
+    ],
+    "condition": "ecom.search.assign_manager/GetAssignInfo; closed JSON; lf/prod/default/CN; permission ticket required (write)",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.search.assign_manager"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "GetAssignInfo"
+          ]
+        },
+        true,
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "values"
+                  ]
+                },
+                "--create-permission-ticket"
+              ]
+            },
+            true
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--idl-source"
+                  ]
+                },
+                ""
+              ]
+            },
+            "bam"
+          ]
+        },
+        true,
+        true
+      ]
+    }
+  },
+  {
+    "id": "api-test.http-call.picko-tag-enum",
+    "path": [
+      "api-test",
+      "http-call"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--http-path": {
+        "type": "string",
+        "enum": [
+          "/ecom/market/udc/picko/api/list_tag_enum_values"
+        ]
+      },
+      "--http-method": {
+        "type": "string",
+        "enum": [
+          "POST"
+        ]
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "tag_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[1-9]\\d{0,19}$"
+                },
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                }
+              ]
+            }
+          },
+          "required": [
+            "tag_id"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--http-path",
+      "--http-method",
+      "--body"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_picko"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_picko; POST list_tag_enum_values; closed body; lf/prod/default/CN",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_picko"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--http-path"
+                  ]
+                },
+                ""
+              ]
+            },
+            "/ecom/market/udc/picko/api/list_tag_enum_values"
+          ]
+        }
+      ]
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
+    "id": "api-test.http-call.picko-membership",
+    "path": [
+      "api-test",
+      "http-call"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--idc": {
+        "type": "string",
+        "enum": [
+          "lf"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--zone": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--http-path": {
+        "type": "string",
+        "enum": [
+          "/ecom/market/udc/picko/admin/search_from_picko"
+        ]
+      },
+      "--http-method": {
+        "type": "string",
+        "enum": [
+          "POST"
+        ]
+      },
+      "--body": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "picko_id": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,19}$",
+              "format": {
+                "kind": "decimal",
+                "maximum": "9223372036854775807"
+              }
+            },
+            "page_size": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "page_num": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "filter": {
+              "type": "object",
+              "properties": {
+                "entity_id": {
+                  "type": "string",
+                  "pattern": "^[1-9]\\d{0,19}$",
+                  "format": {
+                    "kind": "decimal",
+                    "maximum": "9223372036854775807"
+                  }
+                }
+              },
+              "required": [
+                "entity_id"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "picko_id",
+            "page_size",
+            "page_num",
+            "filter"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "required": [
+      "--idc",
+      "--env",
+      "--cluster",
+      "--zone",
+      "--http-path",
+      "--http-method",
+      "--body"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_picko"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_picko; POST search_from_picko; closed body; lf/prod/default/CN",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            "ecom.market.udc_picko"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--http-path"
+                  ]
+                },
+                ""
+              ]
+            },
+            "/ecom/market/udc/picko/admin/search_from_picko"
+          ]
+        }
+      ]
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
+    "id": "tcc.config.get.picko-rules",
+    "path": [
+      "tcc",
+      "config",
+      "get"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--dir": {
+        "type": "string",
+        "enum": [
+          "/dump_v2"
+        ]
+      },
+      "--region": {
+        "type": "string",
+        "enum": [
+          "CN"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "prod"
+        ]
+      }
+    },
+    "required": [
+      "--dir",
+      "--region",
+      "--env"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom.market.udc_dump"
+        ]
+      },
+      {
+        "type": "string",
+        "enum": [
+          "rule_list_config_PRODUCT_new"
+        ]
+      }
+    ],
+    "condition": "ecom.market.udc_dump /dump_v2 rule_list_config_PRODUCT_new; CN/prod",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            },
+            "ecom.market.udc_dump"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "words",
+                4
+              ]
+            },
+            "rule_list_config_PRODUCT_new"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "rds.db.query",
+    "path": [
+      "rds",
+      "db",
+      "query"
+    ],
+    "aliases": [
+      [
+        "rds",
+        "query-db"
+      ]
+    ],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--region": {
+        "type": "string",
+        "enum": [
+          "cn"
+        ]
+      }
+    },
+    "required": [
+      "--region"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "enum": [
+          "ecom_market_pick",
+          "ecom_search"
+        ]
+      },
+      {
+        "type": "string",
+        "maxLength": 65536,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]",
+        "format": {
+          "kind": "sql",
+          "statement": "SELECT",
+          "quotes": "'\"",
+          "escapeQuote": "'",
+          "escapeChar": "\"",
+          "forbiddenTokens": [
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "REPLACE",
+            "MERGE",
+            "CREATE",
+            "ALTER",
+            "DROP",
+            "TRUNCATE",
+            "INTO",
+            "OUTFILE",
+            "DUMPFILE",
+            "LOAD",
+            "CALL",
+            "EXECUTE",
+            "DO",
+            "SET",
+            "LOCK",
+            "UNLOCK",
+            "GRANT",
+            "REVOKE",
+            "FOR",
+            "PROCEDURE",
+            "HANDLER"
+          ],
+          "allowedFunctions": [
+            "COUNT",
+            "SUM",
+            "MIN",
+            "MAX",
+            "AVG",
+            "IFNULL",
+            "COALESCE",
+            "JSON_EXTRACT",
+            "JSON_UNQUOTE",
+            "CAST",
+            "CONCAT",
+            "LOWER",
+            "UPPER",
+            "SUBSTRING",
+            "LENGTH",
+            "IN",
+            "NOT",
+            "EXISTS",
+            "AS",
+            "AND",
+            "OR"
+          ]
+        }
+      }
+    ],
+    "condition": "ecom_market_pick or ecom_search; one restricted SELECT; cn",
+    "inputFlags": [],
+    "match": {
+      "$op": "includes",
+      "args": [
+        [
+          "ecom_market_pick",
+          "ecom_search"
+        ],
+        {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$get": [
+                    "words",
+                    1
+                  ]
+                },
+                "query-db"
+              ]
+            },
+            {
+              "$get": [
+                "words",
+                2
+              ]
+            },
+            {
+              "$get": [
+                "words",
+                3
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "normalize": {
+      "positionals": [
+        {
+          "$get": [
+            "positionals",
+            0
+          ]
+        },
+        {
+          "$op": "string",
+          "args": [
+            {
+              "$get": [
+                "positionals",
+                1
+              ]
+            },
+            {
+              "format": "sql",
+              "quotes": "'\"",
+              "escapeQuote": "'",
+              "escapeChar": "\""
+            }
+          ]
+        }
+      ]
+    },
+    "requiredRuntime": "db-cli",
+    "readRequiresCatalogProof": true
+  },
+  {
+    "id": "cache.execute-command.picko-hget",
+    "path": [
+      "cache",
+      "execute-command"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--service-id": {
+        "type": "string",
+        "enum": [
+          "15479"
+        ]
+      },
+      "--command": {
+        "type": "string",
+        "enum": [
+          "HGET"
+        ]
+      },
+      "--args": {
+        "type": "string",
+        "pattern": "^ecom_activity_product_[1-9]\\d{0,19} [1-9]\\d{0,19}$"
+      }
+    },
+    "required": [
+      "--service-id",
+      "--command",
+      "--args"
+    ],
+    "positional": [],
+    "condition": "service 15479; HGET ecom_activity_product_<id> <assign_id>",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "number",
+              "args": [
+                {
+                  "$op": "coalesce",
+                  "args": [
+                    {
+                      "$get": [
+                        "values",
+                        "--service-id"
+                      ]
+                    },
+                    ""
+                  ]
+                }
+              ]
+            },
+            15479
+          ]
+        },
+        {
+          "$op": "regex",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--command"
+                  ]
+                },
+                ""
+              ]
+            },
+            "^HGET$",
+            "i"
+          ]
+        }
+      ]
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
+    "id": "bam.method.get",
+    "path": [
+      "bam",
+      "method",
+      "get"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--psm": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--method": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--ep-type": {
+        "type": "string",
+        "enum": [
+          "rpc"
+        ]
+      },
+      "--cluster": {
+        "type": "string",
+        "enum": [
+          "default"
+        ]
+      },
+      "--schema": {
+        "type": "string",
+        "enum": [
+          "ref"
+        ]
+      }
+    },
+    "required": [
+      "--psm",
+      "--method",
+      "--ep-type",
+      "--cluster",
+      "--schema"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "tce.service.get",
+    "path": [
+      "tce",
+      "service",
+      "get"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--psm": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      }
+    },
+    "required": [
+      "--psm"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "tce.service.search",
+    "path": [
+      "tce",
+      "service",
+      "search"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--keyword": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--keyword"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "scm.repo.search",
+    "path": [
+      "scm",
+      "repo",
+      "search"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {},
+    "required": [],
+    "positional": [
+      {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      }
+    ],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "log.get-logid-log",
+    "path": [
+      "log",
+      "get-logid-log"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--vregion": {
+        "type": "string",
+        "enum": [
+          "China-North",
+          "China-North6",
+          "China-East"
+        ]
+      }
+    },
+    "required": [
+      "--vregion"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9]{16,64}$"
+      }
+    ],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "log.search-psm-log",
+    "path": [
+      "log",
+      "search-psm-log"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--psm": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--start": {
+        "type": "string",
+        "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:Z|[+-]\\d\\d:\\d\\d)$",
+        "format": "date-time"
+      },
+      "--end": {
+        "type": "string",
+        "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:Z|[+-]\\d\\d:\\d\\d)$",
+        "format": "date-time"
+      },
+      "--keyword": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      },
+      "--max-logs": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "200"
+        }
+      },
+      "--output": {
+        "type": "string",
+        "enum": [
+          "console"
+        ]
+      },
+      "--vregion": {
+        "type": "string",
+        "enum": [
+          "China-North",
+          "China-North6",
+          "China-East"
+        ]
+      }
+    },
+    "required": [
+      "--psm",
+      "--start",
+      "--end",
+      "--keyword",
+      "--max-logs",
+      "--output"
+    ],
+    "positional": [],
+    "condition": "finite PSM/time window <= 1 hour; <= 200 logs; console only; CN vregions",
+    "inputFlags": [],
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "gt",
+          "args": [
+            {
+              "$op": "sub",
+              "args": [
+                {
+                  "$op": "date",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--end"
+                          ]
+                        },
+                        ""
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "date",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--start"
+                          ]
+                        },
+                        ""
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            0
+          ]
+        },
+        {
+          "$op": "lte",
+          "args": [
+            {
+              "$op": "sub",
+              "args": [
+                {
+                  "$op": "date",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--end"
+                          ]
+                        },
+                        ""
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "date",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--start"
+                          ]
+                        },
+                        ""
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            3600000
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "iam.permission.apply.check-only",
+    "path": [
+      "iam",
+      "permission",
+      "apply"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--permission": {
+        "type": "string",
+        "enum": [
+          "argos.streamlog.view"
+        ]
+      },
+      "--psm": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--resource-type": {
+        "type": "string",
+        "enum": [
+          "psm"
+        ]
+      },
+      "--resource-value": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--role": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      },
+      "--check-only": true,
+      "--yes": true
+    },
+    "required": [
+      "--check-only"
+    ],
+    "positional": [],
+    "condition": "permission argos.streamlog.view + PSM, or explicit PSM role; check-only; no ticket",
+    "inputFlags": [],
+    "match": {
+      "$op": "eq",
+      "args": [
+        {
+          "$op": "has",
+          "args": [
+            {
+              "$get": [
+                "values"
+              ]
+            },
+            "--check-only"
+          ]
+        },
+        true
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "not",
+          "args": [
+            {
+              "$op": "and",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--check-only"
+                  ]
+                },
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--yes"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "or",
+          "args": [
+            {
+              "$op": "and",
+              "args": [
+                {
+                  "$op": "eq",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--permission"
+                          ]
+                        },
+                        ""
+                      ]
+                    },
+                    "argos.streamlog.view"
+                  ]
+                },
+                {
+                  "$op": "ne",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--psm"
+                          ]
+                        },
+                        ""
+                      ]
+                    },
+                    ""
+                  ]
+                },
+                {
+                  "$op": "not",
+                  "args": [
+                    {
+                      "$op": "has",
+                      "args": [
+                        {
+                          "$get": [
+                            "values"
+                          ]
+                        },
+                        "--resource-type"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "not",
+                  "args": [
+                    {
+                      "$op": "has",
+                      "args": [
+                        {
+                          "$get": [
+                            "values"
+                          ]
+                        },
+                        "--resource-value"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "$op": "and",
+              "args": [
+                {
+                  "$op": "not",
+                  "args": [
+                    {
+                      "$op": "has",
+                      "args": [
+                        {
+                          "$get": [
+                            "values"
+                          ]
+                        },
+                        "--permission"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "not",
+                  "args": [
+                    {
+                      "$op": "has",
+                      "args": [
+                        {
+                          "$get": [
+                            "values"
+                          ]
+                        },
+                        "--psm"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "eq",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--resource-type"
+                          ]
+                        },
+                        ""
+                      ]
+                    },
+                    "psm"
+                  ]
+                },
+                {
+                  "$op": "ne",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--resource-value"
+                          ]
+                        },
+                        ""
+                      ]
+                    },
+                    ""
+                  ]
+                },
+                {
+                  "$op": "ne",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--role"
+                          ]
+                        },
+                        ""
+                      ]
+                    },
+                    ""
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
+    "id": "iam.permission.apply.submit",
+    "path": [
+      "iam",
+      "permission",
+      "apply"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--permission": {
+        "type": "string",
+        "enum": [
+          "argos.streamlog.view"
+        ]
+      },
+      "--psm": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--resource-type": {
+        "type": "string",
+        "enum": [
+          "psm"
+        ]
+      },
+      "--resource-value": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--role": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      },
+      "--check-only": true,
+      "--yes": true
+    },
+    "required": [
+      "--role",
+      "--reason",
+      "--yes"
+    ],
+    "positional": [],
+    "condition": "permission argos.streamlog.view + PSM, or explicit PSM role; explicit --yes and reason; creates ticket",
+    "inputFlags": [],
+    "match": {
+      "$op": "eq",
+      "args": [
+        {
+          "$op": "has",
+          "args": [
+            {
+              "$get": [
+                "values"
+              ]
+            },
+            "--check-only"
+          ]
+        },
+        false
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "not",
+          "args": [
+            {
+              "$op": "and",
+              "args": [
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--check-only"
+                  ]
+                },
+                {
+                  "$op": "has",
+                  "args": [
+                    {
+                      "$get": [
+                        "values"
+                      ]
+                    },
+                    "--yes"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "or",
+          "args": [
+            {
+              "$op": "and",
+              "args": [
+                {
+                  "$op": "eq",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--permission"
+                          ]
+                        },
+                        ""
+                      ]
+                    },
+                    "argos.streamlog.view"
+                  ]
+                },
+                {
+                  "$op": "ne",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--psm"
+                          ]
+                        },
+                        ""
+                      ]
+                    },
+                    ""
+                  ]
+                },
+                {
+                  "$op": "not",
+                  "args": [
+                    {
+                      "$op": "has",
+                      "args": [
+                        {
+                          "$get": [
+                            "values"
+                          ]
+                        },
+                        "--resource-type"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "not",
+                  "args": [
+                    {
+                      "$op": "has",
+                      "args": [
+                        {
+                          "$get": [
+                            "values"
+                          ]
+                        },
+                        "--resource-value"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "$op": "and",
+              "args": [
+                {
+                  "$op": "not",
+                  "args": [
+                    {
+                      "$op": "has",
+                      "args": [
+                        {
+                          "$get": [
+                            "values"
+                          ]
+                        },
+                        "--permission"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "not",
+                  "args": [
+                    {
+                      "$op": "has",
+                      "args": [
+                        {
+                          "$get": [
+                            "values"
+                          ]
+                        },
+                        "--psm"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "eq",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--resource-type"
+                          ]
+                        },
+                        ""
+                      ]
+                    },
+                    "psm"
+                  ]
+                },
+                {
+                  "$op": "ne",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--resource-value"
+                          ]
+                        },
+                        ""
+                      ]
+                    },
+                    ""
+                  ]
+                },
+                {
+                  "$op": "ne",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--role"
+                          ]
+                        },
+                        ""
+                      ]
+                    },
+                    ""
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "slardar.web.chat.check-auth",
+    "path": [
+      "slardar",
+      "web",
+      "chat",
+      "check-auth"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {},
+    "required": [],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "slardar.web.chat.get",
+    "path": [
+      "slardar",
+      "web",
+      "chat",
+      "get"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--thread-id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      }
+    },
+    "required": [
+      "--thread-id"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "slardar.web.chat.send",
+    "path": [
+      "slardar",
+      "web",
+      "chat",
+      "send"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--thread-id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--input": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      },
+      "--stream": true
+    },
+    "required": [
+      "--input"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "libra.layer.get",
+    "path": [
+      "libra",
+      "layer",
+      "get"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--layer-id": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$"
+      }
+    },
+    "required": [
+      "--layer-id"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "libra.experiment.list",
+    "path": [
+      "libra",
+      "experiment",
+      "list"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--app-id": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$"
+      },
+      "--layer-id": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$"
+      },
+      "--page-size": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "100"
+        }
+      }
+    },
+    "required": [
+      "--app-id",
+      "--layer-id"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "libra.experiment.get-batch",
+    "path": [
+      "libra",
+      "experiment",
+      "get-batch"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--flight-id": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$"
+      }
+    },
+    "required": [
+      "--flight-id"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "tos.upload-object.c4-report",
+    "path": [
+      "tos",
+      "upload-object"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--bucket-id": {
+        "type": "string",
+        "enum": [
+          "20001326"
+        ]
+      },
+      "--key": {
+        "type": "string",
+        "pattern": "^c4_config_checker_res/[\\p{L}\\p{N}_./-]+$",
+        "patternFlags": "u",
+        "notPattern": "(?:^|/)\\.\\.(?:/|$)"
+      },
+      "--file": {
+        "anyOf": [
+          {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+          },
+          {
+            "type": "string",
+            "enum": [
+              "-"
+            ]
+          }
+        ]
+      },
+      "--timeout-ms": {
+        "type": "string",
+        "enum": [
+          "30000"
+        ]
+      }
+    },
+    "required": [
+      "--bucket-id",
+      "--key",
+      "--file",
+      "--timeout-ms"
+    ],
+    "positional": [],
+    "condition": "bucket 20001326; c4_config_checker_res/; Agent file snapshot only",
+    "inputFlags": [
+      "--file"
+    ],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "number",
+              "args": [
+                {
+                  "$op": "coalesce",
+                  "args": [
+                    {
+                      "$get": [
+                        "values",
+                        "--bucket-id"
+                      ]
+                    },
+                    ""
+                  ]
+                }
+              ]
+            },
+            20001326
+          ]
+        },
+        {
+          "$op": "regex",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--key"
+                  ]
+                },
+                ""
+              ]
+            },
+            "^c4_config_checker_res/"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "bits.release.search",
+    "path": [
+      "bits",
+      "release",
+      "search"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--workspace-id": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$"
+      },
+      "--name": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      },
+      "--status": {
+        "type": "string",
+        "enum": [
+          "running",
+          "finished",
+          "cancel",
+          "all"
+        ]
+      },
+      "--page": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "1000"
+        }
+      },
+      "--page-size": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "100"
+        }
+      },
+      "--about-me": true,
+      "--raw": true
+    },
+    "required": [
+      "--workspace-id"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "bits.release.get",
+    "path": [
+      "bits",
+      "release",
+      "get"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--ticket-id": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$"
+      },
+      "--url": {
+        "type": "string",
+        "format": {
+          "kind": "url",
+          "origin": "https://bits.bytedance.net",
+          "credentials": false,
+          "search": false,
+          "hash": false,
+          "pathPattern": "^/devops/[1-9]\\d{0,19}/release/releaseTicket/detail/[1-9]\\d{0,19}$"
+        }
+      },
+      "--raw": true
+    },
+    "required": [],
+    "positional": [],
+    "condition": "one ticket-id or fixed CN release detail URL; no stage, origin or operator overrides",
+    "inputFlags": [],
+    "validate": {
+      "$op": "ne",
+      "args": [
+        {
+          "$op": "has",
+          "args": [
+            {
+              "$get": [
+                "values"
+              ]
+            },
+            "--ticket-id"
+          ]
+        },
+        {
+          "$op": "has",
+          "args": [
+            {
+              "$get": [
+                "values"
+              ]
+            },
+            "--url"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "duty.plan.get",
+    "path": [
+      "duty",
+      "plan",
+      "get"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "host-api",
+    "flags": {
+      "--name": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._-]{1,128}$",
+        "notPattern": "\\.\\.|^\\.$"
+      }
+    },
+    "required": [
+      "--name"
+    ],
+    "positional": [],
+    "condition": "one plan name; fixed CN Duty endpoint; action user from selected identity; no host/user overrides",
+    "inputFlags": []
+  },
+  {
+    "id": "mindai.chart.auth.status",
+    "path": [
+      "mindai",
+      "chart",
+      "auth",
+      "status"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--http-timeout-ms": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "30000"
+        }
+      }
+    },
+    "required": [],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": [],
+    "requiredRuntime": "python3"
+  },
+  {
+    "id": "mindai.chart.create",
+    "path": [
+      "mindai",
+      "chart",
+      "create"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--http-timeout-ms": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "30000"
+        }
+      },
+      "--image-style-name": {
+        "type": "string",
+        "enum": [
+          "飞书经典",
+          "瑞士信息",
+          "孟菲斯",
+          "专利图纸",
+          "技术蓝图",
+          "低饱和",
+          "新粗野",
+          "浅色糖果",
+          "浮世绘",
+          "简洁科技",
+          "乐高积木",
+          "深色终端",
+          "黑白粉绿",
+          "柠檬绿"
+        ]
+      },
+      "--prompt": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      },
+      "--business-path": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--prompt"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": [],
+    "requiredRuntime": "python3"
+  },
+  {
+    "id": "mindai.chart.execute",
+    "path": [
+      "mindai",
+      "chart",
+      "execute"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--http-timeout-ms": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "30000"
+        }
+      },
+      "--image-style-name": {
+        "type": "string",
+        "enum": [
+          "飞书经典",
+          "瑞士信息",
+          "孟菲斯",
+          "专利图纸",
+          "技术蓝图",
+          "低饱和",
+          "新粗野",
+          "浅色糖果",
+          "浮世绘",
+          "简洁科技",
+          "乐高积木",
+          "深色终端",
+          "黑白粉绿",
+          "柠檬绿"
+        ]
+      },
+      "--timeout-ms": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "60000"
+        }
+      },
+      "--last-event-id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+        "notPattern": "\\.\\."
+      },
+      "--read-timeout-ms": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "30000"
+        }
+      },
+      "--until": {
+        "type": "string",
+        "enum": [
+          "svg"
+        ]
+      },
+      "--waiting-interval-ms": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "0"
+            ]
+          },
+          {
+            "type": "string",
+            "pattern": "^[1-9]\\d{0,19}$",
+            "format": {
+              "kind": "decimal",
+              "maximum": "60000"
+            }
+          }
+        ]
+      },
+      "--include-svg": true,
+      "--no-summary": true,
+      "--prompt": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      },
+      "--business-path": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      }
+    },
+    "required": [
+      "--prompt",
+      "--timeout-ms"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": [],
+    "requiredRuntime": "python3"
+  },
+  {
+    "id": "mindai.chart.update",
+    "path": [
+      "mindai",
+      "chart",
+      "update"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--http-timeout-ms": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "30000"
+        }
+      },
+      "--image-style-name": {
+        "type": "string",
+        "enum": [
+          "飞书经典",
+          "瑞士信息",
+          "孟菲斯",
+          "专利图纸",
+          "技术蓝图",
+          "低饱和",
+          "新粗野",
+          "浅色糖果",
+          "浮世绘",
+          "简洁科技",
+          "乐高积木",
+          "深色终端",
+          "黑白粉绿",
+          "柠檬绿"
+        ]
+      },
+      "--task-id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+        "notPattern": "\\.\\."
+      },
+      "--prompt": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384,
+        "notPattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]"
+      },
+      "--attachment": {
+        "type": "string",
+        "pattern": "^input\\d+-(?:png|jpg|jpeg|webp|heic|heif)$"
+      }
+    },
+    "required": [
+      "--task-id",
+      "--prompt"
+    ],
+    "positional": [],
+    "condition": "fixed MindAI gateway; selected lease; one optional Agent image snapshot; no host config or auth overrides; upload+resume is write",
+    "inputFlags": [
+      "--attachment"
+    ],
+    "requiredRuntime": "python3"
+  },
+  {
+    "id": "mindai.chart.watch",
+    "path": [
+      "mindai",
+      "chart",
+      "watch"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--timeout-ms": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "60000"
+        }
+      },
+      "--last-event-id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+        "notPattern": "\\.\\."
+      },
+      "--read-timeout-ms": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "30000"
+        }
+      },
+      "--until": {
+        "type": "string",
+        "enum": [
+          "svg"
+        ]
+      },
+      "--waiting-interval-ms": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "0"
+            ]
+          },
+          {
+            "type": "string",
+            "pattern": "^[1-9]\\d{0,19}$",
+            "format": {
+              "kind": "decimal",
+              "maximum": "60000"
+            }
+          }
+        ]
+      },
+      "--include-svg": true,
+      "--no-summary": true,
+      "--task-id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+        "notPattern": "\\.\\."
+      }
+    },
+    "required": [
+      "--task-id",
+      "--timeout-ms"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": [],
+    "requiredRuntime": "python3"
+  },
+  {
+    "id": "bits.pipeline",
+    "path": [
+      "bits",
+      "pipeline"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--run-seq": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$"
+      },
+      "--show-ignored": true
+    },
+    "required": [],
+    "positional": [
+      {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$"
+      }
+    ],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "bits.develop.get",
+    "path": [
+      "bits",
+      "develop",
+      "get"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--dev-id": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$"
+      },
+      "--space-id": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$"
+      }
+    },
+    "required": [
+      "--dev-id",
+      "--space-id"
+    ],
+    "positional": [],
+    "condition": "explicit dev-id/space-id only; no pipeline-id, URL, stage or task, so initTaskIds is unreachable",
+    "inputFlags": []
+  },
+  {
+    "id": "bits.pipelines.vars",
+    "path": [
+      "bits",
+      "pipelines",
+      "vars"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--pipeline-id": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$"
+      }
+    },
+    "required": [
+      "--pipeline-id"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "bits.pipelines.run",
+    "path": [
+      "bits",
+      "pipelines",
+      "run"
+    ],
+    "aliases": [],
+    "effect": "write",
+    "execution": "isolated-native",
+    "flags": {
+      "--pipeline-id": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$"
+      },
+      "--vars": {
+        "type": "string",
+        "maxLength": 65536,
+        "contentSchema": {
+          "type": "object"
+        }
+      },
+      "--yes": true
+    },
+    "required": [
+      "--pipeline-id",
+      "--vars",
+      "--yes"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "slardar.web.analyze-url",
+    "path": [
+      "slardar",
+      "web",
+      "analyze-url"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--url": {
+        "type": "string",
+        "format": {
+          "kind": "url",
+          "origin": "https://slardar.bytedance.net",
+          "credentials": false
+        }
+      }
+    },
+    "required": [
+      "--url"
+    ],
+    "positional": [],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  },
+  {
+    "id": "slardar.web.data.list.mix-profile",
+    "path": [
+      "slardar",
+      "web",
+      "data",
+      "list"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--origin": {
+        "type": "string",
+        "enum": [
+          "https://slardar.bytedance.net"
+        ]
+      },
+      "--bid": {
+        "type": "string",
+        "enum": [
+          "mix_h5"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "production"
+        ]
+      },
+      "--site-type": {
+        "type": "string",
+        "enum": [
+          "web"
+        ]
+      },
+      "--ev-type": {
+        "type": "string",
+        "enum": [
+          "view"
+        ]
+      },
+      "--start-time": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "9007199254740991"
+        }
+      },
+      "--end-time": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "9007199254740991"
+        }
+      },
+      "--filter-conditions-json": {
+        "type": "string",
+        "contentSchema": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "and"
+              ]
+            },
+            "children": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "expression"
+                    ]
+                  },
+                  "field": {
+                    "type": "string",
+                    "enum": [
+                      "user_id",
+                      "device_id"
+                    ]
+                  },
+                  "op": {
+                    "type": "string",
+                    "enum": [
+                      "eq"
+                    ]
+                  },
+                  "values": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[1-9]\\d{0,19}$"
+                    },
+                    "minItems": 1,
+                    "maxItems": 1
+                  }
+                },
+                "required": [
+                  "type",
+                  "field",
+                  "op",
+                  "values"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1,
+              "maxItems": 1
+            }
+          },
+          "required": [
+            "type",
+            "children"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "--metrics-json": {
+        "type": "string",
+        "contentSchema": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "timestamp",
+              "user_id",
+              "device_id",
+              "session_id",
+              "release",
+              "os",
+              "os_version",
+              "device_brand",
+              "device_model",
+              "browser_brand",
+              "browser_version",
+              "network_type",
+              "isp",
+              "url",
+              "complete_url",
+              "source",
+              "context.aid"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 17
+        }
+      },
+      "--page-size": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "20"
+        }
+      },
+      "--order": {
+        "type": "string",
+        "enum": [
+          "asc"
+        ]
+      }
+    },
+    "required": [
+      "--origin",
+      "--bid",
+      "--env",
+      "--site-type",
+      "--ev-type",
+      "--start-time",
+      "--end-time",
+      "--filter-conditions-json",
+      "--metrics-json",
+      "--page-size",
+      "--order"
+    ],
+    "positional": [],
+    "condition": "slardar.bytedance.net mix_h5 production web/view; one UID/DID filter; reviewed metrics; <= 1 hour / 20 rows",
+    "inputFlags": [],
+    "match": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--bid"
+                  ]
+                },
+                ""
+              ]
+            },
+            "mix_h5"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "coalesce",
+              "args": [
+                {
+                  "$get": [
+                    "values",
+                    "--ev-type"
+                  ]
+                },
+                ""
+              ]
+            },
+            "view"
+          ]
+        }
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "gt",
+          "args": [
+            {
+              "$op": "sub",
+              "args": [
+                {
+                  "$op": "number",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--end-time"
+                          ]
+                        },
+                        ""
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "number",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--start-time"
+                          ]
+                        },
+                        ""
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            0
+          ]
+        },
+        {
+          "$op": "lte",
+          "args": [
+            {
+              "$op": "sub",
+              "args": [
+                {
+                  "$op": "number",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--end-time"
+                          ]
+                        },
+                        ""
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "number",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--start-time"
+                          ]
+                        },
+                        ""
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            3600
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "slardar.web.data.get.mix-profile",
+    "path": [
+      "slardar",
+      "web",
+      "data",
+      "get"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--origin": {
+        "type": "string",
+        "enum": [
+          "https://slardar.bytedance.net"
+        ]
+      },
+      "--bid": {
+        "type": "string",
+        "enum": [
+          "mix_h5"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "production"
+        ]
+      },
+      "--site-type": {
+        "type": "string",
+        "enum": [
+          "web"
+        ]
+      },
+      "--ev-type": {
+        "type": "string",
+        "enum": [
+          "view",
+          "http",
+          "js_error",
+          "resource_error",
+          "custom"
+        ]
+      },
+      "--dh-key": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      }
+    },
+    "required": [
+      "--origin",
+      "--bid",
+      "--env",
+      "--site-type",
+      "--ev-type",
+      "--dh-key"
+    ],
+    "positional": [],
+    "condition": "mix_h5 production web; exact event dh_key; no request overrides",
+    "inputFlags": [],
+    "match": {
+      "$op": "eq",
+      "args": [
+        {
+          "$op": "coalesce",
+          "args": [
+            {
+              "$get": [
+                "values",
+                "--bid"
+              ]
+            },
+            ""
+          ]
+        },
+        "mix_h5"
+      ]
+    }
+  },
+  {
+    "id": "slardar.web.data.session-list.mix-profile",
+    "path": [
+      "slardar",
+      "web",
+      "data",
+      "session-list"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--origin": {
+        "type": "string",
+        "enum": [
+          "https://slardar.bytedance.net"
+        ]
+      },
+      "--bid": {
+        "type": "string",
+        "enum": [
+          "mix_h5"
+        ]
+      },
+      "--env": {
+        "type": "string",
+        "enum": [
+          "production"
+        ]
+      },
+      "--site-type": {
+        "type": "string",
+        "enum": [
+          "web"
+        ]
+      },
+      "--session-id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--start-time": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "9007199254740991"
+        }
+      },
+      "--end-time": {
+        "type": "string",
+        "pattern": "^[1-9]\\d{0,19}$",
+        "format": {
+          "kind": "decimal",
+          "maximum": "9007199254740991"
+        }
+      }
+    },
+    "required": [
+      "--origin",
+      "--bid",
+      "--env",
+      "--site-type",
+      "--session-id",
+      "--start-time",
+      "--end-time"
+    ],
+    "positional": [],
+    "condition": "mix_h5 production web; explicit session and <=1 hour; no request overrides or unbounded pagination",
+    "inputFlags": [],
+    "match": {
+      "$op": "eq",
+      "args": [
+        {
+          "$op": "coalesce",
+          "args": [
+            {
+              "$get": [
+                "values",
+                "--bid"
+              ]
+            },
+            ""
+          ]
+        },
+        "mix_h5"
+      ]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "gt",
+          "args": [
+            {
+              "$op": "sub",
+              "args": [
+                {
+                  "$op": "number",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--end-time"
+                          ]
+                        },
+                        ""
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "number",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--start-time"
+                          ]
+                        },
+                        ""
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            0
+          ]
+        },
+        {
+          "$op": "lte",
+          "args": [
+            {
+              "$op": "sub",
+              "args": [
+                {
+                  "$op": "number",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--end-time"
+                          ]
+                        },
+                        ""
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "number",
+                  "args": [
+                    {
+                      "$op": "coalesce",
+                      "args": [
+                        {
+                          "$get": [
+                            "values",
+                            "--start-time"
+                          ]
+                        },
+                        ""
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            3600
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "bits.anywhere.share.get",
+    "path": [
+      "bits",
+      "anywhere",
+      "share",
+      "get"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--url": {
+        "type": "string",
+        "format": {
+          "kind": "url",
+          "origin": "https://bits.bytedance.net",
+          "credentials": false,
+          "hash": false,
+          "pathname": "/anywheredoor/proxy/share",
+          "query": {
+            "appId": {
+              "type": "string",
+              "pattern": "^\\d+$"
+            },
+            "_proxy_share_item_id": {
+              "type": "string",
+              "pattern": "^\\d+$"
+            },
+            "env": {
+              "type": "string",
+              "pattern": "^\\d+$"
+            }
+          }
+        }
+      }
+    },
+    "required": [
+      "--url"
+    ],
+    "positional": [],
+    "condition": "fixed Bits Anywheredoor share URL; appId/item/env only; no device/mock actions",
+    "inputFlags": []
+  },
+  {
+    "id": "codebase.repo.file",
+    "path": [
+      "codebase",
+      "repo",
+      "file"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--repo": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+      },
+      "--revision": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      }
+    },
+    "required": [
+      "--repo",
+      "--revision"
+    ],
+    "positional": [
+      {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\.|^/|:"
+      }
+    ],
+    "condition": "Closed arguments; CN; isolated native process",
+    "inputFlags": []
+  }
+]

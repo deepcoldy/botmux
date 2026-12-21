@@ -9,6 +9,7 @@ import type {
   BotmuxPluginManifest,
   PluginCliCommandIndexEntry,
   PluginCardActionsContribution,
+  PluginCognitionTelemetryContribution,
   PluginCommandEntry,
   PluginCommandsContribution,
   PluginImUserBridgeContribution,
@@ -18,6 +19,7 @@ import type {
   PluginWebhooksContribution,
   ScannedPluginContributions,
 } from './types.js';
+import { parsePluginCognitionTelemetryContribution } from './cognition-telemetry/protocol.js';
 import { parsePluginImUserBridgeContribution } from './im-user-bridge/protocol.js';
 import { parsePluginObservationsContribution } from './observations/protocol.js';
 import {
@@ -282,7 +284,16 @@ const readCardActionEndpoint = (raw: unknown): string => {
   } catch {
     throw new Error('invalid_plugin_card_actions_endpoint');
   }
-  if (decoded.includes('\\') || decoded.split('/').some(part => part === '..')) {
+  // Reject decoded `.` / `..` segments and decoded `?` / `#`. The runtime
+  // canonicalizer returns null for all of these and the reserved-endpoint matcher
+  // then fails closed; accepting them here would let one malformed endpoint
+  // collide with the whole reserved list (or be silently blocked at runtime).
+  if (
+    decoded.includes('\\')
+    || decoded.includes('?')
+    || decoded.includes('#')
+    || decoded.split('/').some(part => part === '.' || part === '..')
+  ) {
     throw new Error('plugin_card_actions_endpoint_escapes_root');
   }
   return raw;
@@ -404,6 +415,16 @@ const scanObservations = (
   return parsePluginObservationsContribution(JSON.parse(readFileSync(join(runtimeDir, rel), 'utf-8')));
 };
 
+const scanCognitionTelemetry = (
+  runtimeDir: string,
+  service: ScannedPluginContributions['service'],
+): PluginCognitionTelemetryContribution | undefined => {
+  const rel = 'cognition-telemetry/index.json';
+  if (!isFile(join(runtimeDir, rel))) return undefined;
+  if (!service) throw new Error('plugin_cognition_telemetry_service_required');
+  return parsePluginCognitionTelemetryContribution(JSON.parse(readFileSync(join(runtimeDir, rel), 'utf-8')));
+};
+
 export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPluginManifest): ScannedPluginContributions | undefined {
   const bytedcliOperationPresets = scanPluginBytedcliOperationPresets(runtimeDir);
   const skills = scanSkills(runtimeDir, manifest.id);
@@ -425,10 +446,18 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   const webhooks = scanWebhooks(runtimeDir, service);
   const imUserBridge = scanImUserBridge(runtimeDir, service);
   const observations = scanObservations(runtimeDir, service);
+  const cognitionTelemetry = scanCognitionTelemetry(runtimeDir, service);
   if (webhooks) {
     assertWebhookRoutesAvoidReservedEndpoints(
       webhooks,
-      collectReservedPluginCallbackEndpoints({ cardActions, commands, imUserBridge, substituteIntent, observations }),
+      collectReservedPluginCallbackEndpoints({
+        cardActions,
+        commands,
+        imUserBridge,
+        substituteIntent,
+        observations,
+        cognitionTelemetry,
+      }),
     );
   }
   const prerequisiteEntry = 'prerequisites/index.mjs';
@@ -450,6 +479,7 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   if (webhooks) contributions.webhooks = webhooks;
   if (imUserBridge) contributions.imUserBridge = imUserBridge;
   if (observations) contributions.observations = observations;
+  if (cognitionTelemetry) contributions.cognitionTelemetry = cognitionTelemetry;
   return Object.keys(contributions).length > 0 ? contributions : undefined;
 }
 

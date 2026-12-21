@@ -7,7 +7,7 @@
 import { execFileSync, execSync } from 'node:child_process';
 import { readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import type { CliId } from '../adapters/cli/types.js';
 import { CLI_DISPLAY_NAMES } from '../adapters/cli/display-names.js';
 import { executableBasename, type CliRuntimeSnapshot } from '../adapters/cli/runtime.js';
@@ -218,22 +218,26 @@ export function managedCodexLeafExecutable(
   readHead = defaultWrapperFsIo(() => undefined).readHead,
 ): string | undefined {
   if (runtime?.source !== 'configured') return undefined;
-  const head = readHead(runtime.executable);
+  return isCodexNodeLauncher(readHead(runtime.executable)) ? undefined : runtime.executable;
+}
+
+function isCodexNodeLauncher(head: string | undefined): boolean {
   const argv = head?.startsWith('#!') ? head.slice(2).split('\n', 1)[0]!.trim().split(/\s+/) : [];
   const interpreter = basename(argv[0] ?? '');
   const command = basename((interpreter === 'env' ? argv[argv[1] === '-S' ? 2 : 1] : interpreter) ?? '');
-  if (command === 'node' || command === 'nodejs') return undefined;
-  return runtime.executable;
+  return command === 'node' || command === 'nodejs';
 }
 
 export function captureConfiguredCodexExecutable(
   runtime: Pick<CliRuntimeSnapshot, 'source' | 'executable'> | undefined,
   resolvedExecutable: string,
 ): import('../services/session-contract.js').RuntimeIdentity['configuredExecutable'] {
-  if (runtime?.source !== 'configured') return undefined;
+  if (runtime?.source !== 'configured' && runtime?.source !== 'official') return undefined;
+  if (runtime.source === 'official' && !isAbsolute(resolvedExecutable)) return undefined;
   try {
     const resolved = realpathSync(resolvedExecutable);
-    if (managedCodexLeafExecutable({ ...runtime, executable: resolved }) !== undefined) return undefined;
+    const io = defaultWrapperFsIo(() => undefined);
+    if (!io.isFile(resolved) || !isCodexNodeLauncher(io.readHead(resolved))) return undefined;
     return { entry: runtime.executable, resolved };
   } catch { return undefined; }
 }

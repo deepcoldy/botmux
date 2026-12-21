@@ -18,6 +18,8 @@ import {
   type ClusterOverviewApiSnapshot,
   type ReplicaPoolApiSnapshot,
 } from './replica-pool-panel.js';
+import { CognitionHealthPanel } from './cognition-health-panel.js';
+import type { CognitionOverviewApiSnapshot } from '../../core/cognition/types.js';
 
 type ResourceCurrent = {
   supported?: boolean;
@@ -130,6 +132,7 @@ type MonitoringPageProps = {
   initialHistory?: ResourceHistory | null;
   initialReplicas?: ReplicaPoolApiSnapshot | null;
   initialClusterOverview?: ClusterOverviewApiSnapshot | null;
+  initialCognitionOverview?: CognitionOverviewApiSnapshot | null;
   poll?: boolean;
 };
 
@@ -583,6 +586,7 @@ export function MonitoringPage({
   initialHistory = null,
   initialReplicas = null,
   initialClusterOverview = null,
+  initialCognitionOverview = null,
   poll = true,
 }: MonitoringPageProps = {}) {
   const tr = useT();
@@ -590,12 +594,16 @@ export function MonitoringPage({
   const [history, setHistory] = useState<ResourceHistory | null>(initialHistory);
   const [replicas, setReplicas] = useState<ReplicaPoolApiSnapshot | null>(initialReplicas);
   const [clusterOverview, setClusterOverview] = useState<ClusterOverviewApiSnapshot | null>(initialClusterOverview);
+  const [cognitionOverview, setCognitionOverview] = useState<CognitionOverviewApiSnapshot | null>(initialCognitionOverview);
   const [sort, setSort] = useState<SortKey>('cpu');
   const [resourceDetail, setResourceDetail] = useState<ResourceDetail | null>(null);
   // Monotonic token for replica snapshots: only the latest initiated load may
   // apply, so a slow 10s poll response cannot overwrite the fresher snapshot
   // from a post-action refresh (or a later poll).
   const replicaLoadSeq = useRef(0);
+  // Independent monotonic token for cognition telemetry so a slow plugin
+  // scrape never blocks host/bot monitoring or overwrites newer snapshots.
+  const cognitionLoadSeq = useRef(0);
 
   const loadReplicas = async (): Promise<ReplicaPoolApiSnapshot | null> => {
     try {
@@ -619,6 +627,30 @@ export function MonitoringPage({
     }
   };
 
+  type CognitionOverviewFetchResult =
+    | { kind: 'ok'; snapshot: CognitionOverviewApiSnapshot }
+    | { kind: 'unauthorized' }
+    | { kind: 'error' };
+
+  const loadCognitionOverview = async (signal?: AbortSignal): Promise<CognitionOverviewFetchResult> => {
+    try {
+      const res = await fetch('/api/cognition/overview', {
+        cache: 'no-store',
+        ...(signal ? { signal } : {}),
+      });
+      if (res.status === 401 || res.status === 403) {
+        return { kind: 'unauthorized' };
+      }
+      if (!res.ok) return { kind: 'error' };
+      const body = await res.json() as Partial<CognitionOverviewApiSnapshot>;
+      return body && body.ok === true && Array.isArray(body.plugins) && Array.isArray(body.degradedPlugins)
+        ? { kind: 'ok', snapshot: body as CognitionOverviewApiSnapshot }
+        : { kind: 'error' };
+    } catch {
+      return { kind: 'error' };
+    }
+  };
+
   useEffect(() => {
     if (!poll) return;
     let disposed = false;
@@ -631,6 +663,9 @@ export function MonitoringPage({
     // would freeze. The post-action refresh (ReplicaPoolPanel onMutated) runs
     // outside this guard and still wins via the monotonic seq token.
     let pollInFlight = false;
+    let cognitionInFlight = false;
+    let cognitionAbort: AbortController | null = null;
+
     async function load() {
       const replicaSeq = ++replicaLoadSeq.current;
       try {
@@ -663,7 +698,31 @@ export function MonitoringPage({
         }
       }
     }
+
+    async function loadCognition() {
+      if (cognitionInFlight) return;
+      cognitionInFlight = true;
+      const seq = ++cognitionLoadSeq.current;
+      const controller = new AbortController();
+      cognitionAbort = controller;
+      try {
+        const result = await loadCognitionOverview(controller.signal);
+        if (disposed || controller.signal.aborted || seq !== cognitionLoadSeq.current) return;
+        if (result.kind === 'ok') {
+          setCognitionOverview(result.snapshot);
+        } else if (result.kind === 'unauthorized') {
+          setCognitionOverview(null);
+        }
+      } finally {
+        if (cognitionAbort === controller) {
+          cognitionAbort = null;
+        }
+        cognitionInFlight = false;
+      }
+    }
+
     const tick = () => {
+      void loadCognition();
       if (pollInFlight) return;
       pollInFlight = true;
       void load().finally(() => {
@@ -674,6 +733,8 @@ export function MonitoringPage({
     const timer = window.setInterval(tick, 10_000);
     return () => {
       disposed = true;
+      cognitionAbort?.abort();
+      cognitionAbort = null;
       window.clearInterval(timer);
     };
   }, [poll]);
@@ -721,6 +782,7 @@ export function MonitoringPage({
           }
         }}
       />
+      <CognitionHealthPanel snapshot={cognitionOverview} />
 
       {!supported ? (
         <section className="panel resource-unavailable">

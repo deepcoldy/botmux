@@ -288,7 +288,7 @@ export interface TurnReplyTarget extends Omit<ReplyTargetEntry, 'updatedAt'> {
  *  message, `join_…` auto-start join). Every synthetic turn — `schedule:…`,
  *  `trg_…`, `board:…`, `workflow-event:…` — has no human behind it. */
 export function isHumanInboundTurnId(turnId: string | undefined): boolean {
-  return typeof turnId === 'string' && (turnId.startsWith('om_') || turnId.startsWith('join_'));
+  return typeof turnId === 'string' && (turnId.startsWith('om_') || turnId.startsWith('join_') || /^[1-9]\d{0,31}$/.test(turnId));
 }
 
 export function registryTurnMayAuthenticateHuman(
@@ -495,6 +495,19 @@ export function isSubstituteTurn(
   return slot?.substitute === true;
 }
 
+export type SubstituteOwnerDeliveryDecision = 'required' | 'not_requested' | 'unknown';
+
+export function substituteOwnerDeliveryDecision(
+  ds: Pick<DaemonSession, 'session'>,
+  turnId: string,
+): SubstituteOwnerDeliveryDecision {
+  const entry = ds.session.replyTargets?.[turnId];
+  if (entry) return entry.substituteOwnerDelivery === true ? 'required' : 'not_requested';
+  // A dedicated owner session must never reinterpret missing/pruned policy as
+  // permission to post a Bot final. Ordinary sessions retain legacy behaviour.
+  return ds.session.substituteOwnerSession === true ? 'unknown' : 'not_requested';
+}
+
 export function resolveSessionReplyTarget(
   ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session' | 'currentReplyTarget'>,
   turnId?: string,
@@ -597,6 +610,11 @@ export function inheritTurnReplyRouting(ds: DaemonSession, sourceTurnId: string 
     ...(context.target.mode !== 'plain' ? { rootMessageId: context.target.rootMessageId } : {}),
     ...(context.target.mode === 'quote' ? { quoteOnly: true } : {}),
     ...(prior?.substitute ? { substitute: true } : {}),
+    ...(prior?.substituteOwnerDelivery ? {
+      substituteOwnerDelivery: true,
+      ...(prior.substituteOwnerQuote ? { substituteOwnerQuote: true } : {}),
+      ...(prior.substituteOwnerPolicy ? { substituteOwnerPolicy: structuredClone(prior.substituteOwnerPolicy) } : {}),
+    } : {}),
     updatedAt: new Date().toISOString(),
   } };
   ds.session.replyTargetsPrunedThrough = pruneReplyTargets(targets,
@@ -610,7 +628,7 @@ export function beginReplyTargetTurn(
   replyRootId: string | undefined,
   turnId: string,
   nowIso = new Date().toISOString(),
-  opts?: { quoteOnly?: boolean; substitute?: boolean; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
+  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; substituteOwnerPolicy?: import('../types.js').SubstituteOwnerTurnPolicy; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
 ): void {
   if (isLarkChatId(replyRootId)) replyRootId = undefined;
   // #597: the frozen per-turn dispatch context — the authoritative reply target
@@ -673,24 +691,20 @@ export function beginReplyTargetTurn(
     }
   }
   ds.session.turnReplyContexts = exactContexts;
-  // #750: routing and sender are one atomic per-turn record. Thread-scope and
-  // rootless chat turns may have no rootMessageId, but still require their
-  // exact sender for --mention-back. Sender attribution (senderOpenId) and the
-  // turn-window participant set are written in ANY scope — bot→bot handoff
-  // happens in threads too. Everything else is chat-scope-only: quoteOnly/
-  // substitute are chat-scope semantics (topic-group substitute keeps its
-  // normal card; footer substitute addressing only applies to the shared
-  // chat-scope session), and a thread-scope turn routes off
-  // session.rootMessageId, never a per-turn root. So a thread entry carries
-  // ONLY sender attribution + participants + updatedAt — no chat routing
-  // metadata can leak in, or readers (isSubstituteTurn, footer isSubstitute)
-  // would misread it.
+  // Sender attribution is written in ANY scope. The exact per-turn owner-send
+  // choice is independent of scope and frozen separately; the legacy substitute
+  // flag remains chat-only so card/footer semantics cannot change.
   const isChatScope = ds.scope === 'chat';
   const targets = { ...(ds.session.replyTargets ?? {}) };
   targets[turnId] = {
     ...(isChatScope && replyRootId ? { rootMessageId: replyRootId } : {}),
     updatedAt: nowIso,
     ...(isChatScope ? { quoteOnly: opts?.quoteOnly, substitute: opts?.substitute } : {}),
+    ...(opts?.substitute && opts?.substituteReplyAsOwner === true ? {
+      substituteOwnerDelivery: true,
+      ...(opts.quoteOnly === true ? { substituteOwnerQuote: true } : {}),
+      ...(opts.substituteOwnerPolicy ? { substituteOwnerPolicy: structuredClone(opts.substituteOwnerPolicy) } : {}),
+    } : {}),
     ...(opts?.senderOpenId ? { senderOpenId: opts.senderOpenId } : {}),
     ...(opts?.participants?.length ? { participants: dedupeParticipants(opts.participants) } : {}),
     ...(opts?.participantsIncomplete ? { participantsIncomplete: true } : {}),

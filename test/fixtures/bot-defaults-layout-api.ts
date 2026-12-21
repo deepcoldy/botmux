@@ -1,5 +1,5 @@
 export const botDefaultsLayoutBots = [
-  {larkAppId: 'local_assistant', botName: '个人助理', cliId: 'codex', apiOnly: true, online: true, defaultWorkingDir: '/workspace/assistant'},
+  {larkAppId: 'local_assistant', botName: '个人助理', cliId: 'codex', apiOnly: true, online: true, defaultWorkingDir: '/workspace/assistant', promptInjection: 'default', replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: true, topicUnavailablePolicy: 'legacy'},
   {larkAppId: 'cli_project', botName: '项目助理', cliId: 'claude-code', online: true, defaultWorkingDir: '/workspace/project'},
 ];
 

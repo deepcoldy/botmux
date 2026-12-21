@@ -95,6 +95,7 @@ export const PLUGIN_OBSERVATION_SOURCES = [
   'vc.meeting',
   'schedule.run',
   'trigger.result',
+  'trace.settled',
 ] as const;
 export type PluginObservationSource = (typeof PLUGIN_OBSERVATION_SOURCES)[number];
 
@@ -104,6 +105,7 @@ export const PLUGIN_OBSERVATION_EVENT_KINDS = [
   'vc_activity',
   'schedule_settled',
   'trigger_settled',
+  'trace_settled',
 ] as const;
 export type PluginObservationEventKind = (typeof PLUGIN_OBSERVATION_EVENT_KINDS)[number];
 
@@ -181,4 +183,108 @@ export interface PluginMicroFeedbackPayload {
   correctionText?: string;
   /** Deterministic host-derived sha256 hex key for business-side idempotency. */
   idempotencyKey: string;
+}
+
+/** Allowed wiki lint states reported by read-only cognition telemetry plugins. */
+export const COGNITION_TELEMETRY_LINT_STATUSES = [
+  'pass',
+  'fail',
+  'unknown',
+] as const;
+export type CognitionTelemetryLintStatus = (typeof COGNITION_TELEMETRY_LINT_STATUSES)[number];
+
+/** Optional operator focus/presence mode reported by a cognition plugin. */
+export const COGNITION_PRESENCE_MODES = [
+  'available',
+  'focus',
+  'meeting',
+  'creative',
+  'away',
+  'unknown',
+] as const;
+export type CognitionPresenceMode = (typeof COGNITION_PRESENCE_MODES)[number];
+
+/** Sanitized top open-loop summary item displayed in the read-only Dashboard panel. */
+export interface PluginCognitionTopLoopItem {
+  loopId: string;
+  kind: OpenLoopKind;
+  title: string;
+  status: OpenLoopStatus;
+  dueAt?: string;
+}
+
+export interface PluginCognitionOpenLoopsSnapshot {
+  totalActive: number;
+  byStatus: {
+    watching: number;
+    nudged: number;
+    waiting_human: number;
+    escalated: number;
+  };
+  overdueCount: number;
+  topItems: PluginCognitionTopLoopItem[];
+}
+
+export interface PluginCognitionWikiHealthSnapshot {
+  lintStatus: CognitionTelemetryLintStatus;
+  lintErrorCount: number;
+  indexLines: number;
+  indexBytes: number;
+  pendingInboxNotes: number;
+  lastCompiledAt?: string;
+  revision?: string;
+}
+
+export interface PluginCognitionShadowMetricsSnapshot {
+  windowDays: number;
+  precisionRate?: number;
+  quietDayFalseNudges?: number;
+  dailyBudgetUsed: number;
+  dailyBudgetLimit: number;
+}
+
+export interface PluginCognitionPresenceSnapshot {
+  mode: CognitionPresenceMode;
+  deferringNudges: boolean;
+  deferredCount?: number;
+  updatedAt?: string;
+}
+
+export interface PluginCognitionObservationStreamSnapshot {
+  eventsIngested: number;
+  eventsDeduplicated: number;
+  droppedReported: number;
+  lastDeliveryAt?: string;
+}
+
+/** Validated read-only health snapshot fetched from a plugin over literal loopback. */
+export interface PluginCognitionHealthSnapshot {
+  schemaVersion: typeof COGNITION_CONTRACT_SCHEMA_VERSION;
+  observedAt: number;
+  trustLevel: TrustLevel;
+  openLoops: PluginCognitionOpenLoopsSnapshot;
+  wikiHealth: PluginCognitionWikiHealthSnapshot;
+  shadowMetrics: PluginCognitionShadowMetricsSnapshot;
+  presence?: PluginCognitionPresenceSnapshot;
+  observationStream?: PluginCognitionObservationStreamSnapshot;
+}
+
+export interface CognitionOverviewPluginEntry {
+  pluginId: string;
+  displayName?: string;
+  health: PluginCognitionHealthSnapshot;
+}
+
+export interface CognitionOverviewDegradedPlugin {
+  pluginId: string;
+  displayName?: string;
+  error: string;
+}
+
+/** Dashboard aggregate read-only response for `GET /api/cognition/overview`. */
+export interface CognitionOverviewApiSnapshot {
+  ok: true;
+  observedAt: number;
+  plugins: CognitionOverviewPluginEntry[];
+  degradedPlugins: CognitionOverviewDegradedPlugin[];
 }

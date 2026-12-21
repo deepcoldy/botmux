@@ -94,14 +94,18 @@ describe('dashboard history pagination in Chromium', () => {
       await page.locator('#history-drawer-btn').click();
       const modal = page.locator('#history-modal');
       await modal.getByText('移动端发布已通过冒烟验证', { exact: true }).waitFor();
-      await modal.getByRole('button', { name: '加载更早消息' }).click();
-      await modal.getByRole('alert').waitFor({ timeout: 2000 });
+      // A short page (single message) now auto-requests the first older segment
+      // once the initial bottom pin completes; that first page-two hits the
+      // injected failure, so the alert appears without a manual click.
+      await expect.poll(() => tokens.filter(token => token !== null).length).toBeGreaterThanOrEqual(1);
+      await modal.getByRole('alert').waitFor({ timeout: 5000 });
       expect(await modal.getByText('移动端发布已通过冒烟验证', { exact: true }).isVisible()).toBe(true);
       const screenshot = process.env.BOTMUX_HISTORY_PAGE_SCREENSHOT;
       if (screenshot && failure === 'HTTP error') {
         mkdirSync(dirname(screenshot), { recursive: true });
         await modal.screenshot({ path: screenshot });
       }
+      // Manual retry requests the second page-two, which the route fulfills.
       await modal.getByRole('button', { name: '加载更早消息' }).click();
       await modal.getByText('请记录本次验收结果', { exact: true }).waitFor();
       expect(tokens).toEqual([null, 'page-two', 'page-two']);
@@ -122,6 +126,139 @@ describe('dashboard history pagination in Chromium', () => {
     const modal = page.locator('#history-modal');
     await modal.getByText(String(expectedText), { exact: false }).waitFor({ timeout: 3000 });
     expect(await modal.getByRole('button', { name: '加载更早消息' }).count()).toBe(0);
+  });
+
+  it('auto-loads one earlier segment near the top, retries manually after failure, and preserves the reading anchor', async () => {
+    const routePath = '**/api/sessions/s-0001/history?*';
+    const calls: Array<{ token: string | null; limit: string | null }> = [];
+    const message = (id: string, value: string, index: number) => ({
+      messageId: id, msgType: 'text', senderType: 'user', senderId: `ou_${index % 2}`,
+      senderName: `User ${index % 2}`, content: value, createTime: 1700000000000 + index * 1000,
+      parts: [{ type: 'text', text: value }],
+    });
+    await page.route(routePath, route => {
+      const url = new URL(route.request().url());
+      const token = url.searchParams.get('pageToken');
+      calls.push({ token, limit: url.searchParams.get('limit') });
+      if (!token) {
+        return route.fulfill({ json: {
+          ok: true, hasMore: true, pageToken: 'older-page',
+          messages: Array.from({ length: 25 }, (_, index) => message(`om_new_${index}`, `new-${index}`, index)),
+        } });
+      }
+      if (calls.length === 2) return route.fulfill({ status: 502, json: { error: 'temporary' } });
+      return route.fulfill({ json: {
+        ok: true, hasMore: false,
+        messages: Array.from({ length: 30 }, (_, index) => message(`om_old_${index}`, `old-${index}`, index)),
+      } });
+    });
+    try {
+      await page.goto('http://pagination.test/#/sessions?session=s-0001');
+      await page.locator('.drawer-more summary').click();
+      await page.locator('#history-drawer-btn').click();
+      const modal = page.locator('#history-modal');
+      const body = modal.locator('.history-body');
+      await modal.getByText('new-24', { exact: true }).waitFor();
+      await expect.poll(() => body.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+
+      const anchorBefore = await body.evaluate(element => {
+        element.scrollTop = 0;
+        const anchor = element.querySelector('[data-message-id="om_new_0"]')!;
+        const top = anchor.getBoundingClientRect().top - element.getBoundingClientRect().top;
+        // Repeated events before the response must share one in-flight segment.
+        for (let index = 0; index < 3; index += 1) element.dispatchEvent(new Event('scroll'));
+        return top;
+      });
+      await modal.getByRole('alert').waitFor();
+      expect(calls).toHaveLength(2);
+      expect(calls.map(call => call.limit)).toEqual(['25', '30']);
+
+      await body.evaluate(element => {
+        for (let index = 0; index < 3; index += 1) element.dispatchEvent(new Event('scroll'));
+      });
+      await page.waitForTimeout(150);
+      expect(calls).toHaveLength(2); // failed automatic loads wait for a human retry
+      await modal.getByRole('button', { name: '加载更早消息' }).click();
+      await modal.getByText('old-0', { exact: true }).waitFor();
+      await expect.poll(() => calls.length).toBe(3);
+      const anchorAfter = await body.evaluate(element => {
+        const anchor = element.querySelector('[data-message-id="om_new_0"]')!;
+        return anchor.getBoundingClientRect().top - element.getBoundingClientRect().top;
+      });
+      expect(Math.abs(anchorAfter - anchorBefore)).toBeLessThanOrEqual(2);
+      expect(await body.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+      expect(calls[2]).toEqual({ token: 'older-page', limit: '30' });
+    } finally {
+      await page.unroute(routePath);
+    }
+  });
+
+  it('pins an instant cached dialog through SWR growth, releases on upward intent, and silently revalidates on reopen', async () => {
+    const routePath = '**/api/sessions/s-0001/history?*';
+    const calls: string[] = [];
+    let releaseRefresh!: () => void;
+    let refreshGate = new Promise<void>(resolve => { releaseRefresh = resolve; });
+    const message = (id: string, value: string, index: number) => ({
+      messageId: id, msgType: 'text', senderType: 'user', senderId: 'ou_fixture',
+      senderName: 'Fixture user', content: `${value} — ${'history layout '.repeat(4)}`,
+      createTime: 1700000000000 + index * 1000,
+      parts: [{ type: 'text', text: `${value} — ${'history layout '.repeat(4)}` }],
+    });
+    await page.route(routePath, async route => {
+      const url = new URL(route.request().url());
+      calls.push(url.search);
+      if (url.searchParams.get('cache') === 'only') {
+        return route.fulfill({ json: { ok: true, messages: [], hasMore: false, cacheMiss: true } });
+      }
+      if (url.searchParams.get('refresh') === '1') {
+        await refreshGate;
+        return route.fulfill({ json: {
+          ok: true, hasMore: false,
+          messages: Array.from({ length: 26 }, (_, index) => message(`om_live_${index}`, `live-${index}`, index)),
+        } });
+      }
+      return route.fulfill({ json: {
+        ok: true, cacheHit: true, hasMore: false,
+        messages: Array.from({ length: 25 }, (_, index) => message(`om_cached_${index}`, `cached-${index}`, index)),
+      } });
+    });
+    try {
+      await page.goto('http://pagination.test/#/sessions?session=s-0001');
+      await page.locator('.drawer-more summary').click();
+      await page.locator('#history-drawer-btn').click();
+      const modal = page.locator('#history-modal');
+      const body = modal.locator('.history-body');
+      await modal.getByText(/cached-24/).waitFor();
+      await expect.poll(() => body.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThanOrEqual(2);
+      expect(calls.filter(value => value.includes('refresh=1'))).toHaveLength(1);
+
+      const screenshot = process.env.BOTMUX_HISTORY_STICKY_SCREENSHOT;
+      if (screenshot) {
+        mkdirSync(dirname(screenshot), { recursive: true });
+        await modal.screenshot({ path: screenshot, animations: 'disabled' });
+      }
+
+      await body.evaluate(element => {
+        element.dispatchEvent(new WheelEvent('wheel', { deltaY: -240, bubbles: true }));
+        element.scrollTop = 0;
+        element.dispatchEvent(new Event('scroll'));
+      });
+      releaseRefresh();
+      await modal.getByText(/live-25/).waitFor();
+      expect(await body.evaluate(element => element.scrollTop)).toBe(0);
+
+      await page.locator('#history-close').click();
+      await page.locator('#history-drawer-btn').click();
+      await expect.poll(() => body.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThanOrEqual(2);
+      // Reopen always issues one silent refresh: the daemon revision is not
+      // pushed onto composed browser rows on every bump, so a revision-equality
+      // skip could show stale edit/recall content. First open + reopen = 2.
+      await expect.poll(() => calls.filter(value => value.includes('refresh=1'))).toHaveLength(2);
+    } finally {
+      releaseRefresh();
+      refreshGate = Promise.resolve();
+      await page.unroute(routePath);
+    }
   });
 
   afterAll(async () => { await browser?.close(); });

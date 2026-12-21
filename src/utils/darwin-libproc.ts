@@ -78,6 +78,7 @@ export interface DarwinExecutableVnode {
   path: string;
   dev: string;
   ino: string;
+  unlinked?: true;
 }
 
 export interface DarwinExecutableImage extends DarwinExecutableVnode {
@@ -105,7 +106,7 @@ export interface DarwinLibprocProvider {
 /**
  * Public LP64 XNU proc_regionwithpathinfo: region=96, vnode_info=152,
  * path=1024. Only a regular, file-backed first mapping supplies evidence.
- * The caller must also match its path to proc_pidpath and bracket PID birth.
+ * The caller must bracket PID birth and check the path or a proven unlink.
  */
 export function parseDarwinExecutableVnode(buf: Uint8Array): DarwinExecutableVnode | undefined {
   if (buf.byteLength !== DARWIN_PROC_REGIONWITHPATHINFO_SIZE) return undefined;
@@ -117,7 +118,9 @@ export function parseDarwinExecutableVnode(buf: Uint8Array): DarwinExecutableVno
   const path = utf8Decoder.decode(buf.subarray(248, end));
   const ino = view.getBigUint64(104, true);
   if (!path.startsWith('/') || ino === 0n) return undefined;
-  return { path, dev: String(view.getUint32(96, true)), ino: String(ino) };
+  // vinfo_stat.vst_nlink follows vst_mode, before the 64-bit inode.
+  return { path, dev: String(view.getUint32(96, true)), ino: String(ino),
+    ...(view.getUint16(102, true) === 0 ? { unlinked: true } : {}) };
 }
 
 /** One same-user mapped executable, bracketed against PID reuse and exec.
@@ -127,6 +130,7 @@ export function collectDarwinExecutableImage(
   provider: DarwinLibprocProvider,
   pid: number,
   uid: number,
+  options: { allowUnlinked?: boolean } = {},
 ): DarwinExecutableImage | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1 || !Number.isSafeInteger(uid) || uid < 0
     || !provider.readExecutableVnode) return undefined;
@@ -139,7 +143,8 @@ export function collectDarwinExecutableImage(
   const after = provider.readProcessBsdInfo(pid);
   if (!after || after.uid !== uid || after.status === DARWIN_SZOMB
     || before.startTvsec !== after.startTvsec || before.startTvusec !== after.startTvusec
-    || !path || !vnode || !recheckedVnode || vnode.path !== path || recheckedPath !== path
+    || !vnode || !recheckedVnode || recheckedPath !== path
+    || (path ? vnode.path !== path : !options.allowUnlinked || !vnode.unlinked || !recheckedVnode.unlinked)
     || vnode.path !== recheckedVnode.path || vnode.dev !== recheckedVnode.dev
     || vnode.ino !== recheckedVnode.ino) return undefined;
   return { ...vnode, pid, procStart: formatDarwinProcessStartIdentity(before) };
@@ -207,7 +212,7 @@ const LSTART_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 const LSTART_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 
 /** Resolve the host zone used by ps when its scrubbed child environment omits TZ. */
-function darwinSystemTimeZone(): string | undefined {
+export function readPosixSystemTimeZone(): string | undefined {
   try {
     // On macOS /etc/localtime links to /var/db/timezone/zoneinfo/<Area>/<Location>.
     // Linux test hosts use the same conventional zoneinfo suffix.
@@ -808,7 +813,8 @@ if (op === 'bsd') {
       || (v.getUint16(100, true) & 0xf000) !== 0x8000 || ino === 0n
       || end <= 248 || end >= region.length) return null;
     const path = cstr(region, 248, end - 248);
-    return path.startsWith('/') ? { path, dev: String(v.getUint32(96, true)), ino: String(ino) } : null;
+    return path.startsWith('/') ? { path, dev: String(v.getUint32(96, true)), ino: String(ino),
+      ...(v.getUint16(102, true) === 0 ? { unlinked: true } : {}) } : null;
   };
   if (op === 'image') {
     const pid = excludePid, before = readBsd(pid);
@@ -817,7 +823,8 @@ if (op === 'bsd') {
     const valid = pid > 1 && before && after && before.uid === uid && after.uid === uid
       && before.status !== 5 && after.status !== 5
       && before.startTvsec === after.startTvsec && before.startTvusec === after.startTvusec
-      && path && vnode && recheckedVnode && vnode.path === path && recheckedPath === path
+      && vnode && recheckedVnode && recheckedPath === path
+      && (path ? vnode.path === path : process.argv[4] === 'allow-unlinked' && vnode.unlinked && recheckedVnode.unlinked)
       && vnode.path === recheckedVnode.path && vnode.dev === recheckedVnode.dev && vnode.ino === recheckedVnode.ino;
     console.log(JSON.stringify(valid
       ? { ...vnode, pid, procStart: before.startTvsec + '.' + before.startTvusec.padStart(6, '0') } : null));
@@ -1146,14 +1153,17 @@ export function darwinReadProcessPath(pid: number): string | undefined {
 }
 
 /** Kernel image evidence for one current-user native process (Bun or Node).
- * This is not a cleanup inventory and cannot prove that a directory is empty. */
-export function darwinReadExecutableImage(pid: number): DarwinExecutableImage | undefined {
+ * An updater can unlink a running image, leaving only its mapped vnode.
+ * Opt in only for observation, never for cleanup or execution authority. */
+export function darwinReadExecutableImage(pid: number, options: { allowUnlinked?: boolean } = {}): DarwinExecutableImage | undefined {
   if (process.platform !== 'darwin' || !process.geteuid || !Number.isSafeInteger(pid) || pid <= 1) return undefined;
   const uid = process.geteuid();
   try {
     const provider = getInProcessDarwinProvider();
-    if (provider) return collectDarwinExecutableImage(provider, pid, uid);
-    const raw = runNodeBunBridgeSync(['image', String(uid), String(pid)]) as DarwinExecutableImage | null;
+    if (provider) return collectDarwinExecutableImage(provider, pid, uid, options);
+    const args = ['image', String(uid), String(pid)];
+    if (options.allowUnlinked) args.push('allow-unlinked');
+    const raw = runNodeBunBridgeSync(args) as DarwinExecutableImage | null;
     if (!raw || raw.pid !== pid || typeof raw.path !== 'string' || !raw.path.startsWith('/')
       || typeof raw.dev !== 'string' || !/^\d+$/.test(raw.dev)
       || typeof raw.ino !== 'string' || !/^[1-9]\d*$/.test(raw.ino)
@@ -1388,7 +1398,7 @@ export function darwinReadProcessLstart(
     // Legacy ps identities deliberately ignore the caller's TZ: the worker and
     // a per-bot CLI may have different business environments. Use the host zone
     // explicitly so the libproc fallback matches that ps contract in both places.
-    const systemTimeZone = timeZone === undefined ? darwinSystemTimeZone() : undefined;
+    const systemTimeZone = timeZone === undefined ? readPosixSystemTimeZone() : undefined;
     if (timeZone === undefined && !systemTimeZone && process.env.TZ !== undefined) return undefined;
     return formatDarwinProcessLstart(info.startTvsec, timeZone ?? systemTimeZone);
   } catch {

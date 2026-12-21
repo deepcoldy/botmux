@@ -1629,7 +1629,7 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     expect(result.bunPartitionTests).not.toContain('test/companion-types-only.test.ts');
   });
 
-  it('auto-falls back to full on high fan-out (>120 tests), deleted src/allowlist test, untraceable src, or unreadable allowlist', () => {
+  it('auto-falls back to full on high fan-out (over the cap), deleted src/allowlist test, untraceable src, or unreadable allowlist', () => {
     const root = makeTempDir('vitest-fanout-');
     writeRel(root, 'src/dashboard/shared-hub.ts', 'export const hub = 1;\n');
     writeRel(root, 'src/dashboard/orphan.ts', 'export const orphan = 1;\n');

@@ -24,6 +24,90 @@ import { readJsonLines } from './helpers/read-json-lines.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { buildCredentialOnlySandboxArgs } from '../src/adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityUserMessage } from '../src/adapters/backend/session-backend-selector.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { normalizeCodexAppLifecycleEvent } from '../src/services/codex-app-runner-protocol.js';
+import { CodexAppTurnDispatchQueue } from '../src/utils/codex-app-turn-dispatch.js';
+
+describe('signed steer lifecycle correlation', () => {
+  it.each([
+    ['steer_accepted', 'normal'], ['steer_rejected_fallback', 'normal'], ['unknown_outcome', 'normal'],
+    ['steer_accepted', 'early'], ['steer_accepted', 'ambiguous'], ['steer_accepted', 'display-only'],
+  ])('relays %s once for the matching submission only (%s)', async (kind, order) => {
+      const queue = new CodexAppTurnDispatchQueue();
+      const reservation = queue.reserve('om_next', 2, 'dispatch-2', false, 'om_next', true);
+      if (order === 'ambiguous') queue.reserve('om_next', 3, 'dispatch-3', false, 'om_next', true);
+      const send = vi.fn();
+      const scope: Record<string, any> = {
+        lastInitConfig: { cliId: 'codex-app' }, cliName: () => 'codex-app', log: vi.fn(),
+        shortCorrelationId: (id?: string) => id, send, normalizeCodexAppLifecycleEvent,
+        submittedCodexAppReplyTurnIds: new Map(order === 'early' ? [] : [['om_next', reservation.handle]]),
+        pendingCodexAppSteerAckIds: new Map(),
+        acknowledgedCodexAppSteers: new Set(), CODEX_APP_CORRELATION_LIMIT: 256,
+        codexAppTurnDispatchQueue: queue, failCodexAppControlGeneration: vi.fn(),
+      };
+      for (const name of ['rememberBounded', 'rememberBoundedMap', 'flushSteerReceipt']) scope[name] = loadWorkerFunction(name, scope);
+      const handle = loadWorkerFunction<(...args: any[]) => Promise<boolean>>('handleTrustedCodexAppMarker', scope);
+      const common = { replyTurnId: 'om_next', atMs: 1, appTurnId: 'native' };
+      const result = { ...common, kind, ...(kind === 'steer_rejected_fallback' ? { category: 'definite_rejection' } :
+        kind === 'unknown_outcome' ? { operation: 'turn/steer', category: 'transport' } : {}),
+        ...(order === 'display-only' ? { deliveryOnly: true as const } : {}) };
+      await handle('lifecycle', result);
+      await handle('lifecycle', { ...common, kind: 'steer_attempt' });
+      await handle('lifecycle', { ...result, replyTurnId: undefined });
+      await handle('lifecycle', { ...result, appTurnId: 'other' });
+      await handle('lifecycle', result);
+      await handle('lifecycle', result);
+      if (order === 'ambiguous') {
+        expect(send).not.toHaveBeenCalled();
+        return;
+      }
+      if (order === 'early') {
+        expect(send).not.toHaveBeenCalled();
+        scope.submittedCodexAppReplyTurnIds.set('om_next', reservation.handle);
+        scope.flushSteerReceipt('om_next');
+      }
+      const identity = { turnId: 'om_next', appTurnId: 'native', dispatchId: 'dispatch-2', dispatchAttempt: 2 };
+      expect(send.mock.calls.map(([event]) => event)).toEqual([
+        { ...identity, type: 'steer_progress', phase: 'attempt' },
+        kind === 'steer_accepted' && order !== 'display-only' ? { ...identity, type: 'steer_accepted' } :
+          { ...identity, type: 'steer_progress', phase: kind === 'unknown_outcome' ? 'unknown' :
+            order === 'display-only' ? 'accepted' : 'fallback' },
+      ]);
+      if (kind === 'unknown_outcome') {
+        await handle('lifecycle', { kind: 'fatal', operation: 'turn/steer', category: 'transport', atMs: 2 });
+        expect(scope.failCodexAppControlGeneration).toHaveBeenCalledOnce();
+      }
+    });
+
+  it.each([['steer_rejected_fallback', 'fallback'], ['unknown_outcome', 'unknown']] as const)(
+    'relays a batch %s once for every member', async (kind, phase) => {
+      const queue = new CodexAppTurnDispatchQueue();
+      const reservations = ['om_B', 'om_C'].map((turnId, index) =>
+        queue.reserve(turnId, index + 2, `dispatch-${turnId}`, false, turnId, true));
+      const send = vi.fn();
+      const scope: Record<string, any> = {
+        lastInitConfig: { cliId: 'codex-app' }, cliName: () => 'codex-app', log: vi.fn(),
+        shortCorrelationId: (id?: string) => id, send, normalizeCodexAppLifecycleEvent,
+        submittedCodexAppReplyTurnIds: new Map(reservations.map((entry, index) => [['om_B', 'om_C'][index], entry.handle])),
+        pendingCodexAppSteerAckIds: new Map(), acknowledgedCodexAppSteers: new Set(), CODEX_APP_CORRELATION_LIMIT: 256,
+        codexAppTurnDispatchQueue: queue, failCodexAppControlGeneration: vi.fn(),
+      };
+      for (const name of ['rememberBounded', 'rememberBoundedMap', 'flushSteerReceipt']) scope[name] = loadWorkerFunction(name, scope);
+      const handle = loadWorkerFunction<(...args: any[]) => Promise<boolean>>('handleTrustedCodexAppMarker', scope);
+      for (const turnId of ['om_B', 'om_C']) await handle('lifecycle', { kind: 'steer_attempt', replyTurnId: turnId, atMs: 1, appTurnId: 'native' });
+      for (const turnId of ['om_B', 'om_C', 'om_B', 'om_C']) {
+        await handle('lifecycle', { kind, replyTurnId: turnId, atMs: 2, appTurnId: 'native',
+          ...(kind === 'steer_rejected_fallback' ? { category: 'definite_rejection' } : { operation: 'turn/steer', category: 'transport' }) });
+      }
+      for (const [index, turnId] of ['om_B', 'om_C'].entries()) {
+        const identity = { turnId, appTurnId: 'native', dispatchId: `dispatch-${turnId}`, dispatchAttempt: index + 2 };
+        expect(send.mock.calls.filter(([event]) => event.turnId === turnId).map(([event]) => event)).toEqual([
+          { ...identity, type: 'steer_progress', phase: 'attempt' },
+          { ...identity, type: 'steer_progress', phase },
+        ]);
+      }
+    });
+});
 
 // 自带私有 tmux 目录，不依赖全局 tmux 围栏。没有它时，TMUX_TMPDIR 为空的运行（例如绕过
 // setupFiles 的全量）会让 worker 的 `-L botmux` 落到宿主 /tmp/tmux-<uid>/botmux，和线上
@@ -979,9 +1063,10 @@ describe('Codex App worker queued-turn attribution', () => {
       child.send({ type: 'raw_input', turnId: 'om_compact_restart', content: '/compact' });
       await waitFor(child, logs, () => readRequests(logPath).some(request => request.method === 'thread/compact/start'));
       child.send({ type: 'restart', reason: 'operator', attemptId: 'restart-during-compact' });
-      await waitFor(child, logs, () => messages.some(
-        m => m.type === 'turn_terminal' && m.turnId === 'om_compact_restart',
-      ), 10_000);
+      await waitFor(child, logs, () =>
+        messages.some(m => m.type === 'turn_terminal' && m.turnId === 'om_compact_restart')
+        && messages.some(m => m.type === 'user_notify' && m.turnId === 'om_compact_restart'),
+      10_000);
       expect(messages.filter(m => m.type === 'turn_terminal' && m.turnId === 'om_compact_restart')).toEqual([
         expect.objectContaining({ status: 'ambiguous', errorCode: 'compact_unconfirmed' }),
       ]);
@@ -1020,9 +1105,10 @@ describe('Codex App worker queued-turn attribution', () => {
 
       writeFileSync(compactModePath, 'rpc-error');
       child.send({ type: 'raw_input', turnId: 'auto-compact:new-generation', content: '/compact' });
-      await waitFor(child, logs, () => messages.some(
-        m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:new-generation',
-      ));
+      await waitFor(child, logs, () =>
+        messages.some(m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:new-generation')
+        && messages.some(m => m.type === 'user_notify' && m.turnId === 'auto-compact:new-generation'),
+      );
       expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'auto-compact:new-generation')).toHaveLength(1);
     } finally {
       await stopChild(child);
@@ -1086,9 +1172,10 @@ describe('Codex App worker queued-turn attribution', () => {
       await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       messages.length = 0;
       child.send({ type: 'raw_input', turnId: 'auto-compact:no-capability-1', content: '/compact' });
-      await waitFor(child, logs, () => messages.some(
-        m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:no-capability-1',
-      ));
+      await waitFor(child, logs, () =>
+        messages.some(m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:no-capability-1')
+        && messages.some(m => m.type === 'user_notify' && m.turnId === 'auto-compact:no-capability-1'),
+      );
       expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'auto-compact:no-capability-1')).toHaveLength(1);
 
       messages.length = 0;
@@ -1132,8 +1219,8 @@ describe('Codex App worker queued-turn attribution', () => {
       await waitFor(child, logs, () => readRequests(log).some(r => r.method === 'turn/start'));
       for (const [i, id] of ids.entries()) {
         if (!i) continue;
-        child.send({ type: 'message', content: id, turnId: id, codexAppInput: input(id, i === 1),
-          codexAppDispatchId: 'dispatch' + i, ...(i === 2 ? { codexAppSteerable: true } : {}) } satisfies DaemonToWorker);
+        child.send({ type: 'message', content: id, turnId: id, codexAppInput: input(id, false),
+          codexAppDispatchId: 'dispatch' + i, ...(i === 1 || i === 2 ? { codexAppSteerable: true } : {}) } satisfies DaemonToWorker);
       }
       const guideTarget = () => messages.filter(m => m.type === 'codex_app_interrupt_target').map(m => m.target)
         .find(t => t?.guide?.tailId === ids[3]);
@@ -1150,6 +1237,18 @@ describe('Codex App worker queued-turn attribution', () => {
       const requests = readRequests(log);
       const steers = requests.filter(r => r.method === 'turn/steer');
       expect(steers).toHaveLength(1);
+      // Both ordinary members get exactly one result. Only the batch head gets
+      // the legacy chat acknowledgement; the earlier member is display-only.
+      const receipts = (turnId: string) => messages.filter(msg =>
+        (msg.type === 'steer_progress' || msg.type === 'steer_accepted') && msg.turnId === turnId);
+      expect(receipts('om_B')).toMatchObject([
+        { type: 'steer_progress', phase: 'attempt', dispatchId: 'dispatch1' },
+        { type: 'steer_progress', phase: 'accepted', dispatchId: 'dispatch1' },
+      ]);
+      expect(receipts('om_C')).toMatchObject([
+        { type: 'steer_progress', phase: 'attempt', dispatchId: 'dispatch2' },
+        { type: 'steer_accepted', dispatchId: 'dispatch2' },
+      ]);
       expect(JSON.stringify(steers[0].params.input)).not.toContain(screenshot);
       const privateStart = requests.find(r => r.method === 'turn/start' && r.params.clientUserMessageId === ids[3]);
       expect(privateStart?.params.input).toContainEqual({ type: 'localImage', path: screenshot, detail: 'original' });
@@ -1364,6 +1463,70 @@ describe('Codex App worker replacement durable handoff', () => {
     expect(logs.join('')).toContain('worker replacement requires exact recovery');
     expect(readRequests(requestLog).filter(request => request.method === 'turn/start'))
       .toHaveLength(1);
+  }, CASE_TIMEOUT_MS);
+
+  it.each([false, true])('checks the recovered caller across a build mismatch (foreign backlog %s)', async backlog => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-upgrade-follow-'));
+    tempDirs.add(root);
+    const fakeCodex = join(root, 'fake-codex');
+    const log = join(root, 'requests.jsonl');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const sessionId = replacementSessionId('follow');
+    tmuxSessions.add(`bmx-${sessionId.slice(0, 8)}`);
+    const env = { FAKE_CODEX_LOG: log, FAKE_CODEX_BEHAVIOR: 'steer-started-first', FAKE_CODEX_VERSION: '0.144.6' };
+    const trustedCaller = { requestLarkAppId: 'app_worker_replacement', requestUserOpenId: 'ou_owner', senderType: 'user' as const };
+    const entry = {
+      dispatchId: 'dispatch-root', turnId: 'om_root', state: 'prepared' as const, content: 'root',
+      codexAppInput: { text: 'root', clientUserMessageId: 'om_root' }, codexAppSteerable: true as const,
+      requesterOpenId: trustedCaller.requestUserOpenId, requesterIsBot: false,
+      replyTargetSenderOpenId: 'ou_quoted', replyTargetSenderIsBot: false,
+    };
+    const launch = (logs: string[], messages: WorkerToDaemon[]) =>
+      spawnWorker(root, sessionId, fakeCodex, log, env.FAKE_CODEX_BEHAVIOR, logs, messages, (msg, worker) => {
+        const requestId = msg.type === 'codex_app_dispatch_transition' ? msg.requestId
+          : msg.type === 'final_output' ? msg.codexAppSettlement?.requestId : undefined;
+        if (requestId) worker.send({ type: 'codex_app_dispatch_persisted', requestId, ok: true });
+      }, env);
+    const firstLogs: string[] = [];
+    const firstMessages: WorkerToDaemon[] = [];
+    const first = launch(firstLogs, firstMessages);
+    first.send(replacementInit(sessionId, fakeCodex, entry.content, {
+      env, turnId: entry.turnId, runnerBuildId: 'old', codexAppDispatchId: entry.dispatchId,
+      codexAppSteerable: true, promptCodexAppInput: entry.codexAppInput,
+    }));
+    const live = (msgs: WorkerToDaemon[]) => msgs.some(m => m.type === 'codex_app_interrupt_target'
+      && m.target?.replyTurnId === entry.turnId);
+    await waitFor(first, firstLogs, () => live(firstMessages), STARTUP_TIMEOUT_MS);
+    await hardKillWorkerOnly(first);
+
+    const logs: string[] = [];
+    const messages: WorkerToDaemon[] = [];
+    const second = launch(logs, messages);
+    const foreign = { ...entry, dispatchId: 'dispatch-foreign', turnId: 'om_foreign', state: 'accepted' as const,
+      content: 'foreign', codexAppInput: { text: 'foreign', clientUserMessageId: 'om_foreign' }, requesterOpenId: 'ou_foreign' };
+    second.send(replacementInit(sessionId, fakeCodex, backlog ? 'init' : '', {
+      ...(backlog ? { trustedCaller, turnId: 'om_init', codexAppDispatchId: 'dispatch-init', codexAppSteerable: true as const,
+        promptCodexAppInput: { text: 'init', clientUserMessageId: 'om_init' } } : {}),
+      env, resume: true, cliSessionId: 'thread-fake', codexAppRecoveredDispatches: backlog ? [entry, foreign] : [entry],
+      runnerBuildId: 'new', persistedRunnerBuildId: 'old',
+    }));
+    await waitFor(second, logs, () => live(messages), STARTUP_TIMEOUT_MS);
+    second.send({ type: 'message', turnId: 'om_follow', content: 'follow', trustedCaller,
+      codexAppDispatchId: 'dispatch-follow', codexAppSteerable: true,
+      codexAppInput: { text: 'follow', clientUserMessageId: 'om_follow' } } satisfies DaemonToWorker);
+    if (backlog) {
+      await waitFor(second, logs, () => messages.some(m => m.type === 'user_notify' && m.turnId === 'om_follow'));
+      expect(messages.some(m => m.type === 'codex_app_dispatch_transition')).toBe(false);
+      expect(readRequests(log).filter(r => r.method === 'turn/steer')).toHaveLength(0);
+      return;
+    }
+    await waitFor(second, logs, () => messages.some(m => m.type === 'final_output' && m.turnId === 'om_follow'));
+    expect(logs.join('')).toContain('freshness=stale_waiting_idle');
+    expect(messages.filter(m => m.type === 'final_output').map(m => m.codexAppSettlement?.dispatchId))
+      .toEqual(['dispatch-root', 'dispatch-follow']);
+    expect(readRequests(log).map(r => r.method).filter(m => m === 'turn/start' || m === 'turn/steer'))
+      .toEqual(['turn/start', 'turn/steer']);
   }, CASE_TIMEOUT_MS);
 
   it('reattaches a surviving tmux runner and settles its unacked final with an empty replacement prompt', async () => {
@@ -1797,6 +1960,14 @@ describe('Codex App worker replacement durable handoff', () => {
       );
       // All three went through the durable settlement path (codexAppSettlement).
       expect(finals.every(f => f.codexAppSettlement !== undefined)).toBe(true);
+      for (const n of [2, 3]) {
+        const id = { turnId: `om_rt_${n}`, dispatchId: `dispatch-rt-${n}` };
+        const receipts = messages.filter(m => (m.type === 'steer_progress' || m.type === 'steer_accepted')
+          && m.turnId === id.turnId);
+        expect(receipts).toMatchObject([
+          { type: 'steer_progress', phase: 'attempt', ...id }, { type: 'steer_accepted', ...id },
+        ]);
+      }
       expect(finals.slice(0, 3).map(f => ({
         turnId: f.turnId,
         disposition: (f as any).disposition,

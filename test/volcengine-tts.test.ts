@@ -42,7 +42,7 @@ describe('Volcengine request', () => {
     const call = fetcher.mock.calls.at(0);
     const requestSchema = z.tuple([z.string(), z.object({
       method: z.literal('POST'), redirect: z.literal('error'), body: z.string(),
-      headers: z.record(z.string()), signal: z.instanceof(AbortSignal),
+      headers: z.record(z.string(), z.string()), signal: z.instanceof(AbortSignal),
     })]);
     const [url, request] = requestSchema.parse(call);
     expect(url).toBe(`https://openspeech.bytedance.com/api/v3/${mode === 'agent-plan' ? 'plan/' : ''}tts/unidirectional`);

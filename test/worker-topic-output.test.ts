@@ -324,6 +324,9 @@ describe('worker final-output topic transport', () => {
     registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
       turnResults: { enabled: true }, replyCardMode: 'legacy' });
     ds.session.protectedResults = true;
+    ds.session.protectedResultTools = { 'reference-reporter': {
+      resourceOpaque: true, cardTitleOnly: true, tools: { render_report: 'delivery' },
+    } };
     ds.workingDir = home;
     ds.session.turnReplyContexts!.om_turn_old.senderOpenId = 'ou_requester';
     ds.session.replyTargets = { om_turn_old: {
@@ -380,7 +383,12 @@ describe('worker final-output topic transport', () => {
       const body = mocks.reply.mock.calls[0][0].data.content;
       expect(body).toContain('SYNTHETIC_PRIVATE_BODY');
       expect(body).not.toContain('/plugin-result-access/');
-      expect(new ProtectedResultStore(config.session.dataDir).isProtected('om_sent')).toBe(true);
+      const protectedStore = new ProtectedResultStore(config.session.dataDir);
+      expect(protectedStore.isProtected('om_sent')).toBe(true);
+      const redacted = protectedStore.redactMessage({ message_id: 'om_sent', chat_id: ds.chatId,
+        msg_type: 'interactive', body: { content: body } });
+      expect(redacted.body.content).not.toContain('SYNTHETIC_PRIVATE_BODY');
+      expect(redacted.body.content).toContain('[查数结果卡标题]');
     }
   });
 

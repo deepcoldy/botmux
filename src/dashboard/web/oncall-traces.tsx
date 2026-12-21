@@ -3,6 +3,7 @@ import { fetchGroupsNamesSnapshot } from './groups-api.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { copyText } from './clipboard.js';
 import type { TraceDetail, TraceList, TraceRow } from '../../services/oncall-trace-view.js';
+import type { TraceDisplayMode, TraceScope } from '../../utils/trace-group-regex.js';
 import { tracePromptKeys, tracePromptLimit, type TracePromptKey, type TracePrompts } from '../../utils/oncall-trace-prompts.js';
 import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
 import type { BotDefaultsRow } from './bot-defaults.js';
@@ -14,6 +15,39 @@ import { formatBytes } from './update-action.js';
 
 type Settings = NonNullable<BotDefaultsRow['defaultOncall']>;
 type Props = { bot: BotDefaultsRow };
+const DEFAULT_TRACE_GROUP_NAME_REGEX = 'oncall|p0|p1|告警|报警|值班|故障|应急|incident';
+const TRACE_SCOPE_VALUES: readonly TraceScope[] = ['oncall_only', 'group_regex', 'all_chats'];
+
+// The server also checks regex safety. Never run the pattern against group names here.
+function validGroupRegex(pattern: string): boolean {
+  if (!pattern || pattern.length > 256) return false;
+  try { new RegExp(pattern, 'i'); return true; }
+  catch { return false; }
+}
+
+function isTraceScopeValue(value: unknown): value is TraceScope {
+  return value === 'oncall_only' || value === 'group_regex' || value === 'all_chats';
+}
+
+function effectiveTraceScope(settings?: Settings): TraceScope {
+  if (settings?.traceScopeInvalid === true) return 'oncall_only';
+  if (settings?.traceScope !== undefined) {
+    return isTraceScopeValue(settings.traceScope) ? settings.traceScope : 'oncall_only';
+  }
+  return settings?.traceGroupNameRegexEnabled === true ? 'group_regex' : 'oncall_only';
+}
+
+export function recordingConfigured(settings?: Settings): boolean {
+  if (!settings?.traceDir?.trim()) return false;
+  if (settings.enabled === true) return true;
+  const scope = effectiveTraceScope(settings);
+  if (scope === 'all_chats') return true;
+  if (scope === 'group_regex') {
+    return validGroupRegex(settings.traceGroupNameRegex?.trim() ?? '');
+  }
+  return false;
+}
+
 const endpoint = (bot: BotDefaultsRow) => '/api/bots/' + encodeURIComponent(bot.larkAppId) + '/oncall-self-improvement/traces';
 
 // Keep every dynamic label reachable as a complete literal key so the
@@ -37,6 +71,33 @@ const SIGNAL_KIND_KEY: Record<'trigger' | 'root' | 'parent' | 'forward', string>
 const RANGE_KEY = {
   '0': 'ocTrace.range0', '1': 'ocTrace.range1', '7': 'ocTrace.range7', '30': 'ocTrace.range30',
 } as const;
+const TRACE_SCOPE_LABEL_KEY: Record<TraceScope, string> = {
+  oncall_only: 'ocTrace.scopeOncallOnly',
+  group_regex: 'ocTrace.scopeGroupRegex',
+  all_chats: 'ocTrace.scopeAllChats',
+};
+const TRACE_SCOPE_HELP_KEY: Record<TraceScope, string> = {
+  oncall_only: 'ocTrace.scopeHelpOncallOnly',
+  group_regex: 'ocTrace.scopeHelpGroupRegex',
+  all_chats: 'ocTrace.scopeHelpAllChats',
+};
+const MODE_LABEL_KEY: Record<TraceDisplayMode, string> = {
+  oncall: 'ocTrace.modeOncall',
+  general: 'ocTrace.modeGeneral',
+  unknown: 'ocTrace.modeUnknown',
+};
+const MODE_FILTER_KEY = {
+  all: 'ocTrace.modeAll',
+  oncall: 'ocTrace.modeOncall',
+  general: 'ocTrace.modeGeneral',
+  unknown: 'ocTrace.modeUnknown',
+} as const;
+const STATUS_FILTER_KEY = {
+  '': 'ocTrace.statusAll',
+  active: 'ocTrace.statusActive',
+  closed: 'ocTrace.statusClosed',
+  unknown: 'ocTrace.statusUnknown',
+} as const;
 type TraceError = 'owner' | 'unavailable';
 const TRACE_ERROR_KEY: Record<TraceError, string> = { owner: 'ocTrace.owner', unavailable: 'ocTrace.unavailable' };
 const EMPTY_KEY = { empty: 'ocTrace.empty', off: 'ocTrace.off' } as const;
@@ -47,7 +108,7 @@ function useTraceRead<T>({ bot }: Props, active: boolean, query = '') {
   const [error, setError] = useState<'' | TraceError>('');
   const [revision, setRevision] = useState(0);
   const url = endpoint(bot) + query;
-  const dir = bot.defaultOncall?.enabled && bot.defaultOncall.traceDir;
+  const dir = bot.defaultOncall?.traceDir?.trim();
   useEffect(() => {
     setData(undefined);
     setError('');
@@ -218,10 +279,46 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const tr = useT();
   const { bot } = props;
   const write = useOncallWrite();
-  const settings = bot.defaultOncall!;
+  const settings = bot.defaultOncall ?? {};
   const data = props.usage;
-  const [enabled, setEnabled] = useState(!!settings.traceDir);
-  const [dir, setDir] = useState(settings.traceDir || suggestOncallTraceDir(settings.workingDir || ''));
+  const [enabled, setEnabled] = useState(!!settings.traceDir?.trim());
+  const suggestedWorkingDir = settings.workingDir || bot.defaultWorkingDir || '';
+  const suggestedBotName = bot.botName || bot.larkAppId;
+  const [dir, setDir] = useState(settings.traceDir || suggestOncallTraceDir(suggestedWorkingDir, suggestedBotName));
+  // Only a fresh recording defaults to group_regex. A dormant Oncall directory alone must not expand capture.
+  const initialRef = useRef({
+    scope: (settings.traceScopeInvalid === true
+      ? 'oncall_only'
+      : isTraceScopeValue(settings.traceScope)
+        ? settings.traceScope
+        : settings.traceScope !== undefined
+          ? 'oncall_only'
+          : settings.traceGroupNameRegexEnabled !== undefined
+            ? (settings.traceGroupNameRegexEnabled ? 'group_regex' : 'oncall_only')
+            : (!settings.enabled && !settings.traceDir?.trim() ? 'group_regex' : 'oncall_only')) as TraceScope,
+    regex: settings.traceGroupNameRegex
+      ?? (effectiveTraceScope(settings) === 'group_regex' ? '' : DEFAULT_TRACE_GROUP_NAME_REGEX),
+    includePrivate: settings.traceIncludePrivate === true,
+    scopeInvalid: settings.traceScopeInvalid === true,
+    hadTraceDir: !!settings.traceDir?.trim(),
+  });
+  const {
+    scope: initialScope,
+    regex: initialRegex,
+    includePrivate: initialIncludePrivate,
+    scopeInvalid: initialScopeInvalid,
+    hadTraceDir,
+  } = initialRef.current;
+  const [scope, setScope] = useState<TraceScope>(initialScope);
+  const [regex, setRegex] = useState(initialRegex);
+  const [includePrivate, setIncludePrivate] = useState(initialIncludePrivate);
+  const regexEnabled = scope === 'group_regex';
+  const invalidRegex = enabled && regexEnabled && !validGroupRegex(regex.trim());
+  const scopeChanged = (enabled && !hadTraceDir)
+    || initialScopeInvalid
+    || scope !== initialScope
+    || (regexEnabled && regex.trim() !== initialRegex)
+    || (scope !== 'oncall_only' && includePrivate !== initialIncludePrivate);
   const [bytedcli, setBytedcli] = useState(settings.traceBytedcli === true);
   const [days, setDays] = useState(settings.traceRetentionDays || 0);
   const threadFf = useFollowupForm(settings.traceThreadFollowup);
@@ -231,9 +328,10 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const ffDirty = threadFf.dirty || chatFf.dirty;
   const changed = (enabled && bytedcli !== (settings.traceBytedcli === true)) ||
     (enabled ? dir.trim() : '') !== (settings.traceDir || '') || (enabled ? days : 0) !== (settings.traceRetentionDays || 0)
-    || (enabled && ffDirty);
+    || (enabled && (ffDirty || scopeChanged));
+  const cannotSave = busy || (enabled && !dir.trim()) || invalidRegex;
   async function save() {
-    if (busy || (enabled && !dir.trim())) return;
+    if (cannotSave) return;
     if (enabled && days && !window.confirm(tr('ocTrace.confirm', { days }))) return;
     const threadPayload = threadFf.payload();
     const chatPayload = chatFf.payload();
@@ -248,10 +346,19 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
         ...(enabled && bytedcli !== (settings.traceBytedcli === true) ? { traceBytedcli: bytedcli } : {}),
         ...(threadPayload ? { traceThreadFollowup: threadPayload } : {}),
         ...(chatPayload ? { traceChatFollowup: chatPayload } : {}),
+        // Leave the saved rule intact when stopping recording, even if the draft is invalid.
+        ...(enabled && scopeChanged ? {
+          traceScope: scope,
+          traceIncludePrivate: scope === 'oncall_only' ? false : includePrivate,
+          traceGroupNameRegexEnabled: regexEnabled,
+          traceGroupNameRegex: regexEnabled ? regex.trim() : settings.traceGroupNameRegex ?? '',
+        } : {}),
         traceDir: enabled ? dir.trim() : '', days: enabled ? days : 0, confirmExpiry: enabled && !!days,
       });
       if (!ok || !body?.ok || !body.defaultOncall) {
         setNotice(tr(body?.error === 'control_csrf_invalid' ? 'workspaceAgents.error.control_csrf_invalid'
+          : body?.error === 'invalid_trace_group_regex' ? 'ocTrace.groupRegexInvalid'
+          : body?.error === 'invalid_trace_scope' || body?.error === 'conflicting_trace_scope' ? 'ocTrace.scopeInvalid'
           : body?.error === 'owner_required' ? 'ocTrace.owner' : 'ocTrace.saveError'));
         return;
       }
@@ -259,24 +366,66 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
         setNotice(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
         return;
       }
+      const expectedIncludePrivate = scope === 'oncall_only' ? false : includePrivate;
+      if (enabled && scopeChanged && (body.defaultOncall.traceScope !== scope
+        || body.defaultOncall.traceIncludePrivate !== expectedIncludePrivate)) {
+        setNotice(tr('botDefaults.oncallTraceScopeUnconfirmed'));
+        return;
+      }
       props.saved(body.defaultOncall);
     } catch { setNotice(tr('ocTrace.saveError')); }
     finally { setBusy(false); }
   }
   return <section className="oc-trace-settings" data-oc-section="traces">
-    <label className="toggle-row">
-      <input type="checkbox" data-input="traceEnabled" checked={enabled} disabled={busy} onChange={e => { setEnabled(e.target.checked); setNotice(''); }} />
-      <span className="switch" aria-hidden="true" /><span className="toggle-tx"><strong>{tr('ocTrace.record')}</strong>
-        <small>{tr('ocTrace.hint')}</small></span>
-    </label>
-    {enabled && <>
-      <div className="oc-path">
-        <label><span>{tr('botDefaults.oncallTraceDirField')}</span>
-          <input type="text" value={dir} data-input="oncallTraceDir" disabled={busy} onChange={e => setDir(e.target.value)} />
-        </label>
-        <button type="button" className="btn-sm" data-action="suggest-oncall-trace-dir" disabled={busy}
-          onClick={() => setDir(suggestOncallTraceDir(settings.workingDir || ''))}>{tr('botDefaults.oncallTraceDirSuggest')}</button>
-      </div>
+    <div className="oc-trace-settings-group">
+      <div className="oc-trace-settings-group-title">{tr('ocTrace.settingsBasic')}</div>
+      <label className="toggle-row">
+        <input type="checkbox" data-input="traceEnabled" checked={enabled} disabled={busy} onChange={e => { setEnabled(e.target.checked); setNotice(''); }} />
+        <span className="switch" aria-hidden="true" /><span className="toggle-tx"><strong>{tr('ocTrace.record')}</strong>
+          <small>{!settings.enabled && !enabled ? tr('ocTrace.entryHelp') : tr('ocTrace.hint')}</small></span>
+      </label>
+      {enabled && <>
+        <div className="oc-path">
+          <label><span>{tr('botDefaults.oncallTraceDirField')}</span>
+            <input type="text" value={dir} data-input="oncallTraceDir" disabled={busy} onChange={e => setDir(e.target.value)} />
+          </label>
+          <button type="button" className="btn-sm" data-action="suggest-oncall-trace-dir" disabled={busy}
+            onClick={() => setDir(suggestOncallTraceDir(suggestedWorkingDir, suggestedBotName))}>{tr('botDefaults.oncallTraceDirSuggest')}</button>
+        </div>
+        <div className="oc-storage">
+          <span>{tr('ocTrace.scope')}</span>
+          <DropdownField dataInput="oncallTraceScope" ariaLabel={tr('ocTrace.scope')} value={scope} disabled={busy}
+            options={TRACE_SCOPE_VALUES.map(value => ({ value, label: tr(TRACE_SCOPE_LABEL_KEY[value]) }))}
+            onChange={value => { setScope(value); setNotice(''); }} />
+        </div>
+        <small>{tr(TRACE_SCOPE_HELP_KEY[scope])}</small>
+        {regexEnabled && <div className="oc-path">
+          <label><span>{tr('ocTrace.groupRegex')}</span>
+            <input type="text" data-input="oncallTraceGroupRegex" value={regex} disabled={busy} spellCheck={false}
+              aria-invalid={invalidRegex} onChange={event => { setRegex(event.target.value); setNotice(''); }} />
+          </label>
+          <button type="button" className="btn-sm" data-action="reset-trace-group-regex" disabled={busy}
+            onClick={() => { setRegex(DEFAULT_TRACE_GROUP_NAME_REGEX); setNotice(''); }}>{tr('ocTrace.groupRegexReset')}</button>
+        </div>}
+        {scope !== 'oncall_only' && <label className="toggle-row">
+          <input type="checkbox" data-input="oncallTraceIncludePrivate" checked={includePrivate} disabled={busy}
+            onChange={event => { setIncludePrivate(event.currentTarget.checked); setNotice(''); }} />
+          <span className="switch" aria-hidden="true" />
+          <span className="toggle-tx"><strong>{tr('ocTrace.includePrivate')}</strong>
+            <small>{tr('ocTrace.includePrivateHelp')}</small></span>
+        </label>}
+        <div className="oc-storage">
+          <span>{tr('ocTrace.retention')}</span>
+          <DropdownField dataInput="traceDays" ariaLabel={tr('ocTrace.retention')} value={String(days)} disabled={busy}
+            options={[0,7,30,90].map(value => ({ value: String(value), label: value ? tr('ocTrace.days', { days: value }) : tr('ocTrace.forever') }))}
+            onChange={value => setDays(Number(value))} />
+          {data && <small>{tr('ocTrace.usage')} {data.sizePartial ? '≥ ' : ''}{formatBytes(data.bytes)}</small>}
+        </div>
+        {days > 0 && <small>{tr('ocTrace.expiry', { days })}</small>}
+      </>}
+    </div>
+    {enabled && <div className="oc-trace-settings-group oc-trace-settings-advanced">
+      <div className="oc-trace-settings-group-title">{tr('ocTrace.settingsAdvanced')}</div>
       <label className="toggle-row" data-input="oncallTraceBytedcliRow">
         <input type="checkbox" data-input="oncallTraceBytedcli" checked={bytedcli} disabled={busy}
           onChange={event => setBytedcli(event.currentTarget.checked)} />
@@ -284,25 +433,17 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
         <span className="toggle-tx"><strong>{tr('botDefaults.oncallTraceBytedcli')}</strong>
           <small>{tr('botDefaults.oncallTraceBytedcliHelp')}</small></span>
       </label>
-      <div className="oc-storage">
-        <span>{tr('ocTrace.retention')}</span>
-        <DropdownField dataInput="traceDays" ariaLabel={tr('ocTrace.retention')} value={String(days)} disabled={busy}
-          options={[0,7,30,90].map(value => ({ value: String(value), label: value ? tr('ocTrace.days', { days: value }) : tr('ocTrace.forever') }))}
-          onChange={value => setDays(Number(value))} />
-        {data && <small>{tr('ocTrace.usage')} {data.sizePartial ? '≥ ' : ''}{formatBytes(data.bytes)}</small>}
-      </div>
-      {days > 0 && <small>{tr('ocTrace.expiry', { days })}</small>}
       <FollowupBlock prefix="traceThreadFollowup" titleKey="ocTrace.followup.threadTitle"
         helpKey="ocTrace.followup.threadHelp" form={threadFf} busy={busy} />
       <FollowupBlock prefix="traceChatFollowup" titleKey="ocTrace.followup.chatTitle"
         helpKey="ocTrace.followup.chatHelp" form={chatFf} busy={busy} />
-    </>}
-    {changed && <div className="oc-actions">
-      <span role="alert">{notice}</span>
-      <button type="button" className="btn-sm btn-primary" disabled={busy || (enabled && !dir.trim())} data-action="save-traces"
+      {settings.enabled && settings.traceDir && <TracePromptSettings bot={bot} />}
+    </div>}
+    {(changed || invalidRegex) && <div className="oc-actions">
+      <span role="alert">{invalidRegex ? tr('ocTrace.groupRegexInvalid') : notice}</span>
+      <button type="button" className="btn-sm btn-primary" disabled={cannotSave} data-action="save-traces"
         onClick={() => void save()}>{tr('botDefaults.save')}</button>
     </div>}
-    {settings.traceDir && <div hidden={!enabled}><TracePromptSettings bot={bot} /></div>}
   </section>;
 }
 
@@ -509,12 +650,12 @@ function TraceMetadata(props: Props & {
 }
 
 export function TraceViewer(props: Props & {
-  active: boolean; expand: boolean; setup(): void;
+  active: boolean; expand: boolean;
   children(usage?: TraceList): ReactNode;
 }) {
   const tr = useT();
   const { bot } = props;
-  const enabled = !!(bot.defaultOncall?.enabled && bot.defaultOncall.traceDir);
+  const enabled = recordingConfigured(bot.defaultOncall);
   const { data, error, refresh } = useTraceRead<TraceList>(props, props.active && enabled);
   const [expanded, setExpanded] = useState(props.expand || !enabled);
   useEffect(() => { if (props.expand) setExpanded(true); }, [props.expand]);
@@ -534,10 +675,20 @@ export function TraceViewer(props: Props & {
   }, []);
   const [group, setGroup] = useState('');
   const [range, setRange] = useState('0');
+  const [modeFilter, setModeFilter] = useState<'all' | TraceDisplayMode>('all');
+  const [statusFilter, setStatusFilter] = useState<'' | 'active' | 'closed' | 'unknown'>('');
+  const [skillFilter, setSkillFilter] = useState('');
+  const [search, setSearch] = useState('');
+  useEffect(() => {
+    setModeFilter('all');
+    setStatusFilter('');
+    setSkillFilter('');
+    setSearch('');
+  }, [bot.larkAppId]);
   const rows = data?.rows ?? [];
   const [resolved, setResolved] = useState<Map<string, string>>(new Map());
   useEffect(() => {
-    if (!props.active || !data?.rows.some(r => !r.restricted && (!r.chatName || r.chatName === r.chatId))) return;
+    if (!props.active || !data?.rows.some(r => !r.restricted && r.chatType !== 'p2p' && (!r.chatName || r.chatName === r.chatId))) return;
     let current = true;
     void fetchGroupsNamesSnapshot().then(snapshot => {
       if (current) setResolved(new Map(snapshot.chats.flatMap(c => c.name ? [[c.chatId, c.name] as const] : [])));
@@ -547,12 +698,30 @@ export function TraceViewer(props: Props & {
   const names = new Map<string, string>();
   for (const r of rows) {
     if (r.chatName && r.chatName !== r.chatId) names.set(r.chatId, r.chatName);
-    else if (!names.has(r.chatId)) names.set(r.chatId, (!r.restricted && resolved.get(r.chatId)) ||
-      tr('ocTrace.unnamedGroup', { id: r.chatId.slice(-4) }));
+    else if (!names.has(r.chatId)) names.set(r.chatId, r.chatType === 'p2p'
+      ? tr('ocTrace.privateChat', { id: r.chatId.slice(-4) })
+      : (!r.restricted && resolved.get(r.chatId)) || tr('ocTrace.unnamedGroup', { id: r.chatId.slice(-4) }));
   }
+  const skills = Array.from(new Set(rows.flatMap(r => r.restricted ? [] : r.skills ?? []))).sort((a, b) => a.localeCompare(b));
   const groupName = (r: TraceRow) => names.get(r.chatId) || tr('oncallBoard.traces');
   const cutoff = Number(range) ? Date.now() - Number(range) * 86400000 : 0;
-  const filtered = rows.filter(r => (!group || r.chatId === group) && Date.parse(r.createdAt) >= cutoff);
+  const query = search.trim().toLowerCase();
+  const filtered = rows.filter(r => {
+    if (group && r.chatId !== group) return false;
+    const createdMs = Date.parse(r.createdAt);
+    if (cutoff && (!Number.isFinite(createdMs) || createdMs < cutoff)) return false;
+    if (modeFilter !== 'all' && (r.traceMode ?? 'unknown') !== modeFilter) return false;
+    if (statusFilter && (r.status ?? 'unknown') !== statusFilter) return false;
+    if (skillFilter && (r.restricted || !(r.skills ?? []).includes(skillFilter))) return false;
+    if (query) {
+      const haystack = [
+        groupName(r), r.sessionId, r.chatId,
+        ...(r.restricted ? [] : [r.topic, r.signal, r.problem, ...(r.skills ?? [])]),
+      ].filter(Boolean).join('\n').toLowerCase();
+      if (!haystack.includes(query)) return false;
+    }
+    return true;
+  });
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages);
   const startIndex = (safePage - 1) * pageSize;
@@ -579,6 +748,7 @@ export function TraceViewer(props: Props & {
     if (el && el.getBoundingClientRect().top < 120) el.scrollIntoView({ block: 'start' });
   }
   function openReader(target: TraceRow) {
+    if (target.restricted) return;
     select(target.sessionId);
     if (!wide) return;
     requestAnimationFrame(() => {
@@ -599,89 +769,138 @@ export function TraceViewer(props: Props & {
       button?.scrollIntoView({ block: 'nearest' });
     });
   }
+  const effectiveScope = effectiveTraceScope(bot.defaultOncall);
+  const showRecords = !inline && !expanded;
   const reader = props.active && row && <TraceMetadata {...props} key={row.sessionId} row={row} inline={inline}
     group={groupName(row)} close={closeReader} index={index} count={readable.length}
     move={offset => openReader(readable[index + offset])} />;
   return <section ref={card} className="oc-card oc-traces" data-reading={inline || undefined} onKeyDown={e => {
     if (inline && e.key === 'Escape' && !e.defaultPrevented) closeReader();
   }}>
-    <header hidden={inline}>
-      <h3>{tr('oncallBoard.traces')}{data && <span className="oc-badge">{tr('ocTrace.sessions', { n: filtered.length })}</span>}</h3>
-      {!!rows.length && (<div className="oc-filters">
+    <header hidden={inline} className="oc-trace-head">
+      <div className="oc-trace-head-left">
+        <h3>{tr('oncallBoard.traces')}</h3>
+        <div className="oc-trace-tabs" role="tablist" aria-label={tr('oncallBoard.traces')}>
+          <button type="button" role="tab" className="oc-trace-tab" data-trace-tab="records"
+            aria-selected={!expanded} onClick={() => setExpanded(false)}>
+            <span>{tr('ocTrace.tabRecords')}</span>
+            {data && <span className="oc-badge">{filtered.length}</span>}
+          </button>
+          <button type="button" role="tab" className="oc-trace-tab" data-trace-tab="settings"
+            aria-selected={expanded} aria-controls="oc-record-settings" onClick={() => setExpanded(true)}>
+            <span className="oc-trace-dot" data-on={enabled || undefined} aria-hidden="true" />
+            <span>{tr('ocTrace.tabSettings')}</span>
+          </button>
+        </div>
+      </div>
+      <div className="oc-actions">
+        {enabled && !expanded && <button type="button" className="btn-sm" onClick={refresh}>{tr('oncallBoard.refresh')}</button>}
+      </div>
+    </header>
+    <div id="oc-record-settings" role="tabpanel" hidden={inline || !expanded}>{props.children(data)}</div>
+    {showRecords && <div className="oc-trace-records-panel" role="tabpanel">
+      <div className="oc-trace-summary-bar" data-on={enabled || undefined}>
+        <div className="oc-trace-summary-info">
+          <span className="oc-trace-status-pill" data-on={enabled || undefined}>
+            <span className="oc-trace-dot" data-on={enabled || undefined} aria-hidden="true" />
+            {tr(enabled ? 'ocTrace.statusOn' : 'ocTrace.statusOff')}
+          </span>
+          {enabled && <>
+            <span className="oc-trace-summary-sep" aria-hidden="true">·</span>
+            <span>{tr(TRACE_SCOPE_LABEL_KEY[effectiveScope])}{effectiveScope !== 'oncall_only' && bot.defaultOncall?.traceIncludePrivate ? ` + ${tr('ocTrace.withPrivate')}` : ''}</span>
+            {data && <>
+              <span className="oc-trace-summary-sep" aria-hidden="true">·</span>
+              <span>{tr('ocTrace.usage')} {data.sizePartial ? '≥ ' : ''}{formatBytes(data.bytes)}</span>
+            </>}
+          </>}
+        </div>
+        <button type="button" className="oc-link" data-action="open-trace-settings-tab" onClick={() => setExpanded(true)}>
+          {tr('ocTrace.editSettings')}
+        </button>
+      </div>
+      {!!rows.length && (<div className="oc-filters oc-trace-toolbar">
+        <DropdownField dataInput="traceMode" ariaLabel={tr('ocTrace.mode')} value={modeFilter}
+          options={(['all', 'oncall', 'general', 'unknown'] as const).map(value => ({ value, label: tr(MODE_FILTER_KEY[value]) }))}
+          onChange={value => { setModeFilter(value); resetPage(); }} />
+        <DropdownField dataInput="traceStatus" ariaLabel={tr('ocTrace.status')} value={statusFilter}
+          options={(['', 'active', 'closed', 'unknown'] as const).map(value => ({ value, label: tr(STATUS_FILTER_KEY[value]) }))}
+          onChange={value => { setStatusFilter(value); resetPage(); }} />
+        <DropdownField dataInput="traceSkill" ariaLabel={tr('ocTrace.skill')} value={skillFilter} searchable={skills.length > 6}
+          options={[{ value: '', label: tr('ocTrace.skillsAll') }, ...skills.map(value => ({ value, label: value }))]}
+          onChange={value => { setSkillFilter(value); resetPage(); }} />
         <DropdownField dataInput="traceGroup" ariaLabel={tr('ocTrace.groups')} value={group} searchable={names.size > 6}
           options={[{ value: '', label: tr('ocTrace.groups') }, ...Array.from(names, ([value, label]) => ({ value, label }))]} onChange={id => { setGroup(id); resetPage(); }} />
         <DropdownField dataInput="traceTime" ariaLabel={tr('ocTrace.time')} value={range}
           options={(['0','1','7','30'] as const).map(value => ({ value, label: tr(RANGE_KEY[value]) }))} onChange={days => { setRange(days); resetPage(); }} />
+        <input type="search" className="oc-trace-search" data-input="traceSearch" value={search}
+          aria-label={tr('ocTrace.search')} placeholder={tr('ocTrace.search')}
+          onChange={event => { setSearch(event.currentTarget.value); resetPage(); }} />
       </div>)}
-      <div className="oc-actions">
-        {enabled && <button type="button" className="oc-link" onClick={refresh}>{tr('oncallBoard.refresh')}</button>}
-        {bot.defaultOncall?.enabled && <button type="button" className="oc-link" aria-expanded={expanded} aria-controls="oc-record-settings"
-          onClick={() => setExpanded(!expanded)}>{tr('ocTrace.settings')}
-          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={expanded ? 'M4 10l4-4 4 4' : 'M4 6l4 4 4-4'} fill="none" stroke="currentColor" strokeWidth="1.5" /></svg>
-        </button>}
-      </div>
-    </header>
-    {bot.defaultOncall?.enabled && <div id="oc-record-settings" hidden={inline || !expanded}>{props.children(data)}</div>}
-    {error && <p role="alert">{tr(TRACE_ERROR_KEY[error])}</p>}
-    {!data && enabled && !error && <p role="status">{tr('ocTrace.loading')}</p>}
-    {((!enabled && (!bot.defaultOncall?.enabled || !expanded)) || (data && !rows.length)) && <div className="oc-blank">
-      <span className="oc-symbol"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-        <path d="M2 12h5l3-8 4 16 3-8h5" strokeLinejoin="round" strokeLinecap="round" /></svg></span>
-      <strong>{tr(EMPTY_KEY[empty])}</strong><small>{tr(EMPTY_HINT_KEY[empty])}</small>
-      {!bot.defaultOncall?.enabled && <button type="button" className="btn-sm" onClick={props.setup}>{tr('botDefaults.oncallV2ChooseDirectory')}</button>}
-    </div>}
-    {!!rows.length && !inline && <div className="oc-trace-list">
-      {!filtered.length && <div className="oc-blank">{tr('ocTrace.noMatch')}<button type="button" className="oc-link"
-        onClick={() => { setGroup(''); setRange('0'); resetPage(); }}>{tr('ocTrace.clear')}</button></div>}
-      {visibleRows.map(r => <button type="button" className="oc-session" key={r.sessionId}
-        disabled={r.restricted} title={r.restricted ? tr('ocTrace.protected') : undefined} onClick={() => openReader(r)}>
-        <span className="oc-session-icon"><Glyph name="chat" /></span>
-        <span className="oc-session-name">
-          <strong>{r.topic || groupName(r)}</strong>
-          {(r.signal || r.problem) && <small className="oc-problem">{r.signal || r.problem}</small>}
-          <small>{r.topic && groupName(r) + ' · '}<time dateTime={r.createdAt}>{timestamp(r.createdAt)}</time></small>
-        </span>
-        <span className="oc-session-stats">{tr('ocTrace.turns', { n: r.turnCount })}
-          <span>{r.bytes == null ? '—' : formatBytes(r.bytes)}</span>
-        </span>
-        {r.restricted ? <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"
-          role="img" aria-label={tr('ocTrace.protected')}>
-          <rect x="3" y="7" width="10" height="7" rx="1.5" /><path d="M5 7V5a3 3 0 0 1 6 0v2" />
-        </svg> : <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" strokeWidth="1.5" />
-        </svg>}
-      </button>)}
-      {filtered.length > 0 && <nav className="oc-trace-pagination" aria-label={tr('ocTrace.pagination.label')}>
-        <span className="oc-trace-page-status" aria-live="polite">
-          {tr('ocTrace.pagination.summary', {
-            from: startIndex + 1, to: Math.min(startIndex + pageSize, filtered.length), total: filtered.length,
-          })}
-        </span>
-        <div className="oc-trace-page-controls">
-          <DropdownField dataInput="tracePageSize" ariaLabel={tr('ocTrace.pagination.pageSize')}
-            value={String(pageSize)}
-            options={[10, 20, 50].map(n => ({ value: String(n), label: tr('ocTrace.pagination.perPage', { n }) }))}
-            onChange={value => { setPageSize(Number(value)); resetPage(); }} />
-          <div className="oc-trace-page-buttons">
-            <button type="button" className="oc-page-btn" data-action="trace-page-prev" disabled={safePage <= 1}
-              aria-label={tr('ocTrace.pagination.prev')} title={tr('ocTrace.pagination.prev')} onClick={() => goToPage(safePage - 1)}>
-              <Glyph name="prev" />
-            </button>
-            {pageNumbers.map((p, i) => <Fragment key={p}>
-              {i > 0 && p - pageNumbers[i - 1] > 1 && <span className="oc-page-ellipsis" aria-hidden="true">…</span>}
-              <button type="button" className="oc-page-btn oc-page-num" aria-label={tr('ocTrace.pagination.page', { page: p })}
-                aria-current={p === safePage ? 'page' : undefined} onClick={() => goToPage(p)}>{p}</button>
-            </Fragment>)}
-            <span className="oc-trace-page-compact">{safePage} / {totalPages}</span>
-            <button type="button" className="oc-page-btn" data-action="trace-page-next" disabled={safePage >= totalPages}
-              aria-label={tr('ocTrace.pagination.next')} title={tr('ocTrace.pagination.next')} onClick={() => goToPage(safePage + 1)}>
-              <Glyph name="next" />
-            </button>
+      {error && <p role="alert">{tr(TRACE_ERROR_KEY[error])}</p>}
+      {!data && enabled && !error && <p role="status">{tr('ocTrace.loading')}</p>}
+      {(!enabled || (data && !rows.length)) && <div className="oc-blank">
+        <span className="oc-symbol"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+          <path d="M2 12h5l3-8 4 16 3-8h5" strokeLinejoin="round" strokeLinecap="round" /></svg></span>
+        <strong>{tr(EMPTY_KEY[empty])}</strong><small>{tr(EMPTY_HINT_KEY[empty])}</small>
+        {!enabled && <button type="button" className="btn-sm btn-primary" onClick={() => setExpanded(true)}>{tr('ocTrace.tabSettings')}</button>}
+      </div>}
+      {!!rows.length && <div className="oc-trace-list">
+        {!filtered.length && <div className="oc-blank">{tr('ocTrace.noMatch')}<button type="button" className="oc-link"
+          onClick={() => { setGroup(''); setRange('0'); setModeFilter('all'); setStatusFilter(''); setSkillFilter(''); setSearch(''); resetPage(); }}>{tr('ocTrace.clear')}</button></div>}
+        {visibleRows.map(r => {
+          const visibleTopic = r.restricted ? undefined : r.topic;
+          const visibleDetail = r.restricted ? undefined : (r.signal || r.problem);
+          return <button type="button" className="oc-session" key={r.sessionId}
+            disabled={r.restricted} title={r.restricted ? tr('ocTrace.protected') : undefined} onClick={() => openReader(r)}>
+            <span className="oc-session-icon"><Glyph name="chat" /></span>
+            <span className="oc-session-name">
+              <strong>{visibleTopic || groupName(r)}</strong>
+              {visibleDetail && <small className="oc-problem">{visibleDetail}</small>}
+              <small>{r.traceMode && <span className="oc-session-mode" data-mode={r.traceMode}>{tr(MODE_LABEL_KEY[r.traceMode] ?? 'ocTrace.modeUnknown')}</span>}{r.traceMode ? ' · ' : ''}{visibleTopic && groupName(r) + ' · '}<time dateTime={r.createdAt}>{timestamp(r.createdAt)}</time></small>
+            </span>
+            <span className="oc-session-stats">{tr('ocTrace.turns', { n: r.turnCount })}
+              <span>{r.bytes == null ? '—' : formatBytes(r.bytes)}</span>
+            </span>
+            {r.restricted ? <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"
+              role="img" aria-label={tr('ocTrace.protected')}>
+              <rect x="3" y="7" width="10" height="7" rx="1.5" /><path d="M5 7V5a3 3 0 0 1 6 0v2" />
+            </svg> : <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+            </svg>}
+          </button>;
+        })}
+        {filtered.length > 0 && <nav className="oc-trace-pagination" aria-label={tr('ocTrace.pagination.label')}>
+          <span className="oc-trace-page-status" aria-live="polite">
+            {tr('ocTrace.pagination.summary', {
+              from: startIndex + 1, to: Math.min(startIndex + pageSize, filtered.length), total: filtered.length,
+            })}
+          </span>
+          <div className="oc-trace-page-controls">
+            <DropdownField dataInput="tracePageSize" ariaLabel={tr('ocTrace.pagination.pageSize')}
+              value={String(pageSize)}
+              options={[10, 20, 50].map(n => ({ value: String(n), label: tr('ocTrace.pagination.perPage', { n }) }))}
+              onChange={value => { setPageSize(Number(value)); resetPage(); }} />
+            <div className="oc-trace-page-buttons">
+              <button type="button" className="oc-page-btn" data-action="trace-page-prev" disabled={safePage <= 1}
+                aria-label={tr('ocTrace.pagination.prev')} title={tr('ocTrace.pagination.prev')} onClick={() => goToPage(safePage - 1)}>
+                <Glyph name="prev" />
+              </button>
+              {pageNumbers.map((p, i) => <Fragment key={p}>
+                {i > 0 && p - pageNumbers[i - 1] > 1 && <span className="oc-page-ellipsis" aria-hidden="true">…</span>}
+                <button type="button" className="oc-page-btn oc-page-num" aria-label={tr('ocTrace.pagination.page', { page: p })}
+                  aria-current={p === safePage ? 'page' : undefined} onClick={() => goToPage(p)}>{p}</button>
+              </Fragment>)}
+              <span className="oc-trace-page-compact">{safePage} / {totalPages}</span>
+              <button type="button" className="oc-page-btn" data-action="trace-page-next" disabled={safePage >= totalPages}
+                aria-label={tr('ocTrace.pagination.next')} title={tr('ocTrace.pagination.next')} onClick={() => goToPage(safePage + 1)}>
+                <Glyph name="next" />
+              </button>
+            </div>
           </div>
-        </div>
-      </nav>}
+        </nav>}
+      </div>}
+      {data?.partial && <small>{tr('ocTrace.limited')}</small>}
     </div>}
     {reader}
-    {!inline && data?.partial && <small>{tr('ocTrace.limited')}</small>}
   </section>;
 }

@@ -6,7 +6,8 @@ import { validateCodexConfigHome } from './codex-config-home.js';
 // bot-config-store → config-store 回到本文件，取道 reply-delivery 会闭合环，
 // bun 在模块链接期报 "Export named 'resolveReplyDelivery' not found"
 // （CI bun-test test/summary-command-window.test.ts 实测）。
-import { scratchRefusesExplicitTranscript, zeroPromptInjectionUnsupportedReason } from '../core/zero-prompt-support.js';
+import { scratchRefusesExplicitTranscript, zeroPromptInjectionUnsupportedReason, type ZeroPromptSandboxValue } from '../core/zero-prompt-support.js';
+import { botSessionEnvValue, type EnvLayer } from '../core/session-env.js';
 import { supportsTranscriptReplyDelivery } from '../services/structured-bridge-clis.js';
 export type BotConfigInvariantError =
   | 'codex_config_home_conflict'
@@ -29,15 +30,75 @@ function sandboxEngaged(entry: any): boolean {
   return entry?.sandbox === true || entry?.sandbox === 'oncall' || entry?.sandbox === 'scratch';
 }
 
+const DOUBAO_TRANSPORT_ENV = 'DOUBAO_BOTMUX_TRANSPORT';
+
+export interface BotConfigInvariantContext {
+  /** Current or candidate global sessionEnv; omitted means no global layer. */
+  globalSessionEnv?: EnvLayer;
+  /** Required when a zero-prompt backend decision depends on the daemon default. */
+  daemonBackendType?: string;
+}
+
+export interface ZeroPromptCandidateEntry {
+  cliId?: string;
+  backendType?: string;
+  promptInjection?: string;
+  sandbox?: ZeroPromptSandboxValue;
+  codexRpcInput?: boolean;
+  env?: Record<string, string>;
+  envUnset?: string[];
+}
+
+/** Effective local transport, including global values and Bot set/unset rules. */
+export function doubaoTransportForEntry(
+  entry: { env?: Record<string, string>; envUnset?: string[] },
+  context: BotConfigInvariantContext = {},
+): 'terminal' | 'acp' {
+  return botSessionEnvValue(entry, DOUBAO_TRANSPORT_ENV, context.globalSessionEnv) === 'acp' ? 'acp' : 'terminal';
+}
+
+/** Shared zero-prompt decision for a complete candidate bots.json entry. */
+export function zeroPromptCandidateError(
+  entry: ZeroPromptCandidateEntry,
+  context: BotConfigInvariantContext = {},
+): 'zero_prompt_unsupported' | undefined {
+  if (entry.promptInjection !== 'none') return undefined;
+  const supported = zeroPromptInjectionUnsupportedReason(entry.cliId, {
+    backendType: resolvePairedBackendId(entry.cliId, entry.backendType, context.daemonBackendType),
+    sandbox: entry.sandbox,
+    codexRpcInput: entry.codexRpcInput === true,
+    doubaoTransport: doubaoTransportForEntry(entry, context),
+  }) === null;
+  return supported ? undefined : 'zero_prompt_unsupported';
+}
+
+/** A global write may not move any existing Bot from a legal to an illegal combo. */
+export function globalSessionEnvChangeError(
+  previous: EnvLayer,
+  next: EnvLayer,
+  bots: readonly ZeroPromptCandidateEntry[],
+  daemonBackendType: string,
+): 'zero_prompt_unsupported' | undefined {
+  for (const bot of bots) {
+    if (bot.cliId !== 'doubao' || bot.promptInjection !== 'none') continue;
+    const before = doubaoTransportForEntry(bot, { globalSessionEnv: previous });
+    const after = doubaoTransportForEntry(bot, { globalSessionEnv: next });
+    if (before === after) continue;
+    if (zeroPromptCandidateError(bot, { globalSessionEnv: next, daemonBackendType })) return 'zero_prompt_unsupported';
+  }
+  return undefined;
+}
+
 /** A Dashboard change can replace both sides of the spawn pairing. Check the
  * effective pair inside the bots.json mutation, while leaving an unchanged
  * legacy pair editable. Machine-level defaults may also change after saving;
  * the worker still checks the actual backend on every launch. */
 export function zeroPromptBackendChangeError(
-  entry: { cliId?: string; backendType?: string; promptInjection?: string },
+  entry: ZeroPromptCandidateEntry,
   nextCliId: string | undefined,
   nextOverride: string | null | undefined,
   daemonDefault: string,
+  context: BotConfigInvariantContext = {},
 ): 'zero_prompt_remote_unsupported' | 'zero_prompt_zmx_unsupported' | undefined {
   if (entry.promptInjection !== 'none') return undefined;
   const nextBackend = resolvePairedBackendId(nextCliId, nextOverride, daemonDefault);
@@ -45,14 +106,20 @@ export function zeroPromptBackendChangeError(
   const currentBackend = resolvePairedBackendId(entry.cliId, entry.backendType, daemonDefault);
   if (nextCliId === entry.cliId && nextBackend === currentBackend) return undefined;
   if (isRemoteBackendId(nextBackend)) return 'zero_prompt_remote_unsupported';
-  if (zeroPromptInjectionUnsupportedReason(nextCliId, { backendType: nextBackend }) === 'zmx_unsupported_for_antigravity') {
+  const zeroPromptReason = zeroPromptInjectionUnsupportedReason(nextCliId, {
+    backendType: nextBackend,
+    env: entry.env,
+    doubaoTransport: doubaoTransportForEntry(entry, context),
+  });
+  if (zeroPromptReason === 'zmx_unsupported_for_antigravity'
+    || (nextBackend === 'zmx' && zeroPromptReason === 'backend_unsupported')) {
     return 'zero_prompt_zmx_unsupported';
   }
   return undefined;
 }
 
 /** Cross-field invariants shared by every bots.json writer. */
-export function botConfigInvariantError(entry: any): BotConfigInvariantError | undefined {
+export function botConfigInvariantError(entry: any, context: BotConfigInvariantContext = {}): BotConfigInvariantError | undefined {
   if (!entry || typeof entry !== 'object') return undefined;
   try { validateCodexConfigHome(entry); } catch { return 'codex_config_home_conflict'; }
   if (entry.sandboxNetworkPolicy !== undefined) {
@@ -93,7 +160,10 @@ export function botConfigInvariantError(entry: any): BotConfigInvariantError | u
   if (entry.replyDelivery === 'transcript'
       && entry.sandbox === 'scratch'
       && supportsTranscriptReplyDelivery(entry.cliId)
-      && scratchRefusesExplicitTranscript(entry.cliId)) {
+      && scratchRefusesExplicitTranscript(entry.cliId, {
+        env: entry.env,
+        doubaoTransport: doubaoTransportForEntry(entry, context),
+      })) {
     return 'reply_delivery_unsupported';
   }
   // promptInjection=none × scratch × 「scratch 使零注入失效」的 CLI（cursor/doubao/antigravity）：
@@ -104,7 +174,11 @@ export function botConfigInvariantError(entry: any): BotConfigInvariantError | u
   // lock, with the daemon default that this raw-file invariant cannot know.
   if (entry.promptInjection === 'none'
       && entry.sandbox === 'scratch'
-      && zeroPromptInjectionUnsupportedReason(entry.cliId, { sandbox: 'scratch' }) === 'scratch_unsupported_for_cli') {
+      && zeroPromptInjectionUnsupportedReason(entry.cliId, {
+        sandbox: 'scratch',
+        env: entry.env,
+        doubaoTransport: doubaoTransportForEntry(entry, context),
+      }) === 'scratch_unsupported_for_cli') {
     return 'zero_prompt_unsupported';
   }
   return undefined;
@@ -114,14 +188,18 @@ export function botConfigInvariantError(entry: any): BotConfigInvariantError | u
  * Validate only entries changed by this write. An unrelated invalid legacy
  * entry must not prevent an operator from repairing or editing another bot.
  */
-export function assertChangedBotConfigInvariants(previous: any[], next: any[]): void {
+export function assertChangedBotConfigInvariants(
+  previous: any[],
+  next: any[],
+  context: BotConfigInvariantContext = {},
+): void {
   for (let index = 0; index < next.length; index++) {
     const entry = next[index];
     const previousEntry = entry?.larkAppId
       ? previous.find(candidate => candidate?.larkAppId === entry.larkAppId)
       : previous[index];
     if (previousEntry !== undefined && JSON.stringify(previousEntry) === JSON.stringify(entry)) continue;
-    const error = botConfigInvariantError(entry);
+    const error = botConfigInvariantError(entry, context);
     if (error) throw new Error(error);
   }
 }

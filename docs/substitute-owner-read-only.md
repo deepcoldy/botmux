@@ -1,0 +1,57 @@
+# 替身模式：本人身份代答与只读工具
+
+这两个能力都默认关闭；未修改配置时，Bot 的触发、工具和回复身份保持原行为。
+
+> 新配置请优先使用 Dashboard「全局设置 → 个人替身」的机器级唯一 Bot 入口，它提供跨 Bot 互斥、触发/值守/静默与自定义提示词。详见[个人替身配置](./personal-substitute.md)。下列 per-bot `replyAsOwner` 继续用于兼容尚未迁移的旧配置。
+
+## 配置
+
+以下为兼容旧配置的 per-bot 写法。Dashboard「Bot 配置 → 替身模式」仍可读取；本人身份代答建议迁移到全局唯一入口。也可在 `bots.json` 中写：
+
+```json
+{
+  "substituteMode": {
+    "enabled": true,
+    "targets": [{ "openId": "ou_owner" }],
+    "replyAsOwner": true,
+    "ownerSendSignature": "— 由本人授权代答",
+    "readOnlyTools": true,
+    "replyMode": "thread"
+  }
+}
+```
+
+- `replyAsOwner`：最终答复经当前 Bot 已启用、已就绪且已登录的任一 `im-user-bridge` 插件，以桥接中认证的 owner 身份发送。Botmux 按能力发现插件，不绑定固定插件 ID。`replyMode: thread | quote` 与 `disclosure` 语义保持不变。
+- `ownerSendSignature`：可选，最多 500 字。留空沿用 `steward.ownerSendSignature`；填写后作为代答专用签名。正文已有相同末尾签名时不重复追加。
+- `readOnlyTools`：单一档硬只读，没有“宽松只读”或提示词-only 降级。开启本人代答时 Dashboard 默认推荐同时开启。
+
+桥接不可用、未登录或发送失败时，不会把 Bot 回复伪装成 owner。系统记录错误并经过既有重试与未投递保留流程，最后在目标会话发出明确的 Bot 辅助提示。MiniMax / AtomCode / Qoder 的超长回复复用 `reply.md` 脱敏内容，作为 owner 桥接附件发送，不再丢弃文件兜底。
+
+`replyAsOwner` 与回复方式按回合冻结：配置变化只影响新触发；若已冻结的 owner 回合在投递前被关闭，会明确失败而不是换成 Bot 身份。owner 专用会话若因重试/排队/裁剪而失去该回合的策略证据，同样 fail-closed。已有非 owner 会话不能被追溯升级，请新开替身话题/会话。
+
+## 只读工具边界
+
+新替身只读会话固定使用 transcript 最终答复，因为 Bash 被禁后不能再要求模型执行 `botmux send`。
+
+允许：
+
+- 宿主 `bytedcliBroker.hostReadOnlyMcpTools` 中明确审核的只读 MCP 工具；名单之外不暴露；
+- `WebSearch` / `WebFetch`；
+- 既有沙盒边界内的 `Read` / `Grep` / `Glob`。
+
+禁止：文件写工具、`Bash` / shell、写执行和未批准的 MCP。**只读模式目前仅支持 Claude Code**；Codex 当前版本的 unified_exec 等执行面无法可靠禁用，Dashboard 保存、回合准入与 worker 启动会一致拒绝，不会只凭 read-only 文件沙箱放行。
+
+Claude Code 用 `--disallowed-tools` 与仅含 Botmux gateway 的 strict MCP 配置执行；只读会话通过进程级 `--settings` 仅注入审核过的 Botmux hooks，并以 `--setting-sources` 空集排除用户/项目/本地 hooks。供应商 env 由 worker 合并到子进程环境，不写入 argv 或额外配置文件。RPC viewer、远端后端、wrapper/profile、scratch 等无法证明硬约束的组合会拒绝开启或拒绝回合，不会退回全权限。
+
+**已有非受限会话不能被追溯标记成只读。** 它的 CLI argv 和 MCP 快照已经生成；这种组合会收到明确拒绝。请新开替身话题/会话。普通群若希望每个替身问题都有独立受限会话，可同时使用既有 `substituteTopicSessions`。
+
+## 外群自动防外泄
+
+只读回合通过 `im.chat.get` 的 `external` 判断目标会话，结果使用带 TTL 的有界内存缓存：
+
+- `external === false`：使用上述完整只读档；
+- 外部群、外部联系人、查询失败或字段未知：按外部处理，裁剪 Lark 桥接及 `open_lark_*` 跨会话读取工具，包括私聊、内部文档和通讯录读取。当前入站消息仍在上下文中，联网只读与文件只读保留。
+
+刷新失败不会复用过期的 internal 证明。若一个会话曾按 internal 快照启动，后续变成 external/unknown，该回合会被拒绝，不能继续使用已含内部读取权限的旧快照。按 external/unknown 启动的会话可以在后续保持较小权限集运行。
+
+同一 internal 会话中的普通回合也执行该检查；worker 在长时间排队后的实际 dequeue/write 边界再次复核。冷启动、refork 或恢复时，在生成 MCP manifest 前重新取证：若已为 external/unknown，先把本次启动策略降级为裁剪快照，再启动 gateway，绝不复用磁盘上的旧 internal 证明。

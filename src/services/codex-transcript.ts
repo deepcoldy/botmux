@@ -51,6 +51,7 @@ import {
   type Dirent,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { truncateUtf16WellFormed } from '../utils/unicode.js';
 import { nativeGoalFromEvent, type NativeGoalState } from './native-goal-state.js';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { codexHome, codexHistoryPath, codexSessionsRoot } from './codex-paths.js';
@@ -421,6 +422,8 @@ export interface CodexBridgeEvent {
   cursorInputMarker?: { value: string; userUuid: string; jsonlPath: string; userOffset: number };
   /** For kind 'cot': the thinking / tool-call entries parsed from this line. */
   cotEntries?: CodexCotEntry[];
+  /** TraeX can complete several tools on one line. Keep status out of raw output. */
+  cotExitCode?: number | Readonly<Record<string, number>>;
   /** For kind 'async_question': a non-blocking question the model asked. The
    *  TUI has no JSON-RPC channel for it; it never starts or closes a turn. */
   asyncQuestion?: CodexAsyncQuestionRecord;
@@ -429,6 +432,8 @@ export interface CodexBridgeEvent {
    *  Never a turn boundary and never part of the thinking timeline; it lets
    *  the worker see what the model said right after a same-turn steer. */
   assistantMessage?: string;
+  /** Explicit public commentary only. Never a candidate for reply delivery. */
+  publicCommentary?: string;
   /** Antigravity 在新输入边界交付上一轮后台等待期间已生成的正文。 */
   antigravityBackgroundProgress?: true;
   /** Antigravity planner text accompanying tool calls; progress, never a terminal. */
@@ -485,6 +490,10 @@ export type CodexCotEntry =
     /** 截断前从原始 arguments / input / action 提取的单行主题（≤1000）；
      *  无可用字段时不带此键。 */
     subject?: string;
+    /** Doubao 2.41.1 起 `--export` 会把每个 tool_call 的 arguments.description
+     *  原样写成回复开头的独立状态段；解析自未截断的原始 arguments（≤2000），
+     *  供导出回收精确剥离。其它 CLI 不带此键。 */
+    toolDescription?: string;
   }
   | { kind: 'tool_result'; id: string; result: string };
 
@@ -505,6 +514,8 @@ function toolCallEntry(
   args: string,
   rawSubject: string,
 ): Extract<CodexCotEntry, { kind: 'tool_call' }> {
+  // write_stdin arguments can include keystrokes, even in detailed mode.
+  if (name === 'write_stdin') return { kind: 'tool_call', id, name, args: '' };
   const subject = boundSubjectForTransport(rawSubject);
   return {
     kind: 'tool_call', id, name,
@@ -516,17 +527,20 @@ function toolCallEntry(
 /** Codex shell outputs are usually a JSON string `{"output":"…","metadata":…}`;
  *  unwrap to the inner output when that shape parses, otherwise show the raw
  *  string (custom tools / newer formats). */
-function stringifyCodexToolOutput(output: unknown): string {
+function codexToolOutput(output: unknown): { text: string; cotExitCode?: number } {
   if (typeof output !== 'string') {
-    try { return output === undefined ? '' : JSON.stringify(output); } catch { return ''; }
+    try { return { text: JSON.stringify(output) ?? '' }; } catch { return { text: '' }; }
   }
   if (output.startsWith('{')) {
     try {
       const parsed = JSON.parse(output);
-      if (parsed && typeof parsed === 'object' && typeof parsed.output === 'string') return parsed.output;
+      if (parsed && typeof parsed === 'object' && typeof parsed.output === 'string') {
+        const code = parsed.metadata?.exit_code;
+        return { text: parsed.output, ...(Number.isSafeInteger(code) ? { cotExitCode: code } : {}) };
+      }
     } catch { /* not the wrapped shape — fall through to raw */ }
   }
-  return output;
+  return { text: output };
 }
 
 /**
@@ -544,6 +558,30 @@ function stringifyCodexToolOutput(output: unknown): string {
  *     (unwrapped + truncated output).
  */
 export function codexCotEntriesFromResponseItem(p: any): CodexCotEntry[] {
+  return codexCotRecord(p).cotEntries;
+}
+
+function commandPreview(text: string, code?: number): string {
+  const limit = COT_TOOL_RESULT_MAX_CHARS;
+  if (!code || text.length <= limit) return truncateForCot(text, limit);
+  // A long failure usually reports its cause after the progress log.
+  const tail = text.slice(-limit / 2).replace(/^[\uDC00-\uDFFF]/, '');
+  return truncateUtf16WellFormed(text, limit / 2 - 3) + '\n…\n' + tail;
+}
+
+function codexCotRecord(p: any, shell = false): { cotEntries: CodexCotEntry[]; cotExitCode?: number } {
+  if ((p?.type === 'function_call_output' || p?.type === 'custom_tool_call_output') && typeof p.call_id === 'string' && p.call_id) {
+    const { text, cotExitCode } = codexToolOutput(p.output);
+    const code = shell ? cotExitCode : undefined;
+    // A silent command can still fail. Only discard empty results with no evidence.
+    const cotEntries: CodexCotEntry[] = text || code !== undefined
+      ? [{ kind: 'tool_result', id: p.call_id, result: commandPreview(text, code) }] : [];
+    return { cotEntries, ...(code !== undefined ? { cotExitCode: code } : {}) };
+  }
+  return { cotEntries: codexThinkingOrCallEntries(p) };
+}
+
+function codexThinkingOrCallEntries(p: any): CodexCotEntry[] {
   if (!p || typeof p !== 'object') return [];
   if (p.type === 'reasoning') {
     const texts: string[] = [];
@@ -584,10 +622,6 @@ export function codexCotEntriesFromResponseItem(p: any): CodexCotEntry[] {
     let args = '';
     try { args = p.action === undefined ? '' : JSON.stringify(p.action); } catch { /* unserialisable — show none */ }
     return [toolCallEntry(id, 'web_search', args, subjectFromInputObject(p.action))];
-  }
-  if ((p.type === 'function_call_output' || p.type === 'custom_tool_call_output') && typeof p.call_id === 'string' && p.call_id) {
-    const result = stringifyCodexToolOutput(p.output);
-    return result.length > 0 ? [{ kind: 'tool_result', id: p.call_id, result: truncateForCot(result, COT_TOOL_RESULT_MAX_CHARS) }] : [];
   }
   return [];
 }
@@ -903,20 +937,44 @@ export function codexTaskFailureCode(error: unknown): string {
  *  (owner notice + quotaFallbackBot handoff). Kept out of codexTaskFailureCode
  *  so TRAE / pi keep their taxonomy (TraeX continuation would otherwise start
  *  retrying an exhausted quota as a transient rate limit). */
+/** Exact native model-withdrawal codes shared by rollout and RPC. Keep this
+ * ahead of structured internal_server_error promotion: an explicit model
+ * rejection is not a transient transport failure. */
+export function codexModelUnavailableErrorCode(error: unknown): string | undefined {
+  const leaf = codexFailureLeaf(error);
+  if (!leaf || typeof leaf !== 'object') return undefined;
+  const code = (leaf as Record<string, unknown>).code;
+  return typeof code === 'string' && /^(model_not_found|model_not_available|model_unavailable)$/.test(code)
+    ? CODEX_MODEL_UNAVAILABLE_ERROR_CODE : undefined;
+}
+
+/** Structured native `codex_error_info=internal_server_error` can arrive with
+ * no HTTP status and a generic `code` (the RPC engine sees e.g.
+ * `code:"stream_error"`). Rollout and RPC classification share this promotion
+ * so both Codex transports agree. It only promotes when the shared classifier
+ * did not already pin a specific rejection (auth/rate-limit/invalid request). */
+export function codexStructuredInternalServerErrorCode(error: unknown, classified: string): string | undefined {
+  if (classified !== CODEX_TASK_FAILED_ERROR_CODE) return undefined;
+  const leaf = codexFailureLeaf(error);
+  if (!leaf || typeof leaf !== 'object') return undefined;
+  const record = leaf as Record<string, unknown>;
+  const info = record.codex_error_info ?? record.codexErrorInfo;
+  return info === 'internal_server_error' || info === 'internalServerError'
+    ? CODEX_UPSTREAM_ERROR_CODE : undefined;
+}
+
 export function codexRolloutFailureCode(error: unknown): string {
   // Only an exact, structured provider code is evidence of model rejection.
   // Do not classify a transient 503, an arbitrary message, or a tool's output
   // as a withdrawn model. Keep the shared TraeX classifier unchanged.
-  const leaf = codexFailureLeaf(error);
-  if (leaf && typeof leaf === 'object') {
-    const code = (leaf as Record<string, unknown>).code;
-    if (typeof code === 'string' && /^(model_not_found|model_not_available|model_unavailable)$/.test(code)) {
-      return CODEX_MODEL_UNAVAILABLE_ERROR_CODE;
-    }
-  }
+  const modelUnavailable = codexModelUnavailableErrorCode(error);
+  if (modelUnavailable) return modelUnavailable;
   if (isCodexUsageLimitError(error)) return CODEX_RATE_LIMIT_ERROR_CODE;
   if (isCodexCapacityError(error)) return CODEX_CAPACITY_ERROR_CODE;
-  return codexTaskFailureCode(error);
+  const classified = codexTaskFailureCode(error);
+  // A native terminal may omit the HTTP status. Do not infer overload from
+  // free text or let the generic internal code override a specific rejection.
+  return codexStructuredInternalServerErrorCode(error, classified) ?? classified;
 }
 
 function isCodexUsageLimitError(error: unknown): boolean {
@@ -1186,6 +1244,63 @@ export function splitCodexEventsByCutoff(
     else live.push(ev);
   }
   return { history, live };
+}
+
+/** Reattach an external Antigravity turn whose USER_INPUT predates the attach
+ * cutoff but whose first terminal is live. The shared drainer stamps both sides
+ * with the USER_INPUT's native UUID; only a unique, not-already-closed history
+ * input is promoted. Completed history and ambiguous/duplicate identities stay
+ * absorbed, so this cannot replay an old conversation. */
+export function recoverAntigravitySplitOpenInputs(
+  history: readonly CodexBridgeEvent[],
+  live: readonly CodexBridgeEvent[],
+  openSourceTurnId?: string,
+  ambiguousSourceTurnId?: string,
+): { history: CodexBridgeEvent[]; recovered: CodexBridgeEvent[] } {
+  const historyClosed = new Set(history
+    .filter(ev => (ev.kind === 'assistant_final' || ev.kind === 'turn_aborted') && ev.sourceTurnId)
+    .map(ev => ev.sourceTurnId));
+  const liveInputs = new Set(live.filter(ev => ev.kind === 'user' && ev.sourceTurnId).map(ev => ev.sourceTurnId));
+  const recoveredIds = new Set<string>();
+  const ambiguousEventUuids = new Set<string>();
+
+  // An unresolved tail gets back only its original USER_INPUT and the synthetic
+  // stable-UUID ambiguous terminal, never a planner answer. Earlier history
+  // remains absorbed and is not batch-marked as ambiguous.
+  if (ambiguousSourceTurnId) {
+    const users = history.filter(ev => ev.kind === 'user' && ev.sourceTurnId === ambiguousSourceTurnId);
+    const aborts = history.filter(ev => ev.kind === 'turn_aborted'
+      && ev.sourceTurnId === ambiguousSourceTurnId
+      && ev.terminalErrorCode === 'antigravity_shared_turn_overlap');
+    if (users.length === 1 && aborts.length === 1) {
+      recoveredIds.add(ambiguousSourceTurnId);
+      ambiguousEventUuids.add(users[0]!.uuid);
+      ambiguousEventUuids.add(aborts[0]!.uuid);
+    }
+  }
+
+  for (const terminal of live) {
+    if (terminal.kind !== 'assistant_final' && terminal.kind !== 'turn_aborted') continue;
+    const source = terminal.sourceTurnId;
+    if (!source || historyClosed.has(source) || liveInputs.has(source) || recoveredIds.has(source)) continue;
+    const candidates = history.filter(ev => ev.kind === 'user' && ev.sourceTurnId === source);
+    if (candidates.length === 1) recoveredIds.add(source);
+  }
+  // A trailing final may still be provisional in the drainer, not in `live`.
+  // The current open source is nevertheless authoritative enough to restore its
+  // USER_INPUT now; retaining the driver state gives that future final an owner.
+  if (openSourceTurnId && !historyClosed.has(openSourceTurnId)
+    && !liveInputs.has(openSourceTurnId) && !recoveredIds.has(openSourceTurnId)) {
+    const candidates = history.filter(ev => ev.kind === 'user' && ev.sourceTurnId === openSourceTurnId);
+    if (candidates.length === 1) recoveredIds.add(openSourceTurnId);
+  }
+  if (recoveredIds.size === 0) return { history: [...history], recovered: [] };
+  return {
+    history: history.filter(ev => !ambiguousEventUuids.has(ev.uuid)
+      && !(ev.kind === 'user' && ev.sourceTurnId && recoveredIds.has(ev.sourceTurnId))),
+    recovered: history.filter(ev => ambiguousEventUuids.has(ev.uuid)
+      || (ev.kind === 'user' && ev.sourceTurnId && recoveredIds.has(ev.sourceTurnId))),
+  };
 }
 
 export interface CodexDrainResult {
@@ -1656,6 +1771,22 @@ function precedingNativeTurn(path: string, beforeOffset: number): { turnId: stri
   return result;
 }
 
+type CodexToolKind = 'shell' | 'deferred' | 'other';
+
+// Exit codes are part of the command protocol. Other tools may return arbitrary
+// domain data with the same metadata shape.
+function codexToolKind(p: any): CodexToolKind | undefined {
+  if (p?.type === 'local_shell_call') return 'shell';
+  if (p?.type === 'function_call') {
+    if (p.name === 'exec_command') return 'deferred';
+    return p.name === 'shell' || p.name === 'shell_command' || p.name === 'write_stdin' ? 'shell' : 'other';
+  }
+  if (p?.type === 'custom_tool_call') {
+    if (p.name === 'write_stdin') return 'shell';
+    return p.name === 'exec' && typeof p.input === 'string' && hasWrappedExecCommand(p.input) ? 'deferred' : 'other';
+  }
+}
+
 /** Resolve a custom tool output against the rollout itself. Outputs can land
  * in a later incremental drain than their calls, so the byte offset alone is
  * insufficient; a backward chunk scan keeps the parser stateless without
@@ -1665,25 +1796,15 @@ function precedingToolCall(
   beforeOffset: number,
   lowerBoundOffset: number,
   callId: string,
-): { name: string; deferred: boolean } | undefined {
-  const consider = (line: string): { name: string; deferred: boolean } | undefined => {
-    if (!line.includes(callId)) return undefined;
+): CodexToolKind | undefined {
+  const consider = (line: string): CodexToolKind | undefined => {
+    if (!line.includes(callId)) return;
     let obj: any;
-    try { obj = JSON.parse(line); } catch { return undefined; }
+    try { obj = JSON.parse(line); } catch { return; }
     const p = obj?.payload;
-    if (obj?.type !== 'response_item' || p?.call_id !== callId || typeof p.name !== 'string') return undefined;
-    if (p.type === 'function_call') {
-      return { name: p.name, deferred: p.name === 'exec_command' };
-    }
-    if (p.type === 'custom_tool_call') {
-      return {
-        name: p.name,
-        deferred: p.name === 'exec' && hasWrappedExecCommand(typeof p.input === 'string' ? p.input : ''),
-      };
-    }
-    return undefined;
+    if (obj?.type === 'response_item' && p?.call_id === callId) return codexToolKind(p);
   };
-  let found: { name: string; deferred: boolean } | undefined;
+  let found: CodexToolKind | undefined;
   try {
     scanJsonlBackward(path, {
       endOffset: beforeOffset,
@@ -1699,8 +1820,9 @@ function precedingToolCall(
   return found;
 }
 
-function wrappedToolNames(input: string): string[] {
-  return wrappedToolCalls(input).map(call => call.name);
+function isWrappedCommand(call: WrappedToolCall): boolean {
+  return call.name === 'exec_command' || call.name === 'write_stdin'
+    || call.name === 'shell' || call.name === 'shell_command';
 }
 
 interface WrappedToolCall {
@@ -1824,7 +1946,7 @@ function wrappedToolCalls(input: string): WrappedToolCall[] {
 }
 
 function hasWrappedExecCommand(input: string): boolean {
-  return wrappedToolNames(input).includes('exec_command');
+  return wrappedToolCalls(input).some(isWrappedCommand);
 }
 
 function nativeCommandCandidates(item: any): string[] {
@@ -1925,9 +2047,9 @@ function terminalExecFallbacks(
   }
 
   const calls: Array<{
-    id: string; name: string; input: string; output?: string; outputOffset?: number; outputTimestampMs?: number; outputRawId?: string;
+    id: string; name: string; input: string; output?: string; exitCode?: number; outputOffset?: number; outputTimestampMs?: number; outputRawId?: string;
   }> = [];
-  const nativeCommands: Array<{ id?: string; candidates: string[] }> = [];
+  const nativeCommands: Array<{ id?: string; candidates: string[]; failed: boolean }> = [];
   const orderedRelevant = knownRelevant ? relevant : relevant.reverse();
   for (const entry of orderedRelevant) {
     const p = entry.payload;
@@ -1942,7 +2064,9 @@ function terminalExecFallbacks(
       && (p.type === 'custom_tool_call_output' || p.type === 'function_call_output')) {
       const call = calls.find(candidate => candidate.id === p.call_id);
       if (call) {
-        call.output = stringifyCodexToolOutput(p.output);
+        const output = codexToolOutput(p.output);
+        call.output = output.text;
+        call.exitCode = output.cotExitCode;
         call.outputOffset = entry.offset;
         call.outputTimestampMs = entry.timestampMs;
         call.outputRawId = entry.rawId;
@@ -1952,6 +2076,7 @@ function terminalExecFallbacks(
         nativeCommands.push({
           id: typeof p.item.id === 'string' ? p.item.id : undefined,
           candidates: nativeCommandCandidates(p.item),
+          failed: Number.isSafeInteger(p.item.exit_code) && p.item.exit_code !== 0,
         });
       }
     }
@@ -1962,6 +2087,7 @@ function terminalExecFallbacks(
       ? [{ name: 'exec_command', args: call.input, source: call.input, index: 0 }]
       : wrappedToolCalls(call.input);
     const availableNative = new Set(nativeCommands.map((_, index) => index));
+    let matchedNativeFailure = false;
     const preserved = innerCalls.filter(inner => {
       if (inner.name !== 'exec_command') return true;
       const nativeIndex = nativeCommands.findIndex((native, index) => availableNative.has(index) && (
@@ -1969,30 +2095,45 @@ function terminalExecFallbacks(
         || native.candidates.some(command => wrapperContainsCommand(inner.source, command))
       ));
       if (nativeIndex === -1) return true;
+      matchedNativeFailure ||= nativeCommands[nativeIndex].failed;
       availableNative.delete(nativeIndex);
       return false;
     });
     if (preserved.length === 0) return [];
-    const preserveOuterShape = call.name === 'exec' && innerCalls.length === 1;
-    const toolCalls = preserved.map(inner => {
-      const id = preserveOuterShape || preserved.length === 1 ? call.id : `${call.id}:${inner.index}`;
+    // Keep stdin as a separate tool even when alone: the outer script contains keystrokes.
+    const preserveOuterShape = call.name === 'exec' && innerCalls.length === 1 && innerCalls[0].name !== 'write_stdin';
+    // A single wrapper status cannot identify which of several commands failed.
+    // Collapse only those commands at the first one's position, without the script.
+    const commands = preserved.filter(isWrappedCommand);
+    const aggregate = call.exitCode !== undefined && commands.length > 1;
+    const toolCalls = preserved.flatMap(inner => {
+      if (aggregate && isWrappedCommand(inner)) {
+        return inner === commands[0] ? [toolCallEntry(call.id, call.name, '', '')] : [];
+      }
+      const id = preserved.length === 1 ? call.id : `${call.id}:${inner.index}`;
       const name = preserveOuterShape ? call.name : inner.name;
       const args = preserveOuterShape ? call.input : inner.args;
       return toolCallEntry(id, name, args, subjectFromArgsString(args));
     });
+    // A failed native command already accounts for the wrapper failure.
+    // Neither its diagnostic nor its status proves that a sibling also failed.
+    const outputIndex = call.exitCode === undefined ? toolCalls.length - 1
+      : matchedNativeFailure && call.exitCode !== 0 ? -1 : preserved.findIndex(isWrappedCommand);
     const cotEntries: CodexCotEntry[] = toolCalls.flatMap((toolCall, index) => [
       toolCall,
       {
         kind: 'tool_result' as const,
         id: toolCall.id,
-        result: index === toolCalls.length - 1
-          ? truncateForCot(call.output ?? '', COT_TOOL_RESULT_MAX_CHARS)
+        result: index === outputIndex
+          ? commandPreview(call.output ?? '', call.exitCode)
           : '',
       },
     ]);
     return [{
       uuid: `${path}:${call.outputOffset}`, rawId: call.outputRawId, timestampMs: call.outputTimestampMs ?? Date.now(),
       kind: 'cot' as const, text: '', cotEntries, toolCompletion: true as const,
+      ...(call.exitCode === undefined || outputIndex < 0 ? {} : { cotExitCode: toolCalls.length === 1 ? call.exitCode
+        : { [toolCalls[outputIndex].id]: call.exitCode } }),
     }];
   });
 }
@@ -2032,7 +2173,7 @@ export function drainCodexRollout(
   // deferred-id set cannot distinguish an ordinary call from a call that
   // landed in an earlier incremental chunk, which forced every ordinary
   // output through a synchronous backward file scan.
-  const toolCallDeferralById = new Map<string, boolean>();
+  const toolKinds = new Map<string, CodexToolKind>();
   // Most live drains only consume newly appended lines in the current turn.
   // Reuse the worker-carried lower bound across ticks, or resolve it lazily
   // once when a cross-drain lookup / terminal fallback first needs it.
@@ -2156,28 +2297,25 @@ export function drainCodexRollout(
         }
         continue;
       }
-      if (p.type === 'custom_tool_call' && typeof p.call_id === 'string' && p.call_id) {
-        const deferred = p.name === 'exec' && hasWrappedExecCommand(typeof p.input === 'string' ? p.input : '');
-        toolCallDeferralById.set(p.call_id, deferred);
-        if (deferred) {
-          events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries: [], toolCallBoundary: true });
-          continue;
+      let shell = false;
+      if (typeof p.call_id === 'string' && p.call_id) {
+        const kind = codexToolKind(p);
+        if (kind) {
+          toolKinds.set(p.call_id, kind);
+          if (kind === 'deferred') {
+            events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries: [], toolCallBoundary: true });
+            continue;
+          }
+        } else if (p.type === 'custom_tool_call_output' || p.type === 'function_call_output') {
+          const source = toolKinds.get(p.call_id) ?? precedingToolCall(path, lineStart, resolveTurnStartOffset(), p.call_id);
+          toolKinds.delete(p.call_id);
+          if (source === 'deferred') continue;
+          shell = source === 'shell';
         }
       }
-      if (p.type === 'function_call' && p.name === 'exec_command' && typeof p.call_id === 'string' && p.call_id) {
-        toolCallDeferralById.set(p.call_id, true);
-        events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries: [], toolCallBoundary: true });
-        continue;
-      }
-      if ((p.type === 'custom_tool_call_output' || p.type === 'function_call_output')
-        && typeof p.call_id === 'string') {
-        const knownDeferral = toolCallDeferralById.get(p.call_id);
-        toolCallDeferralById.delete(p.call_id);
-        if (knownDeferral ?? precedingToolCall(path, lineStart, resolveTurnStartOffset(), p.call_id)?.deferred) continue;
-      }
-      const cotEntries = codexCotEntriesFromResponseItem(p);
-      if (cotEntries.length > 0) {
-        events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries });
+      const record = codexCotRecord(p, shell);
+      if (record.cotEntries.length > 0) {
+        events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', ...record });
         continue;
       }
     }
@@ -2205,8 +2343,9 @@ export function drainCodexRollout(
         .filter((part): part is string => typeof part === 'string' && part.length > 0)
         .join('\n');
       const output = formatted || aggregated || streams;
-      cotEntries.push({ kind: 'tool_result', id, result: truncateForCot(output, COT_TOOL_RESULT_MAX_CHARS) });
-      events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries, toolCompletion: true });
+      cotEntries.push({ kind: 'tool_result', id, result: commandPreview(output, item.exit_code) });
+      events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries, toolCompletion: true,
+        ...(Number.isSafeInteger(item.exit_code) ? { cotExitCode: item.exit_code } : {}) });
       continue;
     }
     // A terminal without native identity cannot safely settle a queued turn.
@@ -2221,7 +2360,7 @@ export function drainCodexRollout(
       turnStartOffset = lineEnd;
       turnFullyCovered = true;
       turnExecEntries.length = 0;
-      toolCallDeferralById.clear();
+      toolKinds.clear();
       continue;
     }
     // Turn terminal: event_msg `task_complete` carries the final visible text
@@ -2273,7 +2412,7 @@ export function drainCodexRollout(
       turnStartOffset = lineEnd;
       turnFullyCovered = true;
       turnExecEntries.length = 0;
-      toolCallDeferralById.clear();
+      toolKinds.clear();
       continue;
     }
     // A cancelled turn writes `turn_aborted` (turn_id, reason) and NO
@@ -2309,7 +2448,7 @@ export function drainCodexRollout(
       turnStartOffset = lineEnd;
       turnFullyCovered = true;
       turnExecEntries.length = 0;
-      toolCallDeferralById.clear();
+      toolKinds.clear();
       continue;
     }
     // Everything else is skipped: role=developer/system instructions and

@@ -142,6 +142,14 @@ export function pruneWecomState(state: State, now: number, taskRetentionMs: numb
   }
 
   const native = state.native;
+  for (const [scope, group] of Object.entries(state.scheduleGroups ?? {})) {
+    for (const [user, at] of Object.entries(group.users)) {
+      if (!recentGroupInput(at, now)) delete group.users[user];
+    }
+    if (!Object.keys(group.users).length && !Number.isSafeInteger(native?.openGroups?.[scope])) {
+      delete state.scheduleGroups![scope];
+    }
+  }
   if (native) {
     if (native.actions) {
       const streams = new Set(Object.values(state.tasks).map(task => task.streamId));

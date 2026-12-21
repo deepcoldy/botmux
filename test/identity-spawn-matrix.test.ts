@@ -232,7 +232,12 @@ d('F3 seven-cell identity model matrix', () => {
           model === 'proven' ? { appId: 'cli_matrix', ipcPort: 1 } : undefined,
         );
         const binDir = sessionIdentityBinDir(dataDir, 'matrix-session');
-        const wrapper = readFileSync(join(binDir, 'bytedcli'), 'utf8');
+        // The outer `bytedcli` is the audit supervisor; the model-specific
+        // identity renderer is layered at `.bytedcli-identity`.
+        const wrapper = readFileSync(join(binDir, '.bytedcli-identity'), 'utf8');
+        const outerWrapper = readFileSync(join(binDir, 'bytedcli'), 'utf8');
+        expect(outerWrapper).toContain('bytedcli-audit-runner');
+        expect(outerWrapper).toContain('.bytedcli-identity');
         if (model === 'proven') {
           expect(wrapper).toContain('cli-identity-runner');
           expect(wrapper).toContain('--ipc-port');

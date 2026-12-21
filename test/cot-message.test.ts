@@ -9,6 +9,7 @@
  * terminal batch fails.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const request = vi.fn();
 vi.mock('../src/bot-registry.js', () => ({
@@ -19,7 +20,11 @@ vi.mock('../src/bot-registry.js', () => ({
 import { mkdtempSync, existsSync, readdirSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus, abortCotMessage, sweepOrphanCotMessages, settleCotMessageForShutdown, prepareCotMessageBeforeReply } from '../src/im/lark/cot-message.js';
+import {
+  handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus, abortCotMessage, sweepOrphanCotMessages,
+  settleCotMessageForShutdown, prepareCotMessageBeforeReply, deferCodexAppDetails, codexAppDetailsButton,
+  openCodexAppDetails, handleCotThinkingSuperseded,
+} from '../src/im/lark/cot-message.js';
 import { getBot } from '../src/bot-registry.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { t, localeForBot } from '../src/i18n/index.js';
@@ -74,6 +79,142 @@ beforeEach(() => {
 });
 
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
+
+describe('Codex App execution details on demand', () => {
+  const main = () => makeDs({ workerGeneration: 1, streamCardId: 'om_card', streamCardNonce: 'nonce',
+    currentTurnId: 'om_turn1', session: { status: 'active', cliId: 'codex-app' } });
+  const tool = { kind: 'tool_call', id: 'tool', name: 'shell', args: '{"command":"bun test"}' };
+  const result = { kind: 'tool_result', id: 'tool', result: 'verified' };
+  const creates = () => request.mock.calls.filter(([r]) => r.method === 'POST' && r.url === '/open-apis/im/v1/message_cot').length;
+
+  it('waits for a click, creates once and streams later entries into the same bubble', async () => {
+    const ds = main();
+    expect(deferCodexAppDetails(ds, upd([tool]))).toBe('refresh');
+    const { token, count } = codexAppDetailsButton(ds)!;
+    expect(count).toBe(1);
+    expect(creates()).toBe(0);
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    expect(openCodexAppDetails(ds, token)).toBe('existing');
+    const update = upd([tool, result, { ...tool, id: 'second' }]);
+    expect(deferCodexAppDetails(ds, update)).toBe('native');
+    expect(codexAppDetailsButton(ds)).toEqual({ token, count: 2 });
+    handleCotThinkingUpdate(ds, update);
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    await flush();
+    expect(openCodexAppDetails(ds, token)).toBe('existing');
+    expect(creates()).toBe(1);
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(1);
+    expect(pushedEvents().at(-1)?.type).toBe('RUN_FINISHED');
+  });
+
+  it.each(['completed', 'failed', 'cancelled'] as const)('can first open after %s without reviving the turn', async status => {
+    const ds = main();
+    const msg = { ...upd([tool, result]), dispatchAttempt: 2 };
+    ds.turnDispatchAttemptHighWater = { turnId: msg.turnId, dispatchAttempt: 2 };
+    deferCodexAppDetails(ds, msg);
+    const token = codexAppDetailsButton(ds)!.token;
+    finalizeCotMessage(ds, msg.turnId, status, 2);
+    ds.currentTurnId = undefined;
+    ds.lastThinkingUpdate = undefined;
+    ds.lastScreenStatus = 'idle';
+    expect(handleCotThinkingUpdate(ds, msg)).toBe(false);
+    expect(creates()).toBe(0);
+    expect(codexAppDetailsButton(ds)?.token).toBe(token);
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    await flush();
+    await flush();
+    expect(creates()).toBe(1);
+    expect(pushedEvents().some(e => e.type === 'TOOL_CALL_RESULT')).toBe(true);
+    if (status === 'completed') expect(pushedEvents().at(-1)?.type).toBe('RUN_FINISHED');
+    else expect(request.mock.calls.at(-1)![0].params).toMatchObject({ reason: 'error' });
+    expect(openCodexAppDetails(ds, token)).toBe('existing');
+    expect(ds.currentTurnId).toBeUndefined();
+    expect(ds.cotForced).toBeUndefined();
+  });
+
+  it('rejects old buttons across retries, newer turns, visibility changes and worker replacement', () => {
+    const ds = main();
+    deferCodexAppDetails(ds, upd([tool]));
+    const first = codexAppDetailsButton(ds)!.token;
+    ds.turnDispatchAttemptHighWater = { turnId: 'om_turn1', dispatchAttempt: 2 };
+    expect(openCodexAppDetails(ds, first)).toBe('unavailable');
+    deferCodexAppDetails(ds, { ...upd([tool]), dispatchAttempt: 2 });
+    const second = codexAppDetailsButton(ds)!.token;
+    expect(second).not.toBe(first);
+    expect(openCodexAppDetails(ds, first)).toBe('unavailable');
+    ds.currentTurnId = 'om_turn2';
+    expect(openCodexAppDetails(ds, second)).toBe('unavailable');
+    ds.currentTurnId = 'om_turn1';
+    ds.session.hiddenThinkingTurns = ['om_turn1'];
+    expect(openCodexAppDetails(ds, second)).toBe('unavailable');
+    ds.session.hiddenThinkingTurns = [];
+    ds.workerGeneration++;
+    expect(openCodexAppDetails(ds, second)).toBe('unavailable');
+    expect(creates()).toBe(0);
+  });
+
+  it('does not revive old snapshots or publish stale updates after retry or card turnover', () => {
+    const ds = main();
+    const msg = { ...upd([tool]), dispatchAttempt: 2 };
+    ds.turnDispatchAttemptHighWater = { turnId: msg.turnId, dispatchAttempt: 2 };
+    deferCodexAppDetails(ds, msg);
+    const { token } = codexAppDetailsButton(ds)!;
+    expect(deferCodexAppDetails(ds, { ...msg, dispatchAttempt: 1 })).toBe('deferred');
+    expect(deferCodexAppDetails(ds, upd([tool], 'om_prior'))).toBe('deferred');
+    expect(codexAppDetailsButton(ds)?.token).toBe(token);
+    ds.streamCardTurnGeneration = 1;
+    ds.currentTurnId = undefined;
+    expect(codexAppDetailsButton(ds)).toBeUndefined();
+    expect(openCodexAppDetails(ds, token)).toBe('unavailable');
+    expect(creates()).toBe(0);
+  });
+
+  it('honors explicit display, filtered events and a superseded snapshot', () => {
+    const ds = main();
+    vi.mocked(getBot).mockReturnValue({ config: { cotShowThinking: false } } as any);
+    expect(deferCodexAppDetails(ds, upd([think('hidden')]))).toBe('deferred');
+    expect(codexAppDetailsButton(ds)).toBeUndefined();
+    ds.cotForced = true;
+    expect(deferCodexAppDetails(ds, upd([tool]))).toBe('native');
+    ds.cotForced = undefined;
+    deferCodexAppDetails(ds, upd([tool]));
+    const { token } = codexAppDetailsButton(ds)!;
+    handleCotThinkingSuperseded(ds, { type: 'thinking_superseded', sessionId: 's1', turnId: 'om_turn1' });
+    expect(openCodexAppDetails(ds, token)).toBe('unavailable');
+    expect(deferCodexAppDetails(ds, upd([tool]))).toBe('deferred');
+  });
+
+  it('reports failed creation without retrying an uncertain POST', async () => {
+    const ds = main();
+    deferCodexAppDetails(ds, upd([tool]));
+    const { token } = codexAppDetailsButton(ds)!;
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    request.mockRejectedValueOnce(new Error('connection lost'));
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    await flush();
+    expect(openCodexAppDetails(ds, token)).toBe('unavailable');
+    expect(creates()).toBe(1);
+  });
+
+  it('honors chat opt-outs, hidden output and other CLI modes', async () => {
+    for (const cliId of ['codex', 'traex', 'claude-code']) {
+      const ds = main();
+      ds.session.cliId = cliId;
+      expect(deferCodexAppDetails(ds, upd([tool]))).toBe('native');
+      expect(codexAppDetailsButton(ds)).toBeUndefined();
+    }
+    const ds = main();
+    deferCodexAppDetails(ds, upd([tool, result]));
+    const token = codexAppDetailsButton(ds)!.token;
+    vi.mocked(getBot).mockReturnValue({ config: { noCotChats: [ds.chatId] } } as any);
+    expect(openCodexAppDetails(ds, token)).toBe('unavailable');
+    vi.mocked(getBot).mockReturnValue({ config: { thinkingCardToolResult: false } } as any);
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    await flush();
+    expect(JSON.stringify(pushedEvents())).not.toContain('verified');
+  });
+});
 
 // The local-address cases in this file are for bots that turned on
 // BotConfig.hideLocalAddresses (default off; the off path is covered in
@@ -692,6 +833,57 @@ describe('handleCotThinkingUpdate', () => {
     const result = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT')!;
     expect(result.content.toolCallId).toBe('E1');
     expect(JSON.parse(result.content.content)).toEqual({ type: 'text', text: '✓ 已完成' });
+  });
+
+  it('renders compact group and milestone titles once, retaining the edit label', async () => {
+    const ds = makeDs();
+    const tools = t('cot.compact.tools', {}, localeForBot(ds.larkAppId));
+    const build = t('cot.compact.build', {}, localeForBot(ds.larkAppId));
+    handleCotThinkingUpdate(ds, upd([
+      { kind: 'tool_call', id: 'group', name: tools, args: '', subject: '× 10', compact: true },
+      { kind: 'tool_call', id: 'build', name: 'shell', args: '', subject: build, compact: true },
+      { kind: 'tool_call', id: 'edit', name: 'apply_patch', args: '', subject: 'view.ts', compact: true },
+    ]));
+    await flush();
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_START').map(e => e.content.title))
+      .toEqual([tools + ' × 10', build, t('cot.tool.write', {}, localeForBot(ds.larkAppId)) + ' · view.ts']);
+  });
+
+  it.each([[true, false], [false, false], [true, true], [false, true]])('reports a silent detailed command failure (show=%s, capped=%s)', async (show, capped) => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: show } } as any);
+    const ds = makeDs();
+    const call = { kind: 'tool_call', id: 'silent', name: 'shell', args: '{"command":"false"}' };
+    const failure = { kind: 'tool_result', id: 'silent', result: '', failed: true };
+    if (capped) {
+      handleCotThinkingUpdate(ds, upd([call]));
+      await flush();
+      const scope = { thinkingCapNoted: true, thinkingEntries: [call, { kind: 'thinking', text: '…' }] };
+      loadWorkerFunction('completeCotToolResultsAfterCap', scope)([failure]);
+      handleCotThinkingUpdate(ds, upd(scope.thinkingEntries));
+    } else {
+      handleCotThinkingUpdate(ds, upd([call, failure]));
+    }
+    await flush();
+    const result = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT')?.content.content;
+    expect(result).toContain('✗');
+    expect(result).not.toContain('✓');
+  });
+
+  it.each([true, false])('keeps compact failures and missing results distinct from success (show results: %s)', async show => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: show } } as any);
+    handleCotThinkingUpdate(makeDs(), upd([
+      { kind: 'tool_call', id: 'first', name: 'shell', args: '', compact: true },
+      { kind: 'tool_result', id: 'first', result: '✗ 3s\nError: private', compactStatus: 'failed' },
+      { kind: 'tool_call', id: 'second', name: 'shell', args: '', compact: true },
+      { kind: 'tool_result', id: 'second', result: '', compactStatus: 'unknown' },
+    ]));
+    await flush();
+    const results = pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT').map(e => e.content.content);
+    expect(results).toHaveLength(2);
+    expect(results[0]).toContain('✗');
+    expect(results[0].includes('private')).toBe(show);
+    expect(results[1]).toContain('未收到执行结果');
+    expect(results.join('')).not.toContain('✓');
   });
 
   it('coalesces bursts to the latest entry list (single in-flight pump)', async () => {
@@ -1559,6 +1751,26 @@ describe('CoT stop policy', () => {
     await flush();
     const deltas = pushedEvents().filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta);
     expect(deltas).toEqual(['已检查完毕']);
+  });
+
+  it('strips stacked trailing memory citations and citation-before-sentinel from CoT text entries (#5562)', async () => {
+    const oai = '<oai-mem-citation>\n<citation_entries>MEMORY.md:10</citation_entries>\n<rollout_ids>1</rollout_ids>\n</oai-mem-citation>';
+    const trae = '<trae-mem-citation>\n<citation_entries>MEMORY.md:12</citation_entries>\n<rollout_ids>2</rollout_ids>\n</trae-mem-citation>';
+
+    const ds = makeDs();
+    // Citation before sentinel leaves no visible prose and creates no bubble.
+    expect(handleCotThinkingUpdate(ds, upd([say(`${trae}\n\nBOTMUX_NOTHING_TO_SEND`)]))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // Stacked citations and citation-before-sentinel after prose leave only clean prose.
+    expect(handleCotThinkingUpdate(ds, upd([
+      say(`步骤一完成\n\n${oai}\n${trae}`),
+      say(`步骤二完成\n\n${trae}\n\nBOTMUX_NOTHING_TO_SEND`),
+    ]))).toBe(true);
+    await flush();
+    const deltas = pushedEvents().filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta);
+    expect(deltas).toEqual(['步骤一完成', '步骤二完成']);
   });
 
   it('creates no CoT bubble and no orphan marker for a thinking-only turn when cotShowThinking is false', async () => {

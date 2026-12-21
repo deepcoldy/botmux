@@ -10,7 +10,7 @@ import {
   type NativeGatewaySourceIdentity,
 } from '../../core/native-gateway-contract.js';
 import { openDatabaseSyncOrThrow } from '../../services/sqlite-compat.js';
-import { requestWecomSessionControl } from './gateway-control-client.js';
+import { requestWecomSchedule, requestWecomSessionControl } from './gateway-control-client.js';
 import { createDaemonClient } from '../daemon-internal-client.js';
 import type { NativeTerminalRequest, NativeTerminalTarget } from './terminal-access.js';
 import { parseWecomConfig, type WecomConfig } from '../../im/wecom/config/config.js';
@@ -18,7 +18,11 @@ import { readWecomConfigPaths, wecomConfigId, wecomRoot } from '../../im/wecom/c
 import { inspectWecomProcess, isFreshWecomRuntime, readWecomRuntime, wecomBotRoot } from '../../im/wecom/config/runtime.js';
 import {
   WECOM_GATEWAY_CONTROL_PATHS,
+  wecomScheduleConnectionId,
   type WecomGatewayTarget,
+  type WecomScheduleBot,
+  type WecomScheduleRequest,
+  type WecomScheduleResult,
   type WecomSessionOperation,
   type WecomTerminalAuthorization,
 } from '../../im/wecom/contract/gateway-control.js';
@@ -122,15 +126,34 @@ export class WecomDashboardSessions {
     this.runtime = options.runtime ?? fleetProcessIdentityRuntime;
     this.now = options.now ?? Date.now;
   }
+  /** A schedule does not need an active conversation or a persisted bridge task. */
+  private managedScopes(onlyId?: string): Scope[] {
+    return readWecomConfigPaths(this.root).flatMap(file => {
+      const id = wecomConfigId(file);
+      if (onlyId !== undefined && id !== onlyId) return [];
+      try {
+        const snapshot = readFileSync(file, 'utf8');
+        const config = parseWecomConfig(JSON.parse(snapshot));
+        if (!config.managedCore) return [];
+        return [{ file, id, config, coreIdentity: wecomCoreIdentity(config), tasks: [], locks: {}, snapshot }];
+      } catch {
+        return [];
+      }
+    });
+  }
+
   /** Return the exact gateway we proved ready, without opening another platform socket. */
   async readyGateway(id: string): Promise<WecomGatewayTarget | undefined> {
+    const scope = this.managedScopes(id)[0];
+    const ready = scope && await this.readyTarget(scope);
+    if (!ready) return;
+    const { port, instanceId, coreIdentity } = ready;
+    return { port, instanceId, coreIdentity };
+  }
+
+  private async readyTarget(scope: Scope): Promise<(WecomGatewayTarget & { expectedCoreBootId: string }) | undefined> {
     try {
-      const file = readWecomConfigPaths(this.root).find(path => wecomConfigId(path) === id);
-      if (!file) {
-        return;
-      }
-      const snapshot = readFileSync(file, 'utf8');
-      const config = parseWecomConfig(JSON.parse(snapshot));
+      const { file, id, config, snapshot } = scope;
       if (!config.managedCore) {
         return;
       }
@@ -139,22 +162,52 @@ export class WecomDashboardSessions {
         || !record.control || record.control.instanceId !== record.instanceId) {
         return;
       }
-      const live = await this.live({ file, id, config, coreIdentity: wecomCoreIdentity(config), tasks: [], locks: {}, snapshot });
+      const live = await this.live(scope);
       const health = await this.fetch(config.managedCore.port, '/healthz', { headers: { [EXPECTED_CORE_BOOT_HEADER]: live.bootInstanceId } });
       if (!health.ok || (await health.json() as { ok?: boolean }).ok !== true
         || this.runtime.readIdentity(live.corePid) !== live.coreProcessStart) {
         return;
       }
       const current = readWecomRuntime(config.botId, this.root);
-      if (readFileSync(file, 'utf8') === snapshot && current?.phase === 'running' && current.connection === 'connected'
+      if (readWecomConfigPaths(this.root).includes(file) && readFileSync(file, 'utf8') === snapshot
+        && current?.phase === 'running' && current.connection === 'connected'
         && current.instanceId === record.instanceId && current.processStart === record.processStart && current.pid === record.pid
         && current.configId === id && current.control?.instanceId === record.control.instanceId
         && current.control.port === record.control.port && isFreshWecomRuntime(current, this.now())) {
-        return { port: record.control.port, instanceId: record.instanceId, coreIdentity: live.coreIdentity };
+        return { port: record.control.port, instanceId: record.instanceId, coreIdentity: live.coreIdentity, expectedCoreBootId: live.bootInstanceId };
       }
     } catch {
       return;
     }
+  }
+
+  async listSchedules(): Promise<{ bots: WecomScheduleBot[]; unavailableCount: number }> {
+    const sources = this.managedScopes();
+    const rows = await Promise.all(sources.map(async scope => {
+      const target = await this.readyTarget(scope);
+      if (!target) return;
+      const connectionId = wecomScheduleConnectionId(scope.id, scope.config.botId, scope.coreIdentity);
+      const result = await requestWecomSchedule({ ...target, connectionId, request: { action: 'list' } }, this.options.gatewaySecret);
+      if (!result.ok || !Array.isArray(result.groups) || !Array.isArray(result.tasks) || !result.timeZone) return;
+      return {
+        connectionId,
+        name: scope.config.displayName || `企业微信机器人 · ${connectionId.slice(0, 6)}`,
+        groups: result.groups,
+        tasks: result.tasks,
+        timeZone: result.timeZone,
+      };
+    }));
+    const bots = rows.filter(row => row !== undefined);
+    return { bots, unavailableCount: sources.length - bots.length };
+  }
+
+  async schedule(connectionId: string, request: WecomScheduleRequest): Promise<WecomScheduleResult> {
+    const scope = this.managedScopes().find(source =>
+      wecomScheduleConnectionId(source.id, source.config.botId, source.coreIdentity) === connectionId);
+    if (!scope) return { ok: false, error: 'wecom_schedule_connection_not_found' };
+    const target = await this.readyTarget(scope);
+    if (!target) return { ok: false, error: 'wecom_schedule_unavailable' };
+    return requestWecomSchedule({ ...target, connectionId, request }, this.options.gatewaySecret);
   }
   private scopes(): Scope[] {
     return readWecomConfigPaths(this.root).flatMap(file => this.readScope(file) ?? []);

@@ -11,12 +11,12 @@ export function groupModelSettings(value: string | GroupModelSettings | undefine
 }
 
 /** New-topic defaults, keyed by CLI so model names never cross providers. */
-export type GroupModelCliId = 'codex' | 'claude-code' | 'antigravity' | 'onlyloops';
+export type GroupModelCliId = 'codex' | 'claude-code' | 'antigravity' | 'onlyloops' | 'linbo';
 export type GroupDefaultModels = Partial<Record<GroupModelCliId, string | GroupModelSettings>>;
 
 /** CLIs supported by the persisted group-default contract and launch resolver. */
 export function isGroupModelCliId(cliId: string | undefined): cliId is GroupModelCliId {
-  return cliId === 'codex' || cliId === 'claude-code' || cliId === 'antigravity' || cliId === 'onlyloops';
+  return cliId === 'codex' || cliId === 'claude-code' || cliId === 'antigravity' || cliId === 'onlyloops' || cliId === 'linbo';
 }
 
 export function parseGroupDefaultModels(raw: unknown): GroupDefaultModels {

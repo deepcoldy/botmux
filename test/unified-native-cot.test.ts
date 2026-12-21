@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { DaemonSession } from '../src/core/types.js';
 import { config } from '../src/config.js';
+import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import { getBot, getBotClient } from '../src/bot-registry.js';
 import { updateMessage, MessageWithdrawnError } from '../src/im/lark/client.js';
 import { readHistoricalSink, replyCardModeFor, queueTurnReplyTools, flushTurnReplyTools, updateTurnReplyCard, updateReplyCardNativeThinking, prepareReplyCardNativeThinking, retireReplyCardDisplay, settleTurnReplyCardTerminal, supersedeTurnReplyCard, __testOnlyDrainTurnReplyTools } from '../src/core/turn-reply-card.js';
@@ -74,7 +75,7 @@ describe('unified replies with an independent native CoT channel', () => {
   function worker(owns = true, suppressed = false) {
     return loadWorkerPoolMessageHandlers(['thinking_update'], {
       ds, ownsLifecycleMutation: () => owns, managedAuxUiSuppressed: () => suppressed,
-      getBot, effectiveCliId: ds.session.cliId, replyCardModeFor, handleCotThinkingUpdate, queueTurnReplyTools, updateReplyCardNativeThinking,
+      getBot, isCodexAppCliId, effectiveCliId: ds.session.cliId, replyCardModeFor, handleCotThinkingUpdate, queueTurnReplyTools, updateReplyCardNativeThinking,
       scopedReply: (body: string, type: string, _turn: string, opts: any) => send(body, type, opts.uuid, opts.beforeWrite),
     });
   }

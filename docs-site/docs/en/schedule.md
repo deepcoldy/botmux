@@ -502,6 +502,33 @@ An authenticated scheduled turn may then use the ordinary `botmux schedule add <
 
 The parent must be a human-created direct task (or its migrated equivalent), and its controller must still be a bot administrator and chat member. The child exposes that verified controller only as the exact turn's `lark-cli` / `bytedcli` tool actor and for `botmux actor current`; its persisted task remains ownerless, so workflow and schedule mutations stay unauthorized. It cannot self-manage or create descendants, and the caller cannot nominate another owner. Ordinary cross-bot delegated tasks remain anonymous. The target bot must enable `triggerUserAuth` isolation for both `lark-cli` and `bytedcli`, preventing a reused topic session from inheriting stale credentials. Retrying the same request returns the original task without consuming another slot; deleting a task does not return the turn quota.
 
+## Advanced: follow-ups from bot-triggered turns
+
+A turn opened by another bot's message (an orchestrator's handoff, an approval relay's reply, a review result) is not a direct human request, so by default it cannot create schedules; `--delegate schedule:create` only covers the one dispatch turn that carried it, never an ordinary mention or a later turn. When such a turn needs to wake its own bot later (an approval timeout check, retrying after a release window closes, a deadline check while waiting for a reply), the host administrator can register bot-turn follow-up grants in `~/.botmux/config.json` (none by default):
+
+```json
+{
+  "scheduleDelegation": {
+    "botTurnFollowUpGrants": [
+      { "id": "workers", "appIds": ["cli_worker_a", "cli_worker_b"], "controllerUnionId": "on_accountable_admin" }
+    ],
+    "botTurnFollowUpMaxDelayMinutes": 1440,
+    "botTurnFollowUpMaxTasksPerTurn": 1
+  }
+}
+```
+
+A listed bot may then run `botmux schedule add 2h "<what to do then>"` in a turn another bot's message opened. Boundaries:
+
+- **Wakes only itself**: the same bot, the current chat, the current topic (or the chat top level; choosing the top level from a topic starts a separate conversation in the chat) and exactly the session's working directory. No other chat, new topic, follow-active, local or personal delivery, calendar, `--until-done` or notifications.
+- **One-shot only**: `once` schedules, by default within 24 hours and one per turn; `botTurnFollowUpMaxDelayMinutes` is capped at 7 days and `botTurnFollowUpMaxTasksPerTurn` at 16. Retrying the same request returns the original task; deleting a task does not return the turn quota.
+- **Borrows no person**: the task is ownerless and runs anonymously, with no personal tool credentials (`runScopes` empty), no self-management, and its own scheduled turn cannot create a successor.
+- **Someone stays accountable**: `controllerUnionId` is the accountable administrator (a union_id; never copy an open_id across apps). Creation and every run re-check that the grant still exists unchanged and that this person is still an administrator of the bot and a member of the chat; removing or changing the grant, or `runEnabled: false`, stops existing follow-ups.
+- **Bot messages only**: a person's turn keeps the existing rules; scheduled turns, automatic recoveries and turns whose sender type is unknown never qualify. A turn that carries a cross-bot delegation keeps the delegation rules.
+- **Managed mode only**: the bot must enable full `triggerUserAuth` isolation for `lark-cli` and `bytedcli` (`"triggerUserAuth": { "enabled": true, "tools": ["lark-cli", "bytedcli"] }`). Full native mode would present the controller as the run's actor, so it is not supported; follow-ups created before a switch to native mode do not run.
+- A bot may appear in only one grant (duplicates disable both). Any bot sender qualifies; the grant does not distinguish which bot. Every use logs a `[schedule-delegation:audit] bot-turn follow-up` line.
+- Before rolling back to a version without this feature, remove such follow-ups (or let them fire).
+
 ## Advanced: cross-bot delegated creation
 
 When a human explicitly asks Bot A, in the current turn, to have Bot B create a scheduled task, A must request the capability on the managed dispatch:

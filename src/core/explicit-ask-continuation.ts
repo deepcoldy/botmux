@@ -22,18 +22,22 @@ import {
  * - 3: input carries any `AskCardShell` field (title / template / bodyMarkdown /
  *   layout / timeoutDefaultKey), with or without a diff. A build that reads only
  *   1 and 2 would re-register it without the caller's body and lose the timeout
- *   default, so it must skip the receipt instead. */
-export type ExplicitAskReceiptVersion = 1 | 2 | 3;
+ *   default, so it must skip the receipt instead.
+ * - 4: input uses dropdown form controls and can settle on user cancellation.
+ *   Older builds skip this receipt instead of re-registering it with unusable controls. */
+export type ExplicitAskReceiptVersion = 1 | 2 | 3 | 4;
 export const EXPLICIT_RECEIPT_VERSION = 1;
 export const EXPLICIT_RECEIPT_VERSION_WITH_DIFF = 2;
 export const EXPLICIT_RECEIPT_VERSION_WITH_SHELL = 3;
-const READABLE_EXPLICIT_RECEIPT_VERSIONS: ReadonlySet<unknown> = new Set<ExplicitAskReceiptVersion>([1, 2, 3]);
+const EXPLICIT_RECEIPT_VERSION_WITH_DROPDOWN = 4;
+const READABLE_EXPLICIT_RECEIPT_VERSIONS: ReadonlySet<unknown> = new Set<ExplicitAskReceiptVersion>([1, 2, 3, 4]);
 
 export function isReadableExplicitReceiptVersion(version: unknown): version is ExplicitAskReceiptVersion {
   return READABLE_EXPLICIT_RECEIPT_VERSIONS.has(version);
 }
 
 export function explicitReceiptVersionForInput(input: CreateAskInput): ExplicitAskReceiptVersion {
+  if (input.layout === 'dropdown') return EXPLICIT_RECEIPT_VERSION_WITH_DROPDOWN;
   if (hasAskCardShell(input)) return EXPLICIT_RECEIPT_VERSION_WITH_SHELL;
   return input.questions?.some(q => q.diff !== undefined)
     ? EXPLICIT_RECEIPT_VERSION_WITH_DIFF

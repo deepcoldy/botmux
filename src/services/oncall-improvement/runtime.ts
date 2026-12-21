@@ -1,10 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { getBot, getBotOpenId, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
+import { createCliAdapterSync, resolveEffectiveCliId } from '../../adapters/cli/registry.js';
+import { getBot, getBotOpenId, getLoadedConfigPath, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
 import { config } from '../../config.js';
+import { resolveBotsConfigFile } from '../../core/config-dir.js';
 import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
+import { collectCompiledWikiCliCredentialRoots } from '../../core/wiki/cli-credential-roots.js';
+import { pluginRegistryPath, pluginsHome } from '../../core/plugins/paths.js';
+import { readGlobalConfig } from '../../global-config.js';
 import { resolveDashboardOrigin } from '../../core/workbench-link.js';
 import { botAppUserOAuthConfigured, boundLarkPlatformPolicy, platformIncrementalAuthorizeUrl, resolveBoundLarkUserCredential } from '../../core/lark-tool-platform-credential.js';
 import { askPlatformToAuthorize } from '../../core/platform-authorization-request.js';
@@ -25,6 +31,7 @@ import { larkScopeSatisfies } from '../../utils/lark-scope-match.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
 import { logger } from '../../utils/logger.js';
+import { resolveDashboardCompiledWikiHostDenyRoots } from '../compiled-wiki-config-store.js';
 import { rmwBotEntry } from '../config-store.js';
 import { recoveryNoticeRetryDelayMs, recoveryNoticeSendNeverLanded } from '../ordinary-recovery-notice.js';
 import { getSessionFresh, listSessionsStrict } from '../session-store.js';
@@ -32,7 +39,18 @@ import { expireOncallTraces } from '../oncall-trace-view.js';
 import { recordOncallSkillPublication } from '../oncall-trace.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
 import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovementTargets, selectImprovementChats, currentBotCliConfigReason, currentBotCliUnavailableReason, type AnalyzerProvider, type DroppedEdit } from './analyzer.js';
-import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
+import {
+  abortPendingWikiInbox,
+  applyImprovement,
+  collectKnownWikiFactDigests,
+  formatWikiInboxNotePreview,
+  improvementSkillCandidates,
+  readImprovementTargets,
+  recoverImprovement,
+  rollbackImprovement,
+  validateWikiInboxTarget,
+  type WikiInboxApplyInput,
+} from './apply.js';
 import { collectImprovementEvidence, improvementChatCandidates, type ImprovementExpansion, type ReadLark } from './collector.js';
 import { authorizationScopes, improvementWindow, normalizeOncallSelfImprovementConfig, ONCALL_APP_SCOPES, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
 import { createOncallBotReader } from './lark-reader.js';
@@ -47,6 +65,7 @@ import {
   type ImprovementResultNotice,
   type ImprovementRun,
   type ImprovementState,
+  type ImprovementWikiNote,
 } from './store.js';
 import { processSkillPublications } from './skill-publication.js';
 import { publicationPending } from './skill-source.js';
@@ -336,11 +355,115 @@ function definitelyUnsent(error: unknown): boolean {
     recoveryNoticeSendNeverLanded(attempt) || rejectedDeliveryCodes.has(extractLarkBusinessCode(attempt) ?? 0));
 }
 
-function recoverInterrupted(options: Parameters<typeof recoverImprovement>[0]): boolean {
-  const active = options.store.read().proposals.filter(p => p.state === 'applying' || p.state === 'rolling_back');
-  if (!active.length) return true;
-  for (const proposal of active) recoverImprovement(options, proposal.id);
-  return !options.store.read().proposals.some(p => p.state === 'applying' || p.state === 'rolling_back');
+const REVOKED_AUTHORITY_STATES = new Set<ImprovementReadiness['state']>([
+  'user_authorization_required',
+  'app_permissions_required',
+  'disabled',
+  'paused',
+  'owner_unresolved',
+]);
+
+function isPendingWikiOnlyApplying(proposal: ImprovementState['proposals'][number]): boolean {
+  return proposal.state === 'applying' && !proposal.hasSnapshot && proposal.wikiInbox?.status === 'pending';
+}
+
+function hasPendingWikiContinuation(proposals: ImprovementState['proposals']): boolean {
+  return proposals.some(
+    p => isPendingWikiOnlyApplying(p) || (p.state === 'applied' && p.wikiInbox?.status === 'pending'),
+  );
+}
+
+function recoverInterrupted(
+  options: Parameters<typeof recoverImprovement>[0],
+  opts?: { allowWikiContinuation?: boolean },
+): { settled: boolean; deferredWiki: boolean } {
+  const allowWikiContinuation = opts?.allowWikiContinuation !== false;
+  const proposals = options.store.read().proposals;
+  let deferredWiki = false;
+  for (const proposal of proposals) {
+    if (proposal.state !== 'applying' && proposal.state !== 'rolling_back') continue;
+    if (isPendingWikiOnlyApplying(proposal) && !allowWikiContinuation && options.current(proposal)) {
+      // Wait for persisted fallback evidence authority re-confirmation before
+      // writing additional wiki notes, without blocking the probe itself.
+      deferredWiki = true;
+      continue;
+    }
+    recoverImprovement(options, proposal.id);
+  }
+  for (const proposal of proposals) {
+    if (proposal.state === 'applied' && proposal.wikiInbox?.status === 'pending' && !options.current(proposal)) {
+      try { applyImprovement(options, proposal.id); }
+      catch { /* Retry on the next tick. */ }
+    }
+  }
+  const remaining = options.store.read().proposals;
+  const hasBlockingActive = remaining.some(p => {
+    if (p.state !== 'applying' && p.state !== 'rolling_back') return false;
+    if (isPendingWikiOnlyApplying(p) && !allowWikiContinuation && options.current(p)) {
+      deferredWiki = true;
+      return false;
+    }
+    return true;
+  });
+  return { settled: !hasBlockingActive, deferredWiki };
+}
+
+function resolveWikiInboxInput(bot: BotConfig, dataDir: string): WikiInboxApplyInput {
+  const root = bot.compiledWiki?.root;
+  if (typeof root !== 'string' || !root.trim()) {
+    return { root: undefined };
+  }
+  const homeDir = homedir();
+  let protectedMcpCapabilities: ReturnType<typeof readGlobalConfig>['protectedMcpCapabilities'];
+  try {
+    protectedMcpCapabilities = readGlobalConfig().protectedMcpCapabilities;
+  } catch {
+    return { root, homeDir, denyRootsUnavailable: true };
+  }
+  const botCliRoots: string[] = [];
+  if (bot.cliId) {
+    try {
+      const adapter = createCliAdapterSync(
+        resolveEffectiveCliId(bot.cliId, bot.dshRuntime),
+        bot.cliPathOverride,
+        { configDir: bot.cliConfigDir },
+      );
+      botCliRoots.push(...collectCompiledWikiCliCredentialRoots({
+        cliConfigDir: bot.cliConfigDir,
+        env: bot.env,
+        claudeDataDir: adapter.claudeDataDir,
+        authPaths: adapter.authPaths,
+        spawnEnv: adapter.spawnEnv,
+      }));
+    } catch {
+      return { root, homeDir, denyRootsUnavailable: true };
+    }
+  } else {
+    botCliRoots.push(...collectCompiledWikiCliCredentialRoots({
+      cliConfigDir: bot.cliConfigDir,
+      env: bot.env,
+    }));
+  }
+  const extraHostRoots = [
+    ...botCliRoots,
+    pluginsHome(),
+    pluginRegistryPath(),
+    process.env.BYTEDCLI_HOME?.trim(),
+    process.env.BYTEDCLI_CONFIG_DIR?.trim(),
+  ].filter((value): value is string => typeof value === 'string' && value.length > 0);
+  const extraDenyRoots = resolveDashboardCompiledWikiHostDenyRoots({
+    homeDir,
+    dataDir,
+    loadedBotsConfigPath: getLoadedConfigPath() ?? resolveBotsConfigFile(),
+    sandboxDenyPaths: bot.sandboxPaths?.deny,
+    readDenyExtraPaths: bot.readDenyExtraPaths,
+    protectedMcpCapabilities,
+    extraDenyRoots: extraHostRoots,
+  });
+  if (!extraDenyRoots) {
+    return { root, homeDir, denyRootsUnavailable: true };
+  }
+  return { root, homeDir, extraDenyRoots };
 }
 
 export function createOncallImprovementRuntime(appId: string, dataDir: string, deps: RuntimeDeps) {
@@ -366,7 +489,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const bot = deps.bot(), owner = deps.owner(), config = bot.oncallSelfImprovement;
     const available = eligible(bot) && bot.defaultOncall?.enabled === true;
     const fingerprint = config ? sha256(JSON.stringify([owner, available, bot.defaultOncall?.since,
-      bot.defaultOncall?.workingDir, config, boundLarkPlatformPolicy(bot), expansionFor(config, bot)])) : '';
+      bot.defaultOncall?.workingDir, config, boundLarkPlatformPolicy(bot), expansionFor(config, bot),
+      ...(config.wikiInboxEnabled === true ? [bot.compiledWiki?.root ?? null] : [])])) : '';
     return { bot, config, owner, available, fingerprint };
   };
   function reconcile() {
@@ -389,6 +513,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     return !closed && ctx.available && ctx.config?.enabled === true && ctx.owner === owner
       && ctx.fingerprint === state.authority && epoch === state.configEpoch;
   };
+  const canContinueWikiApply = (): boolean => evidenceAuthoritySettled || store.read().readySource === undefined;
   const currentRun = (id: string, epoch: number, owner: string, expected: ImprovementRun['state']) => {
     if (!valid(epoch, owner)) return undefined;
     const run = store.read().run;
@@ -596,6 +721,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   };
   const applyOptions = {
     appId, dataDir, store, publishing,
+    wikiInbox: () => resolveWikiInboxInput(deps.bot(), dataDir),
     current: (proposal: Pick<ImprovementProposal, 'epoch' | 'owner'>) => valid(proposal.epoch, proposal.owner),
     allowedSkills: () => new Set(candidates(true).map(c => c.path)
       .filter(path => deps.bot().oncallSelfImprovement?.skillPaths.includes(path))),
@@ -656,13 +782,41 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     } finally { if (checking === entry) checking = undefined; }
   }
 
+  const wikiCardRefreshInFlight = new Set<string>();
   async function refreshCard(id: string): Promise<void> {
+    if (wikiCardRefreshInFlight.has(id)) return;
+    wikiCardRefreshInFlight.add(id);
     try {
       if (closed || !eligible(deps.bot())) return;
       const proposal = store.readProposal(id);
-      if (!proposal || !proposal.notification.messageId || deps.owner() !== proposal.owner || proposal.state === 'pending') return;
+      if (!proposal || deps.owner() !== proposal.owner) return;
+      const clearWikiRefresh = () => {
+        if (!proposal.wikiCardRefreshPending) return;
+        store.transaction(state => {
+          const current = state.proposals.find(item => item.id === id);
+          if (!current?.wikiCardRefreshPending || current.state !== proposal.state
+            || current.version !== proposal.version
+            || JSON.stringify(current.wikiInbox) !== JSON.stringify(proposal.wikiInbox)) {
+            return { value: undefined, changed: false };
+          }
+          delete current.wikiCardRefreshPending;
+          return { value: undefined };
+        });
+      };
+      if (proposal.state === 'pending' || !proposal.notification.messageId) {
+        clearWikiRefresh();
+        return;
+      }
       await deps.refreshCard?.(proposal, () => !closed && eligible(deps.bot()) && deps.owner() === proposal.owner);
+      clearWikiRefresh();
     } catch { /* Decisions and batch outcomes are persisted independently of the DM. */ }
+    finally { wikiCardRefreshInFlight.delete(id); }
+  }
+
+  function refreshSettledWikiCards(): void {
+    for (const proposal of store.read().proposals) {
+      if (proposal.wikiCardRefreshPending) void refreshCard(proposal.id);
+    }
   }
 
   type Start = { status: string; id?: string };
@@ -679,7 +833,9 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       if (store.read().readySource) evidenceAuthoritySettled = false;
       mkdirSync(dirname(store.path), { recursive: true, mode: 0o700 });
       void withFileLock(store.path + '.run', async () => {
-        if (!eligible(deps.bot()) || !recoverInterrupted(applyOptions)) { respond({ status: 'paused' }); return; }
+        const recovery = recoverInterrupted(applyOptions, { allowWikiContinuation: canContinueWikiApply() });
+        refreshSettledWikiCards();
+        if (!eligible(deps.bot()) || !recovery.settled || recovery.deferredWiki) { respond({ status: 'paused' }); return; }
         const initial = reconcile();
         controller = cancel;
         if (!initial.owner || (actor && initial.owner !== actor) || !initial.available || !initial.config?.enabled) { respond({ status: 'paused' }); return; }
@@ -797,10 +953,20 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
               : undefined });
           if (!valid(epoch, owner)) throw new Error('authority_changed');
           const dropped: DroppedEdit[] = [];
+          const wikiNotes: ImprovementWikiNote[] = [];
+          const wikiTarget = settings.wikiInboxEnabled === true
+            ? validateWikiInboxTarget(resolveWikiInboxInput(deps.bot(), dataDir))
+            : undefined;
+          const wikiInboxEnabled = wikiTarget?.ok === true;
+          const wikiRoot = wikiTarget?.ok ? wikiTarget.canonicalRoot : undefined;
+          const existingWikiFactDigests = wikiTarget?.ok
+            ? collectKnownWikiFactDigests(store, wikiTarget)
+            : undefined;
           const budgetGaps = new Set(coverage.chatsSkipped.filter(gap => gap.reason === 'evidence_budget').map(gap => gap.chatId));
           const edits = await analyzeImprovement(provider, targets, evidence, signal, dropped,
             (done, total) => progress({ stage: 'analyzing', done, total }), {
               reviewPrompt: settings.reviewPrompt, analyzerKind: settings.analyzer.kind,
+              ...(wikiInboxEnabled ? { wikiInboxEnabled: true, wikiNotes, existingWikiFactDigests } : {}),
               onEvidenceOmitted: omitted => {
                 coverage.truncated = true;
                 for (const { chatId } of omitted) {
@@ -828,10 +994,16 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
               return { value: undefined };
             }
             state.run.state = 'done';
-            if (edits.length) {
-              const ids = new Set(edits.flatMap(edit => edit.evidenceIds));
-              store.addProposal(state, { id: runId, version: sha256(JSON.stringify(edits)), nonce: randomUUID(),
-                epoch, owner, createdAt: deps.now(), state: 'pending', edits, coverage,
+            if (edits.length || wikiNotes.length) {
+              const ids = new Set([
+                ...edits.flatMap(edit => edit.evidenceIds),
+                ...wikiNotes.flatMap(note => note.evidenceIds),
+              ]);
+              const versionPayload = wikiNotes.length ? { edits, wikiNotes } : edits;
+              store.addProposal(state, { id: runId, version: sha256(JSON.stringify(versionPayload)), nonce: randomUUID(),
+                epoch, owner, createdAt: deps.now(), state: 'pending', edits,
+                ...(wikiNotes.length ? { wikiNotes, ...(wikiRoot ? { wikiRoot } : {}) } : {}),
+                coverage,
                 evidence: evidence.filter(e => ids.has(e.id))
                   .map(({ text: _text, context: _context, archivedTrace: _archive, ...ref }) => ref),
                 notification: { state: 'pending' }, ...(dropped.length ? { dropped: dropped.slice(0, 12) } : {}) });
@@ -880,7 +1052,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   }
 
   function decide(input: { id: string; version: string; owner: string; decision: 'approve' | 'reject';
-    selected?: string[]; card?: { nonce: string; messageId: string } }): string {
+    selected?: string[]; includeWikiNotes?: boolean; card?: { nonce: string; messageId: string } }): string {
     reconcile();
     return store.transaction(state => {
       const proposal = state.proposals.find(p => p.id === input.id);
@@ -890,10 +1062,29 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       }
       if (proposal.state !== 'pending') return { value: proposal.state, changed: false };
       if (!valid(proposal.epoch, proposal.owner)) return { value: 'superseded', changed: false };
-      if (input.selected && (!input.selected.length || !input.selected.every(id => proposal.targetIds.includes(id)))) {
+      if (input.includeWikiNotes !== undefined && typeof input.includeWikiNotes !== 'boolean') {
+        return { value: 'invalid_targets', changed: false };
+      }
+      const hasWikiNotes = proposal.hasWikiNotes === true;
+      const includeWikiNotes = input.decision === 'approve' && hasWikiNotes && input.includeWikiNotes === true;
+      if (input.selected && !input.selected.every(id => proposal.targetIds.includes(id))) {
+        return { value: 'invalid_targets', changed: false };
+      }
+      const effectiveEditCount = input.selected ? input.selected.length : proposal.targetIds.length;
+      if (input.decision === 'approve') {
+        if (hasWikiNotes && effectiveEditCount === 0 && !includeWikiNotes) {
+          return { value: 'wiki_notes_confirmation_required', changed: false };
+        }
+        if (input.selected && !input.selected.length && !includeWikiNotes) {
+          return { value: 'invalid_targets', changed: false };
+        }
+      } else if (input.selected && !input.selected.length && !hasWikiNotes) {
         return { value: 'invalid_targets', changed: false };
       }
       if (input.selected) proposal.selected = [...new Set(input.selected)];
+      if (input.decision === 'approve' && hasWikiNotes) {
+        proposal.includeWikiNotes = includeWikiNotes;
+      }
       proposal.state = input.decision === 'approve' ? 'approved' : 'rejected';
       return { value: proposal.state };
     });
@@ -930,18 +1121,42 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
 
   function processApproved(proposals: ImprovementState['proposals']): void {
     // A fallback loss may supersede approvals while its probe is in flight.
-    // Applied-proposal publications are independent and must keep progressing.
-    if (evidenceAuthoritySettled) {
-      for (const proposal of proposals) {
-        if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
+    // Applied-proposal publications are independent and must keep progressing;
+    // interrupted wiki-only and pending wikiInbox continuations wait until
+    // fallback authority is settled, or settle immediately on invalidation/revocation.
+    const wikiAllowed = canContinueWikiApply();
+    for (const proposal of proposals) {
+      try {
+        if (evidenceAuthoritySettled && proposal.state === 'approved') {
+          applyImprovement(applyOptions, proposal.id);
+        } else if (isPendingWikiOnlyApplying(proposal)) {
+          if (wikiAllowed || !applyOptions.current(proposal)) {
+            recoverImprovement(applyOptions, proposal.id);
+          } else if (readiness && readinessEpoch === proposal.epoch && REVOKED_AUTHORITY_STATES.has(readiness.state)) {
+            abortPendingWikiInbox(applyOptions, proposal.id, readiness.state);
+          }
+        } else if (proposal.state === 'applied' && proposal.wikiInbox?.status === 'pending') {
+          if (wikiAllowed || !applyOptions.current(proposal)) {
+            applyImprovement(applyOptions, proposal.id);
+          } else if (readiness && readinessEpoch === proposal.epoch && REVOKED_AUTHORITY_STATES.has(readiness.state)) {
+            abortPendingWikiInbox(applyOptions, proposal.id, readiness.state);
+          }
+        }
+      } catch {
+        logger.warn('[oncall-improvement] proposal application unavailable');
       }
     }
     void processPublications().catch(() => {});
   }
 
   function processApplies(): void {
-    if (!recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
-    processApproved(store.read().proposals);
+    try {
+      const recovery = recoverInterrupted(applyOptions, { allowWikiContinuation: canContinueWikiApply() });
+      if (!recovery.settled || !eligible(deps.bot())) return;
+      processApproved(store.read().proposals);
+    } finally {
+      refreshSettledWikiCards();
+    }
   }
 
   function status(owner: string, before?: string) {
@@ -975,6 +1190,16 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         id: p.id, version: p.version, createdAt: p.createdAt, state: p.state, coverage: p.coverage, evidence: p.evidence,
         notification: p.notification.state, error: p.error, hasSnapshot: !!p.snapshots?.length, selected: p.selected, dropped: p.dropped,
         publications: p.publications,
+        ...(p.wikiNotes?.length ? {
+          wikiNotes: p.wikiNotes,
+          wikiNotePreviews: p.wikiNotes.map(note => {
+            try { return formatWikiInboxNotePreview(p.id, p.createdAt, note); }
+            catch { return { markdown: note.body, lineCount: note.body.split('\n').length, maxLines: 50, truncated: false, sha256: '', factDigest: '' }; }
+          }),
+        } : {}),
+        ...(p.includeWikiNotes !== undefined ? { includeWikiNotes: p.includeWikiNotes } : {}),
+        ...(p.wikiRoot ? { wikiRoot: p.wikiRoot } : {}),
+        ...(p.wikiInbox ? { wikiInbox: p.wikiInbox } : {}),
         snapshot: p.snapshots?.map(s => ({ kind: s.file.kind, path: s.file.kind === 'skill' ? s.file.path : undefined,
           existed: s.before !== null, expectedNewSha256: s.expectedNewSha256 })),
         edits: p.edits.map(e => ({ targetId: e.targetId, kind: e.target.kind, path: e.target.kind === 'skill' ? e.target.path : undefined,
@@ -1123,27 +1348,39 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       return deps.owner() === owner && rollbackImprovement(applyOptions, id, owner, version);
     },
     async tick() {
-      if (closed || !recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
-      const ctx = reconcile();
-      if (!ctx.config && !ctx.state.proposals.length && !ctx.state.resultNotices?.length) return;
-      migratePendingFailure(ctx);
-      migratePendingProposals(ctx.state);
-      void deliverResults().catch(() => {});
-      if (ctx.available && ctx.owner && ctx.config?.enabled) {
-        const due = improvementWindow(ctx.config, deps.now());
-        const canRun = ctx.state.run?.state === 'running' || (due.dueAt !== undefined && due.dueAt <= deps.now()
-          && due.dueAt > (ctx.state.scheduleSince ?? 0) && ctx.state.daily[due.date] === undefined);
-        const refreshDue = !readiness || deps.now() - readiness.checkedAt >= 120_000
-          || waitingForGroups(readiness) && ((canRun && due.dueAt !== undefined && readiness.checkedAt < due.dueAt)
-            || !isDeepStrictEqual(checkedGroups, deps.groups()));
-        if (canRun && (ctx.state.run?.state === 'running' || !waitingForGroups(readiness) || refreshDue)) void launch();
-        else if (!running && !checking && refreshDue) {
-          await permission(ctx, AbortSignal.timeout(28_000));
+      if (closed) return;
+      try {
+        const recovery = recoverInterrupted(applyOptions, { allowWikiContinuation: canContinueWikiApply() });
+        if (!recovery.settled || !eligible(deps.bot())) return;
+        const ctx = reconcile();
+        if (!ctx.config && !ctx.state.proposals.length && !ctx.state.resultNotices?.length) return;
+        migratePendingFailure(ctx);
+        migratePendingProposals(ctx.state);
+        void deliverResults().catch(() => {});
+        if (ctx.available && ctx.owner && ctx.config?.enabled) {
+          const due = improvementWindow(ctx.config, deps.now());
+          const canRun = ctx.state.run?.state === 'running' || (due.dueAt !== undefined && due.dueAt <= deps.now()
+            && due.dueAt > (ctx.state.scheduleSince ?? 0) && ctx.state.daily[due.date] === undefined);
+          const refreshDue = !readiness || deps.now() - readiness.checkedAt >= 120_000
+            || waitingForGroups(readiness) && ((canRun && due.dueAt !== undefined && readiness.checkedAt < due.dueAt)
+              || !isDeepStrictEqual(checkedGroups, deps.groups()));
+          const needsWikiAuthorityProbe = hasPendingWikiContinuation(ctx.state.proposals)
+            && !canContinueWikiApply()
+            && (!readiness || readinessEpoch !== ctx.state.configEpoch
+              || (!REVOKED_AUTHORITY_STATES.has(readiness.state) && readiness.state !== 'temporarily_unavailable'));
+          if (canRun && !recovery.deferredWiki && (ctx.state.run?.state === 'running' || !waitingForGroups(readiness) || refreshDue)) void launch();
+          else if (!running && !checking && (refreshDue || needsWikiAuthorityProbe)) {
+            await permission(ctx, AbortSignal.timeout(28_000));
+          }
         }
+        if (closed) return;
+        // Run against fresh store proposals after any probe started above so a
+        // pending authority transition (or revocation) cannot race an approval or
+        // wiki-only continuation into writing.
+        processApproved(store.read().proposals);
+      } finally {
+        refreshSettledWikiCards();
       }
-      // Run after any probe started above so a pending authority transition
-      // cannot race an approval into the applied state.
-      processApproved(ctx.state.proposals);
     },
   };
 }
@@ -1158,7 +1395,7 @@ export function startOncallImprovement(appId: string, dataDir: string) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const recover = () => {
       timer = undefined;
-      try { if (recoverInterrupted(options)) return; }
+      try { if (recoverInterrupted(options).settled) return; }
       catch { /* Local store/lock errors are retried without starting the runtime. */ }
       timer = setTimeout(recover, 5000);
       timer.unref?.();

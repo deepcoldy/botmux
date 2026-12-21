@@ -146,6 +146,8 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 96px;
 }
 
 .fh-time-divider {

@@ -7,6 +7,13 @@ import { botDefaultsPayload, botStatusPayload, botSummaryPayload, brandMapByAppI
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 
 describe('dashboard bot payload helpers', () => {
+  it('preserves group trace settings without enabling Oncall', () => {
+    const defaultOncall = { enabled: false, workingDir: '', traceDir: '/trace',
+      traceScope: 'all_chats' as const, traceIncludePrivate: true,
+      traceGroupNameRegexEnabled: false, traceGroupNameRegex: '^incident' };
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { defaultOncall }).defaultOncall).toEqual(defaultOncall);
+  });
+
   it('keeps saved document delivery choices in online and offline rows, defaulting missing or malformed values off', () => {
     for (const [saved, expected] of [[true, true], [false, false], [undefined, false], ['true', false], [null, false]]) {
       const raw = { larkBotDocumentDelivery: saved };

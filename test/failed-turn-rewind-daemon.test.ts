@@ -57,8 +57,9 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
   LoggerLevel: { info: 2 },
 }));
 
-import { initWorkerPool, sendWorkerInput, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
-import { recordFailedTurnTerminal } from '../src/core/failed-turn-recovery.js';
+import { type WorkerPoolCallbacks, initWorkerPool, sendWorkerInput, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
+import { trustedCallerForScheduledTask } from '../src/core/scheduled-turn-provenance.js';
+import { failedTurnCaller, recordFailedTurnTerminal } from '../src/core/failed-turn-recovery.js';
 import { failedTurnRewindInFlight } from '../src/core/failed-turn-rewind.js';
 import { rememberLastCliInput } from '../src/core/session-manager.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
@@ -66,7 +67,7 @@ import { armTriggerFinalSuppression } from '../src/core/trigger-final-suppressio
 import { setDefaultLocale, t } from '../src/i18n/index.js';
 import { lookupCliDisplayName } from '../src/adapters/cli/display-names.js';
 import type { DaemonSession } from '../src/core/types.js';
-import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
+import type { ScheduledTask, DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 setDefaultLocale('zh');
 
@@ -77,8 +78,10 @@ const repeatLine = (count: number) => t('card.turn_failed.field_repeat', { count
 
 let sessionReply: ReturnType<typeof vi.fn>;
 let cardIds: string[];
+let scheduledTask: ScheduledTask | undefined;
 
 beforeEach(() => {
+  scheduledTask = undefined;
   cliId = 'claude-code';
   updateMessage.mockReset();
   updateMessage.mockImplementation(async () => {});
@@ -89,9 +92,11 @@ beforeEach(() => {
     getSessionWorkingDir: () => '/tmp',
     getActiveCount: () => 1,
     closeSession: vi.fn(),
-    // daemon.ts records the failed turn for /retry the same way.
-    onTurnTerminal: (ds: DaemonSession, terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }>, context: { workerGeneration: number }) =>
-      recordFailedTurnTerminal(ds, terminal, { workerGeneration: context.workerGeneration, caller: undefined, silent: false }),
+    loadScheduledTaskForIdentity: () => scheduledTask,
+    // Mirror the daemon's snapshot before it releases interactive turn state.
+    onTurnTerminal: (ds: DaemonSession, terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }>,
+      context: Parameters<NonNullable<WorkerPoolCallbacks['onTurnTerminal']>>[2]) =>
+      recordFailedTurnTerminal(ds, terminal, { ...context, caller: failedTurnCaller(ds, terminal.turnId, context), silent: false }),
   } as any);
 });
 
@@ -135,6 +140,78 @@ function session() {
   const failureCards = () => sessionReply.mock.calls.map(call => String((call as unknown[])[1])).filter(body => body.includes(failedTitle));
   return { ds, worker, toWorker, fromWorker, failed, rewound, input, failureCards };
 }
+
+describe('scheduled failure identity at the worker boundary', () => {
+  it.each([true, false])('retires live authority and records only a verified principal (open id present: %s)', async withOpenId => {
+    cliId = 'codex';
+    const s = session();
+    s.ds.session.larkAppId = s.ds.larkAppId;
+    s.ds.session.ownerOpenId = 'ou_unrelated';
+    const turnId = 'schedule:direct01:11111111-1234-1234-1234-123456789abc';
+    scheduledTask = {
+      id: 'direct01', name: 'check', schedule: 'every 30m', prompt: 'check',
+      workingDir: '/repo', larkAppId: s.ds.larkAppId, chatId: s.ds.chatId,
+      enabled: true, createdAt: '2026-10-15T00:00:00.000Z', ownerUnionId: 'on_original',
+      ...(withOpenId ? { ownerOpenId: 'ou_original' } : {}),
+    };
+    const original = trustedCallerForScheduledTask(scheduledTask, s.ds.larkAppId)!;
+    s.input(turnId, 'scheduled input', { trustedCaller: original });
+    expect(s.ds.scheduledTurnCallers?.get(turnId)).toEqual(original);
+    scheduledTask = { ...scheduledTask, ownerOpenId: 'ou_changed', ownerUnionId: 'on_changed' };
+    await s.failed(turnId, { errorCode: 'codex_rate_limited' });
+    expect(s.ds.scheduledTurnCallers).toBeUndefined();
+    const failure = s.ds.session.lastFailedTurn;
+    expect(failure?.turnId).toBe(turnId);
+    if (withOpenId) {
+      expect(failure?.trustedCaller).toEqual(original);
+      expect(failure?.capacityReplay).toBeDefined();
+    } else {
+      expect(failure?.trustedCaller).toBeUndefined();
+      expect(failure?.capacityReplay).toBeUndefined();
+    }
+    const first = structuredClone(failure);
+    // An exact redelivery of the same terminal reuses the first record.
+    await s.failed(turnId, { errorCode: 'codex_rate_limited' });
+    expect(s.ds.session.lastFailedTurn).toEqual(first);
+    // A same-status terminal with a different failure code is a semantic update,
+    // not a duplicate: the new evidence is recorded while the watchdog key and
+    // the verified principal stay bound to the first failure.
+    await s.failed(turnId, { errorCode: 'rate_limit_exceeded' });
+    expect(s.ds.session.lastFailedTurn?.errorCode).toBe('rate_limit_exceeded');
+    expect(s.ds.session.lastFailedTurn?.failedAt).toBe(first.failedAt);
+    expect(s.ds.session.lastFailedTurn?.trustedCaller).toEqual(first.trustedCaller);
+  });
+
+  it('keeps a later worker-generation auth terminal instead of dropping it as a duplicate', async () => {
+    cliId = 'traex';
+    const s = session();
+    s.ds.session.larkAppId = s.ds.larkAppId;
+    const turnId = 'schedule:direct01:22222222-2222-2222-2222-222222222222';
+    scheduledTask = {
+      id: 'direct01', name: 'check', schedule: 'every 30m', prompt: 'check',
+      workingDir: '/repo', larkAppId: s.ds.larkAppId, chatId: s.ds.chatId,
+      enabled: true, createdAt: '2026-10-15T00:00:00.000Z',
+      ownerOpenId: 'ou_original', ownerUnionId: 'on_original',
+    };
+    const original = trustedCallerForScheduledTask(scheduledTask, s.ds.larkAppId)!;
+    s.input(turnId, 'scheduled input', { trustedCaller: original });
+    await s.failed(turnId, { errorCode: 'codex_rate_limited' });
+    const firstFailedAt = s.ds.session.lastFailedTurn?.failedAt;
+    expect(firstFailedAt).toBeTruthy();
+    // Worker replacement resumes the same execution; the new producer reports a
+    // real authentication failure with direct proof and a prompt checkpoint.
+    await s.failed(turnId, {
+      errorCode: 'codex_auth_failed', directFailure: true,
+      traexPromptCheckpoint: { nativeTurnId: 'nt-2', promptHash: 'hash-2' } as any,
+    });
+    const updated = s.ds.session.lastFailedTurn;
+    expect(updated?.errorCode).toBe('codex_auth_failed');
+    expect(updated?.directFailure).toBe(true);
+    expect(updated?.traexPromptCheckpoint).toMatchObject({ nativeTurnId: 'nt-2', promptHash: 'hash-2' });
+    expect(updated?.failedAt).toBe(firstFailedAt);
+    expect(updated?.trustedCaller).toEqual(original);
+  });
+});
 
 describe('a turn that failed without output, then more input (daemon side)', () => {
   it('records the failure as direct, sends the next input with the failed one, and keeps ONE card counting the failures', async () => {

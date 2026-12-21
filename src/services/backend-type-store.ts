@@ -16,7 +16,7 @@
 import type { BackendType } from '../adapters/backend/types.js';
 import { config } from '../config.js';
 import { zeroPromptBackendChangeError } from './bot-config-invariants.js';
-import { rmwBotEntry } from './config-store.js';
+import { currentBotConfigInvariantContext, rmwBotEntry } from './config-store.js';
 import { getBot } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 
@@ -44,7 +44,9 @@ export async function updateBotBackendType(
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
 
   const r = await rmwBotEntry<{ error?: string }>(larkAppId, (entry) => {
-    const error = zeroPromptBackendChangeError(entry, entry.cliId, backendType, config.daemon.backendType);
+    const error = zeroPromptBackendChangeError(
+      entry, entry.cliId, backendType, config.daemon.backendType, currentBotConfigInvariantContext(),
+    );
     if (error) return { write: false, result: { error } };
     if (backendType) entry.backendType = backendType;
     else delete entry.backendType;  // omit key → "absent = follow daemon default"

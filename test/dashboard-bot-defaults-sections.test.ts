@@ -33,6 +33,52 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+describe('WorkingDirSection trace shortcut', () => {
+  it.each([undefined, '/repo'])('opens recording settings without changing the ordinary directory mode (%s)', async defaultWorkingDir => {
+    const onOpenTraces = vi.fn();
+    const onOpenMemory = vi.fn();
+    const onOpenOncall = vi.fn();
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { larkAppId: 'app_trace', defaultWorkingDir }, onOpenTraces, onOpenMemory, onOpenOncall, patchBot, putCardPref: vi.fn(),
+      }));
+    });
+    activeRenderers.push(renderer);
+    await act(async () => renderer.root.findByProps({ 'data-action': 'open-traces' }).props.onClick());
+    expect(onOpenTraces).toHaveBeenCalledOnce();
+    await act(async () => renderer.root.findByProps({ 'data-action': 'open-memory' }).props.onClick());
+    expect(onOpenMemory).toHaveBeenCalledOnce();
+    expect(onOpenOncall).not.toHaveBeenCalled();
+    expect(patchBot).not.toHaveBeenCalled();
+    expect(renderer.root.findAllByProps({ 'data-input': 'oncallTraceDir' })).toHaveLength(0);
+  });
+
+  it('keeps the long-term memory shortcut outside the inert workspace AgentManagedLock container', async () => {
+    const onOpenMemory = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { larkAppId: 'app_agent_locked', defaultWorkingDir: '/repo' },
+        lock: { id: 'agent-1', name: 'Ops Agent', sections: ['workspace'] },
+        onOpenTraces: vi.fn(),
+        onOpenMemory,
+        onOpenOncall: vi.fn(),
+        patchBot: vi.fn(),
+        putCardPref: vi.fn(),
+      }));
+    });
+    activeRenderers.push(renderer);
+    const lockBody = renderer.root.findByProps({ className: 'bd-agent-lock-body' });
+    expect(lockBody.props.inert).toBe(true);
+    expect(lockBody.findAllByProps({ 'data-action': 'open-memory' })).toHaveLength(0);
+    const memoryButton = renderer.root.findByProps({ 'data-action': 'open-memory' });
+    await act(async () => memoryButton.props.onClick());
+    expect(onOpenMemory).toHaveBeenCalledOnce();
+  });
+});
+
 describe('WorkingDirSection automatic worktree notices', () => {
   it.each([undefined, true])('requires confirmation of a notice change while keeping ordinary directory saves compatible (%s)', async confirmedNotify => {
     const request = vi.fn(async (_method: string, _url: string, body: any) => ({ ok: true, status: 200, body: {
@@ -85,12 +131,35 @@ describe('WorkingDirSection automatic worktree notices', () => {
     await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
     expect(request).toHaveBeenCalledWith('PUT', '/api/bots/app_worktree/working-dir-mode', {
       mode: 'default', workingDir: '/repo', autoWorktree: true, autoWorktreeNotify: false,
+      autoWorktreeFailClosed: false,
     });
     expect(patchBot).toHaveBeenCalledWith('app_worktree', expect.objectContaining({ defaultWorkingDirAutoWorktreeNotify: false }));
     await act(async () => renderer.update(element({ ...bot, defaultWorkingDirAutoWorktreeNotify: false })));
     expect(notice().props.checked).toBe(false);
     await act(async () => renderer.update(element({ ...bot, defaultWorkingDirAutoWorktreeNotify: true })));
     expect(notice().props.checked).toBe(true);
+  });
+  it('rejects an unconfirmed fail-closed change from an older daemon', async () => {
+    const request = vi.fn(async (_method: string, _url: string, body: any) => ({ ok: true, status: 200, body: {
+      ok: true, defaultWorkingDir: body.workingDir, defaultWorkingDirAutoWorktree: body.autoWorktree,
+      defaultWorkingDirAutoWorktreeNotify: body.autoWorktreeNotify,
+      // Older daemon: no defaultWorkingDirAutoWorktreeFailClosed response field.
+    } }));
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { larkAppId: 'app_old_fail_closed', defaultWorkingDir: '/repo', defaultWorkingDirAutoWorktree: true },
+        patchBot, putCardPref: vi.fn(), capabilities: { autoStart: false } as any,
+      })));
+    });
+    activeRenderers.push(renderer);
+    await act(async () => renderer.root.findByProps({ 'data-input': 'autoWorktreeFailClosed' }).props.onChange({ currentTarget: { checked: true } }));
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    expect(patchBot).not.toHaveBeenCalled();
+    const status = renderer.root.findAll(node => node.props.attr?.['data-status'] !== undefined)[0];
+    expect(status.props.status?.ok).not.toBe(true);
+    expect(status.props.status?.text).toBeTruthy();
   });
 });
 

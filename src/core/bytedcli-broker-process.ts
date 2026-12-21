@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { constants, accessSync, existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, delimiter, relative, resolve } from 'node:path';
-import { BYTEDCLI_AUDITED_RELEASE, assertBytedcliAuditedRelease } from './bytedcli-operation-policy.js';
+import { assertBytedcliAuditedRelease } from './bytedcli-operation-policy.js';
 import type { BytedcliExecErrorCode, BytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
 import { snapshotBytedcliDbCodeCopy, snapshotBytedcliRuntimeTrees, snapshotBytedcliTrustedFiles } from './bytedcli-runtime-integrity.js';
 import { BYTEDCLI_HOST_NETWORK_KEYS } from './bytedcli-host-network.js';
 import type { BytedcliTrustedPythonRuntime } from './bytedcli-python-runtime.js';
+import type { BytedcliTrustedOfficialPackRuntime } from './bytedcli-official-pack.js';
 
 export class BytedcliBrokerError extends Error {
   constructor(readonly code: BytedcliExecErrorCode, readonly upstream?: BytedcliUpstreamDiagnostics) { super(code); this.name = 'BytedcliBrokerError'; }
@@ -16,6 +18,7 @@ export interface BytedcliTrustedCli {
   readonly protectedPaths?: readonly string[];
   readonly dbRuntime?: BytedcliTrustedDbRuntime;
   readonly pythonRuntime?: BytedcliTrustedPythonRuntime;
+  readonly officialPackRuntime?: BytedcliTrustedOfficialPackRuntime;
 }
 
 /** Reuse only a completed, still-valid discovery. In-flight probes keep their
@@ -57,6 +60,10 @@ export interface BytedcliChildInvocation {
   readonly env: Readonly<NodeJS.ProcessEnv>; readonly signal: AbortSignal;
   readonly timeoutMs: number; readonly outputLimitBytes: number;
   readonly reserveOutput?: (bytes: number) => boolean; readonly onDispatch?: () => void;
+  /** Claim the gated direct child synchronously after spawn, before the runner
+   * releases its start token. The wrapper waits on stdin before exec, so a parent
+   * killed before/after the claim can never leave an unregistered real child. */
+  readonly claimBeforeExec?: (pid: number) => void;
 }
 export interface BytedcliChildResult { readonly stdout: Buffer; readonly stderr: Buffer; readonly exitCode: number }
 export type BytedcliChildRunner = (invocation: BytedcliChildInvocation) => Promise<BytedcliChildResult>;
@@ -73,6 +80,7 @@ export function bytedcliMinimalEnv(home: string, cwd: string, path: string, netw
     // sentinel blocks its fallback installer; reviewed RDS replaces it only
     // with a frozen preinstalled binary after preflight.
     DB_CLI_BINARY: '/dev/null', BYTEDCLI_DB_NO_AUTO_UPDATE: '1',
+    BYTECLOUD_OFFICIAL_PACK_PATH: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
     GIT_CEILING_DIRECTORIES: cwd, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_COUNT: '4',
     GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
@@ -93,17 +101,36 @@ export const runBoundedBytedcliChild: BytedcliChildRunner = async invocation => 
   return await new Promise((resolveResult, reject) => {
     let failure: BytedcliExecErrorCode | undefined; let total = 0; let done = false;
     const stdout: Buffer[] = []; const stderr: Buffer[] = [];
-    const child = spawn(invocation.executable, [...invocation.argv], { cwd: invocation.cwd,
-      env: { ...invocation.env }, shell: false, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+    const claim = invocation.claimBeforeExec;
+    const execFailureMarker = claim ? `botmux-gate-exec-failed-${randomUUID()}` : undefined;
+    // The fixed shell only reads a start token and execs the already-frozen host
+    // executable. Until then its stdin EOF (including parent SIGKILL) exits the
+    // wrapper without running the real child. exec preserves the claimed PID and
+    // detached process group, so the existing lock and kill semantics continue.
+    // A successful exec erases the EXIT trap; an exec failure exits the shell and
+    // emits an unguessable marker, distinguishing it from a real child's 126/127.
+    const gateScript = 'IFS= read -r ready && [ "$ready" = start ] || exit 0; '
+      + `trap 'printf "%s\\n" "${execFailureMarker}" >&2' EXIT; exec "$@"`;
+    const command = claim
+      ? ['/bin/sh', '-c', gateScript, 'bytedcli-gate', invocation.executable, ...invocation.argv]
+      : [invocation.executable, ...invocation.argv];
+    const child = spawn(command[0]!, command.slice(1), { cwd: invocation.cwd,
+      env: { ...invocation.env }, shell: false, detached: process.platform !== 'win32',
+      stdio: [claim ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     const killGroup = () => {
       try { if (child.pid && process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); } catch { /* already gone */ }
-      child.stdout?.destroy(); child.stderr?.destroy();
+      child.stdin?.destroy(); child.stdout?.destroy(); child.stderr?.destroy();
     };
     const fail = (code: BytedcliExecErrorCode) => { if (!failure) failure = code; killGroup(); };
     const abort = () => fail('cancelled'); const timer = setTimeout(() => fail('timeout'), Math.max(1, invocation.timeoutMs));
     invocation.signal.addEventListener('abort', abort, { once: true });
     child.once('spawn', () => {
-      try { invocation.onDispatch?.(); } catch { fail('execution_stale'); }
+      if (done || failure) return;
+      try {
+        invocation.onDispatch?.();
+        // Publish the token only after the synchronous claim below has returned.
+        if (claim) child.stdin!.end('start\n');
+      } catch { child.stdin?.destroy(); fail('execution_stale'); }
       if (invocation.signal.aborted) abort();
     });
     const collect = (target: Buffer[], chunk: Buffer) => {
@@ -115,9 +142,18 @@ export const runBoundedBytedcliChild: BytedcliChildRunner = async invocation => 
     const finish = (exitCode: number | null) => {
       if (done) return; done = true; clearTimeout(timer); invocation.signal.removeEventListener('abort', abort); killGroup();
       if (failure) reject(new BytedcliBrokerError(failure));
+      else if (execFailureMarker && Buffer.concat(stderr).includes(execFailureMarker)) reject(new BytedcliBrokerError('executor_unavailable'));
       else resolveResult({ stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), exitCode: exitCode ?? 1 });
     };
     child.once('error', () => { failure = 'executor_unavailable'; finish(1); }); child.once('close', finish);
+    if (claim) {
+      try {
+        if (!child.pid || !child.stdin) throw new Error('gated child unavailable');
+        child.stdin.on('error', () => { /* close/exit reports a failed gate */ });
+        claim(child.pid);
+        if (invocation.signal.aborted) { child.stdin.destroy(); fail('cancelled'); }
+      } catch { child.stdin?.destroy(); fail('execution_stale'); }
+    }
   });
 };
 
@@ -203,7 +239,7 @@ export async function discoverBytedcliTrustedCli(options: {
     const result = await run({ ...invocation, argv: [entrypoint, '--version'] });
     if (result.exitCode !== 0 || !stillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
     assertBytedcliAuditedRelease(result.stdout.toString().trim());
-    return Object.freeze({ executable: runtime, prefixArgs: Object.freeze([entrypoint]), path, version: BYTEDCLI_AUDITED_RELEASE,
+    return Object.freeze({ executable: runtime, prefixArgs: Object.freeze([entrypoint]), path, version: result.stdout.toString().trim(),
       protectedPaths: Object.freeze([...new Set([...trees!.protectedPaths, runtime, dirname(runtime), ...searchPath])]), stillCurrent });
   }
   throw new BytedcliBrokerError('executor_unavailable');

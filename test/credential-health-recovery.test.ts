@@ -95,6 +95,71 @@ describe('actual native worker credential domain', () => {
     expect(ds.session.lastFailedTurn!.authentication).toEqual({ domain, revision: 1 });
     expect(health.read(domain)).toMatchObject({ state: 'auth-required', revision: 1 });
   });
+
+  it('enriches an identical scheduled auth terminal redelivered by the current generation', () => {
+    const f = fixture(); vi.stubEnv('TRAE_HOME', f.root); vi.stubEnv('PATH', '/usr/bin:/bin');
+    vi.stubEnv('TRAECLI_PERSONAL_ACCESS_TOKEN', undefined); vi.stubEnv('TRAECLI_ACCESS_TOKEN', undefined);
+    vi.spyOn(botRegistry, 'getBot').mockReturnValue({ config: {} } as ReturnType<typeof botRegistry.getBot>);
+    vi.spyOn(botRegistry, 'getOwnerOpenId').mockReturnValue(undefined);
+    vi.spyOn(loginTarget, 'resolveTraeLoginTarget').mockReturnValue({ root: f.root, bin: '/native/traecli', env: { ...process.env } });
+    vi.spyOn(cliRegistry, 'createCliAdapterSync').mockReturnValue({ resolvedBin: '/native/traecli' } as ReturnType<typeof cliRegistry.createCliAdapterSync>);
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+    const domain = credentialDomain(f.root, '/native/traecli');
+    const turnId = 'schedule:direct01:33333333-3333-3333-3333-333333333333';
+    const ds = { larkAppId: 'app', chatId: 'oc_chat', workerGeneration: 1,
+      session: { sessionId: 's', status: 'active', cliId: 'traex', workerGeneration: 1 },
+      initConfig: { cliId: 'traex', backendType: 'pty' },
+      lastCliInputTurnId: turnId, lastUserPrompt: 'scheduled prompt', lastCliInput: 'scheduled input' } as unknown as DaemonSession;
+    const caller = { senderType: 'user', requestLarkAppId: 'app', requestUserOpenId: 'ou_original' } as const;
+    const health = modelCredentialHealthStore();
+    rememberCredentialRevision(ds);
+    expect(health.authenticated(domain, 'login-between-generations').revision).toBe(1);
+    ds.workerGeneration = 2; ds.session.workerGeneration = 2; rememberCredentialRevision(ds);
+
+    // Generation-1 historical delivery cannot borrow the generation-2 revision.
+    recordFailedTurnTerminal(ds, { turnId, status: 'failed', errorCode: 'codex_auth_failed', directFailure: true },
+      { workerGeneration: 1, caller: caller as any, silent: true });
+    expect(ds.session.lastFailedTurn!.authentication).toBeUndefined();
+    expect(health.read(domain).state).toBe('authorized');
+
+    // The identical evidence is redelivered by the current generation: the
+    // fast path must not skip current-context auth metadata and observation.
+    recordFailedTurnTerminal(ds, { turnId, status: 'failed', errorCode: 'codex_auth_failed', directFailure: true },
+      { workerGeneration: 2, caller: caller as any, silent: true });
+    expect(ds.session.lastFailedTurn!.authentication).toEqual({ domain, revision: 1 });
+    expect(health.read(domain)).toMatchObject({ state: 'auth-required', revision: 1 });
+  });
+
+  it('retries the auth observer on an exact fast-path redelivery after a transient health write failure', () => {
+    vi.spyOn(botRegistry, 'getOwnerOpenId').mockReturnValue(undefined);
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+    const health = modelCredentialHealthStore();
+    const domain = credentialDomain('/observer-retry-root', '/native/traecli');
+    const failureSpy = vi.spyOn(health, 'failure');
+    // The first observation's health write fails transiently; the observer swallows it.
+    failureSpy.mockImplementationOnce(() => { throw new Error('ENOSPC'); });
+
+    const turnId = 'schedule:direct01:77777777-7777-4777-8777-777777777777';
+    const caller = { senderType: 'user', source: 'schedule_creator', taskId: 'direct01',
+      requestLarkAppId: 'app', requestUserOpenId: 'ou_original' };
+    const ds = { larkAppId: 'app', chatId: 'oc_chat', workerGeneration: 2,
+      session: { sessionId: 's', status: 'active', workerGeneration: 2,
+        lastFailedTurn: {
+          turnId, status: 'failed', errorCode: 'codex_auth_failed', failedAt: '2026-12-19T07:00:00.000Z',
+          userPrompt: 'p', cliInput: 'i', retryCount: 0, silent: true,
+          trustedCaller: caller, authentication: { domain, revision: 0 },
+        } },
+      lastCliInputTurnId: turnId, lastUserPrompt: 'p', lastCliInput: 'i' } as unknown as DaemonSession;
+    const terminal = { turnId, status: 'failed' as const, errorCode: 'codex_auth_failed' };
+    const context = { workerGeneration: 2, caller: caller as any, silent: true };
+
+    recordFailedTurnTerminal(ds, terminal, context);
+    expect(failureSpy).toHaveBeenCalledTimes(1);
+    // Exact redelivery hits the fast reflush path and must retry the observer.
+    recordFailedTurnTerminal(ds, terminal, context);
+    expect(failureSpy).toHaveBeenCalledTimes(2);
+    expect(health.read(domain)).toMatchObject({ state: 'auth-required', revision: 0 });
+  });
 });
 
 describe('credential health metadata', () => {

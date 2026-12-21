@@ -30,7 +30,7 @@ const cliState = { options: [{ id: 'codex', label: 'Codex' }, { id: 'claude-code
 
 /** 命令面板会单独列出配置项、且平台能力表对其收窄的区块：逐项校验落点。 */
 const ONCALL_AUTOMATION_SECTIONS = ['oncall-owner-group-follow', 'oncall-auto-start'];
-const FIELD_CHECKED_SECTIONS = new Set(['card-behavior', 'slash-commands', 'sender-tag', 'role', 'feedback', 'oncall-feedback', 'oncall-self-improve', ...ONCALL_AUTOMATION_SECTIONS]);
+const FIELD_CHECKED_SECTIONS = new Set(['card-behavior', 'slash-commands', 'sender-tag', 'role', 'feedback', 'oncall-feedback', 'oncall-self-improve', 'oncall-traces', ...ONCALL_AUTOMATION_SECTIONS]);
 
 function textOf(node: ReactTestInstance | string): string {
   if (typeof node === 'string') return node;
@@ -161,7 +161,10 @@ const larkCards = async (): Promise<ReactTestInstance[]> => [
       playbookSkillName: 'oncall-playbook', skillPaths: [],
       analyzer: { kind: 'openai-compatible', endpoint: 'https://example.test/v1', model: 'fixture' } },
   })),
-  await renderCard(larkCard({ cliId: 'claude-code', agentSelectionKey: 'claude-code', replyCardMode: 'unified', usageSupported: true, costDisplaySupported: true })),
+  await renderCard(larkCard({
+    cliId: 'claude-code', agentSelectionKey: 'claude-code', replyCardMode: 'unified', usageSupported: true, costDisplaySupported: true,
+    defaultOncall: { enabled: false, traceDir: '/trace', traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^incident' },
+  })),
   await renderCard(larkCard({ cliId: 'codex-app', agentSelectionKey: 'codex-app' })),
 ];
 const wecomCards = async (): Promise<ReactTestInstance[]> => [

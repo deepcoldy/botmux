@@ -129,6 +129,43 @@
 配置仅属于同一宿主信任域；跨部署不共享签名存储时不适用。PR 不修改实际团队授权
 或重启服务。上线时应先在隔离测试群验证机器人触发、report 后再次派单、精确清理和撤权。
 
+## 机器人回合自跟进（`botTurnFollowUpGrants`，可选）
+
+v2 capability 只存在于携带它的那一个 dispatch 回合；由普通 bot 消息打开的回合（`botmux send --mention`
+派单、中转方回报、Review 结论回传）什么都不带，目标 Bot 连「到点叫醒自己」都做不到。botGrants 也覆盖不到：
+它只经由 `botmux dispatch` 签发，且群必须预先枚举。这里补一项独立的宿主服务授权，不改变上面任何路径：
+
+- **匹配**：宿主在 `scheduleDelegation.botTurnFollowUpGrants` 登记 `{ id, appIds, controllerUnionId }`。
+  只对已认证的 live 回合、且打开它的是 bot 消息（`senderType === 'bot'`、无 `source`、非 listener 观察、
+  同 app 视角）时考虑；真人、定时轮、恢复续跑、sender 类型未知都不匹配。同一 Bot 出现在两条授权里视为
+  歧义、两条都不生效。回合本身携带 v2 capability 时仍走原委托路径。独立于 `createEnabled`，
+  `runEnabled=false` 同时停止创建与执行。
+- **范围**：只能叫醒同一个 Bot，落在当前群的当前话题或群顶层，工作目录与会话完全一致；只接受未来的
+  `once`，默认 24 小时内、每轮 1 个（上限 7 天 / 16 个）。不支持 new-topic、follow-active、日历、
+  until-done、notify、本地或个人投递。
+- **身份**：任务作为 ownerless delegated authority 落盘，`runScopes=[]`、`selfManage=false`，执行时匿名，
+  不发布任何人的工具身份；它自己的定时轮因父任务是 delegated 而不能再建子任务。只在受管模式（完整
+  `triggerUserAuth` 隔离）下开放：原生模式会把 delegated 任务的控制人发布为执行时的 current actor，
+  这对一个由 bot 请求的任务是身份放大，所以创建时拒绝原生模式，执行前（`resolveNativeScheduledControlActor`）
+  对 `bot-turn:` 记录也拒绝，覆盖创建后切到原生模式的情况。`controllerUnionId`
+  只是撤权锚点：创建时解析为目标 app 的 open_id 并检查管理员与群成员资格，身份查询之后、提交之前用最新
+  配置再判一次；每次执行前经 `assertScheduleBotGrantActive` 复核同一授权仍覆盖该 Bot 且控制人未变，
+  再走与其它委托任务相同的控制人复核。
+- **与「不恢复 session owner」的关系**：控制人来自宿主显式登记，而不是会话 owner、继承委托或请求体；
+  bot 回合也不因此成为真人 current actor。它给 bot 的只是「稍后在原处再被唤醒一次」，这本来就是触发它的
+  那条消息能做到的事；没有新增凭据、范围或可转授的能力。
+- 授权记录的 grant_id 为 `bot-turn:<grantId>:<sessionId>:<turnId>`，权威库按 grant_id 计数即为每轮额度，
+  同轮相同请求幂等重放。每次成功创建记一条 `[schedule-delegation:audit] bot-turn follow-up` 日志，
+  包含授权 id、实际触发回合的 bot open_id 与控制人。
+- 已知边界：
+  - 只认「发送者是 bot」，不区分是哪个 bot；任务只能在原处唤醒同一个 Bot，发送方再发一条消息也能做到同样的事。
+  - 跟进自己的定时轮不能再建任务，但它发出的消息可以打开另一个也被登记的 Bot 的回合，两边可以互相续一条
+    线性慢链（每跳一个、一次性、受时间窗限制，但没有总次数上限）；bot 循环熔断按 30 分钟窗口计数，挡不住
+    慢链。现有 botGrants 允许 report 回合建重复任务，持久性强于此。需要硬上限时再加账本。
+  - 回滚到不认识 `bot-turn:` 前缀的版本后，已落盘的跟进不再受授权约束（仍复核控制人）；回滚前应先删除这类
+    任务，或等它们到点（最长 7 天）。
+  - daemon 重启后拿不到实时调用方的 bot 回合不能创建（拒绝而非放行）。
+
 ## 对话用户自建定时任务（`scheduleCreateByTalkers`）
 
 默认情况下，会话内 `botmux schedule add` 的 direct 路径只认本 Bot 管理员
@@ -151,9 +188,14 @@ Bot 级开关 `scheduleCreateByTalkers`（Dashboard「授权与额度」同步�
   最多 `scheduleTalkerMaxTasks`（1–100，缺省 5）个存活（active/paused）任务。每人配额由
   `createDirect` 在同一个 `BEGIN IMMEDIATE` 事务内最终判定；相同 id + canonical input 的
   replay 先于配额计数返回，因此响应丢失后的重试不会被自己刚创建的任务挡住。
+- **群内创建人身份**：宿主从当前真人消息取得同一发送人的两种 ID。回复记录只有
+  `open_id` 时，优先按本轮原始消息查发送人，不能用话题根或引用消息代替。
+  同 Bot、原群、单一目标且有创建轮次的 direct 任务使用宿主记录的身份绑定，
+  每次按该应用的 `open_id` 实时检查群成员资格，无需通讯录可见范围。
+  本地身份记录冲突时拒绝。私聊、缺少创建依据或目标改变时仍要求通讯录反查。
 - **到点复核（fail-closed）**：每次执行进入队列前、以及等待 precondition/admission 后实际派发前，
-  都重新检查：开关仍开、authority 控制人与 task owner 一致且无 claim、`union_id` 仍解析回同一
-  `open_id`、本人仍可在目标群 `canTalk`、群聊时仍是群成员。第二道复核不依赖
+  都重新检查：开关仍开、authority 控制人与 task owner 一致且无 claim、创建人身份符合上述规则、
+  本人仍可在目标群 `canTalk`、群聊时仍是群成员。第二道复核不依赖
   `triggerUserAuth` 是否开启；异步身份/成员查询结束后还会重读开关并复查 talk，凭据发布完成后
   再复核一次。任一不满足即拒跑，**不**发认领卡（认领卡会把任务交给管理员接手，与「不借到别人权限」
   相悖）。关闭开关 = 所有此类任务停止触发，再打开即恢复。创建路由在成员查询结束后、提交前也复查

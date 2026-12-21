@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { CodexRpcEngine } from '../src/codex-rpc-engine.js';
 import { isLinuxZombie } from '../src/utils/process-identity.js';
 import { OrdinaryTurnRecoveryCoordinator } from '../src/services/ordinary-turn-recovery.js';
-import { CODEX_CONNECTION_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE } from '../src/services/codex-transcript.js';
+import { CODEX_CONNECTION_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, codexRolloutFailureCode } from '../src/services/codex-transcript.js';
 
 const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
@@ -1469,6 +1469,62 @@ describe('CodexRpcEngine — transient failure taxonomy reaches recovery', () =>
         engine.stop();
       }
     }, 20_000);
+
+  it('promotes a structured internal_server_error with a generic stream_error code to upstream', async () => {
+    const terminals: any[] = [];
+    const engine = makeEngine({
+      sessionId: 'rpc-internal-info',
+      env: {
+        ...process.env,
+        FAKE_TURN_STATUS: 'failed',
+        FAKE_TURN_ERROR_CODE: 'stream_error',
+        FAKE_TURN_ERROR_MESSAGE: 'High demand, please try later.',
+        FAKE_TURN_ERROR_INFO: 'internal_server_error',
+      },
+      onTurnTerminal: terminal => terminals.push(terminal),
+    });
+    try {
+      await engine.start();
+      await engine.startThread();
+      await engine.sendTurn('native internal error', owner('turn-rpc-internal-info', 10));
+      await vi.waitFor(() => expect(terminals).toHaveLength(1));
+      expect(terminals[0]).toEqual(expect.objectContaining({ status: 'failed', errorCode: CODEX_UPSTREAM_ERROR_CODE }));
+      const enqueue = assertRpcTerminalDrivesContinuation(terminals[0].errorCode);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+    } finally {
+      engine.stop();
+    }
+  }, 20_000);
+
+  it.each([
+    ['internal_server_error', 'High demand, please try later.'],
+    ['internal_server_error', 'Selected model is at capacity. Please try a different model.'],
+    ['server_overloaded', 'Selected model is at capacity. Please try a different model.'],
+  ])('keeps an explicit model-unavailable code ahead of %s and message "%s"', async (info, message) => {
+    const terminals: any[] = [];
+    const error = { code: 'model_not_found', codex_error_info: info, message };
+    const engine = makeEngine({
+      sessionId: `rpc-model-unavailable-${info}-${message.includes('capacity') ? 'capacity' : 'plain'}`,
+      env: {
+        ...process.env,
+        FAKE_TURN_STATUS: 'failed',
+        FAKE_TURN_ERROR_CODE: error.code,
+        FAKE_TURN_ERROR_MESSAGE: error.message,
+        FAKE_TURN_ERROR_INFO: error.codex_error_info,
+      },
+      onTurnTerminal: terminal => terminals.push(terminal),
+    });
+    try {
+      await engine.start();
+      await engine.startThread();
+      await engine.sendTurn('native model rejection', owner('turn-rpc-model-unavailable', 10));
+      await vi.waitFor(() => expect(terminals).toHaveLength(1));
+      expect(terminals[0]).toEqual(expect.objectContaining({ status: 'failed', errorCode: CODEX_MODEL_UNAVAILABLE_ERROR_CODE }));
+      expect(codexRolloutFailureCode(error)).toBe(terminals[0].errorCode);
+    } finally {
+      engine.stop();
+    }
+  }, 20_000);
 
   it('keeps the native code/message fallback for non-transient RPC errors', async () => {
     const terminals: any[] = [];

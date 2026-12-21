@@ -72,6 +72,10 @@ export function runNative(bin: string, args: string[], data: string, signal: Abo
     detached?: boolean;
     /** BPF filter to deliver to the child on fd 3 (bwrap `--seccomp 3`). */
     seccompFilter?: Buffer;
+    /** Host credential helpers must never emit diagnostics, even on nonzero exit. */
+    sensitive?: boolean;
+    /** Some CLI help commands (agy) write their option declarations on stderr. */
+    helpOnStderr?: boolean;
     /** Log prefix for the startup-diagnostic line. Shared callers that are not
      * isolated CLI reviews (e.g. skill publication) pass their own label. */
     diagnosticLabel?: string }): Promise<string> {
@@ -104,11 +108,12 @@ export function runNative(bin: string, args: string[], data: string, signal: Abo
     const maxOutputBytes = options?.maxOutputBytes ?? (options ? 8_000_000 : 300_000);
     let stdout = '';
     let stderr = '';
+    let sensitiveErrorBytes = 0;
     let trustedDiagnostic: string | undefined;
     let diagnosticReported = false;
     const label = options?.diagnosticLabel ?? '[oncall-improvement] isolated CLI';
     const reportFailure = (reason: string) => {
-      if (diagnosticReported || signal.aborted) return;
+      if (options?.sensitive || diagnosticReported || signal.aborted) return;
       diagnosticReported = true;
       const cleanReason = safeScrubAndTruncate(reason.replace(/[\u0000-\u001f\u007f]/g, ' ').trim(), 1000).text;
       const detail = trustedDiagnostic ?? isolatedStartupDiagnostic(stderr);
@@ -116,6 +121,14 @@ export function runNative(bin: string, args: string[], data: string, signal: Abo
     };
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', chunk => {
+      if (options?.sensitive) {
+        sensitiveErrorBytes += Buffer.byteLength(chunk);
+        if (sensitiveErrorBytes + Buffer.byteLength(stdout) > maxOutputBytes) {
+          kill();
+          reject(new Error('analyzer_output_too_large'));
+        }
+        return;
+      }
       // Keep the first diagnostics (bwrap argument errors precede CLI output)
       // and bound memory; only isolatedStartupDiagnostic may expose any of it.
       if (stderr.length < 32_768) {
@@ -134,7 +147,7 @@ export function runNative(bin: string, args: string[], data: string, signal: Abo
     output.setEncoding('utf8');
     output.on('data', chunk => {
       stdout += chunk;
-      if (Buffer.byteLength(stdout) > maxOutputBytes) {
+      if (Buffer.byteLength(stdout) + sensitiveErrorBytes > maxOutputBytes) {
         kill();
         reject(new Error('analyzer_output_too_large'));
       }
@@ -158,7 +171,7 @@ export function runNative(bin: string, args: string[], data: string, signal: Abo
       // A CLI can exit nonzero after reporting a denied tool call. Preserve
       // that diagnosis even if there is no final successful result.
       try {
-        const answer = options?.answer ? options.answer(stdout) : stdout;
+        const answer = options?.answer ? options.answer(stdout) : options?.helpOnStderr ? stderr : stdout;
         if (code === 0) resolve(answer);
         else reject(new Error('isolated_cli_failed'));
       } catch (error) {

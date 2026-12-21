@@ -131,6 +131,8 @@ export interface WriteInputContext {
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;
+  /** A recovered busy runner may only steer this input, never start it. */
+  upgradeSteerToken?: string;
   /** Optional local image file paths for runner adapters that load and encode
    *  vision attachments directly at the runner boundary (avoiding base64 over tmux). */
   localImages?: readonly string[];
@@ -180,6 +182,9 @@ export interface SkillDeliveryCapability {
   readonly nativeKind: 'claude-plugin' | 'skill-root';
   readonly supportsScopedSession: boolean;
   readonly supportsExclusive: boolean;
+  /** The adapter accepts skillSystemPrompt in buildArgs and delivers it through
+   *  its native system-context channel. Absence selects a visible resume fallback. */
+  readonly supportsHistoricalCatalogSystemPrompt?: true;
 }
 
 export interface McpGatewayInstallSpec {
@@ -376,10 +381,16 @@ export interface CliAdapter {
      *  block. When strict, the adapter emits `--strict-mcp-config` and an
      *  `--mcp-config` allowlist. Absent = today's launch, unchanged. */
     claudeCodeIsolation?: import('../../services/claude-mcp-isolation-policy.js').ClaudeCodeMcpIsolationConfig;
+    /** Effective Claude Code .claude.json used for strict MCP config. Existing
+     * BOT_HOME redirects point at their own gateway, not the previous global copy. */
+    claudeStateJsonPath?: string;
     /** transcript-only: this session is a solo chat (owner + this bot). Drops
      *  the identity routing_rules (no other bot to route to). Ignored for
      *  'send'. */
     solo?: boolean;
+    /** Dedicated substitute read-only session. Adapters that cannot hard-enforce
+     * the policy reject it at admission; no adapter may silently ignore it. */
+    substituteReadOnly?: boolean;
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
      *  file/web/agent tools, mount the dedicated lead-only guard plugin dir, append the lead-only prompt. */
     leadOnly?: boolean;
@@ -412,6 +423,18 @@ export interface CliAdapter {
     /** Qoder only: true when an inherited preference may be omitted on an
      * incompatible model; explicit topic pin effort must fail observably. */
     reasoningEffortOptional?: boolean;
+    codexAppResumePin?: 'model' | 'model-effort';
+    /** Codex App only: the worker's authoritative live-gate verdict for the
+     *  rejected pin effort. Serialized to the runner so its fallback gate never
+     *  re-adjudicates (and reverses an `unconfirmed` drop) and notices keep the
+     *  right reason. */
+    codexAppResumePinGateDrop?: {
+      effort: string;
+      model?: string;
+      supported: readonly string[];
+      catalog: boolean;
+      unconfirmed?: boolean;
+    };
     /** Claude Code only: this session's live-card Advisor choice
      *  (services/claude-advisor-session.ts). Other adapters ignore it. */
     claudeAdvisor?: import('../../services/claude-advisor-session.js').ClaudeAdvisorLaunch;
@@ -463,6 +486,12 @@ export interface CliAdapter {
     hideRateLimitModelNudge?: boolean;
     /** Optional session-scoped skill plugin/root prepared by botmux. */
     skillPluginDir?: string;
+    /** Claude-family native resume: system-level revocation of historical
+     * text Skill catalogs, including sessions upgraded without a ledger. */
+    skillSystemPrompt?: string;
+    /** Claude Code only: latest Compiled Wiki block appended to the system prompt,
+     * never to the visible PTY user turn. Recomputed on every spawn/resume. */
+    wikiSystemPrompt?: string;
     /** Exact per-session transcript dir the worker re-opened read-write inside
      *  the oncall file sandbox (the shared sessions tree around it is masked).
      *  Set only for adapters declaring `sandboxSessionDir` and only when that
@@ -535,6 +564,9 @@ export interface CliAdapter {
     /** Antigravity terminal only: resolved host path to the topic's authoritative
      *  state root (isolated topic dir when prepared, else shared `~/.gemini/antigravity-cli`). */
     antigravityStateDir?: string;
+    /** Antigravity terminal only: attach as a thin `--server` client to an
+     *  already-running shared CLI server (`agy server` / `agy remote-control`). */
+    antigravitySharedServer?: boolean;
   }): string[];
 
   /** Re-derive launch-dependent capabilities after the backend's ACTUAL spawn
@@ -720,6 +752,12 @@ export interface CliAdapter {
    * also commit normal-write state through the transaction's early beforeWrite
    * hook. Adapters without this capability retain the legacy beforeWrite path. */
   readonly writeInputDefersPreparation?: true;
+
+  /** Immediate submit evidence may come from a history shared by sibling
+   *  conversations. Workers must require positive native ownership before using
+   *  it as durable prompt-catalog delivery proof. Transports with their own
+   *  direct/RPC acknowledgement leave this marker unset. */
+  readonly sharedHistorySubmitEvidence?: true;
 
   /** Write user input to PTY. May fire writes asynchronously (e.g. Aiden delayed Enter).
    *  Resolves when all writes are complete.
@@ -1629,6 +1667,9 @@ export interface StructuredBridgeDrainContext {
   /** Terminal `/adopt`: the drainer must post transcript text verbatim (no
    *  synthesised bare-sentinel). */
   adoptMode: boolean;
+  /** Antigravity shared Server: multiple external writers require exact input
+   *  matching, native user-turn identity, and fail-closed overlap handling. */
+  sharedServerMode?: boolean;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
   /** The worker may have tagged managed raw-PTY Cursor inputs. */
@@ -1737,7 +1778,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops' | 'linbo';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

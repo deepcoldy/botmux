@@ -11,6 +11,17 @@ export const ANTIGRAVITY_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['
 export function isAntigravityThinkingModel(model: string | undefined): boolean {
   return /-thinking$/i.test(model?.trim() ?? '');
 }
+/** Antigravity display/catalog labels ending in a parenthesized tier such as
+ *  `Gemini 4 Hydrogen (Low)` or `Gemini Neon (High)` encode the reasoning tier
+ *  inside the model identifier itself. Passing standalone `--effort` alongside
+ *  them causes `agy >= 1.6.0` to reject the override and fall back to default. */
+export function isAntigravityParenthesizedTierModel(model: string | undefined): boolean {
+  return /\((?:low|medium|high|xhigh|max|ultra)\)\s*$/i.test(model?.trim() ?? '');
+}
+/** Whether `agy` rejects or drops a standalone `--effort` flag for `model`. */
+export function antigravityModelDisallowsEffortFlag(model: string | undefined): boolean {
+  return isAntigravityThinkingModel(model) || isAntigravityParenthesizedTierModel(model);
+}
 /** Doubao's model-independent CLI flag accepts these BotMux levels; the
  * selected provider decides how to honour them. `ultra` is rejected by the CLI. */
 export const DOUBAO_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -45,6 +56,8 @@ const MINIMAX_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medi
 /** AtomCode's ACP reasoning_effort select accepts off (unset), high, and max. */
 export const ATOMCODE_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['high', 'max'];
 export const ONLYLOOPS_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high'];
+/** Linbo's `--thinking` parses off|minimal|low|medium|high|xhigh|max; BotMux's shared enum intersects at these five. */
+export const LINBO_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 /** CodeBuddy Code `--effort` levels shared with botmux's vocabulary (its own
  *  `minimal` has no botmux name; botmux's `ultra` has no CodeBuddy level). */
 export const CODEBUDDY_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -140,6 +153,55 @@ export function codexAppResumeRestoresReasoningEffort(input: {
   return input.cliId === 'codex-app' && input.resume && !!input.cliSessionId;
 }
 
+/** Whether a Codex App resume overrides the thread's effort through the
+ * resume-pin settings/update path (the explicit model-effort marker). Such a
+ * resume does not purely restore the persisted triple, so it must run the same
+ * live-catalogue launch gate as a fresh launch; a model-only pin or no pin
+ * leaves the native effort untouched and keeps the historical skip. Forks are
+ * excluded: the adapter never sends --resume-pin for a fork and the runner
+ * never applies settings/update there, so probing/notifying would be spurious. */
+export function codexAppResumeAppliesPinnedEffort(input: {
+  cliId: string | undefined;
+  resume: boolean;
+  cliSessionId: string | undefined;
+  forkSession?: boolean;
+  codexAppResumePin?: 'model' | 'model-effort' | null;
+}): boolean {
+  return input.cliId === 'codex-app' && input.resume && !!input.cliSessionId
+    && !input.forkSession && input.codexAppResumePin === 'model-effort';
+}
+
+/** Structured verdict of the worker's authoritative launch gate for a
+ * resume-pin effort. Carried to the runner so the second, differently
+ * configured gate there can never reverse an `unconfirmed` drop. */
+export interface CodexAppPinGateDrop {
+  effort: string;
+  model?: string;
+  supported: readonly string[];
+  catalog: boolean;
+  unconfirmed?: boolean;
+}
+
+/** Resume-specific downgrade notice: the pinned level was rejected by the
+ * catalogue (or could not be confirmed for a custom wrapper) and the resumed
+ * thread keeps its own persisted level (which may differ from the CLI
+ * default). Unlike {@link codexReasoningEffortDroppedNotice} this must only be
+ * shown AFTER a successful thread/resume. */
+export function codexAppResumeEffortPreservedNotice(input: {
+  model?: string;
+  wanted: string;
+  actual?: string;
+  unconfirmed?: boolean;
+}): string {
+  const name = input.model?.trim() || '当前模型';
+  const actual = input.actual?.trim();
+  const preserved = actual ? `保留线程原有的思考强度 ${actual}` : '保留线程原有的思考强度';
+  if (input.unconfirmed) {
+    return `启动器尚未确认 ${name} 支持思考强度 ${input.wanted}，本次恢复未应用该固定值，${preserved}；固定设置未改动。`;
+  }
+  return `固定的思考强度 ${input.wanted} 不适用于 ${name}，本次恢复未应用该固定值，${preserved}；固定设置未改动。`;
+}
+
 /** Backend variants are a TraeX launch capability, either local or delegated
  * through the provider-neutral Remote Runner start/resume contract. */
 export function isBackendVariantCliId(cliId: string | undefined): boolean {
@@ -153,7 +215,7 @@ export function isConfigurableReasoningCliId(cliId: string | undefined): boolean
     // differ per model (grok-4.6 tops out at xhigh, GLM/Opus go to max, MiMo is
     // a switch). The launch path resolves the closest supported level, so the
     // whole vocabulary is offered here instead of a per-model subset.
-    || cliId === 'zcode' || cliId === 'antigravity' || cliId === 'pi' || cliId === 'onlyloops';
+    || cliId === 'zcode' || cliId === 'antigravity' || cliId === 'pi' || cliId === 'onlyloops' || cliId === 'linbo';
 }
 
 export function isCodexReasoningEffort(value: unknown): value is CodexReasoningEffort {
@@ -282,8 +344,9 @@ export function cliModelMayKeepReasoningEffort(
   cliId: string | undefined,
   model: string | undefined,
   effort: CodexReasoningEffort,
+  catalog?: ReasoningCatalog | null,
 ): boolean {
-  if (!isCodexReasoningCliId(cliId)) return cliModelSupportsReasoningEffort(cliId, model, effort);
+  if (!isCodexReasoningCliId(cliId)) return cliModelSupportsReasoningEffort(cliId, model, effort, catalog);
   const verdict = codexStaticTableVerdict(model);
   if (verdict?.direct) return verdict.levels.includes(effort);
   return model?.trim()
@@ -412,6 +475,25 @@ export function qodercliReasoningEffortsForModel(
   return QODERCLI_REASONING_EFFORTS;
 }
 
+/** Doubao 2.41.1+ `model list --json` advertises per-model `efforts` (e.g.
+ *  DeepSeek V4.1 Flash only low/high/max, GPT 6.2 Astra the full five). When a
+ *  live catalogue names the model, its advertised levels decide; the result is
+ *  intersected with Doubao's own accepted vocabulary (never `ultra`). Without a
+ *  catalogue, a missing row, or a row with no usable levels, the static
+ *  model-independent set is the smooth fallback (2.31–2.41.0). */
+export function doubaoReasoningEffortsForModel(
+  model: string | undefined,
+  catalog?: ReasoningCatalog | null,
+): readonly CodexReasoningEffort[] {
+  const advertised = catalogReasoningEffortsForModel(model, catalog);
+  if (advertised) {
+    const allowed = new Set<string>(DOUBAO_REASONING_EFFORTS);
+    const filtered = advertised.filter(effort => allowed.has(effort));
+    if (filtered.length > 0) return filtered;
+  }
+  return DOUBAO_REASONING_EFFORTS;
+}
+
 /** Reasoning choices exposed by a CLI's Botmux control plane. `catalog` is the
  *  live catalogue of the runtime that will launch the model, when the caller
  *  has one; Codex and Qoder CLI consult it when provided. */
@@ -421,15 +503,17 @@ export function reasoningEffortsForCliModel(
   catalog?: ReasoningCatalog | null,
 ): readonly CodexReasoningEffort[] {
   if (cliId === 'antigravity') {
-    // `-thinking` ids reject any standalone --effort; report no levels so the
-    // chooser, save validation and keep-rule all omit the flag.
-    return isAntigravityThinkingModel(model) ? [] : ANTIGRAVITY_REASONING_EFFORTS;
+    // `-thinking` ids and parenthesized-tier labels (`Gemini 4 Hydrogen (Low)`)
+    // reject standalone --effort; report no levels so the chooser, save
+    // validation, launch resolver, and shared-server snapshots all omit it.
+    return antigravityModelDisallowsEffortFlag(model) ? [] : ANTIGRAVITY_REASONING_EFFORTS;
   }
   if (cliId === 'atomcode') return ATOMCODE_REASONING_EFFORTS;
   if (cliId === 'onlyloops') return ONLYLOOPS_REASONING_EFFORTS;
+  if (cliId === 'linbo') return LINBO_REASONING_EFFORTS;
   if (cliId === 'codebuddy') return CODEBUDDY_REASONING_EFFORTS;
   if (cliId === 'qodercli') return qodercliReasoningEffortsForModel(model, catalog);
-  if (cliId === 'doubao') return DOUBAO_REASONING_EFFORTS;
+  if (cliId === 'doubao') return doubaoReasoningEffortsForModel(model, catalog);
   if (cliId === 'pi') return PI_REASONING_EFFORTS;
   if (cliId === 'grok') return grokReasoningEffortsForModel(model);
   if (cliId === 'remote-runner') return REMOTE_RUNNER_REASONING_EFFORTS;

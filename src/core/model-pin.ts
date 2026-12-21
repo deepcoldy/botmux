@@ -56,7 +56,7 @@ export function retainPinEffort(pin: ModelPin, previous: ModelPin | undefined, c
 }
 
 export function modelPinView(
-  session: PinSessionCli & { modelPin?: ModelPin; dispatchLaunchSpec?: { effective: { model: string } }; adoptedFrom?: unknown; existingAppServerEndpoint?: string },
+  session: PinSessionCli & { modelPin?: ModelPin; dispatchLaunchSpec?: { effective: { model: string } }; adoptedFrom?: unknown; existingAppServerEndpoint?: string; sharedServer?: unknown },
   bot?: { cliId?: string },
   launch: { spawnModelOverride?: string; model?: string; effort?: CodexReasoningEffort | QoderReasoningEffort; currentModel?: string; currentEffort?: string; adopted?: boolean } = {},
 ) {
@@ -67,7 +67,7 @@ export function modelPinView(
   // is never relaunched with botmux launch args, so a pin cannot apply while
   // adopted. `launch.adopted` carries the live DaemonSession's in-memory flags
   // (ds.adoptedFrom / initConfig.adoptMode); a durable row falls back to its own.
-  const adopted = launch.adopted ?? (!!session.adoptedFrom || !!session.existingAppServerEndpoint);
+  const adopted = launch.adopted ?? (!!session.adoptedFrom || !!session.existingAppServerEndpoint || !!session.sharedServer);
   const shadowedBy = session.dispatchLaunchSpec ? 'dispatch' as const
     : launch.spawnModelOverride ? 'spawn-override' as const : undefined;
   const inactiveReason = adopted ? '会话由外部 CLI 接管，模型固定暂不生效；断开接管后恢复'

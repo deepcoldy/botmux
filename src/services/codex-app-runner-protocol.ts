@@ -65,8 +65,15 @@ export type CodexAppLifecycleEvent =
     queueLength: number;
   })
   | (CodexAppLifecycleBase & {
-    kind: 'turn_started' | 'steer_attempt' | 'steer_accepted';
+    kind: 'turn_started' | 'steer_attempt';
     appTurnId: string;
+  })
+  | (CodexAppLifecycleBase & {
+    kind: 'steer_accepted';
+    appTurnId: string;
+    /** Batch member acknowledgement for card projection only: never emit the
+     * ordinary per-turn chat acknowledgement for this marker. */
+    deliveryOnly?: true;
   })
   | (CodexAppLifecycleBase & {
     kind: 'steer_rejected_fallback';
@@ -172,6 +179,7 @@ export function normalizeCodexAppLifecycleEvent(payload: unknown): CodexAppLifec
     'replyTurnId',
     'operation',
     'category',
+    'deliveryOnly',
   ]);
   if (Object.keys(payload).some(key => !allowedKeys.has(key))) return undefined;
   if (typeof payload.atMs !== 'number' || !Number.isFinite(payload.atMs) || payload.atMs < 0) {
@@ -186,12 +194,15 @@ export function normalizeCodexAppLifecycleEvent(payload: unknown): CodexAppLifec
   if (payload.replyTurnId !== undefined && optionalLifecycleId(payload.replyTurnId) === undefined) {
     return undefined;
   }
+  if ((payload.deliveryOnly !== undefined && payload.deliveryOnly !== true)
+    || (payload.deliveryOnly !== undefined && payload.kind !== 'steer_accepted')) return undefined;
 
   const base = {
     atMs: payload.atMs,
     ...(typeof payload.queueLength === 'number' ? { queueLength: payload.queueLength } : {}),
     ...(typeof payload.appTurnId === 'string' ? { appTurnId: payload.appTurnId } : {}),
     ...(typeof payload.replyTurnId === 'string' ? { replyTurnId: payload.replyTurnId } : {}),
+    ...(payload.deliveryOnly === true ? { deliveryOnly: true as const } : {}),
   };
   const appTurnId = optionalLifecycleId(payload.appTurnId);
 

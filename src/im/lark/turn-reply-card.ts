@@ -2,7 +2,7 @@ import type { BotConfig } from '../../bot-registry.js';
 import type { CotEntry } from '../../types.js';
 import { t } from '../../i18n/index.js';
 import { subjectFromArgsString } from '../../services/cot-subject.js';
-import { stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from '../../services/bridge-fallback-gate.js';
+import { stripTrailingMemoryCitation, stripTrailingMemoryCitationAndSentinel } from '../../services/bridge-fallback-gate.js';
 import { resolveReplyFooterPolicy } from '../../services/reply-footer.js';
 import {
   collapseThinkingActivity, replyCardAskSnapshotMatches, replyCardIsTerminal,
@@ -17,11 +17,12 @@ import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { buildRecapElement } from './turn-recap-card.js';
-import { buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
+import { buildCodexSummaryElements, buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled, type SessionTaskProgressSnapshot } from '../../services/session-task-progress.js';
 import { getAskSnapshot } from '../../core/ask-broker.js';
 
 export interface TurnReplyCardPresentation {
+  executionLine?: string;
   locale?: 'zh' | 'en';
   showProcess: boolean;
   showTools?: boolean;
@@ -31,6 +32,8 @@ export interface TurnReplyCardPresentation {
   showLiveUsage?: boolean;
   /** 旁路提取的话题内任务步骤与子话题/原生子会话进度（已通过开关与阈值门控）。 */
   taskProgress?: SessionTaskProgressSnapshot;
+  codexSummary?: boolean;
+  toolActivity?: import('../../services/task-progress-activity.js').ToolActivity;
   showModelInfo?: boolean;
   showEffortSource?: boolean;
   /** An unconnected `botmux send` process may retain the last host-rendered Ask
@@ -46,11 +49,14 @@ export function publicReplyCardTools(entries: readonly CotEntry[], showResults: 
       tools.set(entry.id, {
         id: entry.id, name: entry.name,
         subject: entry.subject || subjectFromArgsString(entry.args),
+        ...(entry.compact ? { compactStatus: 'pending' } : {}),
       });
     } else if (entry.kind === 'tool_result') {
       const tool = tools.get(entry.id);
       if (tool) {
         tool.completed = true;
+        if (tool.compactStatus) tool.compactStatus = entry.compactStatus ?? 'done';
+        else if (entry.failed) tool.failed = true;
         if (showResults) tool.result = entry.result;
       }
     }
@@ -68,8 +74,8 @@ export function publicReplyCardActivity(entries: readonly CotEntry[], showThinki
     }
     if (entry.kind === 'text') {
       const cleaned = stripSentinels
-        ? stripTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(entry.text))
-        : stripTrailingOaiMemoryCitation(entry.text);
+        ? stripTrailingMemoryCitationAndSentinel(entry.text)
+        : stripTrailingMemoryCitation(entry.text);
       return cleaned.trim().length > 0 ? [{ kind: 'thinking', id: `thinking:${index}`, text: cleaned }] : [];
     }
     return entry.kind === 'tool_call' ? [{ kind: 'tool', id: entry.id }] : [];
@@ -125,8 +131,16 @@ function toolIcon(name: string): string {
   return '🔧';
 }
 
-function toolLine(tool: ReplyCardTool, subjectLimit = Infinity): string {
-  return `${toolIcon(tool.name)} **${bounded(publicText(tool.name), 120)}**${tool.completed ? ' ✓' : ''}`
+function toolLine(tool: ReplyCardTool, subjectLimit = Infinity, locale?: 'zh' | 'en'): string {
+  if (tool.compactStatus) {
+    const label = tool.name === 'apply_patch' ? t('cot.tool.write', {}, locale) : tool.name;
+    const title = tool.name === 'shell' && tool.subject ? tool.subject : label;
+    const subject = tool.name !== 'shell' && tool.subject ? (tool.name === 'apply_patch' ? ' · ' : ' ') + publicText(tool.subject) : '';
+    const status = tool.compactStatus === 'failed' ? ' ✗' : tool.compactStatus === 'succeeded' ? ' ✓'
+      : tool.compactStatus === 'unknown' ? ' · ' + t('cot.compact.unknown', {}, locale) : '';
+    return `${toolIcon(tool.name)} **${publicText(title)}**${status}${subject}`;
+  }
+  return `${toolIcon(tool.name)} **${bounded(publicText(tool.name), 120)}**${tool.failed ? ' ✗' : tool.completed ? ' ✓' : ''}`
     + (tool.subject ? ` · ${publicText(bounded(tool.subject, subjectLimit))}` : '');
 }
 
@@ -249,7 +263,9 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
   const toolCount = presentation.showProcess && presentation.showTools !== false ? record.tools.length : 0;
   const duration = record.durationMs !== undefined ? record.durationMs
     : !terminal && record.startedAtMs ? Date.now() - record.startedAtMs : undefined;
-  const title = [
+  const liveLine = record.phase === 'working' && !pendingAsks.length && !record.finalCard && presentation.showProcess
+    ? presentation.executionLine : undefined;
+  const title = liveLine ?? [
     pendingAsks.length ? (en ? 'Waiting for your response' : '等待你确认') : phaseLabels[record.phase],
     duration !== undefined ? `${(Math.max(0, duration) / 1000).toFixed(1)}s` : '',
   ].filter(Boolean).join(' · ');
@@ -275,8 +291,20 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       ? `${pendingAsks.length - 1} more requests will appear after this one is answered.`
       : `还有 ${pendingAsks.length - 1} 个待回答请求，完成当前问题后依次显示。` });
   }
+  let inlineProgress: string | undefined;
+  let hasSummary = false;
   if (!record.finalCard && !pendingAsks.length) {
     const latest = record.progress.at(-1);
+    const stageLabelKeys = {
+      worktree_preparing: 'worker.turn_reply_stage.worktree_preparing',
+      session_starting: 'worker.turn_reply_stage.session_starting',
+      input_submitting: 'worker.turn_reply_stage.input_submitting',
+      model_running: 'worker.turn_reply_stage.model_running',
+      tool_running: 'worker.turn_reply_stage.tool_running',
+    } as const;
+    const stageText = !terminal && record.stage
+      ? t(stageLabelKeys[record.stage], undefined, en ? 'en' : 'zh')
+      : undefined;
     // Live progress is display-only text with no image upload path, just like
     // the process panel: strip its image syntax BEFORE the body renderer. The
     // renderer's key-aware normalization would otherwise keep a key-shaped but
@@ -293,19 +321,55 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     // needed" receipt nor the "missing final answer" warning is honest once an
     // answer is already visible in the chat.
     const externallyDelivered = record.externalFinal === true;
-    const content = record.displayRetired && record.progress.length === 0
-      // Silent display retirement after external delivery/an earlier notice has
-      // no warning body to add. Do not synthesise the generic "no final" prose.
-      ? ''
-      : latest
-        ? stripCardMarkdownImages(prepareCardMarkdown(bounded(latest, 6000), presentation.workingDir, 'disabled'))
-        : terminal && externallyDelivered ? ''
-        : terminal && record.silentTurn ? t('worker.turn_terminal_receipt.silent_superseded', undefined, en ? 'en' : 'zh')
-        : terminal && record.phase === 'superseded' ? ''
-        : terminal ? (en ? 'No final answer was provided. See the turn record below.' : '本轮没有提供最终答复，可查看下方过程记录。')
-          : (en ? 'Working on your request…' : '正在处理你的请求…');
-    card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
-      .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
+    const silentReceipt = terminal && record.silentTurn
+      ? t('worker.turn_terminal_receipt.silent_superseded', undefined, en ? 'en' : 'zh')
+      : undefined;
+    const suppressMissingFinal = externallyDelivered
+      || !!silentReceipt
+      || record.phase === 'superseded'
+      || record.terminalNotice === true
+      || (record.displayRetired === true && !latest);
+    const hasDeliveredProgress = record.progressDelivered === true
+      || (record.progressDelivered !== false && record.progress.some(text => text.trim().length > 0));
+    const missingFinalText = hasDeliveredProgress
+      ? t('worker.turn_terminal_receipt.missing_final_progress', undefined, en ? 'en' : 'zh')
+      : t('worker.turn_terminal_receipt.missing_final_no_output', undefined, en ? 'en' : 'zh');
+    let content = '';
+    if (!(record.displayRetired && record.progress.length === 0)) {
+      if (latest) {
+        content = stripCardMarkdownImages(prepareCardMarkdown(bounded(latest, 6000), presentation.workingDir, 'disabled'));
+      } else if (!externallyDelivered && silentReceipt) {
+        content = silentReceipt;
+      } else if (!terminal) {
+        content = stageText ?? (en ? 'Working on your request…' : '正在处理你的请求…');
+      }
+    }
+    // Structured task summary (#5586) replaces the legacy plain-text codex
+    // summary carrier. When summary rows (or a plan block) own the body, the
+    // raw progress is folded into the process panel; otherwise render content.
+    const tool = presentation.showTools !== false && record.phase === 'working' ? presentation.toolActivity : undefined;
+    const live = presentation.codexSummary && !terminal && presentation.showProcess;
+    const summarize = live && !presentation.taskProgress?.todos && (record.progress.length > 1 || tool);
+    const summary = summarize ? buildCodexSummaryElements(record.progress, en, TASK_PROGRESS_TURN_ELEMENT_ID, tool) : [];
+    if (summary.length || (live && presentation.taskProgress?.todos)) {
+      hasSummary = true;
+      card.body.elements.push(...summary);
+    } else if (content) {
+      // When only the latest update is shown, fold just the earlier ones.
+      if (summarize) inlineProgress = latest;
+      card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
+        .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
+    }
+    if (!terminal && stageText && latest) {
+      card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_stage', text_size: 'notation', content: stageText });
+    }
+    if (terminal && !suppressMissingFinal) {
+      card.body.elements.push({
+        tag: 'markdown',
+        element_id: latest ? 'botmux_turn_progress_missing_final' : 'botmux_turn_progress_0',
+        content: missingFinalText,
+      });
+    }
   }
   if (terminal && (record.phase === 'failed' || record.phase === 'ambiguous')
     && typeof record.unprocessedQueuedCount === 'number' && record.unprocessedQueuedCount > 0
@@ -335,9 +399,9 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       // un-fence it, exposing image syntax that was inert in the bare text.
       card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_thinking', content: stripCardMarkdownImages(`💭 ${narrationText(bounded(latest.text, 600))}`) });
     }
-    if (!terminal && !record.finalCard && !pendingAsks.length && presentation.showTools !== false && record.tools.length) {
+    if (!hasSummary && !terminal && !record.finalCard && !pendingAsks.length && presentation.showTools !== false && record.tools.length) {
       card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_tools', content: stripCardMarkdownImages(record.tools.slice(-2).map(tool =>
-        toolLine(tool, 300),
+        toolLine(tool, 300, presentation.locale),
       ).join('\n')) });
     }
   }
@@ -348,9 +412,12 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     ...record.progress.map((text, i) => ({ kind: 'progress' as const, id: String(i), text })),
     ...record.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })),
   ]);
+  const alreadyVisible = inlineProgress
+    ? activity.slice().reverse().find(item => item.kind === 'progress' && item.text === inlineProgress) : undefined;
   for (const item of activity) {
+    if (item === alreadyVisible) continue;
     if (item.kind === 'progress') {
-      if (terminal || record.finalCard || record.progress.length > 1 || pendingAsks.length) process.push({ kind: 'text', content: `💬 ${narrationText(item.text)}` });
+      if (hasSummary || terminal || record.finalCard || record.progress.length > 1 || pendingAsks.length) process.push({ kind: 'text', content: `💬 ${narrationText(item.text)}` });
     } else if (item.kind === 'ask') {
       const entry = displayAsks.find(entry => entry.ask.askId === item.id);
       if (entry?.result) process.push({ kind: 'text', content: turnReplyAskSummary(entry, presentation.locale) });
@@ -358,8 +425,14 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       process.push({ kind: 'text', content: `💭 ${narrationText(item.text)}` });
     } else if (presentation.showProcess && presentation.showTools !== false && item.kind === 'tool') {
       const tool = record.tools.find(tool => tool.id === item.id);
-      if (tool) process.push({ kind: 'tool', label: toolLine({ ...tool, subject: '' }), content: toolLine(tool)
-        + (presentation.showToolResults && tool.result ? `\n${publicText(tool.result)}` : '') });
+      if (tool) {
+        const line = toolLine(tool, Infinity, presentation.locale);
+        const result = presentation.showToolResults && tool.result ? publicText(tool.result) : '';
+        process.push({
+          kind: 'tool', label: tool.compactStatus ? line : toolLine({ ...tool, subject: '' }),
+          content: line + (tool.compactStatus ? result.replace(/^[✓✗]/, '') : result ? '\n' + result : ''),
+        });
+      }
     }
   }
   // settledReplyCardProcess=strip/recall 处理过的卡：到点后整块「执行过程」去掉，之后重绘也保持去掉。
@@ -381,9 +454,13 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       elements: [{ tag: 'markdown', content: '' }],
     };
     setProcessPreview = preview => {
+      const compact = record.tools.some(tool => tool.compactStatus);
+      const unit = compact ? '条工具记录' : '次工具调用';
+      const noun = compact ? 'entry' : 'call';
+      const tools = `${toolCount} tool ${toolCount === 1 ? noun : compact ? 'entries' : 'calls'}`;
       const toolCountLabel = preview.shownTools < toolCount
-        ? (en ? `${preview.shownTools} of ${toolCount} tool ${toolCount === 1 ? 'call' : 'calls'} shown` : `已展示 ${preview.shownTools} / ${toolCount} 次工具调用`)
-        : (en ? `${toolCount} tool ${toolCount === 1 ? 'call' : 'calls'}` : `${toolCount} 次工具调用`);
+        ? (en ? `${preview.shownTools} of ${tools} shown` : `已展示 ${preview.shownTools} / ${toolCount} ${unit}`)
+        : (en ? tools : `${toolCount} ${unit}`);
       panel.header.title.content = toolCount
         ? (en ? `📋 Activity (${toolCountLabel})` : `📋 执行过程（${toolCountLabel}）`)
         : presentation.showProcess ? (en ? '📋 Activity' : '📋 执行过程') : (en ? '📋 Turn record' : '📋 本轮记录');
@@ -440,7 +517,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         // Reuse the visible chrome text as the purpose-marker carrier so the
         // marker stamper does not append an otherwise empty Markdown row.
         { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [{ tag: 'markdown', element_id: 'botmux_reply_footer',
-          text_size: 'notation', content: `<font color='grey'>${en ? 'Working…' : '正在处理…'}</font>` }] },
+          text_size: 'notation', content: `<font color='grey'>${liveLine ?? (en ? 'Working…' : '正在处理…')}</font>` }] },
         ...(controls?.columns ?? []),
       ] } as any);
   }
@@ -490,6 +567,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     const planElements = buildTaskProgressElements(presentation.taskProgress, {
       elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
       collapsed: autoCollapse,
+      codexSummary: presentation.codexSummary && !terminal && !record.finalCard,
       includeLeadingDivider: !autoCollapse && insertAt > 0,
       locale: presentation.locale,
     });

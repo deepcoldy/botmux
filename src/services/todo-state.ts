@@ -238,6 +238,8 @@ interface ClaudeTaskState {
 export interface TodoFoldState {
   kind: TodoDialect;
   latestSnapshot: OpenTodos | null;
+  /** Timestamp of the plan itself, never the file mtime or a later tool event. */
+  planAtMs?: number;
   claudeTasks?: ClaudeTaskState;
   /** Qoder 顺序号：同时存在 TodoWrite/plan 与 TaskCreate/TaskUpdate 时取较新者。 */
   seq?: number;
@@ -273,7 +275,10 @@ export function foldTodoEntry(state: TodoFoldState, entry: any): void {
     return;
   }
   const snap = todoSnapshotFromEntry(entry, state.kind);
-  if (snap) state.latestSnapshot = snap;
+  if (snap) {
+    state.latestSnapshot = snap;
+    if (state.kind === 'codex') state.planAtMs = Date.parse(entry.timestamp);
+  }
   if (state.kind === 'claude' && state.claudeTasks) foldClaudeTaskEntry(state.claudeTasks, entry);
 }
 
@@ -531,7 +536,7 @@ export function resolveTodoSessionTranscript(q: TodoTranscriptQuery) {
   return resolved ? { ...resolved, dialect } : null;
 }
 
-export function readSessionOpenTodos(q: TodoTranscriptQuery): OpenTodos | null {
+export function readSessionOpenTodos(q: TodoTranscriptQuery, sinceMs?: number): OpenTodos | null {
   const resolved = resolveTodoSessionTranscript(q);
   if (!resolved) return null;
   const resolvedKind: TodoDialect | null =
@@ -542,10 +547,17 @@ export function readSessionOpenTodos(q: TodoTranscriptQuery): OpenTodos | null {
             : null;
   if (resolvedKind !== resolved.dialect) return null;
 
-  return readOpenTodosFromPath(resolved.path, resolved.dialect, {
+  const todos = readOpenTodosFromPath(resolved.path, resolved.dialect, {
     cursorFooter: resolved.kind === 'cursor',
     ...(resolved.writableTreeRoot ? { writableTreeRoot: resolved.writableTreeRoot } : {}),
   });
+  // Apply the caller's turn boundary on *every* read, including cache hits.
+  // The dashboard still needs the unscoped session plan.
+  if (todos && sinceMs !== undefined && resolved.dialect === 'codex') {
+    const at = todoFileCache.get(resolved.path)?.fold.planAtMs;
+    if (at === undefined || !Number.isFinite(at) || at < sinceMs) return null;
+  }
+  return todos;
 }
 
 function readIncrementalFromFd(

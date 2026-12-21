@@ -124,7 +124,7 @@ export const WECOM_GATEWAY_BLOCK_META: Readonly<Record<string, { label: string; 
 /** Stage blurbs on the WeCom tab (the Feishu ones describe Feishu delivery). */
 const WECOM_STAGE_BLURBS: Partial<Record<PromptStage, string>> = {
   new: '企业微信会话的首轮：网关写进 <botmux_task> 的说明，以及专用 core 注入的系统提示 / 首轮片段。',
-  followup: '企业微信会话里每条后续消息：网关每轮附带的说明，以及 core 注入的续轮提醒、白板等。',
+  followup: '企业微信会话里每条后续消息：网关每轮附带的说明，以及 core 注入的 Per-Turn 系统提醒、白板等。',
 };
 
 /** Every fragment of the WeCom tab: gateway lines first, then the core-side ones. */

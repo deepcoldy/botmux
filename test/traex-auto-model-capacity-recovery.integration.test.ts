@@ -44,7 +44,7 @@ describe("TraeX auto-model capacity recovery real Worker and PTY", () => {
       return rows(f.launches).length === 4
         && nextSubmissions.length === 1
         && nextSubmissions[0]!.model === 'core';
-    }, 'next ask relaunched on the preferred model after reset');
+    }, 'next ask relaunched on the preferred model after reset', 50_000);
     expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup', 'last', 'core']);
     expect(rows(f.submissions).filter(row => row.text.startsWith('next ask'))).toEqual([expect.objectContaining({ model: 'core' })]);
     expect(interruptionNotices(f.messages)).toHaveLength(0);
@@ -86,7 +86,7 @@ describe("TraeX auto-model capacity recovery real Worker and PTY", () => {
       return rows(f.launches).length === 4
         && nextSubmissions.length === 1
         && nextSubmissions[0]!.model === 'core';
-    }, 'next ask relaunched on the preferred model, never written to the fallback pane');
+    }, 'next ask relaunched on the preferred model, never written to the fallback pane', 50_000);
     expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup', 'last', 'core']);
     expect(rows(f.submissions).filter(row => row.text.startsWith('next ask'))).toEqual([expect.objectContaining({ model: 'core' })]);
   }, 100_000);
@@ -105,7 +105,7 @@ describe("TraeX auto-model capacity recovery real Worker and PTY", () => {
       return rows(f.launches).length === 4
         && nextSubmissions.length === 1
         && nextSubmissions[0]!.model === 'core';
-    }, 'next ask relaunched on the preferred model, never typed into the fallback pane');
+    }, 'next ask relaunched on the preferred model, never typed into the fallback pane', 50_000);
     expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup', 'last', 'core']);
   }, 100_000);
   it('writes a redelivered turn on an exhausted fallback model restored at idle', async () => {

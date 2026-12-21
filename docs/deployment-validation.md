@@ -21,6 +21,10 @@ Botmux 提供宿主门禁，业务仓库维护测试。机器级 `~/.botmux/conf
 
 `inputFiles` 声明测试依赖的私有配置、辅助脚本等文件。测试群、业务 URL、账号及凭据留在机器上，不能进入公共仓库。测试程序属于机器管理员配置的可信代码，拥有启动它的宿主权限。
 
+持续在线的机器人可能在验收期间按 `defaultOncall` 正常绑定新群。需要允许这种变化时，provider 使用 `botConfigInputs` 声明 Bot 配置文件，例如 `[{"path":"/private/bots.json","primaryAppId":"cli_primary","testAppId":"cli_test"}]`，并从 `inputFiles` 移除该文件。两种声明不能重叠。
+
+这项校验只允许主 Bot 新增匹配原默认工作目录的群绑定，并同时新增对应的 `defaultOncallAutoboundChats` 记录；已有绑定、默认配置、身份、权限、测试 Bot 和其他 Bot 配置保持一致。文件格式化和原子写入不会误报，路径解析发生变化则拒绝。主 Bot 与测试 Bot 的完整初始配置仍绑定认领结果；变化后的下一次验收不能复用旧认领。
+
 `botmux deployment identity --json` 返回当前构建身份。`botmux deployment verify --json` 独立验证当前候选版本。`bun run use:here` 在写全局 wrapper 前验证；显式 `start`、`restart` 在修改 fleet 前验证，并在实际修改的锁内再次检查配置和文件快照。`build`、普通自启动和 watchdog 崩溃恢复不运行长测试。未注册 provider 时保持原有行为。直接启动内部 daemon、包管理器安装和外部部署工具需要自行接入门禁。
 
 默认每次操作都完整执行测试。机器配置、候选程序、编译模块清单、测试入口或声明的输入发生变化时，本次许可失效。必选测试缺失、超时、退出非零、空报告、身份不匹配、failed 或 blocked 都阻止操作。可选 provider 的失败仍记录在报告里。取消及超时会终止测试进程组；测试程序需要负责自己创建的独立进程和资源。

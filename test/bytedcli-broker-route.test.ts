@@ -100,21 +100,24 @@ describe('credential-free broker HTTP boundary', () => {
 });
 
 function fixture(options:{blocked?:boolean;wait?:boolean;maxPreauth?:number;machine?:boolean; relay?:boolean; deadlineMs?:number}={}) {
+  const audit: any[] = [];
   let calls=0,aborted=false;let started!:()=>void;const entered=new Promise<void>(r=>started=r);
   const authority:any={daemonBootId:'boot',botAppId:'cli_broker',sessionId:'s-broker',turnId:'turn-A',identityTurnId:'A',workerGeneration:1,dispatchAttempt:0,policyFingerprint:'frozen',
     executionIdentity:options.machine?'machine':'actor',actor:{verifiedEmail:'a@example.com',credentialOpenId:'ou_A',source:'local'},recheck:async()=>options.blocked?'policy_changed':undefined};
   const relaySession:any={workerGeneration:1,worker:{pid:123,killed:false},protectedLoopbackProxyAttestation:{secret:'ab'.repeat(32),workerGeneration:1},managedTurnOrigin:{turnId:'turn-A'}};
-  const broker=new BytedcliBroker({findSession:id=>options.relay&&id==='s-broker'?relaySession:undefined,deadlineMs:options.deadlineMs??1000,maxPreauth:options.maxPreauth,authority:async(sid,peer)=>sid==='s-broker'&&peer.pid===(options.relay?321:process.pid)?{ok:true,authority}:{ok:false,errorCode:'execution_unverified'},
+  const broker=new BytedcliBroker({audit: { append: async record => { audit.push(record); } },findSession:id=>options.relay&&id==='s-broker'?relaySession:undefined,deadlineMs:options.deadlineMs??1000,maxPreauth:options.maxPreauth,authority:async(sid,peer)=>sid==='s-broker'&&peer.pid===(options.relay?321:process.pid)?{ok:true,authority}:{ok:false,errorCode:'execution_unverified'},
     executor:{execute:async request=>{
       calls++;started();if(options.wait)await new Promise<void>(resolve=>{request.signal!.addEventListener('abort',()=>{aborted=true;resolve();},{once:true});});
       return {schema:BYTEDCLI_EXEC_SCHEMA,requestId:request.requestId,operationId:request.operation.id,effectiveIdentity:{kind:options.machine?'machine':'actor',accountFingerprint:'sha256:broker-account'},outcome:'completed',stdoutBase64:'b2sK',stderrBase64:'',exitCode:0};
     },retireSession:async()=>{},close:async()=>{}}});
-  return {broker,entered,calls:()=>calls,aborted:()=>aborted};
+  return {broker,entered,calls:()=>calls,aborted:()=>aborted,audit};
 }
 it('rechecks frozen authority immediately before a write can reach upstream',async()=>{
   const f=fixture({blocked:true});ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:f.broker});
   const response=await post({...body,argv:['codebase','mr','create','--repo','ns/repo','--head','x','--base','master','--title','demo']});
   expect(f.calls()).toBe(0);expect(await response.json()).toMatchObject({errorCode:'policy_changed',outcome:'rejected'});
+  expect(f.audit).toHaveLength(1);
+  expect(f.audit[0]).toMatchObject({ phase: 'result', sessionId: 's-broker', executionIdentity: 'none', success: false, errorCode: 'policy_changed' });
 });
 it('independently refuses a foreign socket process even with known routing',async()=>{
   const f=fixture();ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:f.broker});

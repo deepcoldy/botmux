@@ -110,7 +110,7 @@ export class WorkspaceRecycleRuntime {
     if (session.larkAppId !== this.deps.appId() || targetFingerprint(session) !== request.target.fingerprint) blockers.push('session_identity_or_location_changed');
     if (ds && (ds.larkAppId !== request.target.larkAppId || ds.chatId !== request.target.chatId
         || (ds.workingDir && ds.workingDir !== session.workingDir))) blockers.push('runtime_identity_or_location_changed');
-    if (session.adoptedFrom || session.existingAppServerEndpoint || ds?.adoptedFrom || ds?.initConfig?.adoptMode) blockers.push('external_or_shared_session');
+    if (session.adoptedFrom || session.existingAppServerEndpoint || session.sharedServer || ds?.adoptedFrom || ds?.initConfig?.adoptMode || ds?.initConfig?.sharedServer) blockers.push('external_or_shared_session');
     try {
       if (canonicalWorkspacePath(session.workingDir!) !== request.target.canonicalWorkingDir) blockers.push('workspace_alias_changed');
     } catch { blockers.push('workspace_alias_unverifiable'); }

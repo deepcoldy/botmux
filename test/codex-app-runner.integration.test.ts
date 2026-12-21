@@ -23,6 +23,7 @@ import { parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity } from '
 import { readProcessStartIdentity } from '../src/core/session-marker.js';
 import { applyTrustedCodexAppStateMarker, CodexAppReadyAuthority, CodexAppTurnLiveness } from '../src/utils/codex-app-turn-liveness.js';
 import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
+import { t } from '../src/i18n/index.js';
 import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
 import { captureTitleBootstrap } from '../src/core/session-title.js';
 import { CODEX_APP_ACTIVE_WRITER_EXIT_CODE } from '../src/services/codex-app-runner-protocol.js';
@@ -708,7 +709,7 @@ function startRunner(
  * failures in full runs while the same tests pass 42/42 in isolation. A real
  * hang still fails the suite fast enough at this budget.
  */
-const WAIT_FOR_TIMEOUT_MS = 30_000;
+const WAIT_FOR_TIMEOUT_MS = 60_000;
 
 function waitFor(
   harness: Harness,
@@ -2649,6 +2650,13 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       if (prefix.length) {
         expect(steers[0].params.input.map((i: { text: string }) => i.text).slice(0, -1)).toEqual(prefix);
         if (finished) for (const id of prefix) expect(text(starts[1])).toContain(id);
+        const outcomes = control.markers.filter(m => m.kind === 'lifecycle'
+          && m.payload.kind === (finished ? 'steer_rejected_fallback' : 'steer_accepted')).map(m => m.payload);
+        expect(outcomes.map(outcome => outcome.replyTurnId)).toEqual(prefix);
+        if (!finished) {
+          expect(outcomes.at(-1)?.deliveryOnly).toBeUndefined();
+          for (const outcome of outcomes.slice(0, -1)) expect(outcome.deliveryOnly).toBe(true);
+        }
       }
       for (const [i, id] of waiting.entries()) {
         const startsAfterRoot = starts.slice(finished ? 2 : 1);
@@ -2667,6 +2675,80 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it.each(['steer-group-history-match', 'steer-admit-reject-buffered', 'operator-interrupt-steer', 'upgrade-final-started'])(
+    'binds an upgrade steer to the live turn after reauthentication (%s)', async behavior => {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-upgrade-steer-'));
+      const fakeCodex = join(dir, 'fake-codex');
+      const logPath = join(dir, 'requests.jsonl');
+      copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+      chmodSync(fakeCodex, 0o755);
+      const control = new ControlCollector(dir);
+      control.turnInterrupt = true;
+      await control.listen();
+      const locale = behavior === 'steer-admit-reject-buffered' ? 'zh' : 'en';
+      const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', behavior, control.bootstrap.path, {
+        extraArgs: ['--locale', locale],
+      });
+      const send = (id: string, token?: string) => {
+        const frame = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id,
+          token ? { upgradeSteerToken: token } : true);
+        harness.child.stdin.write(CONTROL_PREFIX + frame + '\r');
+      };
+      try {
+        await waitFor(harness, () => control.states.some(s => !s.busy));
+        send('om_root');
+        await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+        await control.restartEndpoint();
+        await waitFor(harness, () => control.authCount === 2 && control.states.at(-1)?.activeReplyTurnId === 'om_root');
+        const state = control.states.at(-1)!;
+        if (behavior === 'upgrade-final-started') {
+          expect(state.upgradeSteerV1).toBeUndefined();
+          return;
+        }
+        expect(state.upgradeSteerV1).toMatch(/^[a-f0-9]{64}$/);
+        if (behavior === 'operator-interrupt-steer') {
+          const targets = () => control.markers.filter(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === 'om_root');
+          const before = targets().length;
+          await control.restartEndpoint();
+          await waitFor(harness, () => control.authCount === 3 && targets().length > before);
+          expect(control.states.at(-1)?.upgradeSteerV1).not.toBe(state.upgradeSteerV1);
+          const count = targets().length;
+          send('om_delayed', state.upgradeSteerV1);
+          send('om_regular');
+          await waitFor(harness, () => targets().length >= count + 2);
+          const target = targets().at(-1)!.payload;
+          control.guide('old-click', target.turnEpoch, 'om_regular');
+          const receipt = () => control.markers.find(m => m.kind === 'interrupt_result' && m.payload.requestId === 'old-click');
+          await waitFor(harness, () => !!receipt());
+          expect(readRequests(logPath).filter(r => r.method === 'turn/steer')).toHaveLength(0);
+          expect(target.queueTail).toBeUndefined();
+          expect(receipt()?.payload.status).toBe('stale_turn');
+          return;
+        }
+        send('om_follow', state.upgradeSteerV1);
+        send('om_follow', state.upgradeSteerV1);
+        await waitFor(harness, () => control.finals.length >= 2);
+        expect(control.finals.map(f => f.turnId)).toEqual(['om_root', 'om_follow']);
+        if (behavior === 'steer-admit-reject-buffered') expect(control.finals[1].errorCode).toBeTruthy();
+        else expect(control.finals[0].disposition).toBe('steer_superseded');
+        // Replaying an accepted or rejected frame must not emit a second final.
+        send('om_follow', state.upgradeSteerV1);
+        // Even a still-running autonomous Goal must not consume a late frame.
+        send('om_late', state.upgradeSteerV1);
+        await waitFor(harness, () => control.finals.some(f => f.turnId === 'om_late'));
+        expect(control.finals).toHaveLength(3);
+        expect(control.finals[2]).toMatchObject({ turnId: 'om_late', errorCode: expect.any(String) });
+        expect(control.finals[2].content).toBe(t('codex.upgrade_steer_rejected', undefined, locale));
+        const requests = readRequests(logPath);
+        expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(1);
+        expect(requests.filter(r => r.method === 'turn/steer')).toHaveLength(1);
+      } finally {
+        await stopChild(harness.child);
+        await control.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
 
   it('settles when a canonical completion is buffered and the racing tryAdmitSteer steer is then definitely rejected (accepted.length===1)', async () => {
     // REGRESSION REPRO for the tryAdmitSteer definite-rejection branch: a
@@ -2720,6 +2802,10 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       expect(diagnostics).toHaveLength(0);
       const rootFinal = control.finals.find(f => f.turnId === 'om_ar_root');
       expect(rootFinal?.content).toBe('buffered canonical answer');
+      const fallback = control.markers.filter(m => m.kind === 'lifecycle'
+        && m.payload.kind === 'steer_rejected_fallback');
+      expect(fallback.map(m => m.payload.replyTurnId)).toEqual(['om_ar_follow']);
+      expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(2);
     } finally {
       await stopChild(harness.child);
       await control.close();
@@ -3358,7 +3444,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
         { text: 'warm recovery' }, 'om_warm_recovery')}\r`);
       await waitForNative(() => readRequests(logPath).filter(request => request.method === 'turn/start').length === 4);
       const head = { state: 'prepared', dispatchId: 'warm-dispatch', turnId: 'om_warm_recovery',
-        codexAppSteerable: true, replyTargetSenderOpenId: 'ou_original', replyTargetSenderIsBot: false };
+        codexAppSteerable: true, requesterOpenId: 'ou_original', requesterIsBot: false };
       scope.codexAppGenerationCommits = [{ generation: control.bootstrap.identity.generation,
         committedThrough: control.committedThrough }];
       scope.codexAppRecoveredDispatches = [head];
@@ -3384,11 +3470,12 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
   }, 240_000);
 
   it.each([
-    { behavior: 'success', content: 'fake answer 1' },
+    { behavior: 'success', content: 'fake answer 1', pinned: true },
+    { behavior: 'success', content: 'fake answer 1', pinned: false },
     { behavior: 'resume-not-found', content: 'not found' },
     { behavior: 'resume-active-writer', content: 'already has an active writer' },
     { behavior: 'resume-different-thread', content: 'Strict resume expected thread thread-fake' },
-  ])('recovers an idle app-server exit without replaying or replacing history: $behavior', async ({ behavior, content }) => {
+  ])('recovers an idle app-server exit without replaying or replacing history: $behavior / $pinned', async ({ behavior, content, pinned = false }) => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-idle-exit-'));
     const fakeCodex = join(dir, 'fake-codex');
     const logPath = join(dir, 'requests.jsonl');
@@ -3399,12 +3486,19 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     await control.listen();
     const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', behavior, control.bootstrap.path, {
       env: { FAKE_CODEX_PID_PATH: pidPath },
+      ...(pinned ? { threadId: 'thread-fake', extraArgs: ['--model', 'gpt-6-astra',
+        '--reasoning-effort', 'medium', '--resume-pin', 'model-effort'] } : {}),
     });
     const send = (replyTurnId: string) => harness.child.stdin.write(
       `${CONTROL_PREFIX}${encodeRunnerInput(replyTurnId, { text: replyTurnId }, replyTurnId)}\r`,
     );
     try {
       await waitFor(harness, () => control.states.some(state => state.busy === false));
+      if (pinned) {
+        const change = { type: 'effort', requestId: 'change', effort: 'high' };
+        harness.child.stdin.write(`${CONTROL_PREFIX}${Buffer.from(JSON.stringify(change)).toString('base64')}\r`);
+        await waitFor(harness, () => control.markers.some(m => m.kind === 'effort_result'));
+      }
       send('om_before_exit');
       await waitFor(harness, () => control.finals.length === 1 && control.states.at(-1)?.busy === false);
       const pid = Number(readFileSync(pidPath, 'utf8'));
@@ -3433,9 +3527,11 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       expect(control.finals[2].content).toContain(behavior === 'success' ? 'fake answer 2' : content);
       const requests = readRequests(logPath);
       expect(requests.filter(r => r.method === 'initialize')).toHaveLength(2);
-      expect(requests.filter(r => r.method === 'thread/start')).toHaveLength(1);
+      expect(requests.filter(r => r.method === 'thread/start')).toHaveLength(pinned ? 0 : 1);
+      if (pinned) expect(requests.filter(r => r.method === 'thread/settings/update')
+        .map(r => r.params.effort)).toEqual(['medium', 'high']);
       expect(requests.filter(r => r.method === 'thread/resume').map(r => r.params.threadId))
-        .toEqual(behavior === 'success' ? ['thread-fake'] : ['thread-fake', 'thread-fake']);
+        .toEqual(behavior === 'success' && !pinned ? ['thread-fake'] : ['thread-fake', 'thread-fake']);
       const starts = requests.filter(r => r.method === 'turn/start');
       expect(starts.map(r => r.params.input[0].text))
         .toEqual(behavior === 'success' ? ['om_before_exit', 'om_after_exit', 'om_next'] : ['om_before_exit']);
@@ -4061,7 +4157,9 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     { behavior: 'resume-not-found', threadId: 'thread-existing', error: 'not found', exitCode: 1 },
     { behavior: 'resume-different-thread', threadId: 'thread-existing', error: 'Strict resume expected thread thread-existing, received thread-unexpected', exitCode: 1 },
     { behavior: 'success', threadId: undefined, error: '--strict-resume requires --thread-id', exitCode: 2 },
-  ])('strict resume fails closed for $behavior / $threadId', async ({ behavior, threadId, error, exitCode }) => {
+    { behavior: 'effort-unsupported', threadId: 'thread-existing', error: undefined, exitCode: 1, pin: true },
+    { behavior: 'resume-different-thread', threadId: 'thread-existing', error: undefined, exitCode: 1, pin: true },
+  ])('strict or pinned resume fails closed for $behavior / $threadId / $pin', async ({ behavior, threadId, error, exitCode, pin = false }) => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-strict-resume-rejection-'));
     const fakeCodex = join(dir, 'fake-codex');
     const logPath = join(dir, 'requests.jsonl');
@@ -4071,7 +4169,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     await control.listen();
     const harness = startRunner(
       fakeCodex, dir, logPath, '0.153.4', behavior, control.bootstrap.path,
-      { threadId, extraArgs: ['--strict-resume'] },
+      { threadId, extraArgs: pin ? ['--model', 'gpt-5.6-terra', '--resume-pin', 'model'] : ['--strict-resume'] },
     );
     try {
       const actualExitCode = await new Promise<number | null>(resolvePromise => harness.child.once('exit', resolvePromise));
@@ -4082,7 +4180,8 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       expect(control.states).toEqual([]);
       expect(control.finals).toEqual([]);
       expect(harness.stdout).not.toContain('Codex App connected.');
-      expect(harness.stderr).toContain(error);
+      if (error) expect(harness.stderr).toContain(error);
+      expect(requests.filter(r => r.method === 'thread/settings/update')).toHaveLength(behavior === 'effort-unsupported' ? 1 : 0);
     } finally {
       await stopChild(harness.child);
       await control.close();
@@ -4176,6 +4275,197 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       expect(requests.filter(request => request.method === 'thread/start')).toHaveLength(0);
       expect(harness.stderr).toContain('currently owned by another app-server writer');
       expect(control.states).toEqual([]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves the active-writer exit code when the resume-pin settings update conflicts', async () => {
+    // P2 regression: the settings/update rejection is wrapped before the outer
+    // classifier runs, so it must keep exit 75 (suspend + preserve thread) rather
+    // than degrade to exit 1 and a generic crash restart.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-pin-settings-writer-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(
+      fakeCodex,
+      dir,
+      logPath,
+      '0.153.4',
+      'settings-active-writer',
+      control.bootstrap.path,
+      { threadId: 'thread-existing', extraArgs: ['--model', 'gpt-5.6-terra', '--resume-pin', 'model', '--resume-pin-gate-drop', '{"effort":"ultra","supported":["low","medium","high","xhigh"],"catalog":false}'] },
+    );
+    try {
+      const exitCode = await new Promise<number | null>(resolvePromise => harness.child.once('exit', resolvePromise));
+      const requests = readRequests(logPath);
+      expect(exitCode).toBe(CODEX_APP_ACTIVE_WRITER_EXIT_CODE);
+      expect(requests.filter(request => request.method === 'thread/resume')).toHaveLength(1);
+      expect(requests.filter(request => request.method === 'thread/settings/update')).toHaveLength(1);
+      expect(requests.filter(request => ['thread/start', 'turn/start'].includes(request.method))).toEqual([]);
+      expect(harness.stdout).not.toContain('Codex App connected.');
+      expect(control.states).toEqual([]);
+      expect(control.markers.filter(m => m.kind === 'pin_effort_downgraded')).toEqual([]);
+      expect(control.finals).toEqual([]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { pin: 'model-effort', level: ['--reasoning-effort', 'medium'] },
+    { pin: 'model', level: ['--resume-pin-gate-drop', '{"effort":"ultra","supported":["low","medium","high","xhigh"],"catalog":false}'] },
+  ])('exits 2 when the resume-pin settings update times out under Bun ($pin)', async ({ pin, level }) => {
+    // P2 regression: the settings timeout used to be wrapped as a plain Error,
+    // so the exit code depended on the watchdog/timer order and Bun sometimes
+    // exited 1. The typed timeout must survive to the main handler (exit 2).
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-pin-settings-timeout-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(
+      fakeCodex,
+      dir,
+      logPath,
+      '0.153.4',
+      'hang-settings',
+      control.bootstrap.path,
+      {
+        threadId: 'thread-existing',
+        extraArgs: ['--model', 'gpt-5.6-terra', '--resume-pin', pin, ...level],
+        env: { BOTMUX_TEST_CODEX_APP_STARTUP_TIMEOUT_MS: '1200' },
+      },
+    );
+    try {
+      const exitCode = await new Promise<number | null>(resolvePromise => harness.child.once('exit', resolvePromise));
+      const requests = readRequests(logPath);
+      expect(exitCode).toBe(2);
+      expect(requests.filter(request => request.method === 'thread/resume')).toHaveLength(1);
+      expect(requests.filter(request => request.method === 'thread/settings/update')).toHaveLength(1);
+      expect(requests.filter(request => ['thread/start', 'turn/start'].includes(request.method))).toEqual([]);
+      expect(control.markers.filter(m => m.kind === 'pin_effort_downgraded')).toEqual([]);
+      expect(control.finals).toEqual([]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['gpt-5.5', 'gpt-5.6-sol'])('reports the post-resume pinned model %s and preserved effort', async model => {
+    // R3 P2: after a successful resume whose pinned effort the live gate
+    // rejected, the runner reports the wanted level and the thread's actual
+    // preserved level — not a "CLI default" claim.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-pin-downgrade-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(
+      fakeCodex,
+      dir,
+      logPath,
+      '0.153.4',
+      'resume-preserves-effort',
+      control.bootstrap.path,
+      {
+        threadId: 'thread-existing',
+        extraArgs: ['--model', model, '--resume-pin', 'model', '--resume-pin-gate-drop', '{"effort":"ultra","supported":["low","medium","high","xhigh"],"catalog":false}'],
+      },
+    );
+    try {
+      await waitFor(harness, () => control.markers.some(m => m.kind === 'pin_effort_downgraded'));
+      const marker = control.markers.find(m => m.kind === 'pin_effort_downgraded');
+      expect(marker?.payload).toMatchObject({
+        threadId: 'thread-existing', wanted: 'ultra', actual: 'high', model,
+      });
+      // The rejected level must never be written via settings/update.
+      const requests = readRequests(logPath);
+      expect(requests.filter(r => r.method === 'thread/settings/update').map(r => r.params))
+        .toEqual(model === 'gpt-5.5' ? [] : [{ threadId: 'thread-existing', model }]);
+      expect(requests.filter(r => r.method === 'turn/start')).toEqual([]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { label: 'unsupported', drop: { effort: 'ultra', model: 'gpt-5.5', supported: ['low', 'medium', 'high', 'xhigh'], catalog: false }, unconfirmed: false },
+    { label: 'unconfirmed', drop: { effort: 'ultra', model: 'gpt-5.6-terra', supported: [], catalog: false, unconfirmed: true }, unconfirmed: true },
+  ])('honors the worker gate verdict on missing-thread fresh start ($label)', async ({ drop, unconfirmed }) => {
+    // The worker live gate rejected the pin effort and sent the structured
+    // verdict. If the resumed thread is missing and the runner commits a fresh
+    // thread/start, it must emit launch_reasoning_dropped with the FIRST gate's
+    // reason (including unconfirmed) and must NOT re-run a weaker gate that
+    // could re-apply ultra.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-pin-fresh-notice-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(
+      fakeCodex, dir, logPath, '0.153.4', 'resume-not-found', control.bootstrap.path,
+      {
+        threadId: 'thread-missing',
+        extraArgs: ['--model', drop.model, '--resume-pin', 'model', '--resume-pin-gate-drop', JSON.stringify(drop)],
+      },
+    );
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      const dropped = control.markers.filter(m => m.kind === 'launch_reasoning_dropped').map(m => m.payload);
+      expect(dropped).toContainEqual(expect.objectContaining({
+        effort: 'ultra', model: drop.model, ...(unconfirmed ? { unconfirmed: true } : {}),
+      }));
+      const requests = readRequests(logPath);
+      const start = requests.filter(r => r.method === 'thread/start');
+      expect(start).toHaveLength(1);
+      expect(start[0].params.config?.model_reasoning_effort).toBeUndefined();
+      // The resume-success-only marker must not fire on the fresh path.
+      expect(control.markers.filter(m => m.kind === 'pin_effort_downgraded')).toEqual([]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('propagates unconfirmed through the resume-success downgrade marker', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-pin-unconfirmed-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const drop = { effort: 'ultra', model: 'gpt-5.6-terra', supported: [], catalog: false, unconfirmed: true };
+    const harness = startRunner(
+      fakeCodex, dir, logPath, '0.153.4', 'resume-preserves-effort', control.bootstrap.path,
+      {
+        threadId: 'thread-existing',
+        extraArgs: ['--model', 'gpt-5.6-terra', '--resume-pin', 'model', '--resume-pin-gate-drop', JSON.stringify(drop)],
+      },
+    );
+    try {
+      await waitFor(harness, () => control.markers.some(m => m.kind === 'pin_effort_downgraded'));
+      const marker = control.markers.find(m => m.kind === 'pin_effort_downgraded');
+      expect(marker?.payload).toMatchObject({ wanted: 'ultra', model: 'gpt-5.6-terra', actual: 'high', unconfirmed: true });
     } finally {
       await stopChild(harness.child);
       await control.close();
@@ -4653,6 +4943,35 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
+  it.each(['model', 'model-effort'] as const)('applies an explicit %s pin after native resume and before input', async pin => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-resume-pin-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', 'success', control.bootstrap.path, {
+      extraArgs: ['--thread-id', 'thread-existing-1', '--model', 'gpt-5.6-terra',
+        '--reasoning-effort', 'medium', '--resume-pin', pin],
+    });
+    try {
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('hi', { text: 'hi' })}\r`);
+      await waitFor(harness, () => control.finals.length >= 1);
+      const requests = readRequests(logPath).filter(r => ['thread/resume', 'thread/start', 'thread/settings/update', 'turn/start'].includes(r.method));
+      expect(requests.map(r => r.method)).toEqual(['thread/resume', 'thread/settings/update', 'turn/start']);
+      expect(requests[0].params.model).toBeUndefined();
+      expect(requests[1].params).toEqual({ threadId: 'thread-existing-1', model: 'gpt-5.6-terra',
+        ...(pin === 'model-effort' ? { effort: 'medium' } : {}) });
+      expect(requests[2].params.threadId).toBe('thread-existing-1');
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('SUPPRESSES model/effort on thread/resume but keeps --service-tier (thread-level tier)', async () => {
     // PR #639 P2 regression lock, runner side: a resume (--thread-id present)
     // routes to thread/resume, and even though the adapter still forwards
@@ -4685,6 +5004,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       const start = requests.find(r => r.method === 'thread/start');
       expect(resume).toBeTruthy();          // routed to resume, not start
       expect(start).toBeFalsy();            // a warm resume must not fresh-start
+      expect(requests.some(r => r.method === 'thread/settings/update')).toBe(false);
       expect(resume.params.model).toBeUndefined();                          // no top-level model
       expect(resume.params.config?.model_reasoning_effort).toBeUndefined(); // no effort
       expect(resume.params.serviceTier).toBe('priority');                    // tier is thread-level

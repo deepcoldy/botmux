@@ -96,6 +96,7 @@ vi.mock('../src/core/worker-pool.js', async (importOriginal) => {
   },
   hasQueuedActivationAdmissionGate: actual.hasQueuedActivationAdmissionGate,
   admitQueuedActivationTail: actual.admitQueuedActivationTail,
+  findActiveBySessionId: actual.findActiveBySessionId,
   __testOnly_sessionAgentConfig: actual.__testOnly_sessionAgentConfig,
   getCurrentCliVersion: vi.fn(() => 'test-cli-version'),
   withActiveSessionKeyLock: actual.withActiveSessionKeyLock,

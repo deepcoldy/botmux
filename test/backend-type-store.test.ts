@@ -19,6 +19,7 @@ describe('backend-type store', () => {
     dir = mkdtempSync(join(tmpdir(), 'botmux-backendtype-'));
     configPath = join(dir, 'bots.json');
     vi.stubEnv('BOTS_CONFIG', configPath);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(dir, 'global-config.json'));
   });
 
   afterEach(() => {
@@ -77,5 +78,20 @@ describe('backend-type store', () => {
     const r = await store.updateBotBackendType('app_missing', 'tmux');
     expect(r).toMatchObject({ ok: false, reason: 'bot_not_registered' });
     expect('backendType' in readConfig()).toBe(false);
+  });
+
+  it('uses global ACP when validating a zmx transition, while allowing a Bot unset override', async () => {
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, JSON.stringify({
+      sessionEnv: { set: { DOUBAO_BOTMUX_TRANSPORT: 'acp' } },
+    }));
+    loaded({ cliId: 'doubao', promptInjection: 'none' });
+    expect(await store.updateBotBackendType('app_default', 'zmx'))
+      .toEqual({ ok: false, reason: 'zero_prompt_zmx_unsupported' });
+    expect(readConfig().backendType).toBeUndefined();
+    expect(registry.getBot('app_default').config.backendType).toBeUndefined();
+
+    loaded({ cliId: 'doubao', promptInjection: 'none', envUnset: ['DOUBAO_BOTMUX_TRANSPORT'] });
+    expect(await store.updateBotBackendType('app_default', 'zmx')).toMatchObject({ ok: true, backendType: 'zmx' });
+    expect(readConfig().backendType).toBe('zmx');
   });
 });

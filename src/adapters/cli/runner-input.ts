@@ -80,7 +80,7 @@ export function encodeRunnerInput(
   content: string,
   codexAppInput?: CodexAppTurnInput,
   replyTurnId?: string,
-  codexAppSteerable?: boolean,
+  codexAppSteerable?: boolean | { upgradeSteerToken: string },
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
   localImages?: readonly string[],
@@ -88,7 +88,9 @@ export function encodeRunnerInput(
 ): string {
   const normalizedLocalImages = normalizeRunnerLocalImages(localImages);
   const payload = {
-    type: 'message' as const,
+    ...(typeof codexAppSteerable === 'object' && codexAppSteerable
+      ? { type: 'upgrade_steer', upgradeSteerToken: codexAppSteerable.upgradeSteerToken }
+      : { type: 'message' }),
     content,
     ...(displayText ? { displayText } : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
@@ -138,7 +140,7 @@ export async function writeRunnerInput(
   content: string,
   codexAppInput?: CodexAppTurnInput,
   replyTurnId?: string,
-  codexAppSteerable?: boolean,
+  codexAppSteerable?: boolean | { upgradeSteerToken: string },
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
   maxLineBytes?: number,

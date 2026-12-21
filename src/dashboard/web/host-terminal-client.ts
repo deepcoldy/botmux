@@ -230,6 +230,9 @@ export class HostTerminalView {
   private serverSize: { cols: number; rows: number } | null = null;
   /** 别的端在用：本地 xterm 跟随它的网格显示，不按自己的容器折行。 */
   private following = false;
+  private fixedGridFollow = true;
+  private fixedGridHeight = 0;
+  private fixedGridViewportHeight = 0;
   /** 每次重连 +1：旧连接排队中的输出解析完后不能给新连接回 ack（新连接的计数是另一批字节）。 */
   private connGen = 0;
   /** xterm 正在解析的输出属于哪一代连接（按写入队列推进）。 */
@@ -239,6 +242,13 @@ export class HostTerminalView {
   private touchY: number | null = null;
   private touchX = 0;
   private touchCarry = 0;
+  /**
+   * 下一段 xterm 合成输入来自手势（边界交还的 wheel / touchScroll），而非真实键盘。
+   * 这类导航字节（鼠标上报或合成方向键）不得触发 fixedGridFollow 回底。在事件任务内
+   * 置位、任务结束后用 macrotask 复位，覆盖 xterm 同步产出的 onData。
+   */
+  private gestureNavigation = false;
+  private gestureNavReset: number | null = null;
   private resizeObserver: ResizeObserver;
   private clipboardRequest = 0;
   /** 最新一次有效 OSC / 显式按钮点击希望留在系统剪贴板里的文本。 */
@@ -329,6 +339,59 @@ export class HostTerminalView {
     this.term.onTitleChange(title => { this.title = title; this.onChange(); });
     this.term.attachCustomKeyEventHandler(ev => this.handleKey(ev));
     this.resizeObserver = new ResizeObserver(() => this.scheduleFit());
+    this.element.addEventListener('scroll', () => {
+      const height = this.element.scrollHeight;
+      const viewport = this.element.clientHeight;
+      const resized = height !== this.fixedGridHeight || viewport !== this.fixedGridViewportHeight;
+      this.fixedGridHeight = height;
+      this.fixedGridViewportHeight = viewport;
+      // Font/viewport reflow is not a request to read older output. Keep the existing follow intent.
+      if (resized && this.info?.fixedSize) {
+        this.scheduleFit();
+        return;
+      }
+      this.fixedGridFollow = this.element.scrollHeight - this.element.clientHeight - this.element.scrollTop <= 2;
+    });
+    // 固定原生网格超高时，滚轮优先滚外层容器。xterm 在鼠标模式（?1002/?1006）下会把
+    // wheel 编码成鼠标上报发给 PTY 并 preventDefault，外层收不到滚动——真实滚轮回看失效。
+    // 在捕获阶段、xterm 之前分流，但只在主轴滚动位置确实变化时才消费：到边界 / 网格放得下
+    // 时放行给 xterm/TUI（继续滚菜单），Ctrl/Cmd+wheel 一律放行（浏览器缩放 / 捏合）。
+    this.element.addEventListener('wheel', (e) => {
+      if (!this.info?.fixedSize) return;
+      // Ctrl/Cmd+wheel 是浏览器缩放 / 触控板捏合：阻止事件继续进入 xterm（否则 xterm
+      // 会 preventDefault 吃掉缩放），但绝不调用 preventDefault，保留浏览器默认缩放。
+      if (e.ctrlKey || e.metaKey) {
+        e.stopPropagation();
+        return;
+      }
+      const el = this.element;
+      let dy = e.deltaY;
+      let dx = e.deltaX;
+      if (e.deltaMode === 1) {
+        const line = this.fixedLineHeight();
+        dy *= line;
+        dx *= line;
+      } else if (e.deltaMode === 2) {
+        dy *= el.clientHeight;
+        dx *= el.clientWidth;
+      }
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
+      const nextTop = Math.min(maxTop, Math.max(0, el.scrollTop + dy));
+      const nextLeft = Math.min(maxLeft, Math.max(0, el.scrollLeft + dx));
+      const movedY = nextTop !== el.scrollTop;
+      const movedX = nextLeft !== el.scrollLeft;
+      if (!movedY && !movedX) {
+        // 两轴都到边界 / 无溢出：交还 xterm。它可能合成鼠标上报或 ESC[A/B 方向键，
+        // 这些都是手势导航，标记来源以免 sendInput 把外层拉回底部。
+        this.markGestureNavigation();
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (movedY) el.scrollTop = nextTop;
+      if (movedX) el.scrollLeft = nextLeft;
+    }, { capture: true, passive: false });
     // 点到这个终端 = 开始用它：抢回 PTY 尺寸（别的端可能正按它们的尺寸在用）。
     this.element.addEventListener('pointerdown', () => this.claimSize(), { capture: true, passive: true });
     // 浏览器右键菜单会盖住终端程序自己的右键菜单（herdr / tmux 开了鼠标时右键是给它们的），
@@ -339,8 +402,38 @@ export class HostTerminalView {
     if (IS_TOUCH) this.installTouchSupport();
   }
 
+  /**
+   * 标记当前事件任务内 xterm 合成的输入来自手势导航（边界交还的 wheel / touchScroll）。
+   * xterm 在同一事件派发内同步产出 onData，故用 macrotask 在任务结束后复位即可。
+   */
+  private markGestureNavigation(): void {
+    this.gestureNavigation = true;
+    if (this.gestureNavReset !== null) clearTimeout(this.gestureNavReset);
+    this.gestureNavReset = window.setTimeout(() => {
+      this.gestureNavigation = false;
+      this.gestureNavReset = null;
+    }, 0);
+  }
+
+  /**
+   * 真实鼠标上报序列：X10/常规跟踪为 ESC[M + 3 字节，SGR/URXVT 为 ESC[< … M/m。
+   * 普通点击 / 移动 / 滚轮由 xterm 从真实鼠标事件编码，键盘（含方向键）不会以此开头。
+   * 注意边界 wheel 在无鼠标协议的 alternate buffer 下会被合成成 ESC[A/B，那种来源
+   * 由 gestureNavigation 标记覆盖，单靠前缀无法识别。
+   */
+  private static isMouseReport(data: string): boolean {
+    return data.startsWith('\x1b[M') || data.startsWith('\x1b[<');
+  }
+
   /** 用户输入：先接管尺寸再发字节（同一条 WS 上保序，PTY 先变尺寸再收到按键）。 */
   private sendInput(data: string): void {
+    // 只有真实键盘输入才恢复实时底部。两类非键盘来源都不能把用户正在回看的外层网格
+    // 拉回底部：① 手势在边界交还后由 xterm 合成的导航（gestureNavigation，可能是
+    // 鼠标字节或 ESC[A/B）；② 真实鼠标点击 / 移动上报（isMouseReport）。
+    if (!this.gestureNavigation && !HostTerminalView.isMouseReport(data)) {
+      this.fixedGridFollow = true;
+      this.followFixedGridBottom();
+    }
     this.claimSize(true);
     this.sendBytes(encoder.encode(data));
   }
@@ -480,15 +573,36 @@ export class HostTerminalView {
       if (this.touchY === null || e.touches.length !== 1) return;
       const t = e.touches[0];
       const dy = this.touchY - t.clientY;
-      if (Math.abs(dy) < 1) return;
+      const dx = this.touchX - t.clientX;
       this.touchY = t.clientY;
+      this.touchX = t.clientX;
+      // 固定原生网格：按实际位移同时分流横 / 纵轴（自然对角手势带纵向漂移也能横向平移）。
+      // 任一轴的钳制位置确实变化就消费；两轴都到边界 / 无溢出则不消费，落到下面的
+      // touchScroll 把纵向手势交还 TUI。
+      if (this.info?.fixedSize) {
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
+        const nextTop = Math.min(maxTop, Math.max(0, el.scrollTop + dy));
+        const nextLeft = Math.min(maxLeft, Math.max(0, el.scrollLeft + dx));
+        const movedY = nextTop !== el.scrollTop;
+        const movedX = nextLeft !== el.scrollLeft;
+        if (movedY || movedX) {
+          e.preventDefault();
+          if (movedY) el.scrollTop = nextTop;
+          if (movedX) el.scrollLeft = nextLeft;
+          return;
+        }
+      }
+      if (Math.abs(dy) < 0.01) return;
       e.preventDefault();
-      // 按行累积：一次滑动换算成整行滚轮，避免亚像素抖动刷屏。
+      // 按行累积：小数位移也计入 touchCarry（不能在 1px 阈值处丢弃并推进基准），
+      // 凑够一行再换算成滚轮，避免慢速亚像素滑动完全无响应。
       const cell = Math.max(8, this.element.clientHeight / Math.max(1, this.term.rows));
       this.touchCarry += dy;
       const lines = Math.trunc(this.touchCarry / cell);
       if (!lines) return;
       this.touchCarry -= lines * cell;
+      this.markGestureNavigation();
       this.touchScroll(lines, this.touchX, t.clientY);
     }, { passive: false });
     el.addEventListener('touchend', () => { this.touchY = null; }, { passive: true });
@@ -659,6 +773,7 @@ export class HostTerminalView {
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
     if (this.ackTimer !== null) clearTimeout(this.ackTimer);
     if (this.resizeTimer !== null) clearTimeout(this.resizeTimer);
+    if (this.gestureNavReset !== null) clearTimeout(this.gestureNavReset);
     if (this.fitFrame !== null) cancelAnimationFrame(this.fitFrame);
     this.resizeObserver.disconnect();
     const ws = this.ws;
@@ -704,6 +819,7 @@ export class HostTerminalView {
         const msg = parseServerControl(ev.data);
         if (msg?.t === 'hello') {
           this.info = msg.terminal;
+          this.element.classList.toggle('is-fixed-grid', msg.terminal.fixedSize === true);
           this.jsonFrames = msg.frameEncoding === 'json';
           // 重放内容是在 PTY 当前网格上产生的（含绝对光标定位），先按这个网格解析；前台
           // 标签等重放解析完再接管尺寸（tmux 新 attach 的客户端也是这样）。
@@ -793,6 +909,7 @@ export class HostTerminalView {
     if (replay) this.term.write(EMPTY_BYTES, () => { this.replaying++; });
     this.term.write(bytes, () => {
       if (replay) this.replaying--;
+      if (gen === this.connGen) this.followFixedGridBottom();
       if (gen === this.connGen) this.onProcessed(n);
       if (claimAfter && this.active && this.opened && !document.hidden) this.claimSize(true);
     });
@@ -836,6 +953,17 @@ export class HostTerminalView {
     if (!this.opened || !this.active || this.fitFrame !== null) return;
     this.fitFrame = requestAnimationFrame(() => {
       this.fitFrame = null;
+      if (this.info?.fixedSize) {
+        // DOM and WebGL can settle font measurements in different animation frames.
+        this.fitFrame = requestAnimationFrame(() => {
+          this.fitFrame = requestAnimationFrame(() => {
+            this.fitFrame = null;
+            this.updateFollowing();
+            this.followFixedGridBottom();
+          });
+        });
+        return;
+      }
       this.claimSize();
     });
   }
@@ -854,6 +982,7 @@ export class HostTerminalView {
    * 否则刚接管时敲的命令（`ls`、`stty size`）还按别的端的尺寸排版。
    */
   private claimSize(immediate = false): void {
+    if (this.info?.fixedSize) return;
     if (!this.active || document.hidden) return;
     const want = this.containerGrid();
     if (!want) return;
@@ -879,11 +1008,32 @@ export class HostTerminalView {
     this.term.write(EMPTY_BYTES, () => {
       if (this.term.cols !== cols || this.term.rows !== rows) this.term.resize(cols, rows);
       this.updateFollowing();
+      this.followFixedGridBottom();
     });
+  }
+
+  /** 固定网格的单行像素高（用于 deltaMode=1 的滚轮换算）；量不到时退回字号估算。 */
+  private fixedLineHeight(): number {
+    const screen = this.term.element?.querySelector('.xterm-screen') as HTMLElement | null;
+    const h = screen?.getBoundingClientRect().height ?? 0;
+    if (h > 0 && this.term.rows > 0) return h / this.term.rows;
+    return Math.max(8, (this.term.options.fontSize ?? DEFAULT_FONT_SIZE) * 1.2);
+  }
+
+  /** Keep bottom-anchored TUI menus visible in an oversized native grid, like the session terminal. */
+  private followFixedGridBottom(): void {
+    if (!this.info?.fixedSize || !this.fixedGridFollow || !this.active || !this.element.isConnected) return;
+    this.element.scrollTop = this.element.scrollHeight;
   }
 
   /** 网格和本地容器对不上 = 正按别的端的尺寸显示（UI 上提示「跟随其它端」）。 */
   private updateFollowing(): void {
+    // 固定原生网格（托管 tmux）的尺寸由 tmux 窗口决定，刻意不随浏览器容器协商；
+    // 这里不存在「别的端主导尺寸」，也不能点按接管，因此不显示「跟随其它端」徽章。
+    if (this.info?.fixedSize) {
+      if (this.following) { this.following = false; this.onChange(); }
+      return;
+    }
     const want = this.active ? this.containerGrid() : null;
     const following = !!want && (want.cols !== this.term.cols || want.rows !== this.term.rows);
     if (following !== this.following) {

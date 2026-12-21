@@ -383,6 +383,33 @@ describe('external durable coordination provider', () => {
     await expect(oldShape.readCoordinationQueueStats!()).rejects.toThrow(/invalid readCoordinationQueueStats result/);
     await oldShape.close();
   });
+
+  it('exposes pruneTerminalCoordinationRecords only when advertised by provider hello capabilities', async () => {
+    const legacy = await ExternalDurableCoordinationStore.connect(providerCommand());
+    expect(legacy.pruneTerminalCoordinationRecords).toBeUndefined();
+    await legacy.close();
+
+    const modern = await ExternalDurableCoordinationStore.connect(
+      providerCommand(['--prune-queues-capability']),
+    );
+    expect(typeof modern.pruneTerminalCoordinationRecords).toBe('function');
+    const lease = { sessionKey: 'auxiliary::queue-gc::lease', ownerId: 'o', epoch: 1, leaseUntil: 9_999 };
+    await expect(modern.pruneTerminalCoordinationRecords!({ lease, limitPerTable: 1 }))
+      .resolves.toEqual({ kind: 'stale_lease' });
+    await expect(modern.pruneTerminalCoordinationRecords!({ lease, inboxCompletedBefore: 100, limitPerTable: 2 }))
+      .resolves.toEqual({
+        kind: 'pruned',
+        inboxDeleted: 3,
+        hasMore: true,
+      });
+    await expect(modern.pruneTerminalCoordinationRecords!({ lease, inboxCompletedBefore: 100, limitPerTable: 10 }))
+      .resolves.toEqual({
+        kind: 'pruned',
+        inboxDeleted: 3,
+        hasMore: false,
+      });
+    await modern.close();
+  });
 });
 
 describe('durable coordination runtime configuration', () => {

@@ -2,7 +2,13 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
-import { darwinReadProcessLstart, darwinReadProcessStartIdentity, darwinReadUserExecutableImages } from './darwin-libproc.js';
+import {
+  darwinReadProcessLstart,
+  darwinReadProcessStartIdentity,
+  darwinReadUserExecutableImages,
+  formatDarwinProcessLstart,
+  readPosixSystemTimeZone,
+} from './darwin-libproc.js';
 import { isPrivateDarwinRuntimeDirectory, isPrivateDarwinRuntimeFile } from './darwin-runtime-directory.js';
 import { procStatStartTime } from './proc-stat.js';
 import { TRAEX_DOMAIN_KEY_ENV_KEY, TRAEX_OCCUPANT_ID_ENV_KEY } from './traex-runtime-env.js';
@@ -156,6 +162,62 @@ export function readProcessStartIdentity(
   timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
 ): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  // The current process's birth instant cannot change, but legacy POSIX lstart
+  // is rendered in the host timezone. Cache native identities directly, and on
+  // Darwin cache only the kernel birth instant for rendering in the current zone.
+  const isSelf = pid === process.pid;
+  const platform = process.platform;
+  if (isSelf && selfStartIdentity?.pid === pid && selfStartIdentity.platform === platform) {
+    if (selfStartIdentity.platform === 'darwin') {
+      const timeZone = readPosixSystemTimeZone();
+      if (timeZone) {
+        try {
+          return formatDarwinProcessLstart(selfStartIdentity.startTvsec, timeZone);
+        } catch {
+          // An invalid host zone falls back to the original ps/libproc path.
+        }
+      }
+    } else {
+      return selfStartIdentity.value;
+    }
+  }
+  const value = readProcessStartIdentityUncached(pid, timeoutMs);
+  // Only successful reads are cached so a transient failure is retried next time.
+  // Never pin a legacy local-time rendering without a canonical birth instant.
+  if (isSelf && value && platform === 'darwin') {
+    let kernelStart: string | undefined;
+    try {
+      kernelStart = darwinReadProcessStartIdentity(pid);
+    } catch {
+      // A successful ps read still stands when canonical birth data is unavailable.
+    }
+    const seconds = kernelStart ? /^(\d+)\.\d{6}$/.exec(kernelStart) : undefined;
+    if (seconds) selfStartIdentity = { pid, platform, startTvsec: BigInt(seconds[1]) };
+  } else if (isSelf && value && (platform === 'linux' || platform === 'win32')) {
+    selfStartIdentity = { pid, platform, value };
+  }
+  return value;
+}
+
+let selfStartIdentity: {
+  pid: number;
+  platform: 'darwin';
+  startTvsec: bigint;
+} | {
+  pid: number;
+  platform: 'linux' | 'win32';
+  value: string;
+} | undefined;
+
+/** Test isolation hook: forget the cached start identity of the current process. */
+export function _resetSelfStartIdentityCacheForTest(): void {
+  selfStartIdentity = undefined;
+}
+
+function readProcessStartIdentityUncached(
+  pid: number,
+  timeoutMs: number,
+): string | undefined {
   if (process.platform === 'linux') {
     try {
       return procStatStartTime(readFileSync(`/proc/${pid}/stat`, 'utf8'));

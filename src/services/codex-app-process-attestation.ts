@@ -1,6 +1,9 @@
 import { readFileSync, readlinkSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { collectSessionLineagePids } from '../core/preview-port-owner.js';
+import {
+  darwinListLiveProcessParents, darwinReadExecutableImage, darwinReadProcessArgsAndEnv, type DarwinExecutableImage,
+} from '../utils/darwin-libproc.js';
 import { procStatFieldsAfterComm, procStatStartTimeDigits } from '../utils/proc-stat.js';
 
 export interface CodexAppProcessIdentity {
@@ -83,6 +86,64 @@ export function verifyCodexAppProcessIdentity(
   return captured && captured.launcherProcStart === v.launcherProcStart
     && captured.enginePid === v.enginePid && captured.engineProcStart === v.engineProcStart
     && start(backendPid, procRoot) === rootStart ? captured : undefined;
+}
+
+/** Read-only conversation evidence for a signed macOS reattach. This must
+ * not grant the Linux execution-root authority used for tools and previews.
+ * During self-update the running image can move to the .prev hardlink. */
+export function readDarwinCodexAppThread(
+  runnerPid: number, sessionId: string, runnerExecutable: string, readLiveThread: (pid: number) => string | undefined,
+): string | undefined {
+  const runner = darwinReadExecutableImage(runnerPid, { allowUnlinked: true });
+  if (!runner || (runner.path !== runnerExecutable && runner.path !== runnerExecutable + '.prev')) return;
+  const command = darwinReadProcessArgsAndEnv(runnerPid);
+  const args = command?.argv;
+  if (args?.[1] !== '__codex-app-runner' || args[2] !== '--session-id' || args[3] !== sessionId) return;
+  // A second upgrade may replace .prev while this signed runner is busy.
+  if (runner.unlinked && (command?.execPath !== runnerExecutable || args[0] !== runnerExecutable)) return;
+  const npmEntry = args[4] === '--codex-bin' ? args[5] : undefined;
+  return readDarwinCodexChildThread(runner, (_, argv) =>
+    argv.length === 4 && argv[1] === 'app-server' && argv[2] === '--listen' && argv[3] === 'stdio://', readLiveThread, npmEntry);
+}
+
+/** Both the App runner and a configured Node launcher must still own the
+ * same single native child after we read its open conversation. */
+export function readDarwinCodexChildThread(
+  runner: DarwinExecutableImage,
+  accepts: (engine: DarwinExecutableImage, argv: string[]) => boolean,
+  readLiveThread: (pid: number) => string | undefined,
+  npmEntry?: string,
+): string | undefined {
+  const onlyChild = () => {
+    const children = darwinListLiveProcessParents({ strict: true, roots: [runner.pid] })
+      ?.filter(row => row.ppid === runner.pid);
+    return children?.length === 1 ? children[0].pid : undefined;
+  };
+  const pid = onlyChild();
+  if (!pid) return;
+  const child = darwinReadExecutableImage(pid, { allowUnlinked: true });
+  if (!child) return;
+  const command = darwinReadProcessArgsAndEnv(pid);
+  if (!command?.argv.length) return;
+  const { argv, execPath } = command;
+  // Desktop updates can move and unlink a live Codex. Its original exec
+  // path must still agree with argv and name the same native executable.
+  if (child.unlinked && (!isAbsolute(execPath) || execPath !== argv[0] || basename(execPath) !== 'codex')) return;
+  let thread: string | undefined;
+  if (basename(child.path) === 'codex' && accepts(child, argv)) {
+    thread = readLiveThread(pid);
+  } else if (npmEntry && isAbsolute(npmEntry) && ['node', 'nodejs'].includes(basename(child.path))
+      && argv[1] === npmEntry && accepts(child, argv.slice(1))) {
+    // Only the exact Node entry passed to this runner may add one launch layer.
+    thread = readDarwinCodexChildThread(child, accepts, readLiveThread);
+  }
+
+  // Reading the open rollout headers can race an exec, exit or PID reuse.
+  const sameImage = (before: DarwinExecutableImage) => {
+    const after = darwinReadExecutableImage(before.pid, { allowUnlinked: before.unlinked });
+    return after && after.procStart === before.procStart && after.dev === before.dev && after.ino === before.ino;
+  };
+  return thread && onlyChild() === pid && sameImage(child) && sameImage(runner) ? thread : undefined;
 }
 
 /** Warm reattach to an older signed runner which cannot report the new field.

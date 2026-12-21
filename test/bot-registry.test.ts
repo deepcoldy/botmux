@@ -663,7 +663,7 @@ describe('parseBotConfigsFromText — brand', () => {
     }]))).toThrow(/sandbox or readIsolation/);
   });
 
-  it('accepts existingAppServer on a Codex App bot but rejects unrelated CLIs', () => {
+  it('accepts existingAppServer on Codex App and Antigravity bots but rejects unrelated CLIs', () => {
     const endpoint = 'unix:///home/testuser/.codex/app-server-control/app-server-control.sock';
     const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([{
       larkAppId: 'codex-app-share',
@@ -674,12 +674,23 @@ describe('parseBotConfigsFromText — brand', () => {
     expect(cfg.cliId).toBe('codex-app');
     expect(cfg.existingAppServer).toEqual({ endpoint });
 
+    const [agyCfg] = mod.parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'agy-shared',
+      larkAppSecret: 's',
+      cliId: 'antigravity',
+      existingAppServer: {},
+    }]));
+    expect(agyCfg.cliId).toBe('antigravity');
+    expect(agyCfg.existingAppServer).toEqual({
+      serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+    });
+
     expect(() => mod.parseBotConfigsFromText(JSON.stringify([{
       larkAppId: 'wrong-app-server-cli',
       larkAppSecret: 's',
       cliId: 'claude-code',
       existingAppServer: { endpoint },
-    }]))).toThrow(/only for cliId "codex" or "codex-app"/);
+    }]))).toThrow(/only for cliId "codex", "codex-app", or "antigravity"/);
   });
 
   it('keeps the Codex browser bridge opt-in and restricted to owned Codex App sessions', () => {
@@ -724,6 +735,14 @@ describe('parseBotConfigsFromText — brand', () => {
     expect(mod.effectiveBotDisplayName(state)).toBe('Claude');
     state.config.displayName = '小助手';
     expect(mod.effectiveBotDisplayName(state)).toBe('小助手');
+  });
+
+  it.each([true, false, 'true', undefined])('requires a strict listener retry opt-in (%s)', value => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'listener-retry', larkAppSecret: 's', cliId: 'codex', codexListenerTransientRecovery: value,
+    }]));
+    expect(cfg.codexListenerTransientRecovery).toBe(value === true ? true : undefined);
+    expect(cfg.codexTransientRecovery).toBeUndefined();
   });
 
   it('retains strict auto-close opt-in across listener config reloads', () => {

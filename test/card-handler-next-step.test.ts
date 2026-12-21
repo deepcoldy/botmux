@@ -76,6 +76,8 @@ import { forkWorker, sendWorkerInput } from '../src/core/worker-pool.js';
 import { issueSessionCardClickTurn } from '../src/services/card-click-turn-secret.js';
 import { buildNextStepElement, NEXT_STEP_PROMPT_FIELD } from '../src/im/lark/next-step-card.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { t } from '../src/i18n/index.js';
+import { nextStepIo } from '../src/core/next-step-io.js';
 import { noteReplyCardTurnStarted } from '../src/core/reply-card-turn-start.js';
 
 const APP = 'cli_app_next';
@@ -232,9 +234,7 @@ describe('next-step button click', () => {
 
 function editableClick(prompt?: string, responseToTurnId = 'om_completed') {
   const text = '查 CI 结果';
-  const token = issueSessionCardClickTurn({
-    dataDir: mocks.dataDir, larkAppId: APP, sessionId: SID, prompt: text, responseToTurnId,
-  })!;
+  const token = nextStepIo.issue(liveSession(ROOT), text, responseToTurnId)!;
   const row = buildNextStepElement({ text, ...token, editable: true }) as any;
   const panel = row.elements[0];
   const [field, submit] = panel.elements;
@@ -249,6 +249,23 @@ function editableClick(prompt?: string, responseToTurnId = 'om_completed') {
 }
 
 describe('editable Codex next step', () => {
+  it('accepts a current suggestion until its 24-hour deadline and rejects it at the deadline', async () => {
+    const { deps } = setup();
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      const before = editableClick('继续');
+      const { data } = editableClick('继续');
+      clock.mockReturnValue(start + 24 * 60 * 60 * 1000 - 1);
+      expect((await handleCardAction(before.data, deps, APP))?.toast?.type).toBe('info');
+      clock.mockReturnValue(start + 24 * 60 * 60 * 1000);
+      expect((await click(data, deps)).toast).toEqual({ type: 'error', content: t('card.click_turn.expired') });
+      expect(sendWorkerInput).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it.each(['live', 'serial', 'adopted', 'listener', 'legacy listener', 'workflow', 'other CLI'])('checks follow-up steering on a live worker (%s)', async mode => {
     const { ds, deps } = setup(undefined, mode === 'legacy listener' ? 'ml:om_source' : ROOT);
     ds.session.cliId = mode === 'other CLI' ? 'claude' : 'codex-app';
@@ -395,7 +412,7 @@ describe('editable Codex next step', () => {
     ds.lastTurnTerminalTurnId = 'om_completed';
     ds.lastTurnTerminalStatus = 'failed';
     const result = await click(editableClick('失败轮建议').data, deps);
-    expect(result.toast).toEqual({ type: 'error', content: '按钮已过期' });
+    expect(result.toast).toEqual({ type: 'error', content: t('card.next_step.stale') });
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
   });
 
@@ -407,7 +424,7 @@ describe('editable Codex next step', () => {
     ds.session.lastCliInputTurnId = 'om_new_turn';
     ds.session.currentReplyTarget = { turnId: 'om_new_turn' } as any;
     const result = await click(editableClick('旧建议').data, deps);
-    expect(result.toast).toEqual({ type: 'error', content: '按钮已过期' });
+    expect(result.toast).toEqual({ type: 'error', content: t('card.next_step.stale') });
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
   });
 
@@ -417,7 +434,7 @@ describe('editable Codex next step', () => {
     ds.session.lastCliInputTurnId = 'om_new_turn';
     ds.session.currentReplyTarget = { turnId: 'om_new_turn' } as any;
     const result = await click(editableClick('旧建议').data, deps);
-    expect(result.toast).toEqual({ type: 'error', content: '按钮已过期' });
+    expect(result.toast).toEqual({ type: 'error', content: t('card.next_step.stale') });
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
   });
 
@@ -480,7 +497,7 @@ describe('editable Codex next step', () => {
     ds.currentTurnId = 'om_new_turn';
     await accepted?.afterAck?.(false);
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
-    expect(sessionReply).toHaveBeenCalledWith(ROOT, '按钮已过期', 'text', APP);
+    expect(sessionReply).toHaveBeenCalledWith(ROOT, t('card.next_step.stale'), 'text', APP);
   });
 
   it.each(['resolve', 'reject'] as const)('preserves a newer turn when identity preparation later %ss', async finish => {

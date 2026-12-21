@@ -10,11 +10,13 @@ import { resolveCreatorBirth, sealCreatorBirth, verifyCreatorBirth, type Creator
 import { isDeepStrictEqual } from 'node:util';
 import { config } from '../config.js';
 import { readGlobalConfig } from '../global-config.js';
+import { isAntigravityExistingAppServerConfig, isCodexExistingAppServerConfig } from '../core/existing-app-server.js';
 import { resolveExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
 import { logger } from '../utils/logger.js';
 import type { EntryAgentStatsRow } from '../core/entry-agent.js';
 import { pidExistsEpermAlive } from '../utils/process-alive.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import {
   withChatSessionCreationFenceSync,
   withChatSessionCreationTransactionSync,
@@ -55,7 +57,9 @@ import type {
   PrincipalLaneWorktreeProof,
   Session,
   SessionEntryAgentHit,
+  SubstituteTrigger,
 } from '../types.js';
+import { freezeSubstituteSessionPolicy } from '../core/substitute-mode-policy.js';
 import {
   decideLegacySourceMigration,
   lanePrincipalKey,
@@ -85,6 +89,7 @@ import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.j
 import type { HolderReason } from './session-store-copy.js';
 import { knownBotAppIds } from './known-bot-app-ids.js';
 import { nativeStatusRelayWitnessMatchesTarget } from '../core/native-status-relay-witness.js';
+import { reapplySilentNextStepRevocation, retireSilentNextStep } from '../core/silent-schedule-turns.js';
 export type { HolderReason } from './session-store-copy.js';
 
 let sessions: Map<string, Session> = new Map();
@@ -605,6 +610,7 @@ interface OwnSqliteStore {
   db: SqliteDatabaseLike;
   selectRow: SqliteStatementLike;
   selectAll: SqliteStatementLike;
+  selectActive: SqliteStatementLike;
   updateExact: SqliteStatementLike;
   insertNew: SqliteStatementLike;
 }
@@ -684,6 +690,7 @@ function attachOwnStore(path: string): OwnSqliteStore {
     db,
     selectRow: db.prepare('SELECT row FROM sessions WHERE session_id = ?'),
     selectAll: db.prepare('SELECT session_id, row FROM sessions'),
+    selectActive: db.prepare('SELECT session_id, row FROM sessions WHERE status = ?'),
     updateExact: db.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ? AND row = ?'),
     insertNew: db.prepare('INSERT INTO sessions (session_id, status, row) VALUES (?, ?, ?) ON CONFLICT(session_id) DO NOTHING'),
   };
@@ -1247,6 +1254,42 @@ function getImportJsonPath(): string {
 
 function getDbPath(): string {
   return storeDbPath(requireCurrentAppId(), config.session.dataDir);
+}
+
+// Direct terminal submissions have no delivery marker. If SQLite rejects a
+// revocation, retain the bounded reply IDs independently of SQLite readback.
+function nextStepRevocationPath(sessionId: string): string {
+  return join(dirname(getDbPath()), `next-step-${createHash('sha256').update(sessionId).digest('hex')}.revoked`);
+}
+
+export function saveNextStepRevocations(session: Session): void {
+  if (!session.nextStepRevocations || session.status !== 'active' || !sqliteBootstrapAllowed || !currentAppId
+    || (session.larkAppId && session.larkAppId !== currentAppId)) return;
+  try {
+    // A second failed write may carry a snapshot older than the first failure.
+    // During load failure there is no in-memory store to merge it with.
+    recoverNextStepRevocation(session);
+    atomicWriteFileSync(nextStepRevocationPath(session.sessionId), JSON.stringify(session.nextStepRevocations),
+      { durable: true, followTargetSymlink: false, mode: 0o600 });
+  } catch (error) {
+    logger.warn(`Failed to save next step revocation: ${String(error)}`);
+  }
+}
+
+function recoverNextStepRevocation(session: Session): void {
+  if (session.status !== 'active') return;
+  try {
+    const path = nextStepRevocationPath(session.sessionId);
+    if (!existsSync(path)) return;
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    if (!Number.isSafeInteger(saved?.revision) || !Array.isArray(saved.replyIds)
+      || !saved.replyIds.every((id: unknown) => typeof id === 'string')) throw new Error('invalid next step revocations');
+    reapplySilentNextStepRevocation(session, saved);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      retireSilentNextStep(session, session.silentScheduleNextStep?.replyTurnId ?? session.lastTurn?.turnId);
+    }
+  }
 }
 
 function ensureDir(): void {
@@ -1981,6 +2024,7 @@ function load(): void {
     sessions = new Map();
     throw err;
   }
+  for (const session of sessions.values()) recoverNextStepRevocation(session);
   logger.info(`Loaded ${sessions.size} sessions from ${dbFp}`);
   loaded = true;
 }
@@ -2239,7 +2283,7 @@ export function persistActiveRemoteLineagesExactBatch(
             ...fresh.session,
             riffParentTaskId: u.targetTaskId ?? undefined,
           };
-          const json = JSON.stringify(next);
+          const json = serializeOwnedSessionUpdate(next);
           if (json !== fresh.raw) {
             update.run(sessionStatusText(next), json, u.sessionId);
             changed = true;
@@ -2299,6 +2343,86 @@ export function persistActiveRemoteLineagesExactBatch(
   }
 }
 
+// Exact metadata writers bypass persistRow but still rewrite the entire row.
+function serializeOwnedSessionUpdate(row: Session): string {
+  reapplySilentNextStepRevocation(row, sessions.get(row.sessionId)?.nextStepRevocations);
+  return JSON.stringify(row);
+}
+
+export interface AntigravitySharedBindingTransition {
+  expectedSharedServer: Session['sharedServer'];
+  expectedCliSessionId: Session['cliSessionId'];
+  expectedLastTurn: Session['lastTurn'];
+  expectedLastHumanMessageAt: Session['lastHumanMessageAt'];
+}
+
+/** Fields changed together when an ordinary topic shell becomes an Antigravity
+ * shared attachment. A pre-adopt whole-row writer must not resurrect any part
+ * of the old launch identity while the binding itself is retained. */
+const ANTIGRAVITY_SHARED_BINDING_FIELDS = [
+  'sharedServer', 'cliSessionId', 'cliId', 'workingDir',
+  'cliRuntime', 'cliPathOverride', 'wrapperCli', 'cliLaunchMode',
+  'model', 'reasoningEffort', 'qoderEffortIntent', 'serviceTier', 'agentFrozen',
+  'adoptedFrom', 'existingAppServerEndpoint',
+  'projectRouteRevision', 'projectImportSource', 'projectImportPending',
+] as const;
+
+/** Return the normalized Antigravity shared conversation IDs actively occupied
+ *  by a session row (either a bound `sharedServer + cliSessionId` or a
+ *  Checkpoint-2 `antigravitySharedOpening.phase === 'created'` reservation). */
+function activeAntigravitySharedConversationIds(
+  session: Pick<Session, 'status' | 'sharedServer' | 'cliSessionId' | 'antigravitySharedOpening'>,
+): string[] {
+  if (session.status !== 'active') return [];
+  const ids = new Set<string>();
+  if (
+    session.sharedServer?.transport === 'agy-connect'
+    && typeof session.cliSessionId === 'string'
+    && session.cliSessionId.trim()
+  ) {
+    ids.add(session.cliSessionId.trim().toLowerCase());
+  }
+  if (
+    session.antigravitySharedOpening?.phase === 'created'
+    && typeof session.antigravitySharedOpening.conversationId === 'string'
+    && session.antigravitySharedOpening.conversationId.trim()
+  ) {
+    ids.add(session.antigravitySharedOpening.conversationId.trim().toLowerCase());
+  }
+  return [...ids];
+}
+
+function findStoreAntigravitySharedConversationConflict(
+  store: NonNullable<typeof ownStore>,
+  sessionId: string,
+  conversationIds: readonly string[],
+): { conversationId: string; conflictSessionId: string } | undefined {
+  const targets = new Set(
+    conversationIds.map(id => id.trim().toLowerCase()).filter(Boolean),
+  );
+  if (targets.size === 0) return undefined;
+  // Only active rows can occupy a shared conversation; closed history is
+  // filtered at the SQL level so a routine metadata write on a bound session
+  // stays proportional to live sessions instead of the whole archived history.
+  for (const entry of store.selectActive.all('active') as Array<{ session_id: string; row: string }>) {
+    if (entry.session_id === sessionId) continue;
+    const other = JSON.parse(entry.row) as Session;
+    for (const occupiedId of activeAntigravitySharedConversationIds(other)) {
+      if (targets.has(occupiedId)) {
+        return { conversationId: occupiedId, conflictSessionId: other.sessionId };
+      }
+    }
+  }
+  return undefined;
+}
+
+function preserveAntigravitySharedBinding(session: Session, durable: Session): Session {
+  const bindingFields = Object.fromEntries(
+    ANTIGRAVITY_SHARED_BINDING_FIELDS.map(key => [key, durable[key]]),
+  );
+  return { ...session, ...bindingFields };
+}
+
 /** Persist ONE changed row: a dirty-row upsert. A redundant update that leaves
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
@@ -2311,8 +2435,11 @@ function persistRow(session: Session, options: {
   initialEntryAgentHit?: SessionEntryAgentHit;
   promptInjectionWrite?: true;
   legacyCodexInstanceBindingRepair?: true;
-} = {}): void {
-  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair } = options;
+  antigravitySharedBindingTransition?: AntigravitySharedBindingTransition;
+  /** Only the project-import settlement writer may clear the pending marker on
+   *  a shared row; stale metadata writes otherwise retain the durable value. */
+  projectImportPendingWrite?: true;
+} = {}): string {
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2322,11 +2449,48 @@ function persistRow(session: Session, options: {
   // Retirement is a terminal invariant even when the durable row has no marker yet.
   if (session.workspaceRetirement && session.status !== 'closed') throw new Error('workspace_retired');
   testOnlyBeforeRowPersist?.(session.sessionId);
+  const cached = sessions.get(session.sessionId);
+  const mayAcquireAntigravityOccupancy =
+    options.antigravitySharedBindingTransition !== undefined
+    || options.sharedThreadOpeningWrite === true
+    || (session.status === 'active' && (
+      activeAntigravitySharedConversationIds(session).length > 0
+      || cached?.status === 'closed'
+    ));
+  if (mayAcquireAntigravityOccupancy && !sqliteTransactionIsOpen(ownStore.db)) {
+    return runOwnedWriteTransaction(ownStore, false, () => persistRowInner(session, options));
+  }
+  return persistRowInner(session, options);
+}
+
+function persistRowInner(session: Session, options: {
+  modelPinWrite?: true;
+  sharedThreadOpeningWrite?: true;
+  sessionTagWrite?: true;
+  executionCapacityWrite?: true;
+  initialEntryAgentHit?: SessionEntryAgentHit;
+  promptInjectionWrite?: true;
+  legacyCodexInstanceBindingRepair?: true;
+  antigravitySharedBindingTransition?: AntigravitySharedBindingTransition;
+  projectImportPendingWrite?: true;
+} = {}): string {
+  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair } = options;
+  if (!ownStore) {
+    throw new SessionStoreUnavailableError(
+      new Error(`session store ${currentAppId ? getDbPath() : '<uninitialized>'} is not attached`),
+    );
+  }
+  // A fresh transaction row can predate a failed revocation. Strip the held
+  // reply before either the durable write or the post-commit cache refresh.
+  reapplySilentNextStepRevocation(session, sessions.get(session.sessionId)?.nextStepRevocations);
   const existing = ownStore.selectRow.get(session.sessionId) as { row: string } | undefined;
   let durableWasActive = false;
   let durableChatId: string | undefined;
+  let validAntigravityOpeningCommit = false;
+  const sharedBindingTransition = options.antigravitySharedBindingTransition;
   if (existing) {
     const durable = JSON.parse(existing.row) as Session;
+    reapplySilentNextStepRevocation(session, durable.nextStepRevocations);
     durableWasActive = durable.status === 'active';
     durableChatId = durable.chatId;
     // Attribution belongs to the first insert. Keep the in-memory row canonical
@@ -2353,6 +2517,50 @@ function persistRow(session: Session, options: {
     if (opening?.threadId && durable.existingAppServerEndpoint && !session.existingAppServerEndpoint) {
       session = { ...session, cliSessionId: durable.cliSessionId,
         existingAppServerEndpoint: durable.existingAppServerEndpoint };
+    }
+    const agyOpening = durable.antigravitySharedOpening;
+    // Ordinary whole-row metadata writers must unconditionally inherit the
+    // durable antigravitySharedOpening (including undefined or cleared phase)
+    // so stale snapshots can never resurrect a cleared 'creating' or 'created'
+    // opening after an explicit failure rollback or /adopt transition.
+    if (!sharedThreadOpeningWrite && !sharedBindingTransition) {
+      session = { ...session, antigravitySharedOpening: agyOpening };
+    }
+    validAntigravityOpeningCommit = sharedThreadOpeningWrite === true
+      && !durable.sharedServer
+      && session.sharedServer?.transport === 'agy-connect'
+      && durable.status === 'active'
+      && session.status === 'active'
+      && agyOpening?.phase === 'created'
+      && typeof agyOpening.conversationId === 'string'
+      && agyOpening.conversationId.length > 0
+      && agyOpening.conversationId === session.cliSessionId
+      && agyOpening.serverFile === session.sharedServer.serverFile
+      && agyOpening.home === session.sharedServer.home
+      && (!durable.cliSessionId || durable.cliSessionId === session.cliSessionId);
+    if (sharedBindingTransition) {
+      // Raw-row CAS below protects the physical write; these checks protect its
+      // meaning. A late rejection must not roll back over a close, re-adopt, or
+      // a different conversation that became current after our snapshot.
+      if (durable.status !== 'active' || session.status !== 'active'
+        || agyOpening?.phase === 'creating'
+        || !isDeepStrictEqual(durable.sharedServer, sharedBindingTransition.expectedSharedServer)
+        || !isDeepStrictEqual(durable.cliSessionId, sharedBindingTransition.expectedCliSessionId)
+        || !isDeepStrictEqual(durable.lastTurn, sharedBindingTransition.expectedLastTurn)
+        || durable.lastHumanMessageAt !== sharedBindingTransition.expectedLastHumanMessageAt) {
+        throw new Error('Antigravity shared binding transition no longer matches the durable session');
+      }
+    } else if (!validAntigravityOpeningCommit) {
+      if (!durable.sharedServer && session.sharedServer) {
+        throw new Error('Antigravity shared binding requires an explicit transition write');
+      }
+      if (durable.sharedServer) {
+        const requestedPending = session.projectImportPending;
+        session = preserveAntigravitySharedBinding(session, durable);
+        if (options.projectImportPendingWrite) {
+          session = { ...session, projectImportPending: requestedPending };
+        }
+      }
     }
     // Session attribution has one dedicated transactional writer. Ordinary
     // whole-row writers may carry a stale snapshot, so they cannot create,
@@ -2400,6 +2608,18 @@ function persistRow(session: Session, options: {
     }
     if (session.serviceTier === undefined && durable.serviceTier !== undefined) {
       session = { ...session, serviceTier: durable.serviceTier };
+    }
+    // These fields are frozen with the sandbox decision. Ordinary whole-row
+    // writers may hold a pre-migration or pre-rollback snapshot: carrying the
+    // latest durable values prevents them from erasing OR resurrecting the
+    // protected delivery policy. The dedicated unowned migration transaction
+    // bypasses this merge deliberately; an intervening commit is still caught
+    // by updateExact's raw-row CAS below.
+    if (durable.sandbox !== undefined) {
+      session = { ...session,
+        protectedResults: durable.protectedResults,
+        protectedResultTools: durable.protectedResultTools,
+      };
     }
     if (durable.protectedHttpEgressPolicy !== undefined) {
       if (session.protectedHttpEgressPolicy !== undefined
@@ -2456,8 +2676,31 @@ function persistRow(session: Session, options: {
     }
   }
   const store = ownStore;
+  // Single unified cross-topic uniqueness check based on the FINAL row's active
+  // shared-conversation occupancy. Unconditionally checking whenever the final
+  // active row occupies an Antigravity shared conversation (bound `sharedServer
+  // + cliSessionId` or `antigravitySharedOpening.phase === 'created'`) covers
+  // Checkpoint 2 & 3, `/adopt`, `/adopt` rollback restoring a prior `created`
+  // reservation, and `reactivateClosedSession` (even when contract lifecycle
+  // flips `status` earlier in the same transaction) in a single scan.
+  const nextOccupiedAntigravityIds = activeAntigravitySharedConversationIds(session);
+  if (nextOccupiedAntigravityIds.length > 0) {
+    if (!sqliteTransactionIsOpen(store.db)) {
+      return runOwnedWriteTransaction(store, false, () => persistRowInner(session, options));
+    }
+    const conflict = findStoreAntigravitySharedConversationConflict(
+      store,
+      session.sessionId,
+      nextOccupiedAntigravityIds,
+    );
+    if (conflict) {
+      throw new Error(
+        `Antigravity shared conversation ${conflict.conversationId} is already bound to active session ${conflict.conflictSessionId}`,
+      );
+    }
+  }
+  const json = JSON.stringify(session);
   const writeRow = (): void => {
-    const json = JSON.stringify(session);
     if (existing?.row === json) return;
     // Compare-and-set across the read/merge/write boundary. An offline writer
     // must not install a binding between our SELECT and an unconditional UPSERT.
@@ -2475,9 +2718,8 @@ function persistRow(session: Session, options: {
     );
     // Test hook: after the fenced row write, but still inside any outer transaction.
     testOnlyAfterChatCreationFence?.(session.sessionId);
-    return;
-  }
-  writeRow();
+  } else writeRow();
+  return json;
 }
 
 interface SessionCreationIntent {
@@ -2510,6 +2752,9 @@ function initialEntryAgentHit(
 
 export interface SessionBirthIntent extends SessionCreationIntent {
   triggerEnvDigest?: string;
+  /** Substitute launch/delivery authority frozen in the same transaction as the
+   * initial row; a later updateSession is not part of the safety boundary. */
+  substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner'>;
   /** Internal receiving component only; public ingress bodies never map these fields. */
   freezeCreator?: boolean; creatorFacts?: CreatorBirthFacts; creatorBirth?: CreatorBirth; creatorBirthAlarm?: string;
 }
@@ -2711,6 +2956,7 @@ function buildNewSession(
   const selected = intent.cliLaunchSnapshot;
   const effectiveCliId = selected?.cliId ?? bot?.cliId;
   const useBotCodex = bot?.cliId === 'codex' && effectiveCliId === 'codex' && !selected?.wrapperCli;
+  const useBotAntigravity = bot?.cliId === 'antigravity' && effectiveCliId === 'antigravity' && !selected?.wrapperCli;
   const initial = intent.inherit ? {
     cliInstanceBinding: intent.inherit.cliInstanceBinding,
     cliId: intent.inherit.cliId, cliRuntime: intent.inherit.cliRuntime, cliPathOverride: intent.inherit.cliPathOverride,
@@ -2754,9 +3000,16 @@ function buildNewSession(
     session.creatorBirth = creatorBirthWithinTransaction(intent.creatorFacts, intent.creatorBirth, false, intent.creatorBirthAlarm);
   }
   if (!intent.inherit && source === 'ordinary-feishu' && useBotCodex
-    && bot?.existingAppServer?.newTopics === 'create') {
+    && isCodexExistingAppServerConfig(bot?.existingAppServer)
+    && bot.existingAppServer.newTopics === 'create') {
     session.cliId = 'codex';
     session.sharedThreadOpening = { endpoint: bot.existingAppServer.endpoint };
+  }
+  if (!intent.inherit && source === 'ordinary-feishu' && useBotAntigravity
+    && isAntigravityExistingAppServerConfig(bot?.existingAppServer)
+    && bot.existingAppServer.newTopics === 'create') {
+    session.cliId = 'antigravity';
+    session.antigravitySharedOpening = { serverFile: bot.existingAppServer.serverFile };
   }
   if (source !== 'external' && isCodexServiceTierCliId(effectiveCliId)) {
     session.serviceTier = bot?.serviceTier ?? 'inherit';
@@ -2767,6 +3020,7 @@ function buildNewSession(
     const models = resolveGroupDefaultModels?.(chatId);
     if (models && Object.keys(models).length) session.groupDefaultModels = structuredClone(models);
   }
+  freezeSubstituteSessionPolicy(session, intent.substituteTrigger);
   return session;
 }
 
@@ -3454,9 +3708,12 @@ export function closeSession(
         persistRow(next);
       });
       const committed = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
-      Object.assign(session, next, committed ? JSON.parse(committed.row) : {});
+      const committedRow = committed ? JSON.parse(committed.row) as Session : undefined;
+      Object.assign(session, next, committedRow ?? {});
+      evictRemovedProtectedPolicy(session, committedRow);
     } else if (durable?.status === 'closed') {
       Object.assign(session, next);
+      evictRemovedProtectedPolicy(session, durable);
     }
     const released = applied.outcome === 'applied' ? applied.released.dashboardAttachments : undefined;
     if (session.larkAppId && released?.length) {
@@ -3471,6 +3728,7 @@ export function closeSession(
     // user-visible, so workerless/forced closes must apply the same cleanup;
     // otherwise closed sessions retain private reply text indefinitely.
     if (opts.cleanupBridgeMarkers !== false) cleanupSessionBridgeSendMarkers(sessionId);
+    try { unlinkSync(nextStepRevocationPath(sessionId)); } catch { /* absent/best effort */ }
     try {
       cleanupSessionTurns(config.session.dataDir, sessionId);
     } catch {
@@ -3557,7 +3815,9 @@ export function reactivateClosedSession(
   }
   commitContractLifecycle(session, 'resume', () => persistRow(next));
   const committed = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
-  Object.assign(session, next, committed ? JSON.parse(committed.row) : {});
+  const committedRow = committed ? JSON.parse(committed.row) as Session : undefined;
+  Object.assign(session, next, committedRow ?? {});
+  evictRemovedProtectedPolicy(session, committedRow);
   return { ok: true, session };
 }
 
@@ -3599,14 +3859,40 @@ export function clearSessionPidsIfUnchanged(
   return targets.length;
 }
 
-export function updateSession(session: Session, options: { modelPinWrite?: true } = {}): void {
-  loadForWrite();
-  try { persistRow(session, options); }
+/**
+ * Evict security-frozen policy keys from the LIVE cache object when the
+ * committed durable row no longer carries them. `Object.assign` never removes a
+ * key the source row lacks, so an offline `protected-topic` rollback (which
+ * deletes these fields on disk behind a lease-less daemon's back) would
+ * otherwise leave the live object dispatching the stale policy on the next
+ * fork/init — including across close/reactivate.
+ */
+function evictRemovedProtectedPolicy(session: Session, durable: Session | undefined): void {
+  if (!durable) return;
+  if (durable.protectedResults === undefined) delete session.protectedResults;
+  if (durable.protectedResultTools === undefined) delete session.protectedResultTools;
+}
+
+export function updateSession(session: Session, options: {
+  modelPinWrite?: true;
+  antigravitySharedBindingTransition?: AntigravitySharedBindingTransition;
+  projectImportPendingWrite?: true;
+} = {}): void {
+  try { loadForWrite(); }
   catch (error) {
+    saveNextStepRevocations(session);
+    throw error;
+  }
+  let committed: string;
+  try { committed = persistRow(session, options); }
+  catch (error) {
+    const cached = sessions.get(session.sessionId);
+    reapplySilentNextStepRevocation(session, cached?.nextStepRevocations);
+    saveNextStepRevocations(session);
     const row = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
     if (row) {
       const durable = JSON.parse(row.row) as Session;
-      const cached = sessions.get(session.sessionId);
+      reapplySilentNextStepRevocation(durable, session.nextStepRevocations);
       for (const target of new Set([session, cached].filter((s): s is Session => !!s))) {
         for (const key of Object.keys(target)) delete (target as unknown as Record<string, unknown>)[key];
         Object.assign(target, durable);
@@ -3614,18 +3900,23 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
     }
     throw error;
   }
-  const durable = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
-  if (durable) {
-    const row = JSON.parse(durable.row) as Session;
-    Object.assign(session, row);
-    // Object.assign does not remove a key the durable row lacks; drop an
-    // in-memory pin explicitly instead of leaving a lingering own `undefined`.
-    if (row.modelPin === undefined) delete session.modelPin;
-    else session.modelPin = row.modelPin;
-    if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
-    if (row.sessionTag === undefined) delete session.sessionTag;
-    else session.sessionTag = row.sessionTag;
+  // Use the exact CAS payload. A failed SELECT after commit would report a
+  // successful replay write as failed, releasing an already updated target.
+  const row = JSON.parse(committed) as Session;
+  Object.assign(session, row);
+  // Object.assign does not remove a key the durable row lacks.
+  if (row.modelPin === undefined) delete session.modelPin;
+  if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
+  if (row.sessionTag === undefined) delete session.sessionTag;
+  if (row.sharedServer) {
+    // The committed JSON omits undefined fields. Remove their stale in-memory
+    // counterparts too (Object.assign alone would resurrect old wrappers/etc).
+    for (const key of ANTIGRAVITY_SHARED_BINDING_FIELDS) {
+      if (row[key] === undefined) delete session[key];
+    }
   }
+  if (row.antigravitySharedOpening === undefined) delete session.antigravitySharedOpening;
+  evictRemovedProtectedPolicy(session, row);
   sessions.set(session.sessionId, session);
 }
 
@@ -3654,7 +3945,7 @@ export function recordNativeStatusRelayWitness(
 
   if (!isDeepStrictEqual(witness, durable.nativeStatusRelayWitness)) {
     durable.nativeStatusRelayWitness = witness;
-    const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+    const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
     if (Number(result.changes) !== 1) return false;
   }
   session.nativeStatusRelayWitness = structuredClone(witness);
@@ -3686,7 +3977,7 @@ export function replaceRetiredNativeStatusRelayTarget(
 
   delete durable.nativeStatusRelayWitness;
   durable.persistentBackendTarget = target;
-  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
   if (Number(result.changes) !== 1) return false;
   delete session.nativeStatusRelayWitness;
   session.persistentBackendTarget = structuredClone(target);
@@ -3714,7 +4005,7 @@ export function updateDeploymentContinuation(
     throw new Error('continuation authority changed');
   }
   durable.deploymentContinuation = structuredClone(session.deploymentContinuation);
-  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
   if (Number(result.changes) !== 1) throw new Error('continuation session changed concurrently');
   const cached = sessions.get(session.sessionId);
   if (cached) cached.deploymentContinuation = structuredClone(durable.deploymentContinuation);
@@ -4356,6 +4647,7 @@ export function ensurePrincipalLaneSource(args: {
     const hit = store.selectRow.get(args.sourceSessionId) as { row: string } | undefined;
     if (!hit) throw new Error(`principal-lane source session not found: ${args.sourceSessionId}`);
     const sourceSession = JSON.parse(hit.row) as Session;
+    reapplySilentNextStepRevocation(sourceSession, sessions.get(args.sourceSessionId)?.nextStepRevocations);
     if (sourceSession.status !== 'active') throw new Error('principal-lane source session is not active');
     if (sourceSession.principalLaneDisabledReason) {
       return { status: 'disabled', reason: sourceSession.principalLaneDisabledReason };
@@ -5581,6 +5873,8 @@ export function ensureShadowPrincipalLane(args: {
         'UPDATE principal_lane_aliases SET canonical_principal_key = ?, updated_at = ? '
         + 'WHERE source_session_id = ? AND lane_id = ?',
       ).run(binding.principalKey, now, args.sourceSessionId, laneId);
+      // Re-entering an unchanged lane also replaces its cached session.
+      if (reapplySilentNextStepRevocation(child, sessions.get(child.sessionId)?.nextStepRevocations)) persistRow(child);
       return { status: 'ready', created: false, lane: binding, session: child, worktree };
     }
 
@@ -6590,7 +6884,7 @@ export function persistActiveRemoteLineageExact(
       inTxn = true;
       const hit = select.get(sessionId) as { row: string } | undefined;
       const next = applyChecksAndBuildNext(hit ? JSON.parse(hit.row) as Session : undefined);
-      const json = JSON.stringify(next);
+      const json = serializeOwnedSessionUpdate(next);
       if (json !== hit!.row) {
         testOnlyBeforeRowPersist?.(sessionId);
         db.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')
@@ -7161,7 +7455,9 @@ type UnownedRowOptions = {
 };
 
 /** One step over the fresh row: whether to publish it, and what to report. */
-type UnownedRowStep<T> = (current: Session) => { publish: boolean; result: T };
+/** `db` is the open BEGIN IMMEDIATE handle: a step may read or write other
+ *  tables of the same store, and those writes commit or roll back with the row. */
+type UnownedRowStep<T> = (current: Session, db: SqliteDatabaseLike) => { publish: boolean; result: T };
 
 function owned(heldBy: HolderReason): UnownedRowBlocked {
   return { outcome: 'owned', heldBy };
@@ -7204,6 +7500,7 @@ function runUnownedRowTxnWithFence<T>(
   let inTxn = false;
   const contract = hasContract ? sessionContractStore(dataDir, target.larkAppId) : undefined;
   try {
+    testOnlyBeforeUnownedRowBegin?.(target);
     db = openDbForOwnStore(dbPath);
     db.exec('BEGIN IMMEDIATE');
     inTxn = true;
@@ -7216,7 +7513,7 @@ function runUnownedRowTxnWithFence<T>(
     const current = JSON.parse(hit.row) as Session;
     const previousStatus = current.status;
     const previousChatId = current.chatId;
-    const { publish, result } = step(current);
+    const { publish, result } = step(current, db);
     if (!publish) return result;
     const write = () => {
       const persist = () => db!.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')
@@ -7262,6 +7559,54 @@ function sessionRowIsAdopted(row: Session): boolean {
  * so a multi-step host command (abandon: stop the worker, destroy the
  * backing, close) can re-judge ownership before each irreversible step.
  */
+/**
+ * Run a host-defined step over the FRESH row of its owning per-bot store with
+ * the same exclusion as {@link applySessionCommandUnowned}: refused while a
+ * daemon lease or fresh descriptor holds the store, and the lease re-read
+ * inside BEGIN IMMEDIATE, so a daemon load (which claims its lease in its own
+ * BEGIN IMMEDIATE) either commits before this step and makes it refuse, or
+ * waits until this step commits and then loads the published row.
+ */
+export function runSessionRowStepUnowned<T>(
+  target: { sessionId: string; larkAppId: string },
+  options: UnownedRowOptions,
+  step: UnownedRowStep<T>,
+): T | UnownedRowBlocked {
+  return runUnownedRowTxn<T>(target, options, step);
+}
+
+/**
+ * Read one row without bootstrapping or writing anything: no schema creation,
+ * no lease claim, no transaction. For read-only host inspections (`check`),
+ * which must leave an old store exactly as found.
+ */
+export function readSessionRowSnapshot(
+  target: { sessionId: string; larkAppId: string },
+  dataDir: string,
+): { outcome: 'ok'; row: Session } | { outcome: 'missing' | 'unmigrated' } {
+  const presence = classifyStorePresence(target.larkAppId, dataDir);
+  if (presence === 'unmigrated') return { outcome: 'unmigrated' };
+  if (presence === 'absent') return { outcome: 'missing' };
+  const db = openDbForRead(storeDbPath(target.larkAppId, dataDir));
+  try {
+    const hit = db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(target.sessionId) as { row: string } | undefined;
+    return hit ? { outcome: 'ok', row: JSON.parse(hit.row) as Session } : { outcome: 'missing' };
+  } catch (err) {
+    if (/no such table/i.test(err instanceof Error ? err.message : String(err))) return { outcome: 'missing' };
+    throw err;
+  } finally {
+    db.close();
+  }
+}
+
+let testOnlyBeforeUnownedRowBegin: ((target: { sessionId: string; larkAppId: string }) => void) | undefined;
+/** Runs after the pre-transaction holder probe and before BEGIN IMMEDIATE. */
+export function __testOnly_setBeforeUnownedRowBegin(
+  hook: ((target: { sessionId: string; larkAppId: string }) => void) | undefined,
+): void {
+  testOnlyBeforeUnownedRowBegin = hook;
+}
+
 export function readSessionRowUnowned(
   target: { sessionId: string; larkAppId: string },
   options: UnownedRowOptions = {},

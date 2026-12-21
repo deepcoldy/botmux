@@ -25,6 +25,22 @@ describeBatched('schedule CLI prompt updates', 2, it => {
     expect(result.output).not.toContain(code);
   }));
 
+  // A bot-authored turn always fails the CLI's direct-human creator probe; the
+  // owning daemon's verdict for that turn is the one the agent must read.
+  it.each([
+    ['schedule_delegation_disabled', 'botTurnFollowUpGrants'],
+    ['schedule_delegation_missing', 'schedule:create 委托'],
+    ['schedule_bot_turn_follow_up_requires_once', '一次性跟进'],
+  ] as const)('shows the daemon refusal %s for a bot turn instead of the creator probe error', (code, text) => withFixture(async f => {
+    await managed(f, proof => { proof.scheduleCreator = { ok: false, error: 'caller_not_allowed' }; },
+      'om_live', undefined, code);
+    const result = await f.run(['add', '2h', 'check the approval', '--id', '11223344']);
+    expect(result.code, result.output).not.toBe(0);
+    expect(result.output).toContain(text);
+    expect(result.output).not.toContain('current turn caller is not an allowed bot operator');
+    expect(f.read()['11223344']).toBeUndefined();
+  }));
+
   it.each([
     ['spaced', ['--run-as', 'ou_victim']],
     ['equals', ['--run-as=ou_victim']],

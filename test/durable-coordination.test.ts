@@ -653,7 +653,7 @@ describe('SQLite durable coordination contract', () => {
     const migrated = openDatabaseSyncOrThrow(path);
     expect(migrated.prepare(
       'SELECT schema_version FROM durable_coordination_meta WHERE singleton = 1',
-    ).get()).toEqual({ schema_version: 5 });
+    ).get()).toEqual({ schema_version: 6 });
     migrated.close();
   });
 
@@ -848,7 +848,7 @@ describe('SQLite durable coordination contract', () => {
       .toEqual({ fifo_lane: 'main' });
     expect(migrated.prepare(
       'SELECT schema_version FROM durable_coordination_meta WHERE singleton = 1',
-    ).get()).toEqual({ schema_version: 5 });
+    ).get()).toEqual({ schema_version: 6 });
     migrated.close();
   });
 
