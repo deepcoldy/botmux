@@ -3832,6 +3832,8 @@ export type WorkerToDaemonBase =
        *  (fresh spawn or adopted attach; omitted on warm persistent reattach). */
       traeHome?: string;
       persistentReattach?: true;
+      /** Live runtime reported by this Codex App spawn before prompt readiness. */
+      codexAppRuntime?: { model: string; reasoningEffort?: string };
       appliedModelPin?: import('./services/codex-model-selection.js').CodexModelPinApplied;
       topicEffort?: { model: string; effort: import('./services/codex-reasoning-effort.js').CodexReasoningEffort; variant: 'standard' | 'max' };
       attemptId: string;

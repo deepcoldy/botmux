@@ -187,11 +187,9 @@ function completedReasoningText(item: Record<string, unknown>): string {
   return boundedAuthoritative(summary || item.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
 }
 
-// Raw block join preserves every block's text. The stream only trims the single
-// global leading run (later blocks' leading spaces are internal separators it
-// keeps), so this is normalized to that same global-trim coordinate for the
-// `startsWith` alignment in completeStream; the per-block-trimmed
-// completedReasoningText stays the cap-safe output candidate.
+// Legacy streams without summary indices trim only the global leading run.
+// Preserve their raw block coordinates for completion alignment; indexed
+// streams use the per-block-trimmed completedReasoningText candidate instead.
 function rawReasoningText(item: Record<string, unknown>): string {
   const summary = reasoningSummaryBlocks(item).filter(text => text.length > 0).join('\n\n');
   return summary || (typeof item.text === 'string' ? item.text : '');
@@ -200,6 +198,8 @@ function rawReasoningText(item: Record<string, unknown>): string {
 interface TextStreamState {
   full: string;
   emitted: number;
+  summaryIndex?: number;
+  summaryStarted?: boolean;
 }
 
 function readyTextBoundary(text: string, trailingWhitespace: boolean): number {
@@ -269,9 +269,8 @@ export class CodexAppCotCollector {
     // Cap-safe, per-block-trimmed candidate for output and for a stream that
     // only differs by edge normalization.
     const normalized = boundedAuthoritative(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
-    // The delta stream trims only the single global leading run (later blocks'
-    // leading spaces are internal separators it preserves), so the matching
-    // authoritative candidate must share that global-trim-only coordinate.
+    // Legacy deltas without block indices preserve later blocks' leading
+    // spaces, so keep a global-trim-only candidate for their coordinates.
     const aligned = rawAuthoritative !== undefined
       ? boundedAuthoritative(rawAuthoritative, THINKING_MAX_CHARS, THINKING_MAX_BYTES)
       : normalized;
@@ -309,11 +308,44 @@ export class CodexAppCotCollector {
     return text ? [{ kind, text }] : [];
   }
 
+  private reasoningPart(key: string, index: number): TextStreamState {
+    const state = this.streams.get(key) ?? { full: '', emitted: 0 };
+    if (state.summaryIndex !== index) {
+      state.summaryIndex = index;
+      state.summaryStarted = false;
+    }
+    this.streams.set(key, state);
+    return state;
+  }
+
   observe(method: string, params: Record<string, unknown>): CotEntry[] {
+    if (method === 'item/reasoning/summaryPartAdded') {
+      const id = typeof params.itemId === 'string' ? params.itemId : '';
+      if (id && Number.isSafeInteger(params.summaryIndex) && (params.summaryIndex as number) >= 0) {
+        this.reasoningPart(`reasoning:${id}`, params.summaryIndex as number);
+      }
+      return [];
+    }
     if (method === 'item/reasoning/summaryTextDelta') {
       const id = typeof params.itemId === 'string' ? params.itemId : '';
-      const delta = typeof params.delta === 'string' ? params.delta : '';
-      return id && delta ? this.streamReady(`reasoning:${id}`, 'thinking', delta) : [];
+      let delta = typeof params.delta === 'string' ? params.delta : '';
+      if (!id || !delta) return [];
+      const key = `reasoning:${id}`;
+      const index = Number.isSafeInteger(params.summaryIndex) && (params.summaryIndex as number) >= 0
+        ? params.summaryIndex as number
+        : this.streams.get(key)?.summaryIndex;
+      if (index !== undefined) {
+        const state = this.reasoningPart(key, index);
+        if (!state.summaryStarted) {
+          delta = delta.trimStart();
+          if (!delta) return [];
+          state.summaryStarted = true;
+          // Insert a block separator only when real text arrives. Padding-only
+          // deltas must not consume the shared cap or advance emitted offsets.
+          if (state.full) delta = `\n\n${delta}`;
+        }
+      }
+      return this.streamReady(key, 'thinking', delta);
     }
     if (method === 'item/agentMessage/delta') {
       const id = typeof params.itemId === 'string' ? params.itemId : '';

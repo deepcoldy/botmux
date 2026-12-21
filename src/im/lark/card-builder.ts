@@ -1848,6 +1848,7 @@ export function buildStreamingCard(
   }
   const hasEffortControl = !!effortControl && !effortControl.inline && effortControl.choices.length > 0;
   const advisorControl = !adoptMode && !isRemoteCliId(cliId) ? usage?.advisorControl : undefined;
+  const pinNotice = modelPinText(usage?.modelPin);
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
     // Restore the pre-#3101 order without rebuilding callbacks: capability,
@@ -1865,7 +1866,7 @@ export function buildStreamingCard(
     const actions = [...primaryActions, ...morePanelButtons].sort((a, b) => rank(a) - rank(b));
     if (actions.length > 0) elements.push({ tag: 'action', actions });
     if (advisorNote) elements.push(advisorNote);
-  } else if (morePanelButtons.length > 0 || hasEffortControl || !!advisorControl) {
+  } else if (morePanelButtons.length > 0 || hasEffortControl || !!advisorControl || !!pinNotice) {
     // Two weighted columns keep labels on one line even on a phone-sized card;
     // an odd last button simply occupies the first column of the final row.
     const panelRows: any[] = [];
@@ -2110,16 +2111,21 @@ export function buildStreamingCard(
     ], true));
   }
 
+  // Keep pin details next to the guarded action, including on pin-only panels.
+  if (pinNotice && usage?.modelPin) {
+    const target = foldedMorePanelElements ?? elements;
+    target.push({ tag: 'div', text: { tag: 'plain_text', content: pinNotice } });
+    if (!adoptMode) {
+      const unpin = callbackButton('解除话题固定', 'default', {
+        action: 'session_model_unpin', ...actionBase, expected_pin_set_at: usage.modelPin.setAt,
+      });
+      target.push(foldedMorePanelElements ? { ...unpin, width: 'fill' } : { tag: 'action', actions: [unpin] });
+    }
+  }
+
   // Model auto-fallback notice — pinned as small yellow text at the very bottom of
   // the session card (never a separate message) for as long as the session
   // keeps running on the fallback model.
-  const pinNotice = modelPinText(usage?.modelPin);
-  if (pinNotice) {
-    elements.push({ tag: 'div', text: { tag: 'plain_text', content: pinNotice } });
-    if (!adoptMode) elements.push({ tag: 'action', actions: [callbackButton('解除话题固定', 'default', {
-      action: 'session_model_unpin', ...actionBase, expected_pin_set_at: usage!.modelPin!.setAt,
-    })] });
-  }
   const modelFallbackNotice = cardModelFallbackNotice(usage?.modelFallback, locale);
   if (modelFallbackNotice) {
     elements.push({
