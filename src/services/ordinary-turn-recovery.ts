@@ -577,14 +577,14 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     return typeof codes === 'function' ? codes() : codes;
   }
 
-  restore(state: OrdinaryTurnRecoveryState): void {
+  restore(state: OrdinaryTurnRecoveryState, processRestart = true): void {
     this.cancelTimer();
     this.settleAfterBusy = false;
     this.state = { ...state };
-    // Observe an already admitted execution, including its successful result,
-    // but the old durable row cannot authorise another continuation after
-    // cancellation/new-input persistence may have failed in the old process.
-    this.restoredRunningWithoutRecoveryAuthority = state.status === 'running'
+    // Only an actual process restore loses the old process's local fences.
+    // begin() also re-syncs from the durable row to accept type-ahead input;
+    // that in-process read must not be mistaken for a restart.
+    this.restoredRunningWithoutRecoveryAuthority = processRestart && state.status === 'running'
       && this.deps.resumeRecoveryOnRestore === false;
     if (this.state.status === 'backoff') this.armBackoff();
   }
@@ -962,7 +962,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     if (current.status !== 'backoff' && current.status !== 'dispatching'
       && !ordinaryTurnRecoveryAwaitsContinuationTerminal(current)) return current;
     this.cancelIdleTimer();
-    return this.cancelForUserInput('stop');
+    return this.cancelForUserInput('stop', true);
   }
 
   private ownsQueuedFailure(terminal: OrdinaryTurnRecoveryTerminal): boolean {
@@ -972,7 +972,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       && this.deps.ownsQueuedFailure?.(terminal) === true;
   }
 
-  cancelForUserInput(turnId: string): OrdinaryTurnRecoveryState {
+  cancelForUserInput(turnId: string, retainCancellationOnPersistFailure = false): OrdinaryTurnRecoveryState {
     const current = this.state;
     if (!current) {
       return {
@@ -1005,6 +1005,16 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         };
         this.retain(cancelled);
         return cancelled;
+      }
+      if (retainCancellationOnPersistFailure) {
+        // Esc/stop is about to be delivered even if its durable cancellation
+        // could not be saved. Never resurrect the old timer in this process:
+        // retain the cancelled fence, then report the storage failure.
+        this.retain({
+          ...current, status: 'cancelled', nextAttemptAt: undefined,
+          cancelledByTurnId: turnId, lastErrorCode: 'recovery_persist_failed',
+        });
+        throw err;
       }
       if (wasBackoff) this.armBackoff();
       throw err;
@@ -1407,7 +1417,7 @@ export function beginOrdinaryTurnRecovery(
   // so restore/reconciliation (or a prior transactional rollback) cannot leave
   // the runtime coordinator making an admission decision from stale state.
   if (session.ordinaryTurnRecovery) {
-    attached.coordinator.restore(session.ordinaryTurnRecovery);
+    attached.coordinator.restore(session.ordinaryTurnRecovery, false);
   }
   return attached.coordinator.begin(logicalTurnId, opts);
 }

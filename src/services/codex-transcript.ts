@@ -457,9 +457,6 @@ export interface CodexBridgeEvent {
    *  native executor error). Undefined preserves the historical single-source
    *  semantics for CLIs without a retryability classifier. */
   terminalRetryable?: boolean;
-  /** Last successful provider response instant before a failed terminal, used
-   *  to anchor window-paced recovery. */
-  providerLastSuccessAtMs?: number;
   /** Safe, bounded user-facing detail extracted from a structured failure.
    *  Raw provider payloads stay in the rollout/Web terminal. */
   terminalErrorSummary?: string;

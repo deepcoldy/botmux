@@ -5657,6 +5657,10 @@ export function ensureOrdinaryTurnRecoveryAttached(
       // gateway said "available at 11:10:16Z" and the fixed 2s/8s ladder gave
       // up at 11:09, leaving the task half-done).
       pacing: () => providerRecoveryPacing(sessionProviderRecoveryPolicy(ds)),
+      // A surviving Antigravity pane may have continued while the daemon was
+      // down. Never resume its old durable backoff blindly (including after a
+      // stop whose cancellation write failed); settle for human verification.
+      resumeRecoveryOnRestore: sessionCliId(ds, botCfg) !== 'antigravity',
       // Opt-in (`providerRecovery`, global or per bot), read at every
       // decision: off, a failure is not continued — it settles at once with
       // the failure card; switched off during a wait, the wait is dropped.

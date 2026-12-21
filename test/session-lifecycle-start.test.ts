@@ -15947,7 +15947,6 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
       status: 'failed',
       errorCode: 'provider_server_error',
       retryable: true,
-      providerLastSuccessAtMs: Date.now() - 18_000,
     });
     await vi.advanceTimersByTimeAsync(0);
 
@@ -16179,6 +16178,34 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
     await vi.advanceTimersByTimeAsync(60_000);
     expect(continuations(worker)).toHaveLength(0);
     expect(ds.session.ordinaryTurnRecovery?.status).toBe('cancelled');
+  });
+
+  it('does not resume an Antigravity backoff after stop cancellation write failure and daemon restart', async () => {
+    const { ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } });
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_agy_orig',
+      status: 'failed', errorCode: 'provider_server_error', retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const durableBackoff = structuredClone(ds.session.ordinaryTurnRecovery!);
+    expect(durableBackoff.status).toBe('backoff');
+
+    vi.mocked(sessionStore.updateSession).mockImplementation(s => {
+      if (s.ordinaryTurnRecovery?.status === 'cancelled') throw new Error('stop write failed');
+    });
+    expect(sendWorkerSessionInput(ds, { type: 'term_action', key: 'esc' } as any)).toBe(true);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('cancelled');
+
+    // The last successful durable row is still backoff. Restore it through the
+    // real Antigravity attach policy, not a hand-built coordinator default.
+    disposeOrdinaryTurnRecovery(ds.session);
+    ds.session.ordinaryTurnRecovery = durableBackoff;
+    expect(ensureOrdinaryTurnRecoveryAttached(ds)).toBe(true);
+    expect(ds.session.ordinaryTurnRecovery).toMatchObject({
+      status: 'attention_required', lastErrorCode: 'recovery_restart_unverified',
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(continuations(worker)).toHaveLength(0);
   });
 
   it('does not double-post failure cards for non-provider Antigravity failures or adopted sessions', async () => {

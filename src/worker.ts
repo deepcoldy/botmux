@@ -15889,6 +15889,7 @@ let lastWrittenCliInputRawGen = 0;
 let lastWrittenCliInputSpawnGen = 0;
 let lastWrittenCliInputAtMs = 0;
 let lastWrittenAntigravityLogInputSequence: number | undefined;
+let lastWrittenAntigravityLogGeneration: number | undefined;
 let lastWrittenAntigravityTranscriptAnchor: AntigravityTranscriptWriteBoundary | undefined;
 
 const consumedAntigravityExecutorErrorKeys = new Set<string>();
@@ -15910,20 +15911,27 @@ function resetAntigravityNativeQuotaLog(): void {
   antigravityNativeQuotaLog?.reset();
   antigravityNativeQuotaLog = undefined;
   lastWrittenAntigravityLogInputSequence = undefined;
+  lastWrittenAntigravityLogGeneration = undefined;
   consumedAntigravityExecutorErrorKeys.clear();
 }
 
-function sampleAntigravityNativeLogInputSequence(): number | undefined {
-  if (
-    cliAdapter?.id !== 'antigravity'
-    || cliAdapter.runnerFramedInput
-    || isRemoteBackendType(effectiveBackendType)
-    || !sessionId
-  ) {
-    return undefined;
-  }
+function antigravityExecutorErrorLogEligible(): boolean {
+  return cliAdapter?.id === 'antigravity'
+    && !cliAdapter.runnerFramedInput
+    && !isRemoteBackendType(effectiveBackendType)
+    && lastInitConfig?.adoptMode !== true
+    && !lastInitConfig?.sharedServer
+    && !lastInitConfig?.existingAppServerEndpoint;
+}
+
+function sampleAntigravityNativeLogInputSequence(): { inputSequence: number; logGeneration: number } | undefined {
+  if (!antigravityExecutorErrorLogEligible() || !sessionId) return undefined;
   antigravityNativeQuotaLog ??= new AntigravityNativeQuotaLog(sessionId);
-  return antigravityNativeQuotaLog.read().inputSequence;
+  const state = antigravityNativeQuotaLog.read();
+  return {
+    inputSequence: state.inputSequence,
+    logGeneration: antigravityNativeQuotaLog.logGeneration,
+  };
 }
 
 /** Exact worker-written input belonging to the current Antigravity turn, or
@@ -15956,14 +15964,7 @@ function readAntigravityNativeQuota(): AntigravityNativeQuotaRefusal | undefined
  *  written by THIS worker process (never replaying historical log errors after
  *  a restart or direct terminal override). */
 function readAntigravityNativeExecutorError(): AntigravityNativeExecutorError | undefined {
-  if (
-    cliAdapter?.id !== 'antigravity'
-    || cliAdapter.runnerFramedInput
-    || isRemoteBackendType(effectiveBackendType)
-    || !sessionId
-  ) {
-    return undefined;
-  }
+  if (!antigravityExecutorErrorLogEligible() || !sessionId) return undefined;
   const writtenInput = currentAntigravityWrittenInput();
   if (writtenInput === undefined) return undefined;
   antigravityNativeQuotaLog ??= new AntigravityNativeQuotaLog(sessionId);
@@ -19545,7 +19546,9 @@ function noteCliInputWritten(
   lastWrittenCliInputRawGen = rawInputWriteGeneration;
   lastWrittenCliInputSpawnGen = cliSpawnGeneration;
   lastWrittenCliInputAtMs = Date.now();
-  lastWrittenAntigravityLogInputSequence = sampleAntigravityNativeLogInputSequence();
+  const antigravityLogWatermark = sampleAntigravityNativeLogInputSequence();
+  lastWrittenAntigravityLogInputSequence = antigravityLogWatermark?.inputSequence;
+  lastWrittenAntigravityLogGeneration = antigravityLogWatermark?.logGeneration;
   lastWrittenAntigravityTranscriptAnchor = antigravityAnchor;
   if (item.turnId) writtenInputs.noteWritten(item.turnId, item.content, item.dispatchAttempt);
   if (restoredUnsentInputs.delete(item) && restoredUnsentInputs.size === 0) {
@@ -29361,6 +29364,12 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   }
   // 未知/遮挡帧不是任务归零证据；等待属于当前 owner 的新鲜零计数。
   const heldForFooterTasks = !!owner && footerTasksBelongToTurn && antigravityQuietFooterTaskHolds.has(owner);
+  const reconcileOrphanedPendingForQuietSettlement = (): boolean => transcriptWorkPending
+    && !blockedByFooterWorkEvidence
+    && !heldForFooterTasks
+    && !((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn)
+    && typeof reconcileAntigravityBridgePendingWithSummaryDb === 'function'
+    && reconcileAntigravityBridgePendingWithSummaryDb();
   // 没有正文时仍维护 owner 的任务证据：任务可以先于正文出现，也可能在前台
   // 工具调用取消旧候选后转由 transcript 跟踪，不能留下屏幕侧旧锁存。
   if (!candidate) {
@@ -29384,7 +29393,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
           && Boolean(readAntigravityNativeQuota());
         const programStatusBlocked = !!idleDetector?.programStatusBlock();
         const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
-        const backgroundWorkHolds = transcriptWorkPending
+        const reconciledOrphanedPending = reconcileOrphanedPendingForQuietSettlement();
+        const backgroundWorkHolds = (transcriptWorkPending && !reconciledOrphanedPending)
           || blockedByFooterWorkEvidence
           || heldForFooterTasks
           || ((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn);
@@ -29420,6 +29430,9 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
           ownerMatchesWrittenTurn,
           ...(typeof lastWrittenAntigravityLogInputSequence === 'number'
             ? { minInputSequence: lastWrittenAntigravityLogInputSequence }
+            : {}),
+          ...(typeof lastWrittenAntigravityLogGeneration === 'number'
+            ? { minLogGeneration: lastWrittenAntigravityLogGeneration }
             : {}),
           ...(typeof lastWrittenCliInputAtMs === 'number' && lastWrittenCliInputAtMs > 0
             ? { writtenAtMs: lastWrittenCliInputAtMs }
@@ -29471,9 +29484,6 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
             terminalErrorCode: decision.error.errorCode,
             terminalRetryable: decision.error.retryable,
             terminalErrorSummary: decision.error.summary,
-            ...(decision.error.lastSuccessAtMs !== undefined
-              ? { providerLastSuccessAtMs: decision.error.lastSuccessAtMs }
-              : {}),
           }]);
           emitReadyCodexTurns();
         }
@@ -29509,12 +29519,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   }
   const programStatusBlocked = !!idleDetector?.programStatusBlock();
   const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
-  const reconciledOrphanedPending = transcriptWorkPending
-    && !blockedByFooterWorkEvidence
-    && !heldForFooterTasks
-    && !((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn)
-    && typeof reconcileAntigravityBridgePendingWithSummaryDb === 'function'
-    && reconcileAntigravityBridgePendingWithSummaryDb();
+  const reconciledOrphanedPending = reconcileOrphanedPendingForQuietSettlement();
   const backgroundWorkHolds = (transcriptWorkPending && !reconciledOrphanedPending)
     || blockedByFooterWorkEvidence || heldForFooterTasks
     || ((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn);
@@ -31308,15 +31313,13 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     if (
       turn.terminalStatus
       && turn.terminalStatus !== 'completed'
-      && (turn.terminalErrorSummary || turn.terminalRetryable !== undefined || turn.providerLastSuccessAtMs !== undefined)
+      && (turn.terminalErrorSummary || turn.terminalRetryable !== undefined)
     ) {
-      // The provider's error summary, retryability, and last success timing.
+      // The provider's sanitized error summary and retryability.
       emitTurnTerminal(
         turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
         nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
         turn.terminalRetryable, undefined, turn.terminalErrorSummary,
-        undefined,
-        turn.providerLastSuccessAtMs !== undefined ? { lastSuccessAtMs: turn.providerLastSuccessAtMs } : undefined,
       );
       continue;
     }

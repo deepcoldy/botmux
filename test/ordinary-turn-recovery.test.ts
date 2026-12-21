@@ -170,6 +170,49 @@ describe('OrdinaryTurnRecoveryCoordinator', () => {
     expect(enqueue).not.toHaveBeenCalled();
   });
 
+  it('keeps stop cancelled and disarms backoff when cancellation persistence fails', () => {
+    const timers: Array<{ run: () => void; cancelled: boolean }> = [];
+    const enqueue = vi.fn(() => true);
+    const retain = vi.fn();
+    let failCancellation = true;
+    const coordinator = new OrdinaryTurnRecoveryCoordinator({
+      schedule: (_delayMs, run) => {
+        const timer = { run, cancelled: false };
+        timers.push(timer);
+        return timer;
+      },
+      cancel: (timer: { cancelled: boolean }) => { timer.cancelled = true; },
+      persist: value => {
+        if (failCancellation && value.status === 'cancelled') {
+          failCancellation = false;
+          throw new Error('injected cancellation write failure');
+        }
+      },
+      retain,
+      enqueue,
+      warn: vi.fn(),
+      now: () => 1_000,
+      randomId: () => 'after-stop',
+      backoffMs: [2_000],
+    });
+    coordinator.onTerminal(state(), {
+      turnId: 'om_original', status: 'failed', retryable: true,
+      errorCode: 'provider_unexpected_eof',
+    });
+    expect(timers).toHaveLength(1);
+
+    expect(() => coordinator.cancelForStop()).toThrow('injected cancellation write failure');
+    expect(retain).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'cancelled', cancelledByTurnId: 'stop', lastErrorCode: 'recovery_persist_failed',
+    }));
+    expect(timers.filter(timer => !timer.cancelled)).toHaveLength(0);
+
+    // Even if a caller delivered Esc after catching the storage error, no old
+    // backoff callback may dispatch the stopped task.
+    for (const timer of timers) if (!timer.cancelled) timer.run();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
   it('stopping the owner keeps a queued successor recoverable with its own input', () => {
     const warn = vi.fn();
     const coordinator = new OrdinaryTurnRecoveryCoordinator({

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -32,6 +32,9 @@ const STREAM_RESPONSE_LINE = (ts = 'I1221 08:00:53.380917') =>
 
 const EXECUTOR_404_LINE = (ts = 'E1221 08:01:11.208229') =>
   `${ts} 93393 errorreport.go:271] agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.: NOT_FOUND (code 404): Requested entity was not found.`;
+
+const EXECUTOR_503_LINE = (detail: string) =>
+  `E1221 08:01:12.208229 93393 errorreport.go:271] agent executor error: ${detail}`;
 
 const EXECUTOR_CANCEL_LINE = (ts = 'E1221 08:01:15.000000') =>
   `${ts} 93393 errorreport.go:271] agent executor error: generating and executing: context canceled`;
@@ -108,9 +111,14 @@ describe('classifyAntigravityExecutorError', () => {
       'generating and executing: transport error (Canceled, code 1): cancelled by user',
     )).toBeUndefined();
 
-    expect(classifyAntigravityExecutorError(
+    for (const detail of [
       'local tool execution failed: ENOENT',
-    )).toBeUndefined();
+      'local tool execution failed: unexpected EOF while decoding /tmp/config.json',
+      'local tool execution failed: broken pipe writing child stdin',
+      'local tool execution failed: HTTP 503 from local development server',
+    ]) {
+      expect(classifyAntigravityExecutorError(detail)).toBeUndefined();
+    }
   });
 });
 
@@ -136,25 +144,28 @@ describe('Antigravity native log executor error correlation', () => {
       retryable: true,
       inputSequence: 1,
     }));
-    expect(err?.lastSuccessAtMs).toBeTypeOf('number');
     expect(err?.occurredAtMs).toBeTypeOf('number');
-    expect(err!.occurredAtMs!).toBeGreaterThan(err!.lastSuccessAtMs!);
+    expect(err).not.toHaveProperty('lastSuccessAtMs');
     expect(currentAntigravityNativeExecutorError(state, 'different input')).toBeUndefined();
     expect(currentAntigravityNativeQuota(state, 'review MR !102')).toBeUndefined();
   });
 
-  it('clears executorError when agy internally recovers with a subsequent streamGenerateContent response', () => {
+  it('keeps executorError when an unassociated streamGenerateContent ResponseID follows it', () => {
     const state: AntigravityNativeLogState = { inputSequence: 0 };
     const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);
     ingestAntigravityNativeLogLine(state, INPUT_LINE('task A'), refNow);
     ingestAntigravityNativeLogLine(state, EXECUTOR_404_LINE('E1221 08:01:11.208229'), refNow);
-    expect(currentAntigravityNativeExecutorError(state, 'task A')).toBeDefined();
+    const before = currentAntigravityNativeExecutorError(state, 'task A');
+    expect(before).toBeDefined();
 
+    // The log marker has no input/turn/task id: a subagent response must not
+    // masquerade as the main turn's internal recovery.
     ingestAntigravityNativeLogLine(state, STREAM_RESPONSE_LINE('I1221 08:01:14.000000'), refNow);
-    expect(currentAntigravityNativeExecutorError(state, 'task A')).toBeUndefined();
+    expect(currentAntigravityNativeExecutorError(state, 'task A')).toEqual(before);
+    expect(before).not.toHaveProperty('lastSuccessAtMs');
   });
 
-  it('clears a lingering executorError when a later context canceled or generic 429 supersedes it on the same input', () => {
+  it('keeps the main provider diagnostic but disables retry after later cancellation or generic 429', () => {
     const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);
 
     const cancelState: AntigravityNativeLogState = { inputSequence: 0 };
@@ -162,14 +173,40 @@ describe('Antigravity native log executor error correlation', () => {
     ingestAntigravityNativeLogLine(cancelState, EXECUTOR_404_LINE('E1221 08:01:11.208229'), refNow);
     expect(currentAntigravityNativeExecutorError(cancelState, 'task A')).toBeDefined();
     ingestAntigravityNativeLogLine(cancelState, EXECUTOR_CANCEL_LINE('E1221 08:01:15.000000'), refNow);
-    expect(currentAntigravityNativeExecutorError(cancelState, 'task A')).toBeUndefined();
+    expect(currentAntigravityNativeExecutorError(cancelState, 'task A')?.retryable).toBe(false);
 
     const rateLimitState: AntigravityNativeLogState = { inputSequence: 0 };
     ingestAntigravityNativeLogLine(rateLimitState, INPUT_LINE('task A'), refNow);
     ingestAntigravityNativeLogLine(rateLimitState, EXECUTOR_404_LINE('E1221 08:01:11.208229'), refNow);
     expect(currentAntigravityNativeExecutorError(rateLimitState, 'task A')).toBeDefined();
     ingestAntigravityNativeLogLine(rateLimitState, EXECUTOR_GENERIC_429_LINE('E1221 08:01:16.000000'), refNow);
-    expect(currentAntigravityNativeExecutorError(rateLimitState, 'task A')).toBeUndefined();
+    expect(currentAntigravityNativeExecutorError(rateLimitState, 'task A')?.retryable).toBe(false);
+  });
+
+  it('blocks automatic recovery without discarding the provider diagnostic when a later executor error is unclassified/local', () => {
+    const state: AntigravityNativeLogState = { inputSequence: 0 };
+    const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('task A'), refNow);
+    ingestAntigravityNativeLogLine(state, EXECUTOR_404_LINE('E1221 08:01:11.208229'), refNow);
+    expect(currentAntigravityNativeExecutorError(state, 'task A')?.retryable).toBe(true);
+
+    // No turn/task id proves whether this belongs to the main turn or a
+    // subagent. Preserve the main error for settlement, but fail closed on retry.
+    ingestAntigravityNativeLogLine(
+      state,
+      'E1221 08:01:15.000000 93393 errorreport.go:271] agent executor error: local tool execution failed: ENOENT',
+      refNow,
+    );
+    const error = currentAntigravityNativeExecutorError(state, 'task A');
+    expect(error).toMatchObject({ errorCode: 'provider_server_error', retryable: false });
+    expect(evaluateAntigravityExecutorErrorSettlement({
+      executorError: error,
+      consumedEpisodeKeys: new Set<string>(), hasQuotaRefusal: false, adoptMode: false,
+      restoredFromJournal: false, ownerMatchesWrittenTurn: true,
+      hasProvisionalFinal: false, hasDeliveredFinalMarker: false, screenBusy: false,
+      programStatusBlocked: false, programStatusHeldWorking: false,
+      backgroundWorkHolds: false, idleObserved: true,
+    })).toEqual({ settle: 'failed', error });
   });
 
   it('clears executorError on the next HandleUserInput and keeps 429 quota refusals on the quota path', () => {
@@ -209,6 +246,213 @@ describe('Antigravity native log executor error correlation', () => {
       retryable: true,
     }));
   });
+
+  it('masks provider credentials before the structured Channel B failure fallback', async () => {
+    const secret = 'bmx_test_credential_123456';
+    const state: AntigravityNativeLogState = { inputSequence: 0 };
+    const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('sensitive upstream failure'), refNow);
+    ingestAntigravityNativeLogLine(state, EXECUTOR_503_LINE(
+      `generating and executing: transport error (Unavailable, HTTP 503): Bearer ${secret} `
+      + `https://provider.invalid/stream?access_token=${secret}`,
+    ), refNow);
+    const error = currentAntigravityNativeExecutorError(state, 'sensitive upstream failure')!;
+    expect(error.summary).toContain('HTTP 503');
+    expect(error.summary).not.toContain(secret);
+
+    const queue = new CodexBridgeQueue();
+    queue.mark('om_sensitive', 'sensitive upstream failure', 1);
+    queue.ingest([
+      { uuid: 'u-sensitive', timestampMs: 2, kind: 'user', text: 'sensitive upstream failure' },
+      {
+        uuid: 'e-sensitive', timestampMs: 3, kind: 'turn_aborted', text: '', terminalStatus: 'failed',
+        terminalErrorCode: error.errorCode, terminalRetryable: error.retryable,
+        terminalErrorSummary: error.summary,
+      },
+    ]);
+    const gate = await import('../src/services/bridge-fallback-gate.js');
+    const sent: any[] = [];
+    const scope: Record<string, any> = {
+      codexBridgeQueue: queue,
+      workerSessionEventScope: undefined,
+      recoverTraexQuotaTurn: () => false,
+      universalOutputHandoff: undefined,
+      checkpointCodexAdoptRecovery: () => {},
+      checkpointStructuredBridgeRecovery: () => {},
+      armPostTerminalInputFence: () => {},
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false, chatId: 'oc_chat', rootMessageId: 'om_root' },
+      sessionId: 'sess-sensitive',
+      isExistingAppServerSharedBridge: () => false,
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      zeroPromptTerminalSync: () => false,
+      replyDeliveryMode: () => 'send',
+      deliveredFinalFailureNoticeSuppressed: () => false,
+      readSendMarkers: () => [],
+      bridgeGateInputForTurn: gate.bridgeGateInputForTurn,
+      structuredFallbackKind: gate.structuredFallbackKind,
+      shouldSuppressStructuredFallback: gate.shouldSuppressStructuredFallback,
+      composeFailedBridgeFallbackContent: gate.composeFailedBridgeFallbackContent,
+      bridgePostText: gate.bridgePostText,
+      attributableBridgeReplyMarkers: gate.attributableBridgeReplyMarkers,
+      bridgeTurnOutcome: () => 'failed',
+      usageLimitTracker: { noteTurnCompleted: () => {} },
+      notifyExplicitRepliesObserved: () => {},
+      attributableExplicitReplyMarkersForTurnWindow: () => [],
+      traexModelAccessSwitchNotice: undefined,
+      send: (message: any) => sent.push(message),
+      emitTurnTerminal: () => {},
+      retireStructuredTurnAttribution: () => {},
+      releaseInputDeliveryQuarantineForStructuredTerminal: () => {},
+      retireRpcLifecycleFromStructuredTerminal: () => {},
+      log: () => {},
+      t: (_key: string, params?: any) => params?.reason ? `FAILED: ${params.reason}` : _key,
+      cliName: () => 'Antigravity',
+      cliSpawnGeneration: 1,
+      modelRemovalReceipts: new Map(),
+      frozenImReplyTurn: () => false,
+      isFinalBridgeSendMarker: gate.isFinalBridgeSendMarker,
+      resolveAntigravityFoldedHostDeliveredFinalMarkers: () => [],
+      antigravitySupersededHostDeferIndex: () => -1,
+      isBridgeNothingToSendFinal: gate.isBridgeNothingToSendFinal,
+    };
+    scope.failedBridgeFailureText = loadWorkerFunction('failedBridgeFailureText', scope);
+    loadWorkerFunction<() => void>('emitReadyCodexTurns', scope)();
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: 'final_output', turnFailed: true, turnFailureCode: 'provider_server_error' });
+    expect(sent[0].content).toContain('HTTP 503');
+    expect(sent[0].content).not.toContain(secret);
+  });
+
+  it.each(['rename', 'truncate'] as const)('re-bases the pre-write sequence watermark after log %s', mode => {
+    const root = mkdtempSync(join(tmpdir(), `botmux-agy-exec-${mode}-`));
+    tempDirs.push(root);
+    const reader = new AntigravityNativeQuotaLog(`sess-${mode}`, root);
+    mkdirSync(dirname(reader.path), { recursive: true });
+    const oldLines = Array.from({ length: 5 }, (_, index) =>
+      INPUT_LINE(`old ${index}`, `I1221 07:5${index}:00.000000`)).join('\n') + '\n';
+    writeFileSync(reader.path, oldLines);
+    const sampled = reader.read();
+    const sampledSequence = sampled.inputSequence;
+    const sampledGeneration = reader.logGeneration;
+    expect(sampledSequence).toBe(5);
+
+    if (mode === 'rename') renameSync(reader.path, `${reader.path}.1`);
+    writeFileSync(reader.path, `${INPUT_LINE('current turn', 'I1221 08:00:00.000000')}\n${EXECUTOR_404_LINE('E1221 08:00:02.000000')}\n`);
+    const error = currentAntigravityNativeExecutorError(reader.read(), 'current turn')!;
+    expect(error.inputSequence).toBe(1);
+    expect(error.logGeneration).not.toBe(sampledGeneration);
+
+    const common = {
+      consumedEpisodeKeys: new Set<string>(), hasQuotaRefusal: false, adoptMode: false,
+      restoredFromJournal: false, ownerMatchesWrittenTurn: true,
+      writtenAtMs: error.inputOccurredAtMs!, hasProvisionalFinal: false,
+      hasDeliveredFinalMarker: false, screenBusy: false, programStatusBlocked: false,
+      programStatusHeldWorking: false, backgroundWorkHolds: false, idleObserved: true,
+    };
+    // A generation change makes the numeric ordinals incomparable; exact input
+    // and write-time evidence still gate the current episode.
+    expect(evaluateAntigravityExecutorErrorSettlement({
+      ...common, executorError: error,
+      minInputSequence: sampledSequence, minLogGeneration: sampledGeneration,
+    }).settle).toBe('failed');
+    // Within one generation the original stale-episode guard remains intact.
+    expect(evaluateAntigravityExecutorErrorSettlement({
+      ...common, executorError: error,
+      minInputSequence: error.inputSequence, minLogGeneration: error.logGeneration,
+    }).settle).toBe('none');
+  });
+
+  it('rejects same-byte input replay after a metadata-only generation change, then accepts a fresh identical input', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-agy-metadata-replay-'));
+    tempDirs.push(root);
+    const reader = new AntigravityNativeQuotaLog('metadata-replay', root);
+    mkdirSync(dirname(reader.path), { recursive: true });
+    const oldContent = `${INPUT_LINE('继续', 'I1221 08:01:10.000000')}\n${EXECUTOR_404_LINE('E1221 08:01:11.000000')}\n`;
+    writeFileSync(reader.path, oldContent);
+    const sampled = reader.read();
+    const minInputSequence = sampled.inputSequence;
+    const minLogGeneration = reader.logGeneration;
+    const oldError = currentAntigravityNativeExecutorError(sampled, '继续')!;
+    const writtenAtMs = oldError.occurredAtMs! + 1_000;
+    const base = (error: AntigravityNativeExecutorError) => ({
+      executorError: error, consumedEpisodeKeys: new Set<string>(),
+      hasQuotaRefusal: false, adoptMode: false, restoredFromJournal: false,
+      ownerMatchesWrittenTurn: true, minInputSequence, minLogGeneration,
+      writtenAtMs, hasProvisionalFinal: false, hasDeliveredFinalMarker: false,
+      screenBusy: false, programStatusBlocked: false, programStatusHeldWorking: false,
+      backgroundWorkHolds: false, idleObserved: true,
+    });
+
+    // Metadata maintenance changes mtime without changing a byte. Force a
+    // visible timestamp on both Node and Bun instead of relying on mode/ctime
+    // resolution differences between runtimes and filesystems.
+    const future = new Date(Date.now() + 2_000);
+    utimesSync(reader.path, future, future);
+    const replayedError = currentAntigravityNativeExecutorError(reader.read(), '继续')!;
+    expect(replayedError.logGeneration).not.toBe(minLogGeneration);
+    expect(replayedError.inputOccurredAtMs).toBe(oldError.inputOccurredAtMs);
+    expect(evaluateAntigravityExecutorErrorSettlement(base(replayedError)).settle).toBe('none');
+
+    // The fresh same-text input is at/after the physical write, so it passes.
+    writeFileSync(reader.path, oldContent
+      + `${INPUT_LINE('继续', 'I1221 08:01:13.000000')}\n${EXECUTOR_404_LINE('E1221 08:01:14.000000')}\n`);
+    const freshError = currentAntigravityNativeExecutorError(reader.read(), '继续')!;
+    expect(freshError.inputOccurredAtMs).toBeGreaterThan(writtenAtMs);
+    expect(evaluateAntigravityExecutorErrorSettlement(base(freshError)).settle).toBe('failed');
+  });
+
+  it('does not treat an empty pre-write sample as fresh-input proof after old-log replacement', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-agy-empty-sample-'));
+    tempDirs.push(root);
+    const reader = new AntigravityNativeQuotaLog('empty-sample', root);
+    mkdirSync(dirname(reader.path), { recursive: true });
+    writeFileSync(reader.path, '');
+    const sampled = reader.read();
+    const minInputSequence = sampled.inputSequence;
+    const minLogGeneration = reader.logGeneration;
+    expect(minInputSequence).toBe(0);
+
+    renameSync(reader.path, `${reader.path}.empty`);
+    writeFileSync(reader.path, `${INPUT_LINE('继续')}\n${EXECUTOR_404_LINE()}\n`);
+    const error = currentAntigravityNativeExecutorError(reader.read(), '继续')!;
+    const writtenAtMs = error.occurredAtMs! + 1_000;
+    expect(error.inputOccurredAtMs!).toBeLessThan(writtenAtMs);
+    expect(evaluateAntigravityExecutorErrorSettlement({
+      executorError: error, consumedEpisodeKeys: new Set<string>(),
+      hasQuotaRefusal: false, adoptMode: false, restoredFromJournal: false,
+      ownerMatchesWrittenTurn: true, minInputSequence, minLogGeneration, writtenAtMs,
+      hasProvisionalFinal: false, hasDeliveredFinalMarker: false, screenBusy: false,
+      programStatusBlocked: false, programStatusHeldWorking: false,
+      backgroundWorkHolds: false, idleObserved: true,
+    }).settle).toBe('none');
+  });
+
+  it('does not require raw input timestamps to be unique across generations', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-agy-duplicate-input-time-'));
+    tempDirs.push(root);
+    const reader = new AntigravityNativeQuotaLog('duplicate-input-time', root);
+    mkdirSync(dirname(reader.path), { recursive: true });
+    writeFileSync(reader.path, `${INPUT_LINE('继续')}\n`);
+    const sampled = reader.read();
+    const minInputSequence = sampled.inputSequence;
+    const minLogGeneration = reader.logGeneration;
+
+    renameSync(reader.path, `${reader.path}.1`);
+    writeFileSync(reader.path, `${INPUT_LINE('继续')}\n${EXECUTOR_404_LINE('E1221 08:01:14.000000')}\n`);
+    const error = currentAntigravityNativeExecutorError(reader.read(), '继续')!;
+    // Equality is valid ordering evidence for a same-millisecond write; no raw
+    // timestamp uniqueness or string-identity comparison is involved.
+    const writtenAtMs = error.inputOccurredAtMs!;
+    expect(evaluateAntigravityExecutorErrorSettlement({
+      executorError: error, consumedEpisodeKeys: new Set<string>(),
+      hasQuotaRefusal: false, adoptMode: false, restoredFromJournal: false,
+      ownerMatchesWrittenTurn: true, minInputSequence, minLogGeneration, writtenAtMs,
+      hasProvisionalFinal: false, hasDeliveredFinalMarker: false, screenBusy: false,
+      programStatusBlocked: false, programStatusHeldWorking: false,
+      backgroundWorkHolds: false, idleObserved: true,
+    }).settle).toBe('failed');
+  });
 });
 
 describe('evaluateAntigravityExecutorErrorSettlement', () => {
@@ -218,8 +462,8 @@ describe('evaluateAntigravityExecutorErrorSettlement', () => {
     retryable: true,
     summary: 'NOT_FOUND (code 404): Requested entity was not found.',
     inputSequence: 2,
+    logGeneration: 1,
     occurredAtMs: 1_700_000_010_000,
-    lastSuccessAtMs: 1_700_000_000_000,
   };
 
   const baseInput = () => ({
@@ -230,6 +474,7 @@ describe('evaluateAntigravityExecutorErrorSettlement', () => {
     restoredFromJournal: false,
     ownerMatchesWrittenTurn: true,
     minInputSequence: 1,
+    minLogGeneration: 1,
     writtenAtMs: 1_700_000_000_000,
     hasProvisionalFinal: false,
     hasDeliveredFinalMarker: false,
@@ -295,8 +540,12 @@ describe('worker quiet tick Antigravity executor error integration', () => {
     inputText: string;
     markTimeMs: number;
     minInputSequence?: number;
+    minLogGeneration?: number;
     writtenAtMs?: number;
     markers?: BridgeSendMarker[];
+    ineligibleTransport?: 'sharedServer' | 'existingAppServer';
+    pendingWork?: boolean;
+    reconcilePending?: boolean;
   }) {
     const root = mkdtempSync(join(tmpdir(), 'botmux-agy-worker-404-'));
     tempDirs.push(root);
@@ -319,7 +568,6 @@ describe('worker quiet tick Antigravity executor error integration', () => {
       errorCode?: string;
       retryable?: boolean;
       summary?: string;
-      lastSuccessAtMs?: number;
     }> = [];
     const consumedKeys = new Set<string>();
     const scope: Record<string, unknown> = {
@@ -331,7 +579,13 @@ describe('worker quiet tick Antigravity executor error integration', () => {
       },
       effectiveBackendType: 'pty',
       backend: { fake: true },
-      lastInitConfig: { cliId: 'antigravity', adoptMode: false, chatId: 'oc_chat', rootMessageId: 'om_root' },
+      lastInitConfig: {
+        cliId: 'antigravity', adoptMode: false, chatId: 'oc_chat', rootMessageId: 'om_root',
+        ...(opts.ineligibleTransport === 'sharedServer'
+          ? { sharedServer: { transport: 'agy-connect' } } : {}),
+        ...(opts.ineligibleTransport === 'existingAppServer'
+          ? { existingAppServerEndpoint: 'http://127.0.0.1:9999' } : {}),
+      },
       antigravityPendingRebind: false,
       antigravityObservedWorkingOwner: undefined,
       antigravityInterruptedViewport: undefined,
@@ -362,6 +616,7 @@ describe('worker quiet tick Antigravity executor error integration', () => {
       rawInputWriteGeneration: 0,
       lastWrittenCliInputAtMs: opts.writtenAtMs ?? 0,
       lastWrittenAntigravityLogInputSequence: opts.minInputSequence,
+      lastWrittenAntigravityLogGeneration: opts.minLogGeneration,
       lastWrittenCliInput: { turnId: opts.turnId, content: opts.inputText },
       structuredBridgeIs: (id: string) => id === 'antigravity',
       antigravityBridgeState: () => scope.structuredBridgeDriverState,
@@ -373,7 +628,15 @@ describe('worker quiet tick Antigravity executor error integration', () => {
       parseAntigravityFooterBackgroundTasks: () => 0,
       isAntigravityInterruptedScreen: () => false,
       isAntigravityIdleComposerScreen: () => true,
-      hasAntigravityPendingTasks: () => false,
+      pendingWork: opts.pendingWork === true,
+      reconcileCalls: 0,
+      hasAntigravityPendingTasks: () => scope.pendingWork === true,
+      reconcileAntigravityBridgePendingWithSummaryDb: () => {
+        scope.reconcileCalls = (scope.reconcileCalls as number) + 1;
+        if (opts.reconcilePending !== true || scope.pendingWork !== true) return false;
+        scope.pendingWork = false;
+        return true;
+      },
       zeroPromptTerminalSync: () => false,
       clearAntigravityTranscriptTurnState,
       currentAntigravityNativeExecutorError,
@@ -391,7 +654,6 @@ describe('worker quiet tick Antigravity executor error integration', () => {
             errorCode: turn.terminalErrorCode,
             retryable: turn.terminalRetryable,
             summary: turn.terminalErrorSummary,
-            lastSuccessAtMs: turn.providerLastSuccessAtMs,
           });
         }
       },
@@ -422,7 +684,6 @@ describe('worker quiet tick Antigravity executor error integration', () => {
       retryable: true,
     }));
     expect(drainedTerminals[0]!.summary).toContain('NOT_FOUND (code 404)');
-    expect(drainedTerminals[0]!.lastSuccessAtMs).toBeTypeOf('number');
 
     // Second tick on the same episode is a no-op.
     maybeFlush();
@@ -489,6 +750,43 @@ describe('worker quiet tick Antigravity executor error integration', () => {
       status: 'completed',
     }));
     expect(queue.peek()).toHaveLength(0);
+  });
+
+  it.each(['sharedServer', 'existingAppServer'] as const)('keeps executor settlement out of %s sessions', ineligibleTransport => {
+    const secret = 'bmx_test_credential_123456';
+    const { scope, queue, drainedTerminals, maybeFlush } = buildQuietTickHarness({
+      sessionId: `sess-${ineligibleTransport}`,
+      logContent: `${INPUT_LINE('shared task')}\n${EXECUTOR_503_LINE(
+        `generating and executing: transport error (Unavailable, HTTP 503): Bearer ${secret}`,
+      )}\n`,
+      turnId: 'om_shared', inputText: 'shared task', markTimeMs: 1_700_000_000_000,
+      minInputSequence: 0, ineligibleTransport,
+    });
+
+    maybeFlush();
+    expect((scope.readAntigravityNativeExecutorError as () => unknown)()).toBeUndefined();
+    expect(drainedTerminals).toHaveLength(0);
+    expect(queue.peek()).toHaveLength(1);
+  });
+
+  it.each([
+    { reconcilePending: true, expectedTerminals: 1 },
+    { reconcilePending: false, expectedTerminals: 0 },
+  ])('settles an executor error behind orphan wait only after confirmed reconciliation ($reconcilePending)', ({ reconcilePending, expectedTerminals }) => {
+    const { scope, queue, drainedTerminals, maybeFlush } = buildQuietTickHarness({
+      sessionId: `sess-orphan-${reconcilePending}`,
+      logContent: `${INPUT_LINE('orphan wait')}\n${EXECUTOR_404_LINE()}\n`,
+      turnId: 'om_orphan', inputText: 'orphan wait', markTimeMs: 1_700_000_000_000,
+      minInputSequence: 0, pendingWork: true, reconcilePending,
+    });
+
+    maybeFlush();
+    expect(scope.reconcileCalls).toBe(1);
+    expect(drainedTerminals).toHaveLength(expectedTerminals);
+    expect(queue.peek()).toHaveLength(expectedTerminals === 1 ? 0 : 1);
+    if (reconcilePending) {
+      expect(drainedTerminals[0]).toMatchObject({ status: 'failed', errorCode: 'provider_server_error' });
+    }
   });
 });
 

@@ -1,14 +1,12 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
+import { maskFailureText } from '../workflows/v3/draft-failure.js';
 import { antigravitySessionLogPath } from './antigravity-session-fork.js';
 
 const NATIVE_LOG_CHUNK_BYTES = 256 * 1024;
 const NATIVE_LOG_FRONTIER_BYTES = 64 * 1024;
 const USER_INPUT_FILE_MARKER = 'input_loop.go:';
 const USER_INPUT_CALL_MARKER = 'HandleUserInput called with text: ';
-const HTTP_HELPERS_FILE_MARKER = 'http_helpers.go:';
-const STREAM_GENERATE_MARKER = 'streamGenerateContent';
-const RESPONSE_ID_MARKER = 'ResponseID:';
 const EXECUTOR_ERROR_MARKER = 'agent executor error:';
 const TRANSPORT_EXHAUSTED_MARKER = 'transport error (ResourceExhausted, HTTP 429)';
 const RESOURCE_EXHAUSTED_CODE_MARKER = 'RESOURCE_EXHAUSTED (code 429)';
@@ -18,6 +16,7 @@ const RESOURCE_EXHAUSTED_CODE_MARKER = 'RESOURCE_EXHAUSTED (code 429)';
 const QUOTA_TEXT_RE = /\b(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?quota[ \t]+(?:reached|exceeded)\./i;
 const RATE_LIMIT_429_RE = /\b(?:ResourceExhausted|RESOURCE_EXHAUSTED|HTTP\s*429|code\s*429)\b/i;
 const CANCELED_ERROR_RE = /\b(?:context canceled|cancell?ed by user)\b|transport error \(\s*Cancell?ed\b|\bCANCELL?ED\s*\(code\s*\d+\)/i;
+const LOCAL_TOOL_EXECUTION_ERROR_RE = /\blocal tool execution failed\b/i;
 const UNAUTHENTICATED_ERROR_RE = /\b(?:Unauthenticated|UNAUTHENTICATED|HTTP\s*401|code\s*401)\b|not logged into Antigravity/i;
 const PERMISSION_DENIED_ERROR_RE = /\b(?:PermissionDenied|PERMISSION_DENIED|HTTP\s*403|code\s*403)\b/i;
 const INVALID_ARGUMENT_ERROR_RE = /\b(?:InvalidArgument|INVALID_ARGUMENT|FailedPrecondition|FAILED_PRECONDITION|HTTP\s*400|code\s*400)\b/i;
@@ -58,13 +57,16 @@ export interface AntigravityNativeExecutorError {
   readonly errorCode: AntigravityNativeExecutorErrorCode;
   readonly retryable: boolean;
   readonly summary: string;
-  /** Monotonic `HandleUserInput` sequence number observed before this error. */
+  /** `HandleUserInput` ordinal within this reader's current log generation. */
   readonly inputSequence: number;
+  /** Incremented whenever the reader restarts after rotation/truncation/reset.
+   *  Sequence numbers from different generations are not comparable. */
+  readonly logGeneration: number;
+  /** glog timestamp of the corresponding HandleUserInput, used as a post-write
+   *  fence after a log generation change (not as a unique occurrence id). */
+  readonly inputOccurredAtMs?: number;
   /** Epoch milliseconds parsed from the glog timestamp (local time, closest year). */
   readonly occurredAtMs?: number;
-  /** Most recent successful `streamGenerateContent` response timestamp before
-   *  this failure, used to anchor the provider recovery prompt-cache window. */
-  readonly lastSuccessAtMs?: number;
 }
 
 export interface AntigravityNativeQuotaRefusal {
@@ -81,17 +83,16 @@ export interface AntigravityNativeQuotaRefusal {
 
 export interface AntigravityNativeLogState {
   inputSequence: number;
-  latestInput?: { readonly sequence: number; readonly text: string };
+  latestInput?: { readonly sequence: number; readonly text: string; readonly occurredAtMs?: number };
   quota?: AntigravityNativeQuotaRefusal;
   executorError?: AntigravityNativeExecutorError;
-  lastModelResponseAtMs?: number;
 }
 
 function normalizeLineEndings(text: string): string {
   return text.replace(/\r\n?/g, '\n');
 }
 
-function parseNativeUserInput(line: string): string | undefined {
+function parseNativeUserInput(line: string, nowMs = Date.now()): { text: string; occurredAtMs?: number } | undefined {
   if (!line.includes(USER_INPUT_FILE_MARKER)) return undefined;
   const idx = line.indexOf(USER_INPUT_CALL_MARKER);
   if (idx < 0) return undefined;
@@ -99,7 +100,10 @@ function parseNativeUserInput(line: string): string | undefined {
   if (!rawJson.startsWith('"')) return undefined;
   try {
     const parsed = JSON.parse(rawJson);
-    return typeof parsed === 'string' ? parsed : undefined;
+    if (typeof parsed !== 'string') return undefined;
+    const tsMatch = GLOG_TIMESTAMP_RE.exec(line);
+    const occurredAtMs = tsMatch ? parseGlogTimestampMs(tsMatch, nowMs) : undefined;
+    return { text: parsed, ...(occurredAtMs !== undefined ? { occurredAtMs } : {}) };
   } catch {
     return undefined;
   }
@@ -169,11 +173,14 @@ function parseNativeQuotaRefusal(
 /** Classify a non-quota `agent executor error:` payload into botmux's closed
  *  provider error codes and retryability. Returns `undefined` for quota/429
  *  refusals (owned by the quota state machine), user cancellations, and
- *  unrelated local errors without transport/HTTP signatures. */
+ *  local tool execution failures. */
 export function classifyAntigravityExecutorError(
   detail: string,
 ): { readonly errorCode: AntigravityNativeExecutorErrorCode; readonly retryable: boolean } | undefined {
   if (!detail) return undefined;
+  // A local tool can fail with EOF/broken pipe or an HTTP status from a local
+  // server. Those are not provider transport failures and must not auto-retry.
+  if (LOCAL_TOOL_EXECUTION_ERROR_RE.test(detail)) return undefined;
   // Quota / 429 paths stay owned by Antigravity's quota rotation & cooldown state machine.
   if (RATE_LIMIT_429_RE.test(detail) || QUOTA_TEXT_RE.test(detail)) return undefined;
   // User Esc / stop cancellation must never trigger automatic provider retry.
@@ -203,18 +210,20 @@ export function classifyAntigravityExecutorError(
 }
 
 function summarizeExecutorErrorDetail(detail: string): string {
-  const compact = detail.replace(/\s+/g, ' ').trim();
+  // The summary reaches Channel B final_output as well as turn_terminal. Mask
+  // before compacting/clipping so neither path can expose provider credentials.
+  const compact = maskFailureText(detail).replace(/\s+/g, ' ').trim();
   if (compact.length <= MAX_EXECUTOR_ERROR_SUMMARY_CHARS) return compact;
   return `${compact.slice(0, MAX_EXECUTOR_ERROR_SUMMARY_CHARS - 1)}…`;
 }
 
 function parseNativeExecutorError(
   line: string,
-  inputSequence: number,
-  lastModelResponseAtMs: number | undefined,
+  latestInput: AntigravityNativeLogState['latestInput'],
+  logGeneration: number,
   nowMs = Date.now(),
 ): AntigravityNativeExecutorError | undefined {
-  if (inputSequence <= 0) return undefined;
+  if (!latestInput || latestInput.sequence <= 0) return undefined;
   const markerIdx = line.indexOf(EXECUTOR_ERROR_MARKER);
   if (markerIdx < 0) return undefined;
   const detail = line.slice(markerIdx + EXECUTOR_ERROR_MARKER.length).trim();
@@ -228,22 +237,11 @@ function parseNativeExecutorError(
     errorCode: classified.errorCode,
     retryable: classified.retryable,
     summary: summarizeExecutorErrorDetail(detail),
-    inputSequence,
+    inputSequence: latestInput.sequence,
+    logGeneration,
+    ...(latestInput.occurredAtMs !== undefined ? { inputOccurredAtMs: latestInput.occurredAtMs } : {}),
     ...(occurredAtMs !== undefined ? { occurredAtMs } : {}),
-    ...(lastModelResponseAtMs !== undefined ? { lastSuccessAtMs: lastModelResponseAtMs } : {}),
   };
-}
-
-function parseNativeModelResponseAtMs(line: string, nowMs = Date.now()): number | undefined {
-  if (
-    !line.includes(HTTP_HELPERS_FILE_MARKER)
-    || !line.includes(STREAM_GENERATE_MARKER)
-    || !line.includes(RESPONSE_ID_MARKER)
-  ) {
-    return undefined;
-  }
-  const tsMatch = GLOG_TIMESTAMP_RE.exec(line);
-  return tsMatch ? parseGlogTimestampMs(tsMatch, nowMs) : undefined;
 }
 
 /** Pure line reducer for `agy --log-file` glog lines. */
@@ -251,24 +249,20 @@ export function ingestAntigravityNativeLogLine(
   state: AntigravityNativeLogState,
   rawLine: string,
   nowMs = Date.now(),
+  logGeneration = 0,
 ): void {
   const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
   if (!line) return;
 
-  const userInput = parseNativeUserInput(line);
+  const userInput = parseNativeUserInput(line, nowMs);
   if (userInput !== undefined) {
     state.inputSequence += 1;
-    state.latestInput = { sequence: state.inputSequence, text: userInput };
+    state.latestInput = {
+      sequence: state.inputSequence,
+      text: userInput.text,
+      ...(userInput.occurredAtMs !== undefined ? { occurredAtMs: userInput.occurredAtMs } : {}),
+    };
     state.quota = undefined;
-    state.executorError = undefined;
-    return;
-  }
-
-  const responseAtMs = parseNativeModelResponseAtMs(line, nowMs);
-  if (responseAtMs !== undefined) {
-    state.lastModelResponseAtMs = responseAtMs;
-    // A subsequent model stream response proves an earlier executor error on
-    // this input was internally retried/recovered by agy.
     state.executorError = undefined;
     return;
   }
@@ -276,14 +270,18 @@ export function ingestAntigravityNativeLogLine(
   const quota = parseNativeQuotaRefusal(line, state.inputSequence, nowMs);
   if (quota) {
     state.quota = quota;
-    state.executorError = undefined;
+    // Quota handling continues independently. Keep any provider diagnostic for
+    // the unresolved main owner, but never use it for an automatic continuation.
+    if (state.executorError?.retryable) {
+      state.executorError = { ...state.executorError, retryable: false };
+    }
     return;
   }
 
   const executorError = parseNativeExecutorError(
     line,
-    state.inputSequence,
-    state.lastModelResponseAtMs,
+    state.latestInput,
+    logGeneration,
     nowMs,
   );
   if (executorError) {
@@ -292,17 +290,15 @@ export function ingestAntigravityNativeLogLine(
     return;
   }
 
-  // A later executor error on this same input that is explicitly owned by
-  // another path (user cancellation or generic 429 rate-limiting) supersedes
-  // any earlier transient executor error so it cannot linger into quiet ticks.
-  if (state.inputSequence > 0 && state.executorError) {
-    const markerIdx = line.indexOf(EXECUTOR_ERROR_MARKER);
-    if (markerIdx >= 0) {
-      const detail = line.slice(markerIdx + EXECUTOR_ERROR_MARKER.length).trim();
-      if (CANCELED_ERROR_RE.test(detail) || RATE_LIMIT_429_RE.test(detail) || QUOTA_TEXT_RE.test(detail)) {
-        state.executorError = undefined;
-      }
-    }
+  // Later executor lines carry no turn/task correlation, including cancellation
+  // and generic 429. Keep the provider diagnostic for an unresolved main owner,
+  // but fence automatic continuation until a native owner terminal settles it.
+  if (
+    state.inputSequence > 0
+    && state.executorError?.retryable
+    && line.includes(EXECUTOR_ERROR_MARKER)
+  ) {
+    state.executorError = { ...state.executorError, retryable: false };
   }
 }
 
@@ -353,6 +349,9 @@ export interface AntigravityExecutorErrorSettlementInput {
    *  the CLI PTY. Prevents a stale pre-restart error from matching an identical
    *  prompt written after worker reconnect before glog flushes the new input. */
   readonly minInputSequence?: number;
+  /** Reader generation at the pre-write sample. Sequence comparison applies
+   *  only within this generation; rotation/truncation increments it. */
+  readonly minLogGeneration?: number;
   /** Wall-clock ms when this turn was written to the CLI PTY. */
   readonly writtenAtMs?: number;
   readonly hasProvisionalFinal: boolean;
@@ -386,7 +385,22 @@ export function evaluateAntigravityExecutorErrorSettlement(
   if (input.hasQuotaRefusal) return { settle: 'none' };
   if (input.adoptMode || input.restoredFromJournal) return { settle: 'none' };
   if (!input.ownerMatchesWrittenTurn) return { settle: 'none' };
-  if (input.minInputSequence !== undefined && executorError.inputSequence <= input.minInputSequence) {
+  if (input.minLogGeneration !== undefined && executorError.logGeneration !== input.minLogGeneration) {
+    // Rotation, truncation and metadata maintenance can replay old bytes under
+    // a new generation, including into a previously empty sample. Require the
+    // associated input itself to be at/after the physical write. Timestamps are
+    // ordering evidence here, never assumed to be unique occurrence ids.
+    if (
+      input.writtenAtMs === undefined
+      || executorError.inputOccurredAtMs === undefined
+      || executorError.inputOccurredAtMs < input.writtenAtMs
+    ) {
+      return { settle: 'none' };
+    }
+  } else if (
+    input.minInputSequence !== undefined
+    && executorError.inputSequence <= input.minInputSequence
+  ) {
     return { settle: 'none' };
   }
   if (
@@ -425,13 +439,19 @@ export class AntigravityNativeQuotaLog {
   private decoder = new StringDecoder('utf8');
   private frontier = Buffer.alloc(0);
   private observedVersion: { mtimeNs: bigint; ctimeNs: bigint } | undefined;
+  private generation = 0;
   private state: AntigravityNativeLogState = { inputSequence: 0 };
 
   constructor(sessionId: string, root?: string) {
     this.path = antigravitySessionLogPath(sessionId, root);
   }
 
+  get logGeneration(): number {
+    return this.generation;
+  }
+
   private restart(inode?: string): void {
+    this.generation += 1;
     this.inode = inode;
     this.offset = 0;
     this.tail = '';
@@ -513,7 +533,7 @@ export class AntigravityNativeQuotaLog {
         const lines = (this.tail + decoded).split('\n');
         this.tail = lines.pop() ?? '';
         for (const line of lines) {
-          ingestAntigravityNativeLogLine(this.state, line);
+          ingestAntigravityNativeLogLine(this.state, line, Date.now(), this.generation);
         }
       }
     } catch {
