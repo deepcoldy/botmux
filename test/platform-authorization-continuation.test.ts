@@ -235,6 +235,29 @@ describe('platform authorization continuation', () => {
     expect(continueAfter).toHaveBeenCalledOnce();
   });
 
+  it('keeps a register-dropped stale wait suppressed when a later duplicate carries the new human timestamp (#5743)', async () => {
+    continueAfter.mockResolvedValueOnce('turn_in_progress');
+    const status = vi.fn(async () => ready());
+    expect(register(status)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+    expect(controller.size()).toBe(1);
+
+    // Human intervenes; the duplicate carrying the old captured timestamp hits
+    // the existing-stale branch and retires the wait as terminated.
+    ds.lastHumanMessageAt = 103_000;
+    expect(register(status, { humanAt: 90_000 })).toBe(false);
+    expect(controller.size()).toBe(0);
+
+    // A later redelivery of the same request id is built with the new current
+    // timestamp. The terminated tombstone must still block re-arming.
+    expect(register(status)).toBe(false);
+    expect(controller.size()).toBe(0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(status).toHaveBeenCalledOnce();
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
   it('suppresses second sequence and reports false after dispatch_unknown or superseding request (#5743)', async () => {
     continueAfter.mockImplementationOnce(async (_ds: any, _c: any, _d: any, dispatch: any) => {
       dispatch?.onDispatch('dispatch_unknown');
