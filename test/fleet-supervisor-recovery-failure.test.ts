@@ -148,6 +148,30 @@ describe('fleet orphan retirement with a failed durable write', () => {
     }
   });
 
+  async function waitForChildExitAndReap(
+    child: ReturnType<typeof spawnTsScript>,
+    timeoutMs: number,
+  ): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    if (child.exitCode === null && child.signalCode === null) {
+      const remaining = Math.max(0, deadline - Date.now());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          once(child, 'exit').catch(() => {}),
+          new Promise<void>(resolve => { timer = setTimeout(resolve, remaining); }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    if (child.exitCode === null && child.signalCode === null) return false;
+    while (child.pid && pidAlive(child.pid) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    return !child.pid || !pidAlive(child.pid);
+  }
+
   it('keeps an explicit stop terminal as stopped when the final re-assert write fails (#4996 R2)', async () => {
     const root = mkdtempSync(join(tmpdir(), 'fleet-stop-final-write-'));
     const statePath = join(root, 'fleet.json');
@@ -182,11 +206,10 @@ describe('fleet orphan retirement with a failed durable write', () => {
       const row = readFleetState(statePath)!.procs.find(p => p.name === name);
       expect(row?.status).toBe('stopped');
       expect(row?.pid ?? 0).toBe(0);
-      const gone = await new Promise<boolean>((resolve) => {
-        const t0 = Date.now();
-        const tick = () => (pidAlive(orphan.pid!) ? (Date.now() - t0 < 5000 ? setTimeout(tick, 30) : resolve(false)) : resolve(true));
-        tick();
-      });
+      // Wait for ChildProcess exit + OS reap rather than polling kill(pid, 0) for
+      // a fixed 5s: under heavy Bun shard load a terminated child can stay in
+      // zombie state until waitpid runs, causing pidAlive() to return true (#5849).
+      const gone = await waitForChildExitAndReap(orphan, 15_000);
       expect(gone).toBe(true);
     } finally {
       fault.path = '';
@@ -195,7 +218,7 @@ describe('fleet orphan retirement with a failed durable write', () => {
       await sup.stopAll();
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 25_000);
 
   it('shares a later explicit-stop intent with an in-flight start retirement so completion is stopped even if the final write fails (#4996 R3)', async () => {
     const root = mkdtempSync(join(tmpdir(), 'fleet-dedup-intent-'));
@@ -370,8 +393,8 @@ describe('fleet member startup with a failed durable write', () => {
       if (when === 'before') {
         await expect(sup.upsertExternal(spec)).rejects.toThrow('injected spawn state failure');
         expect(() => sup.startOneBot(spec)).toThrow(/waiting for unrecorded child/);
-        const deadline = Date.now() + 1_500;
-        while (pidAlive(fault.pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+        const deadline = Date.now() + 10_000;
+        while (pidAlive(fault.pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
         expect(pidAlive(fault.pid)).toBe(false);
         expect(readFleetState(statePath)?.procs).toEqual([previous]);
       } else {
@@ -436,8 +459,8 @@ describe('fleet member startup with a failed durable write', () => {
       sup.startOneBot(sibling);
       const siblingRow = readFleetState(statePath)!.procs.find(p => p.name === sibling.name)!;
       expect(pidAlive(siblingRow.pid)).toBe(true);
-      const deadline = Date.now() + 1_500;
-      while (pidAlive(fault.pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+      const deadline = Date.now() + 10_000;
+      while (pidAlive(fault.pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
       expect(pidAlive(fault.pid)).toBe(false);
       sup.startOneBot(renamed);
       const rows = readFleetState(statePath)!.procs;
@@ -485,7 +508,7 @@ describe('fleet member startup with a failed durable write', () => {
       expect(fault.failed).toBe(true);
       expect(log.mock.calls.some(([message]) => String(message).includes('injected spawn state failure'))).toBe(true);
       vi.useRealTimers();
-      await vi.waitFor(() => expect(pidAlive(fault.pid)).toBe(false));
+      await vi.waitFor(() => expect(pidAlive(fault.pid)).toBe(false), { timeout: 10_000, interval: 50 });
       await sup.upsertExternal(member);
       const rows = readFleetState(statePath)!.procs;
       expect(rows.find(p => p.name === member.name)).toMatchObject({ status: 'online', generation: 2 });
