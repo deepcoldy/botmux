@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const emitHookEventMock = vi.fn();
 const policy = { enabled: true, cliEnabled: true };
-const progressConfig = { taskProgressInCard: true, followUpReply: true };
+const progressConfig = { cotEnabled: true, taskProgressInCard: true, followUpReply: true };
 const asks: any[] = [];
 
 vi.mock('../src/core/ask-broker.js', () => ({ listPendingAsks: () => asks }));
@@ -403,7 +403,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
   }
 
   beforeEach(() => { vi.useFakeTimers({ now: 1_000_000 }); vi.clearAllMocks(); policy.enabled = true; policy.cliEnabled = true; asks.length = 0; });
-  afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+  afterEach(() => { progressConfig.cotEnabled = true; vi.clearAllTimers(); vi.useRealTimers(); });
 
   it('projects a rejected steer on the matching live card without an extra chat reply', async () => {
     const { ds, worker, reply } = setup('p2p', 'codex-app', false, false, {
@@ -738,6 +738,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
   });
 
   it('routes Codex App activity into its current status card without auto-posting the native stream', async () => {
+    progressConfig.cotEnabled = false;
     const h = setup('p2p', 'codex-app', false, false, {
       currentTurnId: 'om_turn', streamCardNonce: 'nonce', streamCardId: 'om_card', workerReady: true,
     });
@@ -767,6 +768,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
   });
 
   it('does not race an in-flight main card POST with an automatic native bubble', async () => {
+    progressConfig.cotEnabled = false;
     const h = setup('p2p', 'codex-app', false, false, {
       currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: '__posting__', workerReady: true,
     });
@@ -787,22 +789,23 @@ describe('CLI progress timer at actual worker IPC seam', () => {
   });
 
   it.each([
-    ['current', 'generic', true],
-    ['replaced', 'generic', false],
-    ['hidden', 'generic', false],
-    ['preflight', 'generic', false],
-    ['repainted', 'generic', false],
-    ['current', 'withdrawn', true],
-    ['current', 'expired', true],
-    ['repainted', 'expired', true],
-    ['queued', 'withdrawn', true],
-    ['queued-stale', 'expired', false],
-    ['replaced', 'withdrawn', false],
-    ['hidden', 'expired', false],
-    ['preflight', 'withdrawn', false],
-    ['parked', 'expired', false],
-    ['current', 'topic-blocked', false],
-  ] as const)('handles a rejected details PATCH with the card %s (%s)', async (state, failure, expectFallback) => {
+    ['current', 'generic'],
+    ['replaced', 'generic'],
+    ['hidden', 'generic'],
+    ['preflight', 'generic'],
+    ['repainted', 'generic'],
+    ['current', 'withdrawn'],
+    ['current', 'expired'],
+    ['repainted', 'expired'],
+    ['queued', 'withdrawn'],
+    ['queued-stale', 'expired'],
+    ['replaced', 'withdrawn'],
+    ['hidden', 'expired'],
+    ['preflight', 'withdrawn'],
+    ['parked', 'expired'],
+    ['current', 'topic-blocked'],
+  ] as const)('handles a rejected details PATCH with the card %s (%s)', async (state, failure) => {
+    progressConfig.cotEnabled = false;
     const h = setup('p2p', 'codex-app', false, false, {
       currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: 'om_card', workerReady: true,
     });
@@ -849,13 +852,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
       if (state === 'replaced') expect(h.ds.streamCardId).toBe('om_other');
       else if (state === 'parked') expect(h.ds.streamCardId).toBe('om_card');
       else if (failure !== 'generic') expect(h.ds.streamCardId).toBeUndefined();
-      if (!expectFallback) {
-        if (state === 'repainted') expect(updateMessage).toHaveBeenCalledTimes(2);
-        expect(request).not.toHaveBeenCalled();
-        return;
-      }
-      await vi.waitFor(() => expect(JSON.stringify(request.mock.calls)).toContain('TOOL_CALL_START'));
-      expect(request.mock.calls.filter((args: any[]) => args[0].method === 'POST')).toHaveLength(1);
+      expect(request).not.toHaveBeenCalled();
     } finally {
       progressConfig.taskProgressInCard = true;
       setActiveSessionsRegistry(undefined);
@@ -863,6 +860,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
   });
 
   it('keeps the terminal correction when the starting POST completes after the turn', async () => {
+    progressConfig.cotEnabled = false;
     const h = setup('p2p', 'codex-app', false, false, {
       currentTurnId: 'om_turn', streamCardPending: true, streamCardPendingTurnId: 'om_turn', workerReady: true,
     });
@@ -897,7 +895,8 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     }
   });
 
-  it('retains the details fallback when a newer repaint replaces the queued button PATCH', async () => {
+  it('keeps details private until clicked when a newer repaint replaces the queued button PATCH', async () => {
+    progressConfig.cotEnabled = false;
     const h = setup('p2p', 'codex-app', false, false, {
       currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: 'om_card', workerReady: true,
     });
@@ -920,9 +919,9 @@ describe('CLI progress timer at actual worker IPC seam', () => {
       refreshStreamingCardUsage(h.ds, { stateChange: true });
       expect(request).not.toHaveBeenCalled();
       finish();
-      await vi.waitFor(() => expect(JSON.stringify(request.mock.calls)).toContain('TOOL_CALL_START'));
+      await vi.waitFor(() => expect(h.ds.cardPatchInFlight).toBe(false));
       expect(updateMessage).toHaveBeenCalledTimes(2);
-      expect(request.mock.calls.filter((args: any[]) => args[0].method === 'POST')).toHaveLength(1);
+      expect(request).not.toHaveBeenCalled();
     } finally {
       setActiveSessionsRegistry(undefined);
     }
@@ -946,7 +945,6 @@ describe('CLI progress timer at actual worker IPC seam', () => {
       finish();
       await vi.waitFor(() => expect(h.ds.lastThinkingUpdate).toBeUndefined());
       if (phase === 'slow') await advance(16_000);
-      expect(request).not.toHaveBeenCalled();
     }
     h.ds.streamCardId = undefined;
     fail();

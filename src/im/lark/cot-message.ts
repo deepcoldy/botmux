@@ -813,13 +813,18 @@ function isStaleEarlyTerminalKey(
  *  `/cot show` (`ds.cotForced`) overrides both switches for one turn —
  *  apiOnly and private replies stay hard blocks for this public channel. */
 export function cotEnabled(ds: DaemonSession, mode: TurnReplyCardMode = 'legacy'): boolean {
+  return cotAllowed(ds, mode, false);
+}
+
+// A click overrides only the bot's automatic display preference, never chat exclusions.
+function cotAllowed(ds: DaemonSession, mode: TurnReplyCardMode, manual: boolean): boolean {
   if (isSilentMessageListenerSession(ds.session)) return false;
   try {
     const cfg = getBot(ds.larkAppId).config;
     if (cfg.apiOnly === true) return false;
     if (privateReplyEnabled(ds.session)) return false;
     if (ds.cotForced) return true;
-    return (mode === 'legacy' ? cfg.cotEnabled !== false : cfg.replyCardNativeCot === true)
+    return (mode === 'legacy' ? manual || cfg.cotEnabled !== false : cfg.replyCardNativeCot === true)
       && !(ds.chatId && cfg.noCotChats?.includes(ds.chatId));
   } catch {
     return false;
@@ -1876,6 +1881,7 @@ type ThinkingUpdate = Extract<WorkerToDaemon, { type: 'thinking_update' }>;
 // Keep just the current card's already bounded, cumulative snapshot. It
 // outlives lastThinkingUpdate (cleared at terminal), never the daemon session.
 interface AppDetails {
+  opened?: boolean;
   token: string;
   msg: ThinkingUpdate;
   generation: DaemonSession['workerGeneration'];
@@ -1894,7 +1900,7 @@ function staleDetailsUpdate(ds: DaemonSession, msg: ThinkingUpdate): boolean {
 }
 
 function acceptsDetails(ds: DaemonSession, msg: ThinkingUpdate): boolean {
-  if (!cotEnabled(ds)) return false;
+  if (!cotAllowed(ds, 'legacy', true)) return false;
   return (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId) === 'codex-app'
     && ds.session.status === 'active' && !ds.session.headless && !ds.adoptedFrom && !ds.session.adoptedFrom
     && !ds.initConfig?.adoptMode && msg.turnId.startsWith('om_')
@@ -1910,13 +1916,17 @@ function currentDetails(ds: DaemonSession): AppDetails | undefined {
     && details.placement === JSON.stringify(cotPlacement(ds, details.msg))) return details;
 }
 
-export function deferCodexAppDetails(ds: DaemonSession, msg: ThinkingUpdate): 'native' | 'refresh' | 'deferred' {
+export function deferCodexAppDetails(ds: DaemonSession, msg: ThinkingUpdate, waitingForCard = false): 'native' | 'refresh' | 'deferred' {
   if (staleDetailsUpdate(ds, msg)) return 'deferred';
   if (!acceptsDetails(ds, msg) || ds.cotForced) return 'native';
   const key = turnKeyOf(msg);
   if (earlyTerminals.get(ds)?.has(key) || retiredKeys.get(ds)?.includes(key)) return 'deferred';
   if (!hasVisibleCotEntries(msg.entries, cotThinkingEnabled(ds), shouldStripCotSentinels(ds))) return 'deferred';
   const previous = currentDetails(ds);
+  if (!waitingForCard && cotEnabled(ds)) {
+    if (!previous?.opened) appDetails.delete(ds);
+    return 'native';
+  }
   const count = msg.entries.filter(entry => entry.kind === 'tool_call').length;
   const opened = hasCotMessageForTurn(ds, msg);
   if (previous && turnKeyOf(previous.msg) === key) {
@@ -1944,10 +1954,11 @@ export function openCodexAppDetails(ds: DaemonSession, token: string): 'unavaila
   const state = recentStates.get(ds)?.get(key);
   if (state) return state.disabled ? 'unavailable' : 'existing';
   if (retiredKeys.get(ds)?.includes(key)) return 'unavailable';
-  // Only a click or a failed card delivery for this exact snapshot may
-  // create a terminal bubble. A late worker event has no such authority.
+  // Only a click or the starting card settling with automatic display enabled
+  // can open a terminal snapshot. Late worker events cannot.
   if (!publishThinkingUpdate(ds, msg, 'legacy', () => currentDetails(ds)?.token === token, true)) return 'unavailable';
   // The native pump now owns the entries. Only keep the button identity.
+  details.opened = true;
   details.msg = { ...msg, entries: [] };
   return 'opening';
 }
@@ -1975,8 +1986,11 @@ function publishThinkingUpdate(
   if (isGroupJoinStatusTurn(ds, msg.turnId)
     || isSilentScheduledTurn(ds, msg.turnId) || ds.session.hiddenThinkingTurns?.includes(msg.turnId)) return false;
   retireSupersededCotMarkers(ds, msg);
-  if (!cotEnabled(ds, mode)) return false;
   const key = turnKeyOf(msg);
+  if (!cotEnabled(ds, mode)) {
+    const details = mode === 'legacy' && currentDetails(ds);
+    if (!details || turnKeyOf(details.msg) !== key || (!explicit && !details.opened)) return false;
+  }
   let state = states.get(ds);
   if (state?.turnKey !== key && (retiredKeys.get(ds)?.includes(key) || recentStates.get(ds)?.has(key))) return true;
   // A turn/attempt that already finalized before ever emitting thinking must

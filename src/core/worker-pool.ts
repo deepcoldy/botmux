@@ -1401,7 +1401,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(commentary?.length ? { commentary: commentary.slice() } : {}),
     ...(toolActivity ? { toolActivity } : {}),
     ...(taskProgress ? { taskProgress } : {}),
-    ...(isCodexAppCliId(resolvedCli) ? { executionDetails: codexAppDetailsButton(ds) } : {}),
+    ...(isCodexAppCliId(resolvedCli) && !cotEnabled(ds) ? { executionDetails: codexAppDetailsButton(ds) } : {}),
     ...(commandButtons ? { commandButtons } : {}),
     ...(advisorNote ? { advisorNote } : {}),
     ...(advisorControl ? { advisorControl } : {}),
@@ -7961,9 +7961,8 @@ function isStreamingCardParkedOrPending(ds: DaemonSession): boolean {
   );
 }
 
-// A newer repaint may replace a queued button PATCH. Keep the fallback
-// with the card until delivery, not with a single queued render.
-const pendingDetailsButton = new WeakMap<DaemonSession, { cardId?: string; token: string; owns: () => boolean }>();
+// The initial POST can be followed by a terminal PATCH before the observer runs.
+const awaitingDetailsCard = new WeakMap<DaemonSession, string>();
 
 /** Defer Codex App's native bubble only when a usable main card can offer it. */
 function deferToStreamingCard(
@@ -7976,29 +7975,26 @@ function deferToStreamingCard(
   const posting = ds.streamCardId === CARD_POSTING_SENTINEL
     || (ds.streamCardPending && ds.streamCardPendingTurnId === msg.turnId);
   if (!posting && !hasCard()) return false;
-  const display = deferCodexAppDetails(ds, msg);
+  const pending = posting && pendingStartingCardPublication(ds, { waitForSettlement: true });
+  const display = deferCodexAppDetails(ds, msg, !!pending);
   if (display !== 'refresh') return display === 'deferred';
 
   // The first POST may already have rendered without the button. Don't
   // block IPC or let a late POST repaint a successor card.
   const token = codexAppDetailsButton(ds)?.token;
   if (!token) return true;
-  const pending = posting && pendingStartingCardPublication(ds, { waitForSettlement: true });
   if (posting && !pending && !hasCard()) return false;
-  pendingDetailsButton.set(ds, { token, owns });
   if (!pending) {
     refreshStreamingCardUsage(ds, { stateChange: true });
     return true;
   }
+  awaitingDetailsCard.set(ds, token);
   void pending.then(() => {
-    const details = pendingDetailsButton.get(ds);
-    // POST reconciliation can already have queued the terminal card with
-    // this button. Never repaint it as working or race its delivery.
-    if (details?.token !== token || details.cardId || !owns() || codexAppDetailsButton(ds)?.token !== token) return;
-    if (hasCard()) return refreshStreamingCardUsage(ds, { stateChange: true });
-    // The terminal may already have cleared lastThinkingUpdate.
-    pendingDetailsButton.delete(ds);
-    openCodexAppDetails(ds, token);
+    if (!owns() || codexAppDetailsButton(ds)?.token !== token) return;
+    const needsRefresh = awaitingDetailsCard.get(ds) === token;
+    awaitingDetailsCard.delete(ds);
+    if (cotEnabled(ds)) openCodexAppDetails(ds, token);
+    else if (needsRefresh && hasCard()) refreshStreamingCardUsage(ds, { stateChange: true });
   }).catch(error => logger.warn(`[${tag(ds)}] execution details refresh skipped: ${String(error)}`));
   return true;
 }
@@ -11897,9 +11893,8 @@ export function scheduleCardPatch(
   if (streamingStatusCardSuppressed(ds, turnId)) return false;
   const cardId = opts?.detachedCard?.cardId ?? ds.streamCardId;
   if (!cardId || cardId === CARD_POSTING_SENTINEL) return false;
-  const details = pendingDetailsButton.get(ds);
-  if (details && !details.cardId && !opts?.detachedCard && !isStreamingCardParkedOrPending(ds)
-    && codexAppDetailsButton(ds)?.token === details.token) details.cardId = cardId;
+  if (!opts?.detachedCard && !isStreamingCardParkedOrPending(ds) && awaitingDetailsCard.has(ds)
+    && codexAppDetailsButton(ds)?.token === awaitingDetailsCard.get(ds)) awaitingDetailsCard.delete(ds);
   const userOnSettled = opts?.onSettled;
   const dedupRetry = opts?.dedupRetry;
   if (!userOnSettled && !dedupRetry) postTerminalCardSettles.delete(ds);
@@ -11987,27 +11982,13 @@ function flushCardPatch(ds: DaemonSession): void {
     inFlightStreamingCardPatchVisibleStatus.delete(ds);
   }
   let patchSucceeded = false;
-  const details = pendingDetailsButton.get(ds);
-  let writeStarted = false;
   updateMessage(appId, cardId, json, { beforeWrite: () => {
     if (!writeFence?.()) throw new Error('Streaming-card PATCH no longer owns its original card');
-    writeStarted = true;
   } })
     .then(() => {
       patchSucceeded = true;
     })
     .catch(err => {
-      // A repaint can retry a transient failure, but cannot deliver a button
-      // to a withdrawn or expired card. It may even own the first button.
-      const takeDetailsToken = (lostCard: boolean) => {
-        const queued = ds.pendingCardId === cardId;
-        if (!writeStarted || (queued && !lostCard)) return;
-        const pending = pendingDetailsButton.get(ds);
-        if (!pending || pending.cardId !== cardId || !pending.owns()) return;
-        if (pending !== details && !(queued && pendingStreamingCardPatchFence.get(ds)?.())) return;
-        pendingDetailsButton.delete(ds);
-        return pending.token;
-      };
       if (err instanceof MessageWithdrawnError
         || err instanceof MessageUpdateExpiredError
         || isStreamingCardTargetBlockedError(err)) {
@@ -12026,22 +12007,16 @@ function flushCardPatch(ds: DaemonSession): void {
         // forget the live new card and trigger a duplicate POST on the next
         // screen_update.
         if (writeFence?.() && ds.streamCardId === cardId && !isStreamingCardParkedOrPending(ds)) {
-          const token = reason === 'topic-blocked' ? undefined : takeDetailsToken(true);
           logger.warn(`[${tag(ds)}] Stream card ${reason}, clearing reference`);
           clearDedupReconcileRetryTimer(ds, cardId);
           invalidateTurnStreamingCardPostSlot(ds);
           ds.streamCardId = undefined;
           if (visibleStreamingCardStatus.get(ds)?.cardId === cardId) visibleStreamingCardStatus.delete(ds);
           persistStreamCardState(ds);
-          if (token) openCodexAppDetails(ds, token);
         } else {
           logger.debug(`[${tag(ds)}] Stale card ${cardId.substring(0, 12)} ${reason} (current: ${ds.streamCardId?.substring(0, 12) ?? 'none'})`);
         }
         return;
-      }
-      if (details && writeFence?.() && !isStreamingCardParkedOrPending(ds)) {
-        const token = takeDetailsToken(false);
-        if (token) openCodexAppDetails(ds, token);
       }
       const response = typeof err === 'object' && err !== null
         ? (err as { response?: { status?: unknown; data?: { code?: unknown; msg?: unknown; log_id?: unknown; logId?: unknown } } }).response
@@ -12080,9 +12055,6 @@ function flushCardPatch(ds: DaemonSession): void {
         if (wasStarting && patchVisibleStatus === 'working') {
           syncUsageRefreshTimer(ds);
         }
-      }
-      if (confirmedDelivery && details && details.cardId === cardId && pendingDetailsButton.get(ds) === details) {
-        pendingDetailsButton.delete(ds);
       }
       onSettled?.(confirmedDelivery);
       // A re-render can queue the exact same state while this PATCH is in

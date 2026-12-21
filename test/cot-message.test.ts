@@ -87,6 +87,39 @@ describe('Codex App execution details on demand', () => {
   const result = { kind: 'tool_result', id: 'tool', result: 'verified' };
   const creates = () => request.mock.calls.filter(([r]) => r.method === 'POST' && r.url === '/open-apis/im/v1/message_cot').length;
 
+  beforeEach(() => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: false } } as any);
+  });
+
+  it.each([true, undefined])('automatically streams visible details once without a button (enabled=%s)', async enabled => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: enabled } } as any);
+    const ds = main();
+    expect(deferCodexAppDetails(ds, upd([tool], 'om_prior'))).toBe('deferred');
+    for (const msg of [upd([tool]), upd([tool, result])]) {
+      expect(deferCodexAppDetails(ds, msg)).toBe('native');
+      handleCotThinkingUpdate(ds, msg);
+      expect(codexAppDetailsButton(ds)).toBeUndefined();
+    }
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    await flush();
+    expect(creates()).toBe(1);
+    expect(pushedEvents().filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(1);
+  });
+
+  it('keeps hidden turns and excluded chats silent with automatic details', async () => {
+    for (const excluded of [true, false]) {
+      vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, noCotChats: excluded ? ['oc_chat1'] : [] } } as any);
+      const ds = main();
+      if (!excluded) ds.session.hiddenThinkingTurns = ['om_turn1'];
+      const msg = upd([tool]);
+      if (deferCodexAppDetails(ds, msg) === 'native') handleCotThinkingUpdate(ds, msg);
+      expect(codexAppDetailsButton(ds)).toBeUndefined();
+    }
+    await flush();
+    expect(creates()).toBe(0);
+  });
+
   it('waits for a click, creates once and streams later entries into the same bubble', async () => {
     const ds = main();
     expect(deferCodexAppDetails(ds, upd([tool]))).toBe('refresh');
@@ -172,7 +205,7 @@ describe('Codex App execution details on demand', () => {
 
   it('honors explicit display, filtered events and a superseded snapshot', () => {
     const ds = main();
-    vi.mocked(getBot).mockReturnValue({ config: { cotShowThinking: false } } as any);
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: false, cotShowThinking: false } } as any);
     expect(deferCodexAppDetails(ds, upd([think('hidden')]))).toBe('deferred');
     expect(codexAppDetailsButton(ds)).toBeUndefined();
     ds.cotForced = true;
@@ -207,9 +240,9 @@ describe('Codex App execution details on demand', () => {
     const ds = main();
     deferCodexAppDetails(ds, upd([tool, result]));
     const token = codexAppDetailsButton(ds)!.token;
-    vi.mocked(getBot).mockReturnValue({ config: { noCotChats: [ds.chatId] } } as any);
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: false, noCotChats: [ds.chatId] } } as any);
     expect(openCodexAppDetails(ds, token)).toBe('unavailable');
-    vi.mocked(getBot).mockReturnValue({ config: { thinkingCardToolResult: false } } as any);
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: false, thinkingCardToolResult: false } } as any);
     expect(openCodexAppDetails(ds, token)).toBe('opening');
     await flush();
     expect(JSON.stringify(pushedEvents())).not.toContain('verified');
