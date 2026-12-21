@@ -9898,8 +9898,9 @@ function resubmitSessionRename(): boolean {
       : target.write('\r');
     if (sent === false) return false;
   } catch { return false; }
-  // Like the rename's own Enter: only the prompt this key produces may settle.
-  beginCliWriteCycle();
+  // Only the prompt this key produces may settle the rename. Retain the
+  // previous model turn's completion: /rename does not open a model turn.
+  beginCliWriteCycle({ preserveTraexRetiredOwnerCompletion: true });
   return true;
 }
 
@@ -44070,7 +44071,7 @@ async function flushPending(): Promise<void> {
           // Transition to busy inside the adopt queue, after the readiness
           // recheck. Keep `writing` through text→beat→Enter: a terminal from
           // the preceding turn in that window must not release the rename gate.
-          beginCliWriteCycle();
+          beginCliWriteCycle({ preserveTraexRetiredOwnerCompletion: true });
           sessionRenamePhase = 'writing';
           const renameCommand = buildRename(title);
           sessionRenameCommand = renameCommand;
@@ -44097,7 +44098,7 @@ async function flushPending(): Promise<void> {
           // A previous turn's terminal may have raised ready while the rename
           // was still writing. Re-arm after Enter so only rename's own prompt
           // can settle `sent` (with the bounded timeout as fail-open fallback).
-          beginCliWriteCycle();
+          beginCliWriteCycle({ preserveTraexRetiredOwnerCompletion: true });
         };
         const sent = lastInitConfig?.adoptMode
           ? await runAdoptSessionRenameSequence({
