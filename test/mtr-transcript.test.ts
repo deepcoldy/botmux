@@ -3,7 +3,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, afterAll, describe, expect, it, vi } from 'vitest';
 import { textSpawnResult } from './helpers/spawn-result.js';
 
 vi.mock('node:fs', async () => {
@@ -28,6 +28,18 @@ const existsSyncMock = vi.mocked(existsSync);
 const readdirSyncMock = vi.mocked(readdirSync);
 const statSyncMock = vi.mocked(statSync);
 const spawnSyncMock = vi.mocked(spawnSync);
+
+afterAll(async () => {
+  // The shared Bun/Vitest fence performs real fs/process cleanup after this
+  // file. Restore those implementations before its afterAll hooks run; mockReset
+  // alone would leave our test doubles returning undefined or string rows.
+  const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+  existsSyncMock.mockImplementation(actualFs.existsSync);
+  readdirSyncMock.mockImplementation(actualFs.readdirSync);
+  statSyncMock.mockImplementation(actualFs.statSync);
+  const actualChildProcess = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+  spawnSyncMock.mockImplementation(actualChildProcess.spawnSync);
+});
 
 describe('mtr transcript reader', () => {
   beforeEach(() => {

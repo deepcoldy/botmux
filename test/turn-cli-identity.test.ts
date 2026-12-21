@@ -2003,6 +2003,46 @@ describe('target daemon consumes signed message authority', () => {
       return outcomes;
     });
     await expect(h.run(firstScheduledTurn)).rejects.toThrow(/disabled/);
+    expect(published('bytedcli', firstScheduledTurn)).toBe(false);
+  });
+
+  it('clears published credentials and rejects when creator leaves group during publishTurnCliIdentity await (#5746)', async () => {
+    const h = await targetHarness();
+    enableTalkerPolicy(h);
+    const { task, authority } = talkerSchedule(h);
+    Object.assign(task, { creatorChatId: 'oc_chat', chatType: 'topic_group' });
+    Object.assign(authority, { targetTurnId: 'om_create', runtimeRootRepairProvenance: 'authority' });
+    let inGroup = true;
+    h.scopeValues.findCurrentChatUserMembers = vi.fn(async () => (inGroup ? new Set(['ou_alice_target']) : new Set()));
+    bytedcliJwts.set('ou_alice_target', { cloudJwt: 'must-be-cleared-on-leave' });
+    const publish = h.scopeValues.publishTurnCliIdentity;
+    h.scopeValues.publishTurnCliIdentity = vi.fn(async (args: any) => {
+      const outcomes = await publish(args);
+      expect(published('bytedcli', firstScheduledTurn)).toBe(true);
+      inGroup = false;
+      return outcomes;
+    });
+    await expect(h.run(firstScheduledTurn)).rejects.toThrow(/no longer a target chat member/);
+    expect(published('bytedcli', firstScheduledTurn)).toBe(false);
+  });
+
+  it('rejects concurrent resultDelivery updates during Contact lookup for p2p / non-original-group talker tasks (#5746)', async () => {
+    const p2p = await targetHarness();
+    enableTalkerPolicy(p2p);
+    p2p.ds.chatType = 'p2p';
+    const { task: p2pTask, authority: p2pAuthority } = talkerSchedule(p2p);
+    p2pTask.chatType = 'p2p';
+    const p2pPublish = vi.fn();
+    p2p.scopeValues.publishTurnCliIdentity = p2pPublish;
+    p2p.resolveTargetAppOpenId.mockImplementationOnce(async () => {
+      p2p.scopeValues.scheduleAuthorityStore.getRecord = () => ({
+        ...p2pAuthority,
+        task: { ...p2pTask, resultDelivery: { users: [], chats: ['oc_other'] } },
+      });
+      return { status: 'resolved', openId: 'ou_alice_target' };
+    });
+    await expect(p2p.run(firstScheduledTurn)).rejects.toThrow(/authority changed/);
+    expect(p2pPublish).not.toHaveBeenCalled();
   });
 
   it.each([

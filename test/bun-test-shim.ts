@@ -42,23 +42,13 @@ import { vi } from 'vitest';
  *     `test/bun-runner-selectors.test.ts` (`test/bun-shim-parity.test.ts` pins the
  *     delivery semantics, but only for its own rows).
  *
- * DELIBERATELY NOT SHIMMED — these are module-system semantics, not missing
- * functions, and any fake would silently not-mock while reporting success:
+ * Bun 1.5 natively covers vi.resetModules, vi.hoisted, importOriginal /
+ * importActual and hoisted vi.mock factories. The remaining module-system gaps
+ * are deliberately NOT SHIMMED — any fake would silently not-mock while
+ * reporting success:
  *   `vi.doMock` / `vi.doUnmock`  — re-point a module mid-file
- *   `vi.resetModules`            — clear the module registry
- *   `importOriginal` / `importActual` — the `vi.mock` factory's callback arg that
- *                                  yields the real module (runner-supplied, so
- *                                  no fill can provide it)
- *   `inject`                     — vitest's globalSetup→test value channel. A
- *                                  NAMED EXPORT of the `vitest` module that
- *                                  `bun:test` does not have, so the static import
- *                                  fails before any mock can apply (measured).
- *   `vi.hoisted`                 — vitest's transform physically LIFTS the
- *                                  callback above the static imports. A runtime
- *                                  fill can only run it when the module body gets
- *                                  there, i.e. after the imports, so a fixture
- *                                  reading a global at import time sees nothing
- *                                  (measured). Order, not a missing function.
+ *   `inject`                     — vitest's globalSetup→test value channel, which
+ *                                  has no equivalent without vitest.config.ts.
  * Files using them stay red under `bun test` and keep running under vitest until
  * they are rewritten to use dependency injection. See `package.json:test:bun`.
  */

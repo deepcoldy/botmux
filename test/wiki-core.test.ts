@@ -2376,6 +2376,370 @@ describe('renderWikiL1Index', () => {
     expect(Buffer.byteLength(joined, 'utf8')).toBeLessThanOrEqual(byteBudget);
     expect(joined).not.toContain('\uFFFD');
   });
+
+  it('matches formal page v2 aliases, ranks active ahead of deprecated/superseded, and preserves prefix format', () => {
+    const root = join(createTempDir(), 'wiki-l1-v2');
+    initCompiledWiki(root, { template: 'team' });
+
+    writeFileSync(
+      join(root, 'decisions', 'old-fence.md'),
+      [
+        '---',
+        'title: "Legacy Coordination Fence"',
+        'type: decision',
+        'updated: 2026-12-10',
+        'summary: "旧版协调围栏方案"',
+        'aliases:',
+        '  - "coord-fence"',
+        '  - "旧围栏"',
+        'status: superseded',
+        'superseded_by: "decisions/new-fence.md"',
+        '---',
+        '',
+        '# Legacy Coordination Fence',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(root, 'decisions', 'new-fence.md'),
+      [
+        '---',
+        'title: "Durable Coordination Fence"',
+        'type: decision',
+        'updated: 2026-12-21',
+        'summary: "新版持久化协调围栏方案"',
+        'aliases:',
+        '  - "coord-fence"',
+        '  - "Alpha-Fence"',
+        'status: active',
+        'review_after: 2027-03-21',
+        'owners:',
+        '  - "platform-core"',
+        'scope: "team:cluster"',
+        '---',
+        '',
+        '# Durable Coordination Fence',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(root, 'patterns', 'legacy-playbook.md'),
+      [
+        '---',
+        'title: "Legacy Manual Failover"',
+        'type: pattern',
+        'updated: 2026-12-01',
+        'summary: "已弃用的手动切换步骤"',
+        'status: deprecated',
+        '---',
+        '',
+        '# Legacy Manual Failover',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // Alias-only query ("alpha-fence") matches the active page even though neither title nor filename contains it.
+    const byAlias = renderWikiL1Index(root, { relevantEntities: ['alpha-fence'] });
+    expect(byAlias[0]).toBe('[decision] decisions/new-fence.md — 新版持久化协调围栏方案');
+
+    // Exact alias match (+100) on a superseded redirect page outranks a weak summary-only mention (+20)
+    // on an active page so the supersession pointer is never crowded out under tight budgets.
+    writeFileSync(
+      join(root, 'topics', 'unrelated-mention.md'),
+      [
+        '---',
+        'title: "General Architecture Notes"',
+        'type: topic',
+        'updated: 2026-12-21',
+        'summary: "顺带提到旧围栏历史背景"',
+        'status: active',
+        '---',
+        '',
+        '# General Architecture Notes',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const exactRetiredVsWeakActive = renderWikiL1Index(root, { relevantEntities: ['旧围栏'] });
+    expect(exactRetiredVsWeakActive[0]).toBe(
+      '[decision] decisions/old-fence.md — [superseded -> decisions/new-fence.md] 旧版协调围栏方案',
+    );
+    expect(exactRetiredVsWeakActive[1]).toBe(
+      '[topic] topics/unrelated-mention.md — 顺带提到旧围栏历史背景',
+    );
+
+    // When both active and superseded pages share an alias ("coord-fence"), active ranks first and
+    // superseded preserves the standard `[type] relPath — ` prefix with a `[superseded -> ...]` marker.
+    const sharedAlias = renderWikiL1Index(root, { relevantEntities: ['coord-fence'] });
+    expect(sharedAlias[0]).toBe('[decision] decisions/new-fence.md — 新版持久化协调围栏方案');
+    expect(sharedAlias[1]).toBe(
+      '[decision] decisions/old-fence.md — [superseded -> decisions/new-fence.md] 旧版协调围栏方案',
+    );
+
+    // Without entity filters, active formal pages rank before deprecated, which rank before superseded.
+    const defaultOrder = renderWikiL1Index(root);
+    const activeIdx = defaultOrder.findIndex((line) => line.includes('decisions/new-fence.md'));
+    const deprecatedIdx = defaultOrder.findIndex((line) => line.includes('patterns/legacy-playbook.md'));
+    const supersededIdx = defaultOrder.findIndex((line) => line.includes('decisions/old-fence.md'));
+    expect(activeIdx).toBeGreaterThanOrEqual(0);
+    expect(deprecatedIdx).toBeGreaterThan(activeIdx);
+    expect(supersededIdx).toBeGreaterThan(deprecatedIdx);
+    expect(defaultOrder[deprecatedIdx]).toBe(
+      '[pattern] patterns/legacy-playbook.md — [deprecated] 已弃用的手动切换步骤',
+    );
+  });
+});
+
+describe('lintCompiledWiki frontmatter v2 contract', () => {
+  function setupWikiWithPage(relPath: string, frontmatterLines: readonly string[]): string {
+    const root = join(createTempDir(), 'wiki-v2-fm');
+    initCompiledWiki(root, { template: 'team' });
+    writeFileSync(
+      join(root, relPath),
+      ['---', ...frontmatterLines, '---', '', '# Test Page', ''].join('\n'),
+      'utf8',
+    );
+    const indexPath = join(root, 'index.md');
+    const existingIndex = readFileSync(indexPath, 'utf8');
+    writeFileSync(indexPath, `${existingIndex}- [Test Page](${relPath}) — test\n`, 'utf8');
+    return root;
+  }
+
+  it('accepts valid optional v2 frontmatter fields while staying 100% compatible with v1 pages', () => {
+    const activeRoot = setupWikiWithPage('decisions/v2-active.md', [
+      'title: "Active Decision"',
+      'type: decision',
+      'updated: 2026-12-21',
+      'summary: "Valid active decision with all v2 metadata"',
+      'aliases:',
+      '  - "act-dec"',
+      '  - "活跃裁决"',
+      'status: active',
+      'assumptions:',
+      '  - "Cluster runs in multi-replica primary mode"',
+      'review_after: 2027-06-30',
+      'owners:',
+      '  - "platform-core"',
+      'scope: "team:cluster"',
+    ]);
+    expect(lintCompiledWiki(activeRoot).ok).toBe(true);
+
+    const supersededRoot = setupWikiWithPage('decisions/v2-old.md', [
+      'title: "Old Decision"',
+      'type: decision',
+      'updated: 2026-12-10',
+      'summary: "Replaced by newer decision"',
+      'status: superseded',
+      'superseded_by: "decisions/v2-new.md"',
+    ]);
+    expect(lintCompiledWiki(supersededRoot).ok).toBe(true);
+
+    const deprecatedRoot = setupWikiWithPage('patterns/v2-deprecated.md', [
+      'title: "Deprecated Pattern"',
+      'type: pattern',
+      'updated: 2026-12-01',
+      'summary: "No longer recommended"',
+      'status: deprecated',
+      'aliases: []',
+      'assumptions: []',
+      'owners: []',
+    ]);
+    expect(lintCompiledWiki(deprecatedRoot).ok).toBe(true);
+  });
+
+  it('rejects malformed v2 frontmatter fields, invalid status/superseded_by coupling, duplicate aliases, and unsafe paths', () => {
+    const cases: Array<{ name: string; lines: string[]; expectMatch: RegExp }> = [
+      {
+        name: 'invalid status enum',
+        lines: [
+          'title: "Bad Status"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'status: archived',
+        ],
+        expectMatch: /optional frontmatter "status"/,
+      },
+      {
+        name: 'superseded without superseded_by',
+        lines: [
+          'title: "Missing Successor"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'status: superseded',
+        ],
+        expectMatch: /"status: superseded" requires "superseded_by"/,
+      },
+      {
+        name: 'superseded_by on active page',
+        lines: [
+          'title: "Active With Successor"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'status: active',
+          'superseded_by: "decisions/other.md"',
+        ],
+        expectMatch: /"superseded_by" is only valid when "status" is "superseded"/,
+      },
+      {
+        name: 'superseded_by without explicit status',
+        lines: [
+          'title: "Implicit Status With Successor"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'superseded_by: "decisions/other.md"',
+        ],
+        expectMatch: /"superseded_by" is only valid when "status" is "superseded"/,
+      },
+      {
+        name: 'superseded_by self-reference',
+        lines: [
+          'title: "Self Superseded"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'status: superseded',
+          'superseded_by: "./decisions/bad.md"',
+        ],
+        expectMatch: /"superseded_by" cannot reference itself/,
+      },
+      {
+        name: 'superseded_by traversal escape',
+        lines: [
+          'title: "Escape Superseded"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'status: superseded',
+          'superseded_by: "../outside.md"',
+        ],
+        expectMatch: /"superseded_by" must be a safe wiki-root-relative \.md path/,
+      },
+      {
+        name: 'superseded_by external url',
+        lines: [
+          'title: "External Superseded"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'status: superseded',
+          'superseded_by: "https://example.com/other.md"',
+        ],
+        expectMatch: /"superseded_by" must be a safe wiki-root-relative \.md path/,
+      },
+      {
+        name: 'duplicate case-insensitive aliases',
+        lines: [
+          'title: "Dup Alias"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'aliases:',
+          '  - "Alpha"',
+          '  - " alpha "',
+        ],
+        expectMatch: /duplicate frontmatter alias/,
+      },
+      {
+        name: 'non-array aliases',
+        lines: [
+          'title: "Bad Alias Type"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'aliases: "single-string"',
+        ],
+        expectMatch: /optional frontmatter "aliases" must be an array/,
+      },
+      {
+        name: 'invalid calendar review_after date',
+        lines: [
+          'title: "Bad Review Date"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'review_after: "2027-02-30"',
+        ],
+        expectMatch: /optional frontmatter "review_after" must be a valid YYYY-MM-DD date/,
+      },
+      {
+        name: 'empty owner item',
+        lines: [
+          'title: "Bad Owner"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'owners:',
+          '  - "   "',
+        ],
+        expectMatch: /optional frontmatter "owners" must be an array/,
+      },
+      {
+        name: 'multiline scope with control char',
+        lines: [
+          'title: "Bad Scope"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'scope: "line1\\nline2"',
+        ],
+        expectMatch: /optional frontmatter "scope" must be a non-empty single-line string/,
+      },
+      {
+        name: 'invalid assumptions entry',
+        lines: [
+          'title: "Bad Assumptions"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'assumptions:',
+          '  - 123',
+        ],
+        expectMatch: /optional frontmatter "assumptions" must be an array/,
+      },
+    ];
+
+    for (const tc of cases) {
+      const root = setupWikiWithPage('decisions/bad.md', tc.lines);
+      const report = lintCompiledWiki(root);
+      expect(report.ok, tc.name).toBe(false);
+      expect(
+        report.errors.some((err) => tc.expectMatch.test(err)),
+        `${tc.name}: expected ${tc.expectMatch} in ${JSON.stringify(report.errors)}`,
+      ).toBe(true);
+    }
+  });
+
+  it('folds case for superseded_by self-reference checks on darwin and win32 only', () => {
+    const root = setupWikiWithPage('decisions/old.md', [
+      'title: "Old Decision"',
+      'type: decision',
+      'updated: 2026-12-21',
+      'summary: "Replaced by a newer decision"',
+      'status: superseded',
+      'superseded_by: "Decisions/Old.md"',
+    ]);
+
+    for (const platform of ['darwin', 'win32'] as const) {
+      const report = lintCompiledWiki(root, { platform });
+      expect(report.ok, platform).toBe(false);
+      expect(
+        report.errors.some((err) => /"superseded_by" cannot reference itself/.test(err)),
+        `${platform}: ${JSON.stringify(report.errors)}`,
+      ).toBe(true);
+    }
+
+    const linuxReport = lintCompiledWiki(root, { platform: 'linux' });
+    expect(linuxReport.ok).toBe(true);
+  });
 });
 
 describe('prepareSessionWikiPointer', () => {
