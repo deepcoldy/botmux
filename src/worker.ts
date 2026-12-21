@@ -18375,8 +18375,8 @@ function settleCappedThinkingTools(): boolean {
   return true;
 }
 
-/** Opt-in per bot (foldBackgroundUpdates), as this worker process started with it.
- *  Off, non-terminal Monitor mid-stream wakes keep their original behavior. */
+/** Default-on per bot (foldBackgroundUpdates), as this worker process started
+ *  with it. Off, non-terminal Monitor mid-stream wakes keep their original behavior. */
 function foldBackgroundUpdatesInitEnabled(): boolean {
   return lastInitConfig?.foldBackgroundUpdates === true;
 }
@@ -23848,7 +23848,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // structured terminal below owns retry/attention; never leak the raw
     // provider error through transcript fallback (regardless of send markers).
     if (turn.terminalOutcome && turn.terminalOutcome.status !== 'completed') continue;
-    // Opt-in `foldBackgroundUpdates`: mute routine non-terminal Monitor
+    // Default-on `foldBackgroundUpdates`: mute routine non-terminal Monitor
     // mid-stream wake replies in both zero-injection and transcript delivery
     // modes while keeping their progress visible in the launching turn's CoT
     // folding area. First-turn finals, terminal/expiry/persistent wakes,

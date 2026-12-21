@@ -11752,7 +11752,7 @@ export function CardBehaviorSection(props: {
   const [writableLink, setWritableLink] = useState(bot.writableTerminalLinkInCard === true);
   const [goalStatusCard, setGoalStatusCard] = useState(bot.goalStatusCard === true);
   const [followUpReply, setFollowUpReply] = useState(bot.followUpReply === true);
-  const [foldBackgroundUpdates, setFoldBackgroundUpdates] = useState(bot.foldBackgroundUpdates === true);
+  const [foldBackgroundUpdates, setFoldBackgroundUpdates] = useState(bot.foldBackgroundUpdates !== false);
   const [privateCard, setPrivateCard] = useState(bot.privateCard === true);
   const [replyActions, setReplyActions] = useState(bot.replyCardActions === true);
   const [nextStep, setNextStep] = useState(bot.replyCardNextStep !== false);
@@ -11788,7 +11788,7 @@ export function CardBehaviorSection(props: {
     setWritableLink(bot.writableTerminalLinkInCard === true);
     setGoalStatusCard(bot.goalStatusCard === true);
     setFollowUpReply(bot.followUpReply === true);
-    setFoldBackgroundUpdates(bot.foldBackgroundUpdates === true);
+    setFoldBackgroundUpdates(bot.foldBackgroundUpdates !== false);
     setPrivateCard(bot.privateCard === true);
     setReplyActions(bot.replyCardActions === true);
     setNextStep(bot.replyCardNextStep !== false);

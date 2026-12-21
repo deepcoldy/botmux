@@ -15304,15 +15304,21 @@ describe('folded-turn reply relay', () => {
     expect(inits.map(init => init?.followUpReply)).toEqual(Array(3).fill(followUpReply ? true : undefined));
   });
 
-  it.each([true, false])('hands foldBackgroundUpdates=%s to primary workers and omits it from adopt workers', foldBackgroundUpdates => {
+  it.each([undefined, true, false])('resolves foldBackgroundUpdates=%s for Claude Code and Codex primary workers and omits it from adopt workers', foldBackgroundUpdates => {
     vi.mocked(getBot).mockImplementation(() => defaultBot({ foldBackgroundUpdates }));
     initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
-    const fresh = makeDs(claudeSession);
-    expect(forkWorker(fresh, 'hello', false)).toBe(true);
+    const primarySessions = [
+      claudeSession,
+      { session: { ...makeDs().session, cliId: 'codex' } } as Partial<DaemonSession>,
+    ];
+    for (const session of primarySessions) {
+      const fresh = makeDs(session);
+      expect(forkWorker(fresh, 'hello', false)).toBe(true);
+      expect(fresh.initConfig?.foldBackgroundUpdates).toBe(foldBackgroundUpdates === false ? undefined : true);
+    }
     const adoptedDs = makeDs({ adoptedFrom: { tmuxTarget: 'adopt-switch:0.0', originalCliPid: 23456, sessionId: 'adopted-native', cliId: 'claude-code', cwd: REPO } });
     forkMock.mockImplementationOnce(() => makeFakeWorker());
     expect(forkAdoptWorker(adoptedDs)).toBe('accepted');
-    expect(fresh.initConfig?.foldBackgroundUpdates).toBe(foldBackgroundUpdates ? true : undefined);
     expect(adoptedDs.initConfig?.foldBackgroundUpdates).toBeUndefined();
   });
 
