@@ -1640,6 +1640,8 @@ import {
 } from '../services/qoder-live-notifications.js';
 import { formatClockTime } from '../utils/clock-time.js';
 import { botProviderRecoveryPolicy, providerRecoveryPacing } from './provider-recovery-config.js';
+import { isProviderRecoveryCli } from '../services/provider-recovery-policy.js';
+import { isAntigravityProviderErrorCode } from '../services/antigravity-native-quota.js';
 import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hint.js';
 import { publishAttentionPatch, publishClosedSessionPatch, raiseDaemonAttention } from './session-activity.js';
 import { publishSessionCliTitlePreview, publishSessionRuntimePreview } from './session-display-preview.js';
@@ -3735,11 +3737,11 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
     };
   }
   // A failed turn whose automatic continuation waits for the provider: the CLI
-  // sits at its prompt, but 「等待输入」 would read as a hang. Claude's
-  // `providerRecovery` only — Codex capacity recovery keeps its card as it was.
+  // sits at its prompt, but 「等待输入」 would read as a hang. Window-paced
+  // `providerRecovery` CLIs only — Codex capacity recovery keeps its card as it was.
   const recovery = ds.session.ordinaryTurnRecovery;
   if (ds.lastScreenStatus === 'idle' && recovery?.status === 'backoff' && recovery.nextAttemptAt !== undefined
-    && ordinaryTurnRecoveryArmed(ds.session) && sessionCliId(ds, getBot(ds.larkAppId).config) === 'claude-code'
+    && ordinaryTurnRecoveryArmed(ds.session) && isProviderRecoveryCli(sessionCliId(ds, getBot(ds.larkAppId).config))
     && sessionProviderRecoveryPolicy(ds).enabled) {
     return { recoveryAt: recovery.nextAttemptAt, ...(recovery.nextAttemptAt <= now ? { due: true } : {}) };
   }
@@ -4793,9 +4795,18 @@ function ordinaryTurnRecoveryEligible(
   botCfg = getBot(ds.larkAppId).config,
 ): boolean {
   const cliId = sessionCliId(ds, botCfg);
-  // Claude's turns are always tracked; whether a failure is continued is the
-  // separate, opt-in `providerRecovery` switch (read live by the coordinator).
-  return (cliId === 'claude-code' || (codexCapacityRecoveryCli(cliId) && (codexRecoveryEnabled(botCfg) || listenerRecoveryEnabled(ds, botCfg)) && !ds.adoptedFrom && !ds.session.adoptedFrom))
+  const isAntigravityAcp = cliId === 'antigravity'
+    && (isAntigravityAcpEnv(ds.initConfig?.env)
+      || isAntigravityAcpLive(ds, botCfg)
+      || isAntigravityAcpMarker(ds));
+  // Claude and managed local terminal Antigravity turns are tracked; whether a
+  // retryable failure is continued is the separate, opt-in `providerRecovery`
+  // switch (read live by the coordinator).
+  return (
+    cliId === 'claude-code'
+    || (cliId === 'antigravity' && !isAntigravityAcp && !isRemoteBackendSession(ds))
+    || (codexCapacityRecoveryCli(cliId) && (codexRecoveryEnabled(botCfg) || listenerRecoveryEnabled(ds, botCfg)) && !ds.adoptedFrom && !ds.session.adoptedFrom)
+  )
     && ds.session.status === 'active'
     && !isSharedAdoptSession(ds)
     && !ds.session.vcMeetingReceiver
@@ -4998,6 +5009,9 @@ export function buildSessionTurnFailedCard(
  *  before the first spawn). */
 function sessionProviderRecoveryPolicy(ds: DaemonSession): ReturnType<typeof botProviderRecoveryPolicy> {
   const botCfg = getBot(ds.larkAppId).config;
+  if (sessionCliId(ds, botCfg) !== 'claude-code') {
+    return botProviderRecoveryPolicy(botCfg, null);
+  }
   return ds.initConfig
     ? botProviderRecoveryPolicy(botCfg, ds.initConfig.promptCacheTtl ?? null)
     : botProviderRecoveryPolicy(botCfg);
@@ -5668,6 +5682,13 @@ export function ensureOrdinaryTurnRecoveryAttached(
         status: terminal.status,
         ...(terminal.errorCode !== undefined ? { errorCode: terminal.errorCode } : {}),
       }),
+      ...(sessionCliId(ds, botCfg) === 'antigravity' ? {
+        // Antigravity only delegates its closed set of native provider errors
+        // to ordinaryTurnRecovery; superseded/retired/interrupted and generic
+        // non-provider failures stay on their existing native paths.
+        isOwnedFailure: terminal => terminal.status === 'failed'
+          && isAntigravityProviderErrorCode(terminal.errorCode),
+      } : {}),
     }),
     schedule: (delayMs, run) => {
       const timer = setTimeout(() => {
@@ -21877,7 +21898,7 @@ export function sendWorkerSessionInput(
     ds.preparingInteractiveTurn = undefined;
     if (codexCapacityRecoveryCli(stopCliId)) {
       cancelOrdinaryRecoveryForUserInput(ds.session, ds.session.ordinaryTurnRecovery?.currentTurnId ?? 'stop');
-    } else if (stopCliId === 'claude-code') {
+    } else if (isProviderRecoveryCli(stopCliId)) {
       // The stopped turn's pending/in-flight continuation must neither run
       // afterwards nor later settle as an "outcome unverified" failure card.
       try { cancelOrdinaryTurnRecoveryForStop(ds.session); }
@@ -25381,7 +25402,7 @@ function recordAdmittedOrdinaryUserTurn(
         // promised a time: it gets its failure card instead of vanishing.
         const waiting = ds.session.ordinaryTurnRecovery;
         const supersededWait = waiting?.status === 'backoff' && waiting.logicalTurnId !== turnId
-          && parseScheduledTurnId(turnId) !== null && sessionCliId(ds, getBot(ds.larkAppId).config) === 'claude-code'
+          && parseScheduledTurnId(turnId) !== null && isProviderRecoveryCli(sessionCliId(ds, getBot(ds.larkAppId).config))
           ? structuredClone(waiting) : undefined;
         // Freeze the fire's silent attribute onto the logical turn now: the
         // scheduler arms the runtime registry before dispatch, so it is readable
@@ -42206,7 +42227,7 @@ function setupWorkerHandlers(
           if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
         }
         if (msg.status === 'completed' && isTerminalTypedTurnId(msg.turnId)
-          && sessionCliId(ds, botCfg) === 'claude-code') {
+          && isProviderRecoveryCli(sessionCliId(ds, botCfg))) {
           cancelOrdinaryRecoveryWaitForTerminalTurn(ds, msg.turnId);
         }
         const isClaudeProviderFailure = msg.status !== 'completed'
@@ -42515,9 +42536,14 @@ function setupWorkerHandlers(
         const remoteRunnerFailureOwnsNotice = !isClaudeProviderFailure
           && (msg.status === 'ambiguous' || msg.failureAfterFinalDelivered === true)
           && (ds.session.backendType === 'remote-runner' || ds.session.cliId === 'remote-runner');
+        const antigravityRecoveryPersistFallback = sessionCliId(ds, botCfg) === 'antigravity'
+          && isAntigravityProviderErrorCode(msg.errorCode)
+          && recoveryOwnsTerminal
+          && !recoveryHandled;
         const structuredFailedOwnsNotice = remoteRunnerFailureOwnsNotice
           || (!isClaudeProviderFailure && msg.status === 'failed'
-            && !(isCodexRecoverableErrorCode(msg.errorCode) && recoveryOwnsTerminal && !recoveryHandled));
+            && !(isCodexRecoverableErrorCode(msg.errorCode) && recoveryOwnsTerminal && !recoveryHandled)
+            && !antigravityRecoveryPersistFallback);
         const shouldPostFailureCard = shouldNotifyTurnFailure({
           status: msg.status,
           ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
@@ -46970,10 +46996,13 @@ function deliverFinalOutput(
       return;
     }
     // The ordered terminal IPC owns persistence and the backoff decision. Hide
-    // only the diagnostic for a live, exact capacity-recovery owner; HTTP,
-    // adopted, superseded and unrelated failure paths keep their normal UI.
-    const capacityDiagnostic = codexCapacityRecoveryCli(sessionCliId(ds, getBot(ds.larkAppId).config))
+    // only the diagnostic for a live, exact recovery owner; HTTP, adopted,
+    // superseded and unrelated failure paths keep their normal UI.
+    const liveCliId = sessionCliId(ds, getBot(ds.larkAppId).config);
+    const capacityDiagnostic = codexCapacityRecoveryCli(liveCliId)
       && isCodexRecoverableErrorCode(msg.turnFailureCode);
+    const providerRecoveryDiagnostic = liveCliId === 'antigravity'
+      && isAntigravityProviderErrorCode(msg.turnFailureCode);
     const terminal = { turnId: msg.turnId, status: 'failed' as const, errorCode: msg.turnFailureCode };
     if (capacityDiagnostic && !ordinaryTurnRecoveryEligible(ds)
       && ordinaryTurnRecoveryHandlesTerminal(ds.session, terminal)) {
@@ -46986,7 +47015,7 @@ function deliverFinalOutput(
     const recordedNoticeOwnsTurn = recovery?.warningDispatched === true
       && (recovery.currentTurnId === msg.turnId || predecessor);
     const completedPredecessor = recovery?.status === 'completed' && predecessor;
-    if (capacityDiagnostic
+    if ((capacityDiagnostic || providerRecoveryDiagnostic)
       && (recordedNoticeOwnsTurn || completedPredecessor || (ordinaryTurnRecoveryEligible(ds)
         && ordinaryTurnRecoveryHandlesTerminal(ds.session, terminal)))) {
       ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);

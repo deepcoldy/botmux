@@ -15884,3 +15884,408 @@ describe('protected rollback live-cache fork projection', () => {
     expect(after.protectedResultTools).toBeUndefined();
   });
 });
+
+describe('providerRecovery switch (Antigravity executor error auto-continue)', () => {
+  async function bootAntigravity(
+    botConfig: Record<string, unknown>,
+    prepare?: (ds: any) => void,
+  ) {
+    vi.useFakeTimers();
+    const bot = defaultBot({ cliId: 'antigravity', ...botConfig });
+    vi.mocked(getBot).mockImplementation(() => bot as any);
+    const sessionReply = vi.fn(async () => 'om_card');
+    initWorkerPool({
+      sessionReply,
+      getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+    const ds = makeDs({ backendType: 'tmux' });
+    ds.session.cliId = 'antigravity';
+    prepare?.(ds);
+    forkWorker(ds, 'check mr 102', 'om_agy_orig');
+    const worker = forkMock.mock.results.at(-1)!.value;
+    worker.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_agy_orig' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_agy_orig' });
+    vi.mocked(worker.send).mockImplementation((_message: any, callback?: (err?: Error | null) => void) => {
+      callback?.(null);
+      return true;
+    });
+    return { bot, ds, worker, sessionReply };
+  }
+
+  const continuations = (worker: any) => vi.mocked(worker.send).mock.calls.map(call => call[0])
+    .filter(message => message?.type === 'message' && message?.turnId?.startsWith('bmx-recovery-'));
+  const cardsOf = (sessionReply: any, type: string) => sessionReply.mock.calls
+    .filter((call: unknown[]) => call[2] === 'interactive' && JSON.parse(call[1] as string).type === type);
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    invalidateGlobalConfigCache();
+    disposeOrdinaryTurnRecovery({ sessionId: 'sid-start-test' });
+  });
+
+  it('auto-continues retryable Antigravity provider_server_error (404) when providerRecovery is enabled and suppresses duplicate failure cards', async () => {
+    const { ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    // Channel B structured failed fallback precedes turn_terminal — recovery
+    // owns the failure so the fallback notice must be suppressed.
+    worker.emit('message', {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      lastUuid: 'om_agy_orig',
+      content: '模型服务连接失败',
+      turnFailed: true,
+      turnFailureCode: 'provider_server_error',
+    });
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+      providerLastSuccessAtMs: Date.now() - 18_000,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      logicalTurnId: 'om_agy_orig',
+      status: 'backoff',
+      lastErrorCode: 'provider_server_error',
+    }));
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+    expect(cardsOf(sessionReply, 'turn-failed')).toHaveLength(0);
+    // No Channel B failed text fallback leaked to the chat.
+    expect(sessionReply).not.toHaveBeenCalled();
+
+    // First backoff step (2s) dispatches [BOTMUX_RECOVERY] continuation.
+    await vi.advanceTimersByTimeAsync(2_000);
+    const sent = continuations(worker);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].content).toContain('[BOTMUX_RECOVERY]');
+
+    // Continuation completes cleanly.
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: sent[0].turnId,
+      status: 'completed',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('completed');
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+  });
+
+  it('posts one unified recovery-failed card without auto-continuing when providerRecovery is off (default)', async () => {
+    const { ds, worker, sessionReply } = await bootAntigravity({});
+
+    worker.emit('message', {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      lastUuid: 'om_agy_orig',
+      content: '模型服务连接失败',
+      turnFailed: true,
+      turnFailureCode: 'provider_server_error',
+    });
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      logicalTurnId: 'om_agy_orig',
+      status: 'attention_required',
+      lastErrorCode: 'recovery_off',
+      causeErrorCode: 'provider_server_error',
+    }));
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+    expect(cardsOf(sessionReply, 'turn-failed')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
+  it('never auto-continues non-retryable Antigravity auth errors even with providerRecovery enabled', async () => {
+    const { ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_authentication_failed',
+      retryable: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      status: 'attention_required',
+      lastErrorCode: 'provider_authentication_failed',
+    }));
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
+  it('cancels a pending Antigravity backoff when a newer human message arrives', async () => {
+    const { ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+
+    expect(sendWorkerInput(ds, '卡住了吗', 'om_agy_followup')).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      logicalTurnId: 'om_agy_followup',
+      status: 'running',
+    }));
+  });
+
+  it.each([
+    ['adopted', { adoptedFrom: { sessionId: 'ext-agy' } }, {}],
+    ['Antigravity ACP', {}, { env: { AGY_BOTMUX_TRANSPORT: 'acp' } }],
+    ['non-Lark http_async', { chatId: 'http_async_agy' }, {}],
+    ['vc meeting receiver', { session: { vcMeetingReceiver: { listenerAppId: 'app', meetingId: 'm', memberId: 'u', memberEpoch: 1 } } }, {}],
+  ])('does not attach ordinary recovery for %s Antigravity sessions', async (_label, shape, botOverrides) => {
+    const { ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true }, ...botOverrides }, target => {
+      const { session: sessionShape, ...daemonShape } = shape as any;
+      Object.assign(target, daemonShape);
+      if (sessionShape) Object.assign(target.session, sessionShape);
+    });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ds.session.ordinaryTurnRecovery).toBeUndefined();
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
+  it('stops a pending Antigravity backoff and posts a failure card when providerRecovery is turned off mid-wait', async () => {
+    const { bot, ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+
+    (bot.config as any).providerRecovery = { enabled: false };
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      status: 'attention_required',
+      lastErrorCode: 'recovery_disabled',
+    }));
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+  });
+
+  it('keeps antigravity_turn_superseded and antigravity_conversation_retired silent and promotes queued successors for 404 recovery', async () => {
+    const { ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    // Queue follow-up while om_agy_orig is still running.
+    expect(sendWorkerInput(ds, 'follow up', 'om_agy_next')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_agy_next' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_agy_next' });
+
+    // Original turn is silently superseded by the follow-up.
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'ambiguous',
+      errorCode: 'antigravity_turn_superseded',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+    expect(ds.agentAttention).toBeUndefined();
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      logicalTurnId: 'om_agy_next',
+      currentTurnId: 'om_agy_next',
+      status: 'running',
+    }));
+
+    // The promoted follow-up hits 404 and auto-continues normally.
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_next',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continuations(worker)).toHaveLength(1);
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+
+    // Conversation rotation (/new or /fork) also stays silent.
+    const { ds: ds2, worker: worker2, sessionReply: reply2 } = await bootAntigravity({ providerRecovery: { enabled: true } });
+    worker2.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'ambiguous',
+      errorCode: 'antigravity_conversation_retired',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cardsOf(reply2, 'recovery-failed')).toHaveLength(0);
+    expect(ds2.agentAttention).toBeUndefined();
+  });
+
+  it('cancels a pending Antigravity backoff on manual Esc / Ctrl-C stop', async () => {
+    const { ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+
+    expect(sendWorkerSessionInput(ds, { type: 'term_action', key: 'esc' } as any)).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('cancelled');
+  });
+
+  it('does not double-post failure cards for non-provider Antigravity failures or adopted sessions', async () => {
+    const { ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      lastUuid: 'om_agy_orig',
+      content: '执行失败',
+      turnFailed: true,
+      turnFailureCode: 'execution_failed',
+    });
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'execution_failed',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+
+    const { ds: adoptedDs, worker: adoptedWorker, sessionReply: adoptedReply } = await bootAntigravity(
+      { providerRecovery: { enabled: true } },
+      target => { target.adoptedFrom = { sessionId: 'ext-agy' }; },
+    );
+    adoptedWorker.emit('message', {
+      type: 'final_output',
+      sessionId: adoptedDs.session.sessionId,
+      turnId: 'om_agy_orig',
+      lastUuid: 'om_agy_orig',
+      content: '模型服务连接失败',
+      turnFailed: true,
+      turnFailureCode: 'provider_server_error',
+    });
+    adoptedWorker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: adoptedDs.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cardsOf(adoptedReply, 'turn-failed')).toHaveLength(0);
+    expect(cardsOf(adoptedReply, 'recovery-failed')).toHaveLength(0);
+    expect(adoptedReply).toHaveBeenCalledTimes(1);
+  });
+
+  it('raises recovery_superseded_by_schedule when a scheduled task preempts an Antigravity backoff wait', async () => {
+    const { ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+
+    const scheduleTurnId = 'schedule:task_42:11111111-1111-4111-8111-111111111111';
+    expect(sendWorkerInput(ds, 'run scheduled check', scheduleTurnId)).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+    expect(vi.mocked(buildRecoveryFailedCard)).toHaveBeenLastCalledWith(expect.objectContaining({
+      outcomeKey: 'card.recovery_failed.outcome.superseded_by_schedule',
+    }));
+  });
+
+  it('cancels a pending Antigravity backoff when a local web-terminal turn completes and never leaks Claude 1h promptCache TTL', async () => {
+    const { ds, worker } = await bootAntigravity({
+      providerRecovery: { enabled: true },
+      promptCache: { ttl: '1h' },
+    });
+    // Simulate restored session before initConfig is populated.
+    ds.initConfig = undefined;
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      status: 'backoff',
+      windowMinutes: 15,
+    }));
+    expect(ds.session.ordinaryTurnRecovery?.windowFollowsCache).toBeUndefined();
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'local-abc123',
+      status: 'completed',
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('cancelled');
+  });
+});

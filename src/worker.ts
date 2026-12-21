@@ -750,7 +750,14 @@ import { startAntigravityCot, stopAntigravityCot, stopAllAntigravityCot } from '
 import { KimiActivityObserver } from './services/kimi-cot.js';
 import { findAntigravityConversationIdByPid, findAttestedAntigravityConversationId } from './services/antigravity-discovery.js';
 import { AntigravitySessionLog } from './services/antigravity-session-fork.js';
-import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota, type AntigravityNativeQuotaRefusal } from './services/antigravity-native-quota.js';
+import {
+  AntigravityNativeQuotaLog,
+  currentAntigravityNativeExecutorError,
+  currentAntigravityNativeQuota,
+  evaluateAntigravityExecutorErrorSettlement,
+  type AntigravityNativeExecutorError,
+  type AntigravityNativeQuotaRefusal,
+} from './services/antigravity-native-quota.js';
 import { createAntigravityQuotaStateMachine } from './services/antigravity-quota-state.js';
 import { antigravityPersistentCliVersion, antigravityTransport, invalidateAntigravityPersistentCliVersion, verifyAntigravityTransport } from './services/antigravity-transport.js';
 import { doubaoTransport, verifyDoubaoTransport } from './services/doubao-transport.js';
@@ -15880,11 +15887,43 @@ let rawInputWriteGeneration = 0;
 let lastWrittenCliInputWebSubmitGen = 0;
 let lastWrittenCliInputRawGen = 0;
 let lastWrittenCliInputSpawnGen = 0;
+let lastWrittenCliInputAtMs = 0;
+let lastWrittenAntigravityLogInputSequence: number | undefined;
 let lastWrittenAntigravityTranscriptAnchor: AntigravityTranscriptWriteBoundary | undefined;
+
+const consumedAntigravityExecutorErrorKeys = new Set<string>();
+const MAX_CONSUMED_ANTIGRAVITY_EXECUTOR_ERROR_KEYS = 64;
+
+function rememberConsumedAntigravityExecutorErrorKey(key: string): void {
+  if (consumedAntigravityExecutorErrorKeys.has(key)) {
+    consumedAntigravityExecutorErrorKeys.delete(key);
+  }
+  consumedAntigravityExecutorErrorKeys.add(key);
+  while (consumedAntigravityExecutorErrorKeys.size > MAX_CONSUMED_ANTIGRAVITY_EXECUTOR_ERROR_KEYS) {
+    const oldest = consumedAntigravityExecutorErrorKeys.values().next().value;
+    if (oldest === undefined) break;
+    consumedAntigravityExecutorErrorKeys.delete(oldest);
+  }
+}
 
 function resetAntigravityNativeQuotaLog(): void {
   antigravityNativeQuotaLog?.reset();
   antigravityNativeQuotaLog = undefined;
+  lastWrittenAntigravityLogInputSequence = undefined;
+  consumedAntigravityExecutorErrorKeys.clear();
+}
+
+function sampleAntigravityNativeLogInputSequence(): number | undefined {
+  if (
+    cliAdapter?.id !== 'antigravity'
+    || cliAdapter.runnerFramedInput
+    || isRemoteBackendType(effectiveBackendType)
+    || !sessionId
+  ) {
+    return undefined;
+  }
+  antigravityNativeQuotaLog ??= new AntigravityNativeQuotaLog(sessionId);
+  return antigravityNativeQuotaLog.read().inputSequence;
 }
 
 /** Exact worker-written input belonging to the current Antigravity turn, or
@@ -15911,6 +15950,25 @@ function readAntigravityNativeQuota(): AntigravityNativeQuotaRefusal | undefined
   antigravityNativeQuotaLog ??= new AntigravityNativeQuotaLog(sessionId);
   const state = antigravityNativeQuotaLog.read();
   return currentAntigravityNativeQuota(state, currentAntigravityWrittenInput());
+}
+
+/** Read a non-quota `agent executor error:` correlated strictly to an input
+ *  written by THIS worker process (never replaying historical log errors after
+ *  a restart or direct terminal override). */
+function readAntigravityNativeExecutorError(): AntigravityNativeExecutorError | undefined {
+  if (
+    cliAdapter?.id !== 'antigravity'
+    || cliAdapter.runnerFramedInput
+    || isRemoteBackendType(effectiveBackendType)
+    || !sessionId
+  ) {
+    return undefined;
+  }
+  const writtenInput = currentAntigravityWrittenInput();
+  if (writtenInput === undefined) return undefined;
+  antigravityNativeQuotaLog ??= new AntigravityNativeQuotaLog(sessionId);
+  const state = antigravityNativeQuotaLog.read();
+  return currentAntigravityNativeExecutorError(state, writtenInput);
 }
 
 /** Resolve the live Antigravity transcript strictly through double-birth-checked
@@ -19486,6 +19544,8 @@ function noteCliInputWritten(
   lastWrittenCliInputWebSubmitGen = webTerminalSubmitGeneration;
   lastWrittenCliInputRawGen = rawInputWriteGeneration;
   lastWrittenCliInputSpawnGen = cliSpawnGeneration;
+  lastWrittenCliInputAtMs = Date.now();
+  lastWrittenAntigravityLogInputSequence = sampleAntigravityNativeLogInputSequence();
   lastWrittenAntigravityTranscriptAnchor = antigravityAnchor;
   if (item.turnId) writtenInputs.noteWritten(item.turnId, item.content, item.dispatchAttempt);
   if (restoredUnsentInputs.delete(item) && restoredUnsentInputs.size === 0) {
@@ -29309,6 +29369,116 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     antigravityQuietCandidateAgeKey = undefined;
     antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
+    if (
+      owner
+      && typeof readAntigravityNativeExecutorError === 'function'
+      && typeof evaluateAntigravityExecutorErrorSettlement === 'function'
+    ) {
+      const executorError = readAntigravityNativeExecutorError();
+      if (executorError) {
+        const adoptMode = lastInitConfig?.adoptMode === true;
+        const ownerMatchesWrittenTurn = typeof lastWrittenCliInput !== 'undefined'
+          && lastWrittenCliInput?.turnId === owner.turnId
+          && lastWrittenCliInput.dispatchAttempt === owner.dispatchAttempt;
+        const hasQuotaRefusal = typeof readAntigravityNativeQuota === 'function'
+          && Boolean(readAntigravityNativeQuota());
+        const programStatusBlocked = !!idleDetector?.programStatusBlock();
+        const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
+        const backgroundWorkHolds = transcriptWorkPending
+          || blockedByFooterWorkEvidence
+          || heldForFooterTasks
+          || ((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn);
+        const idleObserved = Boolean(
+          isPromptReady
+          || (screen && typeof isAntigravityIdleComposerScreen === 'function' && isAntigravityIdleComposerScreen(screen)),
+        );
+        const markers = typeof readSendMarkers === 'function' ? readSendMarkers() : [];
+        const hasDeliveredFinalMarker = typeof hasDeliveredFinalBridgeMarker === 'function'
+          && typeof bridgeGateInputForTurn === 'function'
+          && typeof attributableExplicitReplyMarkersForTurnWindow === 'function'
+          && (() => {
+            const gateInput = bridgeGateInputForTurn(sessionId, owner, {
+              markTimeMs: owner.markTimeMs,
+              isLocal: owner.isLocal,
+              isScheduled: owner.isScheduled,
+              forwardLocalFinal: zeroPromptTerminalSync(),
+              finalText: owner.finalText,
+              terminalStatus: owner.terminalStatus,
+              terminalErrorCode: owner.terminalErrorCode,
+            }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
+            const ownExplicit = attributableExplicitReplyMarkersForTurnWindow(
+              owner.turnId, gateInput, undefined, markers, adoptMode,
+            );
+            return hasDeliveredFinalBridgeMarker(gateInput, ownExplicit);
+          })();
+        const decision = evaluateAntigravityExecutorErrorSettlement({
+          executorError,
+          consumedEpisodeKeys: consumedAntigravityExecutorErrorKeys,
+          hasQuotaRefusal,
+          adoptMode,
+          restoredFromJournal: owner.restoredFromJournal === true,
+          ownerMatchesWrittenTurn,
+          ...(typeof lastWrittenAntigravityLogInputSequence === 'number'
+            ? { minInputSequence: lastWrittenAntigravityLogInputSequence }
+            : {}),
+          ...(typeof lastWrittenCliInputAtMs === 'number' && lastWrittenCliInputAtMs > 0
+            ? { writtenAtMs: lastWrittenCliInputAtMs }
+            : {}),
+          hasProvisionalFinal: false,
+          hasDeliveredFinalMarker,
+          screenBusy: busy === true,
+          programStatusBlocked,
+          programStatusHeldWorking,
+          backgroundWorkHolds,
+          idleObserved,
+        });
+        if (decision.settle === 'completed_delivered') {
+          rememberConsumedAntigravityExecutorErrorKey(decision.error.nativeEpisodeKey);
+          structuredBridgeDriverState = clearAntigravityTranscriptTurnState(state);
+          antigravityObservedWorkingOwner = undefined;
+          antigravityInterruptedFallbackWatchdog.observe(undefined);
+          antigravityFooterSubagents = 0;
+          antigravityHeldForFooterSubagents = false;
+          log(`Settling Antigravity turn ${owner.turnId.substring(0, 8)} as completed after trailing native executor error `
+            + `because an explicit final reply was already delivered (${decision.error.errorCode}, episode=${decision.error.nativeEpisodeKey})`);
+          codexBridgeQueue.ingest([{
+            uuid: `${owner.turnId}:${owner.dispatchAttempt ?? 0}:${decision.error.nativeEpisodeKey}:delivered`,
+            timestampMs: decision.error.occurredAtMs ?? Date.now(),
+            kind: 'assistant_final',
+            text: '',
+            sourceSessionId: owner.sourceSessionId,
+            sourceTurnId: owner.sourceTurnId,
+            terminalStatus: 'completed',
+          }]);
+          emitReadyCodexTurns();
+        } else if (decision.settle === 'failed') {
+          rememberConsumedAntigravityExecutorErrorKey(decision.error.nativeEpisodeKey);
+          structuredBridgeDriverState = clearAntigravityTranscriptTurnState(state);
+          antigravityObservedWorkingOwner = undefined;
+          antigravityInterruptedFallbackWatchdog.observe(undefined);
+          antigravityFooterSubagents = 0;
+          antigravityHeldForFooterSubagents = false;
+          log(`Settling Antigravity turn ${owner.turnId.substring(0, 8)} as failed from native executor error `
+            + `(${decision.error.errorCode}, retryable=${decision.error.retryable}, episode=${decision.error.nativeEpisodeKey})`);
+          codexBridgeQueue.ingest([{
+            uuid: `${owner.turnId}:${owner.dispatchAttempt ?? 0}:${decision.error.nativeEpisodeKey}`,
+            timestampMs: decision.error.occurredAtMs ?? Date.now(),
+            kind: 'turn_aborted',
+            text: '',
+            sourceSessionId: owner.sourceSessionId,
+            sourceTurnId: owner.sourceTurnId,
+            terminalStatus: 'failed',
+            terminalErrorCode: decision.error.errorCode,
+            terminalRetryable: decision.error.retryable,
+            terminalErrorSummary: decision.error.summary,
+            ...(decision.error.lastSuccessAtMs !== undefined
+              ? { providerLastSuccessAtMs: decision.error.lastSuccessAtMs }
+              : {}),
+          }]);
+          emitReadyCodexTurns();
+        }
+      }
+    }
     return;
   }
   const now = Date.now();
@@ -31135,12 +31305,18 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       );
       continue;
     }
-    if (turn.terminalStatus && turn.terminalStatus !== 'completed' && turn.terminalErrorSummary) {
-      // The provider's error summary, for the failure record (masked there).
+    if (
+      turn.terminalStatus
+      && turn.terminalStatus !== 'completed'
+      && (turn.terminalErrorSummary || turn.terminalRetryable !== undefined || turn.providerLastSuccessAtMs !== undefined)
+    ) {
+      // The provider's error summary, retryability, and last success timing.
       emitTurnTerminal(
         turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
         nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
-        undefined, undefined, turn.terminalErrorSummary,
+        turn.terminalRetryable, undefined, turn.terminalErrorSummary,
+        undefined,
+        turn.providerLastSuccessAtMs !== undefined ? { lastSuccessAtMs: turn.providerLastSuccessAtMs } : undefined,
       );
       continue;
     }

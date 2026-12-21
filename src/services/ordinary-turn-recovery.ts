@@ -515,6 +515,12 @@ export interface OrdinaryTurnRecoveryDeps<TTimer = unknown> {
    *  shouldNotifyTurnFailure). When true, the coordinator claims that terminal
    *  and raises the notice through `warn` instead of forgetting the turn. */
   ownsQueuedFailure?: (terminal: OrdinaryTurnRecoveryTerminal) => boolean;
+  /** Optional ownership predicate narrowing which non-completed terminals this
+   *  coordinator owns (e.g. Antigravity owns only `provider_*` failures while
+   *  leaving superseded/retired/non-provider terminals to their native paths).
+   *  Unowned terminals advance any queued successor without raising a failure
+   *  card, and `handlesTerminal` returns false so fallback notices stay intact. */
+  isOwnedFailure?: (terminal: OrdinaryTurnRecoveryTerminal) => boolean;
 }
 
 export interface OrdinaryTurnRecoverySession {
@@ -713,15 +719,22 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       // independent queued turn) instead of opening another continuation.
       terminal = { ...terminal, status: 'completed' };
     }
-    // A user stop (Esc/Ctrl-C, `/stop`) ends the owner without a failure: no
-    // failure card, no continuation, and the queue moves on like a completion.
-    if (terminal.status === 'completed' || terminal.status === 'cancelled') {
+    // A user stop (Esc/Ctrl-C, `/stop`) or a non-owned terminal (e.g. an
+    // Antigravity superseded/retired or non-provider failure left to its
+    // native path) ends the owner without raising a recovery failure card, and
+    // promotes the next queued successor so its own failures remain tracked.
+    const unownedTerminal = terminal.status !== 'completed'
+      && terminal.status !== 'cancelled'
+      && this.deps.isOwnedFailure !== undefined
+      && !this.deps.isOwnedFailure(terminal);
+    if (terminal.status === 'completed' || terminal.status === 'cancelled' || unownedTerminal) {
       const [next, ...rest] = current.queuedLogicalTurnIds ?? [];
       if (next === undefined) {
         const { unprocessedQueuedCount: _dropped, ...completedBase } = current;
-        return this.commit({ ...completedBase, status: terminal.status });
+        const settledStatus: 'completed' | 'cancelled' = terminal.status === 'completed' ? 'completed' : 'cancelled';
+        return this.commit({ ...completedBase, status: settledStatus });
       }
-      // Hand the slot to the type-ahead successor Claude is about to run, so
+      // Hand the slot to the type-ahead successor the CLI is about to run, so
       // its failure has a recovery consumer instead of only the fallback card.
       // The silent marks ride along; commit prunes them to the new owner + queue.
       return this.commit(withQueuedLogicalTurnIds({
@@ -955,6 +968,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   private ownsQueuedFailure(terminal: OrdinaryTurnRecoveryTerminal): boolean {
     return !this.deps.recoverableErrorCodes
       && terminal.status !== 'completed'
+      && (this.deps.isOwnedFailure === undefined || this.deps.isOwnedFailure(terminal))
       && this.deps.ownsQueuedFailure?.(terminal) === true;
   }
 
@@ -1185,6 +1199,12 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   }
 
   handlesTerminal(terminal: OrdinaryTurnRecoveryTerminal, current: OrdinaryTurnRecoveryState): boolean {
+    if (this.deps.isOwnedFailure) {
+      const recoveredPredecessor = this.handlesRecoveredPredecessor(terminal, current);
+      return current.status !== 'cancelled'
+        && (current.status !== 'completed' || recoveredPredecessor)
+        && this.deps.isOwnedFailure(terminal);
+    }
     const recoverableCodes = this.recoverableCodes();
     if (!recoverableCodes) return true;
     // RPC can report the terminal before its rollout fallback appears. Keep
