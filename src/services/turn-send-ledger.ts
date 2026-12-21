@@ -429,6 +429,29 @@ export class TurnSendLedger {
     return record?.dispatchAttempt === key.dispatchAttempt ? record?.final : undefined;
   }
 
+  /** Completed finals recorded for one session. Terminal receipts use this to
+   *  detect a final that already answered the same visible position after a
+   *  queued duplicate turn's inbound message arrived, so that turn cannot
+   *  later post a contradictory "no reply needed" receipt. */
+  listFinalsForSession(filter: { larkAppId: string; sessionId: string }): TurnSendLedgerRecord[] {
+    let directory: string;
+    try { directory = this.sessionDirectory(filter.sessionId); } catch { return []; }
+    if (!existsSync(directory)) return [];
+    const directoryStat = lstatSync(directory);
+    if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) return [];
+    const records: TurnSendLedgerRecord[] = [];
+    for (const file of readdirSync(directory).filter(entry => TURN_SEND_LEDGER_RECORD_RE.test(entry)).sort()) {
+      try {
+        const record = this.readPath(join(directory, file));
+        if (record.larkAppId !== filter.larkAppId || record.sessionId !== filter.sessionId || !record.final) continue;
+        records.push(record);
+      } catch {
+        // A torn or foreign record must not hide a valid final for another turn.
+      }
+    }
+    return records;
+  }
+
   private write(key: TurnSendLedgerKey, record: TurnSendLedgerRecord): void {
     atomicWriteFileSync(this.recordPath(key), JSON.stringify(record), {
       mode: 0o600,
