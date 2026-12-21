@@ -345,6 +345,31 @@ describe('platform authorization continuation', () => {
     expect(continueAfter).toHaveBeenCalledOnce();
   });
 
+  it('does not let a non-auto first writer downgrade an attended registration or its identity refresh', async () => {
+    const attendedRefresh = vi.fn(async () => true);
+    const manualRefresh = vi.fn(async () => true);
+    const attendedCard = vi.fn(async () => undefined);
+    const manualCard = vi.fn(async () => undefined);
+    const attended = registration(vi.fn(async () => ready()), {
+      deferStart: true, autoContinue: true, refresh: attendedRefresh, completeCard: attendedCard,
+    });
+    const manual = registration(vi.fn(async () => ready()), {
+      deferStart: true, autoContinue: false, refresh: manualRefresh, completeCard: manualCard,
+    });
+    expect(controller.register(attended)).toBe(true);
+    expect(controller.register(manual)).toBe(true);
+
+    // The manual card is written first; the attended card succeeds afterwards.
+    expect(controller.start(manual)).toBe(true);
+    expect(controller.start(attended)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(attendedRefresh).toHaveBeenCalledOnce();
+    expect(manualRefresh).not.toHaveBeenCalled();
+    expect(manualCard).toHaveBeenCalledOnce();
+    expect(attendedCard).not.toHaveBeenCalled();
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
   it('does not cancel an already activated wait when a duplicate delivery fails', async () => {
     const status = vi.fn(async () => ready());
     const original = registration(status, { deferStart: true });

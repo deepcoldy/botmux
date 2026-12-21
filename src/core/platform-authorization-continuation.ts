@@ -299,13 +299,16 @@ export function createPlatformAuthorizationContinuation(deps: {
       if (wait.activated) return true;
       // If the registering delivery failed but a duplicate succeeded, the live
       // Wait must use the successful delivery's callbacks (especially its card).
+      // A non-auto first writer may supply completeCard, but must not downgrade
+      // an attended registration's continuation policy or stronger refresh.
+      const preserveAttendedRefresh = wait.autoContinue && !input.autoContinue;
       wait.ds = input.ds;
       wait.openId = input.openId;
       wait.isCurrent = input.isCurrent;
       wait.status = input.status;
-      wait.refresh = input.refresh;
+      wait.refresh = preserveAttendedRefresh ? wait.refresh : input.refresh;
       wait.completeCard = input.completeCard;
-      wait.autoContinue = input.autoContinue;
+      wait.autoContinue = wait.autoContinue || input.autoContinue;
       wait.activated = true;
       schedule(wait, PLATFORM_AUTHORIZATION_POLL_MS[0]);
       return waits.get(key) === wait;
