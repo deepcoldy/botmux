@@ -2759,9 +2759,13 @@ describe('lintCompiledWiki frontmatter v2 contract', () => {
     }
 
     const linuxReport = lintCompiledWiki(root, { platform: 'linux' });
+    expect(linuxReport.ok).toBe(false);
     expect(
       linuxReport.errors.some((err) => /"superseded_by" cannot reference itself/.test(err)),
     ).toBe(false);
+    expect(
+      linuxReport.errors.some((err) => /"superseded_by" target is not an existing formal page: Decisions\/Old\.md/.test(err)),
+    ).toBe(true);
   });
 
   function setupWikiWithPages(
@@ -2979,6 +2983,60 @@ describe('lintCompiledWiki frontmatter v2 contract', () => {
         /active frontmatter alias "gateway" conflicts with entities\/service-a\.md/.test(err),
       ),
     ).toBe(true);
+
+    // Whitespace-collapsed alias normalization matches L1 compiler (`sanitizeWikiSingleLine`).
+    const wsConflictRoot = setupWikiWithPages([
+      {
+        relPath: 'entities/alpha.md',
+        title: 'Alpha',
+        lines: [
+          'title: "Alpha"',
+          'type: entity',
+          'updated: 2026-12-21',
+          'summary: "Alpha"',
+          'aliases:',
+          '  - "Alpha  Gateway"',
+        ],
+      },
+      {
+        relPath: 'entities/beta.md',
+        title: 'Beta',
+        lines: [
+          'title: "Beta"',
+          'type: entity',
+          'updated: 2026-12-21',
+          'summary: "Beta"',
+          'aliases:',
+          '  - "alpha gateway"',
+        ],
+      },
+    ]);
+    const wsConflictReport = lintCompiledWiki(wsConflictRoot);
+    expect(wsConflictReport.ok).toBe(false);
+    expect(
+      wsConflictReport.errors.some((err) =>
+        /active frontmatter alias "alpha gateway" conflicts with entities\/alpha\.md/.test(err),
+      ),
+    ).toBe(true);
+
+    // Partial staging directories can disable whole-graph cross-page checks
+    // (`crossPage: false`) while still enforcing single-page Gate 1 contracts.
+    const partialStagingRoot = setupWikiWithPages([
+      {
+        relPath: 'decisions/old-partial.md',
+        title: 'Old Partial',
+        lines: [
+          'title: "Old Partial"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "Superseded by an untouched canonical page"',
+          'status: superseded',
+          'superseded_by: "decisions/already-in-canonical.md"',
+        ],
+      },
+    ]);
+    expect(lintCompiledWiki(partialStagingRoot).ok).toBe(false);
+    expect(lintCompiledWiki(partialStagingRoot, { crossPage: false }).ok).toBe(true);
 
     const continuityRoot = setupWikiWithPages([
       {

@@ -15,6 +15,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import type { RuleBlock } from 'markdown-it/lib/parser_block.mjs';
 import { parse as parseYaml } from 'yaml';
+import { sanitizeWikiSingleLine } from './inbox-format.js';
 import {
   countWikiLines,
   WIKI_DIR_TO_PAGE_TYPE,
@@ -1299,7 +1300,7 @@ function validateOptionalV2Frontmatter(
       const seen = new Set<string>();
       for (const alias of fm.aliases) {
         const trimmed = alias.trim();
-        const key = trimmed.toLowerCase();
+        const key = sanitizeWikiSingleLine(trimmed).toLowerCase();
         if (seen.has(key)) {
           pushError(
             `Gate 1: ${pageRelPath}: duplicate frontmatter alias "${trimmed}"`,
@@ -1558,7 +1559,17 @@ function readWikiFileWithLimit(
 
 export function lintCompiledWiki(
   wikiDir: string,
-  opts?: { strictPrivacy?: boolean; maxFileBytes?: number; platform?: NodeJS.Platform; now?: Date },
+  opts?: {
+    strictPrivacy?: boolean;
+    maxFileBytes?: number;
+    platform?: NodeJS.Platform;
+    now?: Date;
+    /** Run whole-graph v2 cross-page checks (superseded_by existence/cycles,
+     *  active alias conflicts, overdue review_after). Defaults to true; partial
+     *  staging directories (e.g. proposal pre-checks containing only planned
+     *  writes) pass false and rely on canonical-root lint on apply. */
+    crossPage?: boolean;
+  },
 ): DetailedWikiLintReport {
   const strictPrivacy = opts?.strictPrivacy !== false;
   const platform = opts?.platform ?? process.platform;
@@ -1723,7 +1734,9 @@ export function lintCompiledWiki(
     parsedV2Metas.push(validateOptionalV2Frontmatter(fm, page.relPath, canonicalRoot, platform, pushError));
   }
 
-  validateCrossPageV2Lifecycle(parsedV2Metas, formalPageSet, todayIso, pushError, warnings);
+  if (opts?.crossPage !== false) {
+    validateCrossPageV2Lifecycle(parsedV2Metas, formalPageSet, todayIso, pushError, warnings);
+  }
 
   for (const note of inboxNotes) {
     if (unreadableRels.has(note.relPath)) continue;
