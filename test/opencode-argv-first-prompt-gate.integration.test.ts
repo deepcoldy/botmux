@@ -135,7 +135,10 @@ const FAKE_OPENCODE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const phaseFile = process.env.FAKE_PHASE_FILE;
 const inputFile = process.env.FAKE_INPUT_FILE;
-fs.writeFileSync(process.env.FAKE_ARGV_FILE, JSON.stringify(process.argv.slice(2)));
+const argvFile = process.env.FAKE_ARGV_FILE;
+const argvTmp = argvFile + '.tmp.' + process.pid;
+fs.writeFileSync(argvTmp, JSON.stringify(process.argv.slice(2)));
+fs.renameSync(argvTmp, argvFile);
 fs.writeFileSync(inputFile, '');
 process.stdin.on('data', chunk => fs.appendFileSync(inputFile, chunk));
 const startup = [
@@ -243,8 +246,20 @@ describe('OpenCode argv-baked first prompt start gate', () => {
 
     // Let the fake paint the cold-start composer as soon as the CLI spawns.
     await waitForLog(logs, child, 'Spawning fresh CLI', BOOT_TIMEOUT_MS);
-    await waitFor(() => existsSync(argvFile), Boolean, 5_000, 'fake opencode argv');
-    const argv = JSON.parse(readFileSync(argvFile, 'utf8')) as string[];
+    const argv = await waitFor(
+      () => {
+        if (!existsSync(argvFile)) return null;
+        try {
+          const parsed = JSON.parse(readFileSync(argvFile, 'utf8'));
+          return Array.isArray(parsed) ? parsed as string[] : null;
+        } catch {
+          return null;
+        }
+      },
+      (parsed): parsed is string[] => parsed !== null,
+      15_000,
+      'fake opencode argv',
+    );
     const promptArgIndex = argv.indexOf('--prompt');
     if (longOpening) {
       expect(promptArgIndex).toBe(-1);
