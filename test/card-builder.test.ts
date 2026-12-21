@@ -2054,16 +2054,16 @@ describe('buildStreamingCard', () => {
   // ── Action buttons ─────────────────────────────────────────────────────
 
   describe('action buttons', () => {
-    it('should include terminal button with multi_url', () => {
+    it('should include terminal button with multi_url inside the more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
-      const actions = findActions(card);
+      const actions = panelButtons(card);
       const termBtn = actions.find((a: any) => a.multi_url);
       expect(termBtn).toBeDefined();
       expectDirectUrl(termBtn.multi_url.url, URL);
       expectDirectUrl(termBtn.multi_url.pc_url, URL);
       expect(termBtn.multi_url.android_url).toBe(URL);
       expect(termBtn.multi_url.ios_url).toBe(URL);
-      expect(termBtn.type).toBe('primary');
+      expect(termBtn.type).toBe('default');
     });
 
     it('should include get_write_link button inside the more-actions panel', () => {
@@ -2141,13 +2141,13 @@ describe('buildStreamingCard', () => {
 
     it('splits idle controls into a primary row and a more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
-      // Primary row: terminal URL, compact, restart, close (idle has no turn to stop).
+      // Primary row: compact, restart, close (idle has no turn to stop).
       // allActions only walks action containers, so panel buttons are excluded.
       expect(allActions(card).map((a: any) => a.value?.action ?? 'url'))
-        .toEqual(['url', 'compact_session', 'restart', 'close']);
+        .toEqual(['compact_session', 'restart', 'close']);
       // Low-frequency controls move into the titled collapsible panel.
-      expect(panelButtons(card).map((b: any) => b.value.action))
-        .toEqual(['toggle_display', 'get_write_link']);
+      expect(panelButtons(card).map((b: any) => b.value?.action ?? 'url'))
+        .toEqual(['url', 'toggle_display', 'get_write_link']);
       expect(morePanel(card).header.title.content).toContain('更多操作');
       expect(morePanel(card).expanded).toBe(false);
     });
