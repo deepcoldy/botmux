@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { resolveInternalTaskSource } from '../src/services/internal-task-protocol.js';
 import {
   applyBotConfigEdits,
   assertUniqueBotProcessNames,
@@ -6,6 +7,7 @@ import {
   botProcessEnv,
   botProcessName,
   canonicalMobileKey,
+  cloneBotConfig,
   entryNeedsContactResolve,
   findInvalidAllowedUserEntries,
   hasOwnerEntry,
@@ -631,6 +633,200 @@ describe('applyBotConfigEdits', () => {
       larkAppSecret: 'secret',
       cliId: 'claude-code',
     }, { cliChoice: 'claud-code' })).toThrow(/Unknown CLI 适配器 "claud-code"/);
+  });
+});
+
+describe('cloneBotConfig hosted transport identity', () => {
+  const source = {
+    larkAppId: 'cli_source',
+    larkAppSecret: 'source-secret',
+    cliId: 'codex',
+    larkTransport: {
+      mode: 'hosted',
+      platformUrl: 'https://source-platform.example.com',
+      hostedBotId: 'hb_source',
+      credentialRef: '/source/hosted-credential.json',
+    },
+  };
+
+  it('does not inherit a hosted source transport onto a direct target', () => {
+    const sourceBefore = structuredClone(source);
+    const target = { larkAppId: 'cli_target', larkAppSecret: 'target-secret' };
+
+    const cloned = cloneBotConfig(source, target);
+
+    expect(cloned).not.toHaveProperty('larkTransport');
+    expect(cloned).toMatchObject({
+      larkAppId: 'cli_target',
+      larkAppSecret: 'target-secret',
+      cliId: 'codex',
+    });
+    expect(source).toEqual(sourceBefore);
+    expect(target).toEqual({ larkAppId: 'cli_target', larkAppSecret: 'target-secret' });
+  });
+
+  it('keeps the target own independent hosted transport', () => {
+    const targetTransport = {
+      mode: 'hosted',
+      platformUrl: 'https://target-platform.example.com',
+      hostedBotId: 'hb_target',
+      credentialRef: '/target/hosted-credential.json',
+    };
+
+    const cloned = cloneBotConfig(source, {
+      larkAppId: 'cli_target',
+      larkAppSecret: 'target-secret',
+      larkTransport: targetTransport,
+    });
+
+    expect(cloned.larkTransport).toEqual(targetTransport);
+    expect(cloned.larkTransport).not.toEqual(source.larkTransport);
+  });
+});
+
+describe('cloneBotConfig app-scoped authorization fields', () => {
+  const cases = [
+    ['botActorOwnerBindings', [{
+      sourceBotOpenId: 'ou_source_peer',
+      sourceBotUnionId: 'on_source_peer',
+      ownerUnionId: 'on_owner',
+      ownerEmail: 'owner@example.com',
+    }], [{
+      sourceBotOpenId: 'ou_target_peer',
+      sourceBotUnionId: 'on_target_peer',
+      ownerUnionId: 'on_owner',
+      ownerEmail: 'owner@example.com',
+    }]],
+    ['blockedUsers', ['ou_source_blocked', 'blocked@example.com'], ['ou_target_blocked']],
+    ['grantDelegateBots', ['ou_source_delegate', 'cli_source_delegate'], ['cli_target_delegate']],
+    ['substituteMode', {
+      enabled: true,
+      targets: [{ openId: 'ou_source_target', unionId: 'on_source_target', name: 'Source target' }],
+      ignoredSenderOpenIds: ['ou_source_sender'],
+      keywords: ['source-keyword'],
+    }, {
+      enabled: false,
+      targets: [{ openId: 'ou_target_target' }],
+      ignoredSenderOpenIds: ['ou_target_sender'],
+    }],
+    ['internalTaskIngress', {
+      enabled: true,
+      fixedChatId: 'oc_source_collab',
+      peers: [{ appId: 'cli_source_peer', receiverOpenId: 'ou_source_peer', unionId: 'on_source_peer' }],
+    }, {
+      enabled: true,
+      fixedChatId: 'oc_target_collab',
+      peers: [{ appId: 'cli_target_peer', receiverOpenId: 'ou_target_peer' }],
+    }],
+  ] as const;
+
+  it.each(cases)('%s 不继承源应用身份，且保留目标自己的配置', (key, sourceValue, targetValue) => {
+    const source = { larkAppId: 'cli_source', [key]: sourceValue };
+    const target = { larkAppId: 'cli_target', larkAppSecret: 'target-secret' };
+
+    expect(cloneBotConfig(source, target)).not.toHaveProperty(key);
+    expect(cloneBotConfig(source, { ...target, [key]: targetValue })[key]).toEqual(targetValue);
+  });
+});
+
+describe('cloneBotConfig nested app-scoped identities', () => {
+  it('filters only source-app reviewers and preserves stable identities and target reviewers', () => {
+    const source = {
+      larkAppId: 'cli_source',
+      feedback: {
+        enabled: true,
+        audience: 'reviewers',
+        reviewers: ['ou_source_reviewer', 'on_stable_reviewer', 'reviewer@example.com'],
+        allowReselect: true,
+      },
+    };
+    const target = { larkAppId: 'cli_target', larkAppSecret: 'target-secret' };
+
+    const cloned = cloneBotConfig(source, target);
+    expect(cloned.feedback.reviewers).toEqual(['on_stable_reviewer', 'reviewer@example.com']);
+    expect(cloned.feedback).toMatchObject({ enabled: true, audience: 'reviewers', allowReselect: true });
+
+    const targetReviewers = cloneBotConfig(source, {
+      ...target,
+      feedback: { reviewers: ['ou_target_reviewer'] },
+    });
+    expect(targetReviewers.feedback.reviewers).toEqual(['ou_target_reviewer']);
+    expect(targetReviewers.feedback.allowReselect).toBe(true);
+
+    const explicitlyUndefined = cloneBotConfig(source, {
+      ...target,
+      feedback: { reviewers: undefined },
+    });
+    expect(explicitlyUndefined.feedback).not.toHaveProperty('reviewers');
+  });
+
+  it('drops the source VC attention open_id and preserves target identity and behavior fields', () => {
+    const source = {
+      larkAppId: 'cli_source',
+      vcMeetingAgent: {
+        enabled: true,
+        attentionTargetOpenId: 'ou_source_attention',
+        timeZone: 'Asia/Shanghai',
+      },
+    };
+    const target = { larkAppId: 'cli_target', larkAppSecret: 'target-secret' };
+
+    const cloned = cloneBotConfig(source, target);
+    expect(cloned.vcMeetingAgent).toMatchObject({ enabled: true, timeZone: 'Asia/Shanghai' });
+    expect(cloned.vcMeetingAgent).not.toHaveProperty('attentionTargetOpenId');
+
+    const targetAttention = cloneBotConfig(source, {
+      ...target,
+      vcMeetingAgent: { attentionTargetOpenId: 'ou_target_attention' },
+    });
+    expect(targetAttention.vcMeetingAgent.attentionTargetOpenId).toBe('ou_target_attention');
+    expect(targetAttention.vcMeetingAgent.timeZone).toBe('Asia/Shanghai');
+
+    const explicitlyUndefined = cloneBotConfig(source, {
+      ...target,
+      vcMeetingAgent: { attentionTargetOpenId: undefined },
+    });
+    expect(explicitlyUndefined.vcMeetingAgent).not.toHaveProperty('attentionTargetOpenId');
+  });
+});
+
+describe('cloneBotConfig internal task ingress identity', () => {
+  const sourceIngress = {
+    enabled: true,
+    fixedChatId: 'oc_collab',
+    peers: [{ appId: 'cli_peer', receiverOpenId: 'ou_peer_seen_by_source', unionId: 'on_peer' }],
+  };
+
+  it('drops the source receiver open_id mapping so a cloned receiver cannot reject the peer', () => {
+    const source = { larkAppId: 'cli_source', internalTaskIngress: sourceIngress };
+    const cloned = cloneBotConfig(source, { larkAppId: 'cli_target', larkAppSecret: 'sec' });
+    expect(cloned).not.toHaveProperty('internalTaskIngress');
+
+    // 负对照：残留源 App 视角的 receiverOpenId 时，目标 App 视角的同一对端会被硬拒绝。
+    const eventForTargetApp = {
+      text: 'x', receiverAppId: 'cli_target', messageId: 'm', chatId: 'oc_collab', rootId: 'r',
+      sender: { type: 'bot' as const, appId: 'cli_peer', openId: 'ou_peer_seen_by_target', unionId: 'on_peer' },
+    };
+    expect(resolveInternalTaskSource(eventForTargetApp, sourceIngress)).toBeUndefined();
+  });
+
+  it('keeps the target own ingress and routes the target-app peer through the real resolver', () => {
+    const targetIngress = {
+      enabled: true,
+      fixedChatId: 'oc_collab',
+      peers: [{ appId: 'cli_peer', receiverOpenId: 'ou_peer_seen_by_target', unionId: 'on_peer' }],
+    };
+    const cloned = cloneBotConfig(
+      { larkAppId: 'cli_source', internalTaskIngress: sourceIngress },
+      { larkAppId: 'cli_target', larkAppSecret: 'sec', internalTaskIngress: targetIngress },
+    );
+    expect(cloned.internalTaskIngress).toEqual(targetIngress);
+
+    const resolved = resolveInternalTaskSource({
+      text: 'x', receiverAppId: 'cli_target', messageId: 'm', chatId: 'oc_collab', rootId: 'r',
+      sender: { type: 'bot' as const, appId: 'cli_peer', openId: 'ou_peer_seen_by_target', unionId: 'on_peer' },
+    }, cloned.internalTaskIngress);
+    expect(resolved).toBe('cli_peer');
   });
 });
 

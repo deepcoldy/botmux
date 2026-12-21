@@ -404,6 +404,11 @@ interface PendingBackgroundWake {
   anchor: BackgroundTaskAnchor | null;
   nonTerminalMonitor: boolean;
   hasAssistantActivity: boolean;
+  /** Event time of the first native wake, before any text-less tool calls.
+   * The first visible assistant block or a batched transcript ingest may arrive
+   * later; explicit send markers produced by those leading tools still belong
+   * to this turn's send window. */
+  startedAtMs: number;
   /** Sticky anchor that already received at least one `onActivity` CoT event. */
   emittedAnchorCot?: BackgroundTaskAnchor;
   /** Non-terminal Monitor task ids observed in this armed wake. */
@@ -2817,7 +2822,7 @@ export class BridgeTurnQueue {
             precedingLarkTurnId: this.lastLarkTurnId,
             assistantUuids: [],
             sourceJsonlPath,
-            markTimeMs: Date.now(),
+            markTimeMs: wake?.startedAtMs ?? Date.now(),
           };
           const insertAt = this.queue.findIndex(t => !t.started);
           if (insertAt === -1) this.queue.push(headless);
@@ -3182,6 +3187,7 @@ export class BridgeTurnQueue {
             anchor: null,
             nonTerminalMonitor: false,
             hasAssistantActivity: this.pendingBackgroundWake?.hasAssistantActivity ?? false,
+            startedAtMs: this.pendingBackgroundWake?.startedAtMs ?? Date.now(),
             ...(this.pendingBackgroundWake?.emittedAnchorCot ? { emittedAnchorCot: this.pendingBackgroundWake.emittedAnchorCot } : {}),
             monitorTaskIds: this.pendingBackgroundWake?.monitorTaskIds ?? new Set(),
             toolResponseId: this.pendingBackgroundWake?.toolResponseId,
@@ -3210,6 +3216,7 @@ export class BridgeTurnQueue {
         anchor: liveAnchor ? { ...liveAnchor } : null,
         nonTerminalMonitor: isNonTerminalMon,
         hasAssistantActivity: false,
+        startedAtMs: atMs ?? Date.now(),
         monitorTaskIds: new Set(isNonTerminalMon ? [notice.taskId] : []),
         pendingToolUseIds: new Set(),
       };
@@ -3220,6 +3227,7 @@ export class BridgeTurnQueue {
         anchor: sameBackgroundTaskAnchor(prev.anchor, liveAnchor) ? prev.anchor : null,
         nonTerminalMonitor: prev.nonTerminalMonitor && isNonTerminalMon,
         hasAssistantActivity: prev.hasAssistantActivity,
+        startedAtMs: prev.startedAtMs,
         ...(prev.emittedAnchorCot ? { emittedAnchorCot: prev.emittedAnchorCot } : {}),
         monitorTaskIds,
         toolResponseId: prev.toolResponseId,
@@ -3259,6 +3267,7 @@ export class BridgeTurnQueue {
           anchor: null,
           nonTerminalMonitor: false,
           hasAssistantActivity: false,
+          startedAtMs: Date.now(),
           monitorTaskIds: new Set(),
           pendingToolUseIds: new Set(),
         };
