@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -69,9 +70,7 @@ async function ready(predicate: () => boolean, why: string, bound = 30_000) {
 // the positive-timeout flake the condition wait removes.
 const NEGATIVE_OBSERVE_MS = 500;
 function sqlState(db: DatabaseSyncLike) {
-  if (!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='executing_session_capacity'").get()) return undefined;
-  const row = db.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string } | undefined;
-  return row ? JSON.parse(row.value) : undefined;
+  return readIndependentCapacityLedger(db);
 }
 function events() { return readJournal(join(runDir, 'journal.ndjson')); }
 function aPrepared(): ExecutionCapacityPreparation | undefined {
@@ -562,7 +561,7 @@ describe('scheduler withdrawal retry ownership', () => {
       await ready(() => hit, 'real committed create ACK');
       const prepared = aPrepared()!, before = hash(readFileSync(join(prepared.subject.attemptDir!, 'execution-capacity-request.json')));
       writer = openDatabaseSyncOrThrow(join(receiver.sqliteDir, 'sessions.db'));
-      writer.exec(`CREATE TRIGGER withdraw_fault BEFORE UPDATE ON executing_session_capacity WHEN instr(OLD.value, '${grant.token}') > 0 AND instr(NEW.value, '${grant.token}') = 0 BEGIN SELECT RAISE(ABORT, 'WITHDRAW_RELEASE_FAULT'); END`);
+      writer.exec(`CREATE TRIGGER withdraw_fault BEFORE UPDATE ON execution_capacity_records WHEN OLD.token = '${grant.token}' AND NEW.token IS NULL BEGIN SELECT RAISE(ABORT, 'WITHDRAW_RELEASE_FAULT'); END`);
       cut('cancel'); release();
       await ready(() => events().some(e => e.type === 'nodeCapacityAdmissionWithdrawn'), 'scheduling-only withdrawal audit');
       const duty = join(prepared.subject.attemptDir!, `execution-capacity-rollback-${hash(grant.token)}.json`);

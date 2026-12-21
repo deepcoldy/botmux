@@ -1,5 +1,5 @@
 // 双形态资料布局夹具：同一页面作用域内分别渲染「有分类导航」（飞书/企微）与
-// 「无导航」（钉钉 tabs=null）两种 BotProfileLayout，供真实浏览器断言。
+// 「无导航」（通用 IM 通道插件 tabs=null）两种 BotProfileLayout，供真实浏览器断言。
 import React from 'react';
 import {createRoot} from 'react-dom/client';
 import {BotProfileLayout} from '../../src/dashboard/web/bot-profile-ui.js';
@@ -27,7 +27,7 @@ createRoot(document.getElementById('app-root')!).render(
             identity={<Identity name="无导航" />}
             tabs={null}
           >
-            <div className="bd-body dingtalk-profile"><section className="bd-tile"><h3>钉钉状态</h3></section></div>
+            <div className="bd-body plugin-profile"><section className="bd-tile"><h3>插件通道状态</h3></section></div>
           </BotProfileLayout>
         </div>
       </div>

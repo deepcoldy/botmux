@@ -11,7 +11,6 @@ import { publishProviderRoster } from '../../src/dashboard/web/provider-roster.j
 const wecom = new URLSearchParams(location.hash.split('?')[1]).get('provider') === 'wecom';
 publishProviderRoster('lark', wecom ? 0 : 2);
 publishProviderRoster('wecom', wecom ? 1 : 0);
-publishProviderRoster('dingtalk', 0);
 
 // Mirror the wiring in src/dashboard/web/app.tsx: bot-defaults query-only
 // changes are synced in place instead of remounting the page; a full route()

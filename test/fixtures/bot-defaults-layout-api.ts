@@ -6,7 +6,7 @@ export const botDefaultsLayoutBots = [
 /** Anonymous browser fixtures; never forward a request to a running dashboard. */
 export function botDefaultsLayoutApi(path: string): unknown {
   if (path === '/api/bots') return {bots: botDefaultsLayoutBots};
-  if (path === '/api/wecom/connections' || path === '/api/dingtalk/connections') return {connections: []};
+  if (path === '/api/wecom/connections') return {connections: []};
   if (/\/api\/wecom\/connections\/[^/]+\/config$/.test(path)) {
     return {
       editable: true, revision: 'r1', displayName: 'WeCom', cli: 'codex', backend: 'pty', model: '',

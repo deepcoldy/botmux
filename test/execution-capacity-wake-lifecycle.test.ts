@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -64,7 +65,7 @@ function snapshot(label: string, evidence: unknown) {
   }
   writeFileSync(join(dir, 'measurement.json'), JSON.stringify({ label, runtime: process.version,
     ordinaryRows: observer!.prepare('SELECT session_id FROM sessions').all().length,
-    ledger: originalParse((observer!.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as any).value), files, evidence }, null, 2));
+    ledger: readIndependentCapacityLedger(observer!, originalParse), files, evidence }, null, 2));
   saved = true;
 }
 function make(label: string): DaemonSession {
@@ -146,7 +147,7 @@ async function mixedFixture(N: number) {
   observer = originalOpen(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'), { readOnly: true });
   const ordinaryRows = observer.prepare('SELECT session_id FROM sessions').all().length;
   expect(ordinaryRows).toBe(35);
-  const before = originalParse((observer.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as any).value);
+  const before = readIndependentCapacityLedger(observer, originalParse);
   return { prepared, ordinaryRows, before, hold, port };
 }
 describe('shared wake and subject lifecycle', () => {
@@ -186,7 +187,7 @@ describe('shared wake and subject lifecycle', () => {
   it('IC-COST-PRIMITIVE-IMMEDIATE: cancellation is durable before a coalesced wake or a housekeeping timer executes', async () => {
     const { prepared } = await mixedFixture(1); meter.begin('independent-primitive-immediate');
     controllers[0].abort();
-    const committed = originalParse((observer!.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as any).value);
+    const committed = readIndependentCapacityLedger(observer!, originalParse);
     const immediate = meter.end();
     expect(committed.records[prepared[0].subject.subjectId]).toMatchObject({ phase: 'cancelled', pending: [] });
     expect(immediate.counts.begins).toBe(1); expect(immediate.counts.commits).toBe(1);

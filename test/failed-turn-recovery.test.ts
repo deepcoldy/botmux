@@ -663,7 +663,7 @@ describe('controlled failed-turn recovery', () => {
         if (materialized) {
           expect(replyRoot).toHaveBeenLastCalledWith('om_recovered_title', 'recovered answer', 'text', undefined);
         } else {
-          expect(sendTitleSeed).toHaveBeenLastCalledWith('silent check', 'old');
+          expect(sendTitleSeed).toHaveBeenLastCalledWith('silent check', 'old', expect.any(Function));
           expect(replyRoot).toHaveBeenLastCalledWith('om_recovered_title', 'recovered answer', 'text', undefined);
         }
       } finally { vi.unstubAllEnvs(); }
