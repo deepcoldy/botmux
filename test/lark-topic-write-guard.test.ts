@@ -361,4 +361,11 @@ describe('probeMessageTopicAvailability (quiet follow-up fallback)', () => {
     mocks.request.mockRejectedValueOnce(new Error('network down'));
     await expect(probeMessageTopicAvailability('app', 'om_probe_net')).resolves.toBe('unknown');
   });
+
+  it.each([230110, 230019])('classifies provider business code %s as blocked through the real client guard', async code => {
+    // HTTP 200 body with a nonzero business code -> getMessageDetail throws
+    // LarkApiError; the guard must classify deleted/topic-gone as BLOCKED.
+    mocks.request.mockResolvedValueOnce({ code, msg: 'gone' });
+    await expect(probeMessageTopicAvailability('app', 'om_probe_code')).resolves.toBe('blocked');
+  });
 });
