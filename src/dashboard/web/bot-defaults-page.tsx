@@ -2739,7 +2739,10 @@ export function BotDefaultsCard(props: {
   const tabs = botProfileTabs(caps).filter(tab => supportsOncall || tab !== 'oncall');
   const [oncallStatus, setOncallStatus] = useState<OncallSummaryState>();
   const [memoryEnabled, setMemoryEnabled] = useState(Boolean(bot.compiledWiki?.root));
-  useEffect(() => setMemoryEnabled(Boolean(bot.compiledWiki?.root)), [bot.larkAppId, bot.compiledWiki?.root]);
+  // 仅切换 Bot 时用本地覆盖初值占位；保存/清除目录覆盖后的真实生效状态由
+  // BotMemoryPanel 重新拉取 /memory 后经 onEnabledChange 回传（含继承全局记忆），
+  // 不能在这里按 compiledWiki.root 乐观覆盖，否则清除覆盖后会把「继承全局仍开启」误显成关闭。
+  useEffect(() => setMemoryEnabled(Boolean(bot.compiledWiki?.root)), [bot.larkAppId]);
   const [feedbackSaving, setFeedbackSaving] = useState(false);
   const [feedbackReviewerWarnings, setFeedbackReviewerWarnings] = useState<FeedbackReviewerWarnings>();
   const feedbackProps = {

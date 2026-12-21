@@ -299,13 +299,13 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
       setPrivate(false);
     }
   }
-  async function load(preferred = '') {
+  async function load(preferred = '', preservePage = false) {
     setError('');
     const { signal } = controller.current;
     const seq = ++overviewSeqRef.current;
     try {
       const data = await request<BotMemoryOverview>('');
-      if (seq === overviewSeqRef.current) apply(data, preferred);
+      if (seq === overviewSeqRef.current) apply(data, preferred, preservePage);
     } catch (e) {
       if (!signal.aborted && seq === overviewSeqRef.current) setError(message(e));
     }
@@ -333,6 +333,18 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
       selectSeqRef.current++;
     };
   }, [active]);
+  // 记忆目录覆盖和原生记忆现在同在「高级」页：在相邻折叠区保存/清除覆盖后，生效根目录
+  // （含继承全局记忆）会变，而 active 不变，不会触发上面的加载。这里按覆盖根目录的变化
+  // 重新拉取，刷新徽章与列表；有未保存草稿时保留当前页，只更新概览/状态。
+  const overrideRoot = bot.compiledWiki?.root ?? null;
+  const overrideRootRef = useRef(overrideRoot);
+  useEffect(() => {
+    if (!active || overrideRootRef.current === overrideRoot) return;
+    overrideRootRef.current = overrideRoot;
+    void load(path, Boolean(edit || adding));
+    // load/path/edit/adding 均为该次渲染的闭包值；只需在 active 或覆盖根变化时重跑。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, overrideRoot]);
   // Read the selection and draft at response time, even if the user switched pages mid-request.
   const receivePoll = useEffectEvent((data: BotMemoryOverview) => {
     if (!active || !running || locked.current) return;
