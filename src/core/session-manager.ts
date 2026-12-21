@@ -69,7 +69,7 @@ import { collectProtectedHttpEgressPolicies } from './protected-http-egress.js';
 import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, nativeGatewayIdentityBlock, needsFollowUpSessionIdMarker, transcriptPromptTeachesSend, type PromptHintFeatureOverrides } from '../adapters/cli/shared-hints.js';
 export { needsFollowUpSessionIdMarker };
 import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
-import { usesLarkToolBinding } from './lark-tool-binding.js';
+import { usesLarkToolBinding, larkToolIdentityEnabled } from './lark-tool-binding.js';
 import { effectiveReplyDelivery, type ReplyDelivery } from './reply-delivery.js';
 import {
   resolveSkillInjectionModeForApp,
@@ -137,7 +137,6 @@ import {
   sessionKey,
   sessionAnchorId,
   storedSessionAnchorId,
-  larkTransportEnabled,
 } from './types.js';
 import type { DaemonSession, GroupJoinContext } from './types.js';
 import { attentionSendSupported, attentionSendSupportedForTurn } from './attention-send-capability.js';
@@ -1620,7 +1619,9 @@ function sessionIsNoTransport(larkAppId?: string, chatId?: string): boolean {
   if (larkAppId) {
     try { apiOnly = getBot(larkAppId).config.apiOnly; } catch { apiOnly = undefined; }
   }
-  return !larkTransportEnabled({ chatId, apiOnly });
+  // The scheduled execution address has no chat, but its explicit result route
+  // and managed tools still need the ordinary send/identity prompt contract.
+  return !larkToolIdentityEnabled({ chatId, apiOnly });
 }
 
 /** The operator-configured extra response-style contract as a `<botmux_response_style>`

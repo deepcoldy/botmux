@@ -27,7 +27,8 @@ import * as scheduler from './scheduler.js';
 import { publishTurnCliIdentity } from './turn-cli-identity.js';
 import { clearRestoredLapses } from './capability-authorization.js';
 import { releaseActiveIdentityTurn } from './active-identity-turns.js';
-import { larkTransportEnabled, type DaemonSession } from './types.js';
+import { type DaemonSession } from './types.js';
+import { larkToolIdentityEnabled } from './lark-tool-binding.js';
 import { findActiveBySessionId, identityStorageModelForDaemonSession } from './worker-pool.js';
 
 export type DetachedIdentityRouteTool = IdentityRouteTool;
@@ -59,7 +60,7 @@ export function resolveAuthorizedScheduledSession(
   if (!larkAppId || !chatId) return null;
   let botConfig: BotConfig;
   try { botConfig = getBot(larkAppId).config; } catch { return null; }
-  if (!larkTransportEnabled({ chatId, apiOnly: botConfig.apiOnly })) return null;
+  if (!larkToolIdentityEnabled({ chatId, apiOnly: botConfig.apiOnly })) return null;
   const taskId = parseScheduledTurnId(scheduledTurnId);
   if (!taskId) return null;
   const authority = scheduler.getScheduleAuthorityRecord(taskId, larkAppId);

@@ -51,6 +51,9 @@ import {
 } from './session-history-card-cache.js';
 import { getDaemonSessionHistoryCache, toProtectedProjection, type DaemonSessionHistoryCache } from './session-history-cache.js';
 import { config } from '../config.js';
+import { isSchedulePrivateSessionChatId } from '../core/types.js';
+import { InvalidLocalHistoryCursorError } from './session-history-local.js';
+import type { Session } from '../types.js';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER } from '../services/protected-result-store.js';
 
 // Lazily shared default protection boundary for direct reaction/card probes
@@ -183,6 +186,11 @@ export interface SessionHistorySessionRecord {
   scope?: 'chat' | 'thread';
   ownerOpenId?: string;
   larkAppId?: string;
+  cliId?: Session['cliId'];
+  cliSessionId?: string;
+  workingDir?: string;
+  scheduledRun?: Session['scheduledRun'];
+  scheduledRuns?: Session['scheduledRuns'];
 }
 
 // ─── Constants & Validation ──────────────────────────────────────────────────
@@ -1766,6 +1774,7 @@ export interface SessionHistoryRouteDeps {
   readBotInfosRaw(): unknown;
   getSelfIdentity(appId: string): SessionHistorySelfIdentity | undefined;
   errorText(err: unknown): string;
+  readLocalHistory?(session: SessionHistorySessionRecord, params: URLSearchParams): Record<string, unknown>;
   listSessionMessagesPage?: typeof listSessionMessagesPage;
   resolveMergedCardContent?: typeof resolveMergedCardContent;
   listMessageReactions?: typeof listMessageReactions;
@@ -1893,6 +1902,15 @@ export async function handleSessionHistoryGet(
 ): Promise<void> {
   const session = deps.findSessionRecord(sessionId);
   if (!session) return sendJson(res, 404, { ok: false, error: 'session_not_found' });
+  if (isSchedulePrivateSessionChatId(session.chatId)) {
+    try {
+      return sendJson(res, 200, deps.readLocalHistory?.(session, new URL(req.url ?? '/', 'http://localhost').searchParams)
+        ?? { ok: true, source: 'local', messages: [], hasMore: false, hint: 'local_history_unavailable' });
+    } catch (error) {
+      return sendJson(res, error instanceof InvalidLocalHistoryCursorError ? 400 : 503,
+        { ok: false, error: error instanceof InvalidLocalHistoryCursorError ? 'invalid_page_token' : 'local_history_unavailable' });
+    }
+  }
   const appId = deps.resolveAppId(session);
   if (!appId) return sendJson(res, 422, { ok: false, error: 'no_lark_app' });
   if (!deps.isTransportEnabled(session, appId)) {

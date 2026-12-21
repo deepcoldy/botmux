@@ -137,7 +137,7 @@ import { join, basename, dirname, delimiter, relative, extname, isAbsolute, reso
 import { resolveBotmuxWrapperBinDir, prependBotmuxBin } from './core/botmux-wrapper.js';
 import { sessionIdentityBinDir, publishActiveTurn, canonicalPathNearest, GIT_ASKPASS_BASENAME, prepareTurnGitConfigEnv, resolveBytedcliAuditRunnerRuntime } from './core/cli-identity.js';
 import { workerCliExecutionReport } from './core/cli-execution-mode.js';
-import { prepareLarkToolEnv, usesLarkToolBinding, cleanupLarkToolBinding, larkToolBindingPath, resolveLarkToolDataDir, resolveIdentityStorageModel, larkToolLoopbackService, type WorkflowLarkBindingMode } from './core/lark-tool-binding.js';
+import { prepareLarkToolEnv, usesLarkToolBinding, larkToolIdentityEnabled, cleanupLarkToolBinding, larkToolBindingPath, resolveLarkToolDataDir, resolveIdentityStorageModel, larkToolLoopbackService, type WorkflowLarkBindingMode } from './core/lark-tool-binding.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { protectedResultProfileAvailable } from './services/protected-result-delivery.js';
 import { tokenStoreProtection, capabilityOn, larkUserNative } from './services/trigger-user-auth.js';
@@ -50121,7 +50121,9 @@ async function spawnCliBody(
     // otherwise override the frozen values, restoring send capability for a
     // core-only bot or an HTTP virtual session. The host-owned session context
     // is authoritative here — these keys cannot be overridden from config.
-    const noTransport = !sessionLarkTransportEnabled({ chatId: cfg.chatId, apiOnly: cfg.apiOnly });
+    // Private scheduled executions have no chat UI but keep their explicit
+    // result relay and managed tools. HTTP/headless execution remains withheld.
+    const noTransport = !larkToolIdentityEnabled({ chatId: cfg.chatId, apiOnly: cfg.apiOnly });
     if (noTransport) {
       delete mergedEnv.BOTMUX_LARK_APP_SECRET;
       mergedEnv.BOTMUX_API_ONLY = '1';
@@ -51071,7 +51073,9 @@ async function spawnCliBody(
   // removed force-isolation rule ever confined; the policy-off migration arm is
   // scoped to it so an ordinary transport-enabled chat is never subjected to the
   // tombstone requirement (no false kills).
-  const noTransportSession = !sessionLarkTransportEnabled({ chatId: cfg.chatId, apiOnly: cfg.apiOnly });
+  // The migration scope and execution prompts keep their original capability
+  // profile for private schedules; chat-side UI is gated independently.
+  const noTransportSession = !larkToolIdentityEnabled({ chatId: cfg.chatId, apiOnly: cfg.apiOnly });
   const attentionSendSupportedForLaunch = attentionSendSupported({
     noTransport: noTransportSession,
     coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
@@ -52729,7 +52733,7 @@ async function spawnCliBody(
     // No-transport (apiOnly core-only bot OR HTTP virtual chat): drop the
     // send/@/silence collaboration routing block for injectsSessionContext
     // adapters (claude-code/genius/grok build it via buildBotmuxSystemPromptText).
-    // Reuses the same predicate computed above for the persistent-pane guard.
+    // Private scheduled results retain the send contract without a chat UI.
     noTransport: noTransportSession,
     attentionSendSupported: attentionSendSupportedForLaunch,
     // Trigger-user auth on → the system prompt gains the credential-boundary
@@ -54374,7 +54378,9 @@ async function spawnCliBody(
     // (buildFsPolicy independently re-gates roleLibrarySubtree on larkTransport;
     // this mirror keeps the worker from resolving/diagnosing a subtree the policy
     // will discard.)
-    const larkTransportEnabled = sessionLarkTransportEnabled({ chatId: cfg.chatId, apiOnly: cfg.apiOnly });
+    // This legacy policy field controls credential/role identity, not chat UI.
+    // Preserve the private scheduler's execution identity and existing grants.
+    const larkTransportEnabled = larkToolIdentityEnabled({ chatId: cfg.chatId, apiOnly: cfg.apiOnly });
     // Own role-library subtree, plus the ONE diagnosable failure mode of keying it
     // on appId: a deployment that named the per-bot dir something else (the layout
     // pre-2026-07 runbooks used) gets no rule, and "the role system EPERMs" is

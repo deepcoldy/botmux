@@ -200,6 +200,7 @@ import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.j
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
 import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
 import { handleBytedcliFailureReportsApi } from './dashboard/bytedcli-failure-reports-api.js';
+import { localSessionHistoryAllowed } from './dashboard/session-history-local.js';
 import { handleBytedcliConfigApi } from './dashboard/bytedcli-config-api.js';
 import { handleFeedbackExtensionApi } from './dashboard/feedback-extension-api.js';
 import { getFeedbackStorage, closeFeedbackStorage } from './services/feedback-storage.js';
@@ -8530,11 +8531,22 @@ const server = createServer(async (req, res) => {
     // 会话历史（飞书消息实时拉取）。不在公开读白名单 → 只读访客 401。
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history$/))) {
       const sid = decodeURIComponent(m[1]);
+      if (!localSessionHistoryAllowed(aggregator.getSession(sid)?.chatId as string | undefined, legacyAuthed)) {
+        return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
+      }
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
       const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/history${url.search ?? ''}`, { method: 'GET' });
+      const historyBody = await upstream.text();
+      // A stale/missing aggregate row must not let the Feishu-history capability
+      // widen into native local transcripts after the owning daemon resolves it.
+      if (!legacyAuthed) {
+        let local = false;
+        try { local = JSON.parse(historyBody).source === 'local'; } catch { /* preserve the upstream error */ }
+        if (local) return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
+      }
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
-      res.end(await upstream.text());
+      res.end(historyBody);
       return;
     }
 
