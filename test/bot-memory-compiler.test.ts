@@ -4386,7 +4386,9 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       compiledWiki: { root: legacyWiki },
     }]);
 
-    // Seed a legacy pre-release state file with enabled:true but NO autoCompileArmed flag.
+    // Seed a legacy un-armed state file: enabled:true but NO autoCompileArmed flag.
+    // Older builds (intermediate PR builds and the released v3.82/v3.83 line) all
+    // wrote this shape, so the gate must not assume the state was never released.
     mkdirSync(stateDir, { recursive: true });
     const stateFile = join(
       stateDir,
