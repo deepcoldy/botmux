@@ -98,6 +98,9 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     writeHostOverloadAlertConfig: vi.fn((config) => {
       storedGlobal.hostOverloadAlert = config;
     }),
+    writePersonalSubstituteConfig: vi.fn((config) => {
+      storedGlobal.personalSubstitute = config;
+    }),
     writeScheduleBotGrantConfig: vi.fn(),
     patchGlobalTaskRoutingConfig: vi.fn((raw: unknown) => {
       const merged = raw && typeof raw === 'object' && !Array.isArray(raw)
@@ -140,6 +143,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     isLocale: ((v: unknown): v is 'zh' | 'en' => v === 'zh' || v === 'en'),
     validateCodexNotifierTargetBotAppId: vi.fn(async () => ({ ok: true as const })),
     validateHostOverloadAlertTargetBotAppId: vi.fn(async () => ({ ok: true as const })),
+    validatePersonalSubstituteTarget: vi.fn(async () => ({ ok: true as const })),
     installCodexNotifierHook: vi.fn(),
     isCodexNotifierPlatformSupported: vi.fn(() => true),
     ...overrides,
@@ -1617,6 +1621,88 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
     }, deps);
     expect(r.ok).toBe(true);
     expect(deps.writeHostOverloadAlertConfig).toHaveBeenCalledWith({ enabled: false });
+  });
+});
+
+describe('applySettingsWrite — personalSubstitute', () => {
+  it('validates and persists the full machine-wide policy', async () => {
+    const deps = makeDeps();
+    const personalSubstitute = {
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      enableGroup: true,
+      enableDm: false,
+      requireMention: true,
+      triggerPrefixes: ['/ai', '!ai'],
+      groupRequirePrefix: true,
+      ownerPresencePauseMinutes: 30,
+      customPrompt: 'Answer briefly',
+      readOnlyTools: true,
+    };
+    const result = await applySettingsWrite({ personalSubstitute }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.validatePersonalSubstituteTarget).toHaveBeenCalledWith('cli_target', personalSubstitute);
+    expect(deps.writePersonalSubstituteConfig).toHaveBeenCalledWith(personalSubstitute);
+  });
+
+  it('rejects prefix/command conflicts and invalid prompt controls without writing', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({
+      personalSubstitute: { enabled: true, targetBotAppId: 'cli_target', triggerPrefixes: ['/stop'] },
+    }, deps)).toEqual({ ok: false, error: 'personalSubstitute_trigger_conflict' });
+    expect(await applySettingsWrite({
+      personalSubstitute: { enabled: false, customPrompt: 'bad\u0000prompt' },
+    }, deps)).toEqual({ ok: false, error: 'invalid_personalSubstitute_customPrompt' });
+    expect(deps.writePersonalSubstituteConfig).not.toHaveBeenCalled();
+  });
+
+  it('merges a partial duty edit with the persisted target and rules', async () => {
+    const existing = {
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      triggerPrefixes: ['/ai'],
+      customPrompt: 'Existing',
+    };
+    const deps = makeDeps({ readGlobalConfig: vi.fn(() => ({ personalSubstitute: existing })) });
+    const result = await applySettingsWrite({
+      personalSubstitute: { dutyMode: { enabled: true, until: 123, allowMentionWithoutPrefix: true } },
+    }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.writePersonalSubstituteConfig).toHaveBeenCalledWith({
+      ...existing,
+      dutyMode: { enabled: true, until: 123, allowMentionWithoutPrefix: true },
+    });
+  });
+
+  it('persists an explicitly cleared signature instead of deleting it and reviving the default', async () => {
+    const deps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({
+        personalSubstitute: { enabled: false, ownerSendSignature: '旧签名' },
+      })),
+    });
+    const result = await applySettingsWrite({ personalSubstitute: { ownerSendSignature: '' } }, deps);
+    expect(result.ok).toBe(true);
+    expect(deps.writePersonalSubstituteConfig).toHaveBeenCalledWith({ enabled: false, ownerSendSignature: '' });
+  });
+
+  it('surfaces target validation errors and supports a disabled target clear', async () => {
+    const validatePersonalSubstituteTarget = vi.fn(async () => ({ ok: false as const, error: 'personalSubstitute_target_unknown' }));
+    const deps = makeDeps({ validatePersonalSubstituteTarget });
+    expect(await applySettingsWrite({
+      personalSubstitute: { enabled: true, targetBotAppId: 'cli_missing' },
+    }, deps)).toEqual({ ok: false, error: 'personalSubstitute_target_unknown' });
+    expect(deps.writePersonalSubstituteConfig).not.toHaveBeenCalled();
+
+    const clearDeps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({ personalSubstitute: { enabled: false, targetBotAppId: 'cli_target' } })),
+      validatePersonalSubstituteTarget: vi.fn(async () => ({ ok: true as const })),
+    });
+    expect((await applySettingsWrite({
+      personalSubstitute: { enabled: false, targetBotAppId: null, pauseCommand: '', customPrompt: '' },
+    }, clearDeps)).ok).toBe(true);
+    expect(clearDeps.writePersonalSubstituteConfig).toHaveBeenCalledWith({ enabled: false });
   });
 });
 

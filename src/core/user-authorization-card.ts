@@ -135,7 +135,7 @@ export function buildUserAuthorizationCard(input: {
         elements.push({
           tag: 'form', name: `oauth_${state.slice(0, 12)}`,
           elements: [
-            { tag: 'input', name: USER_OAUTH_CALLBACK_FIELD, input_type: 'text', width: 'fill', required: true, max_length: 8192, placeholder: { tag: 'plain_text', content: L.input } },
+            { tag: 'input', name: USER_OAUTH_CALLBACK_FIELD, input_type: 'text', width: 'fill', required: true, max_length: 1000, placeholder: { tag: 'plain_text', content: L.input } },
             { tag: 'button', name: 'oauth_callback_submit', text: { tag: 'plain_text', content: L.submit }, type: 'primary', width: 'fill', form_action_type: 'submit', behaviors: [{ type: 'callback', value: callbackValue(USER_OAUTH_SUBMIT_ACTION, state, input.cardId) }] },
           ],
         });

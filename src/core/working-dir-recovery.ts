@@ -27,9 +27,76 @@ import { scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRe
 import { logger } from '../utils/logger.js';
 
 export class MissingWorkingDirError extends Error {
+  /**
+   * Completion of the recovery card/notice triggered at the fork boundary.
+   * Only resolving true confirms delivery; undefined, false, rejection,
+   * absence, or a bounded-wait timeout are all unconfirmed.
+   */
+  recoveryPublication?: Promise<boolean | void>;
+
   constructor(readonly path: string) {
     super(`session working directory does not exist: ${path}`);
     this.name = 'MissingWorkingDirError';
+  }
+}
+
+interface TerminalMissingWorkingDirRefusal {
+  recoveryPublication?: Promise<boolean | void>;
+}
+
+function terminalMissingWorkingDirRefusal(err: unknown): TerminalMissingWorkingDirRefusal | undefined {
+  let current: unknown = err;
+  const seen = new Set<unknown>();
+  while (current && (typeof current === 'object' || typeof current === 'function') && !seen.has(current)) {
+    seen.add(current);
+    if (current instanceof MissingWorkingDirError) return current;
+    if ((current as { name?: unknown }).name === 'MissingWorkingDirError') {
+      return current as TerminalMissingWorkingDirRefusal;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+/**
+ * Whether an error is the terminal "the session's working directory is gone"
+ * refusal ({@link MissingWorkingDirError}), walking `cause` for wrappers.
+ *
+ * The stable `name` check additionally recognises a duplicate module copy /
+ * cross-realm instance that `instanceof` would miss. Classification alone does
+ * not prove that the recovery notice was delivered; durable seeds must also
+ * await {@link waitForMissingWorkingDirRecoveryPublication} before retiring.
+ */
+export function isTerminalMissingWorkingDirError(err: unknown): boolean {
+  return terminalMissingWorkingDirRefusal(err) !== undefined;
+}
+
+const RECOVERY_PUBLICATION_WAIT_TIMEOUT_MS = 10_000;
+
+/**
+ * Wait briefly for the recovery publication carried by a missing-directory
+ * refusal. Only a publication that resolves literal true confirms delivery.
+ * Every other outcome returns false so durable redelivery state survives for a
+ * later retry (at worst producing a duplicate notice).
+ */
+export async function waitForMissingWorkingDirRecoveryPublication(
+  err: unknown,
+  timeoutMs = RECOVERY_PUBLICATION_WAIT_TIMEOUT_MS,
+): Promise<boolean> {
+  const publication = terminalMissingWorkingDirRefusal(err)?.recoveryPublication;
+  if (!publication) return false;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<false>(resolve => {
+    timer = setTimeout(resolve, timeoutMs, false);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([
+      publication.then(result => result === true, () => false),
+      timeout,
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -178,8 +245,38 @@ export async function publishWorkingDirRecovery(
   deps: WorkingDirRecoveryDeps,
   ctx: { turnId?: string; force?: boolean } = {},
 ): Promise<string | undefined> {
+  return (await publishWorkingDirRecoveryResult(ds, path, deps, ctx)).cardMessageId;
+}
+
+/**
+ * Delivery confirmation for the fork-boundary callback. Unlike the legacy card
+ * id API, this distinguishes a real card/text send from every no-op outcome.
+ * A deduped system retry, a superseded in-flight publish, and headless sessions
+ * are unconfirmed; durable state must survive those cases for a later retry.
+ */
+export async function publishWorkingDirRecoveryConfirmation(
+  ds: DaemonSession,
+  path: string,
+  deps: WorkingDirRecoveryDeps,
+  ctx: { turnId?: string; force?: boolean } = {},
+): Promise<boolean> {
+  return (await publishWorkingDirRecoveryResult(ds, path, deps, ctx)).delivered;
+}
+
+interface WorkingDirRecoveryPublicationResult {
+  delivered: boolean;
+  /** Preserve the legacy API: no id when a newer state replaced this one. */
+  cardMessageId?: string;
+}
+
+async function publishWorkingDirRecoveryResult(
+  ds: DaemonSession,
+  path: string,
+  deps: WorkingDirRecoveryDeps,
+  ctx: { turnId?: string; force?: boolean } = {},
+): Promise<WorkingDirRecoveryPublicationResult> {
   // Headless (HTTP API) sessions have no chat; their caller gets the error.
-  if (isHeadlessSessionChatId(ds.chatId)) return undefined;
+  if (isHeadlessSessionChatId(ds.chatId)) return { delivered: false };
   const loc = localeForBot(ds.larkAppId);
   const anchor = sessionAnchorId(ds);
   const replyOpts = { sourceSessionId: ds.session.sessionId };
@@ -198,18 +295,17 @@ export async function publishWorkingDirRecovery(
   if (isDocNativeSession(ds)) {
     // A document comment thread cannot carry a card.
     await deps.sessionReply(anchor, missingText(), 'text', ds.larkAppId, ctx.turnId, replyOpts);
-    return undefined;
+    return { delivered: true };
   }
   if (!ctx.force && ds.workingDirRecovery?.path === path) {
-    if (ctx.turnId?.startsWith('om_')) {
-      await deps.sessionReply(anchor, scrubText(t('worker.working_dir_missing_again', { path }, loc)), 'text', ds.larkAppId, ctx.turnId, replyOpts);
-    }
-    return undefined;
+    if (!ctx.turnId?.startsWith('om_')) return { delivered: false };
+    await deps.sessionReply(anchor, scrubText(t('worker.working_dir_missing_again', { path }, loc)), 'text', ds.larkAppId, ctx.turnId, replyOpts);
+    return { delivered: true };
   }
   const state: NonNullable<DaemonSession['workingDirRecovery']> = { path };
   ds.workingDirRecovery = state;
   state.rebuild = (await resolveDeletedWorktreeOrigin(path).catch(() => null)) ?? undefined;
-  if (ds.workingDirRecovery !== state) return undefined;
+  if (ds.workingDirRecovery !== state) return { delivered: false };
   const scanDirs = getProjectScanDirs(ds).filter(dir => existsSync(dir));
   const projects = scanDirs.length > 0 ? scanMultipleProjects(scanDirs, 3, repoPickerScanOptions()) : [];
   deps.lastRepoScan.set(ds.chatId, projects);
@@ -224,7 +320,10 @@ export async function publishWorkingDirRecovery(
   );
   try {
     const messageId = await deps.sessionReply(anchor, scrubCard(card), 'interactive', ds.larkAppId, ctx.turnId, replyOpts);
-    if (ds.workingDirRecovery !== state) return undefined;
+    // The card was accepted by Lark even if a newer forced publication owns
+    // the runtime state now. Confirm delivery, but preserve the legacy API's
+    // undefined card id for this superseded state.
+    if (ds.workingDirRecovery !== state) return { delivered: true };
     state.cardMessageId = messageId;
     ds.repoCardMessageId = messageId;
     // A staged opening restores its picker from the setup after a restart.
@@ -238,7 +337,7 @@ export async function publishWorkingDirRecovery(
         );
       }
     }
-    return messageId;
+    return { delivered: true, cardMessageId: messageId };
   } catch (err) {
     logger.warn(
       `[${ds.session.sessionId.substring(0, 8)}] working-dir recovery card for ${path} could not be published: `
@@ -248,6 +347,6 @@ export async function publishWorkingDirRecovery(
     // and this one still says what happened and how to move on.
     if (ds.workingDirRecovery === state) ds.workingDirRecovery = undefined;
     await deps.sessionReply(anchor, missingText(), 'text', ds.larkAppId, ctx.turnId, replyOpts);
-    return undefined;
+    return { delivered: true };
   }
 }

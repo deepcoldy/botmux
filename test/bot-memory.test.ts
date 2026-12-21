@@ -30,9 +30,11 @@ import { setIpcAuthSecret, setLarkAppId, startIpcServer } from '../src/core/dash
 import {
   initCompiledWiki,
   lintCompiledWiki,
+  prepareSessionWikiPointer,
   renderWikiL1Index,
   writeWikiInboxNote,
 } from '../src/core/wiki/index.js';
+import { parseWikiFrontmatter } from '../src/core/wiki/linter.js';
 import { withFileLock } from '../src/utils/file-lock.js';
 import {
   BOT_MEMORY_DEFAULT_MUTATION_MAX_BYTES,
@@ -45,27 +47,38 @@ import {
   __botMemoryCompilerBridge,
   abortBotMemoryCompile,
   addBotMemoryNote,
+  approveBotMemoryProposal,
   BOT_MEMORY_APP_HEADER,
   BOT_MEMORY_MAX_FILE_BYTES,
   BotMemoryError,
   compileBotMemory,
+  defaultBotMemoryTimeZone,
   deleteBotMemoryPage,
   disableBotMemory,
   enableBotMemory,
   getBotMemoryHistory,
   getBotMemoryOverview,
   getBotMemoryPage,
+  getBotMemoryProposal,
   inspectGitRepoState,
+  isBotMemoryScheduleDue,
   lintBotMemory,
   probeGitHead,
+  registerBotMemoryProposalHooks,
+  rejectBotMemoryProposal,
   resolveBotMemoryStateDir,
   rollbackBotMemory,
   saveBotMemoryPage,
+  setBotMemoryProposalCardRef,
   startBotMemoryScheduler,
   toMemorySlug,
+  triggerBotMemoryCompile,
   updateBotMemorySettings,
+  __testOnly_resetBotMemoryProposalHooks,
   type BotMemoryAnalyzerFactory,
+  type BotMemoryAutoCompileConfig,
   type BotMemoryOptions,
+  type ResolveBotMemoryProposalResult,
 } from '../src/services/bot-memory.js';
 import { readGlobalCompiledWikiStatus } from '../src/services/compiled-wiki-config-store.js';
 
@@ -888,6 +901,11 @@ describe('Bot long-term memory service', () => {
         workingDir: sandbox,
       }],
     });
+    await updateBotMemorySettings(
+      APP_ID,
+      { autoCompile: { enabled: true, approvalMode: 'auto', scheduleMode: 'interval' } },
+      compileOpts,
+    );
     const compiled = await compileBotMemory(APP_ID, compileOpts);
     expect(compiled.ok).toBe(true);
     expect(compiled.changed).toBe(true);
@@ -1042,8 +1060,15 @@ describe('Bot long-term memory service', () => {
     expect(histAfterRollback.commits.map((c) => c.sha)).toContain(v2Sha);
     expect(histAfterRollback.commits[0]!.sha).toBe(rolled.newCommitSha);
 
-    // Default autoCompile is enabled: true, intervalMinutes: 60
-    expect(enabled.autoCompile).toEqual({ enabled: true, intervalMinutes: 60 });
+    // Default autoCompile is enabled: true, daily 22:00, manual approval, intervalMinutes: 60
+    expect(enabled.autoCompile).toEqual({
+      enabled: true,
+      scheduleMode: 'daily',
+      time: '22:00',
+      timezone: defaultBotMemoryTimeZone(),
+      intervalMinutes: 60,
+      approvalMode: 'manual',
+    });
 
     // Settings validation (15-1440)
     for (const badInterval of [0, 14, 1441, 15.5, -10]) {
@@ -1055,10 +1080,17 @@ describe('Bot long-term memory service', () => {
     }
     const updatedSettings = await updateBotMemorySettings(
       APP_ID,
-      { autoCompile: { enabled: true, intervalMinutes: 30 } },
+      { autoCompile: { enabled: true, scheduleMode: 'interval', intervalMinutes: 30, approvalMode: 'auto' } },
       makeOpts(),
     );
-    expect(updatedSettings.autoCompile).toEqual({ enabled: true, intervalMinutes: 30 });
+    expect(updatedSettings.autoCompile).toEqual({
+      enabled: true,
+      scheduleMode: 'interval',
+      time: '22:00',
+      timezone: defaultBotMemoryTimeZone(),
+      intervalMinutes: 30,
+      approvalMode: 'auto',
+    });
 
     // Lint endpoint updates lastLintStatus
     const lintRes = await lintBotMemory(APP_ID, makeOpts());
@@ -1196,6 +1228,11 @@ describe('Bot long-term memory service', () => {
     expect(await inspectGitRepoState(wikiRoot, fakeHome)).toBe('git_error');
 
     // Write & compile MUST fail with 500 git_commit_failed and roll back completely (never silently degrade to no_git)
+    await updateBotMemorySettings(
+      APP_ID,
+      { autoCompile: { enabled: true, approvalMode: 'auto' } },
+      makeOpts(),
+    );
     await expectMemoryError(
       saveBotMemoryPage(APP_ID, { title: '不应落盘的页', category: 'topic', body: '正文' }, makeOpts()),
       500,
@@ -1420,6 +1457,7 @@ describe('Bot long-term memory service', () => {
 
     const fixedNow = () => new Date('2026-12-19T08:00:00.000Z');
     const opts = makeOpts({ now: fixedNow, analyzerFactory: createMockMemoryAnalyzer() });
+    await updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, approvalMode: 'auto' } }, opts);
 
     const firstNote = await addBotMemoryNote(APP_ID, {
       title: '每日构建提醒',
@@ -1768,6 +1806,7 @@ describe('Bot long-term memory service', () => {
 
     const fixedNow = () => new Date('2026-12-19T08:00:00.000Z');
     const baseOpts = makeOpts({ now: fixedNow, analyzerFactory: createMockMemoryAnalyzer() });
+    await updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, approvalMode: 'auto' } }, baseOpts);
 
     const first = await addBotMemoryNote(APP_ID, {
       title: '同日冲突便签',
@@ -2159,7 +2198,14 @@ describe('Bot long-term memory service', () => {
     const writtenBuf = readFileSync(stateFile);
     expect(writtenBuf.byteLength).toBeLessThanOrEqual(Math.floor(1.5 * 1024 * 1024));
     const reloaded = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
-    expect(reloaded.autoCompile).toEqual({ enabled: false, intervalMinutes: 180 });
+    expect(reloaded.autoCompile).toEqual({
+      enabled: false,
+      scheduleMode: 'daily',
+      time: '22:00',
+      timezone: defaultBotMemoryTimeZone(),
+      intervalMinutes: 180,
+      approvalMode: 'manual',
+    });
     expect(reloaded.autoCompileUserDisabled).toBe(true);
     expect(reloaded.runSeq).toBe(7);
     expect(reloaded.latestRunGeneration).toBe(9);
@@ -2565,7 +2611,14 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
     expect(r1.headers.get('cache-control')).toBe('no-store');
     const r1Body = await r1.json();
     expect(r1Body.enabled).toBe(false);
-    expect(r1Body.autoCompile).toEqual({ enabled: false, intervalMinutes: 60 });
+    expect(r1Body.autoCompile).toEqual({
+      enabled: false,
+      scheduleMode: 'daily',
+      time: '22:00',
+      timezone: defaultBotMemoryTimeZone(),
+      intervalMinutes: 60,
+      approvalMode: 'manual',
+    });
     expect(r1Body.compiler).toMatchObject({ mode: 'bot-cli', available: true, status: 'idle' });
 
     // 2. POST /memory/enable
@@ -2600,7 +2653,12 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
     expect(r5.status).toBe(200);
     expect((await r5.json()).path).toMatch(/^inbox\//);
 
-    // 6a. POST /memory/compile (default non-blocking -> 202 Accepted)
+    // 6a. POST /memory/compile (direct auto-approve mode for end-to-end write test)
+    await updateBotMemorySettings(
+      APP_ID,
+      { autoCompile: { enabled: true, approvalMode: 'auto' } },
+      { homeDir: fakeHome, dataDir, stateDir: resolveBotMemoryStateDir(dataDir, fakeHome), loadedBotsConfigPath: botsPath },
+    );
     const r6Async = await fetch(`${base}/compile`, { method: 'POST', headers: authHeaders, body: '{}' });
     expect(r6Async.status).toBe(202);
     const accepted = await r6Async.json();
@@ -2655,7 +2713,14 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
       body: JSON.stringify({ autoCompile: { enabled: true, intervalMinutes: 45 } }),
     });
     expect(r10.status).toBe(200);
-    expect((await r10.json()).autoCompile).toEqual({ enabled: true, intervalMinutes: 45 });
+    expect((await r10.json()).autoCompile).toEqual({
+      enabled: true,
+      scheduleMode: 'daily',
+      time: '22:00',
+      timezone: defaultBotMemoryTimeZone(),
+      intervalMinutes: 45,
+      approvalMode: 'auto',
+    });
 
     // 11. DELETE /memory/page?path=...&etag=...
     const latestPage = await (await fetch(`${base}/page?${new URLSearchParams({ path: created.path })}`)).json();
@@ -2775,6 +2840,11 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
     chmodSync(fakeGitScript, 0o755);
 
     const prevPath = process.env.PATH ?? '';
+    await updateBotMemorySettings(
+      APP_ID,
+      { autoCompile: { enabled: true, approvalMode: 'auto' } },
+      { homeDir: fakeHome, dataDir, stateDir: resolveBotMemoryStateDir(dataDir, fakeHome), loadedBotsConfigPath: botsPath },
+    );
     vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
     try {
       const compileRes = await fetch(`${base}/compile`, {
@@ -2937,5 +3007,1243 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
     const st = JSON.parse(readFileSync(stateFile, 'utf8')) as { runSeq: number; activeRunId: string | null };
     expect(st.runSeq).toBe(0);
     expect(st.activeRunId).toBeNull();
+  });
+});
+
+describe('Bot memory scheduling & approval proposal lifecycle', () => {
+  let sandbox = '';
+  let fakeHome = '';
+  let dataDir = '';
+  let stateDir = '';
+  let botsPath = '';
+  let prevSessionDataDir: string | undefined;
+  const APP_ID = 'cli_mem_proposal_bot';
+
+  beforeEach(() => {
+    __testOnly_resetBotRegistry();
+    __testOnly_resetBotMemoryProposalHooks();
+    sandbox = mkdtempSync(join(tmpdir(), 'botmux-mem-prop-'));
+    fakeHome = join(sandbox, 'home');
+    dataDir = join(fakeHome, '.botmux', 'sessions');
+    stateDir = join(sandbox, 'mem-state');
+    botsPath = join(fakeHome, '.botmux', 'bots.json');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    // Bun's vi shim does not support spying on accessor properties; the
+    // config.session.dataDir setter writes SESSION_DATA_DIR, so set it directly.
+    prevSessionDataDir = process.env.SESSION_DATA_DIR;
+    config.session.dataDir = dataDir;
+    setupTestBots();
+  });
+
+  afterEach(() => {
+    __testOnly_resetBotMemoryProposalHooks();
+    abortBotMemoryCompile();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    if (prevSessionDataDir === undefined) {
+      delete process.env.SESSION_DATA_DIR;
+    } else {
+      process.env.SESSION_DATA_DIR = prevSessionDataDir;
+    }
+    __testOnly_resetBotRegistry();
+    if (sandbox) rmSync(sandbox, { recursive: true, force: true });
+  });
+
+  function setupTestBots(): void {
+    const entry = {
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'PropBot',
+      cliId: 'codex',
+    };
+    const dir = join(fakeHome, '.botmux');
+    mkdirSync(dir, { recursive: true });
+    const raw = JSON.stringify([entry], null, 2);
+    writeFileSync(botsPath, raw, 'utf8');
+    vi.stubEnv('BOTS_CONFIG', botsPath);
+    __testOnly_resetBotRegistry();
+    for (const bot of loadBotConfigs()) {
+      registerBot(bot);
+    }
+  }
+
+  function makeOpts(extra?: Partial<BotMemoryOptions>): BotMemoryOptions {
+    return {
+      homeDir: fakeHome,
+      dataDir,
+      stateDir,
+      loadedBotsConfigPath: botsPath,
+      ...extra,
+    };
+  }
+
+  it('isBotMemoryScheduleDue handles daily, weekly, interval, timezone, cross-day, and non-scheduled weekdays', () => {
+    const baseCfg: BotMemoryAutoCompileConfig = {
+      enabled: true,
+      scheduleMode: 'daily',
+      time: '22:00',
+      timezone: 'Asia/Shanghai', // UTC+8
+      intervalMinutes: 60,
+      approvalMode: 'manual',
+    };
+
+    // 2026-12-19 13:59 UTC == 21:59 CST (before 22:00)
+    expect(isBotMemoryScheduleDue(baseCfg, null, Date.parse('2026-12-19T13:59:00.000Z'))).toBe(false);
+    // 2026-12-19 14:00 UTC == 22:00 CST (exact dueAt)
+    expect(isBotMemoryScheduleDue(baseCfg, null, Date.parse('2026-12-19T14:00:00.000Z'))).toBe(true);
+    // Already triggered in this window (14:05 UTC)
+    expect(isBotMemoryScheduleDue(
+      baseCfg,
+      '2026-12-19T14:05:00.000Z',
+      Date.parse('2026-12-19T15:00:00.000Z'),
+    )).toBe(false);
+    // Triggered yesterday (2026-12-18 14:05 UTC) -> due today after 14:00 UTC
+    expect(isBotMemoryScheduleDue(
+      baseCfg,
+      '2026-12-18T14:05:00.000Z',
+      Date.parse('2026-12-19T14:01:00.000Z'),
+    )).toBe(true);
+
+    // America/Los_Angeles (PST = UTC-8 in December): 22:00 PST on 2026-12-19 == 2026-12-20 06:00 UTC
+    const laCfg: BotMemoryAutoCompileConfig = { ...baseCfg, timezone: 'America/Los_Angeles' };
+    expect(isBotMemoryScheduleDue(laCfg, null, Date.parse('2026-12-20T05:59:00.000Z'))).toBe(false);
+    expect(isBotMemoryScheduleDue(laCfg, null, Date.parse('2026-12-20T06:00:00.000Z'))).toBe(true);
+    expect(isBotMemoryScheduleDue(
+      laCfg,
+      '2026-12-19T06:05:00.000Z',
+      Date.parse('2026-12-20T06:01:00.000Z'),
+    )).toBe(true);
+
+    // Weekly mode: [1, 3, 5] (Mon, Wed, Fri). 2026-12-19 is Saturday (6); 2026-12-21 is Monday (1).
+    const weeklyCfg: BotMemoryAutoCompileConfig = {
+      ...baseCfg,
+      scheduleMode: 'weekly',
+      weekdays: [1, 3, 5],
+    };
+    expect(isBotMemoryScheduleDue(weeklyCfg, null, Date.parse('2026-12-19T15:00:00.000Z'))).toBe(false); // Sat
+    expect(isBotMemoryScheduleDue(weeklyCfg, null, Date.parse('2026-12-20T15:00:00.000Z'))).toBe(false); // Sun
+    expect(isBotMemoryScheduleDue(weeklyCfg, null, Date.parse('2026-12-21T13:59:00.000Z'))).toBe(false); // Mon before 22:00
+    expect(isBotMemoryScheduleDue(weeklyCfg, null, Date.parse('2026-12-21T14:00:00.000Z'))).toBe(true);  // Mon at 22:00
+
+    // Interval mode
+    const intervalCfg: BotMemoryAutoCompileConfig = { ...baseCfg, scheduleMode: 'interval', intervalMinutes: 30 };
+    expect(isBotMemoryScheduleDue(intervalCfg, null, Date.parse('2026-12-19T10:00:00.000Z'))).toBe(true);
+    expect(isBotMemoryScheduleDue(
+      intervalCfg,
+      '2026-12-19T09:31:00.000Z',
+      Date.parse('2026-12-19T10:00:00.000Z'),
+    )).toBe(false);
+    expect(isBotMemoryScheduleDue(
+      intervalCfg,
+      '2026-12-19T09:30:00.000Z',
+      Date.parse('2026-12-19T10:00:00.000Z'),
+    )).toBe(true);
+  });
+
+  it('validates scheduleMode, time, timezone, weekdays, approvalMode, and preserves legacy interval mode', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+
+    await expectMemoryError(
+      updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, scheduleMode: 'cron' as 'daily' } }, makeOpts()),
+      400,
+      'invalid_schedule_mode',
+    );
+    await expectMemoryError(
+      updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, time: '25:00' } }, makeOpts()),
+      400,
+      'invalid_time',
+    );
+    await expectMemoryError(
+      updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, timezone: 'Mars/Phobos' } }, makeOpts()),
+      400,
+      'invalid_timezone',
+    );
+    await expectMemoryError(
+      updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, weekdays: [] } }, makeOpts()),
+      400,
+      'invalid_weekdays',
+    );
+    await expectMemoryError(
+      updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, weekdays: [1, 7] } }, makeOpts()),
+      400,
+      'invalid_weekdays',
+    );
+    await expectMemoryError(
+      updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, approvalMode: 'yolo' as 'manual' } }, makeOpts()),
+      400,
+      'invalid_approval_mode',
+    );
+
+    const updated = await updateBotMemorySettings(
+      APP_ID,
+      {
+        autoCompile: {
+          enabled: true,
+          scheduleMode: 'weekly',
+          time: '09:30',
+          weekdays: [5, 1, 3, 1],
+          timezone: 'Asia/Shanghai',
+          intervalMinutes: 45,
+          approvalMode: 'manual',
+        },
+      },
+      makeOpts(),
+    );
+    expect(updated.autoCompile).toEqual({
+      enabled: true,
+      scheduleMode: 'weekly',
+      time: '09:30',
+      weekdays: [1, 3, 5],
+      timezone: 'Asia/Shanghai',
+      intervalMinutes: 45,
+      approvalMode: 'manual',
+    });
+
+    // Legacy state file without scheduleMode (with explicit intervalMinutes) smoothly infers 'interval'
+    const stateFile = join(
+      stateDir,
+      `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`,
+    );
+    writeFileSync(stateFile, JSON.stringify({
+      version: 1,
+      autoCompile: { enabled: true, intervalMinutes: 45 },
+      autoCompileUserDisabled: false,
+    }), 'utf8');
+    const reloaded = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+    expect(reloaded.autoCompile.enabled).toBe(false);
+    expect(reloaded.autoCompileArmed).toBe(false);
+    expect(reloaded.autoCompile.scheduleMode).toBe('interval');
+    expect(reloaded.autoCompile.intervalMinutes).toBe(45);
+    expect(reloaded.autoCompile.approvalMode).toBe('manual');
+  });
+
+  it('manual mode creates pendingProposal without writing formal pages, enforces Gate 4, skips empty ops, and blocks duplicate triggers', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+    const existing = await saveBotMemoryPage(
+      APP_ID,
+      { title: '工作流偏好', category: 'preference', body: '默认使用 Bun 1.4.4。' },
+      makeOpts(),
+    );
+    const note = await addBotMemoryNote(
+      APP_ID,
+      { title: '补充偏好', kind: 'preference', body: '审批后再写入正式记忆。' },
+      makeOpts(),
+    );
+
+    const hookEvents: string[] = [];
+    registerBotMemoryProposalHooks({
+      onCreated: async (_appId, proposal) => {
+        hookEvents.push(`created:${proposal.id}`);
+        return { cardMessageId: 'om_card_123', ownerOpenId: 'ou_owner_abc' };
+      },
+      onResolved: async (_appId, proposal) => {
+        hookEvents.push(`resolved:${proposal.status}`);
+      },
+    });
+
+    // 1. Secret leak Gate 4 check refuses to create a proposal
+    await expectMemoryError(
+      compileBotMemory(APP_ID, makeOpts({
+        analyzerFactory: () => ({
+          async analyze() {
+            return JSON.stringify({
+              operations: [{
+                action: 'create',
+                category: 'topic',
+                title: 'Leak Page',
+                body: 'api_key="super-secret-value-123456"',
+                sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`],
+              }],
+              consumedInbox: [note.path],
+              consumedTraces: [],
+              skippedTraces: [],
+            });
+          },
+        }),
+      })),
+      409,
+      'lint_failed',
+    );
+    expect((await getBotMemoryOverview(APP_ID, makeOpts())).pendingProposal).toBeNull();
+    expect(hookEvents).toEqual([]);
+
+    // 2. Empty operations (with skipped trace) do NOT create a proposal or invoke onCreated
+    const traceRoot = join(fakeHome, '.botmux', 'oncall-traces');
+    const emptySessDir = join(traceRoot, '2026-12-19', 's-empty-op');
+    mkdirSync(emptySessDir, { recursive: true });
+    writeFileSync(join(emptySessDir, 'meta.json'), JSON.stringify({
+      sessionId: 'sess-empty-op',
+      larkAppId: APP_ID,
+      chatId: 'oc_2222222222222222',
+      chatType: 'group',
+      status: 'closed',
+      createdAt: '2026-12-19T08:00:00.000Z',
+    }), 'utf8');
+    writeFileSync(join(emptySessDir, 'summary.json'), JSON.stringify({
+      sessionId: 'sess-empty-op',
+      larkAppId: APP_ID,
+      chatId: 'oc_2222222222222222',
+      signal: 'TRIVIAL_CHAT',
+      finding: '无需写入长期记忆。',
+    }), 'utf8');
+    writeFileSync(join(emptySessDir, 'events.jsonl'), `${JSON.stringify({
+      type: 'turn',
+      conversationDelta: { messages: [{ role: 'user', text: '你好' }] },
+    })}\n`, 'utf8');
+    const botsWithTrace = JSON.parse(readFileSync(botsPath, 'utf8')) as Array<Record<string, unknown>>;
+    botsWithTrace[0]!.defaultOncall = { traceDir: '~/.botmux/oncall-traces', traceRetentionDays: 30, traceScope: 'all_chats' };
+    writeFileSync(botsPath, JSON.stringify(botsWithTrace, null, 2), 'utf8');
+    __testOnly_resetBotRegistry();
+    for (const bot of loadBotConfigs()) registerBot(bot);
+
+    const emptyRes = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [],
+            consumedInbox: [],
+            consumedTraces: [],
+            skippedTraces: ['sess-empty-op'],
+          });
+        },
+      }),
+    }));
+    expect(emptyRes.changed).toBe(false);
+    expect(emptyRes.overview.pendingProposal).toBeNull();
+    expect(hookEvents).toEqual([]);
+
+    // 3. Valid manual-mode compile produces pendingProposal without modifying wiki or inbox
+    let analyzerCalls = 0;
+    const analyzerFactory: BotMemoryAnalyzerFactory = () => ({
+      async analyze() {
+        analyzerCalls += 1;
+        return JSON.stringify({
+          operations: [
+            {
+              action: 'update',
+              targetPath: existing.path,
+              title: '工作流偏好',
+              summary: '补充审批流程要求',
+              body: '默认使用 Bun 1.4.4。\n\n审批后再写入正式记忆。',
+              sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`],
+            },
+            {
+              action: 'create',
+              category: 'decision',
+              title: '采用提案审批流',
+              summary: '所有自动整理先生成提案',
+              body: '默认 approvalMode 为 manual。',
+              sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`],
+            },
+          ],
+          consumedInbox: [note.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const compiled = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory }));
+    expect(compiled.changed).toBe(false);
+    expect(compiled.overview.pendingProposal).not.toBeNull();
+    const proposal = compiled.overview.pendingProposal!;
+    expect(proposal.status).toBe('pending');
+    expect(proposal.nonce).toMatch(/^[0-9a-f]{32}$/);
+    expect(proposal.cardMessageId).toBe('om_card_123');
+    expect(proposal.ownerOpenId).toBe('ou_owner_abc');
+    expect(proposal.changes).toHaveLength(2);
+    expect(proposal.changes[0]).toMatchObject({
+      action: 'update',
+      path: existing.path,
+      beforeEtag: existing.etag,
+    });
+    expect(proposal.changes[0]!.diffPreview).toContain('+审批后再写入正式记忆。');
+    expect(proposal.changes[0]!.addedLines).toBeGreaterThanOrEqual(1);
+    expect(proposal.changes[1]).toMatchObject({
+      action: 'create',
+      beforeEtag: null,
+      beforeBody: '',
+    });
+    expect(hookEvents).toEqual([`created:${proposal.id}`]);
+
+    // Formal page and inbox remain untouched
+    expect((await getBotMemoryPage(APP_ID, existing.path, makeOpts())).body.trim()).toBe('默认使用 Bun 1.4.4。');
+    expect(existsSync(join(wikiRoot, note.path))).toBe(true);
+    expect(existsSync(join(wikiRoot, proposal.changes[1]!.path))).toBe(false);
+
+    // 4. Duplicate manual trigger is blocked with 409 proposal_pending
+    await expectMemoryError(
+      compileBotMemory(APP_ID, makeOpts({ analyzerFactory })),
+      409,
+      'proposal_pending',
+    );
+    // Scheduler also skips silently while proposal is pending
+    const scheduler = startBotMemoryScheduler({
+      getAppId: () => APP_ID,
+      getDataDir: () => dataDir,
+      getHomeDir: () => fakeHome,
+      stateDir,
+      analyzerFactory,
+      pollIntervalMs: 60_000,
+    });
+    await scheduler.tick();
+    await scheduler.stop();
+    expect(analyzerCalls).toBe(1);
+
+    // 5. Wrong cardNonce / cardMessageId rejected without altering proposal
+    await expectMemoryError(
+      approveBotMemoryProposal(APP_ID, proposal.id, makeOpts({ cardNonce: 'deadbeef' })),
+      403,
+      'invalid_card_nonce',
+    );
+    await expectMemoryError(
+      approveBotMemoryProposal(APP_ID, proposal.id, makeOpts({ cardMessageId: 'om_wrong' })),
+      403,
+      'invalid_card_message',
+    );
+    expect(getBotMemoryProposal(APP_ID, proposal.id, makeOpts())?.status).toBe('pending');
+
+    // 6. Approve applies changes, archives inbox, commits Git, clears pendingProposal, fires onResolved
+    const approved = await approveBotMemoryProposal(
+      APP_ID,
+      proposal.id,
+      makeOpts({ resolvedBy: 'lark:ou_owner_abc', cardNonce: proposal.nonce, cardMessageId: 'om_card_123' }),
+    );
+    expect(approved.ok).toBe(true);
+    expect(approved.proposal.status).toBe('applied');
+    expect(approved.proposal.resolvedBy).toBe('lark:ou_owner_abc');
+    expect(approved.proposal.commitSha).toMatch(/^[0-9a-f]{40}$/);
+    expect(approved.overview.pendingProposal).toBeNull();
+    expect(existsSync(join(wikiRoot, note.path))).toBe(false);
+    expect((await getBotMemoryPage(APP_ID, existing.path, makeOpts())).body).toContain('审批后再写入正式记忆。');
+    expect((await getBotMemoryPage(APP_ID, proposal.changes[1]!.path, makeOpts())).body).toContain('approvalMode');
+    expect(hookEvents).toEqual([`created:${proposal.id}`, 'resolved:applied']);
+
+    // Re-approving returns 409 proposal_not_pending
+    await expectMemoryError(
+      approveBotMemoryProposal(APP_ID, proposal.id, makeOpts()),
+      409,
+      'proposal_not_pending',
+    );
+  });
+
+  it('approve detects manual edit conflicts and wiki root switch conflicts without overwriting user content', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    const page = await saveBotMemoryPage(
+      APP_ID,
+      { title: '架构决策', category: 'decision', body: '初始正文。' },
+      makeOpts(),
+    );
+    const note = await addBotMemoryNote(APP_ID, { title: '更新决策', body: '拟新增内容。' }, makeOpts());
+
+    const compiled = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [{
+              action: 'update',
+              targetPath: page.path,
+              title: '架构决策',
+              summary: '拟更新摘要',
+              body: '初始正文。\n\n拟新增内容。',
+              sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`],
+            }],
+            consumedInbox: [note.path],
+            consumedTraces: [],
+            skippedTraces: [],
+          });
+        },
+      }),
+    }));
+    const proposal = compiled.overview.pendingProposal!;
+
+    // User manually edits page before approval
+    await saveBotMemoryPage(
+      APP_ID,
+      { path: page.path, title: '架构决策', body: '人工最新修改。', expectedEtag: page.etag },
+      makeOpts(),
+    );
+
+    await expectMemoryError(
+      approveBotMemoryProposal(APP_ID, proposal.id, makeOpts()),
+      409,
+      'proposal_conflict',
+    );
+    const stored = getBotMemoryProposal(APP_ID, proposal.id, makeOpts());
+    expect(stored?.status).toBe('conflict');
+    expect(stored?.conflictPaths).toEqual([page.path]);
+    expect((await getBotMemoryPage(APP_ID, page.path, makeOpts())).body.trim()).toBe('人工最新修改。');
+    expect((await getBotMemoryOverview(APP_ID, makeOpts())).pendingProposal).toBeNull();
+
+    // Now test wiki root switch conflict
+    const note2 = await addBotMemoryNote(APP_ID, { title: '切换测试', body: '准备切换根目录。' }, makeOpts());
+    const compiled2 = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [{
+              action: 'create',
+              category: 'topic',
+              title: 'Root Switch Topic',
+              body: '内容。',
+              sources: [`inbox:${note2.path.replace(/^inbox\/|\.md$/g, '')}`],
+            }],
+            consumedInbox: [note2.path],
+            consumedTraces: [],
+            skippedTraces: [],
+          });
+        },
+      }),
+    }));
+    const proposal2 = compiled2.overview.pendingProposal!;
+    const newRoot = join(sandbox, 'new-wiki-root');
+    mkdirSync(newRoot, { recursive: true });
+    initCompiledWiki(newRoot, { template: 'personal' });
+    await updateBotMemorySettings(APP_ID, { compiledWiki: { root: newRoot } }, makeOpts());
+
+    await expectMemoryError(
+      approveBotMemoryProposal(APP_ID, proposal2.id, makeOpts()),
+      409,
+      'proposal_conflict',
+    );
+    expect(getBotMemoryProposal(APP_ID, proposal2.id, makeOpts())?.status).toBe('conflict');
+  });
+
+  it('reject leaves formal pages and inbox intact and skips rejected trace keys to prevent re-proposing', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+    const note = await addBotMemoryNote(APP_ID, { title: '暂不写入', body: '保持在 inbox 中。' }, makeOpts());
+    const traceRoot = join(fakeHome, '.botmux', 'oncall-traces');
+    const sessDir = join(traceRoot, '2026-12-19', 's-reject-1');
+    mkdirSync(sessDir, { recursive: true });
+    writeFileSync(join(sessDir, 'meta.json'), JSON.stringify({
+      sessionId: 'sess-reject-1',
+      larkAppId: APP_ID,
+      chatId: 'oc_1111111111111111',
+      chatType: 'group',
+      status: 'open',
+      turnCount: 2,
+      createdAt: '2026-12-19T08:00:00.000Z',
+    }), 'utf8');
+    writeFileSync(join(sessDir, 'summary.json'), JSON.stringify({
+      sessionId: 'sess-reject-1',
+      larkAppId: APP_ID,
+      chatId: 'oc_1111111111111111',
+      signal: 'REJECT_TEST_SIGNAL',
+      finding: '被拒绝后不应立即重提。',
+    }), 'utf8');
+    writeFileSync(join(sessDir, 'events.jsonl'), `${JSON.stringify({
+      type: 'turn',
+      conversationDelta: { messages: [{ role: 'user', text: '测试拒绝跳过 trace' }] },
+    })}\n`, 'utf8');
+
+    // Enable trace dir via bots.json
+    const bots = JSON.parse(readFileSync(botsPath, 'utf8')) as Array<Record<string, unknown>>;
+    bots[0]!.defaultOncall = { traceDir: '~/.botmux/oncall-traces', traceRetentionDays: 30, traceScope: 'all_chats' };
+    writeFileSync(botsPath, JSON.stringify(bots, null, 2), 'utf8');
+    __testOnly_resetBotRegistry();
+    for (const bot of loadBotConfigs()) {
+      registerBot(bot);
+    }
+
+    const compiled = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [{
+              action: 'create',
+              category: 'topic',
+              title: '待拒绝提案',
+              body: '这条不应该写入。',
+              sources: [
+                `inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`,
+                'trace:sess-reject-1',
+              ],
+            }],
+            consumedInbox: [note.path],
+            consumedTraces: ['sess-reject-1'],
+            skippedTraces: [],
+          });
+        },
+      }),
+    }));
+    const proposal = compiled.overview.pendingProposal!;
+    expect(proposal.processedTraceKeys).toEqual(['sess-reject-1@t2']);
+
+    // Attach card ref and verify get/reject nonce guard
+    setBotMemoryProposalCardRef(APP_ID, proposal.id, { cardMessageId: 'om_rej_card', ownerOpenId: 'ou_1' }, makeOpts());
+    await expectMemoryError(
+      rejectBotMemoryProposal(APP_ID, proposal.id, makeOpts({ cardNonce: 'wrong' })),
+      403,
+      'invalid_card_nonce',
+    );
+
+    const rejected = await rejectBotMemoryProposal(
+      APP_ID,
+      proposal.id,
+      makeOpts({ resolvedBy: 'dashboard', cardNonce: proposal.nonce, cardMessageId: 'om_rej_card' }),
+    );
+    expect(rejected.proposal.status).toBe('rejected');
+    expect(rejected.overview.pendingProposal).toBeNull();
+    // Inbox intact, formal page not created
+    expect(existsSync(join(wikiRoot, note.path))).toBe(true);
+    expect(existsSync(join(wikiRoot, proposal.changes[0]!.path))).toBe(false);
+    // Trace key recorded in skippedTraces so it won't re-trigger immediately
+    const stateAfter = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+    expect(stateAfter.skippedTraces).toContain('sess-reject-1@t2');
+    expect(rejected.overview.stats.pendingTraceCount).toBe(0);
+  });
+
+  it('adversarial P-3A: rejecting an inbox-only proposal suppresses next-window re-proposals until the note is edited', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+    let fakeNow = Date.parse('2026-12-19T10:00:00.000Z');
+    const nowFn = () => new Date(fakeNow);
+    await updateBotMemorySettings(
+      APP_ID,
+      { autoCompile: { enabled: true, scheduleMode: 'interval', intervalMinutes: 30, approvalMode: 'manual' } },
+      makeOpts({ now: nowFn }),
+    );
+    const note = await addBotMemoryNote(APP_ID, { title: '拒绝后不重提', body: '原始内容。' }, makeOpts({ now: nowFn }));
+
+    let analyzerCalls = 0;
+    const analyzerFactory: BotMemoryAnalyzerFactory = () => ({
+      async analyze() {
+        analyzerCalls += 1;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: 'Rejected Inbox Topic',
+            body: '来自 inbox 的提案。',
+            sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`],
+          }],
+          consumedInbox: [note.path],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    const scheduler = startBotMemoryScheduler({
+      getAppId: () => APP_ID,
+      getDataDir: () => dataDir,
+      getHomeDir: () => fakeHome,
+      stateDir,
+      analyzerFactory,
+      now: nowFn,
+      pollIntervalMs: 60_000,
+    });
+    try {
+      await scheduler.tick();
+      expect(analyzerCalls).toBe(1);
+      const p1 = (await getBotMemoryOverview(APP_ID, makeOpts({ now: nowFn }))).pendingProposal!;
+      expect(p1.processedInboxKeys).toHaveLength(1);
+
+      const rejected = await rejectBotMemoryProposal(APP_ID, p1.id, makeOpts({ now: nowFn, resolvedBy: 'dashboard' }));
+      expect(rejected.overview.stats.inboxCount).toBe(0);
+      expect(existsSync(join(wikiRoot, note.path))).toBe(true);
+
+      // Advance past the next interval window: MUST NOT re-propose the unchanged note.
+      fakeNow += 60 * 60_000;
+      await scheduler.tick();
+      expect(analyzerCalls).toBe(1);
+      expect((await getBotMemoryOverview(APP_ID, makeOpts({ now: nowFn }))).pendingProposal).toBeNull();
+
+      // Editing the inbox note changes its content-hash key -> re-enters pending and triggers again.
+      const noteAbs = join(wikiRoot, note.path);
+      writeFileSync(noteAbs, readFileSync(noteAbs, 'utf8') + '\n用户补充的新内容。\n', 'utf8');
+      expect((await getBotMemoryOverview(APP_ID, makeOpts({ now: nowFn }))).stats.inboxCount).toBe(1);
+      fakeNow += 60 * 60_000;
+      await scheduler.tick();
+      expect(analyzerCalls).toBe(2);
+      expect((await getBotMemoryOverview(APP_ID, makeOpts({ now: nowFn }))).pendingProposal?.status).toBe('pending');
+    } finally {
+      await scheduler.stop();
+    }
+  });
+
+  it('adversarial P-1D: concurrent approve and reject on a disabled bot never emit a bogus conflict callback', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    const note = await addBotMemoryNote(APP_ID, { title: '并发禁用冲突', body: '测试禁用态竞态。' }, makeOpts());
+    const compiled = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [{
+              action: 'create',
+              category: 'topic',
+              title: 'Disabled Race Topic',
+              body: '正文。',
+              sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`],
+            }],
+            consumedInbox: [note.path],
+            consumedTraces: [],
+            skippedTraces: [],
+          });
+        },
+      }),
+    }));
+    const proposal = compiled.overview.pendingProposal!;
+    await disableBotMemory(APP_ID, makeOpts());
+
+    const resolvedStatuses: string[] = [];
+    registerBotMemoryProposalHooks({
+      onResolved: async (_appId, prop) => {
+        resolvedStatuses.push(prop.status);
+      },
+    });
+
+    const [rejectRes, approveRes] = await Promise.allSettled([
+      rejectBotMemoryProposal(APP_ID, proposal.id, makeOpts({ resolvedBy: 'dashboard' })),
+      approveBotMemoryProposal(APP_ID, proposal.id, makeOpts({ resolvedBy: 'lark:ou_owner' })),
+    ]);
+
+    const finalProp = getBotMemoryProposal(APP_ID, proposal.id, makeOpts());
+    expect(finalProp).not.toBeNull();
+    // Exactly ONE status transition event matching disk truth (never ["rejected", "conflict"]).
+    expect(resolvedStatuses).toEqual([finalProp!.status]);
+    if (finalProp!.status === 'rejected') {
+      expect(rejectRes.status).toBe('fulfilled');
+      expect(approveRes.status).toBe('rejected');
+      expect((approveRes as PromiseRejectedResult).reason).toMatchObject({
+        status: 409,
+        code: 'proposal_not_pending',
+      });
+    } else {
+      expect(finalProp!.status).toBe('conflict');
+      expect(approveRes.status).toBe('rejected');
+      expect(rejectRes.status).toBe('rejected');
+    }
+  });
+
+  it('adversarial P-1D enabled: reject serializes with approve before disk, store, ledger, and card settlement', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+    const note = await addBotMemoryNote(APP_ID, { title: '启用态并发审批', body: '只允许一个终态生效。' }, makeOpts());
+    const compiled = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [{
+              action: 'create',
+              category: 'decision',
+              title: 'Enabled Approval Race',
+              body: '磁盘与审批终态必须一致。',
+              sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`],
+            }],
+            consumedInbox: [note.path],
+            consumedTraces: [],
+            skippedTraces: [],
+          });
+        },
+      }),
+    }));
+    const proposal = compiled.overview.pendingProposal!;
+    const resolvedStatuses: string[] = [];
+    registerBotMemoryProposalHooks({
+      onResolved: async (_appId, prop) => {
+        resolvedStatuses.push(prop.status);
+      },
+    });
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-enabled-approval-race');
+    mkdirSync(fakeBin, { recursive: true });
+    const startedFlag = join(sandbox, 'enabled-approve-commit-started');
+    const releaseFlag = join(sandbox, 'enabled-approve-commit-release');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(fakeGitScript, [
+      '#!/bin/sh',
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "commit" ]; then',
+      `    touch "${startedFlag}"`,
+      `    while [ ! -f "${releaseFlag}" ]; do sleep 0.02; done`,
+      '    break',
+      '  fi',
+      'done',
+      `exec "${realGit}" "$@"`,
+      '',
+    ].join('\n'));
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    let approvePromise!: Promise<unknown>;
+    let rejectPromise!: Promise<unknown>;
+    try {
+      approvePromise = approveBotMemoryProposal(APP_ID, proposal.id, makeOpts({ resolvedBy: 'lark:ou_owner' }));
+      const deadline = Date.now() + 8_000;
+      while (!existsSync(startedFlag) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(existsSync(startedFlag)).toBe(true);
+
+      rejectPromise = rejectBotMemoryProposal(APP_ID, proposal.id, makeOpts({ resolvedBy: 'dashboard' }));
+      const bothSettled = Promise.allSettled([approvePromise, rejectPromise]);
+      // In the unfixed interleaving reject only needs the state lock, so this barrier
+      // proves its CAS has run while approve is still blocked inside the Git commit.
+      await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, 1_000, () => undefined);
+      writeFileSync(releaseFlag, 'go');
+      const [approveResult, rejectResult] = await bothSettled;
+
+      expect(approveResult.status).toBe('fulfilled');
+      expect(rejectResult.status).toBe('rejected');
+      expect((rejectResult as PromiseRejectedResult).reason).toMatchObject({
+        status: 409,
+        code: 'proposal_not_pending',
+      });
+      expect(getBotMemoryProposal(APP_ID, proposal.id, makeOpts())?.status).toBe('applied');
+      expect(resolvedStatuses).toEqual(['applied']);
+      expect(existsSync(join(wikiRoot, proposal.changes[0]!.path))).toBe(true);
+      expect(existsSync(join(wikiRoot, note.path))).toBe(false);
+      expect(readdirSync(join(wikiRoot, 'inbox', 'archive')).some((name) => name.endsWith('.md'))).toBe(true);
+      expect(execFileSync(realGit, ['-C', wikiRoot, 'log', '--format=%s'], { encoding: 'utf8' }))
+        .toContain(`memory proposal ${proposal.id}`);
+
+      const state = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+      const inboxKey = proposal.processedInboxKeys![0]!;
+      expect(state.processedInbox).toContain(inboxKey);
+      expect(state.skippedInbox).not.toContain(inboxKey);
+    } finally {
+      if (!existsSync(releaseFlag)) writeFileSync(releaseFlag, 'go');
+      vi.stubEnv('PATH', prevPath);
+      await Promise.allSettled([approvePromise, rejectPromise].filter(Boolean));
+    }
+  });
+
+  it('adversarial P-1E: approving skips archiving an inbox note edited while the proposal was pending', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+    const note = await addBotMemoryNote(APP_ID, { title: '待编辑便签', body: '初版内容。' }, makeOpts());
+    const compiled = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [{
+              action: 'create',
+              category: 'topic',
+              title: 'Edited Inbox Guard',
+              body: '基于初版提炼。',
+              sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`],
+            }],
+            consumedInbox: [note.path],
+            consumedTraces: [],
+            skippedTraces: [],
+          });
+        },
+      }),
+    }));
+    const proposal = compiled.overview.pendingProposal!;
+
+    // User appends new content to the inbox note BEFORE approving the proposal.
+    const noteAbs = join(wikiRoot, note.path);
+    writeFileSync(noteAbs, readFileSync(noteAbs, 'utf8') + '\n审批前人工新增的重要内容。\n', 'utf8');
+
+    const approved = await approveBotMemoryProposal(APP_ID, proposal.id, makeOpts({ resolvedBy: 'dashboard' }));
+    expect(approved.proposal.status).toBe('applied');
+    // Formal page was created, AND the edited inbox note stays on disk untouched for the next compile.
+    expect(existsSync(join(wikiRoot, proposal.changes[0]!.path))).toBe(true);
+    expect(existsSync(noteAbs)).toBe(true);
+    expect(readFileSync(noteAbs, 'utf8')).toContain('审批前人工新增的重要内容。');
+    expect(approved.overview.stats.inboxCount).toBe(1);
+  });
+
+  it('adversarial P-2F: corrupted proposal store surfaces issueCode proposal_store_corrupted in overview', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    const proposalFile = join(
+      stateDir,
+      `bot-memory-proposal-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`,
+    );
+    writeFileSync(proposalFile, '{not-valid-json', 'utf8');
+
+    const ov = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(ov.pendingProposal).toBeNull();
+    expect(ov.issueCode).toBe('proposal_store_corrupted');
+  });
+
+  it('late setBotMemoryProposalCardRef after Dashboard resolve attaches cardMessageId and refreshes resolved card', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    const note = await addBotMemoryNote(APP_ID, { title: '迟到卡片', body: '测试晚到刷新。' }, makeOpts());
+    const compiled = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [{
+              action: 'create',
+              category: 'topic',
+              title: 'Late Card Topic',
+              body: '正文。',
+              sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`],
+            }],
+            consumedInbox: [note.path],
+            consumedTraces: [],
+            skippedTraces: [],
+          });
+        },
+      }),
+    }));
+    const proposal = compiled.overview.pendingProposal!;
+
+    const resolvedCards: Array<{ status: string; cardMessageId?: string }> = [];
+    registerBotMemoryProposalHooks({
+      onResolved: async (_appId, prop) => {
+        resolvedCards.push({ status: prop.status, cardMessageId: prop.cardMessageId });
+      },
+    });
+
+    // Dashboard approves BEFORE Lark finishes returning cardMessageId.
+    await approveBotMemoryProposal(APP_ID, proposal.id, makeOpts({ resolvedBy: 'dashboard' }));
+    expect(resolvedCards).toEqual([{ status: 'applied', cardMessageId: undefined }]);
+
+    // Now the late card send returns cardMessageId -> attached to lastResolved & triggers refresh.
+    setBotMemoryProposalCardRef(
+      APP_ID,
+      proposal.id,
+      { cardMessageId: 'om_late_card_99', ownerOpenId: 'ou_owner_99' },
+      makeOpts(),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    const saved = getBotMemoryProposal(APP_ID, proposal.id, makeOpts());
+    expect(saved?.status).toBe('applied');
+    expect(saved?.cardMessageId).toBe('om_late_card_99');
+    expect(saved?.ownerOpenId).toBe('ou_owner_99');
+    expect(resolvedCards).toEqual([
+      { status: 'applied', cardMessageId: undefined },
+      { status: 'applied', cardMessageId: 'om_late_card_99' },
+    ]);
+  });
+
+  it('preserves cardMessageId arriving via setBotMemoryProposalCardRef during approve Git commit', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    const note = await addBotMemoryNote(APP_ID, { title: '审批中到达卡片', body: '验证不丢 cardMessageId。' }, makeOpts());
+    const compiled = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [{
+              action: 'create',
+              category: 'topic',
+              title: 'Card Arrives During Approve',
+              body: '审批期间到达的卡片引用必须保留。',
+              sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`],
+            }],
+            consumedInbox: [note.path],
+            consumedTraces: [],
+            skippedTraces: [],
+          });
+        },
+      }),
+    }));
+    const proposal = compiled.overview.pendingProposal!;
+    expect(proposal.cardMessageId).toBeUndefined();
+
+    const resolvedEvents: Array<{ status: string; cardMessageId?: string; ownerOpenId?: string }> = [];
+    registerBotMemoryProposalHooks({
+      onResolved: async (_appId, prop) => {
+        resolvedEvents.push({
+          status: prop.status,
+          cardMessageId: prop.cardMessageId,
+          ownerOpenId: prop.ownerOpenId,
+        });
+      },
+    });
+
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeBin = join(sandbox, 'fake-git-card-during-approve');
+    mkdirSync(fakeBin, { recursive: true });
+    const startedFlag = join(sandbox, 'card-during-approve-started');
+    const releaseFlag = join(sandbox, 'card-during-approve-release');
+    const fakeGitScript = join(fakeBin, 'git');
+    writeFileSync(fakeGitScript, [
+      '#!/bin/sh',
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "commit" ]; then',
+      `    touch "${startedFlag}"`,
+      `    while [ ! -f "${releaseFlag}" ]; do sleep 0.02; done`,
+      '    break',
+      '  fi',
+      'done',
+      `exec "${realGit}" "$@"`,
+      '',
+    ].join('\n'));
+    chmodSync(fakeGitScript, 0o755);
+
+    const prevPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${fakeBin}:${prevPath}`);
+    let approvePromise!: Promise<ResolveBotMemoryProposalResult>;
+    try {
+      approvePromise = approveBotMemoryProposal(APP_ID, proposal.id, makeOpts({ resolvedBy: 'dashboard' }));
+      const deadline = Date.now() + 8_000;
+      while (!existsSync(startedFlag) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(existsSync(startedFlag)).toBe(true);
+
+      setBotMemoryProposalCardRef(
+        APP_ID,
+        proposal.id,
+        { cardMessageId: 'om_arrived_during_approve', ownerOpenId: 'ou_during_approve' },
+        makeOpts(),
+      );
+      writeFileSync(releaseFlag, 'go');
+      const approved = await approvePromise;
+
+      expect(approved.proposal.status).toBe('applied');
+      expect(approved.proposal.cardMessageId).toBe('om_arrived_during_approve');
+      expect(approved.proposal.ownerOpenId).toBe('ou_during_approve');
+      const saved = getBotMemoryProposal(APP_ID, proposal.id, makeOpts());
+      expect(saved?.cardMessageId).toBe('om_arrived_during_approve');
+      expect(saved?.ownerOpenId).toBe('ou_during_approve');
+      expect(resolvedEvents).toEqual([
+        {
+          status: 'applied',
+          cardMessageId: 'om_arrived_during_approve',
+          ownerOpenId: 'ou_during_approve',
+        },
+      ]);
+    } finally {
+      if (!existsSync(releaseFlag)) writeFileSync(releaseFlag, 'go');
+      vi.stubEnv('PATH', prevPath);
+      await Promise.allSettled([approvePromise].filter(Boolean));
+    }
+  });
+
+  it('manual compile does not advance lastScheduledTriggerAt watermark (interval scheduler still fires on schedule)', async () => {
+    let fakeNowMs = Date.parse('2026-12-20T09:00:00.000Z');
+    const now = () => new Date(fakeNowMs);
+    await enableBotMemory(APP_ID, {}, makeOpts({ now }));
+    await updateBotMemorySettings(
+      APP_ID,
+      {
+        autoCompile: {
+          enabled: true,
+          scheduleMode: 'interval',
+          intervalMinutes: 60,
+          approvalMode: 'auto',
+        },
+      },
+      makeOpts({ now }),
+    );
+
+    let analyzerCalls = 0;
+    let nextNotePath = '';
+    const analyzerFactory = () => ({
+      async analyze() {
+        analyzerCalls += 1;
+        return JSON.stringify({
+          operations: [{
+            action: 'create',
+            category: 'topic',
+            title: `Topic ${analyzerCalls}`,
+            body: `内容 ${analyzerCalls}`,
+            sources: [`inbox:${nextNotePath.replace(/^inbox\/|\.md$/g, '')}`],
+          }],
+          consumedInbox: [nextNotePath],
+          consumedTraces: [],
+          skippedTraces: [],
+        });
+      },
+    });
+
+    // 09:00 scheduled compile runs and sets lastScheduledTriggerAt = 09:00.
+    const note1 = await addBotMemoryNote(APP_ID, { title: '09:00 便签', body: '定时运行。' }, makeOpts({ now }));
+    nextNotePath = note1.path;
+    await triggerBotMemoryCompile(APP_ID, makeOpts({ now, analyzerFactory }), { wait: true, trigger: 'scheduled' });
+    expect(analyzerCalls).toBe(1);
+    expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).lastScheduledTriggerAt)
+      .toBe('2026-12-20T09:00:00.000Z');
+
+    // 09:50 manual compile (auto mode) MUST NOT advance lastScheduledTriggerAt.
+    fakeNowMs = Date.parse('2026-12-20T09:50:00.000Z');
+    const note2 = await addBotMemoryNote(APP_ID, { title: '09:50 手动便签', body: '手动整理。' }, makeOpts({ now }));
+    nextNotePath = note2.path;
+    await compileBotMemory(APP_ID, makeOpts({ now, analyzerFactory }));
+    expect(analyzerCalls).toBe(2);
+    expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).lastScheduledTriggerAt)
+      .toBe('2026-12-20T09:00:00.000Z');
+
+    // 09:55 new note arrives; 10:00 scheduler tick MUST be due and run immediately.
+    fakeNowMs = Date.parse('2026-12-20T09:55:00.000Z');
+    const note3 = await addBotMemoryNote(APP_ID, { title: '09:55 新便签', body: '10:00 定时应立刻触发。' }, makeOpts({ now }));
+    nextNotePath = note3.path;
+    fakeNowMs = Date.parse('2026-12-20T10:00:00.000Z');
+    const stateBeforeTick = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+    expect(
+      isBotMemoryScheduleDue(
+        stateBeforeTick.autoCompile,
+        stateBeforeTick.lastScheduledTriggerAt ?? stateBeforeTick.lastCompiledAt,
+        fakeNowMs,
+      ),
+    ).toBe(true);
+
+    // Also verify manual proposal creation does not advance lastScheduledTriggerAt.
+    await updateBotMemorySettings(
+      APP_ID,
+      { autoCompile: { enabled: true, scheduleMode: 'interval', intervalMinutes: 60, approvalMode: 'manual' } },
+      makeOpts({ now }),
+    );
+    fakeNowMs = Date.parse('2026-12-20T10:15:00.000Z');
+    await compileBotMemory(APP_ID, makeOpts({ now, analyzerFactory }));
+    expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).lastScheduledTriggerAt)
+      .toBe('2026-12-20T09:00:00.000Z');
+  });
+
+  it('manual approvalMode holds empty-operations inbox archival in a pending proposal until approved', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+    const note = await addBotMemoryNote(APP_ID, { title: '无需改页的便签', body: '已重复，只需归档。' }, makeOpts());
+
+    const compiled = await compileBotMemory(APP_ID, makeOpts({
+      analyzerFactory: () => ({
+        async analyze() {
+          return JSON.stringify({
+            operations: [],
+            consumedInbox: [note.path],
+            consumedTraces: [],
+            skippedTraces: [],
+          });
+        },
+      }),
+    }));
+
+    const proposal = compiled.overview.pendingProposal;
+    expect(proposal).not.toBeNull();
+    expect(proposal!.status).toBe('pending');
+    expect(proposal!.changes).toEqual([]);
+    expect(proposal!.processedInboxPaths).toEqual([note.path]);
+    // Inbox note MUST NOT be archived before human approval.
+    expect(existsSync(join(wikiRoot, note.path))).toBe(true);
+    expect(existsSync(join(wikiRoot, 'inbox', 'archive'))).toBe(false);
+
+    // After approval, inbox note is archived and recorded in processedInbox.
+    const approved = await approveBotMemoryProposal(APP_ID, proposal!.id, makeOpts({ resolvedBy: 'dashboard' }));
+    expect(approved.proposal.status).toBe('applied');
+    expect(existsSync(join(wikiRoot, note.path))).toBe(false);
+    expect(readdirSync(join(wikiRoot, 'inbox', 'archive')).some((name) => name.endsWith('.md'))).toBe(true);
+    expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).processedInbox)
+      .toContain(proposal!.processedInboxKeys![0]);
+  });
+
+  it('saveBotMemoryPage preserves optional v2 frontmatter fields and rebuilds index.md lifecycle markers for session injection', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const target = await saveBotMemoryPage(
+      APP_ID,
+      {
+        category: 'decision',
+        title: 'New Routing Contract',
+        summary: 'Current production routing contract',
+        body: 'All traffic routes via the new contract.',
+      },
+      makeOpts(),
+    );
+    const oldPage = await saveBotMemoryPage(
+      APP_ID,
+      {
+        category: 'decision',
+        title: 'Legacy Routing Contract',
+        summary: 'Superseded routing rule',
+        body: 'Old routing notes.',
+      },
+      makeOpts(),
+    );
+    const deprecatedPage = await saveBotMemoryPage(
+      APP_ID,
+      {
+        category: 'pattern',
+        title: 'Deprecated Sync Hook',
+        summary: 'Retained only for historical context',
+        body: 'Do not reuse in new services.',
+      },
+      makeOpts(),
+    );
+
+    // Annotate existing formal pages with optional v2 frontmatter fields on disk.
+    const v2Raw = [
+      '---',
+      'title: "Legacy Routing Contract"',
+      'type: decision',
+      'updated: 2026-12-21',
+      'summary: "Superseded routing rule"',
+      'aliases:',
+      '  - "Alpha-Legacy"',
+      '  - "Router-V1"',
+      'status: superseded',
+      `superseded_by: "${target.path}"`,
+      'assumptions:',
+      '  - "Single region traffic only"',
+      'review_after: 2027-06-30',
+      'owners:',
+      '  - "owner-a"',
+      'scope: "service:gateway"',
+      '---',
+      '',
+      'Old routing notes.',
+      '',
+    ].join('\n');
+    writeFileSync(join(wikiRoot, ...oldPage.path.split('/')), v2Raw, 'utf8');
+
+    const deprecatedRaw = [
+      '---',
+      'title: "Deprecated Sync Hook"',
+      'type: pattern',
+      'updated: 2026-12-21',
+      'summary: "Retained only for historical context"',
+      'status: deprecated',
+      '---',
+      '',
+      'Do not reuse in new services.',
+      '',
+    ].join('\n');
+    writeFileSync(join(wikiRoot, ...deprecatedPage.path.split('/')), deprecatedRaw, 'utf8');
+
+    const detailBefore = await getBotMemoryPage(APP_ID, oldPage.path, makeOpts());
+    await saveBotMemoryPage(
+      APP_ID,
+      {
+        path: oldPage.path,
+        title: 'Legacy Routing Contract',
+        summary: 'Superseded routing rule (updated)',
+        body: 'Updated archival note after migration.',
+        expectedEtag: detailBefore.etag,
+      },
+      makeOpts(),
+    );
+
+    const savedRaw = readFileSync(join(wikiRoot, ...oldPage.path.split('/')), 'utf8');
+    const parsed = parseWikiFrontmatter(savedRaw);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.data?.aliases).toEqual(['Alpha-Legacy', 'Router-V1']);
+    expect(parsed.data?.status).toBe('superseded');
+    expect(parsed.data?.superseded_by).toBe(target.path);
+    expect(parsed.data?.assumptions).toEqual(['Single region traffic only']);
+    expect(parsed.data?.review_after).toBe('2027-06-30');
+    expect(parsed.data?.owners).toEqual(['owner-a']);
+    expect(parsed.data?.scope).toBe('service:gateway');
+
+    expect(lintCompiledWiki(wikiRoot).ok).toBe(true);
+
+    // Rebuilt on-disk index.md must surface lifecycle markers and preserve v1 formatting.
+    const indexRaw = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    expect(indexRaw).toContain(
+      `- [Legacy Routing Contract](${oldPage.path}) — [superseded -> ${target.path}] Superseded routing rule (updated)`,
+    );
+    expect(indexRaw).toContain(
+      `- [Deprecated Sync Hook](${deprecatedPage.path}) — [deprecated] Retained only for historical context`,
+    );
+    expect(indexRaw).toContain(
+      `- [New Routing Contract](${target.path}) — Current production routing contract`,
+    );
+
+    // End-to-end session injection reads on-disk index.md and surfaces lifecycle markers.
+    const pointerRes = prepareSessionWikiPointer({ config: { root: wikiRoot } });
+    expect(pointerRes.pointer).not.toBeNull();
+    expect(pointerRes.pointer!.promptBlock).toContain(`[superseded -> ${target.path}]`);
+    expect(pointerRes.pointer!.promptBlock).toContain('[deprecated]');
   });
 });

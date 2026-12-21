@@ -15,14 +15,19 @@ import { toast } from './toast.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import {
   memoryErrorKey,
+  type BotMemoryApprovalMode,
+  type BotMemoryAutoCompileConfig,
   type BotMemoryCategory,
   type BotMemoryOverview,
   type BotMemoryPageDetail,
   type BotMemoryEntrySummary,
   type BotMemoryHistoryResult,
+  type BotMemoryProposal,
+  type BotMemoryScheduleMode,
   type CompileBotMemoryResponse,
   type BotMemoryCompilerStatus,
   type LintBotMemoryResult,
+  type ResolveBotMemoryProposalResponse,
   type UpdateBotMemorySettingsRequest,
   type EnableBotMemoryRequest,
   type AddBotMemoryNoteRequest,
@@ -35,6 +40,8 @@ type Props = {
   patchBot: PatchBot;
   refreshBot?(): void;
   dirtyRef?: { current: boolean };
+  /** 高级页折叠条展示真实生效状态（含继承全局记忆），不是只看本 Bot 是否有目录覆盖。 */
+  onEnabledChange?(enabled: boolean): void;
 };
 type ConfigResult = BotMemoryOverview & Pick<BotDefaultsRow, 'compiledWiki'>;
 type Draft = { title: string; body: string; category: BotMemoryCategory };
@@ -79,9 +86,51 @@ function reasonKey(reason?: string) {
       return 'error.compiler_unavailable';
   }
 }
+const weekdayOrder = [1, 2, 3, 4, 5, 6, 0] as const;
+const defaultTimeZone = () => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+};
+function effectiveScheduleMode(ac: BotMemoryAutoCompileConfig): BotMemoryScheduleMode {
+  return ac.scheduleMode ?? 'interval';
+}
+function effectiveWeekdays(ac: BotMemoryAutoCompileConfig): number[] {
+  return ac.weekdays?.length ? ac.weekdays : [1, 3, 5];
+}
+function effectiveTime(ac: BotMemoryAutoCompileConfig): string {
+  return ac.time && /^\d{2}:\d{2}$/.test(ac.time) ? ac.time : '22:00';
+}
+function effectiveTimeZone(ac: BotMemoryAutoCompileConfig): string {
+  return ac.timezone || defaultTimeZone();
+}
+function effectiveApprovalMode(ac: BotMemoryAutoCompileConfig): BotMemoryApprovalMode {
+  return ac.approvalMode ?? 'manual';
+}
 function intervalLabel(n: number, t: ReturnType<typeof useMemoryText>) {
   if (n === 1440) return t('daily');
   return n === 60 ? t('hour') : n % 60 ? t('minutes', { n }) : t('hours', { n: n / 60 });
+}
+function scheduleBadgeLabel(ac: BotMemoryAutoCompileConfig, t: ReturnType<typeof useMemoryText>) {
+  const mode = effectiveScheduleMode(ac);
+  if (mode === 'daily') return t('scheduleDailyBadge', { time: effectiveTime(ac) });
+  if (mode === 'weekly') {
+    const order = new Map<number, number>(weekdayOrder.map((d, i) => [d, i]));
+    const days = [...new Set(effectiveWeekdays(ac))]
+      .sort((a, b) => (order.get(a) ?? 7) - (order.get(b) ?? 7))
+      .map((d) => t(`weekday.${d}`))
+      .join('、');
+    return t('scheduleWeeklyBadge', { days, time: effectiveTime(ac) });
+  }
+  return t('schedule', { interval: intervalLabel(ac.intervalMinutes, t) });
+}
+function diffLineClass(line: string): string {
+  if (line.startsWith('@@')) return 'bm-mem-diff-line bm-mem-diff-hunk';
+  if (line.startsWith('+') && !line.startsWith('+++')) return 'bm-mem-diff-line bm-mem-diff-add';
+  if (line.startsWith('-') && !line.startsWith('---')) return 'bm-mem-diff-line bm-mem-diff-del';
+  return 'bm-mem-diff-line bm-mem-diff-ctx';
 }
 function useMemoryText() {
   const tr = useT();
@@ -97,7 +146,7 @@ export function BotMemoryPanel(props: Props) {
   );
 }
 
-function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
+function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange }: Props) {
   const tr = useT(),
     t = useMemoryText();
   const [overview, setOverview] = useState<BotMemoryOverview>();
@@ -223,6 +272,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   function apply(data: BotMemoryOverview, preferred = '', preservePage = false, run = observedRun) {
     if (!Array.isArray(data.entries) || !data.stats || !data.autoCompile) throw new Error();
     setOverview(data);
+    onEnabledChange?.(data.enabled);
     setError('');
     const status = data.compiler;
     if (status && isCompilerRunning(status)) {
@@ -249,13 +299,13 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
       setPrivate(false);
     }
   }
-  async function load(preferred = '') {
+  async function load(preferred = '', preservePage = false) {
     setError('');
     const { signal } = controller.current;
     const seq = ++overviewSeqRef.current;
     try {
       const data = await request<BotMemoryOverview>('');
-      if (seq === overviewSeqRef.current) apply(data, preferred);
+      if (seq === overviewSeqRef.current) apply(data, preferred, preservePage);
     } catch (e) {
       if (!signal.aborted && seq === overviewSeqRef.current) setError(message(e));
     }
@@ -283,6 +333,23 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
       selectSeqRef.current++;
     };
   }, [active]);
+  // 记忆目录覆盖和原生记忆现在同在「高级」页：在相邻折叠区保存/清除覆盖后，生效配置
+  // （根目录与 L1 行数/字节上限，含继承全局记忆）会变，而 active 不变，不会触发上面的加载。
+  // 按完整覆盖签名变化重新拉取，刷新徽章、列表与「高级设置」表单；有未保存草稿时保留当前页，
+  // 只更新概览/状态。只监听 root 会漏掉同 root 改上限：旧表单仍显示旧上限，下次保存会回写覆盖新值。
+  const overrideSignature = JSON.stringify([
+    bot.compiledWiki?.root ?? null,
+    bot.compiledWiki?.maxIndexLines ?? null,
+    bot.compiledWiki?.maxIndexBytes ?? null,
+  ]);
+  const overrideSignatureRef = useRef(overrideSignature);
+  useEffect(() => {
+    if (!active || overrideSignatureRef.current === overrideSignature) return;
+    overrideSignatureRef.current = overrideSignature;
+    void load(path, Boolean(edit || adding));
+    // load/path/edit/adding 均为该次渲染的闭包值；只需在 active 或覆盖签名变化时重跑。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, overrideSignature]);
   // Read the selection and draft at response time, even if the user switched pages mid-request.
   const receivePoll = useEffectEvent((data: BotMemoryOverview) => {
     if (!active || !running || locked.current) return;
@@ -431,6 +498,8 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
       </div>
     );
   const o = overview;
+  const pendingProposal = o.pendingProposal?.status === 'pending' ? o.pendingProposal : null;
+  const proposalStoreCorrupted = o.issueCode === 'proposal_store_corrupted';
   const useSharedMemory = o.source === 'bot' && !!o.inheritedGlobalRoot;
   const disableLabel = useSharedMemory ? 'useSharedMemory' : o.needsRepair ? 'unbind' : 'disable';
   const blocked = !!busy || !!edit;
@@ -438,6 +507,24 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   const notice = !compiler.available && (
     <div className="bm-mem-notice" role="status">{reason}{t(o.enabled ? 'manual' : 'manualIntro')}</div>
   );
+  function resolveProposal(proposal: BotMemoryProposal, decision: 'approve' | 'reject') {
+    return run(`proposal-${decision}`, async () => {
+      try {
+        const result = await request<ResolveBotMemoryProposalResponse>(
+          `/proposals/${encodeURIComponent(proposal.id)}/${decision}`,
+          'POST',
+          {},
+        );
+        apply(result.overview, path);
+        toast(t(decision === 'approve' ? 'proposalApproved' : 'proposalRejected'), { kind: 'success' });
+      } catch (e) {
+        if (e instanceof DashboardRequestError && (e.body?.error === 'proposal_conflict' || e.body?.error === 'proposal_not_pending')) {
+          await load(path);
+        }
+        throw e;
+      }
+    });
+  }
   function compile() {
     return run('compile', async () => {
       const baseline = overview?.compiler?.runSeq;
@@ -546,7 +633,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
         <div className="bm-mem-row">
           <span className="bm-mem-enabled">{t('enabled')}</span>
           {o.autoCompile.enabled && compiler.available && (
-            <span className="bm-mem-badge">{t('schedule', { interval: intervalLabel(o.autoCompile.intervalMinutes, t) })}</span>
+            <span className="bm-mem-badge">{scheduleBadgeLabel(o.autoCompile, t)}</span>
           )}
           {running && (
             <span className="bm-mem-running" role="status">
@@ -577,19 +664,32 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
             {t('add')}
           </button>
           <button
-            disabled={blocked || running || !compiler.available}
-            title={!compiler.available ? reason : undefined}
+            disabled={blocked || running || !compiler.available || !!pendingProposal || proposalStoreCorrupted}
+            title={
+              !compiler.available
+                ? reason
+                : proposalStoreCorrupted
+                  ? tr(memoryErrorKey('proposal_store_corrupted'))
+                  : pendingProposal
+                    ? t('proposalPendingHint')
+                    : undefined
+            }
             onClick={compile}
           >
             {t(running || busy === 'compile' ? 'compiling' : 'compile')}
             {pending > 0 && <span className="bm-mem-count">{pending}</span>}
           </button>
-          <button aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>
+          <button type="button" aria-expanded={advanced} data-action="memory-advanced-settings" onClick={() => setAdvanced(!advanced)}>
             {t('advanced')}
           </button>
         </div>
       </header>
       {notice}
+      {proposalStoreCorrupted && (
+        <div className="bm-mem-notice" role="alert">
+          <span>{tr(memoryErrorKey('proposal_store_corrupted'))}</span>
+        </div>
+      )}
       {compiler.available && !running && compilerError && (
         <div className="bm-mem-notice" role="alert">
           <span>{tr(memoryErrorKey(compilerError))}</span>
@@ -597,6 +697,16 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
         </div>
       )}
       {!adding && !history && problem}
+      {pendingProposal && (
+        <ProposalCard
+          key={pendingProposal.id}
+          proposal={pendingProposal}
+          blocked={blocked}
+          relative={relative}
+          onApprove={() => void resolveProposal(pendingProposal, 'approve')}
+          onReject={() => void resolveProposal(pendingProposal, 'reject')}
+        />
+      )}
       {advanced && (
         <Settings
           key={JSON.stringify([o.root, o.maxIndexLines, o.maxIndexBytes])}
@@ -845,6 +955,116 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   );
 }
 
+function ProposalCard({
+  proposal,
+  blocked,
+  relative,
+  onApprove,
+  onReject,
+}: {
+  proposal: BotMemoryProposal;
+  blocked: boolean;
+  relative(date: string): string;
+  onApprove(): void;
+  onReject(): void;
+}) {
+  const t = useMemoryText();
+  const [expanded, setExpanded] = useState<Record<number, boolean>>(() => {
+    const init: Record<number, boolean> = {};
+    proposal.changes.forEach((_, idx) => {
+      if (idx < 2) init[idx] = true;
+    });
+    return init;
+  });
+  const createdCount = proposal.changes.filter((c) => c.action === 'create').length;
+  const updatedCount = proposal.changes.filter((c) => c.action === 'update').length;
+  return (
+    <section className="bm-mem-proposal" aria-label={t('proposalTitle')}>
+      <div className="bm-mem-proposal-header">
+        <div>
+          <h3 className="bm-mem-proposal-title">{t('proposalTitle')}</h3>
+          <div className="bm-mem-row">
+            <span>
+              {t('proposalSummary', {
+                created: createdCount,
+                updated: updatedCount,
+                traces: proposal.processedTraceSessionIds.length,
+                inbox: proposal.processedInboxPaths.length,
+              })}
+            </span>
+            <span aria-hidden="true">·</span>
+            <small>{relative(proposal.createdAt)}</small>
+            {proposal.cardMessageId && (
+              <span className="bm-mem-badge">{t('proposalCardSent')}</span>
+            )}
+          </div>
+        </div>
+        <div className="bm-mem-row">
+          <button
+            type="button"
+            className="bm-mem-primary"
+            disabled={blocked}
+            onClick={onApprove}
+          >
+            {t('proposalApprove')}
+          </button>
+          <button type="button" disabled={blocked} onClick={onReject}>
+            {t('proposalReject')}
+          </button>
+        </div>
+      </div>
+      <div className="bm-mem-proposal-list">
+        {proposal.changes.map((change, idx) => {
+          const isOpen = !!expanded[idx];
+          const diffLines = change.diffPreview ? change.diffPreview.split('\n') : [];
+          return (
+            <div className="bm-mem-proposal-item" key={`${change.path}-${idx}`}>
+              <div className="bm-mem-proposal-item-head">
+                <div className="bm-mem-proposal-item-meta">
+                  <span
+                    className={`bm-mem-badge ${
+                      change.action === 'create' ? 'bm-mem-diff-badge-create' : 'bm-mem-diff-badge-update'
+                    }`}
+                  >
+                    {t(change.action === 'create' ? 'proposalCreate' : 'proposalUpdate')}
+                  </span>
+                  <span>{t(change.category)}</span>
+                  <strong>{change.title}</strong>
+                  <code>{change.path}</code>
+                  <span className="bm-mem-diff-stats">
+                    (+{change.addedLines} / -{change.removedLines})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  onClick={() => setExpanded((prev) => ({ ...prev, [idx]: !prev[idx] }))}
+                >
+                  {t(isOpen ? 'proposalCollapseDiff' : 'proposalExpandDiff')}
+                </button>
+              </div>
+              {change.summary && <p className="bm-mem-proposal-summary">{change.summary}</p>}
+              {isOpen && (
+                diffLines.length > 0 ? (
+                  <pre className="bm-mem-diff">
+                    {diffLines.map((line, lineIdx) => (
+                      <span key={lineIdx} className={diffLineClass(line)}>
+                        {line}
+                      </span>
+                    ))}
+                  </pre>
+                ) : (
+                  <div className="bm-mem-proposal-empty-diff">{t('proposalEmptyDiff')}</div>
+                )
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 function Settings({
   o,
   blocked,
@@ -869,39 +1089,143 @@ function Settings({
   const [root, setRoot] = useState(o.root ?? '');
   const [lines, setLines] = useState(String(o.maxIndexLines ?? ''));
   const [bytes, setBytes] = useState(String(o.maxIndexBytes ?? ''));
+  const ac = o.autoCompile;
+  const scheduleMode = effectiveScheduleMode(ac);
+  const weekdays = effectiveWeekdays(ac);
+  const time = effectiveTime(ac);
+  const timezone = effectiveTimeZone(ac);
+  const approvalMode = effectiveApprovalMode(ac);
+  const [timeDraft, setTimeDraft] = useState(time);
+  useEffect(() => {
+    setTimeDraft(time);
+  }, [time]);
   const trimmedRoot = root.trim();
   const canSaveStorage = !!trimmedRoot && (
     trimmedRoot !== (o.root ?? '') ||
     lines !== String(o.maxIndexLines ?? '') ||
     bytes !== String(o.maxIndexBytes ?? '')
   );
-  const intervals = [...new Set([15, 30, 60, 180, 360, 720, 1440, o.autoCompile.intervalMinutes])].sort((a, b) => a - b);
+  const intervals = [...new Set([15, 30, 60, 180, 360, 720, 1440, ac.intervalMinutes])].sort((a, b) => a - b);
+  function updateAutoCompile(patch: Partial<BotMemoryAutoCompileConfig>) {
+    save({ autoCompile: { ...ac, ...patch } });
+  }
+  function toggleWeekday(day: number) {
+    const exists = weekdays.includes(day);
+    if (exists && weekdays.length <= 1) return;
+    const next = exists ? weekdays.filter((d) => d !== day) : [...weekdays, day].sort((a, b) => a - b);
+    updateAutoCompile({ scheduleMode: 'weekly', weekdays: next, time, timezone });
+  }
   return (
     <fieldset className="bm-mem-advanced" disabled={blocked}>
-      <div className="bm-mem-row">
-        <label>
-          <input
-            type="checkbox"
-            role="switch"
-            checked={o.autoCompile.enabled}
-            onChange={(e) => save({ autoCompile: { ...o.autoCompile, enabled: e.target.checked } })}
-          />
-          {t('auto')}
-        </label>
-        {o.compiler?.available === false && <small>{t(reasonKey(o.compiler.unavailableReason))}</small>}
-        <span className="bm-mem-interval">
-          <select
-            aria-label={t('auto')}
-            value={o.autoCompile.intervalMinutes}
-            onChange={(e) => save({ autoCompile: { ...o.autoCompile, intervalMinutes: Number(e.target.value) } })}
-          >
-            {intervals.map((n) => (
-              <option key={n} value={n}>
-                {intervalLabel(n, t)}
-              </option>
+      <div className="bm-mem-schedule-group">
+        <div className="bm-mem-row">
+          <label>
+            <input
+              type="checkbox"
+              role="switch"
+              checked={ac.enabled}
+              onChange={(e) => updateAutoCompile({ enabled: e.target.checked })}
+            />
+            {t('auto')}
+          </label>
+          {o.compiler?.available === false && <small>{t(reasonKey(o.compiler.unavailableReason))}</small>}
+        </div>
+        <div className="bm-mem-row">
+          <span>{t('scheduleMode')}</span>
+          <div className="bm-mem-segmented" role="group" aria-label={t('scheduleMode')}>
+            {(['daily', 'weekly', 'interval'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={scheduleMode === mode}
+                onClick={() => {
+                  if (mode === scheduleMode) return;
+                  if (mode === 'daily') {
+                    updateAutoCompile({ scheduleMode: 'daily', time, timezone });
+                  } else if (mode === 'weekly') {
+                    updateAutoCompile({ scheduleMode: 'weekly', weekdays, time, timezone });
+                  } else {
+                    updateAutoCompile({ scheduleMode: 'interval', intervalMinutes: ac.intervalMinutes });
+                  }
+                }}
+              >
+                {t(mode === 'daily' ? 'scheduleDaily' : mode === 'weekly' ? 'scheduleWeekly' : 'scheduleInterval')}
+              </button>
             ))}
-          </select>
-        </span>
+          </div>
+        </div>
+        {scheduleMode === 'interval' ? (
+          <div className="bm-mem-row">
+            <span className="bm-mem-interval">
+              <select
+                aria-label={t('auto')}
+                value={ac.intervalMinutes}
+                onChange={(e) => updateAutoCompile({ intervalMinutes: Number(e.target.value) })}
+              >
+                {intervals.map((n) => (
+                  <option key={n} value={n}>
+                    {intervalLabel(n, t)}
+                  </option>
+                ))}
+              </select>
+            </span>
+          </div>
+        ) : (
+          <>
+            {scheduleMode === 'weekly' && (
+              <div className="bm-mem-weekdays" role="group" aria-label={t('weekdays')}>
+                {weekdayOrder.map((day) => {
+                  const selected = weekdays.includes(day);
+                  return (
+                    <button
+                      key={day}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => toggleWeekday(day)}
+                    >
+                      {t(`weekday.${day}`)}
+                    </button>
+                  );
+                })}
+                <small>{t('weekdaysMin')}</small>
+              </div>
+            )}
+            <div className="bm-mem-time-row">
+              <label>
+                {t('scheduleTime')}
+                <input
+                  type="time"
+                  value={timeDraft}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setTimeDraft(next);
+                    if (/^\d{2}:\d{2}$/.test(next)) {
+                      updateAutoCompile({ scheduleMode, time: next, timezone, ...(scheduleMode === 'weekly' ? { weekdays } : {}) });
+                    }
+                  }}
+                />
+              </label>
+              <span>{t('scheduleTimezone', { tz: timezone })}</span>
+            </div>
+          </>
+        )}
+        <div className="bm-mem-row">
+          <span>{t('approvalMode')}</span>
+          <div className="bm-mem-approval-options" role="group" aria-label={t('approvalMode')}>
+            {(['manual', 'auto'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={approvalMode === mode}
+                onClick={() => {
+                  if (mode !== approvalMode) updateAutoCompile({ approvalMode: mode });
+                }}
+              >
+                {t(mode === 'manual' ? 'approvalManual' : 'approvalAuto')}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
       {o.traceSupported && (
         <div className="bm-mem-toggle-field">
@@ -962,6 +1286,7 @@ function Settings({
               min={1}
               max={WIKI_L1_HARD_MAX_LINES}
               value={lines}
+              data-input="memorySettingsMaxLines"
               onChange={(e) => setLines(e.target.value)}
             />
           </label>

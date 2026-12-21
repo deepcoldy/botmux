@@ -92,7 +92,7 @@ Everyone on the team has their own bot, and they work together.
 
 - **Keep the Lark limitation in mind**: a bot is not triggered by another bot's regular message. To hand off, use `--mention <target openId>` in `botmux send` to @ the other bot explicitly.
 - **See who's in the group**: `botmux bots list` lists the bots in the current group you can work with, their capability labels and whether they can be @ed (`mentionable`). Models also see relay targets in the `<available_bots>` block of their context.
-- **Let late-joining bots catch up**: an admin sends `@bot /context-sharing on` in the group, and bots managed by the same deployment listen in the background; when one of them is @ed later, it automatically gets the group messages it missed. See [Multi-bot collaboration](/en/multi-bot).
+- **Notify bots about missed messages**: an admin sends `@bot /context-sharing on`. On its next mention each bot gets a count and the earliest timestamp, not the original messages. See [Multi-bot collaboration](/en/multi-bot).
 - **Find teammates' bots on other machines** (requires the central platform): `botmux bots list --scope team` lists bots on the same team running on other people's machines; `botmux create-group --team <team> --agent <appId>` adds them and their owners to a new group. See [Multi-bot collaboration](/en/multi-bot).
 
 ## General advice (applies to every scenario)

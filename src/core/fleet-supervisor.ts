@@ -39,6 +39,11 @@ import {
   type FleetProcessInspection,
 } from './fleet-process-identity.js';
 import {
+  isLegacyDingtalkFleetMemberName,
+  legacyDingtalkFleetCommandEvidenceMatches,
+  legacyDingtalkFleetRetirementSpec,
+} from './legacy-dingtalk-fleet.js';
+import {
   decideCrashExit,
   decideExternalPolicyExit,
   freshProc,
@@ -69,9 +74,9 @@ import { FLEET_DAEMON_KILL_TIMEOUT_MS } from './shutdown-budgets.js';
  * members are addressable by `start-member` / `stop-member`, and only they are
  * added or removed by {@link FleetSupervisor.reconcileGroup}.
  */
-export type FleetMemberGroup = 'wecom' | 'dingtalk';
+export type FleetMemberGroup = 'wecom';
 
-export const FLEET_MEMBER_GROUPS: readonly FleetMemberGroup[] = ['wecom', 'dingtalk'];
+export const FLEET_MEMBER_GROUPS: readonly FleetMemberGroup[] = ['wecom'];
 
 /** Delay between cold-start spawns when the fleet boots more than
  *  {@link START_STAGGER_MIN} bots at once. See `start()` for why. */
@@ -170,7 +175,7 @@ export interface FleetBotSpec {
      * command/args above are the current resolved launch; these inputs let the
      * supervisor refresh them after linked builds and before crash recovery. */
     runtime?: {
-      resolveOnSpawn: 'shebang';
+      resolveOnSpawn: 'shebang' | 'javascript';
       pluginId: string;
       script: string;
       args: string[];
@@ -383,8 +388,14 @@ export class FleetSupervisor {
   }
 
   private resolveExternalSpec(spec: FleetBotSpec): FleetBotSpec {
-    if (!spec.external?.runtime) return spec;
-    if (!this.opts.resolveExternalSpec) throw new Error(`fleet: external runtime resolver required:${spec.name}`);
+    if (!spec.external) return spec;
+    if (!this.opts.resolveExternalSpec) {
+      if (spec.external.runtime) throw new Error(`fleet: external runtime resolver required:${spec.name}`);
+      return spec;
+    }
+    // Historical JIT records have no runtime metadata. Always offer them to
+    // the plugin resolver so crash/restart and recovery normalize once and
+    // retain runtime for every subsequent JIT↔AOT transition.
     return this.opts.resolveExternalSpec(spec);
   }
 
@@ -495,10 +506,12 @@ export class FleetSupervisor {
       const configured = this.specForProc(p);
       // A bot removed while its supervisor was down may still be online or
       // partway through retirement. With no configured member, allow only a fresh
-      // built-in command match: the daemon's, or the topic indexer's for the
-      // reserved topic-index row. Never infer plugin/dashboard ownership.
+      // built-in command match (the daemon's, or the topic indexer's reserved row),
+      // or the retired DingTalk launcher's narrowly re-hashed config path. Never
+      // infer plugin/dashboard ownership.
       const retireOnly = !configured && (p.status === 'online' || p.status === 'launching') && p.pid > 1;
-      const spec = configured ?? (retireOnly
+      const legacyRetirement = retireOnly ? legacyDingtalkFleetRetirementSpec(p) : undefined;
+      const spec = configured ?? legacyRetirement ?? (retireOnly
         ? { name: p.name, appId: p.appId, botIndex: -1, ...(p.name === 'topic-index' ? { entry: 'topic-indexer' as const } : {}) }
         : undefined);
       if (spec && (p.status === 'online' || (p.status === 'launching' && p.pid > 1)) && !this.children.has(p.name)) {
@@ -737,10 +750,18 @@ export class FleetSupervisor {
       return cur;
     });
     const expected = spec.external;
+    const legacyDingtalkRetirement = retireOnly && !!expected && isLegacyDingtalkFleetMemberName(spec.name);
+    let legacyCommandArgv: readonly string[] | undefined;
     const inspection = inspectFleetProcess(proc.pid, proc.processStart, undefined,
-      command => expected
-        ? command.includes(expected.command) && (expected.args ?? []).every(arg => command.includes(arg))
-        : builtinFleetEntryMatches(spec.entry ?? 'daemon', command),
+      command => {
+        if (!legacyDingtalkRetirement) {
+          return expected
+            ? command.includes(expected.command) && (expected.args ?? []).every(arg => command.includes(arg))
+            : builtinFleetEntryMatches(spec.entry ?? 'daemon', command);
+        }
+        legacyCommandArgv = runtime.readArgv?.(proc.pid);
+        return legacyDingtalkFleetCommandEvidenceMatches(spec.name, command, legacyCommandArgv);
+      },
       runtime, /* removed members must re-prove their built-in command */ retireOnly);
     if (inspection.status === 'unverifiable') throw new Error(`cannot verify unowned ${proc.name} (pid ${proc.pid})`);
     if (shouldBlockRemovedStaleProcess(proc, inspection, retireOnly, runtime)) {
@@ -748,20 +769,36 @@ export class FleetSupervisor {
     }
     if (inspection.status === 'exact') {
       const target = inspection.attestation;
-      signalAttestedFleetProcess(target, 'SIGTERM', runtime);
-      const killAt = Date.now() + (spec.external?.killTimeoutMs ?? this.killTimeoutMs);
-      let escalated = false;
-      for (;;) {
+      if (legacyDingtalkRetirement && legacyCommandArgv !== undefined) {
+        // Carry the exact evidence into the signal-side revalidation too; the
+        // flattened command remains only a secondary compatibility check.
+        target.commandArgv = legacyCommandArgv;
+      }
+      const signalled = signalAttestedFleetProcess(target, 'SIGTERM', runtime);
+      if (!signalled) {
+        // A transient identity/argv read failure must never skip TERM and later
+        // turn into a direct KILL when evidence becomes readable again. Only a
+        // fresh proof that the original process is already gone may finish.
         const current = inspectFleetProcess(proc.pid, target.processStart, target.pidNamespace,
           () => true, runtime, /* verifyPersistedCommand */ false);
-        if (current.status === 'stale' || (current.status === 'exact' && isLinuxZombie(proc.pid))) break;
-        if (current.status === 'unverifiable') throw new Error(`lost verification for unowned ${proc.name}`);
-        if (Date.now() >= killAt + 5_000) throw new Error(`fleet: stop not confirmed for unowned ${proc.name}`);
-        if (!escalated && Date.now() >= killAt) {
-          signalAttestedFleetProcess(target, 'SIGKILL', runtime);
-          escalated = true;
+        if (current.status !== 'stale' && !(current.status === 'exact' && isLinuxZombie(proc.pid))) {
+          throw new Error(`fleet: SIGTERM attestation failed for unowned ${proc.name}`);
         }
-        await new Promise<void>(resolve => setTimeout(resolve, 50));
+      } else {
+        const killAt = Date.now() + (spec.external?.killTimeoutMs ?? this.killTimeoutMs);
+        let escalated = false;
+        for (;;) {
+          const current = inspectFleetProcess(proc.pid, target.processStart, target.pidNamespace,
+            () => true, runtime, /* verifyPersistedCommand */ false);
+          if (current.status === 'stale' || (current.status === 'exact' && isLinuxZombie(proc.pid))) break;
+          if (current.status === 'unverifiable') throw new Error(`lost verification for unowned ${proc.name}`);
+          if (Date.now() >= killAt + 5_000) throw new Error(`fleet: stop not confirmed for unowned ${proc.name}`);
+          if (!escalated && Date.now() >= killAt) {
+            signalAttestedFleetProcess(target, 'SIGKILL', runtime);
+            escalated = true;
+          }
+          await new Promise<void>(resolve => setTimeout(resolve, 50));
+        }
       }
     }
     mutateFleetState(this.opts.statePath, cur => {
@@ -1377,7 +1414,7 @@ export class FleetSupervisor {
     if (this.stopping) return;
     // A full reconcile may remove/reassign this member while retirement waits.
     if (this.knownSpecs.get(spec.name)?.appId !== spec.appId) return;
-    if (spec.external?.runtime) {
+    if (spec.external) {
       try {
         // Crash/backoff and linked restarts must re-read the entry, not reuse
         // the runtime decision persisted for an older file generation.

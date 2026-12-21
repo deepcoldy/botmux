@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import {
+  PEER_SCAN_BUDGET_MS,
   resolveLoopbackPeerProcesses,
   type PeerScanTuning,
 } from '../src/core/loopback-peer-process.js';
@@ -54,7 +55,7 @@ for (let pid = 2_000; pid < 2_000 + PIDS; pid++) {
     symlinkSync(fd % 3 === 0 ? `socket:[${pid * 100 + fd}]` : `/dev/pts/${fd}`, join(dir, 'fd', String(fd)));
   }
 }
-symlinkSync(`socket:[${INODE}]`, join(root, String(HOLDER_PID), 'fd', '100'));
+symlinkSync(`socket:[${INODE}]`, join(root, String(HOLDER_PID), 'fd', String(FDS_PER_PID)));
 const unrelated = `0: 0100007F:${hex(40_000)} 0100007F:${hex(40_001)} 01 00000000:00000000 00:00000000 00000000 1000 0 8000000`;
 const target = `0: 0100007F:${hex(CLIENT_PORT)} 0100007F:${hex(SERVER_PORT)} 01 00000000:00000000 00:00000000 00000000 1000 0 ${INODE}`;
 writeFileSync(join(root, 'net', 'tcp'), ['header', ...Array(TCP_ROWS).fill(unrelated), target].join('\n'));
@@ -90,7 +91,7 @@ function percentile(values: number[], p: number): number {
 async function main(): Promise<void> {
   try {
     const runtime = process.versions.bun ? `bun-${process.versions.bun}` : `node-${process.version}`;
-    await once(0); // warm the runtime before the measured samples
+    const warmup = await once(0); // warm the runtime before the measured samples
     for (const loadMs of [0, 50]) {
       const runs = [];
       for (let i = 0; i < (loadMs === 0 ? 7 : 3); i++) runs.push(await once(loadMs));
@@ -98,6 +99,9 @@ async function main(): Promise<void> {
       console.log(JSON.stringify({
         runtime,
         backend: BACKEND ?? 'worker',
+        budgetMs: PEER_SCAN_BUDGET_MS,
+        warmupMs: Math.round(warmup.elapsedMs),
+        warmupOutcome: warmup.ok ? 'ok' : warmup.detail,
         pids: PIDS,
         fds: PIDS * FDS_PER_PID + 1,
         tcpRows: TCP_ROWS + 1,

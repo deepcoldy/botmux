@@ -126,8 +126,9 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
     });
     expect(fromGlobal.wikiRoot).toBe(realpathSync(globalWikiDir));
     expect(fromGlobal.wikiReadonlyRoots).toEqual([realpathSync(globalWikiDir)]);
-    expect(fromGlobal.prompt).toContain('GlobalMarkerEntry');
-    expect(fromGlobal.prompt).not.toContain('BotOverrideMarkerEntry');
+    expect(fromGlobal.prompt).toBe('Check context');
+    expect(fromGlobal.wikiSystemPrompt).toContain('GlobalMarkerEntry');
+    expect(fromGlobal.wikiSystemPrompt).not.toContain('BotOverrideMarkerEntry');
 
     const fromBot = prepareCliPluginGeneration({
       sessionId: 'wiki-bot-override',
@@ -142,8 +143,9 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
     });
     expect(fromBot.wikiRoot).toBe(realpathSync(botWikiDir));
     expect(fromBot.wikiReadonlyRoots).toEqual([realpathSync(botWikiDir)]);
-    expect(fromBot.prompt).toContain('BotOverrideMarkerEntry');
-    expect(fromBot.prompt).not.toContain('GlobalMarkerEntry');
+    expect(fromBot.prompt).toBe('Check context');
+    expect(fromBot.wikiSystemPrompt).toContain('BotOverrideMarkerEntry');
+    expect(fromBot.wikiSystemPrompt).not.toContain('GlobalMarkerEntry');
   });
 
   it('deduplicates unchanged wiki index on resume while keeping wikiReadonlyRoots, and re-injects when index.md changes', () => {
@@ -217,6 +219,44 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
     expect(deferredResume.prompt).toBe('');
     expect(deferredResume.deferredWikiIndex).toContain('Updated on resume');
     expect(deferredResume.wikiReadonlyRoots).toEqual([canonicalWikiDir]);
+  });
+
+  it('routes Claude Wiki through the current system prompt without touching the visible user text', () => {
+    const wikiDir = join(home, 'wiki-claude-system');
+    initCompiledWiki(wikiDir, { template: 'team' });
+    const opts = {
+      sessionId: 'wiki-claude-system-session',
+      bot: { larkAppId: 'cli_claude_wiki', compiledWiki: { root: wikiDir } },
+      global: { plugins: [] },
+      dataDir,
+      cliId: 'claude-code' as const,
+      adapter: { id: 'claude-code', skillDelivery: { nativeKind: 'claude-plugin', supportsHistoricalCatalogSystemPrompt: true } } as CliAdapter,
+      workingDir: join(home, 'workspace'),
+    };
+    const first = prepareCliPluginGeneration({
+      ...opts, prompt: 'Initial question', replacesPriorGeneration: false,
+    });
+    expect(first.prompt).toBe('Initial question');
+    expect(first.wikiIndex).toBeUndefined();
+    expect(first.deferredWikiIndex).toBeUndefined();
+    expect(first.wikiIndexFingerprint).toBeUndefined();
+    expect(first.wikiSystemPrompt).toContain('<botmux_wiki_index');
+
+    writeFileSync(
+      join(wikiDir, 'index.md'),
+      `${readFileSync(join(wikiDir, 'index.md'), 'utf8')}\n- [System Context Update](decisions/update.md) — Latest system marker\n`,
+    );
+    const resumed = prepareCliPluginGeneration({
+      ...opts,
+      prompt: '[BOTMUX_CONTINUE]\n继续原任务',
+      replacesPriorGeneration: true,
+      previousWikiIndexFingerprint: 'old-prompt-fingerprint-must-not-matter',
+    });
+    expect(resumed.prompt).toBe('[BOTMUX_CONTINUE]\n继续原任务');
+    expect(resumed.wikiIndex).toBeUndefined();
+    expect(resumed.deferredWikiIndex).toBeUndefined();
+    expect(resumed.wikiSystemPrompt).toContain('Latest system marker');
+    expect(resumed.wikiReadonlyRoots).toEqual([realpathSync(wikiDir)]);
   });
 
   it('enforces zero-injection invariant: promptInjection=none emits zero wiki block and zero wikiReadonlyRoots', () => {
@@ -1054,6 +1094,19 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
     expect(preservedResumeCfg.prompt).not.toContain('<botmux_wiki_index');
     expect(preservedResumeCfg.wikiReadonlyRoots).toEqual([canonicalWikiDir]);
     expect(scope.deferredWikiIndex).toBeNull();
+
+    const claudeCfg: any = {
+      sessionId: 'worker-wiki-session',
+      larkAppId: 'cli_worker_wiki',
+      cliId: 'claude-code',
+      workingDir: join(home, 'workspace'),
+      prompt: 'Claude native Wiki turn',
+      resume: false,
+    };
+    refresh(claudeCfg, { id: 'claude-code' }, false);
+    expect(claudeCfg.prompt).toBe('Claude native Wiki turn');
+    expect(claudeCfg.wikiSystemPrompt).toContain('<botmux_wiki_index');
+    expect(claudeCfg.deferredWikiIndex).toBeUndefined();
   });
 
   it('computes one shared effective deny snapshot in refreshCliPluginGeneration and reuses it across pointer, Darwin digest, and buildWorkerSandboxFsPolicy', () => {

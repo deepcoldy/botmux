@@ -32,8 +32,8 @@ beforeEach(async () => {
   network.threadContext.mockReset().mockImplementation(async () => ({ messages: await network.thread(), verifiedThread: true, threadId: 'omt_current' }));
   network.byThreadId.mockReset().mockResolvedValue([]);
   network.update.mockReset().mockResolvedValue({});
-  setGroupContextSettingsResolver(() => ({ enabled: true }));
-  await setGroupContextSettings('oc_room', { enabled: true });
+  setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const }));
+  await setGroupContextSettings('oc_room', { enabled: true, mode: 'history' as const });
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -484,7 +484,7 @@ describe('group context platform integration', () => {
     expect(options.stopAfter({ create_time: String(Date.now() - 600_000) }, 50)).toBe(true);
   });
   it('keeps the newest decision when a burst crosses the configured retention row limit', async () => {
-    await setGroupContextSettings('oc_room', { enabled: true, maxMessages: 100 });
+    await setGroupContextSettings('oc_room', { enabled: true, mode: 'history' as const, maxMessages: 100 });
     network.history.mockResolvedValue([]);
     const now = Date.now();
     for (let i = 0; i < 105; i++) upsertGroupContextMessage('cli_b', {
@@ -526,7 +526,7 @@ describe('group context platform integration', () => {
   });
 
   it('retains the newest decision when streamed descending history exceeds the row cap', async () => {
-    await setGroupContextSettings('oc_room', { enabled: true, maxMessages: 100 });
+    await setGroupContextSettings('oc_room', { enabled: true, mode: 'history' as const, maxMessages: 100 });
     vi.useFakeTimers();
     const now = Date.now();
     network.history.mockImplementation(async (_app, _chat, options) => {

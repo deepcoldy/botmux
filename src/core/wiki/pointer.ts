@@ -7,6 +7,7 @@ import {
   lstatSync,
   openSync,
   readdirSync,
+  readlinkSync,
   readSync,
   realpathSync,
   statSync,
@@ -63,57 +64,213 @@ function isSameOrSubpath(candidateAbs: string, parentAbs: string): boolean {
   return !isAbsolute(rel);
 }
 
+const MAX_SYMLINK_DEPTH = 40;
+// Generous runaway bound (real paths are bounded by PATH_MAX); the walk itself
+// is linear, so this only guards pathological segment counts.
+const MAX_CANON_SEGMENTS = 100_000;
+
 /**
- * Resolves symlinks on the deepest existing ancestor of `targetPath` and
- * re-attaches any non-existent trailing segments. Ensures macOS `/tmp` ->
- * `/private/tmp` and `/var` -> `/private/var` match canonical paths even when
- * a deny-listed directory does not yet exist.
+ * Segment separator regex for the running platform. On POSIX `\` is a valid
+ * filename character (e.g. a symlink whose basename is `alias\child`), so only
+ * `/` separates segments; on Windows both `/` and `\` do.
  */
-function canonicalizeMaybeMissing(targetPath: string): string {
-  const abs = resolve(targetPath);
+const PATH_SEGMENT_SPLIT_RE = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+
+/**
+ * Splits a path into its filesystem root and raw segments without collapsing
+ * `..`. Keeping `..` raw is essential: it must be applied only after the
+ * preceding segment has been followed as a symlink (kernel physical order).
+ */
+function splitPhysicalPath(path: string): { root: string; segments: string[] } {
+  const root = parse(path).root;
+  let rest = path;
+  if (root !== '' && rest.startsWith(root)) rest = rest.slice(root.length);
+  return { root, segments: rest.split(PATH_SEGMENT_SPLIT_RE).filter((segment) => segment.length > 0) };
+}
+
+/**
+ * Decodes a symlink target read as raw bytes. Symlink payloads are OS byte
+ * strings; the default string `readlinkSync` replaces invalid UTF-8 with
+ * U+FFFD, which can make the reconstructed path diverge from the kernel and
+ * miss a deny root. Treat undecodable payloads as unsafe (fail closed).
+ */
+function decodeLinkTarget(target: Buffer): string | null {
   try {
-    return realpathSync(abs);
+    // ignoreBOM: true so a leading EF BB BF stays as U+FEFF. On POSIX U+FEFF
+    // is a legal filename byte/char, and stripping it would resolve a
+    // different (safe shadow) path than the kernel.
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(target);
   } catch {
-    // Walk up until we find an existing ancestor.
+    return null;
+  }
+}
+
+// Prefer the kernel `realpath(3)` binding. Node's default JS `realpathSync` can
+// resolve a symlink payload containing `..` lexically (wrong versus the kernel
+// when an earlier component is itself a symlink), whereas `.native` matches the
+// OS. Only ever called on a prefix whose segments were already lstat-confirmed
+// non-symlinks, so the two normally agree; native removes the engine ambiguity.
+const nativeRealpath: ((path: string) => string) | undefined =
+  (realpathSync as unknown as { native?: (path: string) => string }).native;
+
+function canonicalExistingPrefix(prefix: string): string {
+  try {
+    return nativeRealpath ? nativeRealpath(prefix) : realpathSync(prefix);
+  } catch {
+    return prefix;
+  }
+}
+
+/**
+ * Resolves symlinks on the deepest existing ancestor of `targetPath` (including
+ * dangling symlinks) and re-attaches any non-existent trailing segments.
+ *
+ * The walk mirrors the kernel's physical ordering with an explicit segment
+ * stack (linear time, no per-step queue copying): a `..` pops the already
+ * resolved directory stack, so `link/../x` where `link` is a symlink resolves
+ * to the parent of `link`'s target. Symlink targets are read as bytes and must
+ * be valid UTF-8.
+ *
+ * We deliberately do NOT take a whole-path `realpathSync` fast path: Node's JS
+ * implementation can collapse `..` inside a symlink target before following an
+ * inner symlink, returning a lexical shadow path that bypasses deny checks.
+ *
+ * Returns `null` when resolution cannot be completed safely: a symlink loop,
+ * exceeding {@link MAX_SYMLINK_DEPTH} / {@link MAX_CANON_SEGMENTS}, a `..`
+ * crossing a missing segment, invalid UTF-8 payload, or an unexpected
+ * filesystem error. Callers fail closed on `null`.
+ */
+function canonicalizeMaybeMissing(targetPath: string): string | null {
+  const start = splitPhysicalPath(isAbsolute(targetPath) ? targetPath : resolve(targetPath));
+  let root = start.root;
+  // `parts` is the canonical stack of resolved non-symlink components;
+  // `partIsDir` records whether each is a directory. A non-directory component
+  // cannot be traversed by any further segment (including `.` or `..`).
+  const parts: string[] = [];
+  const partIsDir: boolean[] = [];
+  // LIFO work stack; seeded in reverse so pop() yields left-to-right order.
+  const stack: string[] = [];
+  for (let i = start.segments.length - 1; i >= 0; i--) stack.push(start.segments[i]);
+  let symlinksFollowed = 0;
+  let segmentsProcessed = 0;
+
+  while (stack.length > 0) {
+    const segment = stack.pop() as string;
+    segmentsProcessed += 1;
+    if (segmentsProcessed > MAX_CANON_SEGMENTS) return null;
+
+    // The resolved prefix must be a directory before another component is
+    // consumed. This rejects `file/..` (kernel ENOTDIR) instead of popping the
+    // file and wrongly resolving a sibling.
+    if (parts.length > 0 && partIsDir[partIsDir.length - 1] === false) return null;
+
+    if (segment === '.') continue;
+    if (segment === '..') {
+      parts.pop();
+      partIsDir.pop();
+      continue;
+    }
+
+    // Build the candidate without spreading the whole parts array (a very long
+    // path could exceed the JS argument limit). Real existing prefixes are
+    // bounded by PATH_MAX; the adversarial long cases are `.`/missing tails.
+    const prefix = parts.length > 0 ? join(root, parts.join(sep)) : root;
+    const candidate = join(prefix, segment);
+    let st;
+    try {
+      st = lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP') return null;
+      if (code === 'ENOENT') {
+        // This segment does not exist. It and the remaining work are the
+        // not-yet-created suffix. A `..` after a missing segment has no
+        // physical parent, so do not guess. Bound and build without spread.
+        if (segmentsProcessed + stack.length > MAX_CANON_SEGMENTS) return null;
+        const suffix: string[] = [segment];
+        while (stack.length > 0) suffix.push(stack.pop() as string);
+        if (suffix.includes('..')) return null;
+        const suffixSegments = suffix.filter((s) => s !== '.');
+        const canonicalPrefix = canonicalExistingPrefix(prefix);
+        if (suffixSegments.length === 0) return canonicalPrefix;
+        return join(canonicalPrefix, suffixSegments.join(sep));
+      }
+      if (code === 'ENOTDIR') return null;
+      // EACCES and other unexpected errors: never guess the resolved target.
+      return null;
+    }
+
+    if (st.isSymbolicLink()) {
+      symlinksFollowed += 1;
+      if (symlinksFollowed > MAX_SYMLINK_DEPTH) return null;
+      let targetBuf: Buffer;
+      try {
+        targetBuf = readlinkSync(candidate, { encoding: 'buffer' });
+      } catch {
+        return null;
+      }
+      const linkTarget = decodeLinkTarget(targetBuf);
+      if (linkTarget === null) return null;
+      const target = splitPhysicalPath(linkTarget);
+      if (target.root !== '') {
+        // Absolute target restarts from its own root/drive.
+        root = target.root;
+        parts.length = 0;
+        partIsDir.length = 0;
+      }
+      // Push target segments in reverse so they are processed before the
+      // remaining original segments still on the stack.
+      for (let i = target.segments.length - 1; i >= 0; i--) stack.push(target.segments[i]);
+      continue;
+    }
+
+    parts.push(segment);
+    partIsDir.push(st.isDirectory());
   }
 
-  const trailing: string[] = [];
-  let cursor = abs;
-  while (true) {
-    const parent = dirname(cursor);
-    if (parent === cursor) {
-      return abs;
-    }
-    trailing.unshift(cursor.slice(parent.length).replace(/^[\\/]+/, ''));
-    cursor = parent;
-    if (existsSync(cursor)) {
-      try {
-        return join(realpathSync(cursor), ...trailing);
-      } catch {
-        return abs;
-      }
-    }
-  }
+  // Every segment was present and non-symlink after expansion; canonicalize the
+  // assembled prefix (no symlink components remain) as a final guarantee. Build
+  // without spreading parts to avoid an argument-count failure on very long
+  // paths.
+  const assembled = parts.length > 0 ? join(root, parts.join(sep)) : root;
+  return canonicalExistingPrefix(assembled);
 }
 
 interface DeniedRootPolicy {
   readonly homeRoots: readonly string[];
   readonly deniedRoots: readonly string[];
+  /**
+   * True when a home root or an applicable deny root could not be safely
+   * canonicalized (symlink loop, invalid UTF-8 payload, segment bound, …).
+   * The deny boundary is then incomplete, so callers must fail closed rather
+   * than match only the lexical paths.
+   */
+  readonly unsafe: boolean;
 }
 
 function buildDeniedRoots(
   homeDir: string,
   extraDenyRoots?: readonly string[],
 ): DeniedRootPolicy {
+  let unsafe = false;
   const resolvedHome = resolve(homeDir);
   const canonicalHome = canonicalizeMaybeMissing(resolvedHome);
-  const homeRoots = [...new Set([resolvedHome, canonicalHome])];
+  if (canonicalHome === null) unsafe = true;
+  const homeRoots = [...new Set([resolvedHome, canonicalHome ?? resolvedHome])];
 
   const deniedSet = new Set<string>();
   const addDeniedPath = (rawPath: string): void => {
     const abs = resolve(rawPath);
     deniedSet.add(abs);
-    deniedSet.add(canonicalizeMaybeMissing(abs));
+    const canonical = canonicalizeMaybeMissing(abs);
+    if (canonical === null) {
+      // A live alias we cannot represent safely (e.g. a non-UTF-8 target) must
+      // not be silently dropped: its physical target would otherwise be missing
+      // from the deny set. Force the whole check to fail closed.
+      unsafe = true;
+      return;
+    }
+    deniedSet.add(canonical);
   };
 
   // Defense-in-depth: pull baseline host credential denies from fs-policy for both
@@ -173,10 +330,15 @@ function buildDeniedRoots(
   return {
     homeRoots,
     deniedRoots: [...deniedSet],
+    unsafe,
   };
 }
 
 function isCandidateDenied(candidateAbs: string, policy: DeniedRootPolicy): boolean {
+  // The deny boundary could not be fully established (an applicable home or
+  // deny root is an unresolvable alias). Fail closed for every candidate.
+  if (policy.unsafe) return true;
+
   // Reject filesystem root itself (POSIX `/` or Windows drive root `C:\`).
   const parsedRoot = parse(candidateAbs);
   if (
@@ -245,6 +407,9 @@ export function validateCompiledWikiHostRoot(
     ? join(home, validatedRoot.slice(2))
     : validatedRoot;
   const canonicalRoot = canonicalizeMaybeMissing(expandedRoot);
+  if (canonicalRoot === null) {
+    return { ok: false, reason: 'wiki_root_invalid' };
+  }
   if (isDeniedWikiRoot(expandedRoot, canonicalRoot, home, opts?.extraDenyRoots)) {
     return { ok: false, reason: 'wiki_root_denied' };
   }
@@ -355,9 +520,19 @@ export function prepareSessionWikiPointer(opts: {
     ? join(home, validatedRoot.slice(2))
     : validatedRoot;
 
-  let canonicalRoot: string;
+  // Use the same physical, engine-independent resolver as host-root validation
+  // rather than the default JS realpathSync, which can mis-resolve a symlink
+  // payload containing '..' on Node and yield a lexical shadow path.
+  const safeCanonicalRoot = canonicalizeMaybeMissing(expandedRoot);
+  if (safeCanonicalRoot === null) {
+    return { pointer: null, diagnostics: ['wiki_root_invalid'] };
+  }
+  const canonicalRoot = safeCanonicalRoot;
+
   try {
-    canonicalRoot = realpathSync(expandedRoot);
+    if (!statSync(canonicalRoot).isDirectory()) {
+      return { pointer: null, diagnostics: ['wiki_root_not_directory'] };
+    }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT') {
@@ -366,14 +541,6 @@ export function prepareSessionWikiPointer(opts: {
     if (code === 'ENOTDIR') {
       return { pointer: null, diagnostics: ['wiki_root_not_directory'] };
     }
-    return { pointer: null, diagnostics: ['wiki_root_invalid'] };
-  }
-
-  try {
-    if (!statSync(canonicalRoot).isDirectory()) {
-      return { pointer: null, diagnostics: ['wiki_root_not_directory'] };
-    }
-  } catch {
     return { pointer: null, diagnostics: ['wiki_root_invalid'] };
   }
 

@@ -94,7 +94,8 @@ import { addMonitorRoomSessionIds, monitorRoomUrl } from './monitor-room-store.j
 import { dashboardShellAllowsWebTerminal } from './client-shell.js';
 import { FeishuHistoryView } from './session-history/FeishuHistoryView.js';
 import { useSessionHistoryState } from './session-history/useSessionHistoryState.js';
-import { selectHistoryPreloadCandidates } from './session-history/history-client.js';
+import { useHistoryStickToBottom } from './session-history/useHistoryStickToBottom.js';
+import { selectHistoryPreloadCandidates, SESSION_HISTORY_IDLE_PRELOAD_LIMIT } from './session-history/history-client.js';
 import type { HistoryReaction, HistoryState } from './session-history/types.js';
 export { useSessionHistoryState } from './session-history/useSessionHistoryState.js';
 import { CreateActionButton, DropdownMenu, IconTip, LoadingState } from './dashboard-components.js';
@@ -1098,6 +1099,7 @@ export function SessionsTableBase(props: {
               onClick={() => props.onOpen(row)}
               onMouseEnter={() => props.onPreloadHistory?.(row)}
               onFocus={() => props.onPreloadHistory?.(row)}
+              onPointerDown={() => props.onPreloadHistory?.(row)}
             >
               <td className="sessions-table-select-cell" data-label={labels.select} onClick={event => event.stopPropagation()}>
                 <input
@@ -1159,32 +1161,40 @@ export function HistoryModal(props: {
 }): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const pinnedSessionRef = useRef<string | null>(null);
-  const loaded = !!props.state && !props.state.loading && props.state.messages.length > 0;
-  const count = props.state?.messages.length ?? 0;
-  const currentSessionId = props.state?.sessionId ?? null;
-
+  const [dialogVisible, setDialogVisible] = useState(false);
+  const { initialPinCompleteRef, initialPinVersion, releaseStickiness } = useHistoryStickToBottom({
+    containerRef: bodyRef,
+    sessionId: props.state?.sessionId,
+    openGeneration: props.state?.openGeneration,
+    active: Boolean(props.state && row),
+    visible: dialogVisible,
+    messages: props.state?.messages ?? [],
+  });
+  const handleClose = useCallback(() => {
+    setDialogVisible(false);
+    props.onClose();
+  }, [props.onClose]);
+  const handleDialogOpen = useCallback(() => setDialogVisible(true), []);
+  // Recover visibility from the committed open state. A same-batch close+reopen
+  // can skip the intermediate null commit, so the native onOpen callback (which
+  // fires once per showModal) does not re-run and dialogVisible would stay false,
+  // disabling the stick-to-bottom pin for the reopened generation.
+  const historyOpenGeneration = props.state?.openGeneration;
   useEffect(() => {
-    if (!currentSessionId) pinnedSessionRef.current = null;
-  }, [currentSessionId]);
-
-  // Initial open pins to the newest message. FeishuHistoryView owns the
-  // prepend anchor so automatic and manual loads share exactly the same path.
-  useLayoutEffect(() => {
-    const el = bodyRef.current;
-    if (!el || !props.state) return;
-    if (loaded && pinnedSessionRef.current !== props.state.sessionId) {
-      el.scrollTop = el.scrollHeight;
-      pinnedSessionRef.current = props.state.sessionId;
-    }
-  }, [loaded, props.state?.sessionId, count]);
+    setDialogVisible(Boolean(props.state));
+  }, [props.state, historyOpenGeneration]);
+  const handleLoadMore = useCallback(() => {
+    releaseStickiness();
+    props.onLoadMore?.();
+  }, [props.onLoadMore, releaseStickiness]);
 
   return (
     <ModalDialog
       id="history-modal"
       className="history-modal"
       open={!!props.state}
-      onClose={props.onClose}
+      onClose={handleClose}
+      onOpen={handleDialogOpen}
     >
       {props.state && row ? (
         <>
@@ -1192,10 +1202,10 @@ export function HistoryModal(props: {
             <span className="term-modal-title">
               <span dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name: botDisplayName(row), larkAppId: row.larkAppId, size: 'sm' }))} />
               <strong title={sessionTitleTooltip(row)}>{sessionDisplayTitle(row).slice(0, 60)}</strong>
-              <span className="history-scope-tag">{t('sessions.history.title')}</span>
+              <span className="history-scope-tag">{t(props.state.source === 'local' ? 'sessions.history.localTitle' : 'sessions.history.title')}</span>
             </span>
             <span className="term-modal-actions">
-              <IconActionButton id="history-close" icon={ICON.close} label={t('sessions.dismiss')} onClick={props.onClose} />
+              <IconActionButton id="history-close" icon={ICON.close} label={t('sessions.dismiss')} onClick={handleClose} />
             </span>
           </div>
           {props.state.loadMoreFailed ? <div className="history-page-error" role="alert">{t('sessions.history.earlierFail')}</div> : null}
@@ -1217,13 +1227,13 @@ export function HistoryModal(props: {
                       type="button"
                       className="fh-load-more-btn"
                       disabled={props.state.loadingMore}
-                      onClick={props.onLoadMore}
+                      onClick={handleLoadMore}
                     >
                       {props.state.loadingMore ? t('sessions.history.loadingEarlier') : t('sessions.history.loadEarlier')}
                     </button>
                   </div>
                 ) : null}
-                <div>{t('sessions.history.empty')}</div>
+                <div>{t(props.state.hint === 'local_history_unavailable' ? 'sessions.history.localUnavailable' : 'sessions.history.empty')}</div>
               </div>
             ) : null}
             {!props.state.loading && props.state.messages.length > 0 ? (
@@ -1235,9 +1245,11 @@ export function HistoryModal(props: {
                 hasMore={props.state.hasMore}
                 loadingMore={props.state.loadingMore}
                 loadMoreFailed={props.state.loadMoreFailed}
-                onLoadMore={props.onLoadMore}
+                onLoadMore={handleLoadMore}
                 messageAction={props.messageAction}
                 scrollContainerRef={bodyRef}
+                initialPinCompleteRef={initialPinCompleteRef}
+                initialPinVersion={initialPinVersion}
                 userBridge={props.userBridge}
                 onReply={props.onReply}
                 onReactionsChange={props.onReactionsChange}
@@ -2574,8 +2586,9 @@ export function SessionsPage(): React.JSX.Element {
     return { kanbanRows: onBoard, dormantOffBoard: off };
   }, [filters.scope, filters.status, rows, viewMode]);
 
-  // Idle prefetch is deliberately capped at the three most recently active
-  // visible rows. Cache hits and already queued/running sessions are no-ops.
+  // Idle prefetch warms only daemon-local snapshots for the recent visible window;
+  // it never creates Feishu OpenAPI traffic. Hover/focus/pointer preload still
+  // handles a cold miss explicitly.
   const historyModalOpen = Boolean(historyState);
   useEffect(() => {
     if (!bootstrapped || historyModalOpen) return undefined;
@@ -2584,11 +2597,11 @@ export function SessionsPage(): React.JSX.Element {
       visibleRows,
       row => sessionSupports(row, 'history'),
       row => sessionLastActivityAt(row),
-      3,
+      SESSION_HISTORY_IDLE_PRELOAD_LIMIT,
     );
     if (candidates.length === 0) return undefined;
     const run = () => {
-      for (const row of candidates) preloadHistory(row);
+      for (const row of candidates) preloadHistory(row, { cache: 'only' });
     };
     if (typeof window.requestIdleCallback === 'function') {
       const handle = window.requestIdleCallback(run, { timeout: 1_500 });

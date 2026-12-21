@@ -59,6 +59,16 @@ export function registerMidsceneSuites(): void {
       await agent.aiAct('滚动当前话题详情面板到底部，显示流式卡片下方的操作按钮');
       await page.waitForTimeout(1000);
 
+      // Clipping can leave the terminal visible but unclickable. A trial click
+      // detects both folded forms without opening a second terminal.
+      const terminalButton = page.getByText(/^\s*(🖥️?\s*)?打开 Web 终端\s*$/).filter({ visible: true }).last();
+      try {
+        await terminalButton.click({ trial: true, timeout: 2_000 });
+      } catch {
+        await agent.aiAct('展开当前会话流式卡片下方的"更多操作"面板，使"打开 Web 终端"按钮可点击。如果面板已展开，保持展开状态');
+      }
+      await terminalButton.waitFor({ state: 'visible', timeout: 15_000 });
+
       // Open terminal: listen for popup OR navigation simultaneously
       let terminalPage: Page | null = null;
 
@@ -66,7 +76,7 @@ export function registerMidsceneSuites(): void {
       const popupHandler = (p: Page) => { terminalPage = p; };
       context.on('page', popupHandler);
 
-      await agent.aiAct('点击右侧话题详情面板最底部当前会话流式卡片里的"🖥️ 打开 Web 终端"按钮');
+      await terminalButton.click();
 
       // Wait briefly for popup
       await page.waitForTimeout(5000);

@@ -52,13 +52,13 @@ const panel = (id = 'a', apiOnly = false, active = true) =>
   React.createElement(BotMemoryPanel, { active, bot: { larkAppId: id, apiOnly }, patchBot });
 let renderer: Renderer.ReactTestRenderer;
 const requests = vi.fn<(url: string, init: RequestInit) => Response | Promise<Response>>();
-async function mount(data: unknown = overview, apiOnly = false) {
+async function mount(data: unknown = overview, apiOnly = false, onEnabledChange?: (enabled: boolean) => void) {
   requests.mockImplementation((url) =>
     json(url.includes('/page?') ? page(url.includes('Beta') ? 'Beta' : 'Alpha') : data),
   );
   vi.stubGlobal('fetch', requests);
   await act(async () => {
-    renderer = Renderer.create(panel('a', apiOnly));
+    renderer = Renderer.create(React.cloneElement(panel('a', apiOnly), { onEnabledChange }));
   });
 }
 afterEach(() => {
@@ -89,6 +89,12 @@ function write(method: string, route: string) {
   expect(new Headers(init.headers).get('x-botmux-csrf')).toBeTruthy();
   return init.body ? JSON.parse(String(init.body)) : undefined;
 }
+it('reports inherited global memory as enabled to the Advanced disclosure badge', async () => {
+  const onEnabledChange = vi.fn();
+  await mount({ ...overview, source: 'global', root: '/shared/memory', inheritedGlobalRoot: '/shared/memory' }, false, onEnabledChange);
+  expect(onEnabledChange).toHaveBeenLastCalledWith(true);
+});
+
 it.each([false, true])(
   'preserves private recording policy when saved=%s and patches the bot after enabling',
   async (saved) => {
@@ -287,11 +293,17 @@ async function mountDefaults() {
     if (url === '/api/bots') return json({ bots: [{ larkAppId: 'a' }, { larkAppId: 'b' }] });
     if (url.includes('/memory/page?')) return json(page('Alpha'));
     if (url.endsWith('/memory')) return json(overview);
+    if (url.endsWith('/session-env')) return json({
+      ok: true, scope: 'bot', rows: [], reserved: { keys: [], prefixes: [] }, redactedHostKeys: [], conflicts: [],
+    });
     return json({ ok: true });
   });
   vi.stubGlobal('fetch', requests);
   await act(async () => { renderer = Renderer.create(React.createElement(BotDefaultsPage)); });
-  await click(renderer.root.findByProps({ id: 'bd-tab-memory' }));
+  await click(renderer.root.findByProps({ id: 'bd-tab-advanced' }));
+  const disclosure = renderer.root.findByProps({ 'data-bd-advanced-tool': 'bot-memory' });
+  expect(disclosure.props.open).toBe(false);
+  await act(async () => disclosure.props.onToggle({ currentTarget: { open: true } }));
 }
 
 it('asks before switching bots with an overlong note', async () => {
@@ -318,9 +330,9 @@ it.each([
   { draft: 'add', via: 'summary' },
 ])('asks before leaving a memory $draft draft via the $via', async ({ draft, via }) => {
   await mountDefaults();
-  await press(draft);
-  const memoryTab = () => renderer.root.findByProps({ id: 'bd-tab-memory' });
-  const memoryPanel = () => renderer.root.findByProps({ id: 'bd-panel-memory' });
+  const advancedTab = () => renderer.root.findByProps({ id: 'bd-tab-advanced' });
+  const memoryPanel = () => renderer.root.findByProps({ id: 'bd-section-bot-memory' });
+  await click(memoryPanel().findAllByType('button').find(node => text(node).startsWith(label(draft)))!);
   const destination = () => renderer.root.findByProps({ id: 'bd-tab-common' });
   const navigate = () => via === 'tab'
     ? destination().props.onClick()
@@ -331,7 +343,7 @@ it.each([
   expect(prompt).not.toBeNull();
 
   function expectDraft() {
-    expect(memoryTab().props['aria-selected']).toBe(true);
+    expect(advancedTab().props['aria-selected']).toBe(true);
     expect(destination().props['aria-selected']).toBe(false);
     expect(textarea.props.value).toBe('Keep this draft until I decide');
     expect(pendingLeavePrompt()).toEqual(prompt);
@@ -349,8 +361,8 @@ it.each([
   expect(confirm).toHaveBeenCalledTimes(2);
   expect(destination().props['aria-selected']).toBe(true);
   expect(pendingLeavePrompt()).toBeNull();
-  await act(async () => { expect(memoryTab().props.onClick()).toBeUndefined(); });
-  expect(memoryTab().props['aria-selected']).toBe(true);
+  await act(async () => { expect(advancedTab().props.onClick()).toBeUndefined(); });
+  expect(advancedTab().props['aria-selected']).toBe(true);
   expect(memoryPanel().findAllByType('textarea')).toHaveLength(0);
   await act(async () => { expect(navigate()).toBeUndefined(); });
   expect(destination().props['aria-selected']).toBe(true);
@@ -1012,4 +1024,242 @@ it.each([...Object.keys(currentBotCliFailureMessages), 'isolated_cli_unsupported
   expect(en).not.toBe(zh);
   await mount({ ...overview, compiler: { status: 'idle', available: false, unavailableReason } });
   expect(button('compile').props.title).toBe(label(key));
+});
+
+const sampleProposal = (overrides: Record<string, unknown> = {}) => ({
+  id: 'prop-123',
+  nonce: 'abc123def456',
+  wikiRoot: '/records',
+  createdAt: new Date().toISOString(),
+  trigger: 'scheduled',
+  status: 'pending',
+  cardMessageId: 'om_card_1',
+  ownerOpenId: 'ou_owner',
+  processedInboxPaths: ['inbox/note-1.md'],
+  processedTraceSessionIds: ['sess-1', 'sess-2'],
+  skippedTraceSessionIds: [],
+  changes: [
+    {
+      action: 'create',
+      path: 'preferences/reply-style.md',
+      category: 'preference',
+      title: 'Reply style',
+      summary: 'Prefer concise Chinese answers',
+      sources: ['sess-1'],
+      beforeBody: '',
+      afterBody: 'Concise',
+      beforeEtag: null,
+      diffPreview: '@@ -0,0 +1,2 @@\n+Concise\n+Direct',
+      addedLines: 2,
+      removedLines: 0,
+    },
+    {
+      action: 'update',
+      path: 'topics/Alpha.md',
+      category: 'topic',
+      title: 'Alpha',
+      summary: 'Update Alpha details',
+      sources: ['sess-2'],
+      beforeBody: 'old line',
+      afterBody: 'new line',
+      beforeEtag: 'revision-Alpha',
+      diffPreview: '@@ -1,1 +1,1 @@\n-old line\n+new line\n context line',
+      addedLines: 1,
+      removedLines: 1,
+    },
+    {
+      action: 'update',
+      path: 'topics/Beta.md',
+      category: 'topic',
+      title: 'Beta',
+      summary: 'Third change collapsed by default',
+      sources: ['inbox/note-1.md'],
+      beforeBody: 'before',
+      afterBody: 'after',
+      beforeEtag: 'revision-Beta',
+      diffPreview: '-before\n+after',
+      addedLines: 1,
+      removedLines: 1,
+    },
+  ],
+  ...overrides,
+});
+
+it('renders pendingProposal with line-level diffs, expand toggle, and disables compile', async () => {
+  await mount({ ...overview, pendingProposal: sampleProposal() });
+  const card = renderer.root.findByProps({ className: 'bm-mem-proposal' });
+  expect(text(card)).toContain(label('proposalTitle'));
+  expect(text(card)).toContain(label('proposalCardSent'));
+  expect(text(card)).toContain(t('botMemory.proposalSummary', { created: 1, updated: 2, traces: 2, inbox: 1 }));
+  expect(text(card)).toContain('preferences/reply-style.md');
+  expect(text(card)).toContain('(+2 / -0)');
+  expect(text(card)).toContain('topics/Alpha.md');
+  expect(text(card)).toContain('(+1 / -1)');
+
+  // First 2 diffs expanded, 3rd collapsed by default
+  expect(card.findAllByProps({ className: 'bm-mem-diff' })).toHaveLength(2);
+  expect(card.findAllByProps({ className: 'bm-mem-diff-line bm-mem-diff-add' }).length).toBeGreaterThanOrEqual(3);
+  expect(card.findAllByProps({ className: 'bm-mem-diff-line bm-mem-diff-del' }).length).toBeGreaterThanOrEqual(1);
+  expect(card.findAllByProps({ className: 'bm-mem-diff-line bm-mem-diff-hunk' }).length).toBeGreaterThanOrEqual(2);
+
+  // Compile button disabled while proposal is pending
+  expect(button('compile').props.disabled).toBe(true);
+  expect(button('compile').props.title).toBe(label('proposalPendingHint'));
+
+  // Expanding 3rd item reveals its diff
+  const expandBtn = card.findAllByType('button').find(b => text(b) === label('proposalExpandDiff'))!;
+  await click(expandBtn);
+  expect(card.findAllByProps({ className: 'bm-mem-diff' })).toHaveLength(3);
+});
+
+it('approves, rejects, and reloads on proposal_conflict', async () => {
+  await mount({ ...overview, pendingProposal: sampleProposal() });
+  requests.mockReturnValueOnce(json({
+    ok: true,
+    proposal: sampleProposal({ status: 'applied' }),
+    overview: { ...overview, pendingProposal: null },
+  }));
+  await press('proposalApprove');
+  expect(write('POST', '/proposals/prop-123/approve')).toEqual({});
+  expect(toast).toHaveBeenCalledWith(label('proposalApproved'), { kind: 'success' });
+  expect(renderer.root.findAllByProps({ className: 'bm-mem-proposal' })).toHaveLength(0);
+  expect(button('compile').props.disabled).toBe(false);
+
+  // Reject flow
+  requests.mockClear();
+  await mount({ ...overview, pendingProposal: sampleProposal() });
+  requests.mockReturnValueOnce(json({
+    ok: true,
+    proposal: sampleProposal({ status: 'rejected' }),
+    overview: { ...overview, pendingProposal: null },
+  }));
+  await press('proposalReject');
+  expect(write('POST', '/proposals/prop-123/reject')).toEqual({});
+  expect(toast).toHaveBeenCalledWith(label('proposalRejected'), { kind: 'success' });
+  expect(renderer.root.findAllByProps({ className: 'bm-mem-proposal' })).toHaveLength(0);
+
+  // Conflict reloads overview and clears stale pending card
+  requests.mockClear();
+  await mount({ ...overview, pendingProposal: sampleProposal() });
+  requests
+    .mockReturnValueOnce(json({
+      ok: false,
+      error: 'proposal_conflict',
+      conflictPaths: ['topics/Alpha.md'],
+      proposal: sampleProposal({ status: 'conflict' }),
+    }, 409))
+    .mockReturnValueOnce(json({ ...overview, pendingProposal: null }));
+  await press('proposalApprove');
+  expect(toast).toHaveBeenCalledWith(label('error.proposal_conflict'), { kind: 'error' });
+  expect(renderer.root.findAllByProps({ className: 'bm-mem-proposal' })).toHaveLength(0);
+});
+
+it('switches daily, weekly, interval schedules and approval mode with weekday min-1 guard', async () => {
+  await mount({
+    ...overview,
+    autoCompile: {
+      enabled: true,
+      scheduleMode: 'daily',
+      time: '22:00',
+      weekdays: [1, 3, 5],
+      timezone: 'Asia/Shanghai',
+      intervalMinutes: 60,
+      approvalMode: 'manual',
+    },
+  });
+  expect(text(renderer.root)).toContain(t('botMemory.scheduleDailyBadge', { time: '22:00' }));
+
+  await press('advanced');
+  expect(text(all('fieldset')[0])).toContain('Asia/Shanghai');
+
+  // Update daily time
+  const timeInput = all('input').find(i => i.props.type === 'time')!;
+  requests.mockReturnValueOnce(json({
+    ...overview,
+    autoCompile: {
+      enabled: true,
+      scheduleMode: 'daily',
+      time: '09:30',
+      weekdays: [1, 3, 5],
+      timezone: 'Asia/Shanghai',
+      intervalMinutes: 60,
+      approvalMode: 'manual',
+    },
+  }));
+  await change(timeInput, '09:30');
+  expect(write('PUT', '/settings')).toMatchObject({
+    autoCompile: { scheduleMode: 'daily', time: '09:30', timezone: 'Asia/Shanghai' },
+  });
+
+  // Switch to weekly
+  requests.mockClear();
+  requests.mockReturnValueOnce(json({
+    ...overview,
+    autoCompile: {
+      enabled: true,
+      scheduleMode: 'weekly',
+      time: '09:30',
+      weekdays: [1],
+      timezone: 'Asia/Shanghai',
+      intervalMinutes: 60,
+      approvalMode: 'manual',
+    },
+  }));
+  await press('scheduleWeekly');
+  expect(write('PUT', '/settings')).toMatchObject({
+    autoCompile: { scheduleMode: 'weekly', weekdays: [1, 3, 5], time: '09:30' },
+  });
+  expect(text(renderer.root)).toContain(t('botMemory.scheduleWeeklyBadge', { days: label('weekday.1'), time: '09:30' }));
+
+  // Cannot deselect the last remaining weekday
+  requests.mockClear();
+  const mondayBtn = all('button').find(b => text(b) === label('weekday.1') && b.props['aria-pressed'] === true)!;
+  await click(mondayBtn);
+  expect(requests).not.toHaveBeenCalled();
+
+  // Adding Wednesday sends sorted [1, 3]
+  requests.mockReturnValueOnce(json({
+    ...overview,
+    autoCompile: {
+      enabled: true,
+      scheduleMode: 'weekly',
+      time: '09:30',
+      weekdays: [1, 3],
+      timezone: 'Asia/Shanghai',
+      intervalMinutes: 60,
+      approvalMode: 'manual',
+    },
+  }));
+  const wednesdayBtn = all('button').find(b => text(b) === label('weekday.3'))!;
+  await click(wednesdayBtn);
+  expect(write('PUT', '/settings')).toMatchObject({
+    autoCompile: { scheduleMode: 'weekly', weekdays: [1, 3] },
+  });
+
+  // Switch approval mode to auto
+  requests.mockClear();
+  requests.mockReturnValueOnce(json({
+    ...overview,
+    autoCompile: {
+      enabled: true,
+      scheduleMode: 'weekly',
+      time: '09:30',
+      weekdays: [1, 3],
+      timezone: 'Asia/Shanghai',
+      intervalMinutes: 60,
+      approvalMode: 'auto',
+    },
+  }));
+  await press('approvalAuto');
+  expect(write('PUT', '/settings')).toMatchObject({
+    autoCompile: { approvalMode: 'auto' },
+  });
+});
+
+it('shows an alert and disables organize when proposal_store_corrupted is reported', async () => {
+  await mount({ ...overview, pendingProposal: null, issueCode: 'proposal_store_corrupted' });
+  const alert = text(renderer.root.findByProps({ role: 'alert' }));
+  expect(alert).toContain(label('error.proposal_store_corrupted'));
+  expect(button('compile').props.disabled).toBe(true);
+  expect(button('compile').props.title).toBe(label('error.proposal_store_corrupted'));
 });

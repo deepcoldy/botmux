@@ -39,7 +39,7 @@ async function openPage(width = 1280, height = 800): Promise<Page> {
   });
   // cli_project 是支持 Oncall 工作台的飞书 Bot（非 apiOnly、国内品牌）。
   await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
-  await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+  await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
   return page;
 }
 
@@ -91,7 +91,7 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
         };
       });
       expect(structure.tabs).toEqual([
-        'bd-tab-common', 'bd-tab-memory', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
+        'bd-tab-overview', 'bd-tab-common', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
       ]);
       expect(structure.oncallInTablist).toBe(false);
       expect(structure.oncallRole).toBeNull();
@@ -110,12 +110,12 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
   it('cycles arrow keys only inside the six config tabs, never onto the Oncall entry', async () => {
     const page = await openPage(1280, 800);
     try {
-      const common = page.locator('#bd-tab-common');
-      await common.focus();
-      await common.press('ArrowLeft');
+      const overview = page.locator('#bd-tab-overview');
+      await overview.focus();
+      await overview.press('ArrowLeft');
       expect(await page.evaluate(() => document.activeElement?.id)).toBe('bd-tab-advanced');
       await page.locator('#bd-tab-advanced').press('ArrowRight');
-      expect(await page.evaluate(() => document.activeElement?.id)).toBe('bd-tab-common');
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe('bd-tab-overview');
       await page.locator('#bd-tab-security').press('End');
       expect(await page.evaluate(() => document.activeElement?.id)).toBe('bd-tab-advanced');
     } finally {
@@ -134,9 +134,9 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
 
       await page.goBack();
       await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project');
-      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-panel-overview [data-bd-overview]').waitFor({ state: 'visible' });
       await expect.poll(() => page.locator('#bd-panel-oncall').evaluate(node => node.hidden)).toBe(true);
-      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+      await expect.poll(() => page.locator('#bd-tab-overview').getAttribute('aria-selected')).toBe('true');
     } finally {
       await page.close();
     }
@@ -144,7 +144,7 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
 
   it('gives the Oncall workbench region semantics instead of an orphaned tabpanel', async () => {
     // Oncall 入口移出 tablist 后，面板不能再是关联不到任何 tab 的 tabpanel；
-    // 它是独立工作台，应为有名称的 region，五个配置面板仍保持 tabpanel。
+    // 它是独立工作台，应为有名称的 region，六个配置面板仍保持 tabpanel。
     const page = await openPage(1280, 900);
     try {
       await page.locator('#bd-tab-oncall').click();
@@ -153,7 +153,7 @@ describe('Bot defaults tab bar geometry and Oncall entry placement', () => {
       expect(await panel.getAttribute('role')).toBe('region');
       expect(await panel.getAttribute('aria-label')).toContain('Oncall');
       expect(await page.locator('[role="tabpanel"][aria-labelledby="bd-tab-oncall"]').count()).toBe(0);
-      for (const id of ['common', 'memory', 'sessions', 'security', 'cards', 'advanced']) {
+      for (const id of ['overview', 'common', 'sessions', 'security', 'cards', 'advanced']) {
         expect(await page.locator(`#bd-panel-${id}`).getAttribute('role')).toBe('tabpanel');
         expect(await page.locator(`#bd-panel-${id}`).getAttribute('aria-labelledby')).toBe(`bd-tab-${id}`);
       }

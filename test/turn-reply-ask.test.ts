@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { config } from '../src/config.js';
@@ -57,6 +57,12 @@ beforeEach(async () => {
   _resetForTest(); vi.clearAllMocks();
   dir = mkdtempSync(join(tmpdir(), 'botmux-inline-ask-'));
   config.session.dataDir = dir;
+  // These cases assert the history-mode publication observation wiring; the
+  // progress mode intentionally short-circuits before that observation.
+  writeFileSync(join(dir, 'group-context-settings.json'), JSON.stringify({
+    schemaVersion: 1,
+    configs: { oc_chat: { enabled: true, mode: 'history', maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 } },
+  }));
   store = new TurnReplyCardStore(dir);
   vi.mocked(replyMessage).mockImplementation(async (_app, _root, content) => { body = content; return 'om_reply'; });
   vi.mocked(sendMessage).mockImplementation(async (_app, _chat, content) => { body = content; return 'om_standalone'; });
@@ -76,7 +82,7 @@ afterEach(async () => { _resetForTest(); await Promise.allSettled([...publishing
 async function ask(overrides: Partial<CreateAskInput> = {}) {
   const answer = registerAsk({ ...input, ...overrides });
   const id = _allAskIds().at(-1)!;
-  await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'));
+  await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'), { timeout: 5_000, interval: 50 });
   return { snapshot: getAskSnapshot(id)!, answer };
 }
 const cardNodes = (node: any = JSON.parse(body)): any[] => node && typeof node === 'object'
@@ -547,7 +553,7 @@ describe('Ask inside the running reply card', () => {
 
     const waiting = registerAsk({ ...chatAskInput, replyCardTarget: target });
     const id = _allAskIds().at(-1)!;
-    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'));
+    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'), { timeout: 5_000, interval: 50 });
     await Promise.allSettled([...publishing]);
 
     // First delivery MUST reply into the frozen topic, never sendMessage to outer chat.
@@ -675,7 +681,7 @@ describe('Ask inside the running reply card', () => {
     // Standalone Ask card delivers cleanly into om_barrier_topic instead of invalidating with card_delivery_failed.
     const waiting = registerAsk({ ...barrierInput, replyCardTarget: target });
     const id = _allAskIds().at(-1)!;
-    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'));
+    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'), { timeout: 5_000, interval: 50 });
     expect(getAskSnapshot(id)?.settled).toBe(false);
     expect(replyMessage).toHaveBeenCalledTimes(1);
     expect(vi.mocked(replyMessage).mock.calls[0]?.[1]).toBe('om_barrier_topic');

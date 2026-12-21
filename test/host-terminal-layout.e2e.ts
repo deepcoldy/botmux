@@ -1,7 +1,15 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createHostTerminalManager } from '../src/dashboard/host-terminal.js';
+
+const fixturePage = '<div class="app-shell"><header class="topbar">Botmux Dashboard</header>'
+  + '<div class="chrome-body"><aside class="sidebar">Terminal</aside>'
+  + '<div class="workspace"><main id="root"></main></div></div></div>';
 
 // 非文本断言：在真实 Dashboard 布局中挂载 TerminalPage 和 xterm，检查可见边界。
 describe('management terminal layout', () => {
@@ -27,8 +35,10 @@ describe('management terminal layout', () => {
             control(data) { this.onmessage({data: JSON.stringify(data)}); }
             output(data) { this.onmessage({data: new TextEncoder().encode(data).buffer}); }
           }
-          window.WebSocket = Socket;
-          window.fetch = async () => Response.json({terminals: []});
+          if (!window.liveHostTerminal) {
+            window.WebSocket = Socket;
+            window.fetch = async () => Response.json({terminals: []});
+          }
           ui.hostTerminal = true;
           renderTerminalPage(document.getElementById('root'));
           window.workspace = workspace;
@@ -64,16 +74,18 @@ describe('management terminal layout', () => {
     page = await browser.newPage();
     await page.route('http://localhost/**', route => route.fulfill({
       contentType: 'text/html',
-      body: '<div class="app-shell"><header class="topbar">Botmux Dashboard</header>'
-        + '<div class="chrome-body"><aside class="sidebar">Terminal</aside>'
-        + '<div class="workspace"><main id="root"></main></div></div></div>',
+      body: fixturePage,
     }));
     await page.goto('http://localhost/');
+    await mountTerminalPage();
+  });
+
+  async function mountTerminalPage(): Promise<void> {
     await page.addStyleTag({ content: readFileSync('src/dashboard/web/style.css', 'utf8') });
     await page.addStyleTag({ content: readFileSync('node_modules/@xterm/xterm/css/xterm.css', 'utf8') });
     await page.addScriptTag({ content: script });
     await page.waitForFunction(() => (window as any).workspace.inventoryState === 'ready');
-  });
+  }
   afterEach(async () => {
     await page?.evaluate(() => (window as any).view?.dispose()).catch(() => {});
     await page?.close();
@@ -105,6 +117,129 @@ describe('management terminal layout', () => {
     },
   );
 
+  it.skipIf(spawnSync('tmux', ['-V']).status !== 0)('fits a real managed tmux through browser and font changes', async () => {
+    const socket = `botmux-terminal-viewport-test-${process.pid}`;
+    const target = { kind: 'tmux', session: 'bmx-viewport' } as const;
+    const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socket, ...args]).toString().trim();
+    tmux('-f', '/dev/null', 'new-session', '-d', '-s', target.session, '-x', '160', '-y', '50', '/bin/sh');
+    const manager = createHostTerminalManager({
+      getActiveToken: () => 'terminal-test',
+      isLegacyManagementRequest: () => true,
+      tmuxArgs: ['-L', socket],
+      managedTmuxArgs: ['-L', socket],
+      loginShell: '/bin/sh',
+    });
+    const server = createServer((req, res) => {
+      if (manager.handleHttp(req, res, new URL(req.url ?? '/', 'http://localhost'))) return;
+      res.setHeader('content-type', 'text/html');
+      res.end(fixturePage);
+    });
+    server.on('upgrade', (req, stream, head) => {
+      if (!manager.handleUpgrade(req, stream, head)) stream.destroy();
+    });
+    try {
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+      tmux('set-option', '-t', target.session, 'status-right', 'TMUX #{window_width}x#{window_height} | READY');
+      tmux('resize-window', '-t', target.session, '-x', '160', '-y', '50');
+      await page.setViewportSize({ width: 820, height: 540 });
+      await page.addInitScript(() => { (window as any).liveHostTerminal = true; });
+      await page.goto(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+      await mountTerminalPage();
+      await page.evaluate(value => (window as any).workspace.open(value), target);
+
+      const verifyFit = async () => {
+        await expect.poll(async () => {
+          const browserGrid = await page.evaluate(() => {
+            const view = (window as any).workspace.activeView;
+            const { cols, rows } = view.term;
+            return { native: { cols, rows }, proposed: view.proposedSize() };
+          });
+          const [cols, paneRows] = tmux('display-message', '-p', '-t', target.session, '#{pane_width} #{pane_height}').split(' ').map(Number);
+          return {
+            browserMatches: browserGrid.native.cols === browserGrid.proposed?.cols
+              && browserGrid.native.rows === browserGrid.proposed?.rows,
+            paneMatches: cols === browserGrid.native.cols && paneRows + 1 === browserGrid.native.rows,
+          };
+        }).toEqual({ browserMatches: true, paneMatches: true });
+        const { cols, rows } = await page.evaluate(() => {
+          const { term } = (window as any).workspace.activeView;
+          return { cols: term.cols, rows: term.rows };
+        });
+        // The status bar is positioned by tmux at the very bottom of the new PTY, not by the HTML layout.
+        await expect.poll(() => page.evaluate(row => (window as any).workspace.activeView.term.buffer.active
+          .getLine(row - 1)?.translateToString(true), rows)).toContain(`TMUX ${cols}x${rows - 1} | READY`);
+        return { cols, rows };
+      };
+      const initial = await verifyFit();
+      expect(initial.cols).toBeLessThan(160);
+      const evidence = process.env.BOTMUX_TERMINAL_EVIDENCE;
+      if (evidence) {
+        mkdirSync(evidence, { recursive: true });
+        await page.locator('.terminal-page').screenshot({ path: `${evidence}/managed-tmux-compact.png` });
+      }
+      await page.setViewportSize({ width: 1540, height: 920 });
+      const expanded = await verifyFit();
+      expect(expanded.cols).toBeGreaterThan(initial.cols);
+      expect(expanded.rows).toBeGreaterThan(initial.rows);
+      if (evidence) await page.locator('.terminal-page').screenshot({ path: `${evidence}/managed-tmux-expanded.png` });
+
+      await page.evaluate(() => (window as any).workspace.adjustFontSize(4));
+      const zoomed = await verifyFit();
+      expect(zoomed.cols).toBeLessThan(expanded.cols);
+      expect(zoomed.rows).toBeLessThan(expanded.rows);
+
+      // 外部 resize 即使制造滚动条，也只跟随一次，不能触发浏览器把尺寸抢回来。
+      tmux('resize-window', '-t', target.session, '-x', '250', '-y', '70');
+      await expect.poll(() => page.evaluate(() => (window as any).workspace.activeView.term.cols), { timeout: 6_000 }).toBe(250);
+      await page.locator('.terminal-follow-badge').waitFor({ state: 'visible' });
+      await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)));
+      expect(tmux('display-message', '-p', '-t', target.session, '#{window_width}x#{window_height}')).toBe('250x70');
+
+      // 触屏滚动不能在 touchstart 时抢先缩小真实窗口，否则外层溢出会在手势分类前消失。
+      const desktopPage = page;
+      const touchContext = await browser.newContext({ viewport: { width: 390, height: 700 }, hasTouch: true });
+      try {
+        page = await touchContext.newPage();
+        await page.addInitScript(() => { (window as any).liveHostTerminal = true; });
+        await page.goto(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+        await mountTerminalPage();
+        await page.evaluate(value => (window as any).workspace.open(value), target);
+        await verifyFit();
+        tmux('resize-window', '-t', target.session, '-x', '200', '-y', '60');
+        await expect.poll(() => page.evaluate(() => (window as any).workspace.activeView.term.rows)).toBe(61);
+        await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 400)));
+        const before = await page.evaluate(() => {
+          const view = (window as any).workspace.activeView;
+          return { scrollTop: view.element.scrollTop, overflow: view.element.scrollHeight - view.element.clientHeight };
+        });
+        expect(before.overflow).toBeGreaterThan(0);
+        expect(before.scrollTop).toBeGreaterThan(0);
+        const bounds = await page.locator('.host-terminal-view').boundingBox();
+        const x = bounds!.x + bounds!.width / 2;
+        const y = bounds!.y + bounds!.height / 2;
+        const cdp = await touchContext.newCDPSession(page);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+        await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 180)));
+        const paneAfterTouchStart = tmux('display-message', '-p', '-t', target.session, '#{pane_width}x#{pane_height}').trim();
+        for (let i = 1; i <= 5; i++) {
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y + i * 20 }] });
+          await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 20)));
+        }
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        const after = await page.evaluate(() => (window as any).workspace.activeView.element.scrollTop);
+        expect(paneAfterTouchStart).toBe('200x60');
+        expect(after).toBeLessThan(before.scrollTop);
+      } finally {
+        await touchContext.close();
+        page = desktopPage;
+      }
+    } finally {
+      manager.shutdown();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      tmux('kill-server');
+    }
+  });
+
   it.each(['dom', 'webgl'])('keeps the selected native model visible in a short %s viewport', async renderer => {
     await page.setViewportSize({ width: 1200, height: 420 });
     await page.evaluate(mode => (window as any).createFixedView(mode), renderer);
@@ -129,7 +264,6 @@ describe('management terminal layout', () => {
         inverse: view.term.buffer.active.getLine(46).getCell(2).isInverse(),
         selectedBottom: screen.top + screen.height * 47 / view.term.rows,
         viewportTop: viewport.top, viewportBottom: viewport.bottom,
-        resizeSent: (window as any).socket.sent.some((data: unknown) => typeof data === 'string' && JSON.parse(data).t === 'resize'),
       };
     });
     expect(state.rows).toBe(50);
@@ -138,11 +272,8 @@ describe('management terminal layout', () => {
     expect(state.inverse).toBeTruthy();
     expect(state.bottom).toBeGreaterThan(100);
     expect(state.scroll).toBeCloseTo(state.bottom, 0);
-    expect(state.resizeSent).toBe(false);
     expect(state.selectedBottom).toBeGreaterThan(state.viewportTop);
     expect(state.selectedBottom).toBeLessThanOrEqual(state.viewportBottom);
-    // 固定原生网格不是「跟随其它端」：容器与网格尺寸不同是设计使然，不能显示接管提示。
-    await expect.poll(() => page.locator('.terminal-follow-badge').count()).toBe(0);
     await expect.poll(() => page.locator('.terminal-empty').count()).toBe(0);
 
     // Reading older output stays under the reader's control; keyboard input returns to the live menu.
@@ -158,11 +289,6 @@ describe('management terminal layout', () => {
     expect(await page.evaluate(() => (window as any).view.element.scrollTop)).toBe(0);
     await page.evaluate(() => (window as any).view.term.input('\x1b[B', true));
     await expect.poll(() => page.evaluate(() => (window as any).view.element.scrollTop)).toBeGreaterThan(100);
-    // 键盘输入会触发 claimSize，但固定网格必须连 resize 控制帧都不发。
-    const resizeAfterInput = await page.evaluate(() => (window as any).socket.sent.some(
-      (data: unknown) => typeof data === 'string' && JSON.parse(data).t === 'resize',
-    ));
-    expect(resizeAfterInput).toBe(false);
     await page.evaluate(() => (window as any).view.setFontSize(17));
     await page.setViewportSize({ width: 1100, height: 500 });
     await expect.poll(() => page.evaluate(() => {

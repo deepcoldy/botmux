@@ -102,6 +102,9 @@ vi.mock('../src/config.js', () => ({
 
 vi.mock('../src/global-config.js', () => ({
   isRemoteAccessEnabled: vi.fn(() => false),
+  // substituteCardControlFor resolves the machine-wide personal-substitute
+  // snapshot; an empty document keeps the legacy per-bot path in these tests.
+  readGlobalConfig: vi.fn(() => ({})),
 }));
 
 vi.mock('../src/platform/binding.js', () => ({

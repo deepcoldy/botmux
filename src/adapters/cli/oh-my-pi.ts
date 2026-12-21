@@ -270,6 +270,7 @@ export function createOhMyPiAdapter(
       attentionSendSupported,
       solo,
       skillPluginDir,
+      skillSystemPrompt,
       env,
       promptInjection,
     }) {
@@ -291,7 +292,7 @@ export function createOhMyPiAdapter(
         if (skillPluginDir) args.push('--plugin-dir', skillPluginDir);
       }
       const effectiveReplyDelivery = process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery;
-      const botmuxAppendPrompt = promptInjection === 'none' ? '' : buildBotmuxSystemPromptText({
+      const botmuxBasePrompt = promptInjection === 'none' ? '' : buildBotmuxSystemPromptText({
         locale,
         botName,
         botOpenId,
@@ -307,6 +308,9 @@ export function createOhMyPiAdapter(
         builtinSkillBlock: builtinSkillsOffered() ? undefined : nativeGatewayAskHintBlock(locale),
         cliId: 'oh-my-pi',
       });
+      const botmuxAppendPrompt = promptInjection === 'none'
+        ? ''
+        : [botmuxBasePrompt, skillSystemPrompt].filter(Boolean).join('\n\n');
 
       // Inject the Botmux routing prompt into the process environment so that
       // the extension can append it during `before_agent_start`.
@@ -334,7 +338,7 @@ export function createOhMyPiAdapter(
 
     injectsSessionContext: true,
     pluginDir: OMP_PLUGIN_DIR,
-    skillDelivery: { nativeKind: 'claude-plugin', supportsScopedSession: true, supportsExclusive: false },
+    skillDelivery: { nativeKind: 'claude-plugin', supportsScopedSession: true, supportsExclusive: false, supportsHistoricalCatalogSystemPrompt: true },
 
     // OMP positional prompts are not an auto-submit channel; stdin injection is
     // the reliable path.

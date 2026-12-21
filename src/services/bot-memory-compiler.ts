@@ -5,17 +5,22 @@ import {
   existsSync,
   fstatSync,
   lstatSync,
+  mkdirSync,
+  mkdtempSync,
   openSync,
   readSync,
   renameSync,
+  rmSync,
   unlinkSync,
+  writeFileSync,
   type Stats,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { BotConfig } from '../bot-registry.js';
 import { config } from '../config.js';
 import { sanitizeWikiSingleLine } from '../core/wiki/inbox-format.js';
-import { lintCompiledWiki } from '../core/wiki/index.js';
+import { extractWikiFrontmatterV2Fields, lintCompiledWiki, type WikiFrontmatterV2Fields } from '../core/wiki/index.js';
 import { parseWikiFrontmatter } from '../core/wiki/linter.js';
 import { canonicalWikiRealpath, sameCanonicalWikiPath } from '../core/wiki/store.js';
 import { WIKI_DIR_TO_PAGE_TYPE, WIKI_PAGE_DIRS, WIKI_PAGE_TYPES } from '../core/wiki/types.js';
@@ -33,11 +38,15 @@ import {
   BOT_MEMORY_MAX_FILE_BYTES,
   BotMemoryError,
   getBotMemoryOverview,
+  getBotMemoryProposal,
+  setBotMemoryProposalCardRef,
   toMemorySlug,
   type BotMemoryCategory,
   type BotMemoryLintIssue,
   type BotMemoryOptions,
   type BotMemoryOverview,
+  type BotMemoryProposal,
+  type BotMemoryProposalChange,
   type PendingCompileSettlement,
   type PendingSettlementArchivedInbox,
 } from './bot-memory.js';
@@ -99,6 +108,7 @@ export interface CompileBotMemorySyncResult {
   touchedPages: string[];
   commitSha: string | null;
   compiledAt: string;
+  pendingProposal?: BotMemoryProposal | null;
   overview: BotMemoryOverview;
 }
 
@@ -212,6 +222,7 @@ export interface BotMemoryExistingPageSnapshot {
   bodyChars: number;
   body: string;
   sources: string[];
+  v2?: WikiFrontmatterV2Fields;
   /** True only when the model received the complete untruncated body of this page. */
   fullBodyIncluded?: boolean;
 }
@@ -1287,6 +1298,7 @@ function snapshotExistingFormalPages(canonicalRoot: string): {
         BOT_MEMORY_MAX_OP_SUMMARY_CHARS,
       );
       const sources = __botMemoryCompilerBridge.extractValidSources(fm) ?? [];
+      const v2 = extractWikiFrontmatterV2Fields(fm);
       allPages.push({
         path: file.relPath,
         category: expectedType,
@@ -1297,6 +1309,7 @@ function snapshotExistingFormalPages(canonicalRoot: string): {
         bodyChars: Array.from(body.trim()).length,
         body,
         sources,
+        ...(Object.keys(v2).length > 0 ? { v2 } : {}),
         fullBodyIncluded: false,
       });
     }
@@ -1352,6 +1365,204 @@ function snapshotExistingFormalPages(canonicalRoot: string): {
   return { catalog, recentPages, editablePages };
 }
 
+export interface DiffPreviewResult {
+  diffPreview: string;
+  addedLines: number;
+  removedLines: number;
+}
+
+const DEFAULT_DIFF_PREVIEW_MAX_CHARS = 2000;
+const DIFF_LCS_CELL_LIMIT = 200_000;
+const DIFF_CONTEXT_LINES = 2;
+
+function splitNormalizedLines(text: string): string[] {
+  const normalized = text.replace(/\r\n?/g, '\n');
+  if (!normalized) return [];
+  return normalized.split('\n');
+}
+
+/**
+ * Pure line-level unified-like diff preview with exact added/removed line counts.
+ * Uses prefix/suffix stripping + bounded LCS DP for concise readable hunks,
+ * falling back cleanly to a whole-middle replace on very large diffs.
+ */
+export function computeUnifiedDiffPreview(
+  beforeText: string,
+  afterText: string,
+  maxChars = DEFAULT_DIFF_PREVIEW_MAX_CHARS,
+): DiffPreviewResult {
+  const beforeLines = splitNormalizedLines(beforeText);
+  const afterLines = splitNormalizedLines(afterText);
+
+  if (beforeLines.length === 0 && afterLines.length === 0) {
+    return { diffPreview: '', addedLines: 0, removedLines: 0 };
+  }
+
+  let prefixLen = 0;
+  const minLen = Math.min(beforeLines.length, afterLines.length);
+  while (prefixLen < minLen && beforeLines[prefixLen] === afterLines[prefixLen]) {
+    prefixLen += 1;
+  }
+
+  let suffixLen = 0;
+  while (
+    suffixLen < minLen - prefixLen
+    && beforeLines[beforeLines.length - 1 - suffixLen] === afterLines[afterLines.length - 1 - suffixLen]
+  ) {
+    suffixLen += 1;
+  }
+
+  const beforeMid = beforeLines.slice(prefixLen, beforeLines.length - suffixLen);
+  const afterMid = afterLines.slice(prefixLen, afterLines.length - suffixLen);
+
+  type DiffOp = { kind: ' ' | '+' | '-'; line: string };
+  const ops: DiffOp[] = [];
+  for (let i = 0; i < prefixLen; i += 1) {
+    ops.push({ kind: ' ', line: beforeLines[i]! });
+  }
+
+  const m = beforeMid.length;
+  const n = afterMid.length;
+  if (m === 0) {
+    for (const line of afterMid) ops.push({ kind: '+', line });
+  } else if (n === 0) {
+    for (const line of beforeMid) ops.push({ kind: '-', line });
+  } else if (m * n <= DIFF_LCS_CELL_LIMIT) {
+    const cols = n + 1;
+    const dp = new Int32Array((m + 1) * cols);
+    for (let i = m - 1; i >= 0; i -= 1) {
+      for (let j = n - 1; j >= 0; j -= 1) {
+        if (beforeMid[i] === afterMid[j]) {
+          dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)]! + 1;
+        } else {
+          const down = dp[(i + 1) * cols + j]!;
+          const right = dp[i * cols + (j + 1)]!;
+          dp[i * cols + j] = down >= right ? down : right;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (beforeMid[i] === afterMid[j]) {
+        ops.push({ kind: ' ', line: beforeMid[i]! });
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * cols + j]! >= dp[i * cols + (j + 1)]!) {
+        ops.push({ kind: '-', line: beforeMid[i]! });
+        i += 1;
+      } else {
+        ops.push({ kind: '+', line: afterMid[j]! });
+        j += 1;
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: '-', line: beforeMid[i]! });
+      i += 1;
+    }
+    while (j < n) {
+      ops.push({ kind: '+', line: afterMid[j]! });
+      j += 1;
+    }
+  } else {
+    for (const line of beforeMid) ops.push({ kind: '-', line });
+    for (const line of afterMid) ops.push({ kind: '+', line });
+  }
+
+  for (let i = beforeLines.length - suffixLen; i < beforeLines.length; i += 1) {
+    ops.push({ kind: ' ', line: beforeLines[i]! });
+  }
+
+  let addedLines = 0;
+  let removedLines = 0;
+  const changedIndices: number[] = [];
+  for (let i = 0; i < ops.length; i += 1) {
+    const k = ops[i]!.kind;
+    if (k === '+') {
+      addedLines += 1;
+      changedIndices.push(i);
+    } else if (k === '-') {
+      removedLines += 1;
+      changedIndices.push(i);
+    }
+  }
+
+  if (changedIndices.length === 0) {
+    return { diffPreview: '', addedLines: 0, removedLines: 0 };
+  }
+
+  const keep = new Uint8Array(ops.length);
+  for (const idx of changedIndices) {
+    const start = Math.max(0, idx - DIFF_CONTEXT_LINES);
+    const end = Math.min(ops.length - 1, idx + DIFF_CONTEXT_LINES);
+    for (let k = start; k <= end; k += 1) keep[k] = 1;
+  }
+
+  const previewLines: string[] = [];
+  let inGap = false;
+  for (let i = 0; i < ops.length; i += 1) {
+    if (!keep[i]) {
+      inGap = true;
+      continue;
+    }
+    if (inGap && previewLines.length > 0) {
+      previewLines.push('...');
+    }
+    inGap = false;
+    const op = ops[i]!;
+    previewLines.push(`${op.kind}${op.line}`);
+  }
+
+  let diffPreview = previewLines.join('\n');
+  if (Array.from(diffPreview).length > maxChars) {
+    const suffix = '\n…(已截断)';
+    const budget = Math.max(0, maxChars - Array.from(suffix).length);
+    diffPreview = `${Array.from(diffPreview).slice(0, budget).join('')}${suffix}`;
+  }
+  return { diffPreview, addedLines, removedLines };
+}
+
+/**
+ * Validates planned proposal pages against the real `lintCompiledWiki()` (Gate 1 frontmatter,
+ * Gate 4 zero secret leaks, Gate 5 file size bounds) inside an ephemeral staging directory
+ * without touching the real wiki root.
+ */
+function validatePlannedPagesForProposal(
+  plannedPageWrites: ReadonlyArray<{ relPath: string; rendered: string }>,
+): void {
+  const bridge = __botMemoryCompilerBridge;
+  const stagingRoot = mkdtempSync(join(tmpdir(), 'botmux-mem-prop-lint-'));
+  try {
+    const plannedSet = new Set<string>();
+    for (const w of plannedPageWrites) {
+      plannedSet.add(w.relPath);
+      const abs = join(stagingRoot, ...w.relPath.split('/'));
+      mkdirSync(dirname(abs), { recursive: true, mode: 0o700 });
+      writeFileSync(abs, w.rendered, { encoding: 'utf8', mode: 0o600 });
+    }
+    // Staging contains only this proposal's planned writes, not untouched pages
+    // already in the canonical wiki (e.g. an existing superseded_by target).
+    // Disable whole-graph cross-page checks here; canonical-root lint (with
+    // rollback) enforces full cross-page lifecycle invariants on apply.
+    const report = lintCompiledWiki(stagingRoot, {
+      maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES,
+      crossPage: false,
+    });
+    const blockingIssues = bridge.lintReportIssues(report).filter((issue) => {
+      if (issue.code === 'gate_4') return true;
+      if (issue.file && plannedSet.has(issue.file)) {
+        return issue.code === 'gate_1' || issue.code === 'gate_5';
+      }
+      return false;
+    });
+    if (blockingIssues.length > 0) {
+      throw new BotMemoryError(409, 'lint_failed', { errors: blockingIssues });
+    }
+  } finally {
+    rmSync(stagingRoot, { recursive: true, force: true });
+  }
+}
+
 interface SingleBatchOutcome {
   hasWork: boolean;
   cursorAdvanced?: boolean;
@@ -1365,6 +1576,7 @@ interface SingleBatchOutcome {
   queueProgressed: boolean;
   hasRemainingWork: boolean;
   settledFinalRunSeq: boolean;
+  createdProposal?: BotMemoryProposal;
 }
 
 function isIgnorableSkippedInboxLintIssue(
@@ -1417,6 +1629,7 @@ async function runSingleCompileBatch(
     runGeneration: number;
     batchIdx: number;
     maxBatches: number;
+    trigger: 'manual' | 'scheduled';
     jobHandle?: ActiveCompileJob;
   },
 ): Promise<SingleBatchOutcome> {
@@ -1442,7 +1655,10 @@ async function runSingleCompileBatch(
     if (state.pendingSettlement) {
       throw new BotMemoryError(409, 'pending_settlement_unresolved');
     }
-    const processedInboxSet = new Set(state.processedInbox);
+    if (bridge.readBotMemoryProposalStore(resolved.stateDir, appId).pending) {
+      throw new BotMemoryError(409, 'proposal_pending');
+    }
+    const processedInboxSet = new Set([...state.processedInbox, ...state.skippedInbox]);
     const processedTraceSet = new Set(state.processedTraces);
     const skippedTraceSet = new Set(state.skippedTraces);
     const traceState = bridge.resolveTraceState(bot, resolved.homeDir);
@@ -1840,6 +2056,213 @@ async function runSingleCompileBatch(
         || runMeta.batchIdx >= runMeta.maxBatches - 1;
 
       const hasWikiMutations = plan.operations.length > 0 || verifiedInboxToArchive.length > 0;
+      const liveStateForMode = bridge.readBotMemoryState(resolved.stateDir, appId);
+      const approvalMode = liveStateForMode.autoCompile.approvalMode;
+      if (bridge.readBotMemoryProposalStore(resolved.stateDir, appId).pending) {
+        throw new BotMemoryError(409, 'proposal_pending');
+      }
+
+      // Manual approval mode: when any wiki or inbox mutation exists, validate content + Gate 4
+      // secret leaks in an ephemeral staging dir, persist a single pending proposal, and skip all
+      // wiki/inbox writes until explicitly approved.
+      if (approvalMode === 'manual' && hasWikiMutations) {
+        const plannedCreatePaths = new Map<number, string>();
+        const allocatedInBatch = new Set<string>();
+        const plannedValidRelPaths = new Set<string>(snapshot.editablePages.keys());
+        for (let i = 0; i < plan.operations.length; i += 1) {
+          const op = plan.operations[i]!;
+          if (op.action !== 'create') continue;
+          const cleanTitle = bridge.sanitizeCompiledText(op.title) || '未命名记忆';
+          const dir = WIKI_PAGE_DIRS[op.category];
+          const baseSlug = toMemorySlug(cleanTitle, 'note-');
+          let candidate: string | null = null;
+          for (let attempt = 1; attempt <= 32; attempt += 1) {
+            const suffix = attempt === 1 ? '' : `-${attempt}`;
+            const rel = `${dir}/${baseSlug}${suffix}.md`;
+            const abs = join(canonicalRoot, dir, `${baseSlug}${suffix}.md`);
+            if (!tryLstat(abs) && !allocatedInBatch.has(rel)) {
+              candidate = rel;
+              break;
+            }
+          }
+          if (!candidate) {
+            throw new BotMemoryError(409, 'slug_exhausted');
+          }
+          allocatedInBatch.add(candidate);
+          plannedCreatePaths.set(i, candidate);
+          plannedValidRelPaths.add(candidate);
+        }
+
+        const plannedPageWrites: Array<{ relPath: string; rendered: string }> = [];
+        const proposalChanges: BotMemoryProposalChange[] = [];
+        for (let i = 0; i < plan.operations.length; i += 1) {
+          const op = plan.operations[i]!;
+          if (op.action === 'create') {
+            const relPath = plannedCreatePaths.get(i)!;
+            const cleanTitle = bridge.sanitizeCompiledText(op.title) || '未命名记忆';
+            const cleanBody = escapeBrokenRelativeMarkdownLinks(
+              canonicalRoot,
+              relPath,
+              bridge.sanitizeCompiledText(op.body),
+              plannedValidRelPaths,
+            ).trim();
+            if (!cleanBody) {
+              throw new BotMemoryError(502, 'invalid_compiler_output');
+            }
+            const cleanSummary = bridge.sanitizeCompiledText(op.summary) || bridge.deriveSummary(cleanBody, cleanTitle);
+            const rendered = bridge.renderFormalPageMarkdown({
+              title: cleanTitle,
+              type: op.category,
+              updated: dateStr,
+              summary: cleanSummary,
+              sources: op.sources,
+              body: cleanBody,
+            });
+            if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
+              throw new BotMemoryError(413, 'file_too_large');
+            }
+            const diff = computeUnifiedDiffPreview('', cleanBody);
+            plannedPageWrites.push({ relPath, rendered });
+            proposalChanges.push({
+              action: 'create',
+              path: relPath,
+              category: op.category,
+              title: cleanTitle,
+              summary: cleanSummary,
+              sources: [...op.sources],
+              beforeBody: '',
+              afterBody: cleanBody,
+              beforeEtag: null,
+              diffPreview: diff.diffPreview,
+              addedLines: diff.addedLines,
+              removedLines: diff.removedLines,
+            });
+          } else {
+            const relPath = op.targetPath;
+            const existing = snapshot.editablePages.get(relPath)!;
+            const sanitizedBody = escapeBrokenRelativeMarkdownLinks(
+              canonicalRoot,
+              relPath,
+              bridge.sanitizeCompiledText(op.body),
+              plannedValidRelPaths,
+            ).trim();
+            if (!sanitizedBody) {
+              throw new BotMemoryError(502, 'invalid_compiler_output');
+            }
+            let finalTitle: string;
+            let finalSummary: string;
+            let finalBody: string;
+            const sanitizedModelSummary = op.summaryProvided
+              ? bridge.sanitizeCompiledText(op.summary).trim()
+              : '';
+            const beforeBody = existing.body.replace(/\r\n?/g, '\n').replace(/\s+$/, '');
+            if (existing.fullBodyIncluded === true) {
+              if (existing.bodyChars >= 200 && Array.from(sanitizedBody).length < 20) {
+                throw new BotMemoryError(502, 'invalid_compiler_output');
+              }
+              finalTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
+              finalBody = sanitizedBody;
+              finalSummary = sanitizedModelSummary || bridge.deriveSummary(finalBody, finalTitle);
+            } else {
+              const sectionTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
+              const appendBlock = `### ${dateStr} · ${sectionTitle}\n\n${sanitizedBody}`;
+              finalTitle = existing.title;
+              finalBody = beforeBody ? `${beforeBody}\n\n${appendBlock}` : appendBlock;
+              finalSummary = sanitizedModelSummary
+                ? mergeAppendSummary(existing.summary, sanitizedModelSummary)
+                : (existing.summary || bridge.deriveSummary(finalBody, finalTitle));
+            }
+            const mergedSources = [...new Set([...existing.sources, ...op.sources])];
+            const rendered = bridge.renderFormalPageMarkdown({
+              title: finalTitle,
+              type: existing.category,
+              updated: dateStr,
+              summary: finalSummary,
+              sources: mergedSources,
+              v2: existing.v2,
+              body: finalBody,
+            });
+            if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
+              throw new BotMemoryError(413, 'file_too_large');
+            }
+            const diff = computeUnifiedDiffPreview(beforeBody, finalBody);
+            plannedPageWrites.push({ relPath, rendered });
+            proposalChanges.push({
+              action: 'update',
+              path: relPath,
+              category: existing.category,
+              title: finalTitle,
+              summary: finalSummary,
+              sources: mergedSources,
+              beforeBody,
+              afterBody: finalBody,
+              beforeEtag: existing.etag,
+              diffPreview: diff.diffPreview,
+              addedLines: diff.addedLines,
+              removedLines: diff.removedLines,
+            });
+          }
+        }
+
+        // Gate 1 / Gate 4 (secret leaks) / Gate 5 checks before saving proposal.
+        validatePlannedPagesForProposal(plannedPageWrites);
+
+        const proposal: BotMemoryProposal = {
+          id: `prop-${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`,
+          nonce: randomBytes(16).toString('hex'),
+          wikiRoot: canonicalRoot,
+          createdAt: compiledAt,
+          trigger: runMeta.trigger,
+          status: 'pending',
+          processedInboxPaths: verifiedInboxToArchive.map((item) => item.relPath),
+          processedInboxKeys: newlyProcessedInbox,
+          processedTraceSessionIds: [...plan.consumedTraces],
+          processedTraceKeys: consumedTraceKeys,
+          skippedTraceSessionIds: [...plan.skippedTraces],
+          skippedTraceKeys: skippedTraceKeys,
+          changes: proposalChanges,
+        };
+
+        await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+          bridge.assertBotCurrent(appId, bot, resolved);
+          if (fresh.latestRunGeneration !== runMeta.runGeneration) {
+            return;
+          }
+          const store = bridge.readBotMemoryProposalStore(resolved.stateDir, appId);
+          if (store.pending) {
+            throw new BotMemoryError(409, 'proposal_pending');
+          }
+          store.pending = proposal;
+          bridge.writeBotMemoryProposalStore(resolved.stateDir, appId, store);
+          if (runMeta.trigger === 'scheduled') {
+            fresh.lastScheduledTriggerAt = compiledAt;
+          }
+          fresh.lastError = null;
+          fresh.lastErrorAt = null;
+          fresh.runSeq = (fresh.runSeq ?? 0) + 1;
+          fresh.lastRunId = runMeta.runId;
+          if (fresh.activeRunId === runMeta.runId) {
+            fresh.activeRunId = null;
+          }
+        });
+        inMemoryPersistFailures.delete(appId);
+
+        return {
+          hasWork: true,
+          changed: false,
+          processedInbox: 0,
+          processedTraces: 0,
+          skippedTraces: 0,
+          touchedPages: [],
+          commitSha: null,
+          compiledAt,
+          queueProgressed: false,
+          hasRemainingWork: false,
+          settledFinalRunSeq: true,
+          createdProposal: proposal,
+        };
+      }
+
       let commitSha: string | null = null;
       let finalTouchedPages: string[] = [];
       let lintWarnings = 0;
@@ -2027,6 +2450,7 @@ async function runSingleCompileBatch(
                 updated: dateStr,
                 summary: finalSummary,
                 sources: mergedSources,
+                v2: existing.v2,
                 body: finalBody,
               });
               if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
@@ -2341,6 +2765,9 @@ async function runSingleCompileBatch(
           fresh.processedTraces.push(...consumedTraceKeys);
           fresh.skippedTraces.push(...skippedTraceKeys);
           fresh.lastCompiledAt = compiledAt;
+          if (runMeta.trigger === 'scheduled') {
+            fresh.lastScheduledTriggerAt = compiledAt;
+          }
           fresh.lastError = null;
           fresh.lastErrorAt = null;
           fresh.lastResult = nextSummary;
@@ -2410,6 +2837,7 @@ async function persistCompileSuccessSettlementSafely(
   runId: string,
   runGeneration: number,
   summary: BotMemoryCompileSummary,
+  trigger?: 'manual' | 'scheduled',
 ): Promise<boolean> {
   const bridge = __botMemoryCompilerBridge;
   const resolved = bridge.resolveOptions(opts);
@@ -2427,6 +2855,9 @@ async function persistCompileSuccessSettlementSafely(
       fresh.lastError = null;
       fresh.lastErrorAt = null;
       fresh.lastResult = summary;
+      if (trigger === 'scheduled') {
+        fresh.lastScheduledTriggerAt = summary.compiledAt;
+      }
       fresh.lastRunId = runId;
       if (fresh.activeRunId === runId) {
         fresh.activeRunId = null;
@@ -2617,6 +3048,9 @@ export async function triggerBotMemoryCompile(
   if (preState.pendingSettlement) {
     throw new BotMemoryError(409, 'pending_settlement_unresolved');
   }
+  if (bridge.readBotMemoryProposalStore(resolved.stateDir, appId).pending) {
+    throw new BotMemoryError(409, 'proposal_pending');
+  }
 
   if (preOverview.stats.inboxCount === 0 && preOverview.stats.pendingTraceCount === 0) {
     return {
@@ -2683,6 +3117,8 @@ export async function triggerBotMemoryCompile(
     let lastCompiledAt = startedAt;
     let committedBatches = 0;
     let settledFinalRunSeq = false;
+    let createdProposal: BotMemoryProposal | null = null;
+    const triggerKind = triggerOpts?.trigger ?? 'manual';
 
     try {
       let emptyCursorAdvances = 0;
@@ -2701,6 +3137,7 @@ export async function triggerBotMemoryCompile(
             runGeneration: job.runGeneration,
             batchIdx,
             maxBatches: BOT_MEMORY_MAX_BATCHES_PER_RUN,
+            trigger: triggerKind,
             jobHandle: job,
           },
         );
@@ -2717,6 +3154,9 @@ export async function triggerBotMemoryCompile(
         committedBatches += 1;
         if (outcome.commitSha) lastCommitSha = outcome.commitSha;
         lastCompiledAt = outcome.compiledAt;
+        if (outcome.createdProposal) {
+          createdProposal = outcome.createdProposal;
+        }
         if (outcome.settledFinalRunSeq) {
           settledFinalRunSeq = true;
           break;
@@ -2752,6 +3192,7 @@ export async function triggerBotMemoryCompile(
           runId,
           job.runGeneration,
           finalSummary,
+          triggerKind,
         );
         if (!persisted) {
           throw new BotMemoryError(500, 'state_write_failed');
@@ -2760,9 +3201,39 @@ export async function triggerBotMemoryCompile(
       }
 
       // Final run state (lastResult, lastError=null, lastRunId, runSeq) is now durably persisted;
-      // mark job idle before building the final sync overview.
+      // mark job idle before firing proposal notifier and building the final sync overview.
       if (activeCompileJobs.get(appId) === job) {
         activeCompileJobs.delete(appId);
+      }
+
+      if (createdProposal) {
+        const onCreated = bridge.getEffectiveProposalOnCreatedHook(opts);
+        if (onCreated) {
+          try {
+            const cardRef = await onCreated(appId, createdProposal);
+            if (cardRef && (cardRef.cardMessageId || cardRef.ownerOpenId)) {
+              setBotMemoryProposalCardRef(
+                appId,
+                createdProposal.id,
+                {
+                  cardMessageId: cardRef.cardMessageId ?? '',
+                  ownerOpenId: cardRef.ownerOpenId ?? '',
+                },
+                opts,
+              );
+              const refreshed = getBotMemoryProposal(appId, createdProposal.id, opts);
+              createdProposal = refreshed ?? {
+                ...createdProposal,
+                ...(cardRef.cardMessageId ? { cardMessageId: cardRef.cardMessageId } : {}),
+                ...(cardRef.ownerOpenId ? { ownerOpenId: cardRef.ownerOpenId } : {}),
+              };
+            }
+          } catch (notifyErr) {
+            logger.warn(
+              `[bot-memory] proposal onCreated hook failed: ${notifyErr instanceof Error ? notifyErr.message : String(notifyErr)}`,
+            );
+          }
+        }
       }
 
       const overview = await getBotMemoryOverview(appId, opts);
@@ -2777,6 +3248,7 @@ export async function triggerBotMemoryCompile(
         touchedPages: [...accumulated.touchedPages].sort(compareAscii),
         commitSha: lastCommitSha,
         compiledAt: lastCompiledAt,
+        ...(createdProposal ? { pendingProposal: createdProposal } : {}),
         overview,
       };
     } catch (err) {
@@ -2815,6 +3287,9 @@ export async function triggerBotMemoryCompile(
     await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
       if (fresh.pendingSettlement) {
         throw new BotMemoryError(409, 'pending_settlement_unresolved');
+      }
+      if (bridge.readBotMemoryProposalStore(resolved.stateDir, appId).pending) {
+        throw new BotMemoryError(409, 'proposal_pending');
       }
       const prevInMem = latestInMemoryRunGeneration.get(appId) ?? 0;
       assignedGeneration = Math.max(fresh.latestRunGeneration ?? 0, prevInMem) + 1;

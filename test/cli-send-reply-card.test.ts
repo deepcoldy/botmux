@@ -28,17 +28,17 @@ const key = { larkAppId: 'cli_test', sessionId: 'sid_reply', turnId: 'om_turn' }
 const presentation = { showProcess: true, showToolResults: true, canStop: true };
 
 describe('real CLI send into a running reply card', () => {
-  it('retains a visible Codex progress summary across direct progress sends', async () => {
+  it.each(['codex', 'codex-app', 'traex'])('retains a visible %s progress summary across direct progress sends', async cliId => {
     const root = mkdtempSync(join(tmpdir(), 'codex-direct-summary-'));
     const dataDir = join(root, 'data');
     try {
       mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
       writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
       writeFileSync(join(root, 'bots.json'), JSON.stringify([{
-        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'unified', taskProgressInCard: true,
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId, replyCardMode: 'unified', taskProgressInCard: true,
       }]));
       seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
-        ...key, status: 'active', cliId: 'codex', chatId: 'oc_test', rootMessageId: 'om_root',
+        ...key, status: 'active', cliId, chatId: 'oc_test', rootMessageId: 'om_root',
         scope: 'thread', chatType: 'group', workingDir: root,
       } });
       const store = new TurnReplyCardStore(dataDir);
@@ -54,7 +54,7 @@ describe('real CLI send into a running reply card', () => {
       }
       const card = JSON.parse(store.read(key)!.lastCard!);
       const visible = card.body.elements.filter((e: any) => e.expanded !== false);
-      expect(JSON.stringify(visible)).toMatch(/isolated the issue.*running checks/);
+      expect(JSON.stringify(visible)).toMatch(/running checks.*isolated the issue/);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 75_000);
 
@@ -600,13 +600,16 @@ describe('real CLI send into a running reply card', () => {
         turnReplyContexts: { [key.turnId]: { target: { mode: 'thread', rootMessageId: 'om_root' },
           replyTargetSenderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd', replyTargetSenderIsBot: senderIsBot } },
       } });
-      await setGroupContextSettings('oc_test', { enabled: true }, dataDir);
+      await setGroupContextSettings('oc_test', { enabled: true, mode: 'history' as const }, dataDir);
       const binding = { appId: key.larkAppId, chatId: 'oc_test', sessionId: key.sessionId, turnId: key.turnId, workerGeneration: 1,
         epoch: groupContextEpoch(key.sessionId, 'native_reply', cliId, key.turnId) };
       writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dataDir);
       bindGroupContextDelivery(binding, dataDir);
       const store = new TurnReplyCardStore(dataDir);
-      const send = vi.fn(async () => 'om_original_card');
+      // Bun 1.5 clears mock histories as sibling concurrent tests start. Keep
+      // this per-case transport assertion in local state that they cannot reset.
+      let sendCalls = 0;
+      const send = vi.fn(async () => { sendCalls += 1; return 'om_original_card'; });
       const patch = vi.fn(async () => {});
       const io = { send, patch, beforeEffect: () => {}, isWithdrawn: () => false,
         render: (record: Parameters<typeof buildTurnReplyCard>[0]) => buildTurnReplyCard(record, presentation) };
@@ -669,7 +672,7 @@ describe('real CLI send into a running reply card', () => {
         if (responseKind === 'progress') {
           expect(store.read(key)?.progress).toContain('Hello! 这是完整答复。');
           expect(store.read(key)?.finalDelivered).not.toBe(true);
-          expect(send).toHaveBeenCalledTimes(1);
+          expect(sendCalls).toBe(1);
           return;
         }
         const journal = openDatabaseSyncOrThrow(join(dataDir, 'group-context', `${key.larkAppId}.sqlite`));
@@ -680,7 +683,7 @@ describe('real CLI send into a running reply card', () => {
           expect(published.text).not.toMatch(/README\.md|处理中|执行过程/);
         } finally { journal.close(); }
         await store.update(key, { kind: 'terminal', phase: 'completed', durationMs: 1200 }, io);
-        expect(send).toHaveBeenCalledTimes(1);
+        expect(sendCalls).toBe(1);
         expect(store.read(key)).toMatchObject({ messageId: 'om_original_card', finalDelivered: true, phase: 'completed' });
         expect(store.read(key)?.lastCard).toContain('README.md');
         expect(store.read(key)?.lastCard).not.toContain('本轮没有提供最终答复');

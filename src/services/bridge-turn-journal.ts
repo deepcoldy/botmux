@@ -40,11 +40,18 @@ import { canHandoffFinalOutput, type FinalOutputSnapshot } from './final-output-
 export interface DoubaoExportJournalCall {
   id: string;
   description?: string;
+  /** Deterministic export text derived from full tool arguments/results for
+   *  known description-less tools. Older checkpoints omit it. */
+  anchor?: string;
+  /** A manage_environment call whose matching tool_result has not arrived yet.
+   *  Persisting this correlation lets a reattached worker consume that result
+   *  without accepting device-shaped JSON from an unrelated tool. */
+  awaitingDeviceName?: true;
 }
 
 /** Whole-turn Doubao export metadata captured at the same native frontier as
  *  nativeUserProof. Call ids make post-restore drain observation idempotent;
- *  ordered descriptions preserve duplicate text from distinct calls. */
+ *  ordered descriptions/anchors preserve duplicate text from distinct calls. */
 export interface DoubaoExportJournalState {
   trajectoryOffset: number;
   calls: DoubaoExportJournalCall[];
@@ -63,6 +70,10 @@ export interface BridgeTurnJournalEntry {
     transcriptTail?: { start: number; endOffset: number; sha256: string; mtimeMs?: number; ctimeMs?: number };
     transcriptCursorComplete?: boolean;
     transcriptGeneration?: number;
+    /** Bounded provenance of Antigravity orphan task/subagent IDs released by
+     *  summary-DB reconciliation. Survives worker restart so a late stale
+     *  notification from a released task cannot clear a newer anonymous wait. */
+    releasedOrphanTaskIds?: string[];
   };
   /** Antigravity-only scheduled recovery sidecar entry. The pre-wake cursor and
    *  byte offset let a successor replay the native wake without replaying CLI
@@ -294,6 +305,16 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         && typeof cursorTail.sha256 === 'string' && /^[a-f0-9]{64}$/.test(cursorTail.sha256)
         && (cursorTail.mtimeMs === undefined || Number.isFinite(cursorTail.mtimeMs))
         && (cursorTail.ctimeMs === undefined || Number.isFinite(cursorTail.ctimeMs)));
+      // Released orphan provenance is a bounded list of task/subagent tokens.
+      // Reject control characters (log/argument injection) and oversized lists
+      // rather than trusting an externally edited journal.
+      const cursorReleasedIds = antigravityCursor?.releasedOrphanTaskIds;
+      const cursorReleasedIdsValid = cursorReleasedIds === undefined
+        || (Array.isArray(cursorReleasedIds)
+          && cursorReleasedIds.length <= 256
+          && cursorReleasedIds.every((id: unknown) => typeof id === 'string'
+            && id.length > 0 && id.length <= 512
+            && !/[\u0000-\u001f\u007f]/.test(id)));
       const validCursor = isJsonObject(antigravityCursor)
         && typeof antigravityCursor.transcriptPath === 'string' && !!antigravityCursor.transcriptPath
         && typeof antigravityCursor.transcriptFileIdentity === 'string' && !!antigravityCursor.transcriptFileIdentity
@@ -305,7 +326,7 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
             && antigravityCursor.transcriptGeneration >= 0))
         && (antigravityCursor.transcriptCursorComplete === undefined
           || typeof antigravityCursor.transcriptCursorComplete === 'boolean')
-        && cursorStepsValid && cursorIdsValid && cursorTailValid;
+        && cursorStepsValid && cursorIdsValid && cursorTailValid && cursorReleasedIdsValid;
       const cursor = validCursor ? {
         transcriptPath: antigravityCursor.transcriptPath as string,
         transcriptFileIdentity: antigravityCursor.transcriptFileIdentity as string,
@@ -332,6 +353,9 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
           ? { transcriptCursorComplete: antigravityCursor.transcriptCursorComplete } : {}),
         ...(typeof antigravityCursor.transcriptGeneration === 'number'
           ? { transcriptGeneration: antigravityCursor.transcriptGeneration } : {}),
+        ...(Array.isArray(cursorReleasedIds) && cursorReleasedIds.length > 0
+          ? { releasedOrphanTaskIds: [...new Set(cursorReleasedIds as string[])].slice(-256) }
+          : {}),
       } : undefined;
       const validStringArray = (value: unknown): boolean => value === undefined
         || (Array.isArray(value) && value.every(item => typeof item === 'string' && item.length > 0));
@@ -364,12 +388,16 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         && Array.isArray(doubaoExport.calls)
         && doubaoExport.calls.every((call: any) => isJsonObject(call)
           && typeof call.id === 'string' && call.id.length > 0
-          && (call.description === undefined || typeof call.description === 'string'));
+          && (call.description === undefined || typeof call.description === 'string')
+          && (call.anchor === undefined || typeof call.anchor === 'string')
+          && (call.awaitingDeviceName === undefined || call.awaitingDeviceName === true));
       const durableDoubaoExport: DoubaoExportJournalState | undefined = validDoubaoExport ? {
         trajectoryOffset: doubaoExport.trajectoryOffset as number,
         calls: (doubaoExport.calls as any[]).map(call => ({
           id: call.id as string,
           ...(typeof call.description === 'string' ? { description: call.description as string } : {}),
+          ...(typeof call.anchor === 'string' ? { anchor: call.anchor as string } : {}),
+          ...(call.awaitingDeviceName === true ? { awaitingDeviceName: true as const } : {}),
         })),
       } : undefined;
       const plain = {

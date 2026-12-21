@@ -114,6 +114,7 @@ function run(
       hooks.duringLookup?.();
       return 'oc_target';
     },
+    recordDispatchFollowThread: vi.fn(() => true),
     sendMessage, replyMessage, selectDispatchKickoffContent, deliverWithDispatchTurnProtocol, isRegisteredDispatchRoot: () => true,
     loadOrCreateDispatchReportBindingSecret: () => 'secret',
     createDispatchReportBinding: () => ({}),
@@ -133,7 +134,7 @@ function run(
   };
   const handler = new Function('scope', `with (scope) { ${code}; return handler; }`)(scope);
   return { result: handler({}, {}) as Promise<{ status: number; value: any }>, sendMessage, replyMessage, writes,
-    recordDispatchRegistryEntry: scope.recordDispatchRegistryEntry };
+    follow: scope.recordDispatchFollowThread, recordDispatchRegistryEntry: scope.recordDispatchRegistryEntry };
 }
 
 const paneClaim = { sessionId: 'source-session', originCapability: CAPABILITY, originTurnId: 'om_turn', originDispatchAttempt: 1 };
@@ -305,6 +306,7 @@ describe('dispatch routes: multi-topic orchestration kill-switch', () => {
     const call = run(registerCode, session({ cliId: 'claude-code' }), legacyRegisterBody, false, { multiTopicEnabled: false });
     expect(await call.result).toMatchObject({ status: 200, value: { ok: true, dispatchRoot: 'om_seed', mode: 'legacy-fallback' } });
     expect(call.writes).toEqual(['seed']);
+    expect(call.follow).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'om_seed', targetChatId: 'oc_target' }));
     expect(call.recordDispatchRegistryEntry).not.toHaveBeenCalled();
   });
 

@@ -53,6 +53,8 @@ const { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUna
 const { parseScheduledTurnId } = await import('../src/core/scheduled-turn-provenance.js');
 const { resolveConfiguredBotOwnerActor, botActorOwnerAuditLine, sameVerifiedBotActorOwner, hasConfiguredBotOwnerAttestation } = await import('../src/core/bot-actor-owner-actor.js');
 const { getLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
+const { noteSessionPrincipal: recordSessionPrincipal } = await import('../src/core/session-principal-write.js');
+const sessionStore = await import('../src/services/session-store.js');
 
 const OWNER = 'ou_old_owner';
 const OWNER_TURN = 'trg_owner_adversarial';
@@ -101,6 +103,8 @@ function world(opts: {
   /** An earlier turn already published in this session; `turn` overrides the turn id. */
   previouslyPublished?: boolean;
   storageModel?: 'proven' | 'single';
+  /** Exercise the real durable principal write instead of the default no-op. */
+  realPrincipal?: boolean;
   turn?: string;
   /** triggerUserAuth.allowBotActorOwner for the daemon refresh branch. */
   allowBotActorOwner?: boolean;
@@ -218,7 +222,8 @@ function world(opts: {
     getLarkToolDelegation,
     // These direct-mode slices carry no hosted event source.
     bindHostedTurnSource: () => {},
-    noteSessionPrincipal: () => {}, sessionPrincipalOpenId: () => opts.preparingRecovery?.principalOpenId,
+    noteSessionPrincipal: opts.realPrincipal ? recordSessionPrincipal : () => {},
+    sessionPrincipalOpenId: () => opts.preparingRecovery?.principalOpenId,
   };
   const { restoreTurnCliIdentity, prepareTurnCliIdentity } = new Function('deps',
     `with (deps) { ${livenessFunction}; ${daemonFunctions}; return { restoreTurnCliIdentity, prepareTurnCliIdentity }; }`)(deps);
@@ -239,6 +244,11 @@ function world(opts: {
       releaseActiveIdentityTurn(dataDir, SESSION, TURN);
     },
   };
+}
+
+/** The worker republishes the same turn's origin with a new capability token. */
+function rotateOriginCapability(w: ReturnType<typeof world>, capability: string): void {
+  w.ds.managedTurnOrigin = { ...w.ds.managedTurnOrigin, capability };
 }
 
 describe('owner actor identity restoration — authority and timing fences', () => {
@@ -613,6 +623,215 @@ describe('botActorOwnerBindings promotion inside refreshTurnCliIdentity', () => 
     await w.prepare();
     expect(w.material()).toContain('/home/ou_boundowner');
     expect(resolveLarkCliHomeForTurn).toHaveBeenCalledWith('ou_boundowner');
+  });
+
+  it('republishes the bound owner when the worker origin arrives after the pre-dispatch publication', async () => {
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const w = world({
+      turn: 'om_bot_actor_turn',
+      allowBotActorOwner: true,
+      botReplyParticipant: true,
+      botActor: { trustedCaller: botCaller },
+    });
+    const origin = w.ds.managedTurnOrigin;
+    delete w.ds.managedTurnOrigin;
+    await w.prepare();
+    expect(w.material()).toContain('[reason=no_sender]');
+    w.ds.managedTurnOrigin = origin;
+    await w.restore();
+    expect(w.material()).toContain('/home/ou_boundowner');
+    expect(resolveLarkCliHomeForTurn).toHaveBeenCalledWith('ou_boundowner');
+  });
+
+  it('republishes the bound owner when a single-model worker confirms the pre-dispatch model without a flip', async () => {
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const w = world({
+      turn: 'om_bot_actor_single',
+      allowBotActorOwner: true,
+      botReplyParticipant: true,
+      storageModel: 'single',
+      botActor: { trustedCaller: botCaller },
+    });
+    const origin = w.ds.managedTurnOrigin;
+    delete w.ds.managedTurnOrigin;
+    await w.prepare();
+    expect(w.singleMaterial()).toContain('[reason=no_sender]');
+    expect(w.ds.lastPublishedIdentityModel).toBe('single');
+    // The worker confirms the same single model: no identity-decision flip will
+    // replay this turn, so the late attested origin itself must restore it.
+    w.ds.reportedIdentityModel = { model: 'single' };
+    w.ds.managedTurnOrigin = origin;
+    await w.restore();
+    expect(w.singleMaterial()).toContain("BOTMUX_IDENTITY_MODE='user-home'");
+    expect(w.singleMaterial()).toContain('/home/ou_boundowner');
+    expect(w.ds.lastPublishedIdentityModel).toBe('single');
+    expect(resolveLarkCliHomeForTurn).toHaveBeenCalledWith('ou_boundowner');
+  });
+
+  it.each(['currentTurnId', 'activeInteractiveTurn'] as const)(
+    'does not let a late single-model bot-owner publication overwrite a newer turn (%s)', async marker => {
+      const entered = deferred<void>();
+      const release = deferred<string>();
+      const olderTurn = 'om_bot_single_old';
+      const newerTurn = 'om_newer_human_single';
+      resolveLarkCliHomeForTurn.mockImplementation(async openId => {
+        if (openId === 'ou_boundowner') { entered.resolve(); return release.promise; }
+        return `/home/${openId}`;
+      });
+      const w = world({
+        turn: olderTurn,
+        allowBotActorOwner: true,
+        botReplyParticipant: true,
+        storageModel: 'single',
+        botActor: { trustedCaller: botCaller },
+      });
+      const origin = w.ds.managedTurnOrigin;
+      delete w.ds.managedTurnOrigin;
+      await w.prepare();
+      w.ds.managedTurnOrigin = origin;
+      const restoring = w.restore();
+      await entered.promise;
+
+      // T2 publishes while its own worker origin has NOT arrived: the managed
+      // origin still names T1, so only the current/active marker rejects T1.
+      w.ds.session.replyTargets[newerTurn] = {
+        senderOpenId: 'ou_newerhuman',
+        participants: [{ openId: 'ou_newerhuman', isBot: false }],
+      };
+      if (marker === 'currentTurnId') {
+        w.ds.currentTurnId = newerTurn;
+      } else {
+        w.ds.activeInteractiveTurn = {
+          turnId: newerTurn,
+          caller: { senderType: 'user', requestUserOpenId: 'ou_newerhuman', requestLarkAppId: 'cli_owner_probe' },
+        };
+      }
+      await w.prepareTurn(newerTurn);
+      expect(w.singleMaterial()).toContain('/home/ou_newerhuman');
+      expect(w.singleMaterial()).toContain(`BOTMUX_IDENTITY_TURN='${newerTurn}'`);
+
+      release.resolve('/home/ou_boundowner');
+      await restoring;
+      expect(w.singleMaterial()).toContain('/home/ou_newerhuman');
+      expect(w.singleMaterial()).toContain(`BOTMUX_IDENTITY_TURN='${newerTurn}'`);
+      expect(w.singleMaterial()).not.toContain('/home/ou_boundowner');
+      expect(w.ds.lastPublishedIdentityModel).toBe('single');
+    });
+
+  it('keeps the bound owner published when the origin capability rotates while credentials resolve', async () => {
+    const entered = deferred<void>();
+    const home = deferred<string>();
+    resolveLarkCliHomeForTurn
+      .mockImplementationOnce(async () => { entered.resolve(); return home.promise; })
+      .mockImplementation(async openId => `/home/${openId}`);
+    const w = world({
+      turn: 'om_bot_actor_turn',
+      allowBotActorOwner: true,
+      botReplyParticipant: true,
+      botActor: { trustedCaller: botCaller },
+    });
+    rotateOriginCapability(w, 'capability-at-dispatch');
+    const dispatchRestore = w.restore();
+    await entered.promise;
+    rotateOriginCapability(w, 'capability-at-prompt-ready');
+    const promptReadyRestore = w.restore();
+    home.resolve('/home/ou_boundowner');
+    await Promise.all([dispatchRestore, promptReadyRestore]);
+    expect(w.material()).toContain('/home/ou_boundowner');
+  });
+
+  it('does not republish an earlier-published bot turn whose sender has no bound owner', async () => {
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const { botOwner: _unbound, ...unboundCaller } = botCaller;
+    const w = world({
+      turn: 'om_bot_actor_turn',
+      allowBotActorOwner: true,
+      botReplyParticipant: true,
+      previouslyPublished: true,
+      botActor: { trustedCaller: unboundCaller },
+    });
+    await w.restore();
+    expect(w.material()).toBeUndefined();
+    expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
+  });
+
+  it('does not retain a revoked late-bound owner as the durable session principal', async () => {
+    const update = vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+    try {
+      const entered = deferred<void>();
+      const release = deferred<string>();
+      const w = world({
+        turn: 'om_bot_actor_revoked_principal',
+        allowBotActorOwner: true,
+        botReplyParticipant: true,
+        realPrincipal: true,
+        botActor: { trustedCaller: botCaller },
+      });
+      w.ds.session.identityPrincipalOpenId = 'ou_previous';
+      const origin = w.ds.managedTurnOrigin;
+      delete w.ds.managedTurnOrigin;
+      await w.prepare();
+      resolveLarkCliHomeForTurn.mockImplementation(async () => { entered.resolve(); return release.promise; });
+      w.ds.managedTurnOrigin = origin;
+      const restoring = w.restore();
+      await entered.promise;
+      w.botConfig.triggerUserAuth.allowBotActorOwner = false;
+      release.resolve('/home/ou_boundowner');
+      await restoring;
+      expect(w.material()).toBeUndefined();
+      expect(w.ds.session.identityPrincipalOpenId).toBe('ou_previous');
+    } finally {
+      update.mockRestore();
+    }
+  });
+
+  it('rolls back the publication and active-turn pin when principal persistence fails', async () => {
+    const update = vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => { throw new Error('forced_store_failure'); });
+    try {
+      resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+      const w = world({
+        turn: 'om_human_store_failure',
+        storageModel: 'single',
+        realPrincipal: true,
+      });
+      await expect(w.prepare()).rejects.toThrow('forced_store_failure');
+      expect(update).toHaveBeenCalled();
+      expect(w.singleMaterial()).toBeUndefined();
+      expect(w.activeTurns()).toEqual([]);
+    } finally {
+      update.mockRestore();
+    }
+  });
+
+  it('does not let an older bound-owner completion replace a newer turn principal', async () => {
+    const update = vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+    try {
+      const entered = deferred<void>();
+      const release = deferred<string>();
+      const w = world({
+        turn: 'om_bot_actor_older_principal',
+        allowBotActorOwner: true,
+        botReplyParticipant: true,
+        realPrincipal: true,
+        botActor: { trustedCaller: botCaller },
+      });
+      w.ds.session.identityPrincipalOpenId = 'ou_previous';
+      const origin = w.ds.managedTurnOrigin;
+      delete w.ds.managedTurnOrigin;
+      await w.prepare();
+      resolveLarkCliHomeForTurn.mockImplementation(async () => { entered.resolve(); return release.promise; });
+      w.ds.managedTurnOrigin = origin;
+      const restoring = w.restore();
+      await entered.promise;
+      w.ds.currentTurnId = 'om_newer_human_turn';
+      recordSessionPrincipal(w.ds, 'ou_newer', () => true);
+      release.resolve('/home/ou_boundowner');
+      await restoring;
+      expect(w.material()).toBeUndefined();
+      expect(w.ds.session.identityPrincipalOpenId).toBe('ou_newer');
+    } finally {
+      update.mockRestore();
+    }
   });
 
   it('does not promote the bound owner when allowBotActorOwner is absent', async () => {

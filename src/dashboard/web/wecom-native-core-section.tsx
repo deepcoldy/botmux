@@ -102,15 +102,16 @@ export function NativeNote({ children }: { children: ReactNode }) {
 }
 
 /** 保存按钮与保存状态：共享 BotSettingActions（主按钮 + 成功 / 失败着色的状态）。 */
-export function NativeSaveActions({ action, label, savingLabel, busy, status, onSave }: {
+export function NativeSaveActions({ action, label, savingLabel, busy, status, dirty, onSave }: {
   action: string;
   label: string;
   savingLabel: string;
   busy: boolean;
   status?: StatusMessage;
+  dirty?: boolean;
   onSave: () => void;
 }) {
-  return <BotSettingActions action={action} label={busy ? savingLabel : label} busy={busy} status={status} onSave={onSave} />;
+  return <BotSettingActions action={action} label={busy ? savingLabel : label} busy={busy} status={status} dirty={dirty} onSave={onSave} />;
 }
 
 /** 默认授权时长的四档（与飞书「默认授权时长」同一组）；未配置时按 1 小时。 */
@@ -217,6 +218,8 @@ export function WecomNativeCoreSection({ id, connectionId, value, save, tab }: {
       setBusy(false);
     }
   }
+  const savedQuotaText = value?.messageQuotaDefaultLimit === undefined ? '' : String(value.messageQuotaDefaultLimit);
+  const dirty = JSON.stringify(draft) !== JSON.stringify(value ?? {}) || (tab === 'security' && quotaText !== savedQuotaText);
   const title = tab === 'security'
     ? tr('botDefaults.wecom.core.securityTitle')
     : tab === 'cards'
@@ -245,6 +248,7 @@ export function WecomNativeCoreSection({ id, connectionId, value, save, tab }: {
           savingLabel={tr('botDefaults.wecom.saving')}
           busy={busy}
           status={status}
+          dirty={dirty}
           onSave={() => void submit()}
         />
       </NativeGroup>
@@ -352,6 +356,8 @@ export function WecomTalkCommandsSection({ value, save }: {
       setBusy(false);
     }
   }
+  const savedTalk = value?.canTalkDaemonCommands ?? DEFAULT_TALK_COMMANDS;
+  const talkDirty = JSON.stringify(talk) !== JSON.stringify(savedTalk);
   return (
     <section aria-label={tr('botDefaults.wecom.core.aria')} data-provider-only="wecom">
       <NativeGroup title={tr('botDefaults.wecom.core.canTalkDaemonCommands')}>
@@ -370,6 +376,7 @@ export function WecomTalkCommandsSection({ value, save }: {
           savingLabel={tr('botDefaults.wecom.saving')}
           busy={busy}
           status={status}
+          dirty={talkDirty}
           onSave={() => void submit()}
         />
       </NativeGroup>

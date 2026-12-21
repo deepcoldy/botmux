@@ -194,6 +194,8 @@ describe('guard + real bash with a dummy botmux (no side effects for bypasses)',
     if (allowed) {
       const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
       delete env.BASH_ENV;
+      // 导出的 shell 函数（BASH_FUNC_*）优先于 PATH 假桩，需一并剔除
+      for (const k of Object.keys(env)) if (k.startsWith('BASH_FUNC_')) delete env[k];
       spawnSync('bash', ['-c', cmd], { cwd: dir, env, input: '' });
     }
     const files = readdirSync(dir).filter(f => f !== '.calls' && f !== 'secret');

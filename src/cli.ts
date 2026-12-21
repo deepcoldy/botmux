@@ -105,7 +105,7 @@ import {
 } from './core/current-turn-provenance.js';
 import { ENTRY_SUBCOMMANDS, entryForSubcommand, resolveEntrySpawn } from './core/self-spawn.js';
 import { hasParsableWecomConfig } from './im/wecom/config/fleet-config-presence.js';
-import { hasParsableDingtalkConfig } from './im/dingtalk/config/fleet-config-presence.js';
+import { hasLegacyDingtalkConfig } from './core/dingtalk-migration.js';
 import { readPluginRegistrySnapshot } from './services/plugin-registry-store.js';
 import { isWecomFleetMemberName } from './im/wecom/config/fleet-member-name.js';
 import { hasLegacyDashboardJobs } from './cli/wecom/legacy-dashboard-jobs.js';
@@ -292,6 +292,7 @@ import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
+import { groupContextBlocksHistory } from './services/group-context-settings-store.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
@@ -303,6 +304,7 @@ import {
   selectUnifiedTransportProvenanceOwner,
 } from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
+import { supportsTaskSummary } from './services/task-progress-activity.js';
 import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import {
@@ -509,7 +511,7 @@ import {
   upsertBridgeReplyMarker,
   withBridgeReplyMarkerLock,
 } from './services/bridge-reply-marker.js';
-import { effectiveCrossChatFollowThreadMode, ensureCrossChatFollowThreadAtBinding, persistCrossChatFollowThreadOffBeforeProvider } from './services/cross-chat-follow-thread-store.js';
+import { recordDispatchFollowThread, effectiveCrossChatFollowThreadMode, ensureCrossChatFollowThreadAtBinding, persistCrossChatFollowThreadOffBeforeProvider } from './services/cross-chat-follow-thread-store.js';
 import { recordSessionTurnReplies, type SessionTurnReply } from './services/session-turns.js';
 import {
   buildRelayedTurnReplyPortCandidates,
@@ -854,7 +856,7 @@ export function hasConfig(probes: {
   const bots = probes.bots ?? (() => existsSync(BOTS_JSON_FILE));
   const env = probes.env ?? (() => existsSync(ENV_FILE));
   const wecom = probes.wecom ?? hasParsableWecomConfig;
-  const dingtalk = probes.dingtalk ?? hasParsableDingtalkConfig;
+  const dingtalk = probes.dingtalk ?? hasLegacyDingtalkConfig;
   if (bots() || env() || wecom() || dingtalk()) return true;
   return hasConfiguredAutoPlugin(probes.plugins ?? readPluginRegistrySnapshot);
 }
@@ -3344,16 +3346,14 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
     terminalContext: context, chooseSource: options.chooseSource,
   });
   const handOffToDingtalk = async (): Promise<void> => {
-    const controller = new AbortController();
-    const stop = () => controller.abort();
-    process.on('SIGINT', stop); process.on('SIGTERM', stop);
-    try {
-      const run = options.handOffToDingtalk
-        ?? (() => import('./cli/dingtalk/setup.js').then(module => module.runDingtalkSetup({signal: controller.signal})));
-      process.exitCode = await run();
-    } finally {
-      process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
-    }
+    const run = options.handOffToDingtalk ?? (async (): Promise<number> => {
+      if (await runPluginCommandByName('dingtalk-plugin', ['setup'])) {
+        return typeof process.exitCode === 'number' ? process.exitCode : 0;
+      }
+      const { runDingtalkMigrationCli } = await import('./core/dingtalk-migration.js');
+      return runDingtalkMigrationCli(['setup']);
+    });
+    process.exitCode = await run();
   };
   // 调用点已关掉飞书向导的 readline；界面语言（--lang 或向导里按 L 切换过的）是进程内
   // 当前 locale，企微向导直接沿用。退出码取企微向导的返回值。
@@ -12319,6 +12319,10 @@ async function cmdHistory(rest: string[]): Promise<void> {
   // be refused even from a normal turn (env gate above can't see the argument).
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: appId }, 'history');
   await assertAssistantPeerSessionOrExit(s, 'history');
+  if (groupContextBlocksHistory(appId, s.chatId, resolveDataDir())) {
+    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取群历史。请用户补充必要信息。');
+    process.exit(1);
+  }
 
   const validScopes = new Set(['session', 'thread', 'chat', 'ambient']);
   if (!validScopes.has(scopeArg)) {
@@ -12512,6 +12516,10 @@ async function cmdQuoted(rest: string[]): Promise<void> {
   const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup });
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
+  if (groupContextBlocksHistory(appId, quotedSession.chatId, resolveDataDir())) {
+    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取引用或下载附件。请用户补充必要信息。');
+    process.exit(1);
+  }
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到
   // bot 所在任何群/私聊里别人的消息）。
   const chatLocked = remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
@@ -12533,6 +12541,7 @@ async function cmdQuoted(rest: string[]): Promise<void> {
       decorate: message => decorateSessionCliLinkRefResult({
         sessionId: sid, appId, sourceType: 'quoted', sourceId: message.messageId, value: message,
       }),
+      isChatBlocked: chatId => groupContextBlocksHistory(appId, chatId ?? '', resolveDataDir()),
     });
     const result = await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: quotedSession.chatId, work: read });
     if (readOptions.batch) {
@@ -16615,13 +16624,13 @@ async function cmdSend(
                 content: canonicalOutput.content,
                 msgType: canonicalOutput.msgType,
                 uuid: deliveryUuid,
-                sendRoot: async (body, type, uuid) => {
+                sendRoot: async (body, type, uuid, onRootTopic) => {
                   await revalidateIsolatedOrigin();
-                  return sendMessage(appId, targetChatId, body, type, uuid, undefined, managedProviderOptions);
+                  return sendMessage(appId, targetChatId, body, type, uuid, undefined, { ...managedProviderOptions, onRootTopic });
                 },
-                sendTitleSeed: async (title, uuid) => {
+                sendTitleSeed: async (title, uuid, onRootTopic) => {
                   await revalidateIsolatedOrigin();
-                  return sendMessage(appId, targetChatId, title, 'text', uuid, undefined, outboundMessageOptions(true));
+                  return sendMessage(appId, targetChatId, title, 'text', uuid, undefined, { ...outboundMessageOptions(true), onRootTopic });
                 },
                 replyRoot: async (root, body, type, uuid) => {
                   await revalidateIsolatedOrigin();
@@ -17392,7 +17401,7 @@ async function cmdSend(
         content,
         msgType,
         uuid,
-        sendRoot: async (body, type, rootUuid) => {
+        sendRoot: async (body, type, rootUuid, onRootTopic) => {
           await revalidateIsolatedOrigin();
           return sendMessage(
             appId,
@@ -17401,15 +17410,15 @@ async function cmdSend(
             type,
             rootUuid,
             hookContext,
-            outboundMessageOptions(!!suppressHook),
+            { ...outboundMessageOptions(!!suppressHook), onRootTopic },
           );
         },
         // The optional title is the root seed and the actual alert follows as
         // its first reply. Do not emit a user outbound hook for presentation-
         // only seed text; the alert itself still goes through the hook path.
-        sendTitleSeed: async (title, rootUuid) => {
+        sendTitleSeed: async (title, rootUuid, onRootTopic) => {
           await revalidateIsolatedOrigin();
-          return sendMessage(appId, targetChatId, title, 'text', rootUuid, undefined, outboundMessageOptions(true));
+          return sendMessage(appId, targetChatId, title, 'text', rootUuid, undefined, { ...outboundMessageOptions(true), onRootTopic });
         },
         replyRoot: async (root, body, type, replyUuid) => {
           await revalidateIsolatedOrigin();
@@ -18597,7 +18606,7 @@ async function cmdSend(
                 larkAppId: appId,
                 sessionId: sid,
                 cliId,
-                planSinceMs: cliId === 'codex' ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+                planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,
                 fresh: effectiveResponseKind === 'final',
@@ -18609,7 +18618,7 @@ async function cmdSend(
                 showEffortSource: resolveReplyFooterPolicy(renderSnapshot.footerPreferences).effortSource,
                 canStop: replyCardPresentation(botCfg, targetChatId).canStop && botCfg.codexRpcInput !== true,
                 preserveStoredAskFooter: true,
-                codexSummary: cliId === 'codex' && !hidden && isBotTaskProgressEnabled(appId),
+                codexSummary: supportsTaskSummary(cliId) && !hidden && isBotTaskProgressEnabled(appId),
                 ...(taskProgress ? { taskProgress } : {}),
               }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
                 phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink, privateIntake: privateOncallIntake });
@@ -20837,6 +20846,27 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     process.exit(1);
   }
 
+  const snapshotSourceTurnId = dispatchContext?.sessionId === sid ? dispatchTurnId : undefined;
+  const followDirectDispatch = (
+    sentAtMs: number, messageId: string,
+    binding: { targetRootMessageId: string } | { dispatchId: string },
+    // A direct launch re-resolves the ancestor turn for its launch request.
+    // Pass that exact turn so the follow binding attributes the same operation;
+    // omit for the prime writes that only have the entry snapshot.
+    alignedLaunchTurnId?: string,
+  ) => {
+    const sourceTurnId = typeof alignedLaunchTurnId === 'string'
+      ? alignedLaunchTurnId
+      : snapshotSourceTurnId;
+    if (targetChatId !== s.chatId && !recordDispatchFollowThread({
+      dataDir: resolveDataDir(), sessionId: sid, followThreadEpoch: s.followThreadEpoch,
+      sourceTurnId,
+      targetChatId, messageId, sentAtMs, ...binding,
+    })) {
+      console.warn(`[dispatch] follow binding failed session=${sid} message=${messageId}`);
+    }
+  };
+
   const launchTarget = async (target: { appId: string; role?: string }, shared?: { runId: string; root: string; brief: string; launchedAt: number }) => {
     const startTopic = shared ? { rootMessageId: shared.root, workingDir: repo!, shared: true as const } : topicStart;
     const targetDaemon = findDaemon(target.appId);
@@ -20884,9 +20914,18 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const prepared = await coordinator.prepare(request);
     if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
     if (startTopic) await assertDispatchOriginLive();
+    const sentAtMs = performance.timeOrigin + performance.now();
     const started = await coordinator.start(dispatchId);
     if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
     const operation = started.operation;
+    // Direct launches bypass the daemon kickoff post. Their only Lark anchor
+    // is the topic root (kickoffTurnId belongs to the source conversation).
+    if ((operation.state === 'awaiting_proof' || operation.state === 'delivery_unknown') && operation.rootMessageId) {
+      // Attribute the binding to the exact turn put into the launch request;
+      // never borrow the caller's turn across an explicit --session-id.
+      const launchBindingTurnId = origin.sessionId === sid ? sourceTurnId : undefined;
+      followDirectDispatch(sentAtMs, operation.rootMessageId, { dispatchId }, launchBindingTurnId);
+    }
     const launchStage = sharedLaunchStage(prepared.operation.state, operation.state);
     return {
       success: operation.state === 'awaiting_proof',
@@ -21165,7 +21204,9 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         throw new Error(`dispatch_chat_mismatch: ${intoRoot} is not in ${targetChatId}`);
       }
       const prime = buildRepoPrimeText({ path: repo!, bots });
+      const sentAtMs = performance.timeOrigin + performance.now();
       const primeId = await replyMessage(appId, intoRoot, prime.text, 'text', true, undefined, undefined, dispatchWriteOptions);
+      followDirectDispatch(sentAtMs, primeId, { targetRootMessageId: intoRoot });
       console.log(JSON.stringify({
         success: true,
         sourceSessionId: sid,
@@ -21304,7 +21345,9 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     let primeId: string | undefined;
     if (repo) {
       const prime = buildRepoPrimeText({ path: repo, bots });
+      const sentAtMs = performance.timeOrigin + performance.now();
       primeId = await replyMessage(appId, seedId, prime.text, 'text', true, undefined, undefined, dispatchWriteOptions);
+      followDirectDispatch(sentAtMs, primeId, { targetRootMessageId: seedId });
     }
 
     // 3. Brief kickoff — reply_in_thread @-ing the bots so each spawns its own
@@ -25700,6 +25743,7 @@ if (__entrySubcommand) {
     process.exit(process.exitCode ?? 0);
   }
   else if (__entrySubcommand === 'plugin-supervisor') await import('./index-plugin-supervisor.js');
+  else if (__entrySubcommand === 'plugin-supervisor-swap') await import('./index-plugin-supervisor-swap.js');
   else if (__entrySubcommand === 'zellij-socket-probe') {
     (await import('./adapters/backend/zellij-socket-probe.js')).runZellijSocketProbe(process.argv.slice(3));
   }
@@ -26896,7 +26940,13 @@ switch (command) {
     break;
   }
   case '--version':
-  case '-v':      console.log(getVersion()); break;
+  case '-v':
+    if (process.env.BOTMUX_INSTALL_PROBE === '1') {
+      await (await import('./core/plugins/standalone-update-handoff.js'))
+        .completeStandalonePluginSupervisorSwapAfterInstallProbe();
+    }
+    console.log(getVersion());
+    break;
   case '__pty-smoke': {
     try {
       const { runNativePtySmoke } = await import('./cli/pty-smoke.js');
@@ -27065,22 +27115,16 @@ switch (command) {
   case 'start':   await runFleetMutationCommand('start', cmdStart); break;
   case '__watchdog': await cmdWatchdog(); break;
   case 'serve':   await cmdServe(process.argv.slice(3)); break;
-  case 'dingtalk': {
+  case 'dingtalk':
+  case 'dingtalk-plugin': {
     const args = process.argv.slice(3);
-    const run = async () => {
-      const controller = new AbortController();
-      const stop = () => controller.abort();
-      process.on('SIGINT', stop); process.on('SIGTERM', stop);
-      try {
-        const { runDingtalkCli } = await import('./cli/dingtalk/command.js');
-        process.exitCode = await runDingtalkCli(args, { signal: controller.signal });
-      } finally {
-        process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
-      }
-    };
-    // The platform parser distinguishes read-only status/logs from mutations,
-    // including reordered options; hidden host PIDs must remain "unknown".
-    await run();
+    // The official plugin owns both command names during the compatibility
+    // window. With no enabled plugin, keep a read-only migration shim instead
+    // of resurrecting the removed gateway or silently discarding old config.
+    if (!await runPluginCommandByName(command, args)) {
+      const { runDingtalkMigrationCli } = await import('./core/dingtalk-migration.js');
+      process.exitCode = runDingtalkMigrationCli(args);
+    }
     break;
   }
   case 'wecom': {

@@ -66,6 +66,12 @@ const has = name => fs.existsSync(ctl(name));
 const read = name => { try { return fs.readFileSync(ctl(name), 'utf8').trim(); } catch { return ''; } };
 const appendJson = row => { if (!has('no-trajectory')) fs.appendFileSync(TRAJECTORY, JSON.stringify(row) + '\\n'); };
 const EXPORT = ctl('export.json');
+let exportSeq = 0;
+const writeExportAtomic = value => {
+  const tmp = EXPORT + '.tmp.' + process.pid + '.' + (++exportSeq);
+  fs.writeFileSync(tmp, JSON.stringify(value));
+  fs.renameSync(tmp, EXPORT);
+};
 if (process.argv.includes('--hold-export-pipes')) { setInterval(() => {}, 100); return; }
 if (process.argv.includes('--export')) {
   const stdin = fs.fstatSync(0);
@@ -160,7 +166,7 @@ function pump() {
     const section = () => fs.appendFileSync(ASSIGNMENT, '## [' + new Date().toISOString() + '] 需求\\n' + prompt + '\\n\\n');
     if (has('row-first')) setTimeout(section, Number(read('row-first')) || 3000); else section();
     exported.push({ query: prompt, response: '' });
-    fs.writeFileSync(EXPORT, JSON.stringify(exported));
+    writeExportAtomic(exported);
     if (has('export-only')) return;
     if (has('row-after')) setTimeout(() => appendJson({ role: 'user', content: prompt }), Number(read('row-after')) || 400);
     else appendJson({ role: 'user', content: prompt });
@@ -255,7 +261,7 @@ setInterval(() => {
       }
       if (exported[turn.exportIndex]) {
         exported[turn.exportIndex].response = answer;
-        fs.writeFileSync(EXPORT, JSON.stringify(exported));
+        writeExportAtomic(exported);
       }
       transcript.push(answer);
       turn = null;

@@ -10,6 +10,7 @@ import {
   type HostedEnrollmentServiceOptions,
 } from '../src/im/lark/hosted/hosted-enrollment.js';
 import type { PlatformBinding } from '../src/platform/binding.js';
+import { cloneBotConfig } from '../src/setup/bot-config-editor.js';
 
 const APP_ID = 'cli_revert';
 const OTHER_APP_ID = 'cli_other';
@@ -268,6 +269,41 @@ describe('hosted revert-to-direct service', () => {
     expect(unbindPost).toHaveBeenCalledTimes(1);
     expect(startBot).toHaveBeenCalledTimes(2);
     expect(existsSync(credentialRef)).toBe(false);
+  });
+
+  it('does not clone hosted revert recovery identity or unbind the source from the target', async () => {
+    writeHosted();
+    const startBot = vi.fn(async () => ({ ok: false, message: 'controlled startup failure' }));
+    const initial = service({ startBot });
+    await expect(initial.instance.revertToDirect(request())).rejects.toMatchObject({
+      code: 'cross_platform_handoff_incomplete', statusCode: 500,
+    });
+    const pendingSource = JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0];
+    expect(pendingSource).toMatchObject({
+      hostedRevertPending: {
+        platformUnbindConfirmed: true,
+        source: { hostedBotId: 'hb_revert', platformUrl: PLATFORM_URL, credentialRef },
+      },
+    });
+
+    const target = cloneBotConfig(pendingSource, {
+      larkAppId: 'cli_clonetarget',
+      larkAppSecret: 'target-secret',
+      allowedUsers: ['target@example.com'],
+    });
+    expect(target).not.toHaveProperty('larkTransport');
+    expect(target).not.toHaveProperty('hostedRevertPending');
+    const rows = JSON.parse(readFileSync(botsJsonPath, 'utf8'));
+    writeFileSync(botsJsonPath, JSON.stringify([...rows, target]));
+
+    const retry = service({ unbindPost: vi.fn(async () => ({ status: 204, json: {} })) });
+    await expect(retry.instance.revertToDirect(request({
+      appId: 'cli_clonetarget', appSecret: 'target-secret',
+    }))).rejects.toMatchObject({ code: 'bot_not_hosted', statusCode: 409 });
+    expect(retry.unbindPost).not.toHaveBeenCalled();
+    expect(retry.stopBot).not.toHaveBeenCalled();
+    expect(retry.startBot).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0]).toEqual(pendingSource);
   });
 
   it('reconciles a lost ACK after the pending-cleanup rename without repeating lifecycle actions', async () => {

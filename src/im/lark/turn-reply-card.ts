@@ -17,7 +17,7 @@ import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { buildRecapElement } from './turn-recap-card.js';
-import { buildTaskProgressElements, codexProgressSummary, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
+import { buildCodexSummaryElements, buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled, type SessionTaskProgressSnapshot } from '../../services/session-task-progress.js';
 import { getAskSnapshot } from '../../core/ask-broker.js';
 
@@ -33,6 +33,7 @@ export interface TurnReplyCardPresentation {
   /** 旁路提取的话题内任务步骤与子话题/原生子会话进度（已通过开关与阈值门控）。 */
   taskProgress?: SessionTaskProgressSnapshot;
   codexSummary?: boolean;
+  toolActivity?: import('../../services/task-progress-activity.js').ToolActivity;
   showModelInfo?: boolean;
   showEffortSource?: boolean;
   /** An unconnected `botmux send` process may retain the last host-rendered Ask
@@ -290,6 +291,8 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       ? `${pendingAsks.length - 1} more requests will appear after this one is answered.`
       : `还有 ${pendingAsks.length - 1} 个待回答请求，完成当前问题后依次显示。` });
   }
+  let inlineProgress: string | undefined;
+  let hasSummary = false;
   if (!record.finalCard && !pendingAsks.length) {
     const latest = record.progress.at(-1);
     const stageLabelKeys = {
@@ -331,12 +334,6 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     const missingFinalText = hasDeliveredProgress
       ? t('worker.turn_terminal_receipt.missing_final_progress', undefined, en ? 'en' : 'zh')
       : t('worker.turn_terminal_receipt.missing_final_no_output', undefined, en ? 'en' : 'zh');
-    // Codex tiered progress: collapse multiple progress dots into one summary
-    // line instead of painting every live update as the card body. It replaces
-    // only the body carrier; the unified stage notation below still applies.
-    const codexSummary = presentation.codexSummary && !terminal && presentation.showProcess
-      && !presentation.taskProgress?.todos && record.progress.length > 1
-      ? codexProgressSummary(null, record.progress, en) : undefined;
     let content = '';
     if (!(record.displayRetired && record.progress.length === 0)) {
       if (latest) {
@@ -347,9 +344,19 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         content = stageText ?? (en ? 'Working on your request…' : '正在处理你的请求…');
       }
     }
-    if (codexSummary) {
-      card.body.elements.push({ tag: 'div', element_id: `${TASK_PROGRESS_TURN_ELEMENT_ID}_summary`, text: { tag: 'plain_text', content: codexSummary } });
+    // Structured task summary (#5586) replaces the legacy plain-text codex
+    // summary carrier. When summary rows (or a plan block) own the body, the
+    // raw progress is folded into the process panel; otherwise render content.
+    const tool = presentation.showTools !== false && record.phase === 'working' ? presentation.toolActivity : undefined;
+    const live = presentation.codexSummary && !terminal && presentation.showProcess;
+    const summarize = live && !presentation.taskProgress?.todos && (record.progress.length > 1 || tool);
+    const summary = summarize ? buildCodexSummaryElements(record.progress, en, TASK_PROGRESS_TURN_ELEMENT_ID, tool) : [];
+    if (summary.length || (live && presentation.taskProgress?.todos)) {
+      hasSummary = true;
+      card.body.elements.push(...summary);
     } else if (content) {
+      // When only the latest update is shown, fold just the earlier ones.
+      if (summarize) inlineProgress = latest;
       card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
         .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
     }
@@ -392,7 +399,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       // un-fence it, exposing image syntax that was inert in the bare text.
       card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_thinking', content: stripCardMarkdownImages(`💭 ${narrationText(bounded(latest.text, 600))}`) });
     }
-    if (!terminal && !record.finalCard && !pendingAsks.length && presentation.showTools !== false && record.tools.length) {
+    if (!hasSummary && !terminal && !record.finalCard && !pendingAsks.length && presentation.showTools !== false && record.tools.length) {
       card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_tools', content: stripCardMarkdownImages(record.tools.slice(-2).map(tool =>
         toolLine(tool, 300, presentation.locale),
       ).join('\n')) });
@@ -405,9 +412,12 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     ...record.progress.map((text, i) => ({ kind: 'progress' as const, id: String(i), text })),
     ...record.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })),
   ]);
+  const alreadyVisible = inlineProgress
+    ? activity.slice().reverse().find(item => item.kind === 'progress' && item.text === inlineProgress) : undefined;
   for (const item of activity) {
+    if (item === alreadyVisible) continue;
     if (item.kind === 'progress') {
-      if (terminal || record.finalCard || record.progress.length > 1 || pendingAsks.length) process.push({ kind: 'text', content: `💬 ${narrationText(item.text)}` });
+      if (hasSummary || terminal || record.finalCard || record.progress.length > 1 || pendingAsks.length) process.push({ kind: 'text', content: `💬 ${narrationText(item.text)}` });
     } else if (item.kind === 'ask') {
       const entry = displayAsks.find(entry => entry.ask.askId === item.id);
       if (entry?.result) process.push({ kind: 'text', content: turnReplyAskSummary(entry, presentation.locale) });

@@ -30,7 +30,13 @@ const mocks = vi.hoisted(() => ({
   replyMessage: vi.fn(async () => 'om_reply'),
   scanMultipleProjects: vi.fn(() => [] as Array<{ name: string; path: string; type: 'repo' | 'worktree'; branch: string }>),
   sendMessage: vi.fn(async () => 'om_join_seed'),
+  sendPrivateReply: vi.fn(async () => 'om_private_result'),
   updateMessage: vi.fn<(appId: string, messageId: string, card: string) => Promise<void>>(async () => undefined),
+}));
+
+vi.mock('../src/core/private-reply.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/core/private-reply.js')>(),
+  sendPrivateReply: mocks.sendPrivateReply,
 }));
 
 vi.mock('../src/core/ask-broker.js', async () => ({
@@ -150,6 +156,8 @@ beforeEach(() => {
   mocks.replyMessage.mockResolvedValue('om_reply');
   mocks.scanMultipleProjects.mockReturnValue([]);
   mocks.sendMessage.mockResolvedValue('om_join_seed');
+  mocks.sendPrivateReply.mockReset();
+  mocks.sendPrivateReply.mockResolvedValue('om_private_result');
 });
 
 afterEach(() => {
@@ -167,6 +175,41 @@ afterAll(() => {
 });
 
 describe('handleBotAdded — 默认入群任务', () => {
+  it.each(['http_async_fixture', 'http_wait_fixture', 'headless_hl_fixture'])('keeps %s replies withheld even with a scheduled recipient route', async chatId => {
+    const { daemon, registry, types } = modules;
+    const appId = 'app_no_chat_schedule';
+    const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+    registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: ['ou_owner'] });
+    const session = { sessionId: 'no-chat-result', larkAppId: appId, chatId, rootMessageId: chatId, scope: 'chat',
+      chatType: 'p2p', status: 'active', title: 'scheduled', createdAt: new Date().toISOString(),
+      scheduledRun: { taskId: 'abcdef12', runId: 'run-private', turnId, resultDelivery: { users: ['ou_owner'], chats: [] } } };
+    daemon.__testOnly_activeSessions.set(types.sessionKey(chatId, appId), { session, larkAppId: appId, chatId, scope: 'chat', chatType: 'p2p' } as any);
+    expect(await daemon.__testOnly_sessionReply(chatId, 'result', 'text', appId, turnId, { sourceSessionId: session.sessionId })).toBe('');
+    expect(mocks.sendPrivateReply).not.toHaveBeenCalled();
+    expect(mocks.sendMessage).not.toHaveBeenCalled(); expect(mocks.replyMessage).not.toHaveBeenCalled();
+  });
+  it('private schedule result delivery precedes the no-chat guard and never falls back to its virtual address', async () => {
+    const { daemon, registry, types } = modules;
+    const appId = 'app_private_schedule';
+    const chatId = 'schedule-private:abcdef12:00000000-0000-4000-8000-000000000001';
+    const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+    registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: ['ou_owner'] });
+    const session = { sessionId: 'private-result', larkAppId: appId, chatId, rootMessageId: chatId, scope: 'chat',
+      chatType: 'p2p', status: 'active', title: 'scheduled', createdAt: new Date().toISOString(),
+      scheduledRun: { taskId: 'abcdef12', runId: 'run-private', turnId, resultDelivery: { users: ['ou_owner'], chats: [] } } };
+    const ds = { session, larkAppId: appId, chatId, scope: 'chat', chatType: 'p2p' } as any;
+    daemon.__testOnly_activeSessions.set(types.sessionKey(chatId, appId), ds);
+    expect(await daemon.__testOnly_sessionReply(chatId, 'result', 'text', appId, turnId, { sourceSessionId: session.sessionId })).toBe('om_private_result');
+    expect(mocks.sendPrivateReply).toHaveBeenCalledWith(session, turnId, 'result', 'text', undefined, expect.any(Object));
+    expect(mocks.sendMessage).not.toHaveBeenCalled(); expect(mocks.replyMessage).not.toHaveBeenCalled();
+    mocks.sendPrivateReply.mockRejectedValueOnce(new Error('private_result_failed'));
+    await expect(daemon.__testOnly_sessionReply(chatId, 'result', 'text', appId, turnId, { sourceSessionId: session.sessionId })).rejects.toThrow('private_result_failed');
+    expect(mocks.sendMessage).not.toHaveBeenCalled(); expect(mocks.replyMessage).not.toHaveBeenCalled();
+    delete (session as any).scheduledRun;
+    mocks.sendPrivateReply.mockClear();
+    expect(await daemon.__testOnly_sessionReply(chatId, 'aux', 'text', appId, undefined, { sourceSessionId: session.sessionId })).toBe('');
+    expect(mocks.sendPrivateReply).not.toHaveBeenCalled(); expect(mocks.sendMessage).not.toHaveBeenCalled();
+  });
   const cases = [
     { cliId: 'claude-code', mode: 'group', replyMode: 'shared', prompt: undefined, lang: 'zh' },
     { cliId: 'claude-code', mode: 'group', replyMode: 'chat', prompt: '', lang: 'zh' },

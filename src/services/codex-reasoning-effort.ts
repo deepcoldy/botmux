@@ -11,6 +11,17 @@ export const ANTIGRAVITY_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['
 export function isAntigravityThinkingModel(model: string | undefined): boolean {
   return /-thinking$/i.test(model?.trim() ?? '');
 }
+/** Antigravity display/catalog labels ending in a parenthesized tier such as
+ *  `Gemini 4 Hydrogen (Low)` or `Gemini Neon (High)` encode the reasoning tier
+ *  inside the model identifier itself. Passing standalone `--effort` alongside
+ *  them causes `agy >= 1.6.0` to reject the override and fall back to default. */
+export function isAntigravityParenthesizedTierModel(model: string | undefined): boolean {
+  return /\((?:low|medium|high|xhigh|max|ultra)\)\s*$/i.test(model?.trim() ?? '');
+}
+/** Whether `agy` rejects or drops a standalone `--effort` flag for `model`. */
+export function antigravityModelDisallowsEffortFlag(model: string | undefined): boolean {
+  return isAntigravityThinkingModel(model) || isAntigravityParenthesizedTierModel(model);
+}
 /** Doubao's model-independent CLI flag accepts these BotMux levels; the
  * selected provider decides how to honour them. `ultra` is rejected by the CLI. */
 export const DOUBAO_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -104,8 +115,10 @@ const TRAEX_REASONING_EFFORTS_BY_MODEL = new Map<string, readonly CodexReasoning
   ['gpt-6.2-sol', CODEX_COMMON_REASONING_EFFORTS],
   ['gpt-6.2-astra', CODEX_COMMON_REASONING_EFFORTS],
   ['seed-evolving', []],
+  ['doubao-seed-evolving', []],
   ['seed-2.1-pro', []],
   ['seed-2.1-turbo', []],
+  ['doubao-seed-2.1-lite', []],
   ['openrouter-3o', CODEX_REASONING_EFFORTS.slice(0, 5)],
   ['openrouter-2o', CODEX_REASONING_EFFORTS.slice(0, 5)],
   ['gpt-5.6-sol', ['low', 'medium', 'high', 'xhigh', 'ultra']],
@@ -119,8 +132,14 @@ const TRAEX_REASONING_EFFORTS_BY_MODEL = new Map<string, readonly CodexReasoning
   ['codex-auto-review', CODEX_COMMON_REASONING_EFFORTS],
   ['deepseek-v4-pro', TRAEX_COMMON_REASONING_EFFORTS],
   ['deepseek-v4-flash', TRAEX_COMMON_REASONING_EFFORTS],
+  ['deepseek-v4.1-flash', ['low', 'medium', 'high', 'max']],
+  // The current 0.221 catalog lists the dated revision slug; the bare slug is
+  // the 2026-12 catalog name and may appear in saved configs. Same levels.
+  ['deepseek-v4.1-flash-1214', ['low', 'medium', 'high', 'max']],
+  ['glm-5.4', ['low', 'medium', 'high', 'max']],
   ['seed-dogfooding-2.0', TRAEX_COMMON_REASONING_EFFORTS],
   ['seed-code', []],
+  ['seed-code-ultrafast', []],
   ['openrouter-1o', ['low', 'medium', 'high', 'max']],
   ['openrouter-1', ['low', 'medium', 'high', 'max']],
   ['gemini-3.1-pro-preview', TRAEX_COMMON_REASONING_EFFORTS],
@@ -492,9 +511,10 @@ export function reasoningEffortsForCliModel(
   catalog?: ReasoningCatalog | null,
 ): readonly CodexReasoningEffort[] {
   if (cliId === 'antigravity') {
-    // `-thinking` ids reject any standalone --effort; report no levels so the
-    // chooser, save validation and keep-rule all omit the flag.
-    return isAntigravityThinkingModel(model) ? [] : ANTIGRAVITY_REASONING_EFFORTS;
+    // `-thinking` ids and parenthesized-tier labels (`Gemini 4 Hydrogen (Low)`)
+    // reject standalone --effort; report no levels so the chooser, save
+    // validation, launch resolver, and shared-server snapshots all omit it.
+    return antigravityModelDisallowsEffortFlag(model) ? [] : ANTIGRAVITY_REASONING_EFFORTS;
   }
   if (cliId === 'atomcode') return ATOMCODE_REASONING_EFFORTS;
   if (cliId === 'onlyloops') return ONLYLOOPS_REASONING_EFFORTS;

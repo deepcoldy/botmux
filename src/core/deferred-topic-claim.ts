@@ -1,3 +1,4 @@
+import { isNativeTopicId } from './native-topic-id.js';
 import { randomUUID } from 'node:crypto';
 import type { DeferredTopicBinding } from './deferred-topic-binding.js';
 import type { DaemonSession } from './types.js';
@@ -57,6 +58,7 @@ export type DeferredTopicClaimResponse =
 /** What the daemon learned about a claimed root from the provider. `null`
  * means the message could not be resolved at all. */
 export interface DeferredTopicRootFacts {
+  threadId?: string;
   chatId?: string;
   senderAppId?: string;
   /** True when the message is itself a reply inside some thread. */
@@ -209,6 +211,7 @@ export class DeferredTopicClaimRegistry {
       larkAppId: ds.larkAppId,
       routingAnchor: currentRun.routingAnchor,
       rootMessageId: req.rootMessageId,
+      ...(isNativeTopicId(facts.threadId) ? { threadId: facts.threadId } : {}),
       createdAt: new Date(this.now()).toISOString(),
     };
     this.deps.writeBinding(binding);
@@ -218,7 +221,7 @@ export class DeferredTopicClaimRegistry {
 }
 
 /** Interpret a `GET /im/v1/messages/:id` payload for the commit fence. */
-export function deferredTopicRootFactsFromDetail(detail: any): DeferredTopicRootFacts | null {
+export function deferredTopicRootFactsFromDetail(detail: any, expectedRootMessageId?: string): DeferredTopicRootFacts | null {
   const item = detail?.items?.[0] ?? detail?.message ?? detail;
   if (!item || typeof item !== 'object') return null;
   const chatId = typeof item.chat_id === 'string' ? item.chat_id : undefined;
@@ -239,6 +242,8 @@ export function deferredTopicRootFactsFromDetail(detail: any): DeferredTopicRoot
   return {
     chatId,
     senderAppId,
+    ...(expectedRootMessageId && item.message_id === expectedRootMessageId && isNativeTopicId(item.thread_id)
+      ? { threadId: item.thread_id } : {}),
     isReply: !!(parent || (root && root !== item.message_id)),
     ...(Number.isFinite(created) && created > 0 ? { createdAtMs: created } : {}),
   };

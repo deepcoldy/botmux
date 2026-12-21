@@ -57,7 +57,7 @@ describe('bot defaults task tabs', () => {
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
       renderer = TestRenderer.create(React.createElement(BotDefaultsTabs, {
-        active: 'common' satisfies BotDefaultsTab,
+        active: 'overview' satisfies BotDefaultsTab,
         onChange,
       }));
     });
@@ -66,7 +66,7 @@ describe('bot defaults task tabs', () => {
     const tabs = tablist.findAllByProps({ role: 'tab' });
     expect(tabs).toHaveLength(6);
     expect(tabs.map(tab => tab.props.id)).toEqual([
-      'bd-tab-common', 'bd-tab-memory', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
+      'bd-tab-overview', 'bd-tab-common', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
     ]);
     expect(tabs[0]!.props['aria-selected']).toBe(true);
     expect(tabs[1]!.props.tabIndex).toBe(-1);
@@ -114,9 +114,9 @@ describe('bot defaults task tabs', () => {
     act(() => tabs[0]!.props.onKeyDown(event('ArrowLeft')));
     expect(onChange).toHaveBeenLastCalledWith('advanced');
     act(() => tabs.at(-1)!.props.onKeyDown(event('ArrowRight')));
-    expect(onChange).toHaveBeenLastCalledWith('common');
+    expect(onChange).toHaveBeenLastCalledWith('overview');
     act(() => tabs[2]!.props.onKeyDown(event('Home')));
-    expect(onChange).toHaveBeenLastCalledWith('common');
+    expect(onChange).toHaveBeenLastCalledWith('overview');
     act(() => tabs[2]!.props.onKeyDown(event('End')));
     expect(onChange).toHaveBeenLastCalledWith('advanced');
   });

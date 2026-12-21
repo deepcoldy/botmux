@@ -28,6 +28,7 @@ vi.mock('../src/services/groups-store.js', async (importOriginal) => {
 import { triggerSessionTurn } from '../src/core/trigger-session.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
 import { larkTransportEnabled, isHttpVirtualSession, type DaemonSession } from '../src/core/types.js';
+import { larkToolIdentityEnabled } from '../src/core/lark-tool-binding.js';
 import { resolve } from 'node:path';
 import ts from 'typescript';
 
@@ -62,6 +63,12 @@ describe('larkTransportEnabled — central no-Feishu predicate', () => {
   });
   it('enables transport for a normal bot in a real chat', () => {
     expect(larkTransportEnabled({ chatId: 'oc_real', apiOnly: false })).toBe(true);
+  });
+  it.each(['schedule-private', 'schedule-private:abcdef12', 'schedule-private:abcdef12:run'])('disables chat transport for internal scheduled anchor %s', chatId => {
+    expect(larkTransportEnabled({ chatId, apiOnly: false })).toBe(false);
+    expect(isHttpVirtualSession(chatId)).toBe(false);
+    expect(larkToolIdentityEnabled({ chatId, apiOnly: false })).toBe(true);
+    expect(larkToolIdentityEnabled({ chatId, apiOnly: true })).toBe(false);
   });
   it('isHttpVirtualSession recognizes synthetic no-transport prefixes only', () => {
     expect(isHttpVirtualSession('http_async_x')).toBe(true);

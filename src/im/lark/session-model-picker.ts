@@ -336,14 +336,14 @@ function sessionModelCatalogueContext(ds: DaemonSession, bot: BotConfig) {
   const configDir = session.cliConfigDir ?? (inheritsLaunchShape ? bot.cliConfigDir : undefined);
   const adopted = !!(ds.adoptedFrom || session.adoptedFrom || ds.initConfig?.adoptMode);
   const key = selectionKeyForBot(cliId, wrapper, launchMode);
-  const matchesBot = !adopted && !snapshot && !session.cliInstanceBinding && !session.existingAppServerEndpoint && cliId === bot.cliId
+  const matchesBot = !adopted && !snapshot && !session.cliInstanceBinding && !session.existingAppServerEndpoint && !session.sharedServer && cliId === bot.cliId
     && (wrapper?.trim() || '') === (bot.wrapperCli?.trim() || '') && launchMode === bot.cliLaunchMode
     && (!!wrapper || executable === botExecutable) && configDir === bot.cliConfigDir
     && (session.codexProfile ?? undefined) === bot.codexProfile;
   // A one-shot probe cannot target a per-session account/profile or an
   // externally launched adopt target. Unknown launchers must not substitute
   // the host's native CLI catalogue either.
-  const canProbe = !adopted && !session.cliInstanceBinding && !session.existingAppServerEndpoint
+  const canProbe = !adopted && !session.cliInstanceBinding && !session.existingAppServerEndpoint && !session.sharedServer
     && !session.codexProfile && (!configDir || (matchesBot && cliSupportsConfigDir(cliId)))
     && !!lookupCliSelectionForBotShape(cliId, wrapper, launchMode)
     && (matchesBot || !executable);

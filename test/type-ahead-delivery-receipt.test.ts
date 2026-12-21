@@ -66,7 +66,7 @@ describe('type-ahead completed-write receipts', () => {
     await flushing;
     expect(writeCompleted).toBe(true);
     expect(deliveryEvents(h.scope)).toEqual([{
-      type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'adapter-write' },
+      type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'adapter-write' }, dispatchAttempt: 1,
     }]);
     // codexRpcInput=true must not turn this actual paste-mode write into Steer.
     expect(projectedDelivery(h.scope)).toEqual({ state: 'queued', cliId: 'traex' });

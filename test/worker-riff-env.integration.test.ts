@@ -174,10 +174,11 @@ describe('Riff worker session environment', () => {
   }, 25_000);
 
   it.each([
-    { rootMessageId: 'om_riff_env', withTag: true },
-    { rootMessageId: 'ml:om_riff_env', withTag: true },
-    { rootMessageId: 'om_riff_env_no_tag', withTag: false },
-  ])('forwards reply-card usage and frozen session policies into the remote sandbox ($rootMessageId, tag=$withTag)', async ({ rootMessageId, withTag }) => {
+    { chatId: 'oc_riff_env', rootMessageId: 'om_riff_env', withTag: true },
+    { chatId: 'oc_riff_env', rootMessageId: 'ml:om_riff_env', withTag: true },
+    { chatId: 'oc_riff_env', rootMessageId: 'om_riff_env_no_tag', withTag: false },
+    { chatId: 'schedule-private:abcdef12:run', rootMessageId: 'schedule-private:abcdef12:run', withTag: false },
+  ])('forwards reply-card usage and frozen session policies into the remote sandbox ($rootMessageId, tag=$withTag)', async ({ chatId, rootMessageId, withTag }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-riff-env-'));
     const sockets = new Set<Socket>();
     let child: ChildProcess | undefined;
@@ -276,7 +277,7 @@ describe('Riff worker session environment', () => {
       const init: DaemonToWorker = {
         type: 'init',
         sessionId: 'sid-riff-env',
-        chatId: 'oc_riff_env',
+        chatId,
         rootMessageId,
         workingDir: root,
         cliId: 'riff',
@@ -356,9 +357,11 @@ describe('Riff worker session environment', () => {
       // local-address policy from the worker's snapshot. The stale
       // backendConfig.env '0' above must not survive the host re-freeze.
       expect(request.config?.env?.BOTMUX_HIDE_LOCAL_ADDRESSES).toBe('1');
-      expect(request.config?.env?.BOTMUX_ROOT_MESSAGE_ID).toBe(rootMessageId);
-      expect(request.config?.env?.BOTMUX_CHAT_ID).toBe('oc_riff_env');
-      expect(request.config?.env?.BOTMUX_SESSION_SCOPE).toBe('thread');
+      expect(request.config?.env?.BOTMUX_ROOT_MESSAGE_ID).toBe(chatId.startsWith('schedule-private:') ? undefined : rootMessageId);
+      expect(request.config?.env?.BOTMUX_CHAT_ID).toBe(chatId);
+      expect(request.config?.env?.BOTMUX_SESSION_SCOPE).toBe(chatId.startsWith('schedule-private:') ? 'chat' : 'thread');
+      expect(request.config?.env?.BOTMUX_API_ONLY).toBeUndefined();
+      expect(request.config?.env?.BOTMUX_RIFF_HOST_TOOLS).toBe('1');
       expect(request.config?.userPrompt).not.toContain('<botmux_host_tools>');
       expect(request.config?.env?.BOTMUX_OWNER_OPEN_ID).toBe('ou_authenticated_owner');
       expect(request.config?.env?.__OWNER_OPEN_ID).toBe('ou_authenticated_owner');

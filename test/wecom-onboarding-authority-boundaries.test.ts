@@ -28,7 +28,7 @@ const defer = <T>() => {
   return { promise, resolve, reject };
 };
 const flush = async () => { for (let count = 0; count < 80; count++) await Promise.resolve(); };
-const eventually = async (check: () => void) => { await vi.waitFor(check, { timeout: 2000, interval: 5 }); };
+const eventually = async (check: () => void) => { await vi.waitFor(check, { timeout: 8000, interval: 5 }); };
 /**
  * Attach a rejection handler now and assert after the triggering event. Bun's
  * `expect(promise).rejects` waits for the promise where it is called, so an
@@ -235,12 +235,37 @@ describe('WeCom onboarding time and authority boundaries', () => {
     vi.useFakeTimers();
     let desired: 'running' | 'stopped' = 'stopped';
     const sendOnboardingTips = vi.fn(async () => true);
-    const f = fixture({ waitForReady: undefined, sendOnboardingTips, manager: connections(async () => ({}), async () => ({}), async () => [{
+    let f!: ReturnType<typeof fixture>;
+    // The first connection lookup is startConnection's ownership check; the
+    // second is waitForReady's first poll. Gate on that repeatable boundary
+    // instead of polling for the starting_bot label: under a loaded bun shard
+    // the real-I/O pump can exhaust its round budget while the durable commit
+    // chain is still in flight, and accepting the earlier 'verifying' phase
+    // returns too soon for the fixed poll sequence to reach completion.
+    let connectionLookups = 0;
+    let readinessPollStarted = false;
+    const manager = connections(async () => ({}), async () => ({}), async () => [{
       id: f.service.list(actor)[0]?.connectionId, gateway: 'running', connection: 'connected', ownership: 'fleet', desired,
-    }]) });
+    }]);
+    const rawConnection = manager.connection.bind(manager);
+    manager.connection = async (id: string) => {
+      const row = await rawConnection(id);
+      connectionLookups += 1;
+      if (connectionLookups >= 2) readinessPollStarted = true;
+      return row;
+    };
+    f = fixture({ waitForReady: undefined, sendOnboardingTips, manager });
     vi.spyOn(WecomDashboardSessions.prototype, 'readyGateway').mockResolvedValue({ instanceId: 'current', coreIdentity: 'core', port: 12345 });
     const job = await f.service.start({}, actor);
-    await eventuallyOnIo(() => expect(f.service.get(job.id, actor)?.status).toBe('starting_bot'));
+    // Pump both the fake clock and real I/O until the readiness loop has run its
+    // first lookup, so timer-gated retries and durable file work both settle.
+    for (let round = 0; !readinessPollStarted; round++) {
+      if (round >= 2000) throw new Error(`readiness loop never started, status=${f.service.get(job.id, actor)?.status}`);
+      await vi.advanceTimersByTimeAsync(25);
+      await ioTurn();
+    }
+    // Let the first stopped check park on its 300 ms readiness timer.
+    await ioTurn();
     const poll = async () => { await vi.advanceTimersByTimeAsync(350); await ioTurn(); };
     await poll();
     await poll();

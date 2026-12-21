@@ -5,7 +5,7 @@ import { z } from 'zod';
 
 const id = z.string().regex(/^[1-9]\d{0,31}$/);
 const profileSchema = z.object({
-  baseUrl: z.string().url().transform(value => new URL(value)).refine(url =>
+  baseUrl: z.url().transform(value => new URL(value)).refine(url =>
     url.protocol === 'https:' && url.pathname === '/' && !url.username && !url.password && !url.search && !url.hash,
   ).transform(url => url.origin),
   domain: z.string().regex(/^[a-zA-Z0-9_-]+;v[0-9]+$/),

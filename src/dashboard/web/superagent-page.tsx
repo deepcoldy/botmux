@@ -16,6 +16,7 @@ import { sessionDetailHref } from './command-palette-sources.js';
 import { loadGroups } from './roles.js';
 import { FeishuHistoryView } from './session-history/FeishuHistoryView.js';
 import { useSessionHistoryState } from './session-history/useSessionHistoryState.js';
+import { useHistoryStickToBottom } from './session-history/useHistoryStickToBottom.js';
 import type { HistoryReaction } from './session-history/types.js';
 import {
   SUPERAGENT_SUBSCRIPTION_KINDS,
@@ -52,30 +53,25 @@ function TicketConversationPane(props: {
     refreshHistoryModal,
   } = useSessionHistoryState();
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const pinnedSessionRef = useRef<string | null>(null);
+  const { initialPinCompleteRef, initialPinVersion, releaseStickiness } = useHistoryStickToBottom({
+    containerRef: scrollRef,
+    sessionId: state?.sessionId,
+    openGeneration: state?.openGeneration,
+    active: Boolean(sessionId),
+    messages: state?.messages ?? [],
+  });
 
   useEffect(() => {
     if (sessionId) openHistoryById(sessionId);
-    else {
-      pinnedSessionRef.current = null;
-      closeHistoryModal();
-    }
+    else closeHistoryModal();
   }, [sessionId, openHistoryById, closeHistoryModal]);
 
   useEffect(() => () => closeHistoryModal(), [closeHistoryModal]);
 
-  // Pin only the first visible page for a newly selected ticket. Cache hits get
-  // the same bottom anchor, while later SWR/reaction updates preserve reading.
-  useEffect(() => {
-    if (!state || state.loading || state.messages.length === 0
-      || pinnedSessionRef.current === state.sessionId) return undefined;
-    pinnedSessionRef.current = state.sessionId;
-    const frame = window.requestAnimationFrame(() => {
-      const element = scrollRef.current;
-      if (element) element.scrollTop = element.scrollHeight;
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [state]);
+  const handleLoadMore = useCallback(() => {
+    releaseStickiness();
+    loadMoreSessionHistory();
+  }, [loadMoreSessionHistory, releaseStickiness]);
 
   const refresh = useCallback((): Promise<void> => (
     sessionId ? refreshHistoryModal(sessionId) : Promise.resolve()
@@ -129,8 +125,10 @@ function TicketConversationPane(props: {
             hasMore={state.hasMore}
             loadingMore={state.loadingMore}
             loadMoreFailed={state.loadMoreFailed}
-            onLoadMore={state.hasMore ? loadMoreSessionHistory : undefined}
+            onLoadMore={state.hasMore ? handleLoadMore : undefined}
             scrollContainerRef={scrollRef}
+            initialPinCompleteRef={initialPinCompleteRef}
+            initialPinVersion={initialPinVersion}
             onReactionsChange={handleReactionsChange}
             onRefreshHistory={refresh}
           />

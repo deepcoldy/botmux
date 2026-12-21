@@ -216,6 +216,39 @@ describe('TraeX fixed context receipt fencing', () => {
   });
 });
 
+describe('delivered prompt catalog native identity', () => {
+  it('clears a native /clear episode and rejects its old catalog without blocking the new episode', async () => {
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn() } as any);
+    const worker = makeFakeWorker();
+    const ds = makeDs(worker);
+    ds.session.deliveredPromptCatalog = {
+      cliId: 'claude-code', cliSessionId: 'native-known', skillCatalogFingerprint: 'skill-old',
+    };
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-after-clear' });
+    await flush();
+    expect(ds.session.cliSessionId).toBe('native-after-clear');
+    expect(ds.session.deliveredPromptCatalog).toBeUndefined();
+
+    worker.emit('message', {
+      type: 'delivered_prompt_catalog', cliId: 'claude-code',
+      cliSessionId: 'native-known', skillCatalogFingerprint: 'skill-old',
+    });
+    await flush();
+    expect(ds.session.deliveredPromptCatalog).toBeUndefined();
+
+    worker.emit('message', {
+      type: 'delivered_prompt_catalog', cliId: 'claude-code',
+      cliSessionId: 'native-after-clear', skillCatalogFingerprint: 'skill-new',
+    });
+    await flush();
+    expect(ds.session.deliveredPromptCatalog).toEqual({
+      cliId: 'claude-code', cliSessionId: 'native-after-clear', skillCatalogFingerprint: 'skill-new',
+    });
+  });
+});
+
 describe('prompt_submitted_input fencing', () => {
   beforeEach(() => { vi.clearAllMocks(); });
 

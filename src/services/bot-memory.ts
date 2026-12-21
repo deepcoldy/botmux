@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -34,6 +34,8 @@ import { resolveBotsConfigFile } from '../core/config-dir.js';
 import { normalizeTraceFollowup } from '../core/oncall-trace-followup.js';
 import { sanitizeWikiSingleLine } from '../core/wiki/inbox-format.js';
 import {
+  extractWikiFrontmatterV2Fields,
+  formatWikiStatusPrefix,
   initCompiledWiki,
   lintCompiledWiki,
   normalizeCompiledWikiConfig,
@@ -47,7 +49,9 @@ import {
   WIKI_L1_HARD_MAX_LINES,
   WIKI_TEMPLATES,
   type CompiledWikiConfig,
+  type WikiFrontmatterV2Fields,
   type WikiInboxKind,
+  type WikiPageStatus,
   type WikiTemplateId,
 } from '../core/wiki/index.js';
 import {
@@ -77,6 +81,7 @@ import {
   validateTraceGroupNameRegex,
   validateTraceScopePatchTypes,
 } from '../utils/trace-group-regex.js';
+import { hostLocalTimeZone, isValidTimeZone, zonedDateParts } from '../utils/timezone.js';
 import {
   notifyBotCompiledWikiChanged,
   readGlobalCompiledWikiStatus,
@@ -146,11 +151,86 @@ export {
 export type BotMemoryCategory = 'topic' | 'preference' | 'decision' | 'entity' | 'pattern';
 export type BotMemoryEntryKind = 'page' | 'inbox' | 'meta';
 export type BotMemorySource = 'bot' | 'global' | 'none';
+export type BotMemoryScheduleMode = 'daily' | 'weekly' | 'interval';
+export type BotMemoryApprovalMode = 'manual' | 'auto';
 
 export interface BotMemoryAutoCompileConfig {
   enabled: boolean;
-  /** 允许范围：15–1440，默认 60 */
+  /** 调度模式：按天 / 按周 / 按间隔；默认 'daily' */
+  scheduleMode: BotMemoryScheduleMode;
+  /** 'HH:MM'，daily/weekly 模式使用，默认 '22:00' */
+  time: string;
+  /** 0=周日 .. 6=周六，weekly 模式使用（去重升序），默认 [1, 3, 5] */
+  weekdays?: number[];
+  /** IANA 时区，默认本机时区 */
+  timezone: string;
+  /** 允许范围：15–1440，默认 60（interval 模式使用） */
   intervalMinutes: number;
+  /** 审批模式：默认 'manual'（需人工确认） */
+  approvalMode: BotMemoryApprovalMode;
+}
+
+export type BotMemoryProposalStatus = 'pending' | 'applied' | 'rejected' | 'conflict';
+
+export interface BotMemoryProposalChange {
+  action: 'create' | 'update';
+  path: string;
+  category: BotMemoryCategory;
+  title: string;
+  summary: string;
+  sources: string[];
+  /** create 时为 '' */
+  beforeBody: string;
+  afterBody: string;
+  /** update 时为磁盘当前页面 etag；create 时为 null */
+  beforeEtag: string | null;
+  /** 精简行级 diff（+/- 前缀，限 2000 字符） */
+  diffPreview: string;
+  addedLines: number;
+  removedLines: number;
+}
+
+export interface BotMemoryProposal {
+  id: string;
+  /** 16 字节随机 hex，用于飞书卡片回调防伪 */
+  nonce: string;
+  /** 固定创建时的 canonicalRoot */
+  wikiRoot: string;
+  createdAt: string;
+  trigger: 'manual' | 'scheduled';
+  status: BotMemoryProposalStatus;
+  resolvedAt?: string;
+  /** 'dashboard' | 'lark:<openId>' */
+  resolvedBy?: string;
+  commitSha?: string | null;
+  error?: string;
+  conflictPaths?: string[];
+  cardMessageId?: string;
+  ownerOpenId?: string;
+  processedInboxPaths: string[];
+  processedTraceSessionIds: string[];
+  skippedTraceSessionIds: string[];
+  /** 内部精确去重键（兼容 open 会话的 @tN 键，避免重复触发） */
+  processedInboxKeys?: string[];
+  processedTraceKeys?: string[];
+  skippedTraceKeys?: string[];
+  changes: BotMemoryProposalChange[];
+}
+
+export interface BotMemoryProposalCardRef {
+  cardMessageId?: string;
+  ownerOpenId?: string;
+}
+
+export interface BotMemoryProposalHooks {
+  onCreated?: (
+    appId: string,
+    proposal: BotMemoryProposal,
+  ) => Promise<BotMemoryProposalCardRef | void> | BotMemoryProposalCardRef | void;
+  onResolved?: (
+    appId: string,
+    proposal: BotMemoryProposal,
+  ) => Promise<void> | void;
 }
 
 export interface BotMemoryEntrySummary {
@@ -195,6 +275,7 @@ export interface BotMemoryOverview {
   };
   entries: BotMemoryEntrySummary[];
   compiler: BotMemoryCompilerStatus;
+  pendingProposal: BotMemoryProposal | null;
   issueCode?: string;
 }
 
@@ -255,7 +336,15 @@ export interface AddBotMemoryNoteResult {
 }
 
 export interface UpdateBotMemorySettingsRequest {
-  autoCompile?: { enabled: boolean; intervalMinutes?: number };
+  autoCompile?: {
+    enabled: boolean;
+    scheduleMode?: BotMemoryScheduleMode;
+    time?: string;
+    weekdays?: number[];
+    timezone?: string;
+    intervalMinutes?: number;
+    approvalMode?: BotMemoryApprovalMode;
+  };
   traceIncludePrivate?: boolean;
   compiledWiki?: { root: string; maxIndexLines?: number; maxIndexBytes?: number } | null;
 }
@@ -318,6 +407,8 @@ export interface BotMemoryOptions {
   maxTraceDirVisits?: number;
   /** Optional override for trace scan time budget in ms (defaults to 5,000). */
   maxTraceScanTimeMs?: number;
+  /** Optional per-call callback invoked after a manual-mode pending proposal is persisted. */
+  onProposalCreated?: BotMemoryProposalHooks['onCreated'];
 }
 
 export const BOT_MEMORY_APP_HEADER = 'x-botmux-memory-app';
@@ -325,6 +416,147 @@ export const BOT_MEMORY_MAX_FILE_BYTES = 256 * 1024;
 export const BOT_MEMORY_MIN_INTERVAL_MINUTES = 15;
 export const BOT_MEMORY_MAX_INTERVAL_MINUTES = 1440;
 export const BOT_MEMORY_DEFAULT_INTERVAL_MINUTES = 60;
+export const BOT_MEMORY_DEFAULT_SCHEDULE_MODE: BotMemoryScheduleMode = 'daily';
+export const BOT_MEMORY_DEFAULT_APPROVAL_MODE: BotMemoryApprovalMode = 'manual';
+export const BOT_MEMORY_DEFAULT_TIME = '22:00';
+export const BOT_MEMORY_DEFAULT_WEEKDAYS: readonly number[] = [1, 3, 5];
+
+const SCHEDULE_TIME_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
+const TIMEZONE_FORMAT_RE = /^[A-Za-z][A-Za-z0-9_+\-/]{0,79}$/;
+const VALID_SCHEDULE_MODES = new Set<BotMemoryScheduleMode>(['daily', 'weekly', 'interval']);
+const VALID_APPROVAL_MODES = new Set<BotMemoryApprovalMode>(['manual', 'auto']);
+const MAX_PROPOSAL_STORE_BYTES = 4 * 1024 * 1024;
+
+export function defaultBotMemoryTimeZone(): string {
+  return hostLocalTimeZone();
+}
+
+function isValidScheduleTime(raw: unknown): raw is string {
+  return typeof raw === 'string' && SCHEDULE_TIME_RE.test(raw);
+}
+
+function isValidScheduleTimeZone(raw: unknown): raw is string {
+  return typeof raw === 'string' && TIMEZONE_FORMAT_RE.test(raw) && isValidTimeZone(raw);
+}
+
+function parseNormalizedWeekdays(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: number[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'number' || !Number.isInteger(item) || item < 0 || item > 6) {
+      return undefined;
+    }
+    out.push(item);
+  }
+  return [...new Set(out)].sort((a, b) => a - b);
+}
+
+const MEMORY_MINUTE_MS = 60_000;
+const MEMORY_DAY_MS = 24 * 60 * MEMORY_MINUTE_MS;
+const memoryWallFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function memoryWallTime(timezone: string, instantMs: number): number {
+  let formatter = memoryWallFormatters.get(timezone);
+  if (!formatter) {
+    if (memoryWallFormatters.size >= 40) memoryWallFormatters.clear();
+    formatter = new Intl.DateTimeFormat('en', {
+      timeZone: timezone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+    });
+    memoryWallFormatters.set(timezone, formatter);
+  }
+  const parts: Record<string, number> = {};
+  for (const p of formatter.formatToParts(instantMs)) {
+    if (p.type !== 'literal') parts[p.type] = Number(p.value);
+  }
+  return Date.UTC(parts.year!, parts.month! - 1, parts.day!, parts.hour!, parts.minute!);
+}
+
+function memoryInstantForWall(timezone: string, targetWallMs: number): number | undefined {
+  const offsets = new Set(
+    [-MEMORY_DAY_MS, 0, MEMORY_DAY_MS].map(
+      (delta) => memoryWallTime(timezone, targetWallMs + delta) - (targetWallMs + delta),
+    ),
+  );
+  const candidates = [...offsets].map((offset) => targetWallMs - offset).sort((a, b) => a - b);
+  const exact = candidates.find((candidate) => memoryWallTime(timezone, candidate) === targetWallMs);
+  if (exact !== undefined) return exact;
+  const dayEnd = (Math.floor(targetWallMs / MEMORY_DAY_MS) + 1) * MEMORY_DAY_MS;
+  for (let candidate = candidates[0]!; candidate <= candidates.at(-1)!; candidate += MEMORY_MINUTE_MS) {
+    const wall = memoryWallTime(timezone, candidate);
+    if (wall >= targetWallMs && wall < dayEnd) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Pure predicate deciding whether a Bot Memory auto-compile schedule is due at `nowMs`.
+ * - `interval`: `nowMs - lastMs >= intervalMinutes * 60_000`
+ * - `daily` / `weekly`: computes today's wall-clock `time` in `timezone` as UTC ms;
+ *   checks weekday membership for `weekly`; returns true when `nowMs >= dueAt` and
+ *   `lastTriggeredAtIso` is missing/invalid or `< dueAt`.
+ */
+export function isBotMemoryScheduleDue(
+  autoCompile: Pick<BotMemoryAutoCompileConfig, 'scheduleMode' | 'time' | 'weekdays' | 'timezone' | 'intervalMinutes'>,
+  lastTriggeredAtIso: string | null | undefined,
+  nowMs: number,
+): boolean {
+  if (!Number.isFinite(nowMs)) return false;
+  const mode = autoCompile.scheduleMode;
+  if (mode === 'interval') {
+    if (!lastTriggeredAtIso) return true;
+    const lastMs = Date.parse(lastTriggeredAtIso);
+    if (!Number.isFinite(lastMs)) return true;
+    const interval = Number.isFinite(autoCompile.intervalMinutes)
+      ? Math.min(BOT_MEMORY_MAX_INTERVAL_MINUTES, Math.max(BOT_MEMORY_MIN_INTERVAL_MINUTES, Math.floor(autoCompile.intervalMinutes)))
+      : BOT_MEMORY_DEFAULT_INTERVAL_MINUTES;
+    return nowMs - lastMs >= interval * MEMORY_MINUTE_MS;
+  }
+  if (mode !== 'daily' && mode !== 'weekly') return false;
+  if (!isValidScheduleTime(autoCompile.time) || !isValidScheduleTimeZone(autoCompile.timezone)) {
+    return false;
+  }
+  const { year, month, day } = zonedDateParts(autoCompile.timezone, nowMs);
+  const localMidnight = Date.UTC(year, month - 1, day);
+  if (mode === 'weekly') {
+    const allowedDays = parseNormalizedWeekdays(autoCompile.weekdays) ?? [...BOT_MEMORY_DEFAULT_WEEKDAYS];
+    const dow = new Date(localMidnight).getUTCDay();
+    if (!allowedDays.includes(dow)) return false;
+  }
+  const [hourStr, minStr] = autoCompile.time.split(':');
+  const hour = Number(hourStr);
+  const min = Number(minStr);
+  const targetWallMs = localMidnight + (hour * 60 + min) * MEMORY_MINUTE_MS;
+  const dueAt = memoryInstantForWall(autoCompile.timezone, targetWallMs);
+  if (dueAt === undefined || nowMs < dueAt) return false;
+  if (!lastTriggeredAtIso) return true;
+  const lastMs = Date.parse(lastTriggeredAtIso);
+  if (!Number.isFinite(lastMs)) return true;
+  return lastMs < dueAt;
+}
+
+let registeredProposalHooks: BotMemoryProposalHooks = {};
+
+export function registerBotMemoryProposalHooks(hooks: BotMemoryProposalHooks): void {
+  registeredProposalHooks = { ...registeredProposalHooks, ...hooks };
+}
+
+export function __testOnly_resetBotMemoryProposalHooks(): void {
+  registeredProposalHooks = {};
+}
+
+function getEffectiveProposalOnCreatedHook(opts?: BotMemoryOptions): BotMemoryProposalHooks['onCreated'] {
+  return opts?.onProposalCreated ?? registeredProposalHooks.onCreated;
+}
+
+function getEffectiveProposalOnResolvedHook(): BotMemoryProposalHooks['onResolved'] {
+  return registeredProposalHooks.onResolved;
+}
 
 const MAX_REL_PATH_LENGTH = 512;
 const MAX_SLUG_LENGTH = 40;
@@ -483,13 +715,18 @@ export function isUnverifiablePendingSettlement(
 interface PersistedBotMemoryState {
   version: 1;
   autoCompile: BotMemoryAutoCompileConfig;
+  /** Migration gate (#5678): persisted `autoCompile.enabled: true` is only honored
+   *  when explicitly armed by `enableBotMemory` or `updateBotMemorySettings`. */
+  autoCompileArmed: boolean;
   autoCompileUserDisabled: boolean;
   processedInbox: string[];
+  skippedInbox: string[];
   processedTraces: string[];
   skippedTraces: string[];
   skippedTraceWatermark: TraceScanCursor | null;
   traceScanCursor: TraceScanCursor | null;
   lastCompiledAt: string | null;
+  lastScheduledTriggerAt: string | null;
   lastError: string | null;
   lastErrorAt: string | null;
   lastResult: BotMemoryCompileSummary | null;
@@ -497,12 +734,32 @@ interface PersistedBotMemoryState {
   latestRunGeneration: number;
   activeRunId: string | null;
   lastRunId: string | null;
+  lastSettledProposalId: string | null;
   pendingSettlement: StoredPendingSettlement | null;
   lastLint: {
     status: 'unknown' | 'pass' | 'fail';
     warnings: number;
     errors: number;
   };
+}
+
+interface BotMemoryProposalPendingSettlement {
+  proposalId: string;
+  kind: 'applied' | 'rejected';
+  processedInbox: string[];
+  skippedInbox: string[];
+  processedTraces: string[];
+  skippedTraces: string[];
+  compiledAt?: string;
+  summary?: BotMemoryCompileSummary;
+  lintWarnings?: number;
+}
+
+interface PersistedBotMemoryProposalStore {
+  version: 1;
+  pending: BotMemoryProposal | null;
+  lastResolved: BotMemoryProposal | null;
+  pendingSettlement?: BotMemoryProposalPendingSettlement | null;
 }
 
 interface ResolvedOptions {
@@ -518,6 +775,7 @@ interface ResolvedOptions {
   lockWaitMs?: number;
   maxTraceDirVisits?: number;
   maxTraceScanTimeMs?: number;
+  onProposalCreated?: BotMemoryProposalHooks['onCreated'];
 }
 
 const inProcessLockQueues = new Map<string, Promise<unknown>>();
@@ -656,6 +914,7 @@ function resolveOptions(opts?: BotMemoryOptions): ResolvedOptions {
     lockWaitMs: opts?.lockWaitMs,
     maxTraceDirVisits: opts?.maxTraceDirVisits,
     maxTraceScanTimeMs: opts?.maxTraceScanTimeMs,
+    onProposalCreated: opts?.onProposalCreated,
   };
 }
 
@@ -729,20 +988,81 @@ function skippedLedgerPath(stateDir: string, appId: string): string {
   return join(stateDir, `bot-memory-skipped-${sha256Hex(appId).slice(0, 16)}.txt`);
 }
 
+function proposalFilePath(stateDir: string, appId: string): string {
+  return join(stateDir, `bot-memory-proposal-${sha256Hex(appId).slice(0, 16)}.json`);
+}
+
+function normalizeAutoCompileConfig(
+  rawAuto: Record<string, unknown> | undefined,
+  opts?: { legacyInferInterval?: boolean },
+): BotMemoryAutoCompileConfig {
+  const rawInterval = rawAuto?.intervalMinutes;
+  const hasExplicitValidInterval =
+    typeof rawInterval === 'number'
+    && Number.isInteger(rawInterval)
+    && rawInterval >= BOT_MEMORY_MIN_INTERVAL_MINUTES
+    && rawInterval <= BOT_MEMORY_MAX_INTERVAL_MINUTES;
+  const intervalMinutes =
+    typeof rawInterval === 'number' && Number.isInteger(rawInterval)
+      ? Math.min(BOT_MEMORY_MAX_INTERVAL_MINUTES, Math.max(BOT_MEMORY_MIN_INTERVAL_MINUTES, rawInterval))
+      : BOT_MEMORY_DEFAULT_INTERVAL_MINUTES;
+
+  const rawMode = rawAuto?.scheduleMode;
+  let scheduleMode: BotMemoryScheduleMode;
+  if (typeof rawMode === 'string' && VALID_SCHEDULE_MODES.has(rawMode as BotMemoryScheduleMode)) {
+    scheduleMode = rawMode as BotMemoryScheduleMode;
+  } else if (opts?.legacyInferInterval && hasExplicitValidInterval) {
+    // Smooth backward compatibility for legacy state files that only had intervalMinutes.
+    scheduleMode = 'interval';
+  } else {
+    scheduleMode = BOT_MEMORY_DEFAULT_SCHEDULE_MODE;
+  }
+
+  const time = isValidScheduleTime(rawAuto?.time) ? rawAuto.time : BOT_MEMORY_DEFAULT_TIME;
+  const timezone = isValidScheduleTimeZone(rawAuto?.timezone) ? rawAuto.timezone : defaultBotMemoryTimeZone();
+  const parsedWeekdays = parseNormalizedWeekdays(rawAuto?.weekdays);
+  const weekdays = parsedWeekdays ?? (scheduleMode === 'weekly' ? [...BOT_MEMORY_DEFAULT_WEEKDAYS] : undefined);
+  const rawApproval = rawAuto?.approvalMode;
+  const approvalMode: BotMemoryApprovalMode =
+    typeof rawApproval === 'string' && VALID_APPROVAL_MODES.has(rawApproval as BotMemoryApprovalMode)
+      ? (rawApproval as BotMemoryApprovalMode)
+      : BOT_MEMORY_DEFAULT_APPROVAL_MODE;
+
+  return {
+    enabled: rawAuto?.enabled === true,
+    scheduleMode,
+    time,
+    ...(weekdays ? { weekdays } : {}),
+    timezone,
+    intervalMinutes,
+    approvalMode,
+  };
+}
+
 function defaultState(): PersistedBotMemoryState {
   return {
     version: 1,
     // Maintainer R1 #2: Legacy compiledWiki bindings without an explicit Bot Memory
-    // opt-in MUST NOT be armed for hourly auto-compile by default. Calling `enableBotMemory()`
+    // opt-in MUST NOT be armed for auto-compile by default. Calling `enableBotMemory()`
     // or explicitly updating autoCompile settings opts in and arms `enabled: true`.
-    autoCompile: { enabled: false, intervalMinutes: BOT_MEMORY_DEFAULT_INTERVAL_MINUTES },
+    autoCompile: {
+      enabled: false,
+      scheduleMode: BOT_MEMORY_DEFAULT_SCHEDULE_MODE,
+      time: BOT_MEMORY_DEFAULT_TIME,
+      timezone: defaultBotMemoryTimeZone(),
+      intervalMinutes: BOT_MEMORY_DEFAULT_INTERVAL_MINUTES,
+      approvalMode: BOT_MEMORY_DEFAULT_APPROVAL_MODE,
+    },
+    autoCompileArmed: false,
     autoCompileUserDisabled: false,
     processedInbox: [],
+    skippedInbox: [],
     processedTraces: [],
     skippedTraces: [],
     skippedTraceWatermark: null,
     traceScanCursor: null,
     lastCompiledAt: null,
+    lastScheduledTriggerAt: null,
     lastError: null,
     lastErrorAt: null,
     lastResult: null,
@@ -750,6 +1070,7 @@ function defaultState(): PersistedBotMemoryState {
     latestRunGeneration: 0,
     activeRunId: null,
     lastRunId: null,
+    lastSettledProposalId: null,
     pendingSettlement: null,
     lastLint: { status: 'unknown', warnings: 0, errors: 0 },
   };
@@ -1020,7 +1341,11 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
     const code = (err as NodeJS.ErrnoException)?.code;
     // R3-P2-05 & R4: ONLY ENOENT falls back to defaultState(). ENOTDIR or any other
     // read/permission/symlink error MUST fail closed so state is never clobbered.
-    if (code === 'ENOENT') return defaultState();
+    if (code === 'ENOENT') {
+      const state = defaultState();
+      reconcileProposalSettlementInMemory(stateDir, appId, state);
+      return state;
+    }
     logger.warn(`[bot-memory] state file unreadable (${code ?? 'unknown'}); failing closed`);
     throw new BotMemoryError(500, 'state_file_unreadable');
   }
@@ -1053,13 +1378,16 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
   }
 
   const rawAuto = isPlainObject(parsed.autoCompile) ? parsed.autoCompile : undefined;
-  const rawInterval = rawAuto?.intervalMinutes;
-  const intervalMinutes =
-    typeof rawInterval === 'number' && Number.isInteger(rawInterval)
-      ? Math.min(BOT_MEMORY_MAX_INTERVAL_MINUTES, Math.max(BOT_MEMORY_MIN_INTERVAL_MINUTES, rawInterval))
-      : BOT_MEMORY_DEFAULT_INTERVAL_MINUTES;
+  const autoCompileArmed = parsed.autoCompileArmed === true;
+  const normalizedAutoCompile = normalizeAutoCompileConfig(rawAuto, { legacyInferInterval: true });
+  if (!autoCompileArmed) {
+    normalizedAutoCompile.enabled = false;
+  }
   const processedInbox = Array.isArray(parsed.processedInbox)
     ? parsed.processedInbox.filter((v): v is string => typeof v === 'string').slice(-MAX_STATE_HISTORY)
+    : [];
+  const skippedInbox = Array.isArray(parsed.skippedInbox)
+    ? parsed.skippedInbox.filter((v): v is string => typeof v === 'string').slice(-MAX_STATE_HISTORY)
     : [];
   const processedTraces = Array.isArray(parsed.processedTraces)
     ? parsed.processedTraces.filter((v): v is string => typeof v === 'string').slice(-MAX_STATE_HISTORY)
@@ -1075,8 +1403,13 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
   const traceScanCursor = parseTraceScanCursor(parsed.traceScanCursor);
   const activeRunId = typeof parsed.activeRunId === 'string' && parsed.activeRunId.length > 0 ? parsed.activeRunId : null;
   const lastRunId = typeof parsed.lastRunId === 'string' && parsed.lastRunId.length > 0 ? parsed.lastRunId : null;
+  const lastSettledProposalId =
+    typeof parsed.lastSettledProposalId === 'string' && parsed.lastSettledProposalId.length > 0
+      ? parsed.lastSettledProposalId
+      : null;
   const pendingSettlement = parsePendingSettlement(parsed.pendingSettlement);
   const lastCompiledAt = typeof parsed.lastCompiledAt === 'string' ? parsed.lastCompiledAt : null;
+  const lastScheduledTriggerAt = typeof parsed.lastScheduledTriggerAt === 'string' ? parsed.lastScheduledTriggerAt : null;
   const rawLint = isPlainObject(parsed.lastLint) ? parsed.lastLint : undefined;
   const lintStatus = rawLint?.status === 'pass' || rawLint?.status === 'fail' ? rawLint.status : 'unknown';
   const lastError = typeof parsed.lastError === 'string' && /^[a-z0-9_]+$/i.test(parsed.lastError)
@@ -1112,19 +1445,19 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
     && parsed.latestRunGeneration >= 0
       ? parsed.latestRunGeneration
       : runSeq;
-  return {
+  const state: PersistedBotMemoryState = {
     version: 1,
-    autoCompile: {
-      enabled: typeof rawAuto?.enabled === 'boolean' ? rawAuto.enabled : false,
-      intervalMinutes,
-    },
+    autoCompile: normalizedAutoCompile,
+    autoCompileArmed,
     autoCompileUserDisabled: parsed.autoCompileUserDisabled === true,
     processedInbox,
+    skippedInbox,
     processedTraces,
     skippedTraces,
     skippedTraceWatermark,
     traceScanCursor,
     lastCompiledAt,
+    lastScheduledTriggerAt,
     lastError,
     lastErrorAt,
     lastResult,
@@ -1132,6 +1465,7 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
     latestRunGeneration,
     activeRunId,
     lastRunId,
+    lastSettledProposalId,
     pendingSettlement,
     lastLint: {
       status: lintStatus,
@@ -1143,6 +1477,16 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
         : 0,
     },
   };
+  reconcileProposalSettlementInMemory(stateDir, appId, state);
+  return state;
+}
+
+type BotMemoryStateWriter = typeof atomicWriteFileSync;
+let botMemoryStateWriter: BotMemoryStateWriter = atomicWriteFileSync;
+
+/** Test-only fault seam for the final state.json write; proposal/journal writes stay real. */
+export function __testOnly_setBotMemoryStateWriter(writer?: BotMemoryStateWriter): void {
+  botMemoryStateWriter = writer ?? atomicWriteFileSync;
 }
 
 function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBotMemoryState): void {
@@ -1152,20 +1496,17 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
   const allSkippedTraces = [...new Set(state.skippedTraces.filter((k) => typeof k === 'string' && k.length > 0 && !k.includes('\n')))];
   const trimmed: PersistedBotMemoryState = {
     version: 1,
-    autoCompile: {
-      enabled: state.autoCompile.enabled === true,
-      intervalMinutes: Math.min(
-        BOT_MEMORY_MAX_INTERVAL_MINUTES,
-        Math.max(BOT_MEMORY_MIN_INTERVAL_MINUTES, Math.floor(state.autoCompile.intervalMinutes)),
-      ),
-    },
+    autoCompile: normalizeAutoCompileConfig(state.autoCompile as unknown as Record<string, unknown>),
+    autoCompileArmed: state.autoCompileArmed === true,
     autoCompileUserDisabled: state.autoCompileUserDisabled === true,
     processedInbox: [...new Set(state.processedInbox)].slice(-MAX_STATE_HISTORY),
+    skippedInbox: [...new Set(state.skippedInbox)].slice(-MAX_STATE_HISTORY),
     processedTraces: [...new Set(state.processedTraces)].slice(-MAX_STATE_HISTORY),
     skippedTraces: allSkippedTraces.slice(-MAX_SKIPPED_TRACE_HISTORY),
     skippedTraceWatermark: state.skippedTraceWatermark,
     traceScanCursor: state.traceScanCursor,
     lastCompiledAt: state.lastCompiledAt,
+    lastScheduledTriggerAt: state.lastScheduledTriggerAt ?? null,
     lastError: state.lastError && /^[a-z0-9_]+$/i.test(state.lastError) ? state.lastError : null,
     lastErrorAt: state.lastError ? state.lastErrorAt : null,
     lastResult: state.lastResult,
@@ -1176,6 +1517,7 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
         : (Number.isSafeInteger(state.runSeq) && state.runSeq >= 0 ? state.runSeq : 0),
     activeRunId: state.activeRunId ?? null,
     lastRunId: state.lastRunId ?? null,
+    lastSettledProposalId: state.lastSettledProposalId ?? null,
     pendingSettlement: state.pendingSettlement ?? null,
     lastLint: state.lastLint,
   };
@@ -1189,14 +1531,32 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
   }
   while (
     Buffer.byteLength(serialized, 'utf8') > MAX_STATE_WRITE_BYTES
-    && (trimmed.processedInbox.length > 0 || trimmed.processedTraces.length > 0 || trimmed.skippedTraces.length > 0)
+    && (
+      trimmed.processedInbox.length > 0
+      || trimmed.skippedInbox.length > 0
+      || trimmed.processedTraces.length > 0
+      || trimmed.skippedTraces.length > 0
+    )
   ) {
     const inboxBytes = Buffer.byteLength(JSON.stringify(trimmed.processedInbox), 'utf8');
+    const skippedInboxBytes = Buffer.byteLength(JSON.stringify(trimmed.skippedInbox), 'utf8');
     const traceBytes = Buffer.byteLength(JSON.stringify(trimmed.processedTraces), 'utf8');
     const skippedBytes = Buffer.byteLength(JSON.stringify(trimmed.skippedTraces), 'utf8');
-    if (inboxBytes >= traceBytes && inboxBytes >= skippedBytes && trimmed.processedInbox.length > 0) {
+    if (
+      inboxBytes >= skippedInboxBytes
+      && inboxBytes >= traceBytes
+      && inboxBytes >= skippedBytes
+      && trimmed.processedInbox.length > 0
+    ) {
       const drop = Math.max(1, Math.ceil(trimmed.processedInbox.length * 0.25));
       trimmed.processedInbox = trimmed.processedInbox.slice(drop);
+    } else if (
+      skippedInboxBytes >= traceBytes
+      && skippedInboxBytes >= skippedBytes
+      && trimmed.skippedInbox.length > 0
+    ) {
+      const drop = Math.max(1, Math.ceil(trimmed.skippedInbox.length * 0.25));
+      trimmed.skippedInbox = trimmed.skippedInbox.slice(drop);
     } else if (traceBytes >= skippedBytes && trimmed.processedTraces.length > 0) {
       const drop = Math.max(1, Math.ceil(trimmed.processedTraces.length * 0.25));
       trimmed.processedTraces = trimmed.processedTraces.slice(drop);
@@ -1226,7 +1586,7 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
     } catch { /* best effort */ }
   }
 
-  atomicWriteFileSync(path, serialized, {
+  botMemoryStateWriter(path, serialized, {
     mode: 0o600,
     followTargetSymlink: false,
   });
@@ -1250,8 +1610,892 @@ async function updateBotMemoryStateLocked(
     const current = readBotMemoryState(stateDir, appId);
     const next = mutator(current) ?? current;
     writeBotMemoryState(stateDir, appId, next);
+    if (next.lastSettledProposalId) {
+      clearReconciledProposalSettlementBestEffort(stateDir, appId, next.lastSettledProposalId);
+    }
     return next;
   });
+}
+
+function defaultProposalStore(): PersistedBotMemoryProposalStore {
+  return { version: 1, pending: null, lastResolved: null, pendingSettlement: null };
+}
+
+function parseProposalPendingSettlement(raw: unknown): BotMemoryProposalPendingSettlement | null {
+  if (!isPlainObject(raw)) return null;
+  if (
+    typeof raw.proposalId !== 'string' || !raw.proposalId
+    || (raw.kind !== 'applied' && raw.kind !== 'rejected')
+    || !Array.isArray(raw.processedInbox)
+    || !Array.isArray(raw.skippedInbox)
+    || !Array.isArray(raw.processedTraces)
+    || !Array.isArray(raw.skippedTraces)
+  ) {
+    return null;
+  }
+  const rawSummary = isPlainObject(raw.summary) ? raw.summary : undefined;
+  const summary: BotMemoryCompileSummary | undefined =
+    rawSummary
+    && typeof rawSummary.compiledAt === 'string'
+    && typeof rawSummary.changed === 'boolean'
+    && typeof rawSummary.processedInbox === 'number'
+    && typeof rawSummary.processedTraces === 'number'
+    && typeof rawSummary.skippedTraces === 'number'
+    && Array.isArray(rawSummary.touchedPages)
+    && rawSummary.touchedPages.every((p): p is string => typeof p === 'string')
+      ? {
+          compiledAt: rawSummary.compiledAt,
+          changed: rawSummary.changed,
+          processedInbox: Math.max(0, Math.floor(rawSummary.processedInbox)),
+          processedTraces: Math.max(0, Math.floor(rawSummary.processedTraces)),
+          skippedTraces: Math.max(0, Math.floor(rawSummary.skippedTraces)),
+          touchedPages: rawSummary.touchedPages.slice(0, 100),
+        }
+      : undefined;
+  return {
+    proposalId: raw.proposalId,
+    kind: raw.kind,
+    processedInbox: raw.processedInbox.filter((v): v is string => typeof v === 'string'),
+    skippedInbox: raw.skippedInbox.filter((v): v is string => typeof v === 'string'),
+    processedTraces: raw.processedTraces.filter((v): v is string => typeof v === 'string'),
+    skippedTraces: raw.skippedTraces.filter((v): v is string => typeof v === 'string'),
+    ...(typeof raw.compiledAt === 'string' ? { compiledAt: raw.compiledAt } : {}),
+    ...(summary ? { summary } : {}),
+    ...(typeof raw.lintWarnings === 'number' && Number.isFinite(raw.lintWarnings) && raw.lintWarnings >= 0
+      ? { lintWarnings: Math.floor(raw.lintWarnings) }
+      : {}),
+  };
+}
+
+function applyProposalSettlementToState(
+  state: PersistedBotMemoryState,
+  settlement: BotMemoryProposalPendingSettlement,
+): boolean {
+  if (state.lastSettledProposalId === settlement.proposalId) {
+    return false;
+  }
+  if (settlement.processedInbox.length > 0) {
+    state.processedInbox = [...new Set([...state.processedInbox, ...settlement.processedInbox])];
+  }
+  if (settlement.skippedInbox.length > 0) {
+    state.skippedInbox = [...new Set([...state.skippedInbox, ...settlement.skippedInbox])];
+  }
+  if (settlement.processedTraces.length > 0) {
+    state.processedTraces = [...new Set([...state.processedTraces, ...settlement.processedTraces])];
+  }
+  if (settlement.skippedTraces.length > 0) {
+    state.skippedTraces = [...new Set([...state.skippedTraces, ...settlement.skippedTraces])];
+  }
+  if (settlement.kind === 'applied') {
+    if (settlement.compiledAt) {
+      state.lastCompiledAt = settlement.compiledAt;
+    }
+    state.lastError = null;
+    state.lastErrorAt = null;
+    if (settlement.summary) {
+      state.lastResult = settlement.summary;
+    }
+    if (typeof settlement.lintWarnings === 'number') {
+      state.lastLint = { status: 'pass', warnings: settlement.lintWarnings, errors: 0 };
+    }
+  }
+  state.lastSettledProposalId = settlement.proposalId;
+  return true;
+}
+
+function reconcileProposalSettlementInMemory(
+  stateDir: string,
+  appId: string,
+  state: PersistedBotMemoryState,
+): void {
+  let store: PersistedBotMemoryProposalStore;
+  try {
+    store = readBotMemoryProposalStore(stateDir, appId);
+  } catch {
+    return;
+  }
+  if (!store.pendingSettlement) return;
+  applyProposalSettlementToState(state, store.pendingSettlement);
+}
+
+function clearReconciledProposalSettlementBestEffort(
+  stateDir: string,
+  appId: string,
+  settledProposalId: string,
+): void {
+  try {
+    const store = readBotMemoryProposalStore(stateDir, appId);
+    if (store.pendingSettlement?.proposalId !== settledProposalId) return;
+    store.pendingSettlement = null;
+    writeBotMemoryProposalStore(stateDir, appId, store);
+  } catch {
+    // Best-effort cleanup: state.lastSettledProposalId already guarantees idempotency.
+  }
+}
+
+async function reconcilePendingProposalSettlementIfNeeded(
+  stateDir: string,
+  appId: string,
+  lockWaitMs: number | undefined,
+): Promise<void> {
+  let store: PersistedBotMemoryProposalStore;
+  try {
+    store = readBotMemoryProposalStore(stateDir, appId);
+  } catch {
+    return;
+  }
+  if (!store.pendingSettlement) return;
+  try {
+    await updateBotMemoryStateLocked(stateDir, appId, lockWaitMs, () => undefined);
+  } catch {
+    // Best effort: readBotMemoryState continues reconciling in memory until disk recovers.
+  }
+}
+
+function parseProposalRecord(raw: unknown): BotMemoryProposal | null {
+  if (!isPlainObject(raw)) return null;
+  if (
+    typeof raw.id !== 'string' || !raw.id
+    || typeof raw.nonce !== 'string' || !raw.nonce
+    || typeof raw.wikiRoot !== 'string' || !raw.wikiRoot
+    || typeof raw.createdAt !== 'string' || !raw.createdAt
+    || (raw.trigger !== 'manual' && raw.trigger !== 'scheduled')
+    || (raw.status !== 'pending' && raw.status !== 'applied' && raw.status !== 'rejected' && raw.status !== 'conflict')
+    || !Array.isArray(raw.processedInboxPaths)
+    || !Array.isArray(raw.processedTraceSessionIds)
+    || !Array.isArray(raw.skippedTraceSessionIds)
+    || !Array.isArray(raw.changes)
+  ) {
+    return null;
+  }
+  const changes: BotMemoryProposalChange[] = [];
+  for (const rawChange of raw.changes) {
+    if (!isPlainObject(rawChange)) return null;
+    if (
+      (rawChange.action !== 'create' && rawChange.action !== 'update')
+      || typeof rawChange.path !== 'string' || !rawChange.path
+      || !isCategory(rawChange.category)
+      || typeof rawChange.title !== 'string'
+      || typeof rawChange.summary !== 'string'
+      || !Array.isArray(rawChange.sources)
+      || typeof rawChange.beforeBody !== 'string'
+      || typeof rawChange.afterBody !== 'string'
+      || (rawChange.beforeEtag !== null && typeof rawChange.beforeEtag !== 'string')
+      || typeof rawChange.diffPreview !== 'string'
+      || typeof rawChange.addedLines !== 'number'
+      || typeof rawChange.removedLines !== 'number'
+    ) {
+      return null;
+    }
+    changes.push({
+      action: rawChange.action,
+      path: rawChange.path,
+      category: rawChange.category,
+      title: rawChange.title,
+      summary: rawChange.summary,
+      sources: rawChange.sources.filter((s): s is string => typeof s === 'string'),
+      beforeBody: rawChange.beforeBody,
+      afterBody: rawChange.afterBody,
+      beforeEtag: rawChange.beforeEtag,
+      diffPreview: rawChange.diffPreview,
+      addedLines: Math.max(0, Math.floor(rawChange.addedLines)),
+      removedLines: Math.max(0, Math.floor(rawChange.removedLines)),
+    });
+  }
+  return {
+    id: raw.id,
+    nonce: raw.nonce,
+    wikiRoot: raw.wikiRoot,
+    createdAt: raw.createdAt,
+    trigger: raw.trigger,
+    status: raw.status,
+    ...(typeof raw.resolvedAt === 'string' ? { resolvedAt: raw.resolvedAt } : {}),
+    ...(typeof raw.resolvedBy === 'string' ? { resolvedBy: raw.resolvedBy } : {}),
+    ...(raw.commitSha === null || typeof raw.commitSha === 'string' ? { commitSha: raw.commitSha } : {}),
+    ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
+    ...(Array.isArray(raw.conflictPaths)
+      ? { conflictPaths: raw.conflictPaths.filter((p): p is string => typeof p === 'string') }
+      : {}),
+    ...(typeof raw.cardMessageId === 'string' ? { cardMessageId: raw.cardMessageId } : {}),
+    ...(typeof raw.ownerOpenId === 'string' ? { ownerOpenId: raw.ownerOpenId } : {}),
+    processedInboxPaths: raw.processedInboxPaths.filter((v): v is string => typeof v === 'string'),
+    processedTraceSessionIds: raw.processedTraceSessionIds.filter((v): v is string => typeof v === 'string'),
+    skippedTraceSessionIds: raw.skippedTraceSessionIds.filter((v): v is string => typeof v === 'string'),
+    ...(Array.isArray(raw.processedInboxKeys)
+      ? { processedInboxKeys: raw.processedInboxKeys.filter((v): v is string => typeof v === 'string') }
+      : {}),
+    ...(Array.isArray(raw.processedTraceKeys)
+      ? { processedTraceKeys: raw.processedTraceKeys.filter((v): v is string => typeof v === 'string') }
+      : {}),
+    ...(Array.isArray(raw.skippedTraceKeys)
+      ? { skippedTraceKeys: raw.skippedTraceKeys.filter((v): v is string => typeof v === 'string') }
+      : {}),
+    changes,
+  };
+}
+
+function readBotMemoryProposalStore(stateDir: string, appId: string): PersistedBotMemoryProposalStore {
+  const path = proposalFilePath(stateDir, appId);
+  let fd: number;
+  try {
+    fd = openSync(
+      path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return defaultProposalStore();
+    logger.warn(`[bot-memory] proposal store unreadable (${code ?? 'unknown'}); failing closed`);
+    throw new BotMemoryError(500, 'state_file_unreadable');
+  }
+  let buf: Buffer | undefined;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_PROPOSAL_STORE_BYTES) {
+      throw new BotMemoryError(500, 'state_file_unreadable');
+    }
+    buf = readBoundedFileSync(fd, MAX_PROPOSAL_STORE_BYTES);
+  } catch (err) {
+    if (err instanceof BotMemoryError) throw err;
+    throw new BotMemoryError(500, 'state_file_unreadable');
+  } finally {
+    closeSync(fd);
+  }
+  if (!buf) {
+    throw new BotMemoryError(500, 'state_file_unreadable');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(buf.toString('utf8'));
+  } catch {
+    logger.warn('[bot-memory] proposal store JSON corrupted; failing closed');
+    throw new BotMemoryError(500, 'state_file_unreadable');
+  }
+  if (!isPlainObject(parsed)) {
+    throw new BotMemoryError(500, 'state_file_unreadable');
+  }
+  const pending = parsed.pending == null ? null : parseProposalRecord(parsed.pending);
+  if (parsed.pending != null && !pending) {
+    throw new BotMemoryError(500, 'state_file_unreadable');
+  }
+  const lastResolved = parsed.lastResolved == null ? null : parseProposalRecord(parsed.lastResolved);
+  const pendingSettlement = parsed.pendingSettlement == null
+    ? null
+    : parseProposalPendingSettlement(parsed.pendingSettlement);
+  return {
+    version: 1,
+    pending: pending && pending.status === 'pending' ? pending : null,
+    lastResolved,
+    pendingSettlement,
+  };
+}
+
+function writeBotMemoryProposalStore(
+  stateDir: string,
+  appId: string,
+  store: PersistedBotMemoryProposalStore,
+): void {
+  ensureStateDir(stateDir);
+  const path = proposalFilePath(stateDir, appId);
+  const serialized = JSON.stringify({
+    version: 1,
+    pending: store.pending ?? null,
+    lastResolved: store.lastResolved ?? null,
+    ...(store.pendingSettlement ? { pendingSettlement: store.pendingSettlement } : {}),
+  }, null, 2) + '\n';
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_PROPOSAL_STORE_BYTES) {
+    throw new BotMemoryError(500, 'state_write_failed');
+  }
+  atomicWriteFileSync(path, serialized, {
+    mode: 0o600,
+    followTargetSymlink: false,
+  });
+}
+
+function safeEqualString(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function verifyProposalCallbackRef(
+  proposal: BotMemoryProposal,
+  opts?: { cardNonce?: string; cardMessageId?: string },
+): void {
+  if (opts?.cardNonce !== undefined) {
+    if (typeof opts.cardNonce !== 'string' || !safeEqualString(opts.cardNonce, proposal.nonce)) {
+      throw new BotMemoryError(403, 'invalid_card_nonce');
+    }
+  }
+  if (opts?.cardMessageId !== undefined) {
+    if (
+      typeof opts.cardMessageId !== 'string'
+      || !proposal.cardMessageId
+      || !safeEqualString(opts.cardMessageId, proposal.cardMessageId)
+    ) {
+      throw new BotMemoryError(403, 'invalid_card_message');
+    }
+  }
+}
+
+export function getBotMemoryProposal(
+  appId: string,
+  proposalId: string,
+  opts?: BotMemoryOptions,
+): BotMemoryProposal | null {
+  if (!proposalId || typeof proposalId !== 'string') return null;
+  const resolved = resolveOptions(opts);
+  const store = readBotMemoryProposalStore(resolved.stateDir, appId);
+  if (store.pending?.id === proposalId) return store.pending;
+  if (store.lastResolved?.id === proposalId) return store.lastResolved;
+  return null;
+}
+
+export function setBotMemoryProposalCardRef(
+  appId: string,
+  proposalId: string,
+  ref: { cardMessageId: string; ownerOpenId: string },
+  opts?: BotMemoryOptions,
+): void {
+  if (!proposalId || typeof proposalId !== 'string') return;
+  const resolved = resolveOptions(opts);
+  const store = readBotMemoryProposalStore(resolved.stateDir, appId);
+  if (store.pending?.id === proposalId) {
+    store.pending = {
+      ...store.pending,
+      ...(ref.cardMessageId ? { cardMessageId: ref.cardMessageId } : {}),
+      ...(ref.ownerOpenId ? { ownerOpenId: ref.ownerOpenId } : {}),
+    };
+    writeBotMemoryProposalStore(resolved.stateDir, appId, store);
+    return;
+  }
+  // If card creation finished after the proposal was already resolved (e.g. approved in Dashboard),
+  // record the card ref on lastResolved and immediately trigger a refresh so no live buttons remain.
+  if (store.lastResolved?.id === proposalId) {
+    const updatedResolved: BotMemoryProposal = {
+      ...store.lastResolved,
+      ...(ref.cardMessageId ? { cardMessageId: ref.cardMessageId } : {}),
+      ...(ref.ownerOpenId ? { ownerOpenId: ref.ownerOpenId } : {}),
+    };
+    store.lastResolved = updatedResolved;
+    writeBotMemoryProposalStore(resolved.stateDir, appId, store);
+    if (ref.cardMessageId) {
+      void notifyProposalResolvedBestEffort(appId, updatedResolved);
+    }
+  }
+}
+
+async function notifyProposalResolvedBestEffort(appId: string, proposal: BotMemoryProposal): Promise<void> {
+  const onResolved = getEffectiveProposalOnResolvedHook();
+  if (!onResolved) return;
+  try {
+    await onResolved(appId, proposal);
+  } catch (err) {
+    logger.warn(`[bot-memory] proposal onResolved hook failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+export type ResolveBotMemoryProposalOptions = BotMemoryOptions & {
+  resolvedBy?: string;
+  cardNonce?: string;
+  cardMessageId?: string;
+};
+
+export interface ResolveBotMemoryProposalResult {
+  ok: true;
+  proposal: BotMemoryProposal;
+  overview: BotMemoryOverview;
+}
+
+export async function approveBotMemoryProposal(
+  appId: string,
+  proposalId: string,
+  opts?: ResolveBotMemoryProposalOptions,
+): Promise<ResolveBotMemoryProposalResult> {
+  if (!proposalId || typeof proposalId !== 'string') {
+    throw new BotMemoryError(400, 'invalid_proposal_id');
+  }
+  const resolved = resolveOptions(opts);
+  const resolvedBy = opts?.resolvedBy ?? 'dashboard';
+  let resolvedProposal: BotMemoryProposal | null = null;
+  let conflictErr: BotMemoryError | null = null;
+
+  const markConflictLocked = async (
+    proposal: BotMemoryProposal,
+    conflictPaths: string[],
+    resolvedAt: string,
+  ): Promise<{ proposal: BotMemoryProposal; updated: boolean; latestStatus?: BotMemoryProposalStatus }> => {
+    let persistedConflict: BotMemoryProposal = {
+      ...proposal,
+      status: 'conflict',
+      resolvedAt,
+      resolvedBy,
+      conflictPaths,
+    };
+    let updated = false;
+    let latestStatus: BotMemoryProposalStatus | undefined;
+    await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, () => {
+      const store = readBotMemoryProposalStore(resolved.stateDir, appId);
+      if (store.pending?.id === proposal.id) {
+        persistedConflict = {
+          ...proposal,
+          ...(store.pending.cardMessageId ? { cardMessageId: store.pending.cardMessageId } : {}),
+          ...(store.pending.ownerOpenId ? { ownerOpenId: store.pending.ownerOpenId } : {}),
+          status: 'conflict',
+          resolvedAt,
+          resolvedBy,
+          conflictPaths,
+        };
+        store.pending = null;
+        store.lastResolved = persistedConflict;
+        writeBotMemoryProposalStore(resolved.stateDir, appId, store);
+        updated = true;
+      } else {
+        latestStatus = store.lastResolved?.id === proposal.id ? store.lastResolved.status : undefined;
+      }
+    });
+    return { proposal: persistedConflict, updated, latestStatus };
+  };
+
+  try {
+    await withPinnedWikiLock(appId, opts, async ({ inspected }) => {
+      const store = readBotMemoryProposalStore(resolved.stateDir, appId);
+      const proposal = store.pending?.id === proposalId
+        ? store.pending
+        : (store.lastResolved?.id === proposalId ? store.lastResolved : null);
+      if (!proposal) {
+        throw new BotMemoryError(404, 'proposal_not_found');
+      }
+      if (proposal.status !== 'pending') {
+        throw new BotMemoryError(409, 'proposal_not_pending', { status: proposal.status });
+      }
+      verifyProposalCallbackRef(proposal, opts);
+
+      const now = resolved.now();
+      const resolvedAt = now.toISOString();
+      const dateStr = formatUtcDate(now);
+      const canonicalRoot = inspected.canonicalRoot;
+
+      if (!sameCanonicalWikiPath(proposal.wikiRoot, canonicalRoot)) {
+        const res = await markConflictLocked(proposal, [proposal.wikiRoot], resolvedAt);
+        if (!res.updated) {
+          throw new BotMemoryError(409, 'proposal_not_pending', { status: res.latestStatus ?? 'resolved' });
+        }
+        resolvedProposal = res.proposal;
+        conflictErr = new BotMemoryError(409, 'proposal_conflict', {
+          conflictPaths: [proposal.wikiRoot],
+          proposal: res.proposal,
+        });
+        return;
+      }
+
+      // Re-verify every target path before touching disk.
+      const conflictPaths: string[] = [];
+      for (const change of proposal.changes) {
+        try {
+          if (change.action === 'create') {
+            const verified = resolveAndVerifyRelativePath(canonicalRoot, change.path, { mustExist: false });
+            if (verified.stat) {
+              conflictPaths.push(change.path);
+            }
+          } else {
+            const verified = resolveAndVerifyRelativePath(canonicalRoot, change.path, { mustExist: true });
+            const raw = readBoundedRegularFile(verified.absPath, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
+            if (!change.beforeEtag || sha256Hex(raw) !== change.beforeEtag) {
+              conflictPaths.push(change.path);
+            }
+          }
+        } catch {
+          conflictPaths.push(change.path);
+        }
+      }
+
+      if (conflictPaths.length > 0) {
+        const res = await markConflictLocked(proposal, conflictPaths, resolvedAt);
+        if (!res.updated) {
+          throw new BotMemoryError(409, 'proposal_not_pending', { status: res.latestStatus ?? 'resolved' });
+        }
+        resolvedProposal = res.proposal;
+        conflictErr = new BotMemoryError(409, 'proposal_conflict', {
+          conflictPaths,
+          proposal: res.proposal,
+        });
+        return;
+      }
+
+      const preState = readBotMemoryState(resolved.stateDir, appId);
+      if (preState.pendingSettlement) {
+        throw new BotMemoryError(409, 'pending_settlement_unresolved');
+      }
+
+      // Render pages and prepare inbox archives before disk mutations.
+      const plannedDirs = new Set<string>();
+      const plannedPageWrites: Array<{ relPath: string; rendered: string }> = [];
+      const touchedPageSet = new Set<string>();
+      const touchedGitSet = new Set<string>();
+
+      for (const change of proposal.changes) {
+        const dir = dirname(change.path);
+        if (dir && dir !== '.') plannedDirs.add(dir);
+        let existingV2: WikiFrontmatterV2Fields | undefined;
+        if (change.action === 'update') {
+          try {
+            const existingRaw = readBoundedRegularFile(
+              join(canonicalRoot, ...change.path.split('/')),
+              BOT_MEMORY_MAX_FILE_BYTES,
+            ).buf.toString('utf8');
+            const parsedExisting = parseWikiFrontmatter(existingRaw);
+            existingV2 = extractWikiFrontmatterV2Fields(parsedExisting.ok ? parsedExisting.data : undefined);
+          } catch {
+            // If unreadable, proceed with v1 fields only.
+          }
+        }
+        const rendered = renderFormalPageMarkdown({
+          title: change.title,
+          type: change.category,
+          updated: dateStr,
+          summary: change.summary,
+          sources: change.sources,
+          v2: existingV2,
+          body: change.afterBody,
+        });
+        if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
+          throw new BotMemoryError(413, 'file_too_large');
+        }
+        plannedPageWrites.push({ relPath: change.path, rendered });
+        touchedPageSet.add(change.path);
+        touchedGitSet.add(change.path);
+      }
+
+      const plannedArchives: Array<{
+        relPath: string;
+        absPath: string;
+        raw: string;
+        archiveRel: string;
+        archivedRaw: string;
+        key: string;
+      }> = [];
+      const allocatedArchivePaths = new Set<string>();
+      const expectedInboxKeys = proposal.processedInboxKeys !== undefined
+        ? new Set(proposal.processedInboxKeys)
+        : null;
+      for (const relPath of proposal.processedInboxPaths) {
+        try {
+          const verified = resolveAndVerifyRelativePath(canonicalRoot, relPath, { mustExist: true });
+          const st = tryLstat(verified.absPath);
+          if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+          const raw = readBoundedRegularFile(verified.absPath, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
+          const key = inboxItemKey(relPath, raw);
+          // Skip archiving if the user edited this inbox note after proposal creation so new edits are never lost.
+          if (expectedInboxKeys && !expectedInboxKeys.has(key)) {
+            continue;
+          }
+          plannedDirs.add('inbox/archive');
+          let archiveRel = allocateArchivePath(canonicalRoot, basename(relPath));
+          let suffixIdx = 2;
+          while (allocatedArchivePaths.has(archiveRel)) {
+            const stem = basename(relPath).replace(/\.md$/, '');
+            archiveRel = `inbox/archive/${stem}-${suffixIdx}.md`;
+            suffixIdx += 1;
+          }
+          allocatedArchivePaths.add(archiveRel);
+          const archivedRaw = sanitizeCompiledText(
+            rewriteArchivedInboxRelativeLinks(canonicalRoot, relPath, raw),
+          );
+          plannedArchives.push({
+            relPath,
+            absPath: verified.absPath,
+            raw,
+            archiveRel,
+            archivedRaw,
+            key,
+          });
+          touchedGitSet.add(relPath);
+          touchedGitSet.add(archiveRel);
+        } catch (err) {
+          if (err instanceof BotMemoryError && err.code === 'page_not_found') continue;
+          throw err;
+        }
+      }
+
+      const touchedPages = [...touchedPageSet].sort(compareAscii);
+      const consumedTraceKeys = proposal.processedTraceKeys ?? proposal.processedTraceSessionIds;
+      const skippedTraceKeys = proposal.skippedTraceKeys ?? proposal.skippedTraceSessionIds;
+      const newlyProcessedInbox = plannedArchives.map((a) => a.key);
+      const pageRefs = touchedPages.map((p) => `\`${p}\``).join(', ');
+      const logSummary = [
+        `Approved proposal ${proposal.id}: ${newlyProcessedInbox.length} inbox note(s) and ${consumedTraceKeys.length} trace(s)`,
+        skippedTraceKeys.length > 0 ? `(skipped ${skippedTraceKeys.length})` : '',
+        touchedPages.length > 0 ? `into ${pageRefs}` : '(no page updates)',
+      ].filter(Boolean).join(' ') + '.';
+      const nextLogContent = appendLogEntry(canonicalRoot, dateStr, logSummary);
+      touchedGitSet.add('index.md');
+      touchedGitSet.add('log.md');
+      const touchedGitPaths = [...touchedGitSet].sort(compareAscii);
+
+      const repoState = await inspectGitRepoState(canonicalRoot, resolved.homeDir);
+      if (repoState === 'git_error') {
+        throw new BotMemoryError(500, 'git_commit_failed');
+      }
+      const hasGitRepo = repoState === 'git_repo';
+      if (hasGitRepo) {
+        const headProbe = await probeGitHead(canonicalRoot, resolved.homeDir);
+        if (headProbe.status === 'error') {
+          throw new BotMemoryError(500, 'git_commit_failed');
+        }
+        const conflictCheck = await checkGitStagedConflicts(
+          canonicalRoot,
+          resolved.homeDir,
+          touchedGitPaths,
+          headProbe.status,
+        );
+        if (!conflictCheck.ok) {
+          throw new BotMemoryError(conflictCheck.status, conflictCheck.error);
+        }
+      }
+
+      const backup = new WikiBackupTracker(canonicalRoot);
+      for (const w of plannedPageWrites) {
+        backup.snapshot(w.relPath);
+        backup.recordWritten(w.relPath, w.rendered);
+      }
+      for (const arch of plannedArchives) {
+        backup.snapshot(arch.relPath);
+        backup.snapshot(arch.archiveRel);
+        backup.recordDeleted(arch.relPath);
+        backup.recordWritten(arch.archiveRel, arch.archivedRaw);
+      }
+      backup.snapshot('index.md');
+      backup.snapshot('log.md');
+      backup.recordWritten('log.md', nextLogContent);
+
+      let lintWarnings = 0;
+      let commitSha: string | null = null;
+      try {
+        for (const dir of [...plannedDirs].sort(compareAscii)) {
+          backup.ensureDir(dir);
+        }
+        for (const w of plannedPageWrites) {
+          writeWikiFileSafe(canonicalRoot, w.relPath, w.rendered);
+        }
+        for (const arch of plannedArchives) {
+          const archiveAbs = join(canonicalRoot, ...arch.archiveRel.split('/'));
+          if (arch.archivedRaw === arch.raw) {
+            renameSync(arch.absPath, archiveAbs);
+          } else {
+            writeWikiFileSafe(canonicalRoot, arch.archiveRel, arch.archivedRaw);
+            unlinkSync(arch.absPath);
+          }
+        }
+        writeWikiFileSafe(canonicalRoot, 'log.md', nextLogContent);
+        const rebuilt = rebuildIndexMarkdown(canonicalRoot);
+        backup.recordWritten('index.md', rebuilt.content);
+        writeWikiFileSafe(canonicalRoot, 'index.md', rebuilt.content);
+
+        const lint = lintCompiledWiki(canonicalRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
+        const lintIssues = lintReportIssues(lint);
+        if (lintIssues.length > 0) {
+          throw new BotMemoryError(409, 'lint_failed', { errors: lintIssues });
+        }
+        lintWarnings = lint.warnings.length;
+
+        if (hasGitRepo) {
+          const commitRes = await gitCommitExactPaths(
+            canonicalRoot,
+            resolved.homeDir,
+            touchedGitPaths,
+            `memory proposal ${proposal.id}: ${touchedPages.length} page(s)`,
+            { trailer: `Botmux-Memory-Proposal: ${proposal.id}`, requireGitRepo: true },
+          );
+          if (!commitRes.ok) {
+            if (commitRes.error === 'git_reset_failed') {
+              throw new BotMemoryError(commitRes.status, 'git_reset_failed', {
+                paths: commitRes.failedPaths,
+                indexDirty: true,
+              });
+            }
+            throw new BotMemoryError(commitRes.status, commitRes.error);
+          }
+          if (!commitRes.committed) {
+            throw new BotMemoryError(500, 'git_commit_failed');
+          }
+          commitSha = commitRes.sha;
+        }
+        backup.dispose();
+      } catch (err) {
+        if (!(err instanceof BotMemoryError && err.code === 'git_reset_failed')) {
+          backup.restore();
+        }
+        throw err;
+      }
+
+      const summary: BotMemoryCompileSummary = {
+        compiledAt: resolvedAt,
+        changed: touchedPages.length > 0 || newlyProcessedInbox.length > 0,
+        processedInbox: newlyProcessedInbox.length,
+        processedTraces: consumedTraceKeys.length,
+        skippedTraces: skippedTraceKeys.length,
+        touchedPages,
+      };
+      const settlement: BotMemoryProposalPendingSettlement = {
+        proposalId: proposal.id,
+        kind: 'applied',
+        processedInbox: newlyProcessedInbox,
+        skippedInbox: [],
+        processedTraces: consumedTraceKeys,
+        skippedTraces: skippedTraceKeys,
+        compiledAt: resolvedAt,
+        summary,
+        lintWarnings,
+      };
+      let persistedApplied: BotMemoryProposal = {
+        ...proposal,
+        status: 'applied',
+        resolvedAt,
+        resolvedBy,
+        commitSha,
+      };
+
+      await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+        const freshStore = readBotMemoryProposalStore(resolved.stateDir, appId);
+        if (freshStore.pending?.id === proposal.id) {
+          persistedApplied = {
+            ...proposal,
+            ...(freshStore.pending.cardMessageId ? { cardMessageId: freshStore.pending.cardMessageId } : {}),
+            ...(freshStore.pending.ownerOpenId ? { ownerOpenId: freshStore.pending.ownerOpenId } : {}),
+            status: 'applied',
+            resolvedAt,
+            resolvedBy,
+            commitSha,
+          };
+          freshStore.pending = null;
+          freshStore.lastResolved = persistedApplied;
+          freshStore.pendingSettlement = settlement;
+          writeBotMemoryProposalStore(resolved.stateDir, appId, freshStore);
+        }
+        applyProposalSettlementToState(fresh, settlement);
+      });
+
+      resolvedProposal = persistedApplied;
+    });
+  } catch (err) {
+    // If wiki became disabled/invalid after proposal creation, mark pending proposal as conflict.
+    if (
+      err instanceof BotMemoryError
+      && (err.code === 'memory_not_enabled' || err.code === 'wiki_root_invalid' || err.code === 'wiki_not_initialized')
+    ) {
+      const store = readBotMemoryProposalStore(resolved.stateDir, appId);
+      if (store.pending?.id === proposalId) {
+        verifyProposalCallbackRef(store.pending, opts);
+        const res = await markConflictLocked(
+          store.pending,
+          [store.pending.wikiRoot],
+          resolved.now().toISOString(),
+        );
+        if (!res.updated) {
+          throw new BotMemoryError(409, 'proposal_not_pending', { status: res.latestStatus ?? 'resolved' });
+        }
+        await notifyProposalResolvedBestEffort(appId, res.proposal);
+        throw new BotMemoryError(409, 'proposal_conflict', {
+          conflictPaths: [store.pending.wikiRoot],
+          proposal: res.proposal,
+        });
+      }
+    }
+    throw err;
+  }
+
+  if (resolvedProposal) {
+    await notifyProposalResolvedBestEffort(appId, resolvedProposal);
+  }
+  if (conflictErr) {
+    throw conflictErr;
+  }
+  const overview = await getBotMemoryOverview(appId, opts);
+  return {
+    ok: true,
+    proposal: resolvedProposal!,
+    overview,
+  };
+}
+
+export async function rejectBotMemoryProposal(
+  appId: string,
+  proposalId: string,
+  opts?: ResolveBotMemoryProposalOptions,
+): Promise<ResolveBotMemoryProposalResult> {
+  if (!proposalId || typeof proposalId !== 'string') {
+    throw new BotMemoryError(400, 'invalid_proposal_id');
+  }
+  const resolved = resolveOptions(opts);
+  const resolvedBy = opts?.resolvedBy ?? 'dashboard';
+  let rejectedProposal!: BotMemoryProposal;
+
+  const rejectUnderStateLock = () => updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+    const store = readBotMemoryProposalStore(resolved.stateDir, appId);
+    const proposal = store.pending?.id === proposalId
+      ? store.pending
+      : (store.lastResolved?.id === proposalId ? store.lastResolved : null);
+    if (!proposal) {
+      throw new BotMemoryError(404, 'proposal_not_found');
+    }
+    if (proposal.status !== 'pending') {
+      throw new BotMemoryError(409, 'proposal_not_pending', { status: proposal.status });
+    }
+    verifyProposalCallbackRef(proposal, opts);
+
+    const traceKeysToSkip = [
+      ...(proposal.processedTraceKeys ?? proposal.processedTraceSessionIds),
+      ...(proposal.skippedTraceKeys ?? proposal.skippedTraceSessionIds),
+    ];
+    const inboxKeysToSkip = proposal.processedInboxKeys ? [...proposal.processedInboxKeys] : [];
+    const settlement: BotMemoryProposalPendingSettlement = {
+      proposalId: proposal.id,
+      kind: 'rejected',
+      processedInbox: [],
+      skippedInbox: inboxKeysToSkip,
+      processedTraces: [],
+      skippedTraces: traceKeysToSkip,
+    };
+
+    rejectedProposal = {
+      ...proposal,
+      status: 'rejected',
+      resolvedAt: resolved.now().toISOString(),
+      resolvedBy,
+    };
+    store.pending = null;
+    store.lastResolved = rejectedProposal;
+    store.pendingSettlement = settlement;
+    writeBotMemoryProposalStore(resolved.stateDir, appId, store);
+    applyProposalSettlementToState(fresh, settlement);
+  });
+
+  // approve holds this wiki lock across page/inbox/Git mutations and its final state CAS.
+  // Use the proposal's original canonical root so rejection remains available after disable.
+  const snapshot = readBotMemoryProposalStore(resolved.stateDir, appId);
+  const proposal = snapshot.pending?.id === proposalId
+    ? snapshot.pending
+    : (snapshot.lastResolved?.id === proposalId ? snapshot.lastResolved : null);
+  if (proposal) {
+    await withQueuedLock(
+      resolved.stateDir,
+      wikiLockStem(proposal.wikiRoot),
+      resolved.lockWaitMs,
+      rejectUnderStateLock,
+    );
+  } else {
+    await rejectUnderStateLock();
+  }
+
+  await notifyProposalResolvedBestEffort(appId, rejectedProposal);
+  const overview = await getBotMemoryOverview(appId, opts);
+  return {
+    ok: true,
+    proposal: rejectedProposal,
+    overview,
+  };
 }
 
 function isCategory(value: unknown): value is BotMemoryCategory {
@@ -2935,6 +4179,7 @@ function renderFormalPageMarkdown(opts: {
   updated: string;
   summary: string;
   sources?: readonly string[];
+  v2?: WikiFrontmatterV2Fields;
   body: string;
 }): string {
   const title = sanitizeWikiSingleLine(opts.title);
@@ -2955,6 +4200,70 @@ function renderFormalPageMarkdown(opts: {
       lines.push(`  - ${JSON.stringify(src)}`);
     }
   }
+  const v2 = opts.v2;
+  if (v2) {
+    if (v2.aliases && v2.aliases.length > 0) {
+      const seenAliases = new Set<string>();
+      const cleanAliases: string[] = [];
+      for (const entry of v2.aliases) {
+        const cleaned = sanitizeWikiSingleLine(entry);
+        if (!cleaned) continue;
+        const key = cleaned.toLowerCase();
+        if (seenAliases.has(key)) continue;
+        seenAliases.add(key);
+        cleanAliases.push(cleaned);
+      }
+      if (cleanAliases.length > 0) {
+        lines.push('aliases:');
+        for (const alias of cleanAliases) {
+          lines.push(`  - ${JSON.stringify(alias)}`);
+        }
+      }
+    }
+    if (v2.status) {
+      lines.push(`status: ${v2.status}`);
+    }
+    if (v2.status === 'superseded' && v2.superseded_by) {
+      const cleanTarget = sanitizeWikiSingleLine(v2.superseded_by);
+      if (cleanTarget) {
+        lines.push(`superseded_by: ${JSON.stringify(cleanTarget)}`);
+      }
+    }
+    if (v2.assumptions && v2.assumptions.length > 0) {
+      const cleanAssumptions = v2.assumptions
+        .map((s) => sanitizeWikiSingleLine(s))
+        .filter((s) => s.length > 0);
+      if (cleanAssumptions.length > 0) {
+        lines.push('assumptions:');
+        for (const item of cleanAssumptions) {
+          lines.push(`  - ${JSON.stringify(item)}`);
+        }
+      }
+    }
+    if (v2.review_after) {
+      const cleanReview = sanitizeWikiSingleLine(v2.review_after);
+      if (cleanReview) {
+        lines.push(`review_after: ${cleanReview}`);
+      }
+    }
+    if (v2.owners && v2.owners.length > 0) {
+      const cleanOwners = v2.owners
+        .map((s) => sanitizeWikiSingleLine(s))
+        .filter((s) => s.length > 0);
+      if (cleanOwners.length > 0) {
+        lines.push('owners:');
+        for (const owner of cleanOwners) {
+          lines.push(`  - ${JSON.stringify(owner)}`);
+        }
+      }
+    }
+    if (v2.scope) {
+      const cleanScope = sanitizeWikiSingleLine(v2.scope);
+      if (cleanScope) {
+        lines.push(`scope: ${JSON.stringify(cleanScope)}`);
+      }
+    }
+  }
   lines.push('---', '');
   const cleanBody = opts.body
     .replace(/\r\n?/g, '\n')
@@ -2972,6 +4281,8 @@ interface FormalPageMeta {
   type: BotMemoryCategory;
   title: string;
   summary: string;
+  status: WikiPageStatus;
+  supersededBy?: string;
 }
 
 function collectMarkdownFilesUnder(
@@ -3044,7 +4355,16 @@ function scanFormalPages(canonicalRoot: string): FormalPageMeta[] {
         sanitizeWikiSingleLine(fm?.summary) || deriveSummary(parsed.body, title),
         MAX_SUMMARY_CHARS,
       );
-      pages.push({ relPath: file.relPath, type: pageType, title, summary });
+      const v2 = extractWikiFrontmatterV2Fields(fm);
+      const status: WikiPageStatus = v2.status ?? 'active';
+      pages.push({
+        relPath: file.relPath,
+        type: pageType,
+        title,
+        summary,
+        status,
+        ...(v2.superseded_by ? { supersededBy: v2.superseded_by } : {}),
+      });
     }
   }
   pages.sort((a, b) => compareAscii(a.relPath, b.relPath));
@@ -3112,8 +4432,9 @@ function rebuildIndexMarkdown(
   const formatEntry = (page: FormalPageMeta): string => {
     const label = escapeMarkdownBracketText(page.title);
     const target = encodeMarkdownLinkTarget(page.relPath);
+    const statusPrefix = formatWikiStatusPrefix(page.status, page.supersededBy);
     const summary = escapeMarkdownBracketText(page.summary);
-    return `- [${label}](${target}) — ${summary}`;
+    return `- [${label}](${target}) — ${statusPrefix}${summary}`;
   };
 
   // Standard grouped layout (matches starter templates).
@@ -5352,7 +6673,18 @@ async function buildOverview(
     currentState = await reconcilePendingSettlement(appId, inspected.canonicalRoot, resolved);
   }
   const compiler = buildCompilerStatus(appId, bot, resolved, currentState);
-  const processedInboxSet = new Set(currentState.processedInbox);
+  let pendingProposal: BotMemoryProposal | null = null;
+  let proposalStoreCorrupted = false;
+  try {
+    pendingProposal = readBotMemoryProposalStore(resolved.stateDir, appId).pending;
+  } catch {
+    pendingProposal = null;
+    proposalStoreCorrupted = true;
+  }
+  const effectiveIssueCode = proposalStoreCorrupted
+    ? 'proposal_store_corrupted'
+    : (inspected.valid ? undefined : inspected.issueCode);
+  const processedInboxSet = new Set([...currentState.processedInbox, ...currentState.skippedInbox]);
   const processedTraceSet = new Set(currentState.processedTraces);
   const skippedTraceSet = new Set(currentState.skippedTraces);
   const inheritedGlobalRoot = globalStatus.status === 'ok' ? (globalStatus.compiledWiki?.root ?? null) : null;
@@ -5391,7 +6723,8 @@ async function buildOverview(
       },
       entries: [],
       compiler,
-      ...(inspected.issueCode ? { issueCode: inspected.issueCode } : {}),
+      pendingProposal,
+      ...(effectiveIssueCode ? { issueCode: effectiveIssueCode } : {}),
     };
   }
 
@@ -5496,6 +6829,8 @@ async function buildOverview(
     },
     entries,
     compiler,
+    pendingProposal,
+    ...(proposalStoreCorrupted ? { issueCode: 'proposal_store_corrupted' } : {}),
   };
 }
 
@@ -6035,6 +7370,7 @@ export async function getBotMemoryOverview(
 ): Promise<BotMemoryOverview> {
   const resolved = resolveOptions(opts);
   const bot = getRegisteredBotOrThrow(appId);
+  await reconcilePendingProposalSettlementIfNeeded(resolved.stateDir, appId, resolved.lockWaitMs);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     assertBotCurrent(appId, bot, resolved);
     const globalStatus = readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
@@ -6415,8 +7751,9 @@ export async function enableBotMemory(
 
       // First enable or re-enable after system disable: restore default autoCompile unless user manually disabled it.
       const currentState = readBotMemoryState(resolved.stateDir, appId);
-      if (!currentState.autoCompileUserDisabled && !currentState.autoCompile.enabled) {
+      if (!currentState.autoCompileUserDisabled && (!currentState.autoCompile.enabled || !currentState.autoCompileArmed)) {
         currentState.autoCompile.enabled = true;
+        currentState.autoCompileArmed = true;
         writeBotMemoryState(resolved.stateDir, appId, currentState);
       }
     };
@@ -6606,6 +7943,7 @@ export async function saveBotMemoryPage(
         }
         const parsed = parseWikiFrontmatter(existingRaw);
         const existingSources = extractValidSources(parsed.ok ? parsed.data : undefined);
+        const existingV2 = extractWikiFrontmatterV2Fields(parsed.ok ? parsed.data : undefined);
         const nextCategory: BotMemoryCategory = req.category ?? classified.category;
         const summary = req.summary !== undefined && sanitizeWikiSingleLine(req.summary)
           ? sanitizeWikiSingleLine(req.summary)
@@ -6616,6 +7954,7 @@ export async function saveBotMemoryPage(
           updated: dateStr,
           summary,
           sources: existingSources,
+          v2: existingV2,
           body: bodyText,
         });
         if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
@@ -6913,12 +8252,15 @@ export async function addBotMemoryNote(
     const newKey = inboxItemKey(relPath, writtenRaw);
     let removedPriorKey = false;
     const preState = readBotMemoryState(resolved.stateDir, appId);
-    if (preState.processedInbox.includes(newKey)) {
+    if (preState.processedInbox.includes(newKey) || preState.skippedInbox.includes(newKey)) {
       try {
         await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
           if (fresh.processedInbox.includes(newKey)) {
             fresh.processedInbox = fresh.processedInbox.filter((k) => k !== newKey);
             removedPriorKey = true;
+          }
+          if (fresh.skippedInbox.includes(newKey)) {
+            fresh.skippedInbox = fresh.skippedInbox.filter((k) => k !== newKey);
           }
         });
       } catch (stateErr) {
@@ -7001,6 +8343,23 @@ export async function updateBotMemorySettings(
     if (!isPlainObject(req.autoCompile) || typeof req.autoCompile.enabled !== 'boolean') {
       throw new BotMemoryError(400, 'invalid_settings');
     }
+    if (req.autoCompile.scheduleMode !== undefined) {
+      if (
+        typeof req.autoCompile.scheduleMode !== 'string'
+        || !VALID_SCHEDULE_MODES.has(req.autoCompile.scheduleMode)
+      ) {
+        throw new BotMemoryError(400, 'invalid_schedule_mode');
+      }
+    }
+    if (req.autoCompile.time !== undefined && !isValidScheduleTime(req.autoCompile.time)) {
+      throw new BotMemoryError(400, 'invalid_time');
+    }
+    if (req.autoCompile.timezone !== undefined && !isValidScheduleTimeZone(req.autoCompile.timezone)) {
+      throw new BotMemoryError(400, 'invalid_timezone');
+    }
+    if (req.autoCompile.weekdays !== undefined && !parseNormalizedWeekdays(req.autoCompile.weekdays)) {
+      throw new BotMemoryError(400, 'invalid_weekdays');
+    }
     if (req.autoCompile.intervalMinutes !== undefined) {
       const iv = req.autoCompile.intervalMinutes;
       if (
@@ -7011,6 +8370,14 @@ export async function updateBotMemorySettings(
         || iv > BOT_MEMORY_MAX_INTERVAL_MINUTES
       ) {
         throw new BotMemoryError(400, 'invalid_interval');
+      }
+    }
+    if (req.autoCompile.approvalMode !== undefined) {
+      if (
+        typeof req.autoCompile.approvalMode !== 'string'
+        || !VALID_APPROVAL_MODES.has(req.autoCompile.approvalMode)
+      ) {
+        throw new BotMemoryError(400, 'invalid_approval_mode');
       }
     }
   }
@@ -7180,12 +8547,24 @@ export async function updateBotMemorySettings(
 
     if (hasAutoCompile && req.autoCompile) {
       const state = readBotMemoryState(resolved.stateDir, appId);
+      const nextScheduleMode = req.autoCompile.scheduleMode ?? state.autoCompile.scheduleMode;
+      const normalizedWeekdays = req.autoCompile.weekdays !== undefined
+        ? parseNormalizedWeekdays(req.autoCompile.weekdays)
+        : (nextScheduleMode === 'weekly'
+            ? (state.autoCompile.weekdays?.length ? state.autoCompile.weekdays : [...BOT_MEMORY_DEFAULT_WEEKDAYS])
+            : state.autoCompile.weekdays);
       const nextState: PersistedBotMemoryState = {
         ...state,
         autoCompile: {
           enabled: req.autoCompile.enabled,
+          scheduleMode: nextScheduleMode,
+          time: req.autoCompile.time ?? state.autoCompile.time,
+          ...(normalizedWeekdays ? { weekdays: normalizedWeekdays } : {}),
+          timezone: req.autoCompile.timezone ?? state.autoCompile.timezone,
           intervalMinutes: req.autoCompile.intervalMinutes ?? state.autoCompile.intervalMinutes,
+          approvalMode: req.autoCompile.approvalMode ?? state.autoCompile.approvalMode,
         },
+        autoCompileArmed: req.autoCompile.enabled ? true : state.autoCompileArmed,
         autoCompileUserDisabled: !req.autoCompile.enabled,
       };
       writeBotMemoryState(resolved.stateDir, appId, nextState);
@@ -7584,6 +8963,7 @@ export async function rollbackBotMemory(
     const nextState = await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
       if (activeInboxKeys.size > 0) {
         fresh.processedInbox = fresh.processedInbox.filter((k) => !activeInboxKeys.has(k));
+        fresh.skippedInbox = fresh.skippedInbox.filter((k) => !activeInboxKeys.has(k));
       }
       fresh.processedTraces = fresh.processedTraces.filter((k) =>
         retainedTraceSources.has(k) || retainedTraceSources.has(sanitizeSourceRef(k)),
@@ -7671,6 +9051,16 @@ export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMem
     }
     if (!state.autoCompile.enabled) return;
 
+    // Single pending proposal invariant: never re-trigger or resend cards while waiting for review.
+    try {
+      if (readBotMemoryProposalStore(stateDir, appId).pending) {
+        return;
+      }
+    } catch (err) {
+      opts.onCompileError?.(err);
+      return;
+    }
+
     const availability = inspectBotMemoryCompilerAvailability(botCfg, dataDir, {
       analyzerFactory: opts.analyzerFactory,
     });
@@ -7683,11 +9073,9 @@ export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMem
       return;
     }
 
-    if (state.lastCompiledAt) {
-      const lastMs = Date.parse(state.lastCompiledAt);
-      if (Number.isFinite(lastMs) && nowMs - lastMs < state.autoCompile.intervalMinutes * 60_000) {
-        return;
-      }
+    const lastTriggeredAt = state.lastScheduledTriggerAt ?? state.lastCompiledAt;
+    if (!isBotMemoryScheduleDue(state.autoCompile, lastTriggeredAt, nowMs)) {
+      return;
     }
 
     const tickGen = stopGeneration;
@@ -7910,6 +9298,9 @@ export const __botMemoryCompilerBridge = {
   withPinnedWikiLock,
   readBotMemoryState,
   updateBotMemoryStateLocked,
+  readBotMemoryProposalStore,
+  writeBotMemoryProposalStore,
+  getEffectiveProposalOnCreatedHook,
   reconcilePendingSettlement,
   cleanupTrustedJournalDir,
   isUnverifiablePendingSettlement,

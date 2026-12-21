@@ -8,17 +8,28 @@
  * otherwise grow for the whole process lifetime.
  */
 export class BoundedMap<K, V> extends Map<K, V> {
-  constructor(private readonly maxEntries: number, entries?: Iterable<readonly [K, V]>) {
-    super(entries);
-    if (maxEntries <= 0) throw new Error('BoundedMap maxEntries must be > 0');
+  private readonly maxEntries: number;
+
+  constructor(maxEntries: number, entries?: Iterable<readonly [K, V]>) {
+    if (!Number.isSafeInteger(maxEntries) || maxEntries <= 0) {
+      throw new Error('BoundedMap maxEntries must be a positive safe integer');
+    }
+    super();
+    this.maxEntries = maxEntries;
+    if (entries) {
+      for (const [key, value] of entries) this.set(key, value);
+    }
   }
 
   set(key: K, value: V): this {
     // Re-setting an existing key just updates it (no growth); only a genuinely
     // new key can push us over the cap.
-    if (!this.has(key) && this.size >= this.maxEntries) {
-      const oldest = this.keys().next().value;
-      if (oldest !== undefined) this.delete(oldest);
+    if (!this.has(key)) {
+      while (this.size >= this.maxEntries) {
+        const oldest = this.keys().next();
+        if (oldest.done) break;
+        this.delete(oldest.value);
+      }
     }
     return super.set(key, value);
   }

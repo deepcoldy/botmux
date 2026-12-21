@@ -803,6 +803,49 @@ describe('BackgroundTaskTracker — recorded Claude Code session', () => {
     t.reset();
     expect(t.backgroundWait()).toBe(0);
   });
+
+  it('gives back the closed main turn for a worker write that was held back unwritten', () => {
+    const t = new BackgroundTaskTracker();
+    t.observe(structuredLaunch('u1', 't1', { backgroundTaskId: 'b1' }));
+    t.observe({ type: 'system', subtype: 'turn_duration' } as TranscriptEvent);
+    expect(t.backgroundWait()).toBe(1);
+    const before = t.mainTurnSnapshot();
+    t.noteMainTurn(true, { workerWrite: true });
+    expect(t.backgroundWait()).toBe(0);
+    expect(t.restoreMainTurn(before)).toBe(true);
+    expect(t.backgroundWait()).toBe(1);
+  });
+
+  it.each([
+    ['a sidechain line', { type: 'assistant', isSidechain: true, message: { role: 'assistant', content: [{ type: 'text', text: 'sub' }] } }],
+    ['a tool result', { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'z', content: 'ok' }] } }],
+  ])('keeps a snapshot current across %s, which is outside the main turn', (_name, ev) => {
+    const t = new BackgroundTaskTracker();
+    t.observe(structuredLaunch('u1', 't1', { backgroundTaskId: 'b1' }));
+    t.observe({ type: 'system', subtype: 'turn_duration' } as TranscriptEvent);
+    const before = t.mainTurnSnapshot();
+    t.noteMainTurn(true, { workerWrite: true });
+    t.observe(ev as TranscriptEvent);
+    expect(t.restoreMainTurn(before)).toBe(true);
+    expect(t.backgroundWait()).toBe(1);
+  });
+
+  it.each([
+    ['a wake-up prompt', (t: BackgroundTaskTracker) => t.observe(queuedPrompt('q1', 'continue'))],
+    ['a transcript record', (t: BackgroundTaskTracker) => t.observe(assistant('a1', 'woke up', 'tool_use'))],
+    ["another CLI's turn record", (t: BackgroundTaskTracker) => t.noteMainTurn(true)],
+    ['a CLI replacement', (t: BackgroundTaskTracker) => t.reset()],
+  ])('keeps the main turn state after %s arrived since the snapshot', (_name, since) => {
+    const t = new BackgroundTaskTracker();
+    t.observe(structuredLaunch('u1', 't1', { backgroundTaskId: 'b1' }));
+    t.observe({ type: 'system', subtype: 'turn_duration' } as TranscriptEvent);
+    const before = t.mainTurnSnapshot();
+    t.noteMainTurn(true, { workerWrite: true });
+    since(t);
+    const after = t.mainTurnSnapshot();
+    expect(t.restoreMainTurn(before)).toBe(false);
+    expect(t.mainTurnSnapshot()).toEqual(after);
+  });
 });
 
 /** After a /clear typed in the terminal the stop lands in a new session file

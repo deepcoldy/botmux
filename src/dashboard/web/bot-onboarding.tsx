@@ -8,7 +8,7 @@ import { t } from './ui.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import type { WecomOnboardingSnapshot } from '../../im/wecom/contract/dashboard-dto.js';
 import { cliAvailabilityStatus, useCliAvailability } from './cli-availability.js';
-// DingTalk setup/identify remains host CLI-only.
+// DingTalk setup/identify is provided by the official plugin UI and host CLI.
 export type OnboardingPlatform = 'lark' | 'wecom';
 
 import {OPEN_BOT_ONBOARDING_EVENT, BOT_ONBOARDING_COMPLETED_EVENT} from './bot-onboarding-events.js';

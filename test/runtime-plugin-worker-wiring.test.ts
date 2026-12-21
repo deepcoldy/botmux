@@ -267,9 +267,15 @@ describe('runtime plugin persistent-pane wiring', () => {
     const stamp = worker.indexOf("if (antigravityForceFileToken) childEnv[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV] = '1';");
     expect(stamp).toBeGreaterThan(-1);
     expect(stamp).toBeLessThan(hook);
+    // The force-file switch is composed into the requiredEnv map (alongside the
+    // frozen shared-server HOME) before the planner, and that map is passed as
+    // requiredEnv so the freeze re-asserts it after an allowlist runtime plugin.
+    const requiredDecl = worker.indexOf('const requiredSpawnEnv = {');
+    expect(requiredDecl).toBeGreaterThan(-1);
+    const requiredBlock = worker.slice(requiredDecl, requiredDecl + 500);
+    expect(requiredBlock).toContain('[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV]: \'1\'');
     const plan = worker.indexOf('const spawnEnvPlan = planChildSpawnEnv(');
     const planBlock = worker.slice(plan, plan + 1400);
-    expect(planBlock).toContain('requiredEnv: antigravityForceFileToken');
-    expect(planBlock).toContain('[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV]: \'1\'');
+    expect(planBlock).toContain('requiredEnv: Object.keys(requiredSpawnEnv)');
   });
 });

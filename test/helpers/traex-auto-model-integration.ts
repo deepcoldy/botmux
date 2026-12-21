@@ -380,7 +380,16 @@ process.stdin.on('data', chunk => {
   const end = input.indexOf('\\x1b[201~', start + 6);
   if (start >= 0 && end >= 0) { pasted = input.slice(start + 6, end); input = input.slice(end + 6); }
   if (pasted && /[\\r\\n]/.test(input)) {
-    const text = pasted; pasted = ''; input = ''; submitted = true; completed = false;
+    const text = pasted; pasted = ''; input = '';
+    if (text.startsWith('/rename ')) {
+      const name = text.slice(8).trim();
+      fs.appendFileSync(${JSON.stringify(join(cliDir, 'session_index.jsonl'))}, JSON.stringify({
+        id: nativeId, thread_name: name, updated_at: new Date().toISOString(),
+      }) + '\\n');
+      idle();
+      return;
+    }
+    submitted = true; completed = false;
     turnId = require('node:crypto').randomUUID();
     const submissionRow = JSON.stringify({ model, text }) + '\\n';
     if (${JSON.stringify(activityMode === 'queue-after-second')} && submissionCount > 0 && !fs.existsSync(release)) {

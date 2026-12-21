@@ -10,7 +10,7 @@ const identifier = z.string().regex(/^[A-Za-z0-9_.:-]{1,256}$/);
 const positive = z.number().int().positive().safe();
 const originSchema = z.object({
   appId: identifier, userOpenId: identifier, userUnionId: identifier.optional(),
-  verifiedEmail: z.string().email().optional(), sessionId: identifier, turnId: identifier,
+  verifiedEmail: z.email().optional(), sessionId: identifier, turnId: identifier,
   chatId: identifier, rootMessageId: identifier.optional(),
 }).strict();
 const executorSchema = z.object({ appId: identifier, sessionId: identifier, turnId: identifier, workerGeneration: positive }).strict();
@@ -38,7 +38,7 @@ export type InternalTaskAuthorityContext =
   | { schema: typeof INTERNAL_TASK_AUTHORITY_SCHEMA; status: 'independent_remote'; mode: 'independent_remote'; authorityId: string;
       taskId: string; parentTaskId: string; attempt: number; planRevision: number; executor: InternalTaskExecutor; expiresAt: number }
   | { schema: typeof INTERNAL_TASK_AUTHORITY_SCHEMA; status: 'blocked'; reason: InternalTaskAuthorityDenial };
-const contextBase = { schema: z.literal(INTERNAL_TASK_AUTHORITY_SCHEMA), authorityId: z.string().uuid(), taskId: identifier,
+const contextBase = { schema: z.literal(INTERNAL_TASK_AUTHORITY_SCHEMA), authorityId: z.uuid(), taskId: identifier,
   parentTaskId: identifier, attempt: positive, planRevision: positive, executor: executorSchema, expiresAt: positive };
 const contextSchema = z.discriminatedUnion('status', [
   z.object({ ...contextBase, status: z.literal('verified'), mode: z.literal('original_local'), origin: originSchema,
@@ -53,7 +53,7 @@ export function isInternalTaskAuthorityContext(value: unknown): value is Interna
   return parsed.success && !(parsed.data.status === 'verified' && parsed.data.purpose === 'execute' && parsed.data.liveness !== 'active');
 }
 const deny = (reason: InternalTaskAuthorityDenial): InternalTaskAuthorityContext => ({ schema: INTERNAL_TASK_AUTHORITY_SCHEMA, status: 'blocked', reason });
-const storedSchema = z.object({ domain: z.literal(INTERNAL_TASK_AUTHORITY_SCHEMA), authorityId: z.string().uuid(), binding: bindingSchema, revoked: z.boolean() }).strict();
+const storedSchema = z.object({ domain: z.literal(INTERNAL_TASK_AUTHORITY_SCHEMA), authorityId: z.uuid(), binding: bindingSchema, revoked: z.boolean() }).strict();
 type StoredAuthority = z.infer<typeof storedSchema>;
 
 /** Same-host authority only. Reuses BotMux's existing host-private signing key
@@ -104,7 +104,7 @@ export class InternalTaskAuthorityStore {
   resolve(input: { internal: true; authorityId?: string; executor: InternalTaskExecutor; purpose?: 'execute' | 'authentication' }): InternalTaskAuthorityContext {
     if (input.internal !== true) return deny('invalid_binding');
     if (!input.authorityId) return deny('missing_binding');
-    if (!z.string().uuid().safeParse(input.authorityId).success || !executorSchema.safeParse(input.executor).success) return deny('invalid_binding');
+    if (!z.uuid().safeParse(input.authorityId).success || !executorSchema.safeParse(input.executor).success) return deny('invalid_binding');
     let stored: StoredAuthority;
     try { stored = this.read(input.authorityId); } catch (error) {
       return deny(error instanceof Error && error.message === 'missing_binding' ? 'missing_binding' : 'invalid_signature');
