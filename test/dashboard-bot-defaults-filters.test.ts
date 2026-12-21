@@ -34,7 +34,7 @@ describe('Bot settings summaries', () => {
       { traceScope: 'all_chats' as const },
       { traceIncludePrivate: true },
     ]) {
-      expect(botModifiedSectionIds({ ...maple, defaultOncall: { enabled: false, ...rule } })).toEqual(new Set(['oncall-traces']));
+      expect(botModifiedSectionIds({ ...maple, defaultOncall: { enabled: false, ...rule } })).toEqual(new Set(['oncall-traces', 'advanced-traces']));
     }
     expect(botModifiedSectionIds({ ...maple, defaultOncall: { enabled: false, traceScope: 'oncall_only', traceIncludePrivate: false } }))
       .toEqual(new Set());
@@ -246,6 +246,9 @@ describe('BotDefaultsPage summary and filters', () => {
     vi.stubGlobal('fetch', vi.fn(async (path: string) => {
       if (path === '/api/bots') return Response.json({ bots: [cedar, maple] });
       if (path === '/api/agents') return Response.json({ agents: [], links: {} });
+      if (path.endsWith('/session-env')) return Response.json({
+        ok: true, scope: 'bot', rows: [], reserved: { keys: [], prefixes: [] }, redactedHostKeys: [], conflicts: [],
+      });
       return Response.json({ ok: true });
     }));
   });
@@ -273,18 +276,27 @@ describe('BotDefaultsPage summary and filters', () => {
     });
   }
 
-  it('keeps memory active across bots without the general configuration filter', async () => {
+  async function openAdvancedTool(id: 'bot-memory' | 'compiled-wiki' | 'advanced-traces') {
+    await click({ id: 'bd-tab-advanced' });
+    const disclosure = () => renderer.root.findByProps({ 'data-bd-advanced-tool': id });
+    expect(disclosure().props.open).toBe(false);
+    await act(async () => disclosure().props.onToggle({ currentTarget: { open: true } }));
+    expect(disclosure().props.open).toBe(true);
+  }
+
+  it('keeps Advanced active across bots and resets memory to its compact state', async () => {
     await mount();
     const request = vi.mocked(globalThis.fetch);
     expect(request.mock.calls.some(([url]) => String(url).endsWith('/memory'))).toBe(false);
-    await click({ id: 'bd-tab-memory' });
-    expect(renderer.root.findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(0);
+    await openAdvancedTool('bot-memory');
+    expect(renderer.root.findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(1);
     expect(tile('bot-memory')).toBeDefined();
     await act(async () => {
       await renderer.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!
         .props.onChange(`lark:${maple.larkAppId}`);
     });
-    expect(renderer.root.findByProps({ id: 'bd-tab-memory' }).props['aria-selected']).toBe(true);
+    expect(renderer.root.findByProps({ id: 'bd-tab-advanced' }).props['aria-selected']).toBe(true);
+    expect(renderer.root.findByProps({ 'data-bd-advanced-tool': 'bot-memory' }).props.open).toBe(false);
     expect(request.mock.calls.map(([url]) => String(url)).filter(url => url.endsWith('/memory')))
       .toEqual([cedar, maple].map(bot => `/api/bots/${bot.larkAppId}/memory`));
     await click({ id: 'bd-tab-common' });
@@ -304,6 +316,9 @@ describe('BotDefaultsPage summary and filters', () => {
     vi.stubGlobal('fetch', vi.fn(async (path: string) => {
       if (path === '/api/bots') return Response.json({ bots: [enabled] });
       if (path === '/api/agents') return Response.json({ agents: [], links: {} });
+      if (path.endsWith('/session-env')) return Response.json({
+        ok: true, scope: 'bot', rows: [], reserved: { keys: [], prefixes: [] }, redactedHostKeys: [], conflicts: [],
+      });
       return Response.json({ ok: true });
     }));
     await mount();
@@ -322,12 +337,12 @@ describe('BotDefaultsPage summary and filters', () => {
     expect(request.mock.calls.some(([url]) => String(url).includes('/oncall-self-improvement'))).toBe(true);
   });
 
-  it('opens trace settings from Common for an ordinary Feishu bot without saving a working directory', async () => {
+  it('opens ordinary trace settings from Advanced without saving a working directory', async () => {
     await mount();
-    await click({ 'data-action': 'open-traces' });
-    expect(tile('oncall-traces').props.hidden).toBe(false);
-    expect(tile('oncall-traces').findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
-    expect(tile('oncall-traces').findByProps({ 'data-input': 'traceEnabled' }).props.checked).toBe(false);
+    await openAdvancedTool('advanced-traces');
+    expect(tile('advanced-traces').findByProps({ 'data-oc-record-settings': 'panel' }).props.hidden).toBe(false);
+    expect(tile('advanced-traces').findByProps({ 'data-input': 'traceEnabled' }).props.checked).toBe(false);
+    expect(renderer.root.findByProps({ id: 'bd-panel-oncall' }).props.hidden).toBe(true);
     expect(vi.mocked(globalThis.fetch).mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
   });
 
@@ -336,6 +351,9 @@ describe('BotDefaultsPage summary and filters', () => {
     vi.stubGlobal('fetch', vi.fn(async (path: string) => {
       if (path === '/api/bots') return Response.json({ bots: [oncallCedar, maple] });
       if (path === '/api/agents') return Response.json({ agents: [], links: {} });
+      if (path.endsWith('/session-env')) return Response.json({
+        ok: true, scope: 'bot', rows: [], reserved: { keys: [], prefixes: [] }, redactedHostKeys: [], conflicts: [],
+      });
       return Response.json({ ok: true });
     }));
     await mount();
@@ -388,10 +406,14 @@ describe('BotDefaultsPage summary and filters', () => {
     vi.stubGlobal('fetch', vi.fn(async (path: string) => {
       if (path === '/api/bots') return Response.json({ bots: [cedar, maple, oncallSpruce] });
       if (path === '/api/agents') return Response.json({ agents: [], links: {} });
+      if (path.endsWith('/session-env')) return Response.json({
+        ok: true, scope: 'bot', rows: [], reserved: { keys: [], prefixes: [] }, redactedHostKeys: [], conflicts: [],
+      });
       return Response.json({ ok: true });
     }));
     await mount();
-    await click({ 'data-action': 'open-traces' });
+    await click({ id: 'bd-tab-oncall' });
+    await click({ 'data-oncall-page': 'traces' });
     const board = () => renderer.root.findByProps({ className: 'oc-board' });
     const switchOncallBot = (id: string) => act(async () => {
       renderer.root.findAllByType(DropdownField).find(field => field.props.dataInput === 'oncallBot')!.props.onChange(id);
@@ -437,9 +459,8 @@ describe('BotDefaultsPage summary and filters', () => {
     const panel = () => renderer.root.findByProps({ id: 'bd-panel-oncall' });
     expect(panel().findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(1);
 
-    // Re-enter standalone traces via Common -> open-traces (bypasses OncallWorkbench's open()).
-    await click({ id: 'bd-tab-common' });
-    await click({ 'data-action': 'open-traces' });
+    // 从 Oncall 搜索页进入独立轨迹页，筛选栏不跟过去。
+    await click({ 'data-oncall-page': 'traces' });
     expect(panel().findByProps({ className: 'oc-board' }).props['data-standalone-traces']).toBe('true');
     expect(panel().findAllByProps({ 'data-input': 'botDefaultsFilter' })).toHaveLength(0);
 

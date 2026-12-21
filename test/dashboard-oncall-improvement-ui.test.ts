@@ -191,12 +191,12 @@ async function mountGeneralTraces(settings?: typeof bot.defaultOncall) {
 
 it('lets a bot without Oncall configure trace recording directly and restore the suggested group rule', async () => {
   const { root, saved, fetcher, input, change, click, submitted } = await mountGeneralTraces();
-  expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
+  expect(root.findByProps({ 'data-oc-record-settings': 'panel' }).props.hidden).toBe(false);
   expect(input('traceEnabled').props.checked).toBe(false);
   await act(async () => root.findByProps({ 'data-trace-tab': 'records' }).props.onClick());
-  expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(true);
+  expect(root.findByProps({ 'data-oc-record-settings': 'panel' }).props.hidden).toBe(true);
   await act(async () => root.findByProps({ className: 'oc-blank' }).findByType('button').props.onClick());
-  expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
+  expect(root.findByProps({ 'data-oc-record-settings': 'panel' }).props.hidden).toBe(false);
   await change('traceEnabled', true);
   const suggested = 'oncall|p0|p1|告警|报警|值班|故障|应急|incident';
   expect(input('oncallTraceScope').props.value).toBe('group_regex');
@@ -244,7 +244,7 @@ it('reads matching group traces without Oncall, hides prompt editing and preserv
   });
   expect(fetcher).toHaveBeenCalledTimes(1);
   expect(root.findAllByProps({ className: 'oc-session' })).toHaveLength(1);
-  await act(async () => root.findByProps({ 'aria-controls': 'oc-record-settings' }).props.onClick());
+  await act(async () => root.findByProps({ 'data-trace-tab': 'settings' }).props.onClick());
   expect(root.findAllByProps({ className: 'oc-prompts' })).toHaveLength(0);
   await change('oncallTraceGroupRegex', '[');
   await change('traceEnabled', false);
@@ -365,9 +365,9 @@ it('edits recording in the trace list without resubmitting the bot working direc
     children: () => createElement(TraceSettings, { bot: value, saved }),
   })); });
   const root = mounted!.root;
-  expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(true);
-  await act(async () => root.findByProps({ 'aria-controls': 'oc-record-settings' }).props.onClick());
-  expect(root.findByProps({ id: 'oc-record-settings' }).props.hidden).toBe(false);
+  expect(root.findByProps({ 'data-oc-record-settings': 'panel' }).props.hidden).toBe(true);
+  await act(async () => root.findByProps({ 'data-trace-tab': 'settings' }).props.onClick());
+  expect(root.findByProps({ 'data-oc-record-settings': 'panel' }).props.hidden).toBe(false);
   expect(root.findByProps({ 'data-input': 'oncallTraceDir' }).props.value).toBe('/custom');
   expect(root.findByProps({ 'data-input': 'oncallTraceScope' }).props.value).toBe('oncall_only');
   await act(async () => root.findByProps({ 'data-action': 'suggest-oncall-trace-dir' }).props.onClick());
@@ -396,7 +396,7 @@ it('saves the thread follow-up opt-in as the normalized object and omits it when
     children: () => createElement(TraceSettings, { bot: value, saved }),
   })); });
   const root = mounted!.root;
-  await act(async () => root.findByProps({ 'aria-controls': 'oc-record-settings' }).props.onClick());
+  await act(async () => root.findByProps({ 'data-trace-tab': 'settings' }).props.onClick());
   await act(async () => root.findByProps({ 'data-action': 'suggest-oncall-trace-dir' }).props.onClick());
   // Untouched opt-in must not add the field to the request body.
   await act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
@@ -460,7 +460,7 @@ it('validates follow-up ranges before saving and sends enabled:false to turn a p
     children: () => createElement(TraceSettings, { bot: value, saved: vi.fn() }),
   })); });
   const root = mounted!.root;
-  await act(async () => root.findByProps({ 'aria-controls': 'oc-record-settings' }).props.onClick());
+  await act(async () => root.findByProps({ 'data-trace-tab': 'settings' }).props.onClick());
   await act(async () => root.findByProps({ 'data-input': 'traceThreadFollowupDelay' }).props.onChange({ target: { value: '99' } }));
   await act(async () => root.findByProps({ 'data-action': 'save-traces' }).props.onClick());
   expect(root.findByProps({ role: 'alert' }).children.join('')).toContain(t('ocTrace.followup.invalid'));
