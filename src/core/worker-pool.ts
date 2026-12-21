@@ -8469,7 +8469,7 @@ export function managedAuxUiSuppressedFor(
   ds: DaemonSession,
   turnId?: string,
   dispatchAttempt?: number,
-  opts?: { directSubmit?: boolean },
+  opts?: { directSubmit?: boolean; busyFrame?: boolean },
 ): boolean {
   if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
@@ -8478,7 +8478,7 @@ export function managedAuxUiSuppressedFor(
   } catch {
     return true;
   }
-  if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit })) return true;
+  if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit, busyFrame: opts?.busyFrame })) return true;
   if (scheduledResultDeliveryForTurn(ds.session, turnId)) return true;
   if (isMeetingDrivenTurn(ds, turnId, dispatchAttempt)) return true;
   const armedThrough = turnId ? ds.suppressedFinalOutputTurns?.get(turnId) : undefined;
@@ -32721,7 +32721,7 @@ function setupWorkerHandlers(
   const managedAuxUiSuppressed = (
     turnId?: string,
     dispatchAttempt?: number,
-    opts?: { allowExplicitScheduledFinal?: boolean; directSubmit?: boolean },
+    opts?: { allowExplicitScheduledFinal?: boolean; directSubmit?: boolean; busyFrame?: boolean },
   ): boolean => {
     if (internalTaskWorkerInitFlags(ds).internalTaskExecution) return true;
     if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
@@ -32738,7 +32738,7 @@ function setupWorkerHandlers(
     // An explicit protected final is the receipt-only equivalent of `botmux
     // send`, not automatic terminal UI. Silent fixed-topic/chat runs may deliver
     // it; an unmaterialized deferred topic must never degrade to a top-level post.
-    if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit })
+    if (isSilentScheduledTurn(ds, turnId, Date.now(), { directSubmit: opts?.directSubmit, busyFrame: opts?.busyFrame })
       && (!opts?.allowExplicitScheduledFinal || ds.session.deferredScheduleRun)) return true;
     // Plan B: a VC meeting agent is an ordinary chat-scope session, so the live
     // STREAMING CARD is no longer gated here at all — it surfaces through the
@@ -38385,6 +38385,10 @@ function setupWorkerHandlers(
         });
         const frameAuxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt, {
           directSubmit: msg.directSubmit,
+          // Live busy/working frames are new execution (incl. a pre-ready
+          // native-wake / human submit whose tagged working frame never came);
+          // only the trailing idle tail is rebound to the old silent turn.
+          busyFrame: POST_TERMINAL_BUSY_STATUSES.has(projectedScreenStatus),
         });
         const frameCardDisabled = hasPendingTriggerStreamingCard(ds, msg.turnId)
           || streamingStatusCardSuppressed(ds, msg.turnId);

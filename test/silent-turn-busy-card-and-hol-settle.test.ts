@@ -2140,3 +2140,28 @@ describe('direct-submit provenance vs restart recovery silence', () => {
     killWorker(ds);
   });
 });
+
+describe('native wake pre-ready attribution vs old silent idle tail overlap', () => {
+  it('shows the native-wake working frame but keeps the not-yet-arrived old silent idle tail quiet', async () => {
+    const S = SILENT_HOST;
+    const ds = setupDs({
+      streamCardId: undefined, streamCardPending: false,
+      currentTurnId: S, lastScreenStatus: 'working',
+    });
+    armSilentScheduledTurn(ds, S);
+    (ds.worker as any).emit('message', { type: 'turn_terminal', sessionId: SESSION, turnId: S, status: 'completed' });
+    sessionReplyMock.mockClear();
+    // Pre-prompt-ready native wake: only direct_submit_started.
+    (ds.worker as any).emit('message', { type: 'direct_submit_started', at: Date.now(), nativeWake: true, directSubmitId: 'native-wake:req-noready' });
+    // Ordinary untagged working frame from the periodic sampler.
+    (ds.worker as any).emit('message', { type: 'screen_update', content: 'wake working', status: 'working', turnId: undefined });
+    await flushMicrotasks();
+    expect(sessionReplyMock.mock.calls.length).toBe(1);
+    // The old silent idle tail arrives after the native wake started.
+    sessionReplyMock.mockClear();
+    (ds.worker as any).emit('message', { type: 'screen_update', content: 'old tail idle', status: 'idle', turnId: undefined });
+    await flushMicrotasks();
+    expect(sessionReplyMock.mock.calls.length).toBe(0);
+    killWorker(ds);
+  });
+});

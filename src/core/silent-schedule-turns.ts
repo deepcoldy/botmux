@@ -156,7 +156,7 @@ export function isSilentScheduledTurn(
   ds: DaemonSession,
   turnId?: string,
   now = Date.now(),
-  opts?: { directSubmit?: boolean },
+  opts?: { directSubmit?: boolean; busyFrame?: boolean },
 ): boolean {
   const run = turnId ? ds.session?.scheduledRuns?.[turnId]
     ?? (ds.session?.scheduledRun?.turnId === turnId ? ds.session.scheduledRun : undefined) : undefined;
@@ -171,8 +171,14 @@ export function isSilentScheduledTurn(
   // its trailing idle frame. Rebind only while the latest silent admission is
   // still newer than every human/non-silent admission; explicit direct-submit
   // evidence bypasses this inference, never an exact silent turn id or the
-  // dedicated deferred-run fence above.
-  if (!turnId) return opts?.directSubmit === true ? false : hasTrailingUnattributedSilentSchedule(ds, now);
+  // dedicated deferred-run fence above. The inference is for the trailing IDLE
+  // tail: a live busy/working frame is new execution (native-wake / human
+  // pre-ready submit) and must stay visible; stale busy residue is handled by
+  // the earlier stale-post-terminal gate, not by this idle-tail rebinding.
+  if (!turnId) {
+    if (opts?.directSubmit === true || opts?.busyFrame === true) return false;
+    return hasTrailingUnattributedSilentSchedule(ds, now);
+  }
   const armedAt = ds.silentScheduledTurns?.get(turnId);
   if (armedAt === undefined) return false;
   if (now - armedAt <= SILENT_TURN_TTL_MS) return true;
