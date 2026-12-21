@@ -788,6 +788,24 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(detailsSnapshot(h.ds, 'codex-app').executionDetails?.count).toBe(1);
   });
 
+  it('omits the details button after automatic display opened the native bubble', async () => {
+    progressConfig.cotEnabled = true;
+    const h = setup('p2p', 'codex-app', false, false, {
+      currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: '__posting__', workerReady: true,
+    });
+    h.start();
+    const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'id', message_id: 'om_native' } }));
+    vi.mocked(getBotClient).mockReturnValue({ request } as any);
+    let posted!: () => void;
+    trackStartingCardPublication(h.ds, new Promise<void>(resolve => { posted = resolve; }));
+    h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
+      entries: [{ kind: 'tool_call', id: 't', name: 'shell', args: '{}' }] });
+    h.ds.streamCardId = 'om_ready';
+    posted();
+    await vi.waitFor(() => expect(JSON.stringify(request.mock.calls)).toContain('TOOL_CALL_START'));
+    expect(detailsSnapshot(h.ds, 'codex-app').executionDetails).toBeUndefined();
+  });
+
   it.each([
     ['current', 'generic'],
     ['replaced', 'generic'],
@@ -945,6 +963,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
       finish();
       await vi.waitFor(() => expect(h.ds.lastThinkingUpdate).toBeUndefined());
       if (phase === 'slow') await advance(16_000);
+      expect(request).not.toHaveBeenCalled();
     }
     h.ds.streamCardId = undefined;
     fail();

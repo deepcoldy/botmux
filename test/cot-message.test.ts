@@ -120,6 +120,25 @@ describe('Codex App execution details on demand', () => {
     expect(creates()).toBe(0);
   });
 
+  it('stays silent for implicit events after the card is gone until a real click', async () => {
+    const ds = main();
+    expect(deferCodexAppDetails(ds, upd([tool]))).toBe('refresh');
+    const token = codexAppDetailsButton(ds)!.token;
+    // A withdrawn/expired card clears its reference; the next worker event is
+    // routed straight to the native publisher. cot stays off, so the retained
+    // snapshot must not authorize an implicit bubble.
+    ds.streamCardId = undefined;
+    expect(handleCotThinkingUpdate(ds, upd([tool, result]))).toBe(false);
+    await flush();
+    await flush();
+    expect(creates()).toBe(0);
+    // The explicit click remains the only way to open the retained snapshot.
+    expect(openCodexAppDetails(ds, token)).toBe('opening');
+    await flush();
+    await flush();
+    expect(creates()).toBe(1);
+  });
+
   it('waits for a click, creates once and streams later entries into the same bubble', async () => {
     const ds = main();
     expect(deferCodexAppDetails(ds, upd([tool]))).toBe('refresh');
