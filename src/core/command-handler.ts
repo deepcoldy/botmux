@@ -177,6 +177,7 @@ import {
   removeVcMeetingPreparationsForApp,
 } from '../services/vc-meeting-preparations-store.js';
 import { bindOncall, unbindOncall, getOncallStatus } from '../services/oncall-store.js';
+import { BotMemoryError } from '../services/bot-memory.js';
 import {
   CONFIG_FIELDS, findConfigField, settableFieldKeys, parseBooleanValue,
   applyConfigField, setBotAllowedUsers, getConfigSnapshot, getConfigCardData, coerceConfigValue, type ConfigEffect,
@@ -7981,7 +7982,22 @@ export async function handleCommand(
             break;
           }
           const resolvedPath = validation.resolvedPath;
-          const result = await bindOncall(appId, chatId, target);
+          let result: Awaited<ReturnType<typeof bindOncall>>;
+          try {
+            result = await bindOncall(appId, chatId, target);
+          } catch (error) {
+            if (error instanceof BotMemoryError) {
+              logger.warn(`[${logTag}] /oncall bind coordinator error chat=${chatId} code=${error.code}`);
+              await sessionReply(
+                rootId,
+                error.code === 'lock_timeout'
+                  ? t('cmd.oncall.lock_timeout', undefined, loc)
+                  : t('cmd.oncall.bind_failed', { reason: error.code }, loc),
+              );
+              break;
+            }
+            throw error;
+          }
           if (!result.ok) {
             if (result.reason === 'bot_not_in_config') {
               await sessionReply(rootId, t('cmd.oncall.bind_failed_no_bot', undefined, loc));
@@ -8007,7 +8023,22 @@ export async function handleCommand(
         }
 
         if (sub === 'unbind' || sub === '解绑') {
-          const result = await unbindOncall(appId, chatId);
+          let result: Awaited<ReturnType<typeof unbindOncall>>;
+          try {
+            result = await unbindOncall(appId, chatId);
+          } catch (error) {
+            if (error instanceof BotMemoryError) {
+              logger.warn(`[${logTag}] /oncall unbind coordinator error chat=${chatId} code=${error.code}`);
+              await sessionReply(
+                rootId,
+                error.code === 'lock_timeout'
+                  ? t('cmd.oncall.lock_timeout', undefined, loc)
+                  : t('cmd.oncall.unbind_failed', { reason: error.code }, loc),
+              );
+              break;
+            }
+            throw error;
+          }
           if (!result.ok) {
             await sessionReply(rootId, t('cmd.oncall.unbind_failed', { reason: result.reason }, loc));
             break;
