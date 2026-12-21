@@ -96,22 +96,48 @@ export function resolveDeferredScheduledTurnId(ds: DaemonSession, turnId?: strin
 }
 
 function hasTrailingUnattributedSilentSchedule(ds: DaemonSession, now: number): boolean {
-  const latest = ds.latestSilentScheduledTurn;
-  if (!latest || latest.seq <= (ds.lastNonSilentTurnSeq ?? 0)) return false;
-  if (!isSilentScheduledTurn(ds, latest.turnId, now)) return false;
-
-  // Admission alone is insufficient: the silent turn may still be queued
-  // behind the human turn whose tail just arrived. Require positive evidence
-  // that this exact silent turn owned execution on the current worker, or has
-  // already crossed its own terminal boundary.
+  const lastNonSilentSeq = ds.lastNonSilentTurnSeq ?? 0;
   const currentGeneration = ds.workerGeneration ?? ds.session.workerGeneration;
   const screenTurnId = ds.lastScreenTurnGeneration !== undefined
     && ds.lastScreenTurnGeneration === currentGeneration
     ? ds.lastScreenTurnId : undefined;
-  const silentOwnedExecution = screenTurnId === latest.turnId
-    || (ds.lastTurnTerminalTurnId === latest.turnId && ds.lastTurnTerminalStatus !== undefined)
-    || ds.terminalIdentityTurnIds?.has(latest.turnId) === true;
-  if (!silentOwnedExecution) return false;
+
+  // Pick the newest silent admission that itself owns execution/terminal
+  // evidence. The newest *armed* turn may only be queued behind an earlier
+  // executed turn; its lack of evidence must not hide the earlier turn's tail
+  // (A executed → B queued → A terminal → A idle). Walk admissions in
+  // descending sequence order and skip ones with no ownership evidence.
+  const candidates: { turnId: string; seq: number }[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (turnId: string | undefined, seq: number | undefined): void => {
+    if (!turnId || seen.has(turnId)) return;
+    seen.add(turnId);
+    candidates.push({ turnId, seq: seq ?? 0 });
+  };
+  if (ds.latestSilentScheduledTurn) {
+    addCandidate(ds.latestSilentScheduledTurn.turnId, ds.latestSilentScheduledTurn.seq);
+  }
+  for (const [turnId, meta] of ds.silentScheduledTurnMeta ?? new Map()) {
+    addCandidate(turnId, meta?.seq);
+  }
+  for (const turnId of ds.silentScheduledTurns?.keys() ?? []) {
+    addCandidate(turnId, ds.silentScheduledTurnMeta?.get(turnId)?.seq);
+  }
+  candidates.sort((a, b) => b.seq - a.seq);
+
+  let ownedTurnId: string | undefined;
+  for (const candidate of candidates) {
+    if (candidate.seq <= lastNonSilentSeq) continue;
+    if (!isSilentScheduledTurn(ds, candidate.turnId, now)) continue;
+    const ownsExecution = screenTurnId === candidate.turnId
+      || (ds.lastTurnTerminalTurnId === candidate.turnId && ds.lastTurnTerminalStatus !== undefined)
+      || ds.terminalIdentityTurnIds?.has(candidate.turnId) === true;
+    if (ownsExecution) {
+      ownedTurnId = candidate.turnId;
+      break;
+    }
+  }
+  if (!ownedTurnId) return false;
 
   // A queued silent turn must not inherit the tail of the human turn that is
   // still executing ahead of it. Busy screen provenance is generation-scoped;

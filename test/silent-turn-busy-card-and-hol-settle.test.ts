@@ -359,6 +359,44 @@ describe('idle trailing-frame card-post fence', () => {
     killWorker(ds);
   });
 
+  it('keeps an executed earlier silent turn quiet when a newer silent turn is only queued', async () => {
+    // A executed (screen + terminal evidence); B is armed/queued behind A but
+    // has no execution/terminal evidence. A's unattributed idle tail must stay
+    // silent even though latestSilentScheduledTurn points at B.
+    const cap = installCapSuspension();
+    const queued = 'schedule:313abc:run-2';
+    const ds = setupDs({
+      streamCardId: undefined,
+      streamCardPending: false,
+      currentTurnId: SILENT_HOST,
+      lastScreenStatus: 'working',
+    });
+    cap.bind(ds);
+    noteNonSilentTurnActivity(ds);
+    armSilentScheduledTurn(ds, SILENT_HOST);
+    ds.lastScreenTurnId = SILENT_HOST;
+    ds.lastScreenTurnGeneration = 1;
+    ds.lastTurnTerminalTurnId = SILENT_HOST;
+    ds.lastTurnTerminalStatus = 'completed';
+    ds.terminalIdentityTurnIds = new Set([SILENT_HOST]);
+    ds.lastScreenTurnId = undefined;
+    ds.lastScreenTurnGeneration = undefined;
+    armSilentScheduledTurn(ds, queued);
+    sessionReplyMock.mockClear();
+    vi.mocked(deleteMessage).mockClear();
+
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'A trailing prompt ready', status: 'idle', turnId: undefined,
+    });
+    await flushMicrotasks();
+
+    expect({
+      posts: sessionReplyMock.mock.calls.length,
+      recalls: vi.mocked(deleteMessage).mock.calls.length,
+    }).toEqual({ posts: 0, recalls: 0 });
+    killWorker(ds);
+  });
+
   it.each([
     ['a newer current turn', { currentTurnId: 'om_new_human', frameTurnId: undefined }],
     ['an explicit other frame turn', { currentTurnId: VISIBLE_TURN, frameTurnId: 'om_other_turn' }],
