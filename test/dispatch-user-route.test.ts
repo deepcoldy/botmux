@@ -297,6 +297,52 @@ describe('cross-chat dispatch follow-up', () => {
     expect(h.send).toHaveBeenCalledOnce();
   });
 
+  it('keeps the newer turn when the first accepted kickoff returns last', async () => {
+    const launch = (turnId: string) => {
+      const h = harness({ originTurnId: turnId, targetAppIds: [] });
+      Object.assign(h.ds.session, source);
+      h.ds.managedTurnOrigin.turnId = h.ds.activeInteractiveTurn.turnId = turnId;
+      return h;
+    };
+    const old = launch('om_old');
+    const fresh = launch('om_new');
+    const accepted = Promise.withResolvers<void>();
+    const receipt = Promise.withResolvers<string>();
+    old.send.mockImplementationOnce(() => {
+      accepted.resolve();
+      return receipt.promise;
+    });
+    const pending = old.run();
+    await accepted.promise;
+    fresh.send.mockResolvedValueOnce('om_new_post');
+    expect((await fresh.run()).status).toBe(200);
+    const admitted = resolve('om_root');
+    expect(admitted).toMatchObject({ sourceTurnId: 'om_new', sourceReceiptMessageId: 'om_new_post' });
+    receipt.resolve('om_old_post');
+    expect((await pending).status).toBe(200);
+    expect(resolve('om_root')).toEqual(admitted);
+    expect(resolve('om_old_post')).toEqual(admitted);
+  });
+
+  it('deduplicates direct launches by operation across A → B → A in one turn', () => {
+    const other = { ...source, sessionId: 'other' };
+    const lookup = () => resolveCrossChatFollowedThread({ dataDir, larkAppId: source.larkAppId,
+      chatId: local.chatId, candidateRootIds: ['om_root'], sessions: [source, other] });
+    const launch = (sessionId: string, dispatchId: string, sentAtMs: number) => {
+      expect(recordDispatchFollowThread({ dataDir, sessionId, dispatchId, sentAtMs,
+        sourceTurnId: 'om_same', followThreadEpoch: source.followThreadEpoch,
+        targetChatId: local.chatId, messageId: 'om_root' })).toBe(true);
+    };
+    launch(source.sessionId, 'a1', 1000);
+    launch(other.sessionId, 'b1', 2000);
+    launch(source.sessionId, 'a1', 2500);
+    expect(lookup()?.sourceSessionId).toBe(other.sessionId);
+    launch(source.sessionId, 'a2', 3000);
+    expect(lookup()?.sourceSessionId).toBe(source.sessionId);
+    launch(source.sessionId, 'a2', 4000);
+    expect(readFileSync(crossChatFollowThreadPath(dataDir, source.sessionId), 'utf8').trim().split('\n')).toHaveLength(2);
+  });
+
   it('resolves old parents to the same latest dispatcher as the daemon root recheck', async () => {
     const other = { ...source, sessionId: 'other', chatId: 'oc_other', rootMessageId: 'oc_other' };
     const activeSessions = new Map([source, other].map(session => [session.chatId, { ...session, session }]));
@@ -308,10 +354,10 @@ describe('cross-chat dispatch follow-up', () => {
     });
     const lookup = (candidate = 'om_root') => findCrossChatFollowedThread([candidate], local.chatId, source.larkAppId);
     const reply = () => ({ larkAppId: source.larkAppId, messageId: 'om_reply', crossChatThreadFollowUp: lookup('om_post_1') });
-    const now = vi.spyOn(Date, 'now');
+    const now = vi.spyOn(performance, 'now');
     try {
       for (const [index, caller] of [source, other, source].entries()) {
-        now.mockReturnValue(1700000000000 + index);
+        now.mockReturnValue(1000 + index);
         const turnId = 'om_human_' + index;
         const h = harness({ sessionId: caller.sessionId, originTurnId: turnId, targetAppIds: [] });
         h.ds.chatId = caller.chatId;
@@ -335,7 +381,7 @@ describe('cross-chat dispatch follow-up', () => {
       expect(resolve('om_post_2')).toBeNull();
       expect(isCurrent(admitted)).toBe(false);
       expect(recordCrossChatFollowThreadBinding(dataDir, source.sessionId, {
-        sentAtMs: Date.now(), deliveryKind: 'detoured_send', targetChatId: local.chatId,
+        sentAtMs: performance.timeOrigin + 2000, deliveryKind: 'detoured_send', targetChatId: local.chatId,
         targetRootMessageId: local.rootMessageId, messageId: 'om_reopen',
         crossChatFollowThread: 'at', followThreadEpoch: source.followThreadEpoch,
       })).toBe(true);

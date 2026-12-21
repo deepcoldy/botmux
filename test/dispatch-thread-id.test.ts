@@ -329,7 +329,7 @@ describe('direct topic launches', () => {
     if (!follows) expect(record).not.toHaveBeenCalled();
     else expect(record).toHaveBeenCalledWith(expect.objectContaining({
       sessionId: model ? 'another' : 'source', sourceTurnId: model ? undefined : 'om_source',
-      messageId: h.root, targetChatId: chat, followThreadEpoch: 'e1',
+      messageId: h.root, targetChatId: chat, followThreadEpoch: 'e1', dispatchId: 'launch',
     }));
   });
 });

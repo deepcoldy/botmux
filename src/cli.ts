@@ -20848,11 +20848,11 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const followDirectDispatch = (messageId: string, targetRootMessageId?: string) => {
+  const followDirectDispatch = (sentAtMs: number, messageId: string, binding: { targetRootMessageId: string } | { dispatchId: string }) => {
     if (targetChatId !== s.chatId && !recordDispatchFollowThread({
       dataDir: resolveDataDir(), sessionId: sid, followThreadEpoch: s.followThreadEpoch,
       sourceTurnId: dispatchContext?.sessionId === sid ? dispatchTurnId : undefined,
-      targetChatId, messageId, targetRootMessageId, sentAtMs: Date.now(),
+      targetChatId, messageId, sentAtMs, ...binding,
     })) {
       console.warn(`[dispatch] follow binding failed session=${sid} message=${messageId}`);
     }
@@ -20905,13 +20905,14 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const prepared = await coordinator.prepare(request);
     if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
     if (startTopic) await assertDispatchOriginLive();
+    const sentAtMs = performance.timeOrigin + performance.now();
     const started = await coordinator.start(dispatchId);
     if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
     const operation = started.operation;
     // Direct launches bypass the daemon kickoff post. Their only Lark anchor
     // is the topic root (kickoffTurnId belongs to the source conversation).
     if ((operation.state === 'awaiting_proof' || operation.state === 'delivery_unknown') && operation.rootMessageId) {
-      followDirectDispatch(operation.rootMessageId);
+      followDirectDispatch(sentAtMs, operation.rootMessageId, { dispatchId });
     }
     const launchStage = sharedLaunchStage(prepared.operation.state, operation.state);
     return {
@@ -21191,8 +21192,9 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         throw new Error(`dispatch_chat_mismatch: ${intoRoot} is not in ${targetChatId}`);
       }
       const prime = buildRepoPrimeText({ path: repo!, bots });
+      const sentAtMs = performance.timeOrigin + performance.now();
       const primeId = await replyMessage(appId, intoRoot, prime.text, 'text', true, undefined, undefined, dispatchWriteOptions);
-      followDirectDispatch(primeId, intoRoot);
+      followDirectDispatch(sentAtMs, primeId, { targetRootMessageId: intoRoot });
       console.log(JSON.stringify({
         success: true,
         sourceSessionId: sid,
@@ -21331,8 +21333,9 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     let primeId: string | undefined;
     if (repo) {
       const prime = buildRepoPrimeText({ path: repo, bots });
+      const sentAtMs = performance.timeOrigin + performance.now();
       primeId = await replyMessage(appId, seedId, prime.text, 'text', true, undefined, undefined, dispatchWriteOptions);
-      followDirectDispatch(primeId, seedId);
+      followDirectDispatch(sentAtMs, primeId, { targetRootMessageId: seedId });
     }
 
     // 3. Brief kickoff — reply_in_thread @-ing the bots so each spawns its own

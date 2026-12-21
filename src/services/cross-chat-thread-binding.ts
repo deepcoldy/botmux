@@ -217,6 +217,7 @@ export function resolveCrossChatFollowedThread(input: {
     // tombstone must win even if the wall clock moves backward between writes.
     const latestByCanonicalRoot = new Map<string, BridgeSendMarker>();
     for (const marker of markers) {
+      if (marker.followThreadAliasOnly) continue;
       const matched = (marker.messageId && rootSet.has(marker.messageId))
         || (marker.targetRootMessageId && rootSet.has(marker.targetRootMessageId));
       if (!matched) continue;

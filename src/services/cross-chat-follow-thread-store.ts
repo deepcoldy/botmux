@@ -52,6 +52,7 @@ interface FollowAtInput {
   targetRootMessageId?: string;
   followThreadEpoch?: string;
   sourceTurnId?: string;
+  dispatchId?: string;
 }
 
 /** Backfill a missing at binding after a replayed provider success. Existing
@@ -84,11 +85,11 @@ function writeFollowAt(input: FollowAtInput, mode: 'dispatch' | 'replay'): boole
             && record.targetChatId === input.targetChatId
             && record.followThreadEpoch === input.followThreadEpoch
             && (record.messageId === canonicalRoot || record.targetRootMessageId === canonicalRoot)) {
-            // A delivery retry must not promote an old kickoff over a newer one.
-            // Direct launches reuse the root, so distinguish their source turns.
-            if (mode === 'dispatch' && record.messageId === input.messageId
-              && (input.targetRootMessageId || record.sourceTurnId === input.sourceTurnId)) return true;
-            latest = record;
+            // Direct launches share a topic root even across distinct operations.
+            if (mode === 'dispatch' && (input.dispatchId
+              ? record.deliveryId === input.dispatchId
+              : record.messageId === input.messageId)) return true;
+            if (!record.followThreadAliasOnly) latest = record;
           }
         }
       }
@@ -124,6 +125,9 @@ function writeFollowAt(input: FollowAtInput, mode: 'dispatch' | 'replay'): boole
         sentAtMs: input.sentAtMs,
         deliveryKind: 'detoured_send',
         messageId: input.messageId,
+        deliveryId: input.dispatchId,
+        // Keep the parent → root mapping even when a newer dispatch already won.
+        ...(latest && latest.sentAtMs >= input.sentAtMs ? { followThreadAliasOnly: true } : {}),
         targetChatId: input.targetChatId,
         ...(input.targetRootMessageId ? { targetRootMessageId: input.targetRootMessageId } : {}),
         crossChatFollowThread: 'at',
@@ -217,6 +221,8 @@ function appendCrossChatFollowThreadBindingUnlocked(
     sessionId,
     deliveryKind: 'detoured_send',
     ...(marker.messageId ? { messageId: marker.messageId } : {}),
+    ...(marker.deliveryId ? { deliveryId: marker.deliveryId } : {}),
+    ...(marker.followThreadAliasOnly ? { followThreadAliasOnly: true } : {}),
     targetChatId: marker.targetChatId!,
     ...(marker.targetRootMessageId ? { targetRootMessageId: marker.targetRootMessageId } : {}),
     crossChatFollowThread: marker.crossChatFollowThread!,
