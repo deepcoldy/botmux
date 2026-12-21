@@ -1132,6 +1132,30 @@ export function stripLeadingMentions(content: string, mentions?: { name: string 
 }
 
 /**
+ * 命令车道的提及归一化，新话题 / 话题回复两条入口共用同一个缝：
+ *
+ * 1. {@link stripLeadingMentions} 按**位置**剥掉开头连续的 @（谁的都剥），让
+ *    `@bot /cmd` 能被识别成命令；
+ * 2. {@link stripBotMentions} 再按**身份**剥掉任意位置对**本 bot** 的 @，让
+ *    `/login bytedcli @bot` 这种结尾寻址不占住一个参数位。其它成员 / 其它 bot
+ *    的 @ 一律保留，它们可能是有意义的命令参数。
+ *
+ * 只做文本归一化：结构化 `mentions` 数组原样保留，按提及身份取目标的命令
+ * （/grant、/invite 等）仍从 `message.mentions` 解析。
+ */
+export function stripCommandLaneMentions(
+  content: string,
+  mentions: readonly LooseMention[] | undefined,
+  self: { botOpenId?: string; larkAppId?: string },
+): string {
+  return stripBotMentions(
+    stripLeadingMentions(content, mentions as { name: string }[] | undefined),
+    mentions,
+    self,
+  );
+}
+
+/**
  * Dispatcher 路由侧复刻 daemon **命令车道**对入站消息的渲染：即 daemon 在
  * `handleNewTopicAdmitted` / `handleThreadReplyAdmitted` 里做斜杠判定前看到的
  * `parsed.content`（post 标题拼成首行、段落以 `\n` 连接、`at`→`@user_name`

@@ -7,7 +7,7 @@
  * Run:  pnpm vitest run test/message-parser.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, isFooterOnlyBotCardMention, steerDirectiveMentionNames, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, resolveEventCard, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
+import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, stripCommandLaneMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, isFooterOnlyBotCardMention, steerDirectiveMentionNames, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, resolveEventCard, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
 import { parseBotSteerDirective } from '../src/core/bot-steer-directive.js';
 import { replyFooterPresentation } from '../src/services/reply-card-render.js';
 import { buildMarkdownCard, buildReplyCardFooter, buildCanonicalFinalReplyCard, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
@@ -2893,6 +2893,62 @@ describe('stripBotMentions', () => {
   it('保留正文换行，只压同一行内的空白', () => {
     expect(stripBotMentions('标题\n/t @Claude 第一行\n  第二行', [selfMention], SELF))
       .toBe('标题\n/t 第一行\n  第二行');
+  });
+});
+
+// ─── stripCommandLaneMentions（两条 daemon 命令入口共用的命令车道归一化）─────
+// 回归 #5808：命令尾部的本 bot @ 曾只被 stripLeadingMentions 放过，变成多余的
+// 命令参数（如 /login bytedcli eu-ttp @bot 被当成多了一个 token）。
+describe('stripCommandLaneMentions', () => {
+  const SELF = { botOpenId: 'ou_self_bot', larkAppId: 'cli_self_app' };
+  const selfMention = { name: '测试机器人', openId: 'ou_self_bot', appId: 'cli_self_app' };
+  const otherBot = { name: '其他机器人', openId: 'ou_other_bot' };
+  const human = { name: '张三', openId: 'ou_human' };
+
+  it('剥掉命令尾部的本 bot @（#5808 原始场景）', () => {
+    expect(stripCommandLaneMentions('/login bytedcli eu-ttp @测试机器人', [selfMention], SELF))
+      .toBe('/login bytedcli eu-ttp');
+  });
+
+  it('开头的本 bot @ 与尾部的本 bot @ 都剥掉', () => {
+    expect(stripCommandLaneMentions('@测试机器人 /login bytedcli eu-ttp', [selfMention], SELF))
+      .toBe('/login bytedcli eu-ttp');
+    expect(stripCommandLaneMentions('@测试机器人 /login bytedcli @测试机器人', [selfMention], SELF))
+      .toBe('/login bytedcli');
+  });
+
+  it('句中的本 bot @ 剥掉且不粘连两侧文字', () => {
+    expect(stripCommandLaneMentions('/login bytedcli @测试机器人 eu-ttp', [selfMention], SELF))
+      .toBe('/login bytedcli eu-ttp');
+  });
+
+  it('保留其他成员 / 其它 bot 的 @ —— 它们可能是命令参数', () => {
+    expect(stripCommandLaneMentions('/grant @张三 @测试机器人', [human, selfMention], SELF))
+      .toBe('/grant @张三');
+    expect(stripCommandLaneMentions('/x 让 @其他机器人 处理 @测试机器人', [otherBot, selfMention], SELF))
+      .toBe('/x 让 @其他机器人 处理');
+  });
+
+  it('开头连续的任意身份 @ 仍按位置剥掉（兼容 @bot /cmd）', () => {
+    expect(stripCommandLaneMentions('@其他机器人 @测试机器人 /stop', [otherBot, selfMention], SELF))
+      .toBe('/stop');
+  });
+
+  it('mentions 缺失时只做前导兜底，不臆造尾部身份', () => {
+    expect(stripCommandLaneMentions('/login bytedcli eu-ttp @测试机器人', undefined, SELF))
+      .toBe('/login bytedcli eu-ttp @测试机器人');
+    expect(stripCommandLaneMentions('@测试机器人 /login', undefined, SELF))
+      .toBe('/login');
+  });
+
+  it('mentions 里没有匹配本 bot 的身份时，尾部 @ 原样保留', () => {
+    expect(stripCommandLaneMentions('/login x @其他机器人', [otherBot], SELF))
+      .toBe('/login x @其他机器人');
+  });
+
+  it('对同一文本重复归一化结果不变（与话题头二次剥离幂等）', () => {
+    const once = stripCommandLaneMentions('/login bytedcli @测试机器人', [selfMention], SELF);
+    expect(stripCommandLaneMentions(once, [selfMention], SELF)).toBe(once);
   });
 });
 

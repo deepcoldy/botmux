@@ -461,7 +461,7 @@ import { setTurnResultRuntime } from './core/turn-result-runtime.js';
 import { setUsageLedgerPricingResolver, setUsageLedgerProviderResolver, setUsageLedgerRecordSink } from './services/usage-ledger.js';
 import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.js';
 import { resolvePricingConfig } from './services/model-pricing.js';
-import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
+import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripCommandLaneMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
 import { getGroupContextSettings, groupContextBlocksHistory } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn, captureNativeGroupContextInput } from './services/group-context-runtime.js';
@@ -32821,13 +32821,12 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   const followupContent = parsed.content.trim();
   let content = composeForwardFollowupContent(forwardSeedContent, followupContent);
-  // Strip leading @ mentions and any @ of this bot so both "@bot /oncall bind"
-  // and "/login bytedcli eu-ttp @bot" reach the command parser without treating
-  // the bot address as a command argument. Other people/bots' @ mentions stay
-  // in the command lane because they may be meaningful arguments.
+  // 命令车道：先按位置剥前导 @（任意身份），再按身份剥本 bot 的任意位置 @，
+  // 于是 "@bot /oncall bind" 与 "/login bytedcli eu-ttp @bot" 都不会把寻址
+  // 当成命令参数。其他人/机器人的 @ 保留（可能是有效参数）。
   const selfBotForCommand = getBot(larkAppId);
-  let cmdContent = stripBotMentions(
-    stripLeadingMentions(newTopicCommandLane, followupMentions),
+  let cmdContent = stripCommandLaneMentions(
+    newTopicCommandLane,
     followupMentions,
     { botOpenId: selfBotForCommand.botOpenId, larkAppId },
   );
@@ -35901,13 +35900,13 @@ async function handleThreadReplyAdmittedInner(
   };
 
   let content = ctx.substituteTrigger?.promptText ?? parsed.content.trim();
-  // Strip leading @ mentions and any @ of this bot so a trailing address does
-  // not become an extra daemon-command argument. Other mentions are preserved.
+  // 命令车道与新话题入口共用 stripCommandLaneMentions：前导 @ 按位置剥、本 bot
+  // 的尾部 @ 按身份剥，避免结尾寻址变成多余的命令参数；其他提及保留。
   // threadCommandLane 是免@ 命令模板改写**之前**的正文；没有模板时与 content
   // 逐字相同（见上方 threadCommandPrompt 处的说明）。
   const selfBotForCommand = getBot(larkAppId);
-  let cmdContent = stripBotMentions(
-    stripLeadingMentions(threadCommandLane, followupMentions),
+  let cmdContent = stripCommandLaneMentions(
+    threadCommandLane,
     followupMentions,
     { botOpenId: selfBotForCommand.botOpenId, larkAppId },
   );
