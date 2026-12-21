@@ -14,6 +14,24 @@ function descendants(root: string): string[] {
     return entry.isDirectory() ? [path, ...descendants(path)] : [];
   });
 }
+// Git redirects repository discovery through GIT_DIR / GIT_WORK_TREE /
+// GIT_COMMON_DIR plus object/index/config routing variables. This fixture must
+// create its own metadata inside the temporary cwd even when the caller injects
+// one (git hooks, CI wrappers, an outer worktree); otherwise `git init` writes
+// into the external target — and can reinitialize the source checkout's real
+// gitdir — while the lifecycle assertions still pass. Scrub the whole GIT_*
+// family for this one init spawn only; the nested receiver runs no git calls.
+function isolatedGitInitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase().startsWith('GIT_')) delete env[key];
+  }
+  return env;
+}
+function initIsolatedGitRepository(cwd: string, baseEnv: NodeJS.ProcessEnv = process.env): boolean {
+  const gitInit = spawnSync('git', ['init', '-q'], { cwd, env: isolatedGitInitEnv(baseEnv), stdio: 'pipe' });
+  return gitInit.status === 0;
+}
 function exercise(options: { archive?: boolean; failFinish?: boolean }) {
   const owned = mkdtempSync(join(tmpdir(), 'birth-fixture-hygiene-'));
   const source = process.cwd(), cwd = join(owned, 'repo'), data = join(owned, 'data'), archive = join(owned, 'evidence');
@@ -29,8 +47,7 @@ function exercise(options: { archive?: boolean; failFinish?: boolean }) {
       if (existsSync(join(source, name))) symlinkSync(join(source, name), join(cwd, name));
     }
     if (existsSync(join(source, '.git'))) {
-      const gitInit = spawnSync('git', ['init', '-q'], { cwd, stdio: 'pipe' });
-      if (gitInit.status !== 0) mkdirSync(join(cwd, '.git'), { recursive: true });
+      if (!initIsolatedGitRepository(cwd)) mkdirSync(join(cwd, '.git'), { recursive: true });
     }
     const env: NodeJS.ProcessEnv = { ...process.env, BOTMUX_NO_CLAIM: '1', SESSION_DATA_DIR: data };
     delete env.BIRTH_DIAGNOSTIC_EVIDENCE;
@@ -118,4 +135,22 @@ describe('birth correlation fixture ownership and cleanup', () => {
   it('default real receiver lifecycle leaves no cwd or owned temporary data', () => exercise({}), 180000);
   it('explicit evidence archives the actual receiver data without retaining its working directory', () => exercise({ archive: true }), 180000);
   it('a real finish failure still joins the receiver and cleans only its owned temporary data', () => exercise({ failFinish: true }), 180000);
+});
+
+describe('isolated git init environment', () => {
+  it('keeps git metadata in cwd and never writes an ambient GIT_DIR decoy', () => {
+    const owned = mkdtempSync(join(tmpdir(), 'git-init-env-isolation-'));
+    const cwd = join(owned, 'repo');
+    const decoyGitDir = join(owned, 'decoy.git');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(decoyGitDir, { recursive: true });
+    try {
+      const ok = initIsolatedGitRepository(cwd, { ...process.env, GIT_DIR: decoyGitDir });
+      expect(ok, 'git init must succeed with the GIT_*-scrubbed environment').toBe(true);
+      expect(existsSync(join(cwd, '.git', 'HEAD')), 'git metadata must be created inside the temporary cwd').toBe(true);
+      expect(readdirSync(decoyGitDir), 'an ambient GIT_DIR decoy must not receive any metadata').toEqual([]);
+    } finally {
+      rmSync(owned, { recursive: true, force: true });
+    }
+  });
 });
