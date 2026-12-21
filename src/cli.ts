@@ -16624,13 +16624,13 @@ async function cmdSend(
                 content: canonicalOutput.content,
                 msgType: canonicalOutput.msgType,
                 uuid: deliveryUuid,
-                sendRoot: async (body, type, uuid) => {
+                sendRoot: async (body, type, uuid, onRootTopic) => {
                   await revalidateIsolatedOrigin();
-                  return sendMessage(appId, targetChatId, body, type, uuid, undefined, managedProviderOptions);
+                  return sendMessage(appId, targetChatId, body, type, uuid, undefined, { ...managedProviderOptions, onRootTopic });
                 },
-                sendTitleSeed: async (title, uuid) => {
+                sendTitleSeed: async (title, uuid, onRootTopic) => {
                   await revalidateIsolatedOrigin();
-                  return sendMessage(appId, targetChatId, title, 'text', uuid, undefined, outboundMessageOptions(true));
+                  return sendMessage(appId, targetChatId, title, 'text', uuid, undefined, { ...outboundMessageOptions(true), onRootTopic });
                 },
                 replyRoot: async (root, body, type, uuid) => {
                   await revalidateIsolatedOrigin();
@@ -17401,7 +17401,7 @@ async function cmdSend(
         content,
         msgType,
         uuid,
-        sendRoot: async (body, type, rootUuid) => {
+        sendRoot: async (body, type, rootUuid, onRootTopic) => {
           await revalidateIsolatedOrigin();
           return sendMessage(
             appId,
@@ -17410,15 +17410,15 @@ async function cmdSend(
             type,
             rootUuid,
             hookContext,
-            outboundMessageOptions(!!suppressHook),
+            { ...outboundMessageOptions(!!suppressHook), onRootTopic },
           );
         },
         // The optional title is the root seed and the actual alert follows as
         // its first reply. Do not emit a user outbound hook for presentation-
         // only seed text; the alert itself still goes through the hook path.
-        sendTitleSeed: async (title, rootUuid) => {
+        sendTitleSeed: async (title, rootUuid, onRootTopic) => {
           await revalidateIsolatedOrigin();
-          return sendMessage(appId, targetChatId, title, 'text', rootUuid, undefined, outboundMessageOptions(true));
+          return sendMessage(appId, targetChatId, title, 'text', rootUuid, undefined, { ...outboundMessageOptions(true), onRootTopic });
         },
         replyRoot: async (root, body, type, replyUuid) => {
           await revalidateIsolatedOrigin();

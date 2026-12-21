@@ -1852,7 +1852,8 @@ import { admitScheduledInput } from './scheduled-input-admission.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from './scheduled-send.js';
 import { findScheduleRunTrigger } from '../services/schedule-run-log-store.js';
 import { inheritActiveTurnFinalSuppression, isTriggerFinalSuppressed } from './trigger-final-suppression.js';
-import { writeDeferredTopicBinding } from './deferred-topic-binding.js';
+import { deferredTopicRootFactsFromDetail } from './deferred-topic-claim.js';
+import { readDeferredTopicBinding, writeDeferredTopicBinding } from './deferred-topic-binding.js';
 import {
   currentDeviceIsolationFreezeLease,
   deferWorkerSpawnDuringDeviceIsolation,
@@ -40968,11 +40969,24 @@ function setupWorkerHandlers(
         // Defense in depth for the remote stdout relay: prove the claimed
         // message actually exists in this run's target chat before persisting
         // the host-side binding. This fences fabricated/cross-chat message ids.
-        const claimedChatId = await getMessageChatId(ds.larkAppId, msg.rootMessageId);
-        if (claimedChatId !== ds.chatId) {
+        const detail = await getTopicMessageDetail(ds.larkAppId, msg.rootMessageId, {
+          userCardContent: false, timeoutMs: 10_000,
+        }).catch(() => null);
+        const facts = deferredTopicRootFactsFromDetail(detail, msg.rootMessageId);
+        if (!facts?.chatId || facts.chatId !== ds.chatId) {
           logger.warn(`[${t}] Dropped deferred topic binding outside target chat`);
           break;
         }
+        if (ds.worker !== worker || ds.session.status === 'closed'
+          || ds.session.deferredScheduleRun?.turnId !== msg.turnId) break;
+        // Another relay can finish during the GET. Never redirect a bound run
+        // or erase its verified link when a worker replays an incomplete receipt.
+        const existing = readDeferredTopicBinding(config.session.dataDir, ds.session.sessionId);
+        const threadId = facts.isReply ? undefined : facts.threadId;
+        if (existing && (existing.rootMessageId !== msg.rootMessageId
+          || existing.turnId !== run.turnId || existing.routingAnchor !== run.routingAnchor
+          || existing.larkAppId !== ds.larkAppId || existing.chatId !== ds.chatId
+          || existing.threadId || !threadId)) break;
         writeDeferredTopicBinding(config.session.dataDir, {
           sessionId: ds.session.sessionId,
           turnId: run.turnId,
@@ -40980,7 +40994,8 @@ function setupWorkerHandlers(
           larkAppId: ds.larkAppId,
           routingAnchor: run.routingAnchor,
           rootMessageId: msg.rootMessageId,
-          createdAt: new Date().toISOString(),
+          ...(threadId ? { threadId } : {}),
+          createdAt: existing?.createdAt ?? new Date().toISOString(),
         });
         logger.info(`[${t}] Deferred topic root recorded ${msg.rootMessageId.substring(0, 12)}`);
         break;

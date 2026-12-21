@@ -220,7 +220,7 @@ import { isLoopbackPeer } from '../utils/loopback-peers.js';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleReasoningEffort } from '../services/schedule-store.js';
 import { queryScheduleRunLogs } from '../services/schedule-run-log-store.js';
-import { buildScheduleRunSessionIndex, refreshScheduleRunSession, scheduleRunKey } from '../services/schedule-run-sessions.js';
+import { buildScheduleRunSessionIndex, refreshScheduleRunSession, scheduleRunKey, withDeferredTopicBinding } from '../services/schedule-run-sessions.js';
 import {
   resolveSchedulePrecondition,
   schedulePreconditionTrustedFilesRoot,
@@ -4396,6 +4396,7 @@ const deferredTopicClaims = new DeferredTopicClaimRegistry({
   writeBinding: binding => writeDeferredTopicBinding(config.session.dataDir, binding),
   lookupRoot: async (larkAppId, rootMessageId) => deferredTopicRootFactsFromDetail(
     await getMessageDetail(larkAppId, rootMessageId, { userCardContent: false, timeoutMs: 10_000 }),
+    rootMessageId,
   ),
 });
 
@@ -13086,12 +13087,11 @@ ipcRoute('GET', '/api/schedules/:id/logs', (req, res, p) => {
       // Materialized deferred-topic bindings outlive in-memory session eviction;
       // cache one read per session and compare the exact root.
       const bindingCache = new Map<string, ReturnType<typeof readDeferredTopicBinding>>();
-      const bindingMatchesRoot = (sessionId: string, rootMessageId?: string): boolean => {
-        if (!rootMessageId) return false;
+      const bindingFor = (sessionId: string) => {
         if (!bindingCache.has(sessionId)) {
           bindingCache.set(sessionId, readDeferredTopicBinding(config.session.dataDir, sessionId));
         }
-        return bindingCache.get(sessionId)?.rootMessageId === rootMessageId;
+        return bindingCache.get(sessionId);
       };
       result.logs = result.logs.map(entry => {
         const locations = entry.sessions
@@ -13101,11 +13101,9 @@ ipcRoute('GET', '/api/schedules/:id/logs', (req, res, p) => {
           const refreshed = refreshScheduleRunSession(location, byId.get(location.sessionId), appId);
           // Alias evidence is computed in refresh; the sidecar binding covers
           // sessions no longer held in the in-memory store.
-          const topicBound = refreshed.topicBound === true
-            || bindingMatchesRoot(location.sessionId, refreshed.rootMessageId);
+          const binding = refreshed.rootMessageId ? bindingFor(location.sessionId) : undefined;
           return {
-            ...refreshed,
-            ...(topicBound ? { topicBound: true as const } : {}),
+            ...withDeferredTopicBinding(refreshed, binding, appId),
             brand: getBotBrand(appId),
           };
         }) };
