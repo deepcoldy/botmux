@@ -14,18 +14,41 @@ function descendants(root: string): string[] {
     return entry.isDirectory() ? [path, ...descendants(path)] : [];
   });
 }
+// Git redirects repository discovery through GIT_DIR / GIT_WORK_TREE /
+// GIT_COMMON_DIR plus object/index/config routing variables. This fixture must
+// create its own metadata inside the temporary cwd even when the caller injects
+// one (git hooks, CI wrappers, an outer worktree); otherwise `git init` writes
+// into the external target — and can reinitialize the source checkout's real
+// gitdir — while the lifecycle assertions still pass. Scrub the whole GIT_*
+// family for this one init spawn only; the nested receiver runs no git calls.
+export function isolatedGitInitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase().startsWith('GIT_')) delete env[key];
+  }
+  return env;
+}
+function initIsolatedGitRepository(cwd: string, baseEnv: NodeJS.ProcessEnv = process.env): boolean {
+  const gitInit = spawnSync('git', ['init', '-q'], { cwd, env: isolatedGitInitEnv(baseEnv), stdio: 'pipe' });
+  return gitInit.status === 0;
+}
 function exercise(options: { archive?: boolean; failFinish?: boolean }) {
   const owned = mkdtempSync(join(tmpdir(), 'birth-fixture-hygiene-'));
   const source = process.cwd(), cwd = join(owned, 'repo'), data = join(owned, 'data'), archive = join(owned, 'evidence');
   mkdirSync(cwd); mkdirSync(data); mkdirSync(archive);
   try {
     // Only this temporary cwd can be polluted by the old fixture. Source and
-    // dependencies stay read-only; Git metadata is a private copy, not a link.
+    // dependencies stay read-only; Git metadata is an isolated empty repo in
+    // cwd rather than a recursive copy of the repository's `.git` object store
+    // (hundreds of MB on CI checkouts, which caused massive synchronous disk
+    // I/O across all 3 tests and pushed bun shards past the 120s timeout; #5846).
     for (const name of ['src', 'test', 'scripts', 'node_modules']) symlinkSync(join(source, name), join(cwd, name), 'dir');
     for (const name of ['package.json', 'vitest.config.ts', 'tsconfig.json', 'tsconfig.typecheck.json']) {
       if (existsSync(join(source, name))) symlinkSync(join(source, name), join(cwd, name));
     }
-    if (existsSync(join(source, '.git'))) cpSync(join(source, '.git'), join(cwd, '.git'), { recursive: true });
+    if (existsSync(join(source, '.git'))) {
+      if (!initIsolatedGitRepository(cwd)) mkdirSync(join(cwd, '.git'), { recursive: true });
+    }
     const env: NodeJS.ProcessEnv = { ...process.env, BOTMUX_NO_CLAIM: '1', SESSION_DATA_DIR: data };
     delete env.BIRTH_DIAGNOSTIC_EVIDENCE;
     if (options.archive) env.BIRTH_DIAGNOSTIC_EVIDENCE = archive;
@@ -64,9 +87,10 @@ export default { ...original, test: { ...original.test, projects } };\n`);
       '--reporter=json', `--outputFile=${output}`];
     const started = Date.now();
     // Nested Vitest starts a real receiver and joins every child. Under a full
-    // CI shard the normal cases crossed the old 45s line by <1s while the fault
-    // control completed at 44.5s; keep a real but comfortable process bound.
-    const observed = spawnSync('bun', args, { cwd, env, timeout: 90000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+    // 12-shard self-hosted CI burst, cold startup + nested Bun/Vitest scheduling
+    // can stretch past 90s even without copying `.git`; keep a real but
+    // comfortable bound well inside the outer 180s test timeout (#5846).
+    const observed = spawnSync('bun', args, { cwd, env, timeout: 150000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
     const proof = process.env.ORDINARY_CAPACITY_EVIDENCE;
     if (proof) {
       const directory = join(proof, 'hygiene-nested', options.failFinish ? 'failure' : options.archive ? 'archive' : 'default');
@@ -80,7 +104,7 @@ export default { ...original, test: { ...original.test, projects } };\n`);
       if (options.archive) cpSync(archive, join(directory, 'explicit-evidence'), { recursive: true });
     }
     if (observed.error) {
-      throw new Error(`nested receiver runner failed: ${observed.error.message}\nstdout:\n${observed.stdout ?? ''}\nstderr:\n${observed.stderr ?? ''}`, { cause: observed.error });
+      throw new Error(`nested receiver runner failed after ${Date.now() - started}ms: ${observed.error.message}\nstdout:\n${observed.stdout ?? ''}\nstderr:\n${observed.stderr ?? ''}`, { cause: observed.error });
     }
     if (observed.signal || observed.status === null) throw new Error('nested native fixture did not reach a terminal exit');
     const exit = observed.status;
@@ -108,7 +132,48 @@ export default { ...original, test: { ...original.test, projects } };\n`);
 }
 
 describe('birth correlation fixture ownership and cleanup', () => {
-  it('default real receiver lifecycle leaves no cwd or owned temporary data', () => exercise({}), 120000);
-  it('explicit evidence archives the actual receiver data without retaining its working directory', () => exercise({ archive: true }), 120000);
-  it('a real finish failure still joins the receiver and cleans only its owned temporary data', () => exercise({ failFinish: true }), 120000);
+  it('default real receiver lifecycle leaves no cwd or owned temporary data', () => exercise({}), 180000);
+  it('explicit evidence archives the actual receiver data without retaining its working directory', () => exercise({ archive: true }), 180000);
+  it('a real finish failure still joins the receiver and cleans only its owned temporary data', () => exercise({ failFinish: true }), 180000);
+});
+
+describe('isolated git init environment', () => {
+  it('keeps git metadata in cwd and never writes an ambient GIT_DIR decoy', () => {
+    const owned = mkdtempSync(join(tmpdir(), 'git-init-env-isolation-'));
+    const cwd = join(owned, 'repo');
+    const decoyGitDir = join(owned, 'decoy.git');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(decoyGitDir, { recursive: true });
+    try {
+      const ok = initIsolatedGitRepository(cwd, { ...process.env, GIT_DIR: decoyGitDir });
+      expect(ok, 'git init must succeed with the GIT_*-scrubbed environment').toBe(true);
+      expect(existsSync(join(cwd, '.git', 'HEAD')), 'git metadata must be created inside the temporary cwd').toBe(true);
+      expect(readdirSync(decoyGitDir), 'an ambient GIT_DIR decoy must not receive any metadata').toEqual([]);
+    } finally {
+      rmSync(owned, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('isolatedGitInitEnv scrubbing', () => {
+  it('removes the whole GIT_* family regardless of case, keeps unrelated vars, and does not mutate input', () => {
+    const base: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin', HOME: '/home/tester',
+      GIT_DIR: '/decoy/dir',
+      GIT_WORK_TREE: '/decoy/work',
+      GIT_COMMON_DIR: '/decoy/common',
+      GIT_OBJECT_DIRECTORY: '/decoy/objects',
+      GIT_INDEX_FILE: '/decoy/index',
+      GIT_CONFIG_GLOBAL: '/decoy/gitconfig',
+      git_dir: '/decoy/lower-dir',
+      Git_Config: '/decoy/mixed-config',
+      GIT_AUTHOR_NAME: 'Not The Reviewer',
+    };
+    const snapshot = { ...base };
+    const env = isolatedGitInitEnv(base);
+    expect(Object.keys(env).every(key => !key.toUpperCase().startsWith('GIT_')), 'every GIT_* route/identity variable must be stripped').toBe(true);
+    expect(env.PATH).toBe('/usr/bin');
+    expect(env.HOME).toBe('/home/tester');
+    expect(base).toEqual(snapshot);
+  });
 });
