@@ -38,7 +38,7 @@ export function isSharedAdoptSession(
     || isSharedAdoptPersistedSession(ds.session);
 }
 
-type RestartSession = Pick<DaemonSession, 'session' | 'adoptedFrom' | 'initConfig'>;
+type RestartSession = Pick<DaemonSession, 'session' | 'adoptedFrom' | 'initConfig' | 'nativeCliSessionIdPersistenceFailed'>;
 
 /** External terminal adoption keeps its legacy internal restart IPC contract:
  * launch settings may be merged, but the worker must never replace the user's pane. */
@@ -49,7 +49,8 @@ export function isExternalTerminalAdoptSession(ds: RestartSession): boolean {
 /** Only the local client is replaceable. A terminal adoption always takes precedence. */
 export function isRestartableSharedClient(ds: RestartSession): boolean {
   const { session, initConfig } = ds;
-  if (isExternalTerminalAdoptSession(ds) || !session.cliSessionId?.trim()) return false;
+  if (ds.nativeCliSessionIdPersistenceFailed !== undefined
+    || isExternalTerminalAdoptSession(ds) || !session.cliSessionId?.trim()) return false;
   const { cliId, cliSessionId, existingAppServerEndpoint, sharedServer } = session;
   if (initConfig && (initConfig.cliId !== cliId || initConfig.cliSessionId !== cliSessionId
     || initConfig.existingAppServerEndpoint !== existingAppServerEndpoint

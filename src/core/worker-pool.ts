@@ -37651,7 +37651,11 @@ function setupWorkerHandlers(
             // The worker already advanced its own init snapshot before publishing;
             // leave this one stale on write failure so restart classification fails closed.
             if (ds.initConfig) ds.initConfig.cliSessionId = msg.cliSessionId;
+            ds.nativeCliSessionIdPersistenceFailed = undefined;
           } catch (error) {
+            // updateSession restores the durable row on failure, which can make
+            // session/init look valid again although the worker already advanced.
+            ds.nativeCliSessionIdPersistenceFailed = msg.cliSessionId;
             if (managedImportNativeHandoff) {
               ds.adoptedFrom = managedImportNativeHandoff.runtime;
               ds.session.adoptedFrom = managedImportNativeHandoff.persisted;

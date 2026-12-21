@@ -612,10 +612,17 @@ describe('new topics on the existing shared server', () => {
     ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
     forkWorker(ds, 'first', false);
     const worker = forkMock.mock.results.at(-1)!.value;
-    vi.mocked(sessionStore.updateSession).mockImplementationOnce(() => { throw new Error('native-id store busy'); });
+    vi.mocked(sessionStore.updateSession).mockImplementationOnce(() => {
+      // Match the real store's failure semantics: the live row is restored to
+      // the durable old identity even though the worker already advanced.
+      ds.session.cliSessionId = 'native-before-clear';
+      throw new Error('native-id store busy');
+    });
     worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-after-clear' });
     await new Promise(resolve => setTimeout(resolve, 20));
+    expect(ds.session.cliSessionId).toBe('native-before-clear');
     expect(ds.initConfig?.cliSessionId).toBe('native-before-clear');
+    expect(ds.nativeCliSessionIdPersistenceFailed).toBe('native-after-clear');
     try {
       const request = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() });
       expect(request?.startFailure).toBeDefined();

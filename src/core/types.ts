@@ -314,6 +314,9 @@ export interface DaemonSession {
   cliLaunchNoticeLatest?: import('../services/cli-launch-notice-delivery.js').CliLaunchNoticeSessionState['cliLaunchNoticeLatest'];
   workingDir?: string;
   initConfig?: Extract<DaemonToWorker, { type: 'init' }>;   // stored for restart
+  /** Native identity whose daemon persistence last failed. The worker may already
+   * have advanced even when the store rolled session/init back to the old id. */
+  nativeCliSessionIdPersistenceFailed?: string;
   /** Actual turn-terminal capability reported by a correlated, successful
    *  in-place restart. Scoped to that worker generation: a refork invalidates
    *  the report automatically, while an in-place respawn keeps the generation.
