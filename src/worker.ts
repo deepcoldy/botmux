@@ -40207,6 +40207,10 @@ function settleRestartAttemptOnReady(
       reliableTurnTerminal: cliAdapter?.reliableTurnTerminal === true,
       ...(lastSpawnPersistentReattach ? { persistentReattach: true as const } : {}),
       ...(confirmedSpawnTraeHome && !lastSpawnPersistentReattach ? { traeHome: confirmedSpawnTraeHome } : {}),
+      ...(isCodexAppCliId(lastInitConfig?.cliId) && activeRuntimePublished && !publishedActiveRuntimeSeeded
+        && publishedActiveRuntime.model ? { codexAppRuntime: {
+          model: publishedActiveRuntime.model, reasoningEffort: publishedActiveRuntime.reasoningEffort,
+        } } : {}),
       ...(appliedCodexModelPin ? { appliedModelPin: appliedCodexModelPin } : {}),
       ...(topicEffort ? { topicEffort } : {}),
     });
