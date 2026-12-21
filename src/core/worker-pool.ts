@@ -31738,11 +31738,10 @@ function forkWorkerPrepared(
     ...(botCfg.followUpReply === true ? { followUpReply: true as const } : {}),
     ...(agentCfg.cliId === 'antigravity' && botCfg.followUpReply && isBotTaskProgressEnabled(ds.larkAppId) && cotEnabled(ds) && !streamingCardDisabled(ds)
       ? { publicProgressCard: true as const } : {}),
-    // Opt-in (default off): fold intermediate waiting updates from bounded
-    // background Monitors into the thinking/progress fold instead of posting
-    // new chat messages. Adopt init intentionally omits it (adoptMode always
-    // delivers local turns).
-    ...(botCfg.foldBackgroundUpdates === true ? { foldBackgroundUpdates: true as const } : {}),
+    // Default ON: fold intermediate waiting updates from bounded background
+    // Monitors into the thinking/progress fold unless explicitly disabled.
+    // Adopt init intentionally omits it (adoptMode always delivers local turns).
+    ...(botCfg.foldBackgroundUpdates !== false ? { foldBackgroundUpdates: true as const } : {}),
     // Per-session 缓存过期自动压缩 (core/kimi-cache-expiry.ts); later toggles
     // reach the live worker as `kimi_cache_expiry_auto_compact`.
     ...(isKimiCacheExpiryAutoCompactEnabled(ds.session) ? { kimiCacheExpiryAutoCompact: true as const } : {}),
