@@ -533,6 +533,73 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
     await poller.stop();
   });
 
+  it('keeps the batch watermark when an epoch switch lands on the last delivered message so later messages are not skipped (#5804)', async () => {
+    // A switch that lands while the final (or only) message is in flight leaves
+    // an empty tail. The batch cursor must still be carried into the new epoch
+    // and committed; resetting to 'now' would make the bridge skip messages
+    // that arrived after the batch watermark.
+    let releaseLast!: () => void;
+    const lastBlocked = new Promise<void>(resolve => { releaseLast = resolve; });
+    const calls: string[] = [];
+    const delivered: string[] = [];
+    let nextReturned = false;
+    const gateway = {
+      probeStatus: vi.fn(async () => ({
+        platform: 'lark', available: true,
+        bridges: [{ pluginId: 'generic', ready: true, authenticated: true, capabilities: ['status', 'send', 'inbound'] }],
+      })),
+      pollInbound: vi.fn(async (_platform: string, request: any, opts: any) => {
+        calls.push(request.since);
+        if (calls.length === 1) {
+          return {
+            ok: true, status: 200, pluginId: 'generic',
+            result: {
+              ok: true, platform: 'lark', cursor: 'last-batch-cursor', self: { userId: 'owner-user' },
+              messages: [message({ eventId: 'last-1', providerMessageId: '85001', text: '/botmux last' })],
+            },
+          };
+        }
+        // The message after the batch watermark is only reachable via its cursor;
+        // a 'now' reset must skip it (contract: 'now' skips history).
+        if (request.since === 'last-batch-cursor' && !nextReturned) {
+          nextReturned = true;
+          return {
+            ok: true, status: 200, pluginId: 'generic',
+            result: {
+              ok: true, platform: 'lark', cursor: 'next-cursor', self: { userId: 'owner-user' },
+              messages: [message({ eventId: 'after-1', providerMessageId: '85002', text: '/botmux after' })],
+            },
+          };
+        }
+        return new Promise<any>(resolve => opts.signal.addEventListener('abort', () => {
+          resolve({ ok: false, status: 504, code: 'plugin_im_user_bridge_timeout', message: 'aborted' });
+        }, { once: true }));
+      }),
+    } as unknown as ImUserBridgeGateway;
+    let plugins = ['generic'];
+    const poller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target',
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', targets: legacy.targets }),
+      enabledPluginIds: () => plugins,
+      gateway,
+      deliver: async msg => {
+        delivered.push(msg.eventId);
+        if (msg.eventId === 'last-1') await lastBlocked;
+      },
+      reconcileIntervalMs: 60_000,
+      sleep: async () => true,
+    });
+    poller.start();
+    await vi.waitFor(() => { expect(delivered).toEqual(['last-1']); });
+    // Epoch switch lands exactly while the last/only message is being delivered.
+    plugins = ['generic', 'unrelated-plugin'];
+    poller.reconcile();
+    releaseLast();
+    await vi.waitFor(() => { expect(delivered).toContain('after-1'); });
+    expect(calls.slice(0, 2)).toEqual(['now', 'last-batch-cursor']);
+    await poller.stop();
+  });
+
   it('releases a pre-admission failure so the same cursor reaches the handler again', async () => {
     const ledger = new PersonalSubstituteMessageDedupLedger();
     const cursors: string[] = [];

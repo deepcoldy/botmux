@@ -633,7 +633,6 @@ export class PersonalSubstituteInboundPoller {
       const onStop = () => iteration.abort();
       stopSignal.addEventListener('abort', onStop, { once: true });
       let activeBatch: PendingInboundBatch | undefined;
-      let resumedFromPending = false;
       try {
         const snapshot = await this.gateway.probeStatus('lark', this.options.enabledPluginIds(), { signal: iteration.signal });
         if (stale()) continue;
@@ -655,7 +654,6 @@ export class PersonalSubstituteInboundPoller {
             this.pendingBatch = undefined;
           } else {
             activeBatch = this.pendingBatch;
-            resumedFromPending = true;
           }
         }
 
@@ -695,14 +693,14 @@ export class PersonalSubstituteInboundPoller {
           activeBatch.messages.shift();
         }
         // If a config epoch switch interrupted delivery mid-batch, never deliver
-        // further messages or commit the cursor inside the stale epoch. Preserve
-        // the remaining tail (bounded by pendingBatchMaxAgeMs and same pluginId)
-        // so the new active epoch resumes without dropping already-fetched messages.
+        // further messages or commit the cursor inside the stale epoch. Carry the
+        // batch (remaining tail, or an already-fully-delivered watermark cursor)
+        // into the new epoch, bounded by pendingBatchMaxAgeMs and the same
+        // pluginId, so it resumes instead of resetting to 'now' and skipping
+        // messages that arrived after the batch cursor.
         if (stale()) {
-          if (!stopSignal.aborted && activeBatch.messages.length > 0) {
+          if (!stopSignal.aborted && activeBatch) {
             this.pendingBatch = activeBatch;
-          } else if (resumedFromPending && activeBatch.messages.length === 0) {
-            this.pendingBatch = undefined;
           }
           continue;
         }
@@ -711,7 +709,7 @@ export class PersonalSubstituteInboundPoller {
         failures = 0;
       } catch (error) {
         if (stale()) {
-          if (!stopSignal.aborted && activeBatch && activeBatch.messages.length > 0) {
+          if (!stopSignal.aborted && activeBatch) {
             this.pendingBatch = activeBatch;
           }
           continue;
