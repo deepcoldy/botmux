@@ -39,6 +39,11 @@ import {
   type FleetProcessInspection,
 } from './fleet-process-identity.js';
 import {
+  isLegacyDingtalkFleetMemberName,
+  legacyDingtalkFleetCommandMatches,
+  legacyDingtalkFleetRetirementSpec,
+} from './legacy-dingtalk-fleet.js';
+import {
   decideCrashExit,
   decideExternalPolicyExit,
   freshProc,
@@ -495,10 +500,12 @@ export class FleetSupervisor {
       const configured = this.specForProc(p);
       // A bot removed while its supervisor was down may still be online or
       // partway through retirement. With no configured member, allow only a fresh
-      // built-in command match: the daemon's, or the topic indexer's for the
-      // reserved topic-index row. Never infer plugin/dashboard ownership.
+      // built-in command match (the daemon's, or the topic indexer's reserved row),
+      // or the retired DingTalk launcher's narrowly re-hashed config path. Never
+      // infer plugin/dashboard ownership.
       const retireOnly = !configured && (p.status === 'online' || p.status === 'launching') && p.pid > 1;
-      const spec = configured ?? (retireOnly
+      const legacyRetirement = retireOnly ? legacyDingtalkFleetRetirementSpec(p) : undefined;
+      const spec = configured ?? legacyRetirement ?? (retireOnly
         ? { name: p.name, appId: p.appId, botIndex: -1, ...(p.name === 'topic-index' ? { entry: 'topic-indexer' as const } : {}) }
         : undefined);
       if (spec && (p.status === 'online' || (p.status === 'launching' && p.pid > 1)) && !this.children.has(p.name)) {
@@ -737,10 +744,13 @@ export class FleetSupervisor {
       return cur;
     });
     const expected = spec.external;
+    const legacyDingtalkRetirement = retireOnly && !!expected && isLegacyDingtalkFleetMemberName(spec.name);
     const inspection = inspectFleetProcess(proc.pid, proc.processStart, undefined,
-      command => expected
-        ? command.includes(expected.command) && (expected.args ?? []).every(arg => command.includes(arg))
-        : builtinFleetEntryMatches(spec.entry ?? 'daemon', command),
+      command => legacyDingtalkRetirement
+        ? legacyDingtalkFleetCommandMatches(spec.name, command)
+        : expected
+          ? command.includes(expected.command) && (expected.args ?? []).every(arg => command.includes(arg))
+          : builtinFleetEntryMatches(spec.entry ?? 'daemon', command),
       runtime, /* removed members must re-prove their built-in command */ retireOnly);
     if (inspection.status === 'unverifiable') throw new Error(`cannot verify unowned ${proc.name} (pid ${proc.pid})`);
     if (shouldBlockRemovedStaleProcess(proc, inspection, retireOnly, runtime)) {

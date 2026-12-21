@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { readPluginRegistrySnapshot } from '../services/plugin-registry-store.js';
+import { readPluginRegistryStrictSnapshot } from '../services/plugin-registry-store.js';
 import {
   DINGTALK_PLUGIN_ENABLE_COMMAND,
   DINGTALK_PLUGIN_ID,
@@ -65,7 +65,8 @@ export function detectLegacyDingtalkConfig(
 }
 
 export function hasLegacyDingtalkConfig(root = legacyDingtalkRoot()): boolean {
-  return detectLegacyDingtalkConfig(root) === 'present';
+  // Unknown is recovery-required configuration, not proof of a fresh host.
+  return detectLegacyDingtalkConfig(root) !== 'absent';
 }
 
 /** Do not mistake an unrelated package that happens to claim the id for the official channel. */
@@ -83,7 +84,7 @@ export function inspectDingtalkMigration(options: {
   const legacy = detectLegacyDingtalkConfig(options.root ?? legacyDingtalkRoot(options.env));
   if (legacy !== 'present') return { legacy, plugin: 'unknown' };
   try {
-    const registry = (options.readRegistry ?? readPluginRegistrySnapshot)();
+    const registry = (options.readRegistry ?? readPluginRegistryStrictSnapshot)();
     return { legacy, plugin: hasOfficialDingtalkPlugin(registry) ? 'installed' : 'missing' };
   } catch {
     return { legacy, plugin: 'unknown' };
@@ -96,18 +97,27 @@ const INSTALL_GUIDANCE = [
   `也可在 Dashboard 插件市场安装：${DINGTALK_PLUGIN_MARKET_URL}`,
 ];
 
+const REGISTRY_UNKNOWN_GUIDANCE = [
+  '请先备份并检查 ~/.botmux/plugins-registry.json；修复前不要执行 plugin install，以免把未知注册状态当成空表覆盖。',
+  '恢复注册表后重新执行当前命令，获取与确认状态一致的操作指引。',
+];
+
 /** Log-safe, actionable guidance. No config values, credential references or secrets. */
 export function dingtalkMigrationMessages(
   status: ReturnType<typeof inspectDingtalkMigration>,
 ): string[] {
+  if (status.legacy === 'unknown') return [
+    '无法检查旧版内置钉钉配置目录；未修改任何文件，也不能把此状态当作从未配置。',
+    '请检查 BOTMUX_DINGTALK_ROOT 或 ~/.botmux/dingtalk 的目录类型与权限；不要删除旧数据，恢复后重启以获取迁移指引。',
+  ];
   if (status.legacy !== 'present') return [];
   if (status.plugin === 'installed') return [
-    '检测到旧版内置钉钉配置；配置与凭据引用保持原位，已由官方插件接管，主仓不会再启动内置 gateway。',
-    '可用 botmux dingtalk-plugin status --json 核对连接；确认前不要同时运行旧版 gateway。',
+    '检测到旧版内置钉钉配置；官方插件已安装，配置与凭据引用保持原位，将由插件 service 接管，主仓不会再启动内置 gateway。',
+    `可用 botmux dingtalk-plugin status --json 核对；如 service 未运行，执行 ${DINGTALK_PLUGIN_SERVICE_START_COMMAND}。确认前不要同时运行旧版 gateway。`,
   ];
   if (status.plugin === 'unknown') return [
-    '检测到旧版内置钉钉配置，但无法确认官方插件安装状态；配置未做修改。',
-    ...INSTALL_GUIDANCE,
+    '检测到旧版内置钉钉配置，但插件注册表不可信，无法确认安装状态；配置未做修改。',
+    ...REGISTRY_UNKNOWN_GUIDANCE,
   ];
   return [
     '检测到旧版内置钉钉配置；内置通道已移除，原有配置与凭据引用均已保留，尚未由插件接管。',
@@ -127,16 +137,20 @@ export function runDingtalkMigrationCli(args: readonly string[], options: {
   print('内置钉钉通道已迁移到官方插件 @botmux-ai/plugin-dingtalk；旧配置和凭据引用不会被删除或改写。');
   let plugin: DingtalkPluginPresence;
   try {
-    plugin = hasOfficialDingtalkPlugin((options.readRegistry ?? readPluginRegistrySnapshot)())
+    plugin = hasOfficialDingtalkPlugin((options.readRegistry ?? readPluginRegistryStrictSnapshot)())
       ? 'installed' : 'missing';
   } catch {
     plugin = 'unknown';
+  }
+  if (plugin === 'unknown') {
+    print('插件注册表不可信，暂时无法确认安装状态；不会给出可能覆盖现有记录的安装指引。');
+    for (const line of REGISTRY_UNKNOWN_GUIDANCE) print(line);
+    return args.includes('--help') || args.includes('-h') ? 0 : 1;
   }
   if (plugin === 'installed') {
     print(`插件已安装。若此命令尚未交给插件，请执行：${DINGTALK_PLUGIN_ENABLE_COMMAND}`);
     print(`启动或核对插件服务：${DINGTALK_PLUGIN_SERVICE_START_COMMAND}`);
   } else {
-    if (plugin === 'unknown') print('暂时无法确认插件安装状态；如已安装，请检查插件注册表后再执行下列启用命令。');
     for (const line of INSTALL_GUIDANCE) print(line);
   }
   print('安装后可使用 botmux dingtalk-plugin setup 配置新连接，或用 botmux dingtalk-plugin status --json 核对旧连接。');

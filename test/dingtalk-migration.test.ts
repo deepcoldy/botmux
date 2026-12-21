@@ -1,14 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   DINGTALK_PLUGIN_ENABLE_COMMAND,
   DINGTALK_PLUGIN_INSTALL_COMMAND,
@@ -16,6 +18,7 @@ import {
   DINGTALK_PLUGIN_SERVICE_START_COMMAND,
   detectLegacyDingtalkConfig,
   dingtalkMigrationMessages,
+  hasLegacyDingtalkConfig,
   inspectDingtalkMigration,
   runDingtalkMigrationCli,
 } from '../src/core/dingtalk-migration.js';
@@ -40,6 +43,23 @@ function legacyFixture(configText = '{not json') {
   writeFileSync(config, configText, { mode: 0o600 });
   writeFileSync(secret, Buffer.from([0xff, 0x00, 0x73, 0x65, 0x63, 0x72, 0x65, 0x74]), { mode: 0o600 });
   return { root, connection, config, secret };
+}
+
+function validLegacyConfig(): string {
+  return JSON.stringify({
+    version: 1,
+    clientId: 'legacy-client',
+    corpId: 'legacy-corp',
+    robotCode: 'legacy-robot',
+    allowedUsers: ['legacy-admin'],
+    admins: ['legacy-admin'],
+    groupSessionMode: 'per_user',
+    secretEnv: 'DINGTALK_LEGACY_SECRET',
+    managedCore: {
+      botId: 'local_legacy', cli: 'claude-code', backend: 'tmux',
+      workingDirectory: '/tmp', stateDir: '/tmp/legacy-state', port: 19000,
+    },
+  });
 }
 
 const emptyRegistry = () => ({ plugins: {} });
@@ -76,7 +96,48 @@ describe('legacy DingTalk migration shim', () => {
     expect(readRegistry).not.toHaveBeenCalled();
   });
 
-  it('fails operational for an unreadable registry and never claims a successful handoff', () => {
+  it.each(['hashed-entry', 'connections'] as const)('keeps a damaged %s registry visible as recovery-required configuration', shape => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-dingtalk-damaged-registry-'));
+    dirs.push(root);
+    const target = shape === 'connections'
+      ? join(root, 'connections')
+      : join(root, 'connections', 'a'.repeat(64));
+    if (shape === 'hashed-entry') mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, '{broken');
+    const readRegistry = vi.fn(() => { throw new Error('must not be read'); });
+
+    const status = inspectDingtalkMigration({ root, readRegistry });
+    expect(status).toEqual({ legacy: 'unknown', plugin: 'unknown' });
+    expect(hasLegacyDingtalkConfig(root)).toBe(true);
+    const guidance = dingtalkMigrationMessages(status).join('\n');
+    expect(guidance).toContain('不能把此状态当作从未配置');
+    expect(guidance).not.toContain(DINGTALK_PLUGIN_INSTALL_COMMAND);
+    expect(readRegistry).not.toHaveBeenCalled();
+    expect(readFileSync(target, 'utf8')).toBe('{broken');
+  });
+
+  it('uses the strict registry by default and never turns truncation into install guidance', () => {
+    const f = legacyFixture();
+    const home = mkdtempSync(join(tmpdir(), 'botmux-dingtalk-strict-registry-'));
+    dirs.push(home);
+    vi.stubEnv('HOME', home);
+    const directory = join(home, '.botmux');
+    mkdirSync(directory, { recursive: true });
+    const registry = join(directory, 'plugins-registry.json');
+    const truncated = '{"schemaVersion":1,"plugins":{"recoverable-other":{"id":"recoverable-other"';
+    writeFileSync(registry, truncated);
+
+    const status = inspectDingtalkMigration({ root: f.root });
+    expect(status).toEqual({ legacy: 'present', plugin: 'unknown' });
+    expect(dingtalkMigrationMessages(status).join('\n')).not.toContain(DINGTALK_PLUGIN_INSTALL_COMMAND);
+    const lines: string[] = [];
+    expect(runDingtalkMigrationCli(['status'], { print: line => lines.push(line) })).toBe(1);
+    expect(lines.join('\n')).toContain('plugins-registry.json');
+    expect(lines.join('\n')).not.toContain(DINGTALK_PLUGIN_INSTALL_COMMAND);
+    expect(readFileSync(registry, 'utf8')).toBe(truncated);
+  });
+
+  it('fails operational for an unreadable registry without recommending an overwrite', () => {
     const f = legacyFixture();
     const status = inspectDingtalkMigration({
       root: f.root,
@@ -84,25 +145,13 @@ describe('legacy DingTalk migration shim', () => {
     });
     expect(status).toEqual({ legacy: 'present', plugin: 'unknown' });
     const guidance = dingtalkMigrationMessages(status).join('\n');
-    expect(guidance).toContain(DINGTALK_PLUGIN_INSTALL_COMMAND);
-    expect(guidance).not.toContain('已由官方插件接管');
+    expect(guidance).toContain('plugins-registry.json');
+    expect(guidance).not.toContain(DINGTALK_PLUGIN_INSTALL_COMMAND);
+    expect(guidance).not.toContain(DINGTALK_PLUGIN_ENABLE_COMMAND);
   });
 
   it('recognizes only the official native-gateway package for old-config handoff', () => {
-    const f = legacyFixture(JSON.stringify({
-      version: 1,
-      clientId: 'legacy-client',
-      corpId: 'legacy-corp',
-      robotCode: 'legacy-robot',
-      allowedUsers: ['legacy-admin'],
-      admins: ['legacy-admin'],
-      groupSessionMode: 'per_user',
-      secretEnv: 'DINGTALK_LEGACY_SECRET',
-      managedCore: {
-        botId: 'local_legacy', cli: 'claude-code', backend: 'tmux',
-        workingDirectory: '/workspace/legacy', stateDir: '/workspace/legacy-state', port: 19000,
-      },
-    }));
+    const f = legacyFixture(validLegacyConfig());
     const installed = inspectDingtalkMigration({ root: f.root, readRegistry: officialRegistry });
     expect(installed).toEqual({ legacy: 'present', plugin: 'installed' });
     const messages = dingtalkMigrationMessages(installed).join('\n');
@@ -137,16 +186,21 @@ describe('legacy DingTalk migration shim', () => {
     expect(lines.join('\n')).toContain(DINGTALK_PLUGIN_ENABLE_COMMAND);
   });
 
-  it('does not compose a built-in fleet member when old config appears', () => {
-    const f = legacyFixture();
+  it('does not compose a built-in fleet member for a valid desired-running legacy connection', () => {
+    const f = legacyFixture(validLegacyConfig());
     vi.stubEnv('BOTMUX_TOPIC_SEARCH', '0');
     vi.stubEnv('BOTMUX_DINGTALK_ROOT', f.root);
-    const before = resolveFleetMembers({ baseEnv: { BOTMUX_DINGTALK_ROOT: f.root } });
-    writeFileSync(join(f.connection, 'another-state.json'), '{broken', { mode: 0o600 });
-    const after = resolveFleetMembers({ baseEnv: { BOTMUX_DINGTALK_ROOT: f.root } });
-    expect(after).toEqual(before);
-    expect(after.some(member => member.group === 'dingtalk')).toBe(false);
-    expect(after.some(member => member.external?.args?.includes('dingtalk'))).toBe(false);
+    const canonicalConfig = join(realpathSync(f.connection), 'config.json');
+    const configId = createHash('sha256').update(canonicalConfig).digest('hex');
+    writeFileSync(join(f.root, 'fleet-desired.json'), JSON.stringify({
+      version: 1,
+      connections: { [configId]: { desired: 'running', updatedAt: new Date(0).toISOString() } },
+    }), { mode: 0o600 });
+
+    const members = resolveFleetMembers({ baseEnv: { BOTMUX_DINGTALK_ROOT: f.root } });
+    expect(members.some(member => member.name === `dingtalk-${configId.slice(0, 12)}`)).toBe(false);
+    expect(members.some(member => member.group === 'dingtalk')).toBe(false);
+    expect(members.some(member => member.external?.args?.includes('dingtalk'))).toBe(false);
   });
 
   it('retains enough stop time for a legacy gateway during the upgrade restart', () => {

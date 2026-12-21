@@ -1,3 +1,8 @@
+import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+import type { FleetProcState } from './fleet-supervisor-policy.js';
+import type { FleetBotSpec } from './fleet-supervisor.js';
 import {
   DEFAULT_REMOTE_SHUTDOWN_DRAIN_TIMEOUT_MS,
   FLEET_DAEMON_KILL_SLACK_MS,
@@ -18,4 +23,44 @@ export const LEGACY_DINGTALK_GATEWAY_KILL_TIMEOUT_MS = GATEWAY_DRAIN_BUDGET_MS
 
 export function isLegacyDingtalkFleetMemberName(value: unknown): value is string {
   return typeof value === 'string' && /^dingtalk-[0-9a-f]{12}$/.test(value);
+}
+
+/**
+ * A one-way spec for an orphaned old gateway. It is never returned by
+ * resolveFleetMembers and cannot spawn anything: start() uses it only to prove
+ * and retire the persisted process row.
+ */
+export function legacyDingtalkFleetRetirementSpec(
+  proc: Pick<FleetProcState, 'name' | 'appId'>,
+): FleetBotSpec | undefined {
+  if (proc.appId !== '' || !isLegacyDingtalkFleetMemberName(proc.name)) return undefined;
+  return {
+    name: proc.name,
+    appId: '',
+    botIndex: -1,
+    external: {
+      command: 'dingtalk',
+      args: ['--config'],
+      killTimeoutMs: LEGACY_DINGTALK_GATEWAY_KILL_TIMEOUT_MS,
+    },
+  };
+}
+
+/** Match the old composer's exact trailing argv and bind its config path to the row name. */
+export function legacyDingtalkFleetCommandMatches(name: string, commandLine: string): boolean {
+  if (!isLegacyDingtalkFleetMemberName(name)) return false;
+  const match = /(?:^|\s)(?:dingtalk|"dingtalk"|'dingtalk')\s+--config\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*$/.exec(commandLine);
+  const file = match?.[1] ?? match?.[2] ?? match?.[3];
+  if (!file || !isAbsolute(file)
+    || basename(file) !== 'config.json' || !/^[a-f0-9]{64}$/.test(basename(dirname(file)))) return false;
+  try {
+    // The old configId hashed canonicalDingtalkPath(file). Existing connection
+    // parents are required here; a deleted/moved registry fails closed instead
+    // of guessing from an arbitrary command line.
+    const canonical = join(realpathSync(dirname(file)), basename(file));
+    const configId = createHash('sha256').update(canonical).digest('hex');
+    return name === `dingtalk-${configId.slice(0, 12)}`;
+  } catch {
+    return false;
+  }
 }
