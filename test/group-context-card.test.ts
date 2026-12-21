@@ -758,3 +758,71 @@ describe('isRuntimeOnlyLegacyCard desktop action with link (round 13)', () => {
     expect(isRuntimeOnlyLegacyCard(JSON.stringify(raw))).toBe(true);
   });
 });
+
+describe('isRuntimeOnlyLegacyCard desktop action provenance (round 14)', () => {
+  const button = (content: string, url?: string) => ({
+    tag: 'button', text: { content }, ...(url ? { url } : {}),
+  });
+  const cardWith = (elements: unknown[], header?: unknown) =>
+    JSON.stringify(header ? { schema: '2.0', header, body: { elements } } : { schema: '2.0', body: { elements } });
+
+  it.each([
+    ['bare same-label button is an authored report link', [
+      { tag: 'markdown', content: '报告已生成，点击查看' },
+      { tag: 'column_set', columns: [{ elements: [button('打开 Web 终端', 'https://report.example.com/r')] }] },
+    ], undefined],
+    ['bare same-label button alone carries the report href', [
+      button('打开 Web 终端', 'https://report.example.com/r'),
+    ], undefined],
+    ['generic status plus bare same-label href and another authored link', [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      button('打开 Web 终端', 'https://report.example.com/r'),
+      button('查看报告', 'https://report.example.com/r2'),
+    ], undefined],
+  ])('%s stays authored (not runtime-only)', (_name, elements, header) => {
+    expect(isRuntimeOnlyLegacyCard(cardWith(elements, header))).toBe(false);
+  });
+
+  it.each([
+    ['🖥️ 打开 Web 终端', '🖥️ 打开 Web 终端', '🖥️ Codex — 工作中', 'header'],
+    ['🖥️ Open Web Terminal', '🖥️ Open Web Terminal', '[卡片: 🖥️ Codex — Working]', 'body'],
+    ['🖥️ 打开可操作 Web 终端', '🖥️ 打开可操作 Web 终端', '[卡片: 🖥️ Codex · task — 工作中]', 'body'],
+  ])('accepts production emoji-prefixed action %s with open_url', (_name, label, status, placement) => {
+    const action = { tag: 'column_set', columns: [{ elements: [button(label, 'https://terminal.example')] }] };
+    const raw = placement === 'header'
+      ? cardWith([action], { title: { content: status } })
+      : cardWith([{ tag: 'markdown', content: status }, action]);
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
+  });
+
+  it('does not trust an emoji-prefixed known action when the card has no runtime signal', () => {
+    expect(isRuntimeOnlyLegacyCard(cardWith([
+      { tag: 'column_set', columns: [{ elements: [button('🖥️ 打开 Web 终端', 'https://terminal.example')] }] },
+    ]))).toBe(false);
+  });
+
+  it('accepts a bare production label when the card carries real desktop status provenance', () => {
+    expect(isRuntimeOnlyLegacyCard(cardWith([
+      { tag: 'markdown', content: '[卡片: 🖥️ Codex · task — 工作中]' },
+      { tag: 'column_set', columns: [{ elements: [button('打开 Web 终端', 'https://terminal.example')] }] },
+    ]))).toBe(true);
+  });
+
+  it('does not let a bare known label launder an author href under a generic status', () => {
+    // The exact sameLabelAuthorLink attack shape: one status line plus a single
+    // button that reuses the production label but points at an authored report.
+    expect(isRuntimeOnlyLegacyCard(cardWith([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'column_set', columns: [{ elements: [button('打开 Web 终端', 'https://report.example.com/r')] }] },
+    ]))).toBe(false);
+  });
+
+  it('keeps the href veto for an emoji-prefixed known label without desktop provenance', () => {
+    // Copying the production emoji label is still label-only evidence: under a
+    // generic status the button points at an authored report, not the terminal.
+    expect(isRuntimeOnlyLegacyCard(cardWith([
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'column_set', columns: [{ elements: [button('🖥️ 打开 Web 终端', 'https://report.example.com/r')] }] },
+    ]))).toBe(false);
+  });
+});

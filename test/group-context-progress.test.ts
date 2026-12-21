@@ -11,6 +11,7 @@ import { readGroupProgress, saveGroupCount, confirmGroupProgress } from '../src/
 import { resetTransientGroupContextForTest, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { markGroupContextCardPurpose } from '../src/im/lark/group-context-card.js';
+import { t } from '../src/i18n/index.js';
 
 const network = { list: vi.fn(), detail: vi.fn(), download: vi.fn(), thread: vi.fn() };
 vi.mock('../src/im/lark/client.js', () => ({
@@ -351,6 +352,54 @@ describe('progress-only group context', () => {
     turn.dispatch();
     turn.confirm();
     expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_2');
+  });
+
+  it.each([
+    ['zh header', 'zh', 'card.btn.open_terminal', 'header', '工作中'],
+    ['en header', 'en', 'card.btn.open_terminal', 'header', 'Working'],
+    ['zh writable body marker', 'zh', 'card.btn.open_writable_terminal', 'body', '工作中'],
+  ])('skips production i18n terminal action %s (with open_url) during countSince', async (_n, locale, keyName, placement, status) => {
+    await establish();
+    // Derive the label from the real i18n table so a label drift is caught.
+    const label = t(keyName, undefined, locale as 'zh' | 'en');
+    expect(label).toContain('Web');
+    const action = { tag: 'column_set', columns: [{ elements: [{
+      tag: 'button', text: { content: label },
+      multi_url: { url: 'https://terminal.example/t/1', pc_url: 'https://terminal.example/t/1' },
+    }] }] };
+    const card = placement === 'header'
+      ? JSON.stringify({ schema: '2.0', header: { title: { tag: 'plain_text', content: `🖥️ Codex · task — ${status}` } }, body: { elements: [action] } })
+      : JSON.stringify({ schema: '2.0', body: { elements: [
+        { tag: 'markdown', content: `[卡片: 🖥️ Codex · task — ${status}]` }, action,
+      ] } });
+    const preview = message(1, { sender: { sender_type: 'app', id: 'cli_other' }, msg_type: 'interactive', body: { content: card } });
+    network.list.mockResolvedValueOnce([message(0), preview, message(2)]);
+    network.detail.mockImplementation(async () => ({ items: [{ body: { content: card } }] }));
+    const turn = await prepare(2);
+    expect(network.detail).toHaveBeenCalled();
+    expect(turn.context.incomplete).toBe(false);
+    expect(turn.context.body).toContain('0');
+    turn.dispatch();
+    turn.confirm();
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_2');
+  });
+
+  it('does not silently skip a same-label author report link during countSince (fail closed unverified)', async () => {
+    await establish();
+    const attackCard = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'column_set', columns: [{ elements: [{
+        tag: 'button', text: { content: '打开 Web 终端' },
+        url: 'https://report.example.com/r',
+      }] }] },
+    ] } });
+    const preview = message(1, { sender: { sender_type: 'app', id: 'cli_other' }, msg_type: 'interactive', body: { content: attackCard } });
+    network.list.mockResolvedValueOnce([message(0), preview, message(2)]);
+    network.detail.mockImplementation(async () => ({ items: [{ body: { content: attackCard } }] }));
+    const turn = await prepare(2);
+    // The card must not be laundered into a verified zero: the interval is
+    // unresolved so the hint is the unverified fallback, not a false count.
+    expect(turn.context.incomplete).toBe(true);
   });
 
   it('counts property-nested pure status cards as runtime without wedging', async () => {
