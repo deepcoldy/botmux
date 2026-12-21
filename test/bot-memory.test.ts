@@ -3211,6 +3211,8 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
       autoCompileUserDisabled: false,
     }), 'utf8');
     const reloaded = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+    expect(reloaded.autoCompile.enabled).toBe(false);
+    expect(reloaded.autoCompileArmed).toBe(false);
     expect(reloaded.autoCompile.scheduleMode).toBe('interval');
     expect(reloaded.autoCompile.intervalMinutes).toBe(45);
     expect(reloaded.autoCompile.approvalMode).toBe('manual');
