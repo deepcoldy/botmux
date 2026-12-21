@@ -8,6 +8,7 @@ import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { buildCanonicalFinalReplyCard, buildImageCardElements } from '../src/im/lark/md-card.js';
 import { extractCardContent, extractResources } from '../src/im/lark/message-parser.js';
 import { stampBotmuxCallbackMarkers } from '../src/im/lark/callback-button-marker.js';
+import { t } from '../src/i18n/index.js';
 import type { TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
 
 const presentation = { showProcess: true, showToolResults: true, canStop: true, showLiveUsage: true };
@@ -861,6 +862,63 @@ describe('isRuntimeOnlyLegacyCard provenance is structural, not whole-JSON (roun
       { tag: 'markdown', content: '[卡片: 🖥️ C — 工作中]' },
       { tag: 'button', text: { content: '打开 Web 终端' }, url: 'https://terminal.example' },
     ] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
+  });
+});
+
+describe('isRuntimeOnlyLegacyCard runtime-id href veto + i18n action coverage (round 16)', () => {
+  const status = { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' };
+
+  it.each([
+    ['exact probe: botmux_turn_control + Read report url', 'botmux_turn_control', 'Read report', 'https://report.example/r'],
+    ['control id with canonical terminal label + report url', 'botmux_turn_control', '打开 Web 终端', 'https://report.example/r'],
+  ])('does not let runtime element_id %s prune an author href', (_name, elementId, label, url) => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [
+      status,
+      { tag: 'button', element_id: elementId, text: { content: label }, url },
+    ] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
+  });
+
+  it('still prunes a runtime-id callback control without a destination', () => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [
+      status,
+      { tag: 'button', element_id: 'botmux_turn_control', text: { content: '停止' }, behaviors: [{ type: 'callback', value: { action: 'stop_turn' } }] },
+    ] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
+  });
+
+  it.each([
+    ['productionEnWritable', 'en', 'card.btn.open_writable_terminal', { multi_url: { url: 'https://t.example' } }],
+    ['productionEnGetWrite', 'en', 'card.btn.get_write_link', { value: { action: 'get_write_link' } }],
+    ['productionZhClose', 'zh', 'card.btn.close_session', { value: { action: 'close_session' } }],
+    ['productionEnClose', 'en', 'card.btn.close_session', { value: { action: 'close_session' } }],
+    ['productionZhGetWrite', 'zh', 'card.btn.get_write_link', { value: { action: 'get_write_link' } }],
+    ['productionZhWritable', 'zh', 'card.btn.open_writable_terminal', { url: 'https://w.example' }],
+  ] as const)('covers %s from the real i18n table in a desktop card', (_name, locale, key, extra) => {
+    const label = t(key, undefined, locale);
+    expect(label).toMatch(/Web Terminal|Web 终端|Write Link|获取操作链接|关闭会话|Close Session/);
+    const raw = JSON.stringify({ schema: '2.0', header: { title: { content: locale === 'en' ? '🖥️ C — Working' : '🖥️ C — 工作中' } },
+      body: { elements: [{ tag: 'button', text: { content: label }, ...extra }] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
+  });
+
+  it('keeps a canonical close label with a report href outside provenance authored', () => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [
+      status,
+      { tag: 'button', text: { content: t('card.btn.close_session', undefined, 'en') }, url: 'https://report.example/r' },
+    ] } });
+    expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
+  });
+
+  it.each([
+    ['bare zh close', '关闭会话'],
+    ['bare en close', 'Close Session'],
+    ['bare en get-write', 'Get Write Link'],
+    ['bare en writable', 'Open Writable Web Terminal'],
+  ])('recognizes legacy bare canonical action %s in a desktop card', (_name, label) => {
+    const raw = JSON.stringify({ schema: '2.0', header: { title: { content: '🖥️ C — Working' } },
+      body: { elements: [{ tag: 'button', text: { content: label }, value: { action: 'runtime_control' } }] } });
     expect(isRuntimeOnlyLegacyCard(raw)).toBe(true);
   });
 });

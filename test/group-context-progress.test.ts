@@ -423,6 +423,42 @@ describe('progress-only group context', () => {
     expect(turn.context.incomplete).toBe(true);
   });
 
+  it('does not prune a runtime-element-id author link before the href veto during countSince', async () => {
+    await establish();
+    const attackCard = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中 · 12.0s**' },
+      { tag: 'button', element_id: 'botmux_turn_control', text: { content: 'Read report' }, url: 'https://report.example/r' },
+    ] } });
+    const preview = message(1, { sender: { sender_type: 'app', id: 'cli_other' }, msg_type: 'interactive', body: { content: attackCard } });
+    network.list.mockResolvedValueOnce([message(0), preview, message(2)]);
+    network.detail.mockImplementation(async () => ({ items: [{ body: { content: attackCard } }] }));
+    const turn = await prepare(2);
+    expect(turn.context.incomplete).toBe(true);
+  });
+
+  it.each([
+    ['productionEnWritable', 'en', 'card.btn.open_writable_terminal'],
+    ['productionEnGetWrite', 'en', 'card.btn.get_write_link'],
+    ['productionZhClose', 'zh', 'card.btn.close_session'],
+    ['productionEnClose', 'en', 'card.btn.close_session'],
+  ])('skips the real i18n desktop action %s during countSince', async (_name, locale, key) => {
+    await establish();
+    const label = t(key, undefined, locale as 'zh' | 'en');
+    const isLink = key === 'card.btn.open_writable_terminal';
+    const action: Record<string, unknown> = { tag: 'button', text: { content: label } };
+    if (isLink) action.multi_url = { url: 'https://terminal.example/t' };
+    else action.value = { action: 'runtime_control' };
+    const card = JSON.stringify({ schema: '2.0', header: { title: { content: locale === 'en' ? '🖥️ C — Working' : '🖥️ C — 工作中' } },
+      body: { elements: [action] } });
+    const preview = message(1, { sender: { sender_type: 'app', id: 'cli_other' }, msg_type: 'interactive', body: { content: card } });
+    network.list.mockResolvedValueOnce([message(0), preview, message(2)]);
+    network.detail.mockImplementation(async () => ({ items: [{ body: { content: card } }] }));
+    const turn = await prepare(2);
+    expect(network.detail).toHaveBeenCalled();
+    expect(turn.context.incomplete).toBe(false);
+    expect(turn.context.body).toContain('0');
+  });
+
   it('counts property-nested pure status cards as runtime without wedging', async () => {
     await establish();
     const propertyStatusCard = JSON.stringify({ schema: '2.0', body: { elements: [

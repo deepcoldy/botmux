@@ -1,4 +1,6 @@
 import { REPLY_CARD_FOOTER_ELEMENT_ID, REPLY_CARD_FOOTER_MARKER } from './reply-card-footer-signature.js';
+import { messages as zhMessages } from '../../i18n/zh.js';
+import { messages as enMessages } from '../../i18n/en.js';
 
 export const GROUP_CONTEXT_CARD_CONTENT_VERSION = 1;
 export type GroupContextCardPurpose = 'runtime' | 'message' | 'turn-message';
@@ -464,18 +466,36 @@ function isRuntimeStatusLine(raw: string): boolean {
   return ICON_STATUS_LABELS[icon]?.test(label) ?? false;
 }
 
-/** Labels of the known desktop bridge runtime actions (mirrors the noise
- *  filter's allowlist plus the i18n button labels). Matched after stripping the
- *  leading 🖥️/🔑 emoji and variation selectors. */
-const DESKTOP_RUNTIME_ACTION_LABELS = new Set([
-  '打开 Web 终端', '打开可操作 Web 终端', 'Open Web Terminal', 'Web terminal',
-  '获取操作链接', '关闭会话',
-]);
-
-/** Strip leading status/action emoji (🖥️/🔑 and variation selectors/spaces). */
+/** Strip leading action/status emoji (🖥️/🔑/❌ and other pictographs),
+ *  variation selectors (VS16/ZWJ) and surrounding spaces. Labels are matched
+ *  after this normalization so locale prefixes do not hide a canonical action. */
 function normalizeActionLabel(raw: string): string {
-  return raw.replace(/^[\u{1F5A5}\u{1F511}\uFE0F\s]+/u, '').trim();
+  return raw
+    .replace(/^[\s\uFE0F\u200D\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]+/u, '')
+    .trim();
 }
+
+/** i18n keys whose rendered labels are botmux desktop runtime controls. The
+ *  canonical set is derived from BOTH shipped dictionaries so every locale and
+ *  every writable/get-write/close variant stays covered instead of drifting as
+ *  a hand-maintained string list. */
+const DESKTOP_ACTION_I18N_KEYS = [
+  'card.btn.open_terminal',
+  'card.btn.open_writable_terminal',
+  'card.btn.get_write_link',
+  'card.btn.close_session',
+] as const;
+
+/** Canonical runtime action labels (emoji-stripped, zh + en) plus legacy bare
+ *  aliases from older cards that predate the emoji-prefixed i18n strings. */
+const DESKTOP_RUNTIME_ACTION_LABELS: ReadonlySet<string> = new Set([
+  ...DESKTOP_ACTION_I18N_KEYS.flatMap((key) => [
+    normalizeActionLabel(zhMessages[key] ?? ''),
+    normalizeActionLabel(enMessages[key] ?? ''),
+  ]).filter(Boolean),
+  // Legacy / alternate bare forms seen in older cards and the noise filter.
+  'Web terminal',
+]);
 
 /** Recursively collect only rendered display-text slots that can carry a
  *  status line. URL / multi_url / callback `value` / `behaviors` and other
@@ -564,9 +584,14 @@ function analyzeCardValue(value: unknown, depth: number, ctx: CardAnalyzeContext
   if (typeof value !== 'object') return EMPTY_ANALYSIS;
   const node = value as CardNode;
   const id = typeof node.element_id === 'string' ? node.element_id : '';
+  const isLinkedButton = node.tag === 'button' && buttonHasHref(node);
   // Definitive runtime rows/controls: prune the whole subtree (process logs,
-  // button labels, usage/thinking/tools rows are not authored answers).
-  if (id && RUNTIME_ID.test(id)) return { runtimeSignal: true, authored: false, uncertain: false };
+  // button labels, usage/thinking/tools rows are not authored answers). An
+  // explicit destination on the control itself is an author-facing link, so it
+  // must fall through to the href veto instead of being laundered by the id.
+  if (id && RUNTIME_ID.test(id) && !isLinkedButton) {
+    return { runtimeSignal: true, authored: false, uncertain: false };
+  }
   if (node.tag === 'collapsible_panel' && isLegacyProcess(node)) {
     return { runtimeSignal: true, authored: false, uncertain: false };
   }
@@ -579,11 +604,12 @@ function analyzeCardValue(value: unknown, depth: number, ctx: CardAnalyzeContext
     const rawLabel = renderedText(node).trim();
     const label = normalizeActionLabel(rawLabel);
     const knownAction = DESKTOP_RUNTIME_ACTION_LABELS.has(label);
-    // A known desktop runtime action keeps its control status even with an
+    // A recognized desktop runtime control stays neutral even with an
     // open_url, but ONLY inside a card with structural desktop provenance
-    // (desktop header / legacy `[卡片: 🖥️]` body). A same-label bare or
-    // emoji-prefixed link in an ordinary status card is an authored link and
-    // keeps the href veto — the label text alone never launders the veto.
+    // (desktop header / legacy `[卡片: 🖥️]` body). Without it a same-label
+    // link is an authored link and keeps the href veto; a callback-only
+    // canonical control in a plain status card stays fail-closed uncertain
+    // rather than being trusted from its label alone.
     if (knownAction && ctx.desktop) return EMPTY_ANALYSIS;
     if (buttonHasHref(node)) return { runtimeSignal: false, authored: true, uncertain: false };
     if (!rawLabel) return EMPTY_ANALYSIS;
