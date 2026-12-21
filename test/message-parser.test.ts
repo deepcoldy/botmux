@@ -1332,6 +1332,61 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
   });
 
+  it.each([
+    ['7+6 (13-char message carrier)', [7, 6]],
+    ['4+9 (13-char message carrier)', [4, 9]],
+    ['9+4 (13-char message carrier)', [9, 4]],
+    ['8+9 (17-char media carrier)', [8, 9]],
+    ['6+4+4 (14-char turn-message carrier)', [6, 4, 4]],
+  ])('preserves final paragraph body when a Format A purpose carrier is split into >=4-char chunks: %s (#5724)', (_label, chunks) => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '第一段正文' }],
+        [
+          { tag: 'text', text: `末段正文${'\u2063'.repeat(chunks[0]!)}` },
+          ...chunks.slice(1).map(n => ({ tag: 'text', text: '\u2063'.repeat(n) })),
+        ],
+      ],
+    };
+
+    expect(extractCardContent(JSON.stringify(card))).toBe('第一段正文\n末段正文');
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
+  });
+
+  it('still strips a genuine signed footer even when followed by a split trailing purpose carrier (#5724)', () => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'text', text: `Acme ·${REPLY_CARD_FOOTER_MARKER} 发送给：` },
+          { tag: 'at', user_name: 'Owner' },
+          { tag: 'text', text: '\u2063'.repeat(7) },
+          { tag: 'text', text: '\u2063'.repeat(6) },
+        ],
+      ],
+    };
+
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('正文内容');
+  });
+
+  it('keeps multi-marker fail-open when a paragraph contains two genuine 4-char signatures (#5724)', () => {
+    const card = {
+      elements: [
+        [
+          { tag: 'text', text: `段首${REPLY_CARD_FOOTER_MARKER}中段` },
+          { tag: 'text', text: `${REPLY_CARD_FOOTER_MARKER}尾部` },
+          { tag: 'at', user_id: 'ou_bot_scoped', user_name: 'Bot' },
+        ],
+      ],
+    };
+    expect(isFooterOnlyBotCardMention({
+      msgType: 'interactive',
+      content: JSON.stringify(card),
+      mentions: [{ id: { open_id: 'ou_bot_scoped' }, name: 'Bot' }],
+      botOpenId: 'ou_bot_scoped',
+    })).toBe(false);
+  });
+
   it('keeps stripping a signed Format A footer after guarding trailing purpose carriers', () => {
     const card = {
       elements: [

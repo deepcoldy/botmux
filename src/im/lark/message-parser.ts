@@ -1634,11 +1634,12 @@ function hasCurrentFooterMarker(value: unknown): value is string {
   return typeof value === 'string' && value.includes(REPLY_CARD_FOOTER_MARKER);
 }
 
-/** Lark may split the four-character signature across adjacent inline text
- * nodes. Coalesce only a run that proves a signature OUTSIDE any trailing
- * 12–17 character purpose carrier. A purpose-only run must stay uncoalesced:
- * otherwise its embedded four-character substring would masquerade as a signed
- * footer before the paragraph-level purpose cleanup can remove it. */
+/** Lark may split either the four-character footer signature or a trailing
+ * 12–17 character purpose carrier across adjacent inline text nodes (including
+ * chunks of >= 4 U+2063). Always join pure text runs first to test for a
+ * trailing purpose carrier: strip that carrier so none of its >= 4-char chunks
+ * masquerade as a signed footer latch, while coalescing genuine split footer
+ * signatures outside the carrier and preserving multi-marker fail-open. */
 function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
   const out: any[] = [];
   for (let index = 0; index < paragraph.length;) {
@@ -1652,9 +1653,13 @@ function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
     while (end < paragraph.length
       && paragraph[end]?.tag === 'text' && typeof paragraph[end].text === 'string') end++;
     const run = paragraph.slice(index, end);
-    if (run.length > 1 && !run.some(item => hasCurrentFooterMarker(item.text))) {
+    if (run.length > 1) {
       const text = run.map(item => item.text).join('');
-      if (hasCurrentFooterMarker(stripTrailingGroupContextCardPurposeMarker(text))) {
+      const withoutPurpose = stripTrailingGroupContextCardPurposeMarker(text);
+      const hasTrailingPurpose = withoutPurpose !== text;
+      if (hasTrailingPurpose) {
+        if (withoutPurpose) out.push({ ...run[0], text: withoutPurpose });
+      } else if (!run.some(item => hasCurrentFooterMarker(item.text)) && hasCurrentFooterMarker(withoutPurpose)) {
         out.push({ ...run[0], text });
       } else {
         out.push(...run);
