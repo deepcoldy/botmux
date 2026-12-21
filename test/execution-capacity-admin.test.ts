@@ -335,6 +335,41 @@ describe('administrator exact-token stop recovery', () => {
     expect(store.readExecutionCapacityRecord(APP,b.session.sessionId)).toBeUndefined();
     expect(store.getOwnedSession(b.session.sessionId)?.executionCapacity).toBeUndefined();
   });
+  it('tokenless close checks a live capacity workerPid when the Session PID projection is missing', async () => {
+    vi.setSystemTime(1_800_000_000_000);
+    const {a,w}=await active();
+    terminal(w,a,'first');
+    const ledger=new TurnSendLedger(dataDir);
+    try { await ledger.execute({larkAppId:APP,sessionId:a.session.sessionId,turnId:'first'},'final','pid fallback final',async()=> 'om-pid-fallback-final'); }
+    finally { ledger.close(); }
+    w.emit('message',{type:'explicit_reply_observed',sessionId:a.session.sessionId,turnId:'first',messageId:'om-pid-fallback-final',responseKind:'final',deliveryKind:'current_session_send'});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(record(a).token).toBeUndefined();
+    store.updateSessionPid(a.session.sessionId,null);
+    store.mutateExecutionCapacity(APP,state=>{state.records[a.session.sessionId]!.workerPid=process.pid;});
+    sessions.delete(activeSessionKey(a));
+    expect((await closeSession(a.session.sessionId,{awaitWorkerExit:false})).ok).toBe(true);
+    expect(record(a).backgroundTasks).toBeUndefined();
+    expect(record(a).reason).not.toBe('execution_teardown_confirmed');
+  });
+  it('disabled capacity still reclaims an old closed record after a fresh pool start', async () => {
+    vi.setSystemTime(1_800_000_000_000);
+    const a=make(55);
+    const now=Date.now(),old=now-25*60*60_000,iso=new Date(old).toISOString();
+    store.closeSession(a.session.sessionId);
+    const row=store.getOwnedSession(a.session.sessionId)!;row.closedAt=iso;row.lastMessageAt=iso;row.createdAt=iso;store.updateSession(row);
+    store.mutateExecutionCapacity(APP,state=>{state.records[a.session.sessionId]={
+      sessionId:a.session.sessionId,initiator:'disabled-cleanup',phase:'idle',backgroundTasks:0,order:state.nextOrder++,pending:[],inFlight:[],lastProgressAt:old,
+      history:[{id:'disabled-old',kind:'input',turnId:'disabled-old',payload:{content:'done'},state:'terminal',admittedAt:old,terminalAt:old}],
+    };});
+    configure({enabled:false});
+    sessions.clear();
+    initWorkerPool({larkAppId:APP,sessionReply:async()=> 'om_fixture_reply',getSessionWorkingDir:()=>dataDir,getActiveCount:()=>0,closeSession:()=>{}});
+    setActiveSessionsRegistry(sessions);
+    resumeExecutionCapacityQueue();
+    expect(store.readExecutionCapacityRecord(APP,a.session.sessionId)).toBeUndefined();
+    expect(spawned).not.toHaveBeenCalled();
+  });
 });
 
 // Internal slots reuse real close/retirement/readback without enabling the

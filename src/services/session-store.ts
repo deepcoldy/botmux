@@ -4559,6 +4559,19 @@ export function executionCapacityOwnedBotId(): string | undefined {
   return ownStore ? currentAppId : undefined;
 }
 
+export function executionCapacityNeedsMigration(botId: string): boolean {
+  if (executionCapacityBatch) return false;
+  loadForWrite();
+  if (botId !== currentAppId || !ownStore) throw new Error('execution capacity requires the owned Bot session store');
+  const db = ownStore.db;
+  const meta = sqliteTableExists(db, 'execution_capacity_meta')
+    ? db.prepare('SELECT id FROM execution_capacity_meta WHERE id = 1').get() : undefined;
+  const legacy = readLegacyCapacityRow(db);
+  // No meta means only a real legacy row needs cutover. With normalized meta,
+  // anything other than our exact fence (including a missing fence) needs a write.
+  return meta ? legacy?.value !== legacyCapacityRollbackFence(botId) : legacy !== undefined;
+}
+
 export function readExecutionCapacityState(botId: string): ExecutionCapacityState | undefined {
   if (executionCapacityBatch) {
     if (executionCapacityBatch.botId !== botId) throw new Error('execution capacity batch receiver mismatch');

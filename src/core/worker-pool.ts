@@ -20130,7 +20130,7 @@ async function closeSessionBody(
         ? TmuxBackend.probeSessionForTeardown(target.sessionName, target.socketName)
         : probePersistentBackendTarget(target)) === 'missing';
       const workers = [...retiringWorkersForSession(sessionId), ...(closingWorker ? [closingWorker] : [])];
-      const pid = closeCapacity?.pid ?? internalClosePidSnapshot;
+      const pid = closeCapacity?.pid ?? capacityRecord?.workerPid ?? internalClosePidSnapshot;
       const noWorker = workers.every(worker => worker.exitCode != null || worker.signalCode != null)
         && (!pid || !defaultPidLiveness(pid));
       if (!backingAbsent || !noWorker) return;
@@ -25981,6 +25981,10 @@ export function __testOnly_setExecutionCapacityRestoreSnapshotHook(
 export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): void {
   const appId = callbacks?.larkAppId ?? sessions.find(session => session.larkAppId)?.larkAppId;
   if (!appId || (!executionPolicyFor(appId).enabled && !sessions.some(session => session.executionCapacity))) return;
+  // Complete legacy cutover before any recovery receipt is hashed. Otherwise
+  // migration-time compaction makes the first snapshot stale and can leave the
+  // initial restore behind a recovery fence until another daemon restart.
+  if (sessionStore.executionCapacityNeedsMigration(appId)) sessionStore.mutateExecutionCapacity(appId, () => undefined);
   const state = sessionStore.readExecutionCapacityState(appId);
   if (!state) return;
   for (const initial of Object.values(state.records)) {
@@ -26126,9 +26130,11 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
   const policy = executionPolicyFor(appId);
   executionCapacityDrainRunning = true;
   try {
-    if (!policy.enabled && !executionCapacityDriverReceiver() && ![...executionCapacitySessionOwners.values()].some(ds => ds.session.executionCapacity)) {
+    if (!policy.enabled && !executionCapacityDriverReceiver() && ![...executionCapacitySessionOwners.values()].some(ds => ds.session.executionCapacity)
+      && Object.keys(sessionStore.readExecutionCapacityState(appId)?.records ?? {}).length === 0) {
       // Disabling admission policy does not cancel durable result obligations,
-      // including those restored without a live session/worker owner.
+      // including those restored without a live session/worker owner. Only an
+      // early-return candidate reads the durable inventory; empty stores skip.
       flushExecutionCapacityTerminals(appId);
       return;
     }
