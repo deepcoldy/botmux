@@ -101,16 +101,36 @@ function mergeGitEnv(extraEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefine
   return env;
 }
 
+// POSIX locale categories other than LC_MESSAGES (which we force to C below).
+// LC_ALL overrides every one of these; when we remove LC_ALL so LC_MESSAGES=C
+// can win, each effective category must be materialized explicitly or checkout
+// hooks would silently fall back to LANG for sorting/number/time formatting.
+const LC_NON_MESSAGE_CATEGORIES = [
+  'CTYPE', 'COLLATE', 'NUMERIC', 'TIME', 'MONETARY',
+  'PAPER', 'NAME', 'ADDRESS', 'TELEPHONE', 'MEASUREMENT', 'IDENTIFICATION',
+] as const;
+
 function cMessagesEnv(): NodeJS.ProcessEnv {
-  // Force English git diagnostics for transient error classifiers without
-  // downgrading LC_CTYPE to ASCII for user checkout hooks.
-  const ctype = process.env.LC_ALL || process.env.LC_CTYPE || process.env.LANG;
-  return {
-    ...(ctype ? { LC_CTYPE: ctype } : {}),
+  // Force English git diagnostics for transient error classifiers. LC_ALL takes
+  // precedence over LC_MESSAGES, so it must be removed for the C override to
+  // take effect; materialize its value into every non-message category first
+  // so user post-checkout hooks keep their original effective locale. When
+  // LC_ALL is unset the inherited per-category/LANG resolution is untouched.
+  const env: NodeJS.ProcessEnv = {
+    // Remove the LC_ALL override so LC_MESSAGES=C wins.
     LC_ALL: undefined,
     LC_MESSAGES: 'C',
     LANGUAGE: 'C',
   };
+  const lcAll = process.env.LC_ALL;
+  if (lcAll) {
+    // LC_ALL overrode every category; materialize its value into each one so
+    // dropping it does not revert checkout hooks to LANG.
+    for (const category of LC_NON_MESSAGE_CATEGORIES) {
+      env[`LC_${category}`] = lcAll;
+    }
+  }
+  return env;
 }
 
 async function git(args: string[], cwd: string, timeoutMs = 10_000, extraEnv?: NodeJS.ProcessEnv): Promise<string> {
@@ -461,24 +481,44 @@ function canonicalPath(path: string): string {
   return pathWithMissingRoot(resolve(path));
 }
 
-async function registeredWorktrees(repo: string): Promise<Array<{ path: string; branch?: string }>> {
+interface RegisteredWorktreesOptions {
+  /** Wall-clock deadline (Date.now() ms) bounding the listing and its transient
+   *  retries. The add-retry safety probe passes the creation deadline so a slow
+   *  registry scan cannot outrun the creation budget. */
+  deadline?: number;
+}
+
+async function registeredWorktrees(
+  repo: string,
+  options: RegisteredWorktreesOptions = {},
+): Promise<Array<{ path: string; branch?: string }>> {
   // This listing also authorizes destructive cleanup. Never turn a transient
   // read failure into an apparently empty registry and then delete unknown work.
   for (let attempt = 1; ; attempt++) {
+    const remaining = options.deadline === undefined ? undefined : options.deadline - Date.now();
+    if (remaining !== undefined && remaining <= 0) {
+      throw new Error('worktree registry listing exceeded its deadline');
+    }
     try {
-      const listing = await git(['worktree', 'list', '--porcelain'], repo, 10_000, cMessagesEnv());
+      const listTimeoutMs = remaining === undefined ? 10_000 : Math.max(1, Math.min(10_000, remaining));
+      const listing = await git(['worktree', 'list', '--porcelain'], repo, listTimeoutMs, cMessagesEnv());
       return parseWorktreeList(listing).map(wt => ({ ...wt, path: canonicalPath(wt.path) }));
     } catch (error) {
       if (attempt >= TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS || !isTransientWorktreeMetadataReadError(error)) {
         throw error;
       }
-      await new Promise(resolveDelay => setTimeout(resolveDelay, Math.min(25 * 2 ** (attempt - 1), 400)));
+      const delayMs = Math.min(25 * 2 ** (attempt - 1), 400);
+      if (options.deadline !== undefined && options.deadline - Date.now() <= delayMs) throw error;
+      await new Promise(resolveDelay => setTimeout(resolveDelay, delayMs));
     }
   }
 }
 
-async function registeredWorktreePaths(repo: string): Promise<Set<string>> {
-  return new Set((await registeredWorktrees(repo)).map(wt => wt.path));
+async function registeredWorktreePaths(
+  repo: string,
+  options?: RegisteredWorktreesOptions,
+): Promise<Set<string>> {
+  return new Set((await registeredWorktrees(repo, options)).map(wt => wt.path));
 }
 
 /**
@@ -773,12 +813,17 @@ async function addWorktreeWithTransientMetadataRetry(
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   const target = canonicalPath(wtPath);
+  let lastError: unknown;
   for (let attempt = 1; ; attempt++) {
     const remaining = deadline - Date.now();
+    // Once the creation budget is spent, never launch another add (which would
+    // otherwise run with a ~1ms timeout); surface the original metadata error.
+    if (remaining <= 0 && lastError !== undefined) throw lastError;
     try {
       await git(['worktree', 'add', wtPath, branch], repo, Math.max(1, remaining), cMessagesEnv());
       return;
     } catch (error) {
+      lastError = error;
       if (attempt >= TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS || !isTransientWorktreeMetadataReadError(error)) {
         throw error;
       }
@@ -789,13 +834,16 @@ async function addWorktreeWithTransientMetadataRetry(
       if (deadline - Date.now() <= delayMs) throw error;
       await new Promise(resolveDelay => setTimeout(resolveDelay, delayMs));
       if (existsSync(wtPath) && readdirSync(wtPath).length > 0) throw error;
+      if (deadline - Date.now() <= 0) throw error;
       let alreadyRegistered = false;
       try {
-        alreadyRegistered = (await registeredWorktreePaths(repo)).has(target);
+        // Bound the probe (and its own retries) by the same creation deadline.
+        alreadyRegistered = (await registeredWorktreePaths(repo, { deadline })).has(target);
       } catch {
         throw error;
       }
       if (alreadyRegistered) throw error;
+      if (deadline - Date.now() <= 0) throw error;
     }
   }
 }

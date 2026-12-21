@@ -145,6 +145,7 @@ function useGitShim(env: Record<string, string>): void {
     // empty commondir file exists during the first attempt (real git aborts in
     // get_worktrees() before touching our target), then vanishes before retry.
     'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_COMMONDIR_RACE_TARGET" ] && [ -n "$WT_TEST_COMMONDIR_RACE_TARGET" ]; then',
+    '  if [ -n "$WT_TEST_ADD_ATTEMPT_LOG" ]; then printf "1\\n" >> "$WT_TEST_ADD_ATTEMPT_LOG"; fi',
     '  if [ -n "$WT_TEST_ADD_ENV_LOG" ]; then printf "LC_ALL=%s LC_MESSAGES=%s LANGUAGE=%s LC_CTYPE=%s\\n" "${LC_ALL-}" "${LC_MESSAGES-}" "${LANGUAGE-}" "${LC_CTYPE-}" >> "$WT_TEST_ADD_ENV_LOG"; fi',
     '  if [ ! -e "$WT_TEST_COMMONDIR_RACE_DONE" ]; then',
     '    mkdir -p "$WT_TEST_COMMONDIR_RACE_METADATA"',
@@ -176,6 +177,13 @@ function useGitShim(env: Record<string, string>): void {
     '  rm -f "$fetch_stderr"',
     '  if [ "$status" -ne 0 ] && [ -n "$WT_TEST_NULL_HEAD_FETCH_FAILED" ]; then touch "$WT_TEST_NULL_HEAD_FETCH_FAILED"; fi',
     '  exit "$status"',
+    'fi',
+    // Delay the post-failure registry probe once the race is resolved (DONE is
+    // touched by the failed-add branch), so a deadline-bound probe can be tested.
+    // The marker is armed before sleeping so a killed probe still only delays once.
+    'if [ "$1" = worktree ] && [ "$2" = list ] && [ "$3" = --porcelain ] && [ -n "$WT_TEST_LIST_DELAY_SECS" ] && [ -e "$WT_TEST_COMMONDIR_RACE_DONE" ] && [ -n "$WT_TEST_LIST_DELAY_MARKER" ] && [ ! -e "$WT_TEST_LIST_DELAY_MARKER" ]; then',
+    '  touch "$WT_TEST_LIST_DELAY_MARKER"',
+    '  sleep "$WT_TEST_LIST_DELAY_SECS"',
     'fi',
     `exec "${real}" "$@"`,
   ].join('\n') + '\n', { mode: 0o755 });
@@ -435,6 +443,78 @@ describe('createRepoWorktree concurrency', () => {
     // probe and failure cleanup without re-running `worktree add` on an unknown
     // registry state.
     expect(Number(readFileSync(listCountLog, 'utf8').trim())).toBeGreaterThanOrEqual(8);
+  }, 30_000);
+
+  it('preserves every non-message locale category inside the checkout hook when forcing C messages (#5878)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const hookLog = join(tempRoot, 'hook-locale.log');
+    // A real post-checkout hook records the effective locale environment it
+    // inherits. LC_ALL is the caller's unified locale; forcing LC_MESSAGES=C
+    // must not revert COLLATE/NUMERIC/TIME/MONETARY to LANG.
+    writeFileSync(
+      join(repo, '.git', 'hooks', 'post-checkout'),
+      [
+        '#!/bin/sh',
+        '{',
+        '  echo "LC_ALL=${LC_ALL-<unset>}"',
+        '  echo "LC_CTYPE=${LC_CTYPE-<unset>}"',
+        '  echo "LC_COLLATE=${LC_COLLATE-<unset>}"',
+        '  echo "LC_NUMERIC=${LC_NUMERIC-<unset>}"',
+        '  echo "LC_TIME=${LC_TIME-<unset>}"',
+        '  echo "LC_MONETARY=${LC_MONETARY-<unset>}"',
+        '  echo "LC_MESSAGES=${LC_MESSAGES-<unset>}"',
+        `} > "${hookLog}"`,
+        'exit 0',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    vi.stubEnv('LC_ALL', 'zh_CN.UTF-8');
+    vi.stubEnv('LANG', 'C.UTF-8');
+
+    const created = await createRepoWorktree(repo, { slug: 'locale preserve' });
+    expect(created.branch).toBe('wt/locale-preserve');
+
+    const seen = Object.fromEntries(
+      readFileSync(hookLog, 'utf8').trim().split('\n').map(line => {
+        const eq = line.indexOf('=');
+        return [line.slice(0, eq), line.slice(eq + 1)];
+      }),
+    );
+    // LC_ALL is removed so LC_MESSAGES=C wins; each category it used to cover
+    // is materialized to its effective value instead of falling back to LANG.
+    expect(seen.LC_ALL).toBe('<unset>');
+    expect(seen.LC_MESSAGES).toBe('C');
+    for (const category of ['LC_CTYPE', 'LC_COLLATE', 'LC_NUMERIC', 'LC_TIME', 'LC_MONETARY']) {
+      expect(seen[category]).toBe('zh_CN.UTF-8');
+    }
+  }, 30_000);
+
+  it('does not start another add after the deadline is exhausted by the registry probe (#5878)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    vi.stubEnv('BOTMUX_WORKTREE_CREATE_TIMEOUT_MS', '1000');
+    const target = join(tempRoot, 'repo-wt-deadline');
+    const raceMetadata = join(repo, '.git', 'worktrees', 'repo-wt-sibling-deadline');
+    const raceDone = join(tempRoot, 'deadline.done');
+    const addAttemptLog = join(tempRoot, 'deadline-add-attempts.log');
+    const listDelayMarker = join(tempRoot, 'list-delay.armed');
+    useGitShim({
+      WT_TEST_COMMONDIR_RACE_TARGET: target,
+      WT_TEST_COMMONDIR_RACE_METADATA: raceMetadata,
+      WT_TEST_COMMONDIR_RACE_DONE: raceDone,
+      WT_TEST_ADD_ATTEMPT_LOG: addAttemptLog,
+      // Longer than the 1000ms creation budget; gated on DONE + a one-shot
+      // marker so only the post-failure probe is delayed.
+      WT_TEST_LIST_DELAY_SECS: '1.5',
+      WT_TEST_LIST_DELAY_MARKER: listDelayMarker,
+    });
+
+    // The probe inherits the remaining deadline and is cut off before the
+    // delayed list returns; the original metadata error is rethrown and no
+    // second `worktree add` is launched past the deadline.
+    await expect(createRepoWorktree(repo, { slug: 'deadline' })).rejects.toThrow(/commondir/);
+    const attempts = readFileSync(addAttemptLog, 'utf8').trim().split('\n').filter(Boolean);
+    expect(attempts).toEqual(['1']);
   }, 30_000);
 
   it('lets a burst of queued creations share one base fetch, while a later creation fetches again', async () => {
