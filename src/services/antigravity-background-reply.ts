@@ -4,11 +4,15 @@ import {
   BRIDGE_NOTHING_TO_SEND_SENTINEL,
   bridgeGateInputForTurn,
   bridgePostText,
+  bridgeSendMarkerCoversOwnThread,
+  exactDeliveredFinalBridgeSendMarkers,
   hasTrailingBridgeSentinelLine,
+  isFinalBridgeSendMarker,
   shouldSuppressBridgeEmit,
   stripTrailingOaiMemoryCitation,
   type BridgeSendMarker,
 } from './bridge-fallback-gate.js';
+import { ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE } from './antigravity-transcript.js';
 import { ANTIGRAVITY_PREVIEW_WAIT_MS, readAntigravityBackgroundDelivery } from './antigravity-background-delivery.js';
 
 type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
@@ -374,10 +378,121 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   );
 }
 
+export interface AntigravityFoldedSettlementTurn {
+  turnId: string;
+  dispatchAttempt?: number;
+  markTimeMs?: number;
+  isLocal?: boolean;
+  started?: boolean;
+  terminalStatus?: 'completed' | 'failed' | 'ambiguous';
+  terminalErrorCode?: string;
+}
+
+function isAntigravitySupersededHostTurn(turn: AntigravityFoldedSettlementTurn): boolean {
+  return !turn.isLocal
+    && turn.terminalStatus === 'ambiguous'
+    && turn.terminalErrorCode === ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE;
+}
+
+function isConfirmedOwnThreadSendActivity(
+  scope: { sessionId?: string; chatId?: string; rootMessageId?: string },
+  marker: BridgeSendMarker,
+): boolean {
+  return marker.terminalIndependent !== true
+    && (!scope.sessionId || !marker.sessionId || marker.sessionId === scope.sessionId)
+    && (marker.deliveryKind !== 'dispatch_report' || isFinalBridgeSendMarker(marker))
+    && typeof marker.messageId === 'string' && marker.messageId.trim().length > 0
+    && bridgeSendMarkerCoversOwnThread(scope, marker);
+}
+
+/**
+ * 显式 `send` 模式（非接管、非零注入）下，判断当前位于折叠队列中的前序轮次是否
+ * 已被同批后续承接轮的 `botmux send --response-kind final` 覆盖，从而可以静默
+ * 丢弃其积压的 `deferredPreserved` 等待占位：
+ *
+ * 背景：后台任务等待期间被后续用户输入插话折叠时，宿主页被标记为
+ * `antigravity_turn_superseded`，且 `activeTurn` 可能在后台任务真正结束前推进到
+ * 后续承接轮（Turn C）。推进之后，模型合并答复所执行的 `botmux send --response-kind final`
+ * 只能写入 Turn C 的 `turnId`，前序轮次永远无法再收到带自身 `turnId` 的 `final` 回执。
+ *
+ * 防吞护栏（全量 fail-closed）：
+ * - 仅限显式 `send` 模式（`!adoptMode && !zeroPrompt && replyDelivery === 'send'`）；
+ * - 折叠尾部无未恢复错误（`endedWithError !== true`）；
+ * - 当前轮次本身是 `antigravity_turn_superseded`，或同批在它之前存在未出错的
+ *   `antigravity_turn_superseded` 宿主页（说明它属于同一折叠等待链）；
+ * - 同批后续存在已开始且正常完成的非本地承接轮，在 `turn.markTimeMs` 之后向本会话/本话题
+ *   成功交付了带 `messageId` 的显式 `responseKind === 'final'`；
+ * - 模型在本轮窗口内已有至少一条发往本会话/本话题的显式 `botmux send` 回执（排除
+ *   `terminalIndependent` 与非终态 `dispatch_report`），证明模型本身遵循了 `botmux send`
+ *   协议，不会误吞忘记调用 `botmux send` 的纯终端完整结论。
+ */
+export function hasAntigravityFoldedSuccessorDeliveredFinal(input: {
+  turn: AntigravityFoldedSettlementTurn;
+  precedingTurns: readonly AntigravityFoldedSettlementTurn[];
+  followingTurns: readonly AntigravityFoldedSettlementTurn[];
+  markers: readonly BridgeSendMarker[];
+  endedWithError?: boolean;
+  adoptMode?: boolean;
+  zeroPrompt?: boolean;
+  replyDelivery?: 'send' | 'transcript';
+  sessionId?: string;
+  chatId?: string;
+  rootMessageId?: string;
+}): boolean {
+  if (input.adoptMode || input.zeroPrompt || (input.replyDelivery ?? 'send') !== 'send') return false;
+  if (input.endedWithError === true) return false;
+  const { turn } = input;
+  if (turn.isLocal || !turn.turnId || turn.markTimeMs === undefined || !Number.isFinite(turn.markTimeMs)) {
+    return false;
+  }
+  const isSupersededHost = isAntigravitySupersededHostTurn(turn);
+  const precedingSupersededHosts = input.precedingTurns.filter(isAntigravitySupersededHostTurn);
+  if (!isSupersededHost && precedingSupersededHosts.length === 0) return false;
+
+  let latestSuccessorFinalSentAtMs: number | undefined;
+  for (const successor of input.followingTurns) {
+    if (successor.isLocal || !successor.started || !successor.turnId) continue;
+    if (successor.terminalStatus !== undefined && successor.terminalStatus !== 'completed') continue;
+    const successorGateInput = bridgeGateInputForTurn(
+      input.sessionId,
+      { turnId: successor.turnId, dispatchAttempt: successor.dispatchAttempt },
+      { markTimeMs: successor.markTimeMs, isLocal: false },
+      input.chatId,
+      input.rootMessageId,
+    );
+    const deliveredFinals = exactDeliveredFinalBridgeSendMarkers(successorGateInput, input.markers);
+    for (const marker of deliveredFinals) {
+      if (marker.sentAtMs >= turn.markTimeMs
+        && (latestSuccessorFinalSentAtMs === undefined || marker.sentAtMs > latestSuccessorFinalSentAtMs)) {
+        latestSuccessorFinalSentAtMs = marker.sentAtMs;
+      }
+    }
+  }
+  if (latestSuccessorFinalSentAtMs === undefined) return false;
+
+  const scope = { sessionId: input.sessionId, chatId: input.chatId, rootMessageId: input.rootMessageId };
+  const allowedActivityOwners: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }> = isSupersededHost
+    ? [{ turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt }]
+    : [
+        { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt },
+        ...precedingSupersededHosts.map(host => ({ turnId: host.turnId, dispatchAttempt: host.dispatchAttempt })),
+      ];
+
+  return input.markers.some(marker =>
+    Number.isFinite(marker.sentAtMs)
+    && marker.sentAtMs >= turn.markTimeMs!
+    && marker.sentAtMs <= latestSuccessorFinalSentAtMs!
+    && isConfirmedOwnThreadSendActivity(scope, marker)
+    && allowedActivityOwners.some(owner =>
+      marker.turnId === owner.turnId && marker.dispatchAttempt === owner.dispatchAttempt),
+  );
+}
+
 /**
  * 显式 `send` 模式下（`followUpReply` 关闭、非接管、非零注入），唤醒或折叠前暂存的
  * `preservedFinal` 候选在轮末结算时是否已被 `botmux send` 覆盖：
- * - 已收到本轮或被折叠前序/宿主的显式 `responseKind === 'final'` 回执，或单条发送已覆盖该候选 → 抑制；
+ * - 已收到本轮或被折叠前序/宿主/同批后续承接轮的显式 `responseKind === 'final'` 回执，
+ *   或单条发送已覆盖该候选 → 抑制；
  * - 模型已执行至少一次非 progress/auxiliary 的 `botmux send` 并以 `BOTMUX_NOTHING_TO_SEND`
  *   哨兵显式结束本轮 → 抑制（兼容未带 `--response-kind final` 的短回复）；
  * - 未执行 `botmux send`（含零标记下仅输出哨兵或唤醒后仅写短附言）或仅发过 `progress`/`auxiliary`
@@ -393,6 +508,7 @@ export function antigravityDeferredPreservedFinalSuppressed(input: {
   candidateText: string;
   turnFinalText?: string;
   foldedHostFinalDelivered?: boolean;
+  foldedSuccessorFinalDelivered?: boolean;
   supersededFinalDelivered?: boolean;
   markers: readonly BridgeSendMarker[];
   adoptMode?: boolean;
@@ -402,7 +518,9 @@ export function antigravityDeferredPreservedFinalSuppressed(input: {
   rootMessageId?: string;
 }): boolean {
   if (input.adoptMode) return false;
-  if (input.foldedHostFinalDelivered || input.supersededFinalDelivered) return true;
+  if (input.foldedHostFinalDelivered || input.foldedSuccessorFinalDelivered || input.supersededFinalDelivered) {
+    return true;
+  }
   if (antigravityPreviewSuppressedByFinalSend({
     ...input,
     text: input.candidateText,

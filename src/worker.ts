@@ -10,6 +10,7 @@ import {
   AntigravityBackgroundReplyPreview,
   antigravityDeferredPreservedFinalSuppressed,
   antigravityPreviewSuppressedByFinalSend,
+  hasAntigravityFoldedSuccessorDeliveredFinal,
   shouldDeferAntigravityPreservedFinal,
   shouldEmitAntigravityBackgroundReply,
 } from './services/antigravity-background-reply.js';
@@ -30939,12 +30940,26 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
           ? candidateFinalPostContent
           : undefined;
         const deliveryScope = { chatId: lastInitConfig?.chatId, rootMessageId: lastInitConfig?.rootMessageId };
+        const foldedSuccessorFinalDelivered = typeof hasAntigravityFoldedSuccessorDeliveredFinal === 'function'
+          && hasAntigravityFoldedSuccessorDeliveredFinal({
+            turn,
+            precedingTurns: ready.slice(0, i),
+            followingTurns: foldedTailTurns,
+            markers,
+            endedWithError: antigravityTailEndedWithError,
+            adoptMode,
+            zeroPrompt: lastInitConfig?.promptInjection === 'none',
+            replyDelivery: deliveryMode,
+            sessionId,
+            ...deliveryScope,
+          });
         for (const deferredCandidate of deferredPreservedFinals) {
           if (antigravityDeferredPreservedFinalSuppressed({
             ...turn,
             candidateText: deferredCandidate.text,
             turnFinalText: turn.finalText,
             foldedHostFinalDelivered: foldedHostFinalMarkers.length > 0,
+            foldedSuccessorFinalDelivered,
             supersededFinalDelivered: supersededFinalMarkers.length > 0,
             markers,
             nextBoundaryMs,

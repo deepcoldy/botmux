@@ -6,6 +6,7 @@ import {
   AntigravityBackgroundReplyPreview,
   antigravityDeferredPreservedFinalSuppressed,
   antigravityPreviewSuppressedByFinalSend,
+  hasAntigravityFoldedSuccessorDeliveredFinal,
   isAntigravityBackgroundReply,
   isAntigravityOrdinaryProgress,
   shouldDeferAntigravityPreservedFinal,
@@ -2428,6 +2429,348 @@ describe('publishAntigravityBackgroundReply production entry (#5304)', () => {
         .peekDeferredPreservedFinals({ turnId });
       expect(deferred).toHaveLength(1);
       expect(deferred[0]!.uuid).toBe('u-prod-half');
+    } finally {
+      h.close();
+    }
+  });
+});
+
+describe('hasAntigravityFoldedSuccessorDeliveredFinal (folded batch deferred preserved suppression)', () => {
+  const baseScope = {
+    sessionId: 'sid-folded',
+    chatId: 'oc_test',
+    rootMessageId: 'om_root',
+    replyDelivery: 'send' as const,
+  };
+  const hostTurn = {
+    turnId: 'om_turn_a',
+    markTimeMs: 1_000_000,
+    started: true,
+    terminalStatus: 'ambiguous' as const,
+    terminalErrorCode: 'antigravity_turn_superseded',
+  };
+  const midTurn = {
+    turnId: 'om_turn_b',
+    markTimeMs: 1_050_000,
+    started: true,
+    terminalStatus: 'completed' as const,
+  };
+  const finalTurn = {
+    turnId: 'om_turn_c',
+    markTimeMs: 1_100_000,
+    started: true,
+    terminalStatus: 'completed' as const,
+  };
+  const hostProgress: BridgeSendMarker = {
+    sentAtMs: 1_010_000,
+    sessionId: 'sid-folded',
+    turnId: 'om_turn_a',
+    responseKind: 'progress',
+    messageId: 'om_msg_progress_a',
+    deliveryKind: 'current_session_send',
+    targetChatId: 'oc_test',
+    targetRootMessageId: 'om_root',
+  };
+  const midProgressUnderHost: BridgeSendMarker = {
+    sentAtMs: 1_060_000,
+    sessionId: 'sid-folded',
+    turnId: 'om_turn_a',
+    responseKind: 'progress',
+    messageId: 'om_msg_progress_b',
+    deliveryKind: 'current_session_send',
+    targetChatId: 'oc_test',
+    targetRootMessageId: 'om_root',
+  };
+  const successorFinal: BridgeSendMarker = {
+    sentAtMs: 1_200_000,
+    sessionId: 'sid-folded',
+    turnId: 'om_turn_c',
+    responseKind: 'final',
+    messageId: 'om_msg_final_c',
+    deliveryKind: 'current_session_send',
+    targetChatId: 'oc_test',
+    targetRootMessageId: 'om_root',
+  };
+
+  it('suppresses a superseded host turn when it sent own-thread progress and a folded successor delivered final', () => {
+    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+      ...baseScope,
+      turn: hostTurn,
+      precedingTurns: [],
+      followingTurns: [midTurn, finalTurn],
+      markers: [hostProgress, successorFinal],
+    })).toBe(true);
+  });
+
+  it('suppresses an intermediate folded turn whose progress was still stamped with the superseded host turnId', () => {
+    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+      ...baseScope,
+      turn: midTurn,
+      precedingTurns: [hostTurn],
+      followingTurns: [finalTurn],
+      markers: [hostProgress, midProgressUnderHost, successorFinal],
+    })).toBe(true);
+  });
+
+  it('fails closed when the superseded host had zero explicit botmux send markers (never swallows an unsent conclusion)', () => {
+    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+      ...baseScope,
+      turn: hostTurn,
+      precedingTurns: [],
+      followingTurns: [finalTurn],
+      markers: [successorFinal],
+    })).toBe(false);
+  });
+
+  it('fails closed on non-final dispatch_report, terminalIndependent, or cross-chat progress markers', () => {
+    const dispatchReport: BridgeSendMarker = {
+      ...hostProgress,
+      deliveryKind: 'dispatch_report',
+    };
+    const terminalIndependent: BridgeSendMarker = {
+      ...hostProgress,
+      terminalIndependent: true,
+    };
+    const crossChatProgress: BridgeSendMarker = {
+      ...hostProgress,
+      deliveryKind: 'detoured_send',
+      targetChatId: 'oc_other',
+    };
+    for (const marker of [dispatchReport, terminalIndependent, crossChatProgress]) {
+      expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+        ...baseScope,
+        turn: hostTurn,
+        precedingTurns: [],
+        followingTurns: [finalTurn],
+        markers: [marker, successorFinal],
+      })).toBe(false);
+    }
+  });
+
+  it('fails closed when the successor final landed in another chat or another topic', () => {
+    const otherChatFinal: BridgeSendMarker = {
+      ...successorFinal,
+      deliveryKind: 'detoured_send',
+      targetChatId: 'oc_other',
+    };
+    const otherTopicFinal: BridgeSendMarker = {
+      ...successorFinal,
+      deliveryKind: 'detoured_send',
+      targetRootMessageId: 'om_other_root',
+    };
+    for (const badFinal of [otherChatFinal, otherTopicFinal]) {
+      expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+        ...baseScope,
+        turn: hostTurn,
+        precedingTurns: [],
+        followingTurns: [finalTurn],
+        markers: [hostProgress, badFinal],
+      })).toBe(false);
+    }
+  });
+
+  it('fails closed on endedWithError, failed/aborted successor, non-send modes, and non-superseded turns', () => {
+    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+      ...baseScope,
+      turn: hostTurn,
+      precedingTurns: [],
+      followingTurns: [finalTurn],
+      markers: [hostProgress, successorFinal],
+      endedWithError: true,
+    })).toBe(false);
+    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+      ...baseScope,
+      turn: hostTurn,
+      precedingTurns: [],
+      followingTurns: [{ ...finalTurn, terminalStatus: 'failed' }],
+      markers: [hostProgress, successorFinal],
+    })).toBe(false);
+    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+      ...baseScope,
+      adoptMode: true,
+      turn: hostTurn,
+      precedingTurns: [],
+      followingTurns: [finalTurn],
+      markers: [hostProgress, successorFinal],
+    })).toBe(false);
+    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+      ...baseScope,
+      zeroPrompt: true,
+      turn: hostTurn,
+      precedingTurns: [],
+      followingTurns: [finalTurn],
+      markers: [hostProgress, successorFinal],
+    })).toBe(false);
+    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+      ...baseScope,
+      replyDelivery: 'transcript',
+      turn: hostTurn,
+      precedingTurns: [],
+      followingTurns: [finalTurn],
+      markers: [hostProgress, successorFinal],
+    })).toBe(false);
+    expect(hasAntigravityFoldedSuccessorDeliveredFinal({
+      ...baseScope,
+      turn: { ...hostTurn, terminalStatus: 'completed', terminalErrorCode: undefined },
+      precedingTurns: [],
+      followingTurns: [finalTurn],
+      markers: [hostProgress, successorFinal],
+    })).toBe(false);
+  });
+
+  it('suppresses accumulated Waiting placeholders from folded Turn A + Turn B in live worker settlement when Turn C delivers final', () => {
+    vi.useFakeTimers({ now: 1_797_845_750_000 });
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = false;
+
+      const turnAMarkedAt = Date.now();
+      h.queue.mark('om_folded_a', '检查配置并发布', turnAMarkedAt);
+      h.append(
+        user('检查配置并发布'),
+        { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-1' },
+        answer('Waiting for SCM build 1.0.0.16 (~6 min).'),
+      );
+      vi.advanceTimersByTime(5_000);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-1 content=Task finished\n</SYSTEM_MESSAGE>' },
+        { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-2' },
+        answer('Waiting for SCM build 1.0.0.17 (240s timer).'),
+      );
+      vi.advanceTimersByTime(5_000);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-2 content=Task finished\n</SYSTEM_MESSAGE>' },
+        { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-3' },
+        answer('Waiting for SCM build 1.0.0.19 (390s timer).'),
+      );
+      expect(h.scope.send).not.toHaveBeenCalled();
+
+      // Turn B arrives while task-3 is still pending -> Turn A closes as antigravity_turn_superseded
+      // and defers its third waiting placeholder; Turn B runs a backgrounded send and answers with progress.
+      vi.advanceTimersByTime(5_000);
+      const turnBMarkedAt = Date.now();
+      h.queue.mark('om_folded_b', '顺便问下域名成本', turnBMarkedAt);
+      h.append(
+        user('顺便问下域名成本'),
+        { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-send-b' },
+        answer('Answered the domain question via botmux; waiting for task-3.'),
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-send-b content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer('BOTMUX_NOTHING_TO_SEND'),
+      );
+      expect(h.scope.send).not.toHaveBeenCalled();
+
+      // Turn C arrives and eventually delivers the single merged `botmux send --response-kind final`.
+      vi.advanceTimersByTime(5_000);
+      const turnCMarkedAt = Date.now();
+      h.queue.mark('om_folded_c', '那就申请新域名', turnCMarkedAt);
+      h.append(
+        user('那就申请新域名'),
+        { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-4' },
+        answer('Waiting for 1.0.0.20 rollout.'),
+      );
+      vi.advanceTimersByTime(5_000);
+      h.markers([
+        {
+          sessionId: 'sid-background',
+          turnId: 'om_folded_a',
+          responseKind: 'progress',
+          messageId: 'om_prog_a1',
+          sentAtMs: turnAMarkedAt + 1_000,
+          deliveryKind: 'current_session_send',
+          targetChatId: 'oc_test',
+          targetRootMessageId: 'om_root',
+        },
+        {
+          sessionId: 'sid-background',
+          turnId: 'om_folded_a',
+          responseKind: 'progress',
+          messageId: 'om_prog_b_under_a',
+          sentAtMs: turnBMarkedAt + 1_000,
+          deliveryKind: 'current_session_send',
+          targetChatId: 'oc_test',
+          targetRootMessageId: 'om_root',
+        },
+        {
+          sessionId: 'sid-background',
+          turnId: 'om_folded_c',
+          responseKind: 'final',
+          messageId: 'om_final_c',
+          sentAtMs: Date.now(),
+          deliveryKind: 'current_session_send',
+          targetChatId: 'oc_test',
+          targetRootMessageId: 'om_root',
+        },
+      ]);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-4 content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer('BOTMUX_NOTHING_TO_SEND'),
+      );
+
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      h.settle();
+
+      // None of Turn A's, Turn B's, or Turn C's deferred English waiting placeholders may leak.
+      const leakedReplies = h.scope.send.mock.calls
+        .map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg?.type === 'absorbed_reply' || msg?.type === 'final_output');
+      expect(leakedReplies).toEqual([]);
+      expect(h.terminals).toContainEqual({ turnId: 'om_folded_c', status: 'completed' });
+    } finally {
+      h.close();
+    }
+  });
+
+  it('still delivers a superseded host pre-wakeup conclusion when the host never called botmux send', () => {
+    vi.useFakeTimers({ now: 1_797_846_000_000 });
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = false;
+
+      const hostConclusion = '完整结论：未调用 botmux send 的宿主前置结论必须保留。';
+      const turnAMarkedAt = Date.now();
+      h.queue.mark('om_unsent_host', '问题一', turnAMarkedAt);
+      h.append(
+        user('问题一'),
+        running,
+        answer(hostConclusion),
+      );
+      vi.advanceTimersByTime(2_000);
+      const turnBMarkedAt = Date.now();
+      h.queue.mark('om_followup_final', '问题二', turnBMarkedAt);
+      h.append(user('问题二'));
+      vi.advanceTimersByTime(1_000);
+      h.markers([{
+        sessionId: 'sid-background',
+        turnId: 'om_followup_final',
+        responseKind: 'final',
+        messageId: 'om_followup_only_final',
+        sentAtMs: Date.now(),
+        deliveryKind: 'current_session_send',
+        targetChatId: 'oc_test',
+        targetRootMessageId: 'om_root',
+      }]);
+      h.append(answer('BOTMUX_NOTHING_TO_SEND'));
+
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      h.settle();
+
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply',
+        turnId: 'om_unsent_host',
+        answer: hostConclusion,
+        backgroundProgress: true,
+        antigravityPreservedFinal: true,
+      }));
     } finally {
       h.close();
     }

@@ -85,6 +85,7 @@ import { shouldAcceptAntigravityDiscoveredSessionId } from '../../src/services/a
 import {
   antigravityDeferredPreservedFinalSuppressed,
   antigravityPreviewSuppressedByFinalSend,
+  hasAntigravityFoldedSuccessorDeliveredFinal,
   shouldDeferAntigravityPreservedFinal,
   shouldEmitAntigravityBackgroundReply,
 } from '../../src/services/antigravity-background-reply.js';
@@ -924,6 +925,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'shouldAcceptAntigravityDiscoveredSessionId') return shouldAcceptAntigravityDiscoveredSessionId;
     if (key === 'antigravityDeferredPreservedFinalSuppressed') return antigravityDeferredPreservedFinalSuppressed;
     if (key === 'antigravityPreviewSuppressedByFinalSend') return antigravityPreviewSuppressedByFinalSend;
+    if (key === 'hasAntigravityFoldedSuccessorDeliveredFinal') return hasAntigravityFoldedSuccessorDeliveredFinal;
     if (key === 'shouldDeferAntigravityPreservedFinal') return shouldDeferAntigravityPreservedFinal;
     if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
     if (key === 'findCompletedAntigravityTurnIdsPaired') return findCompletedAntigravityTurnIdsPaired;
