@@ -175,7 +175,7 @@ export interface FleetBotSpec {
      * command/args above are the current resolved launch; these inputs let the
      * supervisor refresh them after linked builds and before crash recovery. */
     runtime?: {
-      resolveOnSpawn: 'shebang';
+      resolveOnSpawn: 'shebang' | 'javascript';
       pluginId: string;
       script: string;
       args: string[];
@@ -388,8 +388,14 @@ export class FleetSupervisor {
   }
 
   private resolveExternalSpec(spec: FleetBotSpec): FleetBotSpec {
-    if (!spec.external?.runtime) return spec;
-    if (!this.opts.resolveExternalSpec) throw new Error(`fleet: external runtime resolver required:${spec.name}`);
+    if (!spec.external) return spec;
+    if (!this.opts.resolveExternalSpec) {
+      if (spec.external.runtime) throw new Error(`fleet: external runtime resolver required:${spec.name}`);
+      return spec;
+    }
+    // Historical JIT records have no runtime metadata. Always offer them to
+    // the plugin resolver so crash/restart and recovery normalize once and
+    // retain runtime for every subsequent JIT↔AOT transition.
     return this.opts.resolveExternalSpec(spec);
   }
 
@@ -1408,7 +1414,7 @@ export class FleetSupervisor {
     if (this.stopping) return;
     // A full reconcile may remove/reassign this member while retirement waits.
     if (this.knownSpecs.get(spec.name)?.appId !== spec.appId) return;
-    if (spec.external?.runtime) {
+    if (spec.external) {
       try {
         // Crash/backoff and linked restarts must re-read the entry, not reuse
         // the runtime decision persisted for an older file generation.

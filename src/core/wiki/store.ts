@@ -24,18 +24,21 @@ import { formatWikiInboxMarkdown, sanitizeWikiSingleLine } from './inbox-format.
 import { lintCompiledWiki, parseWikiFrontmatter } from './linter.js';
 import { buildWikiTemplateBundle } from './templates.js';
 import {
+  formatWikiStatusPrefix,
   truncateUtf8Bytes,
   WIKI_DIR_TO_PAGE_TYPE,
   WIKI_L1_DEFAULT_MAX_LINES,
   WIKI_L1_HARD_MAX_BYTES,
   WIKI_L1_HARD_MAX_LINES,
   WIKI_PAGE_DIRS,
+  WIKI_PAGE_STATUSES,
   WIKI_PAGE_TYPES,
   WIKI_TEMPLATES,
   type RenderedWikiInboxNote,
   type WikiInboxNoteInput,
   type WikiInboxNoteResult,
   type WikiInitResult,
+  type WikiPageStatus,
   type WikiPageType,
   type WikiTemplateId,
   type WriteWikiInboxNoteOptions,
@@ -677,11 +680,41 @@ interface L1Candidate {
   readonly tag: string;
   readonly relPath: string;
   readonly summary: string;
+  readonly status: WikiPageStatus;
+  readonly supersededBy: string;
+  readonly aliasesLower: readonly string[];
   readonly stemLower: string;
   readonly entityLower: string;
   readonly titleLower: string;
   readonly pathLower: string;
   readonly summaryLower: string;
+}
+
+const STATUS_RANK: Readonly<Record<WikiPageStatus, number>> = {
+  active: 0,
+  deprecated: 1,
+  superseded: 2,
+};
+
+function parseOptionalStatus(raw: unknown): WikiPageStatus {
+  if (typeof raw === 'string' && (WIKI_PAGE_STATUSES as readonly string[]).includes(raw)) {
+    return raw as WikiPageStatus;
+  }
+  return 'active';
+}
+
+function parseOptionalAliasesLower(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const aliases: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const normalized = sanitizeSingleLine(entry).toLowerCase();
+    if (normalized.length === 0 || seen.has(normalized)) continue;
+    seen.add(normalized);
+    aliases.push(normalized);
+  }
+  return aliases;
 }
 
 function collectSafeMarkdownUnder(
@@ -752,14 +785,15 @@ function tokenizeForMatch(text: string): Set<string> {
 function scoreCandidate(candidate: L1Candidate, entities: readonly string[]): number {
   if (entities.length === 0) return 0;
   const tokens = tokenizeForMatch(
-    `${candidate.stemLower} ${candidate.titleLower} ${candidate.entityLower}`,
+    `${candidate.stemLower} ${candidate.titleLower} ${candidate.entityLower} ${candidate.aliasesLower.join(' ')}`,
   );
   let score = 0;
   for (const entity of entities) {
     if (
       candidate.stemLower === entity ||
       (candidate.entityLower.length > 0 && candidate.entityLower === entity) ||
-      candidate.titleLower === entity
+      candidate.titleLower === entity ||
+      candidate.aliasesLower.includes(entity)
     ) {
       score += 100;
     } else if (tokens.has(entity)) {
@@ -767,7 +801,8 @@ function scoreCandidate(candidate: L1Candidate, entities: readonly string[]): nu
     } else if (
       candidate.pathLower.includes(entity) ||
       candidate.titleLower.includes(entity) ||
-      (candidate.entityLower.length > 0 && candidate.entityLower.includes(entity))
+      (candidate.entityLower.length > 0 && candidate.entityLower.includes(entity)) ||
+      candidate.aliasesLower.some((alias) => alias.includes(entity))
     ) {
       score += 50;
     } else if (candidate.summaryLower.includes(entity)) {
@@ -882,12 +917,19 @@ export function renderWikiL1Index(
       const title =
         sanitizeSingleLine(fm?.title) || extractFirstHeading(parsed.body) || stem;
       const summary = sanitizeSingleLine(fm?.summary) || title;
+      const status = parseOptionalStatus(fm?.status);
+      const supersededBy =
+        status === 'superseded' ? sanitizeSingleLine(fm?.superseded_by) : '';
+      const aliasesLower = parseOptionalAliasesLower(fm?.aliases);
 
       candidates.push({
         isFormal: true,
         tag: pageType,
         relPath: file.relPath,
         summary,
+        status,
+        supersededBy,
+        aliasesLower,
         stemLower: stem.toLowerCase(),
         entityLower: '',
         titleLower: title.toLowerCase(),
@@ -914,6 +956,9 @@ export function renderWikiL1Index(
       tag: 'inbox',
       relPath: file.relPath,
       summary: title,
+      status: 'active',
+      supersededBy: '',
+      aliasesLower: [],
       stemLower: stem.toLowerCase(),
       entityLower: entity.toLowerCase(),
       titleLower: title.toLowerCase(),
@@ -939,6 +984,8 @@ export function renderWikiL1Index(
         return a.candidate.isFormal ? -1 : 1;
       }
       if (b.score !== a.score) return b.score - a.score;
+      const statusDiff = STATUS_RANK[a.candidate.status] - STATUS_RANK[b.candidate.status];
+      if (statusDiff !== 0) return statusDiff;
       return compareAscii(a.candidate.relPath, b.candidate.relPath);
     });
 
@@ -951,8 +998,10 @@ export function renderWikiL1Index(
     const remainingBytes = maxBytes - usedBytes - separatorBytes;
     if (remainingBytes <= 0) break;
 
+    const statusTag = formatWikiStatusPrefix(candidate.status, candidate.supersededBy);
+    const displaySummary = `${statusTag}${candidate.summary}`;
     const prefix = `[${candidate.tag}] ${candidate.relPath} — `;
-    const fullLine = `${prefix}${candidate.summary}`;
+    const fullLine = `${prefix}${displaySummary}`;
     const fullBytes = Buffer.byteLength(fullLine, 'utf8');
 
     if (fullBytes <= remainingBytes) {
@@ -966,7 +1015,7 @@ export function renderWikiL1Index(
     const ellipsisBytes = Buffer.byteLength(ellipsis, 'utf8');
     if (prefixBytes + ellipsisBytes <= remainingBytes) {
       const budgetForSummary = remainingBytes - prefixBytes - ellipsisBytes;
-      const { text: clippedSummary } = truncateUtf8Bytes(candidate.summary, budgetForSummary);
+      const { text: clippedSummary } = truncateUtf8Bytes(displaySummary, budgetForSummary);
       const clippedLine = `${prefix}${clippedSummary}${ellipsis}`;
       const clippedBytes = Buffer.byteLength(clippedLine, 'utf8');
       if (clippedBytes <= remainingBytes) {

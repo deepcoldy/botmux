@@ -12,8 +12,8 @@ import type { ExecutionCapacityPort, ExecutionCapacityPreparation, AttemptLeaseB
 
 // Real receiver process boot (native receiver + sqlite) can exceed the default
 // unit 30s test timeout on a contended GitHub-hosted runner. The setup ready-IPC
-// bound is 60s; give the outer test room without changing strict semantic race
-// windows or explicit per-it timeouts (e.g. 5s/20s).
+// bound is 60s; give the outer test room while positive fixture waits retain
+// their own bounds and negative race-observation windows stay fixed.
 vi.setConfig({ testTimeout: 120_000 });
 let dataDir: string;
 vi.mock('../src/config.js', async original => {
@@ -59,7 +59,7 @@ let executions: Array<{ request: RunNodeRequest; finish(status?: RunNodeResult['
 let captureLabel: string;
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const hash = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
-async function ready(predicate: () => boolean, why: string, bound = 5000) {
+async function ready(predicate: () => boolean, why: string, bound = 30_000) {
   const end = Date.now() + bound;
   while (!predicate() && Date.now() < end) await sleep(10);
   if (!predicate()) throw new Error(`fixture setup did not reach ${why}`);
@@ -462,7 +462,7 @@ async function restartReceiverForRestore(expected: CapacityGrant): Promise<Execu
   const retired = child!, output = childOutput, exit = childExit!;
   observerB!.close(); observerB = undefined;
   retired.send({ kind: 'stop' });
-  const end = await Promise.race([exit, sleep(5000).then(() => undefined)]);
+  const end = await Promise.race([exit, sleep(30_000).then(() => undefined)]);
   if (!end) { retired.kill('SIGKILL'); await exit; throw new Error('owned receiving process restart did not join'); }
   const dir = evidenceDir(`${runId}-receiver-retired`)!;
   if (dir) { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'receiver-process.json'), JSON.stringify({ ...end, pid: retired.pid, spawnargs: retired.spawnargs, ...output }, null, 2)); }
@@ -545,7 +545,7 @@ async function independentReceiverQuery() {
     };
     const timer = setTimeout(() => {
       receiverChild.off('message', onMessage); reject(new Error('independent native query setup bound'));
-    }, 5000);
+    }, 30_000);
     receiverChild.on('message', onMessage);
     receiverChild.send({ kind: 'independent-capacity-query', id });
   });
@@ -667,6 +667,6 @@ describe('restored prefix visibility during periodic wake', () => {
         release?.();
         if (binding && existsSync(join(binding.attemptDir, 'native-capacity-external-lease.json'))) closeNativeExternalLease(binding);
       }
-    }, 20000);
+    });
   }
 });

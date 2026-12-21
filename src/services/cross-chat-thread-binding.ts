@@ -162,6 +162,35 @@ export function resolveCrossChatFollowedThread(input: {
   }
 
   const rootSet = new Set(validRoots);
+  const bindings = new Map<CrossChatCandidateSession, BridgeSendMarker[]>();
+  // A surviving parent identifies the topic, not the current dispatcher.
+  // Discover its root across sessions before applying ownership and off rules,
+  // so admission agrees with the daemon's subsequent root-only recheck.
+  for (const s of sessionById.values()) {
+    if (
+      s.status !== 'active'
+      || s.queued === true
+      || s.larkAppId !== larkAppId
+      || !s.chatId
+      || (s.chatId === chatId && s.scope === 'chat')
+      || s.messageListenerRun !== undefined
+    ) {
+      continue;
+    }
+
+    const markers = readSessionFollowBindings(dataDir, s.sessionId).filter(marker =>
+      marker.sessionId === s.sessionId && marker.followThreadEpoch === s.followThreadEpoch
+      && marker.deliveryKind === 'detoured_send' && marker.targetChatId === chatId);
+    if (!markers.length) continue;
+    bindings.set(s, markers);
+    for (const marker of markers) {
+      if (marker.messageId && validRoots.includes(marker.messageId)
+        && marker.targetRootMessageId && MESSAGE_ID_RE.test(marker.targetRootMessageId)) {
+        rootSet.add(marker.targetRootMessageId);
+      }
+    }
+  }
+
   for (const s of sessionById.values()) {
     if (
       s.status === 'active'
@@ -183,28 +212,12 @@ export function resolveCrossChatFollowedThread(input: {
   } | null = null;
   let ambiguous = false;
 
-  for (const s of sessionById.values()) {
-    if (
-      s.status !== 'active'
-      || s.queued === true
-      || s.larkAppId !== larkAppId
-      || !s.chatId
-      || (s.chatId === chatId && s.scope === 'chat')
-      || s.messageListenerRun !== undefined
-    ) {
-      continue;
-    }
-
-    const markers = readSessionFollowBindings(dataDir, s.sessionId);
-    if (markers.length === 0) continue;
-
+  for (const [s, markers] of bindings) {
     // Append order is the durable override order for this session/root: an off
     // tombstone must win even if the wall clock moves backward between writes.
     const latestByCanonicalRoot = new Map<string, BridgeSendMarker>();
     for (const marker of markers) {
-      if (marker.sessionId !== s.sessionId
-        || marker.followThreadEpoch !== s.followThreadEpoch
-        || marker.deliveryKind !== 'detoured_send' || marker.targetChatId !== chatId) continue;
+      if (marker.followThreadAliasOnly) continue;
       const matched = (marker.messageId && rootSet.has(marker.messageId))
         || (marker.targetRootMessageId && rootSet.has(marker.targetRootMessageId));
       if (!matched) continue;

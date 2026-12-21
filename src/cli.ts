@@ -511,7 +511,7 @@ import {
   upsertBridgeReplyMarker,
   withBridgeReplyMarkerLock,
 } from './services/bridge-reply-marker.js';
-import { effectiveCrossChatFollowThreadMode, ensureCrossChatFollowThreadAtBinding, persistCrossChatFollowThreadOffBeforeProvider } from './services/cross-chat-follow-thread-store.js';
+import { recordDispatchFollowThread, effectiveCrossChatFollowThreadMode, ensureCrossChatFollowThreadAtBinding, persistCrossChatFollowThreadOffBeforeProvider } from './services/cross-chat-follow-thread-store.js';
 import { recordSessionTurnReplies, type SessionTurnReply } from './services/session-turns.js';
 import {
   buildRelayedTurnReplyPortCandidates,
@@ -20846,6 +20846,27 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     process.exit(1);
   }
 
+  const snapshotSourceTurnId = dispatchContext?.sessionId === sid ? dispatchTurnId : undefined;
+  const followDirectDispatch = (
+    sentAtMs: number, messageId: string,
+    binding: { targetRootMessageId: string } | { dispatchId: string },
+    // A direct launch re-resolves the ancestor turn for its launch request.
+    // Pass that exact turn so the follow binding attributes the same operation;
+    // omit for the prime writes that only have the entry snapshot.
+    alignedLaunchTurnId?: string,
+  ) => {
+    const sourceTurnId = typeof alignedLaunchTurnId === 'string'
+      ? alignedLaunchTurnId
+      : snapshotSourceTurnId;
+    if (targetChatId !== s.chatId && !recordDispatchFollowThread({
+      dataDir: resolveDataDir(), sessionId: sid, followThreadEpoch: s.followThreadEpoch,
+      sourceTurnId,
+      targetChatId, messageId, sentAtMs, ...binding,
+    })) {
+      console.warn(`[dispatch] follow binding failed session=${sid} message=${messageId}`);
+    }
+  };
+
   const launchTarget = async (target: { appId: string; role?: string }, shared?: { runId: string; root: string; brief: string; launchedAt: number }) => {
     const startTopic = shared ? { rootMessageId: shared.root, workingDir: repo!, shared: true as const } : topicStart;
     const targetDaemon = findDaemon(target.appId);
@@ -20893,9 +20914,18 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const prepared = await coordinator.prepare(request);
     if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
     if (startTopic) await assertDispatchOriginLive();
+    const sentAtMs = performance.timeOrigin + performance.now();
     const started = await coordinator.start(dispatchId);
     if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
     const operation = started.operation;
+    // Direct launches bypass the daemon kickoff post. Their only Lark anchor
+    // is the topic root (kickoffTurnId belongs to the source conversation).
+    if ((operation.state === 'awaiting_proof' || operation.state === 'delivery_unknown') && operation.rootMessageId) {
+      // Attribute the binding to the exact turn put into the launch request;
+      // never borrow the caller's turn across an explicit --session-id.
+      const launchBindingTurnId = origin.sessionId === sid ? sourceTurnId : undefined;
+      followDirectDispatch(sentAtMs, operation.rootMessageId, { dispatchId }, launchBindingTurnId);
+    }
     const launchStage = sharedLaunchStage(prepared.operation.state, operation.state);
     return {
       success: operation.state === 'awaiting_proof',
@@ -21174,7 +21204,9 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         throw new Error(`dispatch_chat_mismatch: ${intoRoot} is not in ${targetChatId}`);
       }
       const prime = buildRepoPrimeText({ path: repo!, bots });
+      const sentAtMs = performance.timeOrigin + performance.now();
       const primeId = await replyMessage(appId, intoRoot, prime.text, 'text', true, undefined, undefined, dispatchWriteOptions);
+      followDirectDispatch(sentAtMs, primeId, { targetRootMessageId: intoRoot });
       console.log(JSON.stringify({
         success: true,
         sourceSessionId: sid,
@@ -21313,7 +21345,9 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     let primeId: string | undefined;
     if (repo) {
       const prime = buildRepoPrimeText({ path: repo, bots });
+      const sentAtMs = performance.timeOrigin + performance.now();
       primeId = await replyMessage(appId, seedId, prime.text, 'text', true, undefined, undefined, dispatchWriteOptions);
+      followDirectDispatch(sentAtMs, primeId, { targetRootMessageId: seedId });
     }
 
     // 3. Brief kickoff — reply_in_thread @-ing the bots so each spawns its own
@@ -25709,6 +25743,7 @@ if (__entrySubcommand) {
     process.exit(process.exitCode ?? 0);
   }
   else if (__entrySubcommand === 'plugin-supervisor') await import('./index-plugin-supervisor.js');
+  else if (__entrySubcommand === 'plugin-supervisor-swap') await import('./index-plugin-supervisor-swap.js');
   else if (__entrySubcommand === 'zellij-socket-probe') {
     (await import('./adapters/backend/zellij-socket-probe.js')).runZellijSocketProbe(process.argv.slice(3));
   }
@@ -26905,7 +26940,13 @@ switch (command) {
     break;
   }
   case '--version':
-  case '-v':      console.log(getVersion()); break;
+  case '-v':
+    if (process.env.BOTMUX_INSTALL_PROBE === '1') {
+      await (await import('./core/plugins/standalone-update-handoff.js'))
+        .completeStandalonePluginSupervisorSwapAfterInstallProbe();
+    }
+    console.log(getVersion());
+    break;
   case '__pty-smoke': {
     try {
       const { runNativePtySmoke } = await import('./cli/pty-smoke.js');
