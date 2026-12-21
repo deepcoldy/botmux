@@ -21,7 +21,7 @@ function descendants(root: string): string[] {
 // into the external target — and can reinitialize the source checkout's real
 // gitdir — while the lifecycle assertions still pass. Scrub the whole GIT_*
 // family for this one init spawn only; the nested receiver runs no git calls.
-function isolatedGitInitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function isolatedGitInitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   for (const key of Object.keys(env)) {
     if (key.toUpperCase().startsWith('GIT_')) delete env[key];
@@ -152,5 +152,28 @@ describe('isolated git init environment', () => {
     } finally {
       rmSync(owned, { recursive: true, force: true });
     }
+  });
+});
+
+describe('isolatedGitInitEnv scrubbing', () => {
+  it('removes the whole GIT_* family regardless of case, keeps unrelated vars, and does not mutate input', () => {
+    const base: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin', HOME: '/home/tester',
+      GIT_DIR: '/decoy/dir',
+      GIT_WORK_TREE: '/decoy/work',
+      GIT_COMMON_DIR: '/decoy/common',
+      GIT_OBJECT_DIRECTORY: '/decoy/objects',
+      GIT_INDEX_FILE: '/decoy/index',
+      GIT_CONFIG_GLOBAL: '/decoy/gitconfig',
+      git_dir: '/decoy/lower-dir',
+      Git_Config: '/decoy/mixed-config',
+      GIT_AUTHOR_NAME: 'Not The Reviewer',
+    };
+    const snapshot = { ...base };
+    const env = isolatedGitInitEnv(base);
+    expect(Object.keys(env).every(key => !key.toUpperCase().startsWith('GIT_')), 'every GIT_* route/identity variable must be stripped').toBe(true);
+    expect(env.PATH).toBe('/usr/bin');
+    expect(env.HOME).toBe('/home/tester');
+    expect(base).toEqual(snapshot);
   });
 });
