@@ -49,7 +49,7 @@ import { bytedcliWorkerRetirementPending, deferBytedcliWorkerRetirement } from '
 import { NATIVE_GATEWAY_CORE_CREDENTIAL_ENV } from './native-gateway-credential.js';
 import { gatewayMergedTurnsEnabled } from './runtime-mode.js';
 import { rememberCoreOnlyGoal, rememberCoreOnlyLimit } from './core-only-progress.js';
-import { ensureClaudeFolderTrust } from './claude-folder-trust.js';
+import { ensureClaudeFolderTrust, updateClaudeStateFile } from './claude-folder-trust.js';
 import { cascadeTiming } from './cli-idle-wait.js';
 export { ensureClaudeFolderTrust } from './claude-folder-trust.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
@@ -1710,7 +1710,7 @@ import { anchorUsageForDaemonSession, recordOwnershipForDaemonSession, recordUsa
 import { isCodexAppCliId, isCodexFamilyCliId, type CliId } from '../adapters/cli/types.js';
 import { isStructuredBridgeAdoptCli, isStructuredBridgeLifecycleBlockingCli } from '../services/structured-bridge-clis.js';
 import { hasTurnTerminalCapability } from '../services/turn-terminal-capability.js';
-import { ensureGatewayEntry } from './plugins/mcp/gateway-installer.js';
+import { ensureGatewayEntry, removeOwnedClaudeGateway } from './plugins/mcp/gateway-installer.js';
 import { readPeerCrossRef } from '../services/peer-cross-ref-store.js';
 import { readBotsInfoJson } from '../services/bots-info-cache.js';
 import { applyInlineMentions } from '../im/lark/inline-mentions.js';
@@ -12325,15 +12325,25 @@ export function ensureCliSkills(cliId: CliId, cliPathOverride?: string, opts?: C
   skillsInstalledCliIds.add(installKey);
 }
 
-/**
- * Ensure per-CLI environment is set up for this daemon lifecycle: install
- * built-in skills and the single stable Botmux MCP Gateway entry.
- * Both steps are idempotent and best-effort.
- */
+const checkedClaudeGatewayPaths = new Set<string>();
+
+/** 锁忙时留给下次 ensureCliEnv 重试，其他结果每个进程只检查一次。 */
+function cleanupClaudeGatewayOnce(path: string): void {
+  if (checkedClaudeGatewayPaths.has(path)) return;
+  const result = updateClaudeStateFile(path, state => removeOwnedClaudeGateway(state?.mcpServers) ? state : undefined);
+  if (result !== 'locked') checkedClaudeGatewayPaths.add(path);
+}
+
 export function ensureCliEnv(cliId: CliId, cliPathOverride?: string, opts?: CliAdapterOptions): void {
   cleanupGlobalBotmuxSkillsOnce();
+  const defaultStatePath = join(homedir(), '.claude.json');
+  cleanupClaudeGatewayOnce(defaultStatePath);
   ensureCliSkills(cliId, cliPathOverride, opts);
-  const report = ensureGatewayEntry(createCliAdapterSync(cliId, cliPathOverride, opts));
+  const adapter = createCliAdapterSync(cliId, cliPathOverride, opts);
+  if (adapter.mcpGateway?.delivery === 'session-flag' && adapter.mcpGateway.configPath !== defaultStatePath) {
+    cleanupClaudeGatewayOnce(adapter.mcpGateway.configPath);
+  }
+  const report = ensureGatewayEntry(adapter);
   if (report.warning) logger.warn(`[mcp-gateway] ${cliId}: ${report.warning}`);
 }
 
