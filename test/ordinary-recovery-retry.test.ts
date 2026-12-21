@@ -376,3 +376,43 @@ it.each([true, false])('retains admitted input when accepted notice write fails 
   expect(ds.session.ordinaryRecoveryNotices[0].retried).toBeDefined();
   expect(first.toast.type).toBe('success');
 });
+
+// The admission callbacks are the only signal that sets `admitted` when the
+// dispatch call itself throws after reporting acceptance/deferral. The fence
+// must survive that overlap or a second click re-dispatches the same input.
+describe('admission callback guard survives a later throw or false return', () => {
+  const matrix = [
+    { label: 'live deferred then throw', alive: true, callback: 'deferred', after: 'throw' },
+    { label: 'live deferred then false', alive: true, callback: 'deferred', after: 'false' },
+    { label: 'fork accepted then throw', alive: false, callback: 'accepted', after: 'throw' },
+    { label: 'fork accepted then false', alive: false, callback: 'accepted', after: 'false' },
+    { label: 'fork deferred then throw', alive: false, callback: 'deferred', after: 'throw' },
+    { label: 'fork deferred then false', alive: false, callback: 'deferred', after: 'false' },
+  ];
+
+  it.each(matrix)('$label keeps the fence and dispatches once', async ({ alive, callback, after }) => {
+    const ds = session(notice(), alive);
+    if (alive) {
+      sendWorkerInputMock.mockImplementationOnce((_ds: any, _payload: any, _turnId: any, opts: any) => {
+        opts?.onDeferred?.();
+        if (after === 'throw') throw new Error('post-defer failure');
+        return false;
+      });
+    } else {
+      forkWorkerMock.mockImplementationOnce((_ds: any, _payload: any, _resume: any, opts: any) => {
+        opts?.onAdmission?.(callback);
+        if (after === 'throw') throw new Error('post-admission failure');
+        return false;
+      });
+    }
+
+    const first = await click(ds, 'ou_asker');
+    const second = await click(ds, 'ou_asker');
+    const dispatches = alive ? sendWorkerInputMock.mock.calls.length : forkWorkerMock.mock.calls.length;
+
+    expect(first.toast.type).toBe('success');
+    expect(second.toast.content).toBe(t('card.action.retry_recovery_already'));
+    expect(dispatches).toBe(1);
+    expect(ds.session.ordinaryRecoveryNotices[0].retried).toBeDefined();
+  });
+});
