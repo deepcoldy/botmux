@@ -188,9 +188,16 @@ export class SessionController {
         || source.identity.physicalId === identity.physicalId
         || (source.identity.nativeSessionId && source.identity.nativeSessionId !== claim.nativeSessionId)) return;
       // A graceful worker exit marks its live executions reconciling before
-      // the daemon restarts. Other uncertain outcomes remain blocked.
+      // the daemon restarts. Other uncertain outcomes remain blocked. The
+      // disconnect marker may sit on the lineage survivor rather than on the
+      // runtime the attempt is bound to: a Codex turn accepted under the
+      // launcher binding stays there after an in-process launcher->leaf
+      // continuation, and workerLost marks the live leaf unresolved.
+      const lineage = [source, ...this.store.continuedRuntimes(this.ref, source.ref, source.worker)
+        .map(runtimeRef => this.store.runtime(this.ref, runtimeRef.runtimeId))
+        .filter((runtime): runtime is RuntimeContract => !!runtime)];
       const workerLost = attempt.phase === 'reconciling'
-        && source.phase === 'unresolved' && source.reason === 'worker_disconnected';
+        && lineage.some(runtime => runtime.phase === 'unresolved' && runtime.reason === 'worker_disconnected');
       if (!workerLost && !['accepted', 'running'].includes(attempt.phase)) return;
       this.store.apply(this.ref, { type: 'execution_continued', execution: attempt.ref,
         from: source.ref, runtime: target.ref, ...(workerLost ? { deploymentWorkerLost: true } : {}) },

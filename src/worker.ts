@@ -44322,7 +44322,11 @@ async function flushPending(): Promise<void> {
           const binding = workerSessionEventScope.currentBinding();
           if (binding && Date.now() >= note.nextReport) {
             note.nextReport = Date.now() + 1_000;
-            void publishRuntimeContract(binding).catch(error => log(`Cold-resume binding failed: ${String(error)}`));
+            // The flush/retry chain may carry a stale launcher ALS context from
+            // the observer that armed it. Publish inside the current binding so
+            // the runtime_binding metadata names the live binding the message
+            // is about; otherwise admitsRegistration rejects the re-report.
+            void workerSessionEventScope.run(binding, () => publishRuntimeContract(binding)).catch(error => log(`Cold-resume binding failed: ${String(error)}`));
           }
           keepPromptReadyAfterHold();
           note.retry ??= setTimeout(() => {

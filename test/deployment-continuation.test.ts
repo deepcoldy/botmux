@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { settleOfflineReconciledQueuedActivation } from '../src/core/worker-pool.js';
 import { SessionController } from '../src/core/session-controller.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -224,6 +224,59 @@ describe('deployment execution ownership', () => {
       expect(s.current().runtime).toEqual(target);
       expect(deploymentContinuationCandidate(row)).toBeUndefined();
     } finally { s.contracts.close(); }
+  });
+
+  it('transfers a lost accepted execution through a launcher-to-leaf continuation chain', () => {
+    // Codex launches through a launcher PID that resolves to the real CLI leaf
+    // in-process. Codex keeps the attempt bound to the runtime it was submitted
+    // under (it does not reattach predecessor executions), so after workerLoss
+    // the reconciling marker sits on the leaf survivor while attempt.runtime
+    // still names the now-retiring launcher.
+    const contracts = new SessionContractStore(directory, 'app_test');
+    const ds = { larkAppId: 'app_test', chatId: 'oc_chat', cliReadyGeneration: 0, session: row,
+      initConfig: { cliId: 'codex', backendType: 'tmux', cliSessionId: row.cliSessionId,
+        resume: true, prompt: '' } } as unknown as DaemonSession;
+    const controller = new SessionController(ds, contracts);
+    const ref = controller.ref;
+    const { worker: old } = controller.bindWorker(1);
+    const launcherIdentity = { backend: 'tmux' as const, physicalId: 'launcher',
+      proof: 'process_start' as const, nativeSessionId: receipt.nativeSessionId };
+    const launcher = controller.bindRuntime('launcher', old, launcherIdentity).ref;
+    const execution = controller.admitInput(receipt.turnId);
+    contracts.bindQueuedExecution(ref, execution, launcher);
+    contracts.apply(ref, { type: 'execution_phase', runtime: launcher, execution, phase: 'accepted' });
+    const leaf = controller.bindRuntime('leaf', old,
+      { ...launcherIdentity, physicalId: 'leaf' }, undefined, 'launcher').ref;
+    try {
+      expect(contracts.execution(ref, execution.executionId)?.runtime).toEqual(launcher);
+      expect(contracts.runtime(ref, launcher.runtimeId)?.phase).toBe('retiring');
+      controller.workerLost(old);
+      expect(contracts.execution(ref, execution.executionId)?.phase).toBe('reconciling');
+      expect(contracts.runtime(ref, leaf.runtimeId)).toMatchObject({ phase: 'unresolved', reason: 'worker_disconnected' });
+      arm();
+      ds.initConfig!.deploymentContinuation = claimDeploymentContinuation(row, deploymentContinuationCandidate(row)!, persist)!;
+      row.workerGeneration = 2;
+      const { worker } = controller.bindWorker(2);
+      const target = controller.bindReportedRuntime({ type: 'runtime_binding', bindingId: 'next',
+        identity: { backend: 'tmux', physicalId: 'cold', proof: 'process_start', nativeSessionId: receipt.nativeSessionId },
+        deploymentContinuationTurnId: receipt.turnId }, worker).ref;
+      expect(contracts.execution(ref, execution.executionId)).toMatchObject({ phase: 'accepted', runtime: target });
+    } finally {
+      contracts.close();
+    }
+  });
+
+  // 源码结构护栏(K2)：冷恢复续跑提示的重报位于 flushPending 巨型闭包内，没有可导出的行为 seam；
+  // 该重报若不在当前 binding 的 ALS 作用域里发布，launcher->leaf 重绑后元数据会盖旧 binding id，
+  // 被 daemon admitsRegistration 拒绝，提示超时零写入。只能钉住调用点的作用域包裹这一不变量。
+  it('publishes the cold-resume re-report inside the current binding scope', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/worker.ts'), 'utf8').replace(/\s+/g, ' ');
+    const gateStart = source.indexOf('Cold-resume note lacked a current execution grant');
+    const reportLog = source.indexOf('Cold-resume binding failed');
+    expect(gateStart).toBeGreaterThan(-1);
+    expect(reportLog).toBeGreaterThan(gateStart);
+    const gate = source.slice(gateStart, reportLog);
+    expect(gate).toContain('workerSessionEventScope.run(binding, () => publishRuntimeContract(binding))');
   });
 
   it('moves one accepted execution on proof, rejects stale events and keeps ordinary submissions blocked', () => {
