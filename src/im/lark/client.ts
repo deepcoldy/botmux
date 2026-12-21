@@ -1,4 +1,5 @@
 import { assertMessageTopicAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from '../../cli/topic-send-guard.js';
+import { guardReplyFooterSessionName, noteReplyFooterHomeMessage, noteReplyFooterHomeReply } from './reply-footer-home.js';
 import { readFileSync, writeFileSync, createWriteStream, createReadStream, mkdirSync, mkdtempSync, rmSync, statSync, existsSync, lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, extname, basename, join } from 'node:path';
@@ -708,6 +709,7 @@ export async function sendMessage(
   options?: OutboundMessageOptions,
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendMessage');
+  content = guardReplyFooterSessionName({ chatId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
@@ -780,6 +782,7 @@ export async function sendMessage(
       larkAppId, chatId, messageId, body, msgType, res.data, hookContext,
       sendRootId, wireUuid, 'send', explicitUuid, verdict,
     );
+    noteReplyFooterHomeMessage(chatId, messageId);
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
     await emitOutboundHookIfAllowed(options, 'outbound.send', {
@@ -813,6 +816,7 @@ export async function replyMessage(
   options?: OutboundMessageOptions & { onAttemptStart?: () => void },
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'replyMessage');
+  content = guardReplyFooterSessionName({ messageId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
@@ -982,6 +986,8 @@ export async function replyMessage(
       explicitUuid,
       replyVerdict,
     );
+    noteReplyFooterHomeReply(effectiveTargetId, replyId, typeof res.data?.chat_id === 'string' ? res.data.chat_id : undefined);
+    if (effectiveTargetId !== messageId) noteReplyFooterHomeReply(messageId, replyId);
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,
       typeof hookContext?.chatId === 'string' ? hookContext.chatId : undefined, options?.groupContextAuthorOrigin,
@@ -1422,6 +1428,7 @@ export async function sendUserMessageReceipt(
   options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
 ): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
+  content = guardReplyFooterSessionName({ userOpenId: openId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
@@ -2455,6 +2462,7 @@ export async function updateMessage(
   const beforeWrite = typeof optionsOrAck === 'object' ? optionsOrAck.beforeWrite : undefined;
   const returnAcknowledgement = optionsOrAck === true || (typeof optionsOrAck === 'object' && optionsOrAck.returnAcknowledgement === true);
   assertLarkTransport(larkAppId, 'updateMessage');
+  cardJson = guardReplyFooterSessionName({ messageId }, cardJson, 'interactive');
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
   cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   return executeWithLarkGate(larkAppId, 'updateMessage', async () => {

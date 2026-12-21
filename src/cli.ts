@@ -5765,6 +5765,11 @@ interface SessionData {
     memberEpoch: number;
   };
   title: string;
+  /** 页脚会话名与守护进程同源（见 resolveNamedSessionTitle）。 */
+  titleSource?: import('./types.js').Session['titleSource'];
+  nativeSessionTitleUserDefined?: boolean;
+  cliAutoTitle?: string;
+  cliTitleNativeSessionId?: string;
   status: 'active' | 'closed';
   createdAt: string;
   lastMessageAt?: string;
@@ -9112,7 +9117,8 @@ async function readReplyCardRenderSnapshotForSend(
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
   const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
-  return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId),
+  return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId,
+    resolveNamedSessionTitle(session)),
     ...(consoleUrl ? { consoleUrl } : {}) };
 }
 
@@ -12737,7 +12743,9 @@ import {
   parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
-import { replyFooterPresentation, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
+import { replyFooterPresentation, withoutReplyFooterSessionName, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
+import { resolveNamedSessionTitle } from './core/cli-auto-title.js';
+import { noteReplyFooterHomeMessage, setReplyFooterSessionHome } from './im/lark/reply-footer-home.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { currentBotIsApiOnly } from './cli/api-only-gate.js';
 import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
@@ -15507,6 +15515,14 @@ async function cmdSend(
         frozenTurnDispatch,
       })
     : undefined;
+  // 出口兜底（im/lark/reply-footer-home）：登记本会话的落点，发往别处的卡片页脚只留短 ID。
+  // 只认确定落在本会话里的消息：话题根、本轮收到的消息；跟随别群话题的轮次不认本轮消息。
+  setReplyFooterSessionHome(s.chatId, currentTurnCrossChatOrigin ? [s.rootMessageId] : [
+    s.rootMessageId,
+    currentTurnId?.startsWith('om_') ? currentTurnId : undefined,
+    s.turnReplyContexts?.[currentTurnId ?? '']?.sourceMessageId,
+    s.turnReplyContexts?.[currentTurnId ?? '']?.quoteTargetId,
+  ]);
   const sendingToOriginSessionChat = (!overrideChatId || overrideChatId === s.chatId) && !sendInto;
   const replyingToFollowedThread = !!currentTurnId?.startsWith('om_') && originSessionId === sid
     && !!currentTurnCrossChatOrigin && !sendTopLevel && explicitQuote === undefined
@@ -18179,7 +18195,19 @@ async function cmdSend(
           knownBotOpenIds,
         });
     let replyRenderSnapshot: ReplyCardRenderSnapshot | undefined;
-    const readReplyRenderSnapshot = async () => replyRenderSnapshot ??= await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
+    // 会话名只在本会话自己的群和话题里显示。--top-level、--into、--quote（回复落在被引用消息所在的群）、
+    // --chat-id 指向别的群、定时结果目标、私聊回复提问人时只留短 ID；判断不出来时同样不带名字。
+    // 真正发出前 dispatchAfterOriginGate 另按实际落点再去一次名（出口兜底）。
+    const footerLeavesSessionThread = () => sendTopLevel || sendInto !== undefined || explicitQuote !== undefined
+      || (overrideChatId !== undefined && overrideChatId !== s.chatId)
+      || scheduledResultTargets !== undefined
+      || (() => { try { return privateReplyEnabled(s, currentTurnId); } catch { return true; } })();
+    const readReplyRenderSnapshot = async () => {
+      if (replyRenderSnapshot) return replyRenderSnapshot;
+      const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
+      return replyRenderSnapshot = snapshot.sessionName !== undefined && footerLeavesSessionThread()
+        ? withoutReplyFooterSessionName(snapshot) : snapshot;
+    };
     // Keep an exact requester's notification visible when recipient footers are hidden.
     const hasFollowedThreadMentions = replyingToFollowedThread && mentions.length > 0
       && (!defaultFollowedThreadMention || followedThreadRequester?.isBot === false);
@@ -18553,6 +18581,8 @@ async function cmdSend(
       const replyRecord = canUseReplyCard ? replyStore.read(replyKey) : undefined;
       if (replyRecord && replyKey) {
         if (replyRecord.chatId !== targetChatId) throw new Error('Reply-card destination changed; send refused');
+        // 本轮卡片（上一次 send 在本会话群里建的）是本会话落点，之后 PATCH 它保留会话名。
+        if (replyRecord.messageId) noteReplyFooterHomeMessage(replyRecord.chatId, replyRecord.messageId);
         let delivered: Awaited<ReturnType<typeof replyStore.update>> | undefined;
         // Set only when the reply-store actually invokes the Lark create/PATCH
         // transport for this delivery. The store's finalDelivered idempotent

@@ -7399,6 +7399,27 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply.mock.calls[1][1]).toBe(sessionReply.mock.calls[0][1]);
   });
 
+  it('freezes the session name with the short ID across final reply retries', async () => {
+    const bot = getBot('app_test');
+    bot.config.replyFooterSession = true;
+    vi.mocked(getBot).mockReturnValue(bot);
+    const sessionReply = vi.fn().mockRejectedValueOnce(new Error('transient')).mockResolvedValue('om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.session.title = '接口改造·v2';
+    ds.session.titleSource = 'dashboard';
+    const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+    __testOnly_deliverFinalOutput(ds, finalOutputMsg(), 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    // 重试用首次冻结的快照，期间改名不影响已发出的卡。
+    ds.session.title = '改过的名字';
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(sessionReply.mock.calls[0][1].replaceAll('\u2063', '')).toContain(`接口改造·v2 (sid: ${ds.session.sessionId.slice(0, 8)})`);
+    expect(sessionReply.mock.calls[1][1]).toBe(sessionReply.mock.calls[0][1]);
+    expect(sessionReply.mock.calls[1][1]).not.toContain('改过的名字');
+  });
+
   it('keeps the entire footer hidden across daemon final-output retries', async () => {
     const bot = getBot('app_test');
     bot.config.replyFooterEnabled = false;
