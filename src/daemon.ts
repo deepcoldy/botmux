@@ -60,6 +60,7 @@ import {
   type CrossChatFollowedThreadMatch,
   type CrossChatFollowedThreadOrigin,
 } from './services/cross-chat-thread-binding.js';
+import { recordDispatchFollowThread } from './services/cross-chat-follow-thread-store.js';
 import { clearTakeoverModelSources } from './core/model-pin.js';
 import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers, forbiddenReadWriteMessage, readOnlyLauncherMountMessage } from './services/sandbox-path-guard.js';
 import { registerSessionContractPrimary } from './core/session-contract-primary.js';
@@ -6471,7 +6472,6 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     turnId: botActorOwnerInitial.origin?.turnId,
     identityTurnId: botActorOwnerInitial.origin?.identityTurnId,
     dispatchAttempt: botActorOwnerInitial.origin?.dispatchAttempt,
-    capability: botActorOwnerInitial.origin?.capability,
     callerOpenId: botActorOwnerInitial.origin?.callerOpenId,
     caller: botActorOwnerInitial.caller,
   } : undefined;
@@ -6507,10 +6507,15 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
         || ds.workerGeneration !== botActorOwnerWriteOrigin.generation) return false;
       if (botActorOwnerWriteOrigin.hadManagedOrigin) {
         const liveOrigin = live.origin;
+        // The capability token changes whenever the worker republishes the
+        // same turn's origin (for example when the CLI prompt becomes ready or
+        // input is written to the CLI). That is still the same execution.
+        // Comparing the token here rejected the owner publication still in
+        // flight, and no later step published it again, so the turn's tools
+        // found no identity.
         if (!liveOrigin || liveOrigin.turnId !== botActorOwnerWriteOrigin.turnId
           || liveOrigin.identityTurnId !== botActorOwnerWriteOrigin.identityTurnId
           || liveOrigin.dispatchAttempt !== botActorOwnerWriteOrigin.dispatchAttempt
-          || liveOrigin.capability !== botActorOwnerWriteOrigin.capability
           || liveOrigin.callerOpenId !== botActorOwnerWriteOrigin.callerOpenId) return false;
         const turnIsLive = ds.worker
           ? identityDecisionTurnIsLive(ds, turnId)
@@ -11803,9 +11808,11 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
     return jsonRes(res, 409, { ok: false, error: 'origin_not_sendable' });
   }
 
+  const { followThreadEpoch } = ds.session;
+  const sourceTurnId = ds.managedTurnOrigin?.turnId;
   const sourceWriteOptions = withIsolatedDispatchSinkFence(
     ds,
-    sessionTopicWriteOptions(ds, ds.managedTurnOrigin?.turnId),
+    sessionTopicWriteOptions(ds, sourceTurnId),
     isTrustedHostIpcRequest(req),
   );
 
@@ -11908,6 +11915,7 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
       turnId: ownerTurn, session: ds.session, activeTurn: ds.activeInteractiveTurn })
     ? { openId: ownerCaller.requestUserOpenId, receivingAppId: targetAppIds[0]!, receivingChatId: targetChatId } : undefined;
   let dispatchRoot: string;
+  const sentAtMs = performance.timeOrigin + performance.now();
   try {
     dispatchRoot = await sendMessage(ds.larkAppId, targetChatId, seedText, 'text', undefined, undefined, sourceWriteOptions);
   } catch (error) {
@@ -11919,6 +11927,12 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
       error: 'dispatch_seed_send_failed',
       detail: error instanceof Error ? error.message : String(error),
     });
+  }
+  if (targetChatId !== ds.chatId && !recordDispatchFollowThread({
+    dataDir: config.session.dataDir, sessionId, followThreadEpoch, sourceTurnId,
+    targetChatId, messageId: dispatchRoot, sentAtMs,
+  })) {
+    logger.warn(`[dispatch] follow binding failed session=${sessionId} root=${dispatchRoot}`);
   }
   if (legacyPublishFallback) {
     return jsonRes(res, 200, { ok: true, dispatchRoot, mode: 'legacy-fallback' });
@@ -12252,6 +12266,7 @@ ipcRoute('POST', DISPATCH_USER_DELIVERY_ROUTE, async (req, res) => {
   if (!isTrustedHostIpcRequest(req) && !isolatedDispatchOutputSinkAllowed(ds)) {
     return jsonRes(res, 409, { ok: false, error: 'origin_not_sendable' });
   }
+  const { sessionId, followThreadEpoch } = ds.session;
   const sourceTurnId = ds.managedTurnOrigin?.turnId;
   const sourceWriteOptions = withIsolatedDispatchSinkFence(
     ds,
@@ -12532,7 +12547,22 @@ ipcRoute('POST', DISPATCH_USER_DELIVERY_ROUTE, async (req, res) => {
         await assertTaskNotDenied();
         await sourceWriteOptions.beforeWrite();
       } } : sourceWriteOptions;
-    const post = () => replyMessage(ds.larkAppId, rootId, kickoff.content, 'post', true, sharedUuid, undefined, { ...ordinaryOptions, beforeWrite: async () => { await ordinaryOptions.beforeWrite(); sharedFence?.(); } });
+    const post = async () => {
+      // Order by dispatch start, since provider acknowledgements can arrive out of order.
+      const sentAtMs = performance.timeOrigin + performance.now();
+      const messageId = await replyMessage(ds.larkAppId, rootId, kickoff.content, 'post', true, sharedUuid, undefined, {
+        ...ordinaryOptions, beforeWrite: async () => { await ordinaryOptions.beforeWrite(); sharedFence?.(); },
+      });
+      // Bind the provider receipt before delegation bookkeeping can fail. This only
+      // routes actual mentions. The worker still chooses report OR automatic @.
+      if (chatId !== ds.chatId && !recordDispatchFollowThread({
+        dataDir: config.session.dataDir, sessionId, followThreadEpoch, sourceTurnId,
+        targetChatId: chatId, targetRootMessageId: rootId, messageId, sentAtMs,
+      })) {
+        logger.warn(`[dispatch] follow binding failed session=${sessionId} root=${rootId} message=${messageId}`);
+      }
+      return messageId;
+    };
     const kickoffProtocol = kickoff.protocol;
     const send = kickoffProtocol && protocolSecret
       ? () => deliverWithDispatchTurnProtocol({

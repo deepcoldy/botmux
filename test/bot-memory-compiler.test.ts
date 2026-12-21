@@ -24,10 +24,12 @@ import {
 } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { initCompiledWiki, lintCompiledWiki } from '../src/core/wiki/index.js';
+import { parseWikiFrontmatter } from '../src/core/wiki/linter.js';
 import {
   __botMemoryCompilerBridge,
   abortBotMemoryCompile,
   addBotMemoryNote,
+  approveBotMemoryProposal,
   BOT_MEMORY_MAX_FILE_BYTES,
   BotMemoryError,
   compileBotMemory,
@@ -4990,5 +4992,153 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     expect(truncated.addedLines).toBe(300);
     expect(Array.from(truncated.diffPreview).length).toBeLessThanOrEqual(200);
     expect(truncated.diffPreview).toContain('已截断');
+  });
+
+  it('auto-compile and manual proposal approval preserve optional v2 frontmatter fields on update', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'V2RoundTripBot', cliId: 'codex' }]);
+    const enabled = await enableDirectCompile();
+    const wikiRoot = enabled.root!;
+
+    const successor = await saveBotMemoryPage(
+      APP_ID,
+      {
+        category: 'decision',
+        title: 'Alpha Gateway v2',
+        summary: 'Active replacement gateway',
+        body: 'Current gateway architecture.',
+      },
+      makeOpts(),
+    );
+    const page = await saveBotMemoryPage(
+      APP_ID,
+      {
+        category: 'decision',
+        title: 'Alpha Gateway v1',
+        summary: 'Legacy gateway decision',
+        body: 'Initial body before compile.',
+      },
+      makeOpts(),
+    );
+
+    const v2Frontmatter = [
+      '---',
+      'title: "Alpha Gateway v1"',
+      'type: decision',
+      'updated: 2026-12-21',
+      'summary: "Legacy gateway decision"',
+      'aliases:',
+      '  - "Alpha-GW-v1"',
+      '  - "OldGateway"',
+      'status: superseded',
+      `superseded_by: "${successor.path}"`,
+      'assumptions:',
+      '  - "Legacy proxy remains online until Q2"',
+      'review_after: 2027-06-30',
+      'owners:',
+      '  - "platform-team"',
+      'scope: "service:alpha-gateway"',
+      '---',
+      '',
+      'Initial body before compile.',
+      '',
+    ].join('\n');
+    writeFileSync(join(wikiRoot, ...page.path.split('/')), v2Frontmatter, 'utf8');
+
+    const assertV2Preserved = () => {
+      const raw = readFileSync(join(wikiRoot, ...page.path.split('/')), 'utf8');
+      const parsed = parseWikiFrontmatter(raw);
+      expect(parsed.ok).toBe(true);
+      expect(parsed.data?.aliases).toEqual(['Alpha-GW-v1', 'OldGateway']);
+      expect(parsed.data?.status).toBe('superseded');
+      expect(parsed.data?.superseded_by).toBe(successor.path);
+      expect(parsed.data?.assumptions).toEqual(['Legacy proxy remains online until Q2']);
+      expect(parsed.data?.review_after).toBe('2027-06-30');
+      expect(parsed.data?.owners).toEqual(['platform-team']);
+      expect(parsed.data?.scope).toBe('service:alpha-gateway');
+      expect(lintCompiledWiki(wikiRoot).ok).toBe(true);
+    };
+
+    // 1. Auto-compile update path
+    const noteAuto = await addBotMemoryNote(
+      APP_ID,
+      { title: 'Auto compile update', body: 'Add migration date to Alpha Gateway v1.' },
+      makeOpts(),
+    );
+    await compileBotMemory(
+      APP_ID,
+      makeOpts({
+        analyzerFactory: () => ({
+          async analyze() {
+            return JSON.stringify({
+              operations: [
+                {
+                  action: 'update',
+                  targetPath: page.path,
+                  title: 'Alpha Gateway v1',
+                  summary: 'Legacy gateway decision (auto-compiled)',
+                  body: 'Auto-compiled body with migration date.',
+                  sources: [noteAuto.path],
+                },
+              ],
+              consumedInbox: [noteAuto.path],
+              consumedTraces: [],
+              skippedTraces: [],
+            });
+          },
+        }),
+      }),
+    );
+    assertV2Preserved();
+    expect(readFileSync(join(wikiRoot, 'index.md'), 'utf8')).toContain(
+      `[superseded -> ${successor.path}] Legacy gateway decision (auto-compiled)`,
+    );
+
+    // 2. Manual proposal + approveBotMemoryProposal update path
+    await updateBotMemorySettings(
+      APP_ID,
+      { autoCompile: { enabled: false, approvalMode: 'manual' } },
+      makeOpts(),
+    );
+    const noteManual = await addBotMemoryNote(
+      APP_ID,
+      { title: 'Manual proposal update', body: 'Record final shutdown verification.' },
+      makeOpts(),
+    );
+    const staged = await compileBotMemory(
+      APP_ID,
+      makeOpts({
+        analyzerFactory: () => ({
+          async analyze() {
+            return JSON.stringify({
+              operations: [
+                {
+                  action: 'update',
+                  targetPath: page.path,
+                  title: 'Alpha Gateway v1',
+                  summary: 'Legacy gateway decision (approved)',
+                  body: 'Approved body after final shutdown verification.',
+                  sources: [noteManual.path],
+                },
+              ],
+              consumedInbox: [noteManual.path],
+              consumedTraces: [],
+              skippedTraces: [],
+            });
+          },
+        }),
+      }),
+    );
+    const proposal = staged.overview.pendingProposal;
+    expect(proposal).not.toBeNull();
+    const approved = await approveBotMemoryProposal(
+      APP_ID,
+      proposal!.id,
+      makeOpts({ resolvedBy: 'dashboard' }),
+    );
+    expect(approved.proposal.status).toBe('applied');
+    assertV2Preserved();
+    expect(readFileSync(join(wikiRoot, 'index.md'), 'utf8')).toContain(
+      `[superseded -> ${successor.path}] Legacy gateway decision (approved)`,
+    );
   });
 });

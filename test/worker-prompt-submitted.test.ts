@@ -395,6 +395,29 @@ describe('keep-alive vs direct-submit provenance (worker message handler)', () =
     });
   });
 
+  it('pre-ready native submission revokes pending old-turn readiness evidence', async () => {
+    const reset = vi.fn();
+    const cancel = vi.fn();
+    const cancelAll = vi.fn();
+    const scope = scopeWith({
+      isPromptReady: false,
+      promptReadinessRevision: 3,
+      idleDetector: { isStartupPending: () => false, reset },
+      idleTranscriptSettle: { cancel },
+      cancelAllIdleTranscriptSettles: cancelAll,
+    });
+    scope.invalidatePromptReadinessEvidence = loadWorkerFunction('invalidatePromptReadinessEvidence', scope);
+    scope.revokePromptReadiness = loadWorkerFunction('revokePromptReadiness', scope);
+    await loadWorkerMessageHandler('prompt_submitted', scope)({
+      type: 'prompt_submitted', nativeWake: { requestId: 'request-native-revision', taskIds: [] },
+    });
+    expect(scope.promptReadinessRevision).toBe(4);
+    expect(scope.activeNativeWakeReadinessRevision).toBe(4);
+    expect(reset).toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalled();
+    expect(cancelAll).toHaveBeenCalled();
+  });
+
   it('stores a pre-ready native episode id and sends it on its closing idle exactly once', async () => {
     const episodeId = 'native-wake:request-native-episode';
     const scope = scopeWith({ activeNativeWakeEpisodeId: undefined });
