@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -189,5 +189,28 @@ describe('/context-sharing command', () => {
       { ...f.input, content: '/context-sharing on' },
       { dataDir: f.dataDir, getChatMode: f.getChatMode },
     )).toMatchObject({ kind: 'updated', enabled: true });
+  });
+
+  it('writes explicit progress mode on a fresh enable but never migrates a legacy history group', async () => {
+    const fresh = fixture();
+    await runGroupContextSlashCommand(
+      { ...fresh.input, content: '/context-sharing on' },
+      { dataDir: fresh.dataDir, getChatMode: fresh.getChatMode },
+    );
+    expect(getGroupContextSettings('cli_owner_bot', 'oc_team_a', fresh.dataDir)).toMatchObject({ enabled: true, mode: 'progress' });
+
+    // Simulate a released-version record: enabled, no mode field.
+    const legacy = fixture({ chatId: 'oc_legacy' });
+    writeFileSync(join(legacy.dataDir, 'group-context-settings.json'), JSON.stringify({
+      schemaVersion: 1,
+      configs: { oc_legacy: { enabled: true, maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 } },
+    }));
+    const result = await runGroupContextSlashCommand(
+      { ...legacy.input, chatId: 'oc_legacy', content: '/context-sharing on' },
+      { dataDir: legacy.dataDir, getChatMode: legacy.getChatMode },
+    );
+    expect(result).toMatchObject({ kind: 'updated', enabled: true, changed: false });
+    // An idempotent `on` must not flip the legacy group into progress.
+    expect(getGroupContextSettings('cli_owner_bot', 'oc_legacy', legacy.dataDir).mode).toBeUndefined();
   });
 });

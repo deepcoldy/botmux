@@ -42,9 +42,9 @@ beforeEach(async () => {
   vi.stubEnv('SESSION_DATA_DIR', dataDir);
   _resetGroupContextStoreForTest();
   _resetGroupContextIngestForTest();
-  setGroupContextSettingsResolver(() => ({ enabled: true }));
+  setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const }));
   // History observation reads the persisted settings, not the ingest resolver.
-  await setGroupContextSettings(CHAT, { enabled: true }, dataDir);
+  await setGroupContextSettings(CHAT, { enabled: true, mode: 'history' as const }, dataDir);
 });
 afterEach(() => {
   _resetGroupContextStoreForTest();

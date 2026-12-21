@@ -122,7 +122,7 @@ With these tiers you can safely add the bot to an on-call group: everyone can as
 ## Common confusions
 
 - **Every @ feels like starting over**: in a topic group, a new topic is a new session. To keep going, reply **in the same topic**. In a regular group set to `new-topic`, every @ also opens a new session; check with `/reply-mode`.
-- **A new session doesn't know what was said earlier in the group**: new sessions start blank. Just tell it "look at the earlier chat history" (the bot needs permission to read group messages, see [FAQ](/en/faq)). An admin can also run `/context-sharing on` in the group, so the bot automatically catches up on group messages it missed whenever it's @-ed; see [Multi-Bot Collaboration](/en/multi-bot).
+- **A new session lacks earlier group context**: sessions start blank. By default `/context-sharing on` provides a count and the earliest timestamp, not message bodies. Supply necessary context directly. See [Multi-bot collaboration](/en/multi-bot).
 - **Switching to another CLI while keeping context**: not possible. CLIs don't share session history, so there's no lossless switch. To change CLIs, start a new bot or session and have the old bot write a handoff summary first. [`/relay`](/en/relay) moves the same session to another group, and [`/adopt`](/en/adopt) brings an existing local CLI session into Lark; neither changes the CLI.
 
 **Next**: [Permissions & Access](/en/permissions) · [Mention Policy](/en/mention-mode) · [Slash Commands](/en/slash-commands) · [Relay](/en/relay)

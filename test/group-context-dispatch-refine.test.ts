@@ -47,7 +47,7 @@ beforeEach(async () => {
   dataDir = mkdtempSync(join(tmpdir(), 'group-context-refine-'));
   vi.stubEnv('SESSION_DATA_DIR', dataDir);
   _resetGroupContextStoreForTest();
-  await setGroupContextSettings(CHAT, { enabled: true }, dataDir);
+  await setGroupContextSettings(CHAT, { enabled: true, mode: 'history' as const }, dataDir);
 });
 afterEach(() => {
   _resetGroupContextStoreForTest();

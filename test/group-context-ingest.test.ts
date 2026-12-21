@@ -85,7 +85,7 @@ afterEach(() => {
 
 describe('开关', () => {
   it('does not store routine bot Working posts or terminal control cards', () => {
-    setGroupContextSettingsResolver(() => ({ enabled: true }));
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const }));
     const working = event({ senderType: 'app', msgType: 'post', content: JSON.stringify({ zh_cn: { title: '', content: [[{ tag: 'text', text: 'Working' }]] } }) });
     expect(ingestGroupContextEvent(APP, working)).toBe('skipped_noise');
     const controls = event({ senderType: 'app', msgType: 'interactive', content: JSON.stringify({
@@ -97,7 +97,7 @@ describe('开关', () => {
   });
 
   it('keeps user discussion but masks session control credentials before persistence', () => {
-    setGroupContextSettingsResolver(() => ({ enabled: true }));
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const }));
     expect(ingestGroupContextEvent(APP, event({ text: 'Review http://localhost/s/test?viewToken=TEST_ONLY_VALUE&mode=view' }))).toBe('stored');
     const text = getGroupContextMessage(APP, CHAT, 'om_1')?.text;
     expect(text).toContain('viewToken=***************&mode=view');
@@ -105,7 +105,7 @@ describe('开关', () => {
   });
 
   it('never persists a TRAE login callback, but keeps discussion about the command', () => {
-    setGroupContextSettingsResolver(() => ({ enabled: true }));
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const }));
     const secret = 'GROUP_CONTEXT_TRAE_CALLBACK_SECRET';
     expect(ingestGroupContextEvent(APP, event({ messageId: 'om_trae_callback',
       text: `/dashboard trae-login complete req-1 http://127.0.0.1:1234/authorize?token=${secret}`,
@@ -123,7 +123,7 @@ describe('开关', () => {
   });
 
   it('TRAE 登录秘密即使不是登录命令（裸回调 URL / code_block）也不进入旁听存储', () => {
-    setGroupContextSettingsResolver(() => ({ enabled: true, maxContextChars: 1000 }));
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const, maxContextChars: 1000 }));
     expect(ingestGroupContextEvent(APP, event({ messageId: 'om_trae_bare',
       text: '登好了 http://127.0.0.1:43210/authorize?code=GROUP_BARE_SECRET&state=s',
     }))).toBe('skipped_sensitive');
@@ -146,7 +146,7 @@ describe('开关', () => {
   });
 
   it('resolver 按 (appId, chatId) 调用', () => {
-    const resolver = vi.fn(() => ({ enabled: true, maxContextChars: 1000 }));
+    const resolver = vi.fn(() => ({ enabled: true, mode: 'history' as const, maxContextChars: 1000 }));
     setGroupContextSettingsResolver(resolver);
     ingestGroupContextEvent(APP, event());
     expect(resolver).toHaveBeenCalledWith(APP, CHAT);
@@ -159,7 +159,7 @@ describe('开关', () => {
 });
 
 describe('写入', () => {
-  beforeEach(() => setGroupContextSettingsResolver(() => ({ enabled: true, maxContextChars: 1000 })));
+  beforeEach(() => setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const, maxContextChars: 1000 })));
 
   it('stores third-party image-only list events without requiring detail lookup', () => {
     const content = JSON.stringify({ elements: [[{ tag: 'img', image_key: 'img_v3_external' }]] });
@@ -287,7 +287,7 @@ describe('写入', () => {
 });
 
 describe('撤回', () => {
-  beforeEach(() => setGroupContextSettingsResolver(() => ({ enabled: true, maxContextChars: 1000 })));
+  beforeEach(() => setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const, maxContextChars: 1000 })));
 
   it('已记录的消息被撤回 → tombstone revision', () => {
     ingestGroupContextEvent(APP, event({ text: 'oops' }));
@@ -302,7 +302,7 @@ describe('撤回', () => {
 });
 
 describe('错误隔离', () => {
-  beforeEach(() => setGroupContextSettingsResolver(() => ({ enabled: true, maxContextChars: 1000 })));
+  beforeEach(() => setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const, maxContextChars: 1000 })));
 
   it('存储打不开（db 路径被普通文件占住）→ error，不抛出，告警一次后限流', () => {
     const dir = join(dataDir, 'group-context');
@@ -323,7 +323,7 @@ describe('错误隔离', () => {
 
 describe('protected-result context ingestion', () => {
   it('does not persist raw resource keys when protection storage is corrupt', () => {
-    setGroupContextSettingsResolver(() => ({ enabled: true }));
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const }));
     const store = new ProtectedResultStore(dataDir);
     store.begin({ appId: APP, pluginId: 'reference-reporter', sessionId: 'session', turnId: 'om_turn',
       ownerUnionId: 'on_owner', chatId: CHAT }, 'fixture_delivery', 'a'.repeat(64));
@@ -335,7 +335,7 @@ describe('protected-result context ingestion', () => {
     expect(listGroupContextMessages(APP, CHAT).messages).toHaveLength(0);
   });
   it('rethrows a second-stage protection failure instead of falling back to raw content', () => {
-    setGroupContextSettingsResolver(() => ({ enabled: true }));
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const }));
     const actual = protectedEvent.redactProtectedLarkEvent;
     const spy = vi.spyOn(protectedEvent, 'redactProtectedLarkEvent')
       .mockImplementationOnce(actual)

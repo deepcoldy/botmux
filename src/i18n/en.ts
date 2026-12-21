@@ -1436,6 +1436,8 @@ export const messages: Record<string, string> = {
   'cmd.context_sharing.no_owner': '⚠️ This bot has no allowedUsers (no owner), so group context sharing cannot be changed. Configure an admin in Dashboard or on the host first.',
   'cmd.context_sharing.not_admin': '⛔ Only a human owner / allowedUsers member may view or change group context sharing; talk grants and bot identities do not qualify.',
   'cmd.context_sharing.usage': 'Usage: /context-sharing on | off | status',
+  'cmd.context_sharing.progress_on': 'Group context sharing: ON (progress only). Each bot tracks the main chat and topics separately. Activations receive a count and earliest time, not cached messages. History and quoted reads are blocked for clients without verified non-persistence. Old caches are not deleted.',
+  'cmd.context_sharing.progress_off': 'Group context sharing: OFF. Enabling it tracks progress and reports the number and earliest time of new messages on activation.',
   'cmd.context_sharing.unexpected_arguments': '/context-sharing takes no extra arguments: {value}\nUsage: /context-sharing on | off | status',
   'cmd.context_sharing.invalid_chat': '⚠️ /context-sharing works only in a real Lark group; API virtual sessions are unsupported.',
   'cmd.context_sharing.chat_lookup_failed': '⚠️ Could not confirm the chat type, so no setting was changed. Try again shortly.',
