@@ -7,7 +7,7 @@ it('exposes the new workspace only for Feishu and keeps the existing handoff sec
   const section = findBotDefaultsSection('oncall-self-improve')!;
   expect(parseBotDefaultsTab('oncall')).toBe('oncall');
   const lark = botProfileCapabilities('lark');
-  expect(botProfileTabs(lark).slice(0, 5)).toEqual(['overview', 'common', 'memory', 'oncall', 'sessions']);
+  expect(botProfileTabs(lark).slice(0, 5)).toEqual(['overview', 'common', 'oncall', 'sessions', 'security']);
   expect(botProfileSectionSupported(lark, section)).toBe(true);
   for (const kind of ['wecom', 'dingtalk'] as const) {
     const caps = botProfileCapabilities(kind);
@@ -17,6 +17,16 @@ it('exposes the new workspace only for Feishu and keeps the existing handoff sec
   try {
     vi.stubGlobal('location', { hash: '#/bot-defaults?tab=oncall&section=oncall' });
     expect(readBotDefaultsDeepLink()).toMatchObject({ tab: 'cards', section: { id: 'oncall' } });
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it.each([
+  '#/bot-defaults?tab=memory',
+  '#/bot-defaults?section=bot-memory',
+])('lands the legacy memory link in the expanded Advanced disclosure target: %s', hash => {
+  try {
+    vi.stubGlobal('location', { hash });
+    expect(readBotDefaultsDeepLink()).toMatchObject({ tab: 'advanced', section: { id: 'bot-memory' }, field: null });
   } finally { vi.unstubAllGlobals(); }
 });
 

@@ -14,6 +14,7 @@ const css = ['style.css', 'design-tokens.css'].map(file =>
 let server: Server;
 let browser: Browser;
 let origin: string;
+const screenshotDir = process.env.BOTMUX_ADVANCED_TOOLS_SCREENSHOT_DIR;
 
 beforeAll(async () => {
   const bundle = await build({entryPoints: ['test/fixtures/bot-defaults-layout-browser.tsx'], bundle: true, write: false, format: 'iife', platform: 'browser', jsx: 'automatic', loader: {'.css': 'empty'}, logLevel: 'silent'});
@@ -24,6 +25,7 @@ beforeAll(async () => {
   await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
   origin = `http://127.0.0.1:${(server.address() as {port: number}).port}`;
   browser = await chromium.launch({headless: true});
+  if (screenshotDir) mkdirSync(screenshotDir, {recursive: true});
 }, 60_000);
 
 afterAll(async () => {
@@ -31,11 +33,11 @@ afterAll(async () => {
   await new Promise<void>(done => server ? server.close(() => done()) : done());
 });
 
-async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false, legacyOwner = false) {
+async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false, legacyOwner = false, advancedTools = false) {
   const page = await browser.newPage({viewport: {width, height}, reducedMotion: 'reduce'});
   const errors: string[] = [];
   const writes: string[] = [];
-  page.on('pageerror', error => errors.push(error.message));
+  page.on('pageerror', error => errors.push(error.stack ?? error.message));
   await page.route('**/api/**', async route => {
     const request = route.request();
     if (request.method() !== 'GET') writes.push(request.url());
@@ -54,6 +56,14 @@ async function openPage(width = 1280, height = 720, provider = 'lark', startOnOv
         },
       } : bot) };
     }
+    if (advancedTools && path === '/api/bots') {
+      const snapshot = body as { bots: Array<Record<string, unknown>> };
+      body = { ...snapshot, bots: snapshot.bots.map(bot => bot.larkAppId === 'cli_project' ? {
+        ...bot,
+        compiledWiki: { root: '/workspace/project-memory' },
+        defaultOncall: { enabled: false, traceDir: '/workspace/project-traces', traceScope: 'all_chats' },
+      } : bot) };
+    }
     await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify(body)}).catch(() => {});
   });
   page.setDefaultTimeout(8000);
@@ -61,6 +71,26 @@ async function openPage(width = 1280, height = 720, provider = 'lark', startOnOv
   await page.goto(`${origin}/#/bot-defaults?${target}`);
   await page.locator(startOnOverview ? '[data-bd-overview]' : '#bd-panel-common .bd-tile').first().waitFor({state: 'visible'});
   return {page, errors, writes};
+}
+
+async function setTheme(page: Page, theme: 'light' | 'dark') {
+  await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+}
+
+async function capture(page: Page, name: string, selector?: string) {
+  if (!screenshotDir) return;
+  if (selector) {
+    const target = page.locator(selector);
+    await target.scrollIntoViewIfNeeded();
+    const box = await target.boundingBox();
+    const viewport = page.viewportSize();
+    if (box && viewport && box.height + 80 > viewport.height) {
+      await page.setViewportSize({width: viewport.width, height: Math.ceil(box.height + 80)});
+      await target.scrollIntoViewIfNeeded();
+    }
+    await target.screenshot({path: join(screenshotDir, `${name}.png`), animations: 'disabled'});
+  } else await page.screenshot({path: join(screenshotDir, `${name}.png`), fullPage: true, animations: 'disabled'});
 }
 
 describe('Bot configuration viewport', () => {
@@ -87,14 +117,94 @@ describe('Bot configuration viewport', () => {
         });
         expect(measure).toEqual({
           avatar: [34, 34], toggle: [36, 20], legacyHeading: false,
-          quickSameRow: true, capabilityRows: 3, capabilityColumns: 2, disclosureBelowGrid: true,
+          quickSameRow: true, capabilityRows: 2, capabilityColumns: 2, disclosureBelowGrid: true,
         });
+        expect(await page.locator('[data-bd-cap="memory"], [data-bd-cap="traces"]').count()).toBe(0);
+        expect(await page.locator('#bd-tab-memory').count()).toBe(0);
+        await capture(page, `bot-defaults-overview-${theme}`);
       }
       await page.locator('[data-action="overview-jump-working-dir"]').click();
       await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
       await page.locator('#bd-panel-common #bd-section-working-dir').waitFor({state: 'visible'});
+      expect(await page.locator('#bd-section-working-dir [data-action="open-traces"], #bd-section-working-dir [data-action="open-memory"]').count()).toBe(0);
+      for (const theme of ['light', 'dark'] as const) {
+        await setTheme(page, theme);
+        await capture(page, `bot-defaults-common-${theme}`);
+      }
       expect(errors).toEqual([]);
     } finally { await page.close(); }
+  });
+
+  it('keeps memory and traces compact in Advanced, with legacy deep links and narrow layouts usable', async () => {
+    for (const width of [1440, 390]) {
+      const {page, errors, writes} = await openPage(width, width === 390 ? 844 : 1000, 'lark', true, false, true);
+      try {
+        await page.locator('#bd-tab-advanced').click();
+        await page.locator('#bd-panel-advanced').waitFor({state: 'visible'});
+        const ids = ['bot-memory', 'compiled-wiki', 'advanced-traces'] as const;
+        for (const id of ids) {
+          const details = page.locator(`[data-bd-advanced-tool="${id}"]`);
+          await details.waitFor({state: 'visible'});
+          expect(await details.getAttribute('open'), `${width}/${id} starts closed`).toBeNull();
+          const height = await page.locator(`#bd-section-${id}`).evaluate(el => el.getBoundingClientRect().height);
+          expect(height, `${width}/${id} collapsed height`).toBeGreaterThanOrEqual(40);
+          expect(height, `${width}/${id} collapsed height`).toBeLessThanOrEqual(50);
+        }
+        if (width >= 900) {
+          const labels = await page.locator('#bd-panel-advanced .bd-section-rail-item').allTextContents();
+          for (const label of ['长期记忆', '记忆目录覆盖', '执行轨迹']) expect(labels).toContain(label);
+        }
+        for (const theme of ['light', 'dark'] as const) {
+          await setTheme(page, theme);
+          if (screenshotDir) {
+            await page.locator('#bd-section-bot-memory').evaluate(el => el.scrollIntoView({block: 'center'}));
+            const first = await page.locator('#bd-section-bot-memory').boundingBox();
+            const last = await page.locator('#bd-section-advanced-traces').boundingBox();
+            expect(first && last).toBeTruthy();
+            await page.screenshot({
+              path: join(screenshotDir, `advanced-tools-collapsed-${theme}-${width}.png`), animations: 'disabled',
+              clip: {x: Math.max(0, first!.x), y: Math.max(0, first!.y), width: first!.width, height: last!.y + last!.height - first!.y},
+            });
+          }
+        }
+
+        // 旧一级分类 URL 必须归一到高级，并自动展开原生记忆管理。
+        await page.goto(`${origin}/#/bot-defaults?bot=cli_project&tab=memory`);
+        // page.goto 仅改 hash 时是同文档导航；这里验证的是旧链接直接进入，强制走首次挂载消费。
+        await page.reload();
+        const memory = page.locator('[data-bd-advanced-tool="bot-memory"]');
+        await expect.poll(() => memory.getAttribute('open')).toBe('');
+        await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project&tab=advanced');
+        await memory.locator('.bm-mem-header').waitFor({state: 'visible'});
+        await expect.poll(() => memory.locator('.bd-inset-row-status').getAttribute('data-enabled')).toBe('true');
+        for (const theme of ['light', 'dark'] as const) {
+          await setTheme(page, theme);
+          await capture(page, `advanced-memory-expanded-${theme}-${width}`, '#bd-section-bot-memory');
+        }
+
+        const wiki = page.locator('[data-bd-advanced-tool="compiled-wiki"]');
+        await wiki.locator('summary').click();
+        await expect.poll(() => wiki.getAttribute('open')).toBe('');
+        expect(await wiki.locator('[data-input="compiledWikiRoot"]').inputValue()).toBe('/workspace/project-memory');
+        await setTheme(page, 'light');
+        await capture(page, `advanced-directory-expanded-light-${width}`, '#bd-section-compiled-wiki');
+
+        const traces = page.locator('[data-bd-advanced-tool="advanced-traces"]');
+        await traces.locator('summary').click();
+        await expect.poll(() => traces.getAttribute('open')).toBe('');
+        await traces.locator('.oc-trace-records-panel').waitFor({state: 'visible'});
+        expect(await traces.locator('[data-trace-tab="records"]').getAttribute('aria-selected')).toBe('true');
+        await traces.locator('[data-trace-tab="settings"]').click();
+        expect(await traces.locator('[data-input="traceEnabled"]').isChecked()).toBe(true);
+        for (const theme of ['light', 'dark'] as const) {
+          await setTheme(page, theme);
+          await capture(page, `advanced-traces-expanded-${theme}-${width}`, '#bd-section-advanced-traces');
+        }
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+        expect(writes).toEqual([]);
+        expect(errors).toEqual([]);
+      } finally { await page.close(); }
+    }
   });
 
   it('leaves room to edit on a short desktop viewport, then sticks only the navigation', async () => {
@@ -412,7 +522,7 @@ describe('Bot configuration viewport', () => {
     const {page, errors} = await openPage(1600, 960, 'lark', false);
     try {
       await page.goto(`${origin}/#/bot-defaults?bot=cli_project&tab=common`);
-      await page.locator('#bd-section-working-dir [data-action="open-traces"]').waitFor({state: 'visible'});
+      await page.locator('#bd-section-working-dir [data-input="workingDir"]').waitFor({state: 'visible'});
       await page.locator('#bd-section-role [data-profile-roles]').waitFor({state: 'visible'});
       await expect.poll(() => page.locator('[data-input="teamRole"]').isEnabled()).toBe(true);
 

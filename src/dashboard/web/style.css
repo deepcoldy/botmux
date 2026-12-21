@@ -43323,7 +43323,7 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
 .page.bot-defaults-page .bd-qs-sub { font-size: 12px; color: var(--p-ink-2); margin-top: 1px; }
 .page.bot-defaults-page .bd-link-act { font-size: 12.5px; font-weight: 500; color: var(--p-accent-ink); white-space: nowrap; background: transparent; border: 0; box-shadow: none; padding: 0; min-height: 0; }
 
-/* 核心能力：Persona 极简 2×3 细线网格容器（零彩色底块图标、零浮夸大卡） */
+/* 核心能力：Persona 极简 2×2 细线网格容器（零彩色底块图标、零浮夸大卡） */
 .page.bot-defaults-page .bd-cap-surface {
   background: var(--p-surface); border-radius: 12px; box-shadow: var(--p-shadow-card);
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -43723,6 +43723,69 @@ body:has(.page.bot-defaults-page) .aurora { display: none; }
   background: var(--p-surface);
   box-shadow: var(--p-shadow-card);
 }
+/* 高级里的低频工具：关闭时只有一行标题与状态；展开后再承载完整编辑器。 */
+.page.bot-defaults-page #bd-panel-advanced .bd-tab-grid.bd-tab-grid-rail > .bd-tile.bd-advanced-tool {
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 12px;
+  background: var(--p-surface);
+  box-shadow: var(--p-shadow-card);
+}
+.page.bot-defaults-page .bd-advanced-tool > details { margin: 0; padding: 0; }
+.page.bot-defaults-page .bd-advanced-tool-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 46px;
+  box-sizing: border-box;
+  padding: 0 18px;
+  color: var(--p-ink);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.page.bot-defaults-page .bd-advanced-tool-summary::-webkit-details-marker { display: none; }
+.page.bot-defaults-page .bd-advanced-tool-summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  margin-inline: 2px;
+  border: solid var(--p-ink-3);
+  border-width: 1px 1px 0 0;
+  transform: rotate(45deg);
+  transition: transform 0.15s ease;
+}
+.page.bot-defaults-page .bd-advanced-tool > details[open] > .bd-advanced-tool-summary::before { transform: rotate(135deg); }
+.page.bot-defaults-page .bd-advanced-tool-summary:hover { background: var(--p-hover); }
+.page.bot-defaults-page .bd-advanced-tool-summary:focus-visible { outline: none; box-shadow: inset var(--p-focus-ring); }
+.page.bot-defaults-page .bd-advanced-tool-summary > .bd-section-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--p-ink);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.page.bot-defaults-page .bd-advanced-tool-summary > .bd-inset-row-status { flex: none; }
+.page.bot-defaults-page .bd-advanced-tool-body { padding: 0 18px 18px; }
+.page.bot-defaults-page .bd-advanced-tool-body > [data-compiled-wiki] > .bd-section-title { display: none; }
+.page.bot-defaults-page .bd-advanced-tool > details[open] > .bd-advanced-tool-summary { border-bottom: 1px solid var(--p-line); }
+.page.bot-defaults-page #bd-section-advanced-traces .bd-advanced-tool-body { padding: 0; }
+.page.bot-defaults-page .bd-advanced-trace-board .oc-card.oc-traces {
+  padding: 0 18px 18px;
+  background: transparent;
+  box-shadow: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .page.bot-defaults-page .bd-advanced-tool-summary::before { transition: none; }
+}
+
 @media (max-width: 899px) {
   .page.bot-defaults-page .bd-rail-layout[data-has-rail="true"] {
     grid-template-columns: minmax(0, 1fr);

@@ -1060,16 +1060,18 @@ export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
   const fieldSections = !sectionId && field ? BOT_DEFAULTS_SECTIONS.filter(section =>
     (!section.provider || section.provider === urlProvider) && section.fieldKeys?.includes(field),
   ) : [];
+  const requestedTab = parseBotDefaultsTab(hashQueryParam('tab'));
   const named = moved || findBotDefaultsSection(sectionId) || (fieldSections.length === 1 ? fieldSections[0] : null);
+  // 旧一级「长期记忆」Tab 的链接没有 section：归一到高级里的原生记忆折叠区，而不是留下空白页。
+  const namedWithLegacyMemory = named ?? (requestedTab === 'memory' ? findBotDefaultsSection('bot-memory') : null);
   // 平台专属区块只在带 provider=<那个平台> 的链接上生效（⌘K 的专属条目都带）；没带，或者部署里已确认
   // 没有那个平台的机器人，就按未知区块处理（忽略），和这些区块登记之前一样。
-  const platformLinked = named?.provider !== undefined
-    && hashQueryParam('provider') === named.provider
-    && !deploymentLacksProvider(named.provider);
-  const section = named?.provider && !platformLinked ? null : named;
+  const platformLinked = namedWithLegacyMemory?.provider !== undefined
+    && hashQueryParam('provider') === namedWithLegacyMemory.provider
+    && !deploymentLacksProvider(namedWithLegacyMemory.provider);
+  const section = namedWithLegacyMemory?.provider && !platformLinked ? null : namedWithLegacyMemory;
   // 区块决定分类：手写链接里 tab 与 section 对不上时，以区块所在的分类为准。
-  const requestedTab = parseBotDefaultsTab(hashQueryParam('tab'));
-  const tab = section?.tab ?? (requestedTab === 'overview' && !oncallWorkspaceInUrl ? 'common' : requestedTab);
+  const tab = section?.tab ?? (requestedTab === 'overview' && !oncallWorkspaceInUrl ? 'common' : requestedTab === 'memory' ? 'advanced' : requestedTab);
   // 不在该区块登记表里的配置项（手写 / 过期链接）当没给：落到区块本身，不误报「当前 Bot 不显示」。
   // 例外：迁移到 Oncall 区块的自动跟群 / 接待字段在不支持 Oncall 工作台的形态回退到 working-dir
   // 渲染，字段键仍要保留给行内落点查找。
@@ -1159,7 +1161,7 @@ export function resolveBotDefaultsTarget(
   const automation = (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(section.id)
     || isOncallAutomationField(link.field);
   let fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
-  if (!fieldLabel && section.id === 'oncall-traces') {
+  if (!fieldLabel && (section.id === 'oncall-traces' || section.id === 'advanced-traces')) {
     // A deep link can point to an input behind the scope selector or recording switch. Focus it without enrolling the bot.
     fieldLabel = ((link.field === 'ocTrace.groupRegex' || link.field === 'ocTrace.includePrivate')
       && findLabeledElement(sectionEl, label('ocTrace.scope')))
@@ -1194,8 +1196,15 @@ export function resolveBotDefaultsTarget(
 export function focusBotDefaultsTarget(link: BotDefaultsDeepLink, tr: ReturnType<typeof useT>, provider: ProviderKind, align?: ScrollLogicalPosition): void {
   const { target, block: resolvedBlock, missing, hint } = resolveBotDefaultsTarget(link, document, tr, provider);
   if (target) {
+    // 区块级深链的目标是外层格子；先展开它直接承载的高级工具，再处理字段目标的所有 details 祖先。
+    const Details = typeof HTMLDetailsElement === 'undefined' ? null : HTMLDetailsElement;
+    const isDetails = (element: HTMLElement) => element.tagName === 'DETAILS' || Boolean(Details && element instanceof Details);
+    const ownDisclosure = isDetails(target)
+      ? target as HTMLDetailsElement
+      : target.querySelector?.<HTMLDetailsElement>('[data-bd-advanced-tool]') ?? null;
+    if (ownDisclosure) ownDisclosure.open = true;
     for (let ancestor = target.parentElement; ancestor; ancestor = ancestor.parentElement) {
-      if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
+      if (isDetails(ancestor)) (ancestor as HTMLDetailsElement).open = true;
     }
     if (link.field === 'entryAgent.feishu' && target.classList.contains('bd-mention-group')) {
       target.tabIndex = -1;
@@ -1450,7 +1459,7 @@ export function BotDefaultsPage() {
     replaceCurrentHash(withBotDefaultsQuery(currentHash, { tab, bot: bot ?? undefined }));
   };
   const leaveMemoryTab = (tab: BotDefaultsTab, proceed: () => void) => {
-    if (activeTab !== 'memory' || tab === 'memory' || !memoryDirty.current) {
+    if (activeTab !== 'advanced' || tab === 'advanced' || !memoryDirty.current) {
       proceed();
       return;
     }
@@ -2093,7 +2102,7 @@ export function BotDefaultsPage() {
 
   const fusedHeading = !showBotList && !selectedDingtalk && !choosingDingtalk
     && !selectedWecom && !choosingWecom && !loadError && !!selectedBot && !selectedBot.error
-    && (!loading || activeTab === 'memory' || memoryDirty.current);
+    && (!loading || activeTab === 'advanced' || memoryDirty.current);
   const refreshButton = <RefreshIconButton id="bd-refresh" label={tr('botDefaults.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void reload()} />;
   const cloneMenu = ui.authed && bots.length > 0 ? (
     <DropdownMenu<string>
@@ -2172,7 +2181,7 @@ export function BotDefaultsPage() {
   } else if (choosingWecom) {
     // 带 provider=wecom 打开：定下选哪个企业微信机器人之前先等着，不先显示飞书机器人。
     detail = <LoadingState label={tr('common.loading')} />;
-  } else if (loading && !(selectedBot && (activeTab === 'memory' || memoryDirty.current))) {
+  } else if (loading && !(selectedBot && (activeTab === 'advanced' || memoryDirty.current))) {
     // 只等飞书名单：企业微信名单慢或失败都不挡飞书机器人首屏。
     detail = <LoadingState label={tr('common.loading')} />;
   } else if (loadError) {
@@ -2505,8 +2514,6 @@ function BotDefaultsSummary(props: { compact?: boolean; bot: BotDefaultsRow; cli
 }
 
 const OVERVIEW_ICONS = {
-  memory: <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z" />,
-  traces: <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />,
   sandbox: <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />,
   cards: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M7 9h10M7 13h6" /></>,
   oncall: <><circle cx="12" cy="12" r="9" /><path d="M12 8v4l3 2" /></>,
@@ -2525,7 +2532,6 @@ export function BotOverviewPanel(props: {
   onLocate(id: string, field?: string): void;
 }) {
   const tr = useT();
-  const writeOncall = useOncallWrite();
   const { bot, supportsOncall, onTabChange, onLocate } = props;
   const base = '/api/bots/' + encodeURIComponent(bot.larkAppId);
   const [role, setRole] = useState<{ text: string; mode: RoleInjectMode }>();
@@ -2554,10 +2560,8 @@ export function BotOverviewPanel(props: {
   }, [props.active, base, bot.apiOnly, bot.larkAppId]);
 
   const summary = botEffectiveSummary(bot);
-  const traces = recordingConfigured(bot.defaultOncall);
   const sandbox = summary.sandbox !== 'off';
   const cards = bot.disableStreamingCard !== true;
-  const openTraces = () => supportsOncall ? onLocate('oncall-traces', 'ocTrace.record') : onTabChange('sessions');
   const openSandbox = () => bot.cliId === 'riff' ? onTabChange('security') : onLocate('sandbox');
   const openOncall = () => supportsOncall ? onTabChange('oncall') : onLocate('working-dir');
   const openMention = () => onLocate('agent', 'entryAgent.feishu');
@@ -2574,18 +2578,6 @@ export function BotOverviewPanel(props: {
     } finally {
       saving.current = false;
     }
-  }
-
-  function toggleTraces() {
-    // Stopping recording follows the trace editor's existing write contract.
-    // Starting it requires a directory and a valid scope, chosen in that editor.
-    if (!supportsOncall || !traces) return openTraces();
-    return save('traces', () => writeOncall('PUT', base + '/oncall-self-improvement/traces', {
-      traceDir: '', days: 0, confirmExpiry: false,
-    }), body => {
-      if (!body.defaultOncall) throw new Error(tr('ocTrace.saveError'));
-      props.patchBot(bot.larkAppId, { defaultOncall: body.defaultOncall });
-    });
   }
 
   function toggleSandbox() {
@@ -2622,11 +2614,6 @@ export function BotOverviewPanel(props: {
   ];
 
   const rows = [
-    { id: 'memory', label: tr('botDefaults.capMemory'), description: tr('botDefaults.capMemoryDesc'),
-      on: Boolean(bot.compiledWiki?.root), link: tr('botDefaults.overviewOpenMemory'), open: () => onTabChange('memory') },
-    { id: 'traces', label: tr('botDefaults.capTraces'), description: tr('botDefaults.capTracesDesc'),
-      on: traces, status: traces ? tr('botDefaults.capRecording') : undefined,
-      link: tr('botDefaults.overviewTraceSettings'), open: openTraces, toggle: toggleTraces },
     { id: 'sandbox', label: tr('botDefaults.capSandbox'), description: tr('botDefaults.capSandboxDesc'),
       on: sandbox, status: tr(summary.sandbox === 'scratch' ? 'botDefaults.sandboxModeScratch'
         : sandbox ? 'botDefaults.sandboxModeOncall' : 'botDefaults.sandboxModeOff'),
@@ -2688,6 +2675,28 @@ export function BotOverviewPanel(props: {
   </div>;
 }
 
+function AdvancedToolDisclosure(props: {
+  id: string;
+  title: ReactNode;
+  on: boolean;
+  onLabel: string;
+  offLabel: string;
+  children: ReactNode | ((open: boolean) => ReactNode);
+}) {
+  const [open, setOpen] = useState(false);
+  return <details open={open} data-bd-advanced-tool={props.id} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary className="bd-advanced-tool-summary">
+      {props.title}
+      <span className={`bd-inset-row-status${props.on ? ' is-active' : ''}`} data-enabled={props.on}>
+        <i aria-hidden="true" />{props.on ? props.onLabel : props.offLabel}
+      </span>
+    </summary>
+    <div className="bd-advanced-tool-body">
+      {typeof props.children === 'function' ? props.children(open) : props.children}
+    </div>
+  </details>;
+}
+
 export function BotDefaultsCard(props: {
   memoryDirty?: { current: boolean };
   memoryDraftRevision?: number;
@@ -2729,6 +2738,8 @@ export function BotDefaultsCard(props: {
   const supportsCompiledWiki = Boolean(caps.advancedOther && (!caps.supportedSections || caps.supportedSections.includes('compiled-wiki')));
   const tabs = botProfileTabs(caps).filter(tab => supportsOncall || tab !== 'oncall');
   const [oncallStatus, setOncallStatus] = useState<OncallSummaryState>();
+  const [memoryEnabled, setMemoryEnabled] = useState(Boolean(bot.compiledWiki?.root));
+  useEffect(() => setMemoryEnabled(Boolean(bot.compiledWiki?.root)), [bot.larkAppId, bot.compiledWiki?.root]);
   const [feedbackSaving, setFeedbackSaving] = useState(false);
   const [feedbackReviewerWarnings, setFeedbackReviewerWarnings] = useState<FeedbackReviewerWarnings>();
   const feedbackProps = {
@@ -2832,7 +2843,7 @@ export function BotDefaultsCard(props: {
             />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined}
             summary={<BotDefaultsSummary bot={bot} cli={cli} cliLabel={cliLabel} compact={!!props.pageTop} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />}
             tabs={<BotDefaultsTabs active={activeTab ?? 'common'} tabs={tabs} oncallStatus={oncallStatus}
-              filter={activeTab !== 'oncall' && activeTab !== 'memory' ? filterBar : undefined} onChange={props.onTabChange}
+              filter={activeTab !== 'oncall' ? filterBar : undefined} onChange={props.onTabChange}
             />}>
       {showProfileBanners && bot.startupBlocked ? <StartupBlockedNotice block={bot.startupBlocked} /> : null}
       {showProfileBanners && props.linkedAgent ? (
@@ -2856,9 +2867,7 @@ export function BotDefaultsCard(props: {
               </section>:null}
               {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
                 <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
-                  onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined}
-                  onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined}
-                  onOpenMemory={supportsCompiledWiki ? () => props.onLocate('compiled-wiki', 'botDefaults.compiledWikiRoot') : undefined} />
+                  onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined} />
               </section>:null}
               {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
               {caps.agent && (!bot.provider || bot.provider === 'lark') ? (
@@ -2876,14 +2885,6 @@ export function BotDefaultsCard(props: {
           </div>
         </LazyTabPanel>
         </>:null}
-        <LazyTabPanel id="memory" active={activeTab === 'memory'}>
-          <section className="bd-tile bm-mem-root" id={botDefaultsSectionDomId('bot-memory')}>
-            <h3 className="bm-mem-sr">{tr('botMemory.title')}</h3>
-            <BotMemoryPanel dirtyRef={props.memoryDirty} key={`${bot.larkAppId}:${props.memoryDraftRevision ?? 0}`} bot={bot} active={activeTab === 'memory'}
-              patchBot={patchBot} refreshBot={props.refreshBot} />
-          </section>
-        </LazyTabPanel>
-
         {supportsOncall && <LazyTabPanel id="oncall" active={activeTab === 'oncall'} panelRef={oncallPanel}
           role="region" ariaLabel={tr('oncallBoard.title')}>
           <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
@@ -3034,9 +3035,40 @@ export function BotDefaultsCard(props: {
               <PromptInjectionSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} />
               <ReplyDeliverySection bot={bot} patchBot={patchBot} />
             </section>
-            <section className="bd-tile" id={botDefaultsSectionDomId('compiled-wiki')}>
-              <CompiledWikiSection bot={bot} patchBot={patchBot} />
-            </section>
+            {supportsCompiledWiki && <section className="bd-tile bd-advanced-tool bm-mem-root" id={botDefaultsSectionDomId('bot-memory')}>
+              <AdvancedToolDisclosure id="bot-memory"
+                title={<h3 className="bd-section-title">{tr('botMemory.title')}</h3>} on={memoryEnabled}
+                onLabel={tr('botMemory.enabled')} offLabel={tr('botDefaults.capOff')}>
+                <BotMemoryPanel dirtyRef={props.memoryDirty} key={`${bot.larkAppId}:${props.memoryDraftRevision ?? 0}`}
+                  bot={bot} active={activeTab === 'advanced'} patchBot={patchBot} refreshBot={props.refreshBot}
+                  onEnabledChange={setMemoryEnabled} />
+              </AdvancedToolDisclosure>
+            </section>}
+            {supportsCompiledWiki && <section className="bd-tile bd-advanced-tool" id={botDefaultsSectionDomId('compiled-wiki')}>
+              <AdvancedToolDisclosure id="compiled-wiki"
+                title={<h3 className="bd-section-title">{tr('botDefaults.compiledWikiOverride')}</h3>} on={Boolean(bot.compiledWiki?.root)}
+                onLabel={tr('botDefaults.capOn')} offLabel={tr('botDefaults.capOff')}>
+                <CompiledWikiSection bot={bot} patchBot={patchBot} />
+              </AdvancedToolDisclosure>
+            </section>}
+            {supportsOncall && <section className="bd-tile bd-advanced-tool" id={botDefaultsSectionDomId('advanced-traces')}>
+              <AdvancedToolDisclosure id="advanced-traces"
+                title={<h3 className="bd-section-title">{tr('botDefaults.executionTraces')}</h3>} on={recordingConfigured(bot.defaultOncall)}
+                onLabel={tr('ocTrace.statusOn')} offLabel={tr('ocTrace.statusOff')}>
+                {open => <div className="oc-board bd-advanced-trace-board">
+                  <TraceViewer bot={bot} active={activeTab === 'advanced' && open}
+                    expand={props.oncallTarget?.section?.id === 'advanced-traces' && !!props.oncallTarget.field}>
+                    {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
+                      <TraceSettings bot={bot} usage={usage}
+                        key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.enabled, bot.defaultOncall?.traceDir,
+                          bot.defaultOncall?.traceRetentionDays, bot.defaultOncall?.traceGroupNameRegex, bot.defaultOncall?.traceGroupNameRegexEnabled,
+                          bot.defaultOncall?.traceScope, bot.defaultOncall?.traceScopeInvalid, bot.defaultOncall?.traceIncludePrivate])}
+                        saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
+                    </AgentManagedLock>}
+                  </TraceViewer>
+                </div>}
+              </AdvancedToolDisclosure>
+            </section>}
             {/* <sender> 注入对所有 CLI 都生效（每种 CLI 的 prompt 都会带这个块），不按 cliId 收窄。 */}
             <section className="bd-tile" id={botDefaultsSectionDomId('sender-tag')}><SenderTagSection {...sectionProps.senderTag} bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('quota-fallback')}>
@@ -8874,8 +8906,6 @@ export function WorkingDirSection(props: {
   putCardPref(patch: CardPrefPatch): Promise<JsonResponse>;
   lock?: AgentLockInfo | null;
   onOpenOncall?(): void;
-  onOpenTraces?(): void;
-  onOpenMemory?(): void;
 }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
@@ -9009,15 +9039,7 @@ export function WorkingDirSection(props: {
         <div><strong>{tr('botDefaults.oncallV2Entry')}</strong><p>{tr('botDefaults.oncallV2EntryHelp')}</p></div>
         <button type="button" className="btn-sm btn-primary" onClick={props.onOpenOncall}>{tr('botDefaults.oncallV2Enter')}</button>
       </div>}
-      {mode !== 'oncall' && props.onOpenTraces && <div className="oncall-wd-link">
-        <div><strong>{tr('oncallBoard.traces')}</strong><p>{tr('ocTrace.entryHelp')}</p></div>
-        <button type="button" className="btn-sm" data-action="open-traces" onClick={props.onOpenTraces}>{tr('ocTrace.settings')}</button>
-      </div>}
       </AgentManagedLock>
-      {mode !== 'oncall' && props.onOpenMemory && <div className="oncall-wd-link">
-        <div><strong>{tr('botDefaults.compiledWikiEntry')}</strong><p>{tr('botDefaults.compiledWikiEntryHelp')}</p></div>
-        <button type="button" className="btn-sm" data-action="open-memory" onClick={props.onOpenMemory}>{tr('botDefaults.compiledWikiEntryAction')}</button>
-      </div>}
       {props.capabilities?.autoStart !== false && !props.onOpenOncall && <div>
         <OwnerGroupFollowControls bot={bot} patchBot={props.patchBot} />
         <AutoStartControls bot={bot} putCardPref={props.putCardPref} />
@@ -12875,7 +12897,7 @@ export function CompiledWikiSection(props: { bot: BotDefaultsRow; patchBot: Patc
 
   return (
     <section className="bd-section" data-compiled-wiki>
-      <h3 className="bd-section-title">{tr('botDefaults.compiledWiki')}</h3>
+      <h3 className="bd-section-title">{tr('botDefaults.compiledWikiOverride')}</h3>
       <small className="bd-section-note">{tr('botDefaults.compiledWikiNote')}</small>
       <small className="bd-section-note" data-compiled-wiki-effective>{effectiveText}</small>
       {props.bot.promptInjection === 'none' ? (

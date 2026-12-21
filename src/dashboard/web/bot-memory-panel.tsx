@@ -40,6 +40,8 @@ type Props = {
   patchBot: PatchBot;
   refreshBot?(): void;
   dirtyRef?: { current: boolean };
+  /** 高级页折叠条展示真实生效状态（含继承全局记忆），不是只看本 Bot 是否有目录覆盖。 */
+  onEnabledChange?(enabled: boolean): void;
 };
 type ConfigResult = BotMemoryOverview & Pick<BotDefaultsRow, 'compiledWiki'>;
 type Draft = { title: string; body: string; category: BotMemoryCategory };
@@ -144,7 +146,7 @@ export function BotMemoryPanel(props: Props) {
   );
 }
 
-function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
+function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange }: Props) {
   const tr = useT(),
     t = useMemoryText();
   const [overview, setOverview] = useState<BotMemoryOverview>();
@@ -270,6 +272,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef }: Props) {
   function apply(data: BotMemoryOverview, preferred = '', preservePage = false, run = observedRun) {
     if (!Array.isArray(data.entries) || !data.stats || !data.autoCompile) throw new Error();
     setOverview(data);
+    onEnabledChange?.(data.enabled);
     setError('');
     const status = data.compiler;
     if (status && isCompilerRunning(status)) {
