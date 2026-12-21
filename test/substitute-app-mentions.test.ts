@@ -234,6 +234,116 @@ describe('App ID dual-view identity proof', () => {
   const postEvent = (content: string, mentions?: any[]) => ({ ...event(), message_type: 'post', content, mentions });
   const appIds = (message: any) => substituteMentionIdentities(message).map(mention => mention.appId).filter(Boolean);
 
+  it.each([
+    ['app', { code: 'ECONNABORTED' }],
+    ['baseline', { response: { status: 503 } }],
+    ['app', { code: 230049 }],
+  ] as const)('recovers a two-image post when only the %s view fails transiently: %j', async (failed, error) => {
+    const images = [[{ tag: 'img', image_key: 'img_one' }], [{ tag: 'img', image_key: 'img_two' }]];
+    const post = (id: string) => JSON.stringify({ content: [[{ tag: 'at', user_id: id }], ...images] });
+    const message = postEvent(post('ou_original'), []);
+    const pair = postPair(post('@_user_1'), [{ key: '@_user_1', app: 'cli_original', open: 'ou_original' }]);
+    const reads = { app: 0, baseline: 0 };
+    getMessageDetailMock.mockImplementation(async (_app, _message, options) => {
+      const view = options.userIdType ? 'app' : 'baseline';
+      if (++reads[view] === 1 && view === failed) throw error;
+      return { items: [pair[view]] };
+    });
+    expect(appIds(await resolveSubstituteAppMentions('cli_receiver', message))).toEqual(['cli_original']);
+    expect(reads[failed]).toBe(2);
+    expect(reads[failed === 'app' ? 'baseline' : 'app']).toBe(1);
+  });
+
+  it('does not stitch a replacement recipient from a retried view onto the original version', async () => {
+    const pair = views();
+    pair.app.update_time = '2000';
+    pair.app.mentions[0].id = 'cli_replacement';
+    stubViews(pair);
+    getMessageDetailMock.mockRejectedValueOnce({ code: 'ETIMEDOUT' });
+    const message = event();
+    expect(await resolveSubstituteAppMentions('cli_receiver', message)).toBe(message);
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    [{ code: 'ECONNRESET' }, 4],
+    [{ response: { status: 403 } }, 2],
+    [{ response: { status: 429 } }, 2],
+    [{ code: 230011 }, 2],
+    [{ response: { status: 503, headers: { 'retry-after': '5' } } }, 2],
+  ] as const)('bounds retries and fails closed for %j', async (error, calls) => {
+    getMessageDetailMock.mockRejectedValue(error);
+    const message = event();
+    expect(await resolveSubstituteAppMentions('cli_receiver', message)).toBe(message);
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(calls);
+  });
+
+  it('skips the transient retry if the other read already denied access', async () => {
+    getMessageDetailMock.mockRejectedValueOnce({ code: 'ETIMEDOUT' })
+      .mockRejectedValueOnce({ response: { status: 403 } });
+    const message = event();
+    expect(await resolveSubstituteAppMentions('cli_receiver', message)).toBe(message);
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['503 carrying a numeric body code', { response: { status: 503, data: { code: 2200 } } }],
+    ['502 carrying a numeric body code', { response: { status: 502, data: { code: 99991661 } } }],
+    ['reset wrapped behind ERR_NETWORK', { code: 'ERR_NETWORK', cause: { code: 'ECONNRESET' } }],
+    ['timeout wrapped behind ERR_NETWORK', { code: 'ERR_NETWORK', cause: { code: 'ETIMEDOUT' } }],
+    ['standard DOM TimeoutError with legacy code 23', new DOMException('The operation timed out', 'TimeoutError')],
+    ['plain Error carrying only read ECONNRESET text', new Error('read ECONNRESET')],
+    ['Axios canonical Network Error text', new Error('Network Error')],
+    ['Axios canonical timeout-of-ms text', new Error('timeout of 2000ms exceeded')],
+    ['HTTP 408 request timeout', { response: { status: 408 } }],
+    ['inner 503 masked by an outer 400 status', { response: { status: 400 }, cause: { response: { status: 503 } } }],
+  ] as const)('recovers when the transient signal is masked, wrapped or text-only: %s', async (_label, error) => {
+    const pair = views();
+    let appCalls = 0;
+    getMessageDetailMock.mockImplementation(async (_app, _id, options) => {
+      const view = options.userIdType ? 'app' : 'baseline';
+      if (view === 'app') {
+        appCalls++;
+        if (appCalls === 1) throw error;
+      }
+      return { items: [pair[view]] };
+    });
+    const resolved = await resolveSubstituteAppMentions('cli_receiver', event());
+    expect(substituteMentionIdentities(resolved)[0]).toMatchObject({ openId: 'ou_original', appId: 'cli_original' });
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(3);
+  });
+
+  // A deterministic deny signal anywhere on the chain wins over a co-occurring
+  // transient signal. These cross-shapes pin the deny branch; the flat 403/429
+  // cases alone would stay green if the deny check were deleted.
+  it.each([
+    ['403 with a 230049 body code', { response: { status: 403, data: { code: 230049 } } }],
+    ['429 wrapping an ECONNRESET cause', { response: { status: 429 }, cause: { code: 'ECONNRESET' } }],
+    ['outer 503 wrapping an inner 429', { response: { status: 503 }, cause: { response: { status: 429 } } }],
+    ['outer 403 wrapping an inner 503', { response: { status: 403 }, cause: { response: { status: 503 } } }],
+  ] as const)('does not retry when a deny signal coexists: %s', async (_label, error) => {
+    getMessageDetailMock.mockRejectedValue(error);
+    const message = event();
+    expect(await resolveSubstituteAppMentions('cli_receiver', message)).toBe(message);
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a bare generic timeout Error fail-closed (no code/name/socket token)', async () => {
+    const pair = views();
+    let appCalls = 0;
+    getMessageDetailMock.mockImplementation(async (_app, _id, options) => {
+      const view = options.userIdType ? 'app' : 'baseline';
+      if (view === 'app') {
+        appCalls++;
+        if (appCalls === 1) throw new Error('timeout');
+      }
+      return { items: [pair[view]] };
+    });
+    const resolved = await resolveSubstituteAppMentions('cli_receiver', event());
+    expect(substituteMentionIdentities(resolved).some(mention => mention.appId)).toBe(false);
+    expect(getMessageDetailMock).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['locale', 'flat', 'reordered'] as const)('verifies a rich-text @ whose event mentions[] is filled (%s body)', async shape => {
     stubViews(postPair(restPost(['@_user_1']), [{ key: '@_user_1', app: 'cli_original', open: 'ou_original' }]));
     const message = postEvent(wsPost(['ou_original'], shape), event().mentions);

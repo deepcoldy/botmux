@@ -73,6 +73,8 @@ vi.mock('../src/services/session-store.js', () => ({
 vi.mock('../src/services/message-queue.js', () => ({ ensureQueue: vi.fn() }));
 
 const sendMessageMock = vi.fn(async () => 'om_banner_123');
+const checkTopicMock = vi.fn(async () => {});
+const probeTopicMock = vi.fn(async () => 'available' as const);
 const replyMessageMock = vi.fn(async () => 'om_reply_456');
 const getChatModeMock = vi.fn(async () => 'group');
 const getMessageThreadIdMock = vi.fn(async () => 'omt_target_thread');
@@ -92,6 +94,8 @@ vi.mock('../src/core/assistant-spawn.js', async (importOriginal) => {
 });
 vi.mock('../src/im/lark/client.js', () => ({
   sendMessage: (...a: any[]) => sendMessageMock(...a),
+  assertMessageWriteAllowed: () => checkTopicMock(),
+  probeMessageTopicAvailability: (...a: any[]) => probeTopicMock(...a),
   replyMessage: (...a: any[]) => replyMessageMock(...a),
   updateMessage: vi.fn(async () => {}),
   getChatMode: (...a: any[]) => getChatModeMock(...a),
@@ -309,6 +313,8 @@ beforeEach(() => {
   sendWorkerInputMock.mockReturnValue(true);
   sendMessageMock.mockClear();
   replyMessageMock.mockClear();
+  probeTopicMock.mockReset();
+  probeTopicMock.mockResolvedValue('available');
   findActiveThreadSessionsByChatMock.mockReset();
   findActiveThreadSessionsByChatMock.mockImplementation(() => []);
   scheduleStoreUpdateTaskMock.mockClear();
@@ -389,11 +395,52 @@ describe('retained-topic scheduled send policy', () => {
       expect(active.size).toBe(0); expect(store.size).toBe(0);
     },
   );
+  it.each(['TOPIC_SEND_BLOCKED', 'TOPIC_SEND_CHECK_FAILED', 'network'] as const)(
+    'quiet follow-ups still respect the stop policy on %s', async kind => {
+      BOT.config.topicUnavailablePolicy = 'stop';
+      const failure = kind === 'network' ? new Error('unavailable') : new TopicSendError(kind, 'blocked');
+      checkTopicMock.mockRejectedValueOnce(failure);
+      const task = baseTask({ scope: 'thread', rootMessageId: ROOT, untilDone: { status: 'open', attempts: 0 } });
+      await expect(executeScheduledTask(task, new Map(), refreshCliVersion, undefined,
+        { trigger: 'scheduler', runId: 'run1' })).rejects.toBe(failure);
+      expect(replyMessageMock).not.toHaveBeenCalled();
+      expect(forkWorkerMock).not.toHaveBeenCalled();
+    },
+  );
   it('preserves the legacy fallback after a failed retained-topic reply', async () => {
     replyMessageMock.mockRejectedValueOnce(new Error('withdrawn'));
     const active = new Map<string, DaemonSession>();
     await executeScheduledTask(baseTask({ rootMessageId: ROOT, scope: 'thread' }), active, refreshCliVersion);
     expect(sendMessageMock).toHaveBeenCalledOnce(); expect(forkWorkerMock).toHaveBeenCalledOnce();
+  });
+
+  it('quiet follow-up re-anchors to a new thread when the retained root is definitively withdrawn', async () => {
+    probeTopicMock.mockResolvedValueOnce('blocked');
+    const active = new Map<string, DaemonSession>();
+    const task = baseTask({ scope: 'thread', rootMessageId: ROOT, untilDone: { status: 'open', attempts: 1 } });
+    const turnId = 'schedule:task0001:11111111-2222-3333-4444-555555555555';
+    await executeScheduledTask(task, active, refreshCliVersion, undefined,
+      { trigger: 'scheduler', runId: 'run-quiet-blocked', turnId });
+    // The quiet path posts no in-root banner reply, but the blocked probe must
+    // still produce one fallback top-level anchor (the legacy behaviour).
+    expect(replyMessageMock).not.toHaveBeenCalled();
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+    expect(sendMessageMock.mock.calls[0]?.[4]).toBe(`schedule:banner:${turnId}`);
+    expect(active.has(sessionKey('om_banner_123', APP))).toBe(true);
+    expect(active.has(sessionKey(ROOT, APP))).toBe(false);
+    expect(forkWorkerMock).toHaveBeenCalledOnce();
+  });
+
+  it('quiet follow-up keeps the retained root when the probe is available or unconfirmed', async () => {
+    probeTopicMock.mockResolvedValueOnce('unknown');
+    const active = new Map<string, DaemonSession>();
+    const task = baseTask({ scope: 'thread', rootMessageId: ROOT, untilDone: { status: 'open', attempts: 1 } });
+    await executeScheduledTask(task, active, refreshCliVersion, undefined,
+      { trigger: 'scheduler', runId: 'run-quiet-unknown', turnId: 'schedule:task0001:22222222-3333-4444-5555-666666666666' });
+    expect(sendMessageMock).not.toHaveBeenCalled();
+    expect(replyMessageMock).not.toHaveBeenCalled();
+    expect(active.has(sessionKey(ROOT, APP))).toBe(true);
+    expect(forkWorkerMock).toHaveBeenCalledOnce();
   });
 });
 
@@ -1100,6 +1147,18 @@ describe('executeScheduledTask — silent chat-scope fire', () => {
 });
 
 describe('executeScheduledTask — chat-scope regular-group mode', () => {
+  it.each(['scheduler', 'dashboard'] as const)('limits quiet monitoring to automatic fires (%s)', async trigger => {
+    (BOT.config as typeof BOT.config & { regularGroupReplyMode?: string }).regularGroupReplyMode = 'chat';
+    const active = new Map<string, DaemonSession>();
+    const task = baseTask({ scope: 'chat', executionPosition: 'top-level', chatType: 'group',
+      untilDone: { status: 'open', attempts: 1 } });
+    await executeScheduledTask(task, active, refreshCliVersion, undefined, { runId: 'run1', trigger });
+    const session = active.get(sessionKey(CHAT, APP))!.session;
+    expect(sendMessageMock).toHaveBeenCalledTimes(trigger === 'scheduler' ? 0 : 1);
+    expect(session.hiddenThinkingTurns ?? []).toEqual(trigger === 'scheduler' ? [forkedTurnId()] : []);
+    expect(session.scheduledRun?.silent).toBe(false);
+  });
+
   it('cross-chat loud execution notifies the creator and still uses a target-chat trigger', async () => {
     (BOT.config as typeof BOT.config & { regularGroupReplyMode?: string }).regularGroupReplyMode = 'new-topic';
     const active = new Map<string, DaemonSession>();
@@ -1118,9 +1177,10 @@ describe('executeScheduledTask — chat-scope regular-group mode', () => {
         expect.any(String),
         'text',
         true,
+        expect.any(String),
       );
     });
-    expect(sendMessageMock).toHaveBeenCalledWith(APP, CHAT, expect.any(String));
+    expect(sendMessageMock).toHaveBeenCalledWith(APP, CHAT, expect.any(String), 'text', expect.any(String));
     expect(active.get(sessionKey(CHAT, APP))).toBeUndefined();
     expect(active.get(sessionKey('om_banner_123', APP))?.scope).toBe('thread');
   });
@@ -1197,6 +1257,7 @@ describe('executeScheduledTask — cross-target notice', () => {
         ),
         'text',
         true,
+        expect.any(String),
       );
     });
     expect(active.get(sessionKey(ROOT, APP))).toBeTruthy();
@@ -1220,6 +1281,7 @@ describe('executeScheduledTask — cross-target notice', () => {
         expect.stringContaining('https://applink.feishu.cn/client/chat/open?openChatId=oc_chat'),
         'text',
         true,
+        expect.any(String),
       );
     });
   });
@@ -1242,6 +1304,7 @@ describe('executeScheduledTask — cross-target notice', () => {
         expect.stringContaining('https://applink.feishu.cn/client/chat/open?openChatId=oc_chat'),
         'text',
         true,
+        expect.any(String),
       );
     });
   });
@@ -1276,7 +1339,7 @@ describe('executeScheduledTask — follow-active landing', () => {
     }), active, refreshCliVersion);
 
     await vi.waitFor(() => {
-      expect(replyMessageMock).toHaveBeenCalledWith(APP, 'om_creator_root', expect.any(String), 'text', true);
+      expect(replyMessageMock).toHaveBeenCalledWith(APP, 'om_creator_root', expect.any(String), 'text', true, expect.any(String));
     });
     expect(replyMessageMock.mock.calls.map(c => c[1])).not.toContain(ROOT);
   });
@@ -1290,7 +1353,7 @@ describe('executeScheduledTask — follow-active landing', () => {
     }), active, refreshCliVersion);
 
     await vi.waitFor(() => {
-      expect(replyMessageMock).toHaveBeenCalledWith(APP, 'om_creator_root', expect.any(String), 'text', true);
+      expect(replyMessageMock).toHaveBeenCalledWith(APP, 'om_creator_root', expect.any(String), 'text', true, expect.any(String));
     });
     expect(active.get(sessionKey(ROOT, APP))).toBeTruthy();
   });
@@ -1772,6 +1835,96 @@ describe('executeScheduledTask — live-session injection', () => {
       requestUserUnionId: 'on_creator',
       source: 'schedule_creator',
     });
+  });
+
+  it('parks an automatic occurrence before notifying a busy owner and delivers once after settlement', async () => {
+    const existing = liveSession('working');
+    const active = new Map([[sessionKey(ROOT, APP), existing]]);
+    const task = baseTask({ scope: 'thread', rootMessageId: ROOT });
+    const runtime = { trigger: 'scheduler' as const, runId: 'run1',
+      turnId: 'schedule:task0001:11111111-2222-3333-4444-555555555555' };
+    existing.session.codexAppDispatchLedger = [{ turnId: 'om_user', dispatchId: 'active' } as any];
+    const fire = () => executeScheduledTask(task, active, refreshCliVersion, undefined, runtime);
+    await expect(fire()).resolves.toBe('deferred');
+    expect(replyMessageMock).not.toHaveBeenCalled();
+    expect(sendWorkerInputMock).not.toHaveBeenCalled();
+    expect(existing.session.codexAppDispatchLedger?.[0].turnId).toBe('om_user');
+    existing.session.codexAppDispatchLedger = [];
+    await fire();
+    expect(sendWorkerInputMock).toHaveBeenCalledTimes(1);
+    expect(sendWorkerInputMock.mock.calls[0][2]).toBe(runtime.turnId);
+    expect(replyMessageMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reuses the banner identity if a human arrives while preparing the scheduled principal', async () => {
+    const existing = liveSession('idle');
+    const active = new Map([[sessionKey(ROOT, APP), existing]]);
+    const task = baseTask({ scope: 'thread', rootMessageId: ROOT });
+    const runtime = { trigger: 'scheduler' as const, runId: 'run1',
+      turnId: 'schedule:task0001:11111111-2222-3333-4444-555555555555',
+      prepareTurnIdentity: vi.fn().mockImplementationOnce(async () => {
+        existing.session.codexAppDispatchLedger = [{ turnId: 'om_user', dispatchId: 'active' } as any];
+      }) };
+    const fire = () => executeScheduledTask(task, active, refreshCliVersion, undefined, runtime);
+    await expect(fire()).resolves.toBe('deferred');
+    expect(sendWorkerInputMock).not.toHaveBeenCalled();
+    existing.session.codexAppDispatchLedger = [];
+    await fire();
+    const ids = replyMessageMock.mock.calls.map(call => (call as unknown[])[5]);
+    expect(ids[0]).toBeTruthy();
+    expect(new Set(ids).size).toBe(1);
+    expect(sendWorkerInputMock).toHaveBeenCalledOnce();
+  });
+
+  it('hides automatic follow-up bubbles without suppressing the final answer or human turns', async () => {
+    const existing = liveSession('idle');
+    const active = new Map([[sessionKey(ROOT, APP), existing]]);
+    const task = baseTask({ scope: 'thread', rootMessageId: ROOT, untilDone: { status: 'open', attempts: 1 } });
+    const turnId = 'schedule:task0001:11111111-2222-3333-4444-555555555555';
+    await executeScheduledTask(task, active, refreshCliVersion, undefined,
+      { trigger: 'scheduler', runId: 'run1', turnId });
+    expect(existing.session.hiddenThinkingTurns).toEqual([turnId]);
+    expect(existing.session.scheduledRun?.silent).toBe(false);
+    expect(replyMessageMock).not.toHaveBeenCalled();
+    expect(sendWorkerInputMock).toHaveBeenCalledOnce();
+  });
+
+  it('restores progress feedback when a deferred automatic turn is retried as dashboard', async () => {
+    const existing = liveSession('idle');
+    const active = new Map([[sessionKey(ROOT, APP), existing]]);
+    const task = baseTask({ scope: 'thread', rootMessageId: ROOT, untilDone: { status: 'open', attempts: 1 } });
+    const turnId = 'schedule:task0001:11111111-2222-3333-4444-555555555555';
+    // Automatic attempt: the hide marker is recorded before durable admission
+    // is refused, so the run parks with the marker left on the live session.
+    const auto = { trigger: 'scheduler' as const, runId: 'run-isolation', turnId, onBeforeDispatch: () => false };
+    await expect(executeScheduledTask(task, active, refreshCliVersion, undefined, auto)).resolves.toBe('deferred');
+    expect(existing.session.hiddenThinkingTurns).toEqual([turnId]);
+    expect(sendWorkerInputMock).not.toHaveBeenCalled();
+    // A manual/dashboard retry reuses the same runId/turnId but must be loud
+    // again: the sticky marker is removed before the worker receives input.
+    const manual = { trigger: 'dashboard' as const, runId: 'run-isolation', turnId };
+    await executeScheduledTask(task, active, refreshCliVersion, undefined, manual);
+    expect(existing.session.hiddenThinkingTurns ?? []).not.toContain(turnId);
+    expect(replyMessageMock).toHaveBeenCalledTimes(1);
+    expect(sendWorkerInputMock).toHaveBeenCalledOnce();
+  });
+
+  it('clears the hide marker on a dashboard resume of a staged same-turn candidate', async () => {
+    const turnId = 'schedule:task0001:33333333-4444-5555-6666-777777777777';
+    const runId = 'run-staged-isolation';
+    const existing = liveSession('idle');
+    existing.initialStartPending = true;
+    existing.session.hiddenThinkingTurns = [turnId];
+    existing.session.scheduledRun = { taskId: 'task0001', runId, turnId, trigger: 'scheduler', silent: false } as any;
+    const active = new Map([[sessionKey(ROOT, APP), existing]]);
+    const task = baseTask({ scope: 'thread', rootMessageId: ROOT, untilDone: { status: 'open', attempts: 1 } });
+    // Manual/dashboard retry reuses the staged candidate's run/turn.
+    await executeScheduledTask(task, active, refreshCliVersion, undefined,
+      { trigger: 'dashboard', runId, turnId, onBeforeDispatch: () => true });
+    expect(existing.session.hiddenThinkingTurns ?? []).not.toContain(turnId);
+    expect(existing.initialStartPending).toBe(false);
+    expect(forkWorkerMock).toHaveBeenCalledOnce();
+    expect(forkWorkerMock.mock.calls[0]?.[2]).toBe(turnId);
   });
 
   it('busy session: arms only the queued scheduled turn without hushing the user turn', async () => {
