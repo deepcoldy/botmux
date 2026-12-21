@@ -4363,6 +4363,104 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     }
   });
 
+  it('autoCompileArmed migration gate: legacy persisted enabled:true without autoCompileArmed is ignored by scheduler.tick() until explicitly armed (#5678)', async () => {
+    const legacyWiki = join(sandbox, 'legacy-unarmed-state-wiki');
+    mkdirSync(legacyWiki, { recursive: true });
+    initCompiledWiki(legacyWiki, { template: 'personal' });
+    execFileSync('git', ['-C', legacyWiki, 'init', '-b', 'main']);
+    execFileSync('git', ['-C', legacyWiki, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', legacyWiki, 'config', 'user.name', 'Test']);
+    execFileSync('git', ['-C', legacyWiki, 'add', '.']);
+    execFileSync('git', ['-C', legacyWiki, 'commit', '-m', 'init legacy wiki']);
+    const headBefore = execFileSync('git', ['-C', legacyWiki, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    writeFileSync(
+      join(legacyWiki, 'inbox', '2026-12-21-unarmed-note.md'),
+      '---\ntitle: Unarmed State Note\n---\n\nMust not auto-distill from an unarmed legacy state file.\n',
+    );
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'UnarmedStateBot',
+      cliId: 'codex',
+      compiledWiki: { root: legacyWiki },
+    }]);
+
+    // Seed a legacy pre-release state file with enabled:true but NO autoCompileArmed flag.
+    mkdirSync(stateDir, { recursive: true });
+    const stateFile = join(
+      stateDir,
+      `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`,
+    );
+    const seedUnarmed = () => {
+      writeFileSync(stateFile, JSON.stringify({
+        version: 1,
+        autoCompile: {
+          enabled: true,
+          scheduleMode: 'interval',
+          intervalMinutes: 60,
+          approvalMode: 'auto',
+        },
+        autoCompileUserDisabled: false,
+        processedInbox: [],
+        processedTraces: [],
+        lastCompiledAt: null,
+        lastError: null,
+        lastErrorAt: null,
+        lastResult: null,
+        runSeq: 0,
+        lastLint: { status: 'unknown', warnings: 0, errors: 0 },
+      }), 'utf8');
+    };
+    seedUnarmed();
+
+    // 1. Parsing ignores persisted enabled:true when autoCompileArmed !== true.
+    const preOv = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(preOv.autoCompile.enabled).toBe(false);
+    expect(preOv.autoCompile.scheduleMode).toBe('interval');
+    expect(preOv.autoCompile.approvalMode).toBe('auto');
+
+    // 2. scheduler.tick() MUST NOT invoke analyzer on the unarmed legacy state.
+    let analyzerCalls = 0;
+    const countingFactory: BotMemoryAnalyzerFactory = () => ({
+      analyze: async (sys, input, sig) => {
+        analyzerCalls += 1;
+        return createMockAnalyzer()({} as never).analyze(sys, input, sig);
+      },
+    });
+    const scheduler = startBotMemoryScheduler({
+      getAppId: () => APP_ID,
+      getDataDir: () => dataDir,
+      getHomeDir: () => fakeHome,
+      stateDir,
+      analyzerFactory: countingFactory,
+      pollIntervalMs: 60_000,
+    });
+    try {
+      await scheduler.tick();
+      expect(analyzerCalls).toBe(0);
+      expect(execFileSync('git', ['-C', legacyWiki, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()).toBe(headBefore);
+      expect(existsSync(join(legacyWiki, 'inbox', '2026-12-21-unarmed-note.md'))).toBe(true);
+
+      // 3. Explicit updateBotMemorySettings({ autoCompile: { enabled: true } }) sets autoCompileArmed:true.
+      const updated = await updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true } }, makeOpts());
+      expect(updated.autoCompile.enabled).toBe(true);
+      expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).autoCompileArmed).toBe(true);
+
+      // 4. Re-seed unarmed state and verify explicit enableBotMemory also arms autoCompileArmed:true.
+      seedUnarmed();
+      expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).autoCompile.enabled).toBe(false);
+      const armed = await enableBotMemory(APP_ID, {}, makeOpts());
+      expect(armed.autoCompile.enabled).toBe(true);
+      expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).autoCompileArmed).toBe(true);
+
+      await scheduler.tick();
+      expect(analyzerCalls).toBe(1);
+    } finally {
+      await scheduler.stop();
+    }
+  });
+
   it('Maintainer R1 #1 & R4-P1-05..08 & R4-P2-03: pre-commit crash recovery enables rollback & next compile, preserves user staged X & unknown journal files, rejects body-only trailer, and throws git_reset_failed', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'CrashRecoveryR4Bot', cliId: 'codex' }]);
     const enabled = await enableDirectCompile();
