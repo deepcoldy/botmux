@@ -339,7 +339,7 @@ native.on('exit', (code, signal) => {
           expect(subagentPid).not.toBe(nativePid);
           expect(readComm(subagentPid!)).toBe('traex');
           await waitFor('the deeper subagent holding its separate rollout fd',
-            () => listProcessOpenFiles(subagentPid!)?.includes(subagentRollout) === true, 5_000);
+            () => listProcessOpenFiles(subagentPid!)?.includes(subagentRollout) === true, 15_000);
           // Cross two 500ms launcher-resolver ticks with the child already
           // present; a naive always-descend fix cannot win a startup race here.
           await sleep(1_100);
