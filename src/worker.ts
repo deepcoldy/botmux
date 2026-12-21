@@ -3772,6 +3772,65 @@ const preRefreshPluginPrompts = new WeakMap<Extract<DaemonToWorker, { type: 'ini
 let deliveredPromptCatalog: DeliveredPromptCatalog | undefined;
 let deliveredPromptCatalogDirty = false;
 
+interface PendingArgvOpeningPromptCatalog {
+  epoch: number;
+  cliId: string;
+  skillCatalogFingerprint?: string;
+  wikiIndexFingerprint?: string;
+  isCurrent: () => boolean;
+}
+
+/** Controlled deferred binding solely for an argv-baked opening prompt whose
+ * submission was confirmed before the CLI's first native session id arrived
+ * (e.g. fresh grok / opencode / mtr spawns). Cleared on every persist / spawn /
+ * fresh-fallback boundary so /clear, fork, or restarts never inherit old proofs. */
+let pendingArgvOpeningPromptCatalog: PendingArgvOpeningPromptCatalog | undefined;
+
+function armPendingArgvOpeningPromptCatalog(
+  entry: PendingArgvOpeningPromptCatalog | undefined,
+): void {
+  if (!entry || (!entry.skillCatalogFingerprint && !entry.wikiIndexFingerprint)) {
+    pendingArgvOpeningPromptCatalog = undefined;
+    return;
+  }
+  pendingArgvOpeningPromptCatalog = entry;
+}
+
+function bindPendingArgvOpeningPromptCatalog(
+  cliSessionId: string,
+  priorEpoch: number,
+  previousCliSessionId: string | undefined,
+  published: boolean,
+): void {
+  const pending = pendingArgvOpeningPromptCatalog;
+  pendingArgvOpeningPromptCatalog = undefined;
+  if (!published || !pending || previousCliSessionId || !cliSessionId) return;
+  if (pending.epoch !== priorEpoch) return;
+  if (pending.cliId !== lastInitConfig?.cliId) return;
+  let transportCurrent = false;
+  try { transportCurrent = pending.isCurrent(); } catch { return; }
+  if (!transportCurrent) return;
+  const previous = deliveredPromptCatalog?.cliId === pending.cliId
+    && deliveredPromptCatalog.cliSessionId === cliSessionId
+    ? deliveredPromptCatalog : undefined;
+  const next: DeliveredPromptCatalog = {
+    cliId: pending.cliId as CliId,
+    cliSessionId,
+    ...(pending.skillCatalogFingerprint
+      ? { skillCatalogFingerprint: pending.skillCatalogFingerprint } : {}),
+    ...(pending.wikiIndexFingerprint
+      ? { wikiIndexFingerprint: pending.wikiIndexFingerprint } : {}),
+    ...(previous?.skillCatalogFingerprint
+      ? { skillCatalogFingerprint: previous.skillCatalogFingerprint } : {}),
+    ...(previous?.wikiIndexFingerprint
+      ? { wikiIndexFingerprint: previous.wikiIndexFingerprint } : {}),
+  };
+  if (!next.skillCatalogFingerprint && !next.wikiIndexFingerprint) return;
+  deliveredPromptCatalog = next;
+  deliveredPromptCatalogDirty = true;
+  publishDeliveredPromptCatalog();
+}
+
 function publishDeliveredPromptCatalog(): void {
   const catalog = deliveredPromptCatalog;
   if (!deliveredPromptCatalogDirty || !catalog) return;
@@ -4542,6 +4601,9 @@ function refreshCliPluginGenerationAfterFreshFallback(
   if (lastInitConfig?.sessionId === cfg.sessionId) lastInitConfig.cliSessionId = undefined;
   deliveredPromptCatalog = undefined;
   deliveredPromptCatalogDirty = false;
+  if (typeof armPendingArgvOpeningPromptCatalog === 'function') {
+    armPendingArgvOpeningPromptCatalog(undefined);
+  }
   deliveredPluginSkillCatalogFingerprint = undefined;
   deliveredWikiIndexFingerprint = undefined;
   const pristine = typeof preRefreshPluginPrompts !== 'undefined'
@@ -41187,6 +41249,7 @@ function persistCliSessionId(cliSessionId: string, owner = {
   if (lastInitConfig?.cliId === 'antigravity') cliSessionId = cliSessionId.toLowerCase();
   const previousCliSessionId = inputDeliveryObservedCliSessionId;
   const previousPromptCatalogCliSessionId = lastInitConfig?.cliSessionId ?? previousCliSessionId;
+  const priorPromptCatalogEpoch = promptCatalogNativeIdentityEpoch;
   if (previousPromptCatalogCliSessionId !== cliSessionId) promptCatalogNativeIdentityEpoch++;
   inputDeliveryObservedCliSessionId = cliSessionId;
   if (previousPromptCatalogCliSessionId && previousPromptCatalogCliSessionId !== cliSessionId) {
@@ -41231,6 +41294,14 @@ function persistCliSessionId(cliSessionId: string, owner = {
     dispatchAttempt: owner.dispatchAttempt,
     send,
   });
+  if (typeof bindPendingArgvOpeningPromptCatalog === 'function') {
+    bindPendingArgvOpeningPromptCatalog(
+      cliSessionId,
+      priorPromptCatalogEpoch,
+      previousPromptCatalogCliSessionId,
+      published,
+    );
+  }
   if (published) {
     log(`Published CLI session id for daemon persistence: ${cliSessionId}`);
     // A catalog confirmed before the first native id was observed stays dirty;
@@ -66273,6 +66344,18 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // it instead of coming up empty, and the turn's end retires it. RPC
           // engines own an accepted turn themselves (same exclusion as flushPending).
           let argvInput: PendingCliInput | undefined;
+          const argvSpawnGeneration = cliSpawnGeneration;
+          const argvSpawnNativeIdentityEpoch = promptCatalogNativeIdentityEpoch;
+          const argvSpawnBackend = backend;
+          const argvSpawnTransportIsCurrent = (): boolean => (
+            cliSpawnGeneration === argvSpawnGeneration
+            && argvSpawnBackend !== null
+            && backend === argvSpawnBackend
+            && !cliRestartInProgress
+          );
+          if (typeof armPendingArgvOpeningPromptCatalog === 'function') {
+            armPendingArgvOpeningPromptCatalog(undefined);
+          }
           if (!codexRpcEngine && cliAdapter?.passesInitialPromptViaArgs === true) {
             if (effectiveInitialSkillCatalogFingerprint) {
               deliveredPluginSkillCatalogFingerprint = effectiveInitialSkillCatalogFingerprint;
@@ -66303,6 +66386,23 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             }
             notePluginSkillCatalogWrite(argvInput);
             inflightInputs.onWrite(argvInput);
+            // Adapters without confirmInitialPromptArgSubmission (e.g. grok / mtr)
+            // cannot emit a separate submission proof; bind their argv opening
+            // catalog only when this exact spawn learns its first native session id.
+            if (!lastSpawnArgvDurableInitialPrompt
+              && !(lastInitConfig?.cliSessionId ?? inputDeliveryObservedCliSessionId)
+              && lastInitConfig?.cliId
+              && typeof armPendingArgvOpeningPromptCatalog === 'function') {
+              armPendingArgvOpeningPromptCatalog({
+                epoch: argvSpawnNativeIdentityEpoch,
+                cliId: lastInitConfig.cliId,
+                ...(effectiveInitialSkillCatalogFingerprint
+                  ? { skillCatalogFingerprint: effectiveInitialSkillCatalogFingerprint } : {}),
+                ...(effectiveInitialWikiIndexFingerprint
+                  ? { wikiIndexFingerprint: effectiveInitialWikiIndexFingerprint } : {}),
+                isCurrent: argvSpawnTransportIsCurrent,
+              });
+            }
           }
           if (lastSpawnArgvDurableInitialPrompt) {
             if (msg.dispatchAttempt !== undefined) durableTurnInFlight = true;
@@ -66359,6 +66459,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               && !!argvBackend;
             const finalizeArgvSubmission = (cliSessionId?: string) => {
               if (!argvIsCurrent()) return;
+              const argvSkillFp = argvInput?.skillCatalogFingerprint;
+              const argvWikiFp = argvInput ? pendingItemWikiIndexFingerprints.get(argvInput) : undefined;
               if (cliSessionId) {
                 persistCliSessionId(cliSessionId);
                 if (argvInput && typeof bindPromptCatalogWriteIdentity === 'function') {
@@ -66370,6 +66472,22 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               // opening. Spawn-only, ambiguous and replaced-generation outcomes
               // never reach this durable delivery boundary.
               if (argvInput) promoteDeliveredPluginSkillCatalog(argvInput, argvTransportIsCurrent);
+              // When submission was confirmed before the first native session id
+              // arrived, arm a single-shot deferred bind gated on this spawn's
+              // write-time epoch and live transport.
+              if (!cliSessionId
+                && !(lastInitConfig?.cliSessionId ?? inputDeliveryObservedCliSessionId)
+                && lastInitConfig?.cliId
+                && (argvSkillFp || argvWikiFp)
+                && typeof armPendingArgvOpeningPromptCatalog === 'function') {
+                armPendingArgvOpeningPromptCatalog({
+                  epoch: argvNativeIdentityEpoch,
+                  cliId: lastInitConfig.cliId,
+                  ...(argvSkillFp ? { skillCatalogFingerprint: argvSkillFp } : {}),
+                  ...(argvWikiFp ? { wikiIndexFingerprint: argvWikiFp } : {}),
+                  isCurrent: argvTransportIsCurrent,
+                });
+              }
               if (msg.turnId && workerSessionEventScope?.canSubmit(msg.turnId, msg.dispatchAttempt, msg.sessionCommand?.execution)) {
                 const scopeBinding = workerSessionEventScope.currentBinding();
                 if (scopeBinding) {

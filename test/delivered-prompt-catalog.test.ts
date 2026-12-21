@@ -109,6 +109,7 @@ function deliveryFixture(nativeSessionId: string | null | undefined = 'native-1'
     lastInitConfig: { cliId: 'claude-code', cliSessionId: nativeSessionId ?? undefined },
     deliveredPromptCatalogDirty: false,
     deliveredPromptCatalog: undefined,
+    pendingArgvOpeningPromptCatalog: undefined,
     promptCatalogNativeIdentityEpoch: 0,
     promptCatalogWriteIdentities: new WeakMap(),
     deliveredPluginSkillCatalogFingerprint: undefined,
@@ -132,6 +133,10 @@ function deliveryFixture(nativeSessionId: string | null | undefined = 'native-1'
   scope.publishDeliveredPromptCatalog = loadWorkerFunction<() => void>('publishDeliveredPromptCatalog', scope);
   scope.noteDeliveredPromptCatalogDelivery = loadWorkerFunction<() => void>('noteDeliveredPromptCatalogDelivery', scope);
   scope.bindPromptCatalogWriteIdentity = loadWorkerFunction<(item: any, id: string) => void>('bindPromptCatalogWriteIdentity', scope);
+  scope.armPendingArgvOpeningPromptCatalog = loadWorkerFunction<(entry: any) => void>('armPendingArgvOpeningPromptCatalog', scope);
+  scope.bindPendingArgvOpeningPromptCatalog = loadWorkerFunction<
+    (id: string, priorEpoch: number, previousId: string | undefined, published: boolean) => void
+  >('bindPendingArgvOpeningPromptCatalog', scope);
   const noteWrite = loadWorkerFunction<(item: any) => void>('notePluginSkillCatalogWrite', scope);
   const promote = loadWorkerFunction<(item: any, current: () => boolean) => void>(
     'promoteDeliveredPluginSkillCatalog', scope,
@@ -141,6 +146,7 @@ function deliveryFixture(nativeSessionId: string | null | undefined = 'native-1'
   return {
     scope, noteWrite, promote, publish, persist,
     bind: scope.bindPromptCatalogWriteIdentity,
+    armArgvOpening: scope.armPendingArgvOpeningPromptCatalog,
     setForkPending: (value: boolean) => { forkPending = value; },
   };
 }
@@ -250,6 +256,99 @@ describe('deliveredPromptCatalog worker delivery boundary', () => {
     expect(scope.deliveredPluginSkillCatalogFingerprint).toBe('skill-new');
     expect(scope.send.mock.calls.map(call => call[0]).filter(message => message.type === 'delivered_prompt_catalog'))
       .toEqual([expect.objectContaining({ skillCatalogFingerprint: 'skill-new' })]);
+  });
+
+  it('defers argv opening catalog binding until first native id arrives, then cold-resumes without duplicating (#5749)', () => {
+    const { scope, armArgvOpening, persist } = deliveryFixture(null);
+    scope.lastInitConfig.cliId = 'grok';
+    const spawnEpoch = scope.promptCatalogNativeIdentityEpoch;
+    armArgvOpening({
+      epoch: spawnEpoch,
+      cliId: 'grok',
+      skillCatalogFingerprint: 'skill-argv-opening',
+      wikiIndexFingerprint: 'wiki-argv-opening',
+      isCurrent: () => true,
+    });
+
+    // Learning the first native id emits cli_session_id FIRST, then delivered_prompt_catalog.
+    persist('grok-native-1');
+    const messages = scope.send.mock.calls.map(call => call[0]);
+    expect(messages).toEqual([
+      expect.objectContaining({ type: 'cli_session_id', cliSessionId: 'grok-native-1' }),
+      {
+        type: 'delivered_prompt_catalog',
+        cliId: 'grok',
+        cliSessionId: 'grok-native-1',
+        skillCatalogFingerprint: 'skill-argv-opening',
+        wikiIndexFingerprint: 'wiki-argv-opening',
+      },
+    ]);
+    expect(scope.pendingArgvOpeningPromptCatalog).toBeUndefined();
+
+    // Cold resume after daemon/worker restart reuses the persisted fingerprints without re-injecting.
+    const { prepare, refresh } = refreshFixture();
+    refresh(
+      baseInit({
+        cliId: 'grok',
+        cliSessionId: 'grok-native-1',
+        deliveredPromptCatalog: scope.deliveredPromptCatalog,
+      }),
+      { id: 'grok' },
+    );
+    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({
+      replacesPriorGeneration: true,
+      previousSkillCatalogFingerprint: 'skill-argv-opening',
+      previousWikiIndexFingerprint: 'wiki-argv-opening',
+    }));
+  });
+
+  it('fences deferred argv opening binding across /clear epoch advance, stale transport, and non-first id rotation (#5749)', () => {
+    // 1. /clear or fresh-fallback advances epoch before native id arrives -> rejected
+    const epochFenced = deliveryFixture(null);
+    epochFenced.scope.lastInitConfig.cliId = 'opencode';
+    epochFenced.armArgvOpening({
+      epoch: epochFenced.scope.promptCatalogNativeIdentityEpoch,
+      cliId: 'opencode',
+      skillCatalogFingerprint: 'skill-stale-epoch',
+      isCurrent: () => true,
+    });
+    epochFenced.scope.promptCatalogNativeIdentityEpoch += 1;
+    epochFenced.persist('opencode-after-clear');
+    expect(
+      epochFenced.scope.send.mock.calls.map(c => c[0]).filter(m => m.type === 'delivered_prompt_catalog'),
+    ).toEqual([]);
+    expect(epochFenced.scope.deliveredPromptCatalog).toBeUndefined();
+    expect(epochFenced.scope.pendingArgvOpeningPromptCatalog).toBeUndefined();
+
+    // 2. Stale transport/generation fence (isCurrent() === false) -> rejected
+    const transportFenced = deliveryFixture(null);
+    transportFenced.scope.lastInitConfig.cliId = 'mtr';
+    transportFenced.armArgvOpening({
+      epoch: transportFenced.scope.promptCatalogNativeIdentityEpoch,
+      cliId: 'mtr',
+      skillCatalogFingerprint: 'skill-stale-gen',
+      isCurrent: () => false,
+    });
+    transportFenced.persist('mtr-new-gen');
+    expect(
+      transportFenced.scope.send.mock.calls.map(c => c[0]).filter(m => m.type === 'delivered_prompt_catalog'),
+    ).toEqual([]);
+    expect(transportFenced.scope.deliveredPromptCatalog).toBeUndefined();
+
+    // 3. Rotation from an already-known native id (A -> B) must never bind old argv opening to B
+    const rotationFenced = deliveryFixture('native-A');
+    rotationFenced.scope.lastInitConfig.cliId = 'grok';
+    rotationFenced.armArgvOpening({
+      epoch: rotationFenced.scope.promptCatalogNativeIdentityEpoch,
+      cliId: 'grok',
+      skillCatalogFingerprint: 'skill-from-A',
+      isCurrent: () => true,
+    });
+    rotationFenced.persist('native-B');
+    expect(
+      rotationFenced.scope.send.mock.calls.map(c => c[0]).filter(m => m.type === 'delivered_prompt_catalog'),
+    ).toEqual([]);
+    expect(rotationFenced.scope.deliveredPromptCatalog).toBeUndefined();
   });
 });
 
