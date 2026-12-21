@@ -13166,10 +13166,24 @@ ipcRoute('POST', '/api/schedules/precondition/test', requireBoundBot(async (req,
   let workingDir = draft.workingDir;
   if (workingDir === undefined) {
     // An unsaved task has no directory yet: test where POST /api/schedules will put it.
+    // Use the create route's parser so the primary target and its oncall directory
+    // resolve identically. A present-but-invalid target is rejected as creation
+    // rejects it; only "no target supplied at all" keeps the Bot-default fallback.
     const targets = parseScheduleChatTargets(draft, false);
+    if (targets && !targets.ok) {
+      return jsonRes(res, 400, {
+        ok: false,
+        result: 'error',
+        errorCode: 'invalid_field',
+        error: `Invalid chat target: ${targets.field}`,
+        field: targets.field,
+        durationMs: 0,
+        additionalPrompt: false,
+      });
+    }
     const resolved = resolveDashboardScheduleWorkingDir(
       cachedLarkAppId,
-      targets?.ok ? targets.chatId : undefined,
+      targets ? targets.chatId : undefined,
     );
     if (!resolved.ok) {
       return jsonRes(res, 400, {
