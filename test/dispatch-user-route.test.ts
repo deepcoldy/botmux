@@ -276,21 +276,21 @@ function screenReady(queue: CodexBridgeQueue, cliId = 'traex', quotaPending: unk
 }
 
 describe('cross-chat dispatch follow-up', () => {
-  const source = { sessionId: 'source-session', larkAppId: 'cli_source', chatId: 'oc_source',
+  const sourceSession = { sessionId: 'source-session', larkAppId: 'cli_source', chatId: 'oc_source',
     status: 'active', scope: 'chat', rootMessageId: 'oc_source', followThreadEpoch: 'epoch1' } as const;
-  const local = { ...source, sessionId: 'local', chatId: 'oc_target', scope: 'thread', rootMessageId: 'om_root' } as const;
+  const local = { ...sourceSession, sessionId: 'local', chatId: 'oc_target', scope: 'thread', rootMessageId: 'om_root' } as const;
   const resolve = (candidate: string, includeLocal = false) => resolveCrossChatFollowedThread({
-    dataDir, larkAppId: source.larkAppId, chatId: local.chatId, candidateRootIds: [candidate],
-    sessions: includeLocal ? [source, local] : [source],
+    dataDir, larkAppId: sourceSession.larkAppId, chatId: local.chatId, candidateRootIds: [candidate],
+    sessions: includeLocal ? [sourceSession, local] : [sourceSession],
   });
 
   it.each([false, true])('routes actual mentions without creating a report (registered=%s)', async registered => {
     const h = harness();
     h.scope.isRegisteredDispatchRoot = () => registered;
-    Object.assign(h.ds.session, source);
+    Object.assign(h.ds.session, sourceSession);
     expect((await h.run()).status).toBe(200);
     for (const candidate of ['om_root', 'om_kickoff']) {
-      expect(resolve(candidate)).toMatchObject({ sourceSessionId: source.sessionId, sourceTurnId: 'om_human',
+      expect(resolve(candidate)).toMatchObject({ sourceSessionId: sourceSession.sessionId, sourceTurnId: 'om_human',
         followedRootMessageId: 'om_root', sourceReceiptMessageId: 'om_kickoff' });
     }
     expect(resolve('om_root', true)).toBeNull();
@@ -300,7 +300,7 @@ describe('cross-chat dispatch follow-up', () => {
   it('keeps the newer turn when the first accepted kickoff returns last', async () => {
     const launch = (turnId: string) => {
       const h = harness({ originTurnId: turnId, targetAppIds: [] });
-      Object.assign(h.ds.session, source);
+      Object.assign(h.ds.session, sourceSession);
       h.ds.managedTurnOrigin.turnId = h.ds.activeInteractiveTurn.turnId = turnId;
       return h;
     };
@@ -325,38 +325,38 @@ describe('cross-chat dispatch follow-up', () => {
   });
 
   it('deduplicates direct launches by operation across A → B → A in one turn', () => {
-    const other = { ...source, sessionId: 'other' };
-    const lookup = () => resolveCrossChatFollowedThread({ dataDir, larkAppId: source.larkAppId,
-      chatId: local.chatId, candidateRootIds: ['om_root'], sessions: [source, other] });
+    const other = { ...sourceSession, sessionId: 'other' };
+    const lookup = () => resolveCrossChatFollowedThread({ dataDir, larkAppId: sourceSession.larkAppId,
+      chatId: local.chatId, candidateRootIds: ['om_root'], sessions: [sourceSession, other] });
     const launch = (sessionId: string, dispatchId: string, sentAtMs: number) => {
       expect(recordDispatchFollowThread({ dataDir, sessionId, dispatchId, sentAtMs,
-        sourceTurnId: 'om_same', followThreadEpoch: source.followThreadEpoch,
+        sourceTurnId: 'om_same', followThreadEpoch: sourceSession.followThreadEpoch,
         targetChatId: local.chatId, messageId: 'om_root' })).toBe(true);
     };
-    launch(source.sessionId, 'a1', 1000);
+    launch(sourceSession.sessionId, 'a1', 1000);
     launch(other.sessionId, 'b1', 2000);
-    launch(source.sessionId, 'a1', 2500);
+    launch(sourceSession.sessionId, 'a1', 2500);
     expect(lookup()?.sourceSessionId).toBe(other.sessionId);
-    launch(source.sessionId, 'a2', 3000);
-    expect(lookup()?.sourceSessionId).toBe(source.sessionId);
-    launch(source.sessionId, 'a2', 4000);
-    expect(readFileSync(crossChatFollowThreadPath(dataDir, source.sessionId), 'utf8').trim().split('\n')).toHaveLength(2);
+    launch(sourceSession.sessionId, 'a2', 3000);
+    expect(lookup()?.sourceSessionId).toBe(sourceSession.sessionId);
+    launch(sourceSession.sessionId, 'a2', 4000);
+    expect(readFileSync(crossChatFollowThreadPath(dataDir, sourceSession.sessionId), 'utf8').trim().split('\n')).toHaveLength(2);
   });
 
   it('resolves old parents to the same latest dispatcher as the daemon root recheck', async () => {
-    const other = { ...source, sessionId: 'other', chatId: 'oc_other', rootMessageId: 'oc_other' };
-    const activeSessions = new Map([source, other].map(session => [session.chatId, { ...session, session }]));
+    const other = { ...sourceSession, sessionId: 'other', chatId: 'oc_other', rootMessageId: 'oc_other' };
+    const activeSessions = new Map([sourceSession, other].map(session => [session.chatId, { ...session, session }]));
     const findCrossChatFollowedThread = daemonEntry('findCrossChatFollowedThread', {
       activeSessions, config: { session: { dataDir } }, resolveCrossChatFollowedThread,
     });
     const isCurrent = daemonEntry('crossChatFollowUpIsCurrent', {
       activeSessions, findCrossChatFollowedThread, sessionKey: (anchor: string) => anchor, logger: { info: vi.fn() },
     });
-    const lookup = (candidate = 'om_root') => findCrossChatFollowedThread([candidate], local.chatId, source.larkAppId);
-    const reply = () => ({ larkAppId: source.larkAppId, messageId: 'om_reply', crossChatThreadFollowUp: lookup('om_post_1') });
+    const lookup = (candidate = 'om_root') => findCrossChatFollowedThread([candidate], local.chatId, sourceSession.larkAppId);
+    const reply = () => ({ larkAppId: sourceSession.larkAppId, messageId: 'om_reply', crossChatThreadFollowUp: lookup('om_post_1') });
     const now = vi.spyOn(performance, 'now');
     try {
-      for (const [index, caller] of [source, other, source].entries()) {
+      for (const [index, caller] of [sourceSession, other, sourceSession].entries()) {
         now.mockReturnValue(1000 + index);
         const turnId = 'om_human_' + index;
         const h = harness({ sessionId: caller.sessionId, originTurnId: turnId, targetAppIds: [] });
@@ -373,17 +373,17 @@ describe('cross-chat dispatch follow-up', () => {
       expect(admitted.crossChatThreadFollowUp).toEqual(lookup());
       expect(isCurrent(admitted)).toBe(true);
       expect(resolve('om_post_0', true)).toBeNull();
-      expect(recordDispatchFollowThread({ dataDir, sessionId: source.sessionId, followThreadEpoch: source.followThreadEpoch,
+      expect(recordDispatchFollowThread({ dataDir, sessionId: sourceSession.sessionId, followThreadEpoch: sourceSession.followThreadEpoch,
         targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, messageId: 'om_post_0', sentAtMs: Date.now() })).toBe(true);
       expect(lookup()).toMatchObject({ sourceTurnId: 'om_human_2' });
-      persistCrossChatFollowThreadOffBeforeProvider({ dataDir, sessionId: source.sessionId,
-        targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, followThreadEpoch: source.followThreadEpoch });
+      persistCrossChatFollowThreadOffBeforeProvider({ dataDir, sessionId: sourceSession.sessionId,
+        targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, followThreadEpoch: sourceSession.followThreadEpoch });
       expect(resolve('om_post_2')).toBeNull();
       expect(isCurrent(admitted)).toBe(false);
-      expect(recordCrossChatFollowThreadBinding(dataDir, source.sessionId, {
+      expect(recordCrossChatFollowThreadBinding(dataDir, sourceSession.sessionId, {
         sentAtMs: performance.timeOrigin + 2000, deliveryKind: 'detoured_send', targetChatId: local.chatId,
         targetRootMessageId: local.rootMessageId, messageId: 'om_reopen',
-        crossChatFollowThread: 'at', followThreadEpoch: source.followThreadEpoch,
+        crossChatFollowThread: 'at', followThreadEpoch: sourceSession.followThreadEpoch,
       })).toBe(true);
       expect(reply().crossChatThreadFollowUp).toMatchObject({ sourceReceiptMessageId: 'om_reopen' });
       expect(isCurrent(reply())).toBe(true);
@@ -393,15 +393,15 @@ describe('cross-chat dispatch follow-up', () => {
 
   it('preserves an explicit off across dispatch and allows a new epoch', async () => {
     const h = harness();
-    Object.assign(h.ds.session, source);
-    persistCrossChatFollowThreadOffBeforeProvider({ dataDir, sessionId: source.sessionId,
-      targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, followThreadEpoch: source.followThreadEpoch });
+    Object.assign(h.ds.session, sourceSession);
+    persistCrossChatFollowThreadOffBeforeProvider({ dataDir, sessionId: sourceSession.sessionId,
+      targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, followThreadEpoch: sourceSession.followThreadEpoch });
     expect((await h.run()).status).toBe(200);
     expect(resolve('om_root')).toBeNull();
     h.ds.session.followThreadEpoch = 'epoch2';
     h.send.mockResolvedValueOnce('om_second');
     expect((await h.run()).status).toBe(200);
-    expect(resolveCrossChatFollowedThread({ dataDir, larkAppId: source.larkAppId, chatId: local.chatId,
+    expect(resolveCrossChatFollowedThread({ dataDir, larkAppId: sourceSession.larkAppId, chatId: local.chatId,
       candidateRootIds: ['om_root'], sessions: [h.ds.session] })).toMatchObject({ followThreadEpoch: 'epoch2' });
   });
 
@@ -409,22 +409,22 @@ describe('cross-chat dispatch follow-up', () => {
     const h = harness();
     h.ds.chatId = local.chatId;
     expect((await h.run()).status).toBe(200);
-    h.ds.chatId = source.chatId;
+    h.ds.chatId = sourceSession.chatId;
     h.send.mockRejectedValueOnce(new Error('rejected'));
     expect((await h.run()).status).toBe(502);
-    expect(() => readFileSync(crossChatFollowThreadPath(dataDir, source.sessionId))).toThrow(/ENOENT/);
+    expect(() => readFileSync(crossChatFollowThreadPath(dataDir, sourceSession.sessionId))).toThrow(/ENOENT/);
   });
 
   it('keeps the original epoch if the session resets during the provider write', async () => {
     const h = harness();
-    Object.assign(h.ds.session, source);
+    Object.assign(h.ds.session, sourceSession);
     h.send.mockImplementationOnce(async () => {
       h.ds.session.followThreadEpoch = 'epoch2';
       return 'om_kickoff';
     });
     expect((await h.run()).status).toBe(200);
     expect(resolve('om_root')).toBeTruthy();
-    expect(resolveCrossChatFollowedThread({ dataDir, larkAppId: source.larkAppId, chatId: local.chatId,
+    expect(resolveCrossChatFollowedThread({ dataDir, larkAppId: sourceSession.larkAppId, chatId: local.chatId,
       candidateRootIds: ['om_root'], sessions: [h.ds.session] })).toBeNull();
   });
 });
