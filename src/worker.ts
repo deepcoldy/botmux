@@ -16135,10 +16135,12 @@ function readAntigravityNativeExecutorError(): AntigravityNativeExecutorError | 
 function readAntigravityNativeExecutorSnapshot(): {
   executorError?: AntigravityNativeExecutorError;
   quota?: AntigravityNativeQuotaRefusal;
+  observedAtMs: number;
 } {
-  if (!antigravityExecutorErrorLogEligible() || !sessionId) return {};
+  const observedAtMs = Date.now();
+  if (!antigravityExecutorErrorLogEligible() || !sessionId) return { observedAtMs };
   const writtenInput = currentAntigravityWrittenInput();
-  if (writtenInput === undefined) return {};
+  if (writtenInput === undefined) return { observedAtMs };
   antigravityNativeQuotaLog ??= new AntigravityNativeQuotaLog(sessionId);
   const state = antigravityNativeQuotaLog.read();
   const executorError = currentAntigravityNativeExecutorError(state, writtenInput);
@@ -16147,7 +16149,7 @@ function readAntigravityNativeExecutorSnapshot(): {
     && !isRemoteBackendType(effectiveBackendType)
     && supportsAntigravityReadyFooterQuota(lastInitConfig?.cliVersion);
   const quota = quotaSupported ? currentAntigravityNativeQuota(state, writtenInput) : undefined;
-  return { executorError, quota };
+  return { executorError, quota, observedAtMs };
 }
 
 /** Resolve the live Antigravity transcript strictly through double-birth-checked
@@ -29587,7 +29589,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     ) {
       const logSnapshot = typeof readAntigravityNativeExecutorSnapshot === 'function'
         ? readAntigravityNativeExecutorSnapshot()
-        : { executorError: readAntigravityNativeExecutorError() };
+        : { executorError: readAntigravityNativeExecutorError(), quota: undefined, observedAtMs: Date.now() };
       const executorError = logSnapshot.executorError;
       if (executorError) {
         const adoptMode = lastInitConfig?.adoptMode === true;
@@ -29641,7 +29643,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
           ...(typeof lastWrittenCliInputAtMs === 'number' && lastWrittenCliInputAtMs > 0
             ? { writtenAtMs: lastWrittenCliInputAtMs }
             : {}),
-          observedAtMs: Date.now(),
+          observedAtMs: logSnapshot.observedAtMs ?? Date.now(),
           hasProvisionalFinal: false,
           hasDeliveredFinalMarker,
           screenBusy: busy === true,

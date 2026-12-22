@@ -42426,8 +42426,16 @@ function setupWorkerHandlers(
         if (!ordinaryTurnRecoveryEligible(ds)) {
           // A failure of a code this turn's recovery owned settles with the
           // opt-out notice (its diagnostic may already have been held back).
-          const ownedFailure = msg.status === 'failed' && codexCapacityRecoveryCli(sessionCliId(ds, botCfg))
-            && codexSessionOwnedErrorCodes(ds).includes(msg.errorCode ?? '');
+          const terminalCliId = sessionCliId(ds, botCfg);
+          const windowedProviderOwned = isProviderRecoveryCli(terminalCliId)
+            && (terminalCliId === 'claude-code'
+              ? (msg.errorCode?.startsWith('provider_') ?? false)
+              : isAntigravityProviderErrorCode(msg.errorCode));
+          const ownedFailure = msg.status === 'failed' && (
+            (codexCapacityRecoveryCli(terminalCliId)
+              && codexSessionOwnedErrorCodes(ds).includes(msg.errorCode ?? ''))
+            || windowedProviderOwned
+          );
           disposeIneligibleOrdinaryTurnRecovery(ds, getBot(ds.larkAppId).config,
             ownedFailure ? msg.turnId : undefined, msg.errorCode);
         }

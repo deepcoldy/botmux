@@ -291,6 +291,21 @@ describe('Antigravity native log executor error correlation', () => {
     })).toEqual({ settle: 'none' });
   });
 
+  it.each(['context canceled', 'context cancelled'])('latches the cancel fence for the %s spelling', spelling => {
+    const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);
+    const state: AntigravityNativeLogState = { inputSequence: 0 };
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('task A'), refNow);
+    ingestAntigravityNativeLogLine(
+      state,
+      `E1221 08:01:15.000000 93393 errorreport.go:271] agent executor error: generating and executing: ${spelling}`,
+      refNow,
+    );
+    // A late quota line must not upgrade the cancel fence back to quota ownership.
+    ingestAntigravityNativeLogLine(state, EXECUTOR_QUOTA_LINE('E1221 08:01:19.000000', '2h'), refNow);
+    expect(state.recoveryFence).toMatchObject({ sequence: 1, reason: 'cancel' });
+    expect(currentAntigravityNativeQuota(state, 'task A')).toBeUndefined();
+  });
+
   it('blocks automatic recovery without discarding the provider diagnostic when a later executor error is unclassified/local', () => {
     const state: AntigravityNativeLogState = { inputSequence: 0 };
     const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);

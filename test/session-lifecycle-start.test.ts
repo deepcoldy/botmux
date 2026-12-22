@@ -16212,6 +16212,57 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
     expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
   });
 
+  it('settles a pending Antigravity backoff with one notice when transport hot-switches to ACP', async () => {
+    const { bot, ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+
+    // Hot-switch the live Bot transport to ACP while the backoff is pending.
+    (bot.config as any).env = { ...((bot.config as any).env ?? {}), AGY_BOTMUX_TRANSPORT: 'acp' };
+    if (ds.initConfig?.env) (ds.initConfig as any).env.AGY_BOTMUX_TRANSPORT = 'acp';
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      status: 'attention_required',
+      lastErrorCode: 'recovery_disabled',
+    }));
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+  });
+
+  it('settles a running Antigravity owner with a provider terminal when transport hot-switches to ACP', async () => {
+    const { bot, ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('running');
+
+    (bot.config as any).env = { ...((bot.config as any).env ?? {}), AGY_BOTMUX_TRANSPORT: 'acp' };
+    if (ds.initConfig?.env) (ds.initConfig as any).env.AGY_BOTMUX_TRANSPORT = 'acp';
+
+    // The running owner reaches a provider failure after the transport switch.
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('attention_required');
+    expect(ds.session.ordinaryTurnRecovery?.nextAttemptAt).toBeUndefined();
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+  });
+
   it('keeps antigravity_turn_superseded and antigravity_conversation_retired silent and promotes queued successors for 404 recovery', async () => {
     const { ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
 

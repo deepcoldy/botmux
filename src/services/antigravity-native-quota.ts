@@ -15,7 +15,7 @@ const RESOURCE_EXHAUSTED_CODE_MARKER = 'RESOURCE_EXHAUSTED (code 429)';
 // transport errors such as `Resource has been exhausted (e.g. check quota).`.
 const QUOTA_TEXT_RE = /\b(?:[A-Za-z][A-Za-z0-9-]*[ \t]+)?quota[ \t]+(?:reached|exceeded)\./i;
 const RATE_LIMIT_429_RE = /\b(?:ResourceExhausted|RESOURCE_EXHAUSTED|HTTP\s*429|code\s*429)\b/i;
-const CANCELED_ERROR_RE = /\b(?:context canceled|cancell?ed by user)\b|transport error \(\s*Cancell?ed\b|\bCANCELL?ED\s*\(code\s*\d+\)/i;
+const CANCELED_ERROR_RE = /\b(?:context cancell?ed|cancell?ed by user)\b|transport error \(\s*Cancell?ed\b|\bCANCELL?ED\s*\(code\s*\d+\)/i;
 const LOCAL_TOOL_EXECUTION_ERROR_RE = /\blocal tool execution failed\b/i;
 const UNAUTHENTICATED_ERROR_RE = /\b(?:Unauthenticated|UNAUTHENTICATED|HTTP\s*401|code\s*401)\b|not logged into Antigravity/i;
 const PERMISSION_DENIED_ERROR_RE = /\b(?:PermissionDenied|PERMISSION_DENIED|HTTP\s*403|code\s*403)\b/i;
@@ -454,14 +454,15 @@ export function evaluateAntigravityExecutorErrorSettlement(
     // associated input itself to be at/after the physical write. Timestamps are
     // ordering evidence here, never assumed to be unique occurrence ids.
     // glog lines carry no year and closest-year mapping can place a stale
-    // previous-year record in the future; reject timestamps beyond the read
-    // instant plus skew so such replay cannot masquerade as a fresh input.
+    // previous-year record in the future. Fresh input is always at/before the
+    // snapshot read instant (same host clock); reject any future-mapped value
+    // rather than tolerating a fixed skew that would admit a replayed old log.
     const observedAtMs = input.observedAtMs ?? Date.now();
     if (
       input.writtenAtMs === undefined
       || executorError.inputOccurredAtMs === undefined
       || executorError.inputOccurredAtMs < input.writtenAtMs
-      || executorError.inputOccurredAtMs > observedAtMs + EXECUTOR_ERROR_WRITE_CLOCK_SKEW_MS
+      || executorError.inputOccurredAtMs > observedAtMs
     ) {
       return { settle: 'none' };
     }
