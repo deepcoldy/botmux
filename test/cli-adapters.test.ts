@@ -2601,6 +2601,19 @@ describe('opencode buildArgs', () => {
   });
 });
 
+// Resolve the unprivileged `nobody` uid directly from /etc/passwd. The file
+// mocks node:child_process (spawnSync is stubbed), so shelling out via `id`
+// would silently yield uid 0 in this suite.
+function nobodyUid(): number | undefined {
+  try {
+    const line = readFileSync('/etc/passwd', 'utf8').split('\n').find(l => l.startsWith('nobody:'));
+    const uid = Number(line?.split(':')[2]);
+    return Number.isInteger(uid) && uid > 0 ? uid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 describe('pi buildArgs', () => {
   const adapter = createPiAdapter('/usr/bin/pi');
 
@@ -2802,9 +2815,10 @@ describe('pi buildArgs', () => {
     process.chdir(workCwd);
     process.env.SESSION_DATA_DIR = 'relative-data/data';
     try {
-      // The exported root helper must itself return an absolute path even for a
-      // relative SESSION_DATA_DIR (it anchors to this process cwd).
-      expect(isAbsolute(piBotmuxHomeDir({ SESSION_DATA_DIR: 'relative-data/data' }))).toBe(true);
+      // The root helper mirrors the worker's `dirname(SESSION_DATA_DIR)` on the
+      // RAW value (no pre-resolve), so trailing-dot inputs stay in policy sync.
+      expect(piBotmuxHomeDir({ SESSION_DATA_DIR: 'relative-data/data' })).toBe('relative-data');
+      expect(piBotmuxHomeDir({ SESSION_DATA_DIR: '/root/data/.' })).toBe('/root/data');
       const extPath = materializePiTurnBoundaryExtension();
       expect(extPath).toBeTruthy();
       expect(isAbsolute(extPath!)).toBe(true);
@@ -3011,14 +3025,8 @@ describe('pi buildArgs', () => {
     const extPath = join(extDir, piTurnBoundaryExtensionFileName());
     writeFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE);
     try {
-      // Find an unprivileged uid (nobody) to own the foreign leaf.
-      let foreignUid = -1;
-      try {
-        const { spawnSync } = require('node:child_process');
-        const r = spawnSync('id', ['-u', 'nobody'], { encoding: 'utf8' });
-        if (r.status === 0) foreignUid = Number(r.stdout.trim());
-      } catch { /* ignore */ }
-      if (foreignUid < 0) return; // no nobody account in this environment
+      const foreignUid = nobodyUid();
+      if (foreignUid === undefined) return; // no nobody account in this environment
       chownSync(extPath, foreignUid, -1);
       expect(lstatSync(extPath).uid).toBe(foreignUid);
 
@@ -3050,6 +3058,108 @@ describe('pi buildArgs', () => {
       if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
       else process.env.SESSION_DATA_DIR = prevDataDir;
       rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a sticky extensions dir owned by a foreign uid (sticky does not exempt ownership)', () => {
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    if (!isRoot) return;
+    const foreignUid = nobodyUid();
+    if (foreignUid === undefined) return;
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-sticky-foreign-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const extDir = join(customRoot, 'pi-skills', 'extensions');
+    mkdirSync(extDir, { recursive: true });
+    chownSync(extDir, foreignUid, -1);
+    chmodSync(extDir, 0o1777);
+    const hashPath = join(extDir, piTurnBoundaryExtensionFileName());
+    try {
+      // A foreign-owned sticky dir is untrusted (its owner can rename our entry);
+      // the primary chain is a hard refuse, not a relocation.
+      expect(materializePiTurnBoundaryExtension()).toBeUndefined();
+      expect(existsSync(hashPath)).toBe(false);
+    } finally {
+      chmodSync(extDir, 0o755);
+      chownSync(extDir, process.getuid!(), -1);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('audits ancestors beyond a 64-level walk window and rejects a deep 0777 ancestor', () => {
+    // Kimi finding: an ancestor-walk capped at 64 iterations could stop before the
+    // filesystem root and miss a world-writable ancestor ~72 levels up, letting
+    // another user move the subtree. The full top-down audit must catch it.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const deepRoot = mkdtempSync(join(fence!, 'pi-deep-'));
+    chmodSync(deepRoot, 0o777); // unsafe ancestor, non-sticky
+    let cur = deepRoot;
+    for (let i = 0; i < 72; i++) {
+      cur = join(cur, `d${i}`);
+    }
+    mkdirSync(cur, { recursive: true });
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(cur, 'data'); // derived home = cur
+    try {
+      expect(materializePiTurnBoundaryExtension()).toBeUndefined();
+    } finally {
+      chmodSync(deepRoot, 0o700);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(deepRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('grants the data-root fallback pi-skills path read-only in the sandbox policy', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-fallback-policy-'));
+    const dataDir = join(customRoot, 'data');
+    const policy = buildFsPolicy({
+      platform: 'linux',
+      homeDir: customRoot,
+      osUserHomeDir: customRoot,
+      botmuxHome: customRoot,
+      defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
+      sessionDataDir: dataDir,
+      sessionId: 'sess-pi-fallback',
+      workingDir: join(fence!, 'pi-fallback-proj'),
+      currentAppId: 'cli_self',
+      botHome: join(customRoot, 'bots', 'cli_self'),
+      cliId: 'pi',
+    } as Parameters<typeof buildFsPolicy>[0]);
+    const fallbackExt = join(dataDir, 'pi-skills', 'extensions', 'x.js');
+    expect(accessForPath(policy.rules, fallbackExt).access).toBe('readOnly');
+  });
+
+  it('falls back to the data-root pi-skills when the home root is not writable (non-root)', () => {
+    // As root, chmod cannot block writes (CAP_DAC_OVERRIDE), so this availability
+    // path runs on non-root CI; verify the same shape locally with a nobody probe.
+    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const base = mkdtempSync(join(fence!, 'pi-readonly-home-'));
+    const roHome = join(base, 'rohome');
+    const dataDir = join(roHome, 'data'); // pre-create: writable data dir under a read-only home
+    mkdirSync(dataDir, { recursive: true });
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = dataDir; // derived home = roHome (read-only)
+    chmodSync(roHome, 0o555);
+    try {
+      const result = materializePiTurnBoundaryExtension();
+      expect(result).toBeTruthy();
+      expect(result!.startsWith(dataDir)).toBe(true);
+      expect(readFileSync(result!, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    } finally {
+      chmodSync(roHome, 0o700);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(base, { recursive: true, force: true });
     }
   });
 

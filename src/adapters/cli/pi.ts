@@ -1,7 +1,7 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, type Stats } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveCommand } from './registry.js';
@@ -79,18 +79,18 @@ export function piTurnBoundaryExtensionPath(): string | undefined {
 }
 
 /** The botmux home whose `pi-skills` tree the sandbox policy grants read-only.
- *  Must stay identical to the worker's `configuredBotmuxHome`: an explicit
- *  SESSION_DATA_DIR contributes its parent directory, otherwise the default
- *  `~/.botmux`. Read at call time (not module load) because the data dir can be
- *  set after import. Without this coupling a custom `session.dataDir` makes the
- *  policy deny the hard-coded `~/.botmux/pi-skills` target. The result is always
- *  absolute: a relative SESSION_DATA_DIR is anchored to this process cwd here,
- *  because the returned path is interpreted by the pi child against ITS cwd. */
+ *  This mirrors the worker's `configuredBotmuxHome` EXACTLY: it is
+ *  `dirname(SESSION_DATA_DIR)` on the RAW env value (no resolve/normalise before
+ *  dirname), or `~/.botmux` when unset. The worker then canonicalises that with
+ *  `canonicalPathNearest` for the policy root; `canonicalPiHomeDir()` applies the
+ *  same nearest-realpath step here. Resolving before dirname would shift the root
+ *  for trailing-dot values such as `<data>/.` (resolve collapses `/.` then
+ *  dirname moves one level up), pointing the extension at a path the policy does
+ *  not grant. Read at call time because the data dir can be set after import. */
 export function piBotmuxHomeDir(env: NodeJS.ProcessEnv = process.env): string {
   const dataDir = env.SESSION_DATA_DIR?.trim();
   if (!dataDir) return join(homedir(), '.botmux');
-  const absoluteDataDir = resolve(dataDir);
-  return dirname(absoluteDataDir);
+  return dirname(dataDir);
 }
 
 /** Resolve a path to the real path of its deepest existing ancestor, re-appending
@@ -113,11 +113,21 @@ function nearestRealPath(p: string): string {
   }
 }
 
-/** Canonical botmux home for the materialized tree. The home root is realpath'd
- *  (symlinked data roots / HOME), while the `pi-skills/...` suffix stays lexical:
- *  the sandbox policy grants and binds `<canonicalHome>/pi-skills` as written. */
+/** Canonical botmux home for the PRIMARY materialized tree. The home root is
+ *  realpath'd (symlinked data roots / HOME), while the `pi-skills/...` suffix
+ *  stays lexical: the sandbox policy grants and binds `<canonicalHome>/pi-skills`. */
 function canonicalPiHomeDir(): string {
   return nearestRealPath(piBotmuxHomeDir());
+}
+
+/** Canonical absolute session data dir — the FALLBACK materialization root for
+ *  degenerate layouts where the home root is not writable (e.g.
+ *  SESSION_DATA_DIR=/data makes dirname → `/`, so `/pi-skills` cannot be
+ *  created by an unprivileged botmux). The data dir itself is writable by
+ *  construction and fs-policy grants `${sessionDataDir}/pi-skills` read-only. */
+function canonicalSessionDataDir(): string {
+  const raw = process.env.SESSION_DATA_DIR?.trim();
+  return nearestRealPath(raw || join(homedir(), '.botmux', 'data'));
 }
 
 /** Content-addressed materialized file name. A hash suffix lets botmux versions
@@ -155,115 +165,140 @@ function currentProcessUid(): number | undefined {
   }
 }
 
-/** A directory whose group/other write bit is set without the sticky bit lets an
- *  unrelated local user rename/delete entries (including the hash extension) in
- *  the window after materialize returns and before pi loads the file. */
-function isUnsafeWritableDir(mode: number): boolean {
-  return (mode & 0o022) !== 0 && (mode & 0o1000) === 0;
+/** Trust verdict for one directory entry.
+ *  - `ok`: not group/other-writable, OR writable+sticky with a trusted owner.
+ *  - `untrusted`: symlink/non-directory, or group/other-writable without sticky,
+ *    or a sticky writable dir owned by a foreign uid (its owner can rename our
+ *    entry even though sticky blocks everyone else). */
+function directoryTrust(st: Stats, uid: number | undefined): 'ok' | 'untrusted' {
+  if (!st.isDirectory() || st.isSymbolicLink()) return 'untrusted';
+  if ((st.mode & 0o022) === 0) return 'ok';
+  const sticky = (st.mode & 0o1000) !== 0;
+  const ownerTrusted = uid === undefined || st.uid === uid || st.uid === 0;
+  if (sticky && ownerTrusted) return 'ok';
+  return 'untrusted';
 }
 
-/**
- * Verify the directory chain that contains the extension.
- *
- * The hash file is loaded by an external pi/OMP process AFTER materialize
- * returns, so verifying the leaf once cannot close the swap window: another
- * writer able to rename entries in the containing directory could replace the
- * hash file in that gap. We therefore walk from the extensions dir up to the
- * canonical botmux home and require every component to be a real directory (no
- * symlink) with no group/other write.
- *
- * Permission repair is deliberately limited to botmux's OWN `extensions`
- * directory: if it is unsafe and owned by this process we strip the write bits.
- * User-controlled ancestors (the HOME or a custom session data root, plus
- * `pi-skills`) are only VALIDATED — an unsafe chain makes us refuse to start
- * and we never chmod the user's directories. OS ancestors above the home are
- * checked read-only as well: a world/group-writable, non-sticky ancestor could
- * rename the home root itself.
- *
- * Returns false when the chain is untrusted and cannot be made safe; the caller
- * then refuses to start rather than load a swappable extension.
- */
-function hardenExtensionChain(homeDir: string, extDir: string): boolean {
-  const uid = currentProcessUid();
-  const managed: string[] = [];
-  let cur = extDir;
-  for (let i = 0; i < 64; i++) {
-    managed.push(cur);
-    if (cur === homeDir) break;
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
-  managed.reverse(); // home first, extensions last
-  for (const dir of managed) {
-    let st;
-    try {
-      st = lstatSync(dir);
-    } catch {
-      return false;
-    }
-    if (!st.isDirectory() || st.isSymbolicLink()) return false;
-    if (!isUnsafeWritableDir(st.mode)) continue;
-    // Only the botmux-self-built extensions directory may be tightened in place.
-    if (dir === extDir && uid !== undefined && st.uid === uid) {
-      try {
-        chmodSync(dir, st.mode & ~0o022);
-      } catch {
-        return false;
-      }
-    } else {
-      // User HOME / custom root / pi-skills (or a foreign-owned extensions dir):
-      // do not mutate it; fail closed.
-      return false;
-    }
-  }
+/** Result of preparing a materialization directory. `ok` means the chain exists
+ *  and is trusted; `untrusted` means a security boundary was violated (caller must
+ *  refuse, not relocate around it); `unwritable` means a safe chain could not be
+ *  created/written (availability only, caller may try another root). */
+type ChainResult = 'ok' | 'untrusted' | 'unwritable';
 
-  // OS ancestors above the canonical home: read-only trust check.
-  cur = dirname(homeDir);
-  for (let i = 0; i < 64 && cur !== dirname(cur); i++) {
-    let st;
+/** Maximum audited path depth. Real paths are far shallower; a chain deeper than
+ *  this is treated as untrusted rather than silently skipping unaudited ancestors. */
+const MAX_CHAIN_DEPTH = 1024;
+
+/**
+ * Verify/create the FULL absolute chain from `/` down to `extDir`, TOP-DOWN.
+ * Every existing component — including the filesystem root and every ancestor
+ * above the botmux home — is lstat-checked before we descend or create the next
+ * one. This closes two gaps: a symlinked `pi-skills` can no longer cause us to
+ * create `extensions` inside its target (the old recursive mkdir did), and an
+ * unaudited world-writable ancestor far up the chain cannot let another user move
+ * the subtree. We always reach the final component (the path string is enumerated,
+ * not walked with a stop-at-N loop); exceeding MAX_CHAIN_DEPTH fails closed.
+ *
+ * Permission repair is limited to the final `extensions` directory — botmux's own
+ * — and only when it is a real directory owned by this process. Every ancestor
+ * (HOME, custom root, `pi-skills`, OS dirs) is validate-only: an untrusted
+ * ancestor makes us refuse without chmod'ing user/system directories.
+ */
+function ensureTrustedExtensionDir(extDir: string): ChainResult {
+  const uid = currentProcessUid();
+  const abs = resolve(extDir);
+  if (!abs.startsWith(sep)) return 'untrusted';
+  const segments = abs.split(sep).filter(Boolean);
+  if (segments.length > MAX_CHAIN_DEPTH) return 'untrusted';
+
+  let cur: string = sep; // filesystem root; audited as the first component
+  for (let i = 0; i < segments.length; i++) {
+    cur = i === 0 ? join(sep, segments[0]) : join(cur, segments[i]);
+    const isFinal = i === segments.length - 1;
+    let st: Stats;
     try {
       st = lstatSync(cur);
     } catch {
-      return false;
+      // Missing component: every ancestor already verified → create just this one.
+      try {
+        mkdirSync(cur, { mode: 0o755 });
+      } catch {
+        return 'unwritable';
+      }
+      continue;
     }
-    if (st.isSymbolicLink() || (st.isDirectory() && isUnsafeWritableDir(st.mode))) return false;
-    cur = dirname(cur);
+    if (directoryTrust(st, uid) === 'ok') continue;
+    // The botmux-self-built final extensions dir may be tightened when it is a
+    // REAL directory we own. A symlink is never repaired (chmod would follow it).
+    if (isFinal && !st.isSymbolicLink() && uid !== undefined && st.uid === uid) {
+      try {
+        chmodSync(cur, st.mode & ~0o022);
+      } catch {
+        return 'unwritable';
+      }
+      continue;
+    }
+    return 'untrusted';
   }
-  return true;
+  return 'ok';
 }
 
 /** Writer seam (defaults to the atomic temp+rename helper) so fault injection can
  *  force a failed commit without relying on root-bypassed permission bits. */
 type ExtensionWriter = typeof atomicWriteFileSync;
 
-/** Materializes the embedded turn-boundary extension JS file into
- *  `<botmuxHome>/pi-skills/extensions/pi-turn-boundary-extension.<hash>.js`.
- *  The directory chain is hardened against cross-user swap, writes are atomic
- *  (temp file + rename, never following a pre-existing leaf symlink), and the
- *  returned path is accepted only after a strict regular-file + exact-content
- *  check. Returns undefined when no verified file can be produced; the Pi/OMP
- *  adapter's buildArgs then THROWS and the session refuses to start (this is a
- *  fail-closed security boundary, not a degraded timeout-backstop path). */
-export function materializePiTurnBoundaryExtension(
-  writeExtension: ExtensionWriter = atomicWriteFileSync,
-): string | undefined {
-  const homeDir = canonicalPiHomeDir();
-  const extDir = join(homeDir, 'pi-skills', 'extensions');
-  const extPath = join(extDir, piTurnBoundaryExtensionFileName());
+/** Write the hash-named leaf and accept it only after strict verification. */
+function writeAndVerifyExtension(extDir: string, fileName: string, writeExtension: ExtensionWriter): string | undefined {
+  const extPath = join(extDir, fileName);
   try {
-    mkdirSync(extDir, { recursive: true, mode: 0o755 });
-    if (!hardenExtensionChain(homeDir, extDir)) return undefined;
     if (!isVerifiedExtensionLeaf(extPath)) {
       // followTargetSymlink:false → the rename replaces a symlink leaf instead
       // of writing through it to an arbitrary victim target.
       writeExtension(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { mode: 0o644, followTargetSymlink: false });
     }
   } catch {
-    // Write failed (read-only mount / ENOSPC / bad chain): fall through to the
-    // strict verification below instead of returning a partial/wrong file.
+    // Write failed (read-only mount / ENOSPC): fall through to strict verify so a
+    // partial/wrong file is never returned.
   }
   return isVerifiedExtensionLeaf(extPath) ? extPath : undefined;
+}
+
+/** Materializes the embedded turn-boundary extension JS file.
+ *
+ *  Primary root is the policy-granted `<canonicalBotmuxHome>/pi-skills/extensions`.
+ *  If that chain is security-untrusted we fail closed (return undefined; the Pi/OMP
+ *  adapter then THROWS and refuses to start) rather than relocating around a
+ *  poisoned user-controlled path. If it is merely unwritable (degenerate layout
+ *  such as SESSION_DATA_DIR=/data → home `/`), we fall back to
+ *  `<sessionDataDir>/pi-skills/extensions`, writable by construction and granted
+ *  read-only by fs-policy (`${sessionDataDir}/pi-skills`).
+ *
+ *  Returns undefined when no verified file can be produced; the adapter's
+ *  buildArgs then THROWS and the session refuses to start (fail-closed security
+ *  boundary, not a degraded timeout-backstop path). */
+export function materializePiTurnBoundaryExtension(
+  writeExtension: ExtensionWriter = atomicWriteFileSync,
+): string | undefined {
+  const fileName = piTurnBoundaryExtensionFileName();
+
+  const primaryHome = canonicalPiHomeDir();
+  const primaryDir = join(primaryHome, 'pi-skills', 'extensions');
+  const primaryTrust = ensureTrustedExtensionDir(primaryDir);
+  if (primaryTrust === 'ok') {
+    const primary = writeAndVerifyExtension(primaryDir, fileName, writeExtension);
+    if (primary) return primary;
+  } else if (primaryTrust === 'untrusted') {
+    return undefined;
+  }
+
+  // Availability fallback: a botmux-managed pi-skills tree under the data root.
+  const dataRoot = canonicalSessionDataDir();
+  const fallbackDir = join(dataRoot, 'pi-skills', 'extensions');
+  if (ensureTrustedExtensionDir(fallbackDir) === 'ok') {
+    const fallback = writeAndVerifyExtension(fallbackDir, fileName, writeExtension);
+    if (fallback) return fallback;
+  }
+  return undefined;
 }
 
 /**

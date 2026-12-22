@@ -1457,6 +1457,11 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     `${bh}/cursor-plugin`,      // skill/plugin dir (cursor --plugin-dir); no secrets
     `${bh}/omp-plugin`,         // skill/plugin dir (omp --plugin-dir); no secrets
     `${bh}/pi-skills`,          // skill dir (pi --skill); no secrets
+    // Fallback materialization root for degenerate home layouts where the home
+    // is the filesystem root and not writable (e.g. SESSION_DATA_DIR=/data →
+    // botmuxHome `/`). The adapter materializes the turn-boundary extension under
+    // <sessionDataDir>/pi-skills/extensions in that case; read-only is enough.
+    `${sd}/pi-skills`,
     // Workflow-node-session copies of the four dirs above (same skills minus
     // the withheld ones; skills/workflow-node-plugin-dir.ts); no secrets.
     `${bh}/claude-plugin-workflow-node`,
