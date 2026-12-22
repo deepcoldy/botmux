@@ -49,7 +49,11 @@ export function isGroupContextNoise(record: GroupContextContentRecord): boolean 
   if (record.msgType === 'post' && (text === 'Working' || text === 'Completed') && !record.resourceRefs?.length) return true;
   return Boolean(record.deleted && isLegacyRuntimeEnvelope(record))
     || record.msgType === 'interactive' && !hasCanonicalCardContent(record) && text.startsWith('[卡片: 🖥️')
-      && ['打开 Web 终端', 'Web terminal', '获取操作链接', '关闭会话'].some((action) => text.includes(action));
+      // 「终端 / Terminal」是 #5921 起流式状态卡精简后的 card.btn.terminal 文案；
+      // 完整文案「打开 Web 终端 / Open Web Terminal」保留给旧卡与其它卡片表面。
+      // 状态头正则（isLegacyRuntimeEnvelope）已独立兜住当前所有状态，这里是
+      // 状态后缀不在允许名单时的标签证据，不能让文案改名后丢掉这个锚点。
+      && ['打开 Web 终端', 'Web terminal', 'Terminal', '终端', '获取操作链接', '关闭会话'].some((action) => text.includes(action));
 }
 
 export function isUnavailableGroupContextCard(record: GroupContextContentRecord): boolean {

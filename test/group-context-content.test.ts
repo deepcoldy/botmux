@@ -28,6 +28,20 @@ describe('group context content hygiene', () => {
     expect(isGroupContextNoise({ ...card, text: `[卡片: 行程答复]\n${action}是管理按钮，旅行预算为三千元。` })).toBe(false);
   });
 
+  // The streaming status card shortened its terminal label to card.btn.terminal
+  // (🖥️ 终端 / 🖥️ Terminal). Its flattened URL button is a markdown link; the
+  // label-based noise anchor must follow that rename or an unknown-status
+  // desktop header loses its process-card evidence.
+  it.each(['🖥️ 终端', '终端', '🖥️ Terminal', 'Terminal'])('still recognizes the compact terminal label %s as process noise', (action) => {
+    const card = record({
+      msgType: 'interactive',
+      text: `[卡片: 🖥️ Codex · Task — 工作中]\n[${action}](https://terminal.example/s/session)`,
+    });
+    expect(isGroupContextNoise(card)).toBe(true);
+    // The compact word alone must not classify an unrelated authored card.
+    expect(isGroupContextNoise(record({ msgType: 'interactive', text: `[卡片: 行程答复]\n请在${action}里核对这段日志。` }))).toBe(false);
+  });
+
   it('classifies empty bot and unknown tombstones as presentation noise unless they reference resources', () => {
     expect(isGroupContextNoise(record({ senderType: 'unknown', deleted: true, text: '  ' }))).toBe(true);
     expect(isGroupContextNoise(record({ senderType: 'bot', deleted: true, text: '' }))).toBe(true);
