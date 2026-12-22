@@ -279,7 +279,7 @@ import {
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
-import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES } from './core/personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
@@ -2616,9 +2616,9 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
 function resolveDashboardSettings(): ResolvedDashboardSettings {
   const global = readGlobalConfig();
   const dashboard = global.dashboard ?? {};
-  const remoteAccess = global.remoteAccess === true;
-  // Use the same config snapshot for both switches: an environment override in
-  // isRemoteAccessEnabled() must not make this display disagree with the write.
+  // 展示值与所有链接派生点同源：已绑定且未显式 false 才为 true（缺省随绑定默认开）。
+  // 同一个布尔再传给 OAuth 回调派生，保证设置开关、回调基址与实际链接口径一致。
+  const remoteAccess = isRemoteAccessEnabled();
   const oauthRedirect = resolveOAuthRedirectBase({ global, remoteAccess });
   const codexNotifier = resolveCodexNotifierConfig();
   const botSnapshot = settingsBotSnapshot();
