@@ -294,6 +294,7 @@ import { CardStreamStore } from './services/card-stream-store.js';
 import { TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
 import { groupContextReadState } from './services/group-context-settings-store.js';
+import { createContextLookupGuard } from './services/context-lookup-guard.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
@@ -12291,37 +12292,20 @@ async function authorizeContextLookup(sid: string, chatId: string) {
   const dataDir = resolveDataDir();
   const origin = findAncestorSessionId();
   const source = origin && origin !== sid ? await requireSessionById(origin) : undefined;
-  const state = groupContextReadState(chatId, dataDir);
-  const { policy } = state;
-  const checked = new Map([[chatId, state]]);
-  if (source) checked.set(source.chatId, groupContextReadState(source.chatId, dataDir));
-  // The policy is group-wide, so a `--session-id` override to another session
-  // in the SAME chat carries no cross-group escalation: the target chat policy
-  // above already governs it. Only a cross-chat override needs both chats to be
-  // unrestricted (e.g. a strict caller borrowing an on-demand session).
-  const sourceCrossChat = !!source && source.chatId !== chatId;
-  if (policy === 'strict'
-    || (sourceCrossChat && (policy !== 'normal' || checked.get(source.chatId)?.policy !== 'normal'))) {
+  // The policy is group-wide, so a `--session-id` override to another session in
+  // the SAME chat carries no cross-group escalation. The guard keeps the target
+  // chat's first read as the revocation baseline and only adds a baseline for a
+  // genuinely cross-chat source (see context-lookup-guard).
+  const guard = createContextLookupGuard({
+    chatId,
+    sourceChatId: source?.chatId,
+    readState: id => groupContextReadState(id, dataDir),
+  });
+  if (guard.denied) {
     console.error('Context Sharing: 当前查阅策略不允许读取这些消息。');
     process.exit(1);
   }
-  const isChatBlocked = (originId: string | undefined) => {
-    if (!originId) return true;
-    if (originId === chatId) return false;
-    const other = groupContextReadState(originId, dataDir);
-    if (policy === 'on-demand' || other.policy !== 'normal') return true;
-    if (!checked.has(originId)) checked.set(originId, other);
-    return false;
-  };
-  const checkCurrent = () => {
-    for (const [id, previous] of checked) {
-      const current = groupContextReadState(id, dataDir);
-      if (current.policy !== previous.policy || current.generation !== previous.generation) {
-        throw new Error('Context Sharing: 查阅策略已变更，请重新查询。');
-      }
-    }
-  };
-  return { policy, checkCurrent, isChatBlocked };
+  return guard;
 }
 
 async function cmdHistory(rest: string[]): Promise<void> {
