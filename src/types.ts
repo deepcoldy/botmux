@@ -294,6 +294,16 @@ export interface SubstituteOwnerTurnPolicy {
   personalBridge?: { providerChatId: string; openChatId?: string };
 }
 
+/** Structured form of {@link Session.replyTargetsPrunedThrough}. */
+export interface ReplyTargetsPrunedRecord {
+  /** Newest evicted `updatedAt` (ISO) — the historical high-water mark. */
+  through: string;
+  /** Exact admission time (`updatedAt`, ISO) of pruned turns, turnId -> time.
+   *  Bounded to the most recent evicted turns; lets a late terminal receipt
+   *  recover its own admission after its `replyTargets` entry was evicted. */
+  evictedAt?: Record<string, string>;
+}
+
 export interface ReplyTargetEntry {
   rootMessageId?: string;
   updatedAt: string;
@@ -1307,8 +1317,20 @@ export interface Session {
    * --mention) when this watermark reaches into the turn's window, since a
    * pruned sibling could have carried an unseen counterpart. Lets a busy
    * message flood stay bounded without silently under-counting participants.
+   *
+   * This stays a plain ISO string so older daemon/CLI readers keep parsing it
+   * (a persisted object would make their `Date.parse` fail and disable the
+   * fail-closed window guard). Exact admission times of pruned turns live in
+   * the separate {@link Session.replyTargetsEvictedAt} map.
    */
   replyTargetsPrunedThrough?: string;
+  /**
+   * Exact admission time (`replyTargets` `updatedAt`, ISO) of turns evicted by
+   * bounded pruning, turnId -> time. New code uses this to bound a late terminal
+   * receipt's same-position final to the turn's own admission after its
+   * `replyTargets` entry is gone. Older readers ignore the unknown field.
+   */
+  replyTargetsEvictedAt?: Record<string, string>;
   /**
    * Daemon-side mirror of the worker's live built-in CronCreate
    * taskId → create-time Lark turnId map (synced from the worker, which
