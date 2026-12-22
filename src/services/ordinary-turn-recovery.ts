@@ -1243,9 +1243,17 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   }
 
   handlesRecoveredPredecessor(terminal: OrdinaryTurnRecoveryTerminal, current: OrdinaryTurnRecoveryState): boolean {
-    return terminal.status === 'failed'
-      && this.recoverableCodes()?.includes(terminal.errorCode ?? '') === true
-      && current.continuationsStarted > 0 && terminal.turnId === current.logicalTurnId;
+    if (terminal.status !== 'failed' || current.continuationsStarted <= 0
+      || terminal.turnId !== current.logicalTurnId) {
+      return false;
+    }
+    // CLIs that narrow ownership through an explicit predicate (Antigravity's
+    // closed provider-error set) have no recoverableCodes list; accept the same
+    // owned-failure proof the live terminal path uses. Without this, a late
+    // original-turn failure arriving while a continuation runs/completed was
+    // treated as unowned and could re-bubble the old diagnostic.
+    if (this.deps.isOwnedFailure) return this.deps.isOwnedFailure(terminal);
+    return this.recoverableCodes()?.includes(terminal.errorCode ?? '') === true;
   }
 }
 

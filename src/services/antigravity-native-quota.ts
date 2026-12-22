@@ -424,6 +424,20 @@ export interface AntigravityExecutorErrorSettlementInput {
   readonly programStatusHeldWorking: boolean;
   readonly backgroundWorkHolds: boolean;
   readonly idleObserved: boolean;
+  /** Positive background/subagent activity was observed for this owner at any
+   *  point in its open window (a persistent latch that survives the footer
+   *  count returning to zero). glog lines carry no turn/task id, so after such
+   *  an episode a later executor error cannot be positively attributed to the
+   *  main request. The conservative gate then refuses to fail/continue the main
+   *  turn from that episode. */
+  readonly backgroundActivityObserved?: boolean;
+  /** A later type-ahead turn is still open and is the current latest written
+   *  input, so the head owner's error is not positively attributable to it. When
+   *  all other settlement gates pass, allow an explicit
+   *  `ambiguous_unverified` closure to advance the FIFO instead of wedging the
+   *  old head forever (the episode is consumed so the successor cannot replay a
+   *  possibly-foreign error as its own). */
+  readonly newerOpenTurnAhead?: boolean;
 }
 
 const EXECUTOR_ERROR_WRITE_CLOCK_SKEW_MS = 5_000;
@@ -431,6 +445,7 @@ const EXECUTOR_ERROR_WRITE_CLOCK_SKEW_MS = 5_000;
 export type AntigravityExecutorErrorSettlementDecision =
   | { readonly settle: 'failed'; readonly error: AntigravityNativeExecutorError }
   | { readonly settle: 'completed_delivered'; readonly error: AntigravityNativeExecutorError }
+  | { readonly settle: 'ambiguous_unverified'; readonly error: AntigravityNativeExecutorError }
   | { readonly settle: 'none' };
 
 /** Decide whether a started, unfinalized Antigravity turn should settle from a
@@ -447,7 +462,11 @@ export function evaluateAntigravityExecutorErrorSettlement(
   if (input.consumedEpisodeKeys.has(executorError.nativeEpisodeKey)) return { settle: 'none' };
   if (input.hasQuotaRefusal) return { settle: 'none' };
   if (input.adoptMode || input.restoredFromJournal) return { settle: 'none' };
-  if (!input.ownerMatchesWrittenTurn) return { settle: 'none' };
+  // Exact owner attribution is decided after the freshness/safety gates: a
+  // type-ahead successor may have become the latest writer, in which case the
+  // head owner gets an explicit ambiguous closure rather than a permanent
+  // `none` wedge.
+  const ownerAttributionExact = input.ownerMatchesWrittenTurn;
   if (input.minLogGeneration !== undefined && executorError.logGeneration !== input.minLogGeneration) {
     // Rotation, truncation and metadata maintenance can replay old bytes under
     // a new generation, including into a previously empty sample. Require the
@@ -488,11 +507,65 @@ export function evaluateAntigravityExecutorErrorSettlement(
   if (input.hasDeliveredFinalMarker) {
     return { settle: 'completed_delivered', error: executorError };
   }
+  // A historical background/subagent episode in this window means the glog
+  // episode cannot be proven to belong to the main request (glog has no
+  // turn/task id). Never auto-fail or continue the main turn on that
+  // attribution — the conservative gate (#1). A delivered final was handled
+  // above and closes the turn safely regardless.
+  if (input.backgroundActivityObserved) return { settle: 'none' };
+  if (!ownerAttributionExact) {
+    // The head owner is not the latest writer because a type-ahead successor is
+    // open. Close it as outcome-unverified so the FIFO advances instead of
+    // wedging; the caller consumes the episode so the successor cannot replay a
+    // possibly-foreign error as its own (#2).
+    if (input.newerOpenTurnAhead) {
+      return { settle: 'ambiguous_unverified', error: executorError };
+    }
+    return { settle: 'none' };
+  }
   return { settle: 'failed', error: executorError };
 }
 
+/** Per-open-turn write identity/watermark. The global "latest written input"
+ *  only names the most recent write, so in a type-ahead FIFO `[A, B]` the head
+ *  owner A loses its own pre-write sequence/clock once B is written. Keeping one
+ *  entry per turn lets settlement validate the head owner against ITS OWN write
+ *  boundary instead of the successor's (#2). Entries are tiny and bounded. */
+export interface AntigravityTurnWriteWatermark {
+  readonly turnId: string;
+  readonly dispatchAttempt?: number;
+  /** Native log inputSequence sampled immediately before this write. */
+  readonly preWriteInputSequence?: number;
+  /** Reader generation at that sample. */
+  readonly preWriteLogGeneration?: number;
+  /** Wall-clock ms when this turn was written to the CLI PTY. */
+  readonly writtenAtMs: number;
+}
+
+export function antigravityTurnWriteKey(turnId: string, dispatchAttempt?: number): string {
+  return `${turnId}\u0000${dispatchAttempt ?? 0}`;
+}
+
+export class AntigravityTurnWriteWatermarks {
+  private readonly entries = new Map<string, AntigravityTurnWriteWatermark>();
+
+  constructor(private readonly maxEntries = 64) {}
+
+  note(entry: AntigravityTurnWriteWatermark): void {
+    this.entries.set(antigravityTurnWriteKey(entry.turnId, entry.dispatchAttempt), entry);
+    while (this.entries.size > this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.entries.delete(oldestKey);
+    }
+  }
+
+  get(turnId: string, dispatchAttempt?: number): AntigravityTurnWriteWatermark | undefined {
+    return this.entries.get(antigravityTurnWriteKey(turnId, dispatchAttempt));
+  }
+}
+
 /** Process-scoped incremental reader for `agy --log-file`.
- *
  *  Starts at byte 0 on initial/reset read and drains to EOF in 256 KiB chunks
  *  using a persistent `StringDecoder('utf8')` so multi-byte characters split
  *  across chunk boundaries never corrupt `HandleUserInput` payloads. Resets

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import {
   ANTIGRAVITY_PROVIDER_ERROR_CODES,
   AntigravityNativeQuotaLog,
+  AntigravityTurnWriteWatermarks,
   classifyAntigravityExecutorError,
   currentAntigravityNativeExecutorError,
   currentAntigravityNativeQuota,
@@ -650,6 +651,51 @@ describe('evaluateAntigravityExecutorErrorSettlement', () => {
     });
   });
 
+  it('R7#1 withholds a main-turn failure/retry when background activity was observed in the window even after its count returned to zero', () => {
+    // The footer count is already zero (backgroundWorkHolds=false), but the
+    // persistent per-owner latch proves a subagent/task episode ran. glog has
+    // no turn/task id, so the trailing 404 cannot be positively attributed to
+    // the main request: fail closed instead of auto-continuing the main turn.
+    expect(evaluateAntigravityExecutorErrorSettlement({
+      ...baseInput(),
+      backgroundActivityObserved: true,
+    })).toEqual({ settle: 'none' });
+  });
+
+  it('R7#1 still closes a delivered final as completed when background activity was observed', () => {
+    expect(evaluateAntigravityExecutorErrorSettlement({
+      ...baseInput(),
+      backgroundActivityObserved: true,
+      hasDeliveredFinalMarker: true,
+    })).toEqual({ settle: 'completed_delivered', error: sampleError });
+  });
+
+  it('R7#2 closes the old head as ambiguous_unverified when a type-ahead successor is the latest writer', () => {
+    const decision = evaluateAntigravityExecutorErrorSettlement({
+      ...baseInput(),
+      ownerMatchesWrittenTurn: false,
+      newerOpenTurnAhead: true,
+    });
+    expect(decision).toEqual({ settle: 'ambiguous_unverified', error: sampleError });
+  });
+
+  it('R7#2 does not ambiguous-close a mismatched owner without a newer open turn', () => {
+    expect(evaluateAntigravityExecutorErrorSettlement({
+      ...baseInput(),
+      ownerMatchesWrittenTurn: false,
+      newerOpenTurnAhead: false,
+    })).toEqual({ settle: 'none' });
+  });
+
+  it('R7#2 conservative background gate wins over the type-ahead ambiguous closure', () => {
+    expect(evaluateAntigravityExecutorErrorSettlement({
+      ...baseInput(),
+      ownerMatchesWrittenTurn: false,
+      newerOpenTurnAhead: true,
+      backgroundActivityObserved: true,
+    })).toEqual({ settle: 'none' });
+  });
+
   it.each([
     ['missing error', { executorError: undefined }],
     ['already consumed episode', { consumedEpisodeKeys: new Set([sampleError.nativeEpisodeKey]) }],
@@ -694,6 +740,14 @@ describe('worker quiet tick Antigravity executor error integration', () => {
     ineligibleTransport?: 'sharedServer' | 'existingAppServer';
     pendingWork?: boolean;
     reconcilePending?: boolean;
+    successor?: { turnId: string; inputText: string; markTimeMs: number };
+    latestWritten?: { turnId: string; content: string; dispatchAttempt?: number };
+    backgroundLatched?: boolean;
+    ownerWatermark?: {
+      preWriteInputSequence?: number;
+      preWriteLogGeneration?: number;
+      writtenAtMs: number;
+    };
   }) {
     const root = mkdtempSync(join(tmpdir(), 'botmux-agy-worker-404-'));
     tempDirs.push(root);
@@ -709,6 +763,30 @@ describe('worker quiet tick Antigravity executor error integration', () => {
       kind: 'user',
       text: opts.inputText,
     }]);
+    if (opts.successor) {
+      // A type-ahead successor is marked/written while A still owns the head;
+      // its transcript `user` event is not consumed until A dequeues, so model
+      // it as an unstarted open mark (ingesting a second user event would run
+      // the queue's supersession path and remove the still-running head).
+      queue.mark(opts.successor.turnId, opts.successor.inputText, opts.successor.markTimeMs);
+    }
+
+    const turnWatermarks = new AntigravityTurnWriteWatermarks();
+    if (opts.ownerWatermark) {
+      turnWatermarks.note({
+        turnId: opts.turnId,
+        writtenAtMs: opts.ownerWatermark.writtenAtMs,
+        ...(opts.ownerWatermark.preWriteInputSequence !== undefined
+          ? { preWriteInputSequence: opts.ownerWatermark.preWriteInputSequence } : {}),
+        ...(opts.ownerWatermark.preWriteLogGeneration !== undefined
+          ? { preWriteLogGeneration: opts.ownerWatermark.preWriteLogGeneration } : {}),
+      });
+    }
+    const backgroundObserved = new WeakSet<object>();
+    if (opts.backgroundLatched) {
+      const ownerTurn = queue.peek().find(t => t.started && t.finalText === undefined);
+      if (ownerTurn) backgroundObserved.add(ownerTurn);
+    }
 
     const drainedTerminals: Array<{
       turnId: string;
@@ -765,7 +843,11 @@ describe('worker quiet tick Antigravity executor error integration', () => {
       lastWrittenCliInputAtMs: opts.writtenAtMs ?? 0,
       lastWrittenAntigravityLogInputSequence: opts.minInputSequence,
       lastWrittenAntigravityLogGeneration: opts.minLogGeneration,
-      lastWrittenCliInput: { turnId: opts.turnId, content: opts.inputText },
+      lastWrittenCliInput: opts.latestWritten
+        ? { turnId: opts.latestWritten.turnId, content: opts.latestWritten.content, ...(opts.latestWritten.dispatchAttempt !== undefined ? { dispatchAttempt: opts.latestWritten.dispatchAttempt } : {}) }
+        : { turnId: opts.turnId, content: opts.inputText },
+      antigravityTurnWriteWatermarks: turnWatermarks,
+      antigravityOwnerBackgroundObserved: backgroundObserved,
       structuredBridgeIs: (id: string) => id === 'antigravity',
       antigravityBridgeState: () => scope.structuredBridgeDriverState,
       backendScreenEvidenceIsAuthoritativeForMutation: () => true,
@@ -935,6 +1017,73 @@ describe('worker quiet tick Antigravity executor error integration', () => {
     if (reconcilePending) {
       expect(drainedTerminals[0]).toMatchObject({ status: 'failed', errorCode: 'provider_server_error' });
     }
+  });
+
+  it('R7#2 advances the FIFO by closing the old head ambiguous/unverified when a type-ahead successor is the latest writer', () => {
+    const markA = 1_700_000_000_000;
+    const markB = markA + 1_000;
+    const { queue, drainedTerminals, maybeFlush } = buildQuietTickHarness({
+      sessionId: 'sess-typeahead-fifo',
+      // A is HandleUserInput seq1, B type-ahead is seq2; the late 404 is parsed
+      // against the latest input (B) because glog carries no turn/task id.
+      logContent: `${INPUT_LINE('task A')}\n${INPUT_LINE('task B')}\n${EXECUTOR_404_LINE()}\n`,
+      turnId: 'om_A',
+      inputText: 'task A',
+      markTimeMs: markA,
+      minInputSequence: 1,
+      successor: { turnId: 'om_B', inputText: 'task B', markTimeMs: markB },
+      latestWritten: { turnId: 'om_B', content: 'task B' },
+      // A's own per-turn watermark is seq0; B overwrote the global one.
+      ownerWatermark: { preWriteInputSequence: 0, writtenAtMs: 0 },
+    });
+
+    maybeFlush();
+
+    // Exactly the old head is closed, as ambiguous (no auto-retry) — never a
+    // retryable `failed` that would claim A's episode for B.
+    expect(drainedTerminals).toHaveLength(1);
+    expect(drainedTerminals[0]).toMatchObject({
+      turnId: 'om_A',
+      status: 'ambiguous',
+      errorCode: 'antigravity_attribution_unverified',
+    });
+    expect(drainedTerminals[0]?.retryable).toBeUndefined();
+    // FIFO advanced: only the type-ahead successor remains.
+    expect(queue.peek().map(t => t.turnId)).toEqual(['om_B']);
+
+    // The episode was consumed: a second tick cannot replay it onto B.
+    maybeFlush();
+    expect(drainedTerminals).toHaveLength(1);
+  });
+
+  it('R7#1 suppresses a main-turn failure settlement when a background episode was latched for the owner', () => {
+    const { queue, drainedTerminals, maybeFlush } = buildQuietTickHarness({
+      sessionId: 'sess-background-latch',
+      logContent: `${INPUT_LINE('main task')}\n${EXECUTOR_404_LINE()}\n`,
+      turnId: 'om_main',
+      inputText: 'main task',
+      markTimeMs: 1_700_000_000_000,
+      minInputSequence: 0,
+      backgroundLatched: true,
+    });
+
+    maybeFlush();
+    expect(drainedTerminals).toHaveLength(0);
+    expect(queue.peek()).toHaveLength(1);
+  });
+
+  it('R7 per-turn watermark ledger keeps each open turn boundary and bounds eviction', () => {
+    const ledger = new AntigravityTurnWriteWatermarks(2);
+    ledger.note({ turnId: 'A', writtenAtMs: 1 });
+    ledger.note({ turnId: 'B', writtenAtMs: 2 });
+    expect(ledger.get('A')?.writtenAtMs).toBe(1);
+    ledger.note({ turnId: 'C', writtenAtMs: 3 });
+    expect(ledger.get('A')).toBeUndefined();
+    expect(ledger.get('B')?.writtenAtMs).toBe(2);
+    expect(ledger.get('C')?.writtenAtMs).toBe(3);
+    // Same-turn re-write updates in place and stays retrievable.
+    ledger.note({ turnId: 'B', dispatchAttempt: 1, writtenAtMs: 4 });
+    expect(ledger.get('B', 1)?.writtenAtMs).toBe(4);
   });
 });
 

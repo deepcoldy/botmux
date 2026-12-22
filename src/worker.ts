@@ -755,6 +755,7 @@ import { findAntigravityConversationIdByPid, findAttestedAntigravityConversation
 import { AntigravitySessionLog } from './services/antigravity-session-fork.js';
 import {
   AntigravityNativeQuotaLog,
+  AntigravityTurnWriteWatermarks,
   currentAntigravityNativeExecutorError,
   currentAntigravityNativeQuota,
   evaluateAntigravityExecutorErrorSettlement,
@@ -16049,6 +16050,9 @@ let lastWrittenAntigravityTranscriptAnchor: AntigravityTranscriptWriteBoundary |
 
 const consumedAntigravityExecutorErrorKeys = new Set<string>();
 const MAX_CONSUMED_ANTIGRAVITY_EXECUTOR_ERROR_KEYS = 64;
+// Per-open-turn write watermarks so a type-ahead successor does not overwrite
+// the head owner's own sequence/clock boundary (R7 #2). Bounded in the ledger.
+const antigravityTurnWriteWatermarks = new AntigravityTurnWriteWatermarks();
 
 function rememberConsumedAntigravityExecutorErrorKey(key: string): void {
   if (consumedAntigravityExecutorErrorKeys.has(key)) {
@@ -19748,7 +19752,23 @@ function noteCliInputWritten(
   lastWrittenAntigravityLogInputSequence = antigravityLogWatermark?.inputSequence;
   lastWrittenAntigravityLogGeneration = antigravityLogWatermark?.logGeneration;
   lastWrittenAntigravityTranscriptAnchor = antigravityAnchor;
-  if (item.turnId) writtenInputs.noteWritten(item.turnId, item.content, item.dispatchAttempt);
+  if (item.turnId) {
+    // Keep the head owner's own write boundary even after a type-ahead successor
+    // overwrites the global latest-write watermark (R7 #2). typeof-guarded so
+    // source-slice harnesses that do not bind the ledger keep working.
+    if (typeof antigravityTurnWriteWatermarks !== 'undefined') {
+      antigravityTurnWriteWatermarks.note({
+        turnId: item.turnId,
+        ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
+        ...(antigravityLogWatermark?.inputSequence !== undefined
+          ? { preWriteInputSequence: antigravityLogWatermark.inputSequence } : {}),
+        ...(antigravityLogWatermark?.logGeneration !== undefined
+          ? { preWriteLogGeneration: antigravityLogWatermark.logGeneration } : {}),
+        writtenAtMs: lastWrittenCliInputAtMs,
+      });
+    }
+    writtenInputs.noteWritten(item.turnId, item.content, item.dispatchAttempt);
+  }
   if (restoredUnsentInputs.delete(item) && restoredUnsentInputs.size === 0) {
     const unsentPath = unsentInputJournalPath();
     if (unsentPath) try { settleTakenUnsentInputs(unsentPath); } catch { /* next take reports it */ }
@@ -29304,6 +29324,13 @@ const antigravityBackgroundReplyPreview = new AntigravityBackgroundReplyPreview(
 );
 let antigravityQuietHeldCandidateKey: string | undefined;
 const antigravityQuietFooterTaskHolds = new WeakMap<CodexPendingTurn, { settledUuid?: string }>();
+// Persistent per-owner record of positive background task/subagent evidence
+// observed at any point in the owner's open window. Unlike the current-count
+// holds, it is NOT cleared when the footer count returns to zero, so a later
+// unattributed executor error cannot claim the main turn after the background
+// episode ends (R7 #1 conservative attribution gate). The set is weak: entries
+// are collected with their queue-turn object once the turn drains.
+const antigravityOwnerBackgroundObserved = new WeakSet<CodexPendingTurn>();
 // Direct-send workers have no queue turn object (`codexBridgeMarkPendingTurn`
 // returns undefined outside bridge fallback). Key the same per-turn latch by the
 // stable active-turn identity (cliSpawnGeneration:turnId:dispatchAttempt).
@@ -29565,6 +29592,17 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     if (footerTasksBelongToTurn && (footerTaskCount ?? effectiveInconclusiveTasks) > 0) {
       antigravityQuietFooterTaskHolds.set(owner, { settledUuid: state.backgroundWorkSettledUuid });
     }
+    // Persistent owner-attributed background latch: record ANY positive task or
+    // subagent evidence for this owner, and keep it after the count returns to
+    // zero so a later unattributed executor error cannot claim the main turn.
+    const ownerHasPositiveBackgroundEvidence = footerTasksBelongToTurn
+      && ((footerTaskCount ?? effectiveInconclusiveTasks) > 0
+        || (parsedSubagents ?? 0) > 0
+        || (parsedSubagents === undefined && hasSubagentHold));
+    if (ownerHasPositiveBackgroundEvidence
+      && typeof antigravityOwnerBackgroundObserved !== 'undefined') {
+      antigravityOwnerBackgroundObserved.add(owner);
+    }
   }
   // 未知/遮挡帧不是任务归零证据；等待属于当前 owner 的新鲜零计数。
   const heldForFooterTasks = !!owner && footerTasksBelongToTurn && antigravityQuietFooterTaskHolds.has(owner);
@@ -29596,6 +29634,31 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
         const ownerMatchesWrittenTurn = typeof lastWrittenCliInput !== 'undefined'
           && lastWrittenCliInput?.turnId === owner.turnId
           && lastWrittenCliInput.dispatchAttempt === owner.dispatchAttempt;
+        // Use the HEAD owner's own per-turn write boundary, not the global
+        // latest-write watermark (which a type-ahead successor may have
+        // overwritten). Fall back to the globals for harnesses/restored rows.
+        const ownerWatermark = typeof antigravityTurnWriteWatermarks !== 'undefined'
+          ? antigravityTurnWriteWatermarks.get(owner.turnId, owner.dispatchAttempt)
+          : undefined;
+        const ownerMinInputSequence = ownerWatermark?.preWriteInputSequence
+          ?? (typeof lastWrittenAntigravityLogInputSequence === 'number'
+            ? lastWrittenAntigravityLogInputSequence : undefined);
+        const ownerMinLogGeneration = ownerWatermark?.preWriteLogGeneration
+          ?? (typeof lastWrittenAntigravityLogGeneration === 'number'
+            ? lastWrittenAntigravityLogGeneration : undefined);
+        const ownerWrittenAtMs = ownerWatermark?.writtenAtMs
+          ?? (typeof lastWrittenCliInputAtMs === 'number' && lastWrittenCliInputAtMs > 0
+            ? lastWrittenCliInputAtMs : undefined);
+        // A different, still-open turn after the head is the type-ahead
+        // successor that owns the current latest write. Exclude passed/
+        // superseded remnants that are waiting on their own abort.
+        const newerOpenTurnAhead = codexBridgeQueue.peek().some(turn =>
+          turn !== owner
+          && turn.turnId !== owner.turnId
+          && turn.finalText === undefined
+          && turn.passedBySuccessor !== true);
+        const backgroundActivityObserved = typeof antigravityOwnerBackgroundObserved !== 'undefined'
+          && antigravityOwnerBackgroundObserved.has(owner);
         const hasQuotaRefusal = Boolean(logSnapshot.quota);
         const programStatusBlocked = !!idleDetector?.programStatusBlock();
         const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
@@ -29634,14 +29697,14 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
           adoptMode,
           restoredFromJournal: owner.restoredFromJournal === true,
           ownerMatchesWrittenTurn,
-          ...(typeof lastWrittenAntigravityLogInputSequence === 'number'
-            ? { minInputSequence: lastWrittenAntigravityLogInputSequence }
+          ...(ownerMinInputSequence !== undefined
+            ? { minInputSequence: ownerMinInputSequence }
             : {}),
-          ...(typeof lastWrittenAntigravityLogGeneration === 'number'
-            ? { minLogGeneration: lastWrittenAntigravityLogGeneration }
+          ...(ownerMinLogGeneration !== undefined
+            ? { minLogGeneration: ownerMinLogGeneration }
             : {}),
-          ...(typeof lastWrittenCliInputAtMs === 'number' && lastWrittenCliInputAtMs > 0
-            ? { writtenAtMs: lastWrittenCliInputAtMs }
+          ...(ownerWrittenAtMs !== undefined
+            ? { writtenAtMs: ownerWrittenAtMs }
             : {}),
           observedAtMs: logSnapshot.observedAtMs ?? Date.now(),
           hasProvisionalFinal: false,
@@ -29651,6 +29714,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
           programStatusHeldWorking,
           backgroundWorkHolds,
           idleObserved,
+          backgroundActivityObserved,
+          newerOpenTurnAhead,
         });
         if (decision.settle === 'completed_delivered') {
           rememberConsumedAntigravityExecutorErrorKey(decision.error.nativeEpisodeKey);
@@ -29691,6 +29756,29 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
             terminalErrorCode: decision.error.errorCode,
             terminalRetryable: decision.error.retryable,
             terminalErrorSummary: decision.error.summary,
+          }]);
+          emitReadyCodexTurns();
+        } else if (decision.settle === 'ambiguous_unverified') {
+          // The head owner cannot be positively attributed to this episode
+          // (a type-ahead successor is the latest writer). Close it as
+          // outcome-unverified WITHOUT auto-retry so the FIFO advances, and
+          // consume the episode so the successor does not replay a possibly
+          // foreign error as its own provider failure (R7 #2/#1 boundary).
+          rememberConsumedAntigravityExecutorErrorKey(decision.error.nativeEpisodeKey);
+          structuredBridgeDriverState = clearAntigravityTranscriptTurnState(state);
+          antigravityObservedWorkingOwner = undefined;
+          antigravityInterruptedFallbackWatchdog.observe(undefined);
+          log(`Closing Antigravity turn ${owner.turnId.substring(0, 8)} as ambiguous/unverified `
+            + `behind a type-ahead successor (episode=${decision.error.nativeEpisodeKey}); FIFO advances`);
+          codexBridgeQueue.ingest([{
+            uuid: `${owner.turnId}:${owner.dispatchAttempt ?? 0}:${decision.error.nativeEpisodeKey}:unverified`,
+            timestampMs: decision.error.occurredAtMs ?? Date.now(),
+            kind: 'turn_aborted',
+            text: '',
+            sourceSessionId: owner.sourceSessionId,
+            sourceTurnId: owner.sourceTurnId,
+            terminalStatus: 'ambiguous',
+            terminalErrorCode: 'antigravity_attribution_unverified',
           }]);
           emitReadyCodexTurns();
         }

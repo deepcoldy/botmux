@@ -1711,7 +1711,7 @@ import { offerSessionTagOnSpawn } from '../services/session-tag.js';
 import { anchorUsageForDaemonSession, recordOwnershipForDaemonSession, recordUsageForDaemonSession, reconcileUsageForDaemonSession } from '../services/usage-ledger.js';
 import { isCodexAppCliId, isCodexFamilyCliId, type CliId } from '../adapters/cli/types.js';
 import { isStructuredBridgeAdoptCli, isStructuredBridgeLifecycleBlockingCli } from '../services/structured-bridge-clis.js';
-import { hasTurnTerminalCapability } from '../services/turn-terminal-capability.js';
+import { hasTurnTerminalCapability, hasStructuredBridgeTurnTerminal } from '../services/turn-terminal-capability.js';
 import { ensureGatewayEntry } from './plugins/mcp/gateway-installer.js';
 import { readPeerCrossRef } from '../services/peer-cross-ref-store.js';
 import { readBotsInfoJson } from '../services/bots-info-cache.js';
@@ -4798,6 +4798,20 @@ function listenerRecoveryOwnerActor(ds: DaemonSession, caller: TrustedCaller) {
   });
 }
 
+/** Whether this Antigravity target has the structured bridge terminal producer
+ * that ordinary-turn recovery consumes. Mirrors the worker capability matrix
+ * ({@link hasStructuredBridgeTurnTerminal}): zmx/orca multiplexers and scratch
+ * full-root COW sandboxes hide the local transcript mirror, so a native glog
+ * episode there has no reliable turn_terminal producer to settle against. */
+function antigravityStructuredTerminalAvailable(ds: DaemonSession): boolean {
+  return hasStructuredBridgeTurnTerminal({
+    cliId: 'antigravity',
+    adoptMode: ds.initConfig?.adoptMode === true,
+    backendType: ds.initConfig?.backendType ?? ds.session.backendType,
+    scratch: ds.session.sandbox === 'scratch',
+  });
+}
+
 function ordinaryTurnRecoveryEligible(
   ds: DaemonSession,
   botCfg = getBot(ds.larkAppId).config,
@@ -4812,7 +4826,10 @@ function ordinaryTurnRecoveryEligible(
   // switch (read live by the coordinator).
   return (
     cliId === 'claude-code'
-    || (cliId === 'antigravity' && !isAntigravityAcp && !isRemoteBackendSession(ds))
+    || (cliId === 'antigravity'
+      && !isAntigravityAcp
+      && !isRemoteBackendSession(ds)
+      && antigravityStructuredTerminalAvailable(ds))
     || (codexCapacityRecoveryCli(cliId) && (codexRecoveryEnabled(botCfg) || listenerRecoveryEnabled(ds, botCfg)) && !ds.adoptedFrom && !ds.session.adoptedFrom)
   )
     && ds.session.status === 'active'
@@ -5657,6 +5674,19 @@ export function ensureOrdinaryTurnRecoveryAttached(
     ordinaryRecoveryNoticeOutbox.resume(ordinaryRecoveryNoticeHost(ds));
   };
   if (!ordinaryTurnRecoveryEligible(ds, botCfg)) {
+    const currentRecovery = ds.session.ordinaryTurnRecovery;
+    // A `running` owner's terminal may already be in flight. Unconditionally
+    // disposing here detaches the coordinator BEFORE the completed/failed IPC is
+    // consumed, stranding the durable row as `running` (and, for a later failure,
+    // losing the single notice). Keep an already-attached coordinator for that
+    // live owner: its continuationsEnabled gate reads current eligibility, so an
+    // ineligible failure settles via settleNotContinued with one notice and a
+    // completed terminal closes the row. Backoff/dispatching rows have no live
+    // owner terminal and are settled + detached by disposeIneligible below.
+    if (currentRecovery?.status === 'running' && ordinaryTurnRecoveryArmed(ds.session)) {
+      resumeOwedNotices();
+      return true;
+    }
     disposeIneligibleOrdinaryTurnRecovery(ds, botCfg);
     resumeOwedNotices();
     return false;

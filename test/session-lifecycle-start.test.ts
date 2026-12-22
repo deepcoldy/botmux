@@ -16187,6 +16187,29 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
     expect(continuations(worker)).toHaveLength(0);
   });
 
+  it.each([
+    ['zmx', (ds: any) => { ds.session.backendType = 'zmx'; }],
+    ['orca', (ds: any) => { ds.session.backendType = 'orca'; }],
+    ['scratch COW sandbox', (ds: any) => { ds.session.sandbox = 'scratch'; }],
+  ])('R7#5 does not attach providerRecovery for Antigravity on %s without a structured terminal producer', async (_label, mutate) => {
+    const { ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } }, mutate);
+
+    // No recovery row is created at admission/attach for these targets.
+    expect(ds.session.ordinaryTurnRecovery).toBeUndefined();
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ds.session.ordinaryTurnRecovery).toBeUndefined();
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
   it('stops a pending Antigravity backoff and posts a failure card when providerRecovery is turned off mid-wait', async () => {
     const { bot, ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
 
@@ -16270,9 +16293,6 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
       retryable: true,
     });
     await vi.advanceTimersByTimeAsync(0);
-    // DEBUG
-    console.log('DBG recovery=', JSON.stringify(ds.session.ordinaryTurnRecovery && {status: ds.session.ordinaryTurnRecovery.status, code: ds.session.ordinaryTurnRecovery.lastErrorCode, cur: ds.session.ordinaryTurnRecovery.currentTurnId}));
-    console.log('DBG botEnv=', JSON.stringify((bot.config as any).env));
     expect(continuations(worker)).toHaveLength(0);
     expect(ds.session.ordinaryTurnRecovery?.status).toBe('attention_required');
     expect(ds.session.ordinaryTurnRecovery?.nextAttemptAt).toBeUndefined();
@@ -16298,6 +16318,53 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
 
     expect(continuations(worker)).toHaveLength(0);
     expect(ds.session.ordinaryTurnRecovery?.status).toBe('completed');
+  });
+
+  it('R7#4 keeps a running owner attached when ensureAttached re-runs after ACP switch so a later completed terminal is consumed', async () => {
+    const { bot, ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } });
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('running');
+
+    // Hot-switch to ACP (eligibility flips false) BEFORE the owner terminal.
+    (bot.config as any).env = { ...((bot.config as any).env ?? {}), AGY_BOTMUX_TRANSPORT: 'acp' };
+    if (ds.initConfig?.env) (ds.initConfig as any).env.AGY_BOTMUX_TRANSPORT = 'acp';
+
+    // A re-attach/restore-style ensureAttached call must not detach the in-flight
+    // running coordinator before its terminal IPC is consumed.
+    expect(ensureOrdinaryTurnRecoveryAttached(ds)).toBe(true);
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'completed',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('completed');
+  });
+
+  it('R7#4 settles an ineligible running owner with one notice when ensureAttached re-runs and a failed provider terminal arrives', async () => {
+    const { bot, ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('running');
+
+    (bot.config as any).env = { ...((bot.config as any).env ?? {}), AGY_BOTMUX_TRANSPORT: 'acp' };
+    if (ds.initConfig?.env) (ds.initConfig as any).env.AGY_BOTMUX_TRANSPORT = 'acp';
+    expect(ensureOrdinaryTurnRecoveryAttached(ds)).toBe(true);
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('attention_required');
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
   });
 
   it('keeps antigravity_turn_superseded and antigravity_conversation_retired silent and promotes queued successors for 404 recovery', async () => {

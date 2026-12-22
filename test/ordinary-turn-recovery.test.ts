@@ -588,6 +588,37 @@ describe('ordinary recovery session registry', () => {
     expect(ordinaryTurnRecoveryHandlesTerminal(session, { turnId: 'om_type_ahead', status: 'failed' })).toBe(false);
   });
 
+  it('R7#3 recognizes a late original-turn owned failure while an isOwnedFailure continuation is running', () => {
+    // Antigravity narrows ownership through isOwnedFailure (closed provider
+    // code set) and has no recoverableErrorCodes list. While the continuation
+    // is the live currentTurnId, the original turn's late provider failure must
+    // still be recognized as a recovered predecessor so its diagnostic does not
+    // re-bubble as a fresh failure notification.
+    const session = { sessionId: 'session-predecessor-owned', ordinaryTurnRecovery: state({
+      logicalTurnId: 'om_original',
+      currentTurnId: 'bmx-recovery-one',
+      continuationsStarted: 1,
+      status: 'running',
+    }) } as any;
+    attachOrdinaryTurnRecovery(session, {
+      schedule: (_delay, run) => run,
+      cancel: vi.fn(),
+      persist: vi.fn(),
+      enqueue: vi.fn(() => true),
+      warn: vi.fn(),
+      isOwnedFailure: (terminal: { status?: string; errorCode?: string }) =>
+        terminal.status === 'failed' && terminal.errorCode === 'provider_server_error',
+    });
+
+    expect(ordinaryTurnRecoveryHandlesTerminal(session, {
+      turnId: 'om_original', status: 'failed', errorCode: 'provider_server_error',
+    })).toBe(true);
+    // A code outside the owned closed set is not claimed.
+    expect(ordinaryTurnRecoveryHandlesTerminal(session, {
+      turnId: 'om_original', status: 'failed', errorCode: 'antigravity_local_tool_error',
+    })).toBe(false);
+  });
+
   it('begins a fresh logical turn only after its daemon admission succeeds', () => {
     const session = { sessionId: 'session-begin' } as any;
     attachOrdinaryTurnRecovery(session, {
