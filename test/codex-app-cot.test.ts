@@ -973,6 +973,105 @@ describe('CodexAppCotCollector', () => {
       { kind: 'text', text: notice.text },
     ]);
   });
+
+  it('does not append a duplicate synthetic ellipsis when a real ellipsis lands on the UTF-8 byte cap boundary (#5912)', () => {
+    const collector = new CodexAppCotCollector();
+    // 7 ASCII bytes + 729 full-width spaces (2187 bytes) + real "…" (3 bytes) = 2197 bytes,
+    // leaving exactly 3 bytes reserved for a synthetic ellipsis before the trailing overflow.
+    const text = `AAAAAA.${'　'.repeat(729)}…MKTAIL.`;
+    const out: string[] = [];
+    for (const ch of text) {
+      out.push(
+        ...collector
+          .observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: ch })
+          .map((e) => e.text),
+      );
+    }
+    out.push(
+      ...collector
+        .observe('item/completed', { item: { id: 'r', type: 'reasoning', summary: [text] } })
+        .map((e) => e.text),
+    );
+    expect(out).toEqual(['AAAAAA.', '…']);
+    expect(out.join('')).not.toContain('……');
+  });
+
+  it('preserves real ellipsis provenance at the byte cap boundary during normalized tail recovery (#5912)', () => {
+    const collector = new CodexAppCotCollector();
+    // 7 ASCII bytes + 729 full-width spaces (2187 bytes) + real "…" (3 bytes) = 2197 bytes.
+    // The real "…" is followed by trailing overflow that triggers byte capping,
+    // while authoritative summary trims the internal separator block so real tail recovers.
+    const streamed = `AAAAAA.${'　'.repeat(729)}…MKTAIL.`;
+    const out: string[] = [];
+    for (const ch of streamed) {
+      out.push(
+        ...collector
+          .observe('item/reasoning/summaryTextDelta', { itemId: 'r-prov', delta: ch })
+          .map((e) => e.text),
+      );
+    }
+    out.push(
+      ...collector
+        .observe('item/completed', {
+          item: {
+            id: 'r-prov',
+            type: 'reasoning',
+            summary: ['AAAAAA.', '…MKTAIL.'],
+          },
+        })
+        .map((e) => e.text),
+    );
+    expect(out).toEqual(['AAAAAA.', '…MKTAIL.']);
+    expect(out.join('')).not.toContain('……');
+  });
+
+  it('keeps both real ellipses of a Chinese "……" run at the byte boundary (#5912)', () => {
+    // 7 ASCII bytes + 728 full-width spaces (2184 bytes) + two real "…" (6 bytes)
+    // = 2197 bytes, exactly 3 bytes under THINKING_MAX_BYTES (the synthetic marker
+    // reservation). The trailing overflow triggers byte capping. The two "…" are a
+    // genuine Chinese ellipsis run, so provenance must stay "real": labeling the
+    // boundary as synthetic makes completion alignment drop one real "…".
+    const prefix = `AAAAAAA${'　'.repeat(728)}`;
+    const ellipsisRun = '……';
+    const streamed = `${prefix}${ellipsisRun}MKTAIL.`;
+    const collector = new CodexAppCotCollector();
+    const out: string[] = [];
+    for (const ch of streamed) {
+      out.push(
+        ...collector
+          .observe('item/reasoning/summaryTextDelta', { itemId: 'r-run', delta: ch })
+          .map((e) => e.text),
+      );
+    }
+    out.push(
+      ...collector
+        .observe('item/completed', {
+          item: {
+            id: 'r-run',
+            type: 'reasoning',
+            summary: [prefix, `${ellipsisRun}MKTAIL.`],
+          },
+        })
+        .map((e) => e.text),
+    );
+    expect(out).toEqual(['AAAAAAA', '……']);
+    expect(out.join('').split('…').length - 1).toBe(2);
+  });
+
+  it('does not duplicate a real ellipsis at the authoritative char-cap boundary (#5912)', () => {
+    // maxChars (2000) is below maxBytes (2200), so the char-cap helper's dedup is
+    // observable after the byte cap: 1998 ASCII + a real "…" lands exactly on the
+    // slice(0, 1999) prefix. A second synthetic "…" must not be appended.
+    const text = `${'A'.repeat(1998)}…${'B'.repeat(10)}`;
+    const collector = new CodexAppCotCollector();
+    const out = collector.observe('item/completed', {
+      item: { id: 'r-char', type: 'reasoning', summary: [text] },
+    });
+    const joined = out.map((entry) => entry.text).join('');
+    expect(joined.endsWith('…')).toBe(true);
+    expect(joined.split('…').length - 1).toBe(1);
+    expect(joined).not.toContain('……');
+  });
 });
 
 describe('normalizeCodexAppCotMarker', () => {

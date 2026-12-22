@@ -371,7 +371,7 @@ describe('缓存过期自动压缩 session setting', () => {
   it('is Kimi Code only, on a backend whose screen the worker can verify, in a session botmux owns', () => {
     const base = { cliId: 'kimi', backendType: 'tmux', adopted: false, headless: false, vcMeetingReceiver: false };
     expect(supportsKimiCacheExpiryAutoCompact(base)).toBe(true);
-    expect(supportsKimiCacheExpiryAutoCompact({ ...base, backendType: 'pty' })).toBe(true);
+    expect(supportsKimiCacheExpiryAutoCompact({ ...base, backendType: 'tmux' })).toBe(true);
     // hc answers the worker's captures from its screen mirror, as tmux does from capture-pane.
     expect(supportsKimiCacheExpiryAutoCompact({ ...base, backendType: 'hc' })).toBe(true);
     expect(supportsKimiCacheExpiryAutoCompact({ ...base, backendType: undefined })).toBe(true);

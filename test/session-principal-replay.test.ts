@@ -5,7 +5,7 @@
  * (the latest person a turn of this session ran as, else the bot owner).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
@@ -45,6 +45,7 @@ const cloudJwt = (who: string, kind = 'cloud', email?: string) =>
   `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: CLOUD_JWT_EXP, who, kind, ...(email ? { email } : {}) })).toString('base64url')}.fixture`;
 
 let ipc: IpcServerHandle | undefined;
+let fixtureRoot: string;
 let dataDir: string;
 let previousDataDir: string;
 let ds: any;
@@ -55,24 +56,28 @@ let platformGrants: (req: CredentialGrantRequest) => CredentialGrantResult | Pro
 function liveSession(): any {
   const procStart = readAttestedProcessStartIdentity(process.pid);
   return {
-    session: { sessionId: SID, status: 'active', backendType: 'pty', chatId: 'oc_replay', larkAppId: APP },
+    session: { sessionId: SID, status: 'active', backendType: 'tmux', chatId: 'oc_replay', larkAppId: APP },
     larkAppId: APP, chatId: 'oc_replay', workerGeneration: 7,
     worker: { pid: process.pid, killed: false },
     reportedIdentityModel: { model: 'proven', sandboxEngaged: false, loopbackShared: true,
       workerPid: process.pid, workerGeneration: 7, reportedAt: 1 },
-    localProcessAttestation: { backendType: 'pty', workerGeneration: 7, cliPid: process.pid, cliProcStart: procStart },
+    localProcessAttestation: { backendType: 'tmux', workerGeneration: 7, cliPid: process.pid, cliProcStart: procStart },
     managedTurnOrigin: { capability: 'ca'.repeat(32), turnId: 'om_turn', dispatchAttempt: 1, callerOpenId: ALICE,
       preexistingProcessIdentities: [`${process.pid}:${procStart}`] },
   };
 }
 
 beforeEach(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), 'session-principal-replay-'));
+  fixtureRoot = mkdtempSync(join(tmpdir(), 'session-principal-replay-'));
+  // A normal daemon keeps its shared dispatch secret beside dataDir. Give that
+  // fleet layout a private parent instead of resolving the secret below /tmp.
+  dataDir = join(fixtureRoot, 'data');
+  mkdirSync(dataDir);
   previousDataDir = config.session.dataDir;
   config.session.dataDir = dataDir;
   ds = liveSession();
   botConfig = {
-    larkAppId: APP, larkAppSecret: 'secret', brand: 'feishu', larkToolBinding: true, backendType: 'pty',
+    larkAppId: APP, larkAppSecret: 'secret', brand: 'feishu', larkToolBinding: true, backendType: 'tmux',
     triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['bytedcli', 'lark-cli'], credentialSource: 'platform' }),
   };
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === SID ? ds : undefined);
@@ -109,7 +114,7 @@ afterEach(async () => {
   __resetPlatformAuthorizationRequestForTest();
   config.session.dataDir = previousDataDir;
   vi.restoreAllMocks();
-  rmSync(dataDir, { recursive: true, force: true });
+  rmSync(fixtureRoot, { recursive: true, force: true });
 });
 
 /** The caller is a process the daemon cannot place inside the live turn. */

@@ -66,6 +66,13 @@ async function withServer(
 ): Promise<void> {
   const received = { url: '', body: '' };
   const server = createServer((req, res) => {
+    // The host's external health monitor probes newly-bound loopback ports
+    // with GET /. Keep it out of the StopFailure recording; the POST route
+    // below is still recorded with its session-capability-bearing body.
+    if (req.method === 'GET' && req.url === '/' && !req.headers.authorization) {
+      res.writeHead(200, { 'content-type': 'text/plain' }).end('ok');
+      return;
+    }
     received.url = req.url ?? '';
     req.setEncoding('utf8');
     req.on('data', chunk => { received.body += chunk; });

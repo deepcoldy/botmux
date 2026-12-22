@@ -8,13 +8,14 @@ import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
+import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
-const backendType = process.env.BOTMUX_TEST_WORKER_BINARY ? 'tmux' : 'pty';
+const backendType = 'tmux';
 
 // Timing budgets for the real-worker chain exercised here: the test spawns
 // `node --import tsx` against src/worker.ts (a large module graph with the
-// native node-pty binding), then the worker initializes and spawns the fake
+// Bun.Terminal), then the worker initializes and spawns the fake
 // Codex under a PTY; the first signal is the fake CLI's `loading` marker.
 //
 // The old shared 12s window was measured against an idle host and was too
@@ -84,7 +85,7 @@ setInterval(() => {
   if (count > finished && finish === count) {
     finished = count;
     event('event_msg', {type:'task_complete', turn_id:'native-'+count, last_agent_message:'Task complete '+count});
-    process.stdout.write('\\x1b[2J\\x1b[H› Ask Codex to do anything\\r\\n\\r\\n custom-model · /tmp');
+    process.stdout.write('\\x1b[2J\\x1b[47;1H› Ask Codex to do anything\\r\\n\\r\\n custom-model · /tmp\\x1b[47;3H');
   }
 }, 25);
 process.stdout.write('\\x1b[?2004h│ model: loading /model to change │\\n│ directory: loading │\\n› Ask Codex to do anything\\n  ? for shortcuts');
@@ -92,7 +93,7 @@ fs.writeFileSync(${JSON.stringify(loadingFile)}, 'ready');
 const poll = setInterval(() => {
   if (!fs.existsSync(${JSON.stringify(releaseFile)})) return;
   clearInterval(poll);
-  process.stdout.write('\\x1b[2J\\x1b[H│ model: custom-model /model to change │\\r\\n│ directory: /tmp │\\r\\n› Ask Codex to do anything\\r\\n\\r\\n custom-model · /tmp');
+  process.stdout.write('\\x1b[2J\\x1b[46;1H│ model: custom-model /model to change │\\r\\n│ directory: /tmp │\\r\\n› Ask Codex to do anything\\r\\n\\r\\n custom-model · /tmp\\x1b[48;3H');
 }, 50);
 setInterval(() => {}, 1000);
 `);
@@ -175,7 +176,9 @@ setInterval(() => {}, 1000);
       try { process.kill(Number(readFileSync(cliPidFile, 'utf8')), 'SIGKILL'); } catch { /* exited */ }
     }
     if (backendType === 'tmux') {
-      try { execFileSync('tmux', ['kill-server'], { env: privateTmuxEnv(root), stdio: 'ignore' }); } catch { /* exited */ }
+      for (const socket of new Set([undefined, preferredManagedTmuxSocket(privateTmuxEnv(root))])) {
+        try { execFileSync('tmux', [...tmuxSocketArgs(socket), 'kill-server'], { env: privateTmuxEnv(root), stdio: 'ignore' }); } catch { /* exited */ }
+      }
     }
     rmSync(root, { recursive: true, force: true });
   }

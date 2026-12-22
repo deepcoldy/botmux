@@ -1176,23 +1176,12 @@ export const spawnWorkerFactory: WorkerProcessFactory = {
 };
 
 /**
- * Terminal backend for a v3 ephemeral worker.
- *
- * Previously hardcoded to `'pty'`, which forced every workflow worker onto
- * node-pty. Under the compiled single-file binary on macOS that path is
- * unusable (even with the spawn-helper materialized, the helper stalls in
- * `open(ttyname(stdin))` under the Bun host), so when the daemon runs tmux the
- * worker follows it — the daemon's own sessions already run there and
- * workflow-worker mode has a dedicated non-PTY branch.
- *
- * Any other daemon backend keeps the old PTY behavior. In particular the pool
- * must never inherit a remote backend (riff/mojo): it has no DaemonSession and
- * sends raw_input without a credential snapshot (see the exemption in
- * test/mojo-wiring.test.ts), and the other multiplexers are not exercised by
- * goal-mode workers.
+ * Workflow workers follow a healthy tmux daemon; every other local daemon
+ * backend uses hc, the integrated persistent fallback. Remote backends are
+ * deliberately never inherited by goal-mode workers.
  */
-export function v3WorkerBackendType(daemonBackend: BackendType = config.daemon.backendType): 'tmux' | 'pty' {
-  return daemonBackend === 'tmux' ? 'tmux' : 'pty';
+export function v3WorkerBackendType(daemonBackend: BackendType = config.daemon.backendType): 'tmux' | 'hc' {
+  return daemonBackend === 'tmux' ? 'tmux' : 'hc';
 }
 
 /**

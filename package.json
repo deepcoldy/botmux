@@ -12,7 +12,9 @@
     "scripts/install-path-entry.mjs",
     "README.md",
     "README.en.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "licenses/"
   ],
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
@@ -109,7 +111,6 @@
     "@xterm/xterm": "^6.0.0",
     "esbuild": "^0.28.2",
     "memfs": "^4.57.1",
-    "node-pty": "1.2.0-beta.15",
     "playwright": "^1.58.2",
     "react-test-renderer": "19.2.7",
     "tsx": "^4.20.5",
@@ -125,8 +126,5 @@
     "type": "git",
     "url": "git+https://github.com/deepcoldy/botmux.git"
   },
-  "license": "MIT",
-  "trustedDependencies": [
-    "node-pty"
-  ]
+  "license": "MIT"
 }

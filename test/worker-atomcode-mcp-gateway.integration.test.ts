@@ -141,7 +141,7 @@ setInterval(() => {}, 1000);
     worker.stderr?.on('data', chunk => logs.push(chunk.toString()));
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: workDir,
-      cliId: 'atomcode', cliPathOverride: '/bin/true', backendType: 'pty',
+      cliId: 'atomcode', cliPathOverride: '/bin/true', backendType: 'tmux',
       pluginBindings: [pluginId],
       env: mode === 'atomcode-home' ? { ATOMCODE_HOME: relocatedAtomHome } : { HOME: relocatedHome },
       sandbox: false,
@@ -240,7 +240,7 @@ setInterval(() => {}, 1000);
     worker.stderr?.on('data', chunk => logs.push(chunk.toString()));
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: workDir,
-      cliId: 'atomcode', cliPathOverride: '/bin/true', backendType: 'pty',
+      cliId: 'atomcode', cliPathOverride: '/bin/true', backendType: 'tmux',
       pluginBindings: [],
       env: { ATOMCODE_HOME: relocatedAtomHome },
       sandbox: false,
@@ -331,7 +331,7 @@ setInterval(() => {}, 1000);
     worker.stderr?.on('data', chunk => logs.push(chunk.toString()));
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: workDir,
-      cliId: 'atomcode', cliPathOverride: '/bin/true', backendType: 'pty',
+      cliId: 'atomcode', cliPathOverride: '/bin/true', backendType: 'tmux',
       pluginBindings: [pluginId],
       envUnset: ['ATOMCODE_HOME'],
       sandbox: false,

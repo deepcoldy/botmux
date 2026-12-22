@@ -13,7 +13,7 @@ const headlessChat = `headless_${headlessId}`;
 
 // The parent polls for the result path. Each fixture renames the completed JSON
 // into place so the parent cannot observe an empty or partially written file.
-it.each([{ v3Ephemeral: false }, { v3Ephemeral: true }])('a real direct Trae worker pins managed tool PATH after the CLI launcher resets its environment (v3 ephemeral=$v3Ephemeral)', async ({ v3Ephemeral }) => {
+it.each([{ v3Ephemeral: false }, { v3Ephemeral: true }])('a real Trae worker pins managed tool PATH after the CLI launcher resets its environment (v3 ephemeral=$v3Ephemeral)', async ({ v3Ephemeral }) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'worker-trae-tool-path-')));
   const dataDir = join(root, 'data'); mkdirSync(dataDir);
   const output = join(root, 'tool-result.json');
@@ -49,7 +49,7 @@ it.each([{ v3Ephemeral: false }, { v3Ephemeral: true }])('a real direct Trae wor
   try {
     child.send!({ type:'init', sessionId:randomUUID(), chatId:headlessChat, rootMessageId:headlessChat,
       headless:{id:headlessId,source:'cli'}, workingDir:dataDir, cliId:'traex', cliPathOverride:fakeCli,
-      backendType:'pty', prompt:'', larkAppId:'cli_current_app', larkAppSecret:'', sandbox:false,
+      backendType:'tmux', prompt:'', larkAppId:'cli_current_app', larkAppSecret:'', sandbox:false,
       ...(v3Ephemeral ? { v3EphemeralLarkIdentity: true, larkToolBinding: true } : {}),
       env:{PATH:botBin + ':' + process.env.PATH} });
     const deadline = Date.now()+60_000;
@@ -122,7 +122,7 @@ setInterval(()=>{},1000);
       rootMessageId: headless ? headlessChat : 'om_root',
       headless: headless ? { id: headlessId, source: 'cli' } : undefined,
       resume,
-      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakeCli, backendType: 'pty', prompt: '',
+      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakeCli, backendType: 'tmux', prompt: '',
       larkAppId: 'cli_current_app', larkAppSecret: headless ? '' : 'test-only-secret', larkToolBinding,
       env: { PATH: `${botBin}:${process.env.PATH}`, LARKSUITE_CLI_APP_ID: 'cli_wrong' } });
     const deadline = Date.now() + WORKER_RESULT_WAIT_MS;
@@ -169,7 +169,7 @@ setInterval(()=>{},1000);
       chatId: headless ? headlessChat : 'oc_test',
       rootMessageId: headless ? headlessChat : 'om_root',
       headless: headless ? { id: headlessId, source: 'cli' } : undefined,
-      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakeCli, backendType: 'pty', prompt: '',
+      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakeCli, backendType: 'tmux', prompt: '',
       larkAppId: 'cli_current_app', larkAppSecret: headless ? '' : 'test-only-secret', locale: 'zh', larkToolBinding: true,
       triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'] },
       env: { PATH: `${botBin}:${process.env.PATH}` } });
@@ -246,7 +246,7 @@ process.stdout.write('Ready\\n'); setInterval(()=>{},1000);
     child.send!({ type: 'init', sessionId: 'sandbox-binding',
       chatId: headless ? headlessChat : 'oc_test', rootMessageId: headless ? headlessChat : 'om_root',
       headless: headless ? { id: headlessId, source: 'cli' } : undefined,
-      workingDir: join(root, 'work'), cliId: 'pi', cliPathOverride: fakeCli, backendType: 'pty', prompt: '',
+      workingDir: join(root, 'work'), cliId: 'pi', cliPathOverride: fakeCli, backendType: 'tmux', prompt: '',
       larkAppId: 'cli_current_app', larkAppSecret: headless ? '' : 'test-only-secret', sandbox: true, larkToolBinding: true,
       ...(v3Ephemeral ? { v3EphemeralLarkIdentity: true } : {}),
       sandboxPaths: { readOnly: [join(root, 'bot-bin')] },

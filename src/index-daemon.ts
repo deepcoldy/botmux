@@ -83,7 +83,7 @@ scrubInvokerTerminalEnv(process.env);
 // Re-pin TERM after the scrub, same constant as both pm2Env() entries:
 // deterministic instead of absent. Workers fork from this env, and the zmx
 // backend's fresh sessions inherit the create client's env verbatim (zmx has
-// no node-pty `name` forcing TERM) — left absent, every CLI in a zmx session
+// Bun.Terminal leaves TERM absent here; every CLI in a zmx session
 // fails supports-color detection and renders colorless.
 process.env.TERM = 'xterm-256color';
 

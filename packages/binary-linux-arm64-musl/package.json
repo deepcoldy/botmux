@@ -18,7 +18,10 @@
     "musl"
   ],
   "files": [
-    "botmux"
+    "botmux",
+    "LICENSE",
+    "LICENSE-herdr-core",
+    "THIRD-PARTY-NOTICES-herdr-core"
   ],
   "preferUnplugged": true,
   "publishConfig": {

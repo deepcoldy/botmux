@@ -4,6 +4,9 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { realpathSync } from 'node:fs';
+import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
+import { createRelayAdapter } from '../src/adapters/cli/relay.js';
+import { createSeedAdapter } from '../src/adapters/cli/seed.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { createCocoAdapter } from '../src/adapters/cli/coco.js';
 import { createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
@@ -209,10 +212,33 @@ describe('plugin MCP Gateway installer', () => {
     expect(ensureGatewayEntry(adapter).state).toBe('unchanged');
   });
 
-  it('merges only the owned Claude gateway entry', () => {
+  it('reports session delivery without creating a Claude state file', () => {
+    const adapter = createClaudeCodeAdapter();
+    const configured = { cliId: 'claude-code', state: 'configured' };
+    expect(inspectGatewayEntry(adapter)).toEqual(configured);
+    expect(ensureGatewayEntry(adapter)).toEqual(configured);
+    expect(existsSync(join(home, '.claude.json'))).toBe(false);
+  });
+
+  it('still installs the global entry for Seed and Relay', () => {
+    vi.stubEnv('RELAY_CONFIG_DIR', join(home, '.relay'));
+    const seed = join(home, 'seed', 'dist', 'cli.js');
+    mkdirSync(dirname(seed), { recursive: true });
+    writeFileSync(seed, '');
+    for (const adapter of [createSeedAdapter(seed), createRelayAdapter('/bin/relay')]) {
+      const args = adapter.buildArgs({ sessionId: 's1', resume: false, mcpGatewayActive: true });
+      expect(args).not.toContain('--mcp-config');
+      expect(ensureGatewayEntry(adapter).state).toBe('installed');
+      expect(inspectGatewayEntry(adapter)).toEqual({
+        cliId: adapter.id, state: 'configured', configPath: adapter.claudeStateJsonPath,
+      });
+    }
+  });
+
+  it('merges the global gateway entry for the Claude JSON format', () => {
     const path = join(home, '.claude.json');
     writeFileSync(path, JSON.stringify({ mcpServers: { keep: { command: 'keep' } }, theme: 'dark' }));
-    const adapter = { id: 'claude-code', mcpGateway: { format: 'claude-json' as const, configPath: path } };
+    const adapter = { id: 'relay', mcpGateway: { format: 'claude-json' as const, configPath: path } };
 
     expect(ensureGatewayEntry(adapter).state).toBe('installed');
     const installed = JSON.parse(readFileSync(path, 'utf8'));
@@ -237,7 +263,7 @@ describe('plugin MCP Gateway installer', () => {
     vi.unstubAllEnvs();
     vi.stubEnv('HOME', home);
     const path = join(home, '.claude.json');
-    const adapter = { id: 'claude-code', mcpGateway: { format: 'claude-json' as const, configPath: path } };
+    const adapter = { id: 'relay', mcpGateway: { format: 'claude-json' as const, configPath: path } };
 
     expect(ensureGatewayEntry(adapter).state).toBe('installed');
     const installed = JSON.parse(readFileSync(path, 'utf8'));
@@ -248,7 +274,7 @@ describe('plugin MCP Gateway installer', () => {
   it('does not overwrite a malformed JSON config', () => {
     const path = join(home, '.claude.json');
     writeFileSync(path, '{broken');
-    const adapter = { id: 'claude-code', mcpGateway: { format: 'claude-json' as const, configPath: path } };
+    const adapter = { id: 'relay', mcpGateway: { format: 'claude-json' as const, configPath: path } };
     const report = ensureGatewayEntry(adapter);
     expect(report.state).toBe('adapter-required');
     expect(report.warning).toBeTruthy();

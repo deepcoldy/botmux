@@ -451,14 +451,17 @@ describe('platform tunnel data bridge — flow control and shutdown', () => {
     // read and 575MB RSS on Bun. With the gate it stops after a few MB.
     const OFFER = 64 * 1024 * 1024;
     const block = Buffer.alloc(256 * 1024, 0xab);
+    let offeredByDashboard = 0;
     let readFromDashboard = 0;
 
-    // Dashboard stand-in: floods as fast as the bridge will read.
+    // Dashboard stand-in: floods as fast as the bridge will read. Counting
+    // socket.write() here would measure kernel/user-space buffering too (observed
+    // to reach 62MB while the bridge itself was held at 4MB), not actual reads.
     const srv = createServer((s) => {
       s.on('error', () => { /* peer teardown is normal */ });
       const pump = (): void => {
-        while (readFromDashboard < OFFER) {
-          readFromDashboard += block.length;
+        while (offeredByDashboard < OFFER) {
+          offeredByDashboard += block.length;
           if (!s.write(block)) { s.once('drain', pump); return; }
         }
       };
@@ -476,16 +479,33 @@ describe('platform tunnel data bridge — flow control and shutdown', () => {
     wss.on('connection', (sock) => { sockets.push(sock); sock.pause(); });
     const platformPort = (wss.address() as { port: number }).port;
 
-    // The bridge under test: production function, platform side stalled.
+    // The bridge under test: production function, platform side stalled. Measure
+    // the bytes the bridge itself reads and sends, not the dashboard's write buffer.
     const winner = new WebSocket(`ws://127.0.0.1:${platformPort}`, { perMessageDeflate: false });
     sockets.push(winner);
     await new Promise<void>((r, rej) => { winner.on('open', () => r()); winner.on('error', rej); });
+    let announceProbe!: () => void;
+    const firstProbe = new Promise<void>((r) => { announceProbe = r; });
+    const send = winner.send.bind(winner);
+    winner.send = ((data: Buffer, ...rest: unknown[]) => {
+      readFromDashboard += data.length;
+      return (send as (...args: unknown[]) => void)(data, ...rest);
+    }) as typeof winner.send;
+    const ping = winner.ping.bind(winner);
+    winner.ping = ((...args: unknown[]) => {
+      announceProbe();
+      return (ping as (...args: unknown[]) => void)(...args);
+    }) as typeof winner.ping;
     bridgeDataChannel(winner, tcpPort);
 
-    await new Promise<void>((r) => setTimeout(r, 3_000));
-    // A working gate stops within a few multiples of the 4MB watermark. Without one
-    // the bridge swallows the entire 64MB offer.
-    expect(readFromDashboard).toBeLessThan(OFFER / 2);
+    // The first ping is the protocol-level proof that the bridge crossed its
+    // watermark. The paused platform cannot answer it, so subsequent dashboard
+    // reads must stop rather than merely fit under an arbitrary buffer threshold.
+    await firstProbe;
+    const heldAt = readFromDashboard;
+    await new Promise<void>((r) => setTimeout(r, 100));
+    expect(readFromDashboard).toBe(heldAt);
+    expect(heldAt).toBeLessThan(OFFER / 2);
   }, 30_000);
 
   it('reassembles a fragmented ws payload instead of dropping all but the first piece', async () => {

@@ -1,11 +1,11 @@
-/** Verify native Antigravity paste through real PTY and Tmux transports in an isolated HOME. */
+/** Verify native Antigravity paste through real Bun.Terminal and Tmux transports in an isolated HOME. */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { execFileSync, fork } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
-import { spawn } from 'node-pty';
+import { spawn } from '../src/utils/pty.js';
 import { createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
 import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
@@ -77,7 +77,7 @@ function nativeInputs(marker: string): string[] {
 }
 
 /** Exercise the real adapter and one transport, with exact long-input receipt assertions. */
-async function verify(transport: 'pty' | 'tmux'): Promise<void> {
+async function verify(transport: 'hc' | 'tmux'): Promise<void> {
   const processStarted = performance.now();
   const selected = createAntigravityAdapter(bin);
   const args = selected.buildArgs({ sessionId: randomUUID(), resume: false, reattach: false, cliVersion: version, workingDir: cwd, model: values.model });
@@ -89,7 +89,7 @@ async function verify(transport: 'pty' | 'tmux'): Promise<void> {
   let ready: () => boolean;
   let screen: () => string;
   let close: () => void;
-  if (transport === 'pty') {
+  if (transport === 'hc') {
     const child = spawn(bin, args, { name: 'xterm-256color', cols: 160, rows: 40, cwd, env: probeEnv({ TERM: 'xterm-256color', NO_COLOR: '1' }) });
     let output = '';
     child.onData(chunk => { output = (output + chunk).slice(-32_000); });
@@ -137,7 +137,7 @@ async function verify(transport: 'pty' | 'tmux'): Promise<void> {
 }
 
 /** Measure the compiled production worker through native CLI readiness and exact input receipt. */
-async function verifyWorker(transport: 'pty' | 'tmux'): Promise<void> {
+async function verifyWorker(transport: 'hc' | 'tmux'): Promise<void> {
   const marker = `AGY_WORKER_${transport.toUpperCase()}_${randomUUID()}`;
   const prompt = `${marker} Reply only OK. Do not use tools.`;
   const started = performance.now();
@@ -188,10 +188,10 @@ async function verifyWorker(transport: 'pty' | 'tmux'): Promise<void> {
 }
 
 try {
-  await verify('pty');
+  await verify('hc');
   await verify('tmux');
   if (values.worker) {
-    await verifyWorker('pty');
+    await verifyWorker('hc');
     await verifyWorker('tmux');
   }
   const sourceAuthUnchanged = JSON.stringify(before) === JSON.stringify(authHashes());

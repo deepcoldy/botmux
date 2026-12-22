@@ -5,6 +5,7 @@
  * environment for the CLI probes it runs on behalf of that connection.
  */
 import type { BackendType } from '../../../adapters/backend/types.js';
+import { normalizeBackendType, parseEditableBackendType } from '../../../core/backend-type.js';
 import { validateCoreOnlyBotProfile, type CoreOnlyBotProfile } from '../../../core/core-only-bot-profile.js';
 import { isNativeGatewayReservedEnvKey, type NativeGatewayCoreProfile } from '../../../core/native-gateway-contract.js';
 import {
@@ -86,10 +87,12 @@ export function wecomManagedCoreProfileEnvironment(config: WecomManagedCoreConfi
     ...settings.botConfig,
     ...(config.message?.goalStatusCard !== undefined ? { goalStatusCard: config.message.goalStatusCard } : {}),
   });
+  const backend = parseEditableBackendType(normalizeBackendType(settings.backend));
+  if (!backend) throw new Error('wecom_invalid_backend');
   return {
     BOTMUX_CORE_BOT_CONFIG: JSON.stringify(profile),
     BOTMUX_CORE_CLI: settings.cli,
-    BOTMUX_CORE_BACKEND: settings.backend,
+    BOTMUX_CORE_BACKEND: backend,
     BOTMUX_CORE_WORKING_DIR: resolve(settings.workingDirectory),
     ...(settings.model ? { BOTMUX_CORE_MODEL: settings.model } : {}),
   };

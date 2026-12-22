@@ -376,7 +376,7 @@ export interface KimiCacheExpirySupportSnapshot {
  *  unset = the default local backend), in a session botmux owns. */
 export function supportsKimiCacheExpiryAutoCompact(s: KimiCacheExpirySupportSnapshot): boolean {
   return s.cliId === 'kimi'
-    && (s.backendType === undefined || s.backendType === 'pty' || s.backendType === 'tmux' || s.backendType === 'hc')
+    && (s.backendType === undefined || s.backendType === 'tmux' || s.backendType === 'hc')
     && !s.adopted && !s.headless && !s.vcMeetingReceiver;
 }
 

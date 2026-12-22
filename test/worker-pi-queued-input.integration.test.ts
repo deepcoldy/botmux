@@ -133,7 +133,7 @@ setInterval(() => {}, 1000);
     child.send({
       type: 'init', sessionId: 'sid-pi-queued', chatId: 'oc_test', rootMessageId: 'om_root',
       workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, cliSessionId,
-      backendType: 'pty', prompt: 'first task', larkAppId: 'app_test', larkAppSecret: 'test-only',
+      backendType: 'tmux', prompt: 'first task', larkAppId: 'app_test', larkAppSecret: 'test-only',
       turnId: 'om_first',
     } satisfies DaemonToWorker);
     // Join all chunks before matching: a log marker can be split across stdout

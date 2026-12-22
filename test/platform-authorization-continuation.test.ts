@@ -69,6 +69,60 @@ describe('platform authorization continuation', () => {
     expect(continueAfter).toHaveBeenCalledOnce();
   });
 
+  it.each([false, true])('keeps a wider wait on the same turn (deferStart=%s)', async deferStart => {
+    const wide = vi.fn().mockResolvedValueOnce(pending()).mockResolvedValue(ready());
+    const narrow = vi.fn(async () => ready());
+    const first = registration(wide, { tools: ['lark-cli', 'bytedcli'], deferStart });
+    const next = registration(narrow, { requestId: 'cr_lark', tools: ['lark-cli'], preserveWiderWait: true });
+    expect(controller.register(first)).toBe(true);
+    expect(controller.register(next)).toBe(false);
+    if (deferStart) {
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(wide).not.toHaveBeenCalled();
+      expect(controller.registrationCurrent(first)).toBe(true);
+      expect(controller.start(first)).toBe(true);
+    }
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(narrow).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(1);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(wide).toHaveBeenCalledTimes(2);
+    expect(continueAfter).toHaveBeenCalledOnce();
+    expect(controller.size()).toBe(0);
+    // 被拒的窄请求没有终止记录，宽请求完成后仍可重新注册。
+    expect(controller.register(next)).toBe(true);
+  });
+
+  it('keeps the attended fence when a manual duplicate starts first', async () => {
+    let current = true;
+    const status = vi.fn(async () => ready());
+    const attended = registration(status, { deferStart: true, isCurrent: () => current });
+    const manual = registration(status, { deferStart: true, autoContinue: false });
+    expect(controller.register(attended)).toBe(true);
+    expect(controller.register(manual)).toBe(true);
+    expect(controller.start(manual)).toBe(true);
+    current = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(status).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it.each([
+    { first: ['lark-cli'], second: ['lark-cli', 'bytedcli'] },
+    { first: ['lark-cli', 'bytedcli'], second: ['lark-cli'] },
+    { first: ['lark-cli', 'bytedcli'], second: undefined },
+    { first: undefined, second: ['lark-cli'] },
+  ])('allows replacement from $first to $second', async ({ first, second }) => {
+    const oldStatus = vi.fn(async () => pending());
+    register(oldStatus, { tools: first });
+    expect(register(async () => ready(), { requestId: 'cr_next', tools: second })).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(oldStatus).not.toHaveBeenCalled();
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
   it('keeps retryable continuation outcomes on the same single-flight wait', async () => {
     continueAfter.mockResolvedValueOnce('turn_in_progress').mockResolvedValueOnce('submitted');
     const status = vi.fn(async () => ready());
@@ -355,7 +409,7 @@ describe('platform authorization continuation', () => {
       deferStart: true, autoContinue: true, refresh: attendedRefresh, completeCard: attendedCard,
     });
     const manual = registration(vi.fn(async () => ready()), {
-      deferStart: true, autoContinue: false, refresh: manualRefresh, completeCard: manualCard,
+      deferStart: true, autoContinue: false, openId: 'ou_manual', refresh: manualRefresh, completeCard: manualCard,
     });
     expect(controller.register(attended)).toBe(true);
     expect(controller.register(manual)).toBe(true);
@@ -370,6 +424,7 @@ describe('platform authorization continuation', () => {
     expect(manualCard).toHaveBeenCalledWith('submitted');
     expect(attendedCard).not.toHaveBeenCalled();
     expect(continueAfter).toHaveBeenCalledOnce();
+    expect(continueAfter.mock.calls[0][1].wait.openId).toBe(attended.openId);
   });
 
   it('does not cancel an already activated wait when a duplicate delivery fails', async () => {

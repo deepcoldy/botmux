@@ -275,7 +275,7 @@ setInterval(() => {}, 1_000);
   child.stderr?.on('data', chunk => logs.push(chunk.toString()));
   child.send({
     type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
-    workingDir: dataDir, cliId, cliPathOverride: fakeCli, backendType: 'pty',
+    workingDir: dataDir, cliId, cliPathOverride: fakeCli, backendType: 'tmux',
     ...(!truncatedLong ? { cliSessionId: nativeId } : {}),
     ...(isQuotaWithFooter ? { cliVersion: '1.5.15' } : truncatedLong ? { cliVersion: '1.5.4' } : {}),
     antigravityQuotaHistory,

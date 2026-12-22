@@ -77,7 +77,7 @@ export interface AwaySummaryFocusLaunch {
 export function awaySummaryFocusRefusal(launch: AwaySummaryFocusLaunch): string | undefined {
   if (launch.cliId !== 'claude-code') return 'not Claude Code';
   if (launch.adoptMode) return 'adopted pane';
-  if (launch.backendType !== 'tmux' && launch.backendType !== 'pty') return `${launch.backendType ?? 'unknown'} backend`;
+  if (launch.backendType !== 'tmux' && launch.backendType !== 'hc') return `${launch.backendType ?? 'unknown'} backend`;
   if (!cliVersionAtLeast(launch.cliVersion, AWAY_SUMMARY_FOCUS_MIN_VERSION)) {
     return `version ${JSON.stringify(launch.cliVersion?.split('\n')[0] ?? 'unknown')} < ${AWAY_SUMMARY_FOCUS_MIN_VERSION}`;
   }

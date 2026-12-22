@@ -6,12 +6,12 @@ import { resolve } from 'node:path';
  * The Linux glibc FLOOR is a shipped-artifact property that nothing in the
  * packaging metadata can express.
  *
- * `pty.node` is embedded into the binary at compile time and node-pty has no linux
- * prebuild, so it is compiled against whatever glibc the BUILDER runs. When
- * `ubuntu-latest` moved to 24.04 the shipped floor silently rose to GLIBC_2.34 —
- * nothing failed at build time, nothing failed on the runner, and the binary died
- * at dlopen on any host older than that (Debian 10 / CentOS 8, both still inside
- * Node 22's own glibc 2.28 support window).
+ * The bundled Bun runtime, optional canvas native, and optional native status relay
+ * inherit the BUILDER's glibc floor. When `ubuntu-latest` moved to 24.04 the shipped
+ * floor silently rose to GLIBC_2.34 — nothing failed at build time or on the runner,
+ * but the binary could not start on an older host (Debian 10 / CentOS 8, both still
+ * inside Node 22's own glibc 2.28 support window). herdr-core is statically linked
+ * on Linux and does not relax the floor required by the Bun runtime itself.
  *
  * Two properties therefore have to hold, and neither is visible in a normal test:
  *   1. PRODUCTION: Linux binaries are built on glibc 2.28 and the embedded native's
@@ -29,9 +29,8 @@ import { resolve } from 'node:path';
  *                                                again, which is THIS bug
  *   • the readelf floor assertion goes away    → builds on 2.28 but no longer
  *                                                proves what it produced
- *   • the built binary is never executed       → compiles but the native is never
- *                                                dlopen'd, and dlopen is the
- *                                                failure mode
+ *   • the built binary is never executed       → compiles but runtime/native loading
+ *                                                is never exercised on the floor
  *
  * MEASURED, and the reason this file exists: blanking all three `glibc_baseline`
  * values in release.yml reverts Linux releases to the broken path, and the 27
@@ -82,13 +81,15 @@ describe('scripts/build-linux-glibc-baseline.sh — the floor is built AND prove
     );
   });
 
-  it('MECHANISM: asserts the embedded native does not exceed the floor', () => {
+  it('MECHANISM: asserts the optional native helper does not exceed the floor', () => {
     // THE load-bearing assertion. Building on 2.28 makes the right native *likely*;
     // reading the symbol versions back out of the artifact is what makes it PROVEN.
     // (`libc: glibc` in npm metadata cannot express this, which is the whole reason
     // the floor regressed unnoticed.)
     expect(BUILDER_CODE).toMatch(/readelf[\s\S]*GLIBC_/);
-    expect(BUILDER_CODE).toMatch(/pty\.node/);
+    expect(BUILDER_CODE).not.toMatch(/pty\.node/);
+    // No native PTY linkage remains to assert. The release still verifies any
+    // explicitly built native relay against the floor before it leaves /out.
     // The comparison must be against the floor, and must FAIL CLOSED. Anchor on the
     // refusal, not on the arithmetic: `sort -V` is one valid way to compare, and
     // pinning it would be a means-level assertion.
@@ -96,10 +97,8 @@ describe('scripts/build-linux-glibc-baseline.sh — the floor is built AND prove
   });
 
   it('EXECUTES the binary it produced, in the same environment', () => {
-    // Compiling proves the native was found; only RUNNING it proves the native
-    // loads. dist/cli.js statically imports node-pty through the backends and
-    // node-pty dlopens at module scope, so "the binary ran at all" already covers
-    // dlopen — which is precisely the failure this suite exists for.
+    // Compiling proves the assets were found; only RUNNING the result exercises
+    // the Bun runtime and embedded terminal/hc paths on the glibc floor.
     expect(BUILDER_CODE).toMatch(/smoke-bun-binary\.mjs/);
   });
 

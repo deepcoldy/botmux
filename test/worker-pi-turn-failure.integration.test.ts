@@ -101,7 +101,7 @@ setInterval(() => {}, 1000);
     child.send({
       type: 'init', sessionId: 'sid-pi-fail', chatId: 'oc_test', rootMessageId: 'om_root',
       workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, cliSessionId,
-      backendType: 'pty', prompt: 'review the PR', larkAppId: 'app_test', larkAppSecret: 'test-only',
+      backendType: 'tmux', prompt: 'review the PR', larkAppId: 'app_test', larkAppSecret: 'test-only',
       turnId: 'om_pi_turn',
     } satisfies DaemonToWorker);
     await waitUntil(() => logs.some(line => line.includes('Codex bridge fresh-empty:')), logs, WORKER_BOOT_TIMEOUT_MS);

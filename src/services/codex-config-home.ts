@@ -45,7 +45,7 @@ export function validateCodexConfigHome(cfg: CodexConfigHomeLaunch): string | un
       || (cfg.sandbox && cfg.sandbox !== 'off') || cfg.readIsolation
       || cfg.wrapperCli || cfg.cliLaunchMode || cfg.existingAppServer
       || cfg.existingAppServerEndpoint || cfg.adoptMode
-      || (cfg.backendType && !['pty', 'tmux'].includes(cfg.backendType))) {
+      || (cfg.backendType && !['tmux', 'hc'].includes(cfg.backendType))) {
     throw new Error('Codex cliConfigDir requires managed local pty/tmux without another home owner, sandbox or external launcher');
   }
   const home = resolve(expandHomePath(dir));

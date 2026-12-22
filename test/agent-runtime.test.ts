@@ -33,7 +33,6 @@ import {
 import { runtimePluginActive, runtimePluginSandboxConflict, runtimePluginSetting } from '../src/core/runtime-plugin-setting.js';
 import { BOTMUX_INJECTED_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../src/utils/child-env.js';
 import { buildBotWorkerEnv, buildSessionChildEnv, botInjectedEnv } from '../src/core/env-policy.js';
-import { ptyChildEnv } from '../src/adapters/backend/pty-backend.js';
 import { strictPaneEnvArgs } from '../src/adapters/backend/strict-env.js';
 import { planChildSpawnEnv } from '../src/core/child-spawn-env.js';
 import { dshTuiResumeScope } from '../src/core/dsh-tui-env.js';
@@ -1536,7 +1535,7 @@ describe('runtime plugin env through the PTY and tmux backends', () => {
   const backendEnvs = (env: Record<string, string>) => {
     const [, ...pairs] = strictPaneEnvArgs(spawnOpts(env));
     const pane = Object.fromEntries(pairs.map(pair => [pair.slice(0, pair.indexOf('=')), pair.slice(pair.indexOf('=') + 1)]));
-    return [ptyChildEnv(spawnOpts(env)), pane];
+    return [env, pane];
   };
   const forward = (base: NodeJS.ProcessEnv, botEnv: Record<string, string>) =>
     freezeRuntimeHostEnv({ ...composeRuntimeHookEnv(base, botEnv) }, base);

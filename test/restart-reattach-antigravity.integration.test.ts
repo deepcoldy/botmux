@@ -20,10 +20,10 @@
  * survive), then a fresh daemon session object forks the next generation.
  */
 import { randomUUID } from 'node:crypto';
-import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../src/im/lark/client.js', async importOriginal => ({
@@ -35,7 +35,6 @@ vi.mock('../src/im/lark/client.js', async importOriginal => ({
   deleteMessage: vi.fn(async () => {}),
 }));
 
-import { preferredManagedTmuxSocket } from '../src/adapters/backend/tmux-socket.js';
 import * as bots from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { controllerForSession } from '../src/core/session-controller.js';
@@ -46,6 +45,7 @@ import * as sessionStore from '../src/services/session-store.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
+import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 
@@ -61,12 +61,16 @@ let previousDataDir: string | undefined;
 let closeContract: (() => void) | undefined;
 
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } }
+  const failures: unknown[] = [];
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    try { await cleanup(); } catch (error) { failures.push(error); }
+  }
   closeContract?.(); closeContract = undefined;
   workerPool.__testOnly_resetOrdinaryImDeliveries();
   if (previousDataDir !== undefined) config.session.dataDir = previousDataDir;
   previousDataDir = undefined;
   vi.restoreAllMocks();
+  if (failures.length) throw new Error(failures.map(error => String(error)).join('\n'));
 });
 
 const sleep = (ms: number) => new Promise(done => setTimeout(done, ms));
@@ -180,12 +184,14 @@ function liveAntigravitySession(opts: { plainBusy?: boolean } = {}) {
     for (const pid of new Set(readEvents().map(e => e.pid as number))) {
       try { process.kill(pid, 'SIGKILL'); } catch { /* exited */ }
     }
-    // Never a bare kill-server: managed sessions live on the dedicated socket under this root.
-    for (const name of new Set(['default', preferredManagedTmuxSocket() ?? 'default'])) {
-      const socket = join(root, `tmux-${process.getuid?.() ?? 0}`, name);
-      try { execFileSync('tmux', ['-S', socket, 'kill-server'], { env: privateTmuxEnv(root), stdio: 'ignore' }); } catch { /* gone */ }
-    }
-    rmSync(root, { recursive: true, force: true });
+    // Never delete a live or unverifiable server's socket root. The settled
+    // helper waits for pending starts and removes the root only after every
+    // private server is provably dead.
+    const tmuxEnv = privateTmuxEnv(root);
+    const errors = cleanupPrivateTmuxRoot(root, tmuxEnv, ['default', 'botmux'], {
+      registryRoot: process.env.BOTMUX_TMUX_SERVER_LOG ? dirname(process.env.BOTMUX_TMUX_SERVER_LOG) : undefined,
+    });
+    if (errors.length) throw new Error(errors.join('\n'));
   });
 
   previousDataDir = config.session.dataDir;

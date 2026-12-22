@@ -8,7 +8,8 @@
  */
 import { type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -16,6 +17,7 @@ import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { probeHostCredentialIsolationMechanism } from '../src/adapters/backend/sandbox.js';
 import { DSH_TEST_READY_FLUSH_BARRIER_ENV, dshTestReadyFlushBarrierContent } from '../src/services/dsh-test-barrier.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
+import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 
 // Dep gate for the sandbox case (same shape as sandbox.test.ts): the direct
 // sandbox must actually ESTABLISH bwrap's namespaces (--unshare-user & co.),
@@ -34,6 +36,7 @@ if (!sandboxHost.supported) {
 
 const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
+const tmuxSessions = new Set<string>();
 
 async function stopChild(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
@@ -48,6 +51,8 @@ async function stopChild(child: ChildProcess): Promise<void> {
 afterEach(async () => {
   await Promise.all([...children].map(stopChild));
   children.clear();
+  for (const session of tmuxSessions) killWorkerTmuxSession(session);
+  tmuxSessions.clear();
   for (const dir of tempDirs) {
     try { rmSync(dir, { recursive: true, force: true }); }
     catch { /* sandbox may leave root-owned mount points; best effort */ }
@@ -98,7 +103,8 @@ describe('dsh worker final_output integration', () => {
     copyFileSync(resolve('test/fixtures/fake-dsh-server.mjs'), fakeDsh);
     chmodSync(fakeDsh, 0o755);
 
-    const sessionId = `dsh-it-${randomBytes(4).toString('hex')}-${process.pid}`;
+    const sessionId = `${randomBytes(4).toString('hex')}-dsh-it-${process.pid}`;
+    tmuxSessions.add(`bmx-${sessionId.slice(0, 8)}`);
     const logs: string[] = [];
     const messages: WorkerToDaemon[] = [];
     const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
@@ -135,7 +141,7 @@ describe('dsh worker final_output integration', () => {
       workingDir: resolve('.'),
       cliId: 'dsh',
       cliPathOverride: fakeDsh,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '<user_message>你好 dsh</user_message>',
       larkAppId: 'app_dsh_it',
       larkAppSecret: 'secret',
@@ -218,8 +224,16 @@ describe('dsh worker final_output integration', () => {
     copyFileSync(resolve('test/fixtures/fake-dsh-server.mjs'), fakeDsh);
     chmodSync(fakeDsh, 0o755);
     const fakeLog = join(root, 'fake-dsh.jsonl');
+    const runnerWithBarrier = join(root, 'dsh-runner-with-barrier.mjs');
+    // The tmux transport intentionally strips unlisted BOTMUX_* variables.
+    // Restore this test-only switch inside the runner process, then execute the
+    // real source runner; the fake server inherits the same setting from it.
+    writeFileSync(runnerWithBarrier,
+      `process.env[${JSON.stringify(DSH_TEST_READY_FLUSH_BARRIER_ENV)}] = '1';\n`
+      + `await import(${JSON.stringify(pathToFileURL(resolve('src/dsh-runner.ts')).href)});\n`);
 
-    const sessionId = `dsh-to-${randomBytes(4).toString('hex')}-${process.pid}`;
+    const sessionId = `${randomBytes(4).toString('hex')}-dsh-to-${process.pid}`;
+    tmuxSessions.add(`bmx-${sessionId.slice(0, 8)}`);
     const logs: string[] = [];
     const messages: WorkerToDaemon[] = [];
     const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
@@ -230,7 +244,7 @@ describe('dsh worker final_output integration', () => {
         DSH_HOME: join(root, '.dsh'),
         NODE_ENV: 'test',
         NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=tsx'].filter(Boolean).join(' '),
-        BOTMUX_TEST_DSH_RUNNER_PATH: resolve('src/dsh-runner.ts'),
+        BOTMUX_TEST_DSH_RUNNER_PATH: runnerWithBarrier,
         SESSION_DATA_DIR: root,
         BOTMUX_SESSION_ID: sessionId,
         LARK_APP_ID: 'app_dsh_to',
@@ -266,7 +280,7 @@ describe('dsh worker final_output integration', () => {
         workingDir: resolve('.'),
         cliId: 'dsh',
         cliPathOverride: fakeDsh,
-        backendType: 'pty',
+        backendType: 'tmux',
         prompt: '<user_message>跑一个很长的任务</user_message>',
         larkAppId: 'app_dsh_to',
         larkAppSecret: 'secret',
@@ -309,7 +323,8 @@ describe('dsh worker final_output integration', () => {
     copyFileSync(resolve('test/fixtures/fake-dsh-server.mjs'), fakeDsh);
     chmodSync(fakeDsh, 0o755);
 
-    const sessionId = `dsh-sb-${randomBytes(4).toString('hex')}-${process.pid}`;
+    const sessionId = `${randomBytes(4).toString('hex')}-dsh-sb-${process.pid}`;
+    tmuxSessions.add(`bmx-${sessionId.slice(0, 8)}`);
     const logs: string[] = [];
     const messages: WorkerToDaemon[] = [];
     const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
@@ -346,7 +361,7 @@ describe('dsh worker final_output integration', () => {
       workingDir: resolve('.'),
       cliId: 'dsh',
       cliPathOverride: fakeDsh,
-      backendType: 'pty',
+      backendType: 'tmux',
       sandbox: true,
       prompt: '<user_message>沙盒测试</user_message>',
       larkAppId: 'app_dsh_sb',

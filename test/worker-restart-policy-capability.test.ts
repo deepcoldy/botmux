@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
-import { isBunRuntime, spawnTsScript } from './helpers/ts-runner.js';
+import { spawnTsScript } from './helpers/ts-runner.js';
 import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 
 type Origin = Extract<WorkerToDaemon, { type: 'managed_turn_origin' }>;
@@ -27,7 +27,6 @@ const tempDirs = new Set<string>();
 const tmuxSessions = new Set<string>();
 let sequence = 0;
 const tmuxAvailable = probeTmuxFunctional().ok;
-const directPtyUnavailableInBun = isBunRuntime();
 
 async function waitFor(
   harness: Harness,
@@ -64,7 +63,7 @@ function revokesSince(harness: Harness, index: number): OriginRevoke[] {
     .filter((message): message is OriginRevoke => message.type === 'managed_turn_origin_revoked');
 }
 
-function startWorker(backendType: 'pty' | 'tmux' | 'mojo', opts: { initialAtMostOnce?: boolean } = {}): Harness {
+function startWorker(backendType: 'tmux' | 'mojo', opts: { initialAtMostOnce?: boolean } = {}): Harness {
   const root = mkdtempSync(join(tmpdir(), 'botmux-restart-policy-'));
   tempDirs.add(root);
   const launchCount = join(root, 'launch-count');
@@ -187,10 +186,10 @@ afterEach(async () => {
 });
 
 describe('worker restart policy capability lifecycle', () => {
-  it.skipIf(directPtyUnavailableInBun)(
+  it(
     'keeps worker-generation policy authority across natural crash recovery',
     async () => {
-    const harness = startWorker('pty', { initialAtMostOnce: true });
+    const harness = startWorker('tmux', { initialAtMostOnce: true });
     const before = await waitForInitialOrigin(harness);
     const crashMessageIndex = harness.messages.length;
 
@@ -199,6 +198,10 @@ describe('worker restart policy capability lifecycle', () => {
       harness,
       () => harness.messages.some(message => message.type === 'claude_exit'),
       'natural backend crash',
+      // Unlike the removed direct PTY backend, tmux confirms a natural pane
+      // death through consecutive probes with backoff. Leave room for that
+      // debounce and for a scheduler-starved full-suite worker.
+      60_000,
     );
     rmSync(harness.crashSignal!);
     harness.child.send({ type: 'restart', attemptId: 'natural-crash-recovery' } satisfies DaemonToWorker);
@@ -235,11 +238,11 @@ describe('worker restart policy capability lifecycle', () => {
     expect(crashRevokes.some(message => message.capability === before.capability)).toBe(true);
     expect(crashRevokes.every(message => message.policyCapability === undefined)).toBe(true);
     },
-    45_000,
+    120_000,
   );
 
   it('revokes policy authority when the worker generation tears down', async () => {
-    const harness = startWorker('pty');
+    const harness = startWorker('tmux');
     const before = await waitForInitialOrigin(harness);
     const teardownMessageIndex = harness.messages.length;
 

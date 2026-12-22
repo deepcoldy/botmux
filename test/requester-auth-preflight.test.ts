@@ -100,7 +100,7 @@ describe('preflightRequesterAuth admission shape', () => {
 });
 
 describe('preflightRequesterAuth warnings', () => {
-  it('warns the exact requester for each local needs-login tool and claims the signature', async () => {
+  it('warns the exact requester for each local needs-login tool and claims the cause', async () => {
     const { ds } = session('ou_warn_1');
     const query = vi.fn(async () => toolStatus());
     const claim = vi.fn(() => true);
@@ -112,7 +112,7 @@ describe('preflightRequesterAuth warnings', () => {
       ['app-1', 'ou_warn_1', 'bytedcli'],
       ['app-1', 'ou_warn_1', 'lark-cli'],
     ]);
-    for (const call of claim.mock.calls) expect(typeof call[3]).toBe('string');
+    for (const call of claim.mock.calls) expect(call[3]).toBe('needs-login');
     expect(notify).toHaveBeenCalledTimes(2);
     expect(notify.mock.calls[0]![0]).toBe('app-1');
     expect(notify.mock.calls[0]![1]).toBe('ou_warn_1');
@@ -179,6 +179,22 @@ describe('preflightRequesterAuth warnings', () => {
     expect(claim.mock.calls.map(call => call[2])).toEqual(['bytedcli']);
     expect(notify).toHaveBeenCalledTimes(1);
     expect(String(notify.mock.calls[0]![2])).toContain('bytedcli');
+  });
+
+  it('claims the same cause when only the expiry time moved, and resolves only a proven login', async () => {
+    const claim = vi.fn(() => true); const resolve = vi.fn(); const notify = vi.fn(async () => 'msg');
+    for (const [index, minutes] of [5, 7].entries()) {
+      const { ds } = session(`ou_rollover_${index}`);
+      const status = toolStatus({
+        state: 'authorized', basis: 'expiry-check', expiresAt: new Date(NOW + minutes * 60_000).toISOString(),
+      });
+      status.tools['lark-cli'] = { state: 'unknown', basis: 'file-present' };
+      await preflightRequesterAuth(ds, {
+        config: localConfig(), query: vi.fn(async () => status), claim, resolve, notify, now: () => NOW,
+      });
+    }
+    expect(claim.mock.calls.map(call => call.slice(2))).toEqual([['bytedcli', 'expiring'], ['bytedcli', 'expiring']]);
+    expect(resolve.mock.calls.map(call => call[2])).toEqual(['bytedcli', 'bytedcli']);
   });
 
   it('keeps the per-tool source boundary when sources differ by capability', async () => {

@@ -86,8 +86,8 @@ export function buildTurnParticipantsFrom(
 
 export type SessionReplyTarget =
   | { mode: 'plain'; chatId: string }
-  | { mode: 'thread'; rootMessageId: string }
-  | { mode: 'quote'; rootMessageId: string };
+  | { mode: 'thread'; rootMessageId: string; chatId?: string }
+  | { mode: 'quote'; rootMessageId: string; chatId?: string };
 
 /** Stable key for one visible Lark destination. Keep the reply mode in the key:
  * a quoted top-level reply and a reply inside that message's thread share the

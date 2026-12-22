@@ -1,14 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { probeHostCredentialIsolationMechanism } from '../src/adapters/backend/sandbox.js';
 import { STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
+import { privateTmuxEnv } from './helpers/private-tmux-env.js';
+import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
-// Real Linux worker + bwrap + PTY, no mocks of the adapter, procfs, history,
+// Real Linux worker + bwrap + tmux pane, no mocks of the adapter, procfs, history,
 // transcript reader or emit path. The provider is a hermetic Python fixture:
 // no model, network, credentials, or IM transport is involved.
 const supported = process.platform === 'linux'
@@ -46,7 +49,7 @@ def report(event, **fields):
   f.write(json.dumps(dict(event=event, **fields)) + '\\n')
 report('ready', namespace=os.readlink('/proc/self/ns/mnt'), dumpable=libc.prctl(3, 0, 0, 0, 0))
 tty.setraw(0)
-sys.stdout.write('\\x1b[?2004h╭──────────────────────────────╮\\r\\n│ >_ OpenAI Codex (v0.163.0)   │\\r\\n│ model: fixture              │\\r\\n│ directory: /work            │\\r\\n╰──────────────────────────────╯\\r\\n› ')
+sys.stdout.write('\\x1b[?2004h╭──────────────────────────────╮\\r\\n│ >_ OpenAI Codex (v0.163.0)   │\\r\\n│ model: fixture              │\\r\\n│ directory: /work            │\\r\\n╰──────────────────────────────╯\\r\\n› \\x1b7\\r\\n  fixture · /work\\x1b8')
 sys.stdout.flush()
 pending = ''
 while True:
@@ -70,12 +73,13 @@ while True:
 `, { mode: 0o755 });
 
     const sessionId = randomUUID();
+    const tmuxSocket = `codex-sandbox-${sessionId.slice(0, 8)}`;
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
-    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, SHELL: '/bin/sh', SESSION_DATA_DIR: data,
-      BOTS_CONFIG: bots, BOTMUX_NO_CLAIM: '1' };
+    const env = privateTmuxEnv(root, { ...process.env, HOME: root, SHELL: '/bin/sh', SESSION_DATA_DIR: data,
+      BOTS_CONFIG: bots, BOTMUX_NO_CLAIM: '1', BOTMUX_TMUX_SOCKET: tmuxSocket });
     for (const key of Object.keys(env)) {
-      if (key.startsWith('BOTMUX_') && key !== 'BOTMUX_NO_CLAIM') delete env[key];
+      if (key.startsWith('BOTMUX_') && key !== 'BOTMUX_NO_CLAIM' && key !== 'BOTMUX_TMUX_SOCKET') delete env[key];
     }
     const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
       cwd: resolve('.'), env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -98,7 +102,7 @@ while True:
     };
     try {
       child.send({ type: 'init', sessionId, chatId: 'oc_fixture', rootMessageId: 'om_fixture',
-        workingDir: work, cliId: 'codex', cliPathOverride: bin, backendType: 'pty',
+        workingDir: work, cliId: 'codex', cliPathOverride: bin, backendType: 'tmux',
         sandbox: 'oncall', sandboxNetwork: true, apiOnly: true,
         loadedBotsConfigPath: bots, loadedBotsConfigProvenance: 'loaded',
         prompt: '<user_message>Run the isolated fixture</user_message>', turnId: 'om_input',
@@ -127,8 +131,17 @@ while True:
       const stopped = new Promise<void>(done => child.once('exit', () => done()));
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
       await Promise.race([stopped, new Promise<void>(done => setTimeout(done, 5_000))]);
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await Promise.race([stopped, new Promise<void>(done => setTimeout(done, 5_000))]);
+      }
+      const tmuxErrors = cleanupPrivateTmuxRoot(root, env, [tmuxSocket, 'default', 'botmux'], {
+        registryRoot: process.env.BOTMUX_TMUX_SERVER_LOG ? dirname(process.env.BOTMUX_TMUX_SERVER_LOG) : undefined,
+        // oncall's deny-mask is mode 000; reopen it before recursive deletion
+        // on a non-root CI uid, with the helper's mount guard intact.
+        removeDir: rmSandboxScratch,
+      });
+      if (tmuxErrors.length) throw new Error(tmuxErrors.join('\n'));
     }
   }, delayedFinalMs + 50_000);
 });

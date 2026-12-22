@@ -7,14 +7,18 @@ import {
   getCredentialRequestStatus,
 } from '../platform/credential-request-client.js';
 import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { personOf } from '../services/person-directory.js';
 import { sendEphemeralCard, sendUserMessage, updateMessage } from '../im/lark/client.js';
 import { buildPlatformAuthorizationCard } from '../im/lark/platform-authorization-card.js';
 import { localeForBot } from '../i18n/index.js';
 import { retryTransientTurnIdentity } from './turn-cli-identity.js';
 import { recallProvenIdentityContent } from './cli-identity.js';
+import { isLarkToolBound } from './lark-tool-binding.js';
 import {
   activePlatformCredentialBindingKey,
   platformBindingUrlForTransport,
+  resolvePlatformIdentity,
 } from './platform-credential-source.js';
 import { findActiveBySessionId } from './worker-pool.js';
 import {
@@ -24,12 +28,14 @@ import {
 
 export interface DirectPlatformAuthorizationDeliveryOptions {
   ds: DaemonSession;
-  botConfig: Pick<BotConfig, 'larkAppId' | 'larkTransport' | 'triggerUserAuth'>;
+  botConfig: Pick<BotConfig, 'larkAppId' | 'larkTransport' | 'triggerUserAuth' | 'larkToolBinding'>;
   openId: string;
   /** Identity publication turn for the selected speaker. */
   turnId: string;
   /** Original attended CLI turn. Omit for schedule-creation prechecks. */
   continuationTurnId?: string;
+  /** 仅供 /lark-tool-identity 的本人回合按需校验绑定的 Lark 身份。 */
+  boundLarkOnDemand?: boolean;
   sessionDataDir: string;
   isCurrent?: () => boolean;
   schedule?: boolean;
@@ -55,10 +61,16 @@ export function directPlatformAuthorizationDelivery(
   const selectedPlatformUrl = platformBindingUrlForTransport(botConfig.larkTransport);
   const bindingKey = activePlatformCredentialBindingKey(selectedPlatformUrl);
   const policyKey = JSON.stringify(botConfig.triggerUserAuth ?? null);
+  const authEpoch = options.boundLarkOnDemand === true ? readCliAuthEpoch(openId) : undefined;
+  const initialUnionId = options.boundLarkOnDemand === true ? personOf(openId)?.unionId : undefined;
+  const initialUnionEpoch = initialUnionId ? readCliAuthEpoch(initialUnionId) : undefined;
+  const larkBindingEnabled = botConfig.larkToolBinding !== false;
   const authorizationRouteCurrent = () => {
     try {
       const live = getBot(ds.larkAppId).config;
       return live.larkAppId === botConfig.larkAppId
+        && (authEpoch === undefined || (readCliAuthEpoch(openId) === authEpoch
+          && (live.larkToolBinding !== false) === larkBindingEnabled))
         && JSON.stringify(live.triggerUserAuth ?? null) === policyKey
         && activePlatformCredentialBindingKey(platformBindingUrlForTransport(live.larkTransport)) === bindingKey;
     } catch { return false; }
@@ -80,8 +92,17 @@ export function directPlatformAuthorizationDelivery(
     }
   };
 
-  return async request => {
-    const autoContinue = !!continuationTurnId && !schedule;
+  const deliver: NonNullable<PlatformAuthorizationRequestArgs['inPlaceDelivery']> = async request => {
+    const autoContinue = !!continuationTurnId && !schedule && request.tools.length > 0;
+    // 优先沿用最早的身份快照，不能把请求在途期间的跨应用撤权当成新基线。
+    const unionId = options.boundLarkOnDemand === true
+      ? initialUnionId ?? request.unionId ?? personOf(openId)?.unionId : undefined;
+    const unionEpoch = initialUnionId ? initialUnionEpoch
+      : unionId ? (request.unionId === unionId ? request.unionEpoch : undefined) ?? readCliAuthEpoch(unionId) : undefined;
+    const unionConsistent = !initialUnionId || !request.unionId || request.unionId === initialUnionId;
+    const requestCurrent = () => waitCurrent() && unionConsistent
+      && (unionId === undefined || (unionEpoch !== undefined && readCliAuthEpoch(unionId) === unionEpoch));
+    if (options.boundLarkOnDemand === true && !requestCurrent()) throw new Error('authorization context changed');
     const binding = readPlatformBinding();
     const machineName = binding?.name || binding?.machineId || 'this machine';
     let botName = ds.larkAppId;
@@ -90,7 +111,7 @@ export function directPlatformAuthorizationDelivery(
     let delivery: { kind: 'ephemeral' | 'message'; messageId: string };
     const completeCard = async (completion: AuthorizationCompletion) => {
       const done = buildPlatformAuthorizationCard({ ...cardInput, completion }, locale);
-      const beforeWrite = () => { if (!waitCurrent()) throw new Error('authorization wait superseded'); };
+      const beforeWrite = () => { if (!requestCurrent()) throw new Error('authorization wait superseded'); };
       if (delivery.kind === 'message') {
         try {
           await updateMessage(ds.larkAppId, delivery.messageId, done, { beforeWrite });
@@ -113,7 +134,9 @@ export function directPlatformAuthorizationDelivery(
     // this delivery's registration on the process-wide shared controller.
     const registration = {
       ds, openId, turnId: continuationTurnId ?? turnId, requestId: request.requestId,
-      humanAt, lastInputAt, isCurrent: waitCurrent,
+      humanAt, lastInputAt, tools: request.tools,
+      ...(options.boundLarkOnDemand === true ? { preserveWiderWait: true } : {}),
+      isCurrent: requestCurrent,
       status: () => getStatus(request.requestId),
       refresh: () => refreshPlatformAuthorizationIdentity(options, request.tools, autoContinue),
       completeCard,
@@ -134,6 +157,7 @@ export function directPlatformAuthorizationDelivery(
     const card = buildPlatformAuthorizationCard(cardInput, locale);
     const beforeCardWrite = () => {
       beforeInitialWrite();
+      if (!requestCurrent()) throw new Error('authorization context changed');
       if (registered && !continuation.registrationCurrent(registration)) {
         throw new Error('authorization registration changed before card write');
       }
@@ -159,20 +183,31 @@ export function directPlatformAuthorizationDelivery(
     }
     return { autoContinue: cardInput.autoContinue && started };
   };
+  if (options.boundLarkOnDemand === true) {
+    deliver.acceptsAuthority = (unionId, unionEpoch) => authorizationRouteCurrent()
+      && (!initialUnionId || (unionId === initialUnionId && unionEpoch === initialUnionEpoch));
+  }
+  return deliver;
 }
 
-/** Force the existing transient-refusal path to reacquire short-lived grants.
- * Attended continuation requires positive per-turn identity evidence: the retry
- * helper deliberately never throws, so a normal return alone proves nothing.
- * Schedule/manual cards only render the platform's ready verdict and do not
- * claim that credentials were installed into a blocked turn. */
+/** 自动续跑需要本轮的正向身份证据。手动卡和定时任务只展示平台的完成状态。 */
 async function refreshPlatformAuthorizationIdentity(
   options: Pick<DirectPlatformAuthorizationDeliveryOptions,
-    'ds' | 'botConfig' | 'openId' | 'turnId' | 'sessionDataDir'>,
+    'ds' | 'botConfig' | 'openId' | 'turnId' | 'sessionDataDir' | 'boundLarkOnDemand'>,
   tools: readonly TriggerUserAuthTool[],
   requireUsableIdentity: boolean,
 ): Promise<boolean> {
+  if (!tools.length) return false;
   if (!requireUsableIdentity) return true;
+  // 绑定的 lark-cli 按调用取 grant，publishToolIdentity 不写 proven 快照。
+  if (options.boundLarkOnDemand === true && tools.length === 1 && tools[0] === 'lark-cli') {
+    const { botConfig, sessionDataDir, openId, turnId } = options;
+    const { sessionId } = options.ds.session;
+    if (isLarkToolBound(botConfig, sessionDataDir, sessionId)) {
+      const grant = await resolvePlatformIdentity({ botConfig, tool: 'lark-cli', openId, sessionId, turnId });
+      return grant.state === 'granted';
+    }
+  }
   for (const tool of tools) {
     await retryTransientTurnIdentity({
       sessionDataDir: options.sessionDataDir,
