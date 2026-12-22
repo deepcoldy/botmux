@@ -11,6 +11,7 @@ import {
   teardownHcFence,
 } from './helpers/hc-fence.js';
 import { installSessionDataDirFence } from './helpers/session-data-dir-fence.js';
+import './helpers/dashboard-i18n-register.js';
 import { installSystemdFence, systemdFenceError, takeSystemdFenceViolations } from './helpers/systemd-fence.js';
 import {
   applyTmuxFenceEnv,

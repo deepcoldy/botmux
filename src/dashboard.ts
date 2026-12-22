@@ -3,6 +3,11 @@ import { resolveBotLoopBreaker } from './core/bot-loop-breaker-config.js';
 import { WecomDashboard } from './dashboard/wecom/index.js';
 import { detectLegacyDingtalkConfig } from './core/dingtalk-migration.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
+import {
+  acceptsPackedSessionPage,
+  packSessionRows,
+  projectSessionRowsForList,
+} from './dashboard/session-list-transport.js';
 import { DEFAULT_SESSION_TITLE_MODE, type SessionTitleMode } from './core/session-title-mode.js';
 import { createSessionContentSearch } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
@@ -88,6 +93,7 @@ import {
   roleWriteShouldInvalidate,
   type GroupsMatrix,
 } from './dashboard/groups-matrix-snapshot.js';
+import { createInsightsSummaryCache } from './dashboard/insights-summary-cache.js';
 import {
   parseDashboardAskAnswerRequest,
   proxyDashboardAskAnswer,
@@ -1572,6 +1578,28 @@ const sessionPresentation = createSessionPresentationCoordinator(aggregator, asy
   });
 const groupsMatrixSnapshot = createGroupsMatrixSnapshot(buildGroupsMatrix, {
   onRefreshError: error => logger.warn(`[dashboard] groups matrix refresh failed: ${String(error)}`),
+});
+async function buildAggregatedInsightsSummary(limit: number): Promise<SafeInsightOverview> {
+  // Per-daemon timeout + isolate failures: an upstream insight parse can be
+  // heavy, so a slow/hung daemon must not stall the aggregated summary. A
+  // timed-out / errored chunk drops to null and is filtered out below.
+  const chunks = await Promise.all(registry.list().map(async d => {
+    try {
+      const upstream = await proxyToDaemon(d.larkAppId, `/api/insights/summary?limit=${limit}`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(INSIGHT_FANOUT_TIMEOUT_MS),
+      });
+      if (!upstream.ok) return null;
+      const body = await upstream.json().catch(() => null) as { overview?: SafeInsightOverview } | null;
+      return body?.overview ?? null;
+    } catch {
+      return null;
+    }
+  }));
+  return mergeSafeInsightOverviews(chunks.filter((x): x is SafeInsightOverview => !!x), { limit });
+}
+const insightsSummaryCache = createInsightsSummaryCache(buildAggregatedInsightsSummary, {
+  onRefreshError: error => logger.warn(`[dashboard] insights summary refresh failed: ${String(error)}`),
 });
 let groupsRosterSignature = botsRosterSignature(registry.list());
 registry.on((online) => {
@@ -6283,7 +6311,19 @@ const server = createServer(async (req, res) => {
       const sessionTitleMode = url.searchParams.get('view') === 'board'
         && (sessionBoardAudience === 'management' || sessionBoardAudience === 'workbench')
         ? currentTitleMode() : undefined;
-      return jsonRes(res,200,{...page,...providerFields,sessionTitleMode,sessions:attachSessionTaskStatus(sessions, includeTaskStatus)});
+      const view = url.searchParams.get('view');
+      const listRows = projectSessionRowsForList(attachSessionTaskStatus(sessions, includeTaskStatus), view);
+      const packed = acceptsPackedSessionPage(req.headers.accept) && (view === 'board' || view === 'closed')
+        ? packSessionRows(listRows)
+        : undefined;
+      res.setHeader('vary', 'Accept');
+      return jsonRes(res,200,{
+        ...page,
+        ...providerFields,
+        sessionTitleMode,
+        ...(packed ? { sessionFields: packed.sessionFields, sessionStrings: packed.sessionStrings } : {}),
+        sessions: packed ? packed.sessions : listRows,
+      });
     }
 
     // Desktop / operator UI: aggregate pending ask-hooks across daemons.
@@ -6383,23 +6423,7 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/api/insights/summary') {
       const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') ?? '200', 10) || 200, 1), 500);
-      // Per-daemon timeout + isolate failures: an upstream insight parse can be
-      // heavy, so a slow/hung daemon must not stall the aggregated summary. A
-      // timed-out / errored chunk drops to null and is filtered out below.
-      const chunks = await Promise.all(registry.list().map(async d => {
-        try {
-          const upstream = await proxyToDaemon(d.larkAppId, `/api/insights/summary?limit=${limit}`, {
-            method: 'GET',
-            signal: AbortSignal.timeout(INSIGHT_FANOUT_TIMEOUT_MS),
-          });
-          if (!upstream.ok) return null;
-          const body = await upstream.json().catch(() => null) as { overview?: SafeInsightOverview } | null;
-          return body?.overview ?? null;
-        } catch {
-          return null;
-        }
-      }));
-      const overview = mergeSafeInsightOverviews(chunks.filter((x): x is SafeInsightOverview => !!x), { limit });
+      const overview = await insightsSummaryCache.get(limit, { force: url.searchParams.get('refresh') === '1' });
       return jsonRes(res, 200, { ok: true, overview });
     }
     if (req.method === 'GET' && url.pathname === '/api/schedules') {

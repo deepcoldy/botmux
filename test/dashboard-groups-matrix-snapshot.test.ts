@@ -23,42 +23,184 @@ function matrix(name = "Release room"): GroupsMatrix {
   };
 }
 
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (error: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+function controlledBuild() {
+  const builds: Deferred<GroupsMatrix>[] = [];
+  const build = vi.fn(() => {
+    const next = deferred<GroupsMatrix>();
+    builds.push(next);
+    return next.promise;
+  });
+  return { build, builds };
+}
+
 describe("groups matrix snapshot", () => {
-  it("coalesces concurrent builds and reuses the value within the TTL", async () => {
-    let resolveBuild!: (value: GroupsMatrix) => void;
-    const build = vi.fn(
-      () =>
-        new Promise<GroupsMatrix>((resolve) => {
-          resolveBuild = resolve;
-        }),
-    );
+  it("coalesces concurrent cold builds and reuses the value within the TTL", async () => {
+    const { build, builds } = controlledBuild();
     const snapshot = createGroupsMatrixSnapshot(build);
 
     const first = snapshot.get();
     const second = snapshot.get();
     expect(build).toHaveBeenCalledTimes(1);
-    resolveBuild(matrix());
+    builds[0]!.resolve(matrix());
     await expect(Promise.all([first, second])).resolves.toEqual([matrix(), matrix()]);
     await snapshot.get();
     expect(build).toHaveBeenCalledTimes(1);
   });
 
-  it("refreshes after invalidation and when force is requested", async () => {
-    const build = vi
-      .fn()
-      .mockResolvedValueOnce(matrix("First"))
-      .mockResolvedValueOnce(matrix("Second"))
-      .mockResolvedValueOnce(matrix("Third"));
+  it("returns warm stale values immediately and shares one background refresh with force", async () => {
+    let time = 0;
+    const { build, builds } = controlledBuild();
+    const snapshot = createGroupsMatrixSnapshot(build, { ttlMs: 30, now: () => time });
+
+    const cold = snapshot.get();
+    builds[0]!.resolve(matrix("Initial"));
+    await cold;
+
+    time = 31;
+    const staleA = snapshot.get();
+    const staleB = snapshot.get();
+    await expect(Promise.all([staleA, staleB])).resolves.toEqual([
+      matrix("Initial"),
+      matrix("Initial"),
+    ]);
+    expect(build).toHaveBeenCalledTimes(2);
+
+    const forced = snapshot.get({ force: true });
+    let forcedSettled = false;
+    void forced.then(() => {
+      forcedSettled = true;
+    });
+    await Promise.resolve();
+    expect(forcedSettled).toBe(false);
+    expect(build).toHaveBeenCalledTimes(2);
+
+    builds[1]!.resolve(matrix("Refreshed"));
+    await expect(forced).resolves.toEqual(matrix("Refreshed"));
+    await expect(snapshot.get()).resolves.toEqual(matrix("Refreshed"));
+    expect(build).toHaveBeenCalledTimes(2);
+  });
+
+  it("force refreshes even when the cached value is still fresh", async () => {
+    const build = vi.fn().mockResolvedValueOnce(matrix("First")).mockResolvedValueOnce(matrix("Second"));
     const snapshot = createGroupsMatrixSnapshot(build);
 
     await snapshot.get();
+    await expect(snapshot.get({ force: true })).resolves.toEqual(matrix("Second"));
+    expect(build).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows one trailing post-invalidation build and never lets later force accept the old build", async () => {
+    const { build, builds } = controlledBuild();
+    const snapshot = createGroupsMatrixSnapshot(build);
+
+    const cold = snapshot.get();
+    builds[0]!.resolve(matrix("Initial"));
+    await cold;
+
+    const oldForced = snapshot.get({ force: true });
     snapshot.invalidate();
-    await expect(snapshot.get()).resolves.toEqual(matrix("Second"));
-    await expect(snapshot.get({ force: true })).resolves.toEqual(matrix("Third"));
+    const staleA = snapshot.get();
+    const staleB = snapshot.get();
+    await expect(Promise.all([staleA, staleB])).resolves.toEqual([
+      matrix("Initial"),
+      matrix("Initial"),
+    ]);
+
+    const forcedA = snapshot.get({ force: true });
+    const forcedB = snapshot.get({ force: true });
+    let forcedSettled = false;
+    void forcedA.then(() => {
+      forcedSettled = true;
+    });
+    expect(build).toHaveBeenCalledTimes(2);
+
+    builds[1]!.resolve(matrix("Old generation"));
+    await expect(oldForced).resolves.toEqual(matrix("Old generation"));
+    expect(build).toHaveBeenCalledTimes(3);
+    await Promise.resolve();
+    expect(forcedSettled).toBe(false);
+
+    // The obsolete success is still only stale data; it cannot satisfy readers
+    // while the post-invalidation build is pending.
+    await expect(snapshot.get()).resolves.toEqual(matrix("Old generation"));
+    expect(build).toHaveBeenCalledTimes(3);
+
+    builds[2]!.resolve(matrix("Post invalidation"));
+    await expect(Promise.all([forcedA, forcedB])).resolves.toEqual([
+      matrix("Post invalidation"),
+      matrix("Post invalidation"),
+    ]);
+    await expect(snapshot.get()).resolves.toEqual(matrix("Post invalidation"));
     expect(build).toHaveBeenCalledTimes(3);
   });
 
-  it("serves the last successful snapshot when a refresh fails", async () => {
+  it("runs a queued trailing refresh even when the obsolete build rejects", async () => {
+    const onRefreshError = vi.fn();
+    const { build, builds } = controlledBuild();
+    const snapshot = createGroupsMatrixSnapshot(build, { onRefreshError });
+
+    const cold = snapshot.get();
+    builds[0]!.resolve(matrix("Initial"));
+    await cold;
+
+    const oldForced = snapshot.get({ force: true });
+    snapshot.invalidate();
+    await expect(snapshot.get()).resolves.toEqual(matrix("Initial"));
+    const currentForced = snapshot.get({ force: true });
+
+    const error = new Error("obsolete failure");
+    builds[1]!.reject(error);
+    await expect(oldForced).resolves.toEqual(matrix("Initial"));
+    expect(onRefreshError).toHaveBeenCalledWith(error);
+    expect(build).toHaveBeenCalledTimes(3);
+
+    builds[2]!.resolve(matrix("Current generation"));
+    await expect(currentForced).resolves.toEqual(matrix("Current generation"));
+  });
+
+  it("does not let an obsolete rejection extend retry validity", async () => {
+    let time = 0;
+    const { build, builds } = controlledBuild();
+    const snapshot = createGroupsMatrixSnapshot(build, {
+      retryMs: 5_000,
+      now: () => time,
+    });
+
+    const cold = snapshot.get();
+    builds[0]!.resolve(matrix("Initial"));
+    await cold;
+
+    const oldForced = snapshot.get({ force: true });
+    snapshot.invalidate();
+    builds[1]!.reject(new Error("obsolete failure"));
+    await expect(oldForced).resolves.toEqual(matrix("Initial"));
+    expect(build).toHaveBeenCalledTimes(2);
+
+    time = 10;
+    await expect(snapshot.get()).resolves.toEqual(matrix("Initial"));
+    expect(build).toHaveBeenCalledTimes(3);
+    const currentForced = snapshot.get({ force: true });
+    builds[2]!.resolve(matrix("Current generation"));
+    await expect(currentForced).resolves.toEqual(matrix("Current generation"));
+  });
+
+  it("serves the last successful snapshot when a current refresh fails", async () => {
     const onRefreshError = vi.fn();
     const build = vi
       .fn()
@@ -68,8 +210,103 @@ describe("groups matrix snapshot", () => {
 
     await snapshot.get();
     snapshot.invalidate();
-    await expect(snapshot.get()).resolves.toEqual(matrix());
+    await expect(snapshot.get({ force: true })).resolves.toEqual(matrix());
     expect(onRefreshError).toHaveBeenCalledOnce();
+  });
+
+  it("does not renew freshness after a current-generation failure and retries after invalidation", async () => {
+    let time = 0;
+    const onRefreshError = vi.fn();
+    const { build, builds } = controlledBuild();
+    const snapshot = createGroupsMatrixSnapshot(build, {
+      ttlMs: 30,
+      retryMs: 5_000,
+      now: () => time,
+      onRefreshError,
+    });
+    const cold = snapshot.get();
+    builds[0]!.resolve(matrix("Initial"));
+    await cold;
+
+    time = 31;
+    await expect(snapshot.get()).resolves.toEqual(matrix("Initial"));
+    builds[1]!.reject(new Error("current failure"));
+    await vi.waitFor(() => expect(onRefreshError).toHaveBeenCalledOnce());
+    time = 32;
+    await expect(snapshot.get()).resolves.toEqual(matrix("Initial"));
+    expect(build).toHaveBeenCalledTimes(2);
+
+    snapshot.invalidate();
+    await expect(snapshot.get()).resolves.toEqual(matrix("Initial"));
+    expect(build).toHaveBeenCalledTimes(3);
+    const forced = snapshot.get({ force: true });
+    builds[2]!.resolve(matrix("Recovered"));
+    await expect(forced).resolves.toEqual(matrix("Recovered"));
+  });
+
+  it("keeps the original fresh TTL when a forced refresh fails before expiry", async () => {
+    let time = 0;
+    const { build, builds } = controlledBuild();
+    const snapshot = createGroupsMatrixSnapshot(build, {
+      ttlMs: 100,
+      retryMs: 5,
+      now: () => time,
+    });
+    const cold = snapshot.get();
+    builds[0]!.resolve(matrix("Initial"));
+    await cold;
+
+    time = 1;
+    const forced = snapshot.get({ force: true });
+    builds[1]!.reject(new Error("forced failure"));
+    await expect(forced).resolves.toEqual(matrix("Initial"));
+
+    time = 6;
+    await expect(snapshot.get()).resolves.toEqual(matrix("Initial"));
+    expect(build).toHaveBeenCalledTimes(2);
+
+    time = 100;
+    await expect(snapshot.get()).resolves.toEqual(matrix("Initial"));
+    expect(build).toHaveBeenCalledTimes(3);
+    const refreshed = snapshot.get({ force: true });
+    builds[2]!.resolve(matrix("Recovered"));
+    await expect(refreshed).resolves.toEqual(matrix("Recovered"));
+  });
+
+  it("does not let a synchronously throwing background loader reject a warm stale read", async () => {
+    const build = vi.fn()
+      .mockResolvedValueOnce(matrix("Initial"))
+      .mockImplementationOnce(() => { throw new Error("synchronous fanout failure"); });
+    const snapshot = createGroupsMatrixSnapshot(build);
+    await snapshot.get();
+    snapshot.invalidate();
+
+    await expect(snapshot.get()).resolves.toEqual(matrix("Initial"));
+    await Promise.resolve();
+    expect(build).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects cold readers together and permits an immediate retry", async () => {
+    let time = 0;
+    const onRefreshError = vi.fn();
+    const { build, builds } = controlledBuild();
+    const snapshot = createGroupsMatrixSnapshot(build, {
+      retryMs: 5_000,
+      now: () => time,
+      onRefreshError,
+    });
+
+    const first = snapshot.get();
+    const second = snapshot.get();
+    const error = new Error("cold failure");
+    builds[0]!.reject(error);
+    await expect(Promise.all([first, second])).rejects.toThrow("cold failure");
+    expect(onRefreshError).toHaveBeenCalledWith(error);
+
+    const retry = snapshot.get();
+    expect(build).toHaveBeenCalledTimes(2);
+    builds[1]!.resolve(matrix("Recovered"));
+    await expect(retry).resolves.toEqual(matrix("Recovered"));
   });
 });
 

@@ -1,7 +1,8 @@
 // Dashboard SPA entry: React chrome + lazy route host + SSE bootstrap.
+import './app-styles.css';
 import { deploymentSupports, providerNavigationItems, useProviderRoster } from './provider-roster.js';
 import type React from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -22,13 +23,20 @@ import {
   ui,
 } from './ui.js';
 import { initThemeMenu, paintThemeMenu } from './theme-menu.js';
-import { normalizeDashboardLocale, type DashboardLocale } from './i18n.js';
-import { findDashboardRoute, loadOverviewPage } from './dashboard-routes.js';
+import {
+  ensureDashboardBilingual,
+  ensureDashboardLocale,
+  normalizeDashboardLocale,
+  type DashboardLocale,
+} from './i18n.js';
+import { createDashboardLocaleChanger } from './locale-change.js';
+import { findDashboardRoute, loadOverviewPage, preloadDashboardRoute } from './dashboard-routes.js';
 import { botDefaultsQueryTransitionSyncable } from './bot-defaults-route.js';
 import {
   beginDashboardRoute,
   createDashboardRouteState,
   loadAndRenderDashboardRoute,
+  loadDashboardRouteWithRetry,
 } from './route-lifecycle.js';
 import { maybeReloadBrowserForStaleRouteChunk } from './stale-chunk-reload.js';
 import { buildBotCards, loadGroupsSnapshot } from './overview.js';
@@ -310,6 +318,8 @@ function renderNavAnchor(item: NavItem): React.JSX.Element {
       data-route={item.id}
       className={[navClassName(item), item.plugin ? 'sidebar-plugin-item' : ''].filter(Boolean).join(' ') || undefined}
       title={item.plugin ? labelOf(item) : undefined}
+      onPointerEnter={() => { void preloadDashboardRoute(item.href); }}
+      onFocus={() => { void preloadDashboardRoute(item.href); }}
       onClick={event => {
         // 停在当前页再点同一菜单项时浏览器不触发 hashchange，壳层不会重新挂载——
         // 页面一旦异常空白，重复点击同一导航永远恢复不了（#5110）。这里把同路由
@@ -362,8 +372,9 @@ function applyShellLocaleFromHash(): boolean {
   const shellLocale = readShellLocale();
   if (!shellLocale || shellLocale === ui.locale) return false;
   // Desktop changes locale by rewriting the embedded webview hash. That is an
-  // in-page navigation, so the dashboard must re-apply locale before routing.
-  ui.setLocale(shellLocale);
+  // in-page navigation, so start the async dictionary change before routing;
+  // the existing synchronous leave-guard contract stays unchanged.
+  setLocale(shellLocale);
   return true;
 }
 
@@ -488,12 +499,21 @@ const PALETTE_MAC = typeof navigator !== 'undefined' && isMacLike(
 type CommandPaletteModule = typeof import('./command-palette.js');
 let commandPaletteModule: Promise<CommandPaletteModule> | null = null;
 
-function loadCommandPalette(): Promise<CommandPaletteModule> {
+function loadCommandPaletteModule(): Promise<CommandPaletteModule> {
   commandPaletteModule ??= import('./command-palette.js').catch(error => {
     commandPaletteModule = null;
     throw error;
   });
   return commandPaletteModule;
+}
+
+function loadCommandPalette(): Promise<CommandPaletteModule> {
+  return Promise.all([
+    loadCommandPaletteModule(),
+    // Search indexes both languages, but the secondary dictionary is loaded only
+    // by actual palette intent/use, never by application boot or idle prefetch.
+    ensureDashboardBilingual(),
+  ]).then(([mod]) => mod);
 }
 
 /** 当前 hash 是否落在无边框工作台壳上（没有顶栏 / 侧栏，也不挂 ⌘K 面板）；见 DashboardShell 里的说明。 */
@@ -509,6 +529,10 @@ function framelessWorkbenchSurface(hash: string): 'dock' | 'appCenter' | 'board'
 
 function preloadCommandPalette(): void {
   void loadCommandPalette().catch(() => { /* 真正唤起时再报错 */ });
+}
+
+function idlePreloadCommandPalette(): void {
+  void loadCommandPaletteModule().catch(() => { /* 真正唤起时再报错 */ });
 }
 
 function openCreateBotFromPalette(): void {
@@ -1365,12 +1389,19 @@ function DashboardShell(): React.JSX.Element {
   const setWorkspaceMode = (mode: WorkspaceMode) => updateWorkspace(state => ({ ...state, mode }));
 
   const closePalette = useCallback(() => setPalette(prev => (prev.open ? { ...prev, open: false } : prev)), []);
+  const openFeatureCatalog = () => {
+    void ensureDashboardBilingual().then(() => {
+      setCatalogOpen(true);
+    }).catch(error => {
+      console.error('botmux workspace catalog locale failed to load', error);
+    });
+  };
   // 允许叠在会话详情抽屉等原生模态框之上：面板 showModal 后是 top layer 最上层，
   // Esc 只关它自己；选中跳转会换 hash 重挂载页面，底下的抽屉随之卸掉。
   const openPalette = useCallback(() => {
     // 首屏 /api/settings 失败（网络错误 / 5xx）时登录态未知，面板不拉 Skill / Agent；唤起时再探
     // （限频：服务端持续出错时反复开关面板不该线性放大请求）。
-    if (!authStateKnown && Date.now() - lastAuthProbeAt >= AUTH_REPROBE_MS) void loadAuthState().then(renderShell);
+    if (!authStateKnown && Date.now() - lastAuthProbeAt >= AUTH_REPROBE_MS) void loadAuthState().then(() => renderShell());
     void loadCommandPalette()
       .then(mod => {
         setPaletteView(() => mod.CommandPalette);
@@ -1561,7 +1592,7 @@ function DashboardShell(): React.JSX.Element {
                 className="sidebar-workspace-label"
                 aria-haspopup="dialog"
                 title={workspaceLabel}
-                onClick={() => setCatalogOpen(true)}
+                onClick={openFeatureCatalog}
               >
                 {workspaceLabel}
               </button>
@@ -1611,7 +1642,7 @@ function DashboardShell(): React.JSX.Element {
                 type="button"
                 data-action="open-feature-catalog"
                 aria-haspopup="dialog"
-                onClick={() => setCatalogOpen(true)}
+                onClick={openFeatureCatalog}
               >
                 {icon(focused
                   ? <path d="M8 3.25v9.5M3.25 8h9.5" />
@@ -1673,13 +1704,25 @@ function DashboardShell(): React.JSX.Element {
   );
 }
 
-function renderShell(): void {
+function renderShell(options: { sync?: boolean } = {}): void {
+  if (options.sync) {
+    // The first route starts immediately after bootstrap. Commit its <main id="root">
+    // host now instead of racing React's asynchronous root.render() commit.
+    flushSync(() => appRoot?.render(<DashboardShell />));
+    return;
+  }
   appRoot?.render(<DashboardShell />);
 }
 
+const changeDashboardLocale = createDashboardLocaleChanger({
+  ensure: ensureDashboardLocale,
+  commit: locale => ui.setLocale(locale),
+  persist: persistLocale,
+  onError: error => console.error('botmux dashboard locale failed to load', error),
+});
+
 function setLocale(locale: DashboardLocale): void {
-  ui.setLocale(locale);
-  void persistLocale(locale);
+  void changeDashboardLocale(locale, { persist: true });
 }
 
 // ── Auth-expiry overlay ──────────────────────────────────────────────────────
@@ -1771,7 +1814,7 @@ async function loadAuthState(): Promise<void> {
       ui.setConfiguredBotCount(isAuthed && typeof j.configuredBotCount === 'number' ? j.configuredBotCount : null);
       authStateKnown = true;
       const serverLocale = readShellLocale() ?? normalizeDashboardLocale(j.lang);
-      if (serverLocale) ui.setLocale(serverLocale);
+      if (serverLocale) await changeDashboardLocale(serverLocale);
     } else if (r.status === 401 && r.headers.get('x-botmux-auth-scope') === 'workbench') {
       // H5/platform identities can use Workbench control leases but must never
       // become Dashboard owners merely because the shell probed /api/settings.
@@ -1999,7 +2042,11 @@ void (async () => {
   // return URL deliberately carries the hash rather than arbitrary search flags.
   consumeRevertDirectDeepLink();
   ui.init();
-  applyShellLocaleFromHash();
+  // Query/hash flags outrank the server preference, which in turn outranks the
+  // stored/browser default read by ui.init(). No React tree may render before
+  // the selected dictionary is registered, including the workflow sidebar.
+  const initialShellLocale = readShellLocale();
+  if (initialShellLocale && initialShellLocale !== ui.locale) ui.setLocale(initialShellLocale);
   const host = document.getElementById('app-root');
   if (!host) throw new Error('missing dashboard app root');
   appRoot = createRoot(host);
@@ -2009,7 +2056,10 @@ void (async () => {
   // 会话快照：那些接口对群成员本就是 401，探了只会盖上登录浮层。权限完全由页面自己的只读接口判。
   const workflowSidebar = parseWorkflowSidebarHash(location.search, location.hash);
   if (workflowSidebar) {
-    const { WorkflowSidebarPage } = await import('./workflow-sidebar-page.js');
+    const [, { WorkflowSidebarPage }] = await Promise.all([
+      ensureDashboardLocale(ui.locale),
+      loadDashboardRouteWithRetry(() => import('./workflow-sidebar-page.js')),
+    ]);
     appRoot.render(
       <div className="workbench-route-host" data-workbench-surface="workflow">
         <main id="root"><WorkflowSidebarPage target={workflowSidebar} fetcher={origFetch} /></main>
@@ -2017,7 +2067,15 @@ void (async () => {
     );
     return;
   }
-  renderShell();
+  // Start the matched page module beside the settings/auth read. Its renderer is
+  // still mounted only by route(), after auth visibility has been established.
+  void preloadDashboardRoute(location.hash || '#/');
+  await loadAuthState();
+  // A settings/network failure leaves the stored/browser locale in place. A
+  // successful read has already loaded the hash/query or server winner, making
+  // this a no-op; either way the first shell render has a complete dictionary.
+  await ensureDashboardLocale(ui.locale);
+  renderShell({ sync: true });
 
   ui.on(() => {
     renderShell();
@@ -2028,14 +2086,12 @@ void (async () => {
   });
   dashboardVersionStatus.subscribe(renderVersionStatus);
 
-  await loadAuthState();
-  renderShell();
   window.addEventListener(PLUGIN_PINS_CHANGED_EVENT, () => { void loadPinnedPluginNavItems(); });
   // Keep Overview's configuredBotCount & group snapshot fresh even when onboarding
   // finishes while the user is on another route (e.g. #/bot-defaults or #/settings).
   window.addEventListener(BOT_ONBOARDING_COMPLETED_EVENT, () => {
     if (isAuthed) void ui.refreshConfiguredBotCount(origFetch);
-    void loadGroupsSnapshot({ force: true }).then(renderShell);
+    void loadGroupsSnapshot({ force: true }).then(() => renderShell());
   });
   // Bot 配置里开关管家后会发这个事件，侧边栏随之出现 / 消失。
   window.addEventListener(DECISION_BOARD_CHANGED_EVENT, () => { void loadDecisionBoardNav(); });
@@ -2111,8 +2167,8 @@ void (async () => {
       void loadDecisionBoardNav();
       void checkUpdateBadge();
       initOwnerAvatar();
-      void loadNameMaps().then(renderShell);
-      void loadGroupsSnapshot().then(renderShell);
+      void loadNameMaps().then(() => renderShell());
+      void loadGroupsSnapshot().then(() => renderShell());
     },
     onBotsChanged: listener => { store.onBotsChanged(listener); },
     reloadNameMaps: () => {
@@ -2130,7 +2186,7 @@ void (async () => {
   });
   // 空闲时预取 ⌘K 面板 chunk，首次唤起不等网络；无边框工作台壳不挂面板，不白取。
   if (!framelessWorkbenchSurface(location.hash || '#/')) {
-    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(preloadCommandPalette, { timeout: 5_000 });
-    else window.setTimeout(preloadCommandPalette, 3_000);
+    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(idlePreloadCommandPalette, { timeout: 5_000 });
+    else window.setTimeout(idlePreloadCommandPalette, 3_000);
   }
 })();
