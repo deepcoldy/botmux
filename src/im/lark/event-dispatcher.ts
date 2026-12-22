@@ -9922,7 +9922,8 @@ export function createLarkEventDispatcherRuntime(
       // substitute target (the overwhelming majority on the hot path).
       const substituteCfg = resolveEffectiveSubstituteMode(larkAppId);
       if (isAllowed && chatType === 'p2p' && sender?.sender_type === 'user'
-          && substituteCfg?.personalSubstitute?.transport === 'platform') {
+          && substituteCfg?.personalSubstitute?.transport === 'platform'
+          && substituteCfg.personalSubstitute.enableDm !== false) {
         const platformP2pText = stripLeadingMentions(
           (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
         ).trim();

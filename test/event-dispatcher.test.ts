@@ -9897,6 +9897,27 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(mockReplyMessage.mock.calls[0]?.[2]).toContain('暂不支持个人私聊');
   });
 
+  it('personalSubstitute platform: does not intercept explicit P2P when DM substitute is disabled', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: false, dmRequirePrefix: true, transport: 'platform',
+    };
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_platform_dm_disabled',
+      content: JSON.stringify({ text: '/ai ordinary bot question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    // With DM substitution off the explicit-prefix DM must fall through to the
+    // Bot's own private-chat route instead of being consumed by the unsupported
+    // platform-P2P notice.
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic.mock.calls[0][0]).toBe(event);
+    const noticeCalls = mockReplyMessage.mock.calls.filter(call => String(call[2] ?? '').includes('暂不支持个人私聊'));
+    expect(noticeCalls).toHaveLength(0);
+  });
+
   for (const chatMode of ['group', 'topic'] as const) {
     for (const owned of [false, true]) {
       it(`substituteMode: keyword match triggers in ${chatMode}, owned=${owned}`, async () => {

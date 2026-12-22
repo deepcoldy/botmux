@@ -394,6 +394,53 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ transport: 'platform', enabled: false }));
   });
 
+  it('keeps the platform probe ready across a parent value refresh after save', async () => {
+    // Regression: the props.value reset effect used to clear platform to a
+    // keyless `idle`, which the key-matched view rendered as a perpetual
+    // `checking` with no re-probe, blocking further saves.
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => String(input).startsWith('/api/settings/personal-substitute/platform-status')
+      ? platformResponse()
+      : bridgeResponse([]));
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: false,
+      targets: [{ unionId: 'on_owner' }],
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true, ownerGroupFollow: { enabled: false },
+      }],
+    }));
+
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-transport-platform' }).props.onChange());
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('ready');
+
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave).toHaveBeenCalledOnce();
+
+    // The parent re-fetches settings and supplies a fresh parsed value object
+    // with the same persisted content (new identity every fetch).
+    const refreshed = value({
+      enabled: false,
+      transport: 'platform',
+      targets: [{ unionId: 'on_owner' }],
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true, ownerGroupFollow: { enabled: false },
+      }],
+    });
+    await act(async () => {
+      renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: refreshed, disabled: false, saving: false, onSave, onMigrationComplete: vi.fn(),
+      }));
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('ready');
+    // The stuck `checking` state used to surface as platformChecking and block
+    // save; with the probe settled the validation row is clear.
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('valid');
+  });
+
   it('blocks enabling platform while owner authorization is missing and offers the audited link', async () => {
     const fetcher = vi.fn(async () => platformResponse({ userAuthorizedSendAsUser: false, larkUserScopesError: 'scope_unavailable' }));
     vi.stubGlobal('fetch', fetcher);

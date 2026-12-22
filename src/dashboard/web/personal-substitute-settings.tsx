@@ -486,7 +486,11 @@ export function PersonalSubstituteSettingsEditor(props: {
     setTargetRows(rowsFromValue(props.value));
     setOwnerRefresh({ kind: 'idle' });
     setPresenceDraft(String(props.value.ownerPresencePauseMinutes));
-    setPlatform({ kind: 'idle' });
+    // Do not reset the platform probe here: a save/refresh supplies a fresh
+    // value object with the same transport/target/owners, and the probe effect
+    // below already re-runs when any of those inputs change. Clearing to a
+    // keyless `idle` made the key-matched view synthesize a perpetual
+    // `checking` with no re-probe, blocking save after a successful save.
     setMigrationPolicyEdited(false);
   }, [props.value]);
 
