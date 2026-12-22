@@ -1376,6 +1376,8 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     ['sid 7 hanzi units', '⏱ 6s · sid: 请保留这一整段'],
     ['sid 8 hanzi units', '⏱ 6s · sid: 请保留这一整段正'],
     ['sid 8 ascii units', '⏱ 6s · sid: 12345678'],
+    ['standalone sid 7 hanzi units', 'sid: 请保留这一整段'],
+    ['standalone sid 8 hanzi units', 'sid: 请保留这一整段正'],
     ['sid emoji boundary 8 utf16 units', '⏱ 6s · sid: 😀abcdef'],
     ['legacy localized wait', '等待 6s'],
   ])('strips a valid compact telemetry footer in the carrier fallback: %s', (_label, footerText) => {
@@ -1398,6 +1400,10 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     ['overlong ascii sid', '⏱ 6s · sid: 123456789'],
     ['emoji pushes sid over 8 units', '⏱ 6s · sid: 😀abcdefg'],
     ['sid-only overlong unicode with punctuation', 'sid: 请保留这一整段正文（9 个汉字）'],
+    ['standalone overlong unicode sid', 'sid: 请保留这一整段正文'],
+    ['delimited text the name sanitizer would rewrite', '\u2063\u2063please *keep* this\u2063\u2063 · ⏱ 6s'],
+    ['trailing delimited text the name sanitizer would rewrite', '⏱ 6s · \u2063\u2063please *keep* this\u2063\u2063 · <at id=ou_x></at>'],
+    ['trailing open-delimited text the name sanitizer would rewrite', '⏱ 6s · \u2063\u2063please *keep* this'],
     ['duration the footer never writes', '⏱ 90s'],
     ['timing plus prose segment', '⏱ 6s · please keep this prose'],
     ['timing plus prose around a mention', '⏱ 6s · ask <at id=ou_x></at> to confirm'],
@@ -1406,6 +1412,28 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     ['sid label with prose', 'sid: abc please keep this prose'],
     ['sid longer than a short ID', '⏱ 6s · sid: abcdefghi'],
     ['sid with Markdown', '⏱ 6s · sid: a[b](c'],
+    ['overlong sid before usage-like prose', 'sid: 请保留这一整段正文 · 上下文 待补充'],
+    ['sid before prose led by the usage label', 'sid: abc · Context is missing from the report'],
+    ['sid before localized prose led by the usage label', 'sid: 会话 · 上下文 3 个问题待修'],
+    ['sid before prose led by an arrow', 'sid: 会话 · ↑3 个问题待修'],
+    ['sid before a usage value running into prose', 'sid: abc · Context 100/1K is too small'],
+    ['usage followed by localized prose', 'sid: a1b2c3d4 · 上下文 150K/200K (75%) · 建议先压缩再继续'],
+    ['usage followed by prose', 'sid: a1b2c3d4 · Context 100K · please restart this session'],
+    ['usage followed by bold prose', 'sid: a1b2c3d4 · 上下文 100/1K · **重要** 请看'],
+    ['usage followed by a bold word', 'sid: a1b2c3d4 · 上下文 100/1K · **重要**'],
+    ['usage followed by bold prose after a no-break space', 'sid: a1b2c3d4 · 上下文 100/1K · **重要**\u00a0请看'],
+    ['usage followed by bold prose in parentheses', 'sid: a1b2c3d4 · 上下文 100/1K · **重要** (请看)'],
+    ['usage and timing followed by prose', 'sid: a1b2c3d4 · 上下文 100/1K · ⏱ 6s · 请看'],
+    ['usage segments out of order', 'sid: a1b2c3d4 · 上下文 100/1K · 7d 5% · 5h 18%'],
+    ['usage followed by a percentage the footer never writes', 'sid: a1b2c3d4 · 上下文 100/1K · 5h 180%'],
+    ['sid and timing on separate lines', 'sid: abc\n· ⏱ 6s'],
+    ['sid and mention on separate lines', 'sid: abc\n· <at id=ou_x></at>'],
+    ['timing and sid on separate lines', '⏱ 6s ·\nsid: abc'],
+    ['sid label and value on separate lines', 'sid:\nabc'],
+    ['timing symbol and value on separate lines', '⏱\n6s'],
+    ['separator without spaces', 'sid: abc·⏱ 6s'],
+    ['timing plus a labelled bare name', '⏱ 6s · 发送给：@Owner'],
+    ['sid and usage on separate lines', 'sid: abc\n· 上下文 100/1K'],
     ['sid plus prose segment', 'sid: a1b2c3d4 · please keep this prose · ⏱ 6s'],
     ['name without delimiters', '接口改造 · ⏱ 6s'],
     ['delimited text inside prose', '看 \u2063\u2063接口改造\u2063\u2063 · ⏱ 6s'],
@@ -1454,6 +1482,47 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
       ],
     };
     expect(extractCardContent(JSON.stringify(formatA))).toBe('正文内容');
+  });
+
+  it.each([
+    ['plain count', { usedTokens: 100 }],
+    ['count and window', { usedTokens: 100, windowTokens: 1000 }],
+    ['decimal count with percentage', { usedTokens: 67_500, windowTokens: 1_000_000, percentUsed: 7 }],
+    ['quota, credits and cost', { usedTokens: 100 }, { quota: { fiveHourPercent: 18, sevenDayPercent: 100 }, credits: 2, cost: { amount: 1234.5, currency: 'usd' as const } }],
+    ['tiny cost', { usedTokens: 100 }, { cost: { amount: 0.001, currency: 'cny' as const } }],
+    ['backend variant', { usedTokens: 100 }, { modelBackendVariant: 'max' as const }],
+    ['selected effort', { usedTokens: 100 }, { reasoningEffortSource: 'selected' as const }],
+    ['last-run effort on a display name', { usedTokens: 100 }, { reasoningEffort: 'xhigh', reasoningEffortSource: 'last-execution' as const,
+      modelDisplayName: 'Demo Model 4', modelDisplayNameModel: 'demo-model' }],
+  ])('strips a compact footer whose usage follows the leading short ID: %s', (_label, context, extra = {}) => {
+    for (const locale of ['zh', 'en'] as const) for (const recipientOpenId of [undefined, 'ou_test']) {
+      const card = markGroupContextCardPurpose(buildCanonicalFinalReplyCard({
+        markdown: '正文内容', brand: '', locale, recipientOpenId, executionDurationMs: 6000,
+        usage: { context, tokens: null, model: 'demo-model', reasoningEffort: 'medium', ...extra },
+        presentation: replyFooterPresentation({ replyFooterCompact: true, replyFooterSession: true }, 'a1b2c3d4'),
+      }), 'message');
+      const line = JSON.parse(card).body.elements.at(-1).content.replace(/<\/?font[^>]*>/g, '').replace(REPLY_CARD_FOOTER_MARKER, '');
+      expect(line).toMatch(/^sid: a1b2c3d4 · (?:上下文|Context) /);
+      expect(extractCardContent(JSON.stringify({ elements: [[{ tag: 'text', text: '正文内容' }], [{ tag: 'text', text: line }]] }))).toBe('正文内容');
+    }
+  });
+
+  it.each(['\u2063\u2063接口改造\u2063\u2063\n', 'sid: abc\n', '⏱ 6s\n'])('keeps text that puts a structured mention on its own line: %j', text => {
+    const card = { elements: [[{ tag: 'text', text: '第一段正文' }],
+      [{ tag: 'text', text }, { tag: 'at', user_id: 'ou_x', user_name: 'Owner' }, { tag: 'text', text: '\u2063'.repeat(13) }]] };
+    expect(extractCardContent(JSON.stringify(card))).toContain('@Owner');
+  });
+
+  it('keeps a compact footer whose usage carries a custom extension segment', () => {
+    const card = markGroupContextCardPurpose(buildCanonicalFinalReplyCard({
+      markdown: '正文内容', brand: '', locale: 'zh',
+      usage: { context: { usedTokens: 100 }, tokens: null, extensionSegments: ['自定义一段'] },
+      presentation: replyFooterPresentation({ replyFooterCompact: true, replyFooterSession: true }, 'a1b2c3d4'),
+    }), 'message');
+    const signed = JSON.parse(card).body.elements.at(-1).content.replace(/<\/?font[^>]*>/g, '');
+    const read = (line: string) => extractCardContent(JSON.stringify({ elements: [[{ tag: 'text', text: '正文内容' }], [{ tag: 'text', text: line }]] }));
+    expect(read(signed)).toBe('正文内容');
+    expect(read(signed.replace(REPLY_CARD_FOOTER_MARKER, ''))).toBe('正文内容\nsid: a1b2c3d4 · 上下文 100 · 自定义一段');
   });
 
   describe('carrier fallback for footers produced by the real card builder', () => {
@@ -1507,7 +1576,7 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
       }
     });
 
-    it.each(['⏱ 1m · 发送给：<at id=ou_test></at>', '⏱ 1m · 发送给：@Owner', '⏳ 6s · sid: abc.def- · Sent to: @Owner', '⏳ 6s · ⏱ 1m · Sent to: <at id=ou_test></at> <at id=ou_other></at>',
+    it.each(['⏱ 1m · 发送给：<at id=ou_test></at>', '⏳ 6s · sid: abc.def- · Sent to: <at id=ou_test></at>', '⏳ 6s · ⏱ 1m · Sent to: <at id=ou_test></at> <at id=ou_other></at>',
       `⏱ 6s · \u2063\u2063${NAME}\u2063\u2063 · <at id=ou_test></at>`,
       // 早先的卡片名字在末尾时，右定界符和用途标记连在一起被剥掉，只剩左定界符。
       `⏱ 6s · \u2063\u2063${NAME}`])('strips labelled recipients and the earlier segment order: %s', line => {

@@ -1273,7 +1273,9 @@ export function buildReplyCardFooter(opts: {
   const sessionSeg = replyFooterSessionSegment(
     policy.session ? normalizeReplyFooterSessionName(opts.presentation?.sessionName) : undefined,
     shortSessionId || undefined);
-  if (sessionSeg) parts.push(sessionSeg);
+  // 精简页脚把会话放在最前，一行放不下时最后才被挤掉；标准页脚仍排在计时之后。
+  if (sessionSeg && policy.compact) parts.unshift(sessionSeg);
+  else if (sessionSeg) parts.push(sessionSeg);
   // 收件人必须排最后，确保 Format A 中的 @ 位于签名标记之后，或独占整段。
   const recipientOpenIds = !policy.recipients ? [] : [...new Set((opts.recipientOpenIds ?? []).filter(Boolean))];
   const hasRecipient = recipientOpenIds.length > 0;

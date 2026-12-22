@@ -70,10 +70,11 @@ export function replyFooterPresentation(
  *  右定界符后面直接跟 4 个以上 U+2063 的情况仍能认出，作为兜底。 */
 export const REPLY_FOOTER_SESSION_NAME_DELIMITER = '\u2063\u2063';
 // 名字两侧各 2 个 U+2063；名字里的 < > 已换成全角，不会跨出所在的 font 标签。
+// 末尾一组是名字后面的分隔符（精简页脚里名字在最前，后面可能直接是「 ·」加签名），去掉整段时用。
 // 兼容旧格式「名字 (sid: 短ID)」：已发出的卡片再次更新时照样能去名。
 // 只剩会话名一段时，名字和签名之间隔一个空格（见 md-card buildReplyCardFooter）；去名时连这个空格一起去掉，
 // 结果和本来没有名字的页脚逐字节一致。
-const SESSION_NAME_SEGMENT_RE = /( · )?(?:(?<!\u2063)|(?<!\u2063{5})(?<=\u2063{4}))\u2063\u2063(?!\u2063)[^\u2063<>]+\u2063\u2063(?: \(sid: ([^)]*)\)| (?=\u2063{4})|(?=\u2063{4}|[^\u2063]|$))/g;
+const SESSION_NAME_SEGMENT_RE = /( · )?(?:(?<!\u2063)|(?<!\u2063{5})(?<=\u2063{4}))\u2063\u2063(?!\u2063)[^\u2063<>]+\u2063\u2063(?: \(sid: ([^)]*)\)| (?=\u2063{4})|(?=\u2063{4}|[^\u2063]|$))( · | ·(?=\u2063{4}(?!\u2063)))?/g;
 const SESSION_NAME_SEGMENT_PROBE_RE = new RegExp(SESSION_NAME_SEGMENT_RE.source);
 
 const sidSegment = (shortSessionId: string) => `sid: ${shortSessionId}`;
@@ -104,7 +105,7 @@ export function hasReplyFooterSessionName(content: string): boolean {
 }
 
 /** 出口兜底：卡片要发到本会话所在群和话题以外时，把页脚元素里的会话名换成短 ID
- *  （旧格式自带短 ID；新格式用调用方给的 fallbackShortSessionId，没给就连同前面的分隔符整段去掉）。
+ *  （旧格式自带短 ID；新格式用调用方给的 fallbackShortSessionId，没给就连同一侧的分隔符整段去掉，签名标记保留）。
  *  只改 element_id 为 botmux_reply_footer 的元素；不是卡片 JSON 的内容原样返回。 */
 export function stripReplyFooterSessionName(content: string, fallbackShortSessionId?: string): string {
   if (!hasReplyFooterSessionName(content)) return content;
@@ -116,9 +117,10 @@ export function stripReplyFooterSessionName(content: string, fallbackShortSessio
     if (!node || typeof node !== 'object') return;
     const record = node as Record<string, unknown>;
     if (record.element_id === 'botmux_reply_footer' && typeof record.content === 'string') {
-      const next = repairReplyFooterSessionName(record.content).replace(SESSION_NAME_SEGMENT_RE, (_m, sep: string | undefined, id: string | undefined) => {
+      const next = repairReplyFooterSessionName(record.content).replace(SESSION_NAME_SEGMENT_RE, (_m, sep: string | undefined, id: string | undefined, after: string | undefined) => {
         const shortId = id ?? fallbackShortSessionId;
-        return shortId ? `${sep ?? ''}${sidSegment(shortId)}` : '';
+        if (shortId) return `${sep ?? ''}${sidSegment(shortId)}${after ?? ''}`;
+        return sep && after ? after : '';
       });
       if (next !== record.content) { record.content = next; changed = true; }
     }
@@ -163,20 +165,24 @@ function isCompactReplyDuration(text: string): boolean {
   return compactReplyDuration((hours * 3600 + minutes * 60 + seconds) * 1000) === text;
 }
 
-/** 从行首取一段：匹配且内容合规，并且后面是行尾或「·」加下一段，才返回剩余文字。 */
-function takeFooterSegment(line: string, pattern: RegExp, valid: (value: string) => boolean): string | undefined {
+// 页脚只有一行，带换行的一律不认。
+const LINE_BREAK_RE = /[\r\n\u2028\u2029]/;
+
+/** 从行首取一段：匹配且内容合规，并且后面是行尾或「 · 」加下一段，才返回剩余文字。 */
+function takeFooterSegment(line: string, pattern: RegExp, valid: (value: string) => boolean = () => true): string | undefined {
   const match = pattern.exec(line);
   if (!match || !valid(match[1])) return undefined;
   const rest = line.slice(match[0].length);
   if (!rest.trim()) return '';
-  const separator = /^\s*·\s*(?=\S)/.exec(rest);
+  const separator = /^ +· +(?=\S)/.exec(rest);
   return separator ? rest.slice(separator[0].length) : undefined;
 }
 
 const takeSessionName = (line: string) => takeFooterSegment(line, /^\u2063\u2063([^\u2063<>]+)\u2063\u2063(?!\u2063)/,
   name => normalizeReplyFooterSessionName(name) === name);
-const takeSession = (line: string) => takeSessionName(line)
-  ?? takeFooterSegment(line, /^sid:\s*([^\s·]+)/, id => replyFooterShortSessionId(id) === id);
+const takeShortSessionId = (line: string) =>
+  takeFooterSegment(line, /^sid:\s*([^\s·]+)/, id => replyFooterShortSessionId(id) === id);
+const takeSession = (line: string) => takeSessionName(line) ?? takeShortSessionId(line);
 // 早先的卡片名字在末尾时，右定界符和用途标记连成一串一起被剥掉，只剩左定界符；只在计时之后的行尾认。
 const takeTrailingOpenSessionName = (line: string) => takeFooterSegment(line, /^\u2063\u2063([^\u2063<>]+)$/,
   name => normalizeReplyFooterSessionName(name) === name);
@@ -193,16 +199,33 @@ export function isLabeledReplyFooterRecipients(text: string): boolean {
   return LABELED_RECIPIENTS_RE.test(text);
 }
 
-/** 行首是带定界符的会话名段。定界符只有页脚生成端会写，单凭它就能认定这一行是页脚；页脚只有一行，带换行的不认。 */
+/** 行首是带定界符的会话名段。定界符只有页脚生成端会写，单凭它就能认定这一行是页脚；带换行的不认。 */
 export function startsWithReplyFooterSessionName(line: string): boolean {
-  return !line.trim().includes('\n') && takeSessionName(line.trimStart()) !== undefined;
+  return !LINE_BREAK_RE.test(line.trim()) && takeSessionName(line.trimStart()) !== undefined;
 }
 
-/** 签名标记丢失时的兜底识别：整行必须能按生成顺序逐段认出来——会话段（最前或计时之后）、
- *  等待、执行、收件人，且至少有会话段或计时。各段用生成端同一套规则校验；有一段认不出就当正文保留。 */
+// 精简页脚里短 ID 后面的用量和模型段，写法见 md-card 的 cardUsageFooterSegment、cardUsageRuntimeSegment，按生成顺序排列。
+const PERCENT = String.raw`(?:100|\d{1,2})%`;
+const TOKENS = String.raw`\d+(?:\.\d)?[KMB]?`;
+const CONTEXT_USAGE_RE = new RegExp(`^(?:上下文|Context) ${TOKENS}(?:/${TOKENS})?(?: \\(${PERCENT}\\))?`);
+// 推理强度只认已知档位（精简页脚已缩写）；分不清是模型名还是正文加粗的，如没有推理强度，不认。
+const EFFORT = '(?:none|off|min|low|med|high|xhigh|max|ultra)(?:（已选）|（最近执行）| \\(selected\\)| \\(last run\\))?';
+const AFTER_CONTEXT_USAGE = [
+  new RegExp(`^5h ${PERCENT}`),
+  new RegExp(`^7d ${PERCENT}`),
+  /^\d+\.\d{2} credits/,
+  /^(?:<[$¥]0\.01|[$¥]\d+\.\d{2}[KMB]?)/,
+  // 「**模型名** med」（中间是不换行空格，可带 Standard / Max 规格）或「**显示名** (Med)」；名字里的普通空格已换成不换行空格。
+  new RegExp(`^\\*\\*(?:[^*\\\\ ]|\\\\.)+\\*\\*(?:\\u00a0(?:(?:Standard|Max) · )?${EFFORT}| \\(${EFFORT}\\))`, 'i'),
+];
+
+/** 签名标记丢失时的兜底识别：整行必须能按生成顺序逐段认出来——会话段（精简在最前，标准在计时之后）、
+ *  短 ID 后面的用量和模型、等待、执行、收件人，且至少有会话段或计时。各段用生成端同一套写法校验；
+ *  有一段认不出（正文、自定义扩展段等）就整行当正文保留。行首是带定界符的会话名时不走这里，
+ *  由 startsWithReplyFooterSessionName 单独认定。 */
 export function isUnsignedReplyFooterLine(text: string): boolean {
-  if (startsWithReplyFooterSessionName(text)) return true;
   let rest = text.trim();
+  if (LINE_BREAK_RE.test(rest)) return false;
   let recognized = false;
   const take = (next: string | undefined): boolean => {
     if (next === undefined) return false;
@@ -211,10 +234,13 @@ export function isUnsignedReplyFooterLine(text: string): boolean {
     return true;
   };
   const sessionFirst = take(takeSession(rest));
+  if (sessionFirst && take(takeFooterSegment(rest, CONTEXT_USAGE_RE))) {
+    for (const segment of AFTER_CONTEXT_USAGE) take(takeFooterSegment(rest, segment));
+  }
   take(takeTiming(rest, 'waiting'));
   take(takeTiming(rest, 'execution'));
   if (!sessionFirst) take(takeSession(rest) ?? (recognized ? takeTrailingOpenSessionName(rest) : undefined));
-  return recognized && (!rest || BARE_RECIPIENTS_RE.test(rest) || isLabeledReplyFooterRecipients(rest));
+  return recognized && (!rest || BARE_RECIPIENTS_RE.test(rest));
 }
 
 /** A console entry is a URL, never a credential-bearing operation link. */

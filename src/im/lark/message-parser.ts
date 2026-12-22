@@ -1719,10 +1719,9 @@ function isTrailingPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean 
 
   // Session / timing / recipient footers, judged by the producer's own segment
   // rules. Mentions may arrive as tags inside one text node or as at nodes.
-  if (nodes[0].tag === 'text'
-    && startsWithReplyFooterSessionName(nodes.map(node => typeof node.text === 'string' ? node.text : '').join(''))) return true;
-  if (nodes.every(node => node.tag === 'text' || node.tag === 'at')
-    && isUnsignedReplyFooterLine(nodes.map(node => node.tag === 'at' ? ' <at id=_></at>' : node.text).join(''))) return true;
+  const line = nodes.map(node => node.tag === 'at' ? ' <at id=_></at>' : typeof node.text === 'string' ? node.text : '').join('');
+  if (nodes[0].tag === 'text' && startsWithReplyFooterSessionName(line)) return true;
+  if (nodes.every(node => node.tag === 'text' || node.tag === 'at') && isUnsignedReplyFooterLine(line)) return true;
 
   // Single-text shapes (including B→A simplified Markdown flattening).
   if (nodes.length === 1 && nodes[0]?.tag === 'text' && typeof nodes[0].text === 'string') {

@@ -4728,7 +4728,7 @@ export const zh = {
   'botDefaults.replyFooterConsoleHelp': '开启远程访问终端并显示品牌签名时，在回复页脚展示“控制台”入口；关闭后仅隐藏该链接，保留品牌签名与远程访问终端能力。',
   'botDefaults.replyFooterModel': '模型信息（模型名、推理强度、后端规格）',
   'botDefaults.replyFooterCompact': '精简回复页脚',
-  'botDefaults.replyFooterCompactHelp': '缩短品牌、耗时和推理强度（medium → med），保留 @ 提醒，隐藏常规完成提示。开启耗时显示后，仅等待超过 5 秒时显示等待时间（⏳）。',
+  'botDefaults.replyFooterCompactHelp': '缩短品牌、耗时和推理强度（medium → med），会话名排在最前，保留 @ 提醒，隐藏常规完成提示。开启耗时显示后，仅等待超过 5 秒时显示等待时间（⏳）。',
   'botDefaults.replyFooterEffortSource': '显示推理强度来源',
   'botDefaults.replyFooterEffortSourceHelp': '在回复页脚和流式卡片的模型信息中显示“已选”“最近执行”等来源后缀；关闭后保留模型名和推理强度。\n\n开启：GPT-6.1-Sol high（已选）/ （最近执行）\n关闭：GPT-6.1-Sol high',
   'botDefaults.replyFooterUsage': '用量信息',
