@@ -19,6 +19,7 @@ export interface ReplyCardTiming {
 }
 /** Freeze this entire object for final-output retries. */
 export interface ReplyCardRenderSnapshot extends ReplyCardPresentation {
+  remoteInterrupt?: boolean;
   usage: CardUsageSnapshot;
 }
 

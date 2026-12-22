@@ -131,7 +131,8 @@ export async function publishReplyCardAsk(ask: PendingAsk, result?: AskResult, c
       });
       return buildTurnReplyCard(record, {
         ...replyCardPresentation(cfg, ask.chatId), locale: localeForBot(ask.larkAppId),
-        canStop: replyCardPresentation(cfg, ask.chatId).canStop && cfg.codexRpcInput !== true,
+        // Ask publication has no live worker capability snapshot.
+        canStop: cliId !== 'remote-runner' && replyCardPresentation(cfg, ask.chatId).canStop && cfg.codexRpcInput !== true,
         showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
         codexSummary: supportsTaskSummary(cliId) && !hidden && isBotTaskProgressEnabled(ask.larkAppId),
         ...(taskProgress ? { taskProgress } : {}),

@@ -15,12 +15,16 @@ import { signalAttestedFleetProcess } from '../fleet-process-identity.js';
 import { pidAlive } from '../fleet-supervisor.js';
 import { isStandaloneBinary, resolveEntrySpawn } from '../self-spawn.js';
 import { liveGodAt } from '../legacy-pm2-reaper.js';
+import {
+  readStandalonePluginSupervisorSwapJournal,
+  standalonePluginSupervisorSwapOwnerStatus,
+} from './standalone-update-journal.js';
 import { botmuxHome } from './paths.js';
 import {
   pluginServiceName, pluginSupervisorDir, readPluginSupervisorState,
   pluginSupervisorDesiredPath, readPluginSupervisorDesired, readPluginSupervisorResult,
   PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE, PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
-  type PluginServiceSpec, type PluginSupervisorResult,
+  normalizePluginServiceSpec, type PluginServiceSpec, type PluginSupervisorResult,
 } from './supervisor-store.js';
 
 export interface PluginProcessInfo {
@@ -30,6 +34,8 @@ export interface PluginProcessInfo {
   status?: string;
   configHash?: string;
 }
+
+type PluginServiceChangeSource = 'operator' | 'swap' | 'activation';
 
 export function assertNoLegacyPluginPm2(): void {
   if (liveGodAt(join(botmuxHome(), 'pm2'))) {
@@ -118,6 +124,20 @@ export function pluginSupervisorAlive(result = readPluginSupervisorResult()): bo
   if (!result || supervisorProcessExited(result.pid) || !result.processStart) return false;
   return readFleetDurableProcessIdentity(result.pid, result.processStart) === result.processStart
     && !supervisorProcessExited(result.pid);
+}
+
+function assertLifecycleAdmission(source: PluginServiceChangeSource): void {
+  const journal = readStandalonePluginSupervisorSwapJournal();
+  if (journal?.phase !== 'activation') return;
+  if (source === 'activation') {
+    const processStart = readFleetDurableProcessIdentity(process.pid);
+    if (journal.owner?.pid === process.pid && processStart
+      && journal.owner.processStart === processStart) return;
+  }
+  // Once the updater is gone, ordinary lifecycle operations and recovery may
+  // proceed; the next handoff consumer adopts its journal under the same lock.
+  if (standalonePluginSupervisorSwapOwnerStatus(journal) === 'dead') return;
+  throw new Error('plugin_supervisor_update_active: activation owner is live or unverified');
 }
 
 function supportsExternalService(result: PluginSupervisorResult, spec: PluginServiceSpec): boolean {
@@ -243,7 +263,7 @@ function assertSupervisorOwner(result: PluginSupervisorResult) {
  * members absent from the installed registry, including failed-start retries.
  * Reuse the host's signal/finally path; a delivered signal is not completion. */
 export async function shutdownPluginSupervisor(
-  options: { source?: 'operator' | 'swap' } = {},
+  options: { source?: PluginServiceChangeSource } = {},
 ): Promise<void> {
   assertNoLegacyPluginPm2();
   readPluginSupervisorDesired(); // validate uncertainty even without a host result
@@ -416,12 +436,13 @@ export async function changePluginService(
   options: {
     existingSupervisorOnly?: boolean;
     allowSupervisorLaunch?: boolean;
-    /** Swap-internal writes preserve the operator intent captured in the swap
-     * journal. Every ordinary lifecycle mutation advances the affected intent. */
-    source?: 'operator' | 'swap';
+    /** Swap/activation-internal writes preserve the operator intent captured in
+     * the swap journal. Every ordinary lifecycle mutation advances the affected intent. */
+    source?: PluginServiceChangeSource;
   } = {},
 ): Promise<void> {
   assertNoLegacyPluginPm2();
+  assertLifecycleAdmission(options.source ?? 'operator');
   const current = options.existingSupervisorOnly ? readPluginSupervisorResult() : undefined;
   if (options.existingSupervisorOnly) {
     if (!current || !pidNotProvablyGone(current.pid)) throw new Error('plugin_supervisor_shutdown_incomplete');
@@ -429,13 +450,14 @@ export async function changePluginService(
   }
   const desired = readPluginSupervisorDesired();
   const revision = randomUUID();
-  const operatorMutation = options.source !== 'swap';
+  const operatorMutation = options.source === 'operator' || options.source === undefined;
   const killTimeoutMs = operation === 'stop-all'
     ? Math.max(8_000, ...Object.values(desired.services).map(item => item.spec.external.killTimeoutMs ?? 8_000))
     : spec?.external.killTimeoutMs ?? desired.services[pluginId]?.spec.external.killTimeoutMs ?? 8_000;
   const name = operation === 'stop-all' ? '' : pluginServiceName(pluginId);
   if (operation === 'start') {
     if (!spec || spec.name !== name) throw new Error('plugin_supervisor_spec_required');
+    spec = normalizePluginServiceSpec(spec);
     if (spec.external.envInheritance === 'system') {
       const result = readPluginSupervisorResult();
       // A legacy host would ignore the new field and ACK a full-environment
