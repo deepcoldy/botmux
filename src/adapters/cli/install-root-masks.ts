@@ -12,7 +12,8 @@
  * (directories collapsed) is masked, except build outputs the runtime loads
  * (any path with a `dist`, `dist-bin` or `node_modules` segment). `.git` is
  * masked too. Tracked files stay readable. A non-git install root (npm
- * package dir, compiled binary) holds only published files → nothing to mask.
+ * package dir) holds only published files → nothing to mask. A standalone
+ * installRoot is the exact executable file, so it has no checkout to scan.
  *
  * An untracked directory git reports as a whole is masked as a whole — build
  * outputs the runtime loads live in tracked trees (`dist/`,
@@ -28,8 +29,11 @@
  * files.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isStandaloneBinary } from '../../core/self-spawn.js';
+import { isBunVirtualFsPath } from './fs-policy.js';
 
 const BUILD_OUTPUT_SEGMENTS = new Set(['dist', 'dist-bin', 'node_modules']);
 
@@ -72,6 +76,58 @@ function gitList(root: string, extra: string[]): string[] {
   return out.split('\0').filter(Boolean);
 }
 
+export interface SandboxInstallLayout {
+  /** Real host path granted read-only: a checkout directory, or ONE binary file. */
+  installRoot: string;
+  /** Shared dependency tree used by source/npm checkouts only. */
+  dependencyRoot?: string;
+  /** True when installRoot is the standalone executable itself, not a directory. */
+  standaloneBinary: boolean;
+  /** Runtime entries whose PARENT directory is exposed for source/npm execution.
+   *  Empty for a standalone binary: its exact file is already installRoot, and
+   *  exposing a user bin directory would disclose unrelated sibling files. */
+  parentDirExecPaths: string[];
+}
+
+/**
+ * Resolve the botmux runtime surface for the file sandbox without ever deriving
+ * a host grant from Bun's process-private module filesystem.
+ *
+ * Source/npm: <checkout>/dist/worker.js -> checkout + node_modules, preserving
+ * the existing interpreter-directory grant. Standalone: realpath(execPath) is
+ * the only install grant. The module-URL check is an independent backstop for a
+ * Bun version whose standalone signal changes again.
+ */
+export function resolveSandboxInstallLayout(input: {
+  workerModuleUrl: string;
+  execPath?: string;
+  standalone?: boolean;
+  canonicalize?: (path: string) => string;
+}): SandboxInstallLayout {
+  const execPath = input.execPath ?? process.execPath;
+  const canonicalize = input.canonicalize ?? ((path: string) => {
+    try { return realpathSync(path); } catch { return path; }
+  });
+  const modulePath = fileURLToPath(input.workerModuleUrl);
+  const standaloneBinary = (input.standalone ?? isStandaloneBinary()) || isBunVirtualFsPath(modulePath);
+  if (standaloneBinary) {
+    const installRoot = canonicalize(execPath);
+    let isFile = false;
+    try { isFile = statSync(installRoot).isFile(); } catch { /* handled below */ }
+    if (!installRoot || installRoot === '/' || isBunVirtualFsPath(installRoot) || !isFile) {
+      throw new Error(`[file-sandbox] standalone botmux executable is not a real host file: ${installRoot || execPath}`);
+    }
+    return { installRoot, standaloneBinary: true, parentDirExecPaths: [] };
+  }
+  const installRoot = canonicalize(dirname(dirname(modulePath)));
+  return {
+    installRoot,
+    dependencyRoot: canonicalize(join(installRoot, 'node_modules')),
+    standaloneBinary: false,
+    parentDirExecPaths: [execPath],
+  };
+}
+
 export interface InstallRootMaskResult {
   paths: string[];
   /** Set when git could not list the checkout and the fixed fallback was used. */
@@ -83,7 +139,15 @@ export interface InstallRootMaskResult {
  * must already be canonical (the worker passes the realpath it grants).
  */
 export function botmuxInstallRootMaskPaths(installRoot: string): InstallRootMaskResult {
-  if (!installRoot || !existsSync(join(installRoot, '.git'))) return { paths: [] };
+  // A standalone installRoot is an executable FILE. Never stat/git-scan its
+  // parent, `/`, or a virtual Bun path if a future caller passes one directly.
+  if (!installRoot || installRoot === '/' || isBunVirtualFsPath(installRoot)) return { paths: [] };
+  try {
+    if (!statSync(installRoot).isDirectory()) return { paths: [] };
+  } catch {
+    return { paths: [] };
+  }
+  if (!existsSync(join(installRoot, '.git'))) return { paths: [] };
   const abs = (rel: string) => join(installRoot, rel.replace(/\/+$/, ''));
   try {
     // Untracked (not ignored) + ignored, both with directories collapsed.

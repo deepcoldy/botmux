@@ -185,10 +185,10 @@ export interface FsPolicyContext {
    *  Merged into `wikiDenyRoots` alongside all built-in defense-in-depth roots
    *  so host pointer loading and sandbox policy share identical deny gates. */
   wikiExtraDenyRoots?: readonly string[];
-  /** The botmux install/checkout root (dir containing dist/ + node_modules).
-   *  Exposed readOnly so the agent's `botmux` CLI and the claude hooks (which
-   *  exec `node <checkout>/dist/cli.js …`) can load — without this a sandboxed
-   *  `botmux send` / SessionStart+AskUserQuestion hooks EPERM on cli.js. */
+  /** The botmux runtime path: a source/npm checkout directory (dist/ +
+   *  node_modules), or the EXACT real executable file of a standalone binary.
+   *  Exposed readOnly so the agent's `botmux` CLI and hooks can load. A virtual
+   *  /$bunfs path, `/` or the whole home directory is never accepted here. */
   botmuxInstallRoot?: string;
   /** Paths under botmuxInstallRoot that are not part of the code (untracked /
    *  ignored entries of a git checkout: `.env`, bots configs, login state,
@@ -314,11 +314,18 @@ export interface FsPolicyContext {
   resolveRealPath?: (path: string) => string | undefined;
 }
 
+/** Bun's compiled single-file module graph is process-private. These paths do
+ *  not exist on the host and must never become sandbox mounts or Seatbelt rules. */
+export function isBunVirtualFsPath(p: string): boolean {
+  return p === '/$bunfs' || p.startsWith('/$bunfs/');
+}
+
 /** Normalize: require absolute, collapse `//` and `/./`, strip trailing slashes,
- *  and reject `..` segments. Returns null for anything unusable (silently-dropped
- *  relative paths are a fail-open trap — callers log dropped entries). */
+ *  reject `..` segments, and drop Bun's process-private virtual filesystem.
+ *  Returns null for anything unusable (silently-dropped relative paths are a
+ *  fail-open trap — callers log dropped entries). */
 export function normalizeFsPath(p: string): string | null {
-  if (!p || typeof p !== 'string' || !p.startsWith('/')) return null;
+  if (!p || typeof p !== 'string' || !p.startsWith('/') || isBunVirtualFsPath(p)) return null;
   const out: string[] = [];
   for (const seg of p.split('/')) {
     if (seg === '..') return null;
@@ -1023,10 +1030,18 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     deny: canonicalizeUserPaths(ctx.userPaths.deny, true),
   } : undefined;
   const candidates: FsRule[] = [];
+  // The install grant is a narrow runtime surface, never a fallback host root.
+  // A compiled binary contributes its exact executable file; a source/npm install
+  // contributes its checkout directory. `/`, $HOME and Bun's virtual filesystem
+  // are never valid install grants (normalizeFsPath already rejects the latter).
+  const normalizedPolicyHome = normalizeFsPath(ctx.homeDir);
+  const normalizedInstallRoot = ctx.botmuxInstallRoot ? normalizeFsPath(ctx.botmuxInstallRoot) : null;
+  const installRootPath = normalizedInstallRoot && normalizedInstallRoot !== '/'
+    && normalizedInstallRoot !== normalizedPolicyHome ? normalizedInstallRoot : null;
   // A strict trusted installation cannot be developed in-place. Its non-code
   // secrets stay host-only even when cwd lies inside it; deeper grants cannot
   // inherit the legacy checkout-development exception below.
-  const strictInstallRoot = ctx.botmuxInstallRoot && normalizeFsPath(ctx.botmuxInstallRoot);
+  const strictInstallRoot = installRootPath;
   const strictInstallMasks = strictInstallRoot && (ctx.protectedReadOnlyPaths ?? []).some(root => {
     const normalized = normalizeFsPath(root);
     return normalized !== null && coversPath(normalized, strictInstallRoot);
@@ -1161,7 +1176,6 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // degenerate parent the ceiling narrows to the two botmux-owned entries in
   // it: `<parent>/bots` (BOT_HOMEs) and the session data dir. The default
   // `~/.botmux` is a botmux home by definition and always gets the full ceiling.
-  const installRootPath = ctx.botmuxInstallRoot ? normalizeFsPath(ctx.botmuxInstallRoot) : null;
   const configuredHome = normalizeFsPath(ctx.botmuxHome);
   const defaultHome = ctx.defaultBotmuxHome ? normalizeFsPath(ctx.defaultBotmuxHome) : null;
   const configuredIsHome = configuredHome !== null
@@ -1402,7 +1416,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // CLI/hooks genuinely read; everything else (incl. future files + all creds)
   // stays denied by construction. (Verified against codex review 2026-07-16.)
   const bh = ctx.botmuxHome, sd = ctx.sessionDataDir, app = ctx.currentAppId;
-  push(ctx.botmuxInstallRoot ? [ctx.botmuxInstallRoot] : [], 'readOnly', 'internal');
+  push(installRootPath ? [installRootPath] : [], 'readOnly', 'internal');
   push([
     `${bh}/.data-dir`,          // resolves DATA_DIR location
     `${bh}/.dashboard-port`,    // dashboard port (owner term-link; harmless port int)
@@ -2009,6 +2023,11 @@ const SEATBELT_BASE_PROFILE = '/System/Library/Sandbox/Profiles/bsd.sb';
  * wins, matching accessForPath()).
  */
 export function compileToSeatbelt(policy: FsPolicy): string {
+  // Callers normally pass buildFsPolicy output, but keep the host-policy boundary
+  // defensive: a hand-built/persisted policy must not reintroduce Bun's private
+  // virtual filesystem into Seatbelt (or into ancestor traversal rules).
+  const rules = policy.rules.filter(rule => !isBunVirtualFsPath(rule.path));
+  const hostPaths = (paths: readonly string[] | undefined) => (paths ?? []).filter(path => !isBunVirtualFsPath(path));
   const lines = [
     '(version 1)',
     '(deny default)',
@@ -2041,7 +2060,7 @@ export function compileToSeatbelt(policy: FsPolicy): string {
       ? ['(deny process-info* (target others))', '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))']
       : []),
   ];
-  for (const r of policy.rules) {
+  for (const r of rules) {
     const p = escSb(r.path);
     if (r.access === 'deny') {
       lines.push(`(deny file-read* (subpath "${p}"))`);
@@ -2056,33 +2075,33 @@ export function compileToSeatbelt(policy: FsPolicy): string {
   // rules so a broad deny cannot clobber the narrow literal grants a nested
   // allow needs (deny ~/x + readWrite ~/x/y: realpath must stat ~/x). Literal
   // (not subpath): grants stat/readlink of the dir itself, never listing.
-  for (const p of ancestorsNeedingTraverse(policy.rules)) {
+  for (const p of ancestorsNeedingTraverse(rules)) {
     lines.push(`(allow file-read-metadata (literal "${escSb(p)}"))`);
   }
-  for (const re of policy.writeRegexes) {
+  for (const re of policy.writeRegexes.filter(re => !re.includes('/$bunfs'))) {
     lines.push(`(allow file-write* (regex #"${escSbRegex(re)}"))`);
   }
-  for (const re of policy.denyRegexes ?? []) {
+  for (const re of (policy.denyRegexes ?? []).filter(re => !re.includes('/$bunfs'))) {
     lines.push(`(deny file-read* (regex #"${escSbRegex(re)}"))`);
     lines.push(`(deny file-write* (regex #"${escSbRegex(re)}"))`);
   }
-  for (const path of policy.finalReadOnlyPaths ?? []) {
+  for (const path of hostPaths(policy.finalReadOnlyPaths)) {
     lines.push(`(allow file-read* (subpath "${escSb(path)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(path)}"))`);
   }
   // Last-match backstop: an ancestor grant (HOME or /) would otherwise
   // re-open every secret in a withheld store, even exact mandatory denies.
-  for (const path of policy.finalDenyPaths ?? []) {
+  for (const path of hostPaths(policy.finalDenyPaths)) {
     lines.push(`(deny file-read* (subpath "${escSb(path)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(path)}"))`);
   }
   // Exact native-capability exceptions come last so a data-root final deny
   // cannot hide them. This list is daemon-derived; user grants never reach it.
-  for (const path of policy.finalReadOnlyCarvePaths ?? []) {
+  for (const path of hostPaths(policy.finalReadOnlyCarvePaths)) {
     lines.push(`(allow file-read* (subpath "${escSb(path)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(path)}"))`);
   }
-  for (const p of policy.pinnedDirs ?? []) lines.push(`(deny file-write-unlink (literal "${escSb(p)}"))`);
+  for (const p of hostPaths(policy.pinnedDirs)) lines.push(`(deny file-write-unlink (literal "${escSb(p)}"))`);
   return lines.join('\n') + '\n';
 }
 
@@ -2295,18 +2314,29 @@ export interface BwrapCompilation {
  *     worker pre-creates the mountpoint on the host so the mask always binds.
  */
 export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapCompilation {
+  // These options are host paths too. Fail closed if a future caller derives
+  // one from a compiled module URL instead of passing a real session directory.
+  for (const path of [opts.emptyDir, opts.emptiesDir, opts.chdir]) {
+    if (isBunVirtualFsPath(path)) throw new Error('bwrap host paths cannot be inside Bun\'s virtual filesystem');
+  }
+  // buildFsPolicy already drops these; repeat at the compiler boundary so a
+  // persisted/hand-built policy can never mount the process-private /$bunfs.
+  const rules = policy.rules.filter(rule => !isBunVirtualFsPath(rule.path));
   const a: string[] = [];
   const emptyFiles: { path: string; maskedPath: string }[] = [];
   const maskMounts: { path: string; kind: 'dir' | 'file' }[] = [];
   a.push('--tmpfs', '/');
   a.push('--proc', '/proc', '--dev', '/dev');
   a.push('--tmpfs', '/tmp', '--tmpfs', '/run', '--tmpfs', '/var/tmp', '--tmpfs', '/dev/shm');
-  for (const s of opts.symlinks ?? []) a.push('--dir', s.path.slice(0, s.path.lastIndexOf('/')) || '/', '--symlink', s.target, s.path);
+  for (const s of opts.symlinks ?? []) {
+    if (isBunVirtualFsPath(s.path) || isBunVirtualFsPath(s.target)) continue;
+    a.push('--dir', s.path.slice(0, s.path.lastIndexOf('/')) || '/', '--symlink', s.target, s.path);
+  }
 
   const exposed: string[] = []; // non-deny paths emitted so far (for deny reachability)
   const remountRo: string[] = []; // deny tmpfs masks to re-seal read-only after nested binds
   let emptyIdx = 0;
-  for (const r of policy.rules) {
+  for (const r of rules) {
     if (r.access === 'deny') {
       if (!exposed.some(e => coversPath(e, r.path))) continue; // unreachable → already denied by default
       // Does a DEEPER allow (white-in-black carve-out) live under this deny?
@@ -2317,7 +2347,7 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
       // re-seal it read-only with `--remount-ro` AFTER the nested binds are
       // emitted. tmpfs writes are in-memory and NEVER touch the host; the mask
       // is listable only for the carve-out's own path (inherent to white-in-black).
-      const hasNestedAllow = policy.rules.some(o =>
+      const hasNestedAllow = rules.some(o =>
         o.access !== 'deny' && o.path !== r.path && coversPath(r.path, o.path));
       // A deny is REDUNDANT only when the NEAREST enclosing rule is ALSO a deny:
       // then this path is already masked by that ancestor and emitting a deeper
@@ -2330,7 +2360,7 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
       // be masked (skipping it leaks the secret). Find the deepest exposed strict
       // ancestor and skip only when it denies.
       let nearestAncestor: FsRule | undefined;
-      for (const o of policy.rules) {
+      for (const o of rules) {
         if (o.path === r.path || !coversPath(o.path, r.path)) continue; // strict ancestor only
         if (o.access !== 'deny' && !exposed.includes(o.path)) continue; // allow ancestor must be emitted to count
         if (o.access === 'deny' && !exposed.some(e => coversPath(e, o.path))) continue; // deny ancestor must be reachable
@@ -2371,8 +2401,9 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
       a.push('--tmpfs', r.path);
       for (const child of projection) {
         const path = `${r.path === '/' ? '' : r.path}/${child.name}`;
-        if (child.symlinkTarget !== undefined) a.push('--symlink', child.symlinkTarget, path);
-        else a.push('--ro-bind', path, path);
+        if (child.symlinkTarget !== undefined) {
+          if (!isBunVirtualFsPath(child.symlinkTarget)) a.push('--symlink', child.symlinkTarget, path);
+        } else a.push('--ro-bind', path, path);
       }
       remountRo.push(r.path);
     } else {

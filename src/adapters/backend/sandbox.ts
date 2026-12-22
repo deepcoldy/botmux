@@ -671,11 +671,13 @@ function distCliJs(): string {
  *
  * Also note the compiled form drops `node` entirely: re-introducing an
  * interpreter dependency would defeat the point of the self-contained binary, and
- * the sandbox policy does not expose a node.
+ * the sandbox policy does not expose a node. The executable is canonicalized for
+ * the same reason as the standalone installRoot: a symlinked launcher path is not
+ * recreated in the fresh root, while its real file is bound.
  */
 export function botmuxShimExecLine(): string {
   if (isStandaloneBinary()) {
-    return `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`;
+    return `#!/bin/sh\nexec ${JSON.stringify(canonical(process.execPath))} "$@"\n`;
   }
   // Pin the interpreter to this daemon's own `process.execPath` rather than a bare
   // `node`. In-sandbox PATH is `/run/sbxbin:<canonicalExecDirs>:<host PATH>`, and
@@ -1642,11 +1644,12 @@ export function prepareDirectSandbox(opts: {
   // like it worked and sent nothing — the exact failure class this whole change
   // exists to remove.
   //
-  // Skipping the overlay is safe: `execPaths` always contains
-  // `dirname(canonical(process.execPath))` (worker.ts), so the real binary is
-  // already reachable inside the sandbox, and an absolute-path call lands on it
-  // directly. The PATH-shaped `botmux` still goes through `/run/sbxbin`, and relay
-  // mode is driven by env (BOTMUX_SANDBOX_OUTBOX etc.), not by which file answers
+  // Skipping the overlay is safe: in source/npm mode `execPaths` contains
+  // `dirname(canonical(process.execPath))`; in standalone mode the policy's
+  // installRoot is the exact canonical executable file. Either way the real
+  // binary is already reachable inside the sandbox, and an absolute-path call
+  // lands on it directly. The PATH-shaped `botmux` still goes through
+  // `/run/sbxbin`, and relay mode is driven by env (BOTMUX_SANDBOX_OUTBOX etc.), not by which file answers
   // the call. The npm layout — where the launcher and the platform binary are
   // different files — still gets the overlay.
   let selfExec: string | undefined;
