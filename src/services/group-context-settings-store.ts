@@ -23,6 +23,10 @@ export interface GroupContextSettings {
   /** Monotonic fence for progress generations; lets the progress store reject
    *  a stale in-flight write from an older generation after a toggle. */
   progressGenerationSeq?: number;
+  /** Apps that performed an enable action on this chat. Usage attribution only:
+   *  settings remain group-wide and appId never authorizes policy. Used to scope
+   *  per-app platform reconciliation (e.g. the recall event subscription). */
+  enabledAppIds?: string[];
   maxContextChars: number;
   retentionDays: number;
   maxMessages: number;
@@ -216,6 +220,25 @@ export function listEnabledGroupContextChatIds(dataDir: string = config.session.
   }
 }
 
+/** Chats this specific app has enabled (usage attribution), regardless of the
+ *  group-wide policy semantics. */
+export function listAttributedGroupContextChatIds(
+  appId: string,
+  dataDir: string = config.session.dataDir,
+): string[] {
+  if (!appId) return [];
+  try {
+    const path = groupContextSettingsStorePath(dataDir);
+    const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    return Object.keys(registry.configs).filter(chatId =>
+      registry.configs[chatId]?.enabled === true
+      && Array.isArray(registry.configs[chatId].enabledAppIds)
+      && registry.configs[chatId].enabledAppIds!.includes(appId));
+  } catch {
+    return [];
+  }
+}
+
 function validatePatch(patch: Partial<GroupContextSettings>): void {
   if (!isRecord(patch)) throw new Error('group context settings patch must be an object');
   const supported = new Set(['enabled', 'mode', 'allowHistoryLookup', 'maxContextChars', 'retentionDays', 'maxMessages']);
@@ -242,7 +265,7 @@ export async function setGroupContextSettings(
   chatId: string,
   patch: Partial<GroupContextSettings>,
   dataDir: string = config.session.dataDir,
-  options: { beforeWrite?: (previous: Readonly<GroupContextSettings>) => void } = {},
+  options: { beforeWrite?: (previous: Readonly<GroupContextSettings>) => void; actingAppId?: string } = {},
 ): Promise<GroupContextSettings> {
   if (!GROUP_CHAT_ID_PATTERN.test(chatId)) throw new Error('invalid group chat ID');
   validatePatch(patch);
@@ -256,7 +279,18 @@ export async function setGroupContextSettings(
         const registry = readRegistry(path);
         const previous = effectiveSettings(registry.configs[chatId] ?? DEFAULT_GROUP_CONTEXT_SETTINGS);
         result = { ...previous, ...patch };
-        if (result.enabled) result.mode = 'progress';
+        if (result.enabled) {
+          result.mode = 'progress';
+          // Attribute the sessionless enable action to the acting app so
+          // per-app platform reconciliation can be scoped correctly. This is
+          // usage attribution only; policy stays group-wide.
+          const actingAppId = options.actingAppId?.trim();
+          if (actingAppId) {
+            const attributed = new Set(result.enabledAppIds ?? []);
+            attributed.add(actingAppId);
+            result.enabledAppIds = [...attributed];
+          }
+        }
         const lookupChanged = (previous.allowHistoryLookup === true) !== (result.allowHistoryLookup === true);
         if (previous.enabled && (!result.enabled || lookupChanged)) {
           result.progressGeneration = randomUUID();

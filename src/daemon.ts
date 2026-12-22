@@ -466,7 +466,7 @@ import { setUsageLedgerPricingResolver, setUsageLedgerProviderResolver, setUsage
 import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.js';
 import { resolvePricingConfig } from './services/model-pricing.js';
 import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripCommandLaneMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
-import { getGroupContextSettings, groupContextReadPolicy, listEnabledGroupContextChatIds } from './services/group-context-settings-store.js';
+import { getGroupContextSettings, groupContextReadPolicy, listEnabledGroupContextChatIds, listAttributedGroupContextChatIds } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn } from './services/group-context-runtime.js';
 import { groupContextConversationForTurn } from './services/group-context-location.js';
@@ -43234,17 +43234,17 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ensureMessageUpdatedEventSubscribed(cfg.larkAppId).catch(err => {
         logger.debug(`[${cfg.larkAppId}] message-updated event subscription check failed: ${err?.message ?? err}`);
       });
-      // Reconcile the optional im.message.recalled_v1 subscription only for
-      // deployments that actually enable group context: the recall event feeds
-      // group-context tombstones and the Dashboard live-history recall marker.
-      // The helper can submit an incremental subscription add when the cached
-      // open-platform login is valid, so a deployment with no enabled group must
-      // not acquire it as a startup side effect. Enablement is read from the
-      // sessionless settings registry (the command creates no model session);
-      // legacy own-store rows missing larkAppId are normalized to this app.
+      // Reconcile the optional im.message.recalled_v1 subscription only for an
+      // app with app-scoped evidence of group-context use: the app itself
+      // enabled a group sessionlessly (attribution on the settings record) or
+      // has app-bound sessions in an enabled group. The helper can submit an
+      // incremental subscription add when the cached open-platform login is
+      // valid, so an unrelated app sharing the registry must not be written.
+      // Legacy own-store rows missing larkAppId are normalized to this app.
       if (shouldReconcileRecallForApp({
         appId: cfg.larkAppId,
         enabledChatIds: listEnabledGroupContextChatIds(),
+        attributedChatIds: listAttributedGroupContextChatIds(cfg.larkAppId),
         sessions: sessionStore.listSessions(),
         isChatEnabled: chatId => getGroupContextSettings(cfg.larkAppId, chatId).enabled,
       })) {
