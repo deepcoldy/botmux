@@ -578,6 +578,12 @@ function emitTurnCompletion(threadId, turnId, outputSchema) {
 }
 
 function handle(request) {
+  // Sample the tool's identity synchronously at the native start boundary.
+  const markerDir = process.env.FAKE_CODEX_MARKER_DIR;
+  if (markerDir && request.method === 'turn/start') {
+    const marker = JSON.parse(readFileSync(join(markerDir, String(process.ppid)), 'utf8'));
+    request.markerTurnId = marker.turnId;
+  }
   if (logPath) appendFileSync(logPath, JSON.stringify(request) + '\n');
   if (request.result !== undefined || request.error !== undefined) {
     if ((behavior.startsWith('user-input') || behavior.startsWith('permission-')) && pendingUserInput && request.id === pendingUserInput.requestId) {

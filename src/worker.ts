@@ -37124,6 +37124,34 @@ function restoreCodexAppAttestedTurn(
   log('Restored active Codex App human turn from the authenticated generation and exact durable dispatch');
 }
 
+// A signed submission is a runner dequeue, not proof of native acceptance.
+// The dispatch head owns the attempt. Only a separate queue entry may take
+// over here, never an input folded into a running turn by turn/steer.
+function takeCodexAppSubmittedTurn(replyTurnId: unknown, generation?: string): boolean {
+  const head = codexAppTurnDispatchQueue.head();
+  if (!head || head.turnId !== replyTurnId) return false;
+  if (currentBotmuxTurnId === head.turnId && currentBotmuxDispatchAttempt === head.dispatchAttempt) return true;
+
+  const next = queuedTypeAheadTurns[0];
+  if (next?.turnId !== head.turnId || next.dispatchAttempt !== head.dispatchAttempt) return false;
+
+  // On reattach the daemon may already have committed the predecessor's
+  // final. Its replay is ACKed without running the old worker's terminal
+  // handler, so the PID marker can still name that retired owner.
+  if (head.recovered && currentBotmuxTurnId
+      && codexAppGenerationCommits.some(commit => commit.generation === generation)
+      && !codexAppTurnDispatchQueue.findExact(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
+    releaseActiveTurnAuthority('turn_terminal', {
+      turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt,
+    });
+  }
+  if (activeTurnAuthority.snapshot()) return false;
+  advanceQueuedTypeAheadTurn('codex_app_submitted');
+  return activeAuthorityMatchesMarker(head)
+    && sandboxRelayCapability?.turnId === head.turnId
+    && sandboxRelayCapability.dispatchAttempt === head.dispatchAttempt;
+}
+
 async function handleTrustedCodexAppMarker(
   kind: string,
   payload: Record<string, unknown>,
@@ -38211,6 +38239,12 @@ async function handleTrustedCodexAppMarker(
         failCodexAppControlGeneration(
           'Codex App runner submitted the next turn before the required final transaction',
         );
+        return false;
+      }
+      // Older runners omit the reply id. Never infer a handoff from liveness alone.
+      if (activity.phase === 'submitted' && payload.replyTurnId !== undefined
+          && !takeCodexAppSubmittedTurn(payload.replyTurnId, control?.generation)) {
+        failCodexAppControlGeneration('Codex App submission could not acquire the dispatch head identity');
         return false;
       }
       codexAppReadyAuthority.beginWork();

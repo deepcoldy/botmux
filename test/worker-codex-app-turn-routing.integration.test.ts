@@ -535,6 +535,75 @@ describe.skipIf(process.platform !== 'linux')('Codex App worker engine identity'
 });
 
 describe('Codex App worker queued-turn attribution', () => {
+  it.each([
+    ['join_first', 'success', false],
+    ['om_first', 'steer-admit-reject-buffered', false],
+    ['join_first', 'success', true],
+  ] as const)('hands off tool identity before the next turn/start (%s, %s, restart=%s)', async (first, behavior, restart) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-handoff-'));
+    tempDirs.add(root);
+    const sessionId = replacementSessionId('handoff');
+    tmuxSessions.add(`bmx-${sessionId.slice(0, 8)}`);
+    const fakeCodex = join(root, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const requestLog = join(root, 'requests.jsonl');
+    const env = {
+      FAKE_CODEX_LOG: requestLog,
+      FAKE_CODEX_BEHAVIOR: behavior,
+      FAKE_CODEX_FINISH_GATE: join(root, 'finish'),
+      FAKE_CODEX_MARKER_DIR: join(root, '.botmux-cli-pids'),
+    };
+    const steer = behavior === 'success' ? {} : { codexAppSteerable: true as const };
+    const messages: WorkerToDaemon[] = [], logs: string[] = [];
+    let firstSettlement: Extract<WorkerToDaemon, { type: 'final_output' }>['codexAppSettlement'];
+    const startWorker = () => spawnWorker(root, sessionId, fakeCodex, requestLog, behavior, logs, messages, (msg, worker) => {
+      const requestId = msg.type === 'codex_app_dispatch_transition' ? msg.requestId
+        : msg.type === 'final_output' ? msg.codexAppSettlement?.requestId : undefined;
+      if (msg.type === 'final_output' && msg.turnId === first) firstSettlement = msg.codexAppSettlement;
+      else if (requestId) worker.send({ type: 'codex_app_dispatch_persisted', requestId, ok: true } satisfies DaemonToWorker);
+    });
+    let child = startWorker();
+    child.send(replacementInit(sessionId, fakeCodex, 'first', {
+      turnId: first, codexAppDispatchId: 'dispatch-first', env, ...steer,
+    }));
+    const starts = () => readRequests(requestLog).filter(r => r.method === 'turn/start');
+    await waitFor(child, logs, () => existsSync(requestLog) && starts().length === 1, STARTUP_TIMEOUT_MS);
+    child.send({
+      type: 'message', turnId: 'om_second', codexAppDispatchId: 'dispatch-second', content: 'second', ...steer,
+    } satisfies DaemonToWorker);
+    if (behavior === 'success') {
+      await waitFor(child, logs, () => messages.some(m => m.type === 'type_ahead_delivered' && m.turnId === 'om_second'));
+      writeFileSync(env.FAKE_CODEX_FINISH_GATE, 'go');
+    }
+
+    // Hold the predecessor's durable settlement while the runner drains its own queue.
+    await waitFor(child, logs, () => !!firstSettlement);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    expect(starts()).toHaveLength(1);
+    const { requestId, generation, seq } = firstSettlement!;
+    if (restart) {
+      // The daemon committed the first final but its ACK never reached the old worker.
+      await hardKillWorkerOnly(child);
+      child = startWorker();
+      child.send(replacementInit(sessionId, fakeCodex, '', {
+        env, resume: true, cliSessionId: 'thread-fake',
+        codexAppGenerationCommits: [{ generation, committedThrough: seq }],
+        codexAppRecoveredDispatches: [
+          { turnId: 'om_second', dispatchId: 'dispatch-second', content: 'second', state: 'prepared' },
+        ],
+      }));
+    } else {
+      child.send({ type: 'codex_app_dispatch_persisted', requestId, ok: true } satisfies DaemonToWorker);
+    }
+    writeFileSync(env.FAKE_CODEX_FINISH_GATE, 'go');
+    await waitFor(child, logs, () => messages.some(m => m.type === 'turn_terminal' && m.turnId === 'om_second'));
+    expect(starts().map(r => r.markerTurnId)).toEqual([first, 'om_second']);
+    expect(messages).toContainEqual(expect.objectContaining({ type: 'managed_turn_origin', turnId: 'om_second' }));
+    expect(readRequests(requestLog).filter(r => r.method === 'turn/steer')).toHaveLength(behavior === 'success' ? 0 : 1);
+    expect(messages.filter(m => m.type === 'final_output').map(m => m.turnId)).toEqual([first, 'om_second']);
+  }, CASE_TIMEOUT_MS);
+
   it('routes and ACKs turn N before N+1 after both inputs were written in one flush', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-codex-routing-'));
     tempDirs.add(root);
