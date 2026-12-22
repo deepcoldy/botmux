@@ -177,11 +177,23 @@ describe('restartBlockedMessage', () => {
     expect(restartBlockedMessage(parked)).not.toContain('仓库选择');
   });
 
-  it('never says Codex App for a plain codex session', () => {
-    const msg = restartBlockedMessage(session({
+  it('uses the Codex App wording only for codex-app, not a plain codex ledger', () => {
+    // codexAppDispatchLedger is an array; an object wrapper would yield no
+    // reason and silently fall through to the generic message.
+    const ledger = [{
+      dispatchId: 'dispatch-n', turnId: 'turn-n', state: 'accepted' as const, content: 'N',
+    }];
+    const plainCodex = restartBlockedMessage(session({
       cliId: 'codex',
-      codexAppDispatchLedger: { entries: [{ state: 'accepted' }] } as never,
+      codexAppDispatchLedger: ledger,
     }));
-    expect(msg).not.toContain('Codex App');
+    expect(plainCodex).not.toContain('Codex App');
+    // Positive control: the same unsettled ledger on codex-app must name Codex
+    // App, proving the negative assertion above actually reaches this branch.
+    const codexApp = restartBlockedMessage(session({
+      cliId: 'codex-app',
+      codexAppDispatchLedger: ledger,
+    }));
+    expect(codexApp).toContain('Codex App');
   });
 });

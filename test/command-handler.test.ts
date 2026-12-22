@@ -8225,7 +8225,11 @@ describe('handleCommand', () => {
 
       const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
       expect(said).toHaveLength(2);
-      for (const reply of said) expect(reply).toContain('未结算');
+      // /cd 仍走切换工作目录的旧拦截文案；/restart 改为按实际阻塞属主（这里是
+      // queued_todo）给出区分文案，不再统一误称 Codex App 未结算。
+      expect(said[0]).toContain('未结算');
+      expect(said[1]).toContain('排队');
+      expect(said[1]).not.toContain('Codex App');
       expect(requestSessionRestart).not.toHaveBeenCalled();
       expect(killWorker).not.toHaveBeenCalled();
     });
