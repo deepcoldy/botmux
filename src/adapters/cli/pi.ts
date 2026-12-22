@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, type Stats } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveCommand } from './registry.js';
@@ -349,6 +349,50 @@ export function materializePiTurnBoundaryExtension(
   return undefined;
 }
 
+/** Extract the `--extension <path>` value from the FINAL argv the adapter built.
+ *  The argv is the single source of truth for what Pi/OMP will actually open, so
+ *  policy/Darwin grants must be derived from it rather than re-resolving (which
+ *  could diverge for an injected/non-deterministic resolver). Supports both
+ *  `--extension p` and `--extension=p`. */
+export function extractPiExtensionArgvPath(args: readonly string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--extension') {
+      const value = args[i + 1];
+      if (value && !value.startsWith('-')) return value;
+    }
+    if (arg.startsWith('--extension=')) {
+      return arg.slice('--extension='.length);
+    }
+  }
+  return undefined;
+}
+
+const HASHED_EXTENSION_RE = /^pi-turn-boundary-extension\.[0-9a-f]{16}\.js$/;
+
+/**
+ * Return the read-only root that may be granted through the no-transport / Darwin
+ * verified channel for an extension path taken from argv — but ONLY when that path
+ * is the actual content-hashed materialized file under a botmux-managed
+ * `pi-skills/extensions` root AND it passes the same full chain + leaf trust
+ * checks materialization uses. Source-tree sibling files and arbitrary injected
+ * paths (e.g. a custom resolver pointing at ~/.ssh/pi-ext.js) return undefined and
+ * stay on the ordinary channel / existing install-root grant.
+ */
+export function classifyVerifiedExtensionDir(extPath: string | undefined): string | undefined {
+  if (!extPath || !isAbsolute(extPath)) return undefined;
+  const dir = dirname(extPath);
+  if (!HASHED_EXTENSION_RE.test(basename(extPath))) return undefined;
+  const managedRoots = [
+    join(canonicalPiHomeDir(), 'pi-skills', 'extensions'),
+    join(canonicalSessionDataDir(), 'pi-skills', 'extensions'),
+  ];
+  if (!managedRoots.some(root => resolve(dir) === resolve(root))) return undefined;
+  if (ensureTrustedExtensionDir(dir) !== 'ok') return undefined;
+  if (!isVerifiedExtensionLeaf(extPath)) return undefined;
+  return dir;
+}
+
 /**
  * Transcript dir of ONE botmux session under the oncall file sandbox:
  * `~/.pi/agent/sessions/botmux/<sessionId>` (the oh-my-pi / ebsd shape). The
@@ -615,20 +659,6 @@ export function createPiAdapter(
     authPaths: ['~/.pi/agent'],
     resolvedBin: bin,
     detectModels: discoverPiLocalModels,
-    // Grant ONLY the extension directory this adapter's argv actually uses. The
-    // instance resolver is injectable (tests / callers), so the grant must close
-    // over the SAME resolveExtensionPath as buildArgs — never the global default —
-    // otherwise an injected custom extension file would get a mismatched grant.
-    sandboxReadonlyPaths: () => {
-      const ext = resolveExtensionPath();
-      return ext ? [dirname(ext)] : [];
-    },
-    // Trust-verified code root: survives no-transport dropAuthority and is added
-    // to the Darwin scratch final read-only carve after the HOME seal.
-    sandboxVerifiedReadonlyPaths: () => {
-      const ext = resolveExtensionPath();
-      return ext ? [dirname(ext)] : [];
-    },
 
     buildArgs({
       sessionId,

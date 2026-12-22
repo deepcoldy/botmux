@@ -351,6 +351,12 @@ export interface PrepareMacScratchOpts {
   /** Exact native files re-opened after the nested denies. Real host paths are
    *  read-only; their cloned-home mirrors stay writable (scratch COW semantics). */
   subpathNativeReadOnlyPaths?: readonly string[];
+  /** Host paths that must be re-opened READ-ONLY after the broad HOME/authority
+   *  seal as a FINAL carve, with NO cloned-home writable mirror (unlike
+   *  subpathNativeReadOnlyPaths). Use for daemon-verified code roots such as the
+   *  materialized Pi extension directory: only `allow file-read*` + `deny
+   *  file-write*` is emitted for the real host path. */
+  finalReadOnlyCarvePaths?: readonly string[];
   mcpGatewaySocketPath?: string;
   net?: boolean;
 }
@@ -1204,7 +1210,11 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
     fileDenyPaths: [...new Set([...callerFileDenies, ...macLarkDenies, ...subpathDenies])],
     fileWriteDenyPaths: [...degradedWriteDeny, claudeMcpCache]
       .filter(p => !authorityRoots.has(p)),
-    finalReadOnlyCarvePaths: nativeCarves.readOnly,
+    finalReadOnlyCarvePaths: [
+      ...nativeCarves.readOnly,
+      // Caller-supplied verified roots: RO-only final carve, no clone writable mirror.
+      ...(opts.finalReadOnlyCarvePaths ?? []),
+    ],
     finalWritableCarvePaths: [...nativeCarves.writable, ...auditRoots],
     mcpSocket: sandboxMcpSocket,
   });

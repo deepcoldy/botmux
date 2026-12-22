@@ -868,7 +868,7 @@ import {
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
 import { openCode2CliConfigContent, openCode2ComposerHasDraft, resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
-import { parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion } from './adapters/cli/pi.js';
+import { parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion, extractPiExtensionArgvPath, classifyVerifiedExtensionDir } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
 import { resolveCodexUpgradeCommand } from './services/codex-upgrade-target.js';
@@ -53399,6 +53399,20 @@ async function spawnCliBody(
       ? nativeSubagentRuntimeHookCommand()
       : undefined,
   });
+  // Single source of truth for the Pi/OMP extension grant: derive it ONCE from the
+  // final argv `--extension` (the path buildArgs actually passes), classify it
+  // as a trust-verified materialized directory, then reuse the SAME value for the
+  // fs-policy verified channel and the Darwin RO-only final carve. This avoids
+  // re-resolving (which could diverge for an injected/non-deterministic resolver)
+  // and never grants an arbitrary source/custom path.
+  const piExtensionVerifiedRoots: string[] =
+    cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi'
+      ? (() => {
+          const extPath = extractPiExtensionArgvPath(args);
+          const dir = classifyVerifiedExtensionDir(extPath);
+          return dir ? [dir] : [];
+        })()
+      : [];
   if (isolatedAtomcodeHome) {
     const dataDirIdx = args.indexOf('--data-dir');
     if (dataDirIdx === -1 || args[dataDirIdx + 1] !== isolatedAtomcodeHome) {
@@ -55092,15 +55106,6 @@ async function spawnCliBody(
     const pinnedReadOnlyDirectory = declaredPinnedReadonlyPath
       ? resolveSandboxPinnedReadonlyDirectory(expandTildeLexical(declaredPinnedReadonlyPath))
       : undefined;
-    // Adapter-resolved roots the adapter has already trust-verified for this spawn
-    // (e.g. the Pi turn-boundary extension directory). They survive no-transport
-    // dropAuthority and are appended to the Darwin final read-only carve.
-    const adapterVerifiedReadonlyRoots = keepExisting(
-      [...(cliAdapter.sandboxVerifiedReadonlyPaths?.({
-        ...childEnv,
-        ...perBotInjectEnv,
-      }) ?? [])].map(expandTildeLexical),
-    );
     const fsPolicyCtx = {
       platform: process.platform as 'darwin' | 'linux',
       homeDir: sandboxHome,
@@ -55239,7 +55244,7 @@ async function spawnCliBody(
       ],
       // Trust-verified adapter code roots: precise per-spawn, exempt from
       // no-transport dropAuthority; also fed to the Darwin final carve below.
-      verifiedReadonlyRoots: adapterVerifiedReadonlyRoots,
+      verifiedReadonlyRoots: piExtensionVerifiedRoots,
       // Daemon-generated per-session roots (skill delivery, Pi initial prompt).
       // Separate channel so no-transport turns keep them (see fs-policy).
       // User-configured Compiled Wiki roots NEVER enter here — they pass through
@@ -55716,16 +55721,12 @@ async function spawnCliBody(
         cliArgs: sandboxWrapperLaunch?.args ?? args,
         denyPaths: scratchDeny,
         subpathDenyPaths: scratchBytedcliDenyPaths,
-        subpathNativeReadOnlyPaths: [
-          ...scratchBytedcliNativeCarves,
-          // Re-open the adapter-verified extension dir AFTER the HOME seal so the
-          // Pi/OMP extension stays readable on macOS scratch (final carve). The
-          // resolver has already materialized + trust-verified this absolute dir.
-          ...(cliAdapter.sandboxVerifiedReadonlyPaths?.({
-            ...childEnv,
-            ...perBotInjectEnv,
-          }) ?? []),
-        ],
+        subpathNativeReadOnlyPaths: scratchBytedcliNativeCarves,
+        // RO-only final carve for the argv-derived, trust-verified extension dir.
+        // Deliberately NOT added to subpathNativeReadOnlyPaths: that channel also
+        // emits a cloned-home WRITABLE mirror, which could persist a rewrite of the
+        // host extension. This list emits only `allow file-read` + `deny write`.
+        finalReadOnlyCarvePaths: piExtensionVerifiedRoots,
         mcpGatewaySocketPath: sessionMcpGatewayHost?.socketPath,
         net: spawnNetworkShape.netEnabled,
       });

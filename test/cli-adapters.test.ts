@@ -57,7 +57,7 @@ import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
 import { createMiraAdapter } from '../src/adapters/cli/mira.js';
 import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapters/cli/traex.js';
-import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, ownerIsTrusted, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
+import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, ownerIsTrusted, extractPiExtensionArgvPath, classifyVerifiedExtensionDir, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from '../src/adapters/cli/pi-turn-boundary-extension-data.js';
 import { buildFsPolicy, accessForPath } from '../src/adapters/cli/fs-policy.js';
 import { buildMacScratchProfile } from '../src/adapters/backend/scratch-sandbox-darwin.js';
@@ -3310,38 +3310,34 @@ describe('pi buildArgs', () => {
     expect(profile).toContain(`(deny file-write* (subpath "${extDir}"))`);
   });
 
-  it('pi/omp adapters declare only the resolved extension directory as a sandbox readonly root', () => {
+  it('extracts the --extension value from the final argv in both forms', () => {
+    expect(extractPiExtensionArgvPath(['--session-id', 's', '--extension', '/x/h.js'])).toBe('/x/h.js');
+    expect(extractPiExtensionArgvPath(['--extension=/x/h.js', '--other'])).toBe('/x/h.js');
+    expect(extractPiExtensionArgvPath(['--session-id', 's'])).toBeUndefined();
+    // A dangling --extension at the end must not be treated as a path.
+    expect(extractPiExtensionArgvPath(['--extension'])).toBeUndefined();
+  });
+
+  it('classifies only a trust-verified hashed materialized dir as verified; rejects arbitrary/source paths', () => {
     const fence = process.env.__TEST_DATA_DIR_FENCE;
     expect(fence).toBeTruthy();
-    const customRoot = mkdtempSync(join(fence!, 'pi-adapter-roots-'));
+    const customRoot = mkdtempSync(join(fence!, 'pi-classify-'));
     const prevDataDir = process.env.SESSION_DATA_DIR;
     process.env.SESSION_DATA_DIR = join(customRoot, 'data');
     try {
-      const pi = createPiAdapter('/bin/pi');
-      const resolved = piTurnBoundaryExtensionPath()!;
-      const roots = pi.sandboxReadonlyPaths?.() ?? [];
-      expect(roots.length).toBe(1);
-      // Exactly the directory of the selected+verified extension (source runtime
-      // resolves to the sibling src/adapters/cli dir; compiled to pi-skills).
-      expect(roots[0]).toBe(dirname(resolved));
-      expect(isAbsolute(roots[0])).toBe(true);
-      // The no-transport/Darwin verified channel declares the same dir.
-      expect(pi.sandboxVerifiedReadonlyPaths?.()).toEqual(roots);
+      // A real materialized hashed extension under the managed home root qualifies.
+      const materialized = materializePiTurnBoundaryExtension();
+      expect(materialized).toBeTruthy();
+      expect(classifyVerifiedExtensionDir(materialized)).toBe(dirname(materialized!));
 
-      const omp = createOhMyPiAdapter('/bin/omp');
-      const ompRoots = omp.sandboxReadonlyPaths?.() ?? [];
-      expect(ompRoots.length).toBe(1);
-      expect(ompRoots[0]).toBe(dirname(resolved));
-      expect(omp.sandboxVerifiedReadonlyPaths?.()).toEqual(ompRoots);
-
-      // Kimi #1: an INJECTED resolver must drive BOTH argv and the grant — the pi
-      // adapter must close over its instance resolver, not the global default.
-      const injected = '/custom/pi/verified-extension.js';
-      const injectedPi = createPiAdapter('/bin/pi', () => injected);
-      expect(injectedPi.sandboxReadonlyPaths?.()).toEqual([dirname(injected)]);
-      expect(injectedPi.sandboxVerifiedReadonlyPaths?.()).toEqual([dirname(injected)]);
-      const injectedOmp = createOhMyPiAdapter('/bin/omp', () => injected);
-      expect(injectedOmp.sandboxReadonlyPaths?.()).toEqual([dirname(injected)]);
+      // Kimi #2: an arbitrary injected path (e.g. a custom resolver pointing at
+      // ~/.ssh) must NOT enter the verified channel.
+      expect(classifyVerifiedExtensionDir('/home/u/.ssh/pi-ext.js')).toBeUndefined();
+      // A hashed-looking file outside a botmux-managed root is not verified.
+      expect(classifyVerifiedExtensionDir(join(customRoot, 'elsewhere', 'pi-turn-boundary-extension.0123456789abcdef.js'))).toBeUndefined();
+      // A non-hashed source sibling path is not a materialized verified root.
+      expect(classifyVerifiedExtensionDir('/repo/src/adapters/cli/pi-turn-boundary-extension.mjs')).toBeUndefined();
+      expect(classifyVerifiedExtensionDir(undefined)).toBeUndefined();
     } finally {
       if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
       else process.env.SESSION_DATA_DIR = prevDataDir;
