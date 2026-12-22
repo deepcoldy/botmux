@@ -685,6 +685,42 @@ describe('ordinary recovery session registry', () => {
     )).toBe(true);
   });
 
+  it('R10#P2 rotates the bounded predecessor lineage after 17 promotions so the newest predecessor is claimed and the oldest is dropped', () => {
+    const coordinator = new OrdinaryTurnRecoveryCoordinator({
+      schedule: vi.fn(),
+      cancel: vi.fn(),
+      persist: vi.fn(),
+      enqueue: vi.fn(() => true),
+      warn: vi.fn(),
+      isOwnedFailure: (terminal: { status?: string }) => terminal.status === 'failed',
+    });
+    // 17 queued successors beyond om_0; promote one per completed terminal.
+    let current = state({
+      logicalTurnId: 'om_0',
+      currentTurnId: 'om_0',
+      continuationsStarted: 0,
+      status: 'running',
+      queuedLogicalTurnIds: Array.from({ length: 17 }, (_unused, i) => `om_${i + 1}`),
+    });
+    for (let i = 0; i < 17; i += 1) {
+      current = coordinator.onTerminal(current, { turnId: `om_${i}`, status: 'completed' });
+    }
+
+    expect(current.logicalTurnId).toBe('om_17');
+    // Lineage is bounded to the last 16 predecessors: om_1..om_16.
+    expect(current.recoveredPredecessorTurnIds).toEqual(
+      Array.from({ length: 16 }, (_unused, i) => `om_${i + 1}`),
+    );
+    // The most recently rotated-out predecessor om_16 must still be claimed...
+    expect(coordinator.handlesRecoveredPredecessor(
+      { turnId: 'om_16', status: 'failed', errorCode: 'provider_server_error' }, current,
+    )).toBe(true);
+    // ...while the evicted oldest om_0 is no longer lineage-claimed.
+    expect(coordinator.handlesRecoveredPredecessor(
+      { turnId: 'om_0', status: 'failed', errorCode: 'provider_server_error' }, current,
+    )).toBe(false);
+  });
+
   it('begins a fresh logical turn only after its daemon admission succeeds', () => {
     const session = { sessionId: 'session-begin' } as any;
     attachOrdinaryTurnRecovery(session, {

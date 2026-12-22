@@ -308,18 +308,19 @@ function withQueuedLogicalTurnIds(
 const MAX_PREDECESSOR_LINEAGE = 16;
 
 /** Record `predecessorId` as a recovered predecessor so its late provider
- *  terminal stays claimed after the slot moves to a promoted successor. */
+ *  terminal stays claimed after the slot moves to a promoted successor. The
+ *  bounded window rotates: once full, adding a new id drops the oldest, so the
+ *  returned array's LENGTH is unchanged but its CONTENT rotates — always rebuild
+ *  on a new id rather than short-circuiting on equal length. */
 function withPredecessorLineage(
   state: OrdinaryTurnRecoveryState,
   predecessorId: string | undefined,
 ): OrdinaryTurnRecoveryState {
   if (!predecessorId) return state;
-  const lineage = [...(state.recoveredPredecessorTurnIds ?? [])];
-  if (!lineage.includes(predecessorId)) lineage.push(predecessorId);
-  const bounded = lineage.slice(-MAX_PREDECESSOR_LINEAGE);
-  return bounded.length === (state.recoveredPredecessorTurnIds?.length ?? 0)
-    ? state
-    : { ...state, recoveredPredecessorTurnIds: bounded };
+  const existing = state.recoveredPredecessorTurnIds ?? [];
+  if (existing.includes(predecessorId)) return state;
+  const bounded = [...existing, predecessorId].slice(-MAX_PREDECESSOR_LINEAGE);
+  return { ...state, recoveredPredecessorTurnIds: bounded };
 }
 
 /** Register only daemon-confirmed folded members that are still queued under

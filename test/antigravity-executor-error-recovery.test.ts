@@ -1225,8 +1225,6 @@ describe('worker quiet tick Antigravity executor error integration', () => {
     expect(ledger.get('om_head')).toBeDefined();
     expect(ledger.get('om_succ_79')).toBeDefined();
     expect(ledger.get('om_succ_0')).toBeUndefined();
-    ledger.forget('om_head');
-    expect(ledger.get('om_head')).toBeUndefined();
   });
 });
 

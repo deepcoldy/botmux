@@ -565,8 +565,8 @@ export class AntigravityTurnWriteWatermarks {
   private readonly entries = new Map<string, AntigravityTurnWriteWatermark>();
 
   // Generous leak backstop only. In production the worker prunes to the live
-  // open queue (pruneToActive) and forgets turns as they settle, so the real
-  // bound tracks unresolved turns rather than total writes. A small fixed cap
+  // open queue (pruneToActive) every quiet tick, so the real bound tracks
+  // unresolved turns rather than the cumulative write count. A small fixed cap
   // used to evict a still-open head once >64 successors were written.
   constructor(private readonly maxEntries = 4096) {}
 
@@ -581,11 +581,6 @@ export class AntigravityTurnWriteWatermarks {
 
   get(turnId: string, dispatchAttempt?: number): AntigravityTurnWriteWatermark | undefined {
     return this.entries.get(antigravityTurnWriteKey(turnId, dispatchAttempt));
-  }
-
-  /** Drop one settled attempt. */
-  forget(turnId: string, dispatchAttempt?: number): void {
-    this.entries.delete(antigravityTurnWriteKey(turnId, dispatchAttempt));
   }
 
   /** Keep only entries whose key is in `activeKeys` (the live open queue plus
