@@ -253,6 +253,15 @@ export function classifyIngressGapMessages(input: {
    * 只决定交不交回原入口，是否真的接收仍由原入口判定。
    */
   mayContinueWithoutMention?: (message: any) => boolean;
+  /**
+   * 非本 bot 发出的 Bot 消息是否可能命中实时入口的授权 @、消息监听、定时任务触发或自动开工。
+   * 只决定交不交回原入口；真正的权限、卡片脚注、防环和触发结算仍由原入口执行。
+   * 缺省保持历史行为：所有 Bot 消息都按 bot-sender 跳过。
+   */
+  mayDispatchBotMessage?: (event: any) => boolean;
+  /** 恢复期只读详情增强视图；目前用于让卡片正文里的控制命令与文本同口径。
+   * 不得改写交回原入口的 event/message。 */
+  messageForControlCommand?: (event: any) => any;
 }): IngressGapVerdict[] {
   const repliedBy = new Map<string, string>();
   for (const event of input.events) {
@@ -271,13 +280,19 @@ export function classifyIngressGapMessages(input: {
       return verdict('outside-window');
     }
     if (message.deleted === true) return verdict('recalled');
-    if (sentByBot(event)) return verdict('bot-sender');
+    const botSender = sentByBot(event);
+    // 自身消息永远只是“已回复”证据；其它 Bot 也只放宽到实时入口确实可能接收的候选。
+    const botCandidate = botSender && !sentByThisBot(event, input.larkAppId, input.botOpenId)
+      && input.mayDispatchBotMessage?.(event) === true;
+    if (botSender && !botCandidate) return verdict('bot-sender');
     if ((message.message_type ?? message.msg_type) === 'system') return verdict('system');
     if (message.chat_type !== 'p2p' && !messageMentionsBot(message, input.larkAppId, input.botOpenId)
-        && !input.mayContinueWithoutMention?.(message)) {
+        && !botCandidate && !input.mayContinueWithoutMention?.(message)) {
       return verdict('not-mentioned');
     }
-    if (isControlCommand(message, input.isExecutedSlashCommand)) return verdict('control-command');
+    if (isControlCommand(input.messageForControlCommand?.(event) ?? message, input.isExecutedSlashCommand)) {
+      return verdict('control-command');
+    }
     const reply = repliedBy.get(messageId);
     if (reply) return { ...verdict('already-replied'), repliedBy: reply };
     if (input.isDeduped(messageId)) return verdict('deduped');

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseChatRequest, completionResponse, toInvocation, ProxyError } from '../src/services/model-proxy/protocol.js';
+import { checkToolSchema, matchesToolSchema } from '../src/services/model-proxy/schema.js';
 import { proxyConfigSchema, proxyClients } from '../src/services/model-proxy/config.js';
 import { startModelProxy } from '../src/services/model-proxy/server.js';
 import { InvocationService } from '../src/services/constrained-invocation/service.js';
@@ -232,4 +233,34 @@ it('keeps cancelled idempotency results instead of rerunning inference', async (
   expect((await h.request(chat, headers)).status).toBe(504);
   expect((await h.request(chat, headers)).status).toBe(504);
   expect(h.starts).toBe(1); expect(h.aborted).toBe(1);
+});
+
+it('rejects non-finite numbers in tool schema enum and sparse holes in enum/required/type (#5712)', () => {
+  expect(() => checkToolSchema({ type: 'number', enum: [Number.NaN] })).toThrow('unsupported_schema_enum');
+  expect(() => checkToolSchema({ type: 'number', enum: [Number.POSITIVE_INFINITY] })).toThrow('unsupported_schema_enum');
+  expect(() => checkToolSchema({ type: 'number', enum: [Number.NEGATIVE_INFINITY] })).toThrow('unsupported_schema_enum');
+
+  const sparseEnum: unknown[] = ['x'];
+  sparseEnum[2] = 'y';
+  expect(() => checkToolSchema({ type: 'string', enum: sparseEnum })).toThrow('unsupported_schema_enum');
+
+  const sparseRequired: unknown[] = [];
+  sparseRequired[0] = 'a';
+  sparseRequired.length = 2;
+  expect(() => checkToolSchema({
+    type: 'object',
+    properties: { a: { type: 'string' }, b: { type: 'number' } },
+    required: sparseRequired,
+  })).toThrow('invalid_schema');
+
+  const sparseTypes: unknown[] = [];
+  sparseTypes[0] = 'string';
+  sparseTypes.length = 2;
+  expect(() => checkToolSchema({ type: sparseTypes })).toThrow('unsupported_schema_type');
+
+  // Positive control: valid finite numeric enum and dense arrays still pass.
+  const valid = { type: 'number', enum: [0, 1.5, -2] };
+  expect(() => checkToolSchema(valid)).not.toThrow();
+  expect(matchesToolSchema(1.5, valid)).toBe(true);
+  expect(matchesToolSchema(Number.NaN, valid)).toBe(false);
 });

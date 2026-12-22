@@ -245,7 +245,7 @@ import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflig
 export { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
 import { rehomeReplyTargetState, inheritTurnReplyRouting } from './reply-target.js';
-import { isSharedAdoptSession } from './shared-adopt.js';
+import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import {
   configuredRuntimeDisplayName,
   sessionConfiguredRuntimeDisplayName,
@@ -4946,7 +4946,7 @@ export async function handleCommand(
 
       case '/restart': {
         if (ds) {
-          if (isSharedAdoptSession(ds)) {
+          if (blocksAdoptRestart(ds)) {
             await sessionReply(rootId, t('card.action.adopt_no_restart', undefined, loc));
             break;
           }

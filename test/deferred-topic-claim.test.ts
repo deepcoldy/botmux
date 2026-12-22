@@ -114,6 +114,18 @@ describe('DeferredTopicClaimRegistry', () => {
     expect(readDeferredTopicBinding(dataDir, SESSION_ID)).toBeUndefined();
   });
 
+  it('takes the topic only from the verified provider root', async () => {
+    const ds = liveSession();
+    const { leaseId } = await registry.handle(ds, { action: 'claim' }) as any;
+    lookupRoot.mockResolvedValueOnce(deferredTopicRootFactsFromDetail({ items: [{
+      message_id: 'om_root', chat_id: ds.chatId, thread_id: 'omt_native',
+      sender: { sender_type: 'app', id: ds.larkAppId }, create_time: String(RUN_STARTED + 1),
+    }] }, 'om_root'));
+    const commit = { action: 'commit' as const, leaseId, rootMessageId: 'om_root', threadId: 'omt_untrusted' };
+    expect(await registry.handle(ds, commit)).toMatchObject({ state: 'bound' });
+    expect(readDeferredTopicBinding(dataDir, SESSION_ID)).toMatchObject({ threadId: 'omt_native' });
+  });
+
   it('records a verified root, then answers every caller with it', async () => {
     const ds = liveSession();
     const { leaseId } = await registry.handle(ds, { action: 'claim' }) as any;
@@ -256,6 +268,14 @@ describe('parseDeferredTopicClaimRequest', () => {
 });
 
 describe('deferredTopicRootFactsFromDetail', () => {
+  it('ignores topic ids without an exact root match or a native id', () => {
+    const item = { message_id: 'om_other', thread_id: 'omt_native', chat_id: 'oc_one' };
+    expect(deferredTopicRootFactsFromDetail({ items: [item] }, 'om_root')?.threadId).toBeUndefined();
+    expect(deferredTopicRootFactsFromDetail({ items: [item] })?.threadId).toBeUndefined();
+    const invalid = { ...item, thread_id: 'om_root' };
+    expect(deferredTopicRootFactsFromDetail({ items: [invalid] }, 'om_other')?.threadId).toBeUndefined();
+  });
+
   it('reads chat, bot sender and reply position from a message GET payload', () => {
     const top = { items: [{ message_id: 'om_a', chat_id: 'oc_1', create_time: '1792464586033', sender: { id: 'cli_app', id_type: 'app_id', sender_type: 'app' } }] };
     expect(deferredTopicRootFactsFromDetail(top)).toEqual({ chatId: 'oc_1', senderAppId: 'cli_app', isReply: false, createdAtMs: 1792464586033 });
@@ -317,7 +337,7 @@ describe('remote deferred-topic store through dispatchDeferredTopicSend', () => 
     expect(await dispatchDeferredTopicSend(first)).toEqual({
       handled: true, messageId: 'om_root_1', rootMessageId: 'om_root_1', materializedNow: true,
     });
-    expect(first.sendRoot).toHaveBeenCalledWith('refresh ok', 'text', SESSION_ID);
+    expect(first.sendRoot).toHaveBeenCalledWith('refresh ok', 'text', SESSION_ID, expect.any(Function));
     expect(readDeferredTopicBinding(dataDir, SESSION_ID)?.rootMessageId).toBe('om_root_1');
 
     const second = options({ content: 'detail' });
@@ -355,7 +375,7 @@ describe('remote deferred-topic store through dispatchDeferredTopicSend', () => 
     expect(await dispatchDeferredTopicSend(opts)).toMatchObject({
       messageId: 'om_reply_1', rootMessageId: 'om_title_1', materializedNow: true,
     });
-    expect(opts.sendTitleSeed).toHaveBeenCalledWith('元数据刷新', SESSION_ID);
+    expect(opts.sendTitleSeed).toHaveBeenCalledWith('元数据刷新', SESSION_ID, expect.any(Function));
   });
 
   it('never publishes when the daemon refuses the claim', async () => {

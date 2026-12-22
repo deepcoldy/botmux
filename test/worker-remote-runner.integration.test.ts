@@ -532,8 +532,14 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     await waitFor(
       () => messages.some(message => message.type === 'turn_terminal'
         && message.turnId === 'om_turn_after_worker_restart'
-        && message.status === 'completed'),
-      () => `remote runner resume turn did not complete\n${logs.join('')}\n${JSON.stringify(messages)}`,
+        && message.status === 'completed')
+        // `provider.mjs` writes `status: busy` and `final` in the same stdout
+        // flush, so the worker's `onFinal` IPC (`turn_terminal`) can arrive
+        // ahead of the post-`submitTurn` microtask IPC (`turn_input_committed`).
+        // Wait for both IPC frames before asserting (#5756).
+        && messages.some(message => message.type === 'turn_input_committed'
+          && message.turnId === 'om_turn_after_worker_restart'),
+      () => `remote runner resume turn did not complete with deferred ACK\n${logs.join('')}\n${JSON.stringify(messages)}`,
     );
     const commands = readFileSync(commandsPath, 'utf8')
       .trim()

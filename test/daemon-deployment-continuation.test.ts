@@ -11,7 +11,7 @@ import { failedTurnCaller } from '../src/core/failed-turn-recovery.js';
 import { deploymentContinuationAuthority } from '../src/core/deployment-continuation-authority.js';
 import { ActiveTurnAuthority, sameTrustedPrincipal } from '../src/core/active-turn-authority.js';
 import { currentGatewayCallerOpenId } from '../src/core/gateway-turn-caller.js';
-import { isUnsentInputReplayable } from '../src/services/unsent-input-journal.js';
+import { isPlainCliInput, isUnsentInputReplayable } from '../src/services/unsent-input-journal.js';
 import { WrittenInputLedger } from '../src/services/prompt-submission-match.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { controllerForSession } from '../src/core/session-controller.js';
@@ -62,7 +62,7 @@ const receive = callback({ recordDeploymentContinuation, failedTurnCaller, deplo
 });
 function receipt(turnId: string) {
   receive(ds, { type: 'native_input_consumed', ordinaryInteractive: true, turnId,
-    proofKind: 'codex_history_match', nativeSessionId: nativeId }, { workerGeneration: 1 });
+    proofKind: 'codex_history_match', nativeSessionId: nativeId }, { workerGeneration: ds.session.workerGeneration! });
 }
 function admit(turnId: string, scope: 'thread' | 'chat' = 'thread', root?: string) {
   ds.scope = scope;
@@ -106,7 +106,9 @@ function manualInput(failPersistence: boolean) {
 }
 
 
-function freshNativeTurn(turnId = 'om_first') {
+function freshNativeTurn(turnId = 'om_first', options: {
+  queuedActivationToken?: string; noReplay?: boolean; durablePrimaryInbox?: true;
+} = {}) {
   admit(turnId);
   ds.worker = { send: vi.fn(), killed: false } as any;
   ds.workerGeneration = 1;
@@ -124,10 +126,10 @@ function freshNativeTurn(turnId = 'om_first') {
     currentBotmuxTurnId: turnId, currentBotmuxDispatchAttempt: undefined, currentBotmuxLinkRefMode: undefined,
     randomBytes, parseDaemonIpcPort: () => undefined, writeCliPidMarker: () => {}, log: () => {}, flushPending: () => {},
     queuedTypeAheadTurns: [],
-    inflightInputs: { onTurnStarted: () => {} }, isUnsentInputReplayable, restoredUnsentInputs: new Set(), writtenInputs: new WrittenInputLedger(),
+    inflightInputs: { onTurnStarted: () => {} }, isPlainCliInput, isUnsentInputReplayable, restoredUnsentInputs: new Set(), writtenInputs: new WrittenInputLedger(),
     send: (message: any) => {
       if (message.type.startsWith('managed_turn_origin')) handlePoolMessage(message);
-      if (message.type === 'native_input_consumed') receive(ds, message, { workerGeneration: 1 });
+      if (message.type === 'native_input_consumed') receive(ds, message, { workerGeneration: ds.session.workerGeneration! });
     },
   };
   for (const name of ['unlinkManagedOriginCapabilityFiles', 'completeManagedTurnOriginRevocation',
@@ -143,7 +145,7 @@ function freshNativeTurn(turnId = 'om_first') {
   expect(ds.managedTurnOrigin?.turnId).toBeUndefined();
   scope.activeTurnAuthority.reserve(identity);
   scope.activeTurnAuthority.markStarted(identity);
-  scope.noteCliInputWritten({ turnId, content: 'original task', trustedCaller: caller });
+  scope.noteCliInputWritten({ turnId, content: 'original task', trustedCaller: caller, ...options });
   scope.publishSandboxRelayCapability();
   expect(ds.activeInteractiveTurn).toBeUndefined();
   expect(ds.managedTurnOrigin).toMatchObject({ turnId, trustedCaller: caller });
@@ -165,6 +167,18 @@ it.each(['thread', 'chat'] as const)('arms a %s first turn without a reply root 
   expect(ds.currentReplyTarget).toBeUndefined();
   receipt('om_first');
   expect(deploymentContinuationCandidate(reload())).toMatchObject({ turnId: 'om_first', caller, state: 'running' });
+});
+
+it.each([
+  { options: {}, eligible: true },
+  { options: { noReplay: true }, eligible: false },
+  { options: { durablePrimaryInbox: true as const }, eligible: false },
+])('checkpoints only ordinary activation input before ACK %j', ({ options, eligible }) => {
+  Object.assign(ds.session, { queuedActivationPending: true, queuedActivationTurnId: 'om_first', queuedActivationToken: 'activation' });
+  freshNativeTurn('om_first', { queuedActivationToken: 'activation', ...options }).consume();
+  const row = reload();
+  expect(row.deploymentContinuation?.state).toBe(eligible ? 'running' : undefined);
+  expect(deploymentContinuationCandidate(row)).toBeUndefined();
 });
 
 it('records the real first input after initial idle revokes and the worker republishes its live origin', () => {
@@ -221,6 +235,8 @@ it('re-arms a cold recovered turn twice, preserving its original caller', () => 
     ds.session = reload();
     const claimed = claimDeploymentContinuation(ds.session, deploymentContinuationCandidate(ds.session)!,
       previous => store.updateDeploymentContinuation(ds.session, previous))!;
+    ds.session.workerGeneration = generation + 2;
+    store.updateSession(ds.session);
     ds.activeInteractiveTurn = undefined;
     ds.currentReplyTarget = { rootMessageId: 'om_root', turnId: claimed.turnId, updatedAt: new Date().toISOString() };
     receipt('om_first');
@@ -233,6 +249,8 @@ it('re-arms from a matching recovered live principal while retaining the origina
   const run = freshNativeTurn(); run.consume();
   claimDeploymentContinuation(ds.session, deploymentContinuationCandidate(ds.session)!,
     previous => store.updateDeploymentContinuation(ds.session, previous));
+  ds.session.workerGeneration = 2;
+  store.updateSession(ds.session);
   ds.managedTurnOrigin!.trustedCaller = { ...caller, source: 'failed_turn_recovery' };
   run.consume();
   expect(deploymentContinuationCandidate(reload())?.caller).toEqual(caller);
@@ -244,6 +262,8 @@ it.each([undefined, null, { ...caller, requestLarkAppId: 'foreign' },
     const run = freshNativeTurn(); run.consume();
     const claimed = claimDeploymentContinuation(ds.session, deploymentContinuationCandidate(ds.session)!,
       previous => store.updateDeploymentContinuation(ds.session, previous));
+    ds.session.workerGeneration = 2;
+    store.updateSession(ds.session);
     ds.managedTurnOrigin!.trustedCaller = liveCaller;
     run.consume();
     expect(reload().deploymentContinuation).toEqual(claimed);

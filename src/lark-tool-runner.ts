@@ -9,6 +9,12 @@ import { larkToolExecutionArgs } from './core/lark-tool-command.js';
 import { loopbackFetch } from './core/loopback-fetch.js';
 import { isHeadlessSessionChatId } from './core/types.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from './platform/credential-grant-budget.js';
+import {
+  CurrentExecutionIdentityError,
+  IDENTITY_REFUSAL_REASONS,
+  type IdentityRefusalReason,
+} from './cli/current-execution.js';
+import { identityRefusalLines } from './cli/identity-refusal-guidance.js';
 import { findOnlineDaemon, parseDaemonIpcPort } from './utils/daemon-discovery.js';
 import { LARK_TOOL_PROXY_PORTS_ENV, parseLarkToolProxyPorts, startLarkToolProxy, type LarkToolProxyRequest, type LarkToolProxyResponse } from './core/lark-tool-proxy.js';
 
@@ -59,9 +65,16 @@ async function main(): Promise<void> {
       const result = await response.json() as { ok?: boolean; policyOnly?: boolean; appId?: string; mode?: string;
         credentialType?: string; credential?: string; native?: boolean; error?: string; code?: string;
         issuer?: string; actingAs?: string; brand?: string; userName?: string;
-        hosted?: boolean; botResponse?: LarkToolProxyResponse;
+        hosted?: boolean; botResponse?: LarkToolProxyResponse; reason?: string;
         documentDelivery?: boolean; documentDeliveryRequired?: boolean; documentIdentity?: string; result?: Record<string, unknown> };
-      if (!response.ok || result.ok !== true) throw new Error(result.error ?? result.code ?? 'lark_tool_identity_unavailable');
+      if (!response.ok || result.ok !== true) {
+        const code = result.error ?? result.code ?? 'lark_tool_identity_unavailable';
+        const reason = typeof result.reason === 'string'
+          && (IDENTITY_REFUSAL_REASONS as readonly string[]).includes(result.reason)
+          ? result.reason as IdentityRefusalReason : undefined;
+        if (reason) throw new CurrentExecutionIdentityError(code, reason);
+        throw new Error(code);
+      }
       return result;
     };
     let result = await request(payload);
@@ -196,6 +209,9 @@ async function main(): Promise<void> {
 }
 
 await main().catch(error => {
-  process.stderr.write(`botmux: ${error instanceof Error ? error.message : 'lark_tool_identity_unavailable'}\n`);
+  const lines = error instanceof CurrentExecutionIdentityError
+    ? identityRefusalLines('lark-cli', error.code, error.reason)
+    : [`botmux: ${error instanceof Error ? error.message : 'lark_tool_identity_unavailable'}`];
+  process.stderr.write(`${lines.join('\n')}\n`);
   process.exitCode = 77;
 });

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -61,7 +61,6 @@ vi.mock('../src/core/fleet-runtime.js', () => ({
   resolveFleetMembers: () => [],
   resolveFleetDaemonEnv: () => ({ ...process.env }),
   resolveWecomGroup: () => ({ members: [], indeterminate: [], notes: [] }),
-  resolveDingtalkGroup: () => ({ members: [], indeterminate: [], notes: [] }),
   fleetDaemonNodeArgs: () => [],
 }));
 
@@ -93,7 +92,7 @@ vi.mock('../src/core/fleet-scope.js', () => ({
 }));
 
 vi.mock('../src/utils/logger.js', () => ({
-  logger: { info: vi.fn() },
+  logger: { info: vi.fn(), warn: vi.fn() },
 }));
 
 vi.mock('../src/utils/stdio-epipe-guard.js', () => ({
@@ -169,6 +168,31 @@ describe('index-supervisor environment boundary', () => {
       expect(observed.BOTMUX_IDENTITY_BIN).toBeUndefined();
       expect(observed.ZDOTDIR).toBeUndefined();
       expect(observed.BYTEDCLI_USER_CLOUD_JWT).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps fleet startup operational and preserves malformed legacy DingTalk config', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-supervisor-dingtalk-migration-'));
+    try {
+      const connection = join(home, '.botmux', 'dingtalk', 'connections', 'a'.repeat(64));
+      mkdirSync(connection, { recursive: true });
+      const file = join(connection, 'config.json');
+      writeFileSync(file, '{legacy-config');
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('BOTMUX_TOPIC_SEARCH', '0');
+      boundary.envAtFleetStart = undefined;
+      vi.resetModules();
+
+      await import('../src/index-supervisor.js');
+      await vi.waitFor(() => expect(boundary.envAtFleetStart).toBeDefined());
+      const { logger } = await import('../src/utils/logger.js');
+      await vi.waitFor(() => expect(vi.mocked(logger.warn)).toHaveBeenCalled());
+      const warnings = vi.mocked(logger.warn).mock.calls.flat().join('\n');
+      expect(warnings).toContain('botmux plugin install @botmux-ai/plugin-dingtalk');
+      expect(readFileSync(file, 'utf8')).toBe('{legacy-config');
     } finally {
       vi.unstubAllEnvs();
       rmSync(home, { recursive: true, force: true });

@@ -523,6 +523,8 @@ export function useSessionHistoryState() {
             historyRevision: activeHistoryRevisionRef.current,
             needsRevalidate: false,
             scope: body.scope === 'chat' ? 'chat' : body.scope === 'thread' ? 'thread' : prev.scope,
+            source: body.source === 'local' ? 'local' : undefined,
+            hint: body.hint === 'local_history_unavailable' ? 'local_history_unavailable' : undefined,
             deferredCardCount: deferredCardIds.length,
             deferredCardIds,
             messages,

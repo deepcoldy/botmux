@@ -142,7 +142,9 @@ describe('query-backed command registration',()=>{
         const rows=queryBytedcliInvocations(bytedcliReportAuditRoots(dataDir,brokerAudit),{botAppId:bot,limit:null});
         if(committing&&!publishedDuringCommit){
           try {
-            appendBytedcliInvocation(bytedcliInvocationRoot(dataDir,'session-B'),{...base,sessionId:'session-B',requestId:'request-B',executionMode:'user'},undefined,dataDir);
+            // Probe the genuinely held lock without spending the production
+            // five-second wait budget inside this synchronous evidence scan.
+            appendBytedcliInvocation(bytedcliInvocationRoot(dataDir,'session-B'),{...base,sessionId:'session-B',requestId:'request-B',executionMode:'user'},undefined,dataDir,false,{maxWaitMs:0});
             publishedDuringCommit=true;
           } catch(error) {newRootBlocked=(error as {code?:string}).code==='FILE_LOCK_TIMEOUT';}
         }

@@ -85,26 +85,8 @@ export function directPlatformAuthorizationDelivery(
     const machineName = binding?.name || binding?.machineId || 'this machine';
     let botName = ds.larkAppId;
     try { botName = getBot(ds.larkAppId).botName || botName; } catch { /* id remains a safe label */ }
-    const cardInput = {
-      services: request.tools, botName, machineName,
-      authorizeUrl: request.authorizeUrl, schedule,
-      autoContinue,
-    };
-    const card = buildPlatformAuthorizationCard(cardInput, locale);
     const uuid = `platform-authorization:${ds.session.sessionId}:${turnId}:${request.requestId}`;
     let delivery: { kind: 'ephemeral' | 'message'; messageId: string };
-    if (ds.chatType === 'p2p') {
-      const messageId = await sendUserMessage(ds.larkAppId, openId, card, 'interactive', uuid, undefined, {
-        beforeWrite: beforeInitialWrite,
-      });
-      delivery = { kind: 'message', messageId };
-    } else {
-      const messageId = await sendEphemeralCard(ds.larkAppId, ds.chatId, openId, card, {
-        beforeWrite: beforeInitialWrite,
-      });
-      if (!messageId) throw new Error('ephemeral card returned no message id');
-      delivery = { kind: 'ephemeral', messageId };
-    }
     const completeCard = async () => {
       const done = buildPlatformAuthorizationCard({ ...cardInput, done: true }, locale);
       const beforeWrite = () => { if (!waitCurrent()) throw new Error('authorization wait superseded'); };
@@ -125,15 +107,51 @@ export function directPlatformAuthorizationDelivery(
       // completion card; its builder omits the authorization URL and button.
       await sendEphemeralCard(ds.larkAppId, ds.chatId, openId, done, { beforeWrite });
     };
-    const registered = continuation.register({
+    // Register before rendering so a rejected redelivery gets a manual card.
+    // Polling stays held until a card write succeeds; failure rolls back only
+    // this delivery's registration on the process-wide shared controller.
+    const registration = {
       ds, openId, turnId: continuationTurnId ?? turnId, requestId: request.requestId,
       humanAt, lastInputAt, isCurrent: waitCurrent,
       status: () => getStatus(request.requestId),
       refresh: () => refreshPlatformAuthorizationIdentity(options, request.tools, autoContinue),
       completeCard,
       autoContinue,
-    });
-    return { autoContinue: autoContinue && registered };
+      deferStart: true,
+    };
+    const registered = continuation.register(registration);
+    const cardInput = {
+      services: request.tools, botName, machineName,
+      authorizeUrl: request.authorizeUrl, schedule,
+      autoContinue: autoContinue && registered,
+    };
+    const card = buildPlatformAuthorizationCard(cardInput, locale);
+    const beforeCardWrite = () => {
+      beforeInitialWrite();
+      if (registered && !continuation.registrationCurrent(registration)) {
+        throw new Error('authorization registration changed before card write');
+      }
+    };
+    let started = false;
+    try {
+      if (ds.chatType === 'p2p') {
+        const messageId = await sendUserMessage(ds.larkAppId, openId, card, 'interactive', uuid, undefined, {
+          beforeWrite: beforeCardWrite,
+        });
+        delivery = { kind: 'message', messageId };
+      } else {
+        const messageId = await sendEphemeralCard(ds.larkAppId, ds.chatId, openId, card, {
+          beforeWrite: beforeCardWrite,
+        });
+        if (!messageId) throw new Error('ephemeral card returned no message id');
+        delivery = { kind: 'ephemeral', messageId };
+      }
+      started = registered ? continuation.start(registration) : false;
+    } catch (error) {
+      continuation.cancel(registration);
+      throw error;
+    }
+    return { autoContinue: cardInput.autoContinue && started };
   };
 }
 

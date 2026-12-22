@@ -331,7 +331,7 @@ export function setScheduleAuthorityUnavailable(error: unknown): void {
   authorityUnavailable = error instanceof Error ? error.message : String(error);
 }
 
-function assertScheduleAuthorityAvailable(): void {
+export function assertScheduleAuthorityAvailable(): void {
   if (authorityUnavailable) {
     throw new Error(`schedule_authority_store_unavailable: ${authorityUnavailable}`);
   }

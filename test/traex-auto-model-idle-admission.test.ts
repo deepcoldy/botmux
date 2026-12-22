@@ -447,6 +447,50 @@ describe('idle auto-model input after a transient admission refusal', () => {
     expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
   });
 
+  it.each([false, true])('flushes a late follow-up after the retired owner completed and a rename settled (resubmit: %s)', async resubmit => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    const successor = scope.pendingMessages.pop()!;
+    const generation = scope.cliSpawnGeneration;
+    const gate = scope.traexRetiredOwnerIdleGate;
+    scope.traexAutoModelController.markInputSubmitted('previous');
+    scope.currentBotmuxTurnId = undefined;
+    gate.beginOwner({ turnId: 'previous', generation, nativeSequence: 0, nativeTurnOpen: false });
+    scope.retiredTurnIds.add('previous');
+    gate.retire('previous', generation);
+    gate.noteNativeStarted(generation);
+    gate.noteCompleted(generation, 1);
+
+    Object.assign(scope, {
+      pendingSessionRename: 'Example thread',
+      sessionRenamePhase: 'idle',
+      sessionRenameInFlight: () => scope.sessionRenamePhase !== 'idle',
+      armSessionRenameIdleTimeout: vi.fn(),
+      sendRawCommandLineWithRecoveryFence: vi.fn(async () => {}),
+      webTerminalInputWireDirty: () => false,
+    });
+    scope.hasPendingInputForFlush = () => scope.pendingMessages.length > 0 || scope.pendingSessionRename !== null;
+    scope.cliAdapter.buildSessionRenameCommand = (title: string) => `/rename ${title}`;
+    await h.flush();
+    expect(scope.sendRawCommandLineWithRecoveryFence).toHaveBeenCalledWith(scope.backend, '/rename Example thread');
+    expect(scope.sessionRenamePhase).toBe('sent');
+    if (resubmit) {
+      scope.backend.write = vi.fn(() => true);
+      expect(loadWorkerFunction<() => boolean>('resubmitSessionRename', scope)()).toBe(true);
+      expect(scope.backend.write).toHaveBeenCalledWith('\r');
+    }
+
+    // The administrative command returns to the prompt without opening a model turn.
+    scope.sessionRenamePhase = 'idle';
+    scope.isPromptReady = true;
+    scope.pendingMessages.push({ ...successor, queueAfterActiveTurn: true });
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(scope.pendingMessages).toEqual([]);
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  });
+
   it('retains proof for a flush-entry probe but invalidates it for a concrete write cycle', () => {
     const { scope } = idleAdmissionHarness();
     const gate = scope.traexRetiredOwnerIdleGate;

@@ -39,10 +39,6 @@ function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string
   return capUtf8(bounded(value, maxChars), maxBytes);
 }
 
-function boundedUtf8Raw(value: unknown, maxChars: number, maxBytes: number): string {
-  return capUtf8(boundedRaw(value, maxChars), maxBytes);
-}
-
 // Authoritative completed text shares the stream's leading-trimmed coordinates
 // (leading whitespace stripped before capping; internal and trailing whitespace
 // preserved until emission) so `startsWith` and `emitted` stay aligned while
@@ -52,11 +48,6 @@ function boundedAuthoritative(value: unknown, maxChars: number, maxBytes: number
   const text = typeof value === 'string' ? value.trimStart() : '';
   if (!text) return '';
   return capUtf8(boundedRaw(text, maxChars), maxBytes);
-}
-
-function appendBounded(current: string, delta: string, max: number): string {
-  const text = `${current}${delta}`;
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
 function json(value: unknown, max: number): string {
@@ -195,11 +186,93 @@ function rawReasoningText(item: Record<string, unknown>): string {
   return summary || (typeof item.text === 'string' ? item.text : '');
 }
 
+function stripSyntheticCapEllipsis(text: string): string {
+  return text.endsWith('…') ? text.slice(0, -1) : text;
+}
+
+function countNonWhitespace(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (!/\s/.test(text[i])) count += 1;
+  }
+  return count;
+}
+
+function alignNonWhitespacePrefix(prefix: string, target: string): number | undefined {
+  let targetIdx = 0;
+  for (let i = 0; i < prefix.length; i++) {
+    const ch = prefix[i];
+    if (/\s/.test(ch)) continue;
+    while (targetIdx < target.length && /\s/.test(target[targetIdx])) {
+      targetIdx += 1;
+    }
+    if (targetIdx >= target.length || target[targetIdx] !== ch) {
+      return undefined;
+    }
+    targetIdx += 1;
+  }
+  return targetIdx;
+}
+
+function recoverNormalizedTail(
+  streamedFull: string,
+  emitted: number,
+  normalized: string,
+  aligned: string,
+  trailingMarkerSynthetic: boolean,
+  emittedSnapshot?: string,
+): string | undefined {
+  if (!normalized) return undefined;
+  const streamedBase = stripSyntheticCapEllipsis(streamedFull);
+  const capPoisoned =
+    (streamedFull.endsWith('…') || aligned.endsWith('…')) &&
+    countNonWhitespace(stripSyntheticCapEllipsis(normalized)) > countNonWhitespace(streamedBase);
+  const alignmentFailed =
+    !normalized.startsWith(streamedFull) && !aligned.startsWith(streamedFull);
+  if (!capPoisoned && !alignmentFailed) return undefined;
+
+  // Verify the entire streamed content (excluding a confirmed synthetic cap
+  // marker, or any cap ellipsis when cap-poisoned) is a non-whitespace prefix
+  // of the authoritative normalized text so we never overwrite unrelated
+  // streamed content or duplicate already-emitted characters.
+  const prefixToVerify = (capPoisoned || trailingMarkerSynthetic) ? streamedBase : streamedFull;
+  if (alignNonWhitespacePrefix(prefixToVerify, normalized) === undefined) {
+    return undefined;
+  }
+  const offsetPrefix = emittedSnapshot !== undefined
+    ? emittedSnapshot
+    : (() => {
+        const clampedEmitted = Math.min(emitted, streamedFull.length);
+        const emittedSlice = streamedFull.slice(0, clampedEmitted);
+        // Only a CONFIRMED synthetic cap marker may be dropped from the consumed
+        // prefix. A real "…" the model wrote and the stream already emitted must
+        // be kept, or the offset lands before it and completion re-emits "…Tail.".
+        return trailingMarkerSynthetic && clampedEmitted === streamedFull.length
+          ? stripSyntheticCapEllipsis(emittedSlice)
+          : emittedSlice;
+      })();
+  const offset = alignNonWhitespacePrefix(offsetPrefix, normalized);
+  if (offset === undefined) return undefined;
+  return normalized.slice(offset).trim();
+}
+
 interface TextStreamState {
   full: string;
   emitted: number;
   summaryIndex?: number;
   summaryStarted?: boolean;
+  // Whether `full` currently ends with a "…" that was appended by a length/byte
+  // cap (synthetic), as opposed to a real ellipsis in the model's text. Needed
+  // so completion alignment only drops a confirmed marker, never emitted prose.
+  capped?: boolean;
+  // Whether this stream has already dropped characters due to char/byte capping.
+  // Once truncated, further deltas must not be appended (preventing embedded
+  // synthetic "…" markers or splicing later prose onto a shortened prefix).
+  truncated?: boolean;
+  // Exact already-emitted raw prefix snapshot captured if capping shrank or
+  // overwrote part of `full.slice(0, emitted)`. Guarantees completion alignment
+  // neither overshoots nor re-emits already-delivered characters.
+  emittedSnapshot?: string;
 }
 
 function readyTextBoundary(text: string, trailingWhitespace: boolean): number {
@@ -248,13 +321,49 @@ export class CodexAppCotCollector {
   private appendStream(key: string, delta: string): TextStreamState {
     const existing = this.streams.get(key);
     const state = existing ?? { full: '', emitted: 0 };
+    // Once a stream has truncated characters due to char/byte capping, seal the
+    // buffer so later smaller deltas (e.g. 1-byte ASCII chars after a 3-byte
+    // UTF-8 byte cap left 1–2 bytes of slack) can never embed the synthetic "…"
+    // mid-buffer, splice text across dropped characters, or clear `capped`.
+    if (state.truncated) return state;
     // Strip leading whitespace before the first non-whitespace character enters
     // the stream so leading padding shares coordinates with boundedAuthoritative
     // and never consumes the head cap; once non-empty, keep deltas raw so
     // whitespace-only separator deltas remain intact.
     const nextDelta = state.full.length === 0 ? delta.trimStart() : delta;
     if (!nextDelta) return state;
-    state.full = boundedUtf8Raw(appendBounded(state.full, nextDelta, THINKING_MAX_CHARS), THINKING_MAX_CHARS, THINKING_MAX_BYTES);
+    // Replicate the char then byte cap while recording whether the trailing "…"
+    // is synthetic. `full` itself is identical to the previous cap pipeline.
+    const previousFull = state.full;
+    const merged = `${previousFull}${nextDelta}`;
+    const charTruncated = merged.length > THINKING_MAX_CHARS;
+    const charBounded = charTruncated ? `${merged.slice(0, THINKING_MAX_CHARS - 1)}…` : merged;
+    const byteTruncated = Buffer.byteLength(charBounded, 'utf8') > THINKING_MAX_BYTES;
+    const nextFull = byteTruncated ? capUtf8(charBounded, THINKING_MAX_BYTES) : charBounded;
+    state.full = nextFull;
+    // Re-capping can yield the verbatim same string when the dropped boundary
+    // char and the appended marker are both "…" (a real ellipsis sitting exactly
+    // at the cap limit). Its provenance must stay "real emitted prose", so keep
+    // the previous flag rather than re-labeling it synthetic.
+    if (!existing || nextFull !== previousFull) {
+      state.capped = charTruncated || byteTruncated;
+    }
+    if (charTruncated || byteTruncated) {
+      state.truncated = true;
+      // Byte-capping reserves 3 bytes for "…" and can shrink `full` or overwrite
+      // already-emitted trailing characters. Snapshot the exact already-emitted
+      // prefix and clamp `emitted` so completion alignment never overshoots or
+      // duplicates already-delivered text.
+      if (state.emitted > 0 && (!existing || nextFull !== previousFull)) {
+        const preservedRealLen = state.capped && nextFull.endsWith('…')
+          ? nextFull.length - 1
+          : nextFull.length;
+        if (state.emitted > preservedRealLen) {
+          state.emittedSnapshot = previousFull.slice(0, state.emitted);
+          state.emitted = nextFull.length;
+        }
+      }
+    }
     if (!existing) this.streams.set(key, state);
     return state;
   }
@@ -280,12 +389,28 @@ export class CodexAppCotCollector {
       // leading whitespace that never entered the stream. Only when that
       // coordinate differs (the stream preserved a later block's leading
       // spaces as internal separators) fall back to the global-trim
-      // stream-coordinate candidate. If neither aligns, keep the streamed prefix
-      // rather than drop its separators or completion-only tail.
+      // stream-coordinate candidate. If long leading whitespace in a legacy
+      // unindexed stream poisoned the shared cap or broke literal alignment,
+      // safely align the already-emitted non-whitespace prefix onto the
+      // cap-safe normalized candidate so real tail content is preserved.
       if (normalized && normalized.startsWith(state.full)) {
         state.full = normalized;
-      } else if (aligned && aligned.startsWith(state.full)) {
-        state.full = aligned;
+      } else {
+        const recovered = recoverNormalizedTail(
+          state.full,
+          state.emitted,
+          normalized,
+          aligned,
+          state.capped === true,
+          state.emittedSnapshot,
+        );
+        if (recovered !== undefined) {
+          this.streams.delete(key);
+          return recovered ? [{ kind, text: recovered }] : [];
+        }
+        if (aligned && aligned.startsWith(state.full)) {
+          state.full = aligned;
+        }
       }
     } else {
       // No stream: the cap-safe trimmed candidate is the whole answer; the raw
@@ -294,14 +419,35 @@ export class CodexAppCotCollector {
       state.full = normalized;
     }
     this.streams.delete(key);
+    // A byte/char cap that shrank the buffer could clamp `emitted` to the
+    // shortened length while the prefix fast path above replaced `full` with a
+    // longer authoritative candidate. That clamped offset then points inside
+    // text already streamed (e.g. a real "…b." tail cut by the cap), so slicing
+    // it would re-emit a delivered suffix. Re-map the exact emitted snapshot
+    // onto the final text; when it cannot align, do not speculate and emit
+    // nothing more rather than duplicate content.
+    if (state.emittedSnapshot !== undefined) {
+      const snapshotOffset = alignNonWhitespacePrefix(state.emittedSnapshot, state.full);
+      if (snapshotOffset === undefined) return [];
+      state.emitted = snapshotOffset;
+    }
     const text = state.full.slice(state.emitted).trim();
     return text ? [{ kind, text }] : [];
   }
 
   private streamReady(key: string, kind: 'thinking' | 'text', delta: string): CotEntry[] {
+    const prevFull = this.streams.get(key)?.full ?? '';
     const state = this.appendStream(key, delta);
-    const pending = state.full.slice(state.emitted);
-    const boundary = readyTextBoundary(pending, /\s$/.test(delta));
+    if (state.full === prevFull) return [];
+    // Never emit a synthetic cap marker "…" mid-stream: keep it deferred until
+    // completion so authoritative recovery can replace it with the real tail
+    // (while stream-only / truly over-cap completions still emit it at the end).
+    const streamableFull = state.capped && state.full.endsWith('…')
+      ? state.full.slice(0, -1)
+      : state.full;
+    if (state.emitted >= streamableFull.length) return [];
+    const pending = streamableFull.slice(state.emitted);
+    const boundary = readyTextBoundary(pending, /\s$/.test(delta) && !state.truncated);
     if (boundary === 0) return [];
     const text = pending.slice(0, boundary).trim();
     state.emitted += boundary;

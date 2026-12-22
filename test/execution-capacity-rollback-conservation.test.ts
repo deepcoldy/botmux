@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -28,12 +29,12 @@ const dutyPath = (g: ExecutionCapacityGrant, dir: string) => join(dir, `executio
 const senderDutyPath = (g: ExecutionCapacityGrant, dir: string) => join(dir, `execution-capacity-sender-rollback-${hash(g.token)}.json`);
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 function row(g: ExecutionCapacityGrant) {
-  return JSON.parse((db!.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string }).value).records[g.subjectId];
+  return readIndependentCapacityLedger(db!).records[g.subjectId];
 }
 function fault(g: ExecutionCapacityGrant) {
   // Real SQLite commits fail only when this exact held token leaves the ledger.
-  db!.exec(`CREATE TRIGGER rollback_release_fault BEFORE UPDATE ON executing_session_capacity
-    WHEN instr(OLD.value, '${g.token}') > 0 AND instr(NEW.value, '${g.token}') = 0
+  db!.exec(`CREATE TRIGGER rollback_release_fault BEFORE UPDATE ON execution_capacity_records
+    WHEN OLD.token = '${g.token}' AND NEW.token IS NULL
     BEGIN SELECT RAISE(ABORT, 'ROLLBACK_EXACT_RELEASE_FAULT'); END`);
 }
 async function fixture(remote = false, wrap?: (native: typeof fetch) => typeof fetch) {

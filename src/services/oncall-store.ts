@@ -18,13 +18,43 @@ import { normalizeTraceFollowup, parseTraceFollowup } from '../core/oncall-trace
 import { createHash } from 'node:crypto';
 import { traceCommandHelp, tracePromptDefaults, tracePromptOverrides, type TracePrompts } from '../utils/oncall-trace-prompts.js';
 import { readFileSync, statSync } from 'node:fs';
-import { findOncallChat, getBot, listOncallChats, type BotDefaultOncall, type OncallChat } from '../bot-registry.js';
+import { findOncallChat, getBot, listOncallChats, normalizeAutoboundChats, normalizeOncallChats, type BotDefaultOncall, type OncallChat } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { logger } from '../utils/logger.js';
 import {
   applyTraceScopePatch, normalizeTraceGroupSettings, validateTraceScopePatchTypes, type TraceScope,
 } from '../utils/trace-group-regex.js';
 import { expandHomePath } from '../utils/working-dir.js';
+
+function syncBotConfigs(
+  fallback: ReturnType<typeof getBot>,
+  larkAppId: string,
+  apply: (config: ReturnType<typeof getBot>['config']) => void,
+): void {
+  let live: ReturnType<typeof getBot> | undefined;
+  try { live = getBot(larkAppId); } catch { /* unregistered during reload */ }
+  if (live) apply(live.config);
+  if (live !== fallback) apply(fallback.config);
+}
+
+function publishCommittedOncallLists(
+  fallback: ReturnType<typeof getBot>,
+  larkAppId: string,
+  committedChats: unknown,
+  committedTombstones: unknown,
+): void {
+  // Normalize through the same boundary as loadBotConfigs: the committed raw
+  // snapshot can contain hand-edited / legacy entries (null chats, missing
+  // workingDir, extra keys, non-string tombstones) that must not reach the
+  // typed BotConfig. A missing tombstone field is the authoritative empty list,
+  // so publish [] rather than skipping (which would leave stale memory).
+  const chats = normalizeOncallChats(committedChats);
+  const tombstones = normalizeAutoboundChats(committedTombstones);
+  syncBotConfigs(fallback, larkAppId, (cfg) => {
+    cfg.oncallChats = chats.map(c => ({ ...c }));
+    cfg.defaultOncallAutoboundChats = [...tombstones];
+  });
+}
 
 // ─── Manual binding ───────────────────────────────────────────────────────
 
@@ -47,6 +77,8 @@ export async function bindOncall(
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   const next: OncallChat = { chatId, workingDir };
+  let committedChats: OncallChat[] = [];
+  let committedTombstones: string[] | undefined;
 
   const r = await rmwBotEntry<{ created: boolean }>(larkAppId, (entry) => {
     const cur: any[] = Array.isArray(entry.oncallChats) ? entry.oncallChats : [];
@@ -58,17 +90,18 @@ export async function bindOncall(
     if (Array.isArray(entry.defaultOncallAutoboundChats) && entry.defaultOncallAutoboundChats.includes(chatId)) {
       entry.defaultOncallAutoboundChats = entry.defaultOncallAutoboundChats.filter((c: string) => c !== chatId);
     }
+    committedChats = cur.map((c: OncallChat) => ({ ...c }));
+    committedTombstones = Array.isArray(entry.defaultOncallAutoboundChats)
+      ? [...entry.defaultOncallAutoboundChats] : undefined;
     return { write: true, result: { created } };
+  }, {
+    onCommitted: () => {
+      // Sync immediately after bots.json rename (before managed-dir release / lock unlock)
+      // so a post-commit release timeout never leaves in-memory oncallChats stale (#5831).
+      publishCommittedOncallLists(bot, larkAppId, committedChats, committedTombstones);
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
-
-  // Keep in-memory config in sync
-  const inMem = (bot.config.oncallChats ??= []);
-  const memIdx = inMem.findIndex(c => c.chatId === chatId);
-  if (memIdx >= 0) inMem[memIdx] = next; else inMem.push(next);
-  if (bot.config.defaultOncallAutoboundChats?.includes(chatId)) {
-    bot.config.defaultOncallAutoboundChats = bot.config.defaultOncallAutoboundChats.filter(c => c !== chatId);
-  }
 
   logger.info(`[oncall:${larkAppId}] bind chat=${chatId} dir=${workingDir}`);
   return { ok: true, entry: next, created: r.result.created };
@@ -95,6 +128,8 @@ export async function unbindOncall(
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
 
   return runWithOncallTraceSettingsCoordinators(larkAppId, async () => {
+    let committedChats: OncallChat[] = [];
+    let committedTombstones: string[] = [];
     const r = await rmwBotEntry<{ wasBound: boolean }>(larkAppId, (entry) => {
       const cur: OncallChat[] = Array.isArray(entry.oncallChats) ? entry.oncallChats : [];
       const wasBound = cur.some(c => c?.chatId === chatId);
@@ -105,15 +140,17 @@ export async function unbindOncall(
       if (!tomb.includes(chatId)) tomb.push(chatId);
       entry.defaultOncallAutoboundChats = tomb;
 
+      committedChats = entry.oncallChats.map((c: OncallChat) => ({ ...c }));
+      committedTombstones = [...tomb];
       return { write: true, result: { wasBound } };
+    }, {
+      onCommitted: () => {
+        // Publish committed unbind + tombstone immediately after rename so a
+        // post-commit managed-directory release lock timeout cannot skip memory sync (#5831).
+        publishCommittedOncallLists(bot, larkAppId, committedChats, committedTombstones);
+      },
     });
     if (!r.ok) return { ok: false, reason: r.reason };
-
-    if (bot.config.oncallChats) {
-      bot.config.oncallChats = bot.config.oncallChats.filter(c => c.chatId !== chatId);
-    }
-    const inMemTomb = (bot.config.defaultOncallAutoboundChats ??= []);
-    if (!inMemTomb.includes(chatId)) inMemTomb.push(chatId);
 
     logger.info(`[oncall:${larkAppId}] unbind chat=${chatId} wasBound=${r.result.wasBound} (tombstoned)`);
     return { ok: true, wasBound: r.result.wasBound };
@@ -423,6 +460,9 @@ export async function autoBindOncallFromDefault(
     | { kind: 'bound'; created: boolean }
     | { kind: 'skipped'; reason: 'tombstoned' | 'already_bound' };
 
+  let committedChats: OncallChat[] = [];
+  let committedTombstones: string[] = [];
+
   const r = await rmwBotEntry<Result>(larkAppId, (entry) => {
     // Authoritative re-check #1: tombstone wins. If a concurrent unbind or
     // earlier autoBind wrote one, the user has effectively opted out — never
@@ -446,20 +486,20 @@ export async function autoBindOncallFromDefault(
     entry.oncallChats = cur;
     tomb.push(chatId);
     entry.defaultOncallAutoboundChats = tomb;
+    committedChats = cur.map((c: OncallChat) => ({ ...c }));
+    committedTombstones = [...tomb];
     return { write: true, result: { kind: 'bound', created: true } };
+  }, {
+    onCommitted: () => {
+      // Publish committed auto-bind + tombstone immediately after rename (#5831).
+      publishCommittedOncallLists(bot, larkAppId, committedChats, committedTombstones);
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
 
   if (r.result.kind === 'skipped') {
     return { ok: true, skipped: r.result.reason };
   }
-
-  // Sync in-memory
-  const inMem = (bot.config.oncallChats ??= []);
-  const memIdx = inMem.findIndex(c => c.chatId === chatId);
-  if (memIdx >= 0) inMem[memIdx] = next; else inMem.push(next);
-  const inMemAutobound = (bot.config.defaultOncallAutoboundChats ??= []);
-  if (!inMemAutobound.includes(chatId)) inMemAutobound.push(chatId);
 
   logger.info(`[oncall:${larkAppId}] auto-bind (default) chat=${chatId} dir=${workingDir}`);
   return { ok: true, entry: next, created: r.result.created };
