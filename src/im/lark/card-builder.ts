@@ -1855,10 +1855,14 @@ export function buildStreamingCard(
   const pinNotice = modelPinText(usage?.modelPin);
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
-    // Restore the pre-#3101 order without rebuilding callbacks: capability,
-    // visibility, nonce and durable desired-state guards remain identical.
+    // Classic (non-folded) layout keeps the historical flat ordering without
+    // rebuilding callbacks: capability, visibility, nonce and durable
+    // desired-state guards remain identical. The terminal entry is pinned to
+    // the first rank here too, matching the folded primary row's product rule
+    // (the Web terminal is the most important entry).
     const order = [
-      'open_execution_details', 'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
+      'terminal',
+      'open_execution_details', 'toggle_display', 'export_text', 'refresh_screenshot',
       'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session', 'run_card_command',
       'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
       'stop_turn', 'takeover', 'disconnect', 'restart', 'close',
