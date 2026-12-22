@@ -36,11 +36,33 @@ let tempRoot: string;
 // never weaker checks. A genuine deadlock still hits the ceiling and the
 // diagnostic dump records which markers/logs/locks existed.
 const CI_CONSTRAINED = process.env.CI === 'true' && availableParallelism() <= 4;
-const READY_TIMEOUT_MS = CI_CONSTRAINED ? 120_000 : 30_000;
+// Explicit override lets a maintenance run pin the budget (e.g. reproduce the
+// original ubuntu-latest shape with a known value) without editing the test.
+const READY_TIMEOUT_MS = Number(process.env.WT_READY_TIMEOUT_MS) > 0
+  ? Number(process.env.WT_READY_TIMEOUT_MS)
+  : (CI_CONSTRAINED ? 120_000 : 30_000);
+// Leave room inside the outer `it` timeout for the failure diagnostic and the
+// finally cleanup, so the inner dump always fires before the test runner kills
+// the case.
+const CLEANUP_MARGIN_MS = 30_000;
+const HEAD_RACE_OUTER_MS = CI_CONSTRAINED ? 480_000 : 90_000;
+const FOUR_HEAD_OUTER_MS = CI_CONSTRAINED ? 600_000 : 120_000;
+
+let budgetLogged = false;
+function logReadinessBudget(): void {
+  if (budgetLogged) return;
+  budgetLogged = true;
+  // Recorded in CI logs so a run proves which budget branch took effect.
+  console.log(
+    `[git-worktree] readiness budget: cpus=${availableParallelism()} CI=${process.env.CI ?? ''} `
+    + `CI_CONSTRAINED=${CI_CONSTRAINED} READY_TIMEOUT_MS=${READY_TIMEOUT_MS} `
+    + `WT_READY_TIMEOUT_MS=${process.env.WT_READY_TIMEOUT_MS ?? '<unset>'}`,
+  );
+}
 
 function dumpReadinessDiagnostic(label: string): string {
   const lines = [
-    `[git-worktree] readiness "${label}" timed out (CI_CONSTRAINED=${CI_CONSTRAINED}, cpus=${availableParallelism()})`,
+    `[git-worktree] readiness "${label}" timed out (CI_CONSTRAINED=${CI_CONSTRAINED}, cpus=${availableParallelism()}, READY_TIMEOUT_MS=${READY_TIMEOUT_MS})`,
   ];
   try {
     const walk = (dir: string, depth: number): void => {
@@ -59,11 +81,22 @@ function dumpReadinessDiagnostic(label: string): string {
   return lines.join('\n');
 }
 
-async function waitForReadiness(label: string, predicate: () => boolean): Promise<void> {
+async function waitForReadiness(
+  label: string,
+  predicate: () => boolean,
+  sharedDeadline?: number,
+): Promise<void> {
+  logReadinessBudget();
   // Self-managed polling: vi.waitFor only retries when the callback THROWS, so a
   // boolean predicate returning false would resolve immediately. Poll until the
-  // predicate is truthy, honoring the contention-scaled ceiling.
-  const deadline = Date.now() + READY_TIMEOUT_MS;
+  // predicate is truthy. elapsed/deadline use performance.now() (monotonic,
+  // unaffected by clock changes). A shared per-test deadline bounds the SUM of
+  // serial waits so the diagnostic fires before the outer `it` timeout.
+  const nowMs = (): number => performance.now();
+  const perWaitCeiling = nowMs() + READY_TIMEOUT_MS;
+  const hardDeadline = sharedDeadline === undefined
+    ? perWaitCeiling
+    : Math.min(perWaitCeiling, Math.max(nowMs(), sharedDeadline));
   let lastError: unknown;
   for (;;) {
     try {
@@ -71,7 +104,7 @@ async function waitForReadiness(label: string, predicate: () => boolean): Promis
     } catch (error) {
       lastError = error; // an expect()-style predicate may throw until ready
     }
-    if (Date.now() >= deadline) {
+    if (nowMs() >= hardDeadline) {
       throw new Error(`${dumpReadinessDiagnostic(label)}\nlast predicate error: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
     }
     await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
@@ -373,10 +406,11 @@ describe('createRepoWorktree concurrency', () => {
 
     // The first creation is a real `git worktree add`, stopped after Git wrote
     // its null placeholder HEAD and before its real symbolic-ref child runs.
+    const readinessDeadline = performance.now() + HEAD_RACE_OUTER_MS - CLEANUP_MARGIN_MS;
     const first = createRepoWorktree(repo, { slug: 'head-race' });
     let second: ReturnType<typeof createRepoWorktree> | undefined;
     try {
-      await waitForReadiness('head-race: first add null-HEAD ready marker', () => existsSync(headReady));
+      await waitForReadiness('head-race: first add null-HEAD ready marker', () => existsSync(headReady), readinessDeadline);
       expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
       // Ignore the first creation's already-finished base fetch. The strict
       // creation below must fetch once, hit the null HEAD, then fetch again
@@ -384,7 +418,7 @@ describe('createRepoWorktree concurrency', () => {
       writeFileSync(fetchLog, '');
       second = createRepoWorktree(repo, { slug: 'after-head-race', strictFetch: true });
       void second.catch(() => {}); // observe the old implementation's deterministic rejection
-      await waitForReadiness('head-race: strict fetch failure log', () => existsSync(fetchFailureLog));
+      await waitForReadiness('head-race: strict fetch failure log', () => existsSync(fetchFailureLog), readinessDeadline);
       expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
     } catch (error) {
       writeFileSync(headGo, 'release');
@@ -401,7 +435,7 @@ describe('createRepoWorktree concurrency', () => {
       expect(git(secondResult.value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
     }
     expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master', 'master']);
-  }, CI_CONSTRAINED ? 300_000 : 90_000);
+  }, HEAD_RACE_OUTER_MS);
 
   it('recovers after the in-flight add fails without deadlocking its reservation cleanup', async () => {
     const { upstream, repo } = makeUpstreamAndClone();
@@ -421,16 +455,17 @@ describe('createRepoWorktree concurrency', () => {
       WT_TEST_FETCH_LOG: fetchLog,
     });
 
+    const readinessDeadline = performance.now() + HEAD_RACE_OUTER_MS - CLEANUP_MARGIN_MS;
     const first = createRepoWorktree(repo, { slug: 'head-race-failure' });
     void first.catch(() => {});
     let second: ReturnType<typeof createRepoWorktree> | undefined;
     try {
-      await waitForReadiness('head-race-failure: first add null-HEAD ready marker', () => existsSync(headReady));
+      await waitForReadiness('head-race-failure: first add null-HEAD ready marker', () => existsSync(headReady), readinessDeadline);
       expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
       writeFileSync(fetchLog, '');
       second = createRepoWorktree(repo, { slug: 'after-head-race-failure', strictFetch: true });
       void second.catch(() => {});
-      await waitForReadiness('head-race-failure: strict fetch failure log', () => existsSync(fetchFailureLog));
+      await waitForReadiness('head-race-failure: strict fetch failure log', () => existsSync(fetchFailureLog), readinessDeadline);
       expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
     } catch (error) {
       writeFileSync(headGo, 'release');
@@ -452,7 +487,7 @@ describe('createRepoWorktree concurrency', () => {
     expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master', 'master']);
     expect(git(repo, 'branch', '--list', 'wt/head-race-failure')).toBe('');
     expect(readdirSync(join(repo, '.git')).filter(name => name.endsWith('.lock'))).toEqual([]);
-  }, CI_CONSTRAINED ? 300_000 : 90_000);
+  }, HEAD_RACE_OUTER_MS);
 
   it('recovers four distinct null worktree HEADs within one monotonic deadline', async () => {
     const { upstream, repo } = makeUpstreamAndClone();
@@ -474,6 +509,7 @@ describe('createRepoWorktree concurrency', () => {
     // Four ordinary real Git adds are all outstanding with null per-worktree
     // HEADs. They do not take botmux's repository lock, exactly like external
     // Git clients sharing the repository with a strict botmux fetch.
+    const readinessDeadline = performance.now() + FOUR_HEAD_OUTER_MS - CLEANUP_MARGIN_MS;
     const adds = ids.map((id, index) => new Promise<void>((resolve, reject) => {
       const child = spawn('git', ['worktree', 'add', join(tempRoot, id), branchFor(index)], {
         cwd: repo,
@@ -493,7 +529,7 @@ describe('createRepoWorktree concurrency', () => {
       : [];
     try {
       await waitForReadiness('four-head: all four cap adds reached symbolic-ref', () =>
-        ids.filter(id => existsSync(join(holdDir, `${id}.ready`))).length === 4);
+        ids.filter(id => existsSync(join(holdDir, `${id}.ready`))).length === 4, readinessDeadline);
       for (const id of ids) {
         expect(readFileSync(join(repo, '.git', 'worktrees', id, 'HEAD'), 'utf8')).toBe(`${'0'.repeat(40)}\n`);
       }
@@ -504,7 +540,7 @@ describe('createRepoWorktree concurrency', () => {
       // three-retry cap observes the fourth distinct ref but never retries it.
       for (let count = 1; count <= ids.length; count++) {
         await waitForReadiness(`four-head: ${count} bad-head fetch failure(s) observed`, () =>
-          failedIds().length >= count);
+          failedIds().length >= count, readinessDeadline);
         const id = failedIds()[count - 1]!;
         expect(ids).toContain(id);
         writeFileSync(join(holdDir, `${id}.go`), 'release');
@@ -520,7 +556,7 @@ describe('createRepoWorktree concurrency', () => {
       await Promise.allSettled(adds);
       if (creation) await Promise.allSettled([creation]);
     }
-  }, CI_CONSTRAINED ? 300_000 : 120_000);
+  }, FOUR_HEAD_OUTER_MS);
 
   it('preserves a non-null bad worktree HEAD fetch error without retrying it', async () => {
     const { upstream, repo } = makeUpstreamAndClone();
