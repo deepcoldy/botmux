@@ -206,6 +206,11 @@ export interface OrdinaryTurnRecoveryState {
    *  while the owner is still `running` means the owner's terminal was lost and
    *  the successor is adopted on the spot. Absent when empty. */
   queuedLogicalTurnIds?: string[];
+  /** Logical turn ids of predecessors whose late provider terminal must still be
+   *  recognized as a recovered predecessor after the slot promotes a type-ahead
+   *  successor (which resets logicalTurnId/continuationsStarted). Bounded and
+   *  pruned with the live tracked set; absent on pre-upgrade archives. */
+  recoveredPredecessorTurnIds?: string[];
   /** Daemon-confirmed folded members of a failed host, keyed by queued logical
    * turn and valued by that host. Unlike the terminal's transient absorption
    * link, this survives host continuation and owner promotion: a late terminal
@@ -296,6 +301,25 @@ function withQueuedLogicalTurnIds(
 ): OrdinaryTurnRecoveryState {
   const { queuedLogicalTurnIds: _dropped, ...rest } = state;
   return queued.length > 0 ? { ...rest, queuedLogicalTurnIds: [...queued] } : rest;
+}
+
+/** Bound on remembered recovered-predecessor logical turns after a queued
+ *  successor is promoted (which resets logicalTurnId/continuationsStarted). */
+const MAX_PREDECESSOR_LINEAGE = 16;
+
+/** Record `predecessorId` as a recovered predecessor so its late provider
+ *  terminal stays claimed after the slot moves to a promoted successor. */
+function withPredecessorLineage(
+  state: OrdinaryTurnRecoveryState,
+  predecessorId: string | undefined,
+): OrdinaryTurnRecoveryState {
+  if (!predecessorId) return state;
+  const lineage = [...(state.recoveredPredecessorTurnIds ?? [])];
+  if (!lineage.includes(predecessorId)) lineage.push(predecessorId);
+  const bounded = lineage.slice(-MAX_PREDECESSOR_LINEAGE);
+  return bounded.length === (state.recoveredPredecessorTurnIds?.length ?? 0)
+    ? state
+    : { ...state, recoveredPredecessorTurnIds: bounded };
 }
 
 /** Register only daemon-confirmed folded members that are still queued under
@@ -740,15 +764,22 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       // Hand the slot to the type-ahead successor the CLI is about to run, so
       // its failure has a recovery consumer instead of only the fallback card.
       // The silent marks ride along; commit prunes them to the new owner + queue.
-      return this.commit(withQueuedLogicalTurnIds({
+      // Remember the outgoing logical turn as a recovered predecessor so its own
+      // late provider terminal stays claimed after logicalTurnId/continuation
+      // reset below (R9 #5 lineage).
+      const promoted = withQueuedLogicalTurnIds({
         logicalTurnId: next,
         currentTurnId: next,
         continuationsStarted: 0,
         status: 'running',
+        ...(current.recoveredPredecessorTurnIds
+          ? { recoveredPredecessorTurnIds: current.recoveredPredecessorTurnIds }
+          : {}),
         ...(current.silentLogicalTurnIds ? { silentLogicalTurnIds: current.silentLogicalTurnIds } : {}),
         ...(current.retryInputs ? { retryInputs: current.retryInputs } : {}),
         ...(current.foldedAbsorbedTurnHosts ? { foldedAbsorbedTurnHosts: current.foldedAbsorbedTurnHosts } : {}),
-      }, rest));
+      }, rest);
+      return this.commit(withPredecessorLineage(promoted, current.logicalTurnId));
     }
     const recoverableCodes = this.recoverableCodes();
     if (recoverableCodes
@@ -1243,17 +1274,24 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   }
 
   handlesRecoveredPredecessor(terminal: OrdinaryTurnRecoveryTerminal, current: OrdinaryTurnRecoveryState): boolean {
-    if (terminal.status !== 'failed' || current.continuationsStarted <= 0
-      || terminal.turnId !== current.logicalTurnId) {
-      return false;
-    }
+    if (terminal.status !== 'failed') return false;
     // CLIs that narrow ownership through an explicit predicate (Antigravity's
     // closed provider-error set) have no recoverableCodes list; accept the same
-    // owned-failure proof the live terminal path uses. Without this, a late
-    // original-turn failure arriving while a continuation runs/completed was
-    // treated as unowned and could re-bubble the old diagnostic.
-    if (this.deps.isOwnedFailure) return this.deps.isOwnedFailure(terminal);
-    return this.recoverableCodes()?.includes(terminal.errorCode ?? '') === true;
+    // owned-failure proof the live terminal path uses.
+    if (this.deps.isOwnedFailure) {
+      if (!this.deps.isOwnedFailure(terminal)) return false;
+    } else if (this.recoverableCodes()?.includes(terminal.errorCode ?? '') !== true) {
+      return false;
+    }
+    // After a continuation the original logical turn still owns the slot while
+    // continuationsStarted > 0.
+    if (terminal.turnId === current.logicalTurnId && current.continuationsStarted > 0) {
+      return true;
+    }
+    // Once a queued successor is promoted, logicalTurnId/continuations reset;
+    // the bounded predecessor lineage still proves this late diagnostic is an
+    // already-recovered predecessor rather than a fresh failure (R9 #5).
+    return (current.recoveredPredecessorTurnIds ?? []).includes(terminal.turnId);
   }
 }
 

@@ -4804,11 +4804,20 @@ function listenerRecoveryOwnerActor(ds: DaemonSession, caller: TrustedCaller) {
  * full-root COW sandboxes hide the local transcript mirror, so a native glog
  * episode there has no reliable turn_terminal producer to settle against. */
 function antigravityStructuredTerminalAvailable(ds: DaemonSession): boolean {
+  // Use the same effective-mode resolution as the session card / spawn path:
+  // the machine-wide BOTMUX_SANDBOX=scratch force is never materialised into
+  // ds.session.sandbox but the worker still runs a full-root COW. The reported
+  // engagement is the strongest per-spawn signal; remote backends are already
+  // excluded by the caller's isRemoteBackendSession check.
+  const effectiveSandbox = sessionCardSandboxMode(
+    ds.session.sandbox,
+    ds.reportedIdentityModel?.sandboxEngaged,
+  );
   return hasStructuredBridgeTurnTerminal({
     cliId: 'antigravity',
     adoptMode: ds.initConfig?.adoptMode === true,
     backendType: ds.initConfig?.backendType ?? ds.session.backendType,
-    scratch: ds.session.sandbox === 'scratch',
+    scratch: effectiveSandbox === 'scratch',
   });
 }
 

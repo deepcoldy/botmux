@@ -6,7 +6,9 @@ import {
   ANTIGRAVITY_PROVIDER_ERROR_CODES,
   AntigravityNativeQuotaLog,
   AntigravityTurnWriteWatermarks,
+  antigravityTurnWriteKey,
   classifyAntigravityExecutorError,
+  currentAntigravityNativeExecutorEpisode,
   currentAntigravityNativeExecutorError,
   currentAntigravityNativeQuota,
   evaluateAntigravityExecutorErrorSettlement,
@@ -870,6 +872,8 @@ describe('worker quiet tick Antigravity executor error integration', () => {
       zeroPromptTerminalSync: () => false,
       clearAntigravityTranscriptTurnState,
       currentAntigravityNativeExecutorError,
+      currentAntigravityNativeExecutorEpisode,
+      supportsAntigravityReadyFooterQuota: () => false,
       evaluateAntigravityExecutorErrorSettlement,
       readAntigravityNativeQuota: () => undefined,
       readSendMarkers: () => opts.markers ?? [],
@@ -891,6 +895,7 @@ describe('worker quiet tick Antigravity executor error integration', () => {
     scope.attributableExplicitReplyMarkersForTurnWindow = loadWorkerFunction('attributableExplicitReplyMarkersForTurnWindow', scope);
     scope.currentAntigravityWrittenInput = loadWorkerFunction('currentAntigravityWrittenInput', scope);
     scope.readAntigravityNativeExecutorError = loadWorkerFunction('readAntigravityNativeExecutorError', scope);
+    scope.readAntigravityNativeExecutorSnapshot = loadWorkerFunction('readAntigravityNativeExecutorSnapshot', scope);
     const maybeFlush = loadWorkerFunction<() => void>('maybeFlushAntigravityTrailingFinalOnQuietTick', scope);
     return { scope, queue, consumedKeys, drainedTerminals, maybeFlush };
   }
@@ -1088,6 +1093,57 @@ describe('worker quiet tick Antigravity executor error integration', () => {
     expect(queue.peek()).toHaveLength(0);
   });
 
+  it('R9#1 closes A ambiguous when A errored in the log but B is written with no HandleUserInput flushed yet', () => {
+    // Canonical type-ahead ordering Kimi R9#1: the log still has A as the latest
+    // HandleUserInput (only one INPUT_LINE), A's 404 is parsed against A, while
+    // B is already queue-marked and is the latest WRITTEN input but agy has not
+    // logged B's input yet. Strict text correlation to B drops A's episode; the
+    // unverified-episode path must still reach ambiguous_unverified and advance.
+    const markA = 1_700_000_000_000;
+    const { queue, drainedTerminals, maybeFlush } = buildQuietTickHarness({
+      sessionId: 'sess-typeahead-unlogged-b',
+      logContent: `${INPUT_LINE('task A')}\n${EXECUTOR_404_LINE()}\n`,
+      turnId: 'om_A',
+      inputText: 'task A',
+      markTimeMs: markA,
+      minInputSequence: 0,
+      successor: { turnId: 'om_B', inputText: 'task B', markTimeMs: markA + 1_000 },
+      latestWritten: { turnId: 'om_B', content: 'task B' },
+      ownerWatermark: { preWriteInputSequence: 0, writtenAtMs: 0 },
+    });
+
+    expect(queue.peek().map(t => t.turnId)).toEqual(['om_A', 'om_B']);
+    maybeFlush();
+
+    expect(drainedTerminals).toHaveLength(1);
+    expect(drainedTerminals[0]).toMatchObject({
+      turnId: 'om_A',
+      status: 'ambiguous',
+      errorCode: 'antigravity_attribution_unverified',
+    });
+    // A drained; the marked successor B remains as the next head.
+    expect(queue.peek().map(t => t.turnId)).toEqual(['om_B']);
+  });
+
+  it('R9#1 pure episode helper flags the newer-written/unlogged-input window as exact:false', () => {
+    const state: AntigravityNativeLogState = {
+      inputSequence: 1,
+      latestInput: { sequence: 1, text: 'task A' },
+      executorError: {
+        nativeEpisodeKey: 'log:E1', errorCode: 'provider_server_error', retryable: true,
+        summary: '404', inputSequence: 1, logGeneration: 1,
+      },
+    };
+    // Latest logged input A matches current written A → exact.
+    expect(currentAntigravityNativeExecutorEpisode(state, 'task A')?.exact).toBe(true);
+    // Latest written B differs and B is not in the log yet → unverified episode.
+    const episode = currentAntigravityNativeExecutorEpisode(state, 'task B');
+    expect(episode?.exact).toBe(false);
+    expect(episode?.error.inputSequence).toBe(1);
+    // Strict reader with B returns nothing (the old wedge).
+    expect(currentAntigravityNativeExecutorError(state, 'task B')).toBeUndefined();
+  });
+
   it('R7#1 suppresses a main-turn failure settlement when a background episode was latched for the owner', () => {
     const { queue, drainedTerminals, maybeFlush } = buildQuietTickHarness({
       sessionId: 'sess-background-latch',
@@ -1099,6 +1155,37 @@ describe('worker quiet tick Antigravity executor error integration', () => {
       backgroundLatched: true,
     });
 
+    maybeFlush();
+    expect(drainedTerminals).toHaveLength(0);
+    expect(queue.peek()).toHaveLength(1);
+  });
+
+  it('R9#2 latches the owner from passive footer observation even after the count returns to zero', () => {
+    const { scope, queue, drainedTerminals, maybeFlush } = buildQuietTickHarness({
+      sessionId: 'sess-passive-bg-latch',
+      logContent: `${INPUT_LINE('main task')}\n${EXECUTOR_404_LINE()}\n`,
+      turnId: 'om_main',
+      inputText: 'main task',
+      markTimeMs: 1_700_000_000_000,
+      minInputSequence: 0,
+    });
+    const owner = queue.peek().find(t => t.started && t.finalText === undefined)!;
+    const counts = vi.fn()
+      .mockReturnValueOnce({ tasks: 1, subagents: 0 })
+      .mockReturnValueOnce({ tasks: 0, subagents: 0 });
+    scope.parseAntigravityFooterCounts = counts;
+    const observe = loadWorkerFunction<(screen: string) => void>(
+      'observeAntigravityFooterBackgroundTasks', scope,
+    );
+
+    // Passive screen updates: one task appears, then the footer returns to zero
+    // before any quiet tick observes positive evidence itself.
+    observe('footer with 1 task');
+    expect((scope.antigravityOwnerBackgroundObserved as WeakSet<object>).has(owner)).toBe(true);
+    observe('footer zero');
+    expect((scope.antigravityOwnerBackgroundObserved as WeakSet<object>).has(owner)).toBe(true);
+
+    // The persistent latch must still suppress the possibly-background 404.
     maybeFlush();
     expect(drainedTerminals).toHaveLength(0);
     expect(queue.peek()).toHaveLength(1);
@@ -1116,6 +1203,30 @@ describe('worker quiet tick Antigravity executor error integration', () => {
     // Same-turn re-write updates in place and stays retrievable.
     ledger.note({ turnId: 'B', dispatchAttempt: 1, writtenAtMs: 4 });
     expect(ledger.get('B', 1)?.writtenAtMs).toBe(4);
+  });
+
+  it('R9#4 retains a still-open head across >64 pending successor writes and prunes to the live queue', () => {
+    const ledger = new AntigravityTurnWriteWatermarks(); // generous default cap
+    ledger.note({ turnId: 'om_head', writtenAtMs: 1 });
+    const active = new Set<string>([antigravityTurnWriteKey('om_head')]);
+    for (let i = 0; i < 80; i += 1) {
+      const id = `om_succ_${i}`;
+      ledger.note({ turnId: id, writtenAtMs: 100 + i });
+      active.add(antigravityTurnWriteKey(id));
+    }
+    // The open head is not evicted by the cumulative write count.
+    expect(ledger.get('om_head')?.writtenAtMs).toBe(1);
+    expect(ledger.get('om_succ_79')).toBeDefined();
+
+    // Once most successors settle/drain, pruning to the live queue drops them
+    // but keeps the head and any still-open turn.
+    const live = new Set<string>([antigravityTurnWriteKey('om_head'), antigravityTurnWriteKey('om_succ_79')]);
+    ledger.pruneToActive(live);
+    expect(ledger.get('om_head')).toBeDefined();
+    expect(ledger.get('om_succ_79')).toBeDefined();
+    expect(ledger.get('om_succ_0')).toBeUndefined();
+    ledger.forget('om_head');
+    expect(ledger.get('om_head')).toBeUndefined();
   });
 });
 

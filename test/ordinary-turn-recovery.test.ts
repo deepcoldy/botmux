@@ -391,6 +391,7 @@ describe('OrdinaryTurnRecoveryCoordinator', () => {
       currentTurnId: 'om_type_ahead',
       continuationsStarted: 0,
       status: 'running',
+      recoveredPredecessorTurnIds: ['om_original'],
     });
 
     // Before this, the successor's failure had no recovery consumer at all and
@@ -617,6 +618,71 @@ describe('ordinary recovery session registry', () => {
     expect(ordinaryTurnRecoveryHandlesTerminal(session, {
       turnId: 'om_original', status: 'failed', errorCode: 'antigravity_local_tool_error',
     })).toBe(false);
+  });
+
+  it('R9#5 keeps claiming a late original failure after a queued successor is promoted and lineage is reset', () => {
+    // Kimi R9#5: promoting om_typeahead resets logicalTurnId and
+    // continuationsStarted to 0; the recovered predecessor lineage must still
+    // claim om_original's late owned failure so it cannot re-bubble.
+    const session = {
+      sessionId: 'session-lineage-promoted',
+      ordinaryTurnRecovery: state({
+        logicalTurnId: 'om_typeahead',
+        currentTurnId: 'om_typeahead',
+        continuationsStarted: 0,
+        status: 'running',
+        recoveredPredecessorTurnIds: ['om_original'],
+      }),
+    } as any;
+    attachOrdinaryTurnRecovery(session, {
+      schedule: (_delay, run) => run,
+      cancel: vi.fn(),
+      persist: vi.fn(),
+      enqueue: vi.fn(() => true),
+      warn: vi.fn(),
+      isOwnedFailure: (terminal: { status?: string; errorCode?: string }) =>
+        terminal.status === 'failed' && terminal.errorCode === 'provider_server_error',
+    });
+
+    expect(ordinaryTurnRecoveryHandlesTerminal(session, {
+      turnId: 'om_original', status: 'failed', errorCode: 'provider_server_error',
+    })).toBe(true);
+    // An unrelated turn is still not claimed via lineage.
+    expect(ordinaryTurnRecoveryHandlesTerminal(session, {
+      turnId: 'om_stranger', status: 'failed', errorCode: 'provider_server_error',
+    })).toBe(false);
+  });
+
+  it('R9#5 records the outgoing logical turn into predecessor lineage when a queued successor is promoted', () => {
+    const coordinator = new OrdinaryTurnRecoveryCoordinator({
+      schedule: vi.fn(),
+      cancel: vi.fn(),
+      persist: vi.fn(),
+      enqueue: vi.fn(() => true),
+      warn: vi.fn(),
+      isOwnedFailure: (terminal: { status?: string }) => terminal.status === 'failed',
+    });
+    // Owner om_original completed (an unowned/completed terminal promotes the queue).
+    const promoted = coordinator.onTerminal(state({
+      logicalTurnId: 'om_original',
+      currentTurnId: 'om_original',
+      continuationsStarted: 1,
+      status: 'running',
+      queuedLogicalTurnIds: ['om_typeahead'],
+    }), { turnId: 'om_original', status: 'completed' });
+
+    expect(promoted).toMatchObject({
+      logicalTurnId: 'om_typeahead',
+      currentTurnId: 'om_typeahead',
+      continuationsStarted: 0,
+      status: 'running',
+      recoveredPredecessorTurnIds: ['om_original'],
+    });
+    // The coordinator now recognizes the late original failure as a predecessor.
+    expect(coordinator.handlesRecoveredPredecessor(
+      { turnId: 'om_original', status: 'failed', errorCode: 'provider_server_error' },
+      promoted,
+    )).toBe(true);
   });
 
   it('begins a fresh logical turn only after its daemon admission succeeds', () => {

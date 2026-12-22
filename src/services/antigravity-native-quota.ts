@@ -385,16 +385,31 @@ export function currentAntigravityNativeExecutorError(
   state: Readonly<AntigravityNativeLogState>,
   currentInput?: string,
 ): AntigravityNativeExecutorError | undefined {
+  const episode = currentAntigravityNativeExecutorEpisode(state, currentInput);
+  return episode?.exact === true ? episode.error : undefined;
+}
+
+/** Like {@link currentAntigravityNativeExecutorError} but separates episode
+ *  existence from exact text correlation. In the canonical type-ahead ordering
+ *  — turn A's executor error is already in the log while B has been physically
+ *  written but B's `HandleUserInput` has not been flushed yet — the latest LOGGED
+ *  input is still A and the worker's latest WRITTEN input is B, so strict text
+ *  correlation rejects A's episode. Return it with `exact:false` so the caller
+ *  can route it to an explicit owner-scoped `ambiguous_unverified` closure
+ *  instead of dropping it and wedging the FIFO. The episode is only returned in
+ *  that specific newer-written / not-yet-logged-input window. */
+export function currentAntigravityNativeExecutorEpisode(
+  state: Readonly<AntigravityNativeLogState>,
+  currentInput?: string,
+): { readonly error: AntigravityNativeExecutorError; readonly exact: boolean } | undefined {
   const { executorError, latestInput } = state;
   if (!executorError || !latestInput) return undefined;
   if (executorError.inputSequence !== latestInput.sequence) return undefined;
-  if (
-    currentInput !== undefined
-    && normalizeLineEndings(latestInput.text) !== normalizeLineEndings(currentInput)
-  ) {
-    return undefined;
+  if (currentInput === undefined) return { error: executorError, exact: true };
+  if (normalizeLineEndings(latestInput.text) === normalizeLineEndings(currentInput)) {
+    return { error: executorError, exact: true };
   }
-  return executorError;
+  return { error: executorError, exact: false };
 }
 
 export interface AntigravityExecutorErrorSettlementInput {
@@ -549,7 +564,11 @@ export function antigravityTurnWriteKey(turnId: string, dispatchAttempt?: number
 export class AntigravityTurnWriteWatermarks {
   private readonly entries = new Map<string, AntigravityTurnWriteWatermark>();
 
-  constructor(private readonly maxEntries = 64) {}
+  // Generous leak backstop only. In production the worker prunes to the live
+  // open queue (pruneToActive) and forgets turns as they settle, so the real
+  // bound tracks unresolved turns rather than total writes. A small fixed cap
+  // used to evict a still-open head once >64 successors were written.
+  constructor(private readonly maxEntries = 4096) {}
 
   note(entry: AntigravityTurnWriteWatermark): void {
     this.entries.set(antigravityTurnWriteKey(entry.turnId, entry.dispatchAttempt), entry);
@@ -562,6 +581,20 @@ export class AntigravityTurnWriteWatermarks {
 
   get(turnId: string, dispatchAttempt?: number): AntigravityTurnWriteWatermark | undefined {
     return this.entries.get(antigravityTurnWriteKey(turnId, dispatchAttempt));
+  }
+
+  /** Drop one settled attempt. */
+  forget(turnId: string, dispatchAttempt?: number): void {
+    this.entries.delete(antigravityTurnWriteKey(turnId, dispatchAttempt));
+  }
+
+  /** Keep only entries whose key is in `activeKeys` (the live open queue plus
+   *  any just-written-but-not-yet-marked identity). Settled turns are pruned so
+   *  retention follows unresolved turns, not the cumulative write count. */
+  pruneToActive(activeKeys: ReadonlySet<string>): void {
+    for (const key of this.entries.keys()) {
+      if (!activeKeys.has(key)) this.entries.delete(key);
+    }
   }
 }
 

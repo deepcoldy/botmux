@@ -756,6 +756,8 @@ import { AntigravitySessionLog } from './services/antigravity-session-fork.js';
 import {
   AntigravityNativeQuotaLog,
   AntigravityTurnWriteWatermarks,
+  antigravityTurnWriteKey,
+  currentAntigravityNativeExecutorEpisode,
   currentAntigravityNativeExecutorError,
   currentAntigravityNativeQuota,
   evaluateAntigravityExecutorErrorSettlement,
@@ -16138,6 +16140,10 @@ function readAntigravityNativeExecutorError(): AntigravityNativeExecutorError | 
  *  state and settle a torn combination. */
 function readAntigravityNativeExecutorSnapshot(): {
   executorError?: AntigravityNativeExecutorError;
+  /** Episode tied to the latest logged input but not text-matching the latest
+   *  WRITTEN input (a newer type-ahead write whose HandleUserInput is not yet
+   *  flushed). Routed to an owner-scoped ambiguous closure, never a strict fail. */
+  unverifiedExecutorError?: AntigravityNativeExecutorError;
   quota?: AntigravityNativeQuotaRefusal;
   observedAtMs: number;
 } {
@@ -16147,13 +16153,15 @@ function readAntigravityNativeExecutorSnapshot(): {
   if (writtenInput === undefined) return { observedAtMs };
   antigravityNativeQuotaLog ??= new AntigravityNativeQuotaLog(sessionId);
   const state = antigravityNativeQuotaLog.read();
-  const executorError = currentAntigravityNativeExecutorError(state, writtenInput);
+  const episode = currentAntigravityNativeExecutorEpisode(state, writtenInput);
+  const executorError = episode?.exact === true ? episode.error : undefined;
+  const unverifiedExecutorError = episode && episode.exact === false ? episode.error : undefined;
   const quotaSupported = cliAdapter?.id === 'antigravity'
     && !cliAdapter.runnerFramedInput
     && !isRemoteBackendType(effectiveBackendType)
     && supportsAntigravityReadyFooterQuota(lastInitConfig?.cliVersion);
   const quota = quotaSupported ? currentAntigravityNativeQuota(state, writtenInput) : undefined;
-  return { executorError, quota, observedAtMs };
+  return { executorError, unverifiedExecutorError, quota, observedAtMs };
 }
 
 /** Resolve the live Antigravity transcript strictly through double-birth-checked
@@ -17097,6 +17105,21 @@ function observeAntigravityFooterBackgroundTasks(screen: string | undefined): vo
     ? Math.max(0, tasksOnly - accountedAntigravityFooterDaemons(tasksOnly, { observe: false }))
     : tasksOnly;
   antigravityFooterBackgroundTasks = effectiveTasksOnly + (parsedSubagents ?? 0);
+  // R9 #2: passive screen updates are an independent observation point. A task or
+  // subagent that starts and finishes between two quiet ticks would otherwise
+  // leave no persistent owner evidence once the count returns to zero. Latch the
+  // active head owner here too, so a later unattributed executor error cannot
+  // claim the main turn after the background episode ends.
+  if ((tasksAndSubagents ?? 0) > 0 || (parsedSubagents ?? 0) > 0) {
+    try {
+      const passiveOwner = typeof codexBridgeQueue !== 'undefined'
+        ? codexBridgeQueue.peek().find(turn => turn.started && turn.finalText === undefined)
+        : undefined;
+      if (passiveOwner && typeof antigravityOwnerBackgroundObserved !== 'undefined') {
+        antigravityOwnerBackgroundObserved.add(passiveOwner);
+      }
+    } catch { /* latching is best-effort; quiet-tick evidence remains */ }
+  }
   let subagentCleared = false;
   if (parsedSubagents !== undefined) {
     const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
@@ -29620,6 +29643,21 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     antigravityQuietCandidateAgeKey = undefined;
     antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
+    // Retain write watermarks only for live open queue turns (plus the latest
+    // written identity in the pre-mark window), so a long type-ahead FIFO cannot
+    // evict the head owner's boundary and settled entries do not accumulate.
+    if (typeof antigravityTurnWriteWatermarks !== 'undefined'
+      && typeof antigravityTurnWriteKey === 'function') {
+      const activeWatermarkKeys = new Set<string>();
+      for (const turn of codexBridgeQueue.peek()) {
+        activeWatermarkKeys.add(antigravityTurnWriteKey(turn.turnId, turn.dispatchAttempt));
+      }
+      if (lastWrittenCliInput?.turnId) {
+        activeWatermarkKeys.add(antigravityTurnWriteKey(
+          lastWrittenCliInput.turnId, lastWrittenCliInput.dispatchAttempt));
+      }
+      antigravityTurnWriteWatermarks.pruneToActive(activeWatermarkKeys);
+    }
     if (
       owner
       && typeof readAntigravityNativeExecutorError === 'function'
@@ -29628,12 +29666,18 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       const logSnapshot = typeof readAntigravityNativeExecutorSnapshot === 'function'
         ? readAntigravityNativeExecutorSnapshot()
         : { executorError: readAntigravityNativeExecutorError(), quota: undefined, observedAtMs: Date.now() };
-      const executorError = logSnapshot.executorError;
+      // Prefer the exact episode; fall back to the unverified cross-write episode
+      // (A errored, B written but its HandleUserInput not yet logged). The latter
+      // is forced non-exact below so it can only close ambiguous/unverified.
+      const strictExecutorError = logSnapshot.executorError;
+      const executorError = strictExecutorError ?? logSnapshot.unverifiedExecutorError;
+      const episodeTextExact = Boolean(strictExecutorError);
       if (executorError) {
         const adoptMode = lastInitConfig?.adoptMode === true;
         const ownerMatchesWrittenTurn = typeof lastWrittenCliInput !== 'undefined'
           && lastWrittenCliInput?.turnId === owner.turnId
-          && lastWrittenCliInput.dispatchAttempt === owner.dispatchAttempt;
+          && lastWrittenCliInput.dispatchAttempt === owner.dispatchAttempt
+          && episodeTextExact;
         // Use the HEAD owner's own per-turn write boundary, not the global
         // latest-write watermark (which a type-ahead successor may have
         // overwritten). Fall back to the globals for harnesses/restored rows.

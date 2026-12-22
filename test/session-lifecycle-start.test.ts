@@ -13644,6 +13644,7 @@ describe('ordinary-turn recovery admission (scheduled turns, type-ahead)', () =>
       currentTurnId: 'om_second',
       continuationsStarted: 0,
       status: 'running',
+      recoveredPredecessorTurnIds: ['om_first'],
       retryInputs: { om_second: { cliInput: 'second question' } },
     });
 
@@ -16197,6 +16198,27 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
     // No recovery row is created at admission/attach for these targets.
     expect(ds.session.ordinaryTurnRecovery).toBeUndefined();
 
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ds.session.ordinaryTurnRecovery).toBeUndefined();
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
+  it('R9#3 excludes Antigravity recovery under machine-wide BOTMUX_SANDBOX=scratch even when the frozen session is off', async () => {
+    vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+    const { ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } }, (target: any) => {
+      // Session frozen off; the operator-level force is not materialised here.
+      target.session.sandbox = 'off';
+    });
+
+    expect(ds.session.ordinaryTurnRecovery).toBeUndefined();
     worker.emit('message', {
       type: 'turn_terminal',
       sessionId: ds.session.sessionId,
