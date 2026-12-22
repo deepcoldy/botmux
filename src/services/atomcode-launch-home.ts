@@ -155,7 +155,7 @@ export function atomcodeCliDataRedirectedForLaunch(input: {
 }): boolean {
   if (input.cliId !== 'atomcode') return false;
   const sandboxMode = resolveLocalSandboxMode({
-    backendType: input.backendType ?? 'pty',
+    backendType: input.backendType ?? 'tmux',
     mojoConfig: input.backendType === 'mojo' ? input.mojoConfig : undefined,
     configSandbox: input.sandbox,
     readIsolation: input.readIsolation === true || input.assistantMode === true,
@@ -206,7 +206,7 @@ export function isolatedAtomcodeHomeForSession(input: {
     : session.assistantOwnerOpenId ?? initConfig?.assistantOwnerOpenId;
   if (assistantOwner !== undefined && !isValidAssistantOpenId(assistantOwner)) return undefined;
 
-  const backendType = initConfig?.backendType ?? session.backendType ?? 'pty';
+  const backendType = initConfig?.backendType ?? session.backendType ?? 'tmux';
   const configSandbox = initConfig?.sandbox
     ?? (session.sandbox === true || session.sandbox === 'oncall' || session.sandbox === 'scratch'
       ? session.sandbox

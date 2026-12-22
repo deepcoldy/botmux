@@ -159,6 +159,13 @@ export const DAEMON_ENV_KEYS = [
   // unwrapped. An unset key resolves to '' and runtimePluginSetting() treats
   // blank as off.
   'BOTMUX_RUNTIME_PLUGIN',
+  // Integrated hc (herdr-core) provisioning knobs (setup/ensure-hc.ts,
+  // setup/hc-prebuilt.ts). BOTMUX_HC_BIN is an exclusive absolute-path override
+  // and BOTMUX_HC_OFFLINE forbids runtime download; both are non-secret and
+  // consumed by the worker, so an edit in ~/.botmux/.env must survive a
+  // session-origin restart and a removed value must be cleared.
+  'BOTMUX_HC_BIN',
+  'BOTMUX_HC_OFFLINE',
 ] as const;
 
 export type DaemonEnvKey = (typeof DAEMON_ENV_KEYS)[number];

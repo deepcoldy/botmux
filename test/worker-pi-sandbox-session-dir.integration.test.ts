@@ -111,7 +111,7 @@ exec sleep 600
   return {
     home, dataDir, sessions, workDir, report, fakePi,
     ownDir: join(sessions, 'botmux', SID),
-    start(opts: { sandbox: boolean | 'scratch'; resume?: boolean; cliSessionId?: string; reasoningEffort?: 'high' | 'xhigh'; botEnv?: Record<string, string>; backend?: 'pty' | 'tmux' }) {
+    start(opts: { sandbox: boolean | 'scratch'; resume?: boolean; cliSessionId?: string; reasoningEffort?: 'high' | 'xhigh'; botEnv?: Record<string, string>; backend?: 'tmux' }) {
       scratchUsed ||= opts.sandbox === 'scratch';
       if (opts.backend === 'tmux') {
         env.TMUX_TMPDIR = home;
@@ -132,7 +132,7 @@ exec sleep 600
       child.stderr?.on('data', chunk => logs.push(String(chunk)));
       child.send({
         type: 'init', sessionId: SID, chatId: 'oc_pi', rootMessageId: 'om_pi', workingDir: workDir,
-        cliId: 'pi', cliPathOverride: fakePi, backendType: opts.backend ?? 'pty', prompt: '',
+        cliId: 'pi', cliPathOverride: fakePi, backendType: opts.backend ?? 'tmux', prompt: '',
         ...(opts.backend === 'tmux' ? { launchShell: '/bin/bash' } : {}),
         apiOnly: true, larkAppId: 'app_pi', larkAppSecret: '', ownerOpenId: 'ou_owner',
         loadedBotsConfigPath: bots, loadedBotsConfigProvenance: 'loaded', promptInjection: 'none',

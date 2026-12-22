@@ -1112,17 +1112,17 @@ describe('baselineCursorTranscript', () => {
 });
 
 describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQueue)', () => {
-  const rawPtyContext = { adoptMode: false, state: undefined, backendType: 'pty' } as const;
+  const rawHcContext = { adoptMode: false, state: undefined, backendType: 'hc' } as const;
 
   function emittedFinals(q: CodexBridgeQueue): string[] {
     return q.drainEmittable().map(t => `${t.turnId}:${t.finalText}`);
   }
 
-  function ingestRawPty(q: CodexBridgeQueue, cursorInputMarkers = false): () => void {
+  function ingestRawHc(q: CodexBridgeQueue, cursorInputMarkers = false): () => void {
     let offset = 0;
     let state: unknown;
     return () => {
-      const result = cursorBridgeSpec.drain(path, offset, { ...rawPtyContext, state, cursorInputMarkers });
+      const result = cursorBridgeSpec.drain(path, offset, { ...rawHcContext, state, cursorInputMarkers });
       offset = result.newOffset;
       state = result.state;
       q.ingest(result.events);
@@ -1136,7 +1136,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     return marker;
   }
 
-  it.each(['pty', 'tmux'] as const)('attributes a marked argv opening with exact-input proof on %s', (backendType) => {
+  it.each(['tmux', 'hc'] as const)('attributes a marked argv opening with exact-input proof on %s', (backendType) => {
     const q = new CodexBridgeQueue();
     const prompt = 'An argv opening prompt long enough to have a stable transcript fingerprint.';
     const marker = createCursorInputMarker();
@@ -1144,7 +1144,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     const markInput = cursorOpeningBridgeMarkInput({
       logicalPrompt: prompt, physicalPrompt: physical, spawnMarker: marker, backendType,
     });
-    expect(markInput.cursorInputMarker).toBe(backendType === 'pty' ? marker : undefined);
+    expect(markInput.cursorInputMarker).toBe(backendType === 'hc' ? marker : undefined);
     q.mark('argv-opening', prompt, undefined, undefined, { jsonlPath: path, offsetAtMark: 0 },
       undefined, false, markInput.submittedMessage, markInput.cursorInputMarker);
 
@@ -1159,7 +1159,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
 
   it('correlates rewritten raw-PTY input without claiming exact input consumption', () => {
     const q = new CodexBridgeQueue();
-    const ingest = ingestRawPty(q, true);
+    const ingest = ingestRawHc(q, true);
     const prompt = '<task>\nRead the example project and summarize the README.';
     const marker = markManagedCursor(q, 'first', prompt);
     const recorded = appendCursorInputMarker('<task>\\\nRead the example project and summarize the extracted attachment.', marker);
@@ -1182,7 +1182,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
 
   it('never assigns a matching text prefix to another marked turn', () => {
     const q = new CodexBridgeQueue();
-    const ingest = ingestRawPty(q, true);
+    const ingest = ingestRawHc(q, true);
     const prefix = 'An identical managed prompt prefix long enough for a weak match.';
     const first = markManagedCursor(q, 'first', prefix + ' First request.');
     const second = markManagedCursor(q, 'second', prefix + ' Second request.');
@@ -1201,7 +1201,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
 
   it('rejects finals associated with an unknown or copied marker across multiple drains', () => {
     const q = new CodexBridgeQueue();
-    const ingest = ingestRawPty(q, true);
+    const ingest = ingestRawHc(q, true);
     const prompt = 'A live marked turn.';
     const marker = markManagedCursor(q, 'live', prompt);
     writeFileSync(path, line(cursorUser(appendCursorInputMarker(prompt, marker))));
@@ -1218,7 +1218,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     }
     const offset = statSync(path).size;
     appendFileSync(path, line(assistantFinal('a final without a remembered user')));
-    q.ingest(cursorBridgeSpec.drain(path, offset, { ...rawPtyContext, cursorInputMarkers: true }).events);
+    q.ingest(cursorBridgeSpec.drain(path, offset, { ...rawHcContext, cursorInputMarkers: true }).events);
     expect(emittedFinals(q)).toEqual([]);
     expect(q.peek()[0]).toMatchObject({ turnId: 'live', started: true });
   });
@@ -1239,7 +1239,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
       turnId: stored.turnId, fingerprint: stored.contentFingerprint!, wholeInputHash: stored.wholeInputHash,
       markTimeMs: now, jsonlPath: path, offsetAtMark,
     }]);
-    const ingest = ingestRawPty(resumed, true);
+    const ingest = ingestRawHc(resumed, true);
     ingest();
     expect(resumed.peek()[0]?.started).toBe(false);
 
@@ -1253,7 +1253,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     const text = appendCursorInputMarker('A literal example string.', createCursorInputMarker());
     q.mark('literal', text);
     writeFileSync(path, turnBody(text, 'literal answer'));
-    ingestRawPty(q)();
+    ingestRawHc(q)();
     expect(emittedFinals(q)).toEqual(['literal:literal answer']);
   });
 
@@ -1269,7 +1269,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     expect(unwrapCursorUserInput(enveloped)).toBe(inner);
 
     const q = new CodexBridgeQueue();
-    const ingest = ingestRawPty(q, true);
+    const ingest = ingestRawHc(q, true);
     const prompt = 'Read the example project and summarize the README.';
     const managedMarker = markManagedCursor(q, 'enveloped', prompt);
     const submitted = appendCursorInputMarker(prompt, managedMarker);
@@ -1288,7 +1288,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
 
   it('keeps marker routing but not exact proof when the enveloped record has soft-newline rewrite', () => {
     const q = new CodexBridgeQueue();
-    const ingest = ingestRawPty(q, true);
+    const ingest = ingestRawHc(q, true);
     const prompt = '<task>\nRead the example project and summarize the README.';
     const managedMarker = markManagedCursor(q, 'rewritten', prompt);
     // Raw PTY soft-newline backslash residue plus altered trailing wording.
@@ -1352,7 +1352,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
       const final = `answer to ${id}`;
       q.mark(id, logical.join('\n'), undefined, undefined, undefined, undefined, false, submitted?.join('\n'));
       writeCursorTurn(path, turnBody(transcript, final));
-      const result = cursorBridgeSpec.drain(path, offset, rawPtyContext);
+      const result = cursorBridgeSpec.drain(path, offset, rawHcContext);
       offset = result.newOffset;
       expect(result.events[0]).toMatchObject({ kind: 'user', text: transcript });
       q.ingest(result.events);
@@ -1367,7 +1367,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     const recorded = '<pasted_content id="literal">\\\nline one\nline two\n</pasted_content id="literal">';
     q.mark('literal-wrapper', logical);
     writeCursorTurn(path, turnBody(recorded, 'wrapper answer'));
-    q.ingest(cursorBridgeSpec.drain(path, 0, rawPtyContext).events);
+    q.ingest(cursorBridgeSpec.drain(path, 0, rawHcContext).events);
     expect(emittedFinals(q)).toEqual(['literal-wrapper:wrapper answer']);
   });
 
@@ -1375,7 +1375,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     const q = new CodexBridgeQueue();
     q.mark('pending', '<task>\nRead the example project and summarize the README.');
     writeCursorTurn(path, turnBody('<task>\\\nRead the example project and summarize the changelog.', 'other answer'));
-    q.ingest(cursorBridgeSpec.drain(path, 0, rawPtyContext).events);
+    q.ingest(cursorBridgeSpec.drain(path, 0, rawHcContext).events);
     expect(q.peek()).toEqual([expect.objectContaining({ turnId: 'pending', started: false })]);
     expect(emittedFinals(q)).toEqual([]);
   });
@@ -1388,7 +1388,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     let offset = 0;
     let state: unknown;
     const ingest = () => {
-      const result = cursorBridgeSpec.drain(path, offset, { ...rawPtyContext, state });
+      const result = cursorBridgeSpec.drain(path, offset, { ...rawHcContext, state });
       offset = result.newOffset;
       state = result.state;
       q.ingest(result.events);
@@ -1426,13 +1426,13 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     expect(q.pruneExpiredPreStartHeads()).toEqual([]);
 
     writeCursorTurn(path, turnBody(literal, 'cancelled answer'));
-    const first = cursorBridgeSpec.drain(path, 0, rawPtyContext);
+    const first = cursorBridgeSpec.drain(path, 0, rawHcContext);
     q.ingest(first.events);
     expect(q.peek()).toEqual([expect.objectContaining({ turnId: 'successor', started: false })]);
     expect(emittedFinals(q)).toEqual([]);
 
     writeCursorTurn(path, turnBody(clean, 'successor answer'));
-    q.ingest(cursorBridgeSpec.drain(path, first.newOffset, rawPtyContext).events);
+    q.ingest(cursorBridgeSpec.drain(path, first.newOffset, rawHcContext).events);
     expect(emittedFinals(q)).toEqual(['successor:successor answer']);
   });
 
@@ -1440,7 +1440,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     let now = Date.now();
     const startedAt = now;
     const q = new CodexBridgeQueue(() => now);
-    const ingest = ingestRawPty(q);
+    const ingest = ingestRawHc(q);
     const literal = '<task>\\\nRead the example project.';
     const clean = '<task>\nRead the example project.';
     q.mark('unrelated', 'A completely unrelated head prompt.');
@@ -1469,7 +1469,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
   it('does not reassign a buffered literal turn after its drop evidence is evicted', () => {
     let now = Date.now();
     const q = new CodexBridgeQueue(() => now);
-    const ingest = ingestRawPty(q);
+    const ingest = ingestRawHc(q);
     const literal = '<task>\\\nRead the example project.';
     const clean = '<task>\nRead the example project.';
     q.mark('unrelated', 'A completely unrelated head prompt.');
@@ -1497,7 +1497,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
 
   it('allows a raw-exact literal retry after observing its cancelled predecessor conflict', () => {
     const q = new CodexBridgeQueue();
-    const ingest = ingestRawPty(q);
+    const ingest = ingestRawHc(q);
     const literal = '<task>\\\nRead the example project.';
     q.mark('unrelated', 'A completely unrelated head prompt.');
     q.mark('cancelled', literal);
@@ -1513,7 +1513,7 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
 
   it.each([
     { mode: 'tmux', adoptMode: false, state: undefined, backendType: 'tmux' },
-    { mode: 'adopted PTY', adoptMode: true, state: undefined, backendType: 'pty' },
+    { mode: 'adopted PTY', adoptMode: true, state: undefined, backendType: 'tmux' },
   ] as const)('keeps trailing backslashes significant in $mode input attribution', (context) => {
     const q = new CodexBridgeQueue();
     q.setLocalTurns(context.adoptMode);
@@ -1544,7 +1544,7 @@ describe('cursorBridgeSpec.drain adopt-mode sentinel contract (review 6138530846
     // The Cursor spec drain only reads ctx.adoptMode / ctx.backendType /
     // ctx.state on this path; a minimal context exercises the real adapter
     // wiring (cursor.ts passes ctx.adoptMode into drainCursorTranscript).
-    return cursorBridgeSpec.drain(path, 0, { adoptMode, backendType: 'pty', state: {} } as any);
+    return cursorBridgeSpec.drain(path, 0, { adoptMode, backendType: 'tmux', state: {} } as any);
   }
 
   it('adopt: passes the sentinel-prefixed block through verbatim so the plan body is delivered', () => {

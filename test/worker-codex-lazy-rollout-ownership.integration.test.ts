@@ -100,7 +100,7 @@ fs.writeFileSync(${JSON.stringify(cliPidFile)}, String(process.pid));
 let input = '';
 let submits = 0;
 let rolloutFd;
-const idle = () => process.stdout.write('\\x1b[2J\\x1b[H› Ask Codex to do anything\\r\\n\\r\\n custom-model · /tmp');
+const idle = () => process.stdout.write('\\x1b[2J\\x1b[47;1H› Ask Codex to do anything\\r\\n\\r\\n custom-model · /tmp\\x1b[47;3H');
 process.stdin.setRawMode(true);
 process.stdin.on('data', chunk => { input += chunk.toString(); });
 setInterval(() => {
@@ -122,7 +122,7 @@ setInterval(() => {
   setTimeout(() => {
     fs.appendFileSync(historyPath, JSON.stringify({ session_id: ${JSON.stringify(historySid)}, text: match[1], ts: Date.now() / 1000 }) + '\\n');
   }, ${opts.historyDelayMs ?? 0});
-  process.stdout.write('\\x1b[2J\\x1b[H• Working (esc to interrupt)\\r\\n');
+  process.stdout.write('\\x1b[2J\\x1b[48;1H• Working (esc to interrupt)\\r\\n');
   const open = setInterval(() => {
     if (!fs.existsSync(${JSON.stringify(openRollout)})) return;
     clearInterval(open);
@@ -132,12 +132,12 @@ setInterval(() => {
     idle();
   }, 25);
 }, 25);
-process.stdout.write('\\x1b[?2004h│ model: loading /model to change │\\n│ directory: loading │\\n› Ask Codex to do anything\\n  ? for shortcuts');
+process.stdout.write('\\x1b[?2004h\\x1b[47;1H│ model: loading /model to change │\\n│ directory: loading │\\n› Ask Codex to do anything\\n  ? for shortcuts');
 fs.writeFileSync(${JSON.stringify(loaded)}, 'ready');
 const startup = setInterval(() => {
   if (!fs.existsSync(${JSON.stringify(releaseStartup)})) return;
   clearInterval(startup);
-  process.stdout.write('\\x1b[2J\\x1b[H│ model: custom-model /model to change │\\r\\n│ directory: /tmp │\\r\\n› Ask Codex to do anything\\r\\n\\r\\n custom-model · /tmp');
+  process.stdout.write('\\x1b[2J\\x1b[46;1H│ model: custom-model /model to change │\\r\\n│ directory: /tmp │\\r\\n› Ask Codex to do anything\\r\\n\\r\\n custom-model · /tmp\\x1b[48;3H');
 }, 50);
 setInterval(() => {}, 1000);
 `);
@@ -197,6 +197,10 @@ setTimeout(() => {
       ...process.env,
       HOME: root,
       CODEX_HOME: join(root, 'codex-home'),
+      // A tmux server retains its first client's global environment. Isolate
+      // each CODEX_HOME fixture on its own labelled server so a prior case
+      // cannot make the fake CLI write history into a deleted case root.
+      BOTMUX_TMUX_SOCKET: `codex-lazy-${sessionId.slice(0, 8)}`,
       SESSION_DATA_DIR: dataDir,
       BOTMUX_SESSION_ID: sessionId,
       LARK_APP_ID: 'app_test',
@@ -246,7 +250,7 @@ setTimeout(() => {
 
   child.send({
     type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
-    workingDir: dataDir, cliId: 'codex', cliPathOverride: cliPath, backendType: 'pty',
+    workingDir: dataDir, cliId: 'codex', cliPathOverride: cliPath, backendType: 'tmux',
     promptInjection: 'none',
     prompt: PROMPT, turnId: 'om_lazy', larkAppId: 'app_test', larkAppSecret: 'secret',
   } satisfies DaemonToWorker);

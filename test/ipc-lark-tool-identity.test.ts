@@ -71,6 +71,9 @@ beforeEach(async () => {
     managedTurnOrigin: { turnId: 'om_turn', capability: 'cap', callerOpenId: 'ou_sender',
       preexistingProcessIdentities: [`${process.pid}:${readProcessStartIdentity(process.pid)}`] },
   };
+  // This fixture names the current process as its attested CLI root. Resolve
+  // that peer directly; the cross-process cases below restore the real scan.
+  useCurrentProcessPeerFixture();
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 'tool-session' ? session : undefined);
   vi.spyOn(bots, 'getBot').mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret' } } as any);
   botToken.mockReset().mockResolvedValue('bound-bot-token');
@@ -93,6 +96,16 @@ async function request(mode: string, accessKey = binding.accessKey) {
   return fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': accessKey },
     body: JSON.stringify({ mode }),
+  });
+}
+function useCurrentProcessPeerFixture() {
+  const procStart = readAttestedProcessStartIdentity(process.pid);
+  if (!procStart) throw new Error('current process start identity unavailable');
+  // Replace only the host-wide /proc socket-owner scan, which can exceed its
+  // 5s budget on a busy test host. The route still runs the real session,
+  // generation, turn lineage, delegation and post-await stability checks.
+  vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
+    ok: true, peer: { pid: process.pid, procStart },
   });
 }
 function useRunAsTurn(allowedUsers: string[]) {
@@ -278,6 +291,7 @@ describe('session application identity route', () => {
   });
 
   it.skipIf(process.platform !== 'linux')('accepts a signed original peer through the trusted loopback proxy and binds it to the live turn', async () => {
+    vi.mocked(attestation.resolveLoopbackPeerProcesses).mockRestore();
     const cliRoot: ChildProcess = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
       stdio: 'ignore',
     });
@@ -413,6 +427,7 @@ describe('session application identity route', () => {
     expect(tokens.resolveUserToken).not.toHaveBeenCalled();
   });
   it('rechecks the delegated user token and reports missing authorization to the source task', async () => {
+    useCurrentProcessPeerFixture();
     await delegate();
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
     const response = await request('user');
@@ -420,6 +435,7 @@ describe('session application identity route', () => {
     expect(response.status).toBe(403);
   });
   it('refuses BOTMUX_AS in a delegated run, on the identity route and on the authorization requests', async () => {
+    useCurrentProcessPeerFixture();
     await delegate();
     const post = (path: string, body: object) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/${path}`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey }, body: JSON.stringify(body),
@@ -433,6 +449,7 @@ describe('session application identity route', () => {
     }
   });
   it('authorizes the delegated human through the bound tool and retries with the target app token', async () => {
+    useCurrentProcessPeerFixture();
     session.session.rootMessageId = 'om_root';
     await delegate();
     // Keep late card polls from overwriting the next test's resolver.
@@ -916,6 +933,7 @@ describe('session application identity route', () => {
     },
   );
   it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('rejects a new tool child of an old shell after another user takes over', async () => {
+    vi.mocked(attestation.resolveLoopbackPeerProcesses).mockRestore();
     if (process.platform === 'darwin') {
       session.reportedIdentityModel = { model: 'proven', workerGeneration: session.workerGeneration };
       const rootBirth = readAttestedProcessStartIdentity(process.pid);
@@ -1091,6 +1109,7 @@ describe('session application identity route', () => {
   });
 
   it('BOTMUX_AS picks one speaker of a multi-speaker turn; the default stays the turn principal after a merge', async () => {
+    useCurrentProcessPeerFixture();
     session.session.rootMessageId = 'om_root';
     session.managedTurnOrigin.speakers = [{ openId: 'ou_sender', turnId: 'om_a' }, { openId: 'ou_other', turnId: 'om_turn' }];
     vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
@@ -1127,6 +1146,7 @@ describe('session application identity route', () => {
     }
   });
   it('BOTMUX_AS is refused where lark-cli --as user runs natively, and the refusal after a named call keeps the prefix', async () => {
+    useCurrentProcessPeerFixture();
     const call = (as?: string) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
       body: JSON.stringify({ mode: 'user', ...(as ? { as } : {}) }),
@@ -1972,6 +1992,7 @@ describe('platform-issued user credentials in a bound session', () => {
       writeFileSync(binding.realBinary, '#!/usr/bin/env node\nif (process.argv[2] === "auth" && process.argv[3] === "status") { require("fs").appendFileSync(__filename + ".status", process.env.HOME + "\\n"); process.stdout.write(JSON.stringify({ userName: "机器\\u001b[0m用户" })); process.exit(0); }\n' + fakeLarkHelpScript() + 'process.stdout.write([process.env.HOME,process.env.LARKSUITE_CLI_CONFIG_DIR,process.env.LARKSUITE_CLI_USER_ACCESS_TOKEN,process.argv.slice(2).join(" ")].map(x=>x||"").join("|"));\n');
     };
     it.skipIf(process.platform !== 'linux')('bytecloud only: the CLI uses a machine token and isolated config, without trigger-user authorization', async () => {
+      useCurrentProcessPeerFixture();
       withBot({ enabled: true, capabilities: ['bytecloud'] });
       installHomeTool();
       const fixture = machineLarkFixture(dir);
@@ -2155,6 +2176,7 @@ describe('unattended lark-cli turn on a platform-bound host', () => {
     ['a failure', { ok: false, reason: 'failed', detail: 'http 503' }],
     ['an undeliverable card', { ok: true, status: 'undeliverable', detail: 'x' }],
   ])('a platform answering with %s is reported as the platform not sending its card, with the credentials page', async (_name, answer) => {
+    useCurrentProcessPeerFixture();
     platformRequest.mockResolvedValue(answer as any);
     bind(async () => ({ ok: false, reason: 'not_authorized', error: 'credential_not_found' }));
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');

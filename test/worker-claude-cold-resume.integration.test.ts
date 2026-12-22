@@ -101,7 +101,7 @@ describe.skipIf(!runnable)('Which conversation a cold start resumes after the CL
   const switchCases = [
     [
       { command: '/clear', backend: 'tmux' },
-      { command: '/clear', backend: 'pty' },
+      { command: '/clear', backend: 'tmux' },
     ],
     [
       { command: '/resume', backend: 'tmux' },

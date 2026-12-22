@@ -20,7 +20,7 @@ vi.mock('node:child_process', () => {
   };
 });
 
-vi.mock('node-pty', () => ({ spawn: vi.fn() }));
+vi.mock('../src/utils/pty.js', () => ({ spawn: vi.fn() }));
 
 import { execFile, execFileSync } from 'node:child_process';
 import { HerdrBackend } from '../src/adapters/backend/herdr-backend.js';

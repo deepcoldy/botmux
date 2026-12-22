@@ -23,7 +23,7 @@ import { busyProbeRegion } from '../src/utils/busy-probe.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const source = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
-const start = source.indexOf('/** Key name → ANSI escape sequence (for PtyBackend) */');
+const start = source.indexOf('/** Key name → ANSI escape sequence (for direct terminal backends) */');
 const end = source.indexOf('/**\n * Execute an AI-provided key sequence', start);
 if (start < 0 || end < start) throw new Error('preemption helpers not found');
 // `preemptedTurnId` / `preemptCooldownUntil` are module-level `let`s in

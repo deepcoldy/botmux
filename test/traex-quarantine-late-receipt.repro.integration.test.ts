@@ -20,7 +20,7 @@ import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SET
 let workerModules: ReturnType<typeof workerTestModules> | undefined;
 useWorkerTestModulesCleanup();
 beforeAll(() => {
-  if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerModules = workerTestModules();
+  if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerModules = workerTestModules({ runtime: 'bun' });
 }, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 
 const liveChildren = new Set<ChildProcess>();
@@ -210,7 +210,7 @@ setInterval(() => {
       cliPathOverride: fakeTraex,
       cliSessionId: opts.freshFallback ? retiredResumeId : nativeSessionId,
       resume: true,
-      backendType: workerBinary ? 'tmux' : 'pty',
+      backendType: workerBinary || !process.env.BOTMUX_HC_TEST_BIN ? 'tmux' : 'hc',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -303,5 +303,5 @@ setInterval(() => {
 
   it('recovers only the owned late receipt without replaying the ambiguous input', () => runRepro(), 120_000);
 
-  it('uses the fresh native identity after a restart-loop demotion', () => runRepro({ freshFallback: true }), 120_000);
+  it.skipIf(!process.env.BOTMUX_TEST_WORKER_BINARY && !process.env.BOTMUX_HC_TEST_BIN)('uses the fresh native identity after a restart-loop demotion', () => runRepro({ freshFallback: true }), 120_000);
 });

@@ -69,7 +69,7 @@ describe('resolveIdentityStorageModel path matrix', () => {
     })).toBe('proven');
   });
 
-  it.each(['pty', 'tmux'] as const)('is proven for a Darwin %s session with host-reachable loopback', backendType => {
+  it.each(['tmux', 'hc'] as const)('is proven for a Darwin %s session with host-reachable loopback', backendType => {
     expect(resolveIdentityStorageModel({
       platform: 'darwin', backendType, binding: true, sandboxEngaged: false, loopbackShared: true,
     })).toBe('proven');
@@ -86,7 +86,7 @@ describe('resolveIdentityStorageModel path matrix', () => {
       platform: 'darwin', backendType: 'zellij', binding: true, sandboxEngaged: false, loopbackShared: true,
     })).toBe('single');
     expect(resolveIdentityStorageModel({
-      platform: 'win32', backendType: 'pty', binding: true, sandboxEngaged: false, loopbackShared: true,
+      platform: 'win32', backendType: 'tmux', binding: true, sandboxEngaged: false, loopbackShared: true,
     })).toBe('single');
     expect(resolveIdentityStorageModel({
       platform: 'linux', binding: false, sandboxEngaged: false, loopbackShared: true,

@@ -29,6 +29,7 @@ import { privateTmuxEnv } from './private-tmux-env.js';
 import { readJsonLines } from './read-json-lines.js';
 import { killProcessTree } from './process-tree.js';
 import { useWorkerTestModulesCleanup, workerTestModules } from './worker-test-modules.js';
+import { attachTargetPersistenceAck } from './ts-runner.js';
 
 useWorkerTestModulesCleanup();
 
@@ -650,6 +651,7 @@ child.on('exit', code => process.exit(code ?? 1));
             const modules = workerTestModules();
             return modules.spawn(modules.path('worker.ts'), [], spawnOptions);
           })();
+      attachTargetPersistenceAck(child);
       child.on('message', m => {
         messages.push(m as WorkerToDaemon);
         if ((m as WorkerToDaemon).type === 'prompt_ready') readyAt.push(Date.now());

@@ -1,11 +1,10 @@
 #!/bin/sh
 # Build a Linux release binary inside the oldest supported glibc runtime.
 #
-# pty.node is compiled from source (npm_config_build_from_source below) against the
-# BUILDER's libc. Building on ubuntu-latest silently raised the shipped binary's
-# floor to GLIBC_2.34. Node 22 itself supports glibc 2.28, so keep that as
-# Botmux's explicit Linux floor and smoke the complete binary inside the same
-# manylinux_2_28 environment before it can become a release artifact.
+# Bun and optional native canvas bindings are built against the builder's libc,
+# so keep the explicit manylinux_2_28 environment and smoke the complete binary
+# there. herdr-core needs no native compilation: its official Linux release is
+# fully static and is embedded only after exact SHA256 verification.
 set -eu
 
 target="${1:-}"
@@ -94,21 +93,12 @@ docker run --rm \
     tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1
     export PATH="/opt/node/bin:$PATH"
     node --version
-    # The Node distribution already includes matching headers. Reuse them so
-    # node-gyp does not download them again through its HTTP client at install.
-    test -f /opt/node/include/node/node.h
-    test -f /opt/node/include/node/config.gypi
-    export npm_config_nodedir=/opt/node
     node scripts/ci-net-retry.mjs npm install -g bun@1.5.0 --loglevel=error
     bun --version
 
-    # Compiles node-pty on glibc 2.28; trustedDependencies makes this lifecycle
-    # script run under Bun. Since 1.2.0-beta.15 node-pty ships linux prebuilds and
-    # would skip node-gyp; build_from_source makes its install script delete them
-    # and compile, so the floor check below inspects what we built. It only takes
-    # effect when node-pty is actually (re)installed — a clean checkout in CI.
-    # Stamp only after the frozen install, mirroring release.
-    npm_config_build_from_source=true node scripts/ci-net-retry.mjs bun install --frozen-lockfile
+    # Stamp only after the frozen install, mirroring release. No dependency
+    # lifecycle script or native PTY toolchain is required; herdr-core is static.
+    node scripts/ci-net-retry.mjs bun install --frozen-lockfile
     npm version "$BUILD_VERSION" --no-git-tag-version --allow-same-version
     bun run build
 
@@ -122,10 +112,6 @@ docker run --rm \
       }
       echo "$native glibc floor OK: highest required symbol is $highest"
     }
-
-    native=node_modules/node-pty/build/Release/pty.node
-    test -f "$native" || { echo "node-pty native missing: $native" >&2; exit 1; }
-    check_glibc_floor "$native"
 
     mkdir -p dist-bin
     relay_args=()
@@ -159,7 +145,7 @@ docker run --rm \
       # Prove the binary can execute the embedded image after removing the
       # loose helper in the build directory.
       rm "$helper"
-      bun scripts/fenced-run.ts -- node scripts/smoke-native-status-relay.mjs "dist-bin/$OUTPUT_NAME" "$relay_sha"
+      bun scripts/fenced-run.ts -- bun scripts/smoke-native-status-relay.mjs "dist-bin/$OUTPUT_NAME" "$relay_sha"
       bun scripts/fenced-run.ts -- python3 scripts/smoke-native-status-relay-late-hup.py "dist-bin/$OUTPUT_NAME"
     fi
     cp "dist-bin/$OUTPUT_NAME" "/out/$OUTPUT_NAME"

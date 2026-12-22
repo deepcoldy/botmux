@@ -22,6 +22,7 @@ function recordingPty(): PtyHandle & { log: string[] } {
     write(data: string) { log.push(`write:${data}`); return true; },
     pasteText(text: string) { log.push(`paste:${text}`); return true; },
     sendText(text: string) { log.push(`text:${text}`); return true; },
+    sendBracketedPaste(text: string) { log.push(`paste:${text}`); return true; },
     sendSpecialKeys(...keys: string[]) { log.push(`keys:${keys.join(',')}`); return true; },
     captureViewportAsync: async () => ['─'.repeat(60), '❯ Ask Doubao to do anything', '─'.repeat(60)].join('\n'),
   };
@@ -80,11 +81,19 @@ describe('frozen escalation uses explicit accepted-write evidence', () => {
     vi.stubEnv('BOTMUX_TIME_SCALE', '0.01');
     const adapter = createClaudeCodeAdapter('/bin/claude');
     const pty = recordingPty();
-    pty.claudeJsonlPath = join(root, 'missing-transcript.jsonl');
-    const { bytes, result } = await settle(adapter, pty, 'bytes left before transcript confirmation');
+    // Use Claude's real <data>/projects/<cwd>/<session>.jsonl layout. A flat
+    // /tmp/<test>/missing.jsonl makes the cross-project fallback scan every
+    // sibling in /tmp, which is both unrelated to this unit and unbounded.
+    pty.claudeJsonlPath = join(root, '.claude', 'projects', 'test-cwd', 'missing-transcript.jsonl');
+    const content = 'bytes left before transcript confirmation';
+    const { bytes, result } = await settle(adapter, pty, content);
     expect(result).toMatchObject({ submitted: false, recheck: expect.any(Function) });
-    expect(pty.log.length).toBeGreaterThan(0);
-    expect(bytes).toBeGreaterThan(0);
+    // Real tmux supplies the bracketed-paste body without the old direct-PTY
+    // write frame's trailing ESC[201~; the separate Enter is the submit write.
+    expect(pty.log[0]).toBe(`paste:${content}`);
+    expect(pty.log[1]).toBe('keys:Enter');
+    expect(pty.log.every(entry => !entry.includes('\x1b[201~'))).toBe(true);
+    expect(bytes).toBeGreaterThan(Buffer.byteLength(content, 'utf8'));
     expect(decisionAfter(bytes)).toEqual({ decision: 'escalate', armed: false });
   });
 });

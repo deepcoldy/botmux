@@ -21,7 +21,7 @@ import { getBot } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 
 /** Backends an operator may pick from in the dashboard. */
-export const EDITABLE_BACKEND_TYPES: readonly BackendType[] = ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc'];
+export const EDITABLE_BACKEND_TYPES: readonly BackendType[] = ['tmux', 'hc', 'herdr', 'zellij', 'zmx'];
 
 export function isEditableBackendType(v: unknown): v is BackendType {
   return typeof v === 'string' && (EDITABLE_BACKEND_TYPES as readonly string[]).includes(v);
@@ -56,6 +56,10 @@ export async function updateBotBackendType(
   if (r.result.error) return { ok: false, reason: r.result.error };
 
   bot.config.backendType = backendType ?? undefined;
+  // An explicit set/clear supersedes the parsed `pty` migration origin; otherwise
+  // the stale in-memory marker would keep redirecting OSC CLIs until restart even
+  // though disk and config now hold the explicit value.
+  bot.config.backendTypeMigratedFrom = undefined;
   logger.info(`[backend-type:${larkAppId}] backendType → ${backendType ?? '(auto)'}`);
   return { ok: true, backendType };
 }

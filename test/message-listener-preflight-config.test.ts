@@ -40,7 +40,7 @@ describe('listener screening launch scope', () => {
     expect(supports({ cliId })).toBe(true);
   });
 
-  it.each([undefined, 'pty', 'tmux', 'hc', 'herdr'])('supports the local backend %s', backendType => {
+  it.each([undefined, 'tmux', 'hc', 'herdr'])('supports the local backend %s', backendType => {
     expect(supports({ backendType })).toBe(true);
   });
 
