@@ -496,6 +496,19 @@ describe('buildNewTopicPrompt', () => {
     expect(prompt).toContain('<user_message>\nfirst message\n\nsecond message\n\nthird message\n</user_message>');
   });
 
+  it('uses automatic reply guidance in both Codex App whiteboard envelopes', () => {
+    const opts = { cliId: 'codex-app', whiteboardId: 'wb_test', locale: 'zh' } as const;
+    const opening = buildNewTopicCliInput('start', SESSION_ID, opts.cliId, undefined, undefined,
+      undefined, undefined, undefined, undefined, opts.locale, undefined, opts);
+    const followUp = buildFollowUpCliInput('continue', SESSION_ID, opts);
+    for (const turn of [opening, followUp]) {
+      for (const text of [turn.content, turn.codexAppInput?.additionalContext?.botmux_whiteboard.value]) {
+        expect(text).toContain(t('ai.whiteboard.block_tail_transcript', undefined, opts.locale));
+        expect(text).not.toContain(t('ai.whiteboard.block_tail_send', undefined, opts.locale));
+      }
+    }
+  });
+
   it('places the short whiteboard hint before user content', () => {
     const prompt = buildNewTopicPrompt(
       'ship this',
