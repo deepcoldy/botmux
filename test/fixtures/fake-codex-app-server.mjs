@@ -583,6 +583,10 @@ function handle(request) {
   if (markerDir && request.method === 'turn/start') {
     const marker = JSON.parse(readFileSync(join(markerDir, String(process.ppid)), 'utf8'));
     request.markerTurnId = marker.turnId;
+    const daemonOriginPath = process.env.FAKE_CODEX_DAEMON_ORIGIN_PATH;
+    if (daemonOriginPath) {
+      request.daemonTurnId = JSON.parse(readFileSync(daemonOriginPath, 'utf8')).turnId;
+    }
   }
   if (logPath) appendFileSync(logPath, JSON.stringify(request) + '\n');
   if (request.result !== undefined || request.error !== undefined) {
