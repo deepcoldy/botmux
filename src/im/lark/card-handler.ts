@@ -44,7 +44,6 @@ import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_ELEMENT_ID, NEXT_STEP_PROMPT_FIELD, s
 import { serializeCardWrite } from '../../core/card-element-writes.js';
 import { holdNextStepSubmission } from '../../core/next-step-suggestion.js';
 import { nextStepIo } from '../../core/next-step-io.js';
-import { buildTurnReplyCard, replyCardPresentation } from './turn-reply-card.js';
 import { messageCardContent } from './message-card-content.js';
 import { noteReplyCardTurnStarted } from '../../core/reply-card-turn-start.js';
 import { observeAutoWorktreeOpeningReaction } from '../../core/turn-reaction-receipt.js';
@@ -2718,7 +2717,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         let result;
         try { result = await accepted.run(); } catch (err) { release?.(false); throw err; }
         const failed = result && typeof result === 'object' && 'ok' in result && result.ok === false;
-        release?.(!failed);
+        let frozen = false;
         const failureKey = failed && result && typeof result === 'object' && 'reason' in result && (result.reason === 'stale_next_step' || result.reason === 'expired')
           ? cardClickTurnToastKey(result.reason) : 'card.click_turn.delivery_failed';
         if (nextStep && !failed && cardMessageId) {
@@ -2726,15 +2725,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             const store = new TurnReplyCardStore(config.session.dataDir);
             const record = store.findByMessageId(larkAppId, cardMessageId);
             if (record && record.chatId === accepted.chatId) {
-              await store.update(record, { kind: 'next_step_sent', messageId: cardMessageId,
-                payload: value.payload, sig: value.sig, prompt: accepted.prompt ?? '' }, {
-                beforeEffect: () => {},
-                render: current => buildTurnReplyCard(current, replyCardPresentation(getBot(larkAppId).config, accepted.chatId)),
-                patch: (messageId, content) => updateMessage(larkAppId, messageId, content),
-                send: async () => { throw new Error('Submitted next step must not create a card'); },
-                isWithdrawn: error => error instanceof Error && error.name === 'MessageWithdrawnError',
-                forcePatch: true,
-              });
+              if (!nextStepSession || record.sessionId !== accepted.sessionId) throw new Error('Submitted next-step session is no longer active');
+              try {
+                await updateTurnReplyCard(nextStepSession, record.turnId, { kind: 'next_step_sent', messageId: cardMessageId,
+                  payload: value.payload, sig: value.sig, prompt: accepted.prompt ?? '' },
+                  async () => { throw new Error('Submitted next step must not create a card'); },
+                  { dispatchAttempt: record.dispatchAttempt });
+              } finally {
+                const next = store.read(record)?.nextStep;
+                frozen = next?.sent === true && next.payload === value.payload && next.sig === value.sig;
+              }
             } else await serializeCardWrite(cardMessageId, Date.now, async sequence => {
               const json = messageCardContent(await getMessageDetail(larkAppId, cardMessageId, { userCardContent: true }), accepted.chatId);
               const element = json && submittedNextStepElement(json, value.payload, value.sig, accepted.prompt ?? '', loc);
@@ -2742,11 +2742,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
               const cardId = await resolveCardKitId(larkAppId, cardMessageId);
               await replaceCardElement(larkAppId, cardId, NEXT_STEP_ELEMENT_ID, element, sequence,
                 `nxs_sent_${sequence}`, cardMessageId);
+              frozen = true;
             });
           } catch (err) {
             logger.warn(`[card-click-turn] submitted next-step update failed: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
+        // Only forget cleanup after a matching row was actually frozen (or its
+        // sent state persisted for PATCH recovery), never after a guard no-op.
+        release?.(frozen);
         try {
           if (nextStep && accepted.anchorId) {
             // Stays in the session's own thread, like the reply it came from.

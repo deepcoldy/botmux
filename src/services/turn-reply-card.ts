@@ -282,12 +282,15 @@ export class TurnReplyCardStore {
     if (lstatSync(this.directory).isSymbolicLink()) throw new Error('Unsafe reply-card directory');
     for (const file of readdirSync(this.directory)) {
       if (!/^[0-9a-f]{32}\.json$/.test(file)) continue;
-      const path = join(this.directory, file);
-      if (!lstatSync(path).isFile() || lstatSync(path).isSymbolicLink()) continue;
-      const key = JSON.parse(readFileSync(path, 'utf8')) as TurnReplyCardKey;
-      if (key.larkAppId !== larkAppId || this.id(key) + '.json' !== file) continue;
-      const record = this.read(key);
-      if (record?.messageId === messageId && !record.withdrawn) return record;
+      try {
+        const path = join(this.directory, file);
+        const stat = lstatSync(path);
+        if (!stat.isFile() || stat.isSymbolicLink()) continue;
+        const key = JSON.parse(readFileSync(path, 'utf8')) as TurnReplyCardKey;
+        if (key.larkAppId !== larkAppId || this.id(key) + '.json' !== file) continue;
+        const record = this.read(key);
+        if (record?.messageId === messageId && !record.withdrawn) return record;
+      } catch { /* An unrelated damaged record must not block other cards. */ }
     }
     return undefined;
   }
@@ -653,9 +656,12 @@ export class TurnReplyCardStore {
           delete record.stage;
         }
       } else if (event.kind === 'next_step') {
-        if (!event.nextStep && !record.nextStep?.sent) delete record.nextStep;
-        else if (event.nextStep && !(record.nextStep?.sent && record.nextStep.payload === event.nextStep.payload
-          && record.nextStep.sig === event.nextStep.sig)) record.nextStep = event.nextStep;
+        // Submission is terminal for this row, including publications already
+        // preparing outside the store lock with a different signed token.
+        if (!record.nextStep?.sent) {
+          if (event.nextStep) record.nextStep = event.nextStep;
+          else delete record.nextStep;
+        }
       } else if (event.kind === 'next_step_sent') {
         record.nextStep = { ...record.nextStep!, text: event.prompt, sent: true };
       } else if (event.kind === 'recap') {

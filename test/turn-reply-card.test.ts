@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import MarkdownIt from 'markdown-it';
@@ -573,10 +573,31 @@ describe('one reply card per turn', () => {
     expect(store.read(key)?.lastCard).toContain('edited');
     await store.update(key, { kind: 'next_step', nextStep: next }, io);
     expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
+    await store.update(key, { kind: 'next_step', nextStep: { ...next, text: 'late draft', payload: 'new-p', sig: 'new-s' } }, io);
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
     await store.update(key, { kind: 'next_step' }, io);
     expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
     expect(store.read(key)?.lastCard).not.toContain('botmux_next_step_prompt');
     expect(io.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips a corrupt earlier record when finding a valid card by message id', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    const corrupt = join(store.directory, '00000000000000000000000000000000.json');
+    writeFileSync(corrupt, '{broken');
+    expect(store.findByMessageId(key.larkAppId, store.read(key)!.messageId!)).toMatchObject(key);
+    expect(store.findByMessageId(key.larkAppId, 'missing')).toBeUndefined();
+  });
+
+  it('never follows a symlink while finding a card by message id', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    const original = store.read(key)!;
+    const otherKey = { ...key, turnId: 'om_symlink' };
+    const target = join(dir, 'outside.json');
+    writeFileSync(target, JSON.stringify({ ...original, ...otherKey, messageId: 'om_outside' }));
+    symlinkSync(target, join(store.directory, store.id(otherKey) + '.json'));
+    expect(store.findByMessageId(key.larkAppId, 'om_outside')).toBeUndefined();
+    expect(store.findByMessageId(key.larkAppId, original.messageId!)).toMatchObject(key);
   });
 
   it('ignores a submission for a different message or signed suggestion', async () => {
