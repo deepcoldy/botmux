@@ -1696,7 +1696,13 @@ function completeActiveTurnFromNative(turn: ActiveTurn, nativeTurn: JsonObject, 
     turn.finalText = `Codex App turn failed: ${String(nativeTurn.error.message)}`;
   } else if (!nativeTurn.error && (nativeTurn.status === 'completed' || nativeTurn.status === undefined)) {
     const recorded = recordedTurnAnswer(nativeTurn.id);
-    if (recorded !== undefined && recorded !== turn.lastNonFinalMessage) turn.finalText = recorded;
+    if (recorded !== undefined && recorded !== turn.lastNonFinalMessage) {
+      // A blank terminal record must not erase a final_answer that already
+      // streamed: older Codex builds can emit a non-empty final item while
+      // task_complete.last_agent_message is empty. Empty progress-only turns
+      // still settle to '' because finalText was never set.
+      if (recorded.trim() !== '' || turn.finalText.trim() === '') turn.finalText = recorded;
+    }
   }
   applyNativeFailure(turn, nativeTurn);
   if (typeof nativeTurn?.id === 'string') {

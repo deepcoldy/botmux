@@ -918,6 +918,14 @@ it('prefers the recorded terminal over an earlier final_answer item', async () =
   expect(final.content).toBe('recorded answer');
 });
 
+it('keeps a streamed final_answer when the matching terminal record is blank', async () => {
+  // Older Codex builds can leave task_complete.last_agent_message empty while
+  // the app-server still delivered a non-empty final_answer item. The durable
+  // blank record must not wipe the answer that already streamed.
+  const { final } = await exerciseRunner({ version: '0.179.0', rollout: taskComplete(1, null) });
+  expect(final.content).toBe('fake answer 1');
+});
+
 it('recovers a lost completion with matching unphased history and task_complete', async () => {
   const { final, requests } = await exerciseRunner({
     version: '0.179.0', behavior: 'lost-terminal-unphased', rollout: taskComplete(1, 'verified reply'),
