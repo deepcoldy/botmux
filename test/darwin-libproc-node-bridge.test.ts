@@ -36,15 +36,20 @@ function createFakeBridge(): { bin: string; log: string } {
   const source = `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
+const bsdIdx = args.lastIndexOf('bsd');
+if (bsdIdx !== -1) {
+  const pid = Number(args[bsdIdx + 1]);
+  const zombie = args[bsdIdx + 2] === '1';
+  fs.appendFileSync(${JSON.stringify(log)}, 'bsd\\n');
+  console.log(JSON.stringify({
+    pid, ppid: 100, uid: 501, status: zombie ? 5 : 2, comm: 'node', name: 'node',
+    startTvsec: String(1700000000n + BigInt(pid)), startTvusec: '123456',
+  }));
+} else {
 const op = args.at(-2);
 const pid = Number(args.at(-1));
 fs.appendFileSync(${JSON.stringify(log)}, op + '\\n');
-if (op === 'bsd') {
-  console.log(JSON.stringify({
-    pid, ppid: 100, uid: 501, status: 2, comm: 'node', name: 'node',
-    startTvsec: String(1700000000n + BigInt(pid)), startTvusec: '123456',
-  }));
-} else if (op === 'scan-peers') {
+if (op === 'scan-peers') {
   const tuples = JSON.parse(args.at(-1));
   console.log(JSON.stringify(tuples.map(() => ({
     pcbs: ['43962'],
@@ -52,6 +57,7 @@ if (op === 'bsd') {
   }))));
 } else {
   console.log('null');
+}
 }
 `;
   writeFileSync(bin, source, { mode: 0o755 });
@@ -418,5 +424,61 @@ describe('embedded Node bridge strict parents enumeration', () => {
     });
     expect(eperm.thrown).toEqual({ exitCode: 0 });
     expect(eperm.logs).toEqual(['null']);
+  });
+});
+
+function executeEmbeddedBridgeBsd(argvTail: string[]): { logs: string[]; args: bigint[]; thrown: unknown } {
+  const logs: string[] = [];
+  const args: bigint[] = [];
+  const symbols = {
+    proc_pidinfo: (_pid: number, flavor: number, arg: bigint, buffer: Uint8Array | null, size: number) => {
+      if (flavor !== 3) return 0;
+      args.push(arg);
+      // Model XNU's zombie gate: arg 0 cannot resolve a zombie (proc_find
+      // fails, no proc_find_zombref) -> ESRCH/short read; nonzero arg returns it.
+      if (arg === 0n) return 0;
+      if (!buffer) return size;
+      const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      view.setUint32(4, DARWIN_SZOMB, true);
+      view.setUint32(16, 100, true);
+      view.setUint32(20, 501, true);
+      view.setBigUint64(120, 1_700_000_301n, true);
+      view.setBigUint64(128, 123_456n, true);
+      return 136;
+    },
+    proc_pidfdinfo: () => 0,
+    proc_listpids: () => 0,
+    proc_pidpath: () => 0,
+    sysctl: () => -1,
+  };
+  const source = NODE_BUN_BRIDGE_SCRIPT.replace("import { dlopen, ptr, toArrayBuffer } from 'bun:ffi';", '');
+  const fakeProcess = { argv: ['node', ...argvTail], exit: (code: number) => { throw { exitCode: code }; } };
+  let thrown: unknown;
+  try {
+    new Function('dlopen', 'ptr', 'toArrayBuffer', 'process', 'console', 'Buffer', source)(
+      () => ({ symbols }),
+      (buffer: unknown) => buffer,
+      undefined,
+      fakeProcess,
+      { log: (line: unknown) => logs.push(String(line)) },
+      Buffer,
+    );
+  } catch (error) {
+    thrown = error;
+  }
+  return { logs, args, thrown };
+}
+
+describe('embedded Node bridge bsd zombie argument', () => {
+  it('passes arg=1 and reads the zombie row only when the flag is set', () => {
+    const withFlag = executeEmbeddedBridgeBsd(['bsd', '301', '1']);
+    expect(withFlag.thrown).toBeUndefined();
+    expect(withFlag.args).toEqual([1n]);
+    expect(JSON.parse(withFlag.logs[0])).toMatchObject({ pid: 301, status: DARWIN_SZOMB });
+
+    const withoutFlag = executeEmbeddedBridgeBsd(['bsd', '301', '0']);
+    expect(withoutFlag.args).toEqual([0n]);
+    // The fake libproc models the kernel: arg 0 yields no zombie row -> null.
+    expect(withoutFlag.logs).toEqual(['null']);
   });
 });
