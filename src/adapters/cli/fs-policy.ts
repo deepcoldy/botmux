@@ -2053,16 +2053,25 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
       .filter((p): p is string => p !== null),
   )];
 
+  // Baseline credential boundaries (~/.ssh, ~/.aws, ~/.netrc, macOS Keychains…).
+  // These are preset denies, NOT the generic botmux-home seal: the default Pi
+  // root sits under ~/.botmux/pi-skills and never overlaps them, but a custom
+  // BOTMUX_HOME/SESSION_DATA_DIR pointed at e.g. ~/.ssh puts the carve inside a
+  // baseline-denied credential tree (R18). Include them explicitly because the
+  // same path may be re-sourced to 'mandatory' after merging with botmuxRoots.
+  const baselineDenyPaths = baselineDeniedHostPaths(ctx.platform, ctx.homeDir);
+
   // A trust-verified extension carve is allowed to pierce the broad internal
   // authority/HOME seal, but NEVER an explicit / mandatory / protected / final
-  // credential deny: on Seatbelt the carve is emitted last and would otherwise
-  // re-open the denied path (last-match-wins). Refuse the spawn with an
+  // credential / baseline deny: on Seatbelt the carve is emitted last and would
+  // otherwise re-open the denied path (last-match-wins). Refuse the spawn with an
   // actionable config error instead of either violating the deny or letting Pi
   // fail on an unreadable extension. `finalDenyPaths` covers the masked
   // credential / host-only roots that the compiler emits as its last deny pass.
   const verifiedDenyConflicts = findCarveDenyConflicts(
     ctx.verifiedReadonlyRoots ?? [],
     [
+      ...baselineDenyPaths,
       ...(resolvedUserPaths?.deny ?? []),
       ...(ctx.mandatoryDenyPaths ?? []),
       ...(ctx.protectedDenyPaths ?? []),

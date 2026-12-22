@@ -215,7 +215,7 @@ import {
   wrapperSandboxExitHint,
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
-import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, findCarveDenyConflicts, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type FsPolicy, type FsPolicyContext, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
+import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, findCarveDenyConflicts, baselineDeniedHostPaths, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type FsPolicy, type FsPolicyContext, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
 import { botmuxInstallRootMaskPaths, resolveSandboxInstallLayout, filterSelfBinaryExecEntries, selectCliExecutableCarveBin } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
@@ -53446,6 +53446,11 @@ async function spawnCliBody(
     cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi'
       ? resolveVerifiedPiExtensionRoots(args, {
           daemonOwnedExtensionRoots: piInitialPromptReadonlyRoots,
+          // A persistent reattach does not spawn a new Pi process with these
+          // rebuilt argv (the live pane keeps its extension/profile); do not let
+          // the fresh-launch extension guard block recovery re-wiring. A lost
+          // pane cold-spawns in a later generation with the flag false.
+          strict: !willReattachPersistent,
         })
       : [];
   // Darwin scratch builds its profile WITHOUT the fs-policy rule set, so the
@@ -55645,7 +55650,12 @@ async function spawnCliBody(
     // authorityRootDenies that the carve is designed to pierce).
     const piScratchCarveConflicts = findCarveDenyConflicts(
       piScratchCarveRoots,
-      scratchDeny,
+      [
+        ...scratchDeny,
+        // Baseline credential boundaries (~/.ssh, ~/.aws, keychains…) must
+        // also win over a carve that a custom data/home root places inside them.
+        ...baselineDeniedHostPaths(process.platform === 'darwin' ? 'darwin' : 'linux', scratchHome),
+      ],
     );
     if (piScratchCarveConflicts.length > 0) {
       const first = piScratchCarveConflicts[0]!;

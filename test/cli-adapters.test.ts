@@ -3401,6 +3401,32 @@ describe('pi buildArgs', () => {
     expect(extractAllPiExtensionArgvPaths(['--no-extensions'])).toEqual([]);
   });
 
+  it('is option-arity aware: skips value tokens of --name/--model/-n etc. even when they look like flags (R18)', () => {
+    // Kimi R18: Pi treats the token as --name's value and exits 0; it is not an
+    // extension flag.
+    expect(extractAllPiExtensionArgvPaths([
+      '--name', '--extension=/tmp/title.js', '--version',
+    ])).toEqual([]);
+    expect(resolveVerifiedPiExtensionRoots([
+      '--name', '--extension=/tmp/title.js', '--version',
+    ])).toEqual([]);
+    // Short value option `-n <name>` likewise.
+    expect(extractAllPiExtensionArgvPaths(['-n', '--extension=/tmp/t.js'])).toEqual([]);
+    // `--name=value` attached form has no separate token to skip.
+    expect(extractAllPiExtensionArgvPaths(['--name=--extension=/tmp/t.js'])).toEqual([]);
+    // A REAL extension flag after a value option is still extracted.
+    expect(extractAllPiExtensionArgvPaths([
+      '--name', 'my-title', '--extension', '/real.js',
+    ])).toEqual(['/real.js']);
+    // A value-looking token for --model that contains an = is not an extension.
+    expect(extractAllPiExtensionArgvPaths([
+      '--model', '--extension=/tmp/m.js',
+    ])).toEqual([]);
+    // But the arity skip must not swallow a genuine following extension when the
+    // value is a normal token: covered above. And boolean flags don't consume.
+    expect(extractAllPiExtensionArgvPaths(['--version', '--extension', '/a.js'])).toEqual(['/a.js']);
+  });
+
   it('guard rejects the -e / dash-value bypass shapes instead of silently dropping them', () => {
     // These previously bypassed the guard because the extractor ignored `-e` and
     // dash-prefixed separated values.
@@ -3413,6 +3439,35 @@ describe('pi buildArgs', () => {
     // After `--` the token is positional and must NOT be treated as an extension,
     // so a lone post-`--` `--extension` does not trip the guard.
     expect(resolveVerifiedPiExtensionRoots(['--', '--extension', '/tmp/positional.js'])).toEqual([]);
+  });
+
+  it('does not throw on unrecognized extensions in lenient (persistent-reattach) mode', () => {
+    // R18 recovery point: a reattach launches no new Pi process, so the
+    // fresh-launch guard must not block recovery even if rebuilt argv carries an
+    // extra extension (e.g. one the live pane was started with).
+    expect(() => resolveVerifiedPiExtensionRoots(
+      ['--extension', '/tmp/old-custom.js'], { strict: false },
+    )).not.toThrow();
+    // Default (strict) still rejects.
+    expect(() => resolveVerifiedPiExtensionRoots(['--extension', '/tmp/old-custom.js']))
+      .toThrow(/Unsupported --extension/);
+    // Verified roots are still returned in lenient mode alongside the ignored one.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    const customRoot = mkdtempSync(join(fence!, 'pi-reattach-'));
+    const prev = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    try {
+      const boundary = materializePiTurnBoundaryExtension();
+      const roots = resolveVerifiedPiExtensionRoots(
+        ['--extension', boundary!, '--extension', '/tmp/old-custom.js'],
+        { strict: false },
+      );
+      expect(roots).toEqual([dirname(boundary!)]);
+    } finally {
+      if (prev === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prev;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
   });
 
   it('dedupes identical extension paths but rejects unrecognized/user paths', () => {

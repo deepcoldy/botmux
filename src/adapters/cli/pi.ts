@@ -341,6 +341,24 @@ export function materializePiTurnBoundaryExtension(
   return undefined;
 }
 
+/** Long Pi/OMP options that consume the NEXT token as their value (mirrors
+ *  `pi --help`). The scanner must skip that value even when it looks like an
+ *  option (e.g. `--name '--extension=/tmp/title.js'` is a title, not a flag —
+ *  R18). `--extension`/`-e` are handled separately because they are the flags we
+ *  extract. Boolean flags and optional-value flags (`--list-models [search]`)
+ *  are intentionally absent: their next token is a real option/positional. */
+const PI_VALUE_OPTIONS = new Set([
+  'provider', 'model', 'api-key', 'system-prompt', 'append-system-prompt', 'mode',
+  'session', 'session-id', 'fork', 'session-dir', 'agent-dir', 'name', 'models',
+  'tools', 'exclude-tools', 'thinking', 'skill', 'prompt-template', 'theme',
+  'use-theme', 'export', 'tui-mode',
+]);
+
+/** Short Pi/OMP options that consume a separate value token (`-n <name>`,
+ *  `-t <tools>`, `-xt <tools>`). `-e` is handled separately. Exact-token match
+ *  only, so boolean clusters like `-nt`/`-ne` are not mistaken for `-n`. */
+const PI_SHORT_VALUE_OPTIONS = new Set(['n', 't', 'xt']);
+
 /** Extract EVERY `--extension <path>` / `--extension=<path>` / `-e <path>` /
  *  `-e<path>` value from the FINAL argv. The argv is the single source of truth
  *  for what Pi/OMP will actually open, so policy/Darwin grants must be derived
@@ -353,6 +371,9 @@ export function materializePiTurnBoundaryExtension(
  *  - The separated value is consumed VERBATIM even when it starts with `-`
  *    (`--extension -unverified.js` is a real load); skipping dash-prefixed
  *    values let an untrusted extension bypass the guard.
+ *  - Other value-taking options (`--name`, `--model`, `-n`, …) have their value
+ *    skipped arity-aware, so a value that itself looks like `--extension=…` is
+ *    not misread as an extension flag.
  *  - A standalone `--` ends option parsing: tokens after it are positional
  *    (message / @file), so a later `--extension` is text, not a flag. */
 export function extractAllPiExtensionArgvPaths(args: readonly string[]): string[] {
@@ -365,25 +386,49 @@ export function extractAllPiExtensionArgvPaths(args: readonly string[]): string[
       optionsEnded = true;
       continue;
     }
-    if (arg === '--extension' || arg === '-e') {
-      const value = args[i + 1];
-      // Consume the next token literally; do NOT filter leading `-` (see above).
-      if (value !== undefined) {
-        out.push(value);
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const name = eq === -1 ? arg.slice(2) : arg.slice(2, eq);
+      if (name === 'extension') {
+        if (eq !== -1) {
+          out.push(arg.slice(eq + 1));
+        } else {
+          // Consume the next token literally; do NOT filter leading `-`.
+          const value = args[i + 1];
+          if (value !== undefined) { out.push(value); i++; }
+        }
+        continue;
+      }
+      // Other long option in separate-value form: skip its value token so a
+      // value shaped like an option is not scanned as one. `--opt=value` has
+      // nothing separate to skip.
+      if (eq === -1 && PI_VALUE_OPTIONS.has(name) && i + 1 < args.length) {
         i++;
       }
       continue;
     }
-    if (arg.startsWith('--extension=')) {
-      out.push(arg.slice('--extension='.length));
+    if (arg.startsWith('-') && arg.length > 1) {
+      // `-e` separate / `-e<path>` / `-e=<path>` attached.
+      if (arg === '-e') {
+        const value = args[i + 1];
+        if (value !== undefined) { out.push(value); i++; }
+        continue;
+      }
+      if (arg.startsWith('-e') && arg.length > 2) {
+        let value = arg.slice(2);
+        if (value.startsWith('=')) value = value.slice(1);
+        if (value) out.push(value);
+        continue;
+      }
+      // Exact separate-value short options (`-n x`, `-t x`, `-xt x`).
+      if (PI_SHORT_VALUE_OPTIONS.has(arg.slice(1)) && i + 1 < args.length) {
+        i++;
+      }
+      // Other short flags / boolean clusters (`-nt`, `-ne`, `-h`, `-v`): no
+      // separate value to skip.
       continue;
     }
-    // Attached short form `-e<path>` / `-e=<path>` (commander accepts `-evalue`).
-    if (arg.startsWith('-e') && arg.length > 2) {
-      let value = arg.slice(2);
-      if (value.startsWith('=')) value = value.slice(1);
-      if (value) out.push(value);
-    }
+    // Positional argument.
   }
   return out;
 }
@@ -434,12 +479,19 @@ export interface ResolvePiExtensionRootsOptions {
   /** Session-owned directories that may contain the daemon-generated auxiliary
    *  extension (Pi long initial-prompt channel). Paths must sit directly in one. */
   daemonOwnedExtensionRoots?: readonly string[];
+  /** Fail closed on an unrecognized `--extension`. Defaults to true for fresh
+   *  launches. Set false for a persistent reattach: no new Pi process loads the
+   *  rebuilt argv (the live pane keeps its own extension/profile), so an
+   *  unrecognized extra must not block re-wiring recovery. Verified roots are
+   *  still returned best-effort. */
+  strict?: boolean;
 }
 
 export function resolveVerifiedPiExtensionRoots(
   args: readonly string[],
   options: ResolvePiExtensionRootsOptions = {},
 ): string[] {
+  const strict = options.strict !== false;
   const distinct = [...new Set(extractAllPiExtensionArgvPaths(args))];
   const roots: string[] = [];
   const unsupported: string[] = [];
@@ -465,8 +517,9 @@ export function resolveVerifiedPiExtensionRoots(
   // Every --extension Pi loads must be botmux-owned: either the trust-verified
   // turn-boundary extension or the daemon-generated session initial-prompt
   // extension. A user-supplied extra path cannot be authorized or trusted here,
-  // so fail closed rather than start with an unvetted extension.
-  if (unsupported.length > 0) {
+  // so a FRESH launch fails closed rather than start with an unvetted extension.
+  // A persistent reattach launches no new process, so it must not be blocked.
+  if (strict && unsupported.length > 0) {
     throw new Error(
       `Unsupported --extension path(s) for Pi/OMP: ${unsupported.join(', ')}. `
       + 'Botmux authorizes only its trust-verified turn-boundary extension and the '

@@ -2820,6 +2820,42 @@ describe('verified extension carve vs explicit deny precedence', () => {
     expect(policy.finalDenyPaths).toContain('/Users/u/.botmux/other-host-root');
   });
 
+  it('refuses when a custom botmux home places the carve inside a baseline credential deny (~/.ssh, R18)', () => {
+    // Kimi R18: botmuxHome=/Users/u/.ssh and the verified root under it. The
+    // baseline preset denies /Users/u/.ssh; the internal readOnly carve plus the
+    // last Seatbelt allow would otherwise re-open the credential tree.
+    const sshHome = '/Users/u/.ssh';
+    const sshExtRoot = `${sshHome}/pi-skills/extensions`;
+    expect(() => buildFsPolicy(ctx({
+      homeDir: '/Users/u',
+      botmuxHome: sshHome,
+      sessionDataDir: `${sshHome}/data`,
+      botHome: `${sshHome}/bots/cli_self`,
+      verifiedReadonlyRoots: [sshExtRoot],
+    }))).toThrowError(FsPolicyConfigError);
+    try {
+      buildFsPolicy(ctx({
+        homeDir: '/Users/u',
+        botmuxHome: sshHome,
+        sessionDataDir: `${sshHome}/data`,
+        botHome: `${sshHome}/bots/cli_self`,
+        verifiedReadonlyRoots: [sshExtRoot],
+      }));
+      throw new Error('expected throw');
+    } catch (err) {
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain('/Users/u/.ssh');
+    }
+  });
+
+  it('keeps the default ~/.botmux carve exception despite baseline denies', () => {
+    // Control: the normal layout must NOT trip the baseline check — baseline
+    // credential denies (~/.ssh etc.) do not overlap ~/.botmux/pi-skills.
+    const policy = buildFsPolicy(ctx({ verifiedReadonlyRoots: [extRoot] }));
+    expect(policy.rules.some(r => r.access === 'deny' && r.path === '/Users/u/.ssh')).toBe(true);
+    expect(compileToSeatbelt(policy)).toContain(`(allow file-read* (subpath "${extRoot}"))`);
+  });
+
   it('still emits the carve through the broad internal HOME authority seal (the non-secret extension exception)', () => {
     // No user/mandatory/protected deny covers the root: the internal authority
     // seal is the broad ~/.botmux deny that the carve is designed to pierce.
