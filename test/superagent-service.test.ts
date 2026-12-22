@@ -4141,6 +4141,59 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
     }
   });
 
+  it('旧链达 Handback 上限后，新 externalRequestId 续单写 external:<id> 重置预算，首次 Handback 可继续', async () => {
+    const h = setupHarness();
+    try {
+      const routerCaller = { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p' as const, callerOpenId: 'ou_owner', rootMessageId: 'om_origin_a' };
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: '防环外单', brief: '旧链' },
+        routerCaller,
+      );
+      const workerCaller = { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread' as const };
+      await h.service.handleCli({ action: 'handback', ticketId: 'T-1', reason: '一', message: 'm1' }, workerCaller);
+      await h.service.handleCli({ action: 'handback', ticketId: 'T-1', reason: '二', message: 'm2' }, workerCaller);
+
+      const store = h.rawStore();
+      try {
+        expect(store.getTicket('cli_router', 'T-1')?.handbackCount).toBe(2);
+        store.createExternalTurn({
+          requestId: 'req_new_ext',
+          routerAppId: 'cli_router',
+          externalChatId: 'ec_new',
+          externalThreadId: 'et_new',
+          path: 'router_eval',
+          now: 5_000,
+        });
+      } finally {
+        store.close();
+      }
+
+      // 新外部请求续单，不显式传 originChatId（复现 Slow Path）。
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: '外部新请求续单', externalRequestId: 'req_new_ext' },
+        routerCaller,
+      );
+
+      const after = h.rawStore();
+      try {
+        const t = after.getTicket('cli_router', 'T-1');
+        expect(t?.originMessageId).toBe('external:req_new_ext');
+        expect(t?.handbackCount).toBe(0);
+      } finally {
+        after.close();
+      }
+
+      // 新链第一次 Handback 不得再被旧预算拒绝。
+      const hb = await h.service.handleCli(
+        { action: 'handback', ticketId: 'T-1', reason: '新链第一次', message: 'm3' },
+        workerCaller,
+      );
+      expect(hb.handbackCount).toBe(1);
+    } finally {
+      h.service.close();
+    }
+  });
+
   it('pending 内部事件在恢复前若工单被人工关闭，清扫取消该记录不再投递', async () => {
     const h = setupHarness(finalOnlyConfig());
     try {

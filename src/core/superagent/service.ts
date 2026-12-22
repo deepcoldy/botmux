@@ -1496,7 +1496,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     // originMessageId 写回 A。仅当显式传 --origin-chat 时才改来源。
     const explicitOriginChatId = req.originChatId ? effectiveOriginChatId : undefined;
     const ticketOriginChatId = explicitOriginChatId ?? ticket.originChatId ?? effectiveOriginChatId;
-    const ticketOriginMessageId = explicitOriginChatId
+    // 来源消息分三种：显式改来源用新来源消息；外部 Slow Path 续单必须用 external:<requestId>
+    // 作为一条新原始消息链（markRoutedIfActive 据此 startsNewChain 重置 Handback 预算），
+    // 不能沿用工单旧 originMessageId，否则新外部请求首次 Handback 就撞 handback_limit_exceeded；
+    // 只有普通 unified 续单才保留工单自身锚点，避免被 lastOrigin 的别的会话污染。
+    const isExternalContinuation = Boolean(req.externalRequestId?.trim());
+    const ticketOriginMessageId = (explicitOriginChatId || isExternalContinuation)
       ? routeSourceMessageId
       : (ticket.originMessageId ?? undefined);
     const ticketFinalOnly = isFinalOnlyOrigin(cfg, ticketOriginChatId);
