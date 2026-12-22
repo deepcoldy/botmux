@@ -4063,6 +4063,55 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
     }
   });
 
+  it('同一 relay 内联重试在工单已进新回合时也必须换更正 turnId，而不是复用旧身份', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '内联降级更正', brief: '验证 relay 重试即时降级' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const oldTurnId = h.localWorkerTurns[0]!.turnId;
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${oldTurnId}`;
+      const oldContent = '旧回合结论：/data00/private/old-inline.txt';
+      // 第一次注入被 Router 接受但调用超时：记录为 pending(stale=false)。
+      h.acceptThenThrowNextLocalRouterOnce();
+      const first = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: oldContent, workerTurnId: oldTurnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId: oldTurnId },
+      );
+      expect(first).toMatchObject({ internalSyncPending: true });
+
+      // 工单进入新回合（不等 30s 恢复清扫）。
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: '新回合开始' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+
+      // Worker 内联重放同一旧 turn 的 relay：必须当场降级为更正身份。
+      const replay = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: oldContent, workerTurnId: oldTurnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId: oldTurnId },
+      );
+      expect(replay).toMatchObject({ internalCompletion: true });
+      expect(h.localRouterTurns).toHaveLength(2);
+      expect(h.localRouterTurns[1]!.turnId).toBe(`sa-relay-stale:${internalTurnId}`);
+      expect(h.localRouterTurns[1]!.prompt).toContain('staleTurn: true（较早回合）');
+      expect(h.localRouterTurns[1]!.prompt).toContain('本条是对同一完成事件的更正');
+
+      const store = h.rawStore();
+      try {
+        expect(store.getInternalCompletion('cli_router', internalTurnId)).toMatchObject({
+          status: 'delivered', stale: true, corrective: true,
+        });
+      } finally {
+        store.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
   it('legacy 无 workerTurnId 的已接受旧提示在新回合后同样降级并补发更正', async () => {
     const h = setupHarness(finalOnlyConfig());
     try {

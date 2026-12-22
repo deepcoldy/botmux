@@ -2486,7 +2486,9 @@ export class SuperAgentStore {
             attempts = sa_failure_notices.attempts + 1,
             last_error = excluded.last_error,
             next_attempt_at = excluded.next_attempt_at,
-            claimed_at = NULL,
+            -- 保留进行中的 claim：同一通知键被并发重记时，不能清空 claimed_at
+            -- 让第二个发送方重复发同一封 Owner 通知；过期 claim 仍可凭租约回收。
+            claimed_at = sa_failure_notices.claimed_at,
             updated_at = excluded.updated_at
           WHERE sa_failure_notices.status != 'sent'
         `)
@@ -2601,7 +2603,8 @@ export class SuperAgentStore {
       .prepare(`
         UPDATE sa_internal_completions
         SET notified_at = ?, updated_at = ?
-        WHERE router_app_id = ? AND turn_id = ? AND notified_at IS NULL
+        WHERE router_app_id = ? AND turn_id = ?
+          AND notified_at IS NULL AND status IN ('pending', 'failed')
       `)
       .run(now, now, routerAppId, turnId);
     return Number(result.changes ?? 0) > 0;

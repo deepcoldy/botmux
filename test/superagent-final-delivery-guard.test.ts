@@ -78,6 +78,54 @@ describe('checkFinalOnlyRouterDelivery', () => {
     }
   });
 
+  it('unified 跨群拓扑：Router home（recorded target）的自动 final 同样受状态守卫约束', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-sa-guard-topo-'));
+    tempDirs.push(dataDir);
+    const store = new SuperAgentStore(superAgentDbPath(dataDir));
+    try {
+      store.createTicket({
+        routerAppId: 'cli_router',
+        title: '跨群',
+        summary: 'guard',
+        originChatId: 'oc_origin',
+        ownerOpenId: 'ou_owner',
+        workerAppId: 'cli_router',
+        workerChatId: 'oc_worker_pool',
+        workerThreadRoot: 'om_root',
+        workerSessionId: 'sess_w_1',
+        now: 10_000,
+      });
+      store.beginTicketTurn('cli_router', 'T-1', 'turn_1');
+      const turnId = 'sa-relay:cli_router:T-1:sess_w_1:turn_1';
+      store.recordInternalCompletionDelivered({
+        routerAppId: 'cli_router',
+        turnId,
+        ticketId: 'T-1',
+        originChatId: 'oc_origin',
+        targetChatId: 'oc_home',
+        prompt: 'event prompt',
+        stale: false,
+        workerSessionId: 'sess_w_1',
+        workerTurnId: 'turn_1',
+        receiptKind: 'explicit',
+        now: 10_000,
+      });
+      // 当前回合：无论落到 origin 还是 Router home 都放行。
+      const base = { dataDir, routerAppId: 'cli_router', turnId };
+      expect(checkFinalOnlyRouterDelivery({ ...base, targetChatId: 'oc_origin' })).toBeUndefined();
+      expect(checkFinalOnlyRouterDelivery({ ...base, targetChatId: 'oc_home' })).toBeUndefined();
+      // 发往第三个会话仍不拦截。
+      expect(checkFinalOnlyRouterDelivery({ ...base, targetChatId: 'oc_other' })).toBeUndefined();
+
+      // 工单关闭后：origin 与 home（worker-pool 自动 final 的落点）都必须抑制。
+      store.updateTicket('cli_router', 'T-1', { status: 'closed', now: 20_000 });
+      expect(checkFinalOnlyRouterDelivery({ ...base, targetChatId: 'oc_origin' })).toBe('ticket_closed');
+      expect(checkFinalOnlyRouterDelivery({ ...base, targetChatId: 'oc_home' })).toBe('ticket_closed');
+    } finally {
+      store.close();
+    }
+  });
+
   it('较早回合记录与更正 turnId 一律抑制', () => {
     const h = setup();
     try {

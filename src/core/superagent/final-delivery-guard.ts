@@ -26,14 +26,19 @@ export function checkFinalOnlyRouterDelivery(input: FinalOnlyRouterDeliveryGuard
   try {
     db = openDatabaseSyncOrThrow(dbPath, { readOnly: true });
     const row = db.prepare(`
-      SELECT ticket_id, origin_chat_id, stale, worker_turn_id
+      SELECT ticket_id, origin_chat_id, target_chat_id, stale, worker_turn_id
       FROM sa_internal_completions
       WHERE router_app_id = ? AND turn_id = ?
     `).get(input.routerAppId, baseTurnId) as {
-      ticket_id?: string; origin_chat_id?: string; stale?: number; worker_turn_id?: string | null;
+      ticket_id?: string; origin_chat_id?: string; target_chat_id?: string; stale?: number; worker_turn_id?: string | null;
     } | undefined;
     if (!row?.ticket_id || !row.origin_chat_id) return undefined;
-    if (input.targetChatId && row.origin_chat_id !== input.targetChatId) return undefined;
+    // 只拦截这条完成事件涉及的两个落点：来源会话（cmdSend --chat-id origin）与
+    // 注入该回合的 Router 会话（unified 下是 home，worker-pool 自动 final 落这里）。
+    // 发往第三个会话不属本策略范围，保持放行以免误伤其它投递。
+    if (input.targetChatId
+      && input.targetChatId !== row.origin_chat_id
+      && input.targetChatId !== (row.target_chat_id ?? '')) return undefined;
     if (Number(row.stale) === 1 || turnId.startsWith('sa-relay-stale:')) return 'stale_turn';
     const ticket = db.prepare(`
       SELECT status, active_worker_turn_id
