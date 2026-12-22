@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { resolveCommand } from './registry.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
-import { preparePiInitialPromptArg } from './pi-initial-prompt.js';
+import { PI_INITIAL_PROMPT_EXTENSION_BASENAME, preparePiInitialPromptArg } from './pi-initial-prompt.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from './pi-turn-boundary-extension-data.js';
 import { resolvePiModel } from './pi-model.js';
 import { discoverPiLocalModels } from './pi-local-models.js';
@@ -61,16 +61,8 @@ export function piTurnBoundaryExtensionPath(): string | undefined {
   // this process, so an external `pi` child fails to load it (exit 1). Skip the
   // sibling probes entirely in compiled form and materialize the embedded
   // source to a real file on disk instead.
-  if (!isStandaloneBinary()) {
-    const here = dirname(fileURLToPath(import.meta.url));
-    for (const candidate of [
-      resolve(here, 'pi-turn-boundary-extension.js'),
-      resolve(here, 'pi-turn-boundary-extension.mjs'),
-      resolve(here, 'pi-turn-boundary-extension.ts'),
-    ]) {
-      if (existsSync(candidate)) return candidate;
-    }
-  }
+  const bundled = bundledSourceTurnBoundaryPath();
+  if (bundled) return bundled;
 
   // Inside a compiled binary (or a layout with no sibling source), materialize
   // the embedded extension source to a real path the child can load and the
@@ -370,11 +362,6 @@ export function extractAllPiExtensionArgvPaths(args: readonly string[]): string[
   return out;
 }
 
-/** First `--extension` value (see extractAllPiExtensionArgvPaths). */
-export function extractPiExtensionArgvPath(args: readonly string[]): string | undefined {
-  return extractAllPiExtensionArgvPaths(args)[0];
-}
-
 const HASHED_EXTENSION_RE = /^pi-turn-boundary-extension\.[0-9a-f]{16}\.js$/;
 
 /**
@@ -400,23 +387,107 @@ export function classifyVerifiedExtensionDir(extPath: string | undefined): strin
   return dir;
 }
 
-/** Resolve the per-spawn verified extension roots from the FINAL argv. This is the
- *  single authorization source the worker feeds to fs-policy and the Darwin carve.
- *  Repeated identical `--extension` values are deduped; MORE THAN ONE DISTINCT
- *  path is a fail-closed error because botmux owns the turn-boundary extension and
- *  Pi loads every `--extension` (an extra user one could make the effective
- *  extension ambiguous or ungranted). Non-managed / untrusted paths yield no
- *  verified root (they remain on the ordinary install-root / user channels). */
-export function resolveVerifiedPiExtensionRoots(args: readonly string[]): string[] {
+/**
+ * Resolve the per-spawn verified extension roots from the FINAL argv. This is the
+ * single authorization source the worker feeds to fs-policy and the Darwin carve.
+ * Repeated identical `--extension` values are deduped.
+ *
+ * Two kinds of distinct paths are legitimate:
+ *  - the botmux turn-boundary extension: content-hashed + trust-verified under a
+ *    managed root → returned as a verified root;
+ *  - the daemon-generated per-session long initial-prompt extension
+ *    (`pi-initial-prompt-extension.mjs`) living inside one of the worker's
+ *    session-owned `daemonOwnedExtensionRoots` → allowed but NOT returned, because
+ *    that root is authorized through the separate session-owned channel
+ *    (`sessionOwnedReadonlyRoots`).
+ * Any OTHER distinct path is a genuine user-supplied extra `--extension` and is a
+ * fail-closed error: botmux cannot verify what it loads, and Pi loads every
+ * `--extension`.
+ */
+export interface ResolvePiExtensionRootsOptions {
+  /** Session-owned directories that may contain the daemon-generated auxiliary
+   *  extension (Pi long initial-prompt channel). Paths must sit directly in one. */
+  daemonOwnedExtensionRoots?: readonly string[];
+}
+
+export function resolveVerifiedPiExtensionRoots(
+  args: readonly string[],
+  options: ResolvePiExtensionRootsOptions = {},
+): string[] {
   const distinct = [...new Set(extractAllPiExtensionArgvPaths(args))];
-  if (distinct.length > 1) {
+  const roots: string[] = [];
+  const unsupported: string[] = [];
+  const bundledSource = bundledSourceTurnBoundaryPath();
+  for (const extPath of distinct) {
+    const verifiedDir = classifyVerifiedExtensionDir(extPath);
+    if (verifiedDir) {
+      roots.push(verifiedDir);
+      continue;
+    }
+    if (isDaemonOwnedInitialPromptExtension(extPath, options.daemonOwnedExtensionRoots ?? [])) {
+      continue;
+    }
+    // Dev/source runs load the botmux-bundled source boundary directly (the
+    // compiled build materializes a verified hash copy above). It is owned by
+    // botmux and already covered by the install-root grant, so it is allowed but
+    // yields no verified root.
+    if (bundledSource && resolve(extPath) === resolve(bundledSource)) {
+      continue;
+    }
+    unsupported.push(extPath);
+  }
+  // Every --extension Pi loads must be botmux-owned: either the trust-verified
+  // turn-boundary extension or the daemon-generated session initial-prompt
+  // extension. A user-supplied extra path cannot be authorized or trusted here,
+  // so fail closed rather than start with an unvetted extension.
+  if (unsupported.length > 0) {
     throw new Error(
-      'Multiple distinct --extension arguments are not supported for Pi/OMP; '
-      + 'remove the extra --extension from CLI_EXTRA_ARGS (botmux supplies its own turn-boundary extension).',
+      `Unsupported --extension path(s) for Pi/OMP: ${unsupported.join(', ')}. `
+      + 'Botmux authorizes only its trust-verified turn-boundary extension and the '
+      + 'session-owned initial-prompt extension; remove the extra --extension from CLI_EXTRA_ARGS.',
     );
   }
-  const dir = classifyVerifiedExtensionDir(distinct[0]);
-  return dir ? [dir] : [];
+  return [...new Set(roots)];
+}
+
+/**
+ * The botmux-bundled SOURCE turn-boundary extension used in dev/source runs
+ * (not the compiled binary, which materializes a hash-named copy). This is the
+ * single sibling-candidate resolution shared by piTurnBoundaryExtensionPath and
+ * the argv guard, so the guard recognizes exactly the path the adapter injects.
+ * It grants NO verified root — the source tree is already covered by the
+ * botmux install-root read-only rules. Returns undefined in compiled form.
+ */
+function bundledSourceTurnBoundaryPath(): string | undefined {
+  if (isStandaloneBinary()) return undefined;
+  const here = dirname(fileURLToPath(import.meta.url));
+  for (const candidate of [
+    resolve(here, 'pi-turn-boundary-extension.js'),
+    resolve(here, 'pi-turn-boundary-extension.mjs'),
+    resolve(here, 'pi-turn-boundary-extension.ts'),
+  ]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Recognize the daemon-owned long initial-prompt extension: exact basename AND a
+ * path directly inside one of the worker's session-owned initial-prompt roots.
+ * The root list is computed from SESSION_DATA_DIR + the current session id, so a
+ * same-named file elsewhere (including another session's dir) is not accepted.
+ */
+export function isDaemonOwnedInitialPromptExtension(
+  extPath: string | undefined,
+  daemonOwnedRoots: readonly string[],
+): boolean {
+  if (!extPath || !isAbsolute(extPath)) return false;
+  if (basename(extPath) !== PI_INITIAL_PROMPT_EXTENSION_BASENAME) return false;
+  const extDir = resolve(dirname(extPath));
+  return daemonOwnedRoots.some((root) => {
+    if (!root) return false;
+    return extDir === resolve(root);
+  });
 }
 
 /**

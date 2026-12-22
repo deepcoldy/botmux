@@ -503,6 +503,41 @@ export function accessForPath(rules: readonly FsRule[], path: string): { access:
   return best ? { access: best.access, rule: best } : { access: 'none' };
 }
 
+/**
+ * Find last-emitted read carves that are covered by an explicit deny ceiling
+ * (operator `sandboxPaths.deny`, mandatory, or protected credential roots).
+ *
+ * Seatbelt applies the LAST matching rule and the Darwin scratch profile emits
+ * `finalReadOnlyCarvePaths` AFTER the stage-5 denies, so a carve that overlaps
+ * such a deny would re-open the denied path. That must never happen: callers
+ * either fail closed on the conflict or drop the carve.
+ *
+ * The broad INTERNAL authority/HOME seal is deliberately NOT passed as
+ * `denyRoots` — these verified carves exist to be the narrow, trust-checked
+ * exception through that seal (e.g. the hash-named Pi extension under
+ * `~/.botmux`). Only deliberate operator/mandatory/protected denies count.
+ */
+export function findCarveDenyConflicts(
+  carveRoots: readonly string[],
+  denyRoots: readonly string[],
+): { carve: string; deny: string }[] {
+  const normalizedDenies = [...new Set(
+    denyRoots.map(p => normalizeFsPath(p)).filter((p): p is string => p !== null),
+  )];
+  const conflicts: { carve: string; deny: string }[] = [];
+  const seen = new Set<string>();
+  for (const rawCarve of carveRoots) {
+    const carve = normalizeFsPath(rawCarve);
+    if (!carve) continue;
+    const deny = normalizedDenies.find(root => coversPath(root, carve));
+    if (deny && !seen.has(`${carve}\u0000${deny}`)) {
+      seen.add(`${carve}\u0000${deny}`);
+      conflicts.push({ carve, deny });
+    }
+  }
+  return conflicts;
+}
+
 // ───────────────────────────── baseline presets ──────────────────────────────
 
 /** Home-relative entries shared by both platforms. Existence-filtered by the
@@ -656,7 +691,8 @@ export class FsPolicyConfigError extends Error {
     | 'working-dir-is-host-only'
     | 'bots-config-in-carveout'
     | 'invalid-sandbox-home'
-    | 'sandbox-path-bun-virtual-fs';
+    | 'sandbox-path-bun-virtual-fs'
+    | 'verified-root-deny-conflict';
   constructor(kind: FsPolicyConfigError['kind'], message: string) {
     super(message);
     this.name = 'FsPolicyConfigError';
@@ -1983,6 +2019,31 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ...wikiRenameAncestorPins,
     ...(ctx.withholdSendCredential ? [ctx.botHome, ...(ctx.outbox ? [ctx.outbox] : [])] : []),
   ])].map(path => normalizeFsPath(path)).filter((path): path is string => !!path);
+
+  // A trust-verified extension carve is allowed to pierce the broad internal
+  // authority/HOME seal, but NEVER an operator-explicit / mandatory / protected
+  // deny ceiling: on Seatbelt the carve is emitted last and would otherwise
+  // re-open the denied path (last-match-wins). Refuse the spawn with an
+  // actionable config error instead of either violating the deny or letting Pi
+  // fail on an unreadable extension.
+  const verifiedDenyConflicts = findCarveDenyConflicts(
+    ctx.verifiedReadonlyRoots ?? [],
+    [
+      ...(resolvedUserPaths?.deny ?? []),
+      ...(ctx.mandatoryDenyPaths ?? []),
+      ...(ctx.protectedDenyPaths ?? []),
+    ],
+  );
+  if (verifiedDenyConflicts.length > 0) {
+    const first = verifiedDenyConflicts[0]!;
+    throw new FsPolicyConfigError(
+      'verified-root-deny-conflict',
+      `trust-verified Pi extension root ${first.carve} is covered by an explicit sandbox deny ${first.deny}; `
+      + 'explicit/mandatory/protected denies take precedence over the botmux-managed extension grant. '
+      + 'Remove the covering deny from sandboxPaths.deny / scratchDenyPaths (or the credential containment root) '
+      + 'or move the denied path away from the botmux pi-skills/extensions root.',
+    );
+  }
 
   return {
     rules,

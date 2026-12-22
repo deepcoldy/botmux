@@ -8,6 +8,11 @@ import { PI_INITIAL_PROMPT_EXTENSION_SOURCE } from './pi-initial-prompt-extensio
 
 export const PI_INITIAL_PROMPT_ARG_BYTE_LIMIT = 4096;
 
+/** Basename of the daemon-generated deferred first-prompt extension. Shared by
+ *  the argv guard in pi.ts so the daemon-owned second `--extension` is recognized
+ *  without duplicating the literal. */
+export const PI_INITIAL_PROMPT_EXTENSION_BASENAME = 'pi-initial-prompt-extension.mjs';
+
 const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/;
 
 function safeSessionFileStem(sessionId: string): string {
@@ -94,7 +99,7 @@ export function preparePiInitialPromptArg(opts: {
   const filePath = piInitialPromptFilePath(sessionDataDir, opts.sessionId);
   writeFileSync(filePath, opts.prompt, { encoding: 'utf8', mode: 0o600 });
   // Pi 是独立进程，必须使用真实磁盘文件，不能传 Bun 内部的 /$bunfs 路径。
-  const extensionPath = join(dir, 'pi-initial-prompt-extension.mjs');
+  const extensionPath = join(dir, PI_INITIAL_PROMPT_EXTENSION_BASENAME);
   writeFileSync(extensionPath, PI_INITIAL_PROMPT_EXTENSION_SOURCE, {
     encoding: 'utf8', mode: 0o600,
   });

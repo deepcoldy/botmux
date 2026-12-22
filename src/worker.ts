@@ -215,7 +215,7 @@ import {
   wrapperSandboxExitHint,
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
-import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type FsPolicy, type FsPolicyContext, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
+import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, findCarveDenyConflicts, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type FsPolicy, type FsPolicyContext, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
 import { botmuxInstallRootMaskPaths, resolveSandboxInstallLayout, filterSelfBinaryExecEntries, selectCliExecutableCarveBin } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
@@ -53436,13 +53436,26 @@ async function spawnCliBody(
   }
   if (cliExtraArgs.length) args.push(...cliExtraArgs);
   // Derive the Pi/OMP extension grant from the FINAL argv only AFTER
-  // CLI_EXTRA_ARGS are appended. The helper extracts every --extension, dedupes,
-  // fail-closes on distinct paths, and classifies only trust-verified materialized
-  // dirs. The same array feeds fs-policy verified roots and the Darwin RO carve.
+  // CLI_EXTRA_ARGS are appended. The helper extracts every --extension,
+  // fail-closes on genuine user-supplied distinct extras, and classifies only
+  // trust-verified materialized dirs. The daemon-owned per-session long
+  // initial-prompt extension is allowed via its session-owned roots (authorized
+  // through sessionOwnedReadonlyRoots below). The verified array feeds fs-policy
+  // verified roots and the Darwin RO carve.
   const piExtensionVerifiedRoots: string[] =
     cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi'
-      ? resolveVerifiedPiExtensionRoots(args)
+      ? resolveVerifiedPiExtensionRoots(args, {
+          daemonOwnedExtensionRoots: piInitialPromptReadonlyRoots,
+        })
       : [];
+  // Darwin scratch builds its profile WITHOUT the fs-policy rule set, so the
+  // session-owned initial-prompt extension root needs the same RO-only final
+  // carve the verified turn-boundary root gets (it sits under the sealed
+  // ~/.botmux authority root). fs-policy mode already grants it via
+  // sessionOwnedReadonlyRoots; the union is only consumed by the scratch call.
+  const piDarwinExtensionCarveRoots: string[] = cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi'
+    ? [...new Set([...piExtensionVerifiedRoots, ...piInitialPromptReadonlyRoots])]
+    : [];
   if (dshProcessAttestation?.retryTimer) clearTimeout(dshProcessAttestation.retryTimer);
   dshProcessAttestation = cfg.cliId === 'dsh' && cfg.dshRuntime !== 'tui'
     ? { generation: cliSpawnGeneration, executable: cliAdapter.resolvedBin, args: [...args] }
@@ -55620,6 +55633,29 @@ async function spawnCliBody(
         .filter((p): p is string => typeof p === 'string' && !!p)
         .map(p => scratchCanonical(p.replace(/^~(?=\/|$)/, scratchHome))),
     ])];
+    // Canonicalize carve roots to the same real-path namespace scratchDeny uses
+    // (realpath; roots exist by now) so a symlinked data root cannot make the
+    // coverage check miss. The Darwin profile carve below consumes this list.
+    const piScratchCarveRoots = [...new Set(piDarwinExtensionCarveRoots.map(p => scratchCanonical(p)))];
+    // The Darwin scratch profile emits the Pi extension RO carve AFTER the
+    // stage-5 denies (last-match-wins). Fail closed on any scratch deny that
+    // covers a carve root: explicit/protected/mandatory denies must not be
+    // re-opened by the botmux-managed extension grant. The broad ~/.botmux
+    // authority seal is NOT in scratchDeny (it is the profile's stage-2
+    // authorityRootDenies that the carve is designed to pierce).
+    const piScratchCarveConflicts = findCarveDenyConflicts(
+      piScratchCarveRoots,
+      scratchDeny,
+    );
+    if (piScratchCarveConflicts.length > 0) {
+      const first = piScratchCarveConflicts[0]!;
+      throw new Error(
+        `[scratch-sandbox] refusing to start ${cfg.cliId} session ${cfg.sessionId}: `
+        + `botmux-managed Pi extension root ${first.carve} is covered by a scratch deny ${first.deny}; `
+        + 'explicit/protected/mandatory denies take precedence over the extension carve. '
+        + 'Remove the covering entry from scratchDenyPaths/sandboxPaths.deny or move the extension root.',
+      );
+    }
     const scratchBytedcliDenyPaths = hostBytedcliCredentialPaths(scratchHome, scratchBytedcliMask).map(scratchCanonical);
     const scratchNativeCandidates = scratchBytedcliNativePaths.map(scratchCanonical);
     const scratchBytedcliNativeCarves = hostBytedcliNativeCarvesForDenyPaths(
@@ -55716,11 +55752,12 @@ async function spawnCliBody(
         denyPaths: scratchDeny,
         subpathDenyPaths: scratchBytedcliDenyPaths,
         subpathNativeReadOnlyPaths: scratchBytedcliNativeCarves,
-        // RO-only final carve for the argv-derived, trust-verified extension dir.
-        // Deliberately NOT added to subpathNativeReadOnlyPaths: that channel also
-        // emits a cloned-home WRITABLE mirror, which could persist a rewrite of the
-        // host extension. This list emits only `allow file-read` + `deny write`.
-        finalReadOnlyCarvePaths: piExtensionVerifiedRoots,
+        // RO-only final carve for the argv-derived, trust-verified extension dir
+        // and the daemon-owned session initial-prompt extension root. Deliberately
+        // NOT added to subpathNativeReadOnlyPaths: that channel also emits a
+        // cloned-home WRITABLE mirror, which could persist a rewrite of the host
+        // extension. This list emits only `allow file-read` + `deny write`.
+        finalReadOnlyCarvePaths: piScratchCarveRoots,
         mcpGatewaySocketPath: sessionMcpGatewayHost?.socketPath,
         net: spawnNetworkShape.netEnabled,
       });

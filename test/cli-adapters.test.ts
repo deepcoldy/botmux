@@ -10,7 +10,7 @@ import { isInsideDir } from './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { codexHome } from '../src/services/codex-paths.js';
 
@@ -57,7 +57,7 @@ import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
 import { createMiraAdapter } from '../src/adapters/cli/mira.js';
 import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapters/cli/traex.js';
-import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, ownerIsTrusted, extractPiExtensionArgvPath, extractAllPiExtensionArgvPaths, classifyVerifiedExtensionDir, resolveVerifiedPiExtensionRoots, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
+import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, ownerIsTrusted, extractAllPiExtensionArgvPaths, classifyVerifiedExtensionDir, resolveVerifiedPiExtensionRoots, isDaemonOwnedInitialPromptExtension, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from '../src/adapters/cli/pi-turn-boundary-extension-data.js';
 import { buildFsPolicy, accessForPath } from '../src/adapters/cli/fs-policy.js';
 import { buildMacScratchProfile } from '../src/adapters/backend/scratch-sandbox-darwin.js';
@@ -3315,12 +3315,54 @@ describe('pi buildArgs', () => {
     expect(profile).not.toContain(`(allow file-write* (subpath "${extDir}"))`);
   });
 
+  it('makes caller extension carves lose to a stage-5 explicit file deny (deny precedence)', () => {
+    const extDir = '/Users/u/.botmux/pi-skills/extensions';
+    // The extension root is explicitly denied (operator scratchDeny / protected).
+    const profile = buildMacScratchProfile({
+      writable: ['/tmp/clone'],
+      fileDenyPaths: [extDir],
+      denyPrecedenceCarvePaths: [extDir],
+    });
+    // The stage-5 deny stays and NO final allow re-opens the same subtree.
+    expect(profile).toContain(`(deny file-read* (subpath "${extDir}"))`);
+    expect(profile).toContain(`(deny file-write* (subpath "${extDir}"))`);
+    expect(profile).not.toContain(`(allow file-read* (subpath "${extDir}"))`);
+    // The deny's ancestors must not get carve metadata either (carve dropped).
+    expect(profile).not.toContain('(allow file-read-metadata (literal "/Users/u/.botmux/pi-skills"))');
+
+    // A covering ancestor deny also wins (longest-prefix/last-match shape).
+    const covered = buildMacScratchProfile({
+      writable: ['/tmp/clone'],
+      fileDenyPaths: ['/Users/u/.botmux/pi-skills'],
+      denyPrecedenceCarvePaths: [extDir],
+    });
+    expect(covered).not.toContain(`(allow file-read* (subpath "${extDir}"))`);
+
+    // The broad stage-2 authority seal is NOT a fileDenyPath: the carve still
+    // emits and pierces it (the sanctioned non-secret extension exception).
+    const pierced = buildMacScratchProfile({
+      writable: ['/tmp/clone'],
+      authorityRootDenies: ['/Users/u/.botmux'],
+      denyPrecedenceCarvePaths: [extDir],
+    });
+    expect(pierced).toContain(`(allow file-read* (subpath "${extDir}"))`);
+
+    // The legacy native channel keeps last-match piercing of its own pre-filtered
+    // parent mask (bytedcli exact-file exceptions must not be dropped).
+    const native = buildMacScratchProfile({
+      writable: ['/tmp/clone'],
+      fileDenyPaths: ['/Users/u/.local/share/bytedcli/data'],
+      finalReadOnlyCarvePaths: ['/Users/u/.local/share/bytedcli/data/meego_config.json'],
+    });
+    expect(native).toContain('(allow file-read* (subpath "/Users/u/.local/share/bytedcli/data/meego_config.json"))');
+  });
+
   it('extracts the --extension value(s) from the final argv in both forms', () => {
-    expect(extractPiExtensionArgvPath(['--session-id', 's', '--extension', '/x/h.js'])).toBe('/x/h.js');
-    expect(extractPiExtensionArgvPath(['--extension=/x/h.js', '--other'])).toBe('/x/h.js');
-    expect(extractPiExtensionArgvPath(['--session-id', 's'])).toBeUndefined();
+    expect(extractAllPiExtensionArgvPaths(['--session-id', 's', '--extension', '/x/h.js'])).toEqual(['/x/h.js']);
+    expect(extractAllPiExtensionArgvPaths(['--extension=/x/h.js', '--other'])).toEqual(['/x/h.js']);
+    expect(extractAllPiExtensionArgvPaths(['--session-id', 's'])).toEqual([]);
     // A dangling --extension at the end must not be treated as a path.
-    expect(extractPiExtensionArgvPath(['--extension'])).toBeUndefined();
+    expect(extractAllPiExtensionArgvPaths(['--extension'])).toEqual([]);
     // Every flag (including a user-supplied second one appended after extras).
     expect(extractAllPiExtensionArgvPaths([
       '--extension', '/a.js', '--extension=/b.js',
@@ -3328,13 +3370,72 @@ describe('pi buildArgs', () => {
     expect(extractAllPiExtensionArgvPaths(['--extension', '/a.js', '--extension', '/a.js'])).toEqual(['/a.js', '/a.js']);
   });
 
-  it('dedupes identical extension paths but refuses two distinct ones', () => {
-    // Same path repeated → one verified root (or none for a non-managed path).
-    expect(resolveVerifiedPiExtensionRoots(['--extension', '/tmp/x.js', '--extension', '/tmp/x.js'])).toEqual([]);
-    // Two distinct paths → fail closed (the worker must not pick the wrong grant).
+  it('dedupes identical extension paths but rejects unrecognized/user paths', () => {
+    // A repeated identical unrecognized path is deduped before the guard: the
+    // unsupported list names it once.
+    expect(() => resolveVerifiedPiExtensionRoots(['--extension', '/tmp/x.js', '--extension', '/tmp/x.js']))
+      .toThrow(/Unsupported --extension/);
+    try {
+      resolveVerifiedPiExtensionRoots(['--extension', '/tmp/x.js', '--extension', '/tmp/x.js']);
+      throw new Error('expected throw');
+    } catch (err) {
+      expect((err as Error).message.match(/\/tmp\/x\.js/g)).toHaveLength(1);
+    }
+    // Two distinct arbitrary paths → fail closed (the worker must not pick the wrong grant).
     expect(() => resolveVerifiedPiExtensionRoots([
       '--extension', '/tmp/boundary.js', '--extension', '/tmp/other.js',
-    ])).toThrow(/Multiple distinct --extension/);
+    ])).toThrow(/Unsupported --extension/);
+  });
+
+  it('accepts the botmux-bundled source boundary in dev/source mode', () => {
+    // The real worker runs from source under tsx/ts-runner and passes the
+    // sibling pi-turn-boundary-extension.mjs; the guard must not reject it as a
+    // user extra (the integration test covers the full worker).
+    const source = piTurnBoundaryExtensionPath();
+    expect(source).toBeTruthy();
+    const roots = resolveVerifiedPiExtensionRoots(['--extension', source!]);
+    if (/^pi-turn-boundary-extension\.[0-9a-f]{16}\.js$/.test(basename(source!))) {
+      expect(roots).toEqual([dirname(source!)]); // materialized/verified form
+    } else {
+      expect(roots).toEqual([]); // bundled source form: allowed, no verified root
+    }
+  });
+
+  it('accepts the daemon-owned session initial-prompt extension as a legitimate second --extension', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-init-ext-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    try {
+      // Reproduce the 5000-char first-prompt shape: the turn-boundary extension
+      // plus the daemon-generated per-session initial-prompt extension.
+      const boundary = materializePiTurnBoundaryExtension();
+      expect(boundary).toBeTruthy();
+      const sessionRoot = join(customRoot, 'data', 'pi-initial-prompts', 'sess-1');
+      mkdirSync(sessionRoot, { recursive: true, mode: 0o700 });
+      const initExt = join(sessionRoot, 'pi-initial-prompt-extension.mjs');
+      writeFileSync(initExt, '// daemon-owned', { mode: 0o600 });
+      const argv = ['--extension', boundary!, '--extension', initExt];
+      // Without the daemon-owned roots the second path is still rejected.
+      expect(() => resolveVerifiedPiExtensionRoots(argv)).toThrow(/Unsupported --extension/);
+      // With the session-owned roots it is allowed; only the boundary dir is returned.
+      const roots = resolveVerifiedPiExtensionRoots(argv, { daemonOwnedExtensionRoots: [sessionRoot] });
+      expect(roots).toEqual([dirname(boundary!)]);
+      // The recognizer is strict about basename + direct root containment.
+      expect(isDaemonOwnedInitialPromptExtension(initExt, [sessionRoot])).toBe(true);
+      expect(isDaemonOwnedInitialPromptExtension(join(sessionRoot, 'evil.mjs'), [sessionRoot])).toBe(false);
+      expect(isDaemonOwnedInitialPromptExtension(initExt, [join(customRoot, 'data', 'pi-initial-prompts', 'other-sid')])).toBe(false);
+      expect(isDaemonOwnedInitialPromptExtension('/home/u/.ssh/pi-initial-prompt-extension.mjs', [sessionRoot])).toBe(false);
+      // A user extra that merely reuses the basename outside the session root is rejected.
+      expect(() => resolveVerifiedPiExtensionRoots([
+        '--extension', boundary!, '--extension', join(customRoot, 'elsewhere', 'pi-initial-prompt-extension.mjs'),
+      ], { daemonOwnedExtensionRoots: [sessionRoot] })).toThrow(/Unsupported --extension/);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
   });
 
   it('classifies only a trust-verified hashed materialized dir as verified; rejects arbitrary/source paths', () => {

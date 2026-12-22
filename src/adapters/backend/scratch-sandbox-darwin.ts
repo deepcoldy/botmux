@@ -256,8 +256,17 @@ export function buildMacScratchProfile(input: {
   /** Final WRITE-only denies (subtrees degraded from clone to symlink must be
    *  read-native but never writable, so writes can't silently reach the host). */
   fileWriteDenyPaths?: readonly string[];
-  /** Exact trusted native paths re-opened after every deny above. */
+  /** Exact trusted native paths re-opened after every deny above. These keep
+   *  legacy last-match-wins semantics: the bytedcli native exceptions are
+   *  pre-filtered against their own feature deny roots and are deliberately
+   *  allowed to pierce that parent mask. */
   finalReadOnlyCarvePaths?: readonly string[];
+  /** Caller-owned extension carves (botmux Pi/OMP verified + session-owned
+   *  roots). Unlike finalReadOnlyCarvePaths these MUST lose to a stage-5
+   *  fileDenyPath: an operator-explicit / protected / mandatory deny covering
+   *  the root is not re-opened (Seatbelt last-match-wins). Covered entries are
+   *  dropped entirely, including their metadata ancestors. */
+  denyPrecedenceCarvePaths?: readonly string[];
   finalWritableCarvePaths?: readonly string[];
   /** REAL host cache areas granted write (Foundation/cfprefsd ignore HOME). */
   hostWritable?: readonly string[];
@@ -317,10 +326,24 @@ export function buildMacScratchProfile(input: {
     if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
     lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
   }
-  // Native exceptions are emitted LAST: the real host stays read-only while
-  // the cloned-home mirror keeps scratch's normal isolated-write behaviour.
+  // Stage 6: exact trusted read-only carves, emitted LAST (Seatbelt
+  // last-match-wins). The legacy channel (native bytedcli exceptions) may pierce
+  // its own pre-filtered parent mask. Caller-owned extension carves on the
+  // deny-precedence channel are dropped when a stage-5 file deny covers them,
+  // so an explicit/protected/mandatory deny always wins.
+  const hardDenyRoots = (input.fileDenyPaths ?? [])
+    .filter((p): p is string => typeof p === 'string' && !!p && isAbsolute(p));
+  const coveredByHardDeny = (carve: string): boolean => hardDenyRoots.some((root) =>
+    carve === root || carve.startsWith(root.endsWith(sep) ? root : `${root}${sep}`));
+  const effectiveDenyPrecedenceCarves = (input.denyPrecedenceCarvePaths ?? [])
+    .filter((raw): raw is string => typeof raw === 'string' && !!raw && isAbsolute(raw))
+    .filter((raw) => !coveredByHardDeny(raw));
   for (const raw of input.finalReadOnlyCarvePaths ?? []) {
     if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
+    lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);
+    lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
+  }
+  for (const raw of effectiveDenyPrecedenceCarves) {
     lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
   }
@@ -328,10 +351,14 @@ export function buildMacScratchProfile(input: {
   // lstats every ancestor, and a broad `deny file-read*` seal on e.g. ~/.botmux
   // denies that metadata walk before the deep allow is reached. Re-open METADATA
   // (literal directory entry only — never contents, never write) for every
-  // ancestor of each final read-only carve, emitted LAST so it wins over the seal.
-  // No write/clone rule is added here.
+  // ancestor of each effective read-only carve, emitted LAST so it wins over the
+  // seal. No write/clone rule is added here.
   const carveMetadataAncestors = new Set<string>();
-  for (const raw of input.finalReadOnlyCarvePaths ?? []) {
+  const metadataCarvePaths = [
+    ...(input.finalReadOnlyCarvePaths ?? []),
+    ...effectiveDenyPrecedenceCarves,
+  ];
+  for (const raw of metadataCarvePaths) {
     if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
     for (let cur = dirname(raw); cur && cur !== dirname(cur); cur = dirname(cur)) {
       carveMetadataAncestors.add(cur);
@@ -1226,11 +1253,11 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
     fileDenyPaths: [...new Set([...callerFileDenies, ...macLarkDenies, ...subpathDenies])],
     fileWriteDenyPaths: [...degradedWriteDeny, claudeMcpCache]
       .filter(p => !authorityRoots.has(p)),
-    finalReadOnlyCarvePaths: [
-      ...nativeCarves.readOnly,
-      // Caller-supplied verified roots: RO-only final carve, no clone writable mirror.
-      ...(opts.finalReadOnlyCarvePaths ?? []),
-    ],
+    // Native bytedcli exceptions keep the legacy last-carve channel (they are
+    // pre-filtered against their own mask). Caller-supplied Pi extension roots
+    // use the deny-precedence channel so a covering explicit deny wins.
+    finalReadOnlyCarvePaths: [...nativeCarves.readOnly],
+    denyPrecedenceCarvePaths: [...(opts.finalReadOnlyCarvePaths ?? [])],
     finalWritableCarvePaths: [...nativeCarves.writable, ...auditRoots],
     mcpSocket: sandboxMcpSocket,
   });
