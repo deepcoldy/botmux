@@ -1697,13 +1697,19 @@ export function buildStreamingCard(
   // 比 footer 少了绝对值。唯一不冗余的是「超阈值提醒」，已折进 footer 那一行
   // （见 cardUsageFooterSegment 的 compactHintThreshold）。
 
-  // ── Primary control row: high-frequency / dangerous actions only. The rest
-  //    move into the 「更多操作」 collapsible panel below, so narrow cards (e.g.
-  //    meeting chats) no longer render a dozen full-width buttons stacked into
-  //    one long vertical strip.
+  // ── Primary control row: the most important / high-frequency / dangerous
+  //    actions stay directly visible. The Web terminal entry is pinned to the
+  //    first position (product decision: it is the primary way to watch the
+  //    live CLI); its compact label keeps the row tight on narrow cards. The
+  //    remaining low-frequency controls move into the 「更多操作」 collapsible
+  //    panel below, so narrow cards (e.g. meeting chats) no longer render a
+  //    dozen full-width buttons stacked into one long vertical strip.
   const primaryActions: any[] = [];
   const hidden = new Set(hiddenButtons);
 
+  if (terminalUrl && !hidden.has('terminal')) {
+    primaryActions.push(urlButton(t('card.btn.terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
+  }
   if (effectiveCliId === 'codex-app' && !adoptMode && cardNonce && usage?.executionDetails) {
     const { token, count } = usage.executionDetails;
     const label = count ? t('card.btn.execution_tools', { count }, locale) : t('card.btn.execution_details', undefined, locale);
@@ -1767,7 +1773,8 @@ export function buildStreamingCard(
   // layout 是飞书 action 模块的「窄屏自适应布局方式」，只在窄屏（实测卡宽约 330px 以下）
   // 生效；不设时窄屏把每个按钮拉成整行竖排。flow 让按钮按文字宽度横排、放不下才折行：
   // 手机上主区行数减少（中文工作中常见 4 行 → 2 行），桌面宽卡排法不变。不用 bisected：
-  // 等分半宽列放不下「打开 Web 终端」「Open Web Terminal」等标签，会被截断。
+  // 等分半宽列放不下「查看执行明细（N 条工具记录）」「重启 <CLI>」等标签，会被截断。
+  // 首位终端按钮刻意用精简文案「🖥️ 终端 / 🖥️ Terminal」，避免它成为最宽的那个标签。
   if (foldedLayout && primaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: primaryActions });
   // The Advisor note (latest `/advisor` result, shown while no picker choice
   // is saved) sits right under the button row. Plain text: in the non-bare
@@ -1803,9 +1810,6 @@ export function buildStreamingCard(
     });
   }
   const morePanelButtons: any[] = [];
-  if (terminalUrl && !hidden.has('terminal')) {
-    morePanelButtons.push(urlButton(t('card.btn.open_terminal', undefined, locale), foldedLayout ? 'default' : 'primary', terminalMultiUrl(terminalUrl)));
-  }
   if (!hidden.has('output')) {
     morePanelButtons.push(callbackButton(
       t(displayMode === 'hidden' ? 'card.btn.show_output' : 'card.btn.hide_output', undefined, locale),
@@ -1878,10 +1882,14 @@ export function buildStreamingCard(
   const pinNotice = modelPinText(usage?.modelPin);
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
-    // Restore the pre-#3101 order without rebuilding callbacks: capability,
-    // visibility, nonce and durable desired-state guards remain identical.
+    // Classic (non-folded) layout keeps the historical flat ordering without
+    // rebuilding callbacks: capability, visibility, nonce and durable
+    // desired-state guards remain identical. The terminal entry is pinned to
+    // the first rank here too, matching the folded primary row's product rule
+    // (the Web terminal is the most important entry).
     const order = [
-      'open_execution_details', 'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
+      'terminal',
+      'open_execution_details', 'toggle_display', 'export_text', 'refresh_screenshot',
       'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session', 'run_card_command',
       'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
       'stop_turn', 'takeover', 'disconnect', 'restart', 'close',

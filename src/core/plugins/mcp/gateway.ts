@@ -105,6 +105,9 @@ import { ProtectedSecretClientTransport } from './protected-secret-transport.js'
 import { PROTECTED_HTTP_EGRESS_SOCKET_ENV } from '../../protected-http-egress-host.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, assertHostReadOnlyMcpRuntimeTree, readOnlyMcpTurnKey, type HostReadOnlyMcpTools } from './read-only-policy.js';
 import { appendOwnerSendSignature } from '../../owner-send-signature.js';
+import { isAotBinary, isStandaloneBinary } from '../../self-spawn.js';
+import { AOT_EXTERNAL_SERVICE_SUBCOMMAND } from '../external-service-entry.js';
+import { ensurePluginServicePreload } from '../supervisor-store.js';
 
 const GATEWAY_VERSION = '1.0.0';
 const DOWNSTREAM_INITIALIZE_TIMEOUT_MS = 10_000;
@@ -348,7 +351,54 @@ function writeDiagnostics(file: McpGatewayDiagnosticsFile, dataDir: string): voi
   pruneFilesByAge({ dir: dirname(path), suffix: '.json', maxAgeMs: 7 * 24 * 60 * 60_000, retainMin: 50 });
 }
 
-function resolveStdioCommand(descriptor: GatewayDescriptor): { command: string; args: string[] } {
+export interface McpBunHostRuntime {
+  standalone: boolean;
+  aot: boolean;
+  bun: boolean;
+  executable: string;
+  /** Preload script that strips the bootstrap-only BUN_BE_BUN switch before
+   * plugin code runs. Required on the JIT standalone path, mirroring the
+   * plugin service runtime; absent in hermetic resolver tests. */
+  preloadPath?: string;
+}
+
+export interface ResolvedMcpStdioCommand {
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+}
+
+/** A literal "bun" descriptor uses the current Bun host when one exists. JIT
+ * standalone binaries expose their embedded Bun CLI through BUN_BE_BUN; AOT has
+ * no CLI and enters the same disk-module loader used by external services. On a
+ * Node host, preserve PATH resolution so an installed Bun remains sufficient.
+ *
+ * The JIT standalone switch is bootstrap-only: `--preload` removes it from the
+ * plugin process environment, otherwise a nested host command spawned by the
+ * MCP server inherits BUN_BE_BUN and the compiled executable is re-entered as
+ * Bun CLI instead of botmux. */
+export function resolveBunMcpCommand(
+  command: string,
+  args: string[],
+  runtime: McpBunHostRuntime = {
+    standalone: isStandaloneBinary(),
+    aot: isAotBinary(),
+    bun: typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined',
+    executable: process.execPath,
+  },
+): ResolvedMcpStdioCommand {
+  if (command !== 'bun') return { command, args };
+  if (runtime.standalone && runtime.aot) {
+    return { command: runtime.executable, args: [AOT_EXTERNAL_SERVICE_SUBCOMMAND, '--no-dotenv', ...args] };
+  }
+  if (runtime.standalone) {
+    const preloadArgs = runtime.preloadPath ? ['--preload', runtime.preloadPath] : [];
+    return { command: runtime.executable, args: [...preloadArgs, ...args], env: { BUN_BE_BUN: '1' } };
+  }
+  return runtime.bun ? { command: runtime.executable, args } : { command, args };
+}
+
+function resolveStdioCommand(descriptor: GatewayDescriptor): ResolvedMcpStdioCommand {
   if (descriptor.server.transport !== 'stdio') throw new Error('not_stdio_server');
   const command = descriptor.server.command.map((part) => {
     if (!part.startsWith('./')) return part;
@@ -356,7 +406,16 @@ function resolveStdioCommand(descriptor: GatewayDescriptor): { command: string; 
     if (!existsSync(target)) throw new Error(`plugin_mcp_command_path_not_found:${descriptor.server.name}:${part}`);
     return target;
   });
-  return { command: command[0], args: command.slice(1) };
+  // Provision the bootstrap-stripping preload only on the JIT standalone path
+  // that actually injects BUN_BE_BUN; node/PATH-bun/AOT do not need it.
+  const runtime: McpBunHostRuntime = {
+    standalone: isStandaloneBinary(),
+    aot: isAotBinary(),
+    bun: typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined',
+    executable: process.execPath,
+  };
+  if (runtime.standalone && !runtime.aot) runtime.preloadPath = ensurePluginServicePreload();
+  return resolveBunMcpCommand(command[0], command.slice(1), runtime);
 }
 
 function uriPrefix(key: string): string {
@@ -570,6 +629,7 @@ export class PluginMcpGateway {
           BOTMUX_PLUGIN_ID: descriptor.pluginId,
           BOTMUX_PLUGIN_DIR: descriptor.pluginDir,
           BOTMUX_PLUGIN_HOME: pluginHome(descriptor.pluginId),
+          ...(resolved.env ?? {}),
           ...(this.env.BOTMUX_SESSION_ID ? { BOTMUX_SESSION_ID: this.env.BOTMUX_SESSION_ID } : {}),
           ...(descriptor.server.protectedEgressPolicy
             && this.protectedEgressSocketPath
