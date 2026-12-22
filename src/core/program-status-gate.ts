@@ -243,6 +243,11 @@ export interface AntigravityInterruptedSettleIdleInput {
    *  settled owner to a different turn, i.e. a newer input cycle owns the
    *  global OSC hold. */
   hasSuccessorIdentity: boolean;
+  /** A queued head is parked behind a shared-Server transcript predecessor
+   *  whose early OSC idle was consumed/lost. The interrupted settle cleared
+   *  that predecessor, so the release need not still see `heldWorking`; all
+   *  the successor/background/passthrough vetoes above still apply. */
+  sharedPredecessorRedrive?: boolean;
 }
 
 /** Decide whether the explicit `antigravity_interrupted` settle may release a
@@ -254,11 +259,11 @@ export function shouldReleaseHeldWorkingAfterAntigravityInterrupted(
   input: AntigravityInterruptedSettleIdleInput,
 ): boolean {
   return input.ownerSettled
-    && input.heldWorking
     && !input.hasPendingBackgroundWork
     && !input.hasUnresolvedBridgeTurn
     && !input.hasPendingLocalPassthrough
-    && !input.hasSuccessorIdentity;
+    && !input.hasSuccessorIdentity
+    && (input.heldWorking || input.sharedPredecessorRedrive === true);
 }
 
 export interface ProgramStatusLeaseRefreshInput {

@@ -29391,6 +29391,10 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
           && activeTurnAuthority.snapshot()?.turnId !== undefined
           && activeTurnAuthority.snapshot()?.turnId !== ownerTurnId)))
       || false;
+    const interruptedSharedPredecessorRedrive = typeof antigravitySharedPredecessorRedriveIsCurrent === 'function'
+      && antigravitySharedPredecessorRedriveIsCurrent()
+      && (typeof antigravitySharedPredecessorUnresolved !== 'function'
+        || !antigravitySharedPredecessorUnresolved());
     if (shouldReleaseHeldWorkingAfterAntigravityInterrupted({
       ownerSettled: owner.finalText !== undefined,
       heldWorking: idleDetector?.programStatusHeldWorking() === true,
@@ -29398,8 +29402,14 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       hasUnresolvedBridgeTurn,
       hasPendingLocalPassthrough,
       hasSuccessorIdentity,
+      sharedPredecessorRedrive: interruptedSharedPredecessorRedrive,
     })) {
-      idleDetector?.fireIdle();
+      if (interruptedSharedPredecessorRedrive
+        && typeof releaseAntigravitySharedPredecessorRedrive === 'function') {
+        releaseAntigravitySharedPredecessorRedrive(idleDetector);
+      } else {
+        idleDetector?.fireIdle();
+      }
     }
     return;
   }
@@ -29647,17 +29657,12 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     hasActiveStartedTurn: codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined),
     sharedPredecessorRedrive,
   })) {
-    idleDetector?.fireIdle();
     if (sharedPredecessorRedrive
-      && typeof clearAntigravitySharedPredecessorRedrive === 'function') {
-      clearAntigravitySharedPredecessorRedrive();
-      // fireIdle() is a no-op when the early idle edge was never consumed (the
-      // detector still reports idle and readiness is already set); the parked
-      // flush itself will not re-run, so kick the queue once. When the edge was
-      // consumed, fireIdle's own onIdle chain re-drives; this microtask is a
-      // serialized backup whose every gate re-checks and whose head is already
-      // dequeued/committed by the winning flush.
-      queueMicrotask(() => { void flushPending(); });
+      && typeof releaseAntigravitySharedPredecessorRedrive === 'function') {
+      // Unified release: clear the episode marker, fire idle, and kick flush.
+      releaseAntigravitySharedPredecessorRedrive(idleDetector);
+    } else {
+      idleDetector?.fireIdle();
     }
   }
   // A surviving pane can already be idle when a replacement worker attaches.
@@ -34714,7 +34719,16 @@ function handleQueuedTurnCancel(requestId: string, turnId: string): void {
     inflightInputs.retireTurn(turnId);
   }
   send({ type: 'queued_turn_cancel_result', requestId, turnId, status });
-  if (removed > 0 && isPromptReady) void flushPending();
+  if (removed > 0) {
+    // A shared-predecessor park is episode-scoped: canceling the parked head
+    // must transfer the wait to the new head (or release immediately if the
+    // predecessor already settled in the race window). Otherwise the marker
+    // stays pinned to the cancelled item and the successor loses its edge.
+    if (typeof refreshAntigravitySharedPredecessorParkAfterHeadChange === 'function') {
+      refreshAntigravitySharedPredecessorParkAfterHeadChange();
+    }
+    if (isPromptReady) void flushPending();
+  }
 }
 
 /** Deliver Ctrl+C only when the daemon's requested turn is still the worker's
@@ -43581,17 +43595,54 @@ function clearAntigravitySharedPredecessorRedrive(): void {
   antigravitySharedPredecessorRedrive = null;
 }
 
-/** The armed wait is still the same worker generation/backend and the exact
- *  parked head is still queued (cancel/coalesce/expiry may have retired it). */
+/** Whether the armed wait still belongs to the current worker generation and
+ *  backend. The marker is an *episode* wait for the shared predecessor, not a
+ *  pin to one queue item: cancelling/coalescing/expiring the parked head moves
+ *  the wait to the new head (see transfer...), and the actual write safety is
+ *  owned by the live queue (a cancelled item is removed and never resurrected
+ *  by the flush kick). A restart/backend replacement invalidates it. */
 function antigravitySharedPredecessorRedriveIsCurrent(): boolean {
   const marker = antigravitySharedPredecessorRedrive;
   if (!marker) return false;
-  if (marker.generation !== cliSpawnGeneration || marker.backend !== backend) return false;
+  return marker.generation === cliSpawnGeneration && marker.backend === backend;
+}
+
+/** Move the episode ownership hint to the current queue head after a
+ *  cancel/coalesce/expiry replaced the parked item (or clear it when empty). */
+function transferAntigravitySharedPredecessorRedrive(): void {
+  const marker = antigravitySharedPredecessorRedrive;
+  if (!marker || !antigravitySharedPredecessorRedriveIsCurrent()) return;
   const head = pendingMessages[0];
-  if (!head) return false;
-  if (marker.turnId !== undefined && head.turnId !== marker.turnId) return false;
-  if (marker.dispatchAttempt !== undefined && head.dispatchAttempt !== marker.dispatchAttempt) return false;
-  return true;
+  marker.turnId = head?.turnId;
+  marker.dispatchAttempt = head?.dispatchAttempt;
+}
+
+/** Terminal-independent release: consume the marker, let the detector publish
+ *  a fresh idle edge (full ready/flush chain), and schedule one serialized
+ *  flush kick for the branch where fireIdle is a no-op because the detector
+ *  still reports idle. Every flush re-checks the busy/ownership gates. */
+function releaseAntigravitySharedPredecessorRedrive(idleDetectorInstance?: IdleDetector | null): void {
+  if (!antigravitySharedPredecessorRedrive) return;
+  clearAntigravitySharedPredecessorRedrive();
+  idleDetectorInstance?.fireIdle();
+  queueMicrotask(() => { void flushPending(); });
+}
+
+/** Re-evaluate the park after a queue-head mutation (cancel/coalesce/expiry).
+ *  Transfers the hint to the new head; if the predecessor already settled in
+ *  the race window, release immediately instead of waiting for another tick. */
+function refreshAntigravitySharedPredecessorParkAfterHeadChange(): void {
+  if (!antigravitySharedPredecessorRedrive) return;
+  if (!antigravitySharedPredecessorRedriveIsCurrent()) {
+    clearAntigravitySharedPredecessorRedrive();
+    return;
+  }
+  transferAntigravitySharedPredecessorRedrive();
+  if (!antigravitySharedPredecessorUnresolved()
+    && !hasAntigravityPendingTasks(antigravityBridgeState())
+    && !(idleDetector?.programStatusHeldBusy?.())) {
+    releaseAntigravitySharedPredecessorRedrive(idleDetector);
+  }
 }
 
 function runtimePtyInputPolicy(): ReturnType<typeof resolvePtyInputPolicy> {

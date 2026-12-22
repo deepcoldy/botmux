@@ -1217,5 +1217,16 @@ describe('Antigravity OSC 7501 busy-probe hold and lost-idle backstop', () => {
     expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, hasPendingBackgroundWork: true })).toBe(false);
     expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, ownerSettled: false })).toBe(false);
     expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, heldWorking: false })).toBe(false);
+    // Consumed/lost early idle + armed shared-predecessor redrive releases even
+    // without heldWorking, but every successor/background veto still applies.
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({
+      ...ok, heldWorking: false, sharedPredecessorRedrive: true,
+    })).toBe(true);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({
+      ...ok, heldWorking: false, sharedPredecessorRedrive: true, hasUnresolvedBridgeTurn: true,
+    })).toBe(false);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({
+      ...ok, heldWorking: false, sharedPredecessorRedrive: true, hasSuccessorIdentity: true,
+    })).toBe(false);
   });
 });

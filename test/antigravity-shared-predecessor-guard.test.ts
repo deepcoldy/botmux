@@ -170,6 +170,15 @@ describe('Antigravity shared-server predecessor park / redrive', () => {
       scope.clearAntigravitySharedPredecessorRedrive = loadWorkerFunction(
         'clearAntigravitySharedPredecessorRedrive', scope,
       );
+      scope.releaseAntigravitySharedPredecessorRedrive = loadWorkerFunction(
+        'releaseAntigravitySharedPredecessorRedrive', scope,
+      );
+      scope.transferAntigravitySharedPredecessorRedrive = loadWorkerFunction(
+        'transferAntigravitySharedPredecessorRedrive', scope,
+      );
+      scope.refreshAntigravitySharedPredecessorParkAfterHeadChange = loadWorkerFunction(
+        'refreshAntigravitySharedPredecessorParkAfterHeadChange', scope,
+      );
       scope.antigravitySharedServerBusy = loadWorkerFunction('antigravitySharedServerBusy', scope);
       scope.runtimePtyInputPolicy = loadWorkerFunction('runtimePtyInputPolicy', scope);
       scope.flushPending = loadWorkerFunction('flushPending', scope);
