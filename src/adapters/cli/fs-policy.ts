@@ -504,13 +504,19 @@ export function accessForPath(rules: readonly FsRule[], path: string): { access:
 }
 
 /**
- * Find last-emitted read carves that are covered by an explicit deny ceiling
+ * Find last-emitted read carves that OVERLAP an explicit deny ceiling
  * (operator `sandboxPaths.deny`, mandatory, or protected credential roots).
+ * Overlap is BIDIRECTIONAL:
+ *  - the deny is an ancestor of (or equal to) the carve: the carve allow would
+ *    pierce the deny ceiling;
+ *  - the deny is a DESCENDANT of the carve: the whole-subtree carve allow,
+ *    emitted last, would re-open a path the operator explicitly denied inside
+ *    the carve root (R16 probe: carve `…/extensions`, deny `…/extensions/private`).
  *
  * Seatbelt applies the LAST matching rule and the Darwin scratch profile emits
- * `finalReadOnlyCarvePaths` AFTER the stage-5 denies, so a carve that overlaps
- * such a deny would re-open the denied path. That must never happen: callers
- * either fail closed on the conflict or drop the carve.
+ * `finalReadOnlyCarvePaths` AFTER the stage-5 denies, so either shape would let
+ * the carve override the deny. Callers must fail closed on the conflict or make
+ * the deny win at emission.
  *
  * The broad INTERNAL authority/HOME seal is deliberately NOT passed as
  * `denyRoots` — these verified carves exist to be the narrow, trust-checked
@@ -529,7 +535,7 @@ export function findCarveDenyConflicts(
   for (const rawCarve of carveRoots) {
     const carve = normalizeFsPath(rawCarve);
     if (!carve) continue;
-    const deny = normalizedDenies.find(root => coversPath(root, carve));
+    const deny = normalizedDenies.find(root => coversPath(root, carve) || coversPath(carve, root));
     if (deny && !seen.has(`${carve}\u0000${deny}`)) {
       seen.add(`${carve}\u0000${deny}`);
       conflicts.push({ carve, deny });
@@ -2038,9 +2044,10 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     const first = verifiedDenyConflicts[0]!;
     throw new FsPolicyConfigError(
       'verified-root-deny-conflict',
-      `trust-verified Pi extension root ${first.carve} is covered by an explicit sandbox deny ${first.deny}; `
+      `trust-verified Pi extension root ${first.carve} overlaps an explicit sandbox deny ${first.deny} `
+      + '(the deny is either an ancestor ceiling or a path nested inside the extension root); '
       + 'explicit/mandatory/protected denies take precedence over the botmux-managed extension grant. '
-      + 'Remove the covering deny from sandboxPaths.deny / scratchDenyPaths (or the credential containment root) '
+      + 'Remove the overlapping entry from sandboxPaths.deny / scratchDenyPaths (or the credential containment root) '
       + 'or move the denied path away from the botmux pi-skills/extensions root.',
     );
   }

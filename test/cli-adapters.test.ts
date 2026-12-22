@@ -3338,6 +3338,20 @@ describe('pi buildArgs', () => {
     });
     expect(covered).not.toContain(`(allow file-read* (subpath "${extDir}"))`);
 
+    // R16: a deny NESTED inside the carve root is re-asserted AFTER the whole
+    // subtree carve allow so last-match keeps the nested deny effective.
+    const nested = `${extDir}/private`;
+    const nestedProfile = buildMacScratchProfile({
+      writable: ['/tmp/clone'],
+      fileDenyPaths: [nested],
+      denyPrecedenceCarvePaths: [extDir],
+    });
+    const nestedLines = nestedProfile;
+    const carveAllowIdx = nestedLines.lastIndexOf(`(allow file-read* (subpath "${extDir}"))`);
+    const nestedDenyIdx = nestedLines.lastIndexOf(`(deny file-read* (subpath "${nested}"))`);
+    expect(carveAllowIdx).toBeGreaterThanOrEqual(0);
+    expect(nestedDenyIdx).toBeGreaterThan(carveAllowIdx);
+
     // The broad stage-2 authority seal is NOT a fileDenyPath: the carve still
     // emits and pierces it (the sanctioned non-secret extension exception).
     const pierced = buildMacScratchProfile({

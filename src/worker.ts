@@ -55651,9 +55651,10 @@ async function spawnCliBody(
       const first = piScratchCarveConflicts[0]!;
       throw new Error(
         `[scratch-sandbox] refusing to start ${cfg.cliId} session ${cfg.sessionId}: `
-        + `botmux-managed Pi extension root ${first.carve} is covered by a scratch deny ${first.deny}; `
+        + `botmux-managed Pi extension root ${first.carve} overlaps a scratch deny ${first.deny} `
+        + '(ancestor ceiling or a deny nested inside the extension root); '
         + 'explicit/protected/mandatory denies take precedence over the extension carve. '
-        + 'Remove the covering entry from scratchDenyPaths/sandboxPaths.deny or move the extension root.',
+        + 'Remove the overlapping entry from scratchDenyPaths/sandboxPaths.deny or move the extension root.',
       );
     }
     const scratchBytedcliDenyPaths = hostBytedcliCredentialPaths(scratchHome, scratchBytedcliMask).map(scratchCanonical);

@@ -347,6 +347,19 @@ export function buildMacScratchProfile(input: {
     lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
   }
+  // A hard deny NESTED inside a surviving carve (e.g. operator denies
+  // `<ext>/private` while the carve opens `<ext>`) would otherwise be overridden
+  // by the whole-subtree carve allow emitted just above (last-match-wins).
+  // Re-assert every such nested deny AFTER the carve allows so the deny wins.
+  // The worker fails closed on this bidirectional overlap before reaching the
+  // profile; this keeps the pure builder correct for direct callers too.
+  const nestedHardDenies = hardDenyRoots.filter((deny) =>
+    effectiveDenyPrecedenceCarves.some((carve) =>
+      deny !== carve && deny.startsWith(carve.endsWith(sep) ? carve : `${carve}${sep}`)));
+  for (const raw of nestedHardDenies) {
+    lines.push(`(deny file-read* (subpath "${escSb(raw)}"))`);
+    lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
+  }
   // A subpath read carve is not enough for realpath()/canonicalize: the loader
   // lstats every ancestor, and a broad `deny file-read*` seal on e.g. ~/.botmux
   // denies that metadata walk before the deep allow is reached. Re-open METADATA

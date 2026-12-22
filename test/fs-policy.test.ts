@@ -2738,13 +2738,18 @@ describe('buildFsPolicy — assistant mode (per-owner USER_HOME)', () => {
 describe('verified extension carve vs explicit deny precedence', () => {
   const extRoot = '/Users/u/.botmux/pi-skills/extensions';
 
-  it('findCarveDenyConflicts reports exact and ancestor covering denies only', () => {
+  it('findCarveDenyConflicts detects overlap in both directions (ancestor and nested deny)', () => {
     expect(findCarveDenyConflicts([extRoot], [extRoot])).toEqual([{ carve: extRoot, deny: extRoot }]);
+    // Deny is an ANCESTOR of the carve (ceiling the carve would pierce).
     expect(findCarveDenyConflicts([extRoot], ['/Users/u/.botmux/pi-skills'])).toEqual([
       { carve: extRoot, deny: '/Users/u/.botmux/pi-skills' },
     ]);
-    // A deny that is a descendant or an unrelated sibling does not cover the carve.
-    expect(findCarveDenyConflicts([extRoot], [`${extRoot}/nested`, '/Users/u/.botmux/other'])).toEqual([]);
+    // R16: a deny NESTED inside the carve root is also a conflict — the
+    // whole-subtree final allow would otherwise re-open it.
+    const nested = `${extRoot}/private`;
+    expect(findCarveDenyConflicts([extRoot], [nested])).toEqual([{ carve: extRoot, deny: nested }]);
+    // An unrelated sibling does not overlap.
+    expect(findCarveDenyConflicts([extRoot], ['/Users/u/.botmux/other'])).toEqual([]);
     // Segment-boundary safe: /Users/u/.botmux2 must not cover /Users/u/.botmux.
     expect(findCarveDenyConflicts([extRoot], ['/Users/u/.botmux2'])).toEqual([]);
   });
@@ -2765,15 +2770,31 @@ describe('verified extension carve vs explicit deny precedence', () => {
     }
   });
 
+  it('refuses when a user deny is nested inside the verified root (R16)', () => {
+    const nested = `${extRoot}/private`;
+    const options = ctx({
+      verifiedReadonlyRoots: [extRoot],
+      userPaths: { readWrite: [], readOnly: [], deny: [nested] },
+    });
+    try {
+      buildFsPolicy(options);
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsPolicyConfigError);
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain(nested);
+    }
+  });
+
   it('refuses on a covering mandatory or protected deny', () => {
     expect(() => buildFsPolicy(ctx({
       verifiedReadonlyRoots: [extRoot],
       mandatoryDenyPaths: ['/Users/u/.botmux/pi-skills'],
-    }))).toThrowError(/verified-root-deny-conflict|covered by an explicit sandbox deny/);
+    }))).toThrowError(/overlaps an explicit sandbox deny/);
     expect(() => buildFsPolicy(ctx({
       verifiedReadonlyRoots: [extRoot],
       protectedDenyPaths: [extRoot],
-    }))).toThrowError(/covered by an explicit sandbox deny/);
+    }))).toThrowError(/overlaps an explicit sandbox deny/);
   });
 
   it('still emits the carve through the broad internal HOME authority seal (the non-secret extension exception)', () => {
