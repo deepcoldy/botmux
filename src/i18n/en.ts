@@ -831,6 +831,7 @@ export const messages: Record<string, string> = {
   'cmd.personalSubstitute.owner_only': '⚠️ Only the configured personal-substitute owner can pause or resume owner-identity replies.',
   'cmd.personalSubstitute.paused': '⏸️ Personal owner-identity replies are paused in this chat. Explicit trigger prefixes cannot bypass this pause.',
   'cmd.personalSubstitute.resumed': '▶️ Personal owner-identity replies resumed in this chat. Trigger, presence and external-chat rules still apply.',
+  'cmd.personalSubstitute.platform_p2p_unsupported': 'The central-platform AI substitute transport does not support personal DMs: the target Bot cannot join a two-person chat. Use a group containing the target Bot, or switch to the plugin bridge transport.',
   'cmd.stop.sent': '⏹ Stop signal sent (^C), session kept alive',
   'cmd.stop.fork_pending': 'The fork is still initializing; no stop signal was sent. Wait for it to finish, or use /close to cancel this new session. The original session is preserved.',
   'cmd.stop.unsupported': '⚠️ /stop is not supported for this CLI mode (experimental RPC input / remote backend). Use /close to end the session.',

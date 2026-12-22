@@ -1,4 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  readGlobalConfig,
+  writePersonalSubstituteConfig,
+  writePersonalSubstituteMigrationConfig,
+} from '../src/global-config.js';
 import { migratePersonalSubstitute, type PersonalSubstituteMigrationDeps } from '../src/services/personal-substitute-migration.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 
@@ -179,5 +187,63 @@ describe('personal substitute one-click migration', () => {
     expect(result.config.keywords).toBeUndefined();
     expect(result.config).not.toHaveProperty('pauseCommand');
     expect(result.config).not.toHaveProperty('resumeCommand');
+  });
+  it('reuses the platform capability gate before any migration write', async () => {
+    const bots = [bot('cli_a', true)];
+    const h = harness(bots);
+    const validatePlatform = vi.fn(async () => ({ ok: false as const, error: 'personalSubstitute_platform_unavailable' }));
+    h.deps.validatePlatform = validatePlatform;
+    await expect(migratePersonalSubstitute({
+      targetBotAppId: 'cli_a',
+      config: {
+        enabled: true, targetBotAppId: 'cli_a', transport: 'platform',
+        targets: [{ openId: 'ou_new' }], readOnlyTools: true,
+      },
+    }, h.deps)).rejects.toThrow('personalSubstitute_platform_unavailable');
+    expect(validatePlatform).toHaveBeenCalledOnce();
+    expect(h.calls).toEqual([]);
+    expect(bots[0].substituteMode.replyAsOwner).toBe(true);
+  });
+
+  it('rejects an operator disable that lands while platform validation is waiting', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-migration-intervention-'));
+    const configPath = join(directory, 'config.json');
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', configPath);
+    const bots = [bot('cli_a', true)];
+    const h = harness(bots);
+    let release!: () => void;
+    const validation = new Promise<{ ok: true }>(resolve => { release = () => resolve({ ok: true }); });
+    h.deps.validatePlatform = vi.fn(() => validation);
+    h.deps.readCurrent = () => readGlobalConfig({ fresh: true }).personalSubstitute;
+    h.deps.writeGlobal = (config, expectedCurrent) => {
+      writePersonalSubstituteMigrationConfig(config, { current: expectedCurrent });
+    };
+    try {
+      writePersonalSubstituteConfig({
+        enabled: true, targetBotAppId: 'cli_a', transport: 'platform',
+        targets: [{ openId: 'ou_cli_a' }], readOnlyTools: true,
+      });
+      const pending = migratePersonalSubstitute({
+        targetBotAppId: 'cli_a',
+        config: {
+          enabled: true, targetBotAppId: 'cli_a', transport: 'platform',
+          targets: [{ openId: 'ou_cli_a' }], readOnlyTools: true,
+        },
+      }, h.deps);
+      await vi.waitFor(() => expect(h.deps.validatePlatform).toHaveBeenCalledOnce());
+      // A same-target operator disable used to be overwritten after the await.
+      writePersonalSubstituteConfig({
+        enabled: false, targetBotAppId: 'cli_a', transport: 'platform',
+        targets: [{ openId: 'ou_cli_a' }], readOnlyTools: true,
+      });
+      release();
+      await expect(pending).rejects.toThrow('personalSubstitute_config_changed');
+      expect(readGlobalConfig({ fresh: true }).personalSubstitute).toMatchObject({ enabled: false });
+      expect(h.calls).toEqual([]);
+      expect(bots[0].substituteMode.replyAsOwner).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

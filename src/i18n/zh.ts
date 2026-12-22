@@ -829,6 +829,7 @@ export const messages: Record<string, string> = {
   'cmd.personalSubstitute.owner_only': '⚠️ 只有配置的个人替身本人可以暂停或恢复本人代答。',
   'cmd.personalSubstitute.paused': '⏸️ 已暂停本会话的个人替身本人代答。显式触发前缀也不会绕过此暂停。',
   'cmd.personalSubstitute.resumed': '▶️ 已恢复本会话的个人替身本人代答；其它触发、静默和外群规则仍然生效。',
+  'cmd.personalSubstitute.platform_p2p_unsupported': 'AI 分身的中心化平台通道暂不支持个人私聊：目标 Bot 无法进入两人私聊。请改用目标 Bot 所在的群聊，或切换到插件桥接通道。',
   'cmd.stop.sent': '⏹ 已发送停止信号（^C），会话保留',
   'cmd.stop.fork_pending': '分叉仍在初始化，停止信号尚未发送。请等待分叉完成，或用 /close 取消这个新会话；原会话会保留。',
   'cmd.stop.unsupported': '⚠️ 当前 CLI 模式不支持 /stop（实验性 RPC 输入 / 远程后端），请用 /close 关闭会话',
