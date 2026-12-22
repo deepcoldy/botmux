@@ -1192,3 +1192,21 @@ describe('boundedPublicCommentary memory-citation filtering', () => {
       .toBeUndefined();
   });
 });
+
+describe('字符 cap 边界', () => {
+  it('commentary 第 399 个码点已是 … 时不叠加合成省略号', () => {
+    const out = boundedPublicCommentary('A'.repeat(398) + '…' + 'B'.repeat(10));
+    expect(out?.endsWith('A…')).toBe(true);
+    expect(out?.endsWith('……')).toBe(false);
+  });
+
+  it('完成态思考文本的字符 cap 不切开代理对', () => {
+    const text = 'A'.repeat(1998) + '😀' + '…' + 'Z'.repeat(5);
+    const collector = new CodexAppCotCollector();
+    const out = collector.observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: [text] },
+    });
+    const joined = out.map(e => e.text).join('');
+    expect(joined).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/);
+  });
+});
