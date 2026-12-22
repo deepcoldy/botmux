@@ -73,6 +73,13 @@ export interface DarwinProcArgs {
   env: Record<string, string>;
 }
 
+/** Same inherited pipe endpoint, not its peer endpoint. */
+export function parseDarwinPipeFdIdentity(buf: Uint8Array): string | undefined {
+  if (buf.byteLength !== 208) return undefined;
+  const handle = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getBigUint64(176, true);
+  return handle === 0n ? undefined : 'pipe:' + handle;
+}
+
 /** File identity from the mapped vnode, NOT stat(proc_pidpath(pid)). */
 export interface DarwinExecutableVnode {
   path: string;
@@ -99,6 +106,7 @@ export interface DarwinLibprocProvider {
   readProcessParentInfo?(pid: number): DarwinProcessParentInfo | 'gone' | undefined;
   listProcessSocketFds(pid: number): number[] | 'overflow' | undefined;
   readProcessSocketFdInfo(pid: number, fd: number): DarwinSocketFdEntry | undefined;
+  readProcessPipeFdIdentity?(pid: number, fd: number): string | undefined;
   readProcessPath(pid: number): string | undefined;
   readProcessArgsAndEnv(pid: number): DarwinProcArgs | undefined;
 }
@@ -637,6 +645,13 @@ function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
       return parseDarwinSocketFdInfo(fd, sockScratch);
     },
 
+    readProcessPipeFdIdentity(pid: number, fd: number): string | undefined {
+      if (!Number.isSafeInteger(pid) || pid <= 1 || !Number.isSafeInteger(fd) || fd < 0) return undefined;
+      const buf = new Uint8Array(208);
+      const got = ffi.proc_pidfdinfo(pid, fd, 6, ffi.ptr(buf), buf.length);
+      return got === buf.length ? parseDarwinPipeFdIdentity(buf) : undefined;
+    },
+
     readProcessPath(pid: number): string | undefined {
       if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
       pathScratch.fill(0);
@@ -783,7 +798,23 @@ const addChild = (map, ppid, pid) => {
   if (arr) arr.push(pid); else map.set(ppid, [pid]);
 };
 const op = process.argv[1];
-if (op === 'bsd') {
+if (op === 'stdio') {
+  const pid = Number(process.argv[2]), fd = Number(process.argv[3]);
+  const pipe = new Uint8Array(208);
+  let identity = null;
+  if (lib.symbols.proc_pidfdinfo(pid, fd, 6, ptr(pipe), pipe.length) === pipe.length) {
+    const handle = new DataView(pipe.buffer).getBigUint64(176, true);
+    if (handle !== 0n) identity = 'pipe:' + handle;
+  }
+  if (!identity) {
+    const socket = new Uint8Array(792);
+    if (lib.symbols.proc_pidfdinfo(pid, fd, 3, ptr(socket), socket.length) === socket.length) {
+      const v = new DataView(socket.buffer), pcb = v.getBigUint64(168, true);
+      if (pcb !== 0n) identity = 'socket:' + v.getBigUint64(32, true) + ':' + pcb;
+    }
+  }
+  console.log(JSON.stringify(identity));
+} else if (op === 'bsd') {
   console.log(JSON.stringify(readBsd(Number(process.argv[2]))));
 } else if (op === 'path') {
   const pid = Number(process.argv[2]);
@@ -1141,6 +1172,20 @@ export function darwinReadLiveProcessBsdInfo(
     startTvsec: BigInt(raw.startTvsec),
     startTvusec: BigInt(raw.startTvusec),
   };
+}
+
+/** Kernel identity for a pipe/socket endpoint used by an inherited RPC fd. */
+export function darwinReadProcessStdioIdentity(pid: number, fd: number): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || !Number.isSafeInteger(fd) || fd < 0) return undefined;
+  const provider = getInProcessDarwinProvider();
+  if (provider) {
+    const pipe = provider.readProcessPipeFdIdentity?.(pid, fd);
+    if (pipe) return pipe;
+    const socket = provider.readProcessSocketFdInfo(pid, fd);
+    return socket && socket.pcb !== 0n ? 'socket:' + socket.inode + ':' + socket.pcb : undefined;
+  }
+  const raw = runNodeBunBridgeSync(['stdio', String(pid), String(fd)]);
+  return typeof raw === 'string' && /^(pipe:[1-9][0-9]*|socket:[0-9]+:[1-9][0-9]*)$/.test(raw) ? raw : undefined;
 }
 
 /** Read executable path on Darwin via `proc_pidpath`. */
