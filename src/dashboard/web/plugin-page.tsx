@@ -14,7 +14,6 @@ import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
 import { RefreshIconButton } from './dashboard-components.js';
 import type { PluginMarketEntry, PluginInstallPlan } from '../plugin-market.js';
-import './plugin-market.css';
 
 interface DashboardPluginEntry {
   pluginId: string;

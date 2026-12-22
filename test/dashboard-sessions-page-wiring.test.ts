@@ -101,6 +101,17 @@ describe('sessions page wiring', () => {
     expect(search).toHaveBeenCalledTimes(1);
   });
 
+  it('queries full session content for the sessions-page search owner', async () => {
+    stubBrowser();
+    vi.useFakeTimers();
+    const search = vi.spyOn(store, 'searchContent').mockResolvedValue(undefined);
+    store.replaceSessionsSnapshot([{ sessionId: 'sample', status: 'working', workerPid: 101 }], { closedCursor: null, closedTotal: 0 });
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SessionsPage)); });
+    await act(async () => { renderer!.root.findByProps({ name: 'q' }).props.onChange({ currentTarget: { value: 'transcript phrase' } }); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(search).toHaveBeenCalledExactlyOnceWith('transcript phrase', 'sessions');
+  });
+
   it('cancels a pending closed-history search when a task filter is applied before its debounce expires', async () => {
     stubBrowser();
     vi.useFakeTimers();

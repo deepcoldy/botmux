@@ -13911,7 +13911,16 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     && (action === 'pause' || action === 'remove' || action === 'done')) || botPolicyTopicManager;
   if (!hostAdmin && !currentHumanAdmin && !currentHumanTalkerOwner && !providerActorAdmin
     && !potentialScheduledSelfManager) {
-    return jsonRes(res, 403, { ok: false, error: 'schedule_mutation_current_human_required' });
+    // Distinguish an authenticated human who lacks operator/creator permission
+    // from a turn with no current human (bot/scheduled turn): returning
+    // `current_human_required` when a human actually spoke misleads both the
+    // agent and the user into thinking the thread lost human binding.
+    return jsonRes(res, 403, {
+      ok: false,
+      error: currentHuman
+        ? 'schedule_mutation_operator_denied'
+        : 'schedule_mutation_current_human_required',
+    });
   }
   if (!authority) return jsonRes(res, 404, { ok: false, error: 'schedule_not_found' });
   if (potentialScheduledSelfManager && action === 'remove' && authority.state === 'revoked') {
@@ -31142,7 +31151,7 @@ function deliverPassthroughToExistingSession(
     // A failed IPC enqueue must not replace the business turn's reply binding.
     // beginReplyTargetTurn replaces its maps rather than mutating the old maps.
     const sessionBindingKeys = ['quoteTargetId', 'quoteTargetSenderOpenId', 'quoteTargetSenderIsBot',
-      'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough', 'replyThreadAliases',
+      'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough', 'replyTargetsEvictedAt', 'replyThreadAliases',
       'currentReplyTarget', 'lastCallerOpenId'];
     const savedBinding = [
       ...sessionBindingKeys.map(key => ({ target: ds.session, key, descriptor: Object.getOwnPropertyDescriptor(ds.session, key) })),

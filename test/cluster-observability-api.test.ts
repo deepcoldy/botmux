@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { createDurableReplicaPoolRegistry } from '../src/services/durable-replica-pool.js';
@@ -205,6 +205,42 @@ describe('cluster observability and readiness HTTP API', () => {
       await handleClusterObservabilityApi(b.req, rBad.res, b.url, { ...authDeps, jsonRes: rBad.jsonRes });
       expect(rBad.read().status).toBe(400);
     }
+  });
+
+  it('never resolves the lazy versionTag thunk for paths outside /api/cluster/*', async () => {
+    const versionTag = vi.fn(() => '3.60.0');
+    const deps = {
+      coordinationMode: 'disabled' as const,
+      localReplicaId: 'local-1',
+      localFallback: {
+        localReplicaId: 'local-1',
+        versionTag,
+        startedAt: 1_000,
+        listLocalBots: () => [{ larkAppId: 'cli_local', activeSessions: 1, activeTurns: 0 }],
+      },
+      isAuthorized: () => true,
+      jsonRes: () => {},
+    };
+
+    // Ordinary request to an unrelated path: the handler declines before any
+    // fallback snapshot (and therefore the version derivation) is touched.
+    const miss = makeReq('GET', '/api/schedules');
+    expect(await handleClusterObservabilityApi(miss.req, {} as ServerResponse, miss.url, deps)).toBe(false);
+    expect(versionTag).not.toHaveBeenCalled();
+
+    // A cluster path with a different prefix segment is likewise a miss.
+    const clusterMiss = makeReq('GET', '/api/cluster/nope');
+    expect(await handleClusterObservabilityApi(clusterMiss.req, {} as ServerResponse, clusterMiss.url, deps)).toBe(false);
+    expect(versionTag).not.toHaveBeenCalled();
+
+    // Positive control: the authorized local-fallback overview resolves the
+    // thunk exactly once and embeds the tag.
+    const rOk = makeRes();
+    const ok = makeReq('GET', '/api/cluster/overview');
+    await handleClusterObservabilityApi(ok.req, rOk.res, ok.url, { ...deps, jsonRes: rOk.jsonRes });
+    expect(rOk.read().status).toBe(200);
+    expect(versionTag).toHaveBeenCalledTimes(1);
+    expect(rOk.read().body).toContain('"versionTag":"3.60.0"');
   });
 
   it('serves primary cluster overview, Prometheus/JSON metrics, schedule claims, and 503 on total store outage', async () => {
