@@ -511,7 +511,7 @@ export function accessForPath(rules: readonly FsRule[], path: string): { access:
  *    pierce the deny ceiling;
  *  - the deny is a DESCENDANT of the carve: the whole-subtree carve allow,
  *    emitted last, would re-open a path the operator explicitly denied inside
- *    the carve root (R16 probe: carve `…/extensions`, deny `…/extensions/private`).
+ *    the carve root (e.g. carve `…/extensions`, deny `…/extensions/private`).
  *
  * Seatbelt applies the LAST matching rule and the Darwin scratch profile emits
  * `finalReadOnlyCarvePaths` AFTER the stage-5 denies, so either shape would let
@@ -2057,7 +2057,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // These are preset denies, NOT the generic botmux-home seal: the default Pi
   // root sits under ~/.botmux/pi-skills and never overlaps them, but a custom
   // BOTMUX_HOME/SESSION_DATA_DIR pointed at e.g. ~/.ssh puts the carve inside a
-  // baseline-denied credential tree (R18). Include them explicitly because the
+  // baseline-denied credential tree. Include them explicitly because the
   // same path may be re-sourced to 'mandatory' after merging with botmuxRoots.
   const baselineDenyPaths = baselineDeniedHostPaths(ctx.platform, ctx.homeDir);
 

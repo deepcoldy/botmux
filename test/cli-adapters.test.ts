@@ -59,9 +59,10 @@ import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapters/cli/traex.js';
 import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, ownerIsTrusted, extractAllPiExtensionArgvPaths, classifyVerifiedExtensionDir, resolveVerifiedPiExtensionRoots, isDaemonOwnedInitialPromptExtension, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from '../src/adapters/cli/pi-turn-boundary-extension-data.js';
+import { PI_INITIAL_PROMPT_EXTENSION_SOURCE } from '../src/adapters/cli/pi-initial-prompt-extension-data.js';
 import { preparePiInitialPromptArg } from '../src/adapters/cli/pi-initial-prompt.js';
 import { buildFsPolicy, accessForPath } from '../src/adapters/cli/fs-policy.js';
-import { buildMacScratchProfile } from '../src/adapters/backend/scratch-sandbox-darwin.js';
+import { buildMacScratchProfile, scratchCarveDenyConflictEnforced } from '../src/adapters/backend/scratch-sandbox-darwin.js';
 import registerBotmuxTurnBoundaryExtension from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { createCopilotAdapter } from '../src/adapters/cli/copilot.js';
 import { createOhMyPiAdapter, ompSessionDir, OMP_PLUGIN_DIR, parseOmpModelsJson } from '../src/adapters/cli/oh-my-pi.js';
@@ -2911,7 +2912,7 @@ describe('pi buildArgs', () => {
   });
 
   it('tightens a world-writable extensions directory so a later writer cannot swap the hash file', () => {
-    // Kimi R3: a pre-created 0777 extensions dir lets another local writer
+    // A pre-created 0777 extensions dir lets another local writer rename or
     // rename-replace the hash file in the window after materialize returns and
     // before pi loads it. We own the dir, so strip group/other write bits.
     const fence = process.env.__TEST_DATA_DIR_FENCE;
@@ -2959,7 +2960,7 @@ describe('pi buildArgs', () => {
   });
 
   it('returns undefined and keeps the wrong-content file when the atomic write fails', () => {
-    // Fault-injection regression (Kimi R3): deleting the final strict verification
+    // Fault-injection regression: deleting the final strict verification
     // would make the catch path return a readable-but-wrong extension. Force the
     // commit to fail after a wrong-content leaf is already present.
     const fence = process.env.__TEST_DATA_DIR_FENCE;
@@ -3049,7 +3050,7 @@ describe('pi buildArgs', () => {
     const customRoot = mkdtempSync(join(fence!, 'pi-home-unsafe-'));
     const prevDataDir = process.env.SESSION_DATA_DIR;
     process.env.SESSION_DATA_DIR = join(customRoot, 'data');
-    chmodSync(customRoot, 0o775); // group-writable user root (Kimi R4 case)
+    chmodSync(customRoot, 0o775); // group-writable user root
     try {
       const result = materializePiTurnBoundaryExtension();
       expect(result).toBeUndefined();
@@ -3120,7 +3121,7 @@ describe('pi buildArgs', () => {
   });
 
   it('does not chmod a non-directory extensions entry; returns undefined and preserves its mode', () => {
-    // Kimi R7: the repair branch must require st.isDirectory(). A regular file
+    // The repair branch must require st.isDirectory(). A regular file
     // named `extensions` (even owned by us, mode 0666) is untrusted and must not
     // be mutated to 0644; materialization hard-refuses rather than rewriting it.
     const fence = process.env.__TEST_DATA_DIR_FENCE;
@@ -3193,7 +3194,7 @@ describe('pi buildArgs', () => {
   });
 
   it('audits ancestors beyond a 64-level walk window and rejects a deep 0777 ancestor', () => {
-    // Kimi finding: an ancestor-walk capped at 64 iterations could stop before the
+    // An ancestor-walk capped at 64 iterations could stop before the
     // filesystem root and miss a world-writable ancestor ~72 levels up, letting
     // another user move the subtree. The full top-down audit must catch it.
     const fence = process.env.__TEST_DATA_DIR_FENCE;
@@ -3296,7 +3297,7 @@ describe('pi buildArgs', () => {
   });
 
   it('emits the verified extension dir as a last-emitted macOS read-only carve', () => {
-    // Kimi #3: the Darwin scratch HOME seal must not hide the extension. The
+    // The Darwin scratch HOME seal must not hide the extension. The
     // finalReadOnlyCarvePaths are emitted AFTER the seal as allow file-read +
     // deny write; assert the exact subpath is present in the SBPL.
     const extDir = '/Users/u/.botmux/pi-skills/extensions';
@@ -3339,7 +3340,7 @@ describe('pi buildArgs', () => {
     });
     expect(covered).not.toContain(`(allow file-read* (subpath "${extDir}"))`);
 
-    // R16: a deny NESTED inside the carve root is re-asserted AFTER the whole
+    // A deny NESTED inside the carve root is re-asserted AFTER the whole
     // subtree carve allow so last-match keeps the nested deny effective.
     const nested = `${extDir}/private`;
     const nestedProfile = buildMacScratchProfile({
@@ -3372,6 +3373,32 @@ describe('pi buildArgs', () => {
     expect(native).toContain('(allow file-read* (subpath "/Users/u/.local/share/bytedcli/data/meego_config.json"))');
   });
 
+  it('re-emits an authority deny NESTED inside the carve after the allow, but keeps a broad ancestor seal pierced', () => {
+    const extDir = '/Users/u/.botmux/pi-skills/extensions';
+    // An authority seal nested inside the carve must be re-denied last.
+    const nestedAuthority = `${extDir}/secret-store`;
+    const profile = buildMacScratchProfile({
+      writable: ['/tmp/clone'],
+      authorityRootDenies: ['/Users/u/.botmux', nestedAuthority],
+      denyPrecedenceCarvePaths: [extDir],
+    });
+    const carveAllowIdx = profile.lastIndexOf(`(allow file-read* (subpath "${extDir}"))`);
+    const nestedDenyIdx = profile.lastIndexOf(`(deny file-read* (subpath "${nestedAuthority}"))`);
+    expect(carveAllowIdx).toBeGreaterThanOrEqual(0);
+    expect(nestedDenyIdx).toBeGreaterThan(carveAllowIdx);
+    // The broad ~/.botmux ANCESTOR seal is not re-emitted after the carve: the
+    // carve keeps its narrow piercing of that seal.
+    const broadAncestorDenyIdx = profile.lastIndexOf('(deny file-read* (subpath "/Users/u/.botmux"))');
+    expect(broadAncestorDenyIdx).toBeLessThan(carveAllowIdx);
+  });
+
+  it('enforces the scratch carve/deny conflict only on fresh Darwin profiles', () => {
+    expect(scratchCarveDenyConflictEnforced('darwin', false)).toBe(true);
+    expect(scratchCarveDenyConflictEnforced('darwin', true)).toBe(false);
+    expect(scratchCarveDenyConflictEnforced('linux', false)).toBe(false);
+    expect(scratchCarveDenyConflictEnforced('linux', true)).toBe(false);
+  });
+
   it('extracts the --extension value(s) from the final argv in both forms', () => {
     expect(extractAllPiExtensionArgvPaths(['--session-id', 's', '--extension', '/x/h.js'])).toEqual(['/x/h.js']);
     expect(extractAllPiExtensionArgvPaths(['--extension=/x/h.js', '--other'])).toEqual(['/x/h.js']);
@@ -3401,8 +3428,8 @@ describe('pi buildArgs', () => {
     expect(extractAllPiExtensionArgvPaths(['--no-extensions'])).toEqual([]);
   });
 
-  it('is option-arity aware: skips value tokens of --name/--model/-n etc. even when they look like flags (R18)', () => {
-    // Kimi R18: Pi treats the token as --name's value and exits 0; it is not an
+  it('is option-arity aware: skips value tokens of --name/--model/-n etc. even when they look like flags', () => {
+    // Pi treats the token as --name's value and exits 0; it is not an
     // extension flag.
     expect(extractAllPiExtensionArgvPaths([
       '--name', '--extension=/tmp/title.js', '--version',
@@ -3442,9 +3469,9 @@ describe('pi buildArgs', () => {
   });
 
   it('does not throw on unrecognized extensions in lenient (persistent-reattach) mode', () => {
-    // R18 recovery point: a reattach launches no new Pi process, so the
-    // fresh-launch guard must not block recovery even if rebuilt argv carries an
-    // extra extension (e.g. one the live pane was started with).
+    // A reattach launches no new Pi process, so the fresh-launch guard must not
+    // block recovery even if rebuilt argv carries an extra extension (e.g. one
+    // the live pane was started with).
     expect(() => resolveVerifiedPiExtensionRoots(
       ['--extension', '/tmp/old-custom.js'], { strict: false },
     )).not.toThrow();
@@ -3539,9 +3566,9 @@ describe('pi buildArgs', () => {
   });
 
   it('absolute-izes a relative SESSION_DATA_DIR so the daemon initial-prompt extension passes the guard', () => {
-    // Kimi R17 #3: a relative data root produced relative extension/root paths,
-    // which the daemon-owned guard rejected AND the child (different cwd) could
-    // not resolve. Prepare must absolute-ize every path at the entry.
+    // A relative data root produced relative extension/root paths, which the
+    // daemon-owned guard rejected AND the child (different cwd) could not
+    // resolve. Prepare must absolute-ize every path at the entry.
     const fence = process.env.__TEST_DATA_DIR_FENCE;
     expect(fence).toBeTruthy();
     const customRoot = mkdtempSync(join(fence!, 'pi-rel-root-'));
@@ -3569,6 +3596,56 @@ describe('pi buildArgs', () => {
     }
   });
 
+  it('rejects a pre-existing symlink alias at the initial-prompt session dir instead of writing through it', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-symlink-dir-'));
+    const dataDir = join(customRoot, 'data');
+    const promptsRoot = join(dataDir, 'pi-initial-prompts');
+    const sessionDir = join(promptsRoot, 'sessAlias');
+    const targetDir = join(customRoot, 'alias-target');
+    mkdirSync(promptsRoot, { recursive: true });
+    mkdirSync(targetDir, { recursive: true });
+    symlinkSync(targetDir, sessionDir);
+    try {
+      expect(() => preparePiInitialPromptArg({
+        prompt: 'z'.repeat(5000), sessionId: 'sessAlias', sessionDataDir: dataDir,
+      })).toThrow(/untrusted\/symlinked/);
+      // The alias target must not have received the extension/prompt writes.
+      expect(existsSync(join(targetDir, 'pi-initial-prompt-extension.mjs'))).toBe(false);
+      expect(existsSync(join(targetDir, 'initial.prompt.md'))).toBe(false);
+    } finally {
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('safely replaces a pre-existing symlinked leaf rather than writing through it', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-symlink-leaf-'));
+    const dataDir = join(customRoot, 'data');
+    const sessionDir = join(dataDir, 'pi-initial-prompts', 'sessLeaf');
+    mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+    const extPath = join(sessionDir, 'pi-initial-prompt-extension.mjs');
+    const leafTarget = join(customRoot, 'leaf-target.mjs');
+    writeFileSync(leafTarget, 'ORIGINAL-TARGET-CONTENT', { mode: 0o600 });
+    symlinkSync(leafTarget, extPath);
+    try {
+      const prepared = preparePiInitialPromptArg({
+        prompt: 'q'.repeat(5000), sessionId: 'sessLeaf', sessionDataDir: dataDir,
+      });
+      expect(prepared.extensionPath).toBe(extPath);
+      const st = lstatSync(extPath);
+      expect(st.isSymbolicLink()).toBe(false);
+      expect(st.isFile()).toBe(true);
+      expect(readFileSync(extPath, 'utf8')).toBe(PI_INITIAL_PROMPT_EXTENSION_SOURCE);
+      // The symlink target was not written through.
+      expect(readFileSync(leafTarget, 'utf8')).toBe('ORIGINAL-TARGET-CONTENT');
+    } finally {
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
   it('classifies only a trust-verified hashed materialized dir as verified; rejects arbitrary/source paths', () => {
     const fence = process.env.__TEST_DATA_DIR_FENCE;
     expect(fence).toBeTruthy();
@@ -3581,7 +3658,7 @@ describe('pi buildArgs', () => {
       expect(materialized).toBeTruthy();
       expect(classifyVerifiedExtensionDir(materialized)).toBe(dirname(materialized!));
 
-      // Kimi #2: an arbitrary injected path (e.g. a custom resolver pointing at
+      // An arbitrary injected path (e.g. a custom resolver pointing at
       // ~/.ssh) must NOT enter the verified channel.
       expect(classifyVerifiedExtensionDir('/home/u/.ssh/pi-ext.js')).toBeUndefined();
       // A hashed-looking file outside a botmux-managed root is not verified.

@@ -245,6 +245,22 @@ export function macScratchNativeCarvePaths(opts: {
   return { readOnly: [...readOnly], writable: [...writable] };
 }
 
+/**
+ * Whether the bidirectional carve/deny fail-closed conflict check for the Pi
+ * extension RO carve must be ENFORCED as a spawn error. It only matters when a
+ * NEW macOS Seatbelt scratch profile is compiled: only Seatbelt uses the
+ * last-match-wins final carve ordering. Linux bwrap resolves deny precedence via
+ * bind mounts / mode-000 masks (deepest mount wins), and a persistent reattach
+ * builds no new profile (the live pane keeps its own), so neither path may throw
+ * this check. Pure so the platform/reattach gating is unit-testable.
+ */
+export function scratchCarveDenyConflictEnforced(
+  platform: NodeJS.Platform | string,
+  willReattachPersistent: boolean,
+): boolean {
+  return platform === 'darwin' && !willReattachPersistent;
+}
+
 export function buildMacScratchProfile(input: {
   /** Scratch trees granted read+write (clone trees, session tmp/outbox/shim). */
   writable: readonly string[];
@@ -338,8 +354,9 @@ export function buildMacScratchProfile(input: {
   const effectiveDenyPrecedenceCarves = (input.denyPrecedenceCarvePaths ?? [])
     .filter((raw): raw is string => typeof raw === 'string' && !!raw && isAbsolute(raw))
     .filter((raw) => !coveredByHardDeny(raw));
-  for (const raw of input.finalReadOnlyCarvePaths ?? []) {
-    if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
+  const validAbs = (p: unknown): p is string => typeof p === 'string' && !!p && isAbsolute(p);
+  const legacyCarvePaths = (input.finalReadOnlyCarvePaths ?? []).filter(validAbs);
+  for (const raw of legacyCarvePaths) {
     lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
   }
@@ -347,16 +364,22 @@ export function buildMacScratchProfile(input: {
     lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
   }
-  // A hard deny NESTED inside a surviving carve (e.g. operator denies
-  // `<ext>/private` while the carve opens `<ext>`) would otherwise be overridden
-  // by the whole-subtree carve allow emitted just above (last-match-wins).
-  // Re-assert every such nested deny AFTER the carve allows so the deny wins.
-  // The worker fails closed on this bidirectional overlap before reaching the
-  // profile; this keeps the pure builder correct for direct callers too.
-  const nestedHardDenies = hardDenyRoots.filter((deny) =>
-    effectiveDenyPrecedenceCarves.some((carve) =>
-      deny !== carve && deny.startsWith(carve.endsWith(sep) ? carve : `${carve}${sep}`)));
-  for (const raw of nestedHardDenies) {
+  // A deny NESTED inside a surviving carve would otherwise be overridden by the
+  // whole-subtree carve allow emitted just above (last-match-wins). Re-assert
+  // every such nested deny AFTER the carve allows so the deny wins. This covers
+  // both stage-5 file denies and stage-2 authority seals: a broad authority
+  // ANCESTOR (e.g. ~/.botmux vs carve ~/.botmux/pi-skills/...) is not nested
+  // inside the carve and stays an early seal that the carve is allowed to pierce,
+  // preserving the narrow non-secret extension exception.
+  const carvePathsForNesting = [...legacyCarvePaths, ...effectiveDenyPrecedenceCarves];
+  const isNestedInCarve = (deny: string): boolean => carvePathsForNesting.some((carve) =>
+    deny !== carve && deny.startsWith(carve.endsWith(sep) ? carve : `${carve}${sep}`));
+  const nestedHardDenies = hardDenyRoots.filter(isNestedInCarve);
+  const nestedAuthorityDenies = (input.authorityRootDenies ?? [])
+    .filter(validAbs)
+    .filter(isNestedInCarve);
+  const nestedReassertDenies = [...new Set([...nestedHardDenies, ...nestedAuthorityDenies])];
+  for (const raw of nestedReassertDenies) {
     lines.push(`(deny file-read* (subpath "${escSb(raw)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
   }

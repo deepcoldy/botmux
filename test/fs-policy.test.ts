@@ -2744,7 +2744,7 @@ describe('verified extension carve vs explicit deny precedence', () => {
     expect(findCarveDenyConflicts([extRoot], ['/Users/u/.botmux/pi-skills'])).toEqual([
       { carve: extRoot, deny: '/Users/u/.botmux/pi-skills' },
     ]);
-    // R16: a deny NESTED inside the carve root is also a conflict — the
+    // A deny NESTED inside the carve root is also a conflict — the
     // whole-subtree final allow would otherwise re-open it.
     const nested = `${extRoot}/private`;
     expect(findCarveDenyConflicts([extRoot], [nested])).toEqual([{ carve: extRoot, deny: nested }]);
@@ -2770,7 +2770,7 @@ describe('verified extension carve vs explicit deny precedence', () => {
     }
   });
 
-  it('refuses when a user deny is nested inside the verified root (R16)', () => {
+  it('refuses when a user deny is nested inside the verified root', () => {
     const nested = `${extRoot}/private`;
     const options = ctx({
       verifiedReadonlyRoots: [extRoot],
@@ -2797,7 +2797,7 @@ describe('verified extension carve vs explicit deny precedence', () => {
     }))).toThrowError(/overlaps an effective deny/);
   });
 
-  it('includes every root that actually enters finalDenyPaths in the conflict check (R17 masked root)', () => {
+  it('includes every root that actually enters finalDenyPaths in the conflict check (masked root)', () => {
     // hostOnlyDenyPaths flows into hostOnlyRoots -> policy.finalDenyPaths, which
     // compileToSeatbelt emits as its LAST deny pass BEFORE the final carve allow.
     // A masked credential root nested in the carve must still refuse, not be
@@ -2820,8 +2820,8 @@ describe('verified extension carve vs explicit deny precedence', () => {
     expect(policy.finalDenyPaths).toContain('/Users/u/.botmux/other-host-root');
   });
 
-  it('refuses when a custom botmux home places the carve inside a baseline credential deny (~/.ssh, R18)', () => {
-    // Kimi R18: botmuxHome=/Users/u/.ssh and the verified root under it. The
+  it('refuses when a custom botmux home places the carve inside a baseline credential deny (~/.ssh)', () => {
+    // botmuxHome=/Users/u/.ssh and the verified root under it. The
     // baseline preset denies /Users/u/.ssh; the internal readOnly carve plus the
     // last Seatbelt allow would otherwise re-open the credential tree.
     const sshHome = '/Users/u/.ssh';

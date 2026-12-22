@@ -1053,6 +1053,7 @@ import {
 import {
   prepareMacScratchSandboxDetailed,
   attachMacScratchSession,
+  scratchCarveDenyConflictEnforced,
 } from './adapters/backend/scratch-sandbox-darwin.js';
 import { scratchFailureNotice } from './adapters/backend/scratch-capability.js';
 import { enumerateScratchSecretPaths } from './adapters/backend/scratch-credentials.js';
@@ -55643,11 +55644,13 @@ async function spawnCliBody(
     // coverage check miss. The Darwin profile carve below consumes this list.
     const piScratchCarveRoots = [...new Set(piDarwinExtensionCarveRoots.map(p => scratchCanonical(p)))];
     // The Darwin scratch profile emits the Pi extension RO carve AFTER the
-    // stage-5 denies (last-match-wins). Fail closed on any scratch deny that
-    // covers a carve root: explicit/protected/mandatory denies must not be
-    // re-opened by the botmux-managed extension grant. The broad ~/.botmux
-    // authority seal is NOT in scratchDeny (it is the profile's stage-2
-    // authorityRootDenies that the carve is designed to pierce).
+    // stage-5 denies (last-match-wins). Compute any bidirectional overlap here;
+    // the FAIL-CLOSED throw is enforced ONLY when a fresh macOS Seatbelt profile
+    // is actually compiled (see the darwin fresh branch +
+    // scratchCarveDenyConflictEnforced). Linux bwrap resolves deny precedence
+    // via mounts/masks and a persistent reattach builds no profile, so neither
+    // may throw this. The broad ~/.botmux authority seal is NOT in scratchDeny
+    // (it is the profile's stage-2 authorityRootDenies the carve pierces).
     const piScratchCarveConflicts = findCarveDenyConflicts(
       piScratchCarveRoots,
       [
@@ -55657,16 +55660,18 @@ async function spawnCliBody(
         ...baselineDeniedHostPaths(process.platform === 'darwin' ? 'darwin' : 'linux', scratchHome),
       ],
     );
-    if (piScratchCarveConflicts.length > 0) {
-      const first = piScratchCarveConflicts[0]!;
-      throw new Error(
-        `[scratch-sandbox] refusing to start ${cfg.cliId} session ${cfg.sessionId}: `
-        + `botmux-managed Pi extension root ${first.carve} overlaps a scratch deny ${first.deny} `
-        + '(ancestor ceiling or a deny nested inside the extension root); '
-        + 'explicit/protected/mandatory denies take precedence over the extension carve. '
-        + 'Remove the overlapping entry from scratchDenyPaths/sandboxPaths.deny or move the extension root.',
-      );
-    }
+    const scratchCarveConflictError = piScratchCarveConflicts.length > 0
+      ? (() => {
+        const first = piScratchCarveConflicts[0]!;
+        return new Error(
+          `[scratch-sandbox] refusing to start ${cfg.cliId} session ${cfg.sessionId}: `
+          + `botmux-managed Pi extension root ${first.carve} overlaps a scratch deny ${first.deny} `
+          + '(ancestor ceiling or a deny nested inside the extension root); '
+          + 'explicit/protected/mandatory denies take precedence over the extension carve. '
+          + 'Remove the overlapping entry from scratchDenyPaths/sandboxPaths.deny or move the extension root.',
+        );
+      })()
+      : undefined;
     const scratchBytedcliDenyPaths = hostBytedcliCredentialPaths(scratchHome, scratchBytedcliMask).map(scratchCanonical);
     const scratchNativeCandidates = scratchBytedcliNativePaths.map(scratchCanonical);
     const scratchBytedcliNativeCarves = hostBytedcliNativeCarvesForDenyPaths(
@@ -55753,6 +55758,12 @@ async function spawnCliBody(
       // the new CLI is about to run in.
       if (sandboxStopWatcher) { try { sandboxStopWatcher(); } catch { /* */ } sandboxStopWatcher = null; }
       if (sandboxCleanup) { try { sandboxCleanup(); } catch { /* */ } sandboxCleanup = null; }
+      // Only a fresh Darwin Seatbelt profile uses the last-match carve ordering,
+      // so only here enforce the bidirectional carve/deny conflict. Linux (bwrap
+      // mounts/masks) and reattach (no new profile) never reach this branch.
+      if (scratchCarveDenyConflictEnforced(process.platform, willReattachPersistent) && scratchCarveConflictError) {
+        throw scratchCarveConflictError;
+      }
       const prepared = prepareMacScratchSandboxDetailed({
         sessionId: cfg.sessionId,
         dataDir: scratchDataDir,

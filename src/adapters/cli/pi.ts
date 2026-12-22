@@ -343,8 +343,8 @@ export function materializePiTurnBoundaryExtension(
 
 /** Long Pi/OMP options that consume the NEXT token as their value (mirrors
  *  `pi --help`). The scanner must skip that value even when it looks like an
- *  option (e.g. `--name '--extension=/tmp/title.js'` is a title, not a flag —
- *  R18). `--extension`/`-e` are handled separately because they are the flags we
+ *  option (e.g. `--name '--extension=/tmp/title.js'` is a title, not a flag).
+ *  `--extension`/`-e` are handled separately because they are the flags we
  *  extract. Boolean flags and optional-value flags (`--list-models [search]`)
  *  are intentionally absent: their next token is a real option/positional. */
 const PI_VALUE_OPTIONS = new Set([
