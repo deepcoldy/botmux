@@ -4125,6 +4125,10 @@ async function patchTurnTerminalCarrier(
   superseded: () => boolean,
   /** Called right before the write: from here a failure may have landed. */
   onWrite: () => void = () => {},
+  /** Re-validate the kind after the card reads/Kit resolution, which await.
+   *  May return a corrected kind (e.g. silent -> completed when the answer
+   *  lands in that window) or throw to abort the write. */
+  revalidateKind?: (kind: TurnTerminalReceiptKind) => TurnTerminalReceiptKind | undefined,
 ): Promise<'patched' | 'no_footer' | 'unpatchable'> {
   const detail = await getTopicMessageDetail(ds.larkAppId, messageId, { userCardContent: true });
   const cardJson = messageCardContent(detail, ds.chatId);
@@ -4135,12 +4139,13 @@ async function patchTurnTerminalCarrier(
   if (!existing) return nextStepPlacement(cardJson) ? 'no_footer' : 'unpatchable';
   if (existing.alreadyApplied) return 'patched';
   const cardId = await resolveCardKitId(ds.larkAppId, messageId);
-  const footer = buildTurnTerminalFooterPatch(cardJson, kind, locale, { superseded: superseded() })!;
+  const effectiveKind = revalidateKind ? (revalidateKind(kind) ?? kind) : kind;
+  const footer = buildTurnTerminalFooterPatch(cardJson, effectiveKind, locale, { superseded: superseded() })!;
   // Ordinary send cards have no CardKit stream writes. Use one stable operation
   // across retries; a card with a conflicting sequence falls back to the strip
   // rather than rewriting its (potentially normalized) answer body.
   const uuid = `trf_${createHash('sha256')
-    .update(`${ds.larkAppId}\0${messageId}\0${kind}`)
+    .update(`${ds.larkAppId}\0${messageId}\0${effectiveKind}`)
     .digest('hex').slice(0, 47)}`;
   onWrite();
   await patchCardStreamElement(
@@ -43134,21 +43139,50 @@ function setupWorkerHandlers(
          *  contradictory "no reply needed" receipt over it. */
         const otherTurnFinalDeliveredAtSamePosition = (): boolean => {
           if (msg.status !== 'completed') return false;
-          const sinceMs = Date.parse(ds.session.replyTargets?.[msg.turnId]?.updatedAt ?? '');
+          // This turn's admission time. replyTargets is bounded and may have
+          // evicted an old in-flight turn; the prune watermark is the newest
+          // evicted timestamp and is never older than this turn's admission, so
+          // it stays a conservative lower bound (a later bound only narrows the
+          // match and can fail open, never suppress a real answer).
+          let sinceMs = Date.parse(ds.session.replyTargets?.[msg.turnId]?.updatedAt ?? '');
+          if (!Number.isFinite(sinceMs)) {
+            sinceMs = Date.parse(ds.session.replyTargetsPrunedThrough ?? '');
+          }
           if (!Number.isFinite(sinceMs)) return false;
           try {
             const ledger = new TurnSendLedger(config.session.dataDir);
             const target = terminalReplyContext?.target;
-            const expectedRoot = target && target.mode !== 'plain' ? target.rootMessageId : undefined;
+            const inThread = terminalReplyContext?.inThread === true;
+            // Position root: an explicit thread/quote target; for a native-topic
+            // turn whose frozen target is plain, recover the topic root from the
+            // per-turn target or the session anchor. Undefined means top-level.
+            let expectedRoot = target && target.mode !== 'plain' ? target.rootMessageId : undefined;
+            if (!expectedRoot && inThread) {
+              expectedRoot = ds.session.replyTargets?.[msg.turnId]?.rootMessageId
+                || (ds.scope === 'chat' ? ds.session.rootMessageId : undefined)
+                || undefined;
+            }
             for (const record of ledger.listFinalsForSession({
               larkAppId: ds.larkAppId,
               sessionId: msg.sessionId,
             })) {
               if (record.turnId === msg.turnId) continue;
+              // schedule-result:* are per-destination fan-out receipts (scheduled
+              // DM/chat delivery) written without a position marker; ledger kind
+              // 'final' is their receipt mechanism, not a same-position answer.
+              if (record.turnId.startsWith('schedule-result:')
+                || record.turnId.startsWith('schedule-topic:')) {
+                continue;
+              }
               const final = record.final;
               if (!final) continue;
-              const sentAtMs = final.sentAtMs ?? final.deliveredAtMs;
-              if (!Number.isFinite(sentAtMs) || sentAtMs < sinceMs) continue;
+              // Use delivery completion: a slow send can start before this turn's
+              // admission (sentAtMs) and only land afterwards (deliveredAtMs).
+              const deliveredAt = final.deliveredAtMs;
+              const landedAtMs = typeof deliveredAt === 'number' && Number.isFinite(deliveredAt)
+                ? deliveredAt
+                : final.sentAtMs;
+              if (typeof landedAtMs !== 'number' || !Number.isFinite(landedAtMs) || landedAtMs < sinceMs) continue;
               const marker = final.marker;
               if (marker?.responseKind && marker.responseKind !== 'final') continue;
               const markerChat = marker?.targetChatId
@@ -43157,8 +43191,12 @@ function setupWorkerHandlers(
               const markerRoot = marker?.targetRootMessageId;
               if (expectedRoot) {
                 if (markerRoot !== expectedRoot) continue;
-              } else if (markerRoot) {
-                continue;
+              } else {
+                // A rooted marker belongs to a thread, not the top-level position.
+                if (markerRoot) continue;
+                // A native-topic turn with no resolvable root still cannot be
+                // answered by a rootless top-level final.
+                if (inThread) continue;
               }
               return true;
             }
@@ -43170,6 +43208,17 @@ function setupWorkerHandlers(
           }
           return false;
         };
+        // Drop this turn's deliberate-silence idle label once durable evidence
+        // shows it was answered, so a late final cannot leave the card header
+        // stuck on 「判定无需回复」.
+        const clearOwnSilentIdleFlag = (): void => {
+          if (ds.silentIdleTurnId === msg.turnId) ds.silentIdleTurnId = undefined;
+        };
+        const ledgerProvesAnswered = (): boolean => ownFinalAlreadyDelivered()
+          || (terminalReplyContext?.requesterIsBot === true
+            && msg.status === 'completed'
+            && msg.outputDisposition === 'nothing_to_send'
+            && otherTurnFinalDeliveredAtSamePosition());
         // Cross-chat peer-bot messages are internal peer updates (e.g. a
         // Worker's completion card mirrored into the Router's cross-chat
         // follow thread). Their silence must never generate an owner-facing
@@ -43299,7 +43348,10 @@ function setupWorkerHandlers(
               && msg.outputDisposition === 'nothing_to_send'
               && otherTurnFinalDeliveredAtSamePosition())
             || protectedReceiptBlocked();
-          if (receiptNoLongerNeeded()) return;
+          if (receiptNoLongerNeeded()) {
+            if (ledgerProvesAnswered()) clearOwnSilentIdleFlag();
+            return;
+          }
           const posted = ds.silentReceiptTurnIds ?? (ds.silentReceiptTurnIds = new Set());
           if (posted.has(msg.turnId)) return;
           // Claim BEFORE sending so a replay racing this await cannot double-post;
@@ -43323,6 +43375,7 @@ function setupWorkerHandlers(
             { uuid: silentTurnReceiptUuid(ds.session.sessionId, msg.turnId),
               beforeWrite: () => {
                 if (receiptNoLongerNeeded()) {
+                  if (ledgerProvesAnswered()) clearOwnSilentIdleFlag();
                   throw receiptSuppressedBeforeWrite;
                 }
                 if (requiresReply && answered()) throw receiptSuppressedBeforeWrite;
@@ -43415,6 +43468,9 @@ function setupWorkerHandlers(
             if (kind === 'silent') {
               if (ownFinalAlreadyDelivered()) {
                 kind = 'completed';
+                // The synchronous idle label may already be set; this turn did
+                // answer, so drop the contradictory silent flag.
+                if (ds.silentIdleTurnId === msg.turnId) ds.silentIdleTurnId = undefined;
               } else if (terminalReplyContext?.requesterIsBot === true
                 && otherTurnFinalDeliveredAtSamePosition()) {
                 if (ds.silentIdleTurnId === msg.turnId) ds.silentIdleTurnId = undefined;
@@ -43441,7 +43497,20 @@ function setupWorkerHandlers(
                   || !!ds.currentTurnId && !sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId);
                 try {
                   const patched = await patchTurnTerminalCarrier(ds, carrier.messageId, kind, superseded,
-                    () => { footerWriteAttempted = true; });
+                    () => { footerWriteAttempted = true; },
+                    // Re-validate after the card detail/Kit reads: the answering
+                    // final can land in that await. An own final reclassifies the
+                    // footer to 'completed'; a same-position sibling aborts.
+                    () => {
+                      if (kind !== 'silent') return undefined;
+                      if (ownFinalAlreadyDelivered()) return 'completed';
+                      if (terminalReplyContext?.requesterIsBot === true
+                        && otherTurnFinalDeliveredAtSamePosition()) {
+                        if (ds.silentIdleTurnId === msg.turnId) ds.silentIdleTurnId = undefined;
+                        throw receiptSuppressedBeforeWrite;
+                      }
+                      return undefined;
+                    });
                   if (patched === 'patched') {
                     if (kind === 'awaiting_authorization') {
                       const outcome = recordExternalAuthorizationWaitCard(ds, msg.turnId, carrier.messageId);
@@ -43455,13 +43524,20 @@ function setupWorkerHandlers(
                       }
                     }
                     // The footer receipt is this card's first CardKit write;
-                    // the next-step row only goes on after it.
-                    if (kind === 'completed') noteSettledReplyCard(carrier.messageId);
+                    // the next-step row only goes on after it. A silent kind can
+                    // be reclassified to completed inside the write revalidation.
+                    if (kind === 'completed'
+                      || (kind === 'silent' && ownFinalAlreadyDelivered())) {
+                      noteSettledReplyCard(carrier.messageId);
+                    }
                     return undefined;
                   }
                   // No footer to carry the receipt (turned off for this bot):
                   // the rows still belong on the card.
-                  if (patched === 'no_footer' && kind === 'completed') noteSettledReplyCard(carrier.messageId);
+                  if (patched === 'no_footer'
+                    && (kind === 'completed' || (kind === 'silent' && ownFinalAlreadyDelivered()))) {
+                    noteSettledReplyCard(carrier.messageId);
+                  }
                   else if (kind === 'completed' && replyCardRowsWanted) {
                     logger.info(`[${t}] Reply card rows skipped for ${msg.turnId.substring(0, 16)}: reply card is not editable`);
                   }
@@ -43470,6 +43546,10 @@ function setupWorkerHandlers(
                   // than retrying a structurally unpatchable payload.
                   break;
                 } catch (err) {
+                  // Suppressed at the write boundary: a durable final now answers
+                  // this position. Stop immediately; do not retry or fall through
+                  // to a contradictory strip.
+                  if (err === receiptSuppressedBeforeWrite) return undefined;
                   if (attempt + 1 === TERMINAL_RECEIPT_RETRY_BACKOFF_MS.length) {
                     logger.warn(
                       `[${t}] Terminal carrier PATCH exhausted for `
@@ -43556,6 +43636,7 @@ function setupWorkerHandlers(
                       && (ownFinalAlreadyDelivered()
                         || (terminalReplyContext?.requesterIsBot === true
                           && otherTurnFinalDeliveredAtSamePosition()))) {
+                      if (ds.silentIdleTurnId === msg.turnId) ds.silentIdleTurnId = undefined;
                       throw receiptSuppressedBeforeWrite;
                     }
                   } },

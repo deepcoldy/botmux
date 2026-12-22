@@ -117,6 +117,7 @@ import {
 } from '../src/core/worker-pool.js';
 import { beginOrdinaryTurnRecovery, disposeOrdinaryTurnRecovery } from '../src/services/ordinary-turn-recovery.js';
 import { beginFinalOutputDelivery, waitForFinalOutputDeliveryDrain } from '../src/core/final-output-delivery-drain.js';
+import { pruneReplyTargets, REPLY_TARGETS_MAX } from '../src/core/reply-target.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { buildTurnFailedCard, buildTurnTerminalFooterPatch, buildTurnTerminalReceiptCard } from '../src/im/lark/card-builder.js';
 import { addReaction, getMessageDetail, removeReaction, updateMessage, resolveCardKitId, patchCardStreamElement, insertCardElements, replaceCardElement } from '../src/im/lark/client.js';
@@ -2105,6 +2106,52 @@ describe('independent turn terminal receipt', () => {
     expect(contents).toContain('brand terminal:completed');
     expect(contents).not.toContain('brand terminal:silent');
     expect(sessionReplyMock).not.toHaveBeenCalled();
+    // Review probe: the footer and the idle-card state must not disagree.
+    expect(ds.silentIdleTurnId).toBeUndefined();
+  });
+
+  it('re-checks a silent footer after the card reads and before its write', async () => {
+    const ds = makeDs();
+    const turnId = 'om_footer_write_boundary_race_5937';
+    const root = 'om_exact_root_footer_write_boundary_5937';
+    bindMention(ds, turnId, true);
+    ds.session.turnReplyContexts![turnId]!.target = { mode: 'thread', rootMessageId: root };
+    const releaseDrain = beginFinalOutputDelivery(ds, turnId);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    await deliver(ds, terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+    ds.turnTerminalCarriers ??= new Map();
+    ds.turnTerminalCarriers.set(turnId, {
+      kind: 'standard_reply_card',
+      messageId: 'om_footer_write_boundary_card',
+    } as any);
+
+    const ledger = new TurnSendLedger(dataDir);
+    vi.mocked(resolveCardKitId).mockImplementationOnce(async () => {
+      await ledger.execute({
+        larkAppId: ds.larkAppId,
+        sessionId: ds.session.sessionId,
+        turnId,
+      }, 'final', 'answer landed during footer read', async () => 'om_footer_write_boundary_card', {
+        sentAtMs: Date.now(),
+        marker: {
+          deliveryKind: 'current_session_send',
+          responseKind: 'final',
+          targetChatId: ds.chatId,
+          targetRootMessageId: root,
+          targetSessionId: ds.session.sessionId,
+          content: 'answer landed during footer read',
+        },
+      });
+      return 'card_answer';
+    });
+
+    releaseDrain();
+    await settle(ds);
+
+    await vi.waitFor(() => expect(patchCardStreamElement).toHaveBeenCalled());
+    const contents = vi.mocked(patchCardStreamElement).mock.calls.map(call => (call[3] as { content?: string })?.content);
+    expect(contents).not.toContain('brand terminal:silent');
   });
 
   it('clears the silent idle label when a sibling final answers the position during the drain', async () => {
@@ -2145,6 +2192,195 @@ describe('independent turn terminal receipt', () => {
     await settle(ds);
 
     expect(ds.silentIdleTurnId).toBeUndefined();
+  });
+
+  it('fences a silent strip when the final lands inside the write boundary', async () => {
+    const ds = makeDs();
+    const turnId = 'om_strip_true_write_boundary_5937';
+    const root = 'om_exact_root_strip_true_boundary_5937';
+    bindMention(ds, turnId, true);
+    ds.session.turnReplyContexts![turnId]!.target = { mode: 'thread', rootMessageId: root };
+    let reachedActualWrite = false;
+    const ledger = new TurnSendLedger(dataDir);
+    sessionReplyMock.mockImplementation(async (...args: any[]) => {
+      await ledger.execute({
+        larkAppId: ds.larkAppId,
+        sessionId: ds.session.sessionId,
+        turnId,
+      }, 'final', 'answer landed at the strip write boundary', async () => 'om_strip_true_boundary_final', {
+        sentAtMs: Date.now(),
+        marker: {
+          deliveryKind: 'current_session_send',
+          responseKind: 'final',
+          targetChatId: ds.chatId,
+          targetRootMessageId: root,
+          targetSessionId: ds.session.sessionId,
+          content: 'answer landed at the strip write boundary',
+        },
+      });
+      args[5]?.beforeWrite?.();
+      reachedActualWrite = true;
+      return 'om_strip';
+    });
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    await deliver(ds, terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+    await settle(ds);
+
+    expect(reachedActualWrite).toBe(false);
+    expect(ds.silentIdleTurnId).toBeUndefined();
+  });
+
+  it('uses delivery time when a same-position final began before admission but landed after it', async () => {
+    botConfig.disableStreamingCard = true;
+    const ds = makeDs();
+    const turnId = 'om_slow_final_delivery_5937';
+    const root = 'om_exact_root_slow_delivery_5937';
+    const arrivedAt = Date.now() - 60_000;
+    bindMention(ds, turnId, true);
+    ds.session.turnReplyContexts![turnId]!.target = { mode: 'thread', rootMessageId: root };
+    ds.session.replyTargets = {
+      ...(ds.session.replyTargets ?? {}),
+      [turnId]: { updatedAt: new Date(arrivedAt).toISOString() },
+    };
+    const ledger = new TurnSendLedger(dataDir);
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(arrivedAt + 5_000);
+      await ledger.execute({
+        larkAppId: ds.larkAppId,
+        sessionId: ds.session.sessionId,
+        turnId: 'om_slow_dispatch_other_turn',
+      }, 'final', 'slow dispatch final', async () => 'om_slow_dispatch_final', {
+        sentAtMs: arrivedAt - 5_000,
+        marker: {
+          deliveryKind: 'current_session_send',
+          responseKind: 'final',
+          targetChatId: ds.chatId,
+          targetRootMessageId: root,
+          targetSessionId: ds.session.sessionId,
+          content: 'slow dispatch final',
+        },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    await deliver(ds, terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+    await settle(ds);
+
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+  });
+
+  it('still suppresses an answered bot turn after its reply-target timestamp is pruned', async () => {
+    botConfig.disableStreamingCard = true;
+    const ds = makeDs();
+    const turnId = 'om_pruned_reply_target_5937';
+    const root = 'om_exact_root_pruned_target_5937';
+    const arrivedAt = Date.now() - 60_000;
+    bindMention(ds, turnId, true);
+    ds.session.turnReplyContexts![turnId]!.target = { mode: 'thread', rootMessageId: root };
+    const targets: NonNullable<typeof ds.session.replyTargets> = {
+      [turnId]: { updatedAt: new Date(arrivedAt).toISOString() },
+    };
+    for (let i = 0; i < REPLY_TARGETS_MAX; i += 1) {
+      targets[`om_newer_prune_${i}`] = { updatedAt: new Date(arrivedAt + 2_000 + i).toISOString() };
+    }
+    ds.session.replyTargetsPrunedThrough = pruneReplyTargets(targets, undefined);
+    ds.session.replyTargets = targets;
+    expect(ds.session.replyTargets[turnId]).toBeUndefined();
+
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute({
+      larkAppId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId: 'om_final_for_pruned_target',
+    }, 'final', 'answer for pruned target turn', async () => 'om_pruned_target_final', {
+      sentAtMs: arrivedAt + 1_000,
+      marker: {
+        deliveryKind: 'current_session_send',
+        responseKind: 'final',
+        targetChatId: ds.chatId,
+        targetRootMessageId: root,
+        targetSessionId: ds.session.sessionId,
+        content: 'answer for pruned target turn',
+      },
+    });
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    await deliver(ds, terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+    await settle(ds);
+
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+  });
+
+  it('does not treat a markerless scheduled progress receipt as a plain-chat answer', async () => {
+    botConfig.disableStreamingCard = true;
+    // This file shares one ledger directory across cases; a plain-position match
+    // is sensitive to rootless finals written by earlier cases, so isolate it.
+    rmSync(join(dataDir, 'turn-send-ledger'), { recursive: true, force: true });
+    const ds = makeDs();
+    ds.scope = 'chat';
+    const turnId = 'om_plain_bot_turn_after_scheduled_progress';
+    const arrivedAt = Date.now() - 60_000;
+    bindMention(ds, turnId, true);
+    ds.session.turnReplyContexts![turnId]!.target = { mode: 'plain', chatId: ds.chatId };
+    ds.session.replyTargets = {
+      ...(ds.session.replyTargets ?? {}),
+      [turnId]: { updatedAt: new Date(arrivedAt).toISOString() },
+    };
+    const ledger = new TurnSendLedger(dataDir);
+    // This is the production shape from sendScheduledResult: ledger kind final
+    // is the per-target receipt mechanism even for progress, with no marker.
+    await ledger.execute({
+      larkAppId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId: 'schedule-result:scheduled-task:user-ou_other:progress:content',
+    }, 'final', JSON.stringify(['scheduled:task', 'text', 'unrelated DM progress', { kind: 'user', id: 'ou_other' }]),
+    async () => 'om_unrelated_dm_progress', { sentAtMs: arrivedAt + 1_000 });
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    await deliver(ds, terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+    await settle(ds);
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not let a top-level final answer a native-topic plain-target turn', async () => {
+    botConfig.disableStreamingCard = true;
+    const ds = makeDs();
+    ds.scope = 'chat';
+    const turnId = 'om_native_topic_seed_turn_5937';
+    const arrivedAt = Date.now() - 60_000;
+    bindMention(ds, turnId, true);
+    ds.session.turnReplyContexts![turnId]!.target = { mode: 'plain', chatId: ds.chatId };
+    ds.session.turnReplyContexts![turnId]!.inThread = true;
+    ds.session.replyTargets = {
+      ...(ds.session.replyTargets ?? {}),
+      [turnId]: { updatedAt: new Date(arrivedAt).toISOString() },
+    };
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute({
+      larkAppId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId: 'om_unrelated_top_level_turn',
+    }, 'final', 'unrelated top-level final', async () => 'om_unrelated_top_level_final', {
+      sentAtMs: arrivedAt + 1_000,
+      marker: {
+        deliveryKind: 'current_session_send',
+        responseKind: 'final',
+        targetChatId: ds.chatId,
+        targetSessionId: ds.session.sessionId,
+        content: 'unrelated top-level final',
+      },
+    });
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    await deliver(ds, terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+    await settle(ds);
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
   });
 
   it('treats an exact delivered final as an answer instead of a silent turn', async () => {
