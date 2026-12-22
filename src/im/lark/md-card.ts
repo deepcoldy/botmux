@@ -20,7 +20,7 @@
  */
 
 import { resolveReplyFooterPolicy } from '../../services/reply-footer.js';
-import { hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
+import { compactReplyTimingSegment, hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
 import { homedir } from 'node:os';
 import { existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -1196,16 +1196,6 @@ export function cardModelFallbackNotice(
   }, locale);
 }
 
-function compactReplyDuration(ms: number): string {
-  if (ms > 0 && ms < 1000) return '<1s';
-  const total = Math.round(ms / 1000);
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor(total / 60) % 60;
-  const seconds = total % 60;
-  return (hours ? hours + 'h' : '') + (minutes ? minutes + 'm' : '')
-    + (seconds || !total ? seconds + 's' : '');
-}
-
 function formatReplyDuration(durationMs: number, locale?: Locale): string {
   // Round before splitting units so seconds never overflow into 60.0.
   const tenths = Math.round(durationMs / 100);
@@ -1269,14 +1259,14 @@ export function buildReplyCardFooter(opts: {
   const hasDuration = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0;
   const waitingMs = opts.presentation?.timing?.waitingDurationMs ?? opts.waitingDurationMs;
   const hasWaiting = typeof waitingMs === 'number' && Number.isFinite(waitingMs) && waitingMs >= 0;
-  const duration = (ms: number) => policy.compact ? compactReplyDuration(ms) : formatReplyDuration(ms, opts.locale);
   if (hasWaiting && (!policy.compact || waitingMs > 5000)) {
-    parts.push(policy.compact ? `⏳ ${duration(waitingMs)}` : t('card.waiting_duration', { duration: duration(waitingMs) }, opts.locale));
+    parts.push(policy.compact ? compactReplyTimingSegment('waiting', waitingMs)
+      : t('card.waiting_duration', { duration: formatReplyDuration(waitingMs, opts.locale) }, opts.locale));
   }
   if (hasDuration) {
-    parts.push(policy.compact ? `⏱ ${duration(durationMs)}`
+    parts.push(policy.compact ? compactReplyTimingSegment('execution', durationMs)
       : t(opts.presentation?.timing?.executionInProgress ? 'card.execution_until_reply' : 'card.execution_duration',
-        { duration: duration(durationMs) }, opts.locale));
+        { duration: formatReplyDuration(durationMs, opts.locale) }, opts.locale));
   }
   const shortSessionId = policy.session && opts.presentation?.shortSessionId;
   // 有名字只显示名字，没有名字退回短 ID；发出本会话话题时由出口兜底换回短 ID。

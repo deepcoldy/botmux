@@ -76,11 +76,13 @@ export const REPLY_FOOTER_SESSION_NAME_DELIMITER = '\u2063\u2063';
 const SESSION_NAME_SEGMENT_RE = /( · )?(?:(?<!\u2063)|(?<!\u2063{5})(?<=\u2063{4}))\u2063\u2063(?!\u2063)[^\u2063<>]+\u2063\u2063(?: \(sid: ([^)]*)\)| (?=\u2063{4})|(?=\u2063{4}|[^\u2063]|$))/g;
 const SESSION_NAME_SEGMENT_PROBE_RE = new RegExp(SESSION_NAME_SEGMENT_RE.source);
 
+const sidSegment = (shortSessionId: string) => `sid: ${shortSessionId}`;
+
 /** 页脚会话段：有名字只显示名字，没有名字才显示短 ID。名字两侧带不可见定界符，
  *  出口兜底凭它把名字换回短 ID。没有短 ID（会话 ID 不合规）时整段不显示。 */
 export function replyFooterSessionSegment(sessionName: string | undefined, shortSessionId: string | undefined): string {
   if (!shortSessionId) return '';
-  if (!sessionName || sessionName === shortSessionId) return `sid: ${shortSessionId}`;
+  if (!sessionName || sessionName === shortSessionId) return sidSegment(shortSessionId);
   const d = REPLY_FOOTER_SESSION_NAME_DELIMITER;
   return `${d}${sessionName}${d}`;
 }
@@ -116,7 +118,7 @@ export function stripReplyFooterSessionName(content: string, fallbackShortSessio
     if (record.element_id === 'botmux_reply_footer' && typeof record.content === 'string') {
       const next = repairReplyFooterSessionName(record.content).replace(SESSION_NAME_SEGMENT_RE, (_m, sep: string | undefined, id: string | undefined) => {
         const shortId = id ?? fallbackShortSessionId;
-        return shortId ? `${sep ?? ''}sid: ${shortId}` : '';
+        return shortId ? `${sep ?? ''}${sidSegment(shortId)}` : '';
       });
       if (next !== record.content) { record.content = next; changed = true; }
     }
@@ -131,6 +133,88 @@ export function withoutReplyFooterSessionName<T extends ReplyCardPresentation>(p
   if (presentation.sessionName === undefined) return presentation;
   const { sessionName: _omitted, ...rest } = presentation;
   return rest as T;
+}
+
+/** 精简页脚的时长写法：'<1s'，或按 h/m/s 顺序拼接的整数单位。 */
+function compactReplyDuration(ms: number): string {
+  if (ms > 0 && ms < 1000) return '<1s';
+  const total = Math.round(ms / 1000);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  const seconds = total % 60;
+  return (hours ? hours + 'h' : '') + (minutes ? minutes + 'm' : '')
+    + (seconds || !total ? seconds + 's' : '');
+}
+
+const COMPACT_TIMING_SYMBOL = { waiting: '⏳', execution: '⏱' } as const;
+type CompactTimingKind = keyof typeof COMPACT_TIMING_SYMBOL;
+
+/** 精简页脚的计时段：等待 ⏳、执行 ⏱。 */
+export function compactReplyTimingSegment(kind: CompactTimingKind, ms: number): string {
+  return `${COMPACT_TIMING_SYMBOL[kind]} ${compactReplyDuration(ms)}`;
+}
+
+/** 反解出毫秒再用生成端重写一遍，写法一致才算；「Queued」「90s」这类生成端写不出来的都不算。 */
+function isCompactReplyDuration(text: string): boolean {
+  if (text === compactReplyDuration(1)) return true;
+  const match = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(text);
+  if (!match) return false;
+  const [hours, minutes, seconds] = match.slice(1).map(value => Number(value ?? 0));
+  return compactReplyDuration((hours * 3600 + minutes * 60 + seconds) * 1000) === text;
+}
+
+/** 从行首取一段：匹配且内容合规，并且后面是行尾或「·」加下一段，才返回剩余文字。 */
+function takeFooterSegment(line: string, pattern: RegExp, valid: (value: string) => boolean): string | undefined {
+  const match = pattern.exec(line);
+  if (!match || !valid(match[1])) return undefined;
+  const rest = line.slice(match[0].length);
+  if (!rest.trim()) return '';
+  const separator = /^\s*·\s*(?=\S)/.exec(rest);
+  return separator ? rest.slice(separator[0].length) : undefined;
+}
+
+const takeSessionName = (line: string) => takeFooterSegment(line, /^\u2063\u2063([^\u2063<>]+)\u2063\u2063(?!\u2063)/,
+  name => normalizeReplyFooterSessionName(name) === name);
+const takeSession = (line: string) => takeSessionName(line)
+  ?? takeFooterSegment(line, /^sid:\s*([^\s·]+)/, id => replyFooterShortSessionId(id) === id);
+// 早先的卡片名字在末尾时，右定界符和用途标记连成一串一起被剥掉，只剩左定界符；只在计时之后的行尾认。
+const takeTrailingOpenSessionName = (line: string) => takeFooterSegment(line, /^\u2063\u2063([^\u2063<>]+)$/,
+  name => normalizeReplyFooterSessionName(name) === name);
+const takeTiming = (line: string, kind: CompactTimingKind) =>
+  takeFooterSegment(line, new RegExp(`^${COMPACT_TIMING_SYMBOL[kind]}\\s*([^\\s·]+)`), isCompactReplyDuration);
+
+const RECIPIENT_AT = String.raw`<at\s+id=(?:"[^"]+"|'[^']+'|[^\s>]+)\s*></at>`;
+const LABELED_RECIPIENTS_RE = new RegExp(String.raw`^(?:发送给：|Sent to:)\s*(?:${RECIPIENT_AT}|@\S+)(?:\s+(?:${RECIPIENT_AT}|@\S+))*$`, 'i');
+// 精简页脚的收件人没有「发送给」，只认 <at> 标签；裸的 @名字 分不清是不是正文，不认。
+const BARE_RECIPIENTS_RE = new RegExp(String.raw`^${RECIPIENT_AT}(?:\s+${RECIPIENT_AT})*$`, 'i');
+
+/** 带「发送给 / Sent to」的收件人段。 */
+export function isLabeledReplyFooterRecipients(text: string): boolean {
+  return LABELED_RECIPIENTS_RE.test(text);
+}
+
+/** 行首是带定界符的会话名段。定界符只有页脚生成端会写，单凭它就能认定这一行是页脚；页脚只有一行，带换行的不认。 */
+export function startsWithReplyFooterSessionName(line: string): boolean {
+  return !line.trim().includes('\n') && takeSessionName(line.trimStart()) !== undefined;
+}
+
+/** 签名标记丢失时的兜底识别：整行必须能按生成顺序逐段认出来——会话段（最前或计时之后）、
+ *  等待、执行、收件人，且至少有会话段或计时。各段用生成端同一套规则校验；有一段认不出就当正文保留。 */
+export function isUnsignedReplyFooterLine(text: string): boolean {
+  if (startsWithReplyFooterSessionName(text)) return true;
+  let rest = text.trim();
+  let recognized = false;
+  const take = (next: string | undefined): boolean => {
+    if (next === undefined) return false;
+    rest = next;
+    recognized = true;
+    return true;
+  };
+  const sessionFirst = take(takeSession(rest));
+  take(takeTiming(rest, 'waiting'));
+  take(takeTiming(rest, 'execution'));
+  if (!sessionFirst) take(takeSession(rest) ?? (recognized ? takeTrailingOpenSessionName(rest) : undefined));
+  return recognized && (!rest || BARE_RECIPIENTS_RE.test(rest) || isLabeledReplyFooterRecipients(rest));
 }
 
 /** A console entry is a URL, never a credential-bearing operation link. */
