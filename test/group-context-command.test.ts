@@ -7,7 +7,6 @@ import {
   runGroupContextSlashCommand,
 } from '../src/core/group-context-command.js';
 import { getGroupContextSettings, groupContextReadPolicy, setGroupContextSettings } from '../src/services/group-context-settings-store.js';
-import { recordGroupContextRecallStatus } from '../src/services/group-context-health.js';
 
 const roots: string[] = [];
 
@@ -19,17 +18,9 @@ function fixture(overrides: Record<string, unknown> = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'botmux-group-context-command-'));
   roots.push(dataDir);
   const getChatMode = vi.fn<() => Promise<'group' | 'topic' | 'p2p' | 'unknown'>>(async () => 'group');
-  const readRecallStatus = vi.fn(() => ({
-    covered: true,
-    reason: 'subscribed',
-    updateSubmitted: false,
-    checkedAt: 1_800_000_000_000,
-    stale: false,
-  }));
   return {
     dataDir,
     getChatMode,
-    readRecallStatus,
     input: {
       content: '/context-sharing status',
       larkAppId: 'cli_owner_bot',
@@ -43,9 +34,8 @@ function fixture(overrides: Record<string, unknown> = {}) {
 }
 
 describe('/context-sharing command', () => {
-  it('rechecks the live administrator list before writing a lookup grant', async () => {
-    const state = fixture({ content: '/context-sharing on-demand' });
-    await setGroupContextSettings(state.input.chatId, { enabled: true, mode: 'progress' }, state.dataDir);
+  it('rechecks the live administrator list before enabling sharing', async () => {
+    const state = fixture({ content: '/context-sharing on' });
     let allowed = state.input.resolvedAllowedUsers;
     const result = await runGroupContextSlashCommand(state.input, {
       dataDir: state.dataDir,
@@ -53,7 +43,7 @@ describe('/context-sharing command', () => {
       currentAllowedUsers: () => allowed,
     });
     expect(result).toEqual({ kind: 'error', error: 'not_admin' });
-    expect(groupContextReadPolicy(state.input.chatId, state.dataDir)).toBe('strict');
+    expect(groupContextReadPolicy(state.input.chatId, state.dataDir)).toBe('normal');
   });
 
   it('accepts the group actions and rejects extra arguments', () => {
@@ -74,72 +64,25 @@ describe('/context-sharing command', () => {
 
     expect(await runGroupContextSlashCommand(
       { ...f.input, content: '/context-sharing status' },
-      { dataDir: f.dataDir, getChatMode: f.getChatMode, readRecallStatus: f.readRecallStatus },
+      { dataDir: f.dataDir, getChatMode: f.getChatMode },
     )).toMatchObject({
       kind: 'status',
       settings: { enabled: false },
-      recall: { state: 'subscribed', stale: false },
     });
 
     expect(await runGroupContextSlashCommand(
       { ...f.input, content: '/context-sharing on' },
-      { dataDir: f.dataDir, getChatMode: f.getChatMode, readRecallStatus: f.readRecallStatus },
+      { dataDir: f.dataDir, getChatMode: f.getChatMode },
     )).toMatchObject({
       kind: 'updated', enabled: true, changed: true,
-      recall: { state: 'subscribed', stale: false },
     });
     expect(getGroupContextSettings('cli_peer_bot', 'oc_team_a', f.dataDir).enabled).toBe(true);
 
     expect(await runGroupContextSlashCommand(
       { ...f.input, content: '/context-sharing off' },
-      { dataDir: f.dataDir, getChatMode: f.getChatMode, readRecallStatus: f.readRecallStatus },
+      { dataDir: f.dataDir, getChatMode: f.getChatMode },
     )).toMatchObject({ kind: 'updated', enabled: false, changed: true });
     expect(getGroupContextSettings('cli_owner_bot', 'oc_team_a', f.dataDir).enabled).toBe(false);
-    expect(f.readRecallStatus).toHaveBeenCalledTimes(2);
-  });
-
-  it('normalizes recall diagnostics without exposing unbounded service reasons', async () => {
-    const cases = [
-      [{ covered: false, reason: 'update_submitted', updateSubmitted: true, checkedAt: 1, stale: false }, 'update_submitted'],
-      [{ covered: false, reason: 'session_unavailable', updateSubmitted: false, checkedAt: 1, stale: true }, 'session_unavailable'],
-      [{ covered: false, reason: 'subscribed', updateSubmitted: false, checkedAt: 1, stale: true }, 'unknown'],
-      [{ covered: true, reason: 'x'.repeat(10_000), updateSubmitted: false, checkedAt: 1, stale: false }, 'unknown'],
-    ] as const;
-
-    for (const [health, state] of cases) {
-      const f = fixture();
-      f.readRecallStatus.mockReturnValue(health);
-      const result = await runGroupContextSlashCommand(
-        { ...f.input, content: '/context-sharing status' },
-        { dataDir: f.dataDir, getChatMode: f.getChatMode, readRecallStatus: f.readRecallStatus },
-      );
-      expect(result).toMatchObject({ kind: 'status', recall: { state, stale: health.stale } });
-      expect(JSON.stringify(result).length).toBeLessThan(1_000);
-    }
-  });
-
-  it('reads persisted recall health through the production service by default', async () => {
-    const f = fixture();
-    recordGroupContextRecallStatus('cli_owner_bot', {
-      covered: true,
-      reason: 'subscribed',
-      updateSubmitted: false,
-    }, f.dataDir);
-
-    expect(await runGroupContextSlashCommand(
-      { ...f.input, content: '/context-sharing status' },
-      { dataDir: f.dataDir, getChatMode: f.getChatMode },
-    )).toMatchObject({ recall: { state: 'subscribed', stale: false } });
-  });
-
-  it('does not read recall health while disabling, including an already-disabled group', async () => {
-    const f = fixture();
-    const result = await runGroupContextSlashCommand(
-      { ...f.input, content: '/context-sharing off' },
-      { dataDir: f.dataDir, getChatMode: f.getChatMode, readRecallStatus: f.readRecallStatus },
-    );
-    expect(result).toMatchObject({ kind: 'updated', enabled: false, changed: false });
-    expect(f.readRecallStatus).not.toHaveBeenCalled();
   });
 
   it('keeps settings group-wide across managed apps but isolated between groups', async () => {
@@ -204,7 +147,7 @@ describe('/context-sharing command', () => {
     )).toMatchObject({ kind: 'updated', enabled: true });
   });
 
-  it('allows lookup on first enable but never migrates an enabled history group', async () => {
+  it('uses on-demand for new and already enabled history groups without another opt-in', async () => {
     const fresh = fixture();
     await runGroupContextSlashCommand(
       { ...fresh.input, content: '/context-sharing on' },
@@ -219,40 +162,33 @@ describe('/context-sharing command', () => {
       schemaVersion: 1,
       configs: { oc_legacy: { enabled: true, maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 } },
     }));
+    expect(groupContextReadPolicy('oc_legacy', legacy.dataDir)).toBe('on-demand');
     const result = await runGroupContextSlashCommand(
       { ...legacy.input, chatId: 'oc_legacy', content: '/context-sharing on' },
       { dataDir: legacy.dataDir, getChatMode: legacy.getChatMode },
     );
     expect(result).toMatchObject({ kind: 'updated', enabled: true, changed: false });
-    // An idempotent `on` must not flip the legacy group into progress.
-    expect(getGroupContextSettings('cli_owner_bot', 'oc_legacy', legacy.dataDir).mode).toBeUndefined();
+    expect(getGroupContextSettings('cli_owner_bot', 'oc_legacy', legacy.dataDir)).toMatchObject({ mode: 'progress' });
   });
 
-  it('requires an owner to opt existing strict groups into lookup, even after off and on', async () => {
+  it('uses one enabled policy for existing progress groups, including after re-enabling', async () => {
     const room = fixture();
-    const run = (action: string, senderIsBot = false) => runGroupContextSlashCommand(
-      { ...room.input, content: `/context-sharing ${action}`, senderIsBot }, room);
+    const run = (action: string) => runGroupContextSlashCommand({ ...room.input, content: `/context-sharing ${action}` }, room);
     const policy = () => groupContextReadPolicy(room.input.chatId, room.dataDir);
     await setGroupContextSettings(room.input.chatId, { enabled: true, mode: 'progress' }, room.dataDir);
-    await run('on');
-    expect(policy()).toBe('strict');
-    await run('off');
-    await run('on');
-    expect(policy()).toBe('strict');
-    expect(await run('on-demand', true)).toMatchObject({ kind: 'error', error: 'not_admin' });
-    expect(policy()).toBe('strict');
-    expect(await run('on-demand')).toMatchObject({ kind: 'updated', changed: true });
     expect(policy()).toBe('on-demand');
-    expect(await run('on-demand')).toMatchObject({ changed: false });
-    expect(await run('status')).toMatchObject({ settings: { enabled: true, allowHistoryLookup: true } });
-    await run('strict');
-    expect(policy()).toBe('strict');
+    expect(await run('on')).toMatchObject({ changed: false });
+    await run('off');
+    expect(policy()).toBe('normal');
+    await run('on');
+    expect(policy()).toBe('on-demand');
+    for (const action of ['strict', 'on-demand']) expect(await run(action)).toMatchObject({ kind: 'error', error: 'usage' });
   });
 
-  it('rejects malformed lookup grants instead of treating truthy strings as permission', async () => {
+  it('fails closed when the stored configuration is invalid', () => {
     const room = fixture();
-    const invalid = { enabled: true, mode: 'progress', allowHistoryLookup: 'false', maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 };
+    const invalid = { enabled: 'false', mode: 'progress', maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 };
     writeFileSync(join(room.dataDir, 'group-context-settings.json'), JSON.stringify({ schemaVersion: 1, configs: { oc_team_a: invalid } }));
-    expect(groupContextReadPolicy('oc_team_a', room.dataDir)).toBe('strict');
+    expect(groupContextReadPolicy('oc_team_a', room.dataDir)).toBe('unavailable');
   });
 });

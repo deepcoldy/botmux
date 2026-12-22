@@ -12294,8 +12294,9 @@ async function authorizeContextLookup(sid: string, chatId: string) {
   const state = groupContextReadState(chatId, dataDir);
   const { policy } = state;
   const checked = new Map([[chatId, state]]);
-  if (source) checked.set(source.chatId, groupContextReadState(source.chatId, dataDir));
-  if (policy === 'strict' || (source && (policy !== 'normal' || checked.get(source.chatId)?.policy !== 'normal'))) {
+  const foreignSource = source && source.chatId !== chatId ? source : undefined;
+  if (foreignSource) checked.set(foreignSource.chatId, groupContextReadState(foreignSource.chatId, dataDir));
+  if (policy === 'unavailable' || (foreignSource && (policy !== 'normal' || checked.get(foreignSource.chatId)?.policy !== 'normal'))) {
     console.error('Context Sharing: 当前查阅策略不允许读取这些消息。');
     process.exit(1);
   }

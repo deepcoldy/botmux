@@ -81,10 +81,11 @@ export function saveGroupCount(dataDir: string, key: ProgressKey, generation: st
       db.prepare(`INSERT INTO progress (app, chat, scope, generation, gen_seq, verified) VALUES (?, ?, ?, ?, ?, 0)
         ON CONFLICT(app,chat,scope) DO UPDATE SET generation=excluded.generation, gen_seq=excluded.gen_seq,
         confirmed_id=NULL, confirmed_time=NULL, counted_id=NULL, counted_time=NULL, total=NULL, earliest=NULL, verified=0
-        WHERE excluded.gen_seq > progress.gen_seq`)
+        WHERE excluded.gen_seq > progress.gen_seq OR
+          (excluded.gen_seq = progress.gen_seq AND excluded.generation = 'upgrade:' || progress.generation)`)
         .run(...params, generation, genSeq);
       const row = db.prepare('SELECT * FROM progress WHERE app=? AND chat=? AND scope=?').get(...params) as ProgressRow;
-      if (genSeq < (row.gen_seq ?? 0)) {
+      if (genSeq !== row.gen_seq || generation !== row.generation) {
         db.exec('COMMIT');
         return false;
       }

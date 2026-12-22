@@ -543,7 +543,11 @@ function seedConfirmedSources(db: DatabaseSyncLike): void {
   }
 }
 
-const transientStores = new Map<string, { db: DatabaseSyncLike; generations: Map<string, string> }>();
+const transientStores = new Map<string, { db: DatabaseSyncLike; generations: Map<string, string>; retired: Set<string> }>();
+
+export function isRetiredProgressTurn(dataDir: string, appId: string, chatId: string, turnId: string): boolean {
+  return transientStores.get(dataDir)?.retired.has(JSON.stringify([appId, chatId, turnId])) ?? false;
+}
 
 export function resetTransientGroupContextForTest(dataDir: string): void {
   transientStores.get(dataDir)?.db.close();
@@ -560,12 +564,19 @@ function withStore<T>(dataDir: string, key: { appId: string; chatId: string }, c
       const db = openDatabaseSyncOrThrow(':memory:');
       db.exec('PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;');
       ensureSchema(db);
-      store = { db, generations: new Map() };
+      store = { db, generations: new Map(), retired: new Set() };
       transientStores.set(dataDir, store);
     }
     const transient = store.db;
     const generation = settings.progressGeneration ?? '';
     if (store.generations.get(key.chatId) !== generation) {
+      const retired = transient.prepare('SELECT app_id, turn_id FROM prepared_contexts WHERE chat_id=? ORDER BY created_at')
+        .all(key.chatId) as Array<{ app_id: string; turn_id: string }>;
+      for (const row of retired) store.retired.add(JSON.stringify([row.app_id, key.chatId, row.turn_id]));
+      for (const identity of store.retired) {
+        if (store.retired.size <= MAX_BUNDLES) break;
+        store.retired.delete(identity);
+      }
       transient.prepare('DELETE FROM prepared_contexts WHERE chat_id=?').run(key.chatId);
       store.generations.set(key.chatId, generation);
     }

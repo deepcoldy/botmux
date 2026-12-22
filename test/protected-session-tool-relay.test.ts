@@ -147,12 +147,12 @@ async function runInsideRealBwrap(args: string[], options: { targetType?: string
 }
 
 describe('protected host relay through the real session-tool CLI', () => {
-  it('does not let a strict caller switch to an on-demand session for reads', async () => {
-    const source = 'strict-source';
+  it.each([true, false])('checks the group when overriding a session for lookup (sameChat=%s)', async sameChat => {
+    const source = 'lookup-source';
     seedPersistedSessionRows(dataDir, APP, { [source]: { sessionId: source, status: 'active', cliId: 'codex',
-      larkAppId: APP, chatId: 'oc_foreign', rootMessageId: 'om_caller', scope: 'thread', chatType: 'group', workingDir: root } });
+      larkAppId: APP, chatId: sameChat ? CHAT : 'oc_foreign', rootMessageId: 'om_caller', scope: 'thread', chatType: 'group', workingDir: root } });
     await setGroupContextSettings('oc_foreign', { enabled: true, mode: 'progress' }, dataDir);
-    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress' }, dataDir);
     for (const args of [['history'], ['quoted', 'om_protected', '--no-download']]) {
       const child = spawn(process.execPath, [fixture, ...args, '--session-id', SID], {
         env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
@@ -162,14 +162,20 @@ describe('protected host relay through the real session-tool CLI', () => {
       child.stdout.on('data', chunk => { output += String(chunk); });
       child.stderr.on('data', chunk => { output += String(chunk); });
       const [exitCode] = await once(child, 'close');
-      expect(exitCode, output).toBe(1);
-      expect(output).toContain('当前查阅策略不允许');
-      expect(output).not.toContain('CAPTURE_PROVIDER=');
+      if (sameChat) {
+        expect(output).not.toContain('当前查阅策略不允许');
+        expect(output).not.toContain(SECRET);
+        expect(output).toContain('CAPTURE_PROVIDER=');
+      } else {
+        expect(exitCode, output).toBe(1);
+        expect(output).toContain('当前查阅策略不允许');
+        expect(output).not.toContain('CAPTURE_PROVIDER=');
+      }
     }
   }, 40_000);
 
   it('does not expand a foreign merge-forward child during on-demand history reads', async () => {
-    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress' }, dataDir);
     await setGroupContextSettings('oc_foreign', { enabled: true, mode: 'progress' }, dataDir);
     const result = completed(await run({ tool: 'history', limit: 20, scope: 'thread' }, { targetType: 'merge_forward' }));
     expect(result.exitCode, result.stderr).toBe(0);
@@ -177,8 +183,8 @@ describe('protected host relay through the real session-tool CLI', () => {
     expect(result.stdout).not.toContain('FOREIGN_CHILD_BODY');
   }, 30_000);
 
-  it('drops pending reads when lookup is revoked and granted again before delivery', async () => {
-    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+  it('drops pending reads when sharing is disabled and re-enabled before delivery', async () => {
+    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress' }, dataDir);
     for (const request of [
       { tool: 'history', limit: 20, scope: 'thread' },
       { tool: 'quoted', messageId: 'om_protected', download: false },
@@ -190,19 +196,19 @@ describe('protected host relay through the real session-tool CLI', () => {
     }
   }, 45_000);
 
-  it('allows on-demand history and quotes without loosening protected reads, then blocks both in strict mode', async () => {
+  it('allows on-demand history and quotes without loosening protected reads, then blocks both if settings are unreadable', async () => {
     const requests = [
       { tool: 'history', limit: 20, scope: 'thread' },
       { tool: 'quoted', messageId: 'om_protected', download: false },
     ] as const;
-    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress' }, dataDir);
     for (const request of requests) {
       const result = completed(await run(request));
       expect(result.exitCode, result.stderr).toBe(0);
       expect(result.stdout).toContain(SECRET);
       expect(result.stdout).not.toContain(OTHER_SECRET);
     }
-    await setGroupContextSettings(CHAT, { allowHistoryLookup: false }, dataDir);
+    writeFileSync(join(dataDir, 'group-context-settings.json'), '{');
     for (const request of requests) {
       const result = completed(await run(request));
       expect(result.exitCode).toBe(1);

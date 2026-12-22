@@ -73,8 +73,6 @@ describe('reply-card runtime eligibility and recovery', () => {
     vi.stubEnv('BOTMUX_SANDBOX', undefined);
     dir = mkdtempSync(join(tmpdir(), 'botmux-reply-runtime-'));
     config.session.dataDir = dir;
-    // Publication observation is only wired in history mode; these cases
-    // assert that wiring, so establish an explicit history setting.
     writeFileSync(join(dir, 'group-context-settings.json'), JSON.stringify({
       schemaVersion: 1,
       configs: { oc_mode: { enabled: true, mode: 'history', maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 } },
@@ -878,7 +876,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     writeRoleReplyPrivately(ds.larkAppId, ds.chatId, false);
     expect(replyCardModeFor(ds, 'om_next')).toBe('unified');
   });
-  it('observes the actual final card only after the patch succeeds with its platform timestamp', async () => {
+  it('does not journal a final card even after its patch succeeds', async () => {
     const ds = session();
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, async () => 'om_reply');
     let acknowledge!: (value: any) => void;
@@ -889,10 +887,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(observePublishedGroupMessage).not.toHaveBeenCalled();
     acknowledge({ update_time: '1791280000456' });
     await final;
-    expect(observePublishedGroupMessage).toHaveBeenCalledWith('app_mode', expect.objectContaining({
-      message_id: 'om_reply', chat_id: 'oc_mode', root_id: 'om_root', msg_type: 'interactive',
-      update_time: '1791280000456', body: { content: vi.mocked(updateMessage).mock.calls[0]![2] },
-    }));
+    expect(observePublishedGroupMessage).not.toHaveBeenCalled();
   });
 
   describe('content audit on the final PATCH', () => {
@@ -950,7 +945,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     ds.session.cliSessionId = 'native_mode';
     const binding = { appId: ds.larkAppId, chatId: ds.chatId, turnId: 'om_mode', sessionId: ds.session.sessionId, workerGeneration: 1,
       epoch: groupContextEpoch(ds.session.sessionId, ds.session.cliSessionId, ds.session.cliId, 'om_mode') };
-    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
+    writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: 'upgrade:', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
     bindGroupContextDelivery(binding, dir);
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, async () => 'om_reply');
     vi.mocked(updateMessage).mockRejectedValueOnce(new MessageWithdrawnError('om_reply'));
@@ -963,20 +958,20 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(observePublishedGroupMessage).not.toHaveBeenCalled();
   });
 
-  it('attributes only the authored final patch to its exact native conversation', async () => {
+  it('does not journal final or terminal patches in upgraded groups', async () => {
     const ds = session();
     ds.session.cliSessionId = 'native_mode';
     const binding = { appId: ds.larkAppId, chatId: ds.chatId, turnId: 'om_mode', sessionId: ds.session.sessionId, workerGeneration: 1,
       epoch: groupContextEpoch(ds.session.sessionId, ds.session.cliSessionId, ds.session.cliId, 'om_mode') };
-    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
+    writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: 'upgrade:', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
     bindGroupContextDelivery(binding, dir);
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, async () => 'om_reply');
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'final', text: 'Native answer',
       card: '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"Native answer"}]}}', source: 'bridge' }, async () => 'unused');
-    expect(vi.mocked(observePublishedGroupMessage).mock.calls.at(-1)?.[2]).toEqual(binding);
+    expect(observePublishedGroupMessage).not.toHaveBeenCalled();
     vi.mocked(observePublishedGroupMessage).mockClear();
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'terminal', phase: 'completed' }, async () => 'unused');
-    expect(vi.mocked(observePublishedGroupMessage).mock.calls.at(-1)?.[2]).toBeUndefined();
+    expect(observePublishedGroupMessage).not.toHaveBeenCalled();
   });
 
   it.each([false, true])('records a first final CREATE only after acknowledgement (retry=%s)', async retry => {
@@ -984,7 +979,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     ds.session.cliSessionId = 'native_mode';
     const binding = { appId: ds.larkAppId, chatId: ds.chatId, turnId: 'om_mode', sessionId: ds.session.sessionId, workerGeneration: 1,
       epoch: groupContextEpoch(ds.session.sessionId, ds.session.cliSessionId, ds.session.cliId, 'om_mode') };
-    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
+    writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: 'upgrade:', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
     bindGroupContextDelivery(binding, dir);
     let acknowledge!: (value: string) => void;
     const send = vi.fn(async () => new Promise<string>(resolve => { acknowledge = resolve; }));
@@ -1007,7 +1002,7 @@ describe('reply-card runtime eligibility and recovery', () => {
       nativeSessionId: 'native_mode', cliId: 'claude-code', workerGeneration: 1 };
     const binding = { appId: input.appId, chatId: input.chatId, turnId: input.turnId, sessionId: input.sessionId,
       epoch: groupContextEpoch(input.sessionId, undefined, input.cliId, input.turnId), workerGeneration: 0 };
-    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
+    writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: 'upgrade:', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
     bindGroupContextDelivery(binding, dir);
     expect(readGroupContextAuthorOrigin(input, dir)).toEqual(binding);
     expect(readGroupContextAuthorOrigin({ ...input, workerGeneration: 2 }, dir)).toBeUndefined();
@@ -1020,7 +1015,7 @@ describe('reply-card runtime eligibility and recovery', () => {
       nativeSessionId: 'native_mode', cliId: 'claude-code', workerGeneration: 1 };
     const binding = { appId: input.appId, chatId: input.chatId, turnId: input.turnId, sessionId: input.sessionId,
       epoch: groupContextEpoch(input.sessionId, input.nativeSessionId, input.cliId, input.turnId), workerGeneration: 1 };
-    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
+    writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: 'upgrade:', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
     bindGroupContextDelivery(binding, dir);
     expect(readGroupContextAuthorOrigin(input, dir)).toEqual(binding);
     expect(readGroupContextAuthorOrigin({ ...input, workerGeneration: 2 }, dir)).toBeUndefined();
@@ -1155,9 +1150,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     await settleTurnReplyCards(ds);
     expect(send).toHaveBeenCalledTimes(1);
     expect(vi.mocked(updateMessage).mock.calls.at(-1)?.[2]).toContain('执行状态待确认');
-    expect(observePublishedGroupMessage).toHaveBeenCalledWith('app_mode', expect.objectContaining({
-      message_id: 'om_existing', chat_id: 'oc_mode', body: { content: vi.mocked(updateMessage).mock.calls.at(-1)![2] },
-    }));
+    expect(observePublishedGroupMessage).not.toHaveBeenCalled();
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'terminal', phase: 'completed', durationMs: 2500 }, send);
     expect(vi.mocked(updateMessage).mock.calls.at(-1)?.[2]).toContain('已完成');
     expect(new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_mode' })?.durationMs).toBe(2500);
