@@ -460,6 +460,21 @@ export interface AntigravityTranscriptState {
   /** Latest synthetic ambiguous owner, retained so an attach can surface only
    *  the unresolved tail once instead of marking all absorbed history. */
   sharedBlockedSourceTurnId?: string;
+  /** Timestamp (ms) of the latest clean text-only PLANNER_RESPONSE observed
+   *  while `sharedTurnAttributionBlocked` was active with no pending background
+   *  tasks or subagents. Cleared by any subsequent USER_INPUT, tool/error
+   *  activity, GENERIC record, or state-changing SYSTEM_MESSAGE so `split-live`
+   *  can prove whether a historical overlap converged strictly before `cutoff`. */
+  sharedBlockedSettledAtMs?: number;
+  /** Timestamp (ms) of the latest substantive record observed while
+   *  `sharedTurnAttributionBlocked` was active, ensuring post-cutoff blocked
+   *  activity is never mistaken for pre-cutoff convergence. */
+  sharedBlockedLastActivityMs?: number;
+  /** Shared Server only: monotonic timestamp (ms) of the latest substantive
+   *  record folded in the current non-blocked turn, preventing an out-of-order
+   *  pre-cutoff text candidate written after post-cutoff foreground activity
+   *  from satisfying the pre-cutoff convergence reset. */
+  lastSubstantiveActivityMs?: number;
   /** Legacy command wait, separate from subagent waits: foreground work can
    *  clear this even when an agy build omitted the command callback. */
   hasPendingTask?: boolean;
@@ -654,6 +669,8 @@ function backgroundTaskDescription(obj: any): string | undefined {
 
 export interface AntigravityDrainResult {
   events: CodexBridgeEvent[];
+  /** How the cursor preamble resolved the transcript read (`skip` on hold/unreadable/missing). */
+  readKind?: 'read' | 'idle' | 'skip';
   /** Byte offset of the last fully-parsed line + its trailing \n. The next
    *  drain should pass this back as fromOffset. */
   newOffset: number;
@@ -679,6 +696,12 @@ export interface AntigravityDrainOptions {
    *  matching, and poison unattributable overlapping turns instead of assigning
    *  a predecessor's late final to the newest input. */
   sharedServerMode?: boolean;
+  /** Optional `split-live` attach cutoff (ms). Historical replay still tracks
+   *  overlaps honestly; a post-cutoff `USER_INPUT` (`timestampMs >= cutoff`)
+   *  may clear a pre-cutoff state/block only when that entire historical
+   *  episode had already settled cleanly strictly before `cutoff` with zero
+   *  pending work and zero post-cutoff blocked activity. */
+  sharedTurnOverlapSinceMs?: number;
   /** Scheduled daemon task IDs restored from the durable anchor store so a
    *  restarted worker recognizes recurring cron wakeups after baselining to EOF. */
   knownScheduledTaskIds?: ReadonlySet<string>;
@@ -702,6 +725,12 @@ function cloneState(state: AntigravityTranscriptState | undefined): AntigravityT
     ...(state?.hasOpenTurn ? { hasOpenTurn: true } : {}),
     ...(state?.sharedTurnAttributionBlocked ? { sharedTurnAttributionBlocked: true } : {}),
     ...(state?.sharedBlockedSourceTurnId ? { sharedBlockedSourceTurnId: state.sharedBlockedSourceTurnId } : {}),
+    ...(state?.sharedTurnAttributionBlocked && typeof state.sharedBlockedSettledAtMs === 'number'
+      ? { sharedBlockedSettledAtMs: state.sharedBlockedSettledAtMs } : {}),
+    ...(state?.sharedTurnAttributionBlocked && typeof state.sharedBlockedLastActivityMs === 'number'
+      ? { sharedBlockedLastActivityMs: state.sharedBlockedLastActivityMs } : {}),
+    ...(typeof state?.lastSubstantiveActivityMs === 'number'
+      ? { lastSubstantiveActivityMs: state.lastSubstantiveActivityMs } : {}),
     ...(state?.endedWithError ? { endedWithError: true } : {}),
     ...(state?.endedWithError && !state.errorLatchMixed
       && typeof state.errorStep === 'number' && Number.isInteger(state.errorStep)
@@ -774,14 +803,32 @@ function releasedOrphanState(state: AntigravityTranscriptState | undefined): Pic
  *  cannot settle the next turn's wait. */
 export function clearAntigravityTranscriptTurnState(
   state: AntigravityTranscriptState | undefined,
+  opts?: { clearSharedTurnBlock?: boolean },
 ): AntigravityTranscriptState {
+  const keepSharedBlock = opts?.clearSharedTurnBlock !== true;
   return {
     ...ignoredDaemonTaskState(state),
     ...transcriptCursorState(state),
     ...releasedOrphanState(state),
-    ...(state?.sharedTurnAttributionBlocked ? { sharedTurnAttributionBlocked: true } : {}),
-    ...(state?.sharedBlockedSourceTurnId ? { sharedBlockedSourceTurnId: state.sharedBlockedSourceTurnId } : {}),
+    ...(keepSharedBlock && state?.sharedTurnAttributionBlocked ? { sharedTurnAttributionBlocked: true } : {}),
+    ...(keepSharedBlock && state?.sharedBlockedSourceTurnId ? { sharedBlockedSourceTurnId: state.sharedBlockedSourceTurnId } : {}),
+    ...(keepSharedBlock && state?.sharedTurnAttributionBlocked && typeof state.sharedBlockedSettledAtMs === 'number'
+      ? { sharedBlockedSettledAtMs: state.sharedBlockedSettledAtMs } : {}),
+    ...(keepSharedBlock && state?.sharedTurnAttributionBlocked && typeof state.sharedBlockedLastActivityMs === 'number'
+      ? { sharedBlockedLastActivityMs: state.sharedBlockedLastActivityMs } : {}),
   };
+}
+
+/** Clear a latched shared-server overlap block once the CLI has authoritatively
+ *  returned to idle (e.g. OSC `program-status = idle` after draining EOF) or
+ *  past a `split-live` attach cutoff with no live pending work. Fail-closed:
+ *  refuses to clear while background tasks or subagents remain pending. */
+export function clearAntigravitySharedTurnBlock(
+  state: AntigravityTranscriptState | undefined,
+): AntigravityTranscriptState | undefined {
+  if (!state?.sharedTurnAttributionBlocked) return state;
+  if (hasAntigravityPendingTasks(state)) return state;
+  return clearAntigravityTranscriptTurnState(state, { clearSharedTurnBlock: true });
 }
 
 const MAX_CURSOR_STEP_RANGES = 4096;
@@ -2492,14 +2539,77 @@ function foldRecord(
   adoptMode: boolean,
   eventGeneration?: number,
   knownScheduledTaskIds?: ReadonlySet<string>,
+  retiredScheduledIds?: Set<string>,
+  sharedServerMode = false,
+  sharedTurnOverlapSinceMs?: number,
+): AntigravityTranscriptState {
+  const eventsBefore = events.length;
+  const next = foldRecordInner(
+    path,
+    lineStart,
+    obj,
+    timestampMs,
+    events,
+    state,
+    adoptMode,
+    eventGeneration,
+    knownScheduledTaskIds,
+    retiredScheduledIds,
+    sharedServerMode,
+    sharedTurnOverlapSinceMs,
+  );
+  if (!sharedServerMode || next.sharedTurnAttributionBlocked) return next;
+  const type = obj?.type;
+  if (type === 'USER_INPUT') {
+    if (next === state) return next;
+    return next.hasOpenTurn ? { ...next, lastSubstantiveActivityMs: timestampMs } : next;
+  }
+  // A substantive record can fold to the identical state object (e.g. an
+  // empty-content PLANNER_RESPONSE is an error precursor that changes no
+  // field), yet it is still real model activity at `timestampMs`. Skip the
+  // watermark only for records the fold ignores entirely; otherwise an
+  // out-of-order old candidate could hide a newer post-cutoff activity.
+  const trackedActivity = type === 'PLANNER_RESPONSE'
+    || type === 'GENERIC'
+    || type === 'ERROR_MESSAGE'
+    || type === 'ERROR'
+    || type === 'SYSTEM_MESSAGE';
+  if (next === state && !trackedActivity) return next;
+  if (
+    type === 'SYSTEM_MESSAGE'
+    && events.length > eventsBefore
+    && events[events.length - 1]?.kind === 'scheduled_turn_start'
+  ) {
+    return { ...next, lastSubstantiveActivityMs: timestampMs };
+  }
+  if (trackedActivity) {
+    const prevMs = state.lastSubstantiveActivityMs;
+    const maxMs = prevMs !== undefined ? Math.max(prevMs, timestampMs) : timestampMs;
+    return { ...next, lastSubstantiveActivityMs: maxMs };
+  }
+  return next;
+}
+
+function foldRecordInner(
+  path: string,
+  lineStart: number,
+  obj: any,
+  timestampMs: number,
+  events: CodexBridgeEvent[],
+  state: AntigravityTranscriptState,
+  adoptMode: boolean,
+  eventGeneration?: number,
+  knownScheduledTaskIds?: ReadonlySet<string>,
   /** Drain-local tombstones for scheduled tasks whose confirmed retirement was
    *  folded earlier in THIS drain. `knownScheduledTaskIds` is a fixed snapshot
    *  taken before the drain, so without this a kill confirmed mid-drain would
    *  still be recognized as alive by a later wake in the same batch. */
   retiredScheduledIds?: Set<string>,
   sharedServerMode = false,
+  sharedTurnOverlapSinceMs?: number,
 ): AntigravityTranscriptState {
   const trackNativeTurn = adoptMode || sharedServerMode;
+  const historicalCutoff = sharedServerMode ? sharedTurnOverlapSinceMs : undefined;
   const type = obj?.type;
   const step = recordStepIndex(obj);
   const location = antigravityRecordLocation(path, lineStart, eventGeneration);
@@ -2508,6 +2618,9 @@ function foldRecord(
     ...eventTurn,
     ...(state.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
     ...(state.hasOpenTurn ? { hasOpenTurn: true } : {}),
+    ...(state.lastSubstantiveActivityMs !== undefined
+      ? { lastSubstantiveActivityMs: state.lastSubstantiveActivityMs }
+      : {}),
     // Turn-scoped released-task provenance must survive every non-USER_INPUT
     // fold return (planner/generic/system), not only pendingState projections.
     ...(state.releasedOrphanTaskIds?.length
@@ -2522,14 +2635,35 @@ function foldRecord(
     // completion, so discard its waiting narration and close the old owner.
     const uuid = location.uuid;
     const pending = hasAntigravityPendingTasks(state);
-    // Shared mode cannot treat even a held provisional final as settled: another
-    // content-only record from the same predecessor may still arrive later.
-    // Planner rows carry no native turn id, so once any open predecessor remains,
-    // a late higher-step final may belong to it rather than this new input.
-    const unresolvedPredecessor = !!(
+    // Shared mode tracks overlaps honestly across both historical replay and
+    // live ingest (never treating an un-flushed provisional candidate as proof
+    // of settlement on a pre-cutoff or live overlap). During `split-live`
+    // replay (`historicalCutoff !== undefined`), a post-cutoff explicit input
+    // may clear a prior pre-cutoff state/block ONLY if the entire pre-cutoff
+    // episode had already settled cleanly strictly before `historicalCutoff`
+    // with zero pending work and zero post-cutoff blocked activity.
+    const postCutoffUserInput = historicalCutoff !== undefined && timestampMs >= historicalCutoff;
+    const convergedPreCutoffBlocked = postCutoffUserInput
+      && state.sharedTurnAttributionBlocked === true
+      && !pending
+      && state.sharedBlockedSettledAtMs !== undefined
+      && state.sharedBlockedSettledAtMs < historicalCutoff
+      && (state.sharedBlockedLastActivityMs === undefined
+        || state.sharedBlockedLastActivityMs < historicalCutoff);
+    const convergedPreCutoffClean = postCutoffUserInput
+      && !state.sharedTurnAttributionBlocked
+      && Boolean(state.provisionalFinal)
+      && state.provisionalFinal!.timestampMs < historicalCutoff
+      && (state.lastSubstantiveActivityMs === undefined
+        || state.lastSubstantiveActivityMs < historicalCutoff)
+      && !pending
+      && !state.endedWithError;
+    const resetConvergedPreCutoff = convergedPreCutoffBlocked || convergedPreCutoffClean;
+    const unresolvedPredecessor = !resetConvergedPreCutoff && !!(
       state.sourceTurnId || state.hasOpenTurn || pending || state.endedWithError
     );
     const blockSharedTurn = sharedServerMode
+      && !resetConvergedPreCutoff
       && (state.sharedTurnAttributionBlocked === true || unresolvedPredecessor);
     let antigravityFoldedFrom: string | undefined;
     if (state.provisionalFinal && !pending && !blockSharedTurn) {
@@ -2537,7 +2671,7 @@ function foldRecord(
     } else if (state.sourceTurnId || pending || state.endedWithError || (sharedServerMode && state.hasOpenTurn)) {
       // 新输入可能早于 quiet tick：先保留旧正文的展示事件，再结束旧 owner。
       // 该事件不是终态，不能把仍在等待的构建/子任务当作成功完成。
-      if (state.provisionalFinal && pending && !state.endedWithError) {
+      if (state.provisionalFinal && pending && !state.endedWithError && !blockSharedTurn) {
         events.push({
           ...state.provisionalFinal, kind: 'cot', text: '',
           assistantMessage: state.provisionalFinal.text, antigravityBackgroundProgress: true,
@@ -2604,10 +2738,18 @@ function foldRecord(
           terminalErrorSummary: 'Antigravity shared-turn attribution is ambiguous; check the native conversation before retrying.',
           ...nextEventTurn,
         });
+        const priorActivityMs = state.sharedBlockedLastActivityMs !== undefined && state.lastSubstantiveActivityMs !== undefined
+          ? Math.max(state.sharedBlockedLastActivityMs, state.lastSubstantiveActivityMs)
+          : (state.sharedBlockedLastActivityMs ?? state.lastSubstantiveActivityMs);
+        const nextBlockedLastActivityMs = priorActivityMs !== undefined
+          ? Math.max(priorActivityMs, timestampMs)
+          : timestampMs;
         return {
           sharedTurnAttributionBlocked: true,
           sharedBlockedSourceTurnId: uuid,
-          ...carriedDaemonIds,
+          sharedBlockedLastActivityMs: nextBlockedLastActivityMs,
+          ...pendingState(state),
+          ...daemonHintState(state),
           ...carriedReleasedIds,
         };
       }
@@ -2615,19 +2757,109 @@ function foldRecord(
     }
     // Empty/non-text explicit input (cancel marker, scheduled turn start, etc.)
     // still resets ordinary turn state; carry bounded released provenance too so
-    // a stale callback from the prior turn cannot settle the new wait.
+    // a stale callback from the prior turn cannot settle the new wait. When
+    // already blocked (or triggering a shared overlap), preserve pending
+    // task/subagent state so idle unlock cannot fire prematurely.
+    const remainBlocked = !resetConvergedPreCutoff
+      && (state.sharedTurnAttributionBlocked === true || blockSharedTurn);
+    const priorEmptyActivityMs = state.sharedBlockedLastActivityMs !== undefined && state.lastSubstantiveActivityMs !== undefined
+      ? Math.max(state.sharedBlockedLastActivityMs, state.lastSubstantiveActivityMs)
+      : (state.sharedBlockedLastActivityMs ?? state.lastSubstantiveActivityMs);
+    const nextEmptyBlockedLastActivityMs = priorEmptyActivityMs !== undefined
+      ? Math.max(priorEmptyActivityMs, timestampMs)
+      : timestampMs;
     return {
-      ...carriedDaemonIds,
+      ...(remainBlocked
+        ? { ...pendingState(state), ...daemonHintState(state) }
+        : { ...carriedDaemonIds }),
       ...carriedReleasedIds,
-      ...(state.sharedTurnAttributionBlocked ? { sharedTurnAttributionBlocked: true } : {}),
-      ...(state.sharedBlockedSourceTurnId ? { sharedBlockedSourceTurnId: state.sharedBlockedSourceTurnId } : {}),
+      ...(remainBlocked ? { sharedTurnAttributionBlocked: true } : {}),
+      ...(remainBlocked
+        ? { sharedBlockedSourceTurnId: state.sharedBlockedSourceTurnId ?? uuid }
+        : {}),
+      ...(remainBlocked ? { sharedBlockedLastActivityMs: nextEmptyBlockedLastActivityMs } : {}),
     };
   }
 
   if (sharedServerMode && state.sharedTurnAttributionBlocked) {
-    // Fail-stop this source. A reconnect drains the full transcript and rebuilds
-    // the same overlap boundary, so it cannot accidentally re-enable publication.
-    return state;
+    // A failed planner response or standalone ERROR_MESSAGE/ERROR from one
+    // overlapped turn does not prove any other overlapped turn's pending
+    // background tasks, task runs, or subagents have finished. Preserve all
+    // pending tracking while clearing any settled timestamp.
+    if (
+      type === 'ERROR_MESSAGE'
+      || type === 'ERROR'
+      || (type === 'PLANNER_RESPONSE' && (obj.status === 'ERROR' || obj.status === 'FAILED'))
+    ) {
+      const { sharedBlockedSettledAtMs: _clearedSettled, ...rest } = state;
+      return {
+        ...rest,
+        sharedBlockedLastActivityMs: state.sharedBlockedLastActivityMs !== undefined
+          ? Math.max(state.sharedBlockedLastActivityMs, timestampMs)
+          : timestampMs,
+      };
+    }
+    // Fail-stop publication while continuing to track background-task and
+    // subagent launches/completions so authoritative idle unlock refuses to
+    // clear the block while overlapped background work is still running.
+    const discardedEvents: CodexBridgeEvent[] = [];
+    const hadAnonymousWait = state.hasPendingTask === true && !state.pendingTaskIds?.length;
+    const innerState: AntigravityTranscriptState = {
+      ...state,
+      sharedTurnAttributionBlocked: undefined,
+      sharedBlockedSourceTurnId: undefined,
+      sharedBlockedSettledAtMs: undefined,
+      sharedBlockedLastActivityMs: undefined,
+      provisionalFinal: undefined,
+    };
+    const tracked = foldRecord(
+      path,
+      lineStart,
+      obj,
+      timestampMs,
+      discardedEvents,
+      innerState,
+      adoptMode,
+      eventGeneration,
+      knownScheduledTaskIds,
+      retiredScheduledIds,
+      false,
+      undefined,
+    );
+    // An unrelated turn's foreground tool call during an overlap must not
+    // heuristically clear an anonymous legacy command wait; require an explicit
+    // completion SYSTEM_MESSAGE or explicit background kill.
+    const preserveAnonymousWait = hadAnonymousWait
+      && obj?.type === 'PLANNER_RESPONSE'
+      && !isExplicitBackgroundKillRecord(state, obj);
+    const nextPendingState: AntigravityTranscriptState = {
+      ...pendingState(tracked),
+      ...(preserveAnonymousWait ? { hasPendingTask: true } : {}),
+    };
+    const isNoOpRecord = (type !== 'PLANNER_RESPONSE' && type !== 'GENERIC' && type !== 'SYSTEM_MESSAGE')
+      || (type === 'SYSTEM_MESSAGE' && tracked === innerState);
+    if (isNoOpRecord) {
+      return state;
+    }
+    const nextLastActivityMs = state.sharedBlockedLastActivityMs !== undefined
+      ? Math.max(state.sharedBlockedLastActivityMs, timestampMs)
+      : timestampMs;
+    const isCleanTextOnlyPlanner = type === 'PLANNER_RESPONSE'
+      && (!Array.isArray(obj.tool_calls) || obj.tool_calls.length === 0)
+      && (obj.status === undefined || obj.status === 'DONE')
+      && typeof obj.content === 'string'
+      && obj.content.trim().length > 0
+      && timestampMs >= nextLastActivityMs
+      && !hasAntigravityPendingTasks(nextPendingState);
+    return {
+      ...nextPendingState,
+      ...daemonHintState(tracked),
+      ...releasedOrphanState(tracked),
+      sharedTurnAttributionBlocked: true,
+      ...(state.sharedBlockedSourceTurnId ? { sharedBlockedSourceTurnId: state.sharedBlockedSourceTurnId } : {}),
+      ...(isCleanTextOnlyPlanner ? { sharedBlockedSettledAtMs: timestampMs } : {}),
+      sharedBlockedLastActivityMs: nextLastActivityMs,
+    };
   }
 
   if (type === 'PLANNER_RESPONSE') {
@@ -3361,7 +3593,7 @@ export function drainAntigravityTranscript(
   const preamble = beginAntigravityDrain(path, fromOffset, incomingState);
   if (preamble.kind === 'hold') {
     return {
-      events: [], newOffset: fromOffset, pendingTail: '', state: preamble.state,
+      events: [], readKind: 'skip', newOffset: fromOffset, pendingTail: '', state: preamble.state,
     };
   }
   const { step } = preamble;
@@ -3373,14 +3605,14 @@ export function drainAntigravityTranscript(
     if (preamble.state.provisionalFinal && canFlush(preamble.state, fromOffset)) {
       const events = [preamble.state.provisionalFinal];
       return {
-        events, newOffset: fromOffset, pendingTail: '',
+        events, readKind: 'idle', newOffset: fromOffset, pendingTail: '',
         state: clearAntigravityTranscriptTurnState(preamble.state),
       };
     }
-    return { events: [], newOffset: fromOffset, pendingTail: '', state: preamble.state };
+    return { events: [], readKind: 'idle', newOffset: fromOffset, pendingTail: '', state: preamble.state };
   }
   if (step.kind === 'skip') {
-    return { events: [], newOffset: fromOffset, pendingTail: '', state: preamble.state };
+    return { events: [], readKind: 'skip', newOffset: fromOffset, pendingTail: '', state: preamble.state };
   }
 
   const { size, completeText } = step.window;
@@ -3403,7 +3635,7 @@ export function drainAntigravityTranscript(
     const folded = foldRecord(
       path, lineStart, obj, recordTimestampMs(obj), events, state,
       options.adoptMode === true, preamble.eventGeneration, options.knownScheduledTaskIds,
-      retiredScheduledIds, options.sharedServerMode === true,
+      retiredScheduledIds, options.sharedServerMode === true, options.sharedTurnOverlapSinceMs,
     );
     const next = { ...folded, ...cursor };
     const explicitUser = obj?.type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT');
@@ -3460,7 +3692,7 @@ export function drainAntigravityTranscript(
     ? { ...state, transcriptTail }
     : { ...state, transcriptCursorComplete: false };
   return {
-    events, newOffset, pendingTail, state,
+    events, readKind: 'read', newOffset, pendingTail, state,
     ...(preamble.reanchored ? { reanchored: true } : {}),
   };
 }

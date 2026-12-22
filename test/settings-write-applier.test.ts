@@ -492,6 +492,27 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ whiteboard: { enabled: true } });
   });
 
+  // 远程访问开关：关闭必须原样落 false（默认判据下显式 false 是唯一关闭手段），
+  // 重新打开落 true；非布尔值拒绝且不写盘。
+  it('persists remoteAccess false/true exactly as the toggle sends them', async () => {
+    const off = makeDeps();
+    const rOff = await applySettingsWrite({ remoteAccess: false }, off);
+    expect(rOff.ok).toBe(true);
+    expect(off.mergeGlobalConfig).toHaveBeenCalledWith({ remoteAccess: false });
+
+    const on = makeDeps();
+    const rOn = await applySettingsWrite({ remoteAccess: true }, on);
+    expect(rOn.ok).toBe(true);
+    expect(on.mergeGlobalConfig).toHaveBeenCalledWith({ remoteAccess: true });
+  });
+
+  it('rejects a non-boolean remoteAccess without writing', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ remoteAccess: 'on' }, deps);
+    expect(r).toEqual({ ok: false, error: 'invalid_remoteAccess' });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
   it('writes workflow.enabled toggle via mergeGlobalConfig, preserving sibling keys', async () => {
     const deps = makeDeps({
       readGlobalConfig: vi.fn(() => ({ workflow: { enabled: true, futureFlag: 1 } as any })),

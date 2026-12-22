@@ -218,6 +218,43 @@ describe('ordinary IM follow-up turn origin', () => {
     expect(workerPool.hasPendingOrdinaryImDelivery(s.ds)).toBe(false);
   });
 
+  it('ACKs an exact managed origin only after applying it and rejects a stale worker generation', async () => {
+    const s = scenario = startScenario();
+    const ackObservations: Array<{ message: any; liveOrigin: unknown }> = [];
+    s.worker.send = vi.fn((message: any) => {
+      if (message.type === 'managed_turn_origin_applied') {
+        ackObservations.push({ message, liveOrigin: structuredClone(s.ds.managedTurnOrigin) });
+      }
+      s.toWorker.push(message);
+      return true;
+    });
+    s.scope.enterTurn(OPENING);
+    await s.scope.run(s.binding, () => s.toDaemon({
+      type: 'managed_turn_origin', sessionId: SESSION, requestId: 'origin-applied', workerGeneration: 1,
+      capability: 'capability-acked', turnId: OPENING, trustedCaller: caller('ou_opening_sender'),
+    }));
+    expect(ackObservations).toHaveLength(1);
+    expect(ackObservations[0]).toEqual({
+      message: {
+        type: 'managed_turn_origin_applied', sessionId: SESSION, requestId: 'origin-applied', workerGeneration: 1,
+        turnId: OPENING, capability: 'capability-acked', ok: true,
+      },
+      liveOrigin: expect.objectContaining({ turnId: OPENING, capability: 'capability-acked' }),
+    });
+    expect(admitSessionCommand('managed_turn_origin_applied', undefined, s.binding.runtime)).toEqual({ allowed: true });
+
+    await s.scope.run(s.binding, () => s.toDaemon({
+      type: 'managed_turn_origin', sessionId: SESSION, requestId: 'origin-stale', workerGeneration: 2,
+      capability: 'capability-stale', turnId: OPENING, trustedCaller: caller('ou_opening_sender'),
+    }));
+    expect(ackObservations).toHaveLength(2);
+    expect(ackObservations[1].message).toMatchObject({
+      requestId: 'origin-stale', workerGeneration: 2, turnId: OPENING,
+      capability: 'capability-stale', ok: false, error: 'stale_worker_generation',
+    });
+    expect(s.ds.managedTurnOrigin).toMatchObject({ turnId: OPENING, capability: 'capability-acked' });
+  });
+
   it.each([false, true])(
     'treats the worker revoke after terminal as idempotent (same-turn republication=%s)',
     async republished => {
