@@ -95,8 +95,8 @@ input:input&&input!=='--site'?fs.readFileSync(input).toString('base64'):null,hom
         schema: 'botmux.bytedcli-operation-policy.v2', cliVersion: operation.cliVersion, catalogVersion: operation.catalogVersion, rules: { [operation.id]: 'machine' },
       }) : undefined;
     const start = readProcessStartIdentity(process.pid)!;
-    const ds: any = { session: { sessionId: 'session', status: 'active', backendType: 'pty' }, larkAppId: 'app', chatId: 'chat', workerGeneration: 1,
-      worker: { pid: process.pid, killed: false }, localProcessAttestation: { backendType: 'pty', workerGeneration: 1, cliPid: process.pid, cliProcStart: start },
+    const ds: any = { session: { sessionId: 'session', status: 'active', backendType: 'tmux' }, larkAppId: 'app', chatId: 'chat', workerGeneration: 1,
+      worker: { pid: process.pid, killed: false }, localProcessAttestation: { backendType: 'tmux', workerGeneration: 1, cliPid: process.pid, cliProcStart: start },
       managedTurnOrigin: { capability: 'ca'.repeat(32), turnId: 'turn', identityTurnId: 'turn', trustedCaller: { senderType: 'user', requestUserOpenId: 'ou_actor' }, preexistingProcessIdentities: [`${process.pid}:${start}`] } };
     let wire: any, lookups = 0;
     // Model the registry's stable reference: config writes replace the object,

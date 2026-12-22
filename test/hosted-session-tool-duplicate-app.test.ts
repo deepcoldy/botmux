@@ -44,6 +44,13 @@ function startDirectRecorder(): Promise<string> {
   directHits.length = 0;
   directServer = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    // The host's external health monitor probes newly-bound loopback ports
+    // with GET /. It is not a direct OpenAPI request; authenticated/business
+    // traffic continues through the recorder and token handling below.
+    if (req.method === 'GET' && url.pathname === '/' && !req.headers.authorization) {
+      res.writeHead(200, { 'content-type': 'text/plain' }).end('ok');
+      return;
+    }
     directHits.push(`${req.method} ${url.pathname}`);
     let raw = '';
     req.on('data', c => { raw += c; });

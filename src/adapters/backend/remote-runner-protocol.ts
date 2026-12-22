@@ -134,6 +134,13 @@ export const REMOTE_RUNNER_TURN_ACTIVITY_KINDS = [
 ] as const;
 export type RemoteRunnerTurnActivityKind = typeof REMOTE_RUNNER_TURN_ACTIVITY_KINDS[number];
 
+/** Public, provider-authored display summaries. Never send private reasoning,
+ * credentials, raw arguments or raw tool output in these fields. */
+export type RemoteRunnerTurnCotEntry =
+  | { kind: 'thinking'; id: string; text: string }
+  | { kind: 'tool_call'; id: string; name: string; subject?: string }
+  | { kind: 'tool_result'; id: string; result?: string };
+
 /** A provider that negotiated `turn_todos` reports, during an accepted turn,
  * the latest plan/TODO snapshot extracted from the agent's native planning
  * tool, so the live card renders completed / in-progress / pending steps in
@@ -295,6 +302,7 @@ export const REMOTE_RUNNER_HOST_OPTIONAL_CAPABILITIES = [
   'turn_notice',
   'external_actor_authorization',
   'turn_activity',
+  'turn_cot',
   'turn_todos',
   'terminal_history',
 ] as const;
@@ -380,6 +388,7 @@ export const REMOTE_RUNNER_CAPABILITIES = [
   ...REMOTE_RUNNER_TURN_NOTICE_CAPABILITIES,
   ...REMOTE_RUNNER_EXTERNAL_AUTHORIZATION_CAPABILITIES,
   ...REMOTE_RUNNER_TURN_ACTIVITY_CAPABILITIES,
+  'turn_cot',
   ...REMOTE_RUNNER_TURN_TODOS_CAPABILITIES,
   ...REMOTE_RUNNER_TERMINAL_HISTORY_CAPABILITIES,
   ...REMOTE_RUNNER_FINAL_ACK_CAPABILITIES,
@@ -899,6 +908,12 @@ export type RemoteRunnerEvent =
   | (RemoteRunnerEventBase & {
       type: 'external_actor_authorization_requested';
       turnId: string;
+    })
+  | (RemoteRunnerEventBase & {
+      type: 'turn_cot';
+      turnId: string;
+      dispatchAttempt?: number;
+      entries: RemoteRunnerTurnCotEntry[];
     })
   | (RemoteRunnerEventBase & {
       /** The accepted `turnId` just made a tool call of this kind (`turn_activity`). */
@@ -1739,6 +1754,50 @@ export function normalizeRemoteRunnerSessionToolRequest(
   return undefined;
 }
 
+const MAX_TURN_COT_BYTES = 64 * 1024;
+// Backstop for common accidental leaks. Providers must still redact before sending.
+const COT_CREDENTIAL = /\bbearer\s+\S|\b(?:authorization|cookie|password|passwd|api[_-]?key|(?:access[_-]?)?token|secret)\b["']?\s*[:=]\s*\S|--(?:password|token|api-key)\s+\S|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
+
+function publicCotString(value: unknown, limit: number): value is string {
+  return typeof value === 'string' && value.length <= limit && !COT_CREDENTIAL.test(value)
+    && !/[\x00-\x08\x0b\x0c\x0e-\x1f]|<\/?[a-z][^>]*>|!\[/i.test(value);
+}
+
+function validCotEntry(value: unknown): value is RemoteRunnerTurnCotEntry {
+  const entry = record(value);
+  if (!entry || typeof entry.id !== 'string' || !ID_RE.test(entry.id)) return false;
+  switch (entry.kind) {
+    case 'thinking':
+      return hasExactKeys(entry, ['kind', 'id', 'text']) && publicCotString(entry.text, 2000) && !!entry.text.trim();
+    case 'tool_call':
+      return publicCotString(entry.name, 120) && !!entry.name.trim()
+        && (hasExactKeys(entry, ['kind', 'id', 'name'])
+          || (hasExactKeys(entry, ['kind', 'id', 'name', 'subject']) && publicCotString(entry.subject, 300)));
+    case 'tool_result':
+      return hasExactKeys(entry, ['kind', 'id'])
+        || (hasExactKeys(entry, ['kind', 'id', 'result']) && publicCotString(entry.result, 2000));
+    default:
+      return false;
+  }
+}
+
+function validCotSnapshot(entries: unknown): entries is RemoteRunnerTurnCotEntry[] {
+  if (!Array.isArray(entries) || entries.length > 128) return false;
+  const calls = new Set<string>();
+  const pending = new Set<string>();
+  for (const entry of entries) {
+    if (!validCotEntry(entry)) return false;
+    if (entry.kind === 'tool_call') {
+      if (calls.has(entry.id)) return false;
+      calls.add(entry.id);
+      pending.add(entry.id);
+    } else if (entry.kind === 'tool_result' && !pending.delete(entry.id)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | undefined {
   const raw = record(value);
   if (!raw || !validBase(raw) || typeof raw.type !== 'string') return undefined;
@@ -1949,6 +2008,16 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
       type: 'external_actor_authorization_requested', turnId };
   }
 
+  if (raw.type === 'turn_cot') {
+    const { turnId, entries } = raw;
+    const dispatchAttempt = nonNegativeInteger(raw.dispatchAttempt);
+    if (typeof turnId !== 'string' || !ID_RE.test(turnId)
+        || (raw.dispatchAttempt !== undefined && dispatchAttempt === undefined)
+        || !validCotSnapshot(entries) || Buffer.byteLength(JSON.stringify(entries)) > MAX_TURN_COT_BYTES) return undefined;
+    return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
+      type: 'turn_cot', turnId, entries, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) };
+  }
+
   if (raw.type === 'turn_activity') {
     const turnId = nonEmptyString(raw.turnId, 256);
     if (!turnId || !ID_RE.test(turnId)
@@ -2041,10 +2110,18 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
   return undefined;
 }
 
-export function parseRemoteRunnerEventLine(line: string): RemoteRunnerEvent | undefined {
-  if (Buffer.byteLength(line, 'utf8') > MAX_REMOTE_RUNNER_LINE_BYTES) return undefined;
+export function parseRemoteRunnerEventLine(line: string): RemoteRunnerEvent | undefined;
+export function parseRemoteRunnerEventLine(line: string, classifyDisplay: true): RemoteRunnerEvent | 'invalid_turn_cot' | undefined;
+export function parseRemoteRunnerEventLine(line: string, classifyDisplay = false): RemoteRunnerEvent | 'invalid_turn_cot' | undefined {
+  const bytes = Buffer.byteLength(line, 'utf8');
+  if (bytes > MAX_REMOTE_RUNNER_LINE_BYTES) return undefined;
   try {
-    return parseRemoteRunnerEvent(JSON.parse(line));
+    const raw = record(JSON.parse(line));
+    if (raw?.type === 'turn_cot' && validBase(raw)) {
+      const event = bytes <= MAX_TURN_COT_BYTES ? parseRemoteRunnerEvent(raw) : undefined;
+      return event ?? (classifyDisplay ? 'invalid_turn_cot' : undefined);
+    }
+    return parseRemoteRunnerEvent(raw);
   } catch {
     return undefined;
   }

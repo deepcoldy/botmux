@@ -123,6 +123,13 @@ describe('live Dashboard integration: plugin webhooks + authenticated service pr
     const openSseRes: ServerResponse[] = [];
 
     pluginServer = createServer((req, res) => {
+      // The host's external health monitor probes newly-bound loopback ports
+      // with GET /. Do not count it as plugin traffic; an authenticated GET /
+      // and every webhook/service route below still require their own token.
+      if (req.method === 'GET' && req.url === '/' && !req.headers.authorization) {
+        res.writeHead(200, { 'content-type': 'text/plain' }).end('ok');
+        return;
+      }
       if (req.url === '/sse') {
         if (req.headers.authorization !== `Bearer ${cardToken}`) {
           res.writeHead(401, { 'content-type': 'application/json' });

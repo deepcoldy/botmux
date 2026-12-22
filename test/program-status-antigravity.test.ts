@@ -6,7 +6,7 @@ import {
 } from '../src/adapters/cli/antigravity.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
-import { ptyChildEnv } from '../src/adapters/backend/pty-backend.js';
+import { sessionChildEnvWithInject } from '../src/core/session-env.js';
 import { strictPaneEnvArgs } from '../src/adapters/backend/strict-env.js';
 import { buildHerdrFinalCommand } from '../src/adapters/backend/herdr-backend.js';
 import { createKimiAdapter } from '../src/adapters/cli/kimi.js';
@@ -201,7 +201,7 @@ describe('Antigravity OSC 7501 launch gating and env handling', () => {
     expect(unsetEnv).toEqual(['OTHER_VAR']);
 
     // PTY backend retains adapter-injected defaults while still unsetting OTHER_VAR
-    const ptyEnv = ptyChildEnv({ env: childEnv as Record<string, string>, unsetEnv });
+    const ptyEnv = sessionChildEnvWithInject({ env: childEnv as Record<string, string>, unsetEnv });
     expect(ptyEnv.AGY_CLI_OSC7501).toBe('on');
     expect(ptyEnv.AGY_CLI_OSC7501_MESSAGES).toBe('brief');
     expect(ptyEnv.OTHER_VAR).toBeUndefined();
@@ -717,7 +717,7 @@ describe('Non-Antigravity spawnEnv stays removable by envUnset (cross-CLI regres
       expect(filteredUnset).toEqual([c.key]);
 
       // PTY: applySessionEnvUnset deletes the default.
-      const ptyEnv = ptyChildEnv({ env: childEnv as Record<string, string>, unsetEnv: filteredUnset });
+      const ptyEnv = sessionChildEnvWithInject({ env: childEnv as Record<string, string>, unsetEnv: filteredUnset });
       expect(ptyEnv[c.key]).toBeUndefined();
 
       // strict: the key is absent from the `env -i` assignments.
@@ -737,7 +737,7 @@ describe('Non-Antigravity spawnEnv stays removable by envUnset (cross-CLI regres
       const adapter = c.make();
       const childEnv: NodeJS.ProcessEnv = { PATH: '/usr/bin' };
       applyAdapterSpawnEnv(childEnv, adapter, { programStatusEnabled: false });
-      const ptyEnv = ptyChildEnv({ env: childEnv as Record<string, string> });
+      const ptyEnv = sessionChildEnvWithInject({ env: childEnv as Record<string, string> });
       expect(ptyEnv[c.key]).toBe('1');
     });
   }

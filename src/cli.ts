@@ -751,7 +751,7 @@ function ensureUniqueBotProcessNames(bots: any[]): void {
 async function cmdServe(args: string[]): Promise<void> {
   const apiOnly = args.includes('--api-only');
   if (!apiOnly) {
-    console.error('Usage: botmux serve --api-only [--port <PORT>] [--bot <local_slug>] [--cli <cliId>] [--backend <tmux|pty>] [--state-dir <DIR>]');
+    console.error('Usage: botmux serve --api-only [--port <PORT>] [--bot <local_slug>] [--cli <cliId>] [--backend <tmux|hc>] [--state-dir <DIR>]');
     console.error('  Only core-only (--api-only) serving is supported. It runs a headless HTTP');
     console.error('  control-API service with no Feishu credentials (for riff sandbox / embedding).');
     process.exit(2);
@@ -770,8 +770,13 @@ async function cmdServe(args: string[]): Promise<void> {
   const workingDir = getOpt('--working-dir') ?? process.env.BOTMUX_CORE_WORKING_DIR;
   const stateDir = getOpt('--state-dir') ?? process.env.BOTMUX_CORE_STATE_DIR;
   const backend = getOpt('--backend') ?? process.env.BOTMUX_CORE_BACKEND;
-  if (backend !== undefined && backend !== 'tmux' && backend !== 'pty') {
-    console.error(`botmux serve --api-only: --backend must be tmux or pty; got: ${backend}`);
+  // Accept the retired `pty` spelling but pass it through RAW to the core-only
+  // child: that entry normalizes pty→hc and records the migration origin, which
+  // the worker needs for the OSC-CLI → tmux redirect. Rewriting to hc here would
+  // destroy the origin before it is tagged.
+  const backendIsLegacyPty = typeof backend === 'string' && backend.trim().toLowerCase() === 'pty';
+  if (backend !== undefined && backend !== 'tmux' && backend !== 'hc' && !backendIsLegacyPty) {
+    console.error(`botmux serve --api-only: --backend must be tmux or hc (legacy pty is accepted and migrated); got: ${backend}`);
     process.exit(2);
   }
 
@@ -2110,9 +2115,9 @@ async function promptEditBotConfig(
   }
 
   printInputHelp('会话后端 backendType', [
-    '可选。pty 更轻量；tmux 支持 adopt 和 Web Terminal 附着；herdr 支持托管持久会话；zmx >= 0.7.0 提供纯文本持久会话 + 本机 attach（无 Web TUI）；zellij 为实验后端（需 zellij >= 0.44）。',
-    'hc 基于 herdr-core 运行持久会话，需显式选用，本机要有 herdr-core >= 0.1.19（Linux / macOS，botmux 不自动安装）。',
-    '留空保留当前值；输入 - 回到全局默认（未设置 BACKEND_TYPE 时为 tmux）；接受 pty / tmux / herdr / zellij / zmx / hc。',
+    '可选。tmux 支持 adopt 和 Web Terminal 附着，是默认后端；hc 基于 herdr-core 运行持久会话，tmux 不可用时会自动准备固定版本兜底；herdr 支持托管持久会话；zmx >= 0.7.0 提供纯文本持久会话 + 本机 attach（无 Web TUI）；zellij 为实验后端（需 zellij >= 0.44）。',
+    'hc 需要 herdr-core >= 0.1.19（Linux / macOS）；botmux 会自动释放内嵌版本或下载固定的 0.1.23 到数据目录，也可用 BOTMUX_HC_BIN 指定绝对路径。',
+    '留空保留当前值；输入 - 回到全局默认（未设置 BACKEND_TYPE 时为 tmux）；新输入接受 tmux / hc / herdr / zellij / zmx；旧配置里的 pty 会自动迁移为 hc。',
   ]);
   input.backendType = await ask(rl, `会话后端 backendType [${formatOptionalValue(bot.backendType)}]: `);
 
@@ -4586,7 +4591,6 @@ async function ensureBotDaemonStarted(
       cliId: phase1.cliId,
       isApiOnly: phase1.isApiOnly,
       isFirstBotTransition: phase1.isFirstBotTransition,
-      ptyOptIn: (process.env.BACKEND_TYPE ?? '').toLowerCase() === 'pty',
       quiet: opts.quiet,
       installTimeoutMs: 90_000,
       skipFontsDownload: process.env.BOTMUX_FENCED_RUN === '1',
@@ -4762,9 +4766,8 @@ async function printAddBotLiveHint(appId: string): Promise<void> {
 }
 
 /** Wraps `ensureDependencies()`. Fonts are nice-to-have (warn only). tmux is
- *  required since PTY 退役: if it's GENUINELY ABSENT and a bot wants the tmux
- *  backend (and the operator hasn't opted into BACKEND_TYPE=pty), we hard-fail
- *  here — non-zero exit, no pm2 spawn — so an unattended `start`/`restart`
+ *  required since tmux is the default: if it's GENUINELY ABSENT and a bot wants the tmux
+ *  backend and integrated hc cannot be prepared either, we hard-fail here — non-zero exit, no pm2 spawn — so an unattended `start`/`restart`
  *  surfaces the failure instead of bringing up a daemon whose every session
  *  would gate at first message. A present-but-broken tmux (functional probe
  *  flaked) is NOT fatal: the daemon still starts and degrades per-session, so a
@@ -4774,8 +4777,8 @@ async function printAddBotLiveHint(appId: string): Promise<void> {
  *  (shouldHardFailStartupForMissingHc); otherwise a missing hc only warns. */
 async function ensureSystemDependencies(): Promise<void> {
   const {
-    checkHcDependency,
     ensureDependencies,
+    prepareHcDependency,
     reportHcDependency,
     resolveTmuxRequired,
     selectActiveSessionBackendsForEnabledBots,
@@ -4818,8 +4821,6 @@ async function ensureSystemDependencies(): Promise<void> {
     return;
   }
 
-  const ptyOptIn = (process.env.BACKEND_TYPE ?? '').toLowerCase() === 'pty';
-
   // The dependency probes above are slow; bots.json and the session store can
   // change while they run (e.g. an active session switches hc→tmux). Build a
   // fresh gate snapshot and, after any extra probes, take the FINAL snapshot so
@@ -4856,8 +4857,8 @@ async function ensureSystemDependencies(): Promise<void> {
       /* keep the skipped report; the gate fails closed */
     }
   }
-  if ((preliminary.botBackends.includes('hc') || hcReport) && !hcReport) {
-    hcReport = checkHcDependency();
+  if ((preliminary.botBackends.includes('hc') || (preliminary.tmuxRequired && !tmuxReport.installed) || hcReport) && !hcReport) {
+    hcReport = await prepareHcDependency();
     reportHcDependency(hcReport);
   }
 
@@ -4878,24 +4879,27 @@ async function ensureSystemDependencies(): Promise<void> {
     finalSnap = readGateSnapshot();
   }
 
+  if (finalSnap.tmuxRequired && !tmuxReport.installed && !hcReport) {
+    hcReport = await prepareHcDependency();
+    reportHcDependency(hcReport);
+  }
+
   if (shouldHardFailStartupForMissingTmux({
     tmuxInstalled: tmuxReport.installed,
     tmuxBinaryPresent: tmuxReport.binaryPresent === true,
     anyBotWantsTmux: finalSnap.tmuxRequired,
-    ptyOptIn,
+    hcAvailable: hcReport?.availability.ok === true,
   })) {
     console.error('');
-    console.error('❌ tmux 未安装，已中止 daemon 启动 —— 默认走 tmux 后端的会话将全部无法运行。');
-    console.error('   请按上方指引安装 tmux 后重试。');
-    console.error('   如确需在没有 tmux 的环境运行，可显式用 PTY 兜底：BACKEND_TYPE=pty botmux start');
-    console.error('   （注意：PTY 会话不跨 daemon 重启存活，仅作应急。）');
+    console.error('❌ tmux 与内置 hc（herdr-core）均不可用，已中止 daemon 启动。');
+    console.error('   请修复 tmux，或允许 botmux 自动准备固定版本的 herdr-core 后重试。');
     console.error('');
     process.exit(1);
   }
 
   if (finalSnap.botBackends.includes('hc') || hcReport) {
     // Probe here if ensureDependencies did not (or the final snapshot newly wants hc).
-    const hc = hcReport ?? checkHcDependency();
+    const hc = hcReport ?? await prepareHcDependency();
     if (!hcReport) reportHcDependency(hc);
     if (shouldHardFailStartupForMissingHc({
       hcAvailable: hc.availability.ok,
@@ -5763,6 +5767,11 @@ interface SessionData {
     memberEpoch: number;
   };
   title: string;
+  /** 页脚会话名与守护进程同源（见 resolveNamedSessionTitle）。 */
+  titleSource?: import('./types.js').Session['titleSource'];
+  nativeSessionTitleUserDefined?: boolean;
+  cliAutoTitle?: string;
+  cliTitleNativeSessionId?: string;
   status: 'active' | 'closed';
   createdAt: string;
   lastMessageAt?: string;
@@ -6576,7 +6585,7 @@ function persistentTargetDisplay(target: PersistentBackendTarget): string {
 function buildBackingProbeSnapshot(sessions: readonly SessionData[]): BackingProbeSnapshot {
   const targets: PersistentBackendTarget[] = [];
   for (const session of sessions) {
-    if (isAdoptedSession(session) || session.backendType === 'pty') continue;
+    if (isAdoptedSession(session)) continue;
     const target = sessionPersistentTarget(session);
     if (target) targets.push(target);
   }
@@ -6611,9 +6620,6 @@ function sessionBackingInfo(s: SessionData, snapshot?: BackingProbeSnapshot): {
         ? s.backendType
         : undefined,
     };
-  }
-  if (s.backendType === 'pty') {
-    return { backendType: 'pty', probe: 'missing', label: 'pty' };
   }
   if (s.backendType === 'riff' || s.backendType === 'mojo' || s.backendType === 'remote-runner' || s.backendType === 'orca') {
     // A remote backend or adopted Orca terminal runs outside a Botmux-owned local
@@ -9110,7 +9116,8 @@ async function readReplyCardRenderSnapshotForSend(
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
   const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
-  return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId),
+  return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId,
+    resolveNamedSessionTitle(session)),
     ...(consoleUrl ? { consoleUrl } : {}) };
 }
 
@@ -12735,7 +12742,10 @@ import {
   parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
-import { replyFooterPresentation, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
+import { replyFooterPresentation, withoutReplyFooterSessionName, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
+import { resolveNamedSessionTitle } from './core/cli-auto-title.js';
+import { noteReplyFooterHomeMessage, replyCardRecordBelongsToHome, setReplyFooterSessionHome } from './im/lark/reply-footer-home.js';
+import { takeLarkDeliveryTarget } from './im/lark/delivery-target.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { currentBotIsApiOnly } from './cli/api-only-gate.js';
 import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
@@ -15505,6 +15515,14 @@ async function cmdSend(
         frozenTurnDispatch,
       })
     : undefined;
+  // 出口兜底（im/lark/reply-footer-home）：登记本会话的落点和短 ID，发往别处的卡片页脚把会话名换回短 ID。
+  // 只认确定落在本会话里的消息：话题根、本轮收到的消息；跟随别群话题的轮次不认本轮消息。
+  setReplyFooterSessionHome(s.chatId, currentTurnCrossChatOrigin ? [s.rootMessageId] : [
+    s.rootMessageId,
+    currentTurnId?.startsWith('om_') ? currentTurnId : undefined,
+    s.turnReplyContexts?.[currentTurnId ?? '']?.sourceMessageId,
+    s.turnReplyContexts?.[currentTurnId ?? '']?.quoteTargetId,
+  ], s.sessionId);
   const sendingToOriginSessionChat = (!overrideChatId || overrideChatId === s.chatId) && !sendInto;
   const replyingToFollowedThread = !!currentTurnId?.startsWith('om_') && originSessionId === sid
     && !!currentTurnCrossChatOrigin && !sendTopLevel && explicitQuote === undefined
@@ -18177,7 +18195,21 @@ async function cmdSend(
           knownBotOpenIds,
         });
     let replyRenderSnapshot: ReplyCardRenderSnapshot | undefined;
-    const readReplyRenderSnapshot = async () => replyRenderSnapshot ??= await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
+    // 会话名只在本会话自己的群和话题里显示。--top-level、--into、--quote/--reply-to
+    // （显式把回复落到指定消息的位置，可能是别的话题；出口登记的 quoteTargetId 不能证明同话题）、
+    // --chat-id 指向别的群、定时结果目标、私聊回复提问人时只留短 ID；判断不出来时同样不带名字。
+    // 真正发出前 dispatchAfterOriginGate 另按实际落点再去一次名（出口兜底）。
+    const footerLeavesSessionThread = () => sendTopLevel || sendInto !== undefined
+      || explicitQuote !== undefined || explicitReplyTo !== undefined
+      || (overrideChatId !== undefined && overrideChatId !== s.chatId)
+      || scheduledResultTargets !== undefined
+      || (() => { try { return privateReplyEnabled(s, currentTurnId); } catch { return true; } })();
+    const readReplyRenderSnapshot = async () => {
+      if (replyRenderSnapshot) return replyRenderSnapshot;
+      const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
+      return replyRenderSnapshot = snapshot.sessionName !== undefined && footerLeavesSessionThread()
+        ? withoutReplyFooterSessionName(snapshot) : snapshot;
+    };
     // Keep an exact requester's notification visible when recipient footers are hidden.
     const hasFollowedThreadMentions = replyingToFollowedThread && mentions.length > 0
       && (!defaultFollowedThreadMention || followedThreadRequester?.isBot === false);
@@ -18551,7 +18583,18 @@ async function cmdSend(
       const replyRecord = canUseReplyCard ? replyStore.read(replyKey) : undefined;
       if (replyRecord && replyKey) {
         if (replyRecord.chatId !== targetChatId) throw new Error('Reply-card destination changed; send refused');
+        // 本轮卡片（上一次 send 建的）只有在可证明仍落在本会话自己的话题时，才登记为
+        // 本会话落点，之后 PATCH 保留会话名。它可能经 --reply-to/--into 被建到同群别的
+        // 话题（record.deliveredTarget 是实际落点）；同群不代表同话题，无法证明时不登记，
+        // PATCH 出口守卫会 fail-closed 去名。
+        if (replyRecord.messageId
+          && replyCardRecordBelongsToHome(replyRecord, { chatId: s.chatId, scope: s.scope, rootMessageId: s.rootMessageId })) {
+          noteReplyFooterHomeMessage(replyRecord.chatId, replyRecord.messageId);
+        }
         let delivered: Awaited<ReturnType<typeof replyStore.update>> | undefined;
+        let createdReplyTarget = deferredTopicRootMessageIdForOutput
+          ? { mode: 'thread' as const, rootMessageId: deferredTopicRootMessageIdForOutput }
+          : sendTarget;
         // Set only when the reply-store actually invokes the Lark create/PATCH
         // transport for this delivery. The store's finalDelivered idempotent
         // early-return and progress-text saves do not publish plugin card
@@ -18565,7 +18608,7 @@ async function cmdSend(
                 ...(feedbackPolicy ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
                 // Durable owner evidence for crash-recovery attribution (R26 P2-2).
                 ...(pluginCardActionId ? { senderPluginId: pluginCardActionId } : {}) }
-            : { kind: 'progress', text }, {
+            : { kind: 'progress', text, requireMessageId: remoteRunnerOutbound }, {
             beforeEffect: async () => { await revalidateIsolatedOriginBeforeEffect(); revalidateVcMeetingManagedSend(); },
             beforeCreate: async () => {
               const port = findDaemon(appId)?.ipcPort ?? resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
@@ -18580,12 +18623,12 @@ async function cmdSend(
               await revalidateIsolatedOriginBeforeEffect();
               return readiness?.nativeThinkingVisible === true;
             },
-            deliveredTarget: () => deferredTopicRootMessageIdForOutput
-              ? { mode: 'thread', rootMessageId: deferredTopicRootMessageIdForOutput }
-              : sendTarget,
-            send: (body, uuid) => {
+            deliveredTarget: () => createdReplyTarget,
+            send: async (body, uuid) => {
               unifiedContentPublished = true;
-              return dispatchPrimaryUnlocked(body, 'interactive', undefined, completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : (uuid ?? providerUuid));
+              const messageId = await dispatchPrimaryUnlocked(body, 'interactive', undefined, completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : (uuid ?? providerUuid));
+              if (messageId) createdReplyTarget = takeLarkDeliveryTarget(appId, messageId) ?? createdReplyTarget;
+              return messageId;
             },
             patch: (id, body) => {
               unifiedContentPublished = true;
@@ -18616,7 +18659,8 @@ async function cmdSend(
                 showLiveUsage: resolveUsageDisplay(appId) === 'streaming',
                 showModelInfo: resolveReplyFooterPolicy(renderSnapshot.footerPreferences).model,
                 showEffortSource: resolveReplyFooterPolicy(renderSnapshot.footerPreferences).effortSource,
-                canStop: replyCardPresentation(botCfg, targetChatId).canStop && botCfg.codexRpcInput !== true,
+                canStop: replyCardPresentation(botCfg, targetChatId).canStop && botCfg.codexRpcInput !== true
+                  && (cliId !== 'remote-runner' || renderSnapshot.remoteInterrupt === true),
                 preserveStoredAskFooter: true,
                 codexSummary: supportsTaskSummary(cliId) && !hidden && isBotTaskProgressEnabled(appId),
                 ...(taskProgress ? { taskProgress } : {}),
@@ -18790,6 +18834,7 @@ async function cmdSend(
     if (oncallGroupCard && messageId) {
       recordOncallGroupDelivery(resolveDataDir(), { appId, chatId: targetChatId, messageId, sessionId: sid, rootId: s.scope === 'chat' ? s.chatId : s.rootMessageId,
         questionId: oncallTurnId ?? messageId,
+        deliveredTarget: takeLarkDeliveryTarget(appId, messageId) ?? replyCardDeliveredTarget ?? sendTarget,
         answer: privateOncallIntake ? '' : text, card: oncallGroupCard, nativeLink: nativeOncallLink, privateIntake: privateOncallIntake, dispatchAttempt: originDispatchAttempt });
     }
 
@@ -26947,13 +26992,24 @@ switch (command) {
     }
     console.log(getVersion());
     break;
-  case '__pty-smoke': {
+  case '__terminal-smoke': {
     try {
-      const { runNativePtySmoke } = await import('./cli/pty-smoke.js');
-      const result = await runNativePtySmoke();
+      const { runBunTerminalSmoke } = await import('./cli/terminal-smoke.js');
+      const result = await runBunTerminalSmoke();
       process.stdout.write(`${JSON.stringify({ ok: true, ...result })}\n`);
     } catch (error) {
-      console.error(`__pty-smoke: ${error instanceof Error ? error.message : String(error)}`);
+      console.error(`__terminal-smoke: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    }
+    break;
+  }
+  case '__hc-smoke': {
+    try {
+      const { runHcSmoke } = await import('./cli/hc-smoke.js');
+      const result = await runHcSmoke();
+      process.stdout.write(`${JSON.stringify({ ok: true, ...result })}\n`);
+    } catch (error) {
+      console.error(`__hc-smoke: ${error instanceof Error ? error.message : String(error)}`);
       process.exitCode = 1;
     }
     break;

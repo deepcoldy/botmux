@@ -110,6 +110,11 @@ export function buildBotWorkerEnv(
       'BOTMUX_WORKFLOW_ENABLED', 'BOTMUX_REQUIRE_MENTION_DECISION', 'BOTMUX_LANG',
       'BOTMUX_WORKER_HTTP_HOST', 'BOTMUX_WORKER_HOST', 'LARK_APP_ID', 'LARK_APP_SECRET',
       'BOTMUX_PROGRAM_STATUS_RELAY', 'BOTMUX_RUNTIME_PLUGIN',
+      // hc (herdr-core) discovery/provisioning is resolved by the worker control
+      // process (ensureHc/prepareHc), so these knobs must cross the strict worker
+      // boundary. They are deliberately NOT in BOTMUX_INJECTED_ENV_KEYS: the CLI
+      // inside a tmux/hc pane never consumes them.
+      'BOTMUX_HC_BIN', 'BOTMUX_HC_OFFLINE',
       // Lark/Feishu OpenAPI 基址是 worker 控制面解析（截图上传、受保护读的
       // 用户 token）所需的 botmux 自身配置；strict 下不随继承进入 worker，
       // 但也不应放宽到 CLI 子进程业务环境（不在 BOTMUX_INJECTED_ENV_KEYS）。

@@ -1,4 +1,5 @@
 import { sessionReadyHookCommand } from '../src/adapters/hook-command.js';
+import { randomBytes } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +10,7 @@ import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { setDefaultLocale, t } from '../src/i18n/index.js';
 import { lookupCliDisplayName } from '../src/adapters/cli/display-names.js';
 import { restartInterruptionNote, restartInterruptionNotice } from '../src/services/restart-interruption.js';
+import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 
 // The workers below run with locale zh; expectations come from the same
 // i18n keys and builders, so they pin what a message says, not its wording.
@@ -16,6 +18,7 @@ setDefaultLocale('zh');
 const TURN_NOTE = restartInterruptionNote({ turnOpen: true, tasks: [] });
 let child: ChildProcess | undefined;
 let root: string | undefined;
+let tmuxSession: string | undefined;
 
 afterEach(async () => {
   if (child && child.exitCode === null && child.signalCode === null) {
@@ -24,6 +27,8 @@ afterEach(async () => {
     await Promise.race([stopped, new Promise<void>(done => setTimeout(done, 2_000))]);
   }
   child = undefined;
+  if (tmuxSession) killWorkerTmuxSession(tmuxSession);
+  tmuxSession = undefined;
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });
@@ -68,7 +73,8 @@ let claudeWorkers = 0;
 
 function startClaudeWorker(rows: object[], opts: { recordTurns?: boolean; delayedPrompt?: boolean; readyHook?: boolean } = {}) {
   root = mkdtempSync(join(tmpdir(), 'botmux-restart-claude-'));
-  const sid = `sid-restart-claude-${++claudeWorkers}`;
+  const sid = `${randomBytes(4).toString('hex')}-restart-claude-${++claudeWorkers}`;
+  tmuxSession = `bmx-${sid.slice(0, 8)}`;
   const workDir = join(root, 'work');
   const dataDir = join(root, 'data');
   mkdirSync(workDir, { recursive: true });
@@ -133,10 +139,11 @@ setInterval(() => {
   child.send({
     type: 'init', sessionId: sid, chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: workDir, cliId: 'claude-code', cliPathOverride: fakeClaude, cliSessionId,
-    backendType: 'pty', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
+    backendType: 'tmux', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
   } satisfies DaemonToWorker);
   const notices = () => messages.filter((msg): msg is Extract<WorkerToDaemon, { type: 'user_notify' }> => msg.type === 'user_notify');
   const readies = () => messages.filter(msg => msg.type === 'prompt_ready').length;
+  const pidMarkers = () => (logs.join('').match(/CLI PID marker written/g) ?? []).length;
   const crashCli = () => writeFileSync(crashFlag, '1');
   /** Crash the CLI inside this worker, as the daemon's auto-restart answers. */
   const crashAndResume = async (): Promise<void> => {
@@ -153,7 +160,7 @@ setInterval(() => {
     (existsSync(inputLog) ? readFileSync(inputLog, 'utf8').split('--- start\n').slice(1) : [])[n];
   const showPrompt = () => writeFileSync(join(root!, 'show-prompt'), '');
   const hidePrompt = () => rmSync(join(root!, 'show-prompt'), { force: true });
-  return { transcript, messages, logs, notices, readies, crashAndResume, crashCli, processInput, showPrompt, hidePrompt };
+  return { transcript, messages, logs, notices, readies, pidMarkers, crashAndResume, crashCli, processInput, showPrompt, hidePrompt };
 }
 describe('worker restart interruption notice (real worker, fake Claude Code)', () => {
   it('keeps a started input for fresh re-delivery when the timeout-settled resume crashes before its prompt', async () => {
@@ -234,8 +241,11 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     exits = w.messages.filter(message => message.type === 'claude_exit').length;
     w.crashCli();
     await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
+    // CLI#2 must crash before its prompt, but only after tmux has attached the
+    // new generation; otherwise the backend correctly reports a fatal startup.
+    w.hidePrompt();
     child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
-    await waitUntil(() => w.processInput(2) !== undefined, w.logs, 15_000);
+    await waitUntil(() => w.processInput(2) !== undefined && w.pidMarkers() >= 3, w.logs, 15_000);
 
     // CLI#2 (resume, count 1) dies before its prompt → restart count 2 → CLI#3 tier-2 FRESH.
     exits = w.messages.filter(message => message.type === 'claude_exit').length;
@@ -299,8 +309,11 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     exits = w.messages.filter(message => message.type === 'claude_exit').length;
     w.crashCli();
     await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
+    // CLI#2 must crash before its prompt, but only after tmux has attached the
+    // new generation; otherwise the backend correctly reports a fatal startup.
+    w.hidePrompt();
     child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
-    await waitUntil(() => w.processInput(2) !== undefined, w.logs, 15_000);
+    await waitUntil(() => w.processInput(2) !== undefined && w.pidMarkers() >= 3, w.logs, 15_000);
 
     // CLI#2 (resume, count 1) dies before prompt → count 2 → CLI#3 tier-2 FRESH.
     exits = w.messages.filter(message => message.type === 'claude_exit').length;

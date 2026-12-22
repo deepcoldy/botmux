@@ -9,6 +9,7 @@ const script = mode === 'input'
   : mode === 'cancel' ? 'printf READY; sleep 30'
   : mode === 'echo' || mode === 'echo-nudge' ? 'stty -echo; printf READY; while read line; do printf "r:%s;" "$line"; done'
   : mode === 'pause' ? 'stty -echo; printf first; sleep 0.1; i=0; while [ "$i" -lt 4096 ]; do printf AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA; i=$((i+1)); done; printf last; read ack'
+  : mode === 'pause-exit' ? 'stty -echo; printf first; i=0; while [ "$i" -lt 4096 ]; do printf AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA; i=$((i+1)); done; printf TAIL_AFTER_PAUSE'
   : mode === 'exit-burst' ? `${exitBurst}; printf TAIL`
   // A background process that ignores the hangup keeps the terminal open after
   // the shell exits, so only node-pty's teardown can end the reader.
@@ -70,6 +71,10 @@ await new Promise<void>((resolve, reject) => {
   const timer = setTimeout(() => { terminal.kill('SIGKILL'); reject(new Error('PTY probe timed out')); }, 5000);
   terminal.onData(data => {
     output += data;
+    if (!acted && mode === 'pause-exit') {
+      acted = true;
+      terminal.pause();
+    }
     if (!acted && mode === 'pause') {
       acted = true; terminal.pause(); setTimeout(() => terminal.resume(), 350);
     }

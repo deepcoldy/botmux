@@ -23,6 +23,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   sendMessage: vi.fn(),
   sendUserMessage: vi.fn(),
   sendEphemeralCard: vi.fn(async () => 'om_eph'),
+  deleteEphemeralCard: vi.fn(async () => true),
   getMessageDetail: vi.fn(),
   isHumanOpenId: vi.fn(() => true),
   MessageWithdrawnError: class MessageWithdrawnError extends Error {},
@@ -75,6 +76,10 @@ vi.mock('../src/core/worker-pool.js', () => ({
   forkWorker: vi.fn(),
   killWorker: vi.fn(),
   closeSession: (...args: any[]) => closeSessionMock(...(args as [])),
+  hasPendingOrdinaryImInput: vi.fn(() => false),
+  hasUnsettledAcceptedInput: vi.fn(() => false),
+  rawInputSettled: vi.fn(() => true),
+  sessionHasLiveWorkAfterTerminal: vi.fn(() => false),
   teardownAuthoritativePersistentBackingBeforeClose: vi.fn(),
   scheduleCardPatch: vi.fn(),
   parkStreamCard: vi.fn(),
@@ -145,6 +150,7 @@ vi.mock('../src/global-config.js', () => ({
 // ─── Imports (after mocks) ────────────────────────────────────────────────
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { deleteEphemeralCard, deleteMessage } from '../src/im/lark/client.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
@@ -189,6 +195,8 @@ function makeDs(overrides: Partial<DaemonSession> & { sessionOverrides?: Partial
     cliVersion: '1.0.0',
     lastMessageAt: Date.now(),
     hasHistory: true,
+    lastScreenStatus: 'idle',
+    workerReady: true,
     workingDir: session.workingDir,
     streamCardId: 'om_stream_card',
     displayMode: 'hidden',
@@ -240,6 +248,8 @@ function botWith(extraConfig: Record<string, unknown>) {
 beforeEach(() => {
   closeSessionMock.mockClear();
   deliverEphemeralOrReplyMock.mockClear();
+  vi.mocked(deleteEphemeralCard).mockClear();
+  vi.mocked(deleteMessage).mockClear();
   requestSessionRestartMock.mockClear();
   botWith({});
   vi.mocked(canTalk).mockReset();
@@ -399,6 +409,119 @@ describe('close card action', () => {
     await handleCardAction(data, depsWith(makeDs()), LARK_APP_ID);
 
     expect(closeSessionMock).toHaveBeenCalledWith(SID, expect.anything());
+  });
+
+  it('closes a busy session immediately when the native dialog already confirmed it', async () => {
+    const ds = makeDs({ lastScreenStatus: 'working', backgroundTaskCount: 2 });
+    const data = actionData('close', ADMIN);
+    data.action.value.confirm_busy = '1';
+    await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+
+    expect(closeSessionMock).toHaveBeenCalledExactlyOnceWith(SID, expect.anything());
+    expect(deliverEphemeralOrReplyMock).toHaveBeenCalledOnce();
+    expect(deliverEphemeralOrReplyMock.mock.calls[0][2]).not.toContain('确认关闭忙态会话');
+  });
+
+  it('intercepts a stale idle-card click when the current session is working', async () => {
+    const ds = makeDs({ lastScreenStatus: 'working' });
+    const result = await handleCardAction(actionData('close', ADMIN), depsWith(ds), LARK_APP_ID);
+
+    expect(result).toEqual({});
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expect(deliverEphemeralOrReplyMock).toHaveBeenCalledOnce();
+    const card = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
+    expect(card.elements[0].content).toContain('当前会话正在执行任务');
+    const buttons = card.elements.find((element: any) => element.tag === 'action').actions;
+    expect(buttons[0]).toMatchObject({
+      type: 'danger',
+      value: {
+        action: 'close', confirm_busy: '1', visibility: 'private',
+        session_id: SID, root_id: ROOT, lark_app_id: LARK_APP_ID,
+      },
+    });
+    expect(buttons[1].value).toMatchObject({
+      action: 'close', busy_close_cancel: '1', session_id: SID, root_id: ROOT,
+    });
+  });
+
+  it('intercepts a stale idle-card click when only background subtasks remain', async () => {
+    const ds = makeDs({ lastScreenStatus: 'idle', backgroundTaskCount: 3 });
+    await handleCardAction(actionData('close', ADMIN), depsWith(ds), LARK_APP_ID);
+
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    const card = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
+    expect(card.elements[0].content).toContain('仍有 3 个后台子任务运行中');
+    expect(card.elements[0].content).not.toContain('当前会话正在执行任务');
+  });
+
+  it('closes only after the fallback card confirm button is clicked', async () => {
+    const ds = makeDs({ lastScreenStatus: 'working' });
+    const deps = depsWith(ds);
+    await handleCardAction(actionData('close', ADMIN), deps, LARK_APP_ID);
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    const confirmCard = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
+    const confirm = confirmCard.elements.find((element: any) => element.tag === 'action')
+      .actions.find((button: any) => button.value.confirm_busy === '1');
+
+    await handleCardAction({
+      operator: { open_id: ADMIN },
+      action: { value: confirm.value },
+      context: { open_message_id: 'om_busy_confirm' },
+    }, deps, LARK_APP_ID);
+
+    expect(closeSessionMock).toHaveBeenCalledExactlyOnceWith(SID, expect.anything());
+  });
+
+  it('withdraws the fallback card on cancel without closing or relaxing its permission gate', async () => {
+    const ds = makeDs({ lastScreenStatus: 'working' });
+    const deps = depsWith(ds);
+    await handleCardAction(actionData('close', ADMIN), deps, LARK_APP_ID);
+    const confirmCard = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
+    const cancel = confirmCard.elements.find((element: any) => element.tag === 'action')
+      .actions.find((button: any) => button.value.busy_close_cancel === '1');
+
+    const result = await handleCardAction({
+      operator: { open_id: ADMIN },
+      action: { value: cancel.value },
+      context: { open_message_id: 'om_busy_confirm' },
+    }, deps, LARK_APP_ID);
+
+    expect(result).toEqual({});
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expect(deleteEphemeralCard).toHaveBeenCalledExactlyOnceWith(
+      LARK_APP_ID, 'om_busy_confirm', { acceptWithdrawn: true },
+    );
+    expect(deleteMessage).not.toHaveBeenCalled();
+
+    await handleCardAction({
+      operator: { open_id: BYSTANDER },
+      action: { value: cancel.value },
+      context: { open_message_id: 'om_busy_confirm' },
+    }, deps, LARK_APP_ID);
+    expect(deleteEphemeralCard).toHaveBeenCalledOnce();
+  });
+
+  it('re-evaluates busy state after waiting for the turn-admission gate', async () => {
+    const ds = makeDs();
+    const file = Promise.withResolvers<void>();
+    const preparing = withBotTurnAdmission(LARK_APP_ID, () => file.promise);
+    vi.useFakeTimers();
+    const close = handleCardAction(actionData('close', ADMIN), depsWith(ds), LARK_APP_ID);
+    try {
+      await vi.advanceTimersByTimeAsync(500);
+      ds.lastScreenStatus = 'working';
+      file.resolve();
+      await preparing;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await close).toEqual({});
+      expect(closeSessionMock).not.toHaveBeenCalled();
+      const card = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
+      expect(card.elements[0].content).toContain('当前会话正在执行任务');
+    } finally {
+      file.resolve();
+      await preparing;
+      vi.useRealTimers();
+    }
   });
 
   it('is silently blocked for a talk-only member who did not open the session', async () => {

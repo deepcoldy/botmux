@@ -11,7 +11,7 @@ import { assistantUserHome, isValidAssistantOpenId } from './assistant-mode.js';
 import { cliSupportsConfigDir } from './cli-config-dir.js';
 import type { DaemonSession } from './types.js';
 
-const LOCAL_BACKENDS = new Set(['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc']);
+const LOCAL_BACKENDS = new Set(['tmux', 'herdr', 'zellij', 'zmx', 'hc']);
 
 /**
  * Whether an active live worker on `ds` can receive a replayed turn's

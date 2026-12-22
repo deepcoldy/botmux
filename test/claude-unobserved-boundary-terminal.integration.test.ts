@@ -183,7 +183,7 @@ process.stdin.on('data', chunk => {
   child.send({
     type: 'init', sessionId: sid, chatId, rootMessageId: 'om_root',
     workingDir: workDir, cliId: 'claude-code', cliPathOverride: fakeClaude, cliSessionId,
-    backendType: 'pty', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
+    backendType: 'tmux', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
     ...(opts.apiOnly ? { apiOnly: true, replyDelivery: 'transcript' } : {}),
   } satisfies DaemonToWorker);
   return { sid, chatId, transcript, messages, logs };
@@ -281,7 +281,7 @@ process.stdin.on('data', chunk => {
   child.send({
     type: 'init', sessionId: sid, chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: workDir, cliId: 'claude-code', cliPathOverride: fakeClaude, cliSessionId,
-    backendType: 'pty', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
+    backendType: 'tmux', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
   } satisfies DaemonToWorker);
   return { sid, transcript, messages, logs };
 }
@@ -367,7 +367,7 @@ process.stdin.on('data', chunk => {
   child.send({
     type: 'init', sessionId: sid, chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: workDir, cliId: 'claude-code', cliPathOverride: fakeClaude, cliSessionId,
-    backendType: 'pty', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
+    backendType: 'tmux', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
   } satisfies DaemonToWorker);
   return { sid, transcript, messages, logs, markerPath: join(dataDir, 'turn-sends', `${sid}.jsonl`) };
 }

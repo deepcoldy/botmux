@@ -120,7 +120,7 @@ describe('a running gateway and its managed core', () => {
       coreUrl: `http://127.0.0.1:${port}`,
       allowedUsers: ['alice', 'bob'],
       stateDir: root,
-      managedCore: { botId: 'local_profile_gateway', cli: 'codex', backend: 'pty', model, port, workingDirectory: root, stateDir: join(root, 'core-state') },
+      managedCore: { botId: 'local_profile_gateway', cli: 'codex', backend: 'tmux', model, port, workingDirectory: root, stateDir: join(root, 'core-state') },
     });
     writeFileSync(file, configWith('model-a'));
     vi.stubEnv(SECRET_ENV, 'fake-secret');

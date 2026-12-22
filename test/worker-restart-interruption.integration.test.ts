@@ -1,5 +1,6 @@
 import { sessionReadyHookCommand } from '../src/adapters/hook-command.js';
 import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
+import { randomBytes } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,10 +11,11 @@ import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { setDefaultLocale, t } from '../src/i18n/index.js';
 import { lookupCliDisplayName } from '../src/adapters/cli/display-names.js';
 import { restartInterruptionNote, restartInterruptionNotice } from '../src/services/restart-interruption.js';
+import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 
 // The real worker resumes a fake Pi whose previous process died mid-turn (the
 // 10-21 tmux server loss): the resumed CLI must receive the restart note and
-// the daemon one user_notify. pty backend only — never the host tmux server.
+// the daemon one user_notify. Real tmux runs inside the per-file test fence.
 
 // The workers below run with locale zh; expectations come from the same
 // i18n keys and builders, so they pin what a message says, not its wording.
@@ -25,6 +27,7 @@ const piNotice = (noteDelivered: boolean) => restartInterruptionNotice(
 
 let child: ChildProcess | undefined;
 let root: string | undefined;
+let tmuxSession: string | undefined;
 
 afterEach(async () => {
   if (child && child.exitCode === null && child.signalCode === null) {
@@ -33,6 +36,8 @@ afterEach(async () => {
     await Promise.race([stopped, new Promise<void>(done => setTimeout(done, 2_000))]);
   }
   child = undefined;
+  if (tmuxSession) killWorkerTmuxSession(tmuxSession);
+  tmuxSession = undefined;
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });
@@ -55,7 +60,7 @@ async function waitUntil(check: () => boolean, logs: string[], timeoutMs = EVENT
   throw new Error(`Timed out\n${logs.join('')}`);
 }
 
-const PASTE_END = '\x1b[201~';
+const inputSubmitted = (input: string | undefined): boolean => input !== undefined && /[\r\n]$/.test(input);
 const OPEN_TURN_ROWS = [
   { role: 'user', content: [{ type: 'text', text: 'review PR 2048' }] },
   { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'read-0', name: 'read', arguments: { path: 'src/a.ts' } }] },
@@ -106,7 +111,9 @@ process.stdin.on('data', chunk => {
   const text = chunk.toString();
   fs.appendFileSync(${JSON.stringify(inputLog)}, text);
   typed += text;
-  if (!${opts.recordTurns} || !typed.includes(${JSON.stringify(PASTE_END)}) || !/[\\r\\n]$/.test(typed)) return;
+  if (!${opts.recordTurns} || !/[\\r\\n]$/.test(typed)) return;
+  // Both direct bracketed paste and tmux paste-buffer end with a real Enter.
+  if (typed.includes('\\x1b[200~') && !typed.includes('\\x1b[201~')) return;
   const prompt = typed.replace(/\\x1b\\[20[01]~/g, '').trim();
   typed = '';
   const now = new Date().toISOString();
@@ -123,14 +130,15 @@ setInterval(() => {
 });
 `);
   chmodSync(fakePi, 0o755);
-  /** Input the n-th CLI process (0-based) received; complete once its paste ended. */
+  /** Input the n-th CLI process (0-based) received; complete once Enter arrived. */
   const processInput = (n: number): string | undefined => {
     const processes = existsSync(inputLog) ? readFileSync(inputLog, 'utf8').split('--- start\n').slice(1) : [];
     return processes[n];
   };
-  // Per test: a worker's owned CLI scope is named after the session, and a
-  // previous test's teardown must not reach this test's CLI.
-  const sid = `sid-${name}`;
+  // Tmux keeps only the first eight session-id characters in its short name.
+  // Put all entropy there so an orphaned pane can never join another case.
+  const sid = `${randomBytes(4).toString('hex')}-${name}`;
+  tmuxSession = `bmx-${sid.slice(0, 8)}`;
   const unsentJournal = join(dataDir, 'turn-marks', `${sid}.unsent.json`);
   return { dataDir, cliSessionId, transcript, crashFlag, busyFlag, fakePi, processInput, sid, unsentJournal };
 }
@@ -152,7 +160,7 @@ function startWorker(env: ReturnType<typeof setup>, init: Partial<Extract<Daemon
   child.send({
     type: 'init', sessionId: env.sid, chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: env.dataDir, cliId: 'pi', cliPathOverride: env.fakePi, cliSessionId: env.cliSessionId,
-    backendType: 'pty', prompt: '', larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh', ...init,
+    backendType: 'tmux', prompt: '', larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh', ...init,
   } satisfies DaemonToWorker);
   const notices = () => messages.filter((msg): msg is Extract<WorkerToDaemon, { type: 'user_notify' }> => msg.type === 'user_notify');
   return { messages, logs, notices };
@@ -177,7 +185,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     await new Promise(done => setTimeout(done, 1_500));
     await crashAndRestart(env, w);
 
-    await waitUntil(() => !!env.processInput(1)?.includes(PASTE_END), w.logs);
+    await waitUntil(() => inputSubmitted(env.processInput(1)), w.logs);
     expect(env.processInput(1)).toContain(TURN_NOTE);
     expect(env.processInput(1)).not.toContain('review PR 1650');
     expect(w.notices()).toHaveLength(1);
@@ -196,12 +204,16 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     // The resumed CLI dies before reaching its prompt: the next restart is the
     // second in a row and starts a fresh session, which never saw the message.
     const spawns = () => (w.logs.join('').match(/Spawning fresh CLI/g) ?? []).length;
-    await waitUntil(() => spawns() >= 2, w.logs);
+    const pidMarkers = () => (w.logs.join('').match(/CLI PID marker written/g) ?? []).length;
+    // Do not exit inside tmux's pre-attach startup circuit: that is a fatal
+    // launch error, not the post-spawn/pre-prompt crash this case exercises.
+    await waitUntil(() => spawns() >= 2 && pidMarkers() >= 2 && env.processInput(1) !== undefined, w.logs);
     writeFileSync(env.crashFlag, '1');
     await waitUntil(() => w.messages.filter(msg => msg.type === 'claude_exit').length >= 2, w.logs);
     child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
     await waitUntil(() => w.logs.join('').includes('Resume fallback: dropping --resume'), w.logs);
-    await waitUntil(() => !!env.processInput(2)?.includes(PASTE_END), w.logs);
+    await waitUntil(() => inputSubmitted(env.processInput(2))
+      && env.processInput(2)!.includes('review PR 1650'), w.logs);
     expect(env.processInput(2)).toContain('review PR 1650');
     // Cold ready (60s) plus the second-crash/fresh-fallback event chain.
   }, 150_000);
@@ -216,7 +228,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     await new Promise(done => setTimeout(done, 1_500));
     await crashAndRestart(env, w);
     // The resumed CLI reaches its prompt (it holds the turn and gets the note)…
-    await waitUntil(() => promptReadies() >= 2 && !!env.processInput(1)?.includes(PASTE_END), w.logs);
+    await waitUntil(() => promptReadies() >= 2 && inputSubmitted(env.processInput(1)), w.logs);
     await new Promise(done => setTimeout(done, 1_500));
     // …then dies twice in a row, the second time before its prompt: the
     // fallback starts a fresh session.
@@ -225,7 +237,10 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     await waitUntil(() => exits() >= 2, w.logs);
     child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
     const spawns = () => (w.logs.join('').match(/Spawning fresh CLI/g) ?? []).length;
-    await waitUntil(() => spawns() >= 3, w.logs);
+    const pidMarkers = () => (w.logs.join('').match(/CLI PID marker written/g) ?? []).length;
+    // Wait for the backend to finish attaching CLI#2 before crashing it; an
+    // earlier exit is tmux's fatal startup circuit, not a resumable CLI crash.
+    await waitUntil(() => spawns() >= 3 && pidMarkers() >= 3 && env.processInput(2) !== undefined, w.logs);
     writeFileSync(env.crashFlag, '1');
     await waitUntil(() => exits() >= 3, w.logs);
     child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
@@ -244,10 +259,10 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     const w = startWorker(env, { resume: true });
     await waitUntil(() => w.notices().length === 1 && w.messages.some(msg => msg.type === 'prompt_ready'), w.logs, STARTUP_MS);
     child!.send({ type: 'message', content: 'review PR 2072', turnId: 'om_turn1' } satisfies DaemonToWorker);
-    await waitUntil(() => !!env.processInput(0)?.includes(PASTE_END), w.logs);
+    await waitUntil(() => inputSubmitted(env.processInput(0)), w.logs);
     await crashAndRestart(env, w);
 
-    await waitUntil(() => !!env.processInput(1)?.includes(PASTE_END), w.logs);
+    await waitUntil(() => inputSubmitted(env.processInput(1)), w.logs);
     const resumed = env.processInput(1)!;
     // The in-flight carry-over re-delivers the input, led by the note.
     expect(resumed.indexOf(TURN_NOTE)).toBeGreaterThanOrEqual(0);
@@ -271,10 +286,10 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     const readyCount = () => w.messages.filter(msg => msg.type === 'prompt_ready').length;
     const before = readyCount();
     child!.send({ type: 'message', content: 'keep going', turnId: 'om_turn2' } satisfies DaemonToWorker);
-    await waitUntil(() => !!env.processInput(0)?.includes(PASTE_END) && readyCount() > before, w.logs);
+    await waitUntil(() => inputSubmitted(env.processInput(0)) && readyCount() > before, w.logs);
     await crashAndRestart(env, w);
 
-    await waitUntil(() => !!env.processInput(1)?.includes(PASTE_END), w.logs);
+    await waitUntil(() => inputSubmitted(env.processInput(1)), w.logs);
     const resumed = env.processInput(1)!;
     expect(resumed).toContain(TURN_NOTE);
     expect(resumed).not.toContain('keep going');
@@ -291,7 +306,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     await waitUntil(() => env.processInput(0) !== undefined && w.logs.join('').includes('Argv-baked first prompt'), w.logs, STARTUP_MS);
     await crashAndRestart(env, w);
 
-    await waitUntil(() => !!env.processInput(1)?.includes(PASTE_END), w.logs);
+    await waitUntil(() => inputSubmitted(env.processInput(1)), w.logs);
     expect(env.processInput(1)).toContain('review PR 1931');
     // Delivered, so nothing to report.
     expect(w.notices()).toHaveLength(0);
@@ -311,9 +326,12 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     await exited;
     expect(existsSync(env.unsentJournal)).toBe(true);
 
+    // The old direct backend died with its worker. Tmux deliberately preserves
+    // the pane, so remove that fixture's pane to request the same cold respawn.
+    killWorkerTmuxSession(tmuxSession!);
     rmSync(env.busyFlag, { force: true });
     const second = startWorker(env, { resume: true });
-    await waitUntil(() => !!env.processInput(1)?.includes(PASTE_END), second.logs, STARTUP_MS);
+    await waitUntil(() => inputSubmitted(env.processInput(1)), second.logs, STARTUP_MS);
     expect(env.processInput(1)).toContain('check the deploy');
     // Written to the CLI: nothing is left for a later worker to report.
     await waitUntil(() => !existsSync(`${env.unsentJournal}.taken`), second.logs);
@@ -330,6 +348,9 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     let exited = new Promise<void>(done => child!.once('exit', () => done()));
     child!.kill('SIGTERM');
     await exited;
+    // A persistent pane outlives the first worker's SIGTERM; this case needs a
+    // second CLI process to take the journaled input, so cold-respawn it.
+    killWorkerTmuxSession(tmuxSession!);
     // The next worker takes them back but is killed outright before its CLI is
     // ready to receive them.
     const second = startWorker(env, { resume: true });
@@ -339,6 +360,9 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     child!.kill('SIGKILL');
     await exited;
 
+    // SIGKILL cannot tear down a persistent pane. This scenario needs a new CLI
+    // process, not a third worker reattached to the second worker's busy pane.
+    killWorkerTmuxSession(tmuxSession!);
     rmSync(env.busyFlag, { force: true });
     const third = startWorker(env, { resume: true });
     await waitUntil(() => third.notices().length > 0 && third.messages.some(msg => msg.type === 'prompt_ready'), third.logs, STARTUP_MS);

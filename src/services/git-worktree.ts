@@ -14,6 +14,7 @@ import { promisify } from 'node:util';
 import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
+import { performance } from 'node:perf_hooks';
 import { logger } from '../utils/logger.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { expandHomePath } from '../utils/working-dir.js';
@@ -361,11 +362,13 @@ async function reuseWorktreeForBranch(
   return reuseCompatibleWorktree(repo, registered.path, branch);
 }
 
-/** Lock wait on top of one holder's worst case: two fetches plus naming or a
- * bounded failed-add cleanup. Checkout never runs under the repository lock. */
+/** Lock wait on top of one holder's worst case: two fetches plus naming,
+ * bounded null-HEAD fetch recovery, or a bounded failed-add cleanup. Checkout
+ * never runs under the repository lock. */
 const REPO_CREATION_LOCK_BASE_WAIT_MS = 180_000;
 const FETCH_TIMEOUT_MS = 30_000;
-const TRANSIENT_HEAD_FETCH_MAX_ATTEMPTS = 8;
+const INITIALIZING_HEAD_RECOVERY_WAIT_MS = 5_000;
+const INITIALIZING_HEAD_RECOVERY_POLL_MS = 10;
 const TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS = 8;
 
 /** Concurrent `git worktree add` processes run outside the repository lock so
@@ -377,38 +380,6 @@ const TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS = 8;
 function isTransientWorktreeMetadataReadError(error: unknown): boolean {
   return error instanceof GitWorktreeCommandError
     && /^fatal: failed to read [^\r\n]*worktrees[\\/][^\r\n\\/]+[\\/](?:commondir|gitdir|HEAD):/m.test(error.stderr);
-}
-
-/** `worktree add` briefly publishes a null-OID HEAD before finishing the
- * registration. Fetch uses every worktree HEAD as a local "have"; seeing that
- * intermediate value aborts pack negotiation even though the ref being fetched
- * is healthy. Only retry that exact pair of errors: persistent corruption still
- * fails after a bounded backoff, and unrelated fetch errors surface at once. */
-function isTransientWorktreeHeadFetchError(error: unknown): boolean {
-  return error instanceof GitWorktreeCommandError
-    && /^fatal: bad object worktrees\/[^\r\n]+\/HEAD\r?$/m.test(error.stderr)
-    && /^error: .* did not send all necessary objects\r?$/m.test(error.stderr);
-}
-
-async function fetchWithTransientWorktreeHeadRetry(repo: string, remoteBranch: string): Promise<void> {
-  // The classifier matches the English diagnostic text below. Force the C
-  // locale for this fetch (and its local upload-pack child) so a translated
-  // user locale cannot hide the transient null-HEAD signature. LC_ALL wins
-  // over LANGUAGE; pinning both keeps the match stable across gettext setups.
-  const cLocaleEnv = { LC_ALL: 'C', LANGUAGE: 'C' };
-  for (let attempt = 1; ; attempt++) {
-    try {
-      await git(['fetch', 'origin', remoteBranch], repo, FETCH_TIMEOUT_MS, cLocaleEnv);
-      return;
-    } catch (error) {
-      if (attempt >= TRANSIENT_HEAD_FETCH_MAX_ATTEMPTS || !isTransientWorktreeHeadFetchError(error)) throw error;
-      // Checkout stays outside the repository lock so hooks and large working
-      // copies remain concurrent. The null-HEAD window is only the registration
-      // prologue; a short bounded backoff lets that prologue finish without
-      // serializing the checkout itself.
-      await new Promise(resolveDelay => setTimeout(resolveDelay, Math.min(25 * 2 ** (attempt - 1), 400)));
-    }
-  }
 }
 
 interface RepoCreationLock {
@@ -446,6 +417,85 @@ function fetchStampPath(commonDir: string, remoteBranch: string): string {
 }
 
 /**
+ * Git 2.39's `worktree add` publishes the per-worktree HEAD as the null OID
+ * before its internal symbolic-ref/update-ref child replaces it. A fetch in
+ * that window runs `rev-list --all --alternate-refs` and rejects that pseudo-ref
+ * as `fatal: bad object worktrees/<id>/HEAD`. Match that one ref, not generic
+ * fetch failures or other bad objects.
+ */
+function badInitializingWorktreeHead(error: unknown): string | undefined {
+  if (!(error instanceof GitWorktreeCommandError)) return undefined;
+  const match = /^fatal: bad object (worktrees\/([^\/\r\n]+)\/HEAD)\r?$/m.exec(error.stderr);
+  if (!match || match[2] === '.' || match[2] === '..') return undefined;
+  return match[1];
+}
+
+/**
+ * Wait only while the named HEAD still has Git's exact null-OID initialization
+ * contents. Retry once it resolves to a real commit, or when a failed add has
+ * removed the incomplete registration. Do not require the `locked` marker: a
+ * failed add unlinks it before its exit cleanup removes the null HEAD. No
+ * target or branch lock is acquired here: an add that fails must remain able to
+ * reach its repository-lock cleanup after this bounded wait ends.
+ */
+async function waitForInitializingWorktreeHead(
+  repo: string,
+  commonDir: string,
+  ref: string,
+  deadline: number,
+): Promise<boolean> {
+  const headPath = join(commonDir, ref);
+  for (;;) {
+    let contents: string;
+    try {
+      contents = readFileSync(headPath, 'utf8');
+    } catch (error) {
+      // Git removes the incomplete admin directory before a failed add returns.
+      return (error as NodeJS.ErrnoException).code === 'ENOENT';
+    }
+    if (!/^(?:0{40}|0{64})\r?\n$/.test(contents)) {
+      // A non-null placeholder is not sufficient: prove that the replacement
+      // HEAD and its object actually resolve before repeating the fetch.
+      return (await tryGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], repo)) !== null;
+    }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
+    await new Promise(resolvePromise => setTimeout(
+      resolvePromise,
+      Math.min(INITIALIZING_HEAD_RECOVERY_POLL_MS, remaining),
+    ));
+  }
+}
+
+async function fetchWithInitializingHeadRecovery(
+  repo: string,
+  commonDir: string,
+  remoteBranch: string,
+): Promise<void> {
+  const args = ['fetch', 'origin', remoteBranch];
+  // The classifier matches English Git diagnostics. Pin both variables so a
+  // translated caller locale cannot hide the transient null-HEAD signature.
+  const cLocaleEnv = { LC_ALL: 'C', LANGUAGE: 'C' };
+  let recoveryDeadline = 0;
+  for (;;) {
+    try {
+      await git(args, repo, FETCH_TIMEOUT_MS, cLocaleEnv);
+      return;
+    } catch (error) {
+      const ref = badInitializingWorktreeHead(error);
+      if (!ref) throw error;
+      // Any number of healthy adds can be enumerated in one burst. Bound the
+      // recovery by one monotonic deadline, never by how many distinct HEADs
+      // were observed. Check both before waiting and immediately before retry.
+      if (!recoveryDeadline) recoveryDeadline = performance.now() + INITIALIZING_HEAD_RECOVERY_WAIT_MS;
+      if (performance.now() >= recoveryDeadline) throw error;
+      if (!await waitForInitializingWorktreeHead(repo, commonDir, ref, recoveryDeadline)) throw error;
+      if (performance.now() >= recoveryDeadline) throw error;
+    }
+  }
+}
+
+/**
  * `git fetch origin <branch>`, skipped when a fetch of the same branch that
  * STARTED after this creation asked for the lock has already succeeded: that
  * fetch saw everything the remote had when this request was made, so a burst
@@ -467,7 +517,7 @@ async function fetchOriginBranch(
   // its historical timestamp semantics.
   if (!forceFetch && lastStartedAt > lock.requestedAt) return;
   const startedAt = Date.now();
-  await fetchWithTransientWorktreeHeadRetry(repo, remoteBranch);
+  await fetchWithInitializingHeadRecovery(repo, lock.commonDir, remoteBranch);
   try {
     writeFileSync(stamp, String(startedAt));
   } catch (e) {

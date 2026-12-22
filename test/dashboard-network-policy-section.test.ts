@@ -25,7 +25,7 @@ vi.mock('../src/dashboard/web/confirm-modal.js', () => ({
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-const SUPPORTED = { cliId: 'claude-code', sandboxNetworkPolicyPlatform: 'linux', backendType: 'pty', sandboxMode: 'oncall' as const, sandbox: true };
+const SUPPORTED = { cliId: 'claude-code', sandboxNetworkPolicyPlatform: 'linux', backendType: 'tmux', sandboxMode: 'oncall' as const, sandbox: true };
 
 function render(component: any, bot: Record<string, unknown>, responses: Array<{ status?: number; body: Record<string, unknown> }>) {
   const calls: Array<{ url: string; body: unknown }> = [];
@@ -60,8 +60,7 @@ describe('networkPolicyTemplate / networkPolicyUnsupported', () => {
 
   it('judges support on the backend new sessions launch on', () => {
     expect(networkPolicyUnsupported(SUPPORTED)).toBeUndefined();
-    expect(networkPolicyUnsupported({ ...SUPPORTED, backendType: null, defaultBackendType: 'tmux' }))
-      .toEqual({ key: 'botDefaults.networkUnsupportedBackend', params: { backend: 'tmux' } });
+    expect(networkPolicyUnsupported({ ...SUPPORTED, backendType: null, defaultBackendType: 'tmux' })).toBeUndefined();
     expect(networkPolicyUnsupported({ ...SUPPORTED, backendType: null, defaultBackendType: 'pty' })).toBeUndefined();
     // A remote CLI dictates its own backend even when the daemon default is pty.
     expect(networkPolicyUnsupported({ ...SUPPORTED, cliId: 'riff', backendType: null, defaultBackendType: 'pty' }))
@@ -76,13 +75,13 @@ describe('networkPolicyTemplate / networkPolicyUnsupported', () => {
 
 describe('NetworkPolicySection', () => {
   it('fills the editor with the template and disables it where new sessions cannot enforce a policy', () => {
-    const h = render(NetworkPolicySection, { ...SUPPORTED, backendType: null, defaultBackendType: 'tmux', sandboxNetworkHostDns: ['10.0.0.53'] }, []);
+    const h = render(NetworkPolicySection, { ...SUPPORTED, backendType: null, defaultBackendType: 'herdr', sandboxNetworkHostDns: ['10.0.0.53'] }, []);
     try {
       const textarea = h.root.findByType('textarea');
       expect(JSON.parse(textarea.props.value).dnsServers).toEqual(['10.0.0.53']);
       expect(textarea.props.disabled).toBe(true);
       expect(h.root.findByProps({ 'data-action': 'save-network-policy' }).props.disabled).toBe(true);
-      expect(h.root.findByProps({ 'data-network-support': 'no' }).children.join('')).toContain('tmux');
+      expect(h.root.findByProps({ 'data-network-support': 'no' }).children.join('')).toContain('herdr');
     } finally { h.unmount(); }
   });
 
@@ -118,7 +117,7 @@ describe('NetworkPolicySection', () => {
 
 describe('network policy invariant on other sections', () => {
   it('translates the invariant codes and leaves other errors untouched', () => {
-    for (const code of ['sandbox_network_policy_requires_local_pty_oncall', 'invalid_sandbox_network_policy']) {
+    for (const code of ['sandbox_network_policy_requires_local_hc_oncall', 'invalid_sandbox_network_policy']) {
       const text = configErrorText({ ok: false, status: 400, body: { ok: false, error: code } }, t);
       expect(text).not.toContain(code);
       expect(text).not.toMatch(/^botDefaults\./);
@@ -128,7 +127,7 @@ describe('network policy invariant on other sections', () => {
 
   it('switching the sandbox mode with a policy configured explains how to proceed', async () => {
     const h = render(SandboxSection, { ...SUPPORTED, sandboxNetworkPolicy: { version: 1, public: { mode: 'allow' }, private: { mode: 'block' } } }, [
-      { status: 400, body: { ok: false, error: 'sandbox_network_policy_requires_local_pty_oncall' } },
+      { status: 400, body: { ok: false, error: 'sandbox_network_policy_requires_local_hc_oncall' } },
     ]);
     try {
       await act(async () => { await h.root.findByProps({ 'data-action': 'sandbox-mode-scratch' }).props.onClick(); });

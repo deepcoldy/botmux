@@ -23,7 +23,7 @@ vi.mock('node:child_process', () => ({
   spawnSync: vi.fn(),
 }));
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),
@@ -35,7 +35,7 @@ vi.mock('node-pty', () => ({
 }));
 
 import { execFileSync } from 'node:child_process';
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import { ZellijBackend } from '../src/adapters/backend/zellij-backend.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 

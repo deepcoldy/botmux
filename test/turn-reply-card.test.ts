@@ -151,6 +151,22 @@ describe('one reply card per turn', () => {
     expect(reopened.read(nativeKey)).toMatchObject({ finalDelivered: true, phase: 'completed', finalText: 'Verified answer' });
   });
 
+  it.each([true, false])('keeps a single provider progress surface and receipt (native live=%s)', async live => {
+    const nativeKey = await nativeTurn('om_provider_receipt', live);
+    await store.update(nativeKey, { kind: 'start' }, io);
+    const progress = await store.update(nativeKey, { kind: 'progress', text: 'Checking totals', requireMessageId: true }, io);
+    expect(progress.messageId).toEqual(expect.any(String));
+    const reopened = new TurnReplyCardStore(dir);
+    const record = reopened.read(nativeKey)!;
+    expect(record.nativeCotVisible).toBeFalsy();
+    if (live) expect(record.nativeCotHandedBack).toBe(true);
+    await reopened.update(nativeKey, { kind: 'tools', tools: [{ id: 'lookup', name: 'Lookup' }] }, io);
+    const final = await reopened.update(nativeKey, finalEvent('12 records'), io);
+    expect(final.messageId).toBe(progress.messageId);
+    expect(processPanelContent(final.record)).toContain('Lookup');
+    expect(io.send).toHaveBeenCalledTimes(1);
+  });
+
   it.each([false, 'legacy'] as const)('keeps the answer card as the progress surface when native thinking is not live (barrier=%s)', async live => {
     const nativeKey = await nativeTurn(`om_native_fallback_${live}`, live);
     expect((await store.update(nativeKey, { kind: 'start' }, io)).delivered).toBe(true);

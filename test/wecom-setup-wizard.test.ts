@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { runWecomQrSetup, WECOM_START_UNCONFIRMED, type WecomSetupPicker } from '../src/cli/wecom/setup-wizard.js';
+import { preflightWecomOnboarding } from '../src/dashboard/wecom/onboarding.js';
 import { WecomSetupRejectedError, type WecomSetupClient } from '../src/cli/wecom/onboarding-client.js';
 import type { WecomOnboardingSnapshot } from '../src/im/wecom/contract/dashboard-dto.js';
 import type { PickChoiceOptions } from '../src/setup/interactive-select.js';
@@ -66,17 +67,22 @@ function fixture(options: {
 }
 
 /** Every answer a new scan-to-create task needs, up to and including 「继续」. */
-const NEW_BOT = { answers: ['x', '/tmp'], cli: ['codex'], picks: ['pty', CONTINUE] };
+const NEW_BOT = { answers: ['x', '/tmp'], cli: ['codex'], picks: ['hc', CONTINUE] };
 
 describe('终端企微扫码向导', () => {
   it('平台确认后创建一次，展示官方QR、完整私聊挑战与真实完成状态', async () => {
-    const f = fixture({ answers: ['name', '/tmp'], cli: ['codex'], picks: ['pty', CONTINUE] });
+    const f = fixture({ answers: ['name', '/tmp'], cli: ['codex'], picks: ['hc', CONTINUE] });
     vi.mocked(f.client.get).mockResolvedValueOnce(job('waiting_for_scan', { qrUrl: 'https://work.weixin.qq.com/ai/qc/test' }))
       .mockResolvedValueOnce(job('needs_pairing', { pairingCode: 'BOTMUX-ID-0123456789ABCDEF0123456789ABCDEF' })).mockResolvedValueOnce(job('completed'));
     expect(await runWecomQrSetup(f.opts)).toBe(0);
-    expect(f.client.start).toHaveBeenCalledExactlyOnceWith({ appName: 'name', cliId: 'codex', workingDir: '/tmp', backend: 'pty' });
+    expect(f.client.start).toHaveBeenCalledExactlyOnceWith({ appName: 'name', cliId: 'codex', workingDir: '/tmp', backend: 'hc' });
     expect(f.opts.renderQr).toHaveBeenCalledWith('https://work.weixin.qq.com/ai/qc/test');
     expect(f.output.join('\n')).toContain('BOTMUX-ID-0123456789ABCDEF0123456789ABCDEF');
+  });
+  it('拒绝作为新输入的 pty，不发起创建请求', async () => {
+    const f = fixture();
+    await expect(preflightWecomOnboarding({ cliId: 'codex', backend: 'pty' })).rejects.toThrow('wecom_invalid_backend');
+    expect(f.client.start).not.toHaveBeenCalled();
   });
   it.each([true, false])('恢复失败任务有凭据=%s，不另创建平台机器人', async retryable => {
     const f = fixture({ answers: ['r'], picks: [id] });
@@ -149,14 +155,14 @@ describe('企微向导的选择题走与飞书 setup 相同的选择器', () => 
     expect(f.asked).toHaveLength(2);
   });
 
-  it('后端是 pty / tmux 两项、默认 pty；确认的默认项是「取消」', async () => {
-    const f = fixture({ answers: ['', '/tmp'], cli: ['codex'], picks: ['pty', CONTINUE] });
+  it('后端是 tmux / hc 两项、默认 tmux；确认的默认项是「取消」', async () => {
+    const f = fixture({ answers: ['', '/tmp'], cli: ['codex'], picks: ['hc', CONTINUE] });
 
     expect(await runWecomQrSetup(f.opts)).toBe(0);
 
     const [backend, confirm] = f.chosen;
-    expect(backend.items.map(item => item.label)).toEqual(['pty', 'tmux']);
-    expect(backend.items[backend.defaultIndex ?? -1]?.label).toBe('pty');
+    expect(backend.items.map(item => item.label)).toEqual(['tmux', 'hc']);
+    expect(backend.items[backend.defaultIndex ?? -1]?.label).toBe('tmux');
     expect(confirm.items.map(item => item.label).sort()).toEqual([CANCEL, CONTINUE].sort());
     expect(confirm.items[confirm.defaultIndex ?? -1]?.label).toBe(CANCEL);
     // The terminal selector starts on the first item, so that is the default there too.
@@ -166,8 +172,8 @@ describe('企微向导的选择题走与飞书 setup 相同的选择器', () => 
   it.each([
     { name: 'CLI 选择器 Esc', cli: [null], picks: [] },
     { name: '后端选择器 Esc', cli: ['codex'], picks: [null] },
-    { name: '确认选择器 Esc', cli: ['codex'], picks: ['pty', null] },
-    { name: '确认选「取消」', cli: ['codex'], picks: ['pty', CANCEL] },
+    { name: '确认选择器 Esc', cli: ['codex'], picks: ['hc', null] },
+    { name: '确认选「取消」', cli: ['codex'], picks: ['hc', CANCEL] },
   ])('$name：向导以 0 退出，不调 client.start、不取消任何任务', async ({ cli, picks }) => {
     const f = fixture({ answers: ['', '/tmp'], cli, picks });
 
@@ -180,7 +186,7 @@ describe('企微向导的选择题走与飞书 setup 相同的选择器', () => 
   it('有未完成任务时列成选择器：每个任务一项（最近的在前、默认），最后一项创建新机器人', async () => {
     const older = { ...job('failed'), id: 'wecom-22222222-2222-4222-8222-222222222222', updatedAt: 1 };
     const newer = { ...job('needs_pairing'), updatedAt: 9 };
-    const f = fixture({ answers: ['', '/tmp'], cli: ['codex'], picks: ['创建新机器人', 'pty', CONTINUE] });
+    const f = fixture({ answers: ['', '/tmp'], cli: ['codex'], picks: ['创建新机器人', 'hc', CONTINUE] });
     vi.mocked(f.client.list).mockResolvedValue([older, newer, job('completed', { id: 'wecom-33333333-3333-4333-8333-333333333333' })]);
 
     expect(await runWecomQrSetup(f.opts)).toBe(0);
@@ -204,7 +210,7 @@ describe('企微向导的选择题走与飞书 setup 相同的选择器', () => 
     expect(f.client.start).not.toHaveBeenCalled();
 
     // Everything a new bot would need is scripted, so only the Esc itself can stop it.
-    const esc = fixture({ answers: ['', '/tmp'], cli: ['codex'], picks: [null, 'pty', CONTINUE] });
+    const esc = fixture({ answers: ['', '/tmp'], cli: ['codex'], picks: [null, 'hc', CONTINUE] });
     vi.mocked(esc.client.list).mockResolvedValue([job('needs_pairing')]);
     expect(await runWecomQrSetup(esc.opts)).toBe(0);
     expect(esc.client.start).not.toHaveBeenCalled();
@@ -217,7 +223,7 @@ describe('企微向导的「手动凭据」模式', () => {
   const SECRET = 'MANUAL-FIXTURE-SECRET-9f2c';
 
   it('先问 BotID 与 Secret（Secret 不回显），其余问题同扫码，start 带上 mode/botId/secret；任何输出里都没有 Secret', async () => {
-    const f = fixture({ answers: ['bot-manual-1', SECRET, 'name', '/tmp'], cli: ['codex'], picks: ['pty', CONTINUE] });
+    const f = fixture({ answers: ['bot-manual-1', SECRET, 'name', '/tmp'], cli: ['codex'], picks: ['hc', CONTINUE] });
     vi.mocked(f.client.get).mockResolvedValueOnce(job('needs_pairing', { pairingCode: 'BOTMUX-ID-0123456789ABCDEF0123456789ABCDEF' }))
       .mockResolvedValueOnce(job('completed'));
 
@@ -225,7 +231,7 @@ describe('企微向导的「手动凭据」模式', () => {
 
     expect(f.asked.map(entry => entry.hidden === true)).toEqual([false, true, false, false]);
     expect(f.client.start).toHaveBeenCalledExactlyOnceWith({
-      appName: 'name', cliId: 'codex', workingDir: '/tmp', backend: 'pty',
+      appName: 'name', cliId: 'codex', workingDir: '/tmp', backend: 'hc',
       mode: 'manual', botId: 'bot-manual-1', secret: SECRET,
     });
     expect(f.opts.renderQr).not.toHaveBeenCalled();
@@ -242,7 +248,7 @@ describe('企微向导的「手动凭据」模式', () => {
     const f = fixture({
       answers: ['', 'has space', 'x'.repeat(201), 'bot-ok', '   ', `line${'\n'}break`, SECRET, '', '/tmp'],
       cli: ['codex'],
-      picks: ['pty', CONTINUE],
+      picks: ['hc', CONTINUE],
     });
 
     expect(await runWecomQrSetup({ ...f.opts, mode: 'manual' })).toBe(0);
@@ -262,7 +268,7 @@ describe('企微向导的「手动凭据」模式', () => {
   });
 
   it('start 失败时的错误不带 Secret', async () => {
-    const f = fixture({ answers: ['bot-ok', SECRET, '', '/tmp'], cli: ['codex'], picks: ['pty', CONTINUE] });
+    const f = fixture({ answers: ['bot-ok', SECRET, '', '/tmp'], cli: ['codex'], picks: ['hc', CONTINUE] });
     vi.mocked(f.client.start).mockRejectedValue(new Error(`boom ${SECRET}`));
 
     expect(await runWecomQrSetup({ ...f.opts, mode: 'manual' })).toBe(2);
@@ -270,7 +276,7 @@ describe('企微向导的「手动凭据」模式', () => {
   });
 
   it('确认前 Esc：不提交凭据', async () => {
-    const f = fixture({ answers: ['bot-ok', SECRET, '', '/tmp'], cli: ['codex'], picks: ['pty', null] });
+    const f = fixture({ answers: ['bot-ok', SECRET, '', '/tmp'], cli: ['codex'], picks: ['hc', null] });
 
     expect(await runWecomQrSetup({ ...f.opts, mode: 'manual' })).toBe(0);
     expect(f.client.start).not.toHaveBeenCalled();
@@ -294,28 +300,28 @@ describe('Dashboard 在创建前拒绝：说明未创建，只重问被拒的那
   it.each([
     {
       code: 'wecom_cli_unavailable',
-      answers: ['name', '/srv/a'], cli: ['missing-cli', 'codex'], picks: ['pty', CONTINUE, CONTINUE],
-      second: { appName: 'name', cliId: 'codex', workingDir: '/srv/a', backend: 'pty' }, cliAsks: 2, textAsks: ['机器人名称（可留空）', '项目工作目录'],
+      answers: ['name', '/srv/a'], cli: ['missing-cli', 'codex'], picks: ['hc', CONTINUE, CONTINUE],
+      second: { appName: 'name', cliId: 'codex', workingDir: '/srv/a', backend: 'hc' }, cliAsks: 2, textAsks: ['机器人名称（可留空）', '项目工作目录'],
     },
     {
       code: 'wecom_backend_unavailable',
-      answers: ['name', '/srv/a'], cli: ['codex'], picks: ['tmux', CONTINUE, 'pty', CONTINUE],
-      second: { appName: 'name', cliId: 'codex', workingDir: '/srv/a', backend: 'pty' }, cliAsks: 1, textAsks: ['机器人名称（可留空）', '项目工作目录'],
+      answers: ['name', '/srv/a'], cli: ['codex'], picks: ['tmux', CONTINUE, 'hc', CONTINUE],
+      second: { appName: 'name', cliId: 'codex', workingDir: '/srv/a', backend: 'hc' }, cliAsks: 1, textAsks: ['机器人名称（可留空）', '项目工作目录'],
     },
     {
       code: 'wecom_invalid_backend',
-      answers: ['name', '/srv/a'], cli: ['codex'], picks: ['tmux', CONTINUE, 'pty', CONTINUE],
-      second: { appName: 'name', cliId: 'codex', workingDir: '/srv/a', backend: 'pty' }, cliAsks: 1, textAsks: ['机器人名称（可留空）', '项目工作目录'],
+      answers: ['name', '/srv/a'], cli: ['codex'], picks: ['tmux', CONTINUE, 'hc', CONTINUE],
+      second: { appName: 'name', cliId: 'codex', workingDir: '/srv/a', backend: 'hc' }, cliAsks: 1, textAsks: ['机器人名称（可留空）', '项目工作目录'],
     },
     {
       code: 'wecom_working_directory_unavailable',
-      answers: ['name', '/nope', '/srv/b'], cli: ['codex'], picks: ['pty', CONTINUE, CONTINUE],
-      second: { appName: 'name', cliId: 'codex', workingDir: '/srv/b', backend: 'pty' }, cliAsks: 1, textAsks: ['机器人名称（可留空）', '项目工作目录', '项目工作目录'],
+      answers: ['name', '/nope', '/srv/b'], cli: ['codex'], picks: ['hc', CONTINUE, CONTINUE],
+      second: { appName: 'name', cliId: 'codex', workingDir: '/srv/b', backend: 'hc' }, cliAsks: 1, textAsks: ['机器人名称（可留空）', '项目工作目录', '项目工作目录'],
     },
     {
       code: 'wecom_invalid_display_name',
-      answers: ['x'.repeat(65), '/srv/a', 'short'], cli: ['codex'], picks: ['pty', CONTINUE, CONTINUE],
-      second: { appName: 'short', cliId: 'codex', workingDir: '/srv/a', backend: 'pty' }, cliAsks: 1, textAsks: ['机器人名称（可留空）', '项目工作目录', '机器人名称（可留空）'],
+      answers: ['x'.repeat(65), '/srv/a', 'short'], cli: ['codex'], picks: ['hc', CONTINUE, CONTINUE],
+      second: { appName: 'short', cliId: 'codex', workingDir: '/srv/a', backend: 'hc' }, cliAsks: 1, textAsks: ['机器人名称（可留空）', '项目工作目录', '机器人名称（可留空）'],
     },
   ])('$code：重问对应那一题、保留其它答案，再确认一次后第二次 start 用新答案', async ({ code, answers, cli, picks, second, cliAsks, textAsks }) => {
     const f = fixture({ answers, cli, picks });
@@ -332,7 +338,7 @@ describe('Dashboard 在创建前拒绝：说明未创建，只重问被拒的那
   });
 
   it('确认前一定未创建、但没有对应问题的拒绝（如端口分配失败）：说明后退出码 2，不重问', async () => {
-    const f = fixture({ answers: ['', '/tmp'], cli: ['codex'], picks: ['pty', CONTINUE, CONTINUE] });
+    const f = fixture({ answers: ['', '/tmp'], cli: ['codex'], picks: ['hc', CONTINUE, CONTINUE] });
     vi.mocked(f.client.start).mockRejectedValueOnce(refuse('wecom_core_port_unavailable'));
 
     expect(await runWecomQrSetup(f.opts)).toBe(2);
@@ -344,7 +350,7 @@ describe('Dashboard 在创建前拒绝：说明未创建，只重问被拒的那
   it.each(['wecom_onboarding_stale_generation', 'wecom_invalid_onboarding', 'wecom_something_new'])(
     '白名单外的码 %s：仍按「创建请求未确认」处理，退出码 2，不重问',
     async code => {
-      const f = fixture({ answers: ['', '/tmp'], cli: ['codex', 'claude-code'], picks: ['pty', CONTINUE, CONTINUE] });
+      const f = fixture({ answers: ['', '/tmp'], cli: ['codex', 'claude-code'], picks: ['hc', CONTINUE, CONTINUE] });
       vi.mocked(f.client.start).mockRejectedValueOnce(refuse(code));
 
       expect(await runWecomQrSetup(f.opts)).toBe(2);
@@ -355,7 +361,7 @@ describe('Dashboard 在创建前拒绝：说明未创建，只重问被拒的那
   );
 
   it.each([
-    { code: 'wecom_cli_unavailable', cli: ['missing-cli', null], picks: ['pty', CONTINUE] },
+    { code: 'wecom_cli_unavailable', cli: ['missing-cli', null], picks: ['hc', CONTINUE] },
     { code: 'wecom_backend_unavailable', cli: ['codex'], picks: ['tmux', CONTINUE, null] },
   ])('$code 重问时 Esc：退出码 0，不再 start', async ({ code, cli, picks }) => {
     const f = fixture({ answers: ['', '/tmp'], cli, picks });
@@ -366,7 +372,7 @@ describe('Dashboard 在创建前拒绝：说明未创建，只重问被拒的那
   });
 
   it('重问后在确认处取消：退出码 0，不再 start', async () => {
-    const f = fixture({ answers: ['', '/tmp'], cli: ['codex'], picks: ['tmux', CONTINUE, 'pty', CANCEL] });
+    const f = fixture({ answers: ['', '/tmp'], cli: ['codex'], picks: ['tmux', CONTINUE, 'hc', CANCEL] });
     vi.mocked(f.client.start).mockRejectedValueOnce(refuse('wecom_backend_unavailable'));
 
     expect(await runWecomQrSetup(f.opts)).toBe(0);
@@ -375,14 +381,14 @@ describe('Dashboard 在创建前拒绝：说明未创建，只重问被拒的那
 
   it('手动模式：重问后第二次 start 仍带同一份 BotID / Secret，凭据不再问，输出无 Secret', async () => {
     const SECRET = 'MANUAL-RETRY-SECRET-3a9d';
-    const f = fixture({ answers: ['bot-retry', SECRET, '', '/nope', '/srv/ok'], cli: ['codex'], picks: ['pty', CONTINUE, CONTINUE] });
+    const f = fixture({ answers: ['bot-retry', SECRET, '', '/nope', '/srv/ok'], cli: ['codex'], picks: ['hc', CONTINUE, CONTINUE] });
     vi.mocked(f.client.start).mockRejectedValueOnce(refuse('wecom_working_directory_unavailable'));
 
     expect(await runWecomQrSetup({ ...f.opts, mode: 'manual' })).toBe(0);
 
     expect(startInputs(f)).toEqual([
-      { appName: '', cliId: 'codex', workingDir: '/nope', backend: 'pty', mode: 'manual', botId: 'bot-retry', secret: SECRET },
-      { appName: '', cliId: 'codex', workingDir: '/srv/ok', backend: 'pty', mode: 'manual', botId: 'bot-retry', secret: SECRET },
+      { appName: '', cliId: 'codex', workingDir: '/nope', backend: 'hc', mode: 'manual', botId: 'bot-retry', secret: SECRET },
+      { appName: '', cliId: 'codex', workingDir: '/srv/ok', backend: 'hc', mode: 'manual', botId: 'bot-retry', secret: SECRET },
     ]);
     expect(f.asked.filter(entry => entry.hidden)).toHaveLength(1);
     const visible = [

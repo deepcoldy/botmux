@@ -33,7 +33,7 @@ it.each([
     await loaded;
     child.send({
       type: 'init', sessionId: 'opencode2-nightly', chatId: 'oc_example', rootMessageId: 'om_root',
-      larkAppId: 'app_example', larkAppSecret: 'fixture', workingDir: root, backendType: 'pty',
+      larkAppId: 'app_example', larkAppSecret: 'fixture', workingDir: root, backendType: 'tmux',
       cliId: 'opencode2', cliVersion: '2 v0.0.0-next-16334', cliPathOverride: cli,
       env: config && { OPENCODE_CLI_CONFIG_CONTENT: JSON.stringify(config) },
       disableCliBypass, ...(wrapped ? { wrapperCli: wrapper } : {}), prompt: '', turnId: 'om_open',

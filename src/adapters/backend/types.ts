@@ -9,11 +9,12 @@ import type {
   RemoteRunnerRecoveredTurn,
   RemoteRunnerTerminalHistorySnapshot,
   RemoteRunnerTrustedCaller,
+  RemoteRunnerTurnCotEntry,
   RemoteRunnerTurnTodos,
   RemoteRunnerUsageReport,
 } from './remote-runner-protocol.js';
 
-export type BackendType = 'pty' | 'tmux' | 'herdr' | 'zellij' | 'zmx' | 'hc' | 'riff' | 'mojo' | 'remote-runner' | 'orca';
+export type BackendType = 'tmux' | 'herdr' | 'zellij' | 'zmx' | 'hc' | 'riff' | 'mojo' | 'remote-runner' | 'orca';
 
 export type HerdrBackendPlacement = 'workspace' | 'tab' | 'split';
 
@@ -538,6 +539,7 @@ export interface SessionBackend {
   /** Remote Runner external actor authorization request for the exact accepted
    * turn. Only RemoteRunnerBackend implements it; other backends are unchanged. */
   onExternalAuthorizationRequested?(cb: (turnId: string) => void): void;
+  onTurnCot?(cb: (turnId: string, entries: RemoteRunnerTurnCotEntry[], dispatchAttempt?: number) => void): void;
   /** Remote Runner `turn_activity`: the accepted turn just made a tool call of
    * this kind (a fixed code, never the command). Display-only. */
   onTurnActivity?(cb: (kind: string) => void): void;

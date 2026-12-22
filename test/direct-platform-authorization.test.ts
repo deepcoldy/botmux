@@ -9,7 +9,12 @@ import { clearPlatformBinding, writePlatformBinding } from '../src/platform/bind
 import * as larkClient from '../src/im/lark/client.js';
 import { buildPlatformAuthorizationCard } from '../src/im/lark/platform-authorization-card.js';
 import * as workerPool from '../src/core/worker-pool.js';
+import { t } from '../src/i18n/index.js';
 import * as botRegistry from '../src/bot-registry.js';
+import * as larkBinding from '../src/core/lark-tool-binding.js';
+import * as platform from '../src/core/platform-credential-source.js';
+import { bumpCliAuthEpoch } from '../src/services/cli-auth-epoch.js';
+import * as people from '../src/services/person-directory.js';
 
 const APP = 'cli_direct_auth';
 const SESSION = 'sess_direct_auth';
@@ -170,6 +175,215 @@ describe('direct platform authorization card', () => {
     expect(continueAfter).toHaveBeenCalledOnce();
   });
 
+  it('rejects an empty card for automatic continuation', async () => {
+    const delivered = await delivery()({ ...request, tools: [] });
+    expect(await registration.refresh()).toBe(false);
+    expect(delivered).toEqual({ autoContinue: false });
+  });
+
+  it.each([true, false])('checks a single bound Lark grant on demand (granted=%s)', async granted => {
+    vi.spyOn(larkBinding, 'isLarkToolBound').mockReturnValue(true);
+    const resolve = vi.spyOn(platform, 'resolvePlatformIdentity').mockResolvedValue(granted
+      ? { state: 'granted', identity: { tool: 'lark-cli', appId: APP, userAccessToken: 'fixture' },
+          expiresAt: Date.now() + 60_000, unionId: 'on_sender', bindingKey: 'fixture' }
+      : { state: 'not_authorized', consent: false });
+    await delivery({ boundLarkOnDemand: true })({ ...request, tools: ['lark-cli'] });
+    expect(await registration.refresh()).toBe(granted);
+    expect(resolve).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { enabled: undefined, bound: true, mixed: true },
+    { enabled: undefined, bound: true, mixed: false },
+    { enabled: true, bound: true, mixed: true },
+    { enabled: true, bound: false, mixed: false },
+  ])('keeps proven checks for enabled=$enabled bound=$bound mixed=$mixed', async ({ enabled, bound, mixed }) => {
+    vi.spyOn(larkBinding, 'isLarkToolBound').mockReturnValue(bound);
+    const resolve = vi.spyOn(platform, 'resolvePlatformIdentity').mockResolvedValue({ state: 'unbound' });
+    const retry = vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockImplementation((_dir, _session, _turn, tool) =>
+      tool === 'lark-cli' ? "BOTMUX_IDENTITY_MODE='user'" : undefined);
+    await delivery({ boundLarkOnDemand: enabled })({ ...request, tools: mixed ? request.tools : ['lark-cli'] });
+    expect(await registration.refresh()).toBe(!mixed);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(retry).toHaveBeenCalledTimes(mixed ? 2 : 1);
+  });
+
+  it('returns autoContinue=false to a narrower registration on the same turn', async () => {
+    const { controller, getStatus } = realContinuation();
+    const deliver = delivery({ continuation: controller, getStatus });
+    expect(await deliver(request)).toEqual({ autoContinue: true });
+    const narrow = delivery({ continuation: controller, getStatus, boundLarkOnDemand: true });
+    expect(await narrow({ ...request, requestId: 'cr_lark', tools: ['lark-cli'] })).toEqual({ autoContinue: false });
+    expect(ephemeral.mock.calls[1][3]).toContain(t('card.platform_authorization.manual_hint'));
+  });
+
+  it.each(['openId', 'unionId', 'binding'])('keeps the bound Lark fence after a manual card starts first (%s)', async change => {
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(people, 'personOf').mockReturnValue({ unionId: 'on_sender', appId: APP });
+    let release!: (id: string) => void;
+    ephemeral.mockImplementationOnce(() => new Promise<string>(resolve => { release = resolve; }));
+    const options = { continuation: controller, getStatus };
+    const lark = { ...request, tools: ['lark-cli'] as const };
+    const attended = delivery({ ...options, boundLarkOnDemand: true })(lark);
+    expect(await delivery({ ...options, continuationTurnId: undefined })(lark)).toEqual({ autoContinue: false });
+    release('om_attended');
+    expect(await attended).toEqual({ autoContinue: true });
+    if (change === 'binding') config.larkToolBinding = false;
+    else bumpCliAuthEpoch(change === 'openId' ? 'ou_alice' : 'on_sender');
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(getStatus).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it('rejects a union revocation between bound delivery construction and the sent callback', async () => {
+    const { controller, getStatus } = realContinuation();
+    vi.spyOn(people, 'personOf').mockReturnValue({ unionId: 'on_sender', appId: APP });
+    const deliver = delivery({ boundLarkOnDemand: true, continuation: controller, getStatus });
+    bumpCliAuthEpoch('on_sender');
+    await expect(deliver({ ...request, tools: ['lark-cli'] })).rejects.toThrow();
+    expect(ephemeral).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it.each(['lookup', 'write', 'fallback'] as const)('blocks stale bound delivery without a platform DM (%s)', async stage => {
+    const { controller, getStatus, continueAfter } = realContinuation();
+    vi.spyOn(people, 'personOf').mockReturnValue({ unionId: 'on_sender', appId: APP });
+    ephemeral.mockImplementationOnce(async () => {
+      if (stage !== 'lookup') bumpCliAuthEpoch('on_sender');
+      if (stage === 'fallback') throw new Error('card unavailable');
+      return 'om_card';
+    });
+    const send = vi.fn(async () => ({
+      ok: true as const, status: 'sent' as const, deduped: false, requestId: 'cr_direct', authorizeUrl: URL,
+    }));
+    const result = await askPlatformToAuthorize({
+      botConfig: config, openId: 'ou_alice', tools: ['lark-cli'], sessionId: SESSION, turnId: TURN,
+      inPlaceDelivery: delivery({ boundLarkOnDemand: true, continuation: controller, getStatus }),
+    }, {
+      unionIdFor: async () => {
+        if (stage === 'lookup') bumpCliAuthEpoch('on_sender');
+        return 'on_sender';
+      },
+      request: send,
+    });
+    expect(send).toHaveBeenCalledOnce();
+    expect(result).toEqual({ kind: 'unavailable', guardRefused: true });
+    expect(ephemeral).toHaveBeenCalledTimes(stage === 'lookup' ? 0 : 1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(controller.size()).toBe(0);
+    expect(getStatus).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('keeps the original authority fence across the DM fallback re-resolution (revoked=%s)', async revoked => {
+    const { controller, getStatus } = realContinuation();
+    vi.spyOn(people, 'personOf').mockReturnValue({ unionId: 'on_sender', appId: APP });
+    // The in-place card write fails, so ask() takes the platform-DM fallback.
+    ephemeral.mockRejectedValueOnce(new Error('card unavailable'));
+    const skipDm: boolean[] = [];
+    let unionCalls = 0;
+    const send = vi.fn(async (req: { skipDm?: boolean }) => {
+      skipDm.push(req.skipDm === true);
+      return { ok: true as const, status: 'sent' as const, deduped: false, requestId: 'cr_direct', authorizeUrl: URL };
+    });
+    const result = await askPlatformToAuthorize({
+      botConfig: config, openId: 'ou_alice', tools: ['lark-cli'], sessionId: SESSION, turnId: TURN,
+      inPlaceDelivery: delivery({ boundLarkOnDemand: true, continuation: controller, getStatus }),
+    }, {
+      unionIdFor: async () => {
+        unionCalls += 1;
+        // Revocation lands inside the fallback's second union resolution, after
+        // the first frame froze its epoch snapshot and passed its catch check.
+        if (revoked && unionCalls === 2) bumpCliAuthEpoch('on_sender');
+        return 'on_sender';
+      },
+      request: send as any,
+    });
+    if (revoked) {
+      expect(skipDm).toEqual([true]);
+      expect(result).toEqual({ kind: 'unavailable', guardRefused: true });
+      expect(controller.size()).toBe(0);
+    } else {
+      // Positive control: with authority intact the DM fallback still fires.
+      expect(skipDm).toEqual([true, false]);
+      expect(result).toMatchObject({ kind: 'sent' });
+    }
+  });
+
+  it.each([true, false])('keeps the original binding key across the DM fallback re-resolution (rebound=%s)', async rebound => {
+    const { controller, getStatus } = realContinuation();
+    vi.spyOn(people, 'personOf').mockReturnValue({ unionId: 'on_sender', appId: APP });
+    ephemeral.mockRejectedValueOnce(new Error('card unavailable'));
+    const skipDm: boolean[] = [];
+    let unionCalls = 0;
+    const send = vi.fn(async (req: { skipDm?: boolean }) => {
+      skipDm.push(req.skipDm === true);
+      return { ok: true as const, status: 'sent' as const, deduped: false, requestId: 'cr_direct', authorizeUrl: URL };
+    });
+    const result = await askPlatformToAuthorize({
+      botConfig: config, openId: 'ou_alice', tools: ['lark-cli'], sessionId: SESSION, turnId: TURN,
+      inPlaceDelivery: delivery({ boundLarkOnDemand: true, continuation: controller, getStatus }),
+    }, {
+      unionIdFor: async () => {
+        unionCalls += 1;
+        // A machine rebind lands inside the fallback's second union resolution.
+        if (rebound && unionCalls === 2) {
+          writePlatformBinding({
+            platformUrl: 'https://platform.example.test', machineId: 'machine-2',
+            machineToken: 'machine-secret-2', name: 'Other host',
+          });
+        }
+        return 'on_sender';
+      },
+      request: send as any,
+    });
+    if (rebound) {
+      expect(skipDm).toEqual([true]);
+      expect(result).toEqual({ kind: 'unavailable', guardRefused: true });
+      expect(controller.size()).toBe(0);
+    } else {
+      // Positive control: unchanged binding still completes the DM fallback.
+      expect(skipDm).toEqual([true, false]);
+      expect(result).toMatchObject({ kind: 'sent' });
+    }
+  });
+
+  it('keeps the request union snapshot when the person was unknown at construction', async () => {
+    const { controller, getStatus } = realContinuation();
+    vi.spyOn(people, 'personOf').mockReturnValue(undefined);
+    const result = await askPlatformToAuthorize({
+      botConfig: config, openId: 'ou_alice', tools: ['lark-cli'], sessionId: SESSION, turnId: TURN,
+      inPlaceDelivery: delivery({ boundLarkOnDemand: true, continuation: controller, getStatus }),
+    }, {
+      unionIdFor: async () => 'on_sender',
+      request: async () => ({ ok: true, status: 'sent', deduped: false, requestId: 'cr_direct', authorizeUrl: URL }),
+    });
+    expect(result).toMatchObject({ kind: 'sent', autoContinue: true });
+    bumpCliAuthEpoch('on_sender');
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(getStatus).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it('rechecks union revocation before rejected and completed card writes', async () => {
+    vi.spyOn(people, 'personOf').mockReturnValue({ unionId: 'on_sender', appId: APP });
+    const deliver = delivery({ boundLarkOnDemand: true });
+    const lark = { ...request, tools: ['lark-cli'] as const };
+    await deliver(lark);
+    await registration.completeCard();
+    continuation.register.mockReturnValueOnce(false);
+    await deliver({ ...lark, requestId: 'cr_rejected' });
+    const beforeDone = ephemeral.mock.calls[1][4].beforeWrite;
+    const beforeRejected = ephemeral.mock.calls[2][4].beforeWrite;
+    expect(beforeDone).not.toThrow();
+    expect(beforeRejected).not.toThrow();
+    bumpCliAuthEpoch('on_sender');
+    expect(beforeDone).toThrow();
+    expect(beforeRejected).toThrow();
+  });
+
   it('disabling triggerUserAuth while waiting revokes the authorization wait', async () => {
     ds.chatType = 'p2p';
     const { controller, continueAfter, getStatus } = realContinuation();
@@ -185,6 +399,34 @@ describe('direct platform authorization card', () => {
     expect(continueAfter).not.toHaveBeenCalled();
     expect(controller.size()).toBe(0);
   });
+
+  for (const chatType of ['p2p', 'group'] as const) {
+    for (const transition of ['shutdown', 'new input', 'worker replacement'] as const) {
+      it(`does not promise a restart when ${transition} races a ${chatType} card`, async () => {
+        ds.chatType = chatType;
+        const { controller, continueAfter, getStatus } = realContinuation();
+        let release!: (messageId: string) => void;
+        const pending = new Promise<string>(resolve => { release = resolve; });
+        const send = chatType === 'p2p' ? directMessage : ephemeral;
+        send.mockImplementation(() => pending);
+        const delivering = delivery({ continuation: controller, getStatus })(request);
+        expect(send).toHaveBeenCalledOnce();
+        const card = JSON.parse(send.mock.calls[0]![chatType === 'p2p' ? 2 : 3] as string);
+        expect(card.elements.at(-1).text.content).toBe(t('card.platform_authorization.pending_hint'));
+        if (transition === 'shutdown') controller.close();
+        if (transition === 'new input') ds.lastHumanMessageAt++;
+        if (transition === 'worker replacement') ds.workerGeneration++;
+        release('om_delayed');
+        expect(await delivering).toEqual({ autoContinue: false });
+        expect(controller.size()).toBe(0);
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(getStatus).not.toHaveBeenCalled();
+        expect(continueAfter).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
+        expect(send).toHaveBeenCalledOnce();
+      });
+    }
+  }
 
   it('a card delivery completing after close cannot re-arm or dispatch', async () => {
     ds.chatType = 'p2p';

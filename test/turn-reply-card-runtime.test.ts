@@ -15,6 +15,9 @@ import { localAddressContextForBot } from '../src/im/lark/local-address-context.
 import { writeRoleReplyPrivately } from '../src/core/role-resolver.js';
 import type { CotEntry } from '../src/types.js';
 import { buildTurnReplyCard, replyCardPresentation } from '../src/im/lark/turn-reply-card.js';
+import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { replyFooterPresentation } from '../src/services/reply-card-render.js';
+import { OncallGroupStore } from '../src/services/oncall-group-store.js';
 import { bindGroupContextDelivery, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
 import { groupContextEpoch } from '../src/services/group-context-prompt.js';
 import { readGroupContextAuthorOrigin } from '../src/services/group-context-publication.js';
@@ -274,6 +277,101 @@ describe('reply-card runtime eligibility and recovery', () => {
       expect(new Set(uuids).size).toBe(1);
       expect(new TurnReplyCardStore(dir).read(keyOf(ds))).toMatchObject({ messageId: 'om_card', finalDelivered: true });
     });
+  });
+
+  it('strips the name on a chat-scope create actually delivered to another chat', async () => {
+    const NAME = '跨群会话名';
+    const ds = session({ scope: 'chat' });
+    ds.session.scope = 'chat';
+    ds.session.title = NAME;
+    ds.session.titleSource = 'user';
+    bot.config.replyFooterSession = true;
+    const named = buildCanonicalFinalReplyCard({ brand: '', markdown: 'answer',
+      presentation: replyFooterPresentation({ replyFooterSession: true }, ds.session.sessionId, NAME) });
+    const send = vi.fn(async () => 'om_foreign_chat_card');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'final', text: 'answer', card: named, source: 'explicit' }, send, {
+      deliveredTarget: { mode: 'thread', rootMessageId: 'om_foreign_root', chatId: 'oc_foreign' },
+    });
+    expect(JSON.stringify(send.mock.calls[0][0])).not.toContain(NAME);
+    expect(JSON.stringify(send.mock.calls[0][0])).toContain('sid: sid_mode');
+    const record = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_mode' });
+    expect(record?.deliveredTarget).toEqual({ mode: 'thread', rootMessageId: 'om_foreign_root', chatId: 'oc_foreign' });
+  });
+
+  it('strips the name from a chat-scope legacy PATCH without delivery evidence', async () => {
+    const NAME = '旧记录会话名';
+    const ds = session({ scope: 'chat' });
+    ds.session.scope = 'chat';
+    ds.session.title = NAME;
+    ds.session.titleSource = 'user';
+    bot.config.replyFooterSession = true;
+    const store = new TurnReplyCardStore(dir);
+    const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_mode' };
+    await store.prepare(key, { mode: 'unified', chatId: ds.chatId, rootId: ds.chatId });
+    const record = store.read(key)!;
+    record.messageId = 'om_legacy_unknown_card';
+    writeFileSync(join(store.directory, `${store.id(key)}.json`), JSON.stringify(record));
+    const named = buildCanonicalFinalReplyCard({ brand: '', markdown: 'answer',
+      presentation: replyFooterPresentation({ replyFooterSession: true }, ds.session.sessionId, NAME) });
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'final', text: 'answer', card: named, source: 'explicit' }, async () => 'om_unexpected_create');
+    const patches = vi.mocked(updateMessage).mock.calls.filter(call => call[1] === 'om_legacy_unknown_card');
+    expect(patches.length).toBeGreaterThan(0);
+    expect(JSON.stringify(patches)).not.toContain(NAME);
+    expect(JSON.stringify(patches)).toContain('sid: sid_mode');
+  });
+
+  it('does not invent an Oncall source delivery target for an existing legacy record', async () => {
+    const NAME = '旧记录会话名';
+    const ds = session();
+    ds.session.title = NAME;
+    ds.session.titleSource = 'user';
+    bot.config.replyFooterSession = true;
+    bot.config.oncallGroup = { enabled: true, chatIds: ['oc_mode'] };
+    const store = new TurnReplyCardStore(dir);
+    const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_mode' };
+    await store.prepare(key, { mode: 'unified', chatId: ds.chatId, rootId: ds.session.rootMessageId });
+    const record = store.read(key)!;
+    record.messageId = 'om_legacy_without_dt';
+    writeFileSync(join(store.directory, `${store.id(key)}.json`), JSON.stringify(record));
+    const named = buildCanonicalFinalReplyCard({ brand: '', markdown: 'answer',
+      presentation: replyFooterPresentation({ replyFooterSession: true }, ds.session.sessionId, NAME) });
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'final', text: 'answer', card: named, source: 'bridge' }, async () => 'om_unexpected_create');
+    const patches = vi.mocked(updateMessage).mock.calls.filter(call => call[1] === 'om_legacy_without_dt');
+    expect(patches.length).toBeGreaterThan(0);
+    expect(JSON.stringify(patches)).not.toContain(NAME);
+    expect(JSON.stringify(patches)).toContain('sid: sid_mode');
+    // The card correctly fails closed, but its source must not be upgraded from
+    // unknown to this invocation's plain/thread home intent.
+    expect(new OncallGroupStore(dir).findSource(ds.larkAppId, 'om_legacy_without_dt')?.deliveredTarget).toBeUndefined();
+  });
+
+  it('strips the session name when restart recovery PATCHes a cross-topic record', async () => {
+    const NAME = '跨话题会话名';
+    const ds = session();
+    ds.session.title = NAME;
+    ds.session.titleSource = 'user';
+    bot.config.replyFooterSession = true;
+    const store = new TurnReplyCardStore(dir);
+    const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_mode' };
+    await store.prepare(key, { mode: 'unified', chatId: ds.chatId, rootId: ds.session.rootMessageId });
+    const named = buildCanonicalFinalReplyCard({ brand: '', markdown: 'answer',
+      presentation: replyFooterPresentation({ replyFooterSession: true }, ds.session.sessionId, NAME) });
+    const record = store.read(key)!;
+    Object.assign(record, {
+      phase: 'ambiguous', createdAtMs: 1, updatedAtMs: 1,
+      messageId: 'om_foreign_card', deliveredTarget: { mode: 'quote', rootMessageId: 'om_other_topic_msg' },
+      finalCard: named, finalText: 'answer', finalSource: 'explicit', finalDelivered: true,
+      lastCard: named, publishPending: true,
+    });
+    writeFileSync(join(store.directory, `${store.id(key)}.json`), JSON.stringify(record));
+    vi.mocked(getSession).mockReturnValue(ds.session);
+    vi.mocked(updateMessage).mockClear();
+    await sweepInterruptedReplyCards(ds.larkAppId);
+    expect(updateMessage).toHaveBeenCalled();
+    const patches = vi.mocked(updateMessage).mock.calls.filter(call => call[1] === 'om_foreign_card');
+    expect(patches.length).toBeGreaterThan(0);
+    expect(JSON.stringify(patches)).not.toContain(NAME);
+    expect(JSON.stringify(patches)).toContain('sid: sid_mode');
   });
 
   it.each(['disconnect', 'restart'] as const)('removes local addresses when a %s re-renders the reply card', async how => {
@@ -652,7 +750,23 @@ describe('reply-card runtime eligibility and recovery', () => {
     });
   });
 
-  it.each((['traex', 'pi', 'doubao'] as const).flatMap(cliId => [
+  it.each(['absent', 'unsupported', 'replaced', 'supported'])('uses only live remote stop capability (%s)', async state => {
+    const ds = session({ worker: { killed: false } as DaemonSession['worker'] });
+    ds.session.cliId = 'remote-runner';
+    ds.session.backendType = 'remote-runner';
+    if (state !== 'absent') ds.activeTurnControls = {
+      worker: state === 'replaced' ? {} : ds.worker, steer: false, interrupt: state !== 'unsupported',
+    };
+    const send = vi.fn(async (_body: string) => 'om_remote');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, send);
+    expect(send.mock.calls[0][0].includes('"stop_turn"')).toBe(state === 'supported');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'terminal', phase: 'completed' }, send);
+    expect(new TurnReplyCardStore(dir).read({
+      larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_mode',
+    })?.phase).toBe('completed');
+  });
+
+  it.each((['traex', 'pi', 'doubao', 'remote-runner'] as const).flatMap(cliId => [
     'legacy', 'api-only', 'adopt', 'headless', 'remote', 'document', 'vc', 'scheduled', 'non-lark',
   ].map(entry => ({ cliId, entry }))))('keeps $cliId $entry on the established path', ({ cliId, entry }) => {
     const ds = session();
@@ -672,7 +786,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(existsSync(new TurnReplyCardStore(dir).directory)).toBe(false);
   });
 
-  it.each((['grok', 'traex', 'pi', 'doubao'] as const).flatMap(cliId =>
+  it.each((['grok', 'traex', 'pi', 'doubao', 'remote-runner'] as const).flatMap(cliId =>
     (['completed', 'failed', 'cancelled', 'ambiguous', 'superseded'] as const).map(phase => ({ cliId, phase })),
   ))('settles $cliId as $phase and isolates later turns', async ({ cliId, phase }) => {
     const ds = session();
@@ -983,7 +1097,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(patched).toContain('README.md');
   });
 
-  it.each(['claude-code', 'codex', 'grok', 'traex', 'pi', 'kimi', 'doubao'] as const)('keeps sandboxed %s turns entirely on the default path', async cliId => {
+  it.each(['claude-code', 'codex', 'grok', 'traex', 'pi', 'kimi', 'doubao', 'remote-runner'] as const)('keeps sandboxed %s turns entirely on the default path', async cliId => {
     const ds = session();
     ds.session.cliId = cliId;
     ds.session.sandbox = true;

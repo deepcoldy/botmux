@@ -11,10 +11,11 @@ import { prepareLarkToolEnv, type LarkToolBinding } from '../src/core/lark-tool-
 import { clearLarkToolDelegations, rememberLarkToolDelegation } from '../src/core/lark-tool-delegation.js';
 import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import * as workerPool from '../src/core/worker-pool.js';
+import * as attestation from '../src/core/current-actor-attestation.js';
 import * as bots from '../src/bot-registry.js';
 import * as larkClient from '../src/im/lark/client.js';
 import * as bytedcliAuth from '../src/services/bytedcli-auth.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { config } from '../src/config.js';
 import type { TrustedCaller } from '../src/types.js';
 
@@ -86,6 +87,7 @@ describe('BOTMUX_AS on the identity routes', () => {
     writeSessionIdentity(dir, 'speaker-session', { tool: 'bytedcli', cloudJwt: 'jwt-second', turnId: SECOND_TURN, openId: 'ou_second' }, 'proven');
     setIpcAuthSecret('host-test-key');
     ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    useCurrentProcessPeerFixture();
   });
   afterEach(async () => {
     await ipc.close(); config.session.dataDir = previousDataDir; setIpcAuthSecret(null); vi.restoreAllMocks();
@@ -96,6 +98,15 @@ describe('BOTMUX_AS on the identity routes', () => {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ sessionId: 'speaker-session', tool: 'bytedcli', ...(as ? { as } : {}) }),
   });
+  function useCurrentProcessPeerFixture() {
+    const procStart = readAttestedProcessStartIdentity(process.pid);
+    if (!procStart) throw new Error('current process start identity unavailable');
+    // Keep the real execution/session/speaker authorization checks, replacing
+    // only the host-wide /proc socket-owner scan that can exceed its budget.
+    vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
+      ok: true, peer: { pid: process.pid, procStart },
+    });
+  }
 
   it('keeps running as the person who started the turn after a second speaker merged in', async () => {
     const response = await fetchIdentity();
@@ -123,6 +134,9 @@ describe('BOTMUX_AS on the identity routes', () => {
     }
   });
   it('refuses BOTMUX_AS from a caller outside the current execution (a detached background job)', async () => {
+    // This case exercises the real peer-lineage refusal rather than the
+    // host-scan-independent fixture used by the route/speaker cases.
+    vi.mocked(attestation.resolveLoopbackPeerProcesses).mockRestore();
     session.localProcessAttestation.cliPid = 1;
     const response = await fetchIdentity('ou_first');
     expect(response.status).toBe(403);

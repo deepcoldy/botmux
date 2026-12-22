@@ -301,7 +301,7 @@ function exactLinuxTmuxSocketUnbound(socketPath: string): boolean {
 /**
  * TmuxBackend — static tmux session helpers (naming, probes, kill, diagnostics).
  *
- * This class used to be a pty-under-tmux `SessionBackend` instance (node-pty
+ * This class used to be a pty-under-tmux `SessionBackend` instance (native-attach
  * running `tmux new-session` / `attach-session`). That implementation was
  * superseded by {@link TmuxPipeBackend} (tmux-pipe-backend.ts), which is the only
  * tmux backend `selectSessionBackend` constructs; the unreachable instance
@@ -760,7 +760,7 @@ export class TmuxBackend {
   // ─── Type-level instance fields ───────────────────────────────────────────
   //
   // TmuxBackend is never instantiated. These three optional fields exist only
-  // so worker.ts's `(backend as TmuxBackend | PtyBackend | ZellijBackend | …)`
+  // so worker.ts's `(backend as TmuxBackend | HcBackend | ZellijBackend | …)`
   // assignments keep type-checking (a property write on a union requires the
   // property on every member). Drop them together with those casts.
 

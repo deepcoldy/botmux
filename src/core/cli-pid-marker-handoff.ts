@@ -18,7 +18,7 @@ export function cliSurvivesWorkerExit(input: {
   /** Present only when the CLI runs in a named persistent session. */
   persistentSessionName: string | null | undefined;
 }): boolean {
-  return !!input.persistentSessionName && input.backendType !== 'pty';
+  return !!input.persistentSessionName;
 }
 
 /** Whether a worker exiting because its parent went away leaves the CLI PID
