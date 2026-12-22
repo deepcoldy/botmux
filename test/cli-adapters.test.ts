@@ -57,7 +57,7 @@ import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
 import { createMiraAdapter } from '../src/adapters/cli/mira.js';
 import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapters/cli/traex.js';
-import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
+import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from '../src/adapters/cli/pi-turn-boundary-extension-data.js';
 import { buildFsPolicy, accessForPath } from '../src/adapters/cli/fs-policy.js';
 import registerBotmuxTurnBoundaryExtension from '../src/adapters/cli/pi-turn-boundary-extension.js';
@@ -3140,6 +3140,41 @@ describe('pi buildArgs', () => {
       if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
       else process.env.SESSION_DATA_DIR = prevDataDir;
       rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('derives home/data roots from the raw SESSION_DATA_DIR without trimming (worker parity)', () => {
+    // Worker: configuredBotmuxHome = dirname(process.env.SESSION_DATA_DIR) with no
+    // trim; policy sessionDataDir = canonicalPolicyPath(raw). Our helpers must use
+    // the same raw value so whitespace in the env cannot pick a different root
+    // than the one fs-policy grants.
+    const leading = '  /tmp/bm/data';
+    expect(piBotmuxHomeDir({ SESSION_DATA_DIR: leading })).toBe(dirname(leading));
+    const trailing = '/tmp/bm/data ';
+    const prev = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = trailing;
+    try {
+      const dataRoot = canonicalSessionDataDir();
+      // The trailing-space segment is preserved (no trim), matching the raw grant.
+      expect(dataRoot.endsWith('data ')).toBe(true);
+      expect(dataRoot).not.toBe(trailing.trim());
+    } finally {
+      if (prev === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prev;
+    }
+  });
+
+  it('selects the effective uid (geteuid), not the real uid (getuid)', () => {
+    // setuid/setgid launches can split real vs effective uid; file ownership and
+    // the write/chmod identity follow euid. Stubbing getuid to a foreign value
+    // must not change the selected trust identity.
+    if (typeof process.geteuid !== 'function') return; // non-POSIX
+    const euid = process.geteuid();
+    const spy = vi.spyOn(process, 'getuid').mockReturnValue(99999);
+    try {
+      expect(effectiveProcessUid()).toBe(euid);
+    } finally {
+      spy.mockRestore();
     }
   });
 

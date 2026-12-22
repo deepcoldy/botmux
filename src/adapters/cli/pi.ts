@@ -80,15 +80,16 @@ export function piTurnBoundaryExtensionPath(): string | undefined {
 
 /** The botmux home whose `pi-skills` tree the sandbox policy grants read-only.
  *  This mirrors the worker's `configuredBotmuxHome` EXACTLY: it is
- *  `dirname(SESSION_DATA_DIR)` on the RAW env value (no resolve/normalise before
- *  dirname), or `~/.botmux` when unset. The worker then canonicalises that with
- *  `canonicalPathNearest` for the policy root; `canonicalPiHomeDir()` applies the
- *  same nearest-realpath step here. Resolving before dirname would shift the root
- *  for trailing-dot values such as `<data>/.` (resolve collapses `/.` then
- *  dirname moves one level up), pointing the extension at a path the policy does
- *  not grant. Read at call time because the data dir can be set after import. */
+ *  `dirname(SESSION_DATA_DIR)` on the RAW env value (no trim, resolve or
+ *  normalise before dirname), or `~/.botmux` when unset/empty. The worker then
+ *  canonicalises that with `canonicalPathNearest` for the policy root;
+ *  `canonicalPiHomeDir()` applies the same nearest-realpath step here. We must
+ *  NOT trim/resolve here: a leading/trailing whitespace in the env value is part
+ *  of the path the worker derives, and normalising only on our side would point
+ *  the extension at a home the policy does not grant. Read at call time because
+ *  the data dir can be set after import. */
 export function piBotmuxHomeDir(env: NodeJS.ProcessEnv = process.env): string {
-  const dataDir = env.SESSION_DATA_DIR?.trim();
+  const dataDir = env.SESSION_DATA_DIR;
   if (!dataDir) return join(homedir(), '.botmux');
   return dirname(dataDir);
 }
@@ -124,10 +125,15 @@ function canonicalPiHomeDir(): string {
  *  degenerate layouts where the home root is not writable (e.g.
  *  SESSION_DATA_DIR=/data makes dirname → `/`, so `/pi-skills` cannot be
  *  created by an unprivileged botmux). The data dir itself is writable by
- *  construction and fs-policy grants `${sessionDataDir}/pi-skills` read-only. */
-function canonicalSessionDataDir(): string {
-  const raw = process.env.SESSION_DATA_DIR?.trim();
-  return nearestRealPath(raw || join(homedir(), '.botmux', 'data'));
+ *  construction and fs-policy grants `${sessionDataDir}/pi-skills` read-only.
+ *  Exported for parity tests: like the worker's policy `sessionDataDir`, the raw
+ *  env value is used (no trim) so surrounding whitespace stays consistent. */
+export function canonicalSessionDataDir(): string {
+  // Raw env parity with the worker's policy `sessionDataDir` (canonicalPolicyPath
+  // does not trim either); do not trim here or the fallback grant could miss a
+  // trailing-whitespace path the policy still uses.
+  const raw = process.env.SESSION_DATA_DIR;
+  return nearestRealPath(raw && raw.length > 0 ? raw : join(homedir(), '.botmux', 'data'));
 }
 
 /** Content-addressed materialized file name. A hash suffix lets botmux versions
@@ -148,7 +154,7 @@ function isVerifiedExtensionLeaf(extPath: string): boolean {
     const st = lstatSync(extPath); // lstat: never follow a symlink at the leaf
     if (!st.isFile() || st.isSymbolicLink()) return false;
     if (readFileSync(extPath, 'utf8') !== PI_TURN_BOUNDARY_EXTENSION_SOURCE) return false;
-    const uid = currentProcessUid();
+    const uid = effectiveProcessUid();
     if (uid !== undefined && st.uid !== uid) return false;
     if ((st.mode & 0o022) !== 0) return false;
     return true;
@@ -157,12 +163,18 @@ function isVerifiedExtensionLeaf(extPath: string): boolean {
   }
 }
 
-function currentProcessUid(): number | undefined {
+/** Effective uid: ownership of files/dirs we create and the write identity that
+ *  chmod/rename run under is the EFFECTIVE uid, not the real uid (they differ in
+ *  setuid/setgid launches). Trust checks must compare against this so a file
+ *  owned by the real uid but not the effective uid is not treated as ours. */
+export function effectiveProcessUid(): number | undefined {
   try {
-    return typeof process.getuid === 'function' ? process.getuid() : undefined;
+    if (typeof process.geteuid === 'function') return process.geteuid();
+    if (typeof process.getuid === 'function') return process.getuid();
   } catch {
-    return undefined;
+    // ignore
   }
+  return undefined;
 }
 
 /** Trust verdict for one directory entry.
@@ -210,7 +222,7 @@ const MAX_CHAIN_DEPTH = 1024;
  * ancestor makes us refuse without chmod'ing user/system directories.
  */
 function ensureTrustedExtensionDir(extDir: string): ChainResult {
-  const uid = currentProcessUid();
+  const uid = effectiveProcessUid();
   const abs = resolve(extDir);
   if (!abs.startsWith(sep)) return 'untrusted';
   const segments = abs.split(sep).filter(Boolean);
