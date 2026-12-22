@@ -226,6 +226,20 @@ describe('tool login notices', () => {
     expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'expiring')).toBe(true);
     expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBe(false);
   });
+  it('throttles each cause from its own slot, even when the other cause was never told', () => {
+    // A wrong read that consults the other cause's slot would make a lone
+    // `expiring` cause lose its dedup and re-claim on every turn.
+    const f = fixture();
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(false);
+    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'needs-login')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'needs-login')).toBe(false);
+    // The other cause still has its own first claim, and its later cadence is
+    // driven by its own timestamp, not by the first cause's.
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'needs-login')).toBe(true);
+    f.tick(4 * HOUR);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(true);
+  });
   it('tells a new logout after a login, but neither a flapping login nor a routine token rollover', () => {
     const f = fixture();
     f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login');
