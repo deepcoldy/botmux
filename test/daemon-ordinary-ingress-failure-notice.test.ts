@@ -3404,8 +3404,8 @@ describe('durable admission then failing status reply → no resend advice (PR #
     expect(readFileSync(`${mocks.dataDir}/queues/${anchor}.jsonl`, 'utf-8').split('\n').filter(Boolean)).toHaveLength(1);
 
     mocks.replyMessage.mockResolvedValue('om_reopened_startup');
-    const repoMessageId = 'om_pick_path';
-    await handleThreadReply(makeEventData(repoMessageId, '/repo /tmp', anchor), makeCtx(anchor, repoMessageId));
+    const repoMessageId = 'om_reopen_form';
+    await handleThreadReply(makeEventData(repoMessageId, '/repo', anchor), makeCtx(anchor, repoMessageId));
     expect(ds.repoCardMessageId).toBe('om_reopened_startup');
     expect(ds.pendingRepo).toBe(true);
     const restartMessageId = 'om_restart_unconfirmed';
