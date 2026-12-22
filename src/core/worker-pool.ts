@@ -14101,10 +14101,26 @@ export function requestSessionRestart(
       if (!restartCwd || existsSync(restartCwd)) {
         destroyLivePaneBeforeRestart(ds);
       }
-      forkWorker(ds, '', {
+      let forkRejected = false;
+      let forkSettledSync = false;
+      const forked = forkWorker(ds, '', {
         resume: ds.hasHistory,
         restartAttemptId: attemptId,
+      }, {
+        onAdmission: outcome => {
+          if (outcome !== 'rejected') return;
+          forkRejected = true;
+          if (forkSettledSync) {
+            restartCoordinator.resolve(ds.session.sessionId, attemptId, 'failed');
+          }
+        },
       });
+      forkSettledSync = true;
+      if (!forked || forkRejected) {
+        throw new Error(forkRejected
+          ? 'Execution capacity fork rejected during restart'
+          : 'Failed to fork worker during restart');
+      }
     } catch (error) {
       handleRestartStartFailure(error);
       pendingRestartTraeHome.delete(attemptId);

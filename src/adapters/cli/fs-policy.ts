@@ -314,18 +314,31 @@ export interface FsPolicyContext {
   resolveRealPath?: (path: string) => string | undefined;
 }
 
+const BUN_VIRTUAL_FS_POSIX_RE = /^\/\$bunfs(?:\/|$)/;
+const BUN_VIRTUAL_FS_WIN_RE = /^[A-Za-z]:[\\/]~BUN(?:[\\/]|$)/i;
+
+/** Reject Bun's process-private VFS (`/$bunfs`, Windows `~BUN`), which never
+ *  exists in the host kernel VFS for external sandbox processes (`bwrap`). */
+export function isBunVirtualFsPath(p: string | undefined | null): boolean {
+  if (!p || typeof p !== 'string') return false;
+  const trimmed = p.trim();
+  return BUN_VIRTUAL_FS_POSIX_RE.test(trimmed) || BUN_VIRTUAL_FS_WIN_RE.test(trimmed);
+}
+
 /** Normalize: require absolute, collapse `//` and `/./`, strip trailing slashes,
  *  and reject `..` segments. Returns null for anything unusable (silently-dropped
  *  relative paths are a fail-open trap — callers log dropped entries). */
 export function normalizeFsPath(p: string): string | null {
   if (!p || typeof p !== 'string' || !p.startsWith('/')) return null;
+  if (isBunVirtualFsPath(p)) return null;
   const out: string[] = [];
   for (const seg of p.split('/')) {
     if (seg === '..') return null;
     if (seg === '' || seg === '.') continue;
     out.push(seg);
   }
-  return '/' + out.join('/');
+  const normalized = '/' + out.join('/');
+  return isBunVirtualFsPath(normalized) ? null : normalized;
 }
 
 /** Path depth for emission ordering ('/' = 0, '/a' = 1, '/a/b' = 2 …). */
@@ -2306,7 +2319,8 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
   const exposed: string[] = []; // non-deny paths emitted so far (for deny reachability)
   const remountRo: string[] = []; // deny tmpfs masks to re-seal read-only after nested binds
   let emptyIdx = 0;
-  for (const r of policy.rules) {
+  const safeRules = policy.rules.filter(r => !isBunVirtualFsPath(r.path));
+  for (const r of safeRules) {
     if (r.access === 'deny') {
       if (!exposed.some(e => coversPath(e, r.path))) continue; // unreachable → already denied by default
       // Does a DEEPER allow (white-in-black carve-out) live under this deny?
@@ -2317,7 +2331,7 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
       // re-seal it read-only with `--remount-ro` AFTER the nested binds are
       // emitted. tmpfs writes are in-memory and NEVER touch the host; the mask
       // is listable only for the carve-out's own path (inherent to white-in-black).
-      const hasNestedAllow = policy.rules.some(o =>
+      const hasNestedAllow = safeRules.some(o =>
         o.access !== 'deny' && o.path !== r.path && coversPath(r.path, o.path));
       // A deny is REDUNDANT only when the NEAREST enclosing rule is ALSO a deny:
       // then this path is already masked by that ancestor and emitting a deeper
@@ -2330,7 +2344,7 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
       // be masked (skipping it leaks the secret). Find the deepest exposed strict
       // ancestor and skip only when it denies.
       let nearestAncestor: FsRule | undefined;
-      for (const o of policy.rules) {
+      for (const o of safeRules) {
         if (o.path === r.path || !coversPath(o.path, r.path)) continue; // strict ancestor only
         if (o.access !== 'deny' && !exposed.includes(o.path)) continue; // allow ancestor must be emitted to count
         if (o.access === 'deny' && !exposed.some(e => coversPath(e, o.path))) continue; // deny ancestor must be reachable

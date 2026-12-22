@@ -2,7 +2,7 @@
 import { readProfile as readTMatesProfile } from './adapters/tmates/client.js';
 import { isTMatesSelection } from './adapters/tmates/selection.js';
 import { resolveRunnerPath } from './adapters/cli/runner-path.js';
-import { resolveCliSpawn } from './core/self-spawn.js';
+import { isStandaloneBinary, resolveCliSpawn } from './core/self-spawn.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
@@ -51045,7 +51045,9 @@ async function spawnCliBody(
     } catch { /* The optional artifact directory must not gate CLI startup. */ }
     return undefined;
   })();
-  const botmuxInstallRoot = canonicalPolicyPath(dirname(dirname(fileURLToPath(import.meta.url))));
+  const botmuxInstallRoot = isStandaloneBinary()
+    ? undefined
+    : canonicalPolicyPath(dirname(dirname(fileURLToPath(import.meta.url))));
   const nativeHookProtocolToken = cfg.cliId === 'traex' && !remoteWsUrl
     ? 'native-subagent-runtime-hook.v1'
     : '';
@@ -54667,7 +54669,7 @@ async function spawnCliBody(
     // A development worktree may share dependencies through a node_modules
     // symlink. Seatbelt resolves that link before matching policy rules, so the
     // checkout grant alone does not cover the canonical dependency tree.
-    const botmuxDependencyRoot = canonical(join(botmuxInstallRoot, 'node_modules'));
+    const botmuxDependencyRoot = botmuxInstallRoot ? canonical(join(botmuxInstallRoot, 'node_modules')) : undefined;
 
     // Pre-create the OWN writable dirs/files the sandboxed CLI creates on
     // demand, so they EXIST at spawn and survive the existence-filter below
@@ -55000,12 +55002,12 @@ async function spawnCliBody(
     // Non-code entries of a git checkout install root (.env, bots configs,
     // login state, .git, …) — hidden even though the root itself is read-only.
     const installRootMasksStartedAt = Date.now();
-    const installRootMasks = botmuxInstallRootMaskPaths(botmuxInstallRoot);
+    const installRootMasks = botmuxInstallRoot ? botmuxInstallRootMaskPaths(botmuxInstallRoot) : { paths: [] };
     const installRootMasksMs = Date.now() - installRootMasksStartedAt;
-    if (installRootMasksMs >= 500) {
+    if (botmuxInstallRoot && installRootMasksMs >= 500) {
       log(`[file-sandbox] listing untracked files of ${botmuxInstallRoot} took ${installRootMasksMs}ms`);
     }
-    if (installRootMasks.fallbackReason) {
+    if (botmuxInstallRoot && installRootMasks.fallbackReason) {
       log(`[file-sandbox] could not list untracked files of ${botmuxInstallRoot} (${installRootMasks.fallbackReason}); `
         + `masking the well-known credential names only`);
     }
