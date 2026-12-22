@@ -72,8 +72,15 @@ export async function preflightRequesterAuth(ds: DaemonSession, seams: {
         JSON.stringify(['tool-notice', appId, caller.requestUserOpenId, tool, reason, claimed.at]));
     } catch (error) {
       logger.warn(`Tool login notice for ${tool} was not sent: ${String(error)}`);
-      const failed = seams.failed ?? ((app, user, name, why, notice) => modelCredentialHealthStore().toolNoticeFailed(app, user, name, why, notice));
-      failed(appId, caller.requestUserOpenId, tool, reason, claimed);
+      // Recording the retry marker is best-effort bookkeeping. A storage failure
+      // here must not escape the loop and skip the remaining tool, nor replace
+      // the original send error; the notice then falls back to the regular cadence.
+      try {
+        const failed = seams.failed ?? ((app, user, name, why, notice) => modelCredentialHealthStore().toolNoticeFailed(app, user, name, why, notice));
+        failed(appId, caller.requestUserOpenId, tool, reason, claimed);
+      } catch (recordError) {
+        logger.warn(`Tool login retry marker for ${tool} was not recorded: ${String(recordError)}`);
+      }
     }
   }
 }

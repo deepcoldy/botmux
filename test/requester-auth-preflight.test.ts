@@ -309,6 +309,18 @@ describe('preflightRequesterAuth when the notice cannot be sent', () => {
     expect(w.minutes('lark-cli')).toEqual([0]);
   });
 
+  it('a retry-marker write failure still lets the next tool send', async () => {
+    const { ds } = session('ou_marker_throw');
+    const notify = vi.fn(async () => { throw new Error('send down'); });
+    const failed = vi.fn(() => { throw new Error('disk full'); });
+    await expect(preflightRequesterAuth(ds, {
+      config: localConfig(), query: vi.fn(async () => toolStatus()),
+      claim: vi.fn(() => ({ at: NOW, count: 1 })), notify, failed, now: () => NOW,
+    })).resolves.toBeUndefined();
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(failed).toHaveBeenCalledTimes(2);
+  });
+
   it('backs off while sending keeps failing, and reuses one uuid so a lost response cannot repeat the message', async () => {
     const w = world('ou_retry_3', lost);
     for (let minute = 0; minute <= 250; minute += 1) await w.at(minute);
