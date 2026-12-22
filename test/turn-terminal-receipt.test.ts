@@ -2014,6 +2014,55 @@ describe('independent turn terminal receipt', () => {
     expect(ds.silentIdleTurnId).toBeUndefined();
   });
 
+  it('withholds a silent strip when the answering final lands before its write boundary', async () => {
+    // The synchronous decision can see no final yet; the drain/backoff window
+    // lets a sibling final land first. The strip's beforeWrite must re-check
+    // the durable ledger (mirroring the text-receipt path) and abort the write.
+    const ds = makeDs();
+    const turnId = 'om_peer_duplicate_strip_write_boundary';
+    const root = 'om_exact_root_strip_race_5937';
+    bindMention(ds, turnId, true);
+    ds.session.turnReplyContexts![turnId]!.target = { mode: 'thread', rootMessageId: root };
+    const arrivedAt = Date.now() - 60_000;
+    ds.session.replyTargets = {
+      ...(ds.session.replyTargets ?? {}),
+      [turnId]: { updatedAt: new Date(arrivedAt).toISOString() },
+    };
+    // Keep this turn's drain pending until the sibling final is durable.
+    const releaseDrain = beginFinalOutputDelivery(ds, turnId);
+    let reachedActualWrite = false;
+    sessionReplyMock.mockImplementation(async (...args: any[]) => {
+      // The real sessionReply invokes beforeWrite immediately before the
+      // Lark API call; a throw aborts the write.
+      args[5]?.beforeWrite?.();
+      reachedActualWrite = true;
+      return 'om_strip';
+    });
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    await deliver(ds, terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute({
+      larkAppId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId: 'om_other_turn_final_strip_race',
+    }, 'final', 'already answered at this position', async () => 'om_late_strip_final', {
+      sentAtMs: arrivedAt + 1_000,
+      marker: {
+        deliveryKind: 'current_session_send',
+        responseKind: 'final',
+        targetChatId: ds.chatId,
+        targetRootMessageId: root,
+        targetSessionId: ds.session.sessionId,
+        content: 'already answered at this position',
+      },
+    });
+    releaseDrain();
+    await settle(ds);
+
+    expect(reachedActualWrite).toBe(false);
+  });
+
   it('treats an exact delivered final as an answer instead of a silent turn', async () => {
     botConfig.disableStreamingCard = true;
     const ds = makeDs();
