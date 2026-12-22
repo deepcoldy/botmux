@@ -309,6 +309,16 @@ describe('preflightRequesterAuth when the notice cannot be sent', () => {
     expect(w.minutes('lark-cli')).toEqual([0]);
   });
 
+  it('sparse hourly activity with persistent failure does not loop hourly; cadence escalates', async () => {
+    // Review R1 P2-1 end-to-end: activity every 61 minutes, every send fails.
+    const w = world('ou_retry_8', lost);
+    for (const minute of [0, 61, 122, 183, 244, 305, 366]) await w.at(minute);
+    expect(w.minutes('bytedcli')).toEqual([0, 244]);
+    // The uuid stays anchored to the first generation until the 4h generation.
+    const bytedUuids = w.sends.filter(sent => sent.tool === 'bytedcli').map(sent => sent.uuid);
+    expect(new Set(bytedUuids).size).toBe(2);
+  });
+
   it('a retry-marker write failure still lets the next tool send', async () => {
     const { ds } = session('ou_marker_throw');
     const notify = vi.fn(async () => { throw new Error('send down'); });

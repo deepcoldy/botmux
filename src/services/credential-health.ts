@@ -32,8 +32,10 @@ const TOOL_NOTICE_REPEAT_MS = 4 * 60 * 60_000;
 const TOOL_NOTICE_DAILY_MS = 24 * 60 * 60_000;
 /** A notice that failed to send is retried 5, 10, 20 and 40 minutes later, then
  *  waits for its next regular turn. Each is sent on the person's next activity
- *  from then on. Feishu dedupes a message uuid for an hour, so a send that did
- *  go through is not repeated within it (at most once if they return later). */
+ *  from then on. The retry phase is bounded by the provider's 1h uuid dedup
+ *  window: `at` stays the first claim time throughout, so the uuid is stable
+ *  and sparse activity cannot keep reopening the phase. Past the phase the
+ *  regular 4h/24h ladder owns the cadence. */
 const TOOL_NOTICE_RETRY_MS = 5 * 60_000;
 const TOOL_NOTICE_RETRY_WINDOW_MS = 60 * 60_000;
 
@@ -95,10 +97,14 @@ export class ModelCredentialHealthStore {
       const wait = !last ? 0 : last.count === 0 ? TOOL_NOTICE_RELOGIN_MS
         : last.count === 1 ? TOOL_NOTICE_REPEAT_MS : TOOL_NOTICE_DAILY_MS;
       if (last && now >= last.at && now - last.at < wait) {
-        if (last.retryAt === undefined || now < last.retryAt) return value;
-        // Past the provider's 1h dedup window the retry is a new message: restart
-        // the interval, or the regular reminder could follow minutes later.
-        claimed = { at: now - last.at < TOOL_NOTICE_RETRY_WINDOW_MS ? last.at : now, count: last.count };
+        // A bounded short retry only fires after its backoff and inside the 1h
+        // phase. `at` is kept (same uuid) and never refreshed here: refreshing
+        // it for a late return reopened the phase while leaving `count` unchanged,
+        // so hourly activity with a permanently failing send retried forever and
+        // deferred the 4h/24h ladder. Past the phase, wait for the regular claim.
+        if (last.retryAt === undefined || now < last.retryAt
+          || now - last.at >= TOOL_NOTICE_RETRY_WINDOW_MS) return value;
+        claimed = { at: last.at, count: last.count };
       } else claimed = { at: now, count: (last?.count ?? 0) + 1 };
       return { ...value, toolNotices: { ...value.toolNotices, [reason]: claimed } };
     });

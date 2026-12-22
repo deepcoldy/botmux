@@ -261,16 +261,33 @@ describe('tool login notices', () => {
 });
 
 describe('tool login notice retry', () => {
-  it('restarts the interval when the retry comes after the provider dedup window', () => {
+  it('does not reopen the retry phase or refresh the cadence anchor after the dedup window', () => {
     const f = fixture(); const MIN = 60_000;
     const claim = () => f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login');
     f.store.toolNoticeFailed('app', 'ou_a', 'lark-cli', 'needs-login', claim()!);
+    // 235 minutes out: past the 1h retry phase but still inside the 4h regular interval.
     f.tick(235 * MIN);
-    expect(claim()).toEqual({ at: f.event.at + 235 * MIN, count: 1 });
-    f.tick(6 * MIN);
     expect(claim()).toBeUndefined();
-    f.tick(234 * MIN);
-    expect(claim()).toMatchObject({ count: 2 });
+    // At 240 minutes the regular ladder claims a new generation, count advances.
+    f.tick(5 * MIN);
+    expect(claim()).toEqual({ at: f.event.at + 240 * MIN, count: 2 });
+  });
+  it('bounds sparse persistent failures so hourly returns cannot reset count and loop', () => {
+    // Review R1 P2-1: activity every 61 minutes with every send deterministically
+    // failing used to re-anchor `at` and keep count=1 forever -> an hourly DM loop.
+    const f = fixture(); const MIN = 60_000;
+    const claim = () => f.store.claimToolNotice('app', 'ou_sparse', 'bytedcli', 'needs-login');
+    const attempts: number[] = [];
+    let elapsed = 0;
+    for (const m of [0, 61, 122, 183, 244, 305, 366]) {
+      f.tick(m * MIN - elapsed); elapsed = m * MIN;
+      const claimed = claim();
+      if (claimed) {
+        attempts.push(m);
+        f.store.toolNoticeFailed('app', 'ou_sparse', 'bytedcli', 'needs-login', claimed);
+      }
+    }
+    expect(attempts).toEqual([0, 244]);
   });
   it('keeps the first claim time, and so its message uuid, while the provider still dedups', () => {
     const f = fixture();
@@ -279,6 +296,18 @@ describe('tool login notice retry', () => {
     f.store.toolNoticeFailed('app', 'ou_a', 'lark-cli', 'needs-login', first);
     f.tick(6 * 60_000);
     expect(claim()).toEqual(first);
+  });
+  it('closes the retry phase at the dedup boundary instead of minting a new uuid anchor', () => {
+    // Review R1 P2-2: with a 2-minute in-flight delay the provider window runs past
+    // claim+60m; rolling `at` forward at 60m switched uuid and duplicated the send.
+    const f = fixture(); const MIN = 60_000;
+    const claim = () => f.store.claimToolNotice('app', 'ou_bound', 'lark-cli', 'needs-login');
+    const first = claim()!;
+    f.store.toolNoticeFailed('app', 'ou_bound', 'lark-cli', 'needs-login', first);
+    f.tick(60 * MIN);
+    expect(claim()).toBeUndefined();
+    f.tick(180 * MIN);
+    expect(claim()).toMatchObject({ at: f.event.at + 240 * MIN, count: 2 });
   });
 });
 
