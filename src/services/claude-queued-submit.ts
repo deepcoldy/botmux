@@ -45,6 +45,15 @@ export function createClaudeQueuedSubmitProbe(options: {
   // place in the order.
   const dropAbandoned = (nowMs: number): void => {
     if (turnEndedAtMs === undefined || nowMs - turnEndedAtMs < RELEASE_GRACE_MS) return;
+    // An unresolved ambiguous leave means a textless item already left without
+    // being attributable, so the mirror still lists survivors whose identity is
+    // unknown. If one of them is a maybeOurs item, the time-based cleanup cannot
+    // prove ours is gone: it may drain late (a slow next-turn startup) and its
+    // content record arrive after this grace. Dropping it here returns 'none'
+    // and lets the worker false-warn while the message is still queued. Keep the
+    // evidence; attributed dequeue/remove events settle the mirror, and the
+    // worker's CLI_QUEUE_HOLD_MAX_MS cap bounds a genuinely dead queue.
+    if (unidentifiedLeft > 0 && queue.some(item => item.maybeOurs)) return;
     const endedAtMs = turnEndedAtMs;
     queue = queue.filter(item => item.atMs > endedAtMs);
     unidentifiedLeft = 0;

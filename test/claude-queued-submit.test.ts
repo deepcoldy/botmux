@@ -284,7 +284,6 @@ describe('an input that really is lost', () => {
   it.each([
     ['as many inputs were absorbed as were queued', () => queueOp('remove', { reason: 'absorbed_mid_turn', content: 'also unrelated' })],
     ['the other one ran', () => { turnEnds(); queueOp('dequeue'); user('<peer>unrelated</peer>'); }],
-    ['the turn ended with neither moving', () => turnEnds()],
   ])('is reported after an ambiguous remove once %s', async (_, release) => {
     const w = worker();
     user(FIRST);
@@ -296,6 +295,42 @@ describe('an input that really is lost', () => {
     release();
     await pass(MINUTE);
     expect(w.warned()).toEqual(['second']);
+  });
+
+  it('keeps waiting past the abandonment grace when an ambiguous leave is unresolved', async () => {
+    // Three textless items; one unlocatable remove accounts for a peer but the
+    // mirror cannot say which slot left. Turn end + the 20s abandonment grace
+    // must not discard the survivors: ours may drain late on a slow next start.
+    const w = worker();
+    user(FIRST);
+    await w.send('second', SECOND_TEXT, () => {
+      queueOp('enqueue'); queueOp('enqueue'); queueOp('enqueue');
+      queueOp('remove', { reason: 'absorbed_mid_turn', content: 'unrelated' });
+    });
+    turnEnds();
+    await pass(3 * MINUTE);
+    expect(w.warned()).toEqual([]);
+    queueOp('dequeue');
+    user(SECOND_TEXT);
+    await pass(MINUTE);
+    expect(w.confirmed).toEqual(['second']);
+    expect(w.warned()).toEqual([]);
+  });
+
+  it('still reports at the hold limit when an ambiguous queue never resolves', async () => {
+    const w = worker();
+    user(FIRST);
+    await w.send('second', SECOND_TEXT, () => { queueOp('enqueue'); queueOp('enqueue'); });
+    await pass(MINUTE);
+    queueOp('remove', { reason: 'absorbed_mid_turn', content: 'unrelated' });
+    turnEnds();
+    // The send already consumed ~8s and the ambiguity setup another minute, so
+    // leave three minutes of headroom before the 30-minute hold ceiling.
+    await pass(CLI_QUEUE_HOLD_MAX_MS - 3 * MINUTE);
+    expect(w.warned()).toEqual([]);
+    await pass(3 * MINUTE);
+    expect(w.warned()).toEqual(['second']);
+    expect(chains.size()).toBe(0);
   });
 
   it('is not hidden by the queue of a transcript the CLI has left', async () => {
