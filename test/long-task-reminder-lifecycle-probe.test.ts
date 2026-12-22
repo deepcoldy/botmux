@@ -117,6 +117,7 @@ function makeDs(opts: { cliId?: string; promptInjection?: 'default' | 'none'; wo
 }
 
 
+import { currentTurnStartedAtMs } from '../src/core/task-progress-display.js';
 import { LongTaskReminderController, runningLongTasks } from '../src/core/long-task-reminder.js';
 
 /** Drive real worker IPC handlers; all application side effects are already mocked above. */
@@ -207,6 +208,18 @@ describe('independent execution retirement probes', () => {
     await h.message({ type: 'turn_terminal', sessionId: h.ds.session.sessionId, turnId: 'om_restart', dispatchAttempt: 1, status: 'failed' });
     expect(runningLongTasks(h.ds)).toHaveLength(1);
     expect(runningLongTasks(h.ds)[0].workerGeneration).toBe(2);
+  });
+
+  it('keeps the first start of a turn as its task-progress boundary when a later start is replayed', async () => {
+    const h = lifecycle({ cliId: 'claude-code' });
+    h.ds.currentTurnId = 'om_replayed';
+    await h.message({ type: 'turn_execution_started', turnId: 'om_replayed', startedAtMs: 100_000 });
+    await h.message({ type: 'turn_execution_started', turnId: 'om_replayed', startedAtMs: 500_000 });
+    expect(currentTurnStartedAtMs(h.ds)).toBe(100_000);
+    // The long-task clock still follows the latest native write.
+    expect(runningLongTasks(h.ds)[0].startedAtMs).toBe(500_000);
+    await h.message({ type: 'turn_execution_started', turnId: 'om_replayed', startedAtMs: 550_000 });
+    expect(currentTurnStartedAtMs(h.ds)).toBe(100_000);
   });
 
   it('accepts a fresh attempt of the same turn while ignoring its already-completed predecessor', async () => {

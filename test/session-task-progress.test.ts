@@ -888,6 +888,43 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
   const claudeState = (entries: any[], id = "tu-agent") =>
     parseNativeSubagents(entries, "claude").find(child => child.id === id)?.state;
 
+  it("drops Claude children that settled before this turn and keeps the ones still running", () => {
+    const previous = process.env.HOME;
+    process.env.HOME = root;
+    try {
+      const sessionId = "01234567-89ab-4def-8123-456789abcdef";
+      const dir = join(root, ".claude", "projects", "-repo");
+      mkdirSync(dir, { recursive: true });
+      const at = (time: string) => `2026-12-04T${time}Z`;
+      const result = (id: string, time: string, extra: object = {}) => ({
+        type: "user", timestamp: at(time),
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok", ...extra }] },
+      });
+      const append = (...entries: unknown[]) =>
+        writeFileSync(join(dir, `${sessionId}.jsonl`), entries.map(entry => `${JSON.stringify(entry)}\n`).join(""), { flag: "a" });
+      append(
+        claudeLaunch("tu-sync", "Task", at("00:00:00.000")), result("tu-sync", "00:00:05.000"),
+        claudeLaunch("tu-failed", "Task", at("00:00:00.000")), result("tu-failed", "00:00:05.000", { is_error: true }),
+        claudeLaunch("tu-agent", "Agent", at("00:00:00.000")), claudeAsyncAck("tu-agent", "ag-1", at("00:00:01.000")),
+      );
+      const session = { cliId: "claude-code" as const, sessionId, cwd: "/repo" };
+      const states = (turnStartedAtMs?: number) =>
+        readSessionTaskProgress({ ...session, turnStartedAtMs }).children.map(child => `${child.id}:${child.state}`);
+      const second = Date.parse(at("00:01:00.000"));
+      expect(states()).toEqual(["tu-sync:done", "tu-failed:failed", "tu-agent:running"]);
+      expect(states(second)).toEqual(["tu-agent:running"]);
+      append(claudeNotice({ timestamp: at("00:02:00.000") }));
+      // It finished during the second turn, and belongs to the past for a third one.
+      expect(states(second)).toEqual(["tu-agent:done"]);
+      expect(states(Date.parse(at("00:03:00.000")))).toEqual([]);
+      __resetTaskProgressCacheForTest();
+      expect(states(second)).toEqual(["tu-agent:done"]);
+    } finally {
+      if (previous === undefined) delete process.env.HOME;
+      else process.env.HOME = previous;
+    }
+  });
+
   it("ignores api-request-blob copies in both the notification and async-ack directions", () => {
     const copiedLaunch = { ...claudeLaunch(), type: "api-request-blob" };
     expect(parseNativeSubagents([copiedLaunch], "claude")).toEqual([]);

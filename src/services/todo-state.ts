@@ -19,6 +19,7 @@ import { resolveSessionTranscriptPath, type TranscriptPathQuery } from './transc
 import { CursorFooterRunTracker } from './cursor-footer-run.js';
 import { openQoderJsonlNoSymlinks } from './qoder-usage.js';
 import { openSafeRegularFileFd } from './safe-transcript-open.js';
+import { eventTimeMs, isClaudeUserInterruptEvent } from './claude-transcript.js';
 import type { CliId } from '../adapters/cli/types.js';
 
 export type TodoStatus = 'pending' | 'in_progress' | 'completed';
@@ -231,7 +232,8 @@ export function todoSnapshotFromEntry(entry: any, kind: TodoDialect): OpenTodos 
  *  这样全量解析(parseOpenTodos)与增量游标读(readSessionOpenTodos)共用同一套语义，
  *  且可跨多次读盘只 fold 新追加的行。 */
 interface ClaudeTaskState {
-  tasks: Map<string, { status: TodoStatus; failed?: true; text: string }>;
+  /** `completedAtMs`：进入已完成的时刻；`abandonedAtMs`：没做完时用户停止了那一轮的时刻。仅 claude 方言记录。 */
+  tasks: Map<string, { status: TodoStatus; failed?: true; text: string; completedAtMs?: number; abandonedAtMs?: number }>;
   pendingCreate: Map<string, string>;
   sawAnyTask: boolean;
 }
@@ -240,8 +242,12 @@ export interface TodoFoldState {
   latestSnapshot: OpenTodos | null;
   /** Timestamp of the plan itself, never the file mtime or a later tool event. */
   planAtMs?: number;
+  /** Claude：与 latestSnapshot.items 逐项对应的完成时刻（未完成或无时间戳为 undefined）。 */
+  snapshotCompletedAtMs?: Array<number | undefined>;
+  /** Claude：latestSnapshot 写下之后用户停止了那一轮的时刻；下一份快照重新列出的就不算放弃。 */
+  snapshotAbandonedAtMs?: number;
   claudeTasks?: ClaudeTaskState;
-  /** Qoder 顺序号：同时存在 TodoWrite/plan 与 TaskCreate/TaskUpdate 时取较新者。 */
+  /** Claude / Qoder 顺序号：同时存在 TodoWrite/plan 与 TaskCreate/TaskUpdate 时取较新者。 */
   seq?: number;
   latestSnapshotSeq?: number;
   latestTaskSeq?: number;
@@ -254,12 +260,49 @@ export function newTodoFoldState(kind: TodoDialect): TodoFoldState {
     claudeTasks: kind === 'claude' || kind === 'qoder'
       ? { tasks: new Map(), pendingCreate: new Map(), sawAnyTask: false }
       : undefined,
-    ...(kind === 'qoder' ? { seq: 0, latestSnapshotSeq: 0, latestTaskSeq: 0 } : {}),
+    ...(kind === 'claude' || kind === 'qoder' ? { seq: 0, latestSnapshotSeq: 0, latestTaskSeq: 0 } : {}),
   };
+}
+
+/** TodoWrite 每次重写整表：上一份里已完成的同名项沿用原完成时刻，新完成的记本条时间。 */
+function snapshotCompletionTimes(state: TodoFoldState, snap: OpenTodos, atMs: number | undefined): Array<number | undefined> {
+  const earlier = new Map<string, Array<number | undefined>>();
+  state.latestSnapshot?.items.forEach((item, i) => {
+    if (item.status !== 'completed') return;
+    earlier.set(item.text, [...(earlier.get(item.text) ?? []), state.snapshotCompletedAtMs?.[i]]);
+  });
+  return snap.items.map(item => {
+    if (item.status !== 'completed') return undefined;
+    const times = earlier.get(item.text);
+    return times?.length ? times.shift() : atMs;
+  });
+}
+
+/** 用户停止了这一轮：没做完的步骤记下时刻，之后的轮次不再带上。 */
+function abandonUnfinished(state: TodoFoldState, atMs: number | undefined): void {
+  if (atMs === undefined) return;
+  state.snapshotAbandonedAtMs ??= atMs;
+  for (const task of state.claudeTasks?.tasks.values() ?? []) {
+    if (task.status !== 'completed') task.abandonedAtMs ??= atMs;
+  }
 }
 
 /** 把单条已解析记录折叠进状态（就地修改）。 */
 export function foldTodoEntry(state: TodoFoldState, entry: any): void {
+  if (state.kind === 'claude') {
+    const seq = (state.seq ?? 0) + 1;
+    state.seq = seq;
+    const snap = todoSnapshotFromEntry(entry, 'claude');
+    if (snap) {
+      state.snapshotAbandonedAtMs = undefined;
+      state.snapshotCompletedAtMs = snapshotCompletionTimes(state, snap, eventTimeMs(entry));
+      state.latestSnapshot = snap;
+      state.latestSnapshotSeq = seq;
+    }
+    if (state.claudeTasks && foldClaudeTaskEntry(state.claudeTasks, entry)) state.latestTaskSeq = seq;
+    if (isClaudeUserInterruptEvent(entry)) abandonUnfinished(state, eventTimeMs(entry));
+    return;
+  }
   if (state.kind === 'qoder') {
     if (entry?.isSidechain === true) return;
     const nextSeq = (state.seq ?? 0) + 1;
@@ -279,24 +322,36 @@ export function foldTodoEntry(state: TodoFoldState, entry: any): void {
     state.latestSnapshot = snap;
     if (state.kind === 'codex') state.planAtMs = Date.parse(entry.timestamp);
   }
-  if (state.kind === 'claude' && state.claudeTasks) foldClaudeTaskEntry(state.claudeTasks, entry);
 }
 
-/** 折叠出末态：整表快照优先，claude 缺失时回退 Task* 重放；qoder 按两来源最后
- *  活动行序号做 last-write-wins——较新来源的末态即使为 null（如最后一个 Task 被
- *  删除、任务表清空）也直接采用，不回退到更旧的另一来源快照。 */
-export function finalizeTodoFold(state: TodoFoldState): OpenTodos | null {
-  if (state.kind === 'qoder') {
-    const taskTodos = state.claudeTasks ? finalizeClaudeTaskState(state.claudeTasks) : null;
+/** 折叠出末态：claude / qoder 按 TodoWrite 与 Task* 两来源最后活动行序号做
+ *  last-write-wins——较新来源的末态即使为 null（如最后一个 Task 被删除、任务表
+ *  清空）也直接采用，不回退到更旧的另一来源快照。
+ *  `sinceMs`（仅 claude）：去掉这一时刻之前就已完成、或随用户停止那一轮而放弃的项，其余未完成的、
+ *  没有时间戳的都保留。 */
+export function finalizeTodoFold(state: TodoFoldState, sinceMs?: number): OpenTodos | null {
+  if (state.kind === 'claude' || state.kind === 'qoder') {
+    const taskTodos = state.claudeTasks ? finalizeClaudeTaskState(state.claudeTasks, sinceMs) : null;
     const snapshotSeq = state.latestSnapshotSeq ?? 0;
     const taskSeq = state.latestTaskSeq ?? 0;
     if (taskSeq > snapshotSeq) return taskTodos;
-    if (snapshotSeq > taskSeq) return state.latestSnapshot;
-    return state.latestSnapshot ?? taskTodos;
+    const snapshot = state.kind === 'claude' ? claudeSnapshotSince(state, sinceMs) : state.latestSnapshot;
+    if (snapshotSeq > taskSeq) return snapshot;
+    return snapshot ?? taskTodos;
   }
-  if (state.latestSnapshot) return state.latestSnapshot;
-  if (state.kind === 'claude' && state.claudeTasks) return finalizeClaudeTaskState(state.claudeTasks);
-  return null;
+  return state.latestSnapshot;
+}
+
+function endedBefore(endedAtMs: number | undefined, sinceMs: number | undefined): boolean {
+  return sinceMs !== undefined && endedAtMs !== undefined && endedAtMs < sinceMs;
+}
+
+function claudeSnapshotSince(state: TodoFoldState, sinceMs: number | undefined): OpenTodos | null {
+  const snap = state.latestSnapshot;
+  if (!snap || sinceMs === undefined) return snap;
+  return summarize(snap.items.filter((item, i) => !endedBefore(
+    item.status === 'completed' ? state.snapshotCompletedAtMs?.[i] : state.snapshotAbandonedAtMs, sinceMs))
+    .map(item => ({ norm: { status: item.status }, text: item.text })));
 }
 
 export function parseOpenTodos(entries: any[], kind: TodoDialect): OpenTodos | null {
@@ -306,9 +361,11 @@ export function parseOpenTodos(entries: any[], kind: TodoDialect): OpenTodos | n
 }
 
 // ── Claude Code 内建 Task* 工具（本 botmux 环境）的增量重放 ────────────────────
-function foldClaudeTaskEntry(ts: ClaudeTaskState, entry: any): void {
+/** 返回任务表是否有变动，供与 TodoWrite 比新旧。 */
+function foldClaudeTaskEntry(ts: ClaudeTaskState, entry: any): boolean {
   const content = claudeContentBlocks(entry);
-  if (!content) return;
+  if (!content) return false;
+  let mutated = false;
   for (const block of content) {
     if (block?.type === 'tool_use') {
       const name = typeof block.name === 'string' ? block.name.trim().toLowerCase() : '';
@@ -323,13 +380,23 @@ function foldClaudeTaskEntry(ts: ClaudeTaskState, entry: any): void {
         const st = block?.input?.status;
         if (id) {
           ts.sawAnyTask = true;
+          mutated = true;
           if (st === 'deleted') ts.tasks.delete(id);
           else {
             const norm = normalizeTodoStatus(st);
             const cur = ts.tasks.get(id) ?? { status: 'pending' as TodoStatus, text: '' };
             const newSubject = typeof block?.input?.subject === 'string' ? block.input.subject : cur.text;
+            const status = norm?.status ?? cur.status;
+            // 停止后又动了其中一步：那份清单接着做，同一次停止放弃的都算回来。
+            const { abandonedAtMs } = cur;
+            if (abandonedAtMs !== undefined) {
+              for (const task of ts.tasks.values()) if (task.abandonedAtMs === abandonedAtMs) delete task.abandonedAtMs;
+            }
+            const completedAtMs = status !== 'completed' ? undefined
+              : cur.status === 'completed' ? cur.completedAtMs : eventTimeMs(entry);
             ts.tasks.set(id, {
-              status: norm?.status ?? cur.status,
+              status,
+              ...(completedAtMs !== undefined ? { completedAtMs } : {}),
               ...(norm ? (norm.failed ? { failed: true as const } : {}) : (cur.failed ? { failed: true as const } : {})),
               text: newSubject,
             });
@@ -342,10 +409,14 @@ function foldClaudeTaskEntry(ts: ClaudeTaskState, entry: any): void {
         const subject = ts.pendingCreate.get(forId) ?? '';
         ts.pendingCreate.delete(forId);
         const assigned = extractCreatedTaskId(block.content);
-        if (assigned && !ts.tasks.has(assigned)) ts.tasks.set(assigned, { status: 'pending', text: subject });
+        if (assigned && !ts.tasks.has(assigned)) {
+          ts.tasks.set(assigned, { status: 'pending', text: subject });
+          mutated = true;
+        }
       }
     }
   }
+  return mutated;
 }
 
 function foldQoderTaskEntry(ts: ClaudeTaskState, entry: any): boolean {
@@ -405,9 +476,9 @@ function foldQoderTaskEntry(ts: ClaudeTaskState, entry: any): boolean {
   return mutated;
 }
 
-function finalizeClaudeTaskState(ts: ClaudeTaskState): OpenTodos | null {
+function finalizeClaudeTaskState(ts: ClaudeTaskState, sinceMs?: number): OpenTodos | null {
   if (!ts.sawAnyTask || ts.tasks.size === 0) return null;
-  return summarize([...ts.tasks.values()].map(t => ({
+  return summarize([...ts.tasks.values()].filter(t => !endedBefore(t.completedAtMs ?? t.abandonedAtMs, sinceMs)).map(t => ({
     norm: { status: t.status, ...(t.failed ? { failed: true as const } : {}) },
     text: t.text,
   })));
@@ -556,6 +627,11 @@ export function readSessionOpenTodos(q: TodoTranscriptQuery, sinceMs?: number): 
   if (todos && sinceMs !== undefined && resolved.dialect === 'codex') {
     const at = todoFileCache.get(resolved.path)?.fold.planAtMs;
     if (at === undefined || !Number.isFinite(at) || at < sinceMs) return null;
+  }
+  // Claude 的清单跨整个会话累积：按轮去掉早先完成的，没做完的继续带着。
+  if (todos && sinceMs !== undefined && resolved.dialect === 'claude') {
+    const fold = todoFileCache.get(resolved.path)?.fold;
+    return fold ? finalizeTodoFold(fold, sinceMs) : todos;
   }
   return todos;
 }

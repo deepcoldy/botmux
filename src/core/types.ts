@@ -735,6 +735,9 @@ export interface DaemonSession {
   /** Native write observations, scoped to the worker generation and exact attempt. */
   replyExecutionStarts?: Map<string, {
     startedAtMs: number; workerGeneration: number;
+    /** Earliest start seen for this exact turn. A replayed start moves the clock above,
+     *  but steps finished before it still belong to the turn. */
+    firstStartedAtMs?: number;
     /** Execution retired (terminal, superseded, or screen-idle on non-terminal CLI);
      *  retain timing for reply rendering, suppress reminders. */
     completed?: boolean;

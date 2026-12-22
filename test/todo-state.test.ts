@@ -172,13 +172,25 @@ describe('parseOpenTodos (Claude Task* incremental replay)', () => {
       .toMatchObject({ total: 1, done: 0, remaining: 1, hasInProgress: false });
   });
 
-  it('TodoWrite snapshot wins over Task* replay when both are present', () => {
+  it('uses whichever of TodoWrite and Task* was written last', () => {
     const entries = [
       taskCreate('c1', 'A'), createResult('c1', 1),
       claudeTodo(['completed', 'completed']),
     ];
     expect(parseOpenTodos(entries, 'claude'))
       .toMatchObject({ total: 2, done: 2, remaining: 0, hasInProgress: false });
+    entries.push(taskCreate('c2', 'B') as any);
+    // An unacknowledged create is not on the list yet.
+    expect(parseOpenTodos(entries, 'claude')).toMatchObject({ total: 2, done: 2 });
+    entries.push(createResult('c2', 2) as any);
+    expect(parseOpenTodos(entries, 'claude')?.items.map(i => i.text)).toEqual(['A', 'B']);
+    entries.push(claudeTodo(['pending']), taskUpdate('1', 'completed'));
+    expect(parseOpenTodos(entries, 'claude')).toMatchObject({ total: 2, done: 1 });
+    entries.push(taskUpdate('1', 'deleted'), taskUpdate('2', 'deleted'));
+    // The newer source stays authoritative when emptied; the old plan does not return.
+    expect(parseOpenTodos(entries, 'claude')).toBeNull();
+    entries.push(claudeTodo(['pending']));
+    expect(parseOpenTodos(entries, 'claude')).toMatchObject({ total: 1, done: 0 });
   });
 
   it('returns null when no Task* and no TodoWrite events exist', () => {
@@ -351,6 +363,111 @@ describe('readSessionOpenTodos (落盘 codex rollout：增量续读 / fail-close
 // TODO 增量缓存若像纯 append-only 一样把 offset 提交到 footer 之后，
 // 重写后旧 offset 会落在新 TodoWrite 行中间，该行被当坏行跳过，
 // 卡片永久停在旧快照。cursorFooter 选项把提交前沿钳到 trailing footer 起点。
+describe('readSessionOpenTodos (Claude 按轮去掉早先完成的步骤)', () => {
+  let root: string;
+  const previous = process.env.HOME;
+  const turn2 = Date.parse('2026-08-10T10:00:00Z');
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'todo-claude-turn-'));
+    process.env.HOME = root;
+    __resetTodoStateCacheForTest();
+    __resetTranscriptResolverCacheForTest();
+    mkdirSync(join(root, '.claude', 'projects', '-repo'), { recursive: true });
+  });
+  afterEach(() => {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const session = { cliId: 'claude-code' as const, sessionId: '01234567-89ab-4def-8123-456789abcdef', cwd: '/repo' };
+  const file = () => join(root, '.claude', 'projects', '-repo', `${session.sessionId}.jsonl`);
+  const append = (offsetMs: number | undefined, ...entries: object[]) => appendFileSync(file(), entries.map(entry =>
+    `${JSON.stringify({ ...entry, ...(offsetMs === undefined ? {} : { timestamp: new Date(turn2 + offsetMs).toISOString() }) })}\n`).join(''));
+  const texts = (since?: number) => readSessionOpenTodos(session, since)?.items.map(i => `${i.text}:${i.status}`);
+  const todos = (...items: Array<[string, string]>) => ({
+    type: 'assistant',
+    message: { content: [{ type: 'tool_use', id: 't', name: 'TodoWrite', input: { todos: items.map(([content, status]) => ({ content, status })) } }] },
+  });
+
+  it('counts only this turn: 4 finished before + 1 of 3 now reads 1/3, not 5/7', () => {
+    for (let i = 1; i <= 7; i++) append(i <= 4 ? -9_000 : 1_000, taskCreate(`c${i}`, `S${i}`), createResult(`c${i}`, i));
+    for (let i = 1; i <= 4; i++) append(-1, taskUpdate(String(i), 'completed'));
+    append(0, taskUpdate('5', 'completed'));
+    expect(readSessionOpenTodos(session)).toMatchObject({ total: 7, done: 5 });
+    expect(readSessionOpenTodos(session, turn2)).toMatchObject({ total: 3, done: 1, remaining: 2 });
+    // Same cached file, no new bytes: each caller still gets its own view.
+    expect(readSessionOpenTodos(session)).toMatchObject({ total: 7, done: 5 });
+    // A repeated or metadata-only update does not move an old completion into this turn.
+    append(2_000, taskUpdate('1', 'completed'));
+    expect(readSessionOpenTodos(session, turn2)).toMatchObject({ total: 3, done: 1 });
+    // Reopened and finished again in this turn, so it counts again.
+    append(3_000, taskUpdate('1', 'in_progress'), taskUpdate('1', 'completed'));
+    expect(readSessionOpenTodos(session, turn2)).toMatchObject({ total: 4, done: 2 });
+  });
+
+  it('keeps unfinished and untimestamped steps, and returns null when nothing is left', () => {
+    append(-9_000, taskCreate('c1', 'done early'), createResult('c1', 1), taskCreate('c2', 'left over'), createResult('c2', 2));
+    append(-1, taskUpdate('1', 'completed'), taskUpdate('2', 'in_progress'));
+    expect(texts(turn2)).toEqual(['left over:in_progress']);
+    append(undefined, taskCreate('c3', 'no clock'), createResult('c3', 3), taskUpdate('3', 'completed'));
+    expect(texts(turn2)).toEqual(['left over:in_progress', 'no clock:completed']);
+    append(-1, taskUpdate('2', 'completed'), taskUpdate('3', 'deleted'));
+    expect(readSessionOpenTodos(session, turn2)).toBeNull();
+    expect(readSessionOpenTodos(session)).toMatchObject({ total: 2, done: 2 });
+  });
+
+  it('tracks completion across full TodoWrite rewrites, including repeated names', () => {
+    append(-9_000, todos(['build', 'completed'], ['test', 'pending'], ['test', 'pending']));
+    append(-1, todos(['build', 'completed'], ['test', 'completed'], ['test', 'pending']));
+    append(1_000, todos(['build', 'completed'], ['test', 'completed'], ['test', 'completed'], ['ship', 'in_progress']));
+    expect(texts(turn2)).toEqual(['test:completed', 'ship:in_progress']);
+    expect(readSessionOpenTodos(session, turn2)).toMatchObject({ total: 2, done: 1, hasInProgress: true });
+    expect(readSessionOpenTodos(session)).toMatchObject({ total: 4, done: 3 });
+  });
+
+  const interrupted = { type: 'user', interruptedMessageId: 'msg_1',
+    message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] } };
+
+  it('leaves the unfinished steps of a stopped turn out of later turns, but not out of its own', () => {
+    append(-9_000, taskCreate('c1', 'S1'), createResult('c1', 1), taskCreate('c2', 'S2'), createResult('c2', 2), taskCreate('c3', 'S3'), createResult('c3', 3));
+    append(-8_000, taskUpdate('1', 'completed'), taskUpdate('2', 'in_progress'));
+    append(-5_000, interrupted);
+    expect(texts(turn2 - 9_500)).toEqual(['S1:completed', 'S2:in_progress', 'S3:pending']);
+    expect(texts(turn2)).toBeUndefined();
+    append(1_000, taskCreate('c4', 'N1'), createResult('c4', 4));
+    expect(texts(turn2)).toEqual(['N1:pending']);
+    expect(texts()).toHaveLength(4);
+    // Deleting a leftover is housekeeping; working on one picks the stopped plan up again.
+    append(2_000, taskUpdate('3', 'deleted'));
+    expect(texts(turn2)).toEqual(['N1:pending']);
+    append(3_000, taskUpdate('2', 'in_progress'));
+    expect(texts(turn2)).toEqual(['S2:in_progress', 'N1:pending']);
+  });
+
+  it('brings back every step of the stopped plan once one of them is worked on', () => {
+    append(-9_000, taskCreate('c1', 'S1'), createResult('c1', 1), taskCreate('c2', 'S2'), createResult('c2', 2));
+    append(-5_000, interrupted);
+    append(1_000, taskUpdate('1', 'in_progress'));
+    expect(texts(turn2)).toEqual(['S1:in_progress', 'S2:pending']);
+  });
+
+  it('treats a stopped TodoWrite plan the same until it is written again', () => {
+    append(-9_000, todos(['build', 'completed'], ['test', 'in_progress']));
+    append(-5_000, interrupted);
+    expect(texts(turn2 - 9_500)).toEqual(['build:completed', 'test:in_progress']);
+    expect(texts(turn2)).toBeUndefined();
+    append(1_000, todos(['build', 'completed'], ['test', 'in_progress']));
+    expect(texts(turn2)).toEqual(['test:in_progress']);
+  });
+
+  it('drops a deleted leftover step from both views', () => {
+    append(-9_000, taskCreate('c1', 'old'), createResult('c1', 1), taskCreate('c2', 'kept'), createResult('c2', 2));
+    append(1_000, taskUpdate('1', 'deleted'));
+    expect(texts()).toEqual(['kept:pending']);
+    expect(texts(turn2)).toEqual(['kept:pending']);
+  });
+});
+
 describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {
   let dir: string;
 
