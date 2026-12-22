@@ -50,7 +50,7 @@ import { bytedcliWorkerRetirementPending, deferBytedcliWorkerRetirement } from '
 import { NATIVE_GATEWAY_CORE_CREDENTIAL_ENV } from './native-gateway-credential.js';
 import { gatewayMergedTurnsEnabled } from './runtime-mode.js';
 import { rememberCoreOnlyGoal, rememberCoreOnlyLimit } from './core-only-progress.js';
-import { ensureClaudeFolderTrust } from './claude-folder-trust.js';
+import { ensureClaudeFolderTrust, updateClaudeStateFile } from './claude-folder-trust.js';
 import { cascadeTiming } from './cli-idle-wait.js';
 export { ensureClaudeFolderTrust } from './claude-folder-trust.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
@@ -454,6 +454,7 @@ import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHisto
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
 import { ReplyCardWithdrawnError, TurnReplyCardStore } from '../services/turn-reply-card.js';
+import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
@@ -499,7 +500,7 @@ import {
   settleRemoteFinalRedeliveryAck,
   noteRemoteFinalRedeliveryPersisted,
 } from './remote-final-redelivery-ack.js';
-import { normalizeReplyFooter, resolveReplyFooterPolicy } from '../services/reply-footer.js';
+import { normalizeReplyFooter, resolveReplyFooterPolicy, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { measureReplyTiming, replyFooterPresentation, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
 import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
@@ -1232,6 +1233,8 @@ export function getDaemonReplyCardRenderSnapshot(
   ds: DaemonSession,
   options: {
     turnId?: string;
+    /** 只用于判断页脚带不带会话名的轮次；不参与耗时归属（历史卡片不计本轮耗时）。 */
+    footerTurnId?: string;
     dispatchAttempt?: number;
     finalTiming?: { durationMs?: number; executionStartedAtMs?: number; enqueuedAt?: number };
     replyModel?: string;
@@ -1263,7 +1266,8 @@ export function getDaemonReplyCardRenderSnapshot(
       usage.reasoningEffortSource = options.replyReasoningEffort ? 'last-execution' : undefined;
     }
   }
-  return { usage: withDaemonModelDisplayName(ds, usage), ...replyFooterPresentation(normalizeReplyFooter(cfg), ds.session.sessionId),
+  return { usage: withDaemonModelDisplayName(ds, usage), ...replyFooterPresentation(normalizeReplyFooter(cfg), ds.session.sessionId,
+    footerSessionNameForTurn(ds, normalizeReplyFooter(cfg), options.footerTurnId ?? options.turnId)),
     ...(remoteReplyCardCanStop(ds) ? { remoteInterrupt: true } : {}),
     ...(consoleUrl ? { consoleUrl } : {}), ...(timing ? { timing } : {}) };
 }
@@ -1712,7 +1716,7 @@ import { anchorUsageForDaemonSession, recordOwnershipForDaemonSession, recordUsa
 import { isCodexAppCliId, isCodexFamilyCliId, type CliId } from '../adapters/cli/types.js';
 import { isStructuredBridgeAdoptCli, isStructuredBridgeLifecycleBlockingCli } from '../services/structured-bridge-clis.js';
 import { hasTurnTerminalCapability } from '../services/turn-terminal-capability.js';
-import { ensureGatewayEntry } from './plugins/mcp/gateway-installer.js';
+import { ensureGatewayEntry, removeOwnedClaudeGateway } from './plugins/mcp/gateway-installer.js';
 import { readPeerCrossRef } from '../services/peer-cross-ref-store.js';
 import { readBotsInfoJson } from '../services/bots-info-cache.js';
 import { applyInlineMentions } from '../im/lark/inline-mentions.js';
@@ -1782,6 +1786,7 @@ import {
   createCliAutoTitlePoller,
   currentCliAutoTitle,
   readLiveCliAutoTitle,
+  resolveNamedSessionTitle,
   resolveStreamingCardTitle,
 } from './cli-auto-title.js';
 import { antigravityTurnFailedWithoutOutput, resolveAntigravityTranscriptPath } from '../services/antigravity-transcript.js';
@@ -7054,10 +7059,29 @@ function runnerDeliveryBotRecipientOpenId(
 }
 
 // 旁问、进度等轻量回复没有用量快照，仍遵循同一组页脚偏好。
-function auxiliaryReplyPresentation(ds: DaemonSession) {
+// turnId 必须是这张卡实际投递用的轮次：定时任务注入在跑的会话时不改 currentTurnId。
+function auxiliaryReplyPresentation(ds: DaemonSession, turnId: string | undefined) {
   let cfg: BotConfig;
   try { cfg = getBot(ds.larkAppId).config; } catch { return undefined; }
-  return replyFooterPresentation(normalizeReplyFooter(cfg), ds.session.sessionId);
+  const preferences = normalizeReplyFooter(cfg);
+  return replyFooterPresentation(preferences, ds.session.sessionId, footerSessionNameForTurn(ds, preferences, turnId));
+}
+
+/** 会话名只在本会话所在的群和话题里显示：卡片所属轮次改投定时结果目标或私聊提问人时只留短 ID。
+ *  轮次口径与 scopedReplyTo 相同（fallbackTurnId）；判断不出来（如定时结果配置异常）时同样不带名字。
+ *  投递层 sendPrivateReply 另有一道去名兜底。 */
+function footerSessionNameForTurn(
+  ds: DaemonSession, preferences: ReplyFooterPreferences, turnId: string | undefined,
+): string | undefined {
+  if (preferences.replyFooterSession !== true) return undefined;
+  try {
+    if (privateReplyEnabled(ds.session, fallbackTurnId(ds, turnId))) return undefined;
+    // 没拿到卡片轮次时，当前轮次若改投别处也不带名字（多判一次只会少显示名字）。
+    if (turnId === undefined && ds.currentTurnId && privateReplyEnabled(ds.session, ds.currentTurnId)) return undefined;
+  } catch {
+    return undefined;
+  }
+  return resolveNamedSessionTitle(ds.session);
 }
 
 function daemonCardFooterRecipientOpenId(ds: DaemonSession): string | undefined {
@@ -12327,15 +12351,25 @@ export function ensureCliSkills(cliId: CliId, cliPathOverride?: string, opts?: C
   skillsInstalledCliIds.add(installKey);
 }
 
-/**
- * Ensure per-CLI environment is set up for this daemon lifecycle: install
- * built-in skills and the single stable Botmux MCP Gateway entry.
- * Both steps are idempotent and best-effort.
- */
+const checkedClaudeGatewayPaths = new Set<string>();
+
+/** 锁忙时留给下次 ensureCliEnv 重试，其他结果每个进程只检查一次。 */
+function cleanupClaudeGatewayOnce(path: string): void {
+  if (checkedClaudeGatewayPaths.has(path)) return;
+  const result = updateClaudeStateFile(path, state => removeOwnedClaudeGateway(state?.mcpServers) ? state : undefined);
+  if (result !== 'locked') checkedClaudeGatewayPaths.add(path);
+}
+
 export function ensureCliEnv(cliId: CliId, cliPathOverride?: string, opts?: CliAdapterOptions): void {
   cleanupGlobalBotmuxSkillsOnce();
+  const defaultStatePath = join(homedir(), '.claude.json');
+  cleanupClaudeGatewayOnce(defaultStatePath);
   ensureCliSkills(cliId, cliPathOverride, opts);
-  const report = ensureGatewayEntry(createCliAdapterSync(cliId, cliPathOverride, opts));
+  const adapter = createCliAdapterSync(cliId, cliPathOverride, opts);
+  if (adapter.mcpGateway?.delivery === 'session-flag' && adapter.mcpGateway.configPath !== defaultStatePath) {
+    cleanupClaudeGatewayOnce(adapter.mcpGateway.configPath);
+  }
+  const report = ensureGatewayEntry(adapter);
   if (report.warning) logger.warn(`[mcp-gateway] ${cliId}: ${report.warning}`);
 }
 
@@ -41344,7 +41378,7 @@ function setupWorkerHandlers(
               }),
               render: (markdown, imageKeys) => buildCanonicalFinalReplyCard({
                 markdown: repairReplyMarkdown(markdown), imageKeys,
-                presentation: auxiliaryReplyPresentation(ds),
+                presentation: auxiliaryReplyPresentation(ds, msg.turnId),
                 recipientOpenId: msg.callerOpenId && !finalReplyFooterRecipientIsBot(ds, msg, msg.callerOpenId)
                   ? msg.callerOpenId : undefined,
                 brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
@@ -44194,7 +44228,7 @@ function setupWorkerHandlers(
         const cardJson = buildBtwReplyCard({
           question: msg.question,
           answer: repairReplyMarkdown(btwAnswer),
-          presentation: auxiliaryReplyPresentation(ds),
+          presentation: auxiliaryReplyPresentation(ds, turnId),
           recipientOpenId,
           brand: codexSide ? '' : renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
           locale: loc,
@@ -44323,7 +44357,7 @@ function setupWorkerHandlers(
         const answer = text.length > ABSORBED_REPLY_MAX_CHARS
           ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}`
           : text;
-        const presentation = auxiliaryReplyPresentation(ds);
+        const presentation = auxiliaryReplyPresentation(ds, msg.turnId);
         // Mid-turn progress matches `botmux send --response-kind progress`: a
         // plain body-only card without the heavy contextual title/label chrome.
         // Folded follow-up answers keep the contextual header so users can tell
@@ -44467,7 +44501,7 @@ function setupWorkerHandlers(
         const recipientOpenId = daemonCardFooterRecipientOpenId(ds);
         // This is a historical exchange, so carry the current display policy
         // without attributing the active turn's execution timing to it.
-        const renderSnapshot = getDaemonReplyCardRenderSnapshot(ds, {}, effectiveCliId);
+        const renderSnapshot = getDaemonReplyCardRenderSnapshot(ds, { footerTurnId: msg.turnId }, effectiveCliId);
         const cardJson = buildContextualReplyCard({
           title: tr('card.adopt_last_round', undefined, localeForBot(ds.larkAppId)),
           userText: msg.userText,
@@ -45774,7 +45808,7 @@ async function deliverAntigravityBackgroundCarriers(
     const answer = text.length > ABSORBED_REPLY_MAX_CHARS
       ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}` : text;
     const card = buildCanonicalFinalReplyCard({ markdown: repairReplyMarkdown(answer), brand: '', locale: loc,
-      presentation: auxiliaryReplyPresentation(ds),
+      presentation: auxiliaryReplyPresentation(ds, identity.turnId),
       workingDir: ds.workingDir, localHomeLinkMode: daemonCardLocalHomeLinkMode(ds) });
     state.snapshot = { sessionId, card };
   }
@@ -48229,7 +48263,9 @@ function deliverFinalOutput(
               ...(feedbackPolicy && feedback ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
             }, (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.replyTurnId ?? msg.turnId,
               frozenReplyTarget ? { uuid, beforeWrite, replyTarget: frozenReplyTarget } : { uuid, beforeWrite }),
-            { dispatchAttempt: msg.dispatchAttempt, owns: () => { assertFinalStillNeeded(); return isStillOwned(); },
+            { dispatchAttempt: msg.dispatchAttempt,
+              ...(frozenReplyTarget ? { deliveredTarget: frozenReplyTarget } : {}),
+              owns: () => { assertFinalStillNeeded(); return isStillOwned(); },
               ...(resultBinding ? { onPublication: publication => { finalPublication = publication; } } : {}) })
           : undefined;
       const sendFinal = (content: string) => scopedReply(
@@ -48341,6 +48377,7 @@ function deliverFinalOutput(
         recordOncallGroupDelivery(config.session.dataDir, {
           appId: ds.larkAppId, chatId: ds.chatId, messageId, sessionId: ds.session.sessionId, rootId: sessionAnchorId(ds),
           questionId: msg.replyTurnId ?? msg.turnId,
+          deliveredTarget: takeLarkDeliveryTarget(ds.larkAppId, messageId) ?? unifiedReply?.record.deliveredTarget ?? frozenReplyTarget,
           answer: privateIntake ? '' : explicit?.finalText ?? safeAssistantText,
           card: JSON.parse(explicit?.finalCard ?? cardJson), nativeLink, privateIntake,
         });

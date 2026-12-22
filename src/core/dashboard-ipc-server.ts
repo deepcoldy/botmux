@@ -7590,12 +7590,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const page = resolved.authorizeUrl;
     const tag = resolved.error.match(/\[reason=[a-z_]+\]/)?.[0];
     if (!delegated && ds && !ephemeralWorkflow && definitelyNotAuthorized(resolved.error)) {
-      const asked = await askPlatformToAuthorize({ botConfig: bot, openId: sender,
+      const asked = await askPlatformToAuthorize({ botConfig: bot, openId: sender, tools: ['lark-cli'],
         sessionId: params.sessionId, turnId: senderTurnId,
         replyAnchor: platformAuthorizationReplyAnchorFor(ds, senderTurnId),
         inPlaceDelivery: directPlatformAuthorizationDelivery({
           ds, botConfig: bot, openId: sender, turnId: senderTurnId,
-          ...(sender === baseSender && !botActorOwner ? { continuationTurnId: turnId } : {}),
+          ...(sender === baseSender && !botActorOwner ? { continuationTurnId: turnId, boundLarkOnDemand: true } : {}),
           sessionDataDir: config.session.dataDir, isCurrent: credentialRequestStillCurrent,
         }),
         isCurrent: credentialRequestStillCurrent });

@@ -631,7 +631,7 @@ The footer is the small line at the bottom of an answer card: signature, model, 
 | `replyFooterModel` | on | Model name, reasoning effort and backend tier in final reply footers and the progress summary of unified Feishu cards |
 | `replyFooterUsage` | on | Usage in the footer; only shows with `usageDisplay: "footer"` |
 | `replyFooterRecipients` | on | "Sent to" and its @ notification; @-mentions in the body are unaffected |
-| `replyFooterSession` | off | First 8 characters of the session ID, e.g. `sid: a1b2c3d4`. Omitted when no session ID is available |
+| `replyFooterSession` | off | Session name. A named session shows only its name in its own chat/thread; an unnamed session shows the first 8 characters of its ID, replaced by that short ID when leaving the session. Omitted without a usable short ID |
 | `replyFooterVoice` | on | The "voice summary" button when a voice service is configured |
 | `replyFooterCompact` | off | Compact footer: shorter branding and durations, keeps @-mentions, and omits the routine completion status. When timing is enabled, waits are shown only after 5 seconds. Authorization waits, silent turns and error handling are unaffected |
 | `showReplyTiming` | off | Wait and run time; omitted when no reliable timing is available |

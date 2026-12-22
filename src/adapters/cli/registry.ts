@@ -412,11 +412,9 @@ export interface CliAdapterOptions {
   /** Opt-in ACP transport; absent retains the native Doubao terminal. */
   readonly doubaoTransport?: 'terminal' | 'acp';
   /**
-   * CLI config profile dir (`cliConfigDir`). Claude Code is launched with
-   * `CLAUDE_CONFIG_DIR=<dir>`, and the adapter's data root, hook target,
-   * `.claude.json` and MCP gateway entry all follow it. Ignored for CLIs that do
-   * not support it (see `cliSupportsConfigDir`). Codex uses CODEX_HOME for
-   * config, history, skills and transcripts, with the worker pinned to the same root.
+   * Claude Code 通过 CLAUDE_CONFIG_DIR 指定数据根，hook、.claude.json 和旧网关清理都跟随该目录。
+   * Codex 通过 CODEX_HOME 统一配置、历史、skills、transcript 和 worker 的数据根。
+   * 不支持配置目录的 CLI 忽略此项，见 cliSupportsConfigDir。
    */
   readonly configDir?: string;
 }
