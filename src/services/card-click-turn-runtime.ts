@@ -99,7 +99,7 @@ export async function acceptCardClickTurn(
     editedPrompt?: unknown;
   },
   deps: CardClickTurnRuntimeDeps,
-): Promise<{ ok: true; chatId: string; anchorId?: string; prompt: string; run: () => Promise<{ ok: true; turnId: string } | { ok: false; reason: string }> }
+): Promise<{ ok: true; chatId: string; sessionId: string; anchorId?: string; prompt: string; run: () => Promise<{ ok: true; turnId: string } | { ok: false; reason: string }> }
   | { ok: false; reason: CardClickTurnFailure }> {
   const now = deps.now();
   let secret: string;
@@ -199,6 +199,7 @@ export async function acceptCardClickTurn(
   return {
     ok: true,
     chatId,
+    sessionId: bound.sessionId,
     ...(bound.anchorId ? { anchorId: bound.anchorId } : {}),
     prompt,
     run: async () => {

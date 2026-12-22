@@ -15,6 +15,7 @@ import {
   NEXT_STEP_CLICK_NOTICE,
   NEXT_STEP_ELEMENT_ID,
   NEXT_STEP_LABEL_MAX_CHARS,
+  submittedNextStepElement,
 } from '../src/im/lark/next-step-card.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { buildReplyCardFooterElements, buildCardBodyElements, createReplyCard } from '../src/im/lark/md-card.js';
@@ -30,6 +31,18 @@ const UPDATE = process.env.UPDATE_CARD_GOLDEN === '1';
 const NEXT = { text: 'CI 绿了就合', payload: '[1,"cli_app","CI 绿了就合"]', sig: 'sig_x' };
 
 describe('next-step row wire format', () => {
+  it('renders a submitted editable suggestion as escaped read-only text', () => {
+    const prompt = '**literal** <at id=all>x</at>';
+    const original = buildNextStepElement({ ...NEXT, editable: true });
+    const card = JSON.stringify({ schema: '2.0', body: { elements: [original] } });
+    const sent = submittedNextStepElement(card, NEXT.payload, NEXT.sig, prompt, 'en');
+    expect(sent).toMatchObject({ tag: 'collapsible_panel', expanded: true });
+    expect(JSON.stringify(sent)).not.toMatch(/"tag":"(?:input|form|button)"/);
+    expect(JSON.stringify(sent)).toContain('&lt;at');
+    expect(submittedNextStepElement(card, NEXT.payload, 'wrong', prompt)).toBeUndefined();
+    expect(submittedNextStepElement('bad json', NEXT.payload, NEXT.sig, prompt)).toBeUndefined();
+    expect(buildNextStepElement({ ...NEXT, editable: true, text: prompt, sent: true }, 'en')).toEqual(sent);
+  });
   const samples: Record<string, unknown> = {
     zh: buildNextStepElement(NEXT, 'zh'),
     en: buildNextStepElement(NEXT, 'en'),
