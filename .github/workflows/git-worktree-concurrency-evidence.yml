@@ -12,6 +12,7 @@ on:
     paths:
       - test/git-worktree-concurrency.test.ts
       - scripts/run-bun-tests.mjs
+      - .github/workflows/git-worktree-concurrency-evidence.yml
   workflow_dispatch:
 
 permissions:
