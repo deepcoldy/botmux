@@ -640,7 +640,7 @@ function accountIdentityConflicts(
   return Boolean(stateEmail && token.normalizedEmail && stateEmail !== token.normalizedEmail);
 }
 
-export function sameAntigravityTokenIdentity(live: ParsedTokenFile, target: ParsedTokenFile): boolean {
+function sameAntigravityTokenIdentity(live: ParsedTokenFile, target: ParsedTokenFile): boolean {
   // A known account email is never replaced by an email-less live file. The
   // reverse is safe when the secret identity matches: agy may add the email on
   // a later refresh of a snapshot that originally had none.

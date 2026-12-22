@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, classifyDetachedTokenConvergence, createSymlinkOrRecover, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
+import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, classifyDetachedTokenConvergence, commitDetachedTokenLink, createSymlinkOrRecover, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
 import { resolveAntigravityCredentialLayoutFromCliDir, selectAntigravityTokenPath } from '../src/services/antigravity-credentials.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
@@ -238,7 +238,7 @@ describe('Antigravity topic state', () => {
     const { home } = fixture();
     const target = join(home, 'tok');
     const result = createSymlinkOrRecover(target, '../../tok');
-    expect(result).toBeUndefined();
+    expect(result.status).toBe('created');
     expect(lstatSync(target).isSymbolicLink()).toBe(true);
     expect(readlinkSync(target)).toBe(join('..', '..', 'tok'));
   });
@@ -260,11 +260,12 @@ describe('Antigravity topic state', () => {
       }) as typeof symlinkSync,
     };
     const result = createSymlinkOrRecover(target, '../../tok', ops);
-    expect(result?.isSymbolicLink()).toBe(true);
+    expect(result.status).toBe('existing');
+    if (result.status === 'existing') expect(result.stat.isSymbolicLink()).toBe(true);
     expect(readlinkSync(target)).toBe(winner);
   });
 
-  it('createSymlinkOrRecover returns undefined when EEXIST racer vanished', () => {
+  it('createSymlinkOrRecover reports missing when EEXIST racer vanished', () => {
     const { home } = fixture();
     const target = join(home, 'tok');
     const ops = {
@@ -275,7 +276,7 @@ describe('Antigravity topic state', () => {
         throw err;
       }) as typeof symlinkSync,
     };
-    expect(createSymlinkOrRecover(target, '../../tok', ops)).toBeUndefined();
+    expect(createSymlinkOrRecover(target, '../../tok', ops).status).toBe('missing');
     expect(existsSync(target)).toBe(false);
   });
 
@@ -293,53 +294,127 @@ describe('Antigravity topic state', () => {
     expect(() => createSymlinkOrRecover(target, '../../tok', ops)).toThrow(/EACCES/);
   });
 
-  const tokenEnvelope = (refreshToken: string, expiry?: string, email = 'same@example.test') => JSON.stringify({
-    id_token_email: email,
-    token: { access_token: `AT-${refreshToken}`, refresh_token: refreshToken, ...(expiry === undefined ? {} : { expiry }) },
+  const tokenEnvelope = (refreshToken: string, expiry?: string, email?: string, withRefresh = true) => JSON.stringify({
+    ...(email === undefined ? {} : { id_token_email: email }),
+    token: {
+      access_token: `AT-${refreshToken}`,
+      ...(withRefresh ? { refresh_token: refreshToken } : {}),
+      ...(expiry === undefined ? {} : { expiry }),
+    },
   });
 
-  it('classifies detached token convergence conservatively', () => {
+  it('classifies detached token convergence only on positive authority', () => {
     const far = '2099-01-01T00:00:00+08:00';
     const older = '2020-01-01T00:00:00+08:00';
-    // Host unreadable / detached unreadable -> preserve.
-    expect(classifyDetachedTokenConvergence({ detachedRaw: tokenEnvelope('RT_D'), hostRaw: undefined })).toBe('preserve');
+    // Host/detached unreadable -> preserve.
+    expect(classifyDetachedTokenConvergence({ detachedRaw: tokenEnvelope('RT_D', far), hostRaw: undefined })).toBe('preserve');
     expect(classifyDetachedTokenConvergence({ detachedRaw: undefined, hostRaw: tokenEnvelope('RT_H', far) })).toBe('preserve');
     // Detached is not a usable token -> replace (opaque/corrupt cleanup).
     expect(classifyDetachedTokenConvergence({ detachedRaw: 'not-json', hostRaw: tokenEnvelope('RT_H', far) })).toBe('replace');
     // Valid detached but host unparseable -> preserve the working credential.
     expect(classifyDetachedTokenConvergence({ detachedRaw: tokenEnvelope('RT_D', far), hostRaw: '{unified:true' })).toBe('preserve');
-    // Different account -> host switch authoritative -> replace.
+    // Definitive account switch: both emails present and differ -> replace.
     expect(classifyDetachedTokenConvergence({
       detachedRaw: tokenEnvelope('RT_OLD', far, 'old@example.test'),
       hostRaw: tokenEnvelope('RT_NEW', far, 'new@example.test'),
     })).toBe('replace');
-    // Same refresh token -> same generation -> replace.
+    // Same account + identical non-empty RT -> same generation -> replace, even
+    // if expiry differs.
     expect(classifyDetachedTokenConvergence({
-      detachedRaw: tokenEnvelope('RT_SAME', older),
-      hostRaw: tokenEnvelope('RT_SAME', far),
+      detachedRaw: tokenEnvelope('RT_SAME', older, 'a@example.test'),
+      hostRaw: tokenEnvelope('RT_SAME', far, 'a@example.test'),
     })).toBe('replace');
-    // Rotated RT, both expiries comparable: detached newer -> preserve; older -> replace.
+    // Email-less on either side with different RT -> identity unknown -> preserve.
     expect(classifyDetachedTokenConvergence({
-      detachedRaw: tokenEnvelope('RT_D', far),
-      hostRaw: tokenEnvelope('RT_H', older),
+      detachedRaw: tokenEnvelope('RT_NEW', far),
+      hostRaw: tokenEnvelope('RT_OLD', older),
+    })).toBe('preserve');
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_NEW', far, 'h@example.test'),
+      hostRaw: tokenEnvelope('RT_OLD', older),
     })).toBe('preserve');
     expect(classifyDetachedTokenConvergence({
       detachedRaw: tokenEnvelope('RT_OLD', older),
-      hostRaw: tokenEnvelope('RT_NEW', far),
-    })).toBe('replace');
-    // Rotated RT but expiry missing/invalid on either side -> order unknown -> preserve.
+      hostRaw: tokenEnvelope('RT_NEW', far, 'h@example.test'),
+    })).toBe('preserve');
+    // Same email but rotated RT -> cannot order generations safely -> preserve
+    // regardless of access-token expiry.
     expect(classifyDetachedTokenConvergence({
-      detachedRaw: tokenEnvelope('RT_OLD'),
-      hostRaw: tokenEnvelope('RT_NEW', far),
+      detachedRaw: tokenEnvelope('RT_OLD', older, 'a@example.test'),
+      hostRaw: tokenEnvelope('RT_NEW', far, 'a@example.test'),
     })).toBe('preserve');
     expect(classifyDetachedTokenConvergence({
-      detachedRaw: tokenEnvelope('RT_OLD', 'not-a-date'),
-      hostRaw: tokenEnvelope('RT_NEW', far),
+      detachedRaw: tokenEnvelope('RT_NEW', far, 'a@example.test'),
+      hostRaw: tokenEnvelope('RT_OLD', older, 'a@example.test'),
+    })).toBe('preserve');
+    // Access-only matrices (empty RT) never prove a generation -> preserve.
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('AT_NEW', far, 'a@example.test', false),
+      hostRaw: tokenEnvelope('AT_OLD', older, 'a@example.test', false),
     })).toBe('preserve');
     expect(classifyDetachedTokenConvergence({
-      detachedRaw: tokenEnvelope('RT_OLD', older),
-      hostRaw: tokenEnvelope('RT_NEW', 'not-a-date'),
+      detachedRaw: tokenEnvelope('RT_DURABLE', older, 'a@example.test', true),
+      hostRaw: tokenEnvelope('AT_HOST', far, 'a@example.test', false),
     })).toBe('preserve');
+  });
+
+  it('commitDetachedTokenLink commits the host link in the normal case', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    writeFileSync(source, 'host-new');
+    writeFileSync(target, 'detached');
+    const tmpLink = join(home, '.tmp-link');
+    const outcome = commitDetachedTokenLink({
+      source, target, tmpLink, linkTarget: 'host-token', detachedRaw: 'detached',
+    });
+    expect(outcome).toBe('committed');
+    expect(lstatSync(target).isSymbolicLink()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe('host-new');
+  });
+
+  it('commitDetachedTokenLink aborts without touching the detached file when host vanished before commit', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    writeFileSync(target, 'detached-only');
+    const tmpLink = join(home, '.tmp-link');
+    const outcome = commitDetachedTokenLink({
+      source, target, tmpLink, linkTarget: 'host-token', detachedRaw: 'detached-only',
+    });
+    expect(outcome).toBe('aborted-source-gone');
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe('detached-only');
+    expect(existsSync(tmpLink)).toBe(false);
+  });
+
+  it('commitDetachedTokenLink restores the detached credential when the host disappears during rename', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const detachedRaw = JSON.stringify({ id_token_email: 'a@x.test', token: { refresh_token: 'RT-D' } });
+    writeFileSync(source, 'host');
+    writeFileSync(target, detachedRaw);
+    const tmpLink = join(home, '.tmp-link');
+    // Deterministic interleaving: host is deleted after classification/read but
+    // inside the rename commit, so the new link would dangle.
+    const ops = {
+      lstat: lstatSync,
+      exists: existsSync,
+      symlink: symlinkSync,
+      rename: ((oldPath: string, newPath: string) => {
+        rmSync(source, { force: true });
+        return renameSync(oldPath, newPath);
+      }) as typeof renameSync,
+      unlink: unlinkSync,
+      write: writeFileSync,
+    };
+    const outcome = commitDetachedTokenLink({
+      source, target, tmpLink, linkTarget: 'host-token', detachedRaw,
+    }, ops);
+    expect(outcome).toBe('restored-detached');
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe(detachedRaw);
   });
 
   it.each(['../other', '/absolute', '..', 'a/b', 'a\\b', ''])('rejects unsafe topic identities: %s', id => {

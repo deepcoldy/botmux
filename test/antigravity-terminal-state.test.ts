@@ -738,7 +738,7 @@ describe('Antigravity terminal topic state isolation', () => {
     expect(body.token.refresh_token).toBe('RT-NEW');
   });
 
-  it('does not promote an older same-account detached token over the newer host token', () => {
+  it('preserves a same-account rotated detached token rather than ordering by access expiry', () => {
     const { home, shared } = fixture();
     writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({
       id_token_email: 'same@example.test',
@@ -755,10 +755,36 @@ describe('Antigravity terminal topic state isolation', () => {
 
     prepareAntigravityTerminalState({ home, sessionId: 'older-detached' });
 
-    expect(lstatSync(legacyTarget).isSymbolicLink()).toBe(true);
-    expect(JSON.parse(readFileSync(legacyTarget, 'utf8')).token.refresh_token).toBe('RT-HOST');
+    // Access-token expiry is not a durable generation number across different
+    // refresh tokens: the detached RT-OLD is preserved instead of being
+    // destructively replaced by the host's RT-HOST. Locked reconciliation is a
+    // separate follow-up.
+    expect(lstatSync(legacyTarget).isFile()).toBe(true);
+    expect(JSON.parse(readFileSync(legacyTarget, 'utf8')).token.refresh_token).toBe('RT-OLD');
     expect(JSON.parse(readFileSync(join(shared, 'antigravity-oauth-token'), 'utf8')).token.refresh_token)
       .toBe('RT-HOST');
+  });
+
+  it('preserves an email-less detached token when identity cannot be proven', () => {
+    const { home, shared } = fixture();
+    // Host and detached both lack email; different RT cannot be classified as
+    // a definitive account switch.
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({
+      token: { access_token: 'AT-H', refresh_token: 'RT-HOST', expiry: '2099-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'email-less' });
+    const target = join(root, 'antigravity-oauth-token-unified');
+    const tmp = join(root, '.d.tmp');
+    writeFileSync(tmp, JSON.stringify({
+      token: { access_token: 'AT-D', refresh_token: 'RT-DETACHED', expiry: '2099-02-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    renameSync(tmp, target);
+
+    prepareAntigravityTerminalState({ home, sessionId: 'email-less' });
+
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(JSON.parse(readFileSync(target, 'utf8')).token.refresh_token).toBe('RT-DETACHED');
   });
 
   it('keeps a topic-local login when the host has no token at prepare time', () => {

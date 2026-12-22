@@ -5,7 +5,7 @@
  * topic store. */
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, type Stats } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -18,7 +18,7 @@ import {
 } from './antigravity-credentials.js';
 import {
   parseAntigravityTokenRaw,
-  sameAntigravityTokenIdentity,
+  type ParsedAntigravityTokenFile,
 } from './antigravity-accounts.js';
 import { openDatabaseSyncOrThrow } from './sqlite-compat.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -258,34 +258,120 @@ function lstatOrUndefined(path: string): Stats | undefined {
 }
 
 /**
+ * Outcome of a first-create attempt. `created` means this call published the
+ * symlink; `existing` means a concurrent creator won and `stat` describes the
+ * path left behind; `missing` means the EEXIST racing link had already vanished
+ * (the caller should retry rather than treat the path as linked).
+ */
+export type SymlinkCreateOutcome =
+  | { status: 'created' }
+  | { status: 'existing'; stat: Stats }
+  | { status: 'missing' };
+
+/**
  * Create `target` as a symlink to `linkTarget`, recovering from a concurrent
- * creator's `EEXIST` by re-lstat. Returns `undefined` when this call created
- * the link; otherwise the lstat state the racing creator left behind. The fs
- * ops are injectable so the EEXIST branch is deterministically testable.
+ * creator's `EEXIST` by re-lstat. The fs ops are injectable so the EEXIST
+ * branch is deterministically testable.
  */
 export function createSymlinkOrRecover(
   target: string,
   linkTarget: string,
   ops: { lstat: typeof lstatSync; symlink: typeof symlinkSync } = { lstat: lstatSync, symlink: symlinkSync },
-): Stats | undefined {
+): SymlinkCreateOutcome {
   try {
     ops.symlink(linkTarget, target);
-    return undefined;
+    return { status: 'created' };
   } catch (err) {
     if (errnoCode(err) !== 'EEXIST') throw err;
   }
   try {
-    return ops.lstat(target);
+    return { status: 'existing', stat: ops.lstat(target) };
   } catch (err) {
-    if (errnoCode(err) === 'ENOENT') return undefined;
+    if (errnoCode(err) === 'ENOENT') return { status: 'missing' };
     throw err;
+  }
+}
+
+/** Attempt the first-create once more after a racing link vanished. */
+function retryCreateSymlink(target: string, linkTarget: string): Stats | undefined {
+  try {
+    symlinkSync(linkTarget, target);
+    return undefined;
+  } catch (err) {
+    if (errnoCode(err) !== 'EEXIST') throw err;
+    return lstatOrUndefined(target);
+  }
+}
+
+export type DetachedCommitOutcome = 'committed' | 'aborted-source-gone' | 'restored-detached';
+
+interface DetachedCommitOps {
+  lstat: typeof lstatSync;
+  exists: typeof existsSync;
+  symlink: typeof symlinkSync;
+  rename: typeof renameSync;
+  unlink: typeof unlinkSync;
+  write: typeof writeFileSync;
+}
+
+const DEFAULT_COMMIT_OPS: DetachedCommitOps = {
+  lstat: lstatSync,
+  exists: existsSync,
+  symlink: symlinkSync,
+  rename: renameSync,
+  unlink: unlinkSync,
+  write: writeFileSync,
+};
+
+/**
+ * Atomically replace a detached regular token with the host relative symlink,
+ * with TOCTOU protection. Re-validates source/target immediately before the
+ * destructive rename (a concurrent host logout may have removed the source after
+ * classification). If the host vanishes in the final rename window and the new
+ * link dangles, restores the detached credential as a regular file so the only
+ * copy is not lost. Injectable ops make the interleaving deterministic.
+ */
+export function commitDetachedTokenLink(input: {
+  source: string;
+  target: string;
+  tmpLink: string;
+  linkTarget: string;
+  detachedRaw: string;
+}, ops: DetachedCommitOps = DEFAULT_COMMIT_OPS): DetachedCommitOutcome {
+  let sourceStat: Stats;
+  let targetStat: Stats;
+  try {
+    sourceStat = ops.lstat(input.source);
+    targetStat = ops.lstat(input.target);
+  } catch {
+    return 'aborted-source-gone';
+  }
+  if (!sourceStat.isFile() || !targetStat.isFile()) return 'aborted-source-gone';
+  ops.symlink(input.linkTarget, input.tmpLink);
+  try {
+    ops.rename(input.tmpLink, input.target);
+  } catch (err) {
+    try { ops.unlink(input.tmpLink); } catch { /* best-effort cleanup */ }
+    throw err;
+  }
+  if (ops.exists(input.target)) return 'committed';
+  // Host disappeared during the rename: the link dangles. Restore the detached
+  // bytes as a regular file instead of leaving an unreadable target.
+  try { ops.unlink(input.target); } catch { /* already gone */ }
+  try {
+    ops.write(input.target, input.detachedRaw, { mode: 0o600 });
+    return 'restored-detached';
+  } catch {
+    return 'restored-detached';
   }
 }
 
 /**
  * Decision for a detached regular OAuth token that the link layer is about to
  * replace with the host symlink. The caller's rename destroys the detached
- * file, so every "order unknown" case must conservatively `preserve`.
+ * file, so only POSITIVE proof that the host copy is the authoritative same
+ * generation / a different current account justifies `replace`; every
+ * identity/order uncertainty is `preserve`.
  *
  * The link layer never writes the host token: locked cross-topic promotion and
  * slot normalization belong to the account service (which owns the vault lock
@@ -298,6 +384,23 @@ export function createSymlinkOrRecover(
  *  - `preserve` : keep the detached regular file (no destruction)
  */
 export type DetachedTokenConvergence = 'replace' | 'preserve';
+
+type TokenIdentityState = 'same' | 'different' | 'unknown';
+
+/**
+ * Three-state account identity. Both normalized emails present is the only
+ * definitive "different account" signal; a matching non-empty refresh token
+ * proves the same generation when an email is missing on either side. Anything
+ * else (email-less with no RT match, one side access-only) is `unknown`, never
+ * treated as a host account switch.
+ */
+function tokenIdentityState(detached: ParsedAntigravityTokenFile, host: ParsedAntigravityTokenFile): TokenIdentityState {
+  const detachedEmail = detached.normalizedEmail;
+  const hostEmail = host.normalizedEmail;
+  if (detachedEmail && hostEmail) return detachedEmail === hostEmail ? 'same' : 'different';
+  if (detached.refreshToken && host.refreshToken && detached.refreshToken === host.refreshToken) return 'same';
+  return 'unknown';
+}
 
 export function classifyDetachedTokenConvergence(input: {
   detachedRaw: string | undefined;
@@ -316,20 +419,25 @@ export function classifyDetachedTokenConvergence(input: {
   // A valid detached credential but an unparseable host cannot be proven
   // authoritative: preserve the working credential.
   if (!host.ok) return 'preserve';
-  // Different account after a host switch: the host is authoritative and this
-  // is the stale-account bug the PR fixes.
-  if (!sameAntigravityTokenIdentity(detached.token, host.token)) return 'replace';
-  // Same refresh token: the rotation generation is identical; the host copy is
-  // safe to link (a newer access token is re-minted from the same RT).
-  if (detached.token.refreshToken === host.token.refreshToken) return 'replace';
-  // Different refresh tokens (rotation). Expiry is the only generation signal
-  // available here. Replace only when the host is provably the newer
-  // generation; otherwise keep the detached credential. Missing/invalid expiry
-  // on either side makes the order unprovable -> preserve.
-  const dExpiry = detached.token.expiryMs;
-  const hExpiry = host.token.expiryMs;
-  if (dExpiry === undefined || hExpiry === undefined) return 'preserve';
-  return dExpiry >= hExpiry ? 'preserve' : 'replace';
+  const identity = tokenIdentityState(detached.token, host.token);
+  // Definitive host account switch (both emails present and differ): the core
+  // stale-account bug this PR fixes.
+  if (identity === 'different') return 'replace';
+  // Same rotation generation proven by an identical NON-EMPTY refresh token.
+  // An empty RT (access-only envelope) cannot prove a generation, so it never
+  // justifies destruction.
+  if (
+    identity === 'same'
+    && detached.token.refreshToken !== ''
+    && detached.token.refreshToken === host.token.refreshToken
+  ) {
+    return 'replace';
+  }
+  // Unknown identity (email missing without RT match), same-email but rotated
+  // RT, or access-only matrices: preserve and let account-service reconciliation
+  // / the follow-up locked promotion converge later. Access-token expiry is not
+  // a durable generation number and must not drive a destructive replace.
+  return 'preserve';
 }
 
 /**
@@ -363,9 +471,16 @@ function ensureSharedAntigravityFileLink(shared: string, root: string, file: str
   const linkTarget = join('..', '..', file);
   let st = lstatOrUndefined(target);
   if (!st) {
-    const recovered = createSymlinkOrRecover(target, linkTarget);
-    if (!recovered) return; // this call created the symlink
-    st = recovered; // a concurrent creator won the race; converge below
+    const outcome = createSymlinkOrRecover(target, linkTarget);
+    if (outcome.status === 'created') return; // this call created the symlink
+    if (outcome.status === 'missing') {
+      // The EEXIST racing link vanished: retry our own create once.
+      const retryStat = retryCreateSymlink(target, linkTarget);
+      if (!retryStat) return; // retry created it
+      st = retryStat;
+    } else {
+      st = outcome.stat; // a concurrent creator won the race; converge below
+    }
   }
   if (!isRelinkableToken || !st.isFile()) return;
   let hostRaw: string | undefined;
@@ -381,14 +496,15 @@ function ensureSharedAntigravityFileLink(shared: string, root: string, file: str
     detachedRaw = undefined;
   }
   if (classifyDetachedTokenConvergence({ detachedRaw, hostRaw }) === 'preserve') return;
+  // detachedRaw is defined here: an unreadable detached file already preserves.
   const tmpLink = join(root, `.${file}.${randomUUID()}.tmp`);
-  symlinkSync(linkTarget, tmpLink);
-  try {
-    renameSync(tmpLink, target);
-  } catch (err) {
-    try { unlinkSync(tmpLink); } catch { /* best-effort cleanup */ }
-    throw err;
-  }
+  commitDetachedTokenLink({
+    source,
+    target,
+    tmpLink,
+    linkTarget,
+    detachedRaw: detachedRaw as string,
+  });
 }
 
 function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCache: boolean): void {
