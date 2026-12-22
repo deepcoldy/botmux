@@ -279,10 +279,6 @@ export function clearOwnerReadTurnDelegations(dataDir: string, sessionId: string
   delegations.delete(sessionKey(dataDir, sessionId));
 }
 
-export function ownerReadDelegationTurnIds(dataDir: string, sessionId: string): string[] {
-  return [...(delegations.get(sessionKey(dataDir, sessionId))?.keys() ?? [])];
-}
-
 export type OwnerReadTurnResolution =
   | { ok: true; identity: OwnerReadTurnIdentity; source: 'delegated' | 'owner_turn' }
   | { ok: false; reason: 'policy_off' | 'worker_not_allowed' | 'owner_unresolved' | 'provenance_incomplete'
@@ -305,6 +301,9 @@ export async function resolveOwnerReadTurn(input: {
   };
   delegatedRecord?: OwnerReadTurnIdentity;
   hasDispatchDelegation?: boolean;
+  /** Super-Agent Worker turns must present their verified signed delegation;
+   *  synthetic session/ticket-owner provenance cannot authorize a direct Owner read. */
+  requireSignedDelegation?: boolean;
   workerOwnerUnionMatches: (unionId: string) => boolean | Promise<boolean>;
   resolveOwnerUnionId: (openId: string) => Promise<string | null>;
 }): Promise<OwnerReadTurnResolution> {
@@ -321,6 +320,7 @@ export async function resolveOwnerReadTurn(input: {
   }
   const caller = input.liveOrigin.callerOpenId;
   if (input.hasDispatchDelegation) return { ok: false, reason: 'delegation_mismatch' };
+  if (input.requireSignedDelegation && !input.delegatedRecord) return { ok: false, reason: 'delegation_mismatch' };
   if (input.delegatedRecord) {
     const record = input.delegatedRecord;
     if (record.workerAppId !== input.workerAppId || record.workerChatId !== input.workerChatId
@@ -370,6 +370,8 @@ const READ_ONLY_POST_PATHS: readonly RegExp[] = [
   /^\/open-apis\/contact\/v3\/users\/search$/,
   /^\/open-apis\/search\/v1\/[^/]+(?:\/.*)?$/,
   /^\/open-apis\/im\/v1\/messages\/search$/,
+  /^\/open-apis\/im\/v1\/messages\/read_status$/,
+  /^\/open-apis\/im\/v2\/chats\/search$/,
   /^\/open-apis\/im\/v1\/messages\/reactions\/batch_query$/,
   /^\/open-apis\/im\/v1\/chats\/batch_query$/,
   /^\/open-apis\/bitable\/v1\/apps\/[^/]+\/tables\/[^/]+\/records\/search$/,

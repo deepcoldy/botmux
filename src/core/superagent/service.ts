@@ -578,24 +578,6 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     requesterOpenId?: string;
     requesterIsOwner?: boolean;
   }): Promise<{ sessionId?: string; created?: boolean }> {
-    if (input.workerAppId === deps.larkAppId) {
-      const res = await deps.deliverLocalWorkerTurn({
-        chatId: input.workerChatId,
-        ...(input.workerThreadRoot ? { threadRootId: input.workerThreadRoot } : {}),
-        turnId: input.turnId,
-        prompt: input.prompt,
-        ownerOpenId: input.ownerOpenId,
-        sessionTitle: `${input.ticket.ticketId} · ${input.ticket.title}`,
-        workingDir: input.workingDir ?? input.ticket.workingDir,
-        ...(input.workerSessionId ? { resumeSessionId: input.workerSessionId } : {}),
-        ticketId: input.ticket.ticketId,
-      });
-      return { sessionId: res.sessionId, created: res.created };
-    }
-
-    if (!deps.deliverPeerWorkerTurn) {
-      throw new SuperAgentError(503, 'peer_worker_delivery_unavailable', `未配置跨 Bot 投递通道，无法路由到 ${input.workerAppId}`);
-    }
     let ownerReadDelegation: SignedOwnerReadDelegation | undefined;
     if (input.requesterOpenId && input.requesterIsOwner !== false && deps.mintOwnerReadDelegation) {
       try {
@@ -612,6 +594,28 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           requesterIsOwner: input.requesterIsOwner,
         });
       } catch { ownerReadDelegation = undefined; }
+    }
+
+    if (input.workerAppId === deps.larkAppId) {
+      const res = await deps.deliverLocalWorkerTurn({
+        chatId: input.workerChatId,
+        ...(input.workerThreadRoot ? { threadRootId: input.workerThreadRoot } : {}),
+        turnId: input.turnId,
+        prompt: input.prompt,
+        // Keep this legacy owner-fallback input unchanged. Owner-read authorization
+        // instead requires the signed, actual-requester delegation below.
+        ownerOpenId: input.ownerOpenId,
+        sessionTitle: `${input.ticket.ticketId} · ${input.ticket.title}`,
+        workingDir: input.workingDir ?? input.ticket.workingDir,
+        ...(input.workerSessionId ? { resumeSessionId: input.workerSessionId } : {}),
+        ticketId: input.ticket.ticketId,
+        ...(ownerReadDelegation ? { ownerReadDelegation } : {}),
+      });
+      return { sessionId: res.sessionId, created: res.created };
+    }
+
+    if (!deps.deliverPeerWorkerTurn) {
+      throw new SuperAgentError(503, 'peer_worker_delivery_unavailable', `未配置跨 Bot 投递通道，无法路由到 ${input.workerAppId}`);
     }
     const peerRes = await deps.deliverPeerWorkerTurn(input.workerAppId, {
       routerAppId: deps.larkAppId,

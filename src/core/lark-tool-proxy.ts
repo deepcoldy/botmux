@@ -64,21 +64,49 @@ export async function executeOwnerReadLarkToolRequest(input: {
   validateLarkToolProxyRequest(input.request);
   if (!input.token) throw new Error('owner_read_token_unavailable');
   const url = new URL(input.request.path, larkHosts(input.brand, input.openApiBaseUrl).openApi).toString();
-  const response = await fetch(url, {
-    method: input.request.method,
-    headers: { ...input.request.headers, authorization: `Bearer ${input.token}` },
-    ...(input.request.body ? { body: Buffer.from(input.request.body, 'base64') } : {}),
-    redirect: 'manual',
-    signal: input.signal ?? AbortSignal.timeout(120_000),
-  });
-  const body = Buffer.from(await response.arrayBuffer());
-  if (body.length > LIMIT) throw new Error('owner_read_response_limit');
-  const headers: Record<string, string> = {};
-  response.headers.forEach((value, key) => {
-    const lower = key.toLowerCase();
-    if (RESPONSE_HEADERS.has(lower)) headers[lower] = value;
-  });
-  return { status: response.status, headers, body: body.toString('base64') };
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error('owner_read_timeout')), 120_000);
+  const abortFromCaller = () => controller.abort(input.signal?.reason);
+  if (input.signal?.aborted) abortFromCaller();
+  else input.signal?.addEventListener('abort', abortFromCaller, { once: true });
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  try {
+    const response = await fetch(url, {
+      method: input.request.method,
+      headers: { ...input.request.headers, authorization: `Bearer ${input.token}` },
+      ...(input.request.body ? { body: Buffer.from(input.request.body, 'base64') } : {}),
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    if (response.body) {
+      reader = response.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > LIMIT) throw new Error('owner_read_response_limit');
+        chunks.push(Buffer.from(value));
+      }
+    }
+    const body = Buffer.concat(chunks, size);
+    const headers: Record<string, string> = {};
+    response.headers.forEach((value, key) => {
+      const lower = key.toLowerCase();
+      if (RESPONSE_HEADERS.has(lower)) headers[lower] = value;
+    });
+    return { status: response.status, headers, body: body.toString('base64') };
+  } catch (error) {
+    // Abort the fetch itself as well as cancelling its reader. This bounds both
+    // memory and upstream work on overflow, timeout and caller disconnect.
+    controller.abort(error);
+    if (reader) await reader.cancel(error).catch(() => undefined);
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    input.signal?.removeEventListener('abort', abortFromCaller);
+  }
 }
 
 /** Explicit named_curve keeps macOS LibreSSL EC certs accepted by Bun/BoringSSL. */

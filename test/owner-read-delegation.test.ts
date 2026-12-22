@@ -12,7 +12,6 @@ import {
   normalizeOwnerReadDelegationConfig,
   ownerReadDelegationAuditLine,
   ownerReadDelegationEnabledForWorker,
-  ownerReadDelegationTurnIds,
   rememberOwnerReadTurnDelegation,
   resolveOwnerReadTurn,
   signOwnerReadDelegation,
@@ -195,7 +194,7 @@ describe('per-turn daemon delegation store', () => {
     expect(getOwnerReadTurnDelegation(dir, 'session-a', TURN)).toEqual(record);
     expect(getOwnerReadTurnDelegation(dir, 'session-b', TURN)).toBeUndefined();
     expect(getOwnerReadTurnDelegation(dir, 'session-a', 'sa-init:T-30:2000')).toBeUndefined();
-    expect(ownerReadDelegationTurnIds(dir, 'session-a')).toEqual([TURN]);
+    expect(getOwnerReadTurnDelegation(dir, 'session-a', TURN)?.turnId).toBe(TURN);
     // A new turn never inherits the previous turn's identity.
     rememberOwnerReadTurnDelegation(dir, 'session-a', 'sa-init:T-30:2000', identity({ turnId: 'sa-init:T-30:2000' }));
     expect(getOwnerReadTurnDelegation(dir, 'session-a', 'sa-init:T-30:2000')?.turnId).toBe('sa-init:T-30:2000');
@@ -204,7 +203,7 @@ describe('per-turn daemon delegation store', () => {
     expect(getOwnerReadTurnDelegation(dir, 'session-a', TURN)).toBeUndefined();
     expect(getOwnerReadTurnDelegation(dir, 'session-a', 'sa-init:T-30:2000')).toBeDefined();
     clearOwnerReadTurnDelegations(dir, 'session-a');
-    expect(ownerReadDelegationTurnIds(dir, 'session-a')).toEqual([]);
+    expect(getOwnerReadTurnDelegation(dir, 'session-a', 'sa-init:T-30:2000')).toBeUndefined();
     // A symlinked spelling of the same data dir resolves to the same key.
     expect(getOwnerReadTurnDelegation(join(root, 'link'), 'session-a', TURN)).toBeUndefined();
     const linkedRecord = identity();
@@ -300,6 +299,11 @@ describe('resolveOwnerReadTurn', () => {
     await expect(resolveOwnerReadTurn({ ...base, liveOrigin: delegatedLive,
       delegatedRecord: identity({ issuedAt: Date.now() - OWNER_READ_DELEGATION_MAX_AGE_MS - 1 }) }))
       .resolves.toEqual({ ok: false, reason: 'delegation_expired' });
+    // Super-Agent synthetic Owner provenance cannot replace the signed requester.
+    await expect(resolveOwnerReadTurn({ ...base, liveOrigin: ownerLive, requireSignedDelegation: true }))
+      .resolves.toEqual({ ok: false, reason: 'delegation_mismatch' });
+    await expect(resolveOwnerReadTurn({ ...base, liveOrigin: ownerLive, delegatedRecord: record, requireSignedDelegation: true }))
+      .resolves.toMatchObject({ ok: true, source: 'delegated' });
     // No delegation and no live requester keeps the strict refusal.
     await expect(resolveOwnerReadTurn({ ...base, liveOrigin: delegatedLive }))
       .resolves.toEqual({ ok: false, reason: 'no_requester' });
@@ -314,6 +318,8 @@ describe('read-only Owner read proxy boundary', () => {
       { method: 'POST', path: '/open-apis/docs_ai/v1/documents/abc/fetch' },
       { method: 'POST', path: '/open-apis/contact/v3/users/search?page_size=20' },
       { method: 'POST', path: '/open-apis/im/v1/messages/search' },
+      { method: 'POST', path: '/open-apis/im/v1/messages/read_status' },
+      { method: 'POST', path: '/open-apis/im/v2/chats/search?page_size=20' },
       { method: 'POST', path: '/open-apis/im/v1/messages/reactions/batch_query' },
       { method: 'POST', path: '/open-apis/im/v1/chats/batch_query' },
       { method: 'POST', path: '/open-apis/bitable/v1/apps/app/tables/tbl/records/search' },
@@ -325,6 +331,8 @@ describe('read-only Owner read proxy boundary', () => {
     for (const request of [
       { method: 'POST', path: '/open-apis/im/v1/messages' },
       { method: 'POST', path: '/open-apis/docs_ai/v1/documents/abc/fetch/extra' },
+      { method: 'POST', path: '/open-apis/im/v1/messages/read_status/extra' },
+      { method: 'POST', path: '/open-apis/im/v2/chats/search/extra' },
       { method: 'PUT', path: '/open-apis/docx/v1/documents/abc' },
       { method: 'PATCH', path: '/open-apis/im/v1/messages/om_1' },
       { method: 'DELETE', path: '/open-apis/im/v1/messages/om_1' },
@@ -382,6 +390,32 @@ describe('read-only Owner read proxy boundary', () => {
       .rejects.toThrow('owner_read_token_unavailable');
   });
 
+  it('aborts an oversized response stream instead of buffering it to completion', async () => {
+    const totalChunks = 64;
+    const chunk = new Uint8Array(1024 * 1024);
+    let pulled = 0;
+    let upstreamSignal: AbortSignal | null | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      upstreamSignal = init?.signal;
+      return new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += 1;
+          controller.enqueue(chunk);
+          if (pulled === totalChunks) controller.close();
+        },
+      }));
+    }));
+    try {
+      await expect(executeOwnerReadLarkToolRequest({
+        brand: 'feishu', token: 'managed-owner-token',
+        request: { method: 'GET', path: '/open-apis/im/v1/messages', headers: {}, body: '' },
+      })).rejects.toThrow('owner_read_response_limit');
+      expect(pulled).toBeGreaterThan(0);
+      expect(pulled).toBeLessThan(totalChunks);
+      expect(upstreamSignal?.aborted).toBe(true);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('writes an audit line without secrets', () => {
     const line = ownerReadDelegationAuditLine({ route: 'lark-tool-owner-read', appId: WORKER_APP,
       sessionId: 'session-1', turnId: TURN, owner: OWNER_OPEN, source: 'delegated',
@@ -424,5 +458,12 @@ Flags:
     expect(parse(['api', 'GET', '/open-apis/im/v1/chats', '--as', 'user'], apiHelp).risk).toBe('read');
     expect(parse(['api', 'HEAD', '/open-apis/im/v1/chats', '--as', 'user'], apiHelp).risk).toBe('read');
     expect(parse(['api', 'POST', '/open-apis/im/v1/messages', '--as', 'user'], apiHelp).risk).toBe('write');
+    // lark-cli 1.0.100 prints this conservative static line for raw `api`.
+    // The invocation's actual HTTP method must override it.
+    const realApiHelp = (command: readonly string[]) => command.length === 0
+      ? apiHelp(command) : `${apiHelp(command)}\nRisk: write\n`;
+    expect(parse(['api', 'GET', '/open-apis/im/v1/chats', '--as', 'user'], realApiHelp).risk).toBe('read');
+    expect(parse(['api', 'HEAD', '/open-apis/im/v1/chats', '--as', 'user'], realApiHelp).risk).toBe('read');
+    expect(parse(['api', 'POST', '/open-apis/im/v1/messages', '--as', 'user'], realApiHelp).risk).toBe('write');
   });
 });

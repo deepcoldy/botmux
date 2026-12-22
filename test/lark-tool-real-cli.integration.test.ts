@@ -156,6 +156,28 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
     expect(proxied.some(r => r.ownerReadRequest?.path.startsWith('/open-apis/authen/v1/user_info'))).toBe(true);
     expect(JSON.stringify(requests)).not.toContain('managed-owner-token');
   });
+  it('uses the Owner proxy for raw api GET despite the real static Risk: write help', async () => {
+    ownerReadMode = true;
+    const result = await run(['api', 'GET', '/open-apis/im/v1/chats', '--as', 'user']);
+    expect(result.code, result.out + result.err).toBe(0);
+    expect(requests[0]).toEqual({ mode: 'user', ownerReadOnly: true });
+    const proxied = requests.find(request => request.ownerReadRequest?.path.includes('/open-apis/im/v1/chats'));
+    expect(proxied?.ownerReadRequest?.method).toBe('GET');
+  });
+  it.each([
+    { name: 'message read status', args: ['im', '+messages-read-status', '--message-ids', 'om_fixture', '--as', 'user'],
+      path: '/open-apis/im/v1/messages/read_status' },
+    { name: 'chat search', args: ['im', '+chat-search', '--query', 'project', '--as', 'user'],
+      path: '/open-apis/im/v2/chats/search' },
+  ])('proxies the real read-only $name POST through Owner delegation', async ({ args, path }) => {
+    ownerReadMode = true;
+    const result = await run(args);
+    expect(result.code, result.out + result.err).toBe(0);
+    expect(requests[0]).toEqual({ mode: 'user', ownerReadOnly: true });
+    const proxied = requests.find(request => request.ownerReadRequest?.path.includes(path));
+    expect(proxied?.ownerReadRequest?.method).toBe('POST');
+    expect(proxied?.ownerReadRequest && isReadOnlyOwnerReadRequest(proxied.ownerReadRequest)).toBe(true);
+  });
   it('preserves a hosted bot write body and sends it once through the native CLI', async () => {
     hostedMode = true;
     const data = { receive_id: 'oc_chat', msg_type: 'text', content: JSON.stringify({ text: '原样保留 --as=user' }) };

@@ -150,9 +150,9 @@ export function parseLarkToolInvocation(
     output.push(arg);
   }
   const root = command[0], sub = command[1];
-  // Raw `api` help carries no Risk line; infer read-only risk from the HTTP method
-  // so GET/HEAD reads can use Owner read delegation while writes stay off it.
-  if (!metadata.risk && root === 'api' && positional.length > 0) {
+  // Raw `api` help has one conservative static Risk: write because it accepts every
+  // method. The parsed HTTP method is authoritative for this invocation instead.
+  if (root === 'api' && positional.length > 0) {
     const method = positional[0].toUpperCase();
     metadata = { ...metadata, risk: method === 'GET' || method === 'HEAD' ? 'read' : 'write' };
   }

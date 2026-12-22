@@ -35,7 +35,7 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
   const sentCards: Array<{ chatId: string; cardJson: string; messageId: string }> = [];
   const repliedTexts: Array<{ targetMessageId: string; text: string; replyInThread?: boolean; messageId: string }> = [];
   const repliedCards: Array<{ targetMessageId: string; cardJson: string; replyInThread?: boolean; messageId: string }> = [];
-  const localWorkerTurns: Array<{ chatId: string; threadRootId?: string; turnId: string; prompt: string; ownerOpenId?: string; workingDir?: string; resumeSessionId?: string }> = [];
+  const localWorkerTurns: Array<{ chatId: string; threadRootId?: string; turnId: string; prompt: string; ownerOpenId?: string; workingDir?: string; resumeSessionId?: string; ownerReadDelegation?: SuperAgentWorkerDeliverPayload['ownerReadDelegation'] }> = [];
   const localRouterTurns: Array<{ chatId: string; turnId: string; prompt: string; ownerOpenId?: string }> = [];
   const ownerNotices: string[] = [];
   const peerDeliveries: Array<{ targetAppId: string; payload: SuperAgentWorkerDeliverPayload }> = [];
@@ -154,6 +154,7 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
         ownerOpenId: input.ownerOpenId,
         workingDir: input.workingDir,
         resumeSessionId: input.resumeSessionId,
+        ownerReadDelegation: input.ownerReadDelegation,
       });
       const threadKey = input.threadRootId ?? `chat:${input.chatId}`;
       const existingSessionId = workerSessionByThread.get(threadKey);
@@ -474,6 +475,27 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
     } finally {
       h.service.close();
     }
+  });
+
+  it('同 app 本地 Worker 也按真实请求人签发 Owner 委派，同时保留旧 owner-fallback 输入', async () => {
+    const h = setupHarness();
+    try {
+      for (const callerOpenId of ['ou_owner', 'ou_other']) {
+        await h.service.handleCli(
+          { action: 'route', isNew: true, title: `本地任务 ${callerOpenId}`, brief: '验证实际请求人', workerAppId: 'cli_router' },
+          { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p',
+            ownerOpenId: 'ou_router_scoped_id', callerOpenId },
+        );
+      }
+      expect(h.peerDeliveries).toHaveLength(0);
+      expect(h.ownerReadMintInputs.map(input => input.requesterOpenId)).toEqual(['ou_owner', 'ou_other']);
+      expect(h.localWorkerTurns[0].ownerReadDelegation?.payload).toMatchObject({
+        workerAppId: 'cli_router', turnId: h.localWorkerTurns[0].turnId,
+      });
+      expect(h.localWorkerTurns[1].ownerReadDelegation).toBeUndefined();
+      // The new proof does not rewrite the legacy owner-fallback identity field.
+      expect(h.localWorkerTurns.map(turn => turn.ownerOpenId)).toEqual(['ou_router_scoped_id', 'ou_router_scoped_id']);
+    } finally { h.service.close(); }
   });
 
   it('跨 Bot 派发只为 Owner 请求签发并携带 Owner 只读委派，非 Owner 不带', async () => {

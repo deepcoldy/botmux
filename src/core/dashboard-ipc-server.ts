@@ -7095,6 +7095,16 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   }
   // Per-person auth is on but lark-user is not among its capabilities: the machine's own lark-cli login serves `--as user`.
   if (body.mode === 'user' && larkUserNative(bot.triggerUserAuth)) {
+    const nativeOwnerReadPolicy = readGlobalConfig().ownerReadDelegation;
+    if (body.ownerReadRequest !== undefined || (body.ownerReadOnly === true
+      && ownerReadDelegationEnabledForWorker(nativeOwnerReadPolicy, bot.larkAppId))) {
+      logger.info(ownerReadDelegationAuditLine({
+        route: body.ownerReadRequest !== undefined ? 'lark-tool-owner-read-proxy' : 'lark-tool-owner-read',
+        appId: bot.larkAppId, sessionId: params.sessionId, turnId: ds?.managedTurnOrigin?.turnId ?? '-',
+        managedProfileAppId: nativeOwnerReadPolicy?.managedProfileAppId, result: 'refused:native_worker',
+      }));
+      return jsonRes(res, 403, { ok: false, error: 'owner_read_native_unsupported' });
+    }
     // An ephemeral workflow never exports the host login. This branch precedes
     // both native:true and machineCredential, including the second request the
     // Linux runner makes automatically after a native response.
@@ -7404,18 +7414,73 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     session?.session.sandboxWithholdBotSecret !== true
     && !((cfg.assistantMode === true || !!session?.session.assistantOwnerOpenId)
       && session?.session.assistantOwnerOpenId !== workerOwner);
+  let ownerReadResolutionAttempted = false;
+  const auditOwnerRead = (result: string, identity?: OwnerReadTurnIdentity) => logger.info(ownerReadDelegationAuditLine({
+    route: body.ownerReadRequest !== undefined ? 'lark-tool-owner-read-proxy' : 'lark-tool-owner-read',
+    appId: bot.larkAppId, sessionId: params.sessionId, turnId: fallbackTurnId,
+    owner: identity?.ownerOpenId, source: identity?.source,
+    managedProfileAppId: identity?.managedProfileAppId ?? ownerReadConfig?.managedProfileAppId, result,
+  }));
+  const ownerUnionMatches = async (appId: string, openId: string | undefined, unionId: string): Promise<boolean> => {
+    if (!openId) return false;
+    const verdict = ownerUnionIdVerdict(appId, openId, unionId);
+    if (verdict === 'match') return true;
+    if (verdict === 'mismatch') return false;
+    try { return (await resolveUnionIdFromOpenId(appId, openId)) === unionId; } catch { return false; }
+  };
+  const resolveManagedOwnerProfile = async (identity: OwnerReadTurnIdentity): Promise<
+    | { ok: true; managedConfig: ReturnType<typeof loadBotConfigsCached>[number]; managedOwnerOpenId: string; configSnapshot: string }
+    | { ok: false; reason: 'profile_not_configured' | 'profile_owner_mismatch' }
+  > => {
+    const managedAppId = identity.managedProfileAppId;
+    let managedConfig: ReturnType<typeof loadBotConfigsCached>[number] | undefined;
+    try { managedConfig = loadBotConfigsCached().find(candidate => candidate.larkAppId === managedAppId); }
+    catch { managedConfig = undefined; }
+    if (!managedConfig) return { ok: false, reason: 'profile_not_configured' };
+    try {
+      syncHostedOAuthTransport(managedConfig);
+      const explicitOpenId = managedConfig.ownerOpenId;
+      const explicitUnionId = managedConfig.ownerUnionId;
+      if (explicitOpenId || explicitUnionId) {
+        // Explicit fields are authoritative. Never fall through to mere admin
+        // membership when either one names somebody other than the requester.
+        if (explicitUnionId && explicitUnionId !== identity.ownerUnionId) {
+          return { ok: false, reason: 'profile_owner_mismatch' };
+        }
+        let managedOwnerOpenId = explicitOpenId;
+        if (managedOwnerOpenId) {
+          // Resolve with the managed application itself: open_id is app-scoped.
+          const ownerUnionId = await resolveUnionIdFromOpenId(managedAppId, managedOwnerOpenId);
+          if (ownerUnionId !== identity.ownerUnionId || (explicitUnionId && ownerUnionId !== explicitUnionId)) {
+            return { ok: false, reason: 'profile_owner_mismatch' };
+          }
+        } else {
+          const resolved = await resolveTargetAppOpenIdWithConfig(managedConfig, identity.ownerUnionId);
+          if (resolved.status !== 'resolved') return { ok: false, reason: 'profile_owner_mismatch' };
+          managedOwnerOpenId = resolved.openId;
+        }
+        if (!managedOwnerOpenId) return { ok: false, reason: 'profile_owner_mismatch' };
+        return { ok: true, managedConfig, managedOwnerOpenId, configSnapshot: JSON.stringify(managedConfig) };
+      }
+      // Without explicit fields, only a current-fingerprint published Owner is
+      // accepted. Being present in allowedUsers is not proof of ownership.
+      const managedOwnerUnion = readBotAdminUnions(config.session.dataDir, managedAppId, managedConfig.allowedUsers)?.owner;
+      if (!managedOwnerUnion || managedOwnerUnion !== identity.ownerUnionId) {
+        return { ok: false, reason: 'profile_owner_mismatch' };
+      }
+      const resolved = await resolveTargetAppOpenIdWithConfig(managedConfig, managedOwnerUnion);
+      if (resolved.status !== 'resolved') return { ok: false, reason: 'profile_owner_mismatch' };
+      return { ok: true, managedConfig, managedOwnerOpenId: resolved.openId, configSnapshot: JSON.stringify(managedConfig) };
+    } catch { return { ok: false, reason: 'profile_owner_mismatch' }; }
+  };
   if (body.mode === 'user' && !ephemeralWorkflow && !detachedForUser && ds && liveOrigin
     && body.as === undefined && body.machineCredential !== true && body.documentRequest === undefined
     && body.botRequest === undefined && ownerReadConfig?.enabled === true
     && ownerReadSessionAllowed(bot, ds, ownerOpenId)
     && (body.ownerReadOnly === true || body.ownerReadRequest !== undefined)) {
-    const workerOwnerUnionMatches = async (unionId: string): Promise<boolean> => {
-      if (!ownerOpenId) return false;
-      const verdict = ownerUnionIdVerdict(bot.larkAppId, ownerOpenId, unionId);
-      if (verdict === 'match') return true;
-      if (verdict === 'mismatch') return false;
-      try { return (await resolveUnionIdFromOpenId(bot.larkAppId, ownerOpenId)) === unionId; } catch { return false; }
-    };
+    ownerReadResolutionAttempted = true;
+    const workerOwnerUnionMatches = async (unionId: string): Promise<boolean> =>
+      ownerUnionMatches(bot.larkAppId, ownerOpenId, unionId);
     const ownerReadResolution = await resolveOwnerReadTurn({
       config: ownerReadConfig,
       workerAppId: bot.larkAppId,
@@ -7430,51 +7495,32 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       },
       ...(ownerReadTurnDelegation ? { delegatedRecord: ownerReadTurnDelegation } : {}),
       hasDispatchDelegation: !!delegated,
+      // All Super-Agent Worker turns (including same-app delivery) need the
+      // actual requester's signed delegation; legacy synthetic Owner provenance
+      // remains available only to the pre-existing non-delegated identity path.
+      requireSignedDelegation: fallbackTurnId.startsWith('sa-'),
       workerOwnerUnionMatches,
       resolveOwnerUnionId: async openId => {
         try { return await resolveUnionIdFromOpenId(bot.larkAppId, openId); } catch { return null; }
       },
     });
+    if (!ownerReadResolution.ok) auditOwnerRead(`refused:${ownerReadResolution.reason}`);
     if (ownerReadResolution.ok) {
       const identity = ownerReadResolution.identity;
       const managedAppId = identity.managedProfileAppId;
-      let managedConfig: ReturnType<typeof loadBotConfigsCached>[number] | undefined;
-      try { managedConfig = loadBotConfigsCached().find(candidate => candidate.larkAppId === managedAppId); }
-      catch { managedConfig = undefined; }
-      const managedAdmins = managedConfig
-        ? readBotAdminUnions(config.session.dataDir, managedAppId, managedConfig.allowedUsers)
-        : undefined;
-      const managedOwnerUnion = managedAdmins?.owner
-        ?? (managedConfig?.ownerUnionId === identity.ownerUnionId ? managedConfig.ownerUnionId : undefined)
-        ?? ((managedConfig?.allowedUsers ?? []).includes(identity.ownerUnionId) ? identity.ownerUnionId : undefined);
-      let managedOwnerOpenId: string | undefined;
-      if (managedConfig && managedOwnerUnion === identity.ownerUnionId) {
-        try {
-          const resolved = await resolveTargetAppOpenIdWithConfig(managedConfig, identity.ownerUnionId);
-          if (resolved.status === 'resolved') managedOwnerOpenId = resolved.openId;
-        } catch { /* fail closed below */ }
+      const managedProfile = await resolveManagedOwnerProfile(identity);
+      if (!managedProfile.ok) {
+        auditOwnerRead(managedProfile.reason, identity);
+        return jsonRes(res, 403, { ok: false, error: managedProfile.reason === 'profile_not_configured'
+          ? 'owner_read_profile_not_configured' : 'owner_read_profile_owner_mismatch' });
       }
-      const auditOwnerRead = (result: string) => logger.info(ownerReadDelegationAuditLine({
-        route: body.ownerReadRequest !== undefined ? 'lark-tool-owner-read-proxy' : 'lark-tool-owner-read',
-        appId: bot.larkAppId, sessionId: params.sessionId, turnId: fallbackTurnId,
-        owner: identity.ownerOpenId, source: ownerReadResolution.source,
-        managedProfileAppId: managedAppId, result,
-      }));
-      if (!managedConfig) {
-        auditOwnerRead('profile_not_configured');
-        return jsonRes(res, 403, { ok: false, error: 'owner_read_profile_not_configured' });
-      }
-      try { syncHostedOAuthTransport(managedConfig); } catch { /* fail closed below */ }
-      if (!managedOwnerOpenId || managedOwnerUnion !== identity.ownerUnionId) {
-        auditOwnerRead('profile_owner_mismatch');
-        return jsonRes(res, 403, { ok: false, error: 'owner_read_profile_owner_mismatch' });
-      }
+      const { managedConfig, managedOwnerOpenId } = managedProfile;
       const ownerReadTargetStillValid = async (): Promise<boolean> => {
         try {
           const liveBot = larkToolBotConfig(targetLarkAppId!);
           const livePolicy = readGlobalConfig().ownerReadDelegation;
           const liveDelegation = getOwnerReadTurnDelegation(config.session.dataDir, params.sessionId, fallbackTurnId);
-          return liveBot.larkAppId === targetLarkAppId && liveBot.apiOnly !== true
+          const staticStateMatches = liveBot.larkAppId === targetLarkAppId && liveBot.apiOnly !== true
             && boundLarkToolRequest(req, params.sessionId, targetLarkAppId, liveBot)
             && livePolicy?.enabled === true
             && ownerReadDelegationEnabledForWorker(livePolicy, liveBot.larkAppId)
@@ -7492,13 +7538,24 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
               || ds.managedTurnOrigin?.trustedCaller?.requestUserOpenId === identity.ownerOpenId)
             && JSON.stringify(liveDelegation ?? null) === JSON.stringify(ownerReadTurnDelegation ?? null)
             && (!liveDelegation || ownerReadDelegationFreshAt(liveDelegation.issuedAt))
-            && JSON.stringify(readGlobalConfig().ownerReadDelegation ?? null) === JSON.stringify(ownerReadConfig ?? null);
+            && JSON.stringify(livePolicy ?? null) === JSON.stringify(ownerReadConfig ?? null);
+          if (!staticStateMatches) return false;
+          const liveOwnerOpenId = getOwnerOpenId(liveBot.larkAppId);
+          if (liveOwnerOpenId !== identity.ownerOpenId) return false;
+          if (!(await ownerUnionMatches(liveBot.larkAppId, liveOwnerOpenId, identity.ownerUnionId))) return false;
+          const liveManagedProfile = await resolveManagedOwnerProfile(identity);
+          return liveManagedProfile.ok
+            && liveManagedProfile.managedOwnerOpenId === managedProfile.managedOwnerOpenId
+            && liveManagedProfile.configSnapshot === managedProfile.configSnapshot;
         } catch { return false; }
       };
-      const ownerReadChanged = () => jsonRes(res, 409, { ok: false, error: 'The current requesting user changed; retry the command' });
+      const ownerReadChanged = () => {
+        auditOwnerRead('denied:request_changed', identity);
+        return jsonRes(res, 409, { ok: false, error: 'The current requesting user changed; retry the command' });
+      };
       if (body.ownerReadOnly === true) {
         if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
-        auditOwnerRead('granted');
+        auditOwnerRead('granted', identity);
         return jsonRes(res, 200, {
           ok: true, mode: 'user', ownerReadDelegated: true,
           appId: managedAppId, brand: normalizeBrand(managedConfig.brand), actingAs: 'owner',
@@ -7510,47 +7567,69 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           const candidate = body.ownerReadRequest;
           validateLarkToolProxyRequest(candidate);
           ownerReadRequest = candidate;
-        } catch { return jsonRes(res, 400, { ok: false, error: 'invalid_owner_read_request' }); }
+        } catch {
+          auditOwnerRead('denied:invalid_request', identity);
+          return jsonRes(res, 400, { ok: false, error: 'invalid_owner_read_request' });
+        }
         if (!isReadOnlyOwnerReadRequest(ownerReadRequest)) {
-          auditOwnerRead('denied:write_request');
+          auditOwnerRead('denied:write_request', identity);
           return jsonRes(res, 403, { ok: false, error: 'Owner read delegation is read-only; this request was refused.' });
         }
-        if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
-        let token: string | null = null;
+        const ownerReadController = new AbortController();
+        const onOwnerReadClose = () => {
+          if (!res.writableEnded) ownerReadController.abort(new Error('owner_read_client_closed'));
+        };
+        const ownerReadCancelled = () => {
+          auditOwnerRead('cancelled', identity);
+          return jsonRes(res, 409, { ok: false, error: 'owner_read_cancelled' });
+        };
+        res.once('close', onOwnerReadClose);
         try {
-          token = await resolveUserToken(
-            managedAppId, managedConfig.larkAppSecret ?? '', normalizeBrand(managedConfig.brand), managedOwnerOpenId,
-            undefined, managedConfig.openApiBaseUrl, managedConfig.clientAssertion,
-          );
-        } catch { token = null; }
-        if (!token) {
-          auditOwnerRead('authorization_unavailable');
-          return jsonRes(res, 403, {
-            ok: false,
-            error: 'Owner read authorization is unavailable for the existing managed profile. Do not request new scopes; report this blocker.',
+          if (ownerReadController.signal.aborted) return ownerReadCancelled();
+          if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
+          let token: string | null = null;
+          try {
+            token = await resolveUserToken(
+              managedAppId, managedConfig.larkAppSecret ?? '', normalizeBrand(managedConfig.brand), managedOwnerOpenId,
+              undefined, managedConfig.openApiBaseUrl, managedConfig.clientAssertion,
+            );
+          } catch { token = null; }
+          if (!token) {
+            auditOwnerRead('authorization_unavailable', identity);
+            return jsonRes(res, 403, {
+              ok: false,
+              error: 'Owner read authorization is unavailable for the existing managed profile. Do not request new scopes; report this blocker.',
+            });
+          }
+          // Token resolution may await across live Owner/profile edits or a
+          // disconnect. Re-run the complete authority check before any upstream read.
+          if (ownerReadController.signal.aborted) return ownerReadCancelled();
+          if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
+          let ownerReadResponse;
+          try {
+            ownerReadResponse = await executeOwnerReadLarkToolRequest({
+              brand: normalizeBrand(managedConfig.brand), openApiBaseUrl: managedConfig.openApiBaseUrl,
+              token, request: ownerReadRequest, signal: ownerReadController.signal,
+            });
+          } catch {
+            if (ownerReadController.signal.aborted) return ownerReadCancelled();
+            auditOwnerRead('upstream_failed', identity);
+            return jsonRes(res, 502, { ok: false, error: 'owner_read_upstream_failed' });
+          }
+          if (ownerReadController.signal.aborted) return ownerReadCancelled();
+          if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
+          auditOwnerRead('granted', identity);
+          return jsonRes(res, 200, {
+            ok: true, mode: 'user', ownerReadDelegated: true, ownerReadResponse,
           });
-        }
-        let ownerReadResponse;
-        try {
-          ownerReadResponse = await executeOwnerReadLarkToolRequest({
-            brand: normalizeBrand(managedConfig.brand), openApiBaseUrl: managedConfig.openApiBaseUrl,
-            token, request: ownerReadRequest,
-          });
-        } catch {
-          auditOwnerRead('upstream_failed');
-          return jsonRes(res, 502, { ok: false, error: 'owner_read_upstream_failed' });
-        }
-        if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
-        auditOwnerRead('granted');
-        return jsonRes(res, 200, {
-          ok: true, mode: 'user', ownerReadDelegated: true, ownerReadResponse,
-        });
+        } finally { res.removeListener('close', onOwnerReadClose); }
       }
-      auditOwnerRead('denied:not_read_only');
+      auditOwnerRead('denied:not_read_only', identity);
       return jsonRes(res, 403, { ok: false, error: 'Owner read delegation is read-only; write or non-read commands are not allowed with Owner authorization.' });
     }
   }
   if (body.ownerReadRequest !== undefined) {
+    if (!ownerReadResolutionAttempted) auditOwnerRead('refused:owner_read_unavailable');
     return jsonRes(res, 403, { ok: false, error: 'owner_read_unavailable' });
   }
   // A bound bot turn whose caller matched canonical `botActorOwnerBindings`
