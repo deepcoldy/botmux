@@ -473,6 +473,66 @@ describe('direct platform authorization card', () => {
     expect(fallback![2]).toBe(t('card.platform_authorization.done_unconfirmed'));
   });
 
+  it('re-checks human/turn identity in the completion write fence for uncertain results', async () => {
+    ds.chatType = 'p2p';
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+    let settle!: (value: string) => void;
+    continueAfter.mockReturnValueOnce(new Promise<string>(resolve => { settle = resolve; }));
+
+    await delivery({ continuation: controller, getStatus })(request);
+    await vi.advanceTimersByTimeAsync(2_000);
+    settle('dispatch_unknown');
+    await vi.advanceTimersByTimeAsync(10);
+
+    const fence = update.mock.calls[0]![3].beforeWrite as () => void;
+    expect(() => fence()).not.toThrow();
+    // A human turn lands after the controller's liveness check but before write.
+    ds.lastHumanMessageAt = 103_000;
+    expect(() => fence()).toThrow();
+  });
+
+  it('keeps the weaker fence for a confirmed submitted completion despite later human input', async () => {
+    ds.chatType = 'p2p';
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+    let settle!: (value: string) => void;
+    continueAfter.mockReturnValueOnce(new Promise<string>(resolve => { settle = resolve; }));
+
+    await delivery({ continuation: controller, getStatus })(request);
+    await vi.advanceTimersByTimeAsync(2_000);
+    settle('submitted');
+    await vi.advanceTimersByTimeAsync(10);
+
+    const fence = update.mock.calls[0]![3].beforeWrite as () => void;
+    ds.lastHumanMessageAt = 103_000;
+    expect(() => fence()).not.toThrow();
+  });
+
+  it('applies the strict fence to the p2p PATCH-failure text fallback too', async () => {
+    ds.chatType = 'p2p';
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+    update.mockRejectedValueOnce(new Error('card withdrawn'));
+    let settle!: (value: string) => void;
+    continueAfter.mockReturnValueOnce(new Promise<string>(resolve => { settle = resolve; }));
+
+    await delivery({ continuation: controller, getStatus })(request);
+    await vi.advanceTimersByTimeAsync(2_000);
+    settle('dispatch_unknown');
+    await vi.advanceTimersByTimeAsync(10);
+
+    const fallback = directMessage.mock.calls.find(call => call[3] === 'text');
+    expect(fallback).toBeTruthy();
+    const fence = fallback![6].beforeWrite as () => void;
+    expect(() => fence()).not.toThrow();
+    ds.lastCliInputTurnId = 'om_a_new_turn';
+    expect(() => fence()).toThrow();
+  });
+
   it('disabling triggerUserAuth while waiting revokes the authorization wait', async () => {
     ds.chatType = 'p2p';
     const { controller, continueAfter, getStatus } = realContinuation();

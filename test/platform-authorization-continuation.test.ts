@@ -235,6 +235,48 @@ describe('platform authorization continuation', () => {
     expect(controller.size()).toBe(0);
   });
 
+  it('settles an already-refreshed wait when a late duplicate start lands after expiry', async () => {
+    continueAfter.mockResolvedValue('turn_in_progress');
+    const status = vi.fn(async () => ready());
+    const first = registration(status, { deferStart: true });
+    const second = registration(status, { deferStart: true });
+    expect(controller.register(first)).toBe(true);
+    expect(controller.register(second)).toBe(true);
+    expect(controller.start(first)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000); // activated, refreshed, retryable dispatch
+    expect(continueAfter).toHaveBeenCalledOnce();
+
+    // Clock past the boundary without flushing the deadline callback; the second
+    // delivery's card write now confirms and calls start().
+    vi.setSystemTime(400_001);
+    expect(controller.start(second)).toBe(false);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledWith('unconfirmed');
+    expect(controller.size()).toBe(0);
+  });
+
+  it('stays silent when a replaced request refreshes after the newer request took over', async () => {
+    let releaseOldRefresh: (ok: boolean) => void = () => undefined;
+    refresh.mockImplementationOnce(() => new Promise<boolean>(resolve => { releaseOldRefresh = resolve; }));
+    const oldStatus = vi.fn(async () => ready());
+    const oldCard = vi.fn(async () => undefined);
+    const oldInput = registration(oldStatus, { requestId: 'cr_old', completeCard: oldCard });
+    controller.register(oldInput);
+    await vi.advanceTimersByTimeAsync(2_000); // old request ready, refresh pending
+
+    // A newer request for the same session/turn replaces the old wait.
+    const newCard = vi.fn(async () => undefined);
+    const newInput = registration(async () => ready(), { requestId: 'cr_new', completeCard: newCard });
+    controller.register(newInput);
+
+    vi.setSystemTime(400_001);
+    releaseOldRefresh(true); // old refresh resolves only after replacement + deadline
+    await vi.advanceTimersByTimeAsync(10);
+    expect(oldCard).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(1); // newer wait still owns the turn
+  });
+
   it('a schedule precheck refreshes its completion card but never dispatches a turn', async () => {
     register(async () => ready(), { autoContinue: false });
     await vi.advanceTimersByTimeAsync(2_000);

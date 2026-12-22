@@ -111,7 +111,19 @@ export function directPlatformAuthorizationDelivery(
     let delivery: { kind: 'ephemeral' | 'message'; messageId: string };
     const completeCard = async (completion: AuthorizationCompletion) => {
       const done = buildPlatformAuthorizationCard({ ...cardInput, completion }, locale);
-      const beforeWrite = () => { if (!requestCurrent()) throw new Error('authorization wait superseded'); };
+      const beforeWrite = () => {
+        if (!requestCurrent()) throw new Error('authorization wait superseded');
+        // The controller rechecks liveness before deciding the outcome, but a
+        // human turn / new CLI input / queued follow-up can land in the window
+        // before the actual Lark write. For an uncertain/manual result the old
+        // card must not be delivered after that intervention; a confirmed
+        // submission stays truthful and keeps the weaker route fence.
+        if (completion !== 'submitted'
+          && (ds.lastHumanMessageAt !== humanAt || ds.lastCliInputTurnId !== lastInputAt
+            || ds.pendingPrompt || ds.pendingFollowUps?.length || ds.pendingFollowUpTurnIds?.length)) {
+          throw new Error('authorization wait superseded');
+        }
+      };
       if (delivery.kind === 'message') {
         try {
           await updateMessage(ds.larkAppId, delivery.messageId, done, { beforeWrite });

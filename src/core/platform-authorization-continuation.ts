@@ -53,6 +53,10 @@ interface Wait {
   deadlineTimer?: NodeJS.Timeout;
   /** Terminal completion card has started; guarantees at most one card. */
   finishStarted?: boolean;
+  /** This wait was retired by its own deadline while a refresh was still in
+   *  flight. A late successful refresh may then report unconfirmed; a wait
+   *  removed by replacement/human supersession never sets this and stays silent. */
+  deadlineRetired?: boolean;
 }
 
 type RetiredContinuationState = 'completed' | 'terminated';
@@ -135,10 +139,11 @@ export function createPlatformAuthorizationContinuation(deps: {
   }
 
   function schedule(wait: Wait, delay: number): void {
-    if (closed || !current(wait) || now() >= wait.until) {
-      drop(wait, closed ? undefined : 'terminated');
-      return;
-    }
+    if (closed) { drop(wait); return; }
+    // A boundary crossing must go through the expiry decision (which may still
+    // owe an unconfirmed card) rather than a silent drop that cancels deadline.
+    if (now() >= wait.until) { expireWait(wait); return; }
+    if (!live(wait)) { drop(wait, 'terminated'); return; }
     if (wait.timer) clearTimeout(wait.timer);
     wait.timer = setTimeout(() => { void run(wait); }, Math.min(delay, wait.until - now()));
     wait.timer.unref?.();
@@ -168,6 +173,9 @@ export function createPlatformAuthorizationContinuation(deps: {
     if (closed) { drop(wait); return; }
     if (!identityLive(wait)) { drop(wait, 'terminated'); return; }
     if (wait.refreshed) { void finishWait(wait, 'unconfirmed'); return; }
+    // Own deadline retirement while refresh is still pending; the late refresh
+    // continuation is allowed to turn this into the uncertain card.
+    wait.deadlineRetired = true;
     drop(wait, 'terminated');
   }
 
@@ -178,7 +186,9 @@ export function createPlatformAuthorizationContinuation(deps: {
   }
 
   async function settleReady(wait: Wait): Promise<void> {
-    if (!current(wait)) { drop(wait, 'terminated'); return; }
+    if (closed) { drop(wait); return; }
+    if (now() >= wait.until) { expireWait(wait); return; }
+    if (!live(wait)) { drop(wait, 'terminated'); return; }
     try {
       if (!wait.refreshed) {
         const refreshed = await wait.refresh();
@@ -194,10 +204,17 @@ export function createPlatformAuthorizationContinuation(deps: {
       drop(wait, 'terminated');
       return;
     }
-    if (closed || !identityLive(wait)) { drop(wait, 'terminated'); return; }
-    // Refresh resolved at/after the deadline. The hard deadline may already
-    // have retired this wait while refresh was in flight; credentials are now
-    // usable, so report the uncertain result rather than dropping silently.
+    if (closed) { drop(wait); return; }
+    if (!identityLive(wait)) { drop(wait, 'terminated'); return; }
+    if (waits.get(keyOf(wait)) !== wait) {
+      // Refresh resumed after the wait left the map. Only its own deadline
+      // retirement may still produce the uncertain card; replacement by a newer
+      // request (or another supersession) stays silent.
+      if (wait.deadlineRetired) await finishWait(wait, 'unconfirmed');
+      else drop(wait, 'terminated');
+      return;
+    }
+    // Still the owner but the boundary passed: report the uncertain result.
     if (now() >= wait.until) { await finishWait(wait, 'unconfirmed'); return; }
     if (!live(wait)) { drop(wait, 'terminated'); return; }
     if (!wait.autoContinue) return finishWait(wait, 'manual');
@@ -242,7 +259,8 @@ export function createPlatformAuthorizationContinuation(deps: {
     if (wait.ready) { await settleReady(wait); return; }
     const result = await wait.status().catch((error): CredentialRequestStatusResult =>
       ({ ok: false, reason: 'failed', detail: error instanceof Error ? error.message : String(error) }));
-    if (!live(wait) || now() >= wait.until) { drop(wait, 'terminated'); return; }
+    if (!live(wait)) { drop(wait, 'terminated'); return; }
+    if (now() >= wait.until) { expireWait(wait); return; }
     if (!result.ok) {
       if (result.reason === 'not_deployed' || result.reason === 'unbound') { drop(wait, 'terminated'); return; }
       // An indeterminate transport answer never authorizes anything. Retry only
@@ -320,6 +338,8 @@ export function createPlatformAuthorizationContinuation(deps: {
           && other.turnId === wait.turnId) {
           const tools = wait.tools;
           if (wait.preserveWiderWait && tools && other.tools?.some(tool => !tools.includes(tool)) && current(other)) return false;
+          // A different request id supersedes this wait. Its deadlineRetired
+          // stays false, so a late successful refresh remains silent.
           drop(other, 'terminated');
         }
       }
@@ -353,7 +373,9 @@ export function createPlatformAuthorizationContinuation(deps: {
       if (!pending?.has(input)) return false;
       pending.delete(input);
       if (!current(wait)) {
-        drop(wait, 'terminated');
+        // Expiry must still settle an already-refreshed wait (unconfirmed card);
+        // identity supersession stays silent. Never cancel the deadline here.
+        expireWait(wait);
         return false;
       }
       if (wait.activated) return true;
