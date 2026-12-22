@@ -73,7 +73,7 @@ export const REPLY_FOOTER_SESSION_NAME_DELIMITER = '\u2063\u2063';
 // 兼容旧格式「名字 (sid: 短ID)」：已发出的卡片再次更新时照样能去名。
 // 只剩会话名一段时，名字和签名之间隔一个空格（见 md-card buildReplyCardFooter）；去名时连这个空格一起去掉，
 // 结果和本来没有名字的页脚逐字节一致。
-const SESSION_NAME_SEGMENT_RE = /( · )?(?<!\u2063)\u2063\u2063(?!\u2063)[^\u2063<>]+\u2063\u2063(?: \(sid: ([^)]*)\)| (?=\u2063{4})|(?=\u2063{4}|[^\u2063]|$))/g;
+const SESSION_NAME_SEGMENT_RE = /( · )?(?:(?<!\u2063)|(?<!\u2063{5})(?<=\u2063{4}))\u2063\u2063(?!\u2063)[^\u2063<>]+\u2063\u2063(?: \(sid: ([^)]*)\)| (?=\u2063{4})|(?=\u2063{4}|[^\u2063]|$))/g;
 const SESSION_NAME_SEGMENT_PROBE_RE = new RegExp(SESSION_NAME_SEGMENT_RE.source);
 
 /** 页脚会话段：有名字只显示名字，没有名字才显示短 ID。名字两侧带不可见定界符，

@@ -194,6 +194,16 @@ describe('reply footer display policy', () => {
     expect(stripReplyFooterSessionName(signedOnly, 'a1b2c3d4')).toBe(signedOnly);
   });
 
+  it('does not mistake longer invisible prefixes for a moved footer signature', () => {
+    const footer = (content: string) => JSON.stringify({ body: { elements: [{ tag: 'markdown', element_id: 'botmux_reply_footer', content }] } });
+    for (const count of [5, 12]) {
+      const content = `<font color='grey'>${'⁣'.repeat(count)}${D}接口改造${D}</font>`;
+      // 5 个及更多 U+2063 是普通长分隔/上下文前缀，不是 purpose stamping
+      // 产生的「4 个签名 + 2 个名字定界符」组合，不能据此去名。
+      expect(stripReplyFooterSessionName(footer(content), 'a1b2c3d4')).toBe(footer(content));
+    }
+  });
+
   it('replaces only the footer session name with the short ID on outbound cards, leaving the body intact', () => {
     const prefs = { replyFooterSession: true };
     const presentation = replyFooterPresentation(prefs, 'a1b2c3d4-5678', '接口改造');
