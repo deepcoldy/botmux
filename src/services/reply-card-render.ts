@@ -79,6 +79,14 @@ export const REPLY_FOOTER_SESSION_NAME_DELIMITER = '\u2063\u2063';
 // 结果和本来没有名字的页脚逐字节一致。
 const SESSION_NAME_SEGMENT_RE = /( · )?(?:(?<!\u2063)|(?<!\u2063{5})(?<=\u2063{4}))\u2063\u2063(?!\u2063)[^\u2063<>]+\u2063\u2063(?: \(sid: ([^)]*)\)| (?=\u2063{4})|(?=\u2063{4}|[^\u2063]|$))/g;
 const SESSION_NAME_SEGMENT_PROBE_RE = new RegExp(SESSION_NAME_SEGMENT_RE.source);
+// Fail-closed net for the one shape the structural regex cannot split —
+// adjacent duplicate placeholders (`{session}{session}` render as
+// `⁣⁣name⁣⁣⁣⁣name⁣⁣`, four delimiters between names). It requires two or more
+// directly-adjacent segments, so the deliberately-excluded long invisible
+// prefix / carrier shapes (a single name after a 5+ U+2063 run) are untouched.
+// The whole run is collapsed to one replacement instead of `sid: xsid: x`.
+const RESIDUAL_SESSION_RUN_RE = /(?:( · | \| ))?\u2063\u2063[^⁣<>]+?\u2063\u2063(?:\u2063\u2063[^⁣<>]+?\u2063\u2063)+/g;
+const RESIDUAL_SESSION_RUN_PROBE_RE = /\u2063\u2063[^⁣<>]+?\u2063\u2063(?:\u2063\u2063[^⁣<>]+?\u2063\u2063)+/;
 
 /** 页脚会话段：有名字只显示名字，没有名字才显示短 ID。名字两侧带不可见定界符，
  *  出口兜底凭它把名字换回短 ID。没有短 ID（会话 ID 不合规）时整段不显示。 */
@@ -89,9 +97,10 @@ export function replyFooterSessionSegment(sessionName: string | undefined, short
   return `${d}${sessionName}${d}`;
 }
 
-/** 只认带定界符的会话名段；普通带签名的页脚（4 个 U+2063）不算。 */
+/** 只认带定界符的会话名段；普通带签名的页脚（4 个 U+2063）不算。
+ *  残余 run 探针覆盖结构正则拆不开的紧邻重复段，避免门控误判为「无名字」而放行。 */
 export function hasReplyFooterSessionName(content: string): boolean {
-  return SESSION_NAME_SEGMENT_PROBE_RE.test(content);
+  return SESSION_NAME_SEGMENT_PROBE_RE.test(content) || RESIDUAL_SESSION_RUN_PROBE_RE.test(content);
 }
 
 /** 出口兜底：卡片要发到本会话所在群和话题以外时，把页脚元素里的会话名换成短 ID
@@ -107,10 +116,15 @@ export function stripReplyFooterSessionName(content: string, fallbackShortSessio
     if (!node || typeof node !== 'object') return;
     const record = node as Record<string, unknown>;
     if (record.element_id === 'botmux_reply_footer' && typeof record.content === 'string') {
+      const shortId = fallbackShortSessionId;
+      // Fail-closed residual pass: adjacent duplicate segments the structural
+      // regex cannot split are collapsed to one short id (or removed without an
+      // id). This guarantees the `{session}{session}` shape cannot leak a name.
       const next = record.content.replace(SESSION_NAME_SEGMENT_RE, (_m, sep: string | undefined, id: string | undefined) => {
-        const shortId = id ?? fallbackShortSessionId;
-        return shortId ? `${sep ?? ''}sid: ${shortId}` : '';
-      });
+        const resolvedId = id ?? shortId;
+        return resolvedId ? `${sep ?? ''}sid: ${resolvedId}` : '';
+      }).replace(RESIDUAL_SESSION_RUN_RE, (_m, sep: string | undefined) =>
+        (shortId ? `${sep ?? ''}sid: ${shortId}` : ''));
       if (next !== record.content) { record.content = next; changed = true; }
     }
     for (const value of Object.values(record)) visit(value);

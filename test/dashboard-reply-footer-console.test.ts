@@ -109,6 +109,27 @@ describe('reply footer controls', () => {
     } finally { await act(async () => renderer.unmount()); }
   });
 
+  it('keeps an unsaved template draft when an unrelated footer toggle refreshes the row', async () => {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    const bot: BotDefaultsRow = { larkAppId: 'cli_draft', cliId: 'codex' };
+    const element = (row: BotDefaultsRow) => React.createElement(CardBehaviorSection, { bot: row, putCardPref: vi.fn(async () => ({ ok: true, status: 200, body: {} })) });
+    await act(async () => { renderer = TestRenderer.create(element(bot)); });
+    try {
+      const input = () => renderer.root.findByProps({ 'data-input': 'replyFooterTemplate' });
+      await act(async () => input().props.onChange({ currentTarget: { value: '{model} · unsaved-draft' } }));
+      expect(input().props.value).toBe('{model} · unsaved-draft');
+
+      // Another footer switch is saved and the parent refreshes the row (new
+      // boolean value, saved template still absent). The draft must survive.
+      await act(async () => renderer.update(element({ ...bot, replyFooterTokens: true })));
+      expect(input().props.value).toBe('{model} · unsaved-draft');
+
+      // A refresh that carries a newly-saved template does sync the draft.
+      await act(async () => renderer.update(element({ ...bot, replyFooterTokens: true, replyFooterTemplate: '{model} · {cost}' })));
+      expect(input().props.value).toBe('{model} · {cost}');
+    } finally { await act(async () => renderer.unmount()); }
+  });
+
   it.each(['wecom', 'dingtalk'] as const)('hides unsupported console and session controls for %s', async provider => {
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => { renderer = TestRenderer.create(React.createElement(CardBehaviorSection, {

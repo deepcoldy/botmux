@@ -499,7 +499,7 @@ import {
   settleRemoteFinalRedeliveryAck,
   noteRemoteFinalRedeliveryPersisted,
 } from './remote-final-redelivery-ack.js';
-import { normalizeReplyFooter, resolveReplyFooterPolicy, type ReplyFooterPreferences } from '../services/reply-footer.js';
+import { normalizeReplyFooter, resolveReplyFooterPolicy, selectFooterUsageFields, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { measureReplyTiming, replyFooterPresentation, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
 import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
@@ -1198,7 +1198,7 @@ function selectCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId: CliId | undefined,
   showUsage: boolean,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean; includeTokens?: boolean },
+  opts?: { fresh?: boolean; preferTranscriptCost?: boolean; includeTokens?: boolean; includeExtras?: boolean },
 ): CardUsageSnapshot {
   if (showUsage) {
     return getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
@@ -1206,13 +1206,14 @@ function selectCardUsageSnapshot(
   let costDisplay: CostDisplayMode = DEFAULT_COST_DISPLAY;
   try { costDisplay = resolveCostDisplay(ds.larkAppId); } catch { /* default: off */ }
   const includeTokens = opts?.includeTokens === true;
-  if (costDisplay !== 'off' || includeTokens) {
+  const includeExtras = opts?.includeExtras === true;
+  if (costDisplay !== 'off' || includeTokens || includeExtras) {
     const full = getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
-    return {
-      context: null,
-      tokens: includeTokens ? full.tokens : null,
-      ...(costDisplay !== 'off' && full.cost ? { cost: full.cost } : {}),
-    };
+    return selectFooterUsageFields(full, {
+      includeTokens,
+      includeCost: costDisplay !== 'off',
+      includeExtras,
+    }) as CardUsageSnapshot;
   }
   return { context: null, tokens: null };
 }
@@ -1234,7 +1235,10 @@ export function getDaemonReplyCardUsageSnapshot(
   try { footerPolicy = resolveReplyFooterPolicy(normalizeReplyFooter(getBot(ds.larkAppId).config)); } catch { /* offline default */ }
   const effectiveShowUsage = showUsage || (footerPolicy.usage && footerPolicy.templateReqs.needsContext);
   const base = selectCardUsageSnapshot(ds, effectiveCliId, effectiveShowUsage, {
-    ...opts, preferTranscriptCost: opts?.preferTranscriptCost ?? true, includeTokens: footerPolicy.tokens,
+    ...opts,
+    preferTranscriptCost: opts?.preferTranscriptCost ?? true,
+    includeTokens: footerPolicy.tokens,
+    includeExtras: footerPolicy.usage && footerPolicy.templateReqs.needsExtras,
   });
   return withDaemonModelDisplayName(ds, withCardRuntimeIdentity(codexAppCardRuntime(ds, effectiveCliId), base, effectiveCliId));
 }

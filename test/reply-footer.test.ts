@@ -2,12 +2,12 @@ import { describe, it, expect } from 'vitest';
 import { buildReplyCardFooter, buildReplyCardFooterElements, buildCanonicalFinalReplyCard, buildContextualReplyCard, buildMarkdownCard, buildBtwReplyCard, cardUsageFooterSegment, cardUsageRuntimeSegment, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
 import { normalizeReplyCardRenderSnapshot } from '../src/cli/reply-card-render-normalize.js';
 import { REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/reply-card-footer-signature.js';
-import { measureReplyTiming, normalizeReplyFooterSessionName, replyFooterPresentation, REPLY_FOOTER_SESSION_NAME_DELIMITER, REPLY_FOOTER_SESSION_NAME_MAX_CHARS, stripReplyFooterSessionName } from '../src/services/reply-card-render.js';
+import { measureReplyTiming, normalizeReplyFooterSessionName, replyFooterPresentation, REPLY_FOOTER_SESSION_NAME_DELIMITER, REPLY_FOOTER_SESSION_NAME_MAX_CHARS, stripReplyFooterSessionName, hasReplyFooterSessionName } from '../src/services/reply-card-render.js';
 const D = REPLY_FOOTER_SESSION_NAME_DELIMITER;
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
 import { markGroupContextCardPurpose, projectGroupContextCard } from '../src/im/lark/group-context-card.js';
 import { buildTurnTerminalFooterPatch } from '../src/im/lark/card-builder.js';
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../src/services/reply-footer.js';
+import { REPLY_FOOTER_KEYS, normalizeReplyFooter, replyFooterTemplateRequirements, selectFooterUsageFields } from '../src/services/reply-footer.js';
 import { t } from '../src/i18n/index.js';
 
 const facts: CardUsageSnapshot = {
@@ -597,5 +597,66 @@ describe('reply footer tokens, custom template, and per-reply extra', () => {
       presentation: { footerPreferences: {}, footerExtra: '版本 abc' },
     })!;
     expect(defaultWithExtra.content.replace(REPLY_CARD_FOOTER_MARKER, '')).toContain('版本 abc');
+  });
+
+  it('fails closed on adjacent duplicate {session} segments so the name never leaks outbound', () => {
+    // Regression: `{session}{session}` renders two name segments with four
+    // U+2063 between them; the structural regex used to miss the run and the
+    // strip gate early-returned the card unchanged (P1 privacy leak).
+    for (const template of ['{session}{session}', '{session}{session}{session}']) {
+      const card = buildCanonicalFinalReplyCard({
+        markdown: 'BODY',
+        brand: '',
+        locale: 'zh',
+        usage: tokenUsage,
+        presentation: replyFooterPresentation(
+          normalizeReplyFooter({ replyFooterTemplate: template }),
+          'a1b2c3d4-5678',
+          '敏感会话名',
+        ),
+      });
+      expect(hasReplyFooterSessionName(card)).toBe(true);
+      expect(card).toContain('敏感会话名');
+
+      const stripped = stripReplyFooterSessionName(card, 'a1b2c3d4');
+      expect(stripped).not.toContain('敏感会话名');
+      expect(stripped).toContain('sid: a1b2c3d4');
+      // The adjacent run collapses to a single short id, not `sidsid`.
+      expect(stripped).not.toContain('sid: a1b2c3d4sid:');
+      const footer = JSON.parse(stripped).body.elements
+        .find((e: any) => e.element_id === 'botmux_reply_footer')!.content as string;
+      expect(footer.match(/sid: a1b2c3d4/g)).toHaveLength(1);
+
+      // Without a fallback id the name is still removed (fail closed).
+      const removed = stripReplyFooterSessionName(card);
+      expect(removed).not.toContain('敏感会话名');
+    }
+  });
+
+  it('classifies credits/extension as on-demand extras and projects them without context/quota', () => {
+    expect(replyFooterTemplateRequirements('{credits} · {extension}').needsExtras).toBe(true);
+    expect(replyFooterTemplateRequirements('{model} · {cost}').needsExtras).toBe(false);
+
+    const full = {
+      context: { usedTokens: 1, windowTokens: 2 },
+      quota: { fiveHourPercent: 90 },
+      tokens: { in: 10, out: 2 },
+      cost: { amount: 1, currency: 'usd' },
+      credits: 1.5,
+      extensionSegments: ['team-pro'],
+    };
+    // Nothing requested: only an empty context marker.
+    expect(selectFooterUsageFields(full, {})).toEqual({ context: null, tokens: null });
+    // Extras requested: credits/extension retained, context/quota dropped.
+    const extras = selectFooterUsageFields(full, { includeExtras: true });
+    expect(extras.context).toBeNull();
+    expect((extras as any).quota).toBeUndefined();
+    expect(extras.credits).toBe(1.5);
+    expect(extras.extensionSegments).toEqual(['team-pro']);
+    // Tokens/cost gated independently.
+    const gated = selectFooterUsageFields(full, { includeTokens: true, includeCost: true });
+    expect(gated.tokens).toEqual({ in: 10, out: 2 });
+    expect(gated.cost).toEqual({ amount: 1, currency: 'usd' });
+    expect((gated as any).credits).toBeUndefined();
   });
 });

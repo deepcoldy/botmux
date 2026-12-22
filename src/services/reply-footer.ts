@@ -1,3 +1,5 @@
+import type { CardUsageSnapshot } from '../im/lark/md-card.js';
+
 /** 各项默认值也决定 Dashboard 排序和 bots.json 的稀疏存储。 */
 export const REPLY_FOOTER_DEFAULTS = {
   replyFooterEnabled: true,
@@ -95,6 +97,7 @@ export interface ReplyFooterTemplateRequirements {
   needsCost: boolean;
   needsTiming: boolean;
   needsSession: boolean;
+  needsExtras: boolean;
 }
 
 export function replyFooterTemplateRequirements(template: string | undefined): ReplyFooterTemplateRequirements {
@@ -111,6 +114,10 @@ export function replyFooterTemplateRequirements(template: string | undefined): R
     needsCost: found.has('cost') || found.has('usage'),
     needsTiming: found.has('waiting') || found.has('duration') || found.has('timing'),
     needsSession: found.has('session'),
+    // Credits / extension segments are usage-family fields carried by the full
+    // snapshot but stripped by the selective cost/tokens-only projection; ask
+    // for them explicitly so a template referencing them does not render blank.
+    needsExtras: found.has('credits') || found.has('extension'),
   };
 }
 
@@ -197,6 +204,29 @@ export function normalizeReplyFooter(value: unknown): ReplyFooterPreferences {
 export function parseReplyFooterEnv(value: string | undefined): ReplyFooterPreferences {
   try { return normalizeReplyFooter(JSON.parse(value ?? '{}')); }
   catch { return {}; }
+}
+
+/**
+ * Project a full usage snapshot down to only the metrics a footer policy/template
+ * is allowed to show. Context occupancy and account quota are always dropped;
+ * cost / cumulative tokens / credits / extension segments are retained only when
+ * explicitly requested. Shared by the daemon reply-card snapshot and the
+ * `botmux send` offline fallback so the two paths cannot diverge.
+ */
+export function selectFooterUsageFields(
+  full: Pick<CardUsageSnapshot, 'tokens' | 'cost' | 'credits' | 'extensionSegments'>,
+  opts: { includeTokens?: boolean; includeCost?: boolean; includeExtras?: boolean },
+): Pick<CardUsageSnapshot, 'context' | 'tokens'>
+  & Partial<Pick<CardUsageSnapshot, 'cost' | 'credits' | 'extensionSegments'>> {
+  return {
+    context: null,
+    tokens: opts.includeTokens ? full.tokens : null,
+    ...(opts.includeCost && full.cost ? { cost: full.cost } : {}),
+    ...(opts.includeExtras && typeof full.credits === 'number' ? { credits: full.credits } : {}),
+    ...(opts.includeExtras && Array.isArray(full.extensionSegments) && full.extensionSegments.length > 0
+      ? { extensionSegments: full.extensionSegments }
+      : {}),
+  };
 }
 
 /** One effective policy for every footer block, including actions and custom cards. */

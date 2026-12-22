@@ -1,5 +1,5 @@
 import { hasInternalTaskWorkerSession } from '../../src/services/internal-task-transport.js';
-import { normalizeReplyFooter } from '../../src/services/reply-footer.js';
+import { normalizeReplyFooter, resolveReplyFooterPolicy } from '../../src/services/reply-footer.js';
 import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
 import { resolveNamedSessionTitle } from '../../src/core/cli-auto-title.js';
 import { privateReplyEnabled } from '../../src/core/private-reply.js';
@@ -191,6 +191,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'sessionPromptInjection') return sessionPromptInjection;
   if (key === 'effectiveReplyDelivery') return effectiveReplyDelivery;
   if (key === 'normalizeReplyFooter') return normalizeReplyFooter;
+  if (key === 'resolveReplyFooterPolicy') return resolveReplyFooterPolicy;
   if (key === 'replyFooterPresentation') return replyFooterPresentation;
   if (key === 'resolveNamedSessionTitle') return resolveNamedSessionTitle;
   if (key === 'privateReplyEnabled') return privateReplyEnabled;

@@ -433,6 +433,8 @@ describe('statusline cost.total_cost_usd & worker-pool cost resolution', () => {
           cacheReadTokens: 0, cacheCreateTokens: 0, model: 'gpt-5', turns: 1,
         },
         turnTokens: null,
+        credits: 1.5,
+        extensionSegments: ['team-pro'],
         ...(hasPricing ? { costUsd: 0.225, costCny: 0.225 * q.pricing!.usdCny } : {}),
       };
     });
@@ -524,6 +526,21 @@ describe('statusline cost.total_cost_usd & worker-pool cost resolution', () => {
       } as any);
       const replyTemplateContext = getDaemonReplyCardUsageSnapshot(ds, 'codex');
       expect(replyTemplateContext.context?.percentUsed).toBe(20);
+
+      // P2: {credits}/{extension} are public placeholders and must be fetched
+      // on demand even under usageDisplay=off + costDisplay=off, while context
+      // and quota stay stripped.
+      costDisplaySpy.mockReturnValue('off');
+      getBotSpy.mockReturnValue({
+        config: { larkAppId: 'cli_mix', cliId: 'codex', replyFooterTemplate: '{credits} · {extension}' },
+      } as any);
+      const replyExtras = getDaemonReplyCardUsageSnapshot(ds, 'codex');
+      expect(replyExtras.context).toBeNull();
+      expect(replyExtras.credits).toBe(1.5);
+      expect(replyExtras.extensionSegments).toEqual(['team-pro']);
+      const extrasSegment = cardUsageFooterSegment(replyExtras, 'en', 'footer', { includeTokens: false });
+      expect(extrasSegment).toContain('1.50 credits');
+      expect(extrasSegment).toContain('team-pro');
     } finally {
       getBotSpy.mockRestore();
     }

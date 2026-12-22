@@ -9006,8 +9006,9 @@ async function readCardUsageSnapshotForSend(
   const showFooterUsage = resolveUsageDisplay(larkAppId) === 'footer'
     || (footerPolicy.usage && footerPolicy.templateReqs.needsContext);
   const showFooterTokens = footerPolicy.tokens;
+  const showFooterExtras = footerPolicy.usage && footerPolicy.templateReqs.needsExtras;
   const costDisplay = larkAppId ? resolveCostDisplay(larkAppId) : DEFAULT_COST_DISPLAY;
-  if (!showFooterUsage && costDisplay === 'off' && !showFooterTokens) {
+  if (!showFooterUsage && costDisplay === 'off' && !showFooterTokens && !showFooterExtras) {
     return configuredRuntime;
   }
 
@@ -9073,8 +9074,11 @@ async function readCardUsageSnapshotForSend(
     if (!showFooterUsage) {
       return {
         ...configuredRuntime,
-        ...(showFooterTokens && merged.tokens ? { tokens: merged.tokens } : {}),
-        ...(costDisplay !== 'off' && merged.cost ? { cost: merged.cost } : {}),
+        ...selectFooterUsageFields(merged, {
+          includeTokens: showFooterTokens && Boolean(merged.tokens),
+          includeCost: costDisplay !== 'off' && Boolean(merged.cost),
+          includeExtras: showFooterExtras,
+        }),
       };
     }
     return { ...configuredRuntime, ...merged };
@@ -12757,7 +12761,7 @@ import { noteReplyFooterHomeMessage, replyCardRecordBelongsToHome, setReplyFoote
 import { takeLarkDeliveryTarget } from './im/lark/delivery-target.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { currentBotIsApiOnly } from './cli/api-only-gate.js';
-import { normalizeReplyFooterExtra, parseReplyFooterEnv, REPLY_FOOTER_EXTRA_MAX_CHARS, resolveReplyFooterPolicy } from './services/reply-footer.js';
+import { normalizeReplyFooterExtra, parseReplyFooterEnv, REPLY_FOOTER_EXTRA_MAX_CHARS, resolveReplyFooterPolicy, selectFooterUsageFields } from './services/reply-footer.js';
 import { isCardCostCurrency, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from './services/model-pricing.js';
 import { withModelDisplayName } from './services/model-display-name.js';
 import { config } from './config.js';
