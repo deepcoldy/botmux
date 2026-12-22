@@ -107,6 +107,8 @@ export const messages: Record<string, string> = {
   'card.action.details_opening': 'Opening execution details in this conversation.',
   'card.action.details_existing': 'Execution details are already in this conversation.',
   'card.btn.open_terminal': '🖥️ Open Web Terminal',
+  // Compact label for the first primary-row button of the streaming status card.
+  'card.btn.terminal': '🖥️ Terminal',
   'card.btn.open_writable_terminal': '🖥️ Open Writable Web Terminal',
   'card.group_join.title': 'Initial triage',
   'card.group_join.working': 'Initial triage · In progress',

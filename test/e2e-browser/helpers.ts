@@ -1727,7 +1727,9 @@ export async function waitForStreamingCard(
     const tag = msgHint ? messageTag(msgHint) : '';
     await waitForCardButtons(
       {
-        // The terminal label is invisible while More Actions is collapsed.
+        // The close button is always rendered on the streaming card (the compact
+        // terminal entry is also in the primary row, but 关闭会话 stays a stable
+        // signal across statuses).
         cardShown: async () => (await pageTextCount(page, '关闭会话')) > 0,
         nudge: async () => {
           await revealNewMessages(page);
@@ -1748,8 +1750,8 @@ export async function waitForStreamingCard(
   // Step 5: Wait for streaming card.
   await agent.aiWaitFor(
     '主内容区正在显示的测试话题里出现当前会话的流式卡片；' +
-      '卡片主行必须带有"压缩"、"停止"、"重启"或"关闭会话"这类会话操作按钮' +
-      '（"打开 Web 终端"、"显示输出"等低频操作收在下方默认折叠的"更多操作"里，看不到是正常的）；' +
+      '卡片主行第一个按钮是"🖥️ 终端"（打开 Web 终端的精简入口），并带有"压缩"、"停止"、"重启"或"关闭会话"这类会话操作按钮；' +
+      '（"显示输出"等低频操作收在下方默认折叠的"更多操作"里，看不到是正常的）；' +
       '卡片标题包含"启动中"、"工作中"、"等待输入"或"正在分析"之一，或正文已经出现 Codex 的 usage/rate limit/model switch 提示；' +
       '"项目仓库管理"和"直接开启会话"的仓库选择卡不能算作流式卡片',
     { timeoutMs, checkIntervalMs: 5_000 },
@@ -2329,8 +2331,8 @@ export async function showStreamingOutput(
   opts?: { reopen?: () => Promise<void> },
 ): Promise<void> {
   const cardClause =
-    '主内容区正在显示的测试话题里，当前会话的流式卡片（主行带"关闭会话"等按钮的那张，可能在 ACK 文本气泡上方）。' +
-    '"打开 Web 终端"在下方"更多操作"折叠面板里。' +
+    '主内容区正在显示的测试话题里，当前会话的流式卡片（主行第一个按钮是"🖥️ 终端"，还有"关闭会话"等按钮的那张，可能在 ACK 文本气泡上方）。' +
+    '"显示输出"在下方"更多操作"折叠面板里。' +
     '不要把文本气泡右侧的点赞、复制、转发或更多选项当成卡片按钮。';
   const moreHeader = () => lastVisible(page.getByText(MORE_ACTIONS_LABEL, { exact: true }));
   // The ACK text bubble is the last item after a successful reply, so "the

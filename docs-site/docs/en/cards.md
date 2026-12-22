@@ -52,7 +52,7 @@ Frequently used buttons sit on the card's main row. The low-frequency buttons ma
 |--------|--------------|
 | 📖 Show Output / 📕 Hide Output | More Actions. Expand or collapse the terminal screenshot; when expanded the panel also has 📝 Export Text and 🔃 Refresh |
 | ⌨️ Terminal Keys ▾ / ▴ | Appears when output is shown; shows or hides the terminal keys at the bottom of the card (see [Interrupting or correcting a turn](#interrupting-or-correcting-a-turn) below) |
-| 🖥️ Open Web Terminal | **Read-only** terminal view |
+| 🖥️ Terminal (standalone cards such as the session card still show "🖥️ Open Web Terminal") | The **first** primary-row button on the streaming status card; **read-only** terminal view. The label is shortened to "Terminal" to fit narrow cards |
 | 🔑 Get Write Link | More Actions. Get a **writable** terminal link. Flat groups first try a "visible only to you" card; topics, private chats, or a failed send fall back to a DM |
 | 🗜️ Compact | Send `/compact` to the CLI to compress context (shown only when the CLI supports it) |
 | ⏲️ Idle auto-compact: on/off | More Actions. Compact automatically after the session sits idle, same as [`/idlecompact`](/en/slash-commands) |
