@@ -768,6 +768,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
       const previousReplyTargets = ds.session.replyTargets;
       const previousReplyContexts = ds.session.turnReplyContexts;
       const previousReplyPruned = ds.session.replyTargetsPrunedThrough;
+      const previousReplyEvictedAt = ds.session.replyTargetsEvictedAt;
       const previousScheduledRun = ds.session.scheduledRun;
       const previousDeferredScheduleRun = ds.session.deferredScheduleRun
         ? { ...ds.session.deferredScheduleRun } : undefined;
@@ -786,6 +787,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           target.session.replyTargets = previousReplyTargets;
           target.session.turnReplyContexts = previousReplyContexts;
           target.session.replyTargetsPrunedThrough = previousReplyPruned;
+          target.session.replyTargetsEvictedAt = previousReplyEvictedAt;
           // Identity preparation can transfer the unpublished topic before
           // the final authority check throws. Only undo our own transfer.
           if (scheduledReplay && previousDeferredScheduleRun
