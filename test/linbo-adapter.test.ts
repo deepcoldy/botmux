@@ -403,6 +403,12 @@ describe('linbo-runner end-to-end', () => {
     const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
     child.stdin.write(`::botmux-linbo:${encoded}\n`);
   };
+  // Both cancellation fixtures emit "opened" only after installing SIGINT.
+  // The thread marker also confirms the runner captured the chat ID before Ctrl-C.
+  const hasThreadMarker = (stdout: string, threadId: string): boolean =>
+    decodeOscMarkers(stdout).some(({ kind, payload }) =>
+      kind === 'thread' && (payload as { threadId?: string })?.threadId === threadId);
+
   it('captures chatId on turn 1 and forwards --resume, --model, --thinking, and -a attachments on turn 2', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-linbo-runner-'));
     tempDirs.push(dir);
@@ -603,7 +609,7 @@ if (!argv.includes('--resume')) {
 
     await waitForRunnerCondition(child, () => stdout.includes('Linbo CLI runner ready.'), 'runner ready', output);
     sendRunnerFrame(child, { type: 'message', content: 'stop this turn', replyTurnId: 'bt-cancel', replyDispatchAttempt: 1 });
-    await waitForRunnerCondition(child, () => existsSync(logPath) && readJsonLines(logPath).length === 1, 'first invocation', output);
+    await waitForRunnerCondition(child, () => hasThreadMarker(stdout, 'chat_cancel'), 'chat_cancel thread marker', output);
     child.stdin.write('\x03');
     await waitForRunnerCondition(child, () => finalFor('bt-cancel') !== undefined, 'cancelled final', output);
 
@@ -696,7 +702,7 @@ setTimeout(() => process.exit(0), 15_000);
 
     await waitForRunnerCondition(child, () => stdout.includes('Linbo CLI runner ready.'), 'runner ready', output);
     sendRunnerFrame(child, { type: 'message', content: 'ignore soft cancellation', replyTurnId: 'bt-force-cancel', replyDispatchAttempt: 1 });
-    await waitForRunnerCondition(child, () => existsSync(pidPath), 'child pid', output);
+    await waitForRunnerCondition(child, () => hasThreadMarker(stdout, 'chat_force_cancel'), 'chat_force_cancel thread marker', output);
     const nativePid = Number(readFileSync(pidPath, 'utf8'));
     child.stdin.write('\x03');
     try {

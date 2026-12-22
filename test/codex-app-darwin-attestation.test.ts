@@ -144,7 +144,7 @@ describe('macOS signed Codex App process proof', () => {
     nodes.get(70)!.birth = 71n;
     expect(check(102)).toBeNull();
   });
-  it.skipIf(platform.value !== 'darwin')('uses the same pipe/socket identity through the Bun and Node bridge', () => {
+  it.skipIf(platform.value !== 'darwin')('uses the same pipe/socket identity through the Bun and Node bridge', (ctx) => {
     Object.defineProperty(process, 'platform', platform);
     __setDarwinLibprocProviderForTest(null);
     // fd 1 is a pipe/socket under captured CI output but can be a TTY or regular
@@ -155,7 +155,8 @@ describe('macOS signed Codex App process proof', () => {
       const identity = darwinReadProcessStdioIdentity(process.pid, candidate);
       if (identity) { fd = candidate; direct = identity; break; }
     }
-    if (fd < 0) return; // no pipe/socket endpoint in this environment; nothing to compare
+    // A normal pass here would be a false green when no endpoint exists; skip.
+    if (fd < 0) return ctx.skip();
     __setForceNodeBunBridgeForTest(true);
     const bridged = darwinReadProcessStdioIdentity(process.pid, fd);
     expect(direct).toBeDefined(); expect(bridged).toEqual(direct);

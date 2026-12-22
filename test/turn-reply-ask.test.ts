@@ -16,6 +16,7 @@ import { TurnReplyCardStore, type TurnReplyCardTransport } from '../src/services
 import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools } from '../src/im/lark/turn-reply-card.js';
 import { buildTurnReplyAskElements } from '../src/im/lark/turn-reply-ask-elements.js';
 import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { replyFooterPresentation } from '../src/services/reply-card-render.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import { replyMessage, sendMessage, updateMessage, uploadFile } from '../src/im/lark/client.js';
 import { observePublishedGroupMessage } from '../src/services/group-context-runtime.js';
@@ -312,6 +313,29 @@ describe('Ask inside the running reply card', () => {
     expect(updateMessage).toHaveBeenCalledTimes(1); // ACK may have restored the old UI even if JSON is unchanged.
     expect(body).toContain('latest final');
     expect(body).not.toContain('ask_select');
+  });
+
+  it('does not reintroduce the session name when a late inline answer follows a foreign final', async () => {
+    const NAME = '跨话题会话名';
+    const { snapshot, answer } = await ask();
+    const record = store.read(key)!;
+    record.deliveredTarget = { mode: 'quote', rootMessageId: 'om_other_topic_msg' };
+    writeFileSync(join(store.directory, `${store.id(key)}.json`), JSON.stringify(record));
+    const named = buildCanonicalFinalReplyCard({ brand: '', markdown: 'foreign final',
+      presentation: replyFooterPresentation({ replyFooterSession: true }, 'sid', NAME) });
+    const ds = {
+      larkAppId: 'app', chatId: 'oc_chat', chatType: 'group', scope: 'thread', currentTurnId: 'om_turn',
+      session: { sessionId: 'sid', larkAppId: 'app', cliId: 'claude-code', chatId: 'oc_chat', chatType: 'group',
+        scope: 'thread', rootMessageId: 'om_root', title: NAME, titleSource: 'user', status: 'active' },
+    } as DaemonSession;
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'final', text: 'foreign final', card: named, source: 'bridge' }, async () => 'om_unexpected_create');
+    expect(body).not.toContain(NAME);
+    expect(body).toContain('sid: sid');
+    expect(submitAskFromDesktop({ askId: snapshot.askId, selections: [['yes']] })).toBe('accepted');
+    await answer;
+    await Promise.allSettled([...publishing]);
+    expect(body).not.toContain(NAME);
+    expect(body).toContain('sid: sid');
   });
 
   it('retains an accepted answer whose publication arrives after the runtime terminal', async () => {
