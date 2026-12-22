@@ -105,7 +105,7 @@ import {
 } from './core/current-turn-provenance.js';
 import { ENTRY_SUBCOMMANDS, entryForSubcommand, resolveEntrySpawn } from './core/self-spawn.js';
 import { hasParsableWecomConfig } from './im/wecom/config/fleet-config-presence.js';
-import { hasParsableDingtalkConfig } from './im/dingtalk/config/fleet-config-presence.js';
+import { hasLegacyDingtalkConfig } from './core/dingtalk-migration.js';
 import { readPluginRegistrySnapshot } from './services/plugin-registry-store.js';
 import { isWecomFleetMemberName } from './im/wecom/config/fleet-member-name.js';
 import { hasLegacyDashboardJobs } from './cli/wecom/legacy-dashboard-jobs.js';
@@ -856,7 +856,7 @@ export function hasConfig(probes: {
   const bots = probes.bots ?? (() => existsSync(BOTS_JSON_FILE));
   const env = probes.env ?? (() => existsSync(ENV_FILE));
   const wecom = probes.wecom ?? hasParsableWecomConfig;
-  const dingtalk = probes.dingtalk ?? hasParsableDingtalkConfig;
+  const dingtalk = probes.dingtalk ?? hasLegacyDingtalkConfig;
   if (bots() || env() || wecom() || dingtalk()) return true;
   return hasConfiguredAutoPlugin(probes.plugins ?? readPluginRegistrySnapshot);
 }
@@ -3346,16 +3346,14 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
     terminalContext: context, chooseSource: options.chooseSource,
   });
   const handOffToDingtalk = async (): Promise<void> => {
-    const controller = new AbortController();
-    const stop = () => controller.abort();
-    process.on('SIGINT', stop); process.on('SIGTERM', stop);
-    try {
-      const run = options.handOffToDingtalk
-        ?? (() => import('./cli/dingtalk/setup.js').then(module => module.runDingtalkSetup({signal: controller.signal})));
-      process.exitCode = await run();
-    } finally {
-      process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
-    }
+    const run = options.handOffToDingtalk ?? (async (): Promise<number> => {
+      if (await runPluginCommandByName('dingtalk-plugin', ['setup'])) {
+        return typeof process.exitCode === 'number' ? process.exitCode : 0;
+      }
+      const { runDingtalkMigrationCli } = await import('./core/dingtalk-migration.js');
+      return runDingtalkMigrationCli(['setup']);
+    });
+    process.exitCode = await run();
   };
   // 调用点已关掉飞书向导的 readline；界面语言（--lang 或向导里按 L 切换过的）是进程内
   // 当前 locale，企微向导直接沿用。退出码取企微向导的返回值。
@@ -16622,13 +16620,13 @@ async function cmdSend(
                 content: canonicalOutput.content,
                 msgType: canonicalOutput.msgType,
                 uuid: deliveryUuid,
-                sendRoot: async (body, type, uuid) => {
+                sendRoot: async (body, type, uuid, onRootTopic) => {
                   await revalidateIsolatedOrigin();
-                  return sendMessage(appId, targetChatId, body, type, uuid, undefined, managedProviderOptions);
+                  return sendMessage(appId, targetChatId, body, type, uuid, undefined, { ...managedProviderOptions, onRootTopic });
                 },
-                sendTitleSeed: async (title, uuid) => {
+                sendTitleSeed: async (title, uuid, onRootTopic) => {
                   await revalidateIsolatedOrigin();
-                  return sendMessage(appId, targetChatId, title, 'text', uuid, undefined, outboundMessageOptions(true));
+                  return sendMessage(appId, targetChatId, title, 'text', uuid, undefined, { ...outboundMessageOptions(true), onRootTopic });
                 },
                 replyRoot: async (root, body, type, uuid) => {
                   await revalidateIsolatedOrigin();
@@ -17399,7 +17397,7 @@ async function cmdSend(
         content,
         msgType,
         uuid,
-        sendRoot: async (body, type, rootUuid) => {
+        sendRoot: async (body, type, rootUuid, onRootTopic) => {
           await revalidateIsolatedOrigin();
           return sendMessage(
             appId,
@@ -17408,15 +17406,15 @@ async function cmdSend(
             type,
             rootUuid,
             hookContext,
-            outboundMessageOptions(!!suppressHook),
+            { ...outboundMessageOptions(!!suppressHook), onRootTopic },
           );
         },
         // The optional title is the root seed and the actual alert follows as
         // its first reply. Do not emit a user outbound hook for presentation-
         // only seed text; the alert itself still goes through the hook path.
-        sendTitleSeed: async (title, rootUuid) => {
+        sendTitleSeed: async (title, rootUuid, onRootTopic) => {
           await revalidateIsolatedOrigin();
-          return sendMessage(appId, targetChatId, title, 'text', rootUuid, undefined, outboundMessageOptions(true));
+          return sendMessage(appId, targetChatId, title, 'text', rootUuid, undefined, { ...outboundMessageOptions(true), onRootTopic });
         },
         replyRoot: async (root, body, type, replyUuid) => {
           await revalidateIsolatedOrigin();
@@ -27124,22 +27122,16 @@ switch (command) {
   case 'start':   await runFleetMutationCommand('start', cmdStart); break;
   case '__watchdog': await cmdWatchdog(); break;
   case 'serve':   await cmdServe(process.argv.slice(3)); break;
-  case 'dingtalk': {
+  case 'dingtalk':
+  case 'dingtalk-plugin': {
     const args = process.argv.slice(3);
-    const run = async () => {
-      const controller = new AbortController();
-      const stop = () => controller.abort();
-      process.on('SIGINT', stop); process.on('SIGTERM', stop);
-      try {
-        const { runDingtalkCli } = await import('./cli/dingtalk/command.js');
-        process.exitCode = await runDingtalkCli(args, { signal: controller.signal });
-      } finally {
-        process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
-      }
-    };
-    // The platform parser distinguishes read-only status/logs from mutations,
-    // including reordered options; hidden host PIDs must remain "unknown".
-    await run();
+    // The official plugin owns both command names during the compatibility
+    // window. With no enabled plugin, keep a read-only migration shim instead
+    // of resurrecting the removed gateway or silently discarding old config.
+    if (!await runPluginCommandByName(command, args)) {
+      const { runDingtalkMigrationCli } = await import('./core/dingtalk-migration.js');
+      process.exitCode = runDingtalkMigrationCli(args);
+    }
     break;
   }
   case 'wecom': {

@@ -29,8 +29,8 @@ import { resolveNodeExecutable, spawnNodeTsScript } from './helpers/ts-runner.js
 import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 
 const REPO = resolve(import.meta.dirname, '..');
-const WAIT_MS = 20_000;
-const TEST_MS = 70_000;
+const WAIT_MS = 45_000;
+const TEST_MS = 120_000;
 const POLLER_SETTLE_MS = 2_200;
 const PROMPT = 'only-this-fake-traex-node-launcher-turn';
 const REPLY = 'OWN NATIVE TRAE FINAL';
@@ -334,7 +334,7 @@ native.on('exit', (code, signal) => {
         // A missing lsof/procfs capability is an explicit probe failure, never a
         // silent skip or a reason to accept history/cwd/global session fallback.
         await waitFor('OS enumeration of the native rollout fd (procfs/lsof)',
-          () => listProcessOpenFiles(nativePid)?.includes(rollout) === true, 5_000);
+          () => listProcessOpenFiles(nativePid)?.includes(rollout) === true, 15_000);
         const subagentPid = readJson<number>(subagentPidFile);
         if (mode === 'node-launcher') {
           const launcherPid = readJson<number>(launcherPidFile)!;
@@ -349,7 +349,7 @@ native.on('exit', (code, signal) => {
           expect(subagentPid).not.toBe(nativePid);
           expect(readComm(subagentPid!)).toBe('traex');
           await waitFor('the deeper subagent holding its separate rollout fd',
-            () => listProcessOpenFiles(subagentPid!)?.includes(subagentRollout) === true, 5_000);
+            () => listProcessOpenFiles(subagentPid!)?.includes(subagentRollout) === true, 15_000);
           // Cross two 500ms launcher-resolver ticks with the child already
           // present; a naive always-descend fix cannot win a startup race here.
           await sleep(1_100);

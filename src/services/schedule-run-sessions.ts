@@ -1,3 +1,4 @@
+import type { DeferredTopicBinding } from '../core/deferred-topic-binding.js';
 import type { Session } from '../types.js';
 import type { ScheduleRunSession } from './schedule-run-log-store.js';
 import { chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js';
@@ -59,9 +60,7 @@ export function scheduleRunSessionLocation(session: ScheduleRunSession): {
   // matching dashboard-rows' pinned invariant.
   const isTopic = session.scope === 'thread' || session.topicBound === true;
   if (isTopic) {
-    // The real deferred new-topic binding currently records only the om_ root and
-    // no omt_; show the topic label without a dead/wrong chat link until a
-    // validated native thread id is available.
+    // Older bindings have only the om_ root. Keep the label without a link.
     return {
       kind: 'thread',
       ...(nativeThread ? { href: threadAppLink(session.chatId, nativeThread, session.brand) } : {}),
@@ -157,6 +156,20 @@ export function safeCollectScheduleRunSessions(
   } catch {
     return [];
   }
+}
+
+/** Enrich the display row only. The deferred session keeps its chat route. */
+export function withDeferredTopicBinding(
+  row: ScheduleRunSession, binding: DeferredTopicBinding | undefined, appId: string,
+): ScheduleRunSession {
+  if (!binding || !row.rootMessageId || binding.rootMessageId !== row.rootMessageId
+    || binding.sessionId !== row.sessionId || binding.chatId !== row.chatId
+    || binding.larkAppId !== appId) return row;
+  return {
+    ...row,
+    topicBound: true,
+    ...(isNativeTopicId(binding.threadId) ? { larkThreadId: binding.threadId } : {}),
+  };
 }
 
 /** Complete a late-materialized silent topic, without moving an old real topic. */

@@ -436,6 +436,12 @@ export interface CodexBridgeEvent {
   publicCommentary?: string;
   /** Antigravity 在新输入边界交付上一轮后台等待期间已生成的正文。 */
   antigravityBackgroundProgress?: true;
+  /** Clean supersession linkage: the successor user record points at the abort
+   * record, which points back with antigravityFoldedTo. The queue uses the pair
+   * to persist fold lineage without guessing from neighbouring array slots. */
+  antigravityFoldedFrom?: string;
+  /** On a superseded-host abort, the exact successor user UUID. */
+  antigravityFoldedTo?: string;
   /** Antigravity planner text accompanying tool calls; progress, never a terminal. */
   antigravityProgress?: true;
   /** For kind 'cot' (Codex): the model called a tool here, but the call's

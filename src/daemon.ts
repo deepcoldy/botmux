@@ -114,6 +114,7 @@ import { hasOncallGroupChat, oncallPrivateIntakeEnabled } from './services/oncal
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from './core/schedule-result-targets.js';
+import { isSchedulePrivateSessionChatId } from './core/types.js';
 import { scheduledTaskExecutionChatMatches } from './core/schedule-execution-target.js';
 import { buildZeroPromptInput, zeroPromptInjectionForBot, sessionPromptInjection, assertCodexAppAdoptPromptInjection, type PromptInjection } from './core/prompt-injection.js';
 import { plannedOpeningBackendType } from './core/opening-backend.js';
@@ -681,7 +682,7 @@ import {
 import { runtimeInstallationKey } from './adapters/cli/runtime.js';
 import * as scheduler from './core/scheduler.js';
 import { applyManagedScheduleUpdate, readManagedScheduleUpdate } from './core/schedule-managed-update.js';
-import { buildMessageTriggerRunPrompt, handleScheduleMessageTrigger } from './core/schedule-message-trigger.js';
+import { buildMessageTriggerRunPrompt, handleScheduleMessageTrigger, matchMessageTriggerSenderTasks, matchMessageTriggerTasks } from './core/schedule-message-trigger.js';
 import {
   buildUntilDoneRunPrompt,
   isAutoCompletedSchedule,
@@ -1255,6 +1256,7 @@ import {
   resolvePairedSpawnBackendType,
   type PersistentBackendType,
 } from './core/persistent-backend.js';
+import { cardAdoptMode } from './core/shared-adopt.js';
 import { resolveBotCodexRpcInput } from './services/codex-rpc-input-policy.js';
 import type { PersistentBackendTarget } from './adapters/backend/types.js';
 import { handleCardAction, noteCardStopBeforeAdmission, resolveCardOperatorUnionId, runAutoWorktreeCommit } from './im/lark/card-handler.js';
@@ -6898,7 +6900,8 @@ async function sessionReply(
     chatId: ds?.chatId ?? anchor,
     apiOnly: getBot(appId).config.apiOnly,
   });
-  if (!transportAllowed) {
+  if (getBot(appId).config.apiOnly === true
+    || (!transportAllowed && !isSchedulePrivateSessionChatId(ds?.chatId ?? anchor))) {
     logger.debug(`[lark-transport] suppressed reply for no-transport session (app=${appId} anchor=${anchor.substring(0, 16)})`);
     return '';
   }
@@ -6921,6 +6924,10 @@ async function sessionReply(
         .digest('hex')
         .slice(0, 32)}`;
     }
+  }
+  if (!transportAllowed) {
+    logger.debug(`[lark-transport] suppressed reply for no-chat session (app=${appId} anchor=${anchor.substring(0, 16)})`);
+    return '';
   }
   const hookContext = ds ? {
     sessionId: ds.session.sessionId,
@@ -8865,7 +8872,7 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
       ds.session.sessionId, sessionAnchorId(ds), readUrl, prevTitle,
       ds.lastScreenContent ?? '', previousStatus, effectiveCliId,
       prevMode, ds.streamCardNonce, ds.currentImageKey,
-      !!ds.adoptedFrom, false, localeForBot(ds.larkAppId), previousUsageLimit,
+      cardAdoptMode(ds), false, localeForBot(ds.larkAppId), previousUsageLimit,
       writableTerminalLinkFor(ds),
       isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
       getDaemonStreamingCardUsageSnapshot(ds, effectiveCliId, { fresh: true }),
@@ -39510,6 +39517,23 @@ async function handleScheduleMessageTriggerInbound(
   });
 }
 
+/** Ingress-gap 的只读候选预判：复用实时任务匹配，不认领、不回复、不执行。 */
+function hasScheduleMessageTriggerInbound(
+  input: Parameters<NonNullable<EventHandlers['hasScheduleMessageTrigger']>>[0],
+): boolean {
+  const appId = input.larkAppId;
+  const store = scheduleAuthorityStore;
+  if (!store || !store.isInitialized(appId)) return false;
+  if (evaluateBotTalk(appId, input.chatId, input.sender.openId ?? input.sender.appId,
+    input.sender.unionId, input.sender.appId).reason === 'blocked') return false;
+  const tasks = scheduler.getRuntimeTasks().filter(task => (task.larkAppId ?? appId) === appId);
+  // content 省略只用于卡片 hydrate 前的 sender/chat 可能性；空字符串仍是
+  // 精确匹配，不能把无正文消息绕过 includeKeywords。
+  return (input.content === undefined
+    ? matchMessageTriggerSenderTasks(tasks, input)
+    : matchMessageTriggerTasks(tasks, input)).length > 0;
+}
+
 async function handleDocComment(ctx: DocCommentContext): Promise<boolean> {
   return withBotTurnAdmission(
     ctx.larkAppId,
@@ -43790,6 +43814,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       handlePrincipalLaneMessage: (data, ctx, ownsSession) =>
         handlePrincipalLaneLiveMessage(data, ctx, ownsSession),
       handleScheduleMessageTrigger: input => handleScheduleMessageTriggerInbound(input),
+      hasScheduleMessageTrigger: input => hasScheduleMessageTriggerInbound(input),
       handleBotAdded: (chatId, operatorOpenId, appId) => withBotTurnAdmission(
         appId,
         () => handleBotAdded(chatId, operatorOpenId, appId),

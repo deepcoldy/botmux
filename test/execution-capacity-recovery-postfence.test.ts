@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -95,9 +96,9 @@ function receipt(ds: DaemonSession): ExecutionCapacityRecoveryReceipt {
 }
 function committed() {
   observer ??= originalOpen(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'), { readOnly: true });
-  const hit = observer.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string } | undefined;
+  const ledger = readIndependentCapacityLedger(observer);
   const rows = observer.prepare('SELECT session_id, row FROM sessions').all() as { session_id: string; row: string }[];
-  return { state: hit ? JSON.parse(hit.value) : null, rows: Object.fromEntries(rows.map(r => [r.session_id, JSON.parse(r.row)])) };
+  return { state: ledger ?? null, rows: Object.fromEntries(rows.map(r => [r.session_id, JSON.parse(r.row)])) };
 }
 function other(ds: DaemonSession, operation: Record<string, unknown>) {
   expect(meter.activeTransactions(), 'cross-process barriers must be outside every SQLite transaction').toBe(0);
@@ -543,13 +544,11 @@ describe('RECOVERY real recovery disposition and native FIFO controls', () => {
   });
 });
 
-const FENCE_FAULT = `CREATE TRIGGER recovery_fence_fault BEFORE UPDATE ON executing_session_capacity
-  WHEN EXISTS (SELECT 1 FROM json_each(OLD.value, '$.records') o JOIN json_each(NEW.value, '$.records') n ON n.key=o.key
-    WHERE json_extract(o.value, '$.recoveryFence') IS NULL AND json_extract(n.value, '$.recoveryFence') IS NOT NULL)
+const FENCE_FAULT = `CREATE TRIGGER recovery_fence_fault BEFORE UPDATE ON execution_capacity_records
+  WHEN json_extract(OLD.row, '$.recoveryFence') IS NULL AND json_extract(NEW.row, '$.recoveryFence') IS NOT NULL
   BEGIN SELECT RAISE(ABORT, 'recovery-native-fence-abort'); END`;
-const RELEASE_FAULT = `CREATE TRIGGER recovery_release_fault BEFORE UPDATE ON executing_session_capacity
-  WHEN EXISTS (SELECT 1 FROM json_each(OLD.value, '$.records') o JOIN json_each(NEW.value, '$.records') n ON n.key=o.key
-    WHERE json_extract(o.value, '$.token') IS NOT NULL AND json_extract(n.value, '$.token') IS NULL)
+const RELEASE_FAULT = `CREATE TRIGGER recovery_release_fault BEFORE UPDATE ON execution_capacity_records
+  WHEN OLD.token IS NOT NULL AND NEW.token IS NULL
   BEGIN SELECT RAISE(ABORT, 'recovery-native-release-abort'); END`;
 describe('RECOVERY native SQL recovery commit and rollback boundaries', () => {
   it('SQL-fence-abort: exact native SQL fault rolls back fence and projection and permits no external probe', async () => {

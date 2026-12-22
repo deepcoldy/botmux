@@ -14,12 +14,16 @@ export interface FleetProcessAttestation {
   processStart: string;
   /** Present only for legacy rows whose ownership was established by command. */
   commandLine?: string;
+  /** Exact Linux NUL-delimited evidence when the flattened command is ambiguous. */
+  commandArgv?: readonly string[];
   pidNamespace?: string;
 }
 
 export interface FleetProcessIdentityRuntime {
   readIdentity(pid: number, recordedProcessStart?: string, timeoutMs?: number): string | undefined;
   readCommandLine(pid: number, timeoutMs?: number): string | undefined;
+  /** Optional exact argument vector; production currently provides it on Linux. */
+  readArgv?(pid: number, timeoutMs?: number): readonly string[] | undefined;
   /** Optional combined birth-identity + command-line probe (reduces POSIX `ps` spawns). */
   readIdentityAndCommandLine?(
     pid: number,
@@ -89,6 +93,19 @@ function systemPsBin(): string | undefined {
   return undefined;
 }
 
+export function readFleetProcessArgv(pid: number): readonly string[] | undefined {
+  if (process.platform !== 'linux' || !Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  try {
+    const parts = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+    // /proc normally has one trailing NUL. Remove that terminator only; an
+    // additional empty element is a real empty argument and must survive.
+    if (parts.at(-1) === '') parts.pop();
+    return parts;
+  } catch {
+    return undefined;
+  }
+}
+
 export function readFleetProcessCommandLine(
   pid: number,
   timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
@@ -128,6 +145,7 @@ export function readFleetProcessCommandLine(
 export const fleetProcessIdentityRuntime: FleetProcessIdentityRuntime = {
   readIdentity: readFleetDurableProcessIdentity,
   readCommandLine: readFleetProcessCommandLine,
+  readArgv: readFleetProcessArgv,
   readIdentityAndCommandLine: readPosixFleetProcessSnapshot,
   readPidNamespace(pid): string | undefined {
     if (process.platform !== 'linux') return undefined;
@@ -282,6 +300,10 @@ export function captureFleetProcessIdentity(
   };
 }
 
+function sameFleetProcessArgv(left: readonly string[], right: readonly string[] | undefined): boolean {
+  return right !== undefined && left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
 export function signalAttestedFleetProcess(
   target: FleetProcessAttestation,
   signal: NodeJS.Signals,
@@ -290,6 +312,8 @@ export function signalAttestedFleetProcess(
   if (runtime.readIdentity(target.pid, target.processStart) !== target.processStart) return false;
   if (target.pidNamespace && runtime.readPidNamespace(target.pid) !== target.pidNamespace) return false;
   if (target.commandLine !== undefined && runtime.readCommandLine(target.pid) !== target.commandLine) return false;
+  if (target.commandArgv !== undefined
+    && !sameFleetProcessArgv(target.commandArgv, runtime.readArgv?.(target.pid))) return false;
   // Narrow the remaining PID-reuse window once more after the command read. A
   // true atomic guarantee would require pidfd (not exposed by Node/Bun); this
   // second generation check prevents a replacement during either read from

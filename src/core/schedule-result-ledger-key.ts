@@ -41,3 +41,13 @@ export function scheduleResultTargetTurnId(
 ): string {
   return `${scheduleResultTargetKeyPrefix(turnId, target, responseKind)}:${shortHash(contentIdentity, 12)}`;
 }
+
+/** Stable synthetic ledger key used only to serialize publications for one
+ * turn/target. Serializing different content keys lets their durable event
+ * timestamps establish a total order even when the wall clock ties or moves back. */
+export function scheduleResultTargetSerializationTurnId(
+  turnId: string,
+  target: ScheduleResultTarget,
+): string {
+  return `${scheduleResultTargetKeyPrefix(turnId, target, 'final')}:serialization`;
+}

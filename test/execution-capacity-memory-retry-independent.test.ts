@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -64,8 +65,7 @@ const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value
 function note(step: string, value: Record<string, unknown>) { evidence.push({ step, ...structuredClone(value) }); }
 function committed(ds: DaemonSession) {
   observer ??= openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'), { readOnly: true });
-  const hit = observer.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string };
-  return JSON.parse(hit.value).records[ds.session.sessionId];
+  return readIndependentCapacityLedger(observer).records[ds.session.sessionId];
 }
 function make(label: string, history = false): DaemonSession {
   const n = ++nextRow;
@@ -291,8 +291,8 @@ describe('memory retry independent adversarial probes', () => {
     const ds = make('rollback-restart'); const { receipt, request } = admit(ds, 'rollback-restart');
     const before = committed(ds); const projection = structuredClone(ds.session.executionCapacity);
     const db = openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
-    db.exec(`CREATE TRIGGER independent_refuse_memory_defer BEFORE UPDATE ON executing_session_capacity
-      WHEN instr(NEW.value, 'host_memory') > 0 BEGIN SELECT RAISE(ABORT, 'independent deferral write failure'); END`);
+    db.exec(`CREATE TRIGGER independent_refuse_memory_defer BEFORE UPDATE ON execution_capacity_records
+      WHEN instr(NEW.row, 'host_memory') > 0 BEGIN SELECT RAISE(ABORT, 'independent deferral write failure'); END`);
     try { expect(() => capacity.deferExecutionCapacityStart(APP, ds.session.sessionId, receipt, Date.now(), 30000)).toThrow('independent deferral write failure'); }
     finally { db.exec('DROP TRIGGER independent_refuse_memory_defer'); db.close(); }
     expect(committed(ds)).toEqual(before); expect(ds.session.executionCapacity).toEqual(projection); expect(held()).toHaveLength(1);

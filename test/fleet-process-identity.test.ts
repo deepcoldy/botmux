@@ -137,6 +137,37 @@ describe('fleet process identity', () => {
     expect(kill).toHaveBeenCalledWith(61, 'SIGTERM');
   });
 
+  it('revalidates exact argv evidence before signalling', () => {
+    const commandArgv = ['dingtalk', '--config', '/tmp/root with space/config.json'];
+    const deps = runtime(['boot-a:123', 'boot-a:123'], ['/opt/botmux dingtalk --config /tmp/root with space/config.json']);
+    deps.readArgv = vi.fn(() => commandArgv);
+    const kill = vi.spyOn(process, 'kill').mockImplementation((() => true) as typeof process.kill);
+    expect(signalAttestedFleetProcess(
+      { pid: 61, processStart: 'boot-a:123', commandLine: '/opt/botmux dingtalk --config /tmp/root with space/config.json', commandArgv },
+      'SIGTERM', deps,
+    )).toBe(true);
+    expect(deps.readArgv).toHaveBeenCalledOnce();
+    expect(kill).toHaveBeenCalledWith(61, 'SIGTERM');
+  });
+
+  it('does not signal when exact argv evidence changes or cannot be re-read', () => {
+    const commandArgv = ['dingtalk', '--config', '/tmp/root with space/config.json'];
+    const target = {
+      pid: 61, processStart: 'boot-a:123',
+      commandLine: '/opt/botmux dingtalk --config /tmp/root with space/config.json', commandArgv,
+    };
+    for (const readArgv of [
+      () => ['dingtalk', '--config', '/tmp/other/config.json'],
+      () => undefined,
+    ]) {
+      const deps = runtime(['boot-a:123', 'boot-a:123'], ['/opt/botmux dingtalk --config /tmp/root with space/config.json']);
+      deps.readArgv = readArgv;
+      const kill = vi.spyOn(process, 'kill').mockImplementation((() => true) as typeof process.kill);
+      expect(signalAttestedFleetProcess(target, 'SIGTERM', deps)).toBe(false);
+      expect(kill).not.toHaveBeenCalled();
+    }
+  });
+
   it('uses a recorded legacy format for both inspection and signal attestation', () => {
     const legacy = 'Fri Nov 27 19:32:34 2026';
     const deps: FleetProcessIdentityRuntime = {

@@ -9,7 +9,7 @@ import { readGlobalConfig } from '../../global-config.js';
 import { resolveExecutionConcurrencyPolicy } from '../../core/execution-capacity-policy.js';
 import { requestExecutionCapacityQueueWake } from '../../core/worker-pool.js';
 import { registerExecutionCapacitySubjectDriver } from '../../core/execution-capacity-drivers.js';
-import { freezeOwnedExecutionCreatorBirth, readOwnedAuthorizedRunCreatorBirth, executionCapacityOwnedBotId, readExecutionCapacityState } from '../../services/session-store.js';
+import { freezeOwnedExecutionCreatorBirth, readOwnedAuthorizedRunCreatorBirth, executionCapacityOwnedBotId, readExecutionCapacityState, readExecutionCapacityRecord } from '../../services/session-store.js';
 import { admitExecutionCapacity, cancelWaitingExecutionCapacity, transitionExecutionCapacitySubject, type ExecutionCapacityRecord } from '../../services/execution-capacity.js';
 import { logger } from '../../utils/logger.js';
 import { withFileLockSync } from '../../utils/file-lock.js';
@@ -151,7 +151,7 @@ export function createBotmuxExecutionCapacityPort(receiverBot: string, options: 
   const assertAuthority = () => {
     if (executionCapacityOwnedBotId() !== receiverBot || config.session.dataDir !== root) throw new Error('receiving capacity authority changed');
   };
-  const recordFor = (id: string) => { assertAuthority(); return readExecutionCapacityState(receiverBot)?.records[id]; };
+  const recordFor = (id: string) => { assertAuthority(); return readExecutionCapacityRecord(receiverBot, id); };
   const observe = (grant: ExecutionCapacityGrant, operation: () => void): boolean => {
     const entries = pending.get(grant.token);
     if (entries) { entries.push(operation); ensureRetryTimer(); return false; }

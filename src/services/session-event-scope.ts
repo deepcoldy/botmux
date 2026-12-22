@@ -141,6 +141,17 @@ export class WorkerSessionEventScope {
     this.rememberExecution(state.ref, binding);
     return true;
   }
+  /** A cold worker has no local submission. Only an accepted execution moved
+   * by the host to this exact live runtime may carry its standalone note. */
+  canSubmitDeploymentNote(turnId: string, nativeSessionId: string): boolean {
+    const execution = this.executionForTurn(turnId);
+    const binding = this.current;
+    if (!execution || execution.dispatchAttempt !== undefined || !binding?.runtime || binding.authorizationPending
+      || binding.identity?.proof !== 'process_start' || binding.identity.nativeSessionId !== nativeSessionId
+      || this.submissions.has(this.turnKey(turnId))) return false;
+    const state = this.admissionStates.get(execution.executionId);
+    return state?.phase === 'accepted' && sameExecution(state.ref, execution) && sameRuntime(state.runtime, binding.runtime);
+  }
   canSubmitContinuation(turnId: string, execution: ExecutionRef): boolean {
     const key = this.turnKey(turnId, execution.dispatchAttempt);
     const current = this.current;

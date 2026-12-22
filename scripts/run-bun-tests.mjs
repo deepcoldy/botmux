@@ -486,6 +486,17 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // while the same file passes 4/4 serially on the merged tree. Same sibling
   // process-tree starvation as worker-dsh-turn; pin to the serial tail.
   'test/worker-agy-acp.integration.test.ts',
+  // worker-doubao-acp spawns a real Worker + node-pty + doubao ACP runner +
+  // fake ACP peer per case; the first PTY case streams ~14KB of multibyte text
+  // through the PTY and its condition wait is a wall budget that the shard
+  // cold-start herd starves. It fired at 20.4-20.6s on hosted run
+  // 50470767006 bun 3/12 (issue #5647) and recurred on run 50568594575 bun
+  // 3/12 (PR #5701 head d826699), while the same file passes 5/5 alone in
+  // ~16s. Same sibling process-tree starvation as worker-dsh-turn and
+  // worker-agy-acp; remove overlap with the serial tail instead of relying on
+  // the widened budget alone. The 45s budget stays as host-load margin and the
+  // early-exit guard keeps worker crashes failing fast.
+  'test/worker-doubao-acp.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))

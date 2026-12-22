@@ -1073,6 +1073,39 @@ describe('session application identity route', () => {
     expect(await run(['docs', '+fetch', '--as=user'])).toMatchObject({ code: user.code, out: user.out });
     expect(await run(['docs', '+fetch', '--profile=cli_other'])).toMatchObject({ code: passthrough.code, out: passthrough.out });
   });
+  it.skipIf(process.platform !== 'linux')('shows transient non-reauthorization guidance through the real lark-tool runner on scan timeout', async () => {
+    vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockImplementation(async input => {
+      input.onRefusal?.('scan_budget_exceeded');
+      return { ok: false, reason: 'peer_unresolved' };
+    });
+    const real = join(dir, 'real-lark');
+    writeFileSync(real, '#!/usr/bin/env node\n' + fakeLarkHelpScript());
+    chmodSync(real, 0o755);
+    binding.realBinary = real;
+    writeFileSync(larkToolBindingPath(dir, 'tool-session'), JSON.stringify(binding), { mode: 0o600 });
+    const child = spawnTsScript(join(process.cwd(), 'src/lark-tool-runner.ts'), [
+      '--binding', larkToolBindingPath(dir, 'tool-session'), '--', 'docs', '+fetch', '--as=user',
+    ], {
+      env: { ...process.env, BOTMUX_DAEMON_IPC_PORT: String(ipc!.port) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '', err = '';
+    child.stdout!.on('data', chunk => { out += chunk; });
+    child.stderr!.on('data', chunk => { err += chunk; });
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    expect(code, err).toBe(77);
+    expect(out).toBe('');
+    expect(err).toContain('current_execution_unverified [reason=peer_scan_timeout]');
+    expect(err.trim().split('\n')).toHaveLength(3);
+    expect(err).not.toMatch(/\/login|auth request|OAuth/i);
+    expect(err).not.toContain('No current requesting user');
+    expect(err).not.toContain('scan_budget_exceeded');
+    expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+  });
+
   it('BOTMUX_AS picks one speaker of a multi-speaker turn; the default stays the turn principal after a merge', async () => {
     useCurrentProcessPeerFixture();
     session.session.rootMessageId = 'om_root';

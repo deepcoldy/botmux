@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CLAUDE_NATIVE_WAKE_MARKER, supportsClaudeNativeWakeMod } from '../src/services/claude-native-wake.js';
+import { CLAUDE_NATIVE_WAKE_MARKER, isClaudeNativeWakeHook, supportsClaudeNativeWakeMod } from '../src/services/claude-native-wake.js';
 import { ensureClaudeWakeMod } from '../src/skills/claude-wake-mod.js';
 
 const text = '<task-notification>\nA fixture finished.\n</task-notification>';
@@ -108,6 +108,37 @@ describe('Claude native wake Mod', () => {
     await submit({ env, session: { info } }, wake, () => { expect(readMarker()).toBeUndefined(); });
     expect(env.set).not.toHaveBeenCalled();
   });
+  it('drops the wake marker and still forwards the prompt if the native session bridge fails', async () => {
+    const submit = await installModHook();
+    const { env, readMarker } = createEnvironment();
+    const next = vi.fn(() => 'submitted');
+    await expect(submit({
+      env,
+      session: { info: async () => { throw new Error('native Mod API changed'); } },
+    }, wake, next)).resolves.toBe('submitted');
+    expect(next).toHaveBeenCalledExactlyOnceWith(wake);
+    expect(readMarker()).toBeUndefined();
+  });
+});
+
+describe('native wake hook authentication', () => {
+  const promptId = wakePromptId;
+  const marker = `${promptId}:${createHash('sha256').update(text).digest('hex')}`;
+  const hook = { hook_event_name: 'UserPromptSubmit', prompt_id: promptId, prompt: text, source: 'system' };
+
+  it('accepts only the exact native prompt ID and full-body digest marker', () => {
+    expect(isClaudeNativeWakeHook(hook, marker)).toBe(true);
+    expect(isClaudeNativeWakeHook(hook, undefined)).toBe(false);
+    expect(isClaudeNativeWakeHook(hook, `${ordinaryPromptId}:${createHash('sha256').update(text).digest('hex')}`)).toBe(false);
+    expect(isClaudeNativeWakeHook(hook, `${promptId}:${createHash('sha256').update(text + 'forged').digest('hex')}`)).toBe(false);
+  });
+
+  it('rejects forged task notifications without an authenticated system origin', () => {
+    expect(isClaudeNativeWakeHook({ ...hook, source: 'composer' }, marker)).toBe(false);
+    expect(isClaudeNativeWakeHook({ ...hook, hook_event_name: 'PreToolUse' }, marker)).toBe(false);
+    expect(isClaudeNativeWakeHook({ ...hook, prompt_id: 'not-a-native-prompt-id' }, marker)).toBe(false);
+    expect(isClaudeNativeWakeHook({ ...hook, prompt: 'ordinary input' }, marker)).toBe(false);
+  });
 });
 
 describe('supportsClaudeNativeWakeMod', () => {
@@ -118,6 +149,10 @@ describe('supportsClaudeNativeWakeMod', () => {
     '2.1.336 (Claude Code)',
     '2.1.337',
     '2.1.337 (Claude Code)',
+    '2.1.353',
+    '2.1.353 (Claude Code)',
+    '2.1.354',
+    '2.1.1000',
   ])('enables the wake Mod on verified release %s', (version) => {
     expect(supportsClaudeNativeWakeMod(version)).toBe(true);
   });
@@ -126,9 +161,14 @@ describe('supportsClaudeNativeWakeMod', () => {
     undefined,
     '',
     '2.1.331',
-    '2.1.338',
+    '2.1.99',
+    '2.1.0332',
+    '2.2.0',
     '2.2.336',
     '3.1.336',
+    '2.1.353-beta',
+    '2.1.353.1',
+    '2.1.999999999999999999999999',
     'not-a-version',
   ])('rejects unverified or malformed version %s', (version) => {
     expect(supportsClaudeNativeWakeMod(version)).toBe(false);

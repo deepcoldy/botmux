@@ -154,8 +154,8 @@ describe('live persistent execution observation after restart', () => {
     };
     await send({ type: 'runtime_binding_started', bindingId: 'observer-runtime' });
     const db = failFirstCommit ? openDatabaseSyncOrThrow(join(dataDir, 'session-stores', APP, 'sessions.db')) : undefined;
-    db?.exec(`CREATE TRIGGER fail_observer_capacity BEFORE UPDATE ON executing_session_capacity
-      WHEN json_extract(NEW.value, '$.records."${ds.session.sessionId}".workerGeneration') = 2
+    db?.exec(`CREATE TRIGGER fail_observer_capacity BEFORE UPDATE ON execution_capacity_records
+      WHEN NEW.session_id = '${ds.session.sessionId}' AND json_extract(NEW.row, '$.workerGeneration') = 2
       BEGIN SELECT RAISE(ABORT, 'injected observer capacity failure'); END;`);
     await send({ type: 'runtime_binding', bindingId: 'observer-runtime', identity: cliIdentity });
     if (db) {

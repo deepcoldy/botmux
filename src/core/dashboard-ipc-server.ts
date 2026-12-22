@@ -220,7 +220,7 @@ import { isLoopbackPeer } from '../utils/loopback-peers.js';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleReasoningEffort } from '../services/schedule-store.js';
 import { queryScheduleRunLogs } from '../services/schedule-run-log-store.js';
-import { buildScheduleRunSessionIndex, refreshScheduleRunSession, scheduleRunKey } from '../services/schedule-run-sessions.js';
+import { buildScheduleRunSessionIndex, refreshScheduleRunSession, scheduleRunKey, withDeferredTopicBinding } from '../services/schedule-run-sessions.js';
 import {
   resolveSchedulePrecondition,
   schedulePreconditionTrustedFilesRoot,
@@ -432,6 +432,7 @@ import { groupContextSettingsStorePath } from '../services/group-context-setting
 import { buildSafeInsightConversation, buildSafeInsightOverview, buildSafeInsightReport, buildSafeInsightTurnDetail } from '../services/insight/report.js';
 import type { InsightConversationRole, InsightDetail, InsightSeverity, SafeSpanTag } from '../services/insight/types.js';
 import { parseSessionTurnsPage, readSessionTurns } from '../services/session-turns.js';
+import { readLocalSessionHistory } from '../dashboard/session-history-local.js';
 import { readRawConfig, findEntryIndex, requireConfigPath, rmwBotEntry, currentBotConfigInvariantContext } from '../services/config-store.js';
 import {
   findQuotaFallbackCycle,
@@ -465,7 +466,7 @@ import {
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
 import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
-import { isSharedAdoptSession } from './shared-adopt.js';
+import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
 import { dismissSessionGroup, type DismissResult } from './dismiss-command.js';
 import { cleanupDismissWorktrees } from './worktree-cleanup-run.js';
@@ -2598,6 +2599,13 @@ function describeLoopbackPeerRefusal(input: {
   return { reason: 'peer_lineage_unproven', detail };
 }
 
+/** Public wire reasons never expose procfs paths, PIDs, FD counts or host load.
+ * Only the exact monotonic scan deadline detail gets the transient variant. */
+function peerUnresolvedResponseReason(detail: string | undefined): 'peer_unresolved' | 'peer_scan_timeout' {
+  return detail === 'scan_budget_exceeded' || detail === 'peer_unresolved: scan_budget_exceeded'
+    ? 'peer_scan_timeout' : 'peer_unresolved';
+}
+
 /** Bounded, rate-limited diagnostic logging for managed-origin / --as user 403
  *  refusals. Never prints unknown caller-supplied sessionIds or capability
  *  tokens, mirroring {@link logIdentityRouteRefusal}. */
@@ -2743,9 +2751,10 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       : peerResolveDetail && peerResolveDetail !== peer.reason
         ? `${peer.reason}: ${peerResolveDetail}`
         : peer.reason;
-    if (requestedAs === undefined) return sessionFallback('peer_unresolved', detail);
-    logIdentityRouteRefusal(sessionId, tool, 'peer_unresolved', detail);
-    return jsonRes(res, 403, blocked('peer_unresolved'));
+    const responseReason = peerUnresolvedResponseReason(detail);
+    if (requestedAs === undefined) return sessionFallback(responseReason, detail);
+    logIdentityRouteRefusal(sessionId, tool, responseReason, detail);
+    return jsonRes(res, 403, blocked(responseReason));
   }
   let proofRefusal: string | undefined;
   const executionInput: CurrentTurnPeerAttestationInput = {
@@ -4395,6 +4404,7 @@ const deferredTopicClaims = new DeferredTopicClaimRegistry({
   writeBinding: binding => writeDeferredTopicBinding(config.session.dataDir, binding),
   lookupRoot: async (larkAppId, rootMessageId) => deferredTopicRootFactsFromDetail(
     await getMessageDetail(larkAppId, rootMessageId, { userCardContent: false, timeoutMs: 10_000 }),
+    rootMessageId,
   ),
 });
 
@@ -5472,7 +5482,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/restart', async (_req, res, params) =
   }
   // Adopt/observed sessions: botmux never owned the CLI — restarting would kill
   // the user's real tmux/zellij pane. Hard-reject (the worker self-guards too).
-  if (ds.adoptedFrom || ds.initConfig?.adoptMode) {
+  if (blocksAdoptRestart(ds)) {
     return jsonRes(res, 409, { ok: false, error: 'adopt_restart_unsupported' });
   }
   // Every REMOTE backend owns a remote lineage that destroy + respawn would
@@ -7306,10 +7316,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const fallback = await sessionPrincipalLarkUser();
     if (fallback) return jsonRes(res, ...fallback);
     const peerUnverified = requirePeerProof && (!!ds?.managedTurnOrigin?.turnId || !!ephemeralWorkflow) && !execution;
+    const peerDiag = peerUnverified
+      ? describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal: peerProofRefusal }) : undefined;
+    const transientPeerReason = peerDiag?.reason === 'peer_unresolved'
+      && peerUnresolvedResponseReason(peerDiag.detail) === 'peer_scan_timeout' ? 'peer_scan_timeout' : undefined;
     if (typeof logOriginAuthRefusal === 'function') {
-      if (peerUnverified) {
-        const diag = describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal: peerProofRefusal });
-        logOriginAuthRefusal(params.sessionId, 'lark_tool_user', diag.reason, ds, diag.detail);
+      if (peerDiag) {
+        logOriginAuthRefusal(params.sessionId, 'lark_tool_user', peerDiag.reason, ds, peerDiag.detail);
       } else {
         logOriginAuthRefusal(params.sessionId, 'lark_tool_user', 'no_live_origin', ds);
       }
@@ -7319,6 +7332,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       error: peerUnverified
         ? 'current_execution_unverified'
         : 'No current requesting user; --as user requires their authorization',
+      ...(transientPeerReason ? { reason: transientPeerReason } : {}),
     });
   }
   const identityTurnId = liveOrigin?.identityTurnId;
@@ -10382,7 +10396,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/cd', async (req, res, params) => {
   }
   // Adopt/observed 会话是收编的用户自有 pane——注入或冷重启都会打断用户自己的
   // 终端会话。与 /suspend、/restart、/slash 同款排除。
-  if (ds.adoptedFrom || ds.initConfig?.adoptMode) {
+  if (isSharedAdoptSession(ds) || blocksAdoptRestart(ds)) {
     return jsonRes(res, 409, { ok: false, error: 'adopt_cd_unsupported' });
   }
   // Remote retirement (Riff AND Mojo) is intentionally refused without
@@ -11422,6 +11436,7 @@ setSessionHistoryLiveObserver(observation => {
 });
 
 const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
+  readLocalHistory: (session, params) => readLocalSessionHistory(session, params, config.session.dataDir),
   findSessionRecord: sessionId => findSessionRecord(sessionId),
   resolveAppId: session => session.larkAppId || cachedLarkAppId || undefined,
   isTransportEnabled: (session, appId) => {
@@ -13084,12 +13099,11 @@ ipcRoute('GET', '/api/schedules/:id/logs', (req, res, p) => {
       // Materialized deferred-topic bindings outlive in-memory session eviction;
       // cache one read per session and compare the exact root.
       const bindingCache = new Map<string, ReturnType<typeof readDeferredTopicBinding>>();
-      const bindingMatchesRoot = (sessionId: string, rootMessageId?: string): boolean => {
-        if (!rootMessageId) return false;
+      const bindingFor = (sessionId: string) => {
         if (!bindingCache.has(sessionId)) {
           bindingCache.set(sessionId, readDeferredTopicBinding(config.session.dataDir, sessionId));
         }
-        return bindingCache.get(sessionId)?.rootMessageId === rootMessageId;
+        return bindingCache.get(sessionId);
       };
       result.logs = result.logs.map(entry => {
         const locations = entry.sessions
@@ -13099,11 +13113,9 @@ ipcRoute('GET', '/api/schedules/:id/logs', (req, res, p) => {
           const refreshed = refreshScheduleRunSession(location, byId.get(location.sessionId), appId);
           // Alias evidence is computed in refresh; the sidecar binding covers
           // sessions no longer held in the in-memory store.
-          const topicBound = refreshed.topicBound === true
-            || bindingMatchesRoot(location.sessionId, refreshed.rootMessageId);
+          const binding = refreshed.rootMessageId ? bindingFor(location.sessionId) : undefined;
           return {
-            ...refreshed,
-            ...(topicBound ? { topicBound: true as const } : {}),
+            ...withDeferredTopicBinding(refreshed, binding, appId),
             brand: getBotBrand(appId),
           };
         }) };
@@ -13126,7 +13138,7 @@ ipcRoute('GET', '/api/schedules/:id/logs', (req, res, p) => {
 // schedule. This route deliberately has no task id: it only reads the selected
 // file (if any) and invokes the existing bounded Bash runner. Consequently it
 // cannot dispatch a model, advance repeat/once accounting, or write task logs.
-ipcRoute('POST', '/api/schedules/precondition/test', async (req, res) => {
+ipcRoute('POST', '/api/schedules/precondition/test', requireBoundBot(async (req, res) => {
   let body: unknown;
   try {
     body = await readJsonBody(req);
@@ -13154,9 +13166,24 @@ ipcRoute('POST', '/api/schedules/precondition/test', async (req, res) => {
   let workingDir = draft.workingDir;
   if (workingDir === undefined) {
     // An unsaved task has no directory yet: test where POST /api/schedules will put it.
+    // Use the create route's parser so the primary target and its oncall directory
+    // resolve identically. A present-but-invalid target is rejected as creation
+    // rejects it; only "no target supplied at all" keeps the Bot-default fallback.
+    const targets = parseScheduleChatTargets(draft, false);
+    if (targets && !targets.ok) {
+      return jsonRes(res, 400, {
+        ok: false,
+        result: 'error',
+        errorCode: 'invalid_field',
+        error: `Invalid chat target: ${targets.field}`,
+        field: targets.field,
+        durationMs: 0,
+        additionalPrompt: false,
+      });
+    }
     const resolved = resolveDashboardScheduleWorkingDir(
       cachedLarkAppId,
-      typeof draft.chatId === 'string' && draft.chatId.trim() ? draft.chatId.trim() : undefined,
+      targets ? targets.chatId : undefined,
     );
     if (!resolved.ok) {
       return jsonRes(res, 400, {
@@ -13235,7 +13262,7 @@ ipcRoute('POST', '/api/schedules/precondition/test', async (req, res) => {
       additionalPrompt: false,
     });
   }
-});
+}, NOT_BOUND_BODY.okFalse));
 
 ipcRoute('POST', '/api/schedules/:id/run',    (_req, res, p) => jsonRes(res, 200, scheduler.runNow(p.id)));
 ipcRoute('POST', '/api/schedules/:id/pause',  (_req, res, p) => jsonRes(res, 200, scheduler.setEnabled(p.id, false)));

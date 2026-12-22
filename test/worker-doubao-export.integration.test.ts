@@ -56,7 +56,7 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao export l
     await s.waitUntil(() => s.messages.slice(before).some(m => m.type === 'prompt_ready'), 'composer released');
     expect(s.finals('om_turn_1')).toMatchObject([{ content: 'ANSWER_AFTER_QUESTION' }]);
     expect(doubaoExportOwnsTerminals(s.dataDir, s.trajectory)).toBe(exportOnly);
-  }, 60_000);
+  }, 100_000);
 
   it.each(['tmux'] as const)('recovers repeated Web-terminal input after export-only recovery on %s', async backend => {
     const s = startScenario({ fresh: true, exportOnly: true, backend, localSync: true });

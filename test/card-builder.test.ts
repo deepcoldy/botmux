@@ -1150,6 +1150,17 @@ describe('buildSessionCard', () => {
     expect(card.header.title.content).not.toContain('ou_x');
   });
 
+  it.each(['codex', 'antigravity'] as const)('offers restart and disconnect for managed %s clients', cli => {
+    for (const card of [
+      buildSessionCard(SID, ROOT, URL, TITLE, cli, true, 'shared-client'),
+      buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle', cli, 'hidden', 'nonce', undefined, 'shared-client'),
+    ]) {
+      expect(card).toContain('"action":"restart"');
+      expect(card).toContain('"action":"disconnect"');
+      expect(card).not.toContain('"action":"close"');
+    }
+  });
+
   it('should default to "Claude" display name when cliId is omitted', () => {
     // The cliName is used in the restart button text; without showManageButtons
     // we won't see it, but with showManageButtons we can verify it.

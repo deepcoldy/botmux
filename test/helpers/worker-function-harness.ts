@@ -55,6 +55,7 @@ import {
 } from '../../src/utils/cli-usage-limit.js';
 import { isAntigravityIdleComposerScreen, supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { larkTransportEnabled } from '../../src/core/types.js';
+import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
 import { CompactCodexProgress, cotToolExitCode } from '../../src/services/codex-app-progress.js';
 import { isCodexFamilyCliId } from '../../src/adapters/cli/types.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
@@ -86,7 +87,10 @@ import {
 import { shouldAcceptAntigravityDiscoveredSessionId } from '../../src/services/antigravity-bridge-decision.js';
 import {
   antigravityDeferredPreservedFinalSuppressed,
+  antigravityFoldedSuccessorFinalCoversCandidate,
   antigravityPreviewSuppressedByFinalSend,
+  buildAntigravityDeferredPreservedBatch,
+  resolveAntigravityFoldedSuccessorFinalDelivery,
   shouldDeferAntigravityPreservedFinal,
   shouldEmitAntigravityBackgroundReply,
 } from '../../src/services/antigravity-background-reply.js';
@@ -671,6 +675,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'cotToolExitCode') return cotToolExitCode;
     if (key === 'isCodexFamilyCliId') return isCodexFamilyCliId;
     if (key === 'sessionLarkTransportEnabled') return larkTransportEnabled;
+    // spawnCliBody now uses the identity-aware predicate (private schedules and
+    // matching CLI headless keep tool identity). The bun source-slice harness must
+    // bind the real implementation or the free variable is undefined.
+    if (key === 'larkToolIdentityEnabled') return larkToolIdentityEnabled;
     // Both helpers need the caller's live state, including the current turn's
     // mutable accumulator when the timer or terminal flush fires.
     if (key === 'validatedLaunchEnv' || key === 'appendThinkingEntries') {
@@ -946,7 +954,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'drainAntigravityTranscript') return drainAntigravityTranscript;
     if (key === 'shouldAcceptAntigravityDiscoveredSessionId') return shouldAcceptAntigravityDiscoveredSessionId;
     if (key === 'antigravityDeferredPreservedFinalSuppressed') return antigravityDeferredPreservedFinalSuppressed;
+    if (key === 'antigravityFoldedSuccessorFinalCoversCandidate') return antigravityFoldedSuccessorFinalCoversCandidate;
     if (key === 'antigravityPreviewSuppressedByFinalSend') return antigravityPreviewSuppressedByFinalSend;
+    if (key === 'buildAntigravityDeferredPreservedBatch') return buildAntigravityDeferredPreservedBatch;
+    if (key === 'resolveAntigravityFoldedSuccessorFinalDelivery') return resolveAntigravityFoldedSuccessorFinalDelivery;
     if (key === 'shouldDeferAntigravityPreservedFinal') return shouldDeferAntigravityPreservedFinal;
     if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
     if (key === 'findCompletedAntigravityTurnIdsPaired') return findCompletedAntigravityTurnIdsPaired;

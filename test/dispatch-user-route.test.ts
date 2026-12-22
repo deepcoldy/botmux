@@ -1327,8 +1327,8 @@ describe('dispatch user IPC end-to-end identity binding', () => {
     const h = harness();
     deliverPassthrough(h, 'om_bot_card');
     const fromMessage = vi.fn(async () => messageSenderUnionIdFromDetail({
-      items: [{ sender: { sender_type: 'app', id_type: 'union_id', id: 'on_card_sender' } }],
-    }));
+      items: [{ message_id: 'om_bot_card', sender: { sender_type: 'app', id_type: 'union_id', id: 'on_card_sender' } }],
+    }, 'om_bot_card'));
     const fromContact = vi.fn(async () => 'on_click_operator');
     await expect(resolveDispatchSenderUnionId(
       h.ds.session, 'om_bot_card', 'cli_source', 'ou_alice', fromMessage, fromContact,

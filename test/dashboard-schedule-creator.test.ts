@@ -283,6 +283,74 @@ describe('daemon records the Dashboard Feishu-login person as creator', () => {
     expect(await response.json()).toMatchObject({ ok: true, result: 'pass' });
   });
 
+  it('resolves the oncall directory from chatIds when chatId is omitted', async () => {
+    const oncallDir = join(dir, 'oncall-project');
+    mkdirSync(oncallDir);
+    bot.config.oncallChats = [{ chatId: 'oc_target', workingDir: oncallDir }];
+
+    const response = await signed('POST', '/api/schedules/precondition/test', {
+      larkAppId: APP,
+      chatIds: ['oc_target'],
+      source: { kind: 'inline', script: `[ "$(pwd -P)" = ${JSON.stringify(realpathSync(oncallDir))} ] && printf 1 || printf 0` },
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, result: 'pass' });
+  });
+
+  it('rejects an empty chatIds array instead of discarding the valid chatId', async () => {
+    const oncallDir = join(dir, 'oncall-project');
+    mkdirSync(oncallDir);
+    bot.config.oncallChats = [{ chatId: 'oc_target', workingDir: oncallDir }];
+
+    const response = await signed('POST', '/api/schedules/precondition/test', {
+      larkAppId: APP,
+      chatId: 'oc_target',
+      chatIds: [],
+      source: { kind: 'inline', script: 'printf 1' },
+    });
+
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({
+      ok: false,
+      errorCode: 'invalid_field',
+      field: 'chatIds',
+    });
+  });
+
+  it('rejects contradictory chatId and chatIds instead of silently using the default directory', async () => {
+    const oncallDir = join(dir, 'oncall-project');
+    mkdirSync(oncallDir);
+    bot.config.oncallChats = [{ chatId: 'oc_target', workingDir: oncallDir }];
+
+    const response = await signed('POST', '/api/schedules/precondition/test', {
+      larkAppId: APP,
+      chatId: 'oc_target',
+      chatIds: ['oc_other'],
+      source: { kind: 'inline', script: 'printf 1' },
+    });
+
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({
+      ok: false,
+      errorCode: 'invalid_field',
+      field: 'chatId',
+    });
+  });
+
+  it('answers 503 when the daemon is not bound to a larkAppId', async () => {
+    setLarkAppId('');
+    try {
+      const response = await signed('POST', '/api/schedules/precondition/test', {
+        source: { kind: 'inline', script: 'printf 1' },
+      });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ ok: false, error: 'larkAppId_not_set' });
+    } finally {
+      setLarkAppId(APP);
+    }
+  });
+
   it('reports the missing Bot default directory when testing a new task precondition', async () => {
     bot.config.defaultWorkingDir = undefined;
 

@@ -606,6 +606,17 @@ describe('Card integration: full event flow', () => {
   // ── Scenario 4: restart / close actions ───────────────────────────────
 
   describe('Scenario 4: restart and close button actions', () => {
+    it.each([
+      { cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/codex.sock' },
+      { cliId: 'antigravity', sharedServer: { transport: 'agy-connect', serverFile: '/tmp/server', home: '/tmp' } },
+    ])('restarts the owned $cliId client from the card', async binding => {
+      const ds = makeDaemonSession();
+      Object.assign(ds.session, binding, { cliSessionId: 'native-id' });
+      const deps = makeDeps(new Map([[sessionKey(ROOT_ID, APP_ID), ds]]));
+      await handleCardAction(makeRestartEvent(ROOT_ID), deps, APP_ID);
+      expect(requestSessionRestart).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }), expect.anything());
+    });
+
     it('restart with live worker should send restart IPC message', async () => {
       const clientMod = await import('../src/im/lark/client.js');
       const workerSend = vi.fn();

@@ -226,8 +226,8 @@ describe('independent PTY recovery adversarial sequences', () => {
   it('ADV-HALF-WRITE: a committed recovery fence followed by failed release remains retryable and idempotent', () => {
     const db = openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
     const beforeToken = current().token!;
-    db.exec(`CREATE TRIGGER adversarial_release_fault BEFORE UPDATE ON executing_session_capacity
-      WHEN instr(OLD.value, '${beforeToken}') > 0 AND instr(NEW.value, '${beforeToken}') = 0
+    db.exec(`CREATE TRIGGER adversarial_release_fault BEFORE UPDATE ON execution_capacity_records
+      WHEN OLD.token = '${beforeToken}' AND NEW.token IS NULL
       BEGIN SELECT RAISE(ABORT, 'ADVERSARIAL_RELEASE_FAULT'); END`);
     try {
       expect(() => reconcile()).toThrow('ADVERSARIAL_RELEASE_FAULT');
