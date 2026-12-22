@@ -276,7 +276,7 @@ import {
   initialPiLaunchSessionTitle,
 } from './initial-native-rename.js';
 import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './reply-delivery.js';
-import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, substituteOwnerDeliveryDecision, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
+import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, prunedEvictedAdmittedAtMs, substituteOwnerDeliveryDecision, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
@@ -43140,28 +43140,26 @@ function setupWorkerHandlers(
         const otherTurnFinalDeliveredAtSamePosition = (): boolean => {
           if (msg.status !== 'completed') return false;
           // This turn's admission time. replyTargets is bounded and may have
-          // evicted an old in-flight turn; the prune watermark is the newest
-          // evicted timestamp and is never older than this turn's admission, so
-          // it stays a conservative lower bound (a later bound only narrows the
-          // match and can fail open, never suppress a real answer).
+          // evicted an old in-flight turn; recover its EXACT preserved admission
+          // from the prune record's evictedAt (never the max watermark, which can
+          // be newer than this turn and skip a valid late final).
           let sinceMs = Date.parse(ds.session.replyTargets?.[msg.turnId]?.updatedAt ?? '');
           if (!Number.isFinite(sinceMs)) {
-            sinceMs = Date.parse(ds.session.replyTargetsPrunedThrough ?? '');
+            const evictedAtMs = prunedEvictedAdmittedAtMs(ds.session.replyTargetsPrunedThrough, msg.turnId);
+            if (evictedAtMs !== undefined) sinceMs = evictedAtMs;
           }
           if (!Number.isFinite(sinceMs)) return false;
           try {
             const ledger = new TurnSendLedger(config.session.dataDir);
             const target = terminalReplyContext?.target;
             const inThread = terminalReplyContext?.inThread === true;
-            // Position root: an explicit thread/quote target; for a native-topic
-            // turn whose frozen target is plain, recover the topic root from the
-            // per-turn target or the session anchor. Undefined means top-level.
-            let expectedRoot = target && target.mode !== 'plain' ? target.rootMessageId : undefined;
-            if (!expectedRoot && inThread) {
-              expectedRoot = ds.session.replyTargets?.[msg.turnId]?.rootMessageId
-                || (ds.scope === 'chat' ? ds.session.rootMessageId : undefined)
-                || undefined;
-            }
+            // Position root: an explicit thread/quote target, else the per-turn
+            // root for a native-topic turn whose frozen target is plain. Never
+            // borrow the current session anchor: an old turn may belong to a
+            // different topic than the anchor the session has since moved to.
+            const expectedRoot = target && target.mode !== 'plain'
+              ? target.rootMessageId
+              : (inThread ? ds.session.replyTargets?.[msg.turnId]?.rootMessageId : undefined);
             for (const record of ledger.listFinalsForSession({
               larkAppId: ds.larkAppId,
               sessionId: msg.sessionId,
@@ -43210,9 +43208,12 @@ function setupWorkerHandlers(
         };
         // Drop this turn's deliberate-silence idle label once durable evidence
         // shows it was answered, so a late final cannot leave the card header
-        // stuck on 「判定无需回复」.
-        const clearOwnSilentIdleFlag = (): void => {
-          if (ds.silentIdleTurnId === msg.turnId) ds.silentIdleTurnId = undefined;
+        // stuck on 「判定无需回复」. Clearing only the flag is not enough: an
+        // already-rendered streaming card keeps the old label until repainted.
+        const clearSilentIdleAndRepaint = (): void => {
+          if (ds.silentIdleTurnId !== msg.turnId) return;
+          ds.silentIdleTurnId = undefined;
+          scheduleActiveRuntimePatch(ds);
         };
         const ledgerProvesAnswered = (): boolean => ownFinalAlreadyDelivered()
           || (terminalReplyContext?.requesterIsBot === true
@@ -43349,7 +43350,7 @@ function setupWorkerHandlers(
               && otherTurnFinalDeliveredAtSamePosition())
             || protectedReceiptBlocked();
           if (receiptNoLongerNeeded()) {
-            if (ledgerProvesAnswered()) clearOwnSilentIdleFlag();
+            if (ledgerProvesAnswered()) clearSilentIdleAndRepaint();
             return;
           }
           const posted = ds.silentReceiptTurnIds ?? (ds.silentReceiptTurnIds = new Set());
@@ -43375,7 +43376,7 @@ function setupWorkerHandlers(
             { uuid: silentTurnReceiptUuid(ds.session.sessionId, msg.turnId),
               beforeWrite: () => {
                 if (receiptNoLongerNeeded()) {
-                  if (ledgerProvesAnswered()) clearOwnSilentIdleFlag();
+                  if (ledgerProvesAnswered()) clearSilentIdleAndRepaint();
                   throw receiptSuppressedBeforeWrite;
                 }
                 if (requiresReply && answered()) throw receiptSuppressedBeforeWrite;
@@ -43469,14 +43470,13 @@ function setupWorkerHandlers(
               if (ownFinalAlreadyDelivered()) {
                 kind = 'completed';
                 // The synchronous idle label may already be set; this turn did
-                // answer, so drop the contradictory silent flag.
-                if (ds.silentIdleTurnId === msg.turnId) ds.silentIdleTurnId = undefined;
+                // answer, so drop the contradictory flag and repaint the card.
+                clearSilentIdleAndRepaint();
               } else if (terminalReplyContext?.requesterIsBot === true
                 && otherTurnFinalDeliveredAtSamePosition()) {
-                if (ds.silentIdleTurnId === msg.turnId) ds.silentIdleTurnId = undefined;
                 // A silent label may already have been scheduled/rendered before
                 // the final landed; rebuild the live card from the cleared flag.
-                scheduleActiveRuntimePatch(ds);
+                clearSilentIdleAndRepaint();
                 return undefined;
               }
             }
@@ -43503,10 +43503,13 @@ function setupWorkerHandlers(
                     // footer to 'completed'; a same-position sibling aborts.
                     () => {
                       if (kind !== 'silent') return undefined;
-                      if (ownFinalAlreadyDelivered()) return 'completed';
+                      if (ownFinalAlreadyDelivered()) {
+                        clearSilentIdleAndRepaint();
+                        return 'completed';
+                      }
                       if (terminalReplyContext?.requesterIsBot === true
                         && otherTurnFinalDeliveredAtSamePosition()) {
-                        if (ds.silentIdleTurnId === msg.turnId) ds.silentIdleTurnId = undefined;
+                        clearSilentIdleAndRepaint();
                         throw receiptSuppressedBeforeWrite;
                       }
                       return undefined;
@@ -43636,7 +43639,7 @@ function setupWorkerHandlers(
                       && (ownFinalAlreadyDelivered()
                         || (terminalReplyContext?.requesterIsBot === true
                           && otherTurnFinalDeliveredAtSamePosition()))) {
-                      if (ds.silentIdleTurnId === msg.turnId) ds.silentIdleTurnId = undefined;
+                      clearSilentIdleAndRepaint();
                       throw receiptSuppressedBeforeWrite;
                     }
                   } },

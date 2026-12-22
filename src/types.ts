@@ -294,6 +294,16 @@ export interface SubstituteOwnerTurnPolicy {
   personalBridge?: { providerChatId: string; openChatId?: string };
 }
 
+/** Structured form of {@link Session.replyTargetsPrunedThrough}. */
+export interface ReplyTargetsPrunedRecord {
+  /** Newest evicted `updatedAt` (ISO) — the historical high-water mark. */
+  through: string;
+  /** Exact admission time (`updatedAt`, ISO) of pruned turns, turnId -> time.
+   *  Bounded to the most recent evicted turns; lets a late terminal receipt
+   *  recover its own admission after its `replyTargets` entry was evicted. */
+  evictedAt?: Record<string, string>;
+}
+
 export interface ReplyTargetEntry {
   rootMessageId?: string;
   updatedAt: string;
@@ -1301,14 +1311,15 @@ export interface Session {
    */
   replyTargets?: Record<string, ReplyTargetEntry>;
   /**
-   * High-water mark: the latest `updatedAt` of any `replyTargets` entry ever
-   * pruned by the bounded-map eviction. `botmux send`'s --mention-back
-   * ambiguity gate treats a turn window as incomplete (→ force an explicit
-   * --mention) when this watermark reaches into the turn's window, since a
-   * pruned sibling could have carried an unseen counterpart. Lets a busy
-   * message flood stay bounded without silently under-counting participants.
+   * High-water mark for `replyTargets` bounded-map eviction. Historically a plain
+   * ISO string = newest `updatedAt` of any pruned entry. Newer prunes may store a
+   * record `{ through, evictedAt }`: `through` is that same newest-evicted time
+   * (the --mention-back window gate uses it), while `evictedAt` preserves the
+   * exact admission (`updatedAt`) of pruned turns so late terminal receipts can
+   * still bound a same-position final to the turn's own admission. Plain strings
+   * remain readable from older persisted sessions.
    */
-  replyTargetsPrunedThrough?: string;
+  replyTargetsPrunedThrough?: string | ReplyTargetsPrunedRecord;
   /**
    * Daemon-side mirror of the worker's live built-in CronCreate
    * taskId → create-time Lark turnId map (synced from the worker, which

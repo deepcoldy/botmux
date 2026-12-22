@@ -2152,6 +2152,7 @@ describe('independent turn terminal receipt', () => {
     await vi.waitFor(() => expect(patchCardStreamElement).toHaveBeenCalled());
     const contents = vi.mocked(patchCardStreamElement).mock.calls.map(call => (call[3] as { content?: string })?.content);
     expect(contents).not.toContain('brand terminal:silent');
+    expect(ds.silentIdleTurnId).toBeUndefined();
   });
 
   it('clears the silent idle label when a sibling final answers the position during the drain', async () => {
@@ -2284,7 +2285,7 @@ describe('independent turn terminal receipt', () => {
     const targets: NonNullable<typeof ds.session.replyTargets> = {
       [turnId]: { updatedAt: new Date(arrivedAt).toISOString() },
     };
-    for (let i = 0; i < REPLY_TARGETS_MAX; i += 1) {
+    for (let i = 0; i <= REPLY_TARGETS_MAX; i += 1) {
       targets[`om_newer_prune_${i}`] = { updatedAt: new Date(arrivedAt + 2_000 + i).toISOString() };
     }
     ds.session.replyTargetsPrunedThrough = pruneReplyTargets(targets, undefined);
@@ -2292,21 +2293,27 @@ describe('independent turn terminal receipt', () => {
     expect(ds.session.replyTargets[turnId]).toBeUndefined();
 
     const ledger = new TurnSendLedger(dataDir);
-    await ledger.execute({
-      larkAppId: ds.larkAppId,
-      sessionId: ds.session.sessionId,
-      turnId: 'om_final_for_pruned_target',
-    }, 'final', 'answer for pruned target turn', async () => 'om_pruned_target_final', {
-      sentAtMs: arrivedAt + 1_000,
-      marker: {
-        deliveryKind: 'current_session_send',
-        responseKind: 'final',
-        targetChatId: ds.chatId,
-        targetRootMessageId: root,
-        targetSessionId: ds.session.sessionId,
-        content: 'answer for pruned target turn',
-      },
-    });
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(arrivedAt + 1_000);
+      await ledger.execute({
+        larkAppId: ds.larkAppId,
+        sessionId: ds.session.sessionId,
+        turnId: 'om_final_for_pruned_target',
+      }, 'final', 'answer for pruned target turn', async () => 'om_pruned_target_final', {
+        sentAtMs: arrivedAt + 500,
+        marker: {
+          deliveryKind: 'current_session_send',
+          responseKind: 'final',
+          targetChatId: ds.chatId,
+          targetRootMessageId: root,
+          targetSessionId: ds.session.sessionId,
+          content: 'answer for pruned target turn',
+        },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
     __testOnly_setupWorkerHandlers(ds, ds.worker as any);
 
     await deliver(ds, terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
@@ -2373,6 +2380,44 @@ describe('independent turn terminal receipt', () => {
         targetChatId: ds.chatId,
         targetSessionId: ds.session.sessionId,
         content: 'unrelated top-level final',
+      },
+    });
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    await deliver(ds, terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+    await settle(ds);
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not borrow the current session anchor for an old native-topic turn', async () => {
+    botConfig.disableStreamingCard = true;
+    rmSync(join(dataDir, 'turn-send-ledger'), { recursive: true, force: true });
+    const ds = makeDs();
+    ds.scope = 'chat';
+    const turnId = 'om_old_native_topic_turn_5937';
+    const arrivedAt = Date.now() - 60_000;
+    bindMention(ds, turnId, true);
+    ds.session.turnReplyContexts![turnId]!.target = { mode: 'plain', chatId: ds.chatId };
+    ds.session.turnReplyContexts![turnId]!.inThread = true;
+    ds.session.replyTargets = {
+      ...(ds.session.replyTargets ?? {}),
+      [turnId]: { updatedAt: new Date(arrivedAt).toISOString() },
+    };
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute({
+      larkAppId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId: 'om_final_at_current_session_anchor',
+    }, 'final', 'answer at a different session anchor', async () => 'om_current_anchor_final', {
+      sentAtMs: arrivedAt + 1_000,
+      marker: {
+        deliveryKind: 'current_session_send',
+        responseKind: 'final',
+        targetChatId: ds.chatId,
+        targetRootMessageId: ds.session.rootMessageId,
+        targetSessionId: ds.session.sessionId,
+        content: 'answer at a different session anchor',
       },
     });
     __testOnly_setupWorkerHandlers(ds, ds.worker as any);

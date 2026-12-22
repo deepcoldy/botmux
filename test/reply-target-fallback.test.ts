@@ -484,7 +484,11 @@ describe('per-turn replyTargets — queued/concurrent turns keep their own ancho
     expect(keys.length).toBe(32);
     expect(keys).not.toContain('turn-0');       // oldest evicted
     // Watermark = newest evicted entry (turn-7 = index 7, since 40-32=8 evicted: 0..7).
-    expect(ds.session.replyTargetsPrunedThrough).toBe(new Date(Date.parse(NOW) + 7 * 1000).toISOString());
+    const pruned = ds.session.replyTargetsPrunedThrough as { through: string; evictedAt?: Record<string, string> };
+    expect(pruned.through).toBe(new Date(Date.parse(NOW) + 7 * 1000).toISOString());
+    // Exact admission times of evicted turns are preserved for late receipts.
+    expect(pruned.evictedAt?.['turn-0']).toBe(new Date(Date.parse(NOW)).toISOString());
+    expect(pruned.evictedAt?.['turn-7']).toBe(new Date(Date.parse(NOW) + 7 * 1000).toISOString());
   });
 
   it('keeps rootless chat sender A separate from topic sender/root B', () => {
@@ -637,7 +641,8 @@ describe('per-turn replyTargets — queued/concurrent turns keep their own ancho
     }
     // 8 unpinned evicted: turn-1..turn-8 → watermark at turn-8 (same math as
     // the unpinned case, the pinned record simply is not a candidate).
-    expect(ds.session.replyTargetsPrunedThrough).toBe(new Date(t0 + 8 * 1000).toISOString());
+    const pinnedPruned = ds.session.replyTargetsPrunedThrough as { through: string };
+    expect(pinnedPruned.through).toBe(new Date(t0 + 8 * 1000).toISOString());
   });
 });
 

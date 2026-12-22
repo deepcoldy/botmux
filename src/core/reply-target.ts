@@ -1,6 +1,6 @@
 import { durableImRepliesEnabled } from '../bot-registry.js';
 import type { DaemonSession } from './types.js';
-import type { FrozenSessionReplyContext, FrozenSessionReplyTarget, LarkMention, ReplyTargetEntry, Session, TurnParticipant } from '../types.js';
+import type { FrozenSessionReplyContext, FrozenSessionReplyTarget, LarkMention, ReplyTargetEntry, ReplyTargetsPrunedRecord, Session, TurnParticipant } from '../types.js';
 import { clearStreamingCardPostSlots } from './streaming-card-post-slot.js';
 
 /** Merge participants by open_id, keeping the richest label (a later entry can
@@ -149,27 +149,64 @@ export const REPLY_TARGETS_MAX = 32;
  *  scheduled fire falls back to the group top level — no restart required. */
 export function pruneReplyTargets(
   targets: Record<string, ReplyTargetEntry>,
-  prevPrunedThrough: string | undefined,
+  prevPrunedThrough: PrunedThroughField,
   pinnedTurnIds: ReadonlySet<string> = EMPTY_PINNED_SET,
-): string | undefined {
+): string | ReplyTargetsPrunedRecord | undefined {
   const keys = Object.keys(targets);
   if (keys.length <= REPLY_TARGETS_MAX) return prevPrunedThrough;
-  // Pinned entries survive regardless of the bound; only unpinned records are
-  // eviction candidates and they are merely brought DOWN to REPLY_TARGETS_MAX
-  // (pinned ones are extra slots, so a session with P live cron tasks may hold
-  // up to 32 + P records).
   const unpinned = keys
     .filter(k => !pinnedTurnIds.has(k))
     .sort((a, b) => (targets[a].updatedAt < targets[b].updatedAt ? -1 : 1));
   const overflow = unpinned.length - REPLY_TARGETS_MAX;
   const evict = overflow > 0 ? unpinned.slice(0, overflow) : [];
-  let watermark = prevPrunedThrough;
+  if (evict.length === 0) return prevPrunedThrough;
+  const prevRecord: ReplyTargetsPrunedRecord | undefined = typeof prevPrunedThrough === 'object' && prevPrunedThrough
+    ? prevPrunedThrough
+    : undefined;
+  let through: string | undefined = prevRecord?.through
+    ?? (typeof prevPrunedThrough === 'string' ? prevPrunedThrough : undefined);
+  const evictedAt: Record<string, string> = { ...(prevRecord?.evictedAt ?? {}) };
   for (const k of evict) {
     const ts = targets[k].updatedAt;
-    if (!watermark || watermark < ts) watermark = ts;
+    if (ts) {
+      // Preserve the exact admission time so a late terminal receipt can bound
+      // its same-position final even after this entry is gone from replyTargets.
+      evictedAt[k] = ts;
+      if (!through || through < ts) through = ts;
+    }
     delete targets[k];
   }
-  return watermark;
+  let bounded = evictedAt;
+  const evictedEntries = Object.entries(evictedAt);
+  if (evictedEntries.length > EVICTED_ADMISSIONS_MAX) {
+    evictedEntries.sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+    bounded = Object.fromEntries(evictedEntries.slice(-EVICTED_ADMISSIONS_MAX));
+  }
+  return { through: through ?? prevRecord?.through ?? '', evictedAt: bounded };
+}
+
+/** Bound on the durable per-turn admission map carried by the prune record.
+ *  It only needs to outlive the replyTargets eviction window for late terminal
+ *  receipts; a few hundred small entries are negligible. */
+const EVICTED_ADMISSIONS_MAX = 512;
+
+export type PrunedThroughField = string | ReplyTargetsPrunedRecord | undefined;
+
+/** Milliseconds of the high-water mark (`through`) for participant-window logic.
+ *  Accepts both the legacy plain-ISO field and the structured prune record. */
+export function parsePrunedThroughMs(field: PrunedThroughField): number {
+  if (!field) return NaN;
+  if (typeof field === 'string') return Date.parse(field);
+  return Date.parse(field.through);
+}
+
+/** Exact admission time of a specific turn preserved across replyTargets prune. */
+export function prunedEvictedAdmittedAtMs(field: PrunedThroughField, turnId: string): number | undefined {
+  if (!field || typeof field === 'string') return undefined;
+  const iso = field.evictedAt?.[turnId];
+  if (!iso) return undefined;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : undefined;
 }
 
 const EMPTY_PINNED_SET: ReadonlySet<string> = new Set();
@@ -848,7 +885,7 @@ export function collectTurnWindowParticipants(
   }
   // A prune whose watermark reaches into this window means an evicted sibling
   // could have carried a counterpart we can no longer see → under-count risk.
-  const prunedMs = s.replyTargetsPrunedThrough ? Date.parse(s.replyTargetsPrunedThrough) : NaN;
+  const prunedMs = parsePrunedThroughMs(s.replyTargetsPrunedThrough);
   if (!Number.isNaN(prunedMs) && (Number.isNaN(windowLo) || prunedMs >= windowLo)) incomplete = true;
   return { participants: dedupeParticipants(collected), incomplete };
 }
