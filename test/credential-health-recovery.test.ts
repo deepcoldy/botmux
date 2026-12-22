@@ -46,7 +46,7 @@ describe('actual native worker credential domain', () => {
     vi.spyOn(botRegistry, 'getOwnerOpenId').mockReturnValue(undefined);
     vi.spyOn(loginTarget, 'resolveTraeLoginTarget').mockReturnValue({ root: f.root, bin: '/native/traecli', env: { ...process.env } });
     vi.spyOn(cliRegistry, 'createCliAdapterSync').mockReturnValue({ resolvedBin: '/native/traecli' } as ReturnType<typeof cliRegistry.createCliAdapterSync>);
-    const ds = { larkAppId: 'app', workerGeneration: 1, session: { cliId: 'traex' }, initConfig: { cliId: 'traex', backendType: 'pty', env } } as unknown as DaemonSession;
+    const ds = { larkAppId: 'app', workerGeneration: 1, session: { cliId: 'traex' }, initConfig: { cliId: 'traex', backendType: 'tmux', env } } as unknown as DaemonSession;
     rememberCredentialRevision(ds);
     expect(authenticationFailureMetadata(ds, f.record, 1)).toEqual({ domain: credentialDomain(f.root, '/native/traecli'), revision: 0 });
     ds.initConfig!.env = { TRAECLI_ACCESS_TOKEN: 'fixture-token-override' }; rememberCredentialRevision(ds);
@@ -59,7 +59,7 @@ describe('actual native worker credential domain', () => {
     vi.spyOn(botRegistry, 'getOwnerOpenId').mockReturnValue(undefined);
     const target = vi.spyOn(loginTarget, 'resolveTraeLoginTarget').mockReturnValue({ root: join(homedir(), '.trae'), bin: '/native/traecli', env: { ...process.env } });
     vi.spyOn(cliRegistry, 'createCliAdapterSync').mockReturnValue({ resolvedBin: '/native/traecli' } as ReturnType<typeof cliRegistry.createCliAdapterSync>);
-    const ds = { larkAppId: 'app', workerGeneration: 1, session: { cliId: 'traex' }, initConfig: { cliId: 'traex', backendType: 'pty', ...policy } } as unknown as DaemonSession;
+    const ds = { larkAppId: 'app', workerGeneration: 1, session: { cliId: 'traex' }, initConfig: { cliId: 'traex', backendType: 'tmux', ...policy } } as unknown as DaemonSession;
     rememberCredentialRevision(ds);
     expect(authenticationFailureMetadata(ds, f.record, 1)).toEqual({ domain: credentialDomain(join(homedir(), '.trae'), '/native/traecli'), revision: 0 });
     target.mockReturnValue({ root: f.root, bin: '/native/traecli', env: { ...process.env } }); rememberCredentialRevision(ds);
@@ -75,7 +75,7 @@ describe('actual native worker credential domain', () => {
     vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
     const ds = { larkAppId: 'app', chatId: 'oc_chat', workerGeneration: 1,
       session: { sessionId: 's', status: 'active', cliId: 'traex', workerGeneration: 1 },
-      initConfig: { cliId: 'traex', backendType: 'pty' },
+      initConfig: { cliId: 'traex', backendType: 'tmux' },
       lastCliInputTurnId: 'om_late', lastUserPrompt: 'late prompt', lastCliInput: 'late input' } as unknown as DaemonSession;
     const health = modelCredentialHealthStore();
     const domain = credentialDomain(f.root, '/native/traecli');
@@ -108,7 +108,7 @@ describe('actual native worker credential domain', () => {
     const turnId = 'schedule:direct01:33333333-3333-3333-3333-333333333333';
     const ds = { larkAppId: 'app', chatId: 'oc_chat', workerGeneration: 1,
       session: { sessionId: 's', status: 'active', cliId: 'traex', workerGeneration: 1 },
-      initConfig: { cliId: 'traex', backendType: 'pty' },
+      initConfig: { cliId: 'traex', backendType: 'tmux' },
       lastCliInputTurnId: turnId, lastUserPrompt: 'scheduled prompt', lastCliInput: 'scheduled input' } as unknown as DaemonSession;
     const caller = { senderType: 'user', requestLarkAppId: 'app', requestUserOpenId: 'ou_original' } as const;
     const health = modelCredentialHealthStore();
@@ -203,6 +203,60 @@ describe('credential health metadata', () => {
     expect(view.tools.bytedcli.expiringSoon).toBe(true);
     expect(view.tools['lark-cli'].expiringSoon).toBe(false);
     expect(JSON.stringify(view)).not.toContain('PRIVATE');
+  });
+});
+
+describe('tool login notices', () => {
+  const HOUR = 60 * 60_000;
+  it('repeats an unresolved cause after 4 hours, then at most once a day, across restarts', () => {
+    const f = fixture();
+    const claim = () => new ModelCredentialHealthStore(f.root, () => now).claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login');
+    let now = f.event.at; const told: number[] = [];
+    for (let minute = 0; minute <= 54 * 60; minute += 10) {
+      now = f.event.at + minute * 60_000;
+      if (claim()) told.push(minute / 60);
+    }
+    expect(told).toEqual([0, 4, 28, 52]);
+  });
+  it('keeps people, tools and causes apart', () => {
+    const f = fixture();
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'expiring')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBe(false);
+  });
+  it('throttles each cause from its own slot, even when the other cause was never told', () => {
+    // A wrong read that consults the other cause's slot would make a lone
+    // `expiring` cause lose its dedup and re-claim on every turn.
+    const f = fixture();
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(false);
+    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'needs-login')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'needs-login')).toBe(false);
+    // The other cause still has its own first claim, and its later cadence is
+    // driven by its own timestamp, not by the first cause's.
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'needs-login')).toBe(true);
+    f.tick(4 * HOUR);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(true);
+  });
+  it('tells a new logout after a login, but neither a flapping login nor a routine token rollover', () => {
+    const f = fixture();
+    f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login');
+    f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring');
+    f.store.resolveToolLogin('app', 'ou_a', 'lark-cli');
+    f.tick(HOUR - 1);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(false);
+    f.tick(1);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBe(false);
+  });
+  it('does not stay silent after the clock moves back', () => {
+    const f = fixture();
+    f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login');
+    f.tick(-HOUR);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(false);
   });
 });
 

@@ -139,7 +139,8 @@ describe('buildStreamingCard: restart button', () => {
         expect(index).toBeGreaterThanOrEqual(0);
         expect(actions[index + 1]?.value?.action).toBe('close');
         expect(actions[index].type).toBe('default');
-        expect(actions[index].value).toEqual({ ...actions[index + 1].value, action: 'restart' });
+        const { confirm_busy: _closeConfirmation, ...closeIdentity } = actions[index + 1].value;
+        expect(actions[index].value).toEqual({ ...closeIdentity, action: 'restart' });
         expect(actions[index].value).toMatchObject({ root_id: ROOT, session_id: SID, cli_id: cliId, card_nonce: 'nonce-restart' });
       }
     }

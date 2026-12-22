@@ -21,7 +21,7 @@ import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import xterm from '@xterm/headless';
 import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
-import { PtyBackend } from '../src/adapters/backend/pty-backend.js';
+import { BunTerminalBackend } from './helpers/bun-terminal-backend.js';
 import { HcBackend } from '../src/adapters/backend/hc-backend.js';
 import { hcTerminalName } from '../src/adapters/backend/hc/cli-ops.js';
 import { hcControlEnv, hcCoreAddress, hcCorePaths } from '../src/adapters/backend/hc/core.js';
@@ -139,7 +139,7 @@ it.skipIf(!BIN).each(TRANSPORTS)('real Codex %s: pastes on the 1024-byte read bo
       pane = { target: backend, capture: () => backend.captureInputState() ?? { viewport: '', cursor: { x: 0, y: 0 } } };
     } else {
       const terminal = new xterm.Terminal({ cols: 100, rows: 30, allowProposedApi: true });
-      const backend = new PtyBackend();
+      const backend = new BunTerminalBackend();
       backend.spawn(BIN!, args, { cwd, cols: 100, rows: 30, env });
       stops.push(() => { backend.kill(); terminal.dispose(); });
       backend.onData(data => terminal.write(data));

@@ -4,7 +4,7 @@ import { afterAll } from 'vitest';
 // @ts-expect-error Build metadata helper is shared with the JavaScript build entry.
 import { createWorkerSnapshot, workerSourceIdentity, workerArtifactIdentity, UnsupportedWorkerInput, WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './worker-module-snapshot.mjs';
 export { WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS };
-import { resolveNodeExecutable, spawnNodeTsScript } from './ts-runner.js';
+import { attachTargetPersistenceAck, resolveBunExecutable, resolveNodeExecutable, spawnBunScript, spawnNodeTsScript } from './ts-runner.js';
 
 const snapshots = new Map<string, { root: string; source: { id: string; revision: string }; artifact: { id: string; revision: string }; cleanup(): void }>();
 const failedSnapshots = new Map<string, unknown>();
@@ -19,10 +19,12 @@ export function useWorkerTestModulesCleanup(): void {
 }
 
 /** Resolve once per fixture: bootstrap and hooks share one frozen module tree. */
-export function workerTestModules(options: { root?: string; forceSource?: boolean; afterSourceCopy?: (root: string) => void } = {}) {
+export function workerTestModules(options: { root?: string; forceSource?: boolean; runtime?: 'node' | 'bun'; afterSourceCopy?: (root: string) => void } = {}) {
   const root = options.root ?? process.cwd();
-  const command = resolveNodeExecutable();
-  if (!command) throw new Error('node not found on PATH; worker fixtures require Node');
+  const nodeCommand = resolveNodeExecutable();
+  if (!nodeCommand) throw new Error('node not found on PATH; worker fixtures require Node');
+  const command = options.runtime === 'bun' ? resolveBunExecutable() : nodeCommand;
+  if (!command) throw new Error(`${options.runtime} not found on PATH; worker fixture runtime is unavailable`);
   let source: { id: string; revision: string } | undefined;
   if (!options.forceSource && process.env.BOTMUX_TEST_WORKER_SOURCE !== '1') {
     try { source = workerSourceIdentity(root); }
@@ -33,7 +35,7 @@ export function workerTestModules(options: { root?: string; forceSource?: boolea
   let snapshot = source ? snapshots.get(key) : undefined;
   if (source && !snapshot) {
     if (failedSnapshots.has(key)) throw failedSnapshots.get(key);
-    try { snapshot = createWorkerSnapshot(root, command, options.afterSourceCopy); }
+    try { snapshot = createWorkerSnapshot(root, nodeCommand, options.afterSourceCopy); }
     catch (error) { failedSnapshots.set(key, error); throw error; }
     snapshots.set(key, snapshot!);
   }
@@ -45,12 +47,19 @@ export function workerTestModules(options: { root?: string; forceSource?: boolea
       return join(snapshot?.root ?? root, compiled ? 'dist' : 'src', module);
     },
     spawn(script: string, args: readonly string[] = [], spawnOptions: SpawnOptions = {}): ChildProcess {
-      if (!compiled) return spawnNodeTsScript(script, args, spawnOptions);
-      if (JSON.stringify(workerSourceIdentity(root)) !== JSON.stringify(snapshot!.source)
-        || JSON.stringify(workerArtifactIdentity(snapshot!.root)) !== JSON.stringify(snapshot!.artifact)) {
-        throw new Error('worker fixture inputs changed after selection; rerun the test');
-      }
-      return spawn(command, [script, ...args], spawnOptions);
+      const child = compiled
+        ? (() => {
+            if (JSON.stringify(workerSourceIdentity(root)) !== JSON.stringify(snapshot!.source)
+              || JSON.stringify(workerArtifactIdentity(snapshot!.root)) !== JSON.stringify(snapshot!.artifact)) {
+              throw new Error('worker fixture inputs changed after selection; rerun the test');
+            }
+            return spawn(command, [script, ...args], spawnOptions);
+          })()
+        : options.runtime === 'bun'
+          ? spawnBunScript(script, args, spawnOptions)
+          : spawnNodeTsScript(script, args, spawnOptions);
+      attachTargetPersistenceAck(child);
+      return child;
     },
   };
 }

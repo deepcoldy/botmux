@@ -78,7 +78,7 @@ export function resolveRenderDimensions(cfg: RenderDimensionConfig): RenderDimen
 
 /**
  * Select the grid a re-spawned owned PTY should start at. An in-worker CLI
- * restart builds a fresh PtyBackend; without inheriting the last web resize
+ * restart builds a fresh terminal backend; without inheriting the last web resize
  * the replacement PTY comes back at the 160x50 spawn default while the
  * long-lived renderer and read-only follower pins still advertise the browser
  * grid, reintroducing the wrap/stack mismatch. Returns null when there is no

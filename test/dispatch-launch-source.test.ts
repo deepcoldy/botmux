@@ -14,7 +14,7 @@ import { createDispatchLaunchSourceCoordinator } from '../src/core/dispatch-laun
 const dispatchId = `dl_${'2'.repeat(32)}`;
 const policy = { schemaVersion: 1 as const, enabled: true, allowedSourceAppIds: ['cli_source'], allowedModels: ['gpt'], allowedReasoningEfforts: ['high' as const] };
 const identity: DispatchLaunchIdentityV1 = {
-  cliId: 'codex', cliRuntimeDigest: `sha256:${'a'.repeat(64)}`, executable: 'codex', backendType: 'pty',
+  cliId: 'codex', cliRuntimeDigest: `sha256:${'a'.repeat(64)}`, executable: 'codex', backendType: 'tmux',
   codexRpcInput: false, existingAppServer: false, botConfigDigest: `sha256:${'b'.repeat(64)}`,
   policyDigest: dispatchLaunchPolicyDigest(policy),
 };

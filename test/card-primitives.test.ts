@@ -21,9 +21,12 @@ describe('card-primitives 键序', () => {
     expect(J(cardHeaderTemplateFirst('blue', 'T'))).toBe('{"template":"blue","title":{"tag":"plain_text","content":"T"}}');
   });
 
-  it('按钮：tag → text → type → value / multi_url', () => {
+  it('按钮：tag → text → type → value / multi_url；confirm 只在显式传入时追加', () => {
     expect(J(callbackButton('B', 'primary', { action: 'a' })))
       .toBe('{"tag":"button","text":{"tag":"plain_text","content":"B"},"type":"primary","value":{"action":"a"}}');
+    expect(J(callbackButton('B', 'danger', { action: 'close' }, {
+      title: plainText('T'), text: plainText('C'),
+    }))).toBe('{"tag":"button","text":{"tag":"plain_text","content":"B"},"type":"danger","value":{"action":"close"},"confirm":{"title":{"tag":"plain_text","content":"T"},"text":{"tag":"plain_text","content":"C"}}}');
     expect(J(urlButton('U', 'default', { url: 'https://x' })))
       .toBe('{"tag":"button","text":{"tag":"plain_text","content":"U"},"type":"default","multi_url":{"url":"https://x"}}');
   });

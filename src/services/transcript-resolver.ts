@@ -78,7 +78,7 @@ export function sessionCliEnv(
     if (session.adoptedFrom && session.projectImportSource !== 'resume_import') return process.env;
     const resolved = resolveSessionEnv({
       bot,
-      backendType: session.backendType ?? bot.backendType ?? 'pty',
+      backendType: session.backendType ?? bot.backendType ?? 'tmux',
       skipBotSet: !!(session.cliLaunchSnapshot || session.cliInstanceBinding),
     });
     return {

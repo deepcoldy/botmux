@@ -14,7 +14,7 @@ import type {
   RemoteRunnerUsageReport,
 } from './remote-runner-protocol.js';
 
-export type BackendType = 'pty' | 'tmux' | 'herdr' | 'zellij' | 'zmx' | 'hc' | 'riff' | 'mojo' | 'remote-runner' | 'orca';
+export type BackendType = 'tmux' | 'herdr' | 'zellij' | 'zmx' | 'hc' | 'riff' | 'mojo' | 'remote-runner' | 'orca';
 
 export type HerdrBackendPlacement = 'workspace' | 'tab' | 'split';
 

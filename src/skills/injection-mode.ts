@@ -176,7 +176,7 @@ export function resolveSkillInjectionModeForApp(
           if (launch?.redirected === false) return mode;
           const redirectInput = {
             cliId: launch?.cliId ?? bot.cliId,
-            backendType: launch?.backendType ?? bot.backendType ?? 'pty',
+            backendType: launch?.backendType ?? bot.backendType ?? 'tmux',
             mojoConfig: bot.mojo,
             sandbox: bot.sandbox,
             readIsolation: bot.readIsolation,
@@ -255,7 +255,7 @@ export function shouldInstallGlobalSkills(skillsDir: string): boolean {
         // zero-injection) real skills dir and fail that bot's preflight.
         const resolvedEnv = resolveSessionEnv({
           bot: b,
-          backendType: b.backendType ?? 'pty',
+          backendType: b.backendType ?? 'tmux',
         });
         sd = adapter.resolveSkillsDir?.({
           baseEnv: buildSessionChildEnv(process.env, b.envPolicy, resolvedEnv.envUnset),

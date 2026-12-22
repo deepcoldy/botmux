@@ -89,7 +89,7 @@ function fixture(extra: Partial<WecomOnboardingOptions> = {}) {
   const sendOnboardingTips = vi.fn(async () => true);
   const options: WecomOnboardingOptions = {
     root, preflight: async () => ({
-      appName: '显示名称', cliId: 'codex', workingDir: root, backend: 'pty', port: 19345, dirMode: 'fixed', mode: 'qr'
+      appName: '显示名称', cliId: 'codex', workingDir: root, backend: 'hc', port: 19345, dirMode: 'fixed', mode: 'qr'
     }), authorize, pair, manager: connections(start), waitForReady: async () => readyTarget, sendOnboardingTips, ...extra
   };
   const service = new WecomOnboardingManager(options);
@@ -129,7 +129,7 @@ describe('Wecom onboarding private receipt and exact activation', () => {
     const ack = deferred<boolean>();
     const f = fixture({
       preflight: async () => ({
-        appName: 'manual', cliId: 'codex', workingDir: tmpdir(), backend: 'pty', port: 19345, dirMode: 'fixed', mode: 'manual',
+        appName: 'manual', cliId: 'codex', workingDir: tmpdir(), backend: 'hc', port: 19345, dirMode: 'fixed', mode: 'manual',
       }),
     });
     f.sendOnboardingTips.mockImplementation(() => ack.promise);
@@ -285,8 +285,11 @@ describe('Wecom onboarding private receipt and exact activation', () => {
     expect(f.start).not.toHaveBeenCalled();
     expect(readdirSync(join(f.root, 'onboarding')).filter(file => file.endsWith('.secret'))).toHaveLength(1);
   });
+  it.each(['codex', 'definitely-unknown-cli'])('rejects the removed pty spelling before any CLI probe: %s', async cliId => {
+    await expect(preflightWecomOnboarding({ cliId, backend: 'pty' })).rejects.toThrow('wecom_invalid_backend');
+  });
   it('rejects Lark-only managed agents before registration', async () => {
-    await expect(preflightWecomOnboarding({ cliId: ' tmates ', backend: 'pty' })).rejects.toThrow('wecom_cli_unavailable');
+    await expect(preflightWecomOnboarding({ cliId: ' tmates ', backend: 'tmux' })).rejects.toThrow('wecom_cli_unavailable');
   });
   it('checks local inputs before producing any platform QR', async () => {
     await expect(preflightWecomOnboarding({
@@ -580,7 +583,7 @@ it('rejects malformed manual credentials without an orphan job and never substit
   const f = fixture();
   const options = {
     ...f.options, preflight: async () => ({
-      appName: 'manual', cliId: 'codex', workingDir: f.root, backend: 'pty' as const, port: 19345, dirMode: 'fixed' as const, mode: 'manual' as const
+      appName: 'manual', cliId: 'codex', workingDir: f.root, backend: 'hc' as const, port: 19345, dirMode: 'fixed' as const, mode: 'manual' as const
     })
   };
   const service = new WecomOnboardingManager(options);

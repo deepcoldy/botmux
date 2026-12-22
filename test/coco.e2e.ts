@@ -10,7 +10,7 @@
  * Run:  pnpm vitest run test/coco-e2e.ts
  */
 import { describe, it, expect, afterEach } from 'vitest';
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import { createCocoAdapter } from '../src/adapters/cli/coco.js';
 import { resolveCommand } from '../src/adapters/cli/registry.js';
 

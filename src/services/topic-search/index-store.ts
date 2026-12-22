@@ -199,7 +199,18 @@ export function openTopicIndex(dataDir: string, options: { readOnly?: boolean; b
       try { db.exec('VACUUM'); } catch { /* Best-effort compaction after dropping legacy per-row relation payloads. */ }
     }
     chmodSync(directory, 0o700); chmodSync(path, 0o600);
-    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
+    // Changing journal mode can report SQLITE_BUSY immediately despite
+    // busy_timeout when another opener owns the write lock. Retry only this
+    // idempotent switch; all other initialization errors retain their behavior.
+    for (let attempt = 1; ; attempt++) {
+      try { db.exec('PRAGMA journal_mode=WAL'); break; }
+      catch (error) {
+        if (!/busy|locked/i.test(String(error)) || attempt === 10) throw error;
+        const delay = Math.min(20 * attempt, 120) + Number(process.hrtime.bigint() % 17n);
+        try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay); } catch { /* Retry even if synchronous sleep is unavailable. */ }
+      }
+    }
+    db.exec('PRAGMA synchronous=FULL');
     return db;
   } catch (error) { db.close(); throw error; }
 }

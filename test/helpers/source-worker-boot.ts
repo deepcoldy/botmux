@@ -19,7 +19,7 @@
  */
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { spawnNodeTsScript } from './ts-runner.js';
+import { attachTargetPersistenceAck, spawnBunScript, spawnNodeTsScript } from './ts-runner.js';
 
 /** Upper bound for module loading alone; never part of a test's functional budget. */
 export const SOURCE_WORKER_LOAD_TIMEOUT_MS = 30_000;
@@ -34,10 +34,14 @@ export interface LoadingSourceWorker {
 }
 
 export function spawnLoadedSourceWorker(
-  options: SpawnOptions,
+  options: SpawnOptions & { runtime?: 'node' | 'bun' },
   timeoutMs: number = SOURCE_WORKER_LOAD_TIMEOUT_MS,
 ): LoadingSourceWorker {
-  const child = spawnNodeTsScript(BOOTSTRAP, [], options);
+  const { runtime = 'node', ...spawnOptions } = options;
+  const child = runtime === 'bun'
+    ? spawnBunScript(BOOTSTRAP, [], spawnOptions)
+    : spawnNodeTsScript(BOOTSTRAP, [], spawnOptions);
+  attachTargetPersistenceAck(child);
   const loaded = new Promise<void>((resolveLoaded, rejectLoaded) => {
     const onMessage = (message: unknown): void => {
       if (message && typeof message === 'object' && (message as { type?: unknown }).type === 'worker_ipc_ready') finish();

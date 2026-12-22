@@ -78,7 +78,7 @@ beforeEach(async () => {
   process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dataDir, 'global.json');
   writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({ worker: { memoryAdmissionEnabled: false } }));
   invalidateGlobalConfigCache();
-  registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'codex', backendType: 'pty', sandbox: 'off',
+  registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'codex', backendType: 'tmux', sandbox: 'off',
     cliPathOverride: writeExternalCli(), executionConcurrency: { enabled: true, totalPerBot: 1, defaultPerInitiator: 10 } });
   external.spawn.mockReset().mockImplementation((options: { env: NodeJS.ProcessEnv }) => {
     const started = spawnLoadedSourceWorker({ cwd: process.cwd(), env: options.env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
@@ -134,7 +134,7 @@ describe('receiver authoritative capacity on the real authenticated IPC server a
     expect(nativeInit.sessionContract.version).toBe(2);
     expect(nativeInit.turnId).toBe('held-work');
     expect(nativeInit.sessionCommand.execution).toBeDefined();
-    expect(nativeInit.backendType).toBe('pty');
+    expect(nativeInit.backendType).toBe('tmux');
     const workerPid = child!.pid!;
     const cliPid = Number(readFileSync(join(dataDir, 'cli-pid'), 'utf8'));
     const held = structuredClone(store.readExecutionCapacityState(APP)!.records[created.sessionId]);

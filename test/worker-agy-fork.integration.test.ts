@@ -146,7 +146,7 @@ setInterval(() => { void handles; }, 1000);
     worker.stdout?.on('data', chunk => logs.push(chunk.toString()));
     worker.stderr?.on('data', chunk => logs.push(chunk.toString()));
     worker.send({ type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_child', workingDir: data,
-      cliId: 'antigravity', cliPathOverride: script, backendType: 'pty', promptInjection: 'none',
+      cliId: 'antigravity', cliPathOverride: script, backendType: 'tmux', promptInjection: 'none',
       resume: true, cliSessionId: opts.id ?? parentId, forkSession: opts.fork ?? true,
       prompt: opts.prompt ?? 'CHILD_FIRST', turnId: opts.fork === false ? 'om_after_restart' : 'om_first',
       larkAppId: 'app_test', larkAppSecret: 'secret',

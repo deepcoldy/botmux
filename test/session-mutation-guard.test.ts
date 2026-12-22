@@ -114,3 +114,35 @@ describe('hasNonActivationSessionMutationOwnership', () => {
     }
   });
 });
+
+describe('parked Codex picker opening', () => {
+  const picker = { mode: 'picker' as const, prompt: 'input', turnId: 'om_open' };
+  const parked = {
+    crashDiagnosticParked: true, cliStartupFailureReason: 'failed', workerReady: false,
+    cliReady: false, initialStartPending: true,
+    session: session({ cliId: 'codex', queuedActivationToken: 'token', queuedActivationPending: true,
+      queuedActivationInput: { content: 'input' }, queuedActivationTurnId: 'om_open', pendingRepoSetup: picker }),
+  };
+  it('only releases the restart gate for the same parked opening, without clearing any journal', () => {
+    const before = JSON.stringify(parked);
+    expect(hasNonActivationSessionMutationOwnership(parked)).toBe(false);
+    expect(hasProtectedSessionMutationOwnership(parked)).toBe(true);
+    expect(hasNonActivationSessionMutationOwnership(parked.session)).toBe(true);
+    expect(JSON.stringify(parked)).toBe(before);
+    for (const change of [{ cliReady: true }, { workerReady: true }, { crashDiagnosticParked: false },
+      { cliStartupFailureReason: undefined }]) {
+      expect(hasNonActivationSessionMutationOwnership({ ...parked, ...change })).toBe(true);
+    }
+    const changes: Partial<Session>[] = [
+      { cliSessionId: 'native' }, { cliId: 'claude' }, { queuedActivationToken: ' ' },
+      { queuedActivationTurnId: ' ', pendingRepoSetup: { ...picker, turnId: ' ' } },
+      { queuedActivationTurnId: '' }, { queuedActivationPending: false }, { queuedActivationInput: undefined },
+      { queuedActivationInput: { content: ' ' } }, { pendingRepoSetup: { ...picker, turnId: 'other' } },
+      { pendingRepoSetup: { ...picker, mode: 'auto_worktree' } },
+      { pendingRepoSetup: { ...picker, rawInput: '/goal' } }, { queued: true },
+    ];
+    for (const change of changes) {
+      expect(hasNonActivationSessionMutationOwnership({ ...parked, session: { ...parked.session, ...change } })).toBe(true);
+    }
+  });
+});

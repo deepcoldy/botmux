@@ -595,7 +595,7 @@ describe('empty-started session — first real business turn must use the new-to
   it('live resumed Claude hook omits repeated <botmux_formatting> in its sidecar while keeping location and reminder', async () => {
     const anchor = 'om_live_resumed_hook_emphasis_root';
     const ds = seedEmptyStarted(anchor, { hasHistory: true, pending: false, cliId: 'claude-code' });
-    ds.session.backendType = 'pty';
+    ds.session.backendType = 'tmux';
     const bot = registerBot({
       larkAppId: APP,
       larkAppSecret: 's',
@@ -629,7 +629,7 @@ describe('empty-started session — first real business turn must use the new-to
   it('live resumed transcript Claude hook omits same-chat <message_location>, <botmux_formatting>, and <botmux_reminder> from its sidecar', async () => {
     const anchor = 'om_live_resumed_transcript_hook_emphasis_root';
     const ds = seedEmptyStarted(anchor, { hasHistory: true, pending: false, cliId: 'claude-code' });
-    ds.session.backendType = 'pty';
+    ds.session.backendType = 'tmux';
     const bot = registerBot({
       larkAppId: APP,
       larkAppSecret: 's',
@@ -955,7 +955,7 @@ describe('empty-started session — first real business turn must use the new-to
     // 回的内容不含 <botmux_reminder>），不是 speculative follow-up reminder。
     const anchor = 'om_hook_opening_root';
     const ds = seedEmptyStarted(anchor, { live: false, hasHistory: true, cliId: 'claude-code' });
-    ds.session.backendType = 'pty';
+    ds.session.backendType = 'tmux';
     // 切到 claude-code + auto hook + preflight 通过
     const bot = registerBot({
       larkAppId: APP,

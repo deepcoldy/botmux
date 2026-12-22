@@ -14,7 +14,7 @@
 - `APPLE_API_KEY_ID`
 - `APPLE_API_ISSUER`
 
-内嵌在 `Botmux.app/Contents/Resources/bin/botmux` 的单文件 CLI 固定保留 `--identifier com.botmux.cli` 与 `build/entitlements.mac.plist`（含 `disable-library-validation`，用于运行时加载内嵌 `pty.node`），与 `scripts/sign-macos-cli-binaries.sh` 保持同一 designated requirement，确保首次自更新 `~/.botmux/app-runtime/botmux` 后 macOS TCC 权限不会漂移。外层 `Botmux.app` 不带 `--deep` 单独签名，保留 `com.botmux.desktop` 身份。
+内嵌在 `Botmux.app/Contents/Resources/bin/botmux` 的单文件 CLI 固定保留 `--identifier com.botmux.cli` 与 `build/entitlements.mac.plist`（含 `disable-library-validation`，用于运行时加载内嵌的 canvas native），与 `scripts/sign-macos-cli-binaries.sh` 保持同一 designated requirement，确保首次自更新 `~/.botmux/app-runtime/botmux` 后 macOS TCC 权限不会漂移。外层 `Botmux.app` 不带 `--deep` 单独签名，保留 `com.botmux.desktop` 身份。
 
 其他 contributor 从分支推送 canary、beta、rc 或其它 prerelease tag 时，仍会发布对应的 npm dist-tag 和 GitHub prerelease，但签名 job 会被跳过，因此不会读取签名凭据，也不会生成 macOS 附件。预览版 CLI 仍使用 ad-hoc 签名；正式版缺少成功的 CLI 签名产物时会直接拒绝发布。
 

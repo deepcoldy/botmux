@@ -82,7 +82,7 @@ vi.mock('../src/services/bot-loop-breaker.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/bot-loop-breaker.js')>();
   return { ...actual, BotLoopBreaker: { open: () => ({ admitBotMessage: breakerAdmit.fn, claimDropNotice: breakerAdmit.notice, humanMessage: vi.fn() }) } };
 });
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),
@@ -3917,6 +3917,87 @@ describe('Lark event dispatcher — durable primary processor', () => {
       expect(handlers.handleCardAction).not.toHaveBeenCalled();
       expect(enqueuePrimary).not.toHaveBeenCalled();
       expect(pendingPrimaryControlCard).toHaveBeenCalledWith(enqueued.data);
+      runtime.close();
+    },
+  );
+
+  it.each([{ confirm_busy: '1' }, { busy_close_cancel: '1' }])(
+    'keeps busy-close confirm/cancel on the authorized durable control lane: %j',
+    async marker => {
+      setupBotState({ allowedUsers: [USER_OPEN_ID] });
+      const handlers = makeHandlers();
+      const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
+      const authorizePrimaryControl = vi.fn(() => true);
+      const runtime = createLarkEventDispatcherRuntime(
+        MY_APP_ID,
+        'secret',
+        handlers,
+        'feishu',
+        undefined,
+        {
+          enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+          enqueuePrimaryControl,
+          authorizePrimaryControl,
+        },
+      );
+      runtime.connect();
+      const value = {
+        action: 'close',
+        session_id: 'session-primary',
+        root_id: 'om_primary_root',
+        ...marker,
+      };
+      const result = await capturedHandlers['card.action.trigger']({
+        event_id: `evt_${Object.keys(marker)[0]}`,
+        action: { value },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_primary_lifecycle' },
+      });
+
+      expect(result).toMatchObject({ toast: { type: 'info' } });
+      expect(authorizePrimaryControl).toHaveBeenCalledOnce();
+      expect(enqueuePrimaryControl).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ action: expect.objectContaining({ value }) }),
+      }));
+      expect(handlers.handleCardAction).not.toHaveBeenCalled();
+      runtime.close();
+    },
+  );
+
+  it.each(['confirm_busy', 'busy_close_cancel'])(
+    'keeps an operator-only busy-close %s callback on the private card handler',
+    async marker => {
+      setupBotState({ allowedUsers: [USER_OPEN_ID] });
+      const handlers = makeHandlers();
+      const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
+      const runtime = createLarkEventDispatcherRuntime(
+        MY_APP_ID,
+        'secret',
+        handlers,
+        'feishu',
+        undefined,
+        {
+          enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+          enqueuePrimaryControl,
+          authorizePrimaryControl: () => true,
+        },
+      );
+      runtime.connect();
+      await capturedHandlers['card.action.trigger']({
+        event_id: `evt_private_${marker}`,
+        action: { value: {
+          action: 'close',
+          session_id: 'session-primary',
+          root_id: 'om_primary_root',
+          visibility: 'private',
+          [marker]: '1',
+        } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_private_confirm' },
+      });
+
+      await vi.waitFor(() => expect(handlers.handleCardAction).toHaveBeenCalledOnce());
+      expect(enqueuePrimaryControl).not.toHaveBeenCalled();
       runtime.close();
     },
   );
@@ -16053,10 +16134,14 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
   });
 
   it('为慢插件先 ACK 再更新原卡片', async () => {
+    // Leave a full second between the explicit ACK cutoff and the plugin
+    // response. The old 2500/2700ms pair could invert under full-suite load,
+    // producing the normal fast-card empty ACK instead of the timeout toast.
+    setupBotState({ cardActionAckTimeoutMs: 500 });
     const token = 'slow-fixture-token';
     const logPath = `/tmp/botmux-card-action-slow-${process.pid}-${Date.now()}.ndjson`;
     const child = spawnTsScript(resolve('test/fixtures/plugin-card-action-service.ts'), [
-      '0', '/botmux/card-actions/v1', token, 'card', logPath, '2700',
+      '0', '/botmux/card-actions/v1', token, 'card', logPath, '1500',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     try {
       const port = await new Promise<number>((resolvePort, reject) => {

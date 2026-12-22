@@ -55,6 +55,8 @@ import { supportsTaskSummary } from '../../services/task-progress-activity.js';
 import { buildCodexSummaryElements, buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
+import { busyCloseNativeConfirm } from './close-busy-confirm.js';
+import type { SessionCloseBusyState } from '../../core/session-close-busy.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
 import { stuckPageSpec } from '../../core/stuck-page-catalog.js';
 import {
@@ -1330,6 +1332,25 @@ function backgroundWaitCount(status: StreamStatus, label: boolean | StreamCardLa
   return label.backgroundTasks;
 }
 
+/** Close protection rendered from the SAME status/label snapshot as the card.
+ *  Backend close handling independently re-evaluates the live DaemonSession,
+ *  so an old idle card cannot bypass a newly-started turn or queued input. */
+function streamingCloseBusyState(
+  status: StreamStatus,
+  label: boolean | StreamCardLabel | undefined,
+): SessionCloseBusyState | undefined {
+  const waiting = waitingCardLabel(status, label);
+  const objectLabel = label && typeof label === 'object' ? label : undefined;
+  const mainTurn = status === 'starting' || status === 'working' || status === 'analyzing' || status === 'stalled'
+    || waiting?.reason === 'previous_turn';
+  const queuedInput = waiting?.reason === 'activation'
+    || !!(objectLabel && 'queuedMessages' in objectLabel && (objectLabel.queuedMessages ?? 0) > 0)
+    || !!(objectLabel && 'followUpQueued' in objectLabel && objectLabel.followUpQueued === true);
+  const backgroundTasks = backgroundWaitCount(status, label) ?? 0;
+  if (!mainTurn && !queuedInput && backgroundTasks === 0) return undefined;
+  return { mainTurn, queuedInput, backgroundTasks };
+}
+
 /** 冻结卡（FrozenCard）回读 idle 标签：新字段 `idleLabel` 优先；旧盘只有
  *  `silentIdle: true` 时按 'silent' 处理。结构化参数，避免 card-builder 反向依赖 core。 */
 export function frozenIdleLabel(fc: { idleLabel?: IdleCardLabel; silentIdle?: boolean }): IdleCardLabel | undefined {
@@ -1657,6 +1678,7 @@ export function buildStreamingCard(
   const quietApp = effectiveCliId === 'codex-app' && status === 'stalled' && !startupFailureReason;
   const backgroundWait = backgroundWaitCount(status, silentIdle) !== undefined;
   const recoveryWait = recoveryWaitLabel(status, silentIdle) !== undefined;
+  const closeBusy = streamingCloseBusyState(status, silentIdle);
 
   const elements: any[] = [];
 
@@ -1741,7 +1763,12 @@ export function buildStreamingCard(
       primaryActions.push(callbackButton(t('card.btn.disconnect', undefined, locale), 'danger', { action: 'disconnect', ...actionBase }));
     }
   } else if (!hidden.has('close')) {
-    primaryActions.push(callbackButton(t('card.btn.close_session', undefined, locale), 'danger', { action: 'close', ...actionBase }));
+    primaryActions.push(callbackButton(
+      t('card.btn.close_session', undefined, locale),
+      'danger',
+      { action: 'close', ...actionBase, ...(closeBusy ? { confirm_busy: '1' } : {}) },
+      closeBusy ? busyCloseNativeConfirm(closeBusy, locale) : undefined,
+    ));
   }
   // layout 是飞书 action 模块的「窄屏自适应布局方式」，只在窄屏（实测卡宽约 330px 以下）
   // 生效；不设时窄屏把每个按钮拉成整行竖排。flow 让按钮按文字宽度横排、放不下才折行：
