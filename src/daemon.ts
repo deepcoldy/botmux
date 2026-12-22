@@ -43233,14 +43233,23 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ensureMessageUpdatedEventSubscribed(cfg.larkAppId).catch(err => {
         logger.debug(`[${cfg.larkAppId}] message-updated event subscription check failed: ${err?.message ?? err}`);
       });
-      // Recall tombstones feed both group-context handling and the Dashboard
-      // live-history cache. Progress mode no longer needs the group body store,
-      // but existing bots still rely on this incremental backfill for the
-      // optional im.message.recalled_v1 subscription; keep it alongside the
-      // other optional-event ensures instead of dropping the only caller.
-      ensureMessageRecalledEventSubscribed(cfg.larkAppId).catch(err => {
-        logger.debug(`[${cfg.larkAppId}] message-recalled event subscription check failed: ${err?.message ?? err}`);
-      });
+      // Reconcile the optional im.message.recalled_v1 subscription only for
+      // deployments that actually enable group context: the recall event feeds
+      // group-context tombstones and the Dashboard live-history recall marker.
+      // The helper can submit an incremental subscription add when the cached
+      // open-platform login is valid, so default-off bots must not acquire it as
+      // a startup side effect. New bots already subscribe it via setup's
+      // optional-event list; a global Dashboard-only backfill is a separate,
+      // maintainer-accepted change.
+      const hasEnabledGroupContextRoom = sessionStore.listSessions().some(session =>
+        session.larkAppId === cfg.larkAppId
+        && session.chatType !== 'p2p'
+        && getGroupContextSettings(cfg.larkAppId, session.chatId).enabled);
+      if (hasEnabledGroupContextRoom) {
+        ensureMessageRecalledEventSubscribed(cfg.larkAppId).catch(err => {
+          logger.debug(`[${cfg.larkAppId}] message-recalled event subscription check failed: ${err?.message ?? err}`);
+        });
+      }
       ensureChatDisbandedEventSubscribed(cfg.larkAppId).catch(err => {
         logger.debug(`[${cfg.larkAppId}] chat-disbanded event subscription check failed: ${err?.message ?? err}`);
       });
