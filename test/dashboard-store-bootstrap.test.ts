@@ -1171,4 +1171,36 @@ describe('packed snapshots and on-demand exchange previews', () => {
     await read;
     expect(previewStore.sessions.get('s1')).toMatchObject({ previewUserText: null, previewUserFullText: null });
   });
+
+  it('does not reuse an old-generation in-flight preview read across a same-signature snapshot replacement', async () => {
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    const pending = [first, second];
+    const request = vi.fn(() => pending.shift()!.promise);
+    const { Store } = await freshStore();
+    const previewStore = new Store(request);
+    const row = { sessionId: 's1', status: 'working', previewUserAt: 10 };
+    previewStore.replaceSessionsSnapshot([row], { closedCursor: null });
+
+    const read1 = previewStore.ensureSessionPreview('s1');
+    expect(request).toHaveBeenCalledTimes(1);
+
+    // Authoritative snapshot replacement advances the generation and clears
+    // hydration/observations; the new row keeps the same preview signature.
+    previewStore.replaceSessionsSnapshot([{ ...row }], { closedCursor: null });
+    const read2 = previewStore.ensureSessionPreview('s1');
+    expect(request).toHaveBeenCalledTimes(2);
+
+    // The stale-generation response is dropped and must not hydrate the row.
+    first.resolve(jsonResponse({ sessions: [{ sessionId: 's1', previewUserText: 'old', previewUserFullText: 'old full' }] }));
+    await read1;
+    const staleRow = previewStore.sessions.get('s1')!;
+    expect(staleRow).not.toHaveProperty('previewUserText');
+    expect(staleRow.previewUserFullText).toBeUndefined();
+
+    // The current-generation read supplies the preview.
+    second.resolve(jsonResponse({ sessions: [{ sessionId: 's1', previewUserText: 'new', previewUserFullText: 'new full' }] }));
+    await read2;
+    expect(previewStore.sessions.get('s1')).toMatchObject({ previewUserFullText: 'new full' });
+  });
 });

@@ -152,7 +152,7 @@ export class Store {
   private providerSessionIds: Set<string> | null = null;
   private providerAvailabilityGeneration = 0;
   private sessionReads = new Map<string, Promise<number | typeof STALE_PAGE>>();
-  private previewReads = new Map<string, { signature: string; promise: Promise<void> }>();
+  private previewReads = new Map<string, { signature: string; generation: number; promise: Promise<void> }>();
   private previewHydrated = new Map<string, string>();
   private previewObservationSeq = 0;
   private previewObservations = new Map<string, number>();
@@ -336,11 +336,15 @@ export class Store {
     if (!current) return this.ensureSession(sessionId)
       .then(() => this.sessions.has(sessionId) ? this.ensureSessionPreview(sessionId) : undefined);
     if (!sessionPreviewNeedsHydration(current)) return Promise.resolve();
+    const generation = this.sessionGeneration;
     const signature = sessionPreviewSignature(current, this.previewObservations.get(sessionId) ?? 0);
     if (this.previewHydrated.get(sessionId) === signature) return Promise.resolve();
     const existing = this.previewReads.get(sessionId);
-    if (existing?.signature === signature) return existing.promise;
-    const generation = this.sessionGeneration;
+    // An in-flight read from an older snapshot generation must not be reused by
+    // the new generation even when its signature is identical: the old response
+    // is discarded by the generation guard, which would leave the new row
+    // unhydrated until a third call.
+    if (existing?.signature === signature && existing.generation === generation) return existing.promise;
     const path = `/api/sessions?view=single&sessionId=${encodeURIComponent(sessionId)}`;
     const promise = (async () => {
       const response = await this.request(path);
@@ -359,9 +363,11 @@ export class Store {
       this.previewHydrated.set(sessionId, signature);
       this.emit();
     })().finally(() => {
-      if (this.previewReads.get(sessionId)?.signature === signature) this.previewReads.delete(sessionId);
+      // Identity-based cleanup: an old-generation read must not delete a
+      // newer-generation entry that replaced it under the same session id.
+      if (this.previewReads.get(sessionId)?.promise === promise) this.previewReads.delete(sessionId);
     });
-    this.previewReads.set(sessionId, { signature, promise });
+    this.previewReads.set(sessionId, { signature, generation, promise });
     return promise;
   }
 

@@ -183,6 +183,12 @@ let authStateKnown = false;
 /** 上一次探 /api/settings 的时间；登录态未知时唤起面板会再探，但至少间隔 AUTH_REPROBE_MS。 */
 let lastAuthProbeAt = 0;
 const AUTH_REPROBE_MS = 10_000;
+/** First-paint bound for the settings/auth read. /api/settings is served by
+ * the same local dashboard process and normally answers in tens of ms, so the
+ * race waits for it (and its server-locale dictionary) in the common case. If a
+ * tunnel stalls the read beyond this, paint with the hash/stored/browser locale
+ * instead of white-screening; auth re-renders when it eventually settles. */
+const FIRST_PAINT_AUTH_GRACE_MS = 1_500;
 /** 企业微信名册同步；每次探明登录态之后告诉它一声（身份降级时清掉企业微信行）。 */
 let wecomRoster: WecomRosterSync | null = null;
 let pluginSummaryRoster: PluginDashboardSummarySync | null = null;
@@ -2070,12 +2076,24 @@ void (async () => {
   // Start the matched page module beside the settings/auth read. Its renderer is
   // still mounted only by route(), after auth visibility has been established.
   void preloadDashboardRoute(location.hash || '#/');
-  await loadAuthState();
-  // A settings/network failure leaves the stored/browser locale in place. A
-  // successful read has already loaded the hash/query or server winner, making
-  // this a no-op; either way the first shell render has a complete dictionary.
-  await ensureDashboardLocale(ui.locale);
+  // Normally /api/settings answers fast and supplies the server locale; waiting
+  // for it before first paint avoids a wrong-language flash (locked by the
+  // locale bootstrap e2e, which gates the server dictionary and asserts the root
+  // stays empty until it lands). A HUNG settings read in a tunnel must not
+  // white-screen the app, so bound that wait and fall back to the
+  // hash/query/stored/browser locale. The local dictionary is still awaited so
+  // the first committed shell has complete strings.
+  const authStateReady = loadAuthState().catch(() => undefined);
+  let firstPaintGraceTimer: ReturnType<typeof setTimeout> | undefined;
+  const firstPaintGrace = new Promise<void>(resolve => {
+    firstPaintGraceTimer = setTimeout(resolve, FIRST_PAINT_AUTH_GRACE_MS);
+  });
+  await Promise.race([authStateReady, firstPaintGrace]);
+  if (firstPaintGraceTimer) clearTimeout(firstPaintGraceTimer);
+  await ensureDashboardLocale(ui.locale).catch(() => { /* fallback keys/zh */ });
   renderShell({ sync: true });
+  // If the grace path painted before auth settled, re-render when it does.
+  void authStateReady.then(() => renderShell());
 
   ui.on(() => {
     renderShell();

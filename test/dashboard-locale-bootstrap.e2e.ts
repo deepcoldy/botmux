@@ -176,4 +176,39 @@ describe('production dashboard locale bootstrap', () => {
     const { page } = await openColdPage({ serverLocale: 'en', expectedLocale: 'zh', workflow: true });
     await page.close();
   });
+
+  it('paints the shell even when /api/settings never responds (no startup white screen)', async () => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    await page.addInitScript(() => {
+      window.localStorage.setItem('botmux.dashboard.locale', 'zh');
+      window.requestIdleCallback = () => 0;
+    });
+    await page.route('http://hang-settings.test/**', async route => {
+      const url = new URL(route.request().url());
+      const path = url.pathname;
+      if (path === '/') {
+        return route.fulfill({ contentType: 'text/html', body: readFileSync('src/dashboard/web/index.html', 'utf8') });
+      }
+      if (path.startsWith('/assets/')) {
+        const asset = assets.get(path.slice('/assets/'.length));
+        if (asset) return route.fulfill({ contentType: asset.type, body: asset.text });
+        if (path.endsWith('.css')) return route.fulfill({ contentType: 'text/css', body: '' });
+        return route.fulfill({ status: 204, body: '' });
+      }
+      if (path === '/api/settings') {
+        // Simulate a hung settings read (e.g. a stalled tunnel); never respond.
+        return new Promise<void>(() => { /* hold the request open */ });
+      }
+      if (path === '/api/events') {
+        return route.fulfill({ contentType: 'text/event-stream', body: ': connected\n\n' });
+      }
+      return route.fulfill({ json: apiBody(path) });
+    });
+    await page.goto('http://hang-settings.test/#/', { waitUntil: 'domcontentloaded' });
+    // The shell chrome must commit from the local dictionary without waiting
+    // for the hung settings call.
+    await page.locator('.topbar-locale-toggle').waitFor({ timeout: 8_000 });
+    expect(await page.locator('#app-root').innerHTML()).not.toBe('');
+    await page.close();
+  });
 });
