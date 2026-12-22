@@ -83,7 +83,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     maintenance: {},
     localDevInstall: false,
   };
-  return {
+  const deps: SettingsWriteApplierDeps = {
     readGlobalConfig: vi.fn(() => storedGlobal),
     mergeDashboardConfig: vi.fn((patch) => {
       Object.assign(storedDashboard, patch);
@@ -91,6 +91,27 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     }),
     mergeGlobalConfig: vi.fn((patch) => {
       Object.assign(storedGlobal, patch);
+    }),
+    // Simulate the real locked block helper: run the updater against the latest
+    // stored block and persist its whole-block result (null deletes the key).
+    // The settings applier must opt into normalized composition (legacy
+    // readGlobalConfig parity); assert that so dropping the option goes red.
+    updateGlobalConfigBlock: vi.fn(<K extends keyof GlobalConfig>(
+      key: K,
+      update: (current: unknown) => GlobalConfig[K] | null | undefined,
+      options?: { readNormalized?: boolean },
+    ): GlobalConfig[K] | undefined => {
+      expect(options?.readNormalized, `${String(key)} must use readNormalized`).toBe(true);
+      // Read through the final deps reader so tests that override
+      // readGlobalConfig (future-sibling fixtures) are honored.
+      const current = deps.readGlobalConfig()[key];
+      const next = update(current);
+      if (next === null || next === undefined) {
+        delete storedGlobal[key];
+        return undefined;
+      }
+      storedGlobal[key] = next;
+      return next;
     }),
     writeCodexNotifierConfig: vi.fn((config) => {
       storedGlobal.codexNotifier = config;
@@ -146,8 +167,21 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     validatePersonalSubstituteTarget: vi.fn(async () => ({ ok: true as const })),
     installCodexNotifierHook: vi.fn(),
     isCodexNotifierPlatformSupported: vi.fn(() => true),
-    ...overrides,
   };
+  return Object.assign(deps, overrides);
+}
+
+/** The block the locked `updateGlobalConfigBlock` mock composed for `key`.
+ *  The mock runs the updater against the deps reader, so its return value is
+ *  exactly the whole block the production helper would persist. */
+function composedLockedBlock(deps: SettingsWriteApplierDeps, key: string): unknown {
+  const mockFn = deps.updateGlobalConfigBlock as unknown as {
+    mock: { calls: unknown[][]; results: Array<{ value: unknown }> };
+  };
+  for (let i = mockFn.mock.calls.length - 1; i >= 0; i -= 1) {
+    if (mockFn.mock.calls[i]?.[0] === key) return mockFn.mock.results[i]?.value;
+  }
+  throw new Error(`updateGlobalConfigBlock was not called for ${key}`);
 }
 
 describe('hasResolvedCodexNotifierRecipient', () => {
@@ -513,13 +547,13 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
   });
 
-  it('writes workflow.enabled toggle via mergeGlobalConfig, preserving sibling keys', async () => {
+  it('writes workflow.enabled toggle via the locked block helper, preserving sibling keys', async () => {
     const deps = makeDeps({
       readGlobalConfig: vi.fn(() => ({ workflow: { enabled: true, futureFlag: 1 } as any })),
     });
     const r = await applySettingsWrite({ workflow: { enabled: false } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ workflow: { enabled: false, futureFlag: 1 } });
+    expect(composedLockedBlock(deps, 'workflow')).toEqual({ enabled: false, futureFlag: 1 });
   });
 
   it('rejects a non-object workflow patch', async () => {
@@ -542,7 +576,7 @@ describe('applySettingsWrite happy paths', () => {
     });
     const r = await applySettingsWrite({ multiTopic: { enabled: false } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ multiTopic: { enabled: false, futureFlag: 1 } });
+    expect(composedLockedBlock(deps, 'multiTopic')).toEqual({ enabled: false, futureFlag: 1 });
   });
 
   it('writes the nested taskTreeCard switch while preserving enabled and other siblings', async () => {
@@ -551,9 +585,9 @@ describe('applySettingsWrite happy paths', () => {
     });
     const r = await applySettingsWrite({ multiTopic: { enabled: true, taskTreeCard: true } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith(
-      { multiTopic: { enabled: true, futureFlag: 1, taskTreeCard: true } },
-    );
+    expect(composedLockedBlock(deps, 'multiTopic')).toEqual({
+      enabled: true, futureFlag: 1, taskTreeCard: true,
+    });
   });
 
   it('rejects a non-boolean nested taskTreeCard', async () => {
@@ -601,11 +635,11 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.patchGlobalTaskRoutingConfig).not.toHaveBeenCalled();
   });
 
-  it('writes vcMeetingAgent.enabled toggle via mergeGlobalConfig', async () => {
+  it('writes vcMeetingAgent.enabled toggle via the locked block helper', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ vcMeetingAgent: { enabled: false } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ vcMeetingAgent: { enabled: false } });
+    expect(composedLockedBlock(deps, 'vcMeetingAgent')).toEqual({ enabled: false });
   });
 
   // 全局「会议事件接收 Bot」pin 已退役：daemon 侧每个 VC-active 的 bot 各自处理收到
@@ -617,7 +651,7 @@ describe('applySettingsWrite happy paths', () => {
     });
     const r = await applySettingsWrite({ vcMeetingAgent: { enabled: true } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ vcMeetingAgent: { enabled: true } });
+    expect(composedLockedBlock(deps, 'vcMeetingAgent')).toEqual({ enabled: true });
   });
 
   it('never resurrects the retired listener pin from a client-supplied patch', async () => {
@@ -630,7 +664,7 @@ describe('applySettingsWrite happy paths', () => {
       deps,
     );
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ vcMeetingAgent: { enabled: true } });
+    expect(composedLockedBlock(deps, 'vcMeetingAgent')).toEqual({ enabled: true });
   });
 
   it('merges a partial codexNotifier patch without revalidating an unchanged target', async () => {
@@ -1809,8 +1843,8 @@ describe('applySettingsWrite sessionCleanup', () => {
       sessionCleanup: { enabled: true, olderThanHours: 72, intervalMinutes: 30 },
     }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
-      sessionCleanup: { enabled: true, olderThanHours: 72, intervalMinutes: 30 },
+    expect(composedLockedBlock(deps, 'sessionCleanup')).toEqual({
+      enabled: true, olderThanHours: 72, intervalMinutes: 30,
     });
   });
 
@@ -1821,8 +1855,8 @@ describe('applySettingsWrite sessionCleanup', () => {
     (deps.mergeGlobalConfig as ReturnType<typeof vi.fn>).mockClear();
     const r = await applySettingsWrite({ sessionCleanup: { enabled: true } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
-      sessionCleanup: { enabled: true, olderThanHours: 24, intervalMinutes: 15 },
+    expect(composedLockedBlock(deps, 'sessionCleanup')).toEqual({
+      enabled: true, olderThanHours: 24, intervalMinutes: 15,
     });
   });
 
@@ -1830,8 +1864,8 @@ describe('applySettingsWrite sessionCleanup', () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ sessionCleanup: { enabled: true, olderThanHours: hours } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
-      sessionCleanup: expect.objectContaining({ enabled: true, olderThanHours: hours }),
+    expect(composedLockedBlock(deps, 'sessionCleanup')).toMatchObject({
+      enabled: true, olderThanHours: hours,
     });
   });
 
@@ -1870,9 +1904,7 @@ describe('applySettingsWrite sessionCleanup', () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ sessionCleanup: { intervalMinutes: 90.7 } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
-      sessionCleanup: { intervalMinutes: 90 },
-    });
+    expect(composedLockedBlock(deps, 'sessionCleanup')).toEqual({ intervalMinutes: 90 });
   });
 });
 
@@ -1882,7 +1914,7 @@ describe('Codex idle cleanup setting', () => {
     const deps = makeDeps({ readGlobalConfig: () => ({ sessionCleanup: { enabled: true, olderThanHours: 72 } }) });
     const r = await applySettingsWrite({ sessionCleanup: { archiveCodex: true } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ sessionCleanup: { enabled: true, olderThanHours: 72, archiveCodex: true } });
+    expect(composedLockedBlock(deps, 'sessionCleanup')).toEqual({ enabled: true, olderThanHours: 72, archiveCodex: true });
   });
   it('rejects nonboolean values', async () => {
     const deps = makeDeps();

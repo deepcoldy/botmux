@@ -49,6 +49,7 @@ import {
   SESSION_CLEANUP_MIN_INTERVAL_MINUTES,
   type SessionCleanupGlobalConfig,
   type SessionCleanupHours,
+  updateGlobalConfigBlock,
 } from '../global-config.js';
 import {
   BOT_LOOP_BREAKER_LIMIT_MAX,
@@ -266,6 +267,16 @@ export interface SettingsWriteApplierDeps {
   /** Atomic write of global-level fields (repoPickerMode / scheduleTimeZone / …).
    *  Mirrors the real `mergeGlobalConfig`: a `null` value deletes that key. */
   mergeGlobalConfig: (patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>) => void;
+  /** Locked read-latest → mutate one block → atomic write (#5997). Used for
+   *  partial block merges so concurrent edits to sibling subfields survive.
+   *  Pass `readNormalized` to compose from the normalized projection (matching
+   *  the legacy `readGlobalConfig()` source) so invalid hand-edited fields the
+   *  normalizer drops are not carried into the write. */
+  updateGlobalConfigBlock: <K extends keyof GlobalConfig>(
+    key: K,
+    update: (current: unknown) => GlobalConfig[K] | null | undefined,
+    options?: { readNormalized?: boolean },
+  ) => GlobalConfig[K] | undefined;
   /** Replace known notifier fields while preserving future sibling keys on disk. */
   writeCodexNotifierConfig: (config: import('../global-config.js').CodexNotifierGlobalConfig) => void;
   /** Replace known host-overload-alert fields while preserving future sibling keys. */
@@ -342,6 +353,7 @@ export function defaultSettingsWriteApplierDeps(
     readGlobalConfig,
     mergeDashboardConfig,
     mergeGlobalConfig,
+    updateGlobalConfigBlock,
     writeCodexNotifierConfig,
     writeHostOverloadAlertConfig,
     writePersonalSubstituteConfig,
@@ -1051,21 +1063,28 @@ export async function applySettingsWrite(
     if (hasHandoffIdentity && typeof wf.handoffIdentity !== 'boolean') {
       return { ok: false, error: 'invalid_workflow_handoffIdentity' };
     }
-    // Merge over existing so a future sibling key in the workflow block survives.
-    const next: Record<string, unknown> = { ...(deps.readGlobalConfig().workflow ?? {}) };
-    if (hasEnabled) next.enabled = wf.enabled;
-    if (hasNodeExecutor) {
-      // Only the non-default value is stored: switching back to `ephemeral`
-      // removes the key so an untouched install keeps no trace of it.
-      if (wf.nodeExecutor === 'bot') next.nodeExecutor = 'bot';
-      else delete next.nodeExecutor;
-    }
-    if (hasHandoffIdentity) {
-      // Same rule: off is the default and leaves no key behind.
-      if (wf.handoffIdentity === true) next.handoffIdentity = true;
-      else delete next.handoffIdentity;
-    }
-    deps.mergeGlobalConfig({ workflow: Object.keys(next).length > 0 ? next as GlobalConfig['workflow'] : null });
+    // Merge over the latest on-disk block inside the global lock so a concurrent
+    // edit to another workflow subkey (or a future sibling) cannot be lost (#5997).
+    deps.updateGlobalConfigBlock('workflow', (currentBlock) => {
+      const next: Record<string, unknown> = {
+        ...(currentBlock && typeof currentBlock === 'object' && !Array.isArray(currentBlock)
+          ? currentBlock as Record<string, unknown>
+          : {}),
+      };
+      if (hasEnabled) next.enabled = wf.enabled;
+      if (hasNodeExecutor) {
+        // Only the non-default value is stored: switching back to `ephemeral`
+        // removes the key so an untouched install keeps no trace of it.
+        if (wf.nodeExecutor === 'bot') next.nodeExecutor = 'bot';
+        else delete next.nodeExecutor;
+      }
+      if (hasHandoffIdentity) {
+        // Same rule: off is the default and leaves no key behind.
+        if (wf.handoffIdentity === true) next.handoffIdentity = true;
+        else delete next.handoffIdentity;
+      }
+      return Object.keys(next).length > 0 ? next as GlobalConfig['workflow'] : null;
+    }, { readNormalized: true });
     touched = true;
   }
 
@@ -1075,18 +1094,18 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_sessionCleanup' };
     }
     const sc = raw as Record<string, unknown>;
-    // Merge over the validated existing block so a partial patch (e.g. just the
-    // toggle) keeps the other supported fields.
-    const next: SessionCleanupGlobalConfig = { ...(deps.readGlobalConfig().sessionCleanup ?? {}) };
+    // Validate the incoming patch first (returns the outer error code); the
+    // disk block is read and merged inside the global lock below (#5997).
+    const patch: Partial<SessionCleanupGlobalConfig> = {};
     if ('archiveCodex' in sc) {
       if (typeof sc.archiveCodex !== 'boolean') return { ok: false, error: 'invalid_sessionCleanup_archiveCodex' };
-      next.archiveCodex = sc.archiveCodex;
+      patch.archiveCodex = sc.archiveCodex;
     }
     if ('enabled' in sc) {
       if (typeof sc.enabled !== 'boolean') {
         return { ok: false, error: 'invalid_sessionCleanup_enabled' };
       }
-      next.enabled = sc.enabled;
+      patch.enabled = sc.enabled;
     }
     if ('olderThanHours' in sc) {
       if (
@@ -1095,7 +1114,7 @@ export async function applySettingsWrite(
       ) {
         return { ok: false, error: 'invalid_sessionCleanup_olderThanHours' };
       }
-      next.olderThanHours = sc.olderThanHours as SessionCleanupHours;
+      patch.olderThanHours = sc.olderThanHours as SessionCleanupHours;
     }
     if ('intervalMinutes' in sc) {
       if (
@@ -1105,12 +1124,17 @@ export async function applySettingsWrite(
       ) {
         return { ok: false, error: 'invalid_sessionCleanup_intervalMinutes' };
       }
-      next.intervalMinutes = Math.floor(sc.intervalMinutes);
+      patch.intervalMinutes = Math.floor(sc.intervalMinutes);
     }
-    if (!('archiveCodex' in sc) && !('enabled' in sc) && !('olderThanHours' in sc) && !('intervalMinutes' in sc)) {
+    if (Object.keys(patch).length === 0) {
       return { ok: false, error: 'invalid_sessionCleanup' };
     }
-    deps.mergeGlobalConfig({ sessionCleanup: next });
+    deps.updateGlobalConfigBlock('sessionCleanup', (currentBlock) => ({
+      ...(currentBlock && typeof currentBlock === 'object' && !Array.isArray(currentBlock)
+        ? currentBlock as SessionCleanupGlobalConfig
+        : {}),
+      ...patch,
+    }), { readNormalized: true });
     touched = true;
   }
 
@@ -1126,12 +1150,14 @@ export async function applySettingsWrite(
         return { ok: false, error: 'invalid_botLoopBreaker' };
       }
       const blb = raw as Record<string, unknown>;
-      const next: BotLoopBreakerConfig = { ...(deps.readGlobalConfig().botLoopBreaker ?? {}) };
+      // Validate the patch first; merge over the latest disk block inside the
+      // global lock so a concurrent partial edit keeps both fields (#5997).
+      const patch: Partial<BotLoopBreakerConfig> = {};
       if ('enabled' in blb) {
         if (typeof blb.enabled !== 'boolean') {
           return { ok: false, error: 'invalid_botLoopBreaker_enabled' };
         }
-        next.enabled = blb.enabled;
+        patch.enabled = blb.enabled;
       }
       if ('limit' in blb) {
         if (
@@ -1142,12 +1168,17 @@ export async function applySettingsWrite(
         ) {
           return { ok: false, error: 'invalid_botLoopBreaker_limit' };
         }
-        next.limit = blb.limit;
+        patch.limit = blb.limit;
       }
-      if (!('enabled' in blb) && !('limit' in blb)) {
+      if (Object.keys(patch).length === 0) {
         return { ok: false, error: 'invalid_botLoopBreaker' };
       }
-      deps.mergeGlobalConfig({ botLoopBreaker: next });
+      deps.updateGlobalConfigBlock('botLoopBreaker', (currentBlock) => ({
+        ...(currentBlock && typeof currentBlock === 'object' && !Array.isArray(currentBlock)
+          ? currentBlock as BotLoopBreakerConfig
+          : {}),
+        ...patch,
+      }), { readNormalized: true });
       touched = true;
     }
   }
@@ -1194,17 +1225,18 @@ export async function applySettingsWrite(
     if (typeof multiTopic.enabled !== 'boolean') {
       return { ok: false, error: 'invalid_multiTopic_enabled' };
     }
-    if (multiTopic.taskTreeCard !== undefined && typeof multiTopic.taskTreeCard !== 'boolean') {
+    const multiTopicEnabled = multiTopic.enabled;
+    const taskTreeCard = multiTopic.taskTreeCard;
+    if (taskTreeCard !== undefined && typeof taskTreeCard !== 'boolean') {
       return { ok: false, error: 'invalid_multiTopic_taskTreeCard' };
     }
-    const current = deps.readGlobalConfig().multiTopic ?? {};
-    deps.mergeGlobalConfig({
-      multiTopic: {
-        ...current,
-        enabled: multiTopic.enabled,
-        ...(typeof multiTopic.taskTreeCard === 'boolean' ? { taskTreeCard: multiTopic.taskTreeCard } : {}),
-      },
-    });
+    deps.updateGlobalConfigBlock('multiTopic', (currentBlock) => ({
+      ...(currentBlock && typeof currentBlock === 'object' && !Array.isArray(currentBlock)
+        ? currentBlock as Record<string, unknown>
+        : {}),
+      enabled: multiTopicEnabled,
+      ...(typeof taskTreeCard === 'boolean' ? { taskTreeCard } : {}),
+    }), { readNormalized: true });
     touched = true;
   }
 
@@ -1232,23 +1264,29 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_vcMeetingAgent' };
     }
     const vc = raw as Record<string, unknown>;
-    const currentVcMeetingAgent = deps.readGlobalConfig().vcMeetingAgent ?? {};
-    const next = { ...currentVcMeetingAgent };
-    if ('enabled' in vc) {
-      if (typeof vc.enabled !== 'boolean') {
-        return { ok: false, error: 'invalid_vcMeetingAgent_enabled' };
-      }
-      next.enabled = vc.enabled;
-    }
-    // 全局「会议事件接收 Bot」已退役（daemon 侧 2026-08 起忽略该 pin，见
-    // vcMeetingAgentGlobalListenerAppId）：每个 VC-active 的 bot 处理自己收到的
-    // 会议事件，接不接收改由 bots.json 的 per-bot `vcMeetingAgent.enabled` 控制。
-    // 这里显式擦掉历史残留，避免配置里留一个谁都不读的字段误导人。
-    if (next.listenerBotAppId !== undefined) delete next.listenerBotAppId;
     if (!('enabled' in vc)) {
       return { ok: false, error: 'invalid_vcMeetingAgent_enabled' };
     }
-    deps.mergeGlobalConfig({ vcMeetingAgent: next });
+    if (typeof vc.enabled !== 'boolean') {
+      return { ok: false, error: 'invalid_vcMeetingAgent_enabled' };
+    }
+    // Read-merge-write the block inside the global lock so the form toggle does
+    // not clobber concurrent sibling subfields (e.g. consumerCatalog written
+    // by the shared-catalog path) (#5997).
+    deps.updateGlobalConfigBlock('vcMeetingAgent', (currentBlock) => {
+      const next: Record<string, unknown> = {
+        ...(currentBlock && typeof currentBlock === 'object' && !Array.isArray(currentBlock)
+          ? currentBlock as Record<string, unknown>
+          : {}),
+      };
+      next.enabled = vc.enabled;
+      // 全局「会议事件接收 Bot」已退役（daemon 侧 2026-08 起忽略该 pin，见
+      // vcMeetingAgentGlobalListenerAppId）：每个 VC-active 的 bot 处理自己收到的
+      // 会议事件，接不接收改由 bots.json 的 per-bot `vcMeetingAgent.enabled` 控制。
+      // 这里显式擦掉历史残留，避免配置里留一个谁都不读的字段误导人。
+      delete next.listenerBotAppId;
+      return next;
+    }, { readNormalized: true });
     touched = true;
   }
 
