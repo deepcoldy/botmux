@@ -5,7 +5,7 @@
  * topic store. */
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -292,78 +292,125 @@ export function createSymlinkOrRecover(
   }
 }
 
-/** Attempt the first-create once more after a racing link vanished. */
-function retryCreateSymlink(target: string, linkTarget: string): Stats | undefined {
-  try {
-    symlinkSync(linkTarget, target);
-    return undefined;
-  } catch (err) {
-    if (errnoCode(err) !== 'EEXIST') throw err;
-    return lstatOrUndefined(target);
+/**
+ * Bounded first-create for an absent target. Reuses the explicit
+ * created/existing/missing outcome: a vanished racing link is retried up to
+ * `maxAttempts`; exhaustion is a hard failure rather than silently returning
+ * as if the link existed.
+ */
+export function createFirstLinkBounded(
+  target: string,
+  linkTarget: string,
+  maxAttempts = 4,
+  ops?: { lstat: typeof lstatSync; symlink: typeof symlinkSync },
+): { kind: 'created' } | { kind: 'existing'; stat: Stats } | { kind: 'failed' } {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const outcome = ops
+      ? createSymlinkOrRecover(target, linkTarget, ops)
+      : createSymlinkOrRecover(target, linkTarget);
+    if (outcome.status === 'created') return { kind: 'created' };
+    if (outcome.status === 'existing') return { kind: 'existing', stat: outcome.stat };
+    // status 'missing': the EEXIST racer's link vanished; retry.
   }
+  const finalStat = lstatOrUndefined(target);
+  if (finalStat) return { kind: 'existing', stat: finalStat };
+  return { kind: 'failed' };
 }
 
-export type DetachedCommitOutcome = 'committed' | 'aborted-source-gone' | 'restored-detached';
+export type DetachedCommitOutcome = 'committed' | 'aborted' | 'restored-detached';
 
 interface DetachedCommitOps {
-  lstat: typeof lstatSync;
-  exists: typeof existsSync;
+  stat: typeof statSync;
   symlink: typeof symlinkSync;
   rename: typeof renameSync;
   unlink: typeof unlinkSync;
-  write: typeof writeFileSync;
 }
 
 const DEFAULT_COMMIT_OPS: DetachedCommitOps = {
-  lstat: lstatSync,
-  exists: existsSync,
+  stat: statSync,
   symlink: symlinkSync,
   rename: renameSync,
   unlink: unlinkSync,
-  write: writeFileSync,
 };
 
 /**
- * Atomically replace a detached regular token with the host relative symlink,
- * with TOCTOU protection. Re-validates source/target immediately before the
- * destructive rename (a concurrent host logout may have removed the source after
- * classification). If the host vanishes in the final rename window and the new
- * link dangles, restores the detached credential as a regular file so the only
- * copy is not lost. Injectable ops make the interleaving deterministic.
+ * Replace a detached regular token `target` with a relative symlink to `source`
+ * using a move-aside protocol that never unconditionally overwrites a live
+ * file:
+ *
+ *  1. Validate `source` resolves (following symlinks) to a regular file. A host
+ *     token that is itself a symlink to a regular token is supported.
+ *  2. Atomically `rename(target, backup)` — the detached inode is preserved at
+ *     the backup path instead of being unlinked by a symlink-over-rename.
+ *  3. `symlink(linkTarget, target)`; `EEXIST` means a concurrent writer published
+ *     a newer file after the move — keep it and discard our backup.
+ *  4. Verify the link resolves to a regular host file; on success drop backup.
+ *  5. If the link dangles, re-check the host (it may have been recreated); only
+ *     when it is still unavailable atomically `rename(backup, target)` to
+ *     restore the detached credential. A restore failure throws with the backup
+ *     retained — never reported as success.
+ *
+ * Injectable ops make every interleaving deterministic.
  */
 export function commitDetachedTokenLink(input: {
   source: string;
   target: string;
-  tmpLink: string;
+  backup: string;
   linkTarget: string;
-  detachedRaw: string;
 }, ops: DetachedCommitOps = DEFAULT_COMMIT_OPS): DetachedCommitOutcome {
-  let sourceStat: Stats;
-  let targetStat: Stats;
+  // 1. Host must be a resolvable regular file (symlinked host token allowed).
+  let hostStat: Stats;
   try {
-    sourceStat = ops.lstat(input.source);
-    targetStat = ops.lstat(input.target);
+    hostStat = ops.stat(input.source);
   } catch {
-    return 'aborted-source-gone';
+    return 'aborted';
   }
-  if (!sourceStat.isFile() || !targetStat.isFile()) return 'aborted-source-gone';
-  ops.symlink(input.linkTarget, input.tmpLink);
+  if (!hostStat.isFile()) return 'aborted';
+
+  // 2. Move the detached file aside; its inode survives at `backup`.
   try {
-    ops.rename(input.tmpLink, input.target);
+    ops.rename(input.target, input.backup);
   } catch (err) {
-    try { ops.unlink(input.tmpLink); } catch { /* best-effort cleanup */ }
+    if (errnoCode(err) === 'ENOENT') return 'aborted';
     throw err;
   }
-  if (ops.exists(input.target)) return 'committed';
-  // Host disappeared during the rename: the link dangles. Restore the detached
-  // bytes as a regular file instead of leaving an unreadable target.
-  try { ops.unlink(input.target); } catch { /* already gone */ }
+
+  // 3. Install the link. EEXIST => a concurrent publisher owns target now.
   try {
-    ops.write(input.target, input.detachedRaw, { mode: 0o600 });
-    return 'restored-detached';
-  } catch {
-    return 'restored-detached';
+    ops.symlink(input.linkTarget, input.target);
+  } catch (err) {
+    if (errnoCode(err) !== 'EEXIST') {
+      // Best-effort put the detached file back before propagating.
+      try { ops.rename(input.backup, input.target); } catch { /* backup retained */ }
+      throw err;
+    }
+    try { ops.unlink(input.backup); } catch { /* cleanup */ }
+    return 'aborted';
   }
+
+  // 4. Link must resolve to the host regular file.
+  let resolves = false;
+  try {
+    resolves = ops.stat(input.target).isFile();
+  } catch {
+    resolves = false;
+  }
+  if (resolves) {
+    try { ops.unlink(input.backup); } catch { /* cleanup */ }
+    return 'committed';
+  }
+
+  // 5. Dangling. If the host was recreated in the window, the link is valid now.
+  try {
+    if (ops.stat(input.source).isFile() && ops.stat(input.target).isFile()) {
+      try { ops.unlink(input.backup); } catch { /* cleanup */ }
+      return 'committed';
+    }
+  } catch { /* host still unavailable -> restore */ }
+
+  // Restore the moved-aside detached credential atomically over the dangling link.
+  ops.rename(input.backup, input.target);
+  return 'restored-detached';
 }
 
 /**
@@ -471,16 +518,12 @@ function ensureSharedAntigravityFileLink(shared: string, root: string, file: str
   const linkTarget = join('..', '..', file);
   let st = lstatOrUndefined(target);
   if (!st) {
-    const outcome = createSymlinkOrRecover(target, linkTarget);
-    if (outcome.status === 'created') return; // this call created the symlink
-    if (outcome.status === 'missing') {
-      // The EEXIST racing link vanished: retry our own create once.
-      const retryStat = retryCreateSymlink(target, linkTarget);
-      if (!retryStat) return; // retry created it
-      st = retryStat;
-    } else {
-      st = outcome.stat; // a concurrent creator won the race; converge below
+    const created = createFirstLinkBounded(target, linkTarget);
+    if (created.kind === 'created') return; // this call created the symlink
+    if (created.kind === 'failed') {
+      throw new Error(`Antigravity shared token link could not be created after retries: ${target}`);
     }
+    st = created.stat; // a concurrent creator won the race; converge below
   }
   if (!isRelinkableToken || !st.isFile()) return;
   let hostRaw: string | undefined;
@@ -496,15 +539,10 @@ function ensureSharedAntigravityFileLink(shared: string, root: string, file: str
     detachedRaw = undefined;
   }
   if (classifyDetachedTokenConvergence({ detachedRaw, hostRaw }) === 'preserve') return;
-  // detachedRaw is defined here: an unreadable detached file already preserves.
-  const tmpLink = join(root, `.${file}.${randomUUID()}.tmp`);
-  commitDetachedTokenLink({
-    source,
-    target,
-    tmpLink,
-    linkTarget,
-    detachedRaw: detachedRaw as string,
-  });
+  // Move-aside commit: the detached inode is preserved at `backup` until the
+  // host link is verified; restore is an atomic rename (no content rewrite).
+  const backup = join(root, `.${file}.backup-${randomUUID()}`);
+  commitDetachedTokenLink({ source, target, backup, linkTarget });
 }
 
 function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCache: boolean): void {

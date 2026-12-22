@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, classifyDetachedTokenConvergence, commitDetachedTokenLink, createSymlinkOrRecover, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
+import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, classifyDetachedTokenConvergence, commitDetachedTokenLink, createFirstLinkBounded, createSymlinkOrRecover, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
 import { resolveAntigravityCredentialLayoutFromCliDir, selectAntigravityTokenPath } from '../src/services/antigravity-credentials.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
@@ -358,63 +358,171 @@ describe('Antigravity topic state', () => {
     })).toBe('preserve');
   });
 
-  it('commitDetachedTokenLink commits the host link in the normal case', () => {
+  it('commitDetachedTokenLink commits the host link and removes the backup', () => {
     const { home } = fixture();
     const source = join(home, 'host-token');
     const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
     writeFileSync(source, 'host-new');
     writeFileSync(target, 'detached');
-    const tmpLink = join(home, '.tmp-link');
-    const outcome = commitDetachedTokenLink({
-      source, target, tmpLink, linkTarget: 'host-token', detachedRaw: 'detached',
-    });
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' });
     expect(outcome).toBe('committed');
     expect(lstatSync(target).isSymbolicLink()).toBe(true);
     expect(readFileSync(target, 'utf8')).toBe('host-new');
+    expect(existsSync(backup)).toBe(false);
   });
 
-  it('commitDetachedTokenLink aborts without touching the detached file when host vanished before commit', () => {
+  it('commitDetachedTokenLink accepts a host token that is itself a symlink', () => {
+    const { home } = fixture();
+    const realHost = join(home, 'real-host');
+    const source = join(home, 'host-link');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    writeFileSync(realHost, 'host-via-symlink');
+    symlinkSync('real-host', source);
+    writeFileSync(target, 'detached');
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-link' });
+    expect(outcome).toBe('committed');
+    expect(readFileSync(target, 'utf8')).toBe('host-via-symlink');
+  });
+
+  it('commitDetachedTokenLink aborts untouched when the host is absent', () => {
     const { home } = fixture();
     const source = join(home, 'host-token');
     const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
     writeFileSync(target, 'detached-only');
-    const tmpLink = join(home, '.tmp-link');
-    const outcome = commitDetachedTokenLink({
-      source, target, tmpLink, linkTarget: 'host-token', detachedRaw: 'detached-only',
-    });
-    expect(outcome).toBe('aborted-source-gone');
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' });
+    expect(outcome).toBe('aborted');
     expect(lstatSync(target).isFile()).toBe(true);
     expect(readFileSync(target, 'utf8')).toBe('detached-only');
-    expect(existsSync(tmpLink)).toBe(false);
+    expect(existsSync(backup)).toBe(false);
   });
 
-  it('commitDetachedTokenLink restores the detached credential when the host disappears during rename', () => {
+  it('commitDetachedTokenLink preserves a concurrent publisher that wins the EEXIST', () => {
     const { home } = fixture();
     const source = join(home, 'host-token');
     const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    writeFileSync(source, 'host');
+    writeFileSync(target, 'old-detached');
+    // Simulate a concurrent writer publishing a new regular file at target in
+    // the move-aside -> symlink window.
+    const ops = {
+      stat: statSync,
+      rename: renameSync,
+      unlink: unlinkSync,
+      symlink: ((linkTarget: string, path: string) => {
+        writeFileSync(path, 'concurrent-new-credential');
+        const err = new Error('EEXIST') as NodeJS.ErrnoException;
+        err.code = 'EEXIST';
+        throw err;
+      }) as typeof symlinkSync,
+    };
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' }, ops);
+    expect(outcome).toBe('aborted');
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe('concurrent-new-credential');
+    expect(existsSync(backup)).toBe(false);
+  });
+
+  it('commitDetachedTokenLink restores the moved-aside credential when the host vanishes', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
     const detachedRaw = JSON.stringify({ id_token_email: 'a@x.test', token: { refresh_token: 'RT-D' } });
     writeFileSync(source, 'host');
     writeFileSync(target, detachedRaw);
-    const tmpLink = join(home, '.tmp-link');
-    // Deterministic interleaving: host is deleted after classification/read but
-    // inside the rename commit, so the new link would dangle.
+    // Host is removed after the move but before the link is verified, so the
+    // installed symlink dangles and the protocol restores the backup inode.
     const ops = {
-      lstat: lstatSync,
-      exists: existsSync,
-      symlink: symlinkSync,
-      rename: ((oldPath: string, newPath: string) => {
-        rmSync(source, { force: true });
-        return renameSync(oldPath, newPath);
-      }) as typeof renameSync,
+      stat: statSync,
+      rename: renameSync,
       unlink: unlinkSync,
-      write: writeFileSync,
+      symlink: ((linkTarget: string, path: string) => {
+        rmSync(source, { force: true });
+        return symlinkSync(linkTarget, path);
+      }) as typeof symlinkSync,
     };
-    const outcome = commitDetachedTokenLink({
-      source, target, tmpLink, linkTarget: 'host-token', detachedRaw,
-    }, ops);
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' }, ops);
     expect(outcome).toBe('restored-detached');
     expect(lstatSync(target).isFile()).toBe(true);
     expect(readFileSync(target, 'utf8')).toBe(detachedRaw);
+  });
+
+  it('commitDetachedTokenLink commits when the host is recreated before restore', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    writeFileSync(source, 'host-old');
+    writeFileSync(target, 'detached-old-account');
+    let sourceStatCalls = 0;
+    const ops = {
+      rename: renameSync,
+      unlink: unlinkSync,
+      symlink: ((linkTarget: string, path: string) => {
+        rmSync(source, { force: true });
+        return symlinkSync(linkTarget, path);
+      }) as typeof symlinkSync,
+      // First source stat is the pre-check (exists); the second is the restore
+      // re-check, where the host has been recreated with the new account.
+      stat: ((p: string) => {
+        if (p === source) {
+          sourceStatCalls += 1;
+          if (sourceStatCalls === 2) writeFileSync(source, 'HOST_RECREATED_NEW_ACCOUNT');
+        }
+        return statSync(p);
+      }) as typeof statSync,
+    };
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' }, ops);
+    expect(outcome).toBe('committed');
+    expect(readFileSync(target, 'utf8')).toBe('HOST_RECREATED_NEW_ACCOUNT');
+    expect(existsSync(backup)).toBe(false);
+  });
+
+  it('commitDetachedTokenLink throws and retains the backup when the atomic restore fails', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    writeFileSync(source, 'host');
+    writeFileSync(target, 'detached');
+    let renameCalls = 0;
+    const ops = {
+      stat: statSync,
+      unlink: unlinkSync,
+      symlink: ((linkTarget: string, path: string) => {
+        rmSync(source, { force: true });
+        return symlinkSync(linkTarget, path);
+      }) as typeof symlinkSync,
+      rename: ((oldPath: string, newPath: string) => {
+        renameCalls += 1;
+        if (renameCalls === 2) {
+          const err = new Error('EACCES') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+        return renameSync(oldPath, newPath);
+      }) as typeof renameSync,
+    };
+    expect(() => commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' }, ops)).toThrow(/EACCES/);
+    // The moved-aside inode must survive for retry; no false success.
+    expect(existsSync(backup)).toBe(true);
+  });
+
+  it('createFirstLinkBounded fails explicitly after repeated vanished EEXIST races', () => {
+    const target = join(tmpdir(), `bounded-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    const eexist = Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
+    const enoent = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    const ops = {
+      symlink: () => { throw eexist; },
+      lstat: () => { throw enoent; },
+    };
+    const result = createFirstLinkBounded(target, '../../tok', 2, ops);
+    expect(result.kind).toBe('failed');
+    rmSync(target, { force: true });
   });
 
   it.each(['../other', '/absolute', '..', 'a/b', 'a\\b', ''])('rejects unsafe topic identities: %s', id => {
