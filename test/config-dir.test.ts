@@ -299,7 +299,7 @@ describe('worker pins BOTS_CONFIG onto its CLI child by daemon-frozen provenance
     child.stderr?.on('data', chunk => logs.push(String(chunk)));
     try {
       child.send({ type: 'init', sessionId: `bots-config-${roots.length}`, chatId: 'oc_fixture', rootMessageId: 'om_fixture',
-        workingDir: dir, cliId: 'claude-code', cliPathOverride: cli, backendType: 'pty', prompt: '', apiOnly: true,
+        workingDir: dir, cliId: 'claude-code', cliPathOverride: cli, backendType: 'tmux', prompt: '', apiOnly: true,
         larkAppId: 'app_fixture', larkAppSecret: '', ...init } as DaemonToWorker);
       const deadline = Date.now() + 15_000;
       while (!existsSync(report) && child.exitCode === null && Date.now() < deadline) {

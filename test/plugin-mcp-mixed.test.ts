@@ -69,7 +69,7 @@ describe('restricted mixed MCP connections', () => {
     const manifest = snapshot();
     expect(manifest.entries.map(entry => entry.pluginId)).toEqual(['reader', 'actor']);
     expect(manifest.entries[1].readOnlyTools).toBeUndefined();
-    expect(() => assertBytedcliLaunchSupported({ platform: 'linux', backendType: 'pty', cliId: 'codex', sandbox: 'oncall', identityModel: 'proven', hostMcpRuntime: manifest, hostReadOnlyMcpTools: tools, protectedMcpPolicy })).not.toThrow();
+    expect(() => assertBytedcliLaunchSupported({ platform: 'linux', backendType: 'tmux', cliId: 'codex', sandbox: 'oncall', identityModel: 'proven', hostMcpRuntime: manifest, hostReadOnlyMcpTools: tools, protectedMcpPolicy })).not.toThrow();
     const c = await connect();
     expect((await c.listTools()).tools.map(tool => tool.name)).toEqual(['echo', 'actor_update']);
     expect(c.getServerCapabilities()?.resources).toBeUndefined(); expect(c.getServerCapabilities()?.prompts).toBeUndefined();

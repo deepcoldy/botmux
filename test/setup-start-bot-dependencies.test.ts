@@ -19,7 +19,6 @@ describe('ensureBotStartDependencies (0->1 start-bot preflight)', () => {
           cliId: 'claude-code',
           isApiOnly: false,
           isFirstBotTransition: true,
-          ptyOptIn: false,
           quiet: true,
           platform: 'darwin',
         },
@@ -50,23 +49,23 @@ describe('ensureBotStartDependencies (0->1 start-bot preflight)', () => {
         cliId: 'claude-code',
         isApiOnly: true,
         isFirstBotTransition: true,
-        ptyOptIn: false,
         quiet: true,
         platform: 'linux',
       },
-      { ensureTmux: runEnsureTmux, ensureFonts: runEnsureFonts },
+      { ensureTmux: runEnsureTmux, ensureFonts: runEnsureFonts, ensureHc: vi.fn(async () => ({ ok: false as const, reason: 'offline' })) },
     );
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.reason).toBe('dependency_missing');
-      expect(result.message).toContain('brew install tmux');
-      expect(result.message).toContain('BACKEND_TYPE=pty');
+      expect(result.message).toContain('自动安装 tmux 失败');
+      expect(result.message).toContain('offline');
+      expect(result.message).toContain('tmux 与内置 hc');
     }
     expect(runEnsureFonts).not.toHaveBeenCalled();
   });
 
-  it('degrades gracefully when tmux binary is present but probe flaked, and skips tmux for pty backend', async () => {
+  it('degrades gracefully when tmux binary is present but probe flaked, and skips tmux for zellij backend', async () => {
     const runEnsureTmux = vi.fn(async () => ({
       installed: false,
       freshInstall: false,
@@ -77,7 +76,6 @@ describe('ensureBotStartDependencies (0->1 start-bot preflight)', () => {
       {
         effectiveBackend: 'tmux',
         isFirstBotTransition: true,
-        ptyOptIn: false,
         quiet: true,
         platform: 'darwin',
       },
@@ -85,19 +83,18 @@ describe('ensureBotStartDependencies (0->1 start-bot preflight)', () => {
     );
     expect(brokenPresent).toEqual({ ok: true });
 
-    const runEnsureTmuxPty = vi.fn();
-    const ptyResult = await ensureBotStartDependencies(
+    const runEnsureTmuxUnused = vi.fn();
+    const zellijResult = await ensureBotStartDependencies(
       {
-        effectiveBackend: 'pty',
+        effectiveBackend: 'zellij',
         isFirstBotTransition: true,
-        ptyOptIn: false,
         quiet: true,
         platform: 'darwin',
       },
-      { ensureTmux: runEnsureTmuxPty },
+      { ensureTmux: runEnsureTmuxUnused },
     );
-    expect(ptyResult).toEqual({ ok: true });
-    expect(runEnsureTmuxPty).not.toHaveBeenCalled();
+    expect(zellijResult).toEqual({ ok: true });
+    expect(runEnsureTmuxUnused).not.toHaveBeenCalled();
   });
 
   it('fails with dependency_missing when hc binary is absent and invokes best-effort herdr + fonts on Linux 0->1', async () => {
@@ -105,14 +102,10 @@ describe('ensureBotStartDependencies (0->1 start-bot preflight)', () => {
       {
         effectiveBackend: 'hc',
         isFirstBotTransition: true,
-        ptyOptIn: false,
         quiet: true,
       },
       {
-        checkHcDependency: () => ({
-          availability: { ok: false, reason: 'herdr-core not found' },
-          binaryPresent: false,
-        }),
+        ensureHc: vi.fn(async () => ({ ok: false as const, reason: 'herdr-core not found' })),
       },
     );
     expect(hcRes.ok).toBe(false);
@@ -136,7 +129,6 @@ describe('ensureBotStartDependencies (0->1 start-bot preflight)', () => {
         cliId: 'claude-code',
         isApiOnly: false,
         isFirstBotTransition: true,
-        ptyOptIn: false,
         quiet: true,
         platform: 'linux',
         skipFontsDownload: false,

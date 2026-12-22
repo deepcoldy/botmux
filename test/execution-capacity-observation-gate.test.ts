@@ -24,14 +24,14 @@ describe('capacity observation startup authority', () => {
   });
   for (const change of [
     { prompt: 'replay old task' }, { resume: false }, { adoptMode: true }, { forkSession: true },
-    { cliId: 'codex' }, { backendType: 'pty' }, { cliSessionId: 'another-native' },
+    { cliId: 'codex' }, { backendType: 'hc' }, { cliSessionId: 'another-native' },
     { queuedActivationToken: 'unconfirmed' },
   ]) it(`refuses a startup that would not be observation only: ${JSON.stringify(change)}`, () => {
     expect(() => assertExecutionCapacityObservationInit({ ...config(), ...change } as any)).toThrow();
   });
   for (const change of [
     { physicalId: '124:456' }, { physicalId: '123:457' }, { nativeSessionId: 'another-native' },
-    { nativeSessionId: undefined }, { proof: 'opaque' }, { backend: 'pty' }, { nativeGeneration: 'different' },
+    { nativeSessionId: undefined }, { proof: 'opaque' }, { backend: 'hc' }, { nativeGeneration: 'different' },
   ]) it(`refuses changed or unknown live process proof: ${JSON.stringify(change)}`, () => {
     expect(() => assertExecutionCapacityObservationIdentity(intent, { ...intent.identity, ...change } as RuntimeIdentity, intent.target)).toThrow();
   });

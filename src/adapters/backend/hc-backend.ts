@@ -147,7 +147,7 @@ function endOf(record: HcTerminalRecord): HcEnd {
   };
 }
 
-/** PtyBackend's convention: a signal death has no code; anything else has one. */
+/** Terminal exit convention: a signal death has no code; anything else has one. */
 function exitStatus(end: HcEnd | null): { code: number | null; signal: string | null } {
   if (end?.signal != null) return { code: end.exit_code, signal: String(end.signal) };
   return { code: end?.exit_code ?? 1, signal: null };

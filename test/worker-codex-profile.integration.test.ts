@@ -9,7 +9,7 @@ import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/back
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import type { DaemonToWorker } from '../src/types.js';
 
-for (const [backendType, mode] of [['pty', 'valid'], ['tmux', 'valid'], ['pty', 'config-dir'], ['tmux', 'config-dir'], ['tmux', 'config-rpc'], ['pty', 'config-profile'], ['tmux', 'config-profile'], ['pty', 'missing'], ['tmux', 'rpc'], ['pty', 'isolated'], ['pty', 'adopt'], ['pty', 'config-adopt']] as const) {
+for (const [backendType, mode] of [['tmux', 'valid'], ['tmux', 'valid'], ['tmux', 'config-dir'], ['tmux', 'config-dir'], ['tmux', 'config-rpc'], ['tmux', 'config-profile'], ['tmux', 'config-profile'], ['tmux', 'missing'], ['tmux', 'rpc'], ['tmux', 'isolated'], ['tmux', 'adopt'], ['tmux', 'config-adopt']] as const) {
 it.skipIf(backendType === 'tmux' && !probeTmuxFunctional().ok)(`validates real ${backendType} worker profile launch: ${mode}`, async () => {
   const dir = mkdtempSync(join('/tmp', 'worker-profile-'));
   const data = join(dir, 'data'); const home = join(dir, 'codex');

@@ -46,6 +46,11 @@ function fixture(cliId = 'codex') {
   pool.setActiveSessionsRegistry(new Map([[sessionKey(row.rootMessageId, appId), ds]]));
   return { row, ds };
 }
+function useHcBackend(f: ReturnType<typeof fixture>): void {
+  f.ds.initConfig!.backendType = 'hc';
+  f.row.backendType = 'hc';
+  store.updateSession(f.row);
+}
 async function tick() { await vi.advanceTimersByTimeAsync(1000); }
 function initMessages() { return messages.filter((message): message is Extract<DaemonToWorker, { type: 'init' }> => message.type === 'init'); }
 
@@ -173,26 +178,26 @@ describe('bulk mode update through the real worker pool', () => {
     expect(transport.spawn).not.toHaveBeenCalled();
   });
 
-  it('updates a workerless PTY session without starting a worker', async () => {
-    const f = fixture(); f.ds.worker = null; f.ds.initConfig!.backendType = 'pty';
-    f.row.backendType = 'pty'; store.updateSession(f.row);
+  it('updates a workerless hc session without starting a worker', async () => {
+    const f = fixture(); f.ds.worker = null; useHcBackend(f);
+    f.row.backendTypeMigratedFrom = 'pty'; store.updateSession(f.row);
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();
     expect(transport.spawn).not.toHaveBeenCalled();
     expect(store.getSessionFresh(f.row.sessionId)).toMatchObject({ promptInjection: 'none', promptInjectionUpdate: { state: 'applied', resume: false } });
   });
 
-  it.each(['pendingRawInput', 'pendingPrompt', 'pendingFollowUpInput'])('keeps a workerless PTY %s intact until its accepted input settles', async field => {
-    const f = fixture(); f.ds.worker = null; f.ds.initConfig!.backendType = 'pty';
-    f.row.backendType = 'pty'; store.updateSession(f.row); (f.ds as any)[field] = 'accepted-task';
+  it.each(['pendingRawInput', 'pendingPrompt', 'pendingFollowUpInput'])('keeps a workerless hc %s intact until its accepted input settles', async field => {
+    const f = fixture(); f.ds.worker = null; useHcBackend(f);
+    (f.ds as any)[field] = 'accepted-task';
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();
     expect(transport.spawn).not.toHaveBeenCalled();
     expect((f.ds as any)[field]).toBe('accepted-task');
     expect(store.getSessionFresh(f.row.sessionId)).toMatchObject({ promptInjection: 'default', promptInjectionUpdate: { state: 'pending' } });
   });
 
-  it('does not classify a workerless PTY as cold while its recorded worker PID is alive', async () => {
-    const f = fixture(); f.ds.worker = null; f.ds.initConfig!.backendType = 'pty';
-    f.row.backendType = 'pty'; f.row.pid = process.pid; store.updateSession(f.row);
+  it('does not classify a workerless hc as cold while its recorded worker PID is alive', async () => {
+    const f = fixture(); f.ds.worker = null; useHcBackend(f);
+    f.row.pid = process.pid; store.updateSession(f.row);
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();
     expect(transport.spawn).not.toHaveBeenCalled();
     expect(store.getSessionFresh(f.row.sessionId)).toMatchObject({ promptInjection: 'default', promptInjectionUpdate: { state: 'pending' } });

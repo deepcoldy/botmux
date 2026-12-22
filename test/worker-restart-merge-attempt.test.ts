@@ -179,7 +179,7 @@ exec sleep 60
     workingDir: root,
     cliId: 'traex',
     cliPathOverride: fakeCli,
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     larkAppId: 'app_restart_merge',
     larkAppSecret: 'secret',
@@ -284,7 +284,7 @@ exec sleep 60
     workingDir: root,
     cliId: 'codex',
     cliPathOverride: fakeCli,
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     // Restart respawns `resume: true` with this id; with a native title that
     // routes the continuation through prepareCodexNativeTitleGeneration().

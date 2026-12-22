@@ -233,7 +233,7 @@ export function shellProbeCacheTtlMs(value: { bins: readonly string[]; pathEnv?:
  * Merged login+interactive shell PATH for GUI-launched processes (darwin only;
  * undefined elsewhere or when probing fails). The bundled-runtime daemon spawn
  * uses this so per-bot CLIs installed via nvm/fnm/homebrew stay findable —
- * PtyBackend spawns CLIs without any rc-sourcing shell wrapper, so whatever
+ * Bun.Terminal attach clients spawn without any rc-sourcing shell wrapper, so whatever
  * PATH the daemon starts with is what `#!/usr/bin/env node` resolves against.
  */
 export function probeShellPathEnv(): string | undefined {

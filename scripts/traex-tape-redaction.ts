@@ -15,7 +15,7 @@
  *    sequences are preserved byte-for-byte; only text (and OSC payloads such
  *    as window titles) is redacted. The PTY stream is tokenized as ONE stream
  *    and cut back at the original chunk boundaries, so a sequence or a name
- *    split across node-pty callbacks is still handled.
+ *    split across terminal data callbacks is still handled.
  *  - Within text, identifying tokens are replaced as case-insensitive
  *    substrings — no word boundaries. ASCII tokens shorter than 3 are refused.
  *  - Only known free-text fields are rewritten (FREE_TEXT_FIELDS). Ids,
@@ -51,7 +51,7 @@ export function stripAnsi(data: string): string {
  * shape/visibility, synchronized-update brackets and title updates. Anything
  * that erases, scrolls, inserts/deletes or feeds lines is real activity — the
  * post-turn redraw starts with "\x1b[23;1H\x1b[J" (erase below). Independent
- * of how node-pty splits a repaint across callbacks.
+ * of how the terminal transport splits a repaint across callbacks.
  * The tape player applies the same rule (kept in sync there, plain JS).
  */
 // eslint-disable-next-line no-control-regex

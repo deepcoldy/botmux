@@ -189,7 +189,7 @@ export function botProfileSectionProps(caps: BotProfileCapabilities) {
       supportedButtons: caps.cardButtons,
     },
     backend: {
-      supportedValues: caps.backendExtended ? undefined : ['pty', 'tmux'] as const,
+      supportedValues: caps.backendExtended ? undefined : ['tmux', 'hc'] as const,
     },
   };
 }

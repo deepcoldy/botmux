@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { hostTmuxSocketDirs, tmuxFenceShimScript } from './helpers/tmux-fence.js';
+import { hostTmuxSocketDirs, envWithPrivateLegacyTmuxProbe, realTmuxBinary, tmuxFenceShimScript } from './helpers/tmux-fence.js';
 
 const posix = process.platform !== 'win32';
 const work = mkdtempSync('/tmp/bmxt-selftest-');
@@ -71,6 +71,52 @@ describe.skipIf(!posix)('tmux test fence shim', () => {
     expect(run(['-V'], {}).stdout.trim()).toBe('REAL:-V');
     expect(run([], { TMUX_TMPDIR: privateRoot }).status).toBe(0);
     expect(run(['kill-server'], {}).denied).not.toBe('');
+  });
+
+  it('redirects and suppresses pending pids only for an explicit PID namespace', () => {
+    const defaultLog = join(work, 'tmux-servers.tsv');
+    const customLog = join(work, 'namespace-servers.tsv');
+    rmSync(defaultLog, { force: true });
+    rmSync(customLog, { force: true });
+    const args = ['-L', 'private', 'new-session', '-d'];
+    expect(run(args, { TMUX_TMPDIR: privateRoot }).status).toBe(0);
+    expect(readFileSync(defaultLog, 'utf8').match(/pending\t/g)).toHaveLength(1);
+
+    // A custom path alone is ambient metadata: same-namespace callers retain
+    // the shim's compiled registry and its pending startup intents.
+    expect(run(args, { TMUX_TMPDIR: privateRoot, BOTMUX_TMUX_SERVER_LOG: customLog }).status).toBe(0);
+    const beforeNamespace = readFileSync(defaultLog, 'utf8');
+    expect(beforeNamespace.match(/pending\t/g)).toHaveLength(2);
+    expect(existsSync(customLog)).toBe(false);
+
+    expect(run(args, {
+      TMUX_TMPDIR: privateRoot,
+      BOTMUX_TMUX_SERVER_LOG: customLog,
+      BOTMUX_TMUX_FENCE_NAMESPACE_PID: '1',
+    }).status).toBe(0);
+    expect(readFileSync(defaultLog, 'utf8')).toBe(beforeNamespace);
+    // The fake real tmux starts no server, so an explicit namespace registry
+    // has no actual instance to register and no local pid pending.
+    expect(existsSync(customLog)).toBe(false);
+  });
+
+  it('bounds legacy-wrapper re-entry with an explicit tombstone instead of PATH recursion', () => {
+    const real = realTmuxBinary();
+    if (!real) return; // no real tmux on this host: no wrapper to execute
+    const root = join(work, 'legacy-wrapper');
+    const env = envWithPrivateLegacyTmuxProbe(root);
+    const wrapper = join(root, 'legacy-tmux-bin', 'tmux');
+
+    const normal = spawnSync(wrapper, ['-V'], { env, encoding: 'utf8', timeout: 3000 });
+    expect(normal.status, normal.stderr).toBe(0);
+    expect(normal.stdout).toContain('tmux');
+
+    const reentered = spawnSync(wrapper, ['-V'], {
+      env: { ...env, BOTMUX_TEST_TMUX_WRAPPER_ACTIVE: wrapper },
+      encoding: 'utf8', timeout: 3000,
+    });
+    expect(reentered.status, reentered.stderr).toBe(97);
+    expect(reentered.stderr).toContain('recursive legacy tmux wrapper refused');
   });
 
   it('refuses a colon-separated TMUX_TMPDIR — tmux treats it as one path and falls back to /tmp', () => {

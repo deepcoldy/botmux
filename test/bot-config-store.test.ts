@@ -953,7 +953,7 @@ describe('bot-config store', () => {
   });
 
   it.each([undefined, 'reject', 'trusted-egress'])('network policy with proxyMode %s persists atomically; clear restores legacy network', async proxyMode => {
-    const { registry, store } = await loaded({ sandbox: true, backendType: 'pty', sandboxNetwork: false });
+    const { registry, store } = await loaded({ sandbox: true, backendType: 'tmux', sandboxNetwork: false });
     const spec = store.findConfigField('sandboxNetworkPolicy')!;
     const policy = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' }, ...(proxyMode !== undefined ? { proxyMode } : {}) };
     expect(store.coerceConfigValue(spec, JSON.stringify(policy))).toMatchObject({ ok: true, value: policy });
@@ -967,8 +967,8 @@ describe('bot-config store', () => {
     expect((await store.applyConfigField('app_default', spec, policy)).ok).toBe(true);
     expect(readConfig().sandboxNetworkPolicy).toEqual(policy);
     expect(registry.getBot('app_default').config.sandboxNetworkPolicy).toEqual(policy);
-    expect(await store.applyConfigField('app_default', store.findConfigField('backendType')!, 'tmux')).toMatchObject({ ok: false });
-    expect(readConfig().backendType).toBe('pty');
+    expect(await store.applyConfigField('app_default', store.findConfigField('backendType')!, 'riff')).toMatchObject({ ok: false });
+    expect(readConfig().backendType).toBe('tmux');
     expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
     expect(readConfig()).not.toHaveProperty('sandboxNetworkPolicy');
     expect(readConfig().sandboxNetwork).toBe(false);
@@ -976,13 +976,12 @@ describe('bot-config store', () => {
 
   it.runIf(process.platform === 'linux')('judges a network policy on the backend new sessions launch on (daemon default when not overridden)', async () => {
     const policy = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' }, dnsServers: ['10.0.0.53'] };
-    // No override: new sessions run on the daemon default (tmux), where the
-    // worker refuses the policy. Saving must not report success.
+    // No override: new sessions run on the daemon default (tmux), which supports
+    // the controlled oncall launch wrapper just like hc.
     {
       const { store } = await loaded({ sandbox: true });
-      const result = await store.applyConfigField('app_default', store.findConfigField('sandboxNetworkPolicy')!, policy);
-      expect(result).toMatchObject({ ok: false, reason: expect.stringContaining('tmux 后端') });
-      expect(readConfig()).not.toHaveProperty('sandboxNetworkPolicy');
+      expect((await store.applyConfigField('app_default', store.findConfigField('sandboxNetworkPolicy')!, policy)).ok).toBe(true);
+      expect(readConfig().sandboxNetworkPolicy).toEqual(policy);
     }
     process.env.BACKEND_TYPE = 'pty';
     try {
@@ -1005,7 +1004,7 @@ describe('bot-config store', () => {
       expect(readConfig()).not.toHaveProperty('sandboxNetworkPolicy');
     }
     // A local CLI on a daemon whose default backend is remote is paired back
-    // onto pty, so the policy is valid and saving succeeds.
+    // onto the local tmux default, so the policy is valid and saving succeeds.
     process.env.BACKEND_TYPE = 'riff';
     try {
       const { store } = await loaded({ sandbox: true, cliId: 'claude-code' });

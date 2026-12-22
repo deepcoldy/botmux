@@ -1,6 +1,6 @@
 /** Opt-in real kernel boundary tests. Run in an OUTER isolated network namespace
  * with the fixture addresses installed on lo; never adds host firewall rules.
- * bun run build && BOTMUX_NETWORK_POLICY_INTEGRATION=1 bun run test test/sandbox-network-linux.test.ts
+ * bun run build && BOTMUX_NETWORK_POLICY_INTEGRATION=1 bun test test/sandbox-network-linux.test.ts --timeout=30000
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { createServer, type Server } from 'node:net';
@@ -40,7 +40,7 @@ async function run(policy: SandboxNetworkPolicy, source: string, onData?: (pid: 
   let kill: () => void;
   let exited: Promise<number | null>;
   if (runtime === 'pty') {
-    const pty = await import('node-pty');
+    const pty = await import('../src/utils/pty.js');
     const child = pty.spawn(sbx.bin, sbx.args, { name: 'xterm', cols: 100, rows: 30, cwd: directory, env });
     child.onData(chunk => { stdout += chunk; onData?.(child.pid, stdout); });
     kill = () => child.kill('SIGKILL');
@@ -59,7 +59,7 @@ async function run(policy: SandboxNetworkPolicy, source: string, onData?: (pid: 
   const timer = setTimeout(kill, 15000);
   try {
     const code = await exited;
-    if (code !== 0) throw new Error(`sandbox exited ${code}: ${stderr || stdout}`);
+    if (code !== 0) throw new Error(`sandbox exited ${code}: stdout=${JSON.stringify(stdout)} stderr=${JSON.stringify(stderr)}`);
     return JSON.parse(stdout.trim().split('\n').at(-1)!);
   } finally { clearTimeout(timer); sbx.cleanup(); }
 
@@ -184,7 +184,7 @@ console.log(JSON.stringify(await Promise.all(['10.77.0.1','10.0.2.2','10.0.2.3',
       public: { mode: 'allowlist', rules: [{ cidr: '93.184.216.34', protocol: 'tcp', ports: [18090] }] },
       private: { mode: 'block' }, proxyMode: 'trusted-egress' };
     const source = `import {request} from 'node:http';
-const get=(url,path)=>new Promise(resolve=>{const req=request(url,{...(path?{path}:{}),timeout:300},res=>{let body='';res.on('data',chunk=>body+=chunk);res.on('end',()=>resolve(body))});req.on('timeout',()=>req.destroy());req.on('error',()=>resolve(false));req.end()});
+const get=(url,path)=>new Promise(resolve=>{let done=false;let timer;const finish=value=>{if(done)return;done=true;clearTimeout(timer);resolve(value)};const req=request(url,{...(path?{path}:{}),},res=>{let body='';res.on('data',chunk=>body+=chunk);res.on('end',()=>finish(body))});timer=setTimeout(()=>{req.destroy();finish(false)},1000);req.on('error',()=>finish(false));req.end()});
 console.log(JSON.stringify([await get('http://10.77.0.1:18089/'),await get(process.env.HTTPS_PROXY,'http://10.77.0.1:18089/'),process.env.HTTPS_PROXY]));`;
     try {
       expect(await networkProxyLaunchError(policy, { HTTPS_PROXY: 'http://93.184.216.34:18090' })).toBeUndefined();

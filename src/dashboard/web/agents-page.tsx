@@ -195,7 +195,7 @@ const SYNC_FAILURE_TEXT_KEYS: Readonly<Record<string, string>> = {
   ...CONFIG_INVARIANT_TEXT_KEYS,
   offline: 'agents.stateOffline',
   zero_prompt_unsupported: 'agents.syncZeroPromptUnsupported',
-  sandbox_network_policy_requires_local_pty_oncall: 'agents.syncNetworkPolicyBlocksChange',
+  sandbox_network_policy_requires_local_hc_oncall: 'agents.syncNetworkPolicyBlocksChange',
   invalid_sandbox_network_policy: 'agents.syncNetworkPolicyStoredInvalid',
   auto_worktree_notify_unconfirmed: 'botDefaults.autoWorktreeNotifyUnconfirmed',
 };

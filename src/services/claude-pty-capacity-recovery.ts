@@ -24,7 +24,7 @@ function fileIdentity(stat: Stats): string {
 
 function eligible(session: Session | undefined, record: ExecutionCapacityRecord): session is Session {
   return !!session && session.sessionId === record.sessionId && session.status === 'active'
-    && session.agentFrozen === true && session.backendType === 'pty' && session.cliId === 'claude-code'
+    && session.agentFrozen === true && session.backendType === 'hc' && session.cliId === 'claude-code'
     && !session.adoptedFrom && !session.persistentBackendTarget && !session.cliInstanceBinding
     && !!session.cliConfigDir && isAbsolute(session.cliConfigDir) && !!session.workingDir && isAbsolute(session.workingDir)
     && !!session.cliSessionId && /^[a-zA-Z0-9-]+$/.test(session.cliSessionId)

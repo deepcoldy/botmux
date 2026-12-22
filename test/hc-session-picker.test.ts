@@ -6,14 +6,14 @@
  *
  * Run:  BOTMUX_HC_TEST_BIN=<herdr-core> npx vitest run --project unit test/hc-session-picker.test.ts
  */
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
-import { isBunRuntime, nodeTsRunnerPrefix, spawnSyncTsScript } from './helpers/ts-runner.js';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { isBunRuntime, tsRunnerPrefix, spawnSyncTsScript } from './helpers/ts-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { ensureHcCore, hcControlEnv, hcCoreAddress, hcCorePaths, type HcCoreAddress } from '../src/adapters/backend/hc/core.js';
 import { resetHcAvailabilityCache } from '../src/setup/ensure-hc.js';
@@ -66,7 +66,7 @@ function spawnPicker(root: string, dataDir: string, extraEnv: Record<string, str
     ...extraEnv,
   };
   for (const key of ['BOTMUX_SESSION_ID', 'BOTMUX_LARK_APP_ID', 'BOTMUX_SEND_RELAY', 'BOTMUX_DAEMON_IPC_PORT']) delete env[key];
-  const { command, prefixArgs } = nodeTsRunnerPrefix();
+  const { command, prefixArgs } = tsRunnerPrefix();
   const child = pty.spawn(command, [...prefixArgs, CLI_PATH, 'list'], {
     cwd: join(TEST_DIR, '..'), env, cols: 120, rows: 30, name: 'xterm-256color',
   });
@@ -77,9 +77,6 @@ function spawnPicker(root: string, dataDir: string, extraEnv: Record<string, str
   const recheck = () => { for (const check of [...pending]) check(); };
   child.onData(data => { raw += data; recheck(); });
   child.onExit(event => { exitCode = event.exitCode; recheck(); });
-  onTestFinished(({ task }) => {
-    if (task.result?.state === 'fail') console.error(`picker output: ${JSON.stringify(raw.slice(-3000))}`);
-  });
   const waitUntil = (done: () => boolean, what: string, allowExit = false) => new Promise<void>((resolve, reject) => {
     const check = () => {
       if (done()) { pending.delete(check); resolve(); }
@@ -102,7 +99,7 @@ function spawnPicker(root: string, dataDir: string, extraEnv: Record<string, str
   };
 }
 
-describe.runIf(!isBunRuntime())('botmux list on an hc row', () => {
+describe.runIf(isBunRuntime())('botmux list on an hc row', () => {
   it('offers the row for attach and refuses Enter when its core is not running, without starting one', async () => {
     const sessionId = 'abcdef12-1111-4222-8333-444444444444';
     const sessionName = 'bmx-abcdef12';
@@ -177,7 +174,7 @@ exit 8
 
 const realHc = process.env.BOTMUX_HC_TEST_BIN;
 
-describe.runIf(!isBunRuntime() && !!realHc)('botmux list attaches an owned hc terminal with the real binary', () => {
+describe.runIf(isBunRuntime() && !!realHc)('botmux list attaches an owned hc terminal with the real binary', () => {
   let home: HcCoreAddress;
 
   beforeAll(async () => {

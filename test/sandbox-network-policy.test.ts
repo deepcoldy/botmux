@@ -62,7 +62,7 @@ describe('network policy', () => {
     expect(workflowSandboxInitFields({ sandbox: true, sandboxNetwork: false }).sandboxNetwork).toBe(false);
     expect(networkPolicySupportError({ platform: 'darwin', backendType: 'tmux', sandbox: false })).toBeUndefined();
   });
-  it.each([['darwin','pty',true], ['linux','tmux',true], ['linux','riff',true], ['linux','pty','scratch'], ['linux','pty',false]])('refuses unsupported %s/%s/%s', (platform, backendType, sandbox) => {
+  it.each([['darwin','pty',true], ['linux','riff',true], ['linux','pty','scratch'], ['linux','pty',false]])('refuses unsupported %s/%s/%s', (platform, backendType, sandbox) => {
     expect(networkPolicySupportError({ platform: String(platform), backendType: String(backendType), sandbox, policy: base })).toBeTruthy();
   });
   it('refuses adopt and existing app server before launch', () => {
@@ -285,9 +285,11 @@ describe('network policy', () => {
   it('unknown socket syscall ABI fails closed', () => expect(() => networkSocketFilter('ia32')).toThrow());
   it('names the launch the policy cannot run on', () => {
     // The worker reports the session's real backend, which can differ from what the save-time check saw.
-    for (const backendType of ['tmux', 'zellij', 'riff']) {
+    for (const backendType of ['zellij', 'riff']) {
       expect(networkPolicySupportError({ platform: 'linux', backendType, sandbox: true, policy: base })).toContain(backendType);
     }
+    expect(networkPolicySupportError({ platform: 'linux', backendType: 'tmux', sandbox: true, policy: base })).toBeUndefined();
+    expect(networkPolicySupportError({ platform: 'linux', backendType: 'hc', sandbox: true, policy: base })).toBeUndefined();
     expect(networkPolicySupportError({ platform: 'linux', backendType: 'tmux', sandbox: true, policy: base, adopt: true })).toContain('adopt');
     expect(networkPolicySupportError({ platform: 'linux', backendType: 'pty', sandbox: 'scratch', policy: base })).toContain('scratch');
     expect(networkPolicySupportError({ platform: 'darwin', backendType: 'pty', sandbox: true, policy: base })).toContain('darwin');

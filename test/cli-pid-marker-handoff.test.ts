@@ -2,11 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { cliSurvivesWorkerExit, handsCliPidMarkerToSuccessor } from '../src/core/cli-pid-marker-handoff.js';
 
 describe('cliSurvivesWorkerExit', () => {
-  it('keeps a persistent pane CLI running past the worker, sandboxed or not; a PTY CLI dies with it', () => {
-    for (const backendType of ['tmux', 'zellij', 'herdr', 'zmx']) {
+  it('keeps a persistent pane CLI running past the worker; a missing target does not count', () => {
+    for (const backendType of ['tmux', 'zellij', 'herdr', 'zmx', 'hc']) {
       expect(cliSurvivesWorkerExit({ backendType, persistentSessionName: 'bmx-1' })).toBe(true);
     }
-    expect(cliSurvivesWorkerExit({ backendType: 'pty', persistentSessionName: 'bmx-1' })).toBe(false);
     expect(cliSurvivesWorkerExit({ backendType: 'tmux', persistentSessionName: undefined })).toBe(false);
   });
 });

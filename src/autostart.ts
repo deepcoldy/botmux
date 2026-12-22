@@ -16,7 +16,7 @@
  * for a Node install, the compiled binary itself when there is no cli.js on disk;
  * see {@link launchProgram}, and do not reintroduce a `dist/cli.js` path that is
  * only correct for one of them. PATH from the install-time shell is captured into
- * the unit so node-pty / claude / codex resolve correctly when launchd or systemd
+ * the unit so Bun.Terminal / claude / codex resolve correctly when launchd or systemd
  * starts us with a minimal environment.
  */
 import { spawnSync } from 'node:child_process';
@@ -251,7 +251,7 @@ function macWatchdogExistingPath(watchdogPlistFile: string, daemonPlistFile: str
  * script is `<pkgRoot>/dist/cli.js`. Using absolute paths means launchd/systemd
  * doesn't have to resolve `node` from a stripped PATH (and we keep the same Node
  * version the user installed botmux under, which matters for native modules like
- * node-pty).
+ * Bun.Terminal).
  *
  * COMPILED BINARY: there is NO `dist/cli.js` on disk. The module graph lives in
  * the virtual, read-only `/$bunfs/`, so `join(pkgRoot,'dist','cli.js')` — pkgRoot
@@ -666,7 +666,7 @@ export function autostartPath(
   targetPlatform: NodeJS.Platform = process.platform,
 ): string {
   // Capture PATH from the install-time shell so the unit can find any
-  // binaries the user expects (node-pty's `node`, the AI CLI binaries,
+  // binaries the user expects (Bun.Terminal's `node`, the AI CLI binaries,
   // tmux, etc.). Session-scoped argv[0] shims from TRAE, Codex, and other AI
   // CLIs live under a `tmp/arg0` path segment and must not be made durable in
   // a boot hook.

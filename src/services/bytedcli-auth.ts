@@ -88,6 +88,9 @@ interface LoginObservation {
   authenticated: boolean;
   /** Provider-reported login expiry, when `auth status` includes one. */
   expiresAt?: string;
+  /** End of the login behind the short-lived access token. While it is in the
+   *  future bytedcli renews `expiresAt` by itself, without the person. */
+  refreshExpiresAt?: string;
   /** Which login is in force: the account it names plus that login's own
    *  expiry marks. A re-login, a refresh or another account in the same HOME
    *  changes it. Absent when the status names no account; nothing is reused
@@ -115,10 +118,12 @@ async function readLoginState(openId: string, signal?: AbortSignal): Promise<Log
     throw new BytedcliAuthUnavailableError('provider not ready');
   }
   const expiresAt = providerExpiry(data, sdk);
+  const refreshExpiresAt = isoTimestamp(sdk?.refreshTokenExpiresAt);
   const fingerprint = data.authenticated ? bytedcliLoginFingerprint(data, sdk) : undefined;
   return {
     authenticated: data.authenticated,
     ...(expiresAt ? { expiresAt } : {}),
+    ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
     ...(fingerprint ? { fingerprint } : {}),
   };
 }
@@ -209,12 +214,14 @@ export async function hasBytedcliHome(openId: string): Promise<boolean> {
 export async function describeBytedcliAuth(openId: string, signal?: AbortSignal): Promise<{
   state: 'authorized' | 'needs-login' | 'unknown';
   expiresAt?: string;
+  refreshExpiresAt?: string;
 }> {
   try {
     const login = await readLoginState(openId, signal);
     return {
       state: login.authenticated ? 'authorized' : 'needs-login',
       ...(login.expiresAt ? { expiresAt: login.expiresAt } : {}),
+      ...(login.refreshExpiresAt ? { refreshExpiresAt: login.refreshExpiresAt } : {}),
     };
   } catch {
     return { state: 'unknown' };

@@ -405,7 +405,7 @@ export function protectedMcpContainmentConfigured(input: {
   adopt: boolean;
 }): boolean {
   const structural = input.platform === 'linux'
-    && input.backendType === 'pty'
+    && (input.backendType === 'tmux' || input.backendType === 'hc')
     && input.sandboxMode === 'oncall'
     && !input.adopt;
   if (!structural) return false;

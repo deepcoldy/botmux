@@ -490,6 +490,10 @@ export function tmuxClientEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Proc
     // TMUX/TMUX_PANE would re-target a dead parent server; botmux-managed keys
     // would seed the server's shared global env and leak to co-tenant sessions.
     if (key === 'TMUX' || key === 'TMUX_PANE') continue;
+    // The test fence's registry is process-boundary metadata, not a session
+    // config value. Private mount/PID-namespace fixtures rely on this exact
+    // override reaching the PATH shim; ordinary runs never define it.
+    if (key === 'BOTMUX_TMUX_SERVER_LOG' || key === 'BOTMUX_TMUX_FENCE_NAMESPACE_PID') { rest[key] = value; continue; }
     if (isBotmuxManagedTmuxEnvKey(key)) continue;
     rest[key] = value;
   }

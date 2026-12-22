@@ -1,9 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-vi.mock('../src/adapters/backend/pty-backend.js', () => ({
-  PtyBackend: class MockPtyBackend {},
-}));
-
 vi.mock('../src/adapters/backend/tmux-backend.js', () => ({
   TmuxBackend: class MockTmuxBackend {
     static sessionName = vi.fn((id: string) => `bmx-${id.slice(0, 8)}`);
@@ -103,13 +99,15 @@ describe('selectSessionBackend', () => {
     expect((selected.backend as any).opts).toEqual({ createSession: true, ownsSession: true });
   });
 
-  it('uses pty backend when backend is pty', () => {
-    const selected = selectSessionBackend({ sessionId: '9cfa0024-197d-4781-845b-c541dceb8980', backendType: 'pty' });
+  it('uses hc pipe backend when backend is hc', () => {
+    const selected = selectSessionBackend({
+      sessionId: '9cfa0024-197d-4781-845b-c541dceb8980', backendType: 'hc', hasExistingSession: false,
+    });
 
     expect(selected.isTmuxMode).toBe(false);
-    expect(selected.isPipeMode).toBe(false);
+    expect(selected.isPipeMode).toBe(true);
     expect(selected.isZellijMode).toBe(false);
-    expect('tmuxBackend' in selected).toBe(false);
+    expect(selected.persistentBackendTarget?.backendType).toBe('hc');
   });
 
   it('creates the machine-wide botmux Herdr host and a topic-specific agent', () => {
@@ -649,7 +647,7 @@ describe('managed Herdr agent identity', () => {
 
 describe('backendSandboxCompatibilityError', () => {
   it('rejects Linux Codex App file/read sandbox requests before a wrapper-owned launch', () => {
-    for (const backendType of ['pty', 'tmux', 'hc'] as const) {
+    for (const backendType of ['tmux', 'hc'] as const) {
       for (const request of [
         { fileSandboxRequested: true, effectiveReadIsolationRequested: false },
         { fileSandboxRequested: false, effectiveReadIsolationRequested: true },
@@ -663,10 +661,10 @@ describe('backendSandboxCompatibilityError', () => {
 
   it('leaves other CLIs, remote runners, non-Linux and credential-only requests unchanged', () => {
     for (const config of [
-      { backendType: 'pty' as const, cliId: 'codex', platform: 'linux' as const, fileSandboxRequested: true },
+      { backendType: 'tmux' as const, cliId: 'codex', platform: 'linux' as const, fileSandboxRequested: true },
       { backendType: 'tmux' as const, cliId: 'codex-app', platform: 'darwin' as const, fileSandboxRequested: true },
       { backendType: 'riff' as const, cliId: 'codex-app', platform: 'linux' as const, fileSandboxRequested: true },
-      { backendType: 'pty' as const, cliId: 'codex-app', platform: 'linux' as const, fileSandboxRequested: false },
+      { backendType: 'tmux' as const, cliId: 'codex-app', platform: 'linux' as const, fileSandboxRequested: false },
     ]) {
       expect(backendSandboxCompatibilityError({ ...config, effectiveReadIsolationRequested: false })).toBeUndefined();
     }
@@ -699,7 +697,7 @@ describe('backendSandboxCompatibilityError', () => {
       effectiveReadIsolationRequested: true,
     })).toBeUndefined();
     expect(backendSandboxCompatibilityError({
-      backendType: 'pty',
+      backendType: 'tmux',
       fileSandboxRequested: true,
       effectiveReadIsolationRequested: true,
     })).toBeUndefined();

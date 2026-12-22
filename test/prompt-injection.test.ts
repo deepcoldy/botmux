@@ -22,7 +22,7 @@ describe('supportsZeroPromptInjection', () => {
     expect(supportsZeroPromptInjection('cursor')).toBe(true);
     expect(supportsZeroPromptInjection('antigravity')).toBe(true);
     expect(supportsZeroPromptInjection('atomcode')).toBe(true);
-    expect(supportsZeroPromptInjection('atomcode', { backendType: 'pty' })).toBe(true);
+    expect(supportsZeroPromptInjection('atomcode', { backendType: 'tmux' })).toBe(true);
     expect(supportsZeroPromptInjection('atomcode', { backendType: 'tmux' })).toBe(true);
     expect(supportsZeroPromptInjection('atomcode', { backendType: 'zmx' })).toBe(true);
     expect(supportsZeroPromptInjection('atomcode', { sandbox: 'oncall' })).toBe(true);
@@ -38,7 +38,7 @@ describe('supportsZeroPromptInjection', () => {
   });
 
   it('rejects remote backends even for otherwise-capable CLIs', () => {
-    expect(supportsZeroPromptInjection('cursor', { backendType: 'pty' })).toBe(true);
+    expect(supportsZeroPromptInjection('cursor', { backendType: 'tmux' })).toBe(true);
     expect(supportsZeroPromptInjection('cursor', { backendType: 'tmux' })).toBe(true);
     expect(supportsZeroPromptInjection('cursor', { backendType: 'riff' })).toBe(false);
     expect(supportsZeroPromptInjection('antigravity', { backendType: 'mojo' })).toBe(false);
@@ -80,7 +80,7 @@ describe('supportsZeroPromptInjection', () => {
 
   it('rejects cursor/antigravity/doubao under the full-root scratch COW sandbox (structured bridge cannot resolve the merged tree yet)', () => {
     expect(supportsZeroPromptInjection('cursor', { sandbox: 'scratch' })).toBe(false);
-    expect(supportsZeroPromptInjection('antigravity', { sandbox: 'scratch', backendType: 'pty' })).toBe(false);
+    expect(supportsZeroPromptInjection('antigravity', { sandbox: 'scratch', backendType: 'tmux' })).toBe(false);
     // #2828: doubao 的 .sessions 树没有 scratch host-view 映射，零注入会强制
     // transcript 而桥读不到 merged 树 → 整轮静默，写配置/ spawn 两处都必须拒。
     expect(supportsZeroPromptInjection('doubao', { sandbox: 'scratch' })).toBe(false);

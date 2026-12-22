@@ -18,6 +18,9 @@ const WORKFLOW_PATH = join(ROOT, '.github/workflows/sandbox-network.yml');
 const AUDITED_NON_NETWORK_LAZY_IMPORTS = new Set([
   // `sandbox.ts` → `startSendRelay()` → `serveSessionTool()` (outbox relay, not network boundary)
   'src/adapters/backend/sandbox.ts->src/services/remote-runner-session-tool.ts',
+  // Only an actual hc release download reaches global release/proxy settings;
+  // archive verification, offline tests and the sandbox boundary never invoke it.
+  'src/setup/hc-prebuilt.ts->src/core/release-download.ts',
 ]);
 
 /**

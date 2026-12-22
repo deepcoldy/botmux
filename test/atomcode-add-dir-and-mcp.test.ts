@@ -34,6 +34,7 @@ import {
 import type { DaemonToWorker } from '../src/types.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { spawnNodeTsScript, spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { envWithPrivateLegacyTmuxProbe } from './helpers/tmux-fence.js';
 import { waitForJsonFile } from './helpers/wait-for-json-file.js';
 
 /**
@@ -866,7 +867,7 @@ setInterval(() => {}, 1000);
           workingDir: workDir,
           cliId: 'atomcode',
           cliPathOverride: '/bin/true',
-          backendType: 'pty',
+          backendType: 'tmux',
           larkAppId: 'cli_test_app',
           larkAppSecret: 'cli_test_secret',
           prompt: '',
@@ -1017,7 +1018,7 @@ setInterval(() => {}, 1000);
       let logs = '';
       const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
         cwd: resolve('.'),
-        env: {
+        env: envWithPrivateLegacyTmuxProbe(root, {
           ...process.env,
           NODE_ENV: 'test',
           HOME: home,
@@ -1026,7 +1027,7 @@ setInterval(() => {}, 1000);
           BOTMUX_TEST_QODER_RUNNER_PATH: qoderProbe,
           [ATOMCODE_MCP_SERVERS_ENV]: atomMcpJson,
           BOTMUX_MCP_GATEWAY_HTTP_TOKEN: 'cross-cli-raw-token',
-        },
+        }),
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
       children.push(worker);
@@ -1041,7 +1042,7 @@ setInterval(() => {}, 1000);
         workingDir: workDir,
         cliId: 'qodercli',
         cliPathOverride: '/bin/true',
-        backendType: 'pty',
+        backendType: 'tmux',
         larkAppId: 'cli_test_app',
         larkAppSecret: 'cli_test_secret',
         prompt: '',

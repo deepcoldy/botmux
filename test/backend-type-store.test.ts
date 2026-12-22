@@ -41,7 +41,7 @@ describe('backend-type store', () => {
   }
 
   it('isEditableBackendType accepts every editable backend and rejects junk', () => {
-    for (const v of ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc']) expect(store.isEditableBackendType(v)).toBe(true);
+    for (const v of ['tmux', 'herdr', 'zellij', 'zmx', 'hc']) expect(store.isEditableBackendType(v)).toBe(true);
     for (const v of ['auto', '', 'foo', 'HC', null, 3, undefined]) expect(store.isEditableBackendType(v)).toBe(false);
     expect(store.EDITABLE_BACKEND_TYPES).toContain('herdr');
     expect(store.EDITABLE_BACKEND_TYPES).toContain('zmx');
@@ -54,6 +54,23 @@ describe('backend-type store', () => {
     expect(r).toMatchObject({ ok: true, backendType: 'hc' });
     expect(readConfig().backendType).toBe('hc');
     expect(registry.getBot('app_default').config.backendType).toBe('hc');
+  });
+
+  it('clears the in-memory pty migration marker after an explicit backend edit', async () => {
+    // P2: a bot loaded from a legacy `pty` row carries backendTypeMigratedFrom;
+    // an explicit set must drop that origin immediately (no restart), otherwise
+    // the next session is still redirected by the stale marker.
+    loaded({ backendType: 'pty' });
+    const bot = registry.getBot('app_default').config as any;
+    expect(bot.backendType).toBe('hc');
+    expect(bot.backendTypeMigratedFrom).toBe('pty');
+    const r = await store.updateBotBackendType('app_default', 'hc');
+    expect(r.ok).toBe(true);
+    expect((registry.getBot('app_default').config as any).backendTypeMigratedFrom).toBeUndefined();
+    // Clearing the override likewise removes the bot's own migration origin.
+    const r2 = await store.updateBotBackendType('app_default', null);
+    expect(r2.ok).toBe(true);
+    expect((registry.getBot('app_default').config as any).backendTypeMigratedFrom).toBeUndefined();
   });
 
   it('sets a per-bot backend override, round-tripping to disk and registry', async () => {

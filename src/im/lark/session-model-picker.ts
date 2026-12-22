@@ -61,7 +61,7 @@ function traexNativeLoadEligible(
   return key === 'traex'
     && !cfg.wrapperCli
     && !cfg.cliLaunchMode
-    && !isRemoteBackendId(backendType ?? cfg.backendType ?? 'pty');
+    && !isRemoteBackendId(backendType ?? cfg.backendType ?? 'tmux');
 }
 
 /**
@@ -1013,7 +1013,7 @@ export function defaultPickerGeneration(appId: string, cfg: BotConfig): string {
   const loadEligible = traexNativeLoadEligible(key, cfg);
   return JSON.stringify([
     key,
-    cfg.backendType ?? 'pty',
+    cfg.backendType ?? 'tmux',
     cfg.cliConfigDir ?? '',
     probe?.runtimeContext,
     probe?.runtimeExecutable,
