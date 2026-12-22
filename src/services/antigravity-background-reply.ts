@@ -1,14 +1,20 @@
 import type { CodexBridgeEvent } from './codex-transcript.js';
 import type { WorkerToDaemon } from '../types.js';
+import { createHash } from 'node:crypto';
+import { normaliseForFingerprint } from './bridge-turn-queue.js';
 import {
   BRIDGE_NOTHING_TO_SEND_SENTINEL,
   bridgeGateInputForTurn,
   bridgePostText,
+  bridgeSendMarkerCoversOwnThread,
+  exactDeliveredFinalBridgeSendMarkers,
   hasTrailingBridgeSentinelLine,
+  isFinalBridgeSendMarker,
   shouldSuppressBridgeEmit,
   stripTrailingOaiMemoryCitation,
   type BridgeSendMarker,
 } from './bridge-fallback-gate.js';
+import { ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE } from './antigravity-transcript.js';
 import { ANTIGRAVITY_PREVIEW_WAIT_MS, readAntigravityBackgroundDelivery } from './antigravity-background-delivery.js';
 
 type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
@@ -374,10 +380,197 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   );
 }
 
+export interface AntigravityFoldedSettlementTurn {
+  turnId: string;
+  dispatchAttempt?: number;
+  markTimeMs?: number;
+  isLocal?: boolean;
+  started?: boolean;
+  terminalStatus?: 'completed' | 'failed' | 'ambiguous';
+  terminalErrorCode?: string;
+  /** Queue-proven Antigravity fold lineage. Never inferred from array position. */
+  antigravityFoldedChainId?: string;
+}
+
+function isAntigravitySupersededHostTurn(turn: AntigravityFoldedSettlementTurn): boolean {
+  return !turn.isLocal
+    && turn.terminalStatus === 'ambiguous'
+    && turn.terminalErrorCode === ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE;
+}
+
+function isConfirmedOwnThreadSendActivity(
+  scope: { sessionId?: string; chatId?: string; rootMessageId?: string },
+  marker: BridgeSendMarker,
+): boolean {
+  return marker.terminalIndependent !== true
+    && (!scope.sessionId || !marker.sessionId || marker.sessionId === scope.sessionId)
+    && (marker.deliveryKind !== 'dispatch_report' || isFinalBridgeSendMarker(marker))
+    && typeof marker.messageId === 'string' && marker.messageId.trim().length > 0
+    && bridgeSendMarkerCoversOwnThread(scope, marker);
+}
+
+/**
+ * 显式 `send` 模式下，解析同一折叠链后继轮的已交付 final。
+ *
+ * 这里的结果只有两个用途：① 与候选正文做逐候选、完整内容比对；② 将仍无投递
+ * 证据的多条候选无损合并，避免结算时并发逐条补发。它本身绝不是清空整轮
+ * `deferredPreserved` 的证据。
+ *
+ * 全量 fail-closed：只认队列经 transcript abort→user 链接保存的同一
+ * `antigravityFoldedChainId`；当前非宿主轮及同链前序中间轮有真实错误、后继未正常
+ * 完成、跨 session/topic、无 messageId、无窗口内 activity 时均不返回结果。
+ */
+export interface AntigravityFoldedSuccessorFinalDelivery {
+  finalMarkers: readonly BridgeSendMarker[];
+  latestFinalSentAtMs: number;
+}
+
+export function resolveAntigravityFoldedSuccessorFinalDelivery(input: {
+  turn: AntigravityFoldedSettlementTurn;
+  precedingTurns: readonly AntigravityFoldedSettlementTurn[];
+  followingTurns: readonly AntigravityFoldedSettlementTurn[];
+  markers: readonly BridgeSendMarker[];
+  endedWithError?: boolean;
+  adoptMode?: boolean;
+  zeroPrompt?: boolean;
+  replyDelivery?: 'send' | 'transcript';
+  sessionId?: string;
+  chatId?: string;
+  rootMessageId?: string;
+}): AntigravityFoldedSuccessorFinalDelivery | undefined {
+  if (input.adoptMode || input.zeroPrompt || (input.replyDelivery ?? 'send') !== 'send') return undefined;
+  if (input.endedWithError === true) return undefined;
+  const { turn } = input;
+  const chainId = turn.antigravityFoldedChainId;
+  if (turn.isLocal || !turn.turnId || !chainId
+    || turn.markTimeMs === undefined || !Number.isFinite(turn.markTimeMs)) {
+    return undefined;
+  }
+  const isSupersededHost = isAntigravitySupersededHostTurn(turn);
+  if (!isSupersededHost
+    && ((turn.terminalStatus !== undefined && turn.terminalStatus !== 'completed')
+      || turn.terminalErrorCode !== undefined)) {
+    return undefined;
+  }
+  const sameChain = (candidate: AntigravityFoldedSettlementTurn) =>
+    candidate.antigravityFoldedChainId === chainId;
+  const precedingTurns = input.precedingTurns.filter(sameChain);
+  const followingTurns = input.followingTurns.filter(sameChain);
+  // A clean successor cannot retrospectively erase an earlier failed/aborted
+  // link. Superseded hosts are the only ambiguous members allowed in the chain.
+  if (precedingTurns.some(candidate => !isAntigravitySupersededHostTurn(candidate)
+    && (candidate.terminalStatus === 'failed' || candidate.terminalStatus === 'ambiguous'
+      || candidate.terminalErrorCode !== undefined))) {
+    return undefined;
+  }
+  const precedingSupersededHosts = precedingTurns.filter(isAntigravitySupersededHostTurn);
+  if (!isSupersededHost && precedingSupersededHosts.length === 0) return undefined;
+
+  const finalMarkers: BridgeSendMarker[] = [];
+  let latestSuccessorFinalSentAtMs: number | undefined;
+  for (const successor of followingTurns) {
+    if (successor.isLocal || !successor.started || !successor.turnId) continue;
+    if ((successor.terminalStatus !== undefined && successor.terminalStatus !== 'completed')
+      || successor.terminalErrorCode !== undefined) continue;
+    const successorGateInput = bridgeGateInputForTurn(
+      input.sessionId,
+      { turnId: successor.turnId, dispatchAttempt: successor.dispatchAttempt },
+      { markTimeMs: successor.markTimeMs, isLocal: false },
+      input.chatId,
+      input.rootMessageId,
+    );
+    const deliveredFinals = exactDeliveredFinalBridgeSendMarkers(successorGateInput, input.markers);
+    for (const marker of deliveredFinals) {
+      if (marker.sentAtMs < turn.markTimeMs) continue;
+      if (!finalMarkers.includes(marker)) finalMarkers.push(marker);
+      if (latestSuccessorFinalSentAtMs === undefined || marker.sentAtMs > latestSuccessorFinalSentAtMs) {
+        latestSuccessorFinalSentAtMs = marker.sentAtMs;
+      }
+    }
+  }
+  const latestFinalSentAtMs = latestSuccessorFinalSentAtMs;
+  if (latestFinalSentAtMs === undefined) return undefined;
+
+  const scope = { sessionId: input.sessionId, chatId: input.chatId, rootMessageId: input.rootMessageId };
+  const allowedActivityOwners: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }> = [
+    { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt },
+    ...precedingSupersededHosts.map(host => ({ turnId: host.turnId, dispatchAttempt: host.dispatchAttempt })),
+  ];
+
+  const hasConfirmedActivity = input.markers.some(marker =>
+    Number.isFinite(marker.sentAtMs)
+    && marker.sentAtMs >= turn.markTimeMs!
+    && marker.sentAtMs <= latestFinalSentAtMs
+    && isConfirmedOwnThreadSendActivity(scope, marker)
+    && allowedActivityOwners.some(owner =>
+      marker.turnId === owner.turnId && marker.dispatchAttempt === owner.dispatchAttempt),
+  );
+  return hasConfirmedActivity ? { finalMarkers, latestFinalSentAtMs } : undefined;
+}
+
+/** Only a complete visible-body match is positive delivery evidence. A merged
+ * final that merely omits a waiting sentence, a bounded/truncated preview, or a
+ * length ratio never proves coverage. */
+export function antigravityFoldedSuccessorFinalCoversCandidate(
+  candidateText: string,
+  delivery: AntigravityFoldedSuccessorFinalDelivery | undefined,
+): boolean {
+  if (!delivery) return false;
+  const normalizedCandidate = normaliseForFingerprint(bridgePostText(candidateText, false));
+  if (!normalizedCandidate) return false;
+  const candidateHash = createHash('sha256').update(normalizedCandidate).digest('hex');
+  return delivery.finalMarkers.some(marker => marker.contentHash !== undefined
+    ? marker.contentHash === candidateHash
+    : typeof marker.previewText === 'string'
+      && marker.contentLength === normalizedCandidate.length
+      // A truncated preview is shorter than contentLength and therefore cannot
+      // establish equality with the complete candidate body.
+      && normaliseForFingerprint(marker.previewText) === normalizedCandidate);
+}
+
+/**
+ * Build one lossless last-chance carrier for candidates that survived every
+ * positive suppression gate. The daemon's existing background-delivery path
+ * retains oversized full text in its reply.md attachment. A content-derived id
+ * makes IPC retry stable; an authoritative path rebind with fresh source UUIDs
+ * still recovers an in-flight carrier through take()'s same-text lookup.
+ */
+export function buildAntigravityDeferredPreservedBatch(
+  candidates: readonly CodexBridgeEvent[],
+): CodexBridgeEvent | undefined {
+  if (candidates.length < 2) return undefined;
+  const first = candidates[0]!;
+  const last = candidates[candidates.length - 1]!;
+  // This batch is only used outside adopt mode. Clean EACH source before joining:
+  // stripping only the combined tail would expose a non-final candidate's trailing
+  // sentinel in the middle of the user-visible batch. Citation/sentinel-only
+  // sources carry no visible text and need no carrier of their own.
+  const visibleCandidates = candidates.map(candidate => ({
+    uuid: candidate.uuid,
+    text: bridgePostText(candidate.text, false),
+  })).filter(candidate => candidate.text.trim().length > 0);
+  if (visibleCandidates.length === 0) return undefined;
+  const text = visibleCandidates.map(candidate => candidate.text).join('\n\n');
+  const digest = createHash('sha256')
+    .update(JSON.stringify(visibleCandidates))
+    .digest('hex');
+  return {
+    ...first,
+    uuid: `antigravity-folded-settlement:${digest}`,
+    timestampMs: last.timestampMs,
+    kind: 'cot',
+    text,
+    assistantMessage: text,
+    antigravityBackgroundProgress: true,
+  };
+}
+
 /**
  * 显式 `send` 模式下（`followUpReply` 关闭、非接管、非零注入），唤醒或折叠前暂存的
  * `preservedFinal` 候选在轮末结算时是否已被 `botmux send` 覆盖：
- * - 已收到本轮或被折叠前序/宿主的显式 `responseKind === 'final'` 回执，或单条发送已覆盖该候选 → 抑制；
+ * - 已收到本轮或被折叠前序/宿主的显式 `responseKind === 'final'` 回执，
+ *   或单条发送已覆盖该候选 → 抑制；同链后继 final 另由
+ *   {@link antigravityFoldedSuccessorFinalCoversCandidate} 逐候选要求完整正文证据；
  * - 模型已执行至少一次非 progress/auxiliary 的 `botmux send` 并以 `BOTMUX_NOTHING_TO_SEND`
  *   哨兵显式结束本轮 → 抑制（兼容未带 `--response-kind final` 的短回复）；
  * - 未执行 `botmux send`（含零标记下仅输出哨兵或唤醒后仅写短附言）或仅发过 `progress`/`auxiliary`

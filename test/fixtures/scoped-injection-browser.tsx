@@ -11,7 +11,6 @@ ui.setLocale('zh');
 ui.authed = new URLSearchParams(location.search).get('scenario') !== 'readonly';
 publishProviderRoster('lark', 3);
 publishProviderRoster('wecom', 0);
-publishProviderRoster('dingtalk', 0);
 const root = createRoot(document.getElementById('root')!);
 function render() { root.render(
   <main style={{ padding: 24, width: 'auto', marginRight: 0 }}>

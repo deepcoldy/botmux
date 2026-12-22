@@ -38,6 +38,40 @@ export function isSharedAdoptSession(
     || isSharedAdoptPersistedSession(ds.session);
 }
 
+type RestartSession = Pick<DaemonSession, 'session' | 'adoptedFrom' | 'initConfig' | 'nativeCliSessionIdPersistenceFailed'>;
+
+/** External terminal adoption keeps its legacy internal restart IPC contract:
+ * launch settings may be merged, but the worker must never replace the user's pane. */
+export function isExternalTerminalAdoptSession(ds: RestartSession): boolean {
+  return !!(ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode);
+}
+
+/** Only the local client is replaceable. A terminal adoption always takes precedence. */
+export function isRestartableSharedClient(ds: RestartSession): boolean {
+  const { session, initConfig } = ds;
+  if (ds.nativeCliSessionIdPersistenceFailed !== undefined
+    || isExternalTerminalAdoptSession(ds) || !session.cliSessionId?.trim()) return false;
+  const { cliId, cliSessionId, existingAppServerEndpoint, sharedServer } = session;
+  if (initConfig && (initConfig.cliId !== cliId || initConfig.cliSessionId !== cliSessionId
+    || initConfig.existingAppServerEndpoint !== existingAppServerEndpoint
+    || initConfig.sharedServer?.transport !== sharedServer?.transport
+    || initConfig.sharedServer?.home !== sharedServer?.home
+    || initConfig.sharedServer?.serverFile !== sharedServer?.serverFile)) return false;
+  if (existingAppServerEndpoint !== undefined) return cliId === 'codex' && !!existingAppServerEndpoint.trim() && !sharedServer;
+  return cliId === 'antigravity' && sharedServer?.transport === 'agy-connect'
+    && !!sharedServer.home?.trim() && !!sharedServer.serverFile?.trim();
+}
+
+export function blocksAdoptRestart(ds: RestartSession): boolean {
+  return (isSharedAdoptSession(ds) || ds.session.existingAppServerEndpoint !== undefined
+    || ds.initConfig?.existingAppServerEndpoint !== undefined) && !isRestartableSharedClient(ds);
+}
+
+/** Both shared modes disconnect. Only a BotMux-owned client also offers restart. */
+export function cardAdoptMode(ds: RestartSession): boolean | 'shared-client' {
+  return isRestartableSharedClient(ds) ? 'shared-client' : blocksAdoptRestart(ds);
+}
+
 /**
  * Whether a pin must be suspended for a launch-resolution subject.
  *

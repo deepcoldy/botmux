@@ -7,7 +7,6 @@ export interface PlatformAuthorizationCardInput {
   machineName: string;
   authorizeUrl?: string;
   schedule?: boolean;
-  continuationPending?: boolean;
   autoContinue?: boolean;
   done?: boolean;
 }
@@ -44,7 +43,7 @@ export function buildPlatformAuthorizationCard(input: PlatformAuthorizationCardI
     elements.push({
       tag: 'div',
       text: { tag: 'plain_text', content: t(input.schedule
-        ? 'card.platform_authorization.schedule_hint' : input.continuationPending
+        ? 'card.platform_authorization.schedule_hint' : input.autoContinue
           ? 'card.platform_authorization.pending_hint' : 'card.platform_authorization.manual_hint', undefined, locale) },
     });
   }

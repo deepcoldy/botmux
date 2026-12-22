@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -66,7 +67,7 @@ function snapshot(label: string, evidence: unknown) {
   }
   writeFileSync(join(dir, 'measurement.json'), JSON.stringify({ label, runtime: process.version,
     ordinaryRows: observer!.prepare('SELECT session_id FROM sessions').all().length,
-    ledger: originalParse((observer!.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as any).value), files, evidence }, null, 2));
+    ledger: readIndependentCapacityLedger(observer!, originalParse), files, evidence }, null, 2));
   saved = true;
 }
 function make(label: string): DaemonSession {
@@ -148,7 +149,7 @@ async function mixedFixture(N: number) {
   observer = originalOpen(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'), { readOnly: true });
   const ordinaryRows = observer.prepare('SELECT session_id FROM sessions').all().length;
   expect(ordinaryRows).toBe(35);
-  const before = originalParse((observer.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as any).value);
+  const before = readIndependentCapacityLedger(observer, originalParse);
   return { prepared, ordinaryRows, before, hold, port };
 }
 async function measure(N: number) {
@@ -170,7 +171,7 @@ async function measure(N: number) {
     meter.begin(`mixed-N${N}-tick${tick}`); await vi.advanceTimersByTimeAsync(1000);
     const sql = meter.end(); frames.push({ ...sql, jsonParses: { ...parseCost } }); parseCost = undefined;
   }
-  const after = originalParse((observer!.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as any).value);
+  const after = readIndependentCapacityLedger(observer!, originalParse);
   snapshot(`V3-COST-N${N}`, { N, frames, total: sumSqlCosts(frames), before: fixture.before, after });
   expect(after, 'measurement does not mutate inputs, reservation IDs, notice outcome or history').toEqual(fixture.before);
   expect(external.spawn).toHaveBeenCalledTimes(1);

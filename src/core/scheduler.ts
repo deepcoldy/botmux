@@ -331,7 +331,7 @@ export function setScheduleAuthorityUnavailable(error: unknown): void {
   authorityUnavailable = error instanceof Error ? error.message : String(error);
 }
 
-function assertScheduleAuthorityAvailable(): void {
+export function assertScheduleAuthorityAvailable(): void {
   if (authorityUnavailable) {
     throw new Error(`schedule_authority_store_unavailable: ${authorityUnavailable}`);
   }
@@ -2587,7 +2587,7 @@ async function tick(): Promise<void> {
         settleParkedRunOnce(
           task.id,
           deferred.runId,
-          `scheduled run stayed parked behind a TRAE runtime handoff for ${Math.round((now - since) / 60_000)} minutes`,
+          `scheduled run waited for target admission for ${Math.round((now - since) / 60_000)} minutes`,
           task.larkAppId,
         );
         continue;

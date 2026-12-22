@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, statSync, readFileSync, chmodSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { LarkDocumentDeliveryStore } from '../src/core/lark-document-delivery-store.js';
+import * as atomicWrite from '../src/utils/atomic-write.js';
 import { deliverLarkDocument, executeTrackedLarkDocument, finalizeLarkDocumentDelivery } from '../src/core/lark-document-delivery.js';
 import { resolveLarkDocumentRecipient } from '../src/core/lark-document-recipient.js';
 
@@ -228,14 +229,20 @@ describe('delivery recovery after partial state writes', () => {
     // the post-create journal chain unsettled, while the scenario needs no clock
     // control. The short delay only keeps execute genuinely asynchronous.
     const t = setup(); let creates = 0;
-    t.deps.execute = async () => { creates++; await new Promise(r => setTimeout(r, 20)); chmodSync(t.store.root, 0o500); return { data: { document: { document_id: 'doc_persist_failed' } } }; };
+    let failWrites = false;
+    const actualAtomicWrite = atomicWrite.atomicWriteFileSync;
+    const writeFailure = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args: Parameters<typeof atomicWrite.atomicWriteFileSync>) => {
+      if (failWrites) throw new Error('journal_read_only');
+      return actualAtomicWrite(...args);
+    });
+    t.deps.execute = async () => { creates++; await new Promise(r => setTimeout(r, 20)); failWrites = true; return { data: { document: { document_id: 'doc_persist_failed' } } }; };
     let result: any;
     try {
       result = await deliverLarkDocument(input, context(), t.store, t.deps);
       const stillUnavailable = await deliverLarkDocument(input, context(), new LarkDocumentDeliveryStore(dir), t.deps);
       expect(stillUnavailable).toMatchObject({ data: { document: { document_id: 'doc_persist_failed' } }, document_delivery: { status: 'journal_persist_failed' } });
       expect(creates).toBe(1);
-    } finally { chmodSync(t.store.root, 0o700); }
+    } finally { writeFailure.mockRestore(); }
     expect(result).toMatchObject({ data: { document: { document_id: 'doc_persist_failed' } }, document_delivery: { status: 'journal_persist_failed' } });
     expect(t.counts().transfers).toBe(0);
     const restarted = new LarkDocumentDeliveryStore(dir);
@@ -245,9 +252,15 @@ describe('delivery recovery after partial state writes', () => {
     expect(creates).toBe(1);
   });  it('does not recreate after a new daemon process loses an unpersisted host receipt', async () => {
     const t = setup();
-    t.deps.execute = async () => { chmodSync(t.store.root, 0o500); return { data: { document: { document_id: 'doc_unpersisted' } } }; };
+    let failWrites = false;
+    const actualAtomicWrite = atomicWrite.atomicWriteFileSync;
+    const writeFailure = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args: Parameters<typeof atomicWrite.atomicWriteFileSync>) => {
+      if (failWrites) throw new Error('journal_read_only');
+      return actualAtomicWrite(...args);
+    });
+    t.deps.execute = async () => { failWrites = true; return { data: { document: { document_id: 'doc_unpersisted' } } }; };
     let result: any;
-    try { result = await deliverLarkDocument(input, context(), t.store, t.deps); } finally { chmodSync(t.store.root, 0o700); }
+    try { result = await deliverLarkDocument(input, context(), t.store, t.deps); } finally { writeFailure.mockRestore(); }
     expect(result.document_delivery.status).toBe('journal_persist_failed');
     const source = `
       import { LarkDocumentDeliveryStore } from './src/core/lark-document-delivery-store.js';

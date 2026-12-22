@@ -107,13 +107,17 @@ describe('POST /api/sessions/:sessionId/cd', () => {
     expect(killSpy).not.toHaveBeenCalled();
   });
 
-  it('409s adopt sessions (initConfig.adoptMode, adoptedFrom absent)', async () => {
+  it.each([
+    { adoptMode: true },
+    { existingAppServerEndpoint: 'unix:///tmp/codex.sock' },
+    { sharedServer: { transport: 'agy-connect' } },
+  ])('409s protected client directory changes before repinning', async initConfig => {
     vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
       session: { sessionId: 's-adopt-init', cliId: 'claude-code' },
       managedTurnOrigin: { capability: CAP },
       worker: { send: vi.fn(), killed: false },
       adoptedFrom: undefined,
-      initConfig: { adoptMode: true },
+      initConfig,
     } as any);
 
     const res = await postCd('s-adopt-init', roleDir);

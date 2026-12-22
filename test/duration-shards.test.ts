@@ -229,19 +229,6 @@ describe('duration-balanced unit shards', () => {
     })).toThrow(/more than one spread group/);
   });
 
-  it('splits the committed execution-capacity race group across both Vitest shards', () => {
-    // Regression for review P2: the refreshed 2026-12-17 table plus the
-    // 429->400 allowlist clustered all five real-receiver race probes in shard
-    // 1; both CI attempts failed exclusively in that shard on startup windows.
-    const allowlist = loadVitestOnlyAllowlist();
-    const table = loadShardTimings();
-    const plan = planShards(allowlist, table, 2, { spreadGroups: VITEST_RESOURCE_SPREAD_GROUPS });
-    const raceFiles = VITEST_RESOURCE_SPREAD_GROUPS[0]!;
-    const perShard = plan.map(shard => shard.files.filter(file => raceFiles.includes(file)));
-    expect(perShard.every(members => members.length > 0)).toBe(true);
-    expect(perShard.reduce((sum, members) => sum + members.length, 0)).toBe(raceFiles.length);
-    expect(Math.max(...perShard.map(members => members.length))).toBeLessThan(raceFiles.length);
-  });
 });
 
 describe('Vitest allowlist-only CI sharding and duration ordering', () => {

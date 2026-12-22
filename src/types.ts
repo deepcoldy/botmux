@@ -3433,7 +3433,7 @@ export type WorkerToDaemonBase =
   | ({ type: 'codex_cli_effort_result'; requestId: string } & CodexAppEffortResult)
   | { type: 'runtime_binding_started'; bindingId: string; operationId?: string; continuation?: import('./services/session-contract.js').RuntimeExecutionContinuation }
   | { type: 'runtime_binding_aborted'; bindingId: string; operationId?: string }
-  | { type: 'runtime_binding'; bindingId: string; identity: import('./services/session-contract.js').RuntimeIdentity; operationId?: string;
+  | { type: 'runtime_binding'; bindingId: string; deploymentContinuationTurnId?: string; identity: import('./services/session-contract.js').RuntimeIdentity; operationId?: string;
       /** The same live CLI moved here from this binding (launcher PID
        *  resolved, native session rotated); its in-flight turns continue. */
       continuesBindingId?: string }
@@ -3517,7 +3517,7 @@ export type WorkerToDaemonBase =
    * turn acknowledgement. Neither IPC arrival, queue ownership nor a generic
    * adapter `submitted` flag qualifies. The daemon covers shared group
    * background at this boundary; terminal completion stays the fallback. */
-  | { type: 'native_input_consumed'; ordinaryInteractive?: true; turnId: string; dispatchAttempt?: number; proofKind: 'codex_history_match' | 'codex_rpc_turn_start' | 'codex_rpc_turn_steer' | 'claude_transcript_user_record' | 'antigravity_transcript_user_input' | 'antigravity_acp_prompt' | 'antigravity_acp_steer' | 'onlyloops_acp_prompt' | 'onlyloops_acp_steer'; nativeSessionId?: string; nativeTurnId?: string; absorbedIntoTurnId?: string; absorbedIntoDispatchAttempt?: number }
+  | { type: 'native_input_consumed'; ordinaryInteractive?: true; queuedActivationToken?: string; turnId: string; dispatchAttempt?: number; proofKind: 'codex_history_match' | 'codex_rpc_turn_start' | 'codex_rpc_turn_steer' | 'claude_transcript_user_record' | 'antigravity_transcript_user_input' | 'antigravity_acp_prompt' | 'antigravity_acp_steer' | 'onlyloops_acp_prompt' | 'onlyloops_acp_steer'; nativeSessionId?: string; nativeTurnId?: string; absorbedIntoTurnId?: string; absorbedIntoDispatchAttempt?: number }
   | { type: 'traex_native_context_receipt'; receipt: import('./core/traex-native-context.js').TraexNativeContextReceipt }
   /** The CLI's UserPromptSubmit hook submitted a prompt that is, or starts
    * with, the text this worker wrote for this turn. Read before the model
@@ -3553,7 +3553,7 @@ export type WorkerToDaemonBase =
    *  targets): it opens the daemon's live-work episode without depending on a
    *  ready→working screen edge, so a later working frame is never mistaken for
    *  stale residue. Carries no status and never repaints the card by itself. */
-  | { type: 'direct_submit_started'; directSubmitId?: string; at?: number }
+  | { type: 'direct_submit_started'; directSubmitId?: string; at?: number; /** Automatic Claude native wake, not a human terminal submission. */ nativeWake?: boolean; /** New worker propagates the directSubmitId onto later sampler frames of this episode; absent on legacy workers. */ episodePropagation?: boolean }
   /** A live native terminal turn in a zero-injection session. Freeze its
    * reply destination before newer IM inputs can replace the sender. */
   | { type: 'terminal_turn_started'; turnId: string; startedAtMs: number; replyContextTurnId?: string }
@@ -3759,6 +3759,9 @@ export type WorkerToDaemonBase =
      *  (backend-outage-coordinator.ts), outside the per-session crash loop. */
     /** tmux: `socketName` is the `-L` name (absent = default server); hc: the core's socket path. */
     backendLost?: { backend: 'tmux' | 'hc'; kind: 'replaced' | 'gone' | 'unreachable'; socketName?: string };
+    /** Worker-local restart episode that owned the exited CLI. A newer begin
+     * proves this is the predecessor's exit, not the replacement's. */
+    episode?: number;
     turnId?: string;
     dispatchAttempt?: number;
   }
@@ -3832,6 +3835,8 @@ export type WorkerToDaemonBase =
        *  (fresh spawn or adopted attach; omitted on warm persistent reattach). */
       traeHome?: string;
       persistentReattach?: true;
+      /** Live runtime reported by this Codex App spawn before prompt readiness. */
+      codexAppRuntime?: { model: string; reasoningEffort?: string };
       appliedModelPin?: import('./services/codex-model-selection.js').CodexModelPinApplied;
       topicEffort?: { model: string; effort: import('./services/codex-reasoning-effort.js').CodexReasoningEffort; variant: 'standard' | 'max' };
       attemptId: string;
@@ -3866,6 +3871,8 @@ export type WorkerToDaemonBase =
       directSubmit?: boolean;
       /** Same physical submission as direct_submit_started, even if its working frame arrives late. */
       directSubmitId?: string;
+      /** The direct submit is an automatic Claude native wake, not a human input. */
+      nativeWake?: boolean;
       /** Direct submission time, independent of when this frame arrives. */
       at?: number;
       /** The main turn has ended but this many background tasks it launched are

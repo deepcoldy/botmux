@@ -1,11 +1,11 @@
 // Real Dashboard process and HTTP routing for the browser board snapshot (`GET /api/sessions?view=board`):
-// it tells the host admin whether WeCom connections exist, and says nothing when there are none.
-// The daemon reply is an isolated fixture; HOME is a temp dir, so no real WeCom config is read.
+// it tells the host admin whether WeCom connections or legacy DingTalk config exist, and says nothing when there are none.
+// The daemon reply is an isolated fixture; HOME is a temp dir, so no real provider config is read.
 import { afterEach, describe, expect, it } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { join, resolve } from 'node:path';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import type { ChildProcess } from 'node:child_process';
 import { spawnTsScript } from './helpers/ts-runner.js';
@@ -45,7 +45,7 @@ describe('Dashboard board snapshot and WeCom connections', () => {
     root = '';
   });
 
-  it('omits every WeCom field without connections and reports the count to the host admin once one exists', async () => {
+  it('reports provider connection and legacy migration presence only to the host admin', async () => {
     root = mkdtempSync(join(tmpdir(), 'botmux-board-wecom-count-'));
     const isolatedHome = join(root, 'home');
     const botmuxDir = join(isolatedHome, '.botmux');
@@ -113,6 +113,7 @@ describe('Dashboard board snapshot and WeCom connections', () => {
     expect(feishuOnly.status).toBe(200);
     expect(feishuOnly.body).not.toHaveProperty('wecomConnectionCount');
     expect(feishuOnly.body).not.toHaveProperty('wecomSessionIds');
+    expect(feishuOnly.body).not.toHaveProperty('dingtalkLegacyMigration');
 
     const anonymousTaskStatus = await request(`${origin}/api/sessions?include=taskStatus`);
     expect(anonymousTaskStatus.status).toBe(200);
@@ -134,9 +135,24 @@ describe('Dashboard board snapshot and WeCom connections', () => {
     expect(withWecom.status).toBe(200);
     expect(withWecom.body.wecomConnectionCount).toBe(1);
 
+    const legacyConnections = join(botmuxDir, 'dingtalk', 'connections');
+    const legacyConnection = join(legacyConnections, 'a'.repeat(64));
+    mkdirSync(legacyConnection, { recursive: true });
+    writeFileSync(join(legacyConnection, 'config.json'), '{legacy', { mode: 0o600 });
+    const withLegacy = await board();
+    expect(withLegacy.status).toBe(200);
+    expect(withLegacy.body.dingtalkLegacyMigration).toBe('present');
+
     // 非管理员（公开只读访客）看不到企业微信，也拿不到这个数。
     const visitor = await board({});
     expect(visitor.status).toBe(200);
     expect(visitor.body).not.toHaveProperty('wecomConnectionCount');
+    expect(visitor.body).not.toHaveProperty('dingtalkLegacyMigration');
+
+    rmSync(legacyConnections, { recursive: true, force: true });
+    symlinkSync(join(root, 'missing-legacy-target'), legacyConnections);
+    const damagedLegacy = await board();
+    expect(damagedLegacy.status).toBe(200);
+    expect(damagedLegacy.body.dingtalkLegacyMigration).toBe('unknown');
   }, 60_000);
 });

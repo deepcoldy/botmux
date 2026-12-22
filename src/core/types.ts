@@ -314,6 +314,9 @@ export interface DaemonSession {
   cliLaunchNoticeLatest?: import('../services/cli-launch-notice-delivery.js').CliLaunchNoticeSessionState['cliLaunchNoticeLatest'];
   workingDir?: string;
   initConfig?: Extract<DaemonToWorker, { type: 'init' }>;   // stored for restart
+  /** Native identity whose daemon persistence last failed. The worker may already
+   * have advanced even when the store rolled session/init back to the old id. */
+  nativeCliSessionIdPersistenceFailed?: string;
   /** Actual turn-terminal capability reported by a correlated, successful
    *  in-place restart. Scoped to that worker generation: a refork invalidates
    *  the report automatically, while an in-place respawn keeps the generation.
@@ -656,7 +659,9 @@ export interface DaemonSession {
   /** Set on sessions restored after a daemon restart: suppresses the automatic
    *  card post/patch from the recovery re-fork so a restart stays silent in the
    *  group (the owner gets a private DM summary instead). Cleared on the first
-   *  real CLI input (rememberLastCliInput) — the next turn posts a card normally.
+   *  real non-silent CLI input (rememberLastCliInput) or deduplicated human
+   *  terminal submission — the next turn posts a card normally. Silent
+   *  scheduled cold-resumes preserve the fence.
    *  In-memory only. See core/restart-report.ts. */
   suppressRecoveryCard?: boolean;
   /** Until when a durable primary message is waiting on this Session; idle
@@ -1118,6 +1123,8 @@ export interface DaemonSession {
    *  the CLI transcript after worker restart; unlike Session.model it follows
    *  in-session `/model` switches. */
   activeModel?: string;
+  /** Only the matching restart observer may use this live snapshot as a switch receipt. */
+  codexAppRestartRuntime?: { attemptId: string; model: string; reasoningEffort?: string };
   /** True when `activeModel` was only re-seeded from pre-spawn transcript/DB
    *  history (not a live post-spawn turn), so statusline validation prefers the
    *  new launch model over the historical seed. */
@@ -1907,13 +1914,19 @@ export function isHttpVirtualSession(chatId: string | undefined | null): boolean
     || isHeadlessSessionChatId(chatId);
 }
 
+/** Scheduler execution addresses never identify a Feishu chat. */
+export function isSchedulePrivateSessionChatId(chatId: string | undefined | null): boolean {
+  return chatId === 'schedule-private' || !!chatId?.startsWith('schedule-private:');
+}
+
 /** Central Lark-transport capability gate for a live session. Returns false —
- * meaning "no Feishu side effects are permitted for this session" — when either
+ * meaning "no Feishu chat UI is available for this session" — when either
  * the owning bot is core-only (`apiOnly`, never connected to Feishu) OR the
- * session's surface is a synthetic HTTP virtual chat. Every auxiliary-UI /
+ * session's surface is a synthetic HTTP or private scheduler chat. Every auxiliary-UI /
  * reply / card / roster seam should fail-closed on `!larkTransportEnabled(...)`
  * instead of re-deriving the condition, so a new no-Feishu surface is covered
- * everywhere by construction. `doc:` sessions keep their own dedicated routing
+ * everywhere by construction. Private scheduled results use their explicit
+ * recipient route and retain managed tool identity. `doc:` sessions keep their own dedicated routing
  * (comment API), so they are intentionally NOT folded in here.
  *
  * `chatId` is REQUIRED-but-nullable on purpose: a caller holding an optional
@@ -1927,5 +1940,6 @@ export function larkTransportEnabled(
 ): boolean {
   if (ds.apiOnly === true) return false;
   if (isHttpVirtualSession(ds.chatId)) return false;
+  if (isSchedulePrivateSessionChatId(ds.chatId)) return false;
   return true;
 }

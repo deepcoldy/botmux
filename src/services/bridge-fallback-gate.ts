@@ -96,6 +96,12 @@ export const BRIDGE_NOTHING_TO_SEND_SENTINEL = 'BOTMUX_NOTHING_TO_SEND';
  *  that literal sentinel line into Lark. The reader stays liberal; only the
  *  instruction surface moved to the new name. */
 export const BRIDGE_NO_REPLY_SENTINEL_LEGACY = 'BOTMUX_NO_REPLY';
+/** Explicit machine signal for a background Monitor micro-turn that cannot
+ * proceed without human input. It is recognised only as the trailing standalone
+ * line of an assistant final; ordinary prose and question marks are never
+ * inspected. The visible request precedes the token, which is removed before
+ * delivery. Unlike NOTHING_TO_SEND, this never means silence. */
+export const BRIDGE_NEEDS_INPUT_SENTINEL = 'BOTMUX_NEEDS_INPUT';
 
 /** Memory-attribution envelope tag families. Codex emits
  *  `<oai-mem-citation>`; TRAE CLI 0.223.0+ (traex) renamed it to
@@ -374,7 +380,7 @@ export function hasTrailingBridgeSentinelLine(finalText: string): boolean {
  *  end plus whether a standalone sentinel line was peeled. Moving only an index
  *  keeps repeated alternation with citation envelopes linear instead of
  *  re-splitting the whole remaining string on every layer. */
-function sentinelLineTailCutAt(text: string, pos: number): { pos: number; hit: boolean } {
+function trailingTokenLineTailCutAt(text: string, pos: number, tokens: readonly string[]): { pos: number; hit: boolean } {
   let p = pos;
   let hit = false;
   while (p > 0) {
@@ -385,7 +391,7 @@ function sentinelLineTailCutAt(text: string, pos: number): { pos: number; hit: b
       p = nl === -1 ? 0 : nl; // drop this blank line, end before its newline
       continue;
     }
-    if (BRIDGE_SENTINEL_TOKENS.includes(trimmed)) {
+    if (tokens.includes(trimmed)) {
       hit = true;
       p = nl === -1 ? 0 : nl; // drop the token line, end before its newline
       continue;
@@ -395,11 +401,42 @@ function sentinelLineTailCutAt(text: string, pos: number): { pos: number; hit: b
   return { pos: p, hit };
 }
 
+function sentinelLineTailCutAt(text: string, pos: number): { pos: number; hit: boolean } {
+  return trailingTokenLineTailCutAt(text, pos, BRIDGE_SENTINEL_TOKENS);
+}
+
 export function stripTrailingBridgeSentinelLine(finalText: string): string {
   const { pos, hit } = sentinelLineTailCutAt(finalText, finalText.length);
   // If the tail had no standalone sentinel at all, return verbatim (don't trim
   // trailing blanks of an ordinary answer — matches prior behavior).
   return hit ? finalText.slice(0, pos) : finalText;
+}
+
+/** Parse the explicit needs-input trailer without inspecting natural language.
+ * A bare token has no user-visible request and therefore does not authorise a
+ * delivery bypass. Complete citation envelopes may follow or separate repeated
+ * needs-input lines. Preserve silence trailers for the downstream send-marker
+ * gate; only this parser interprets the non-silent needs-input token. */
+export function parseTrailingBridgeNeedsInput(finalText: string): { needsInput: boolean; content: string } {
+  let end = finalText.length;
+  let foundNeedsInput = false;
+  for (;;) {
+    const memoryEnd = memoryCitationTailCutAt(finalText, end);
+    if (memoryEnd !== undefined) end = memoryEnd;
+    const { pos, hit } = trailingTokenLineTailCutAt(
+      finalText,
+      end,
+      [BRIDGE_NEEDS_INPUT_SENTINEL],
+    );
+    if (!hit) {
+      if (!foundNeedsInput) return { needsInput: false, content: finalText };
+      const content = finalText.slice(0, end);
+      return { needsInput: bridgePostText(content, false).length > 0, content };
+    }
+    foundNeedsInput = true;
+    // The line helper cuts at LF; consume its paired CR without trimming prose.
+    end = pos > 0 && finalText[pos - 1] === '\r' && finalText[pos] === '\n' ? pos - 1 : pos;
+  }
 }
 
 /** The text a transcript-drain emit path should actually post for `finalText`.
@@ -533,6 +570,8 @@ export interface BridgeSendMarker {
   dispatchRootId?: string;
   /** Cross-chat thread reply follow-up policy ('at' by default when sent to another chat). */
   crossChatFollowThread?: 'at' | 'off';
+  /** A late dispatch receipt identifies its topic but cannot change the owner. */
+  followThreadAliasOnly?: true;
   /** Exact source turn that authorized a followed cross-chat delivery. Host-only
    * follow bindings persist this so a later bot reply can recover the original
    * task principal without treating the reply bot as a human. */
@@ -582,7 +621,7 @@ export function finalBridgeSendMarkerCoversOwnThread(
   return isFinalBridgeSendMarker(marker)
     && marker.terminalIndependent !== true
     && (marker.replyCardResponseKind === undefined || marker.replyCardResponseKind === 'final')
-    && markerCoversOwnThread(turn, marker);
+    && bridgeSendMarkerCoversOwnThread(turn, marker);
 }
 
 /** Recognize the narrow self-report a model appends after it has already
@@ -897,7 +936,7 @@ function supersededFinalMarkerExplainsCompletionNarration(
   if (marker.terminalIndependent === true
     || !isFinalBridgeSendMarker(marker)
     || !markerMatchesSession(turn, marker)
-    || !markerCoversOwnThread(turn, marker)
+    || !bridgeSendMarkerCoversOwnThread(turn, marker)
     || (marker.replyCardResponseKind !== undefined && marker.replyCardResponseKind !== 'final')) {
     return false;
   }
@@ -928,7 +967,7 @@ export function attributableSupersededFinalMarkers(
   if (turn.terminalStatus !== undefined && turn.terminalStatus !== 'completed') return [];
   return markers.filter(marker =>
     marker.terminalIndependent !== true
-    && markerCoversOwnThread(turn, marker)
+    && bridgeSendMarkerCoversOwnThread(turn, marker)
     && (markerMatchesSupersededFinal(turn, marker)
       || supersededFinalMarkerExplainsCompletionNarration(turn, nextBoundaryMs, marker)));
 }
@@ -940,7 +979,7 @@ export function attributableSupersededFinalMarkers(
  * notice. A same-chat detour into another topic is handled separately: an
  * explicit final there already answered this turn. Legacy markers predate
  * routing metadata and retain their historical credit. */
-function markerCoversOwnThread(
+export function bridgeSendMarkerCoversOwnThread(
   turn: Pick<BridgeGateInput, 'sessionId' | 'chatId' | 'rootMessageId'>,
   marker: BridgeSendMarker,
 ): boolean {
@@ -1036,7 +1075,7 @@ export function shouldSuppressBridgeEmit(
   // suppress a later attempt of the same logical turn.
   if (turn.turnId && markers.some(marker => (markerMatchesExactTurn(turn, marker)
       || markerMatchesSupersededFinal(turn, marker))
-      && (markerCoversOwnThread(turn, marker) || sameChatOtherRootExplicitFinal(turn, marker))
+      && (bridgeSendMarkerCoversOwnThread(turn, marker) || sameChatOtherRootExplicitFinal(turn, marker))
       && marker.terminalIndependent !== true
       && isFinalBridgeSendMarker(marker)
       && (marker.replyCardResponseKind === undefined
@@ -1057,7 +1096,7 @@ export function shouldSuppressBridgeEmit(
   const hasVisibleFinal = turn.finalText !== undefined
     && normaliseForFingerprint(turn.finalText).length > 0;
   const inWindow = hasVisibleFinal
-    ? attributable.filter(marker => markerCoversOwnThread(turn, marker)
+    ? attributable.filter(marker => bridgeSendMarkerCoversOwnThread(turn, marker)
       || sameChatOtherRootExplicitFinal(turn, marker))
     : attributable;
   if (turn.markTimeMs === undefined) {
@@ -1224,7 +1263,7 @@ export function hasDeliveredFinalBridgeMarker(
   if (!turn.turnId) return false;
   return markers.some(marker => isFinalBridgeSendMarker(marker)
     && markerMatchesExactTurn(turn, marker)
-    && markerCoversOwnThread(turn, marker)
+    && bridgeSendMarkerCoversOwnThread(turn, marker)
     && typeof marker.messageId === 'string' && marker.messageId.trim().length > 0
     && (window === undefined || (marker.sentAtMs >= window.lowerMs && marker.sentAtMs < window.upperMs))
     && marker.terminalIndependent !== true
@@ -1391,7 +1430,7 @@ export function exactDeliveredFinalBridgeSendMarkers(
     && marker.terminalIndependent !== true
     && (marker.replyCardResponseKind === undefined || marker.replyCardResponseKind === 'final')
     && typeof marker.messageId === 'string' && marker.messageId.trim().length > 0
-    && markerCoversOwnThread(turn, marker)
+    && bridgeSendMarkerCoversOwnThread(turn, marker)
     && Number.isFinite(marker.sentAtMs) && marker.sentAtMs >= lower,
   );
 }

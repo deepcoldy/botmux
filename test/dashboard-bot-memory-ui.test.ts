@@ -52,13 +52,13 @@ const panel = (id = 'a', apiOnly = false, active = true) =>
   React.createElement(BotMemoryPanel, { active, bot: { larkAppId: id, apiOnly }, patchBot });
 let renderer: Renderer.ReactTestRenderer;
 const requests = vi.fn<(url: string, init: RequestInit) => Response | Promise<Response>>();
-async function mount(data: unknown = overview, apiOnly = false) {
+async function mount(data: unknown = overview, apiOnly = false, onEnabledChange?: (enabled: boolean) => void) {
   requests.mockImplementation((url) =>
     json(url.includes('/page?') ? page(url.includes('Beta') ? 'Beta' : 'Alpha') : data),
   );
   vi.stubGlobal('fetch', requests);
   await act(async () => {
-    renderer = Renderer.create(panel('a', apiOnly));
+    renderer = Renderer.create(React.cloneElement(panel('a', apiOnly), { onEnabledChange }));
   });
 }
 afterEach(() => {
@@ -89,6 +89,12 @@ function write(method: string, route: string) {
   expect(new Headers(init.headers).get('x-botmux-csrf')).toBeTruthy();
   return init.body ? JSON.parse(String(init.body)) : undefined;
 }
+it('reports inherited global memory as enabled to the Advanced disclosure badge', async () => {
+  const onEnabledChange = vi.fn();
+  await mount({ ...overview, source: 'global', root: '/shared/memory', inheritedGlobalRoot: '/shared/memory' }, false, onEnabledChange);
+  expect(onEnabledChange).toHaveBeenLastCalledWith(true);
+});
+
 it.each([false, true])(
   'preserves private recording policy when saved=%s and patches the bot after enabling',
   async (saved) => {
@@ -287,11 +293,17 @@ async function mountDefaults() {
     if (url === '/api/bots') return json({ bots: [{ larkAppId: 'a' }, { larkAppId: 'b' }] });
     if (url.includes('/memory/page?')) return json(page('Alpha'));
     if (url.endsWith('/memory')) return json(overview);
+    if (url.endsWith('/session-env')) return json({
+      ok: true, scope: 'bot', rows: [], reserved: { keys: [], prefixes: [] }, redactedHostKeys: [], conflicts: [],
+    });
     return json({ ok: true });
   });
   vi.stubGlobal('fetch', requests);
   await act(async () => { renderer = Renderer.create(React.createElement(BotDefaultsPage)); });
-  await click(renderer.root.findByProps({ id: 'bd-tab-memory' }));
+  await click(renderer.root.findByProps({ id: 'bd-tab-advanced' }));
+  const disclosure = renderer.root.findByProps({ 'data-bd-advanced-tool': 'bot-memory' });
+  expect(disclosure.props.open).toBe(false);
+  await act(async () => disclosure.props.onToggle({ currentTarget: { open: true } }));
 }
 
 it('asks before switching bots with an overlong note', async () => {
@@ -318,8 +330,8 @@ it.each([
   { draft: 'add', via: 'summary' },
 ])('asks before leaving a memory $draft draft via the $via', async ({ draft, via }) => {
   await mountDefaults();
-  const memoryTab = () => renderer.root.findByProps({ id: 'bd-tab-memory' });
-  const memoryPanel = () => renderer.root.findByProps({ id: 'bd-panel-memory' });
+  const advancedTab = () => renderer.root.findByProps({ id: 'bd-tab-advanced' });
+  const memoryPanel = () => renderer.root.findByProps({ id: 'bd-section-bot-memory' });
   await click(memoryPanel().findAllByType('button').find(node => text(node).startsWith(label(draft)))!);
   const destination = () => renderer.root.findByProps({ id: 'bd-tab-common' });
   const navigate = () => via === 'tab'
@@ -331,7 +343,7 @@ it.each([
   expect(prompt).not.toBeNull();
 
   function expectDraft() {
-    expect(memoryTab().props['aria-selected']).toBe(true);
+    expect(advancedTab().props['aria-selected']).toBe(true);
     expect(destination().props['aria-selected']).toBe(false);
     expect(textarea.props.value).toBe('Keep this draft until I decide');
     expect(pendingLeavePrompt()).toEqual(prompt);
@@ -349,8 +361,8 @@ it.each([
   expect(confirm).toHaveBeenCalledTimes(2);
   expect(destination().props['aria-selected']).toBe(true);
   expect(pendingLeavePrompt()).toBeNull();
-  await act(async () => { expect(memoryTab().props.onClick()).toBeUndefined(); });
-  expect(memoryTab().props['aria-selected']).toBe(true);
+  await act(async () => { expect(advancedTab().props.onClick()).toBeUndefined(); });
+  expect(advancedTab().props['aria-selected']).toBe(true);
   expect(memoryPanel().findAllByType('textarea')).toHaveLength(0);
   await act(async () => { expect(navigate()).toBeUndefined(); });
   expect(destination().props['aria-selected']).toBe(true);

@@ -2531,6 +2531,7 @@ function foldRecord(
     );
     const blockSharedTurn = sharedServerMode
       && (state.sharedTurnAttributionBlocked === true || unresolvedPredecessor);
+    let antigravityFoldedFrom: string | undefined;
     if (state.provisionalFinal && !pending && !blockSharedTurn) {
       events.push(state.provisionalFinal);
     } else if (state.sourceTurnId || pending || state.endedWithError || (sharedServerMode && state.hasOpenTurn)) {
@@ -2548,12 +2549,15 @@ function foldRecord(
       // untyped (`structured_turn_aborted`) so the real failure stays distinct
       // from a clean folded/superseded follow-up (and is never silently
       // HOL-dropped even after ERROR cleared command waits).
+      const cleanSupersession = !blockSharedTurn && !state.endedWithError;
+      if (cleanSupersession) antigravityFoldedFrom = `${uuid}:abort`;
       events.push({
         ...location,
         uuid: `${uuid}:abort`,
         timestampMs,
         kind: 'turn_aborted',
         text: '',
+        ...(cleanSupersession ? { antigravityFoldedTo: uuid } : {}),
         ...(blockSharedTurn
           ? { terminalErrorCode: ANTIGRAVITY_SHARED_TURN_OVERLAP_ERROR_CODE,
               terminalErrorSummary: 'Antigravity shared-turn attribution is ambiguous; check the native conversation before retrying.' }
@@ -2580,7 +2584,8 @@ function foldRecord(
         ...(step !== undefined ? { currentUserInputStep: step } : {}),
         hasOpenTurn: true,
       };
-      events.push({ ...location, uuid, timestampMs, kind: 'user', text, ...nextEventTurn,
+      events.push({ ...location, uuid, timestampMs, kind: 'user', text,
+        ...(antigravityFoldedFrom ? { antigravityFoldedFrom } : {}), ...nextEventTurn,
         ...(step !== undefined ? { logicalStep: step } : {}),
         ...(trackNativeTurn ? { inputTextAliases: [] } : {}),
       });

@@ -452,7 +452,7 @@ export const ResumeStartedPayload = z.object({
  * reconciler returned from `readOnlyLookup({ found: false })` here.
  *
  * Per-provider conventions (v0):
- *   - `botmux-schedule` readOnlyLookup: `{ source: 'getTask',
+ *   - `botmux-schedule` readOnlyLookup: `{ source: 'getRuntimeTask',
  *     returned: 'task' | 'undefined' }`
  *   - `feishu-im` idempotentSubmit: `{ source: 'create-or-reply' }` or
  *     similar; provider just returns externalRefs on success.

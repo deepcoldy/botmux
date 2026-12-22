@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,8 +13,8 @@ import type { ExecutionCapacityPort, ExecutionCapacityPreparation, AttemptLeaseB
 
 // Real receiver process boot (native receiver + sqlite) can exceed the default
 // unit 30s test timeout on a contended GitHub-hosted runner. The setup ready-IPC
-// bound is 60s; give the outer test room without changing strict semantic race
-// windows or explicit per-it timeouts (e.g. 5s/20s).
+// bound is 60s; give the outer test room while positive fixture waits retain
+// their own bounds and negative race-observation windows stay fixed.
 vi.setConfig({ testTimeout: 120_000 });
 let dataDir: string;
 vi.mock('../src/config.js', async original => {
@@ -59,7 +60,7 @@ let executions: Array<{ request: RunNodeRequest; finish(status?: RunNodeResult['
 let captureLabel: string;
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const hash = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
-async function ready(predicate: () => boolean, why: string, bound = 5000) {
+async function ready(predicate: () => boolean, why: string, bound = 30_000) {
   const end = Date.now() + bound;
   while (!predicate() && Date.now() < end) await sleep(10);
   if (!predicate()) throw new Error(`fixture setup did not reach ${why}`);
@@ -69,9 +70,7 @@ async function ready(predicate: () => boolean, why: string, bound = 5000) {
 // the positive-timeout flake the condition wait removes.
 const NEGATIVE_OBSERVE_MS = 500;
 function sqlState(db: DatabaseSyncLike) {
-  if (!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='executing_session_capacity'").get()) return undefined;
-  const row = db.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string } | undefined;
-  return row ? JSON.parse(row.value) : undefined;
+  return readIndependentCapacityLedger(db);
 }
 function events() { return readJournal(join(runDir, 'journal.ndjson')); }
 function aPrepared(): ExecutionCapacityPreparation | undefined {
@@ -475,7 +474,13 @@ describe('loop-body instance startup authority after native ACK', () => {
         const close = vi.spyOn(provider, 'closeBeforeExecution');
         const decision = loopStartupCut(kind);
         captureStartup(`PA-V3-LOOP-POST-${phase.toUpperCase()}-${kind}-held`, prepared, { prepared, grant, decision });
-        release(); await sleep(1000);
+        release();
+        if (kind === 'control' || kind === 'reassign-refused') {
+          await ready(() => executions.some(e => e.request.attemptId === binding.attemptId), 'finishable expanded loop execution after native ACK');
+        }
+        // Retain the original quiet window after readiness so a late duplicate
+        // execution/worker is still visible to the exact-count assertions.
+        await sleep(1000);
         captureStartup(`PA-V3-LOOP-POST-${phase.toUpperCase()}-${kind}`, prepared, { prepared, grant, decision, observed: await observedRuntime(), closeCalls: close.mock.calls });
         expect(hash(readFileSync(join(binding.attemptDir, 'execution-capacity-request.json')))).toBe(immutableHash);
         if (kind === 'control' || kind === 'reassign-refused') {

@@ -163,7 +163,7 @@ export function isCurrentExecutionIdentityDocument(value: unknown): value is Cur
  *  determines itself. Anything else a newer daemon sends maps to `unspecified`. */
 export const IDENTITY_REFUSAL_REASONS = [
   // daemon: before the caller's lineage is proven
-  'invalid_request', 'peer_unresolved', 'lineage_unproven',
+  'invalid_request', 'peer_unresolved', 'peer_scan_timeout', 'lineage_unproven',
   // daemon: caller proven, the session's identity model is not `proven`
   'identity_decision_missing', 'identity_decision_conflict', 'identity_model_single',
   // daemon: caller proven, no identity material for the turn (HTTP 404)

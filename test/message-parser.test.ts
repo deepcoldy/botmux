@@ -7,7 +7,7 @@
  * Run:  pnpm vitest run test/message-parser.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, isFooterOnlyBotCardMention, steerDirectiveMentionNames, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, resolveEventCard, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
+import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, stripCommandLaneMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, isFooterOnlyBotCardMention, steerDirectiveMentionNames, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, resolveEventCard, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
 import { parseBotSteerDirective } from '../src/core/bot-steer-directive.js';
 import { replyFooterPresentation } from '../src/services/reply-card-render.js';
 import { buildMarkdownCard, buildReplyCardFooter, buildCanonicalFinalReplyCard, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
@@ -1330,6 +1330,298 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     };
 
     expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
+  });
+
+  it.each([
+    ['7+6 (13-char message carrier)', [7, 6]],
+    ['4+9 (13-char message carrier)', [4, 9]],
+    ['9+4 (13-char message carrier)', [9, 4]],
+    ['8+9 (17-char media carrier)', [8, 9]],
+    ['6+4+4 (14-char turn-message carrier)', [6, 4, 4]],
+  ])('preserves final paragraph body when a Format A purpose carrier is split into >=4-char chunks: %s (#5724)', (_label, chunks) => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '第一段正文' }],
+        [
+          { tag: 'text', text: `末段正文${'\u2063'.repeat(chunks[0]!)}` },
+          ...chunks.slice(1).map(n => ({ tag: 'text', text: '\u2063'.repeat(n) })),
+        ],
+      ],
+    };
+
+    expect(extractCardContent(JSON.stringify(card))).toBe('第一段正文\n末段正文');
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
+  });
+
+  it('still strips a genuine signed footer even when followed by a split trailing purpose carrier (#5724)', () => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'text', text: `Acme ·${REPLY_CARD_FOOTER_MARKER} 发送给：` },
+          { tag: 'at', user_name: 'Owner' },
+          { tag: 'text', text: '\u2063'.repeat(7) },
+          { tag: 'text', text: '\u2063'.repeat(6) },
+        ],
+      ],
+    };
+
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('正文内容');
+    expect(isFooterOnlyBotCardMention({
+      message_type: 'interactive',
+      content: JSON.stringify(card),
+      mentions: [{ key: '@_user_1' }],
+    })).toBe(true);
+  });
+
+  it.each([
+    ['unsplit (13)', [13]],
+    ['7+6', [7, 6]],
+    ['4+9', [4, 9]],
+    ['6+4+3', [6, 4, 3]],
+  ])('keeps stripping real default-brand footer whose purpose carrier is split (%s) (#5724)', (_label, chunks) => {
+    const marked = JSON.parse(markGroupContextCardPurpose(
+      buildCanonicalFinalReplyCard({ markdown: '正文内容' }),
+      'message',
+    ));
+    const footerEl = marked.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    const rawFooter = (footerEl.content as string).replace(/<\/?font[^>]*>/g, '');
+    const prefix = rawFooter.replace(/\u2063+$/, '');
+    const carrierLen = rawFooter.length - prefix.length;
+    expect(carrierLen).toBe(13);
+
+    // Both B→A simplified Markdown text shape and structured Format A link node shape.
+    const simplifiedCard = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'text', text: `${prefix}${'\u2063'.repeat(chunks[0]!)}` },
+          ...chunks.slice(1).map(n => ({ tag: 'text', text: '\u2063'.repeat(n) })),
+        ],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(simplifiedCard))).toBe('正文内容');
+    expect(parseApiMessage(makeMsg('interactive', simplifiedCard)).content).toBe('正文内容');
+
+    const linkCard = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'a', text: 'botmux', href: 'https://github.com/deepcoldy/botmux' },
+          ...chunks.map(n => ({ tag: 'text', text: '\u2063'.repeat(n) })),
+        ],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(linkCard))).toBe('正文内容');
+    expect(parseApiMessage(makeMsg('interactive', linkCard)).content).toBe('正文内容');
+  });
+
+  it.each([
+    ['unsplit (13)', [13]],
+    ['7+6', [7, 6]],
+    ['4+3+3+3', [4, 3, 3, 3]],
+  ])('keeps stripping brand-empty recipient-only footer whose purpose carrier is split (%s) (#5724)', (_label, chunks) => {
+    const marked = JSON.parse(markGroupContextCardPurpose(
+      buildCanonicalFinalReplyCard({ markdown: '正文内容', brand: '', recipientOpenId: 'ou_owner', locale: 'zh' }),
+      'message',
+    ));
+    const footerEl = marked.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    const rawFooter = (footerEl.content as string).replace(/<\/?font[^>]*>/g, '');
+    const prefix = rawFooter.replace(/\u2063+$/, '');
+    expect(rawFooter.length - prefix.length).toBe(13);
+
+    // B→A simplified text shape (`发送给：<at id=ou_owner></at>` + split carrier)
+    const simplifiedCard = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'text', text: `${prefix}${'\u2063'.repeat(chunks[0]!)}` },
+          ...chunks.slice(1).map(n => ({ tag: 'text', text: '\u2063'.repeat(n) })),
+        ],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(simplifiedCard))).toBe('正文内容');
+
+    // Structured Format A `at` node shape (`发送给：` + `{tag:'at'}` + split carrier)
+    const structuredCard = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'text', text: '发送给：' },
+          { tag: 'at', user_id: 'ou_owner', user_name: 'Owner' },
+          ...chunks.map(n => ({ tag: 'text', text: '\u2063'.repeat(n) })),
+        ],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(structuredCard))).toBe('正文内容');
+    expect(parseApiMessage(makeMsg('interactive', structuredCard)).content).toBe('正文内容');
+    expect(isFooterOnlyBotCardMention({
+      message_type: 'interactive',
+      content: JSON.stringify(structuredCard),
+      mentions: [{ key: '@_user_1' }],
+    })).toBe(true);
+  });
+
+  it.each(['Acme', '自定义品牌'])('strips a custom-brand purpose footer without exposing the brand: %s', brand => {
+    const marked = JSON.parse(markGroupContextCardPurpose(
+      buildCanonicalFinalReplyCard({ markdown: '正文内容', brand, locale: 'zh' }), 'message',
+    ));
+    const footer = marked.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    const plain = (footer.content as string).replace(/<\/?font[^>]*>/g, '');
+    const prefix = plain.replace(/\u2063+$/, '');
+    for (const chunks of [[13], [7, 6], [4, 9], [6, 4, 3], Array(13).fill(1)]) {
+      const card = { elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'text', text: prefix + '\u2063'.repeat(chunks[0]) },
+          ...chunks.slice(1).map(length => ({ tag: 'text', text: '\u2063'.repeat(length) })),
+        ],
+      ] };
+      expect(extractCardContent(JSON.stringify(card))).toBe('正文内容');
+      expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('正文内容');
+    }
+  });
+
+  it('preserves ordinary body ending with a separator dot when a purpose carrier is split (#5724)', () => {
+    // A bare trailing `·` is not a footer signature: body prose and list items
+    // can end with it. The legacy separator heuristic must not drop the whole
+    // paragraph just because a carrier is present.
+    for (const prefix of ['末段正文 ·', '列表项 ·', 'Acme ·']) {
+      for (const chunks of [[13], [7, 6], [4, 9], [1, 12], [12, 1], Array(13).fill(1)]) {
+        for (const attachFirst of [false, true]) {
+          const first = attachFirst ? chunks[0] : 0;
+          const rest = attachFirst ? chunks.slice(1) : chunks;
+          const card = { elements: [
+            [{ tag: 'text', text: '第一段正文' }],
+            [
+              { tag: 'text', text: `${prefix}${'\u2063'.repeat(first)}` },
+              ...rest.map(length => ({ tag: 'text', text: '\u2063'.repeat(length) })),
+            ],
+          ] };
+          expect(extractCardContent(JSON.stringify(card))).toBe(`第一段正文\n${prefix}`);
+          expect(parseApiMessage(makeMsg('interactive', card)).content).toBe(`第一段正文\n${prefix}`);
+        }
+      }
+    }
+  });
+
+  it('still strips a legacy custom-brand recipient footer with a split middle carrier', () => {
+    // The safe separator case keeps the recipient label + mention markup, which
+    // distinguishes a real footer from body prose ending in `·`. Carrier pieces
+    // stay contiguous across node boundaries, with the recipient suffix last.
+    for (const chunks of [[13], [7, 6], [1, 12], [12, 1], Array(13).fill(1)]) {
+      for (const attachFirst of [false, true]) {
+        const first = attachFirst ? chunks[0] : 0;
+        const rest = attachFirst ? chunks.slice(1) : chunks;
+        const card = { elements: [
+          [{ tag: 'text', text: '正文内容' }],
+          [
+            { tag: 'text', text: `Acme ·${'\u2063'.repeat(first)}` },
+            ...rest.map(length => ({ tag: 'text', text: '\u2063'.repeat(length) })),
+            { tag: 'text', text: ' 发送给：<at id=ou_owner></at>' },
+          ],
+        ] };
+        expect(extractCardContent(JSON.stringify(card))).toBe('正文内容');
+      }
+    }
+  });
+
+  it('strips legacy default-brand recipient footers with a split middle purpose carrier', () => {
+    const original = buildReplyCardFooter({ recipientOpenIds: ['ou_owner'], locale: 'zh' })!.content
+      .replace(/<\/?font[^>]*>/g, '');
+    const legacy = original.replace(REPLY_CARD_FOOTER_MARKER, '\u2063'.repeat(13));
+    expect(legacy).toBe('[botmux](https://github.com/deepcoldy/botmux) ·\u2063\u2063\u2063\u2063\u2063\u2063\u2063\u2063\u2063\u2063\u2063\u2063\u2063 发送给：<at id=ou_owner></at>');
+    const partitions = [[13], [7, 6], [4, 9], [1, 12], [12, 1], [2, 11], [11, 2], Array(13).fill(1)];
+    for (const chunks of partitions) {
+      for (const attachFirst of [false, true]) {
+        const first = attachFirst ? chunks[0] : 0;
+        const rest = attachFirst ? chunks.slice(1) : chunks;
+        const card = { elements: [
+          [{ tag: 'text', text: '正文内容' }],
+          [
+            { tag: 'a', text: 'botmux', href: 'https://github.com/deepcoldy/botmux' },
+            { tag: 'text', text: ` ·${'\u2063'.repeat(first)}` },
+            ...rest.map(length => ({ tag: 'text', text: '\u2063'.repeat(length) })),
+            { tag: 'text', text: ' 发送给：' },
+            { tag: 'at', user_id: 'ou_owner', user_name: 'Owner' },
+          ],
+        ] };
+        expect(extractCardContent(JSON.stringify(card))).toBe('正文内容');
+        expect(isFooterOnlyBotCardMention({
+          message_type: 'interactive', content: JSON.stringify(card), mentions: [{ key: '@_user_1' }],
+        })).toBe(true);
+      }
+    }
+  });
+
+  it.each([
+    ['default brand', {}],
+    ['empty brand', { brand: '' }],
+    ['custom brand', { brand: 'Acme' }],
+  ])('keeps footer-only mention routing for a real stamped %s recipient footer, unsplit and split carrier', (_label, brandOpts) => {
+    // Derive the footer markdown from the REAL producer, then convert it to
+    // structured Format A nodes the way B→A flattening does (link/at become
+    // nodes; the purpose carrier is split into the requested chunks). The
+    // unsplit [13] carrier is a single node and previously inflated markerCount
+    // past the multi-marker fail-open threshold.
+    const stamped = JSON.parse(markGroupContextCardPurpose(
+      buildCanonicalFinalReplyCard({ markdown: '正文内容', recipientOpenId: 'ou_owner', locale: 'zh', ...brandOpts }),
+      'message',
+    ));
+    const footer = stamped.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    const markdown = String(footer.content).replace(/<\/?font[^>]*>/g, '');
+    const tokenRe = /(\[([^\]]+)\]\(([^)]+)\))|(<at\b[^>]*>(?:<\/at>)?)|(\u2063{12,17})/g;
+    const tokenize = (chunks: number[]): any[] => {
+      tokenRe.lastIndex = 0;
+      const nodes: any[] = [];
+      let last = 0;
+      let m: RegExpExecArray | null;
+      while ((m = tokenRe.exec(markdown))) {
+        if (m.index > last) nodes.push({ tag: 'text', text: markdown.slice(last, m.index) });
+        if (m[1]) nodes.push({ tag: 'a', text: m[2], href: m[3] });
+        else if (m[4]) nodes.push({ tag: 'at', user_id: 'ou_owner', user_name: 'Owner' });
+        else if (m[5]) for (const n of chunks) nodes.push({ tag: 'text', text: '\u2063'.repeat(n) });
+        last = tokenRe.lastIndex;
+      }
+      if (last < markdown.length) nodes.push({ tag: 'text', text: markdown.slice(last) });
+      return nodes;
+    };
+    for (const chunks of [[13], [7, 6], [4, 9], [1, 12], Array(13).fill(1)]) {
+      const card = { elements: [[{ tag: 'text', text: '正文内容' }], tokenize(chunks)] };
+      const json = JSON.stringify(card);
+      expect(extractCardContent(json)).toBe('正文内容');
+      expect(isFooterOnlyBotCardMention({
+        message_type: 'interactive', content: json, mentions: [{ key: '@_user_1' }],
+      })).toBe(true);
+    }
+  });
+
+  it('preserves final paragraph body when an unsplit single-node purpose carrier lands on a no-footer multi-paragraph card (#5724)', () => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '第一段正文' }],
+        [{ tag: 'text', text: `末段正文${'\u2063'.repeat(13)}` }],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(card))).toBe('第一段正文\n末段正文');
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
+  });
+
+  it('keeps multi-marker fail-open when a paragraph contains two genuine 4-char signatures (#5724)', () => {
+    const card = {
+      elements: [
+        [
+          { tag: 'text', text: `段首${REPLY_CARD_FOOTER_MARKER}中段` },
+          { tag: 'text', text: `${REPLY_CARD_FOOTER_MARKER}尾部` },
+          { tag: 'at', user_id: 'ou_bot_scoped', user_name: 'Bot' },
+        ],
+      ],
+    };
+    expect(isFooterOnlyBotCardMention({
+      message_type: 'interactive',
+      content: JSON.stringify(card),
+      mentions: [{ key: '@_user_1' }],
+    })).toBe(false);
   });
 
   it('keeps stripping a signed Format A footer after guarding trailing purpose carriers', () => {
@@ -2893,6 +3185,102 @@ describe('stripBotMentions', () => {
   it('保留正文换行，只压同一行内的空白', () => {
     expect(stripBotMentions('标题\n/t @Claude 第一行\n  第二行', [selfMention], SELF))
       .toBe('标题\n/t 第一行\n  第二行');
+  });
+
+  // 复审 P2（#5808）：本 bot 短名是他人长名前缀时，正则不能吃掉他人名字的前半截。
+  it('不把他人更长名字的前缀当成本 bot 名字剥掉（Bot vs BotHelper）', () => {
+    const bot = { name: 'Bot', openId: 'ou_bot' };
+    const botHelper = { name: 'BotHelper', openId: 'ou_other_bot' };
+    // 他人长名在前、本 bot 短名在后
+    expect(stripBotMentions('/rename @BotHelper @Bot', [botHelper, bot], { botOpenId: 'ou_bot' }))
+      .toBe('/rename @BotHelper');
+    // 本 bot 在前、他人长名在后
+    expect(stripBotMentions('@Bot @BotHelper 看一下', [bot, botHelper], { botOpenId: 'ou_bot' }))
+      .toBe('@BotHelper 看一下');
+    // 带正文参数的真实形态
+    expect(stripBotMentions('/rename prefix @BotHelper @Bot', [botHelper, bot], { botOpenId: 'ou_bot' }))
+      .toBe('/rename prefix @BotHelper');
+  });
+
+  it('同名同时指向本 bot 与他人时保守保留，不猜归属', () => {
+    const selfSame = { name: 'Bot', openId: 'ou_bot' };
+    const otherSame = { name: 'Bot', openId: 'ou_other_bot' };
+    expect(stripBotMentions('/x @Bot', [selfSame, otherSame], { botOpenId: 'ou_bot' }))
+      .toBe('/x @Bot');
+  });
+
+  it('@本 bot 后直接黏 CJK 正文仍剥掉（不得用字符边界误伤）', () => {
+    expect(stripBotMentions('@Claude你好 /stop', [selfMention], SELF)).toBe('你好 /stop');
+  });
+});
+
+// ─── stripCommandLaneMentions（两条 daemon 命令入口共用的命令车道归一化）─────
+// 回归 #5808：命令尾部的本 bot @ 曾只被 stripLeadingMentions 放过，变成多余的
+// 命令参数（如 /login bytedcli eu-ttp @bot 被当成多了一个 token）。
+describe('stripCommandLaneMentions', () => {
+  const SELF = { botOpenId: 'ou_self_bot', larkAppId: 'cli_self_app' };
+  const selfMention = { name: '测试机器人', openId: 'ou_self_bot', appId: 'cli_self_app' };
+  const otherBot = { name: '其他机器人', openId: 'ou_other_bot' };
+  const human = { name: '张三', openId: 'ou_human' };
+
+  it('剥掉命令尾部的本 bot @（#5808 原始场景）', () => {
+    expect(stripCommandLaneMentions('/login bytedcli eu-ttp @测试机器人', [selfMention], SELF))
+      .toBe('/login bytedcli eu-ttp');
+  });
+
+  it('开头的本 bot @ 与尾部的本 bot @ 都剥掉', () => {
+    expect(stripCommandLaneMentions('@测试机器人 /login bytedcli eu-ttp', [selfMention], SELF))
+      .toBe('/login bytedcli eu-ttp');
+    expect(stripCommandLaneMentions('@测试机器人 /login bytedcli @测试机器人', [selfMention], SELF))
+      .toBe('/login bytedcli');
+  });
+
+  it('句中的本 bot @ 剥掉且不粘连两侧文字', () => {
+    expect(stripCommandLaneMentions('/login bytedcli @测试机器人 eu-ttp', [selfMention], SELF))
+      .toBe('/login bytedcli eu-ttp');
+  });
+
+  it('保留其他成员 / 其它 bot 的 @ —— 它们可能是命令参数', () => {
+    expect(stripCommandLaneMentions('/grant @张三 @测试机器人', [human, selfMention], SELF))
+      .toBe('/grant @张三');
+    expect(stripCommandLaneMentions('/x 让 @其他机器人 处理 @测试机器人', [otherBot, selfMention], SELF))
+      .toBe('/x 让 @其他机器人 处理');
+  });
+
+  it('开头连续的任意身份 @ 仍按位置剥掉（兼容 @bot /cmd）', () => {
+    expect(stripCommandLaneMentions('@其他机器人 @测试机器人 /stop', [otherBot, selfMention], SELF))
+      .toBe('/stop');
+  });
+
+  it('mentions 缺失时只做前导兜底，不臆造尾部身份', () => {
+    expect(stripCommandLaneMentions('/login bytedcli eu-ttp @测试机器人', undefined, SELF))
+      .toBe('/login bytedcli eu-ttp @测试机器人');
+    expect(stripCommandLaneMentions('@测试机器人 /login', undefined, SELF))
+      .toBe('/login');
+  });
+
+  it('mentions 里没有匹配本 bot 的身份时，尾部 @ 原样保留', () => {
+    expect(stripCommandLaneMentions('/login x @其他机器人', [otherBot], SELF))
+      .toBe('/login x @其他机器人');
+  });
+
+  it('对同一文本重复归一化结果不变（与话题头二次剥离幂等）', () => {
+    const once = stripCommandLaneMentions('/login bytedcli @测试机器人', [selfMention], SELF);
+    expect(stripCommandLaneMentions(once, [selfMention], SELF)).toBe(once);
+  });
+
+  // 复审 P2：本 bot 短名是他人长名前缀时，命令名本身不得被改写。
+  it('Bot/BotHelper 前缀碰撞时命令名与他人提及都完整保留', () => {
+    const selfBot = { name: 'Bot', openId: 'ou_bot' };
+    const botHelper = { name: 'BotHelper', openId: 'ou_other_bot' };
+    const self = { botOpenId: 'ou_bot', larkAppId: 'cli_self_app' };
+    expect(stripCommandLaneMentions('/rename @BotHelper @Bot', [botHelper, selfBot], self))
+      .toBe('/rename @BotHelper');
+    expect(stripCommandLaneMentions('/rename prefix @BotHelper @Bot', [botHelper, selfBot], self))
+      .toBe('/rename prefix @BotHelper');
+    // 首 token 命令名绝不能被粘成 /renameHelper
+    const lane = stripCommandLaneMentions('/rename @BotHelper @Bot', [botHelper, selfBot], self);
+    expect(lane.split(/\s+/, 1)[0]).toBe('/rename');
   });
 });
 

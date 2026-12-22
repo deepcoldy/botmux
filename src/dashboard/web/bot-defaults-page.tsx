@@ -1,5 +1,5 @@
 import { useOncallWrite } from './oncall-request.js';
-import { TraceViewer, TraceSettings, recordingConfigured } from './oncall-traces.js';
+import { TraceViewer, TraceSettings, recordingConfigured, traceSettingsRemountKey } from './oncall-traces.js';
 import { OncallWorkbench, OncallSheet, type OncallReviewPanel, type OncallWorkbenchPage } from './oncall-workbench.js';
 import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
@@ -10,8 +10,6 @@ import type { ImprovementReadiness } from '../../services/oncall-improvement/run
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal, ImprovementWikiNote, WikiInboxApplyResult } from '../../services/oncall-improvement/store.js';
 import type { WikiInboxNotePreview } from '../../services/oncall-improvement/apply.js';
 import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
-import { DingtalkBotDefaultsCard, dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
-import { useDingtalkConnections } from './dingtalk-connections-section.js';
 import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSnapshot } from '../../core/plugins/bytedcli-operation-presets-protocol.js';
 import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../../core/bytedcli-operation-catalog.js';
 import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule, resolveBytedcliCustomCommandRule,
@@ -36,7 +34,8 @@ import {
 } from './providers/profile.js';
 import { isWecomSource, providerBotKey, providerCopy, providerLabelKey, providerOf, providerProfile } from './providers/registry.js';
 import type { BotProfileCapabilities, CardBehaviorField, ProviderKind } from './providers/types.js';
-import { deploymentLacksProvider, useProviderRoster } from './provider-roster.js';
+import { deploymentLacksProvider } from './provider-roster.js';
+import { DingtalkMigrationCard } from './dingtalk-migration-card.js';
 import { useWecomConnections } from './wecom-connections-section.js';
 import {
   TASK_ROUTING_COST_TIERS,
@@ -1047,7 +1046,7 @@ export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
     && (sectionId === 'working-dir' || sectionId === 'oncall-traces')
     ? 'ocTrace.scope'
     : requestedField;
-  // 显式指向企微 / 钉钉的链接没有 Oncall 工作台 Tab：旧 Working Directory 字段不迁移到 Oncall 区块，
+  // 显式指向企微的链接没有 Oncall 工作台 Tab：旧 Working Directory 字段不迁移到 Oncall 区块，
   // 保留 common + working-dir 落点（这些平台的自动接待控件受能力表 autoStart:false 关闭，找不到时
   // 由落点逻辑给出「当前 Bot 不显示」提示，与重构前行为一致）。
   const urlProvider = hashQueryParam('provider');
@@ -1060,16 +1059,25 @@ export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
   const fieldSections = !sectionId && field ? BOT_DEFAULTS_SECTIONS.filter(section =>
     (!section.provider || section.provider === urlProvider) && section.fieldKeys?.includes(field),
   ) : [];
-  const named = moved || findBotDefaultsSection(sectionId) || (fieldSections.length === 1 ? fieldSections[0] : null);
+  const requestedTab = parseBotDefaultsTab(hashQueryParam('tab'));
+  // 同一字段可能登记在多个区块（轨迹字段同时在 Oncall 工作台与高级页）。无 section 的
+  // 旧 field-only 链接不能因多候选而整体失效：显式 tab 优先落到对应分类；没有 tab 时保留
+  // 最早登记区块的历史落点（轨迹字段即 Oncall），后续 normalizeDeepLinkForBot 再按形态降级。
+  const fieldSection = fieldSections.length === 1 ? fieldSections[0]
+    : fieldSections.length > 1
+      ? (requestedTab ? fieldSections.find(section => section.tab === requestedTab) : undefined) ?? fieldSections[0]
+      : null;
+  const named = moved || findBotDefaultsSection(sectionId) || fieldSection;
+  // 旧一级「长期记忆」Tab 的链接没有 section：归一到高级里的原生记忆折叠区，而不是留下空白页。
+  const namedWithLegacyMemory = named ?? (requestedTab === 'memory' ? findBotDefaultsSection('bot-memory') : null);
   // 平台专属区块只在带 provider=<那个平台> 的链接上生效（⌘K 的专属条目都带）；没带，或者部署里已确认
   // 没有那个平台的机器人，就按未知区块处理（忽略），和这些区块登记之前一样。
-  const platformLinked = named?.provider !== undefined
-    && hashQueryParam('provider') === named.provider
-    && !deploymentLacksProvider(named.provider);
-  const section = named?.provider && !platformLinked ? null : named;
+  const platformLinked = namedWithLegacyMemory?.provider !== undefined
+    && hashQueryParam('provider') === namedWithLegacyMemory.provider
+    && !deploymentLacksProvider(namedWithLegacyMemory.provider);
+  const section = namedWithLegacyMemory?.provider && !platformLinked ? null : namedWithLegacyMemory;
   // 区块决定分类：手写链接里 tab 与 section 对不上时，以区块所在的分类为准。
-  const requestedTab = parseBotDefaultsTab(hashQueryParam('tab'));
-  const tab = section?.tab ?? (requestedTab === 'overview' && !oncallWorkspaceInUrl ? 'common' : requestedTab);
+  const tab = section?.tab ?? (requestedTab === 'overview' && !oncallWorkspaceInUrl ? 'common' : requestedTab === 'memory' ? 'advanced' : requestedTab);
   // 不在该区块登记表里的配置项（手写 / 过期链接）当没给：落到区块本身，不误报「当前 Bot 不显示」。
   // 例外：迁移到 Oncall 区块的自动跟群 / 接待字段在不支持 Oncall 工作台的形态回退到 working-dir
   // 渲染，字段键仍要保留给行内落点查找。
@@ -1159,7 +1167,7 @@ export function resolveBotDefaultsTarget(
   const automation = (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(section.id)
     || isOncallAutomationField(link.field);
   let fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
-  if (!fieldLabel && section.id === 'oncall-traces') {
+  if (!fieldLabel && (section.id === 'oncall-traces' || section.id === 'advanced-traces')) {
     // A deep link can point to an input behind the scope selector or recording switch. Focus it without enrolling the bot.
     fieldLabel = ((link.field === 'ocTrace.groupRegex' || link.field === 'ocTrace.includePrivate')
       && findLabeledElement(sectionEl, label('ocTrace.scope')))
@@ -1194,8 +1202,15 @@ export function resolveBotDefaultsTarget(
 export function focusBotDefaultsTarget(link: BotDefaultsDeepLink, tr: ReturnType<typeof useT>, provider: ProviderKind, align?: ScrollLogicalPosition): void {
   const { target, block: resolvedBlock, missing, hint } = resolveBotDefaultsTarget(link, document, tr, provider);
   if (target) {
+    // 区块级深链的目标是外层格子；先展开它直接承载的高级工具，再处理字段目标的所有 details 祖先。
+    const Details = typeof HTMLDetailsElement === 'undefined' ? null : HTMLDetailsElement;
+    const isDetails = (element: HTMLElement) => element.tagName === 'DETAILS' || Boolean(Details && element instanceof Details);
+    const ownDisclosure = isDetails(target)
+      ? target as HTMLDetailsElement
+      : target.querySelector?.<HTMLDetailsElement>('[data-bd-advanced-tool]') ?? null;
+    if (ownDisclosure) ownDisclosure.open = true;
     for (let ancestor = target.parentElement; ancestor; ancestor = ancestor.parentElement) {
-      if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
+      if (isDetails(ancestor)) (ancestor as HTMLDetailsElement).open = true;
     }
     if (link.field === 'entryAgent.feishu' && target.classList.contains('bd-mention-group')) {
       target.tabIndex = -1;
@@ -1352,6 +1367,7 @@ function BotDirectoryView({ choices, loading, errors, actions, enterBot }: {
 
 export function BotDefaultsPage() {
   const tr = useT();
+  const dingtalkMigrationLink = hashQueryParam('provider') === 'dingtalk';
   const [showBotList, setShowBotList] = useState(() => typeof location !== 'undefined' && isBotListHash(location.hash));
   const mountedRef = useRef(true);
   // Latest-wins guard: mount's first refresh() and bots.changed-triggered
@@ -1367,10 +1383,6 @@ export function BotDefaultsPage() {
   const [reactionSaves, setReactionSaves] = useState(() => new Map<string, ReactionEmojiSaveState>());
   const [bots, setBots] = useState<BotDefaultsRow[]>([]);
   const wecom = useWecomConnections();
-  const dingtalk = useDingtalkConnections();
-  const providerRoster = useProviderRoster();
-  const [choosingDingtalk, setChoosingDingtalk] = useState(() => hashQueryParam('provider') === 'dingtalk');
-  const [selectedDingtalkId, setSelectedDingtalkId] = useState<string | null>(() => hashQueryParam('provider') === 'dingtalk' ? hashQueryParam('bot') : null);
   const [wecomConfigGeneration,setWecomConfigGeneration]=useState(0);
   const [wecomReadyKey,setWecomReadyKey]=useState<string|null>(null);
   const pendingWecomSelectionRef = useRef<string | null>(null);
@@ -1450,7 +1462,7 @@ export function BotDefaultsPage() {
     replaceCurrentHash(withBotDefaultsQuery(currentHash, { tab, bot: bot ?? undefined }));
   };
   const leaveMemoryTab = (tab: BotDefaultsTab, proceed: () => void) => {
-    if (activeTab !== 'memory' || tab === 'memory' || !memoryDirty.current) {
+    if (activeTab !== 'advanced' || tab === 'advanced' || !memoryDirty.current) {
       proceed();
       return;
     }
@@ -1595,8 +1607,6 @@ export function BotDefaultsPage() {
     const selectCreated = (event: Event) => {
       const detail = (event as CustomEvent<{platform?:string;connectionId?:string}>).detail;
       if (detail?.platform !== 'wecom' || !detail.connectionId) return;
-      setChoosingDingtalk(false);
-      setSelectedDingtalkId(null);
       pendingWecomSelectionRef.current = detail.connectionId;
       setSelectedWecomId(detail.connectionId);
       setSelectedAppId(null);
@@ -1635,9 +1645,8 @@ export function BotDefaultsPage() {
       setPendingRevertDirectAppId(revertDirectAppIdFromHash(location.hash));
       const provider = hashQueryParam('provider');
       if (provider === 'dingtalk') {
-        setChoosingDingtalk(true);
-        setSelectedDingtalkId(hashQueryParam('bot'));
         setSelectedWecomId(null);
+        setChoosingWecom(false);
         setSelectedAppId(null);
         syncTabFromHash();
         return;
@@ -1647,10 +1656,8 @@ export function BotDefaultsPage() {
         if (id) {
           selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
         } else {
-          // 无 bot 的企微历史条目（如从飞书 Bot 按 Back 回到 ?provider=wecom）：清掉飞书/钉钉
+          // 无 bot 的企微历史条目（如从飞书 Bot 按 Back 回到 ?provider=wecom）：清掉飞书
           // 选择并重启企微自动选择，不能保留陈旧的飞书 Bot，也不能让对账 effect 把 URL 改写成飞书。
-          setChoosingDingtalk(false);
-          setSelectedDingtalkId(null);
           setSelectedAppId(null);
           setSelectedWecomId(null);
           setChoosingWecom(true);
@@ -1659,10 +1666,8 @@ export function BotDefaultsPage() {
         return;
       }
       // A plain Lark deep link (or the bare defaults hash) must release the
-      // DingTalk/WeCom selection; otherwise a hashchange back to ?bot=<lark>
+      // WeCom selection; otherwise a hashchange back to ?bot=<lark>
       // keeps rendering the previously selected provider card.
-      setChoosingDingtalk(false);
-      setSelectedDingtalkId(null);
       setSelectedWecomId(null);
       setChoosingWecom(false);
       pendingWecomSelectionRef.current = null;
@@ -1677,7 +1682,7 @@ export function BotDefaultsPage() {
   }, []);
 
   // 带 provider=wecom 打开时，定下企业微信机器人之前、以及选中着企业微信机器人时，飞书名单不自动选中。
-  const holdLarkSelection = choosingDingtalk || selectedDingtalkId !== null || (wecomLink && (choosingWecom || selectedWecomId !== null));
+  const holdLarkSelection = dingtalkMigrationLink || (wecomLink && (choosingWecom || selectedWecomId !== null));
   useEffect(() => {
     if (showBotList || holdLarkSelection) return;
     if (loadError || loading) return;
@@ -1700,10 +1705,10 @@ export function BotDefaultsPage() {
   // 选中的飞书 Bot 必须始终落在当前历史条目上（replaceState，不新增栈条目）：
   // 这样切入 Oncall 再按浏览器 Back 时，回到的是进入前那个 Bot 的配置条目，而不是更早的页面。
   // hashNonce 让外部 hashchange 把详情页的 ?bot 丢掉（⌘K 裸 tab 项）后也能补回。
-  // 企微 / 钉钉沿用 provider 深链自己的选择语义，不在此同步。
+  // 企微沿用 provider 深链自己的选择语义，不在此同步。
   useEffect(() => {
     if (showBotList || (typeof location !== 'undefined' && isBotListHash(location.hash))) return;
-    if (choosingDingtalk || selectedDingtalkId !== null || choosingWecom || selectedWecomId !== null) return;
+    if (dingtalkMigrationLink || choosingWecom || selectedWecomId !== null) return;
     if (!selectedAppId) return;
     const current = parseBotDefaultsHash(typeof location === 'undefined' ? '' : location.hash);
     if (current.bot !== selectedAppId || current.provider) {
@@ -1712,11 +1717,11 @@ export function BotDefaultsPage() {
         { bot: selectedAppId, provider: null },
       ));
     }
-  }, [showBotList, selectedAppId, hashNonce, choosingDingtalk, selectedDingtalkId, choosingWecom, selectedWecomId]);
+  }, [showBotList, selectedAppId, hashNonce, dingtalkMigrationLink, choosingWecom, selectedWecomId]);
 
   const wecomConnections = wecom.connections;
   useEffect(() => {
-    if (showBotList || wecom.loading || choosingDingtalk || selectedDingtalkId) return;
+    if (showBotList || dingtalkMigrationLink || wecom.loading) return;
     if (pendingWecomSelectionRef.current) {
       if (!wecomConnections.some(bot => bot.id === pendingWecomSelectionRef.current)) return;
       pendingWecomSelectionRef.current = null;
@@ -1731,25 +1736,10 @@ export function BotDefaultsPage() {
     }
     if (selectedWecomId && !wecomConnections.some(bot => bot.id === selectedWecomId)) setSelectedWecomId(null);
     if (!selectedWecomId && bots.length === 0 && wecomConnections.length) setSelectedWecomId(wecomConnections[0].id);
-  }, [showBotList, bots.length, wecomConnections, selectedWecomId, wecom.loading, choosingWecom, choosingDingtalk, selectedDingtalkId]);
-  const dingtalkConnections = dingtalk.connections;
-  useEffect(() => {
-    if (showBotList || dingtalk.loading || (choosingDingtalk && !providerRoster.dingtalkKnown)) return;
-    if (choosingDingtalk) {
-      if (dingtalk.error) return;
-      setChoosingDingtalk(false);
-      setSelectedDingtalkId(dingtalkConnections.find(row => row.id === selectedDingtalkId)?.id ?? dingtalkConnections[0]?.id ?? null);
-      return;
-    }
-    if (selectedDingtalkId && !dingtalkConnections.some(row => row.id === selectedDingtalkId)) setSelectedDingtalkId(null);
-    if (!selectedDingtalkId && !selectedWecomId && bots.length === 0 && wecomConnections.length === 0 && dingtalkConnections.length) {
-      setSelectedDingtalkId(dingtalkConnections[0].id);
-    }
-  }, [showBotList, dingtalk.loading, dingtalk.error, providerRoster.dingtalkKnown, choosingDingtalk, dingtalkConnections, selectedDingtalkId, selectedWecomId, bots.length, wecomConnections.length]);
-  const selectedDingtalk = dingtalkConnections.find(row => row.id === selectedDingtalkId);
+  }, [showBotList, bots.length, wecomConnections, selectedWecomId, wecom.loading, choosingWecom, dingtalkMigrationLink]);
   const selectedWecom = selectedWecomId ? wecomConnections.find(bot => bot.id === selectedWecomId) : undefined;
   const selectedBot = selectedAppId ? bots.find(bot => bot.larkAppId === selectedAppId) ?? null : null;
-  const sidebarSelection = showBotList || choosingDingtalk || selectedDingtalkId || choosingWecom || selectedWecomId
+  const sidebarSelection = showBotList || dingtalkMigrationLink || choosingWecom || selectedWecomId
     ? null : selectedBot?.larkAppId ?? null;
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
@@ -1780,7 +1770,7 @@ export function BotDefaultsPage() {
   // 带 provider=wecom 的深链由下一个 effect 处理。
   useEffect(() => {
     const link = deepLinkRef.current;
-    if (showBotList || !link || wecomLink || choosingDingtalk || selectedDingtalkId) return;
+    if (showBotList || !link || wecomLink || dingtalkMigrationLink) return;
     if (!selectedBot&&(!selectedWecom||wecomReadyKey!==wecomConfigurationKey)) return;
     deepLinkRef.current = null;
     // 企业微信 Bot 渲染出来就落在企业微信卡片上，否则是飞书卡片。
@@ -1991,7 +1981,6 @@ export function BotDefaultsPage() {
     setWecomConfigGeneration(value=>value+1);
     setRefreshing(true);
     wecom.onRefresh();
-    void dingtalk.onRefresh();
     try {
       await refresh(true);
     } finally {
@@ -2000,28 +1989,6 @@ export function BotDefaultsPage() {
   };
 
   const botChoices: (BotDirectoryChoice & { detail: string; hint: string; leading: ReactNode })[] = [
-    ...dingtalkConnections.map(bot => {
-      const name = dingtalkConnectionLabel(bot, tr);
-      const avatar = botAvatarHtml({ name, size: 'sm' });
-      return {
-        value: `dingtalk:${bot.id}`, label: name, detail: tr('provider.dingtalk'),
-        route: { bot: bot.id, provider: 'dingtalk' },
-        subtitle: tr('provider.dingtalk'),
-        status: (bot.configuration === 'invalid' ? 'blocked' : bot.connection === 'connected' ? 'online' : 'offline') as BotDirectoryChoice['status'],
-        statusText: tr(dingtalkStatusKey(bot)),
-        hint: `${tr('provider.dingtalk')} · ${tr(dingtalkStatusKey(bot))} · ${bot.clientIdHint ?? bot.id}`,
-        searchTerms: [bot.id, bot.clientIdHint ?? '', tr('provider.dingtalk'), 'dingtalk'],
-        avatar,
-        leading: <Html html={avatar} />,
-        select() {
-          userTookOverWecomLink();
-          setChoosingDingtalk(false);
-          setSelectedDingtalkId(bot.id);
-          setSelectedWecomId(null);
-          setSelectedAppId(null);
-        },
-      };
-    }),
     ...wecomConnections.map(bot => {
       const avatar = botAvatarHtml({ name: bot.label, size: 'sm' });
       return {
@@ -2036,8 +2003,6 @@ export function BotDefaultsPage() {
         leading: <Html html={avatar} />,
       select() {
         if (bot.id !== selectedWecomId) userTookOverWecomLink();
-        setChoosingDingtalk(false);
-        setSelectedDingtalkId(null);
         setSelectedWecomId(bot.id);
         setSelectedAppId(null);
       },
@@ -2066,8 +2031,6 @@ export function BotDefaultsPage() {
         leading: <Html html={avatar} />,
         select(fromList = false) {
           userTookOverWecomLink();
-          setChoosingDingtalk(false);
-          setSelectedDingtalkId(null);
           setSelectedWecomId(null);
           setSummaryTarget(null);
           setSelectedAppId(bot.larkAppId);
@@ -2088,12 +2051,12 @@ export function BotDefaultsPage() {
     setShowBotList(false);
     pushCurrentHash(botDefaultsConfigHash(item.route));
   };
-  const selectedChoice = botChoices.find(choice => choice.value === (selectedDingtalkId
-    ? `dingtalk:${selectedDingtalkId}` : selectedWecomId ? `wecom:${selectedWecomId}` : `lark:${selectedAppId}`));
+  const selectedChoice = botChoices.find(choice => choice.value === (selectedWecomId
+    ? `wecom:${selectedWecomId}` : `lark:${selectedAppId}`));
 
-  const fusedHeading = !showBotList && !selectedDingtalk && !choosingDingtalk
+  const fusedHeading = !showBotList
     && !selectedWecom && !choosingWecom && !loadError && !!selectedBot && !selectedBot.error
-    && (!loading || activeTab === 'memory' || memoryDirty.current);
+    && (!loading || activeTab === 'advanced' || memoryDirty.current);
   const refreshButton = <RefreshIconButton id="bd-refresh" label={tr('botDefaults.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void reload()} />;
   const cloneMenu = ui.authed && bots.length > 0 ? (
     <DropdownMenu<string>
@@ -2145,7 +2108,7 @@ export function BotDefaultsPage() {
     label={fusedHeading ? tr('botDefaults.switchBot') : selectedChoice ? <span className="bd-bot-choice">
       <Html html={selectedChoice.avatar} />
       <strong>{selectedChoice.label}</strong><small>{selectedChoice.detail}</small>
-    </span> : tr(loading || choosingWecom || choosingDingtalk ? 'common.loading' : 'botDefaults.selectBot')}
+    </span> : tr(loading || choosingWecom ? 'common.loading' : 'botDefaults.selectBot')}
     disabled={botChoices.length === 0}
     options={botChoices}
     searchable searchPlaceholder={tr('botDefaults.search')}
@@ -2158,21 +2121,20 @@ export function BotDefaultsPage() {
       const choice = botChoices.find(item => item.value === value);
       if (!choice) return;
       choice.select();
+      if (dingtalkMigrationLink) replaceCurrentHash(botDefaultsConfigHash(choice.route));
       if (choice.route?.provider && activeTab === 'overview') setActiveTab('common');
     }}
   />;
 
   let detail: ReactNode;
-  if (selectedDingtalk) {
-    detail = <DingtalkBotDefaultsCard key={`${selectedDingtalk.id}:${dingtalk.epoch}`} connection={selectedDingtalk} />;
-  } else if (choosingDingtalk) {
-    detail = dingtalk.error ? <p role="alert">{dingtalkErrorText(dingtalk.error, tr)}</p> : <LoadingState label={tr('common.loading')} />;
+  if (dingtalkMigrationLink) {
+    detail = <DingtalkMigrationCard />;
   } else if (selectedWecom) {
     detail = <WecomBotDefaultsCard key={`${selectedWecom.id}:${wecomConfigGeneration}`} shared={BOT_PROFILE_SHARED_PARTS} connection={selectedWecom} onConfigurationReady={onWecomConfigurationReady} onConfigurationFailed={wecomLink ? onWecomConfigurationFailed : undefined} cliState={cliState} activeTab={activeTab} onTabChange={setActiveTab} onRefresh={wecom.onRefresh} onAction={wecom.onAction} pending={wecom.pending.has(selectedWecom.id)} error={wecom.error}/>;
   } else if (choosingWecom) {
     // 带 provider=wecom 打开：定下选哪个企业微信机器人之前先等着，不先显示飞书机器人。
     detail = <LoadingState label={tr('common.loading')} />;
-  } else if (loading && !(selectedBot && (activeTab === 'memory' || memoryDirty.current))) {
+  } else if (loading && !(selectedBot && (activeTab === 'advanced' || memoryDirty.current))) {
     // 只等飞书名单：企业微信名单慢或失败都不挡飞书机器人首屏。
     detail = <LoadingState label={tr('common.loading')} />;
   } else if (loadError) {
@@ -2184,7 +2146,7 @@ export function BotDefaultsPage() {
     );
   } else if (bots.length === 0) {
     // 没有飞书机器人时，企业微信名单还在路上就先等它（选中逻辑会在它回来后接管），别闪空状态。
-    detail = dingtalk.error ? <p role="alert">{dingtalkErrorText(dingtalk.error, tr)}</p> : wecom.loading || dingtalk.loading ? <LoadingState label={tr('common.loading')} /> : <p className="empty">{tr('botDefaults.empty')}</p>;
+    detail = wecom.loading ? <LoadingState label={tr('common.loading')} /> : <p className="empty">{tr('botDefaults.empty')}</p>;
   } else if (selectedBot) {
     detail = (
       <BotDefaultsCard
@@ -2233,10 +2195,9 @@ export function BotDefaultsPage() {
     const errors = [
       ...(loadError ? [tr('botDefaults.listLoadError')] : []),
       ...(wecom.error ? [wecom.error] : []),
-      ...(dingtalk.error ? [dingtalkErrorText(dingtalk.error, tr)] : []),
     ];
     return <WorkspaceAgentsDialogHost><section className="page bot-defaults-page">
-      <BotDirectoryView choices={botChoices} loading={loading || wecom.loading || dingtalk.loading}
+      <BotDirectoryView choices={botChoices} loading={loading || wecom.loading}
         errors={errors} actions={headingActions} enterBot={enterBot} />
     </section></WorkspaceAgentsDialogHost>;
   }
@@ -2249,9 +2210,6 @@ export function BotDefaultsPage() {
         </div>
         <div className="page-heading-actions">{headingActions}</div>
       </div>}
-      {dingtalk.error ? <div className="bd-page-utilities">
-        <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p>
-      </div> : null}
       <div className="bd-layout">
         <div id="bd-list" className="bd-detail">{detail}</div>
       </div>
@@ -2505,8 +2463,6 @@ function BotDefaultsSummary(props: { compact?: boolean; bot: BotDefaultsRow; cli
 }
 
 const OVERVIEW_ICONS = {
-  memory: <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z" />,
-  traces: <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />,
   sandbox: <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />,
   cards: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M7 9h10M7 13h6" /></>,
   oncall: <><circle cx="12" cy="12" r="9" /><path d="M12 8v4l3 2" /></>,
@@ -2525,7 +2481,6 @@ export function BotOverviewPanel(props: {
   onLocate(id: string, field?: string): void;
 }) {
   const tr = useT();
-  const writeOncall = useOncallWrite();
   const { bot, supportsOncall, onTabChange, onLocate } = props;
   const base = '/api/bots/' + encodeURIComponent(bot.larkAppId);
   const [role, setRole] = useState<{ text: string; mode: RoleInjectMode }>();
@@ -2554,10 +2509,8 @@ export function BotOverviewPanel(props: {
   }, [props.active, base, bot.apiOnly, bot.larkAppId]);
 
   const summary = botEffectiveSummary(bot);
-  const traces = recordingConfigured(bot.defaultOncall);
   const sandbox = summary.sandbox !== 'off';
   const cards = bot.disableStreamingCard !== true;
-  const openTraces = () => supportsOncall ? onLocate('oncall-traces', 'ocTrace.record') : onTabChange('sessions');
   const openSandbox = () => bot.cliId === 'riff' ? onTabChange('security') : onLocate('sandbox');
   const openOncall = () => supportsOncall ? onTabChange('oncall') : onLocate('working-dir');
   const openMention = () => onLocate('agent', 'entryAgent.feishu');
@@ -2574,18 +2527,6 @@ export function BotOverviewPanel(props: {
     } finally {
       saving.current = false;
     }
-  }
-
-  function toggleTraces() {
-    // Stopping recording follows the trace editor's existing write contract.
-    // Starting it requires a directory and a valid scope, chosen in that editor.
-    if (!supportsOncall || !traces) return openTraces();
-    return save('traces', () => writeOncall('PUT', base + '/oncall-self-improvement/traces', {
-      traceDir: '', days: 0, confirmExpiry: false,
-    }), body => {
-      if (!body.defaultOncall) throw new Error(tr('ocTrace.saveError'));
-      props.patchBot(bot.larkAppId, { defaultOncall: body.defaultOncall });
-    });
   }
 
   function toggleSandbox() {
@@ -2622,11 +2563,6 @@ export function BotOverviewPanel(props: {
   ];
 
   const rows = [
-    { id: 'memory', label: tr('botDefaults.capMemory'), description: tr('botDefaults.capMemoryDesc'),
-      on: Boolean(bot.compiledWiki?.root), link: tr('botDefaults.overviewOpenMemory'), open: () => onTabChange('memory') },
-    { id: 'traces', label: tr('botDefaults.capTraces'), description: tr('botDefaults.capTracesDesc'),
-      on: traces, status: traces ? tr('botDefaults.capRecording') : undefined,
-      link: tr('botDefaults.overviewTraceSettings'), open: openTraces, toggle: toggleTraces },
     { id: 'sandbox', label: tr('botDefaults.capSandbox'), description: tr('botDefaults.capSandboxDesc'),
       on: sandbox, status: tr(summary.sandbox === 'scratch' ? 'botDefaults.sandboxModeScratch'
         : sandbox ? 'botDefaults.sandboxModeOncall' : 'botDefaults.sandboxModeOff'),
@@ -2688,6 +2624,28 @@ export function BotOverviewPanel(props: {
   </div>;
 }
 
+function AdvancedToolDisclosure(props: {
+  id: string;
+  title: ReactNode;
+  on: boolean;
+  onLabel: string;
+  offLabel: string;
+  children: ReactNode | ((open: boolean) => ReactNode);
+}) {
+  const [open, setOpen] = useState(false);
+  return <details open={open} data-bd-advanced-tool={props.id} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary className="bd-advanced-tool-summary">
+      {props.title}
+      <span className={`bd-inset-row-status${props.on ? ' is-active' : ''}`} data-enabled={props.on}>
+        <i aria-hidden="true" />{props.on ? props.onLabel : props.offLabel}
+      </span>
+    </summary>
+    <div className="bd-advanced-tool-body">
+      {typeof props.children === 'function' ? props.children(open) : props.children}
+    </div>
+  </details>;
+}
+
 export function BotDefaultsCard(props: {
   memoryDirty?: { current: boolean };
   memoryDraftRevision?: number;
@@ -2729,6 +2687,11 @@ export function BotDefaultsCard(props: {
   const supportsCompiledWiki = Boolean(caps.advancedOther && (!caps.supportedSections || caps.supportedSections.includes('compiled-wiki')));
   const tabs = botProfileTabs(caps).filter(tab => supportsOncall || tab !== 'oncall');
   const [oncallStatus, setOncallStatus] = useState<OncallSummaryState>();
+  const [memoryEnabled, setMemoryEnabled] = useState(Boolean(bot.compiledWiki?.root));
+  // 仅切换 Bot 时用本地覆盖初值占位；保存/清除目录覆盖后的真实生效状态由
+  // BotMemoryPanel 重新拉取 /memory 后经 onEnabledChange 回传（含继承全局记忆），
+  // 不能在这里按 compiledWiki.root 乐观覆盖，否则清除覆盖后会把「继承全局仍开启」误显成关闭。
+  useEffect(() => setMemoryEnabled(Boolean(bot.compiledWiki?.root)), [bot.larkAppId]);
   const [feedbackSaving, setFeedbackSaving] = useState(false);
   const [feedbackReviewerWarnings, setFeedbackReviewerWarnings] = useState<FeedbackReviewerWarnings>();
   const feedbackProps = {
@@ -2832,7 +2795,7 @@ export function BotDefaultsCard(props: {
             />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined}
             summary={<BotDefaultsSummary bot={bot} cli={cli} cliLabel={cliLabel} compact={!!props.pageTop} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />}
             tabs={<BotDefaultsTabs active={activeTab ?? 'common'} tabs={tabs} oncallStatus={oncallStatus}
-              filter={activeTab !== 'oncall' && activeTab !== 'memory' ? filterBar : undefined} onChange={props.onTabChange}
+              filter={activeTab !== 'oncall' ? filterBar : undefined} onChange={props.onTabChange}
             />}>
       {showProfileBanners && bot.startupBlocked ? <StartupBlockedNotice block={bot.startupBlocked} /> : null}
       {showProfileBanners && props.linkedAgent ? (
@@ -2856,9 +2819,7 @@ export function BotDefaultsCard(props: {
               </section>:null}
               {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
                 <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
-                  onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined}
-                  onOpenTraces={supportsOncall ? () => props.onLocate('oncall-traces', 'ocTrace.record') : undefined}
-                  onOpenMemory={supportsCompiledWiki ? () => props.onLocate('compiled-wiki', 'botDefaults.compiledWikiRoot') : undefined} />
+                  onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined} />
               </section>:null}
               {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
               {caps.agent && (!bot.provider || bot.provider === 'lark') ? (
@@ -2876,14 +2837,6 @@ export function BotDefaultsCard(props: {
           </div>
         </LazyTabPanel>
         </>:null}
-        <LazyTabPanel id="memory" active={activeTab === 'memory'}>
-          <section className="bd-tile bm-mem-root" id={botDefaultsSectionDomId('bot-memory')}>
-            <h3 className="bm-mem-sr">{tr('botMemory.title')}</h3>
-            <BotMemoryPanel dirtyRef={props.memoryDirty} key={`${bot.larkAppId}:${props.memoryDraftRevision ?? 0}`} bot={bot} active={activeTab === 'memory'}
-              patchBot={patchBot} refreshBot={props.refreshBot} />
-          </section>
-        </LazyTabPanel>
-
         {supportsOncall && <LazyTabPanel id="oncall" active={activeTab === 'oncall'} panelRef={oncallPanel}
           role="region" ariaLabel={tr('oncallBoard.title')}>
           <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
@@ -2920,9 +2873,7 @@ export function BotDefaultsCard(props: {
                     expand={page === 'search' || (props.oncallTarget?.section?.id === 'oncall-traces' && !!props.oncallTarget.field)}>
                     {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
                       <TraceSettings bot={bot} usage={usage}
-                        key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.enabled, bot.defaultOncall?.traceDir,
-                          bot.defaultOncall?.traceRetentionDays, bot.defaultOncall?.traceGroupNameRegex, bot.defaultOncall?.traceGroupNameRegexEnabled,
-                          bot.defaultOncall?.traceScope, bot.defaultOncall?.traceScopeInvalid, bot.defaultOncall?.traceIncludePrivate])}
+                        key={traceSettingsRemountKey(bot)}
                         saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
                     </AgentManagedLock>}
                   </TraceViewer>
@@ -3034,9 +2985,38 @@ export function BotDefaultsCard(props: {
               <PromptInjectionSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} />
               <ReplyDeliverySection bot={bot} patchBot={patchBot} />
             </section>
-            <section className="bd-tile" id={botDefaultsSectionDomId('compiled-wiki')}>
-              <CompiledWikiSection bot={bot} patchBot={patchBot} />
-            </section>
+            {supportsCompiledWiki && <section className="bd-tile bd-advanced-tool bm-mem-root" id={botDefaultsSectionDomId('bot-memory')}>
+              <AdvancedToolDisclosure id="bot-memory"
+                title={<h3 className="bd-section-title">{tr('botMemory.title')}</h3>} on={memoryEnabled}
+                onLabel={tr('botMemory.enabled')} offLabel={tr('botDefaults.capOff')}>
+                <BotMemoryPanel dirtyRef={props.memoryDirty} key={`${bot.larkAppId}:${props.memoryDraftRevision ?? 0}`}
+                  bot={bot} active={activeTab === 'advanced'} patchBot={patchBot} refreshBot={props.refreshBot}
+                  onEnabledChange={setMemoryEnabled} />
+              </AdvancedToolDisclosure>
+            </section>}
+            {supportsCompiledWiki && <section className="bd-tile bd-advanced-tool" id={botDefaultsSectionDomId('compiled-wiki')}>
+              <AdvancedToolDisclosure id="compiled-wiki"
+                title={<h3 className="bd-section-title">{tr('botDefaults.compiledWikiOverride')}</h3>} on={Boolean(bot.compiledWiki?.root)}
+                onLabel={tr('botDefaults.capOn')} offLabel={tr('botDefaults.capOff')}>
+                <CompiledWikiSection bot={bot} patchBot={patchBot} />
+              </AdvancedToolDisclosure>
+            </section>}
+            {supportsOncall && <section className="bd-tile bd-advanced-tool" id={botDefaultsSectionDomId('advanced-traces')}>
+              <AdvancedToolDisclosure id="advanced-traces"
+                title={<h3 className="bd-section-title">{tr('botDefaults.executionTraces')}</h3>} on={recordingConfigured(bot.defaultOncall)}
+                onLabel={tr('ocTrace.statusOn')} offLabel={tr('ocTrace.statusOff')}>
+                {open => <div className="oc-board bd-advanced-trace-board">
+                  <TraceViewer bot={bot} active={activeTab === 'advanced' && open}
+                    expand={props.oncallTarget?.section?.id === 'advanced-traces' && !!props.oncallTarget.field}>
+                    {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
+                      <TraceSettings bot={bot} usage={usage}
+                        key={traceSettingsRemountKey(bot)}
+                        saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
+                    </AgentManagedLock>}
+                  </TraceViewer>
+                </div>}
+              </AdvancedToolDisclosure>
+            </section>}
             {/* <sender> 注入对所有 CLI 都生效（每种 CLI 的 prompt 都会带这个块），不按 cliId 收窄。 */}
             <section className="bd-tile" id={botDefaultsSectionDomId('sender-tag')}><SenderTagSection {...sectionProps.senderTag} bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('quota-fallback')}>
@@ -8874,8 +8854,6 @@ export function WorkingDirSection(props: {
   putCardPref(patch: CardPrefPatch): Promise<JsonResponse>;
   lock?: AgentLockInfo | null;
   onOpenOncall?(): void;
-  onOpenTraces?(): void;
-  onOpenMemory?(): void;
 }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
@@ -9009,15 +8987,7 @@ export function WorkingDirSection(props: {
         <div><strong>{tr('botDefaults.oncallV2Entry')}</strong><p>{tr('botDefaults.oncallV2EntryHelp')}</p></div>
         <button type="button" className="btn-sm btn-primary" onClick={props.onOpenOncall}>{tr('botDefaults.oncallV2Enter')}</button>
       </div>}
-      {mode !== 'oncall' && props.onOpenTraces && <div className="oncall-wd-link">
-        <div><strong>{tr('oncallBoard.traces')}</strong><p>{tr('ocTrace.entryHelp')}</p></div>
-        <button type="button" className="btn-sm" data-action="open-traces" onClick={props.onOpenTraces}>{tr('ocTrace.settings')}</button>
-      </div>}
       </AgentManagedLock>
-      {mode !== 'oncall' && props.onOpenMemory && <div className="oncall-wd-link">
-        <div><strong>{tr('botDefaults.compiledWikiEntry')}</strong><p>{tr('botDefaults.compiledWikiEntryHelp')}</p></div>
-        <button type="button" className="btn-sm" data-action="open-memory" onClick={props.onOpenMemory}>{tr('botDefaults.compiledWikiEntryAction')}</button>
-      </div>}
       {props.capabilities?.autoStart !== false && !props.onOpenOncall && <div>
         <OwnerGroupFollowControls bot={bot} patchBot={props.patchBot} />
         <AutoStartControls bot={bot} putCardPref={props.putCardPref} />
@@ -11752,7 +11722,7 @@ export function CardBehaviorSection(props: {
   const [writableLink, setWritableLink] = useState(bot.writableTerminalLinkInCard === true);
   const [goalStatusCard, setGoalStatusCard] = useState(bot.goalStatusCard === true);
   const [followUpReply, setFollowUpReply] = useState(bot.followUpReply === true);
-  const [foldBackgroundUpdates, setFoldBackgroundUpdates] = useState(bot.foldBackgroundUpdates === true);
+  const [foldBackgroundUpdates, setFoldBackgroundUpdates] = useState(bot.foldBackgroundUpdates !== false);
   const [privateCard, setPrivateCard] = useState(bot.privateCard === true);
   const [replyActions, setReplyActions] = useState(bot.replyCardActions === true);
   const [nextStep, setNextStep] = useState(bot.replyCardNextStep !== false);
@@ -11788,7 +11758,7 @@ export function CardBehaviorSection(props: {
     setWritableLink(bot.writableTerminalLinkInCard === true);
     setGoalStatusCard(bot.goalStatusCard === true);
     setFollowUpReply(bot.followUpReply === true);
-    setFoldBackgroundUpdates(bot.foldBackgroundUpdates === true);
+    setFoldBackgroundUpdates(bot.foldBackgroundUpdates !== false);
     setPrivateCard(bot.privateCard === true);
     setReplyActions(bot.replyCardActions === true);
     setNextStep(bot.replyCardNextStep !== false);
@@ -12875,7 +12845,7 @@ export function CompiledWikiSection(props: { bot: BotDefaultsRow; patchBot: Patc
 
   return (
     <section className="bd-section" data-compiled-wiki>
-      <h3 className="bd-section-title">{tr('botDefaults.compiledWiki')}</h3>
+      <h3 className="bd-section-title">{tr('botDefaults.compiledWikiOverride')}</h3>
       <small className="bd-section-note">{tr('botDefaults.compiledWikiNote')}</small>
       <small className="bd-section-note" data-compiled-wiki-effective>{effectiveText}</small>
       {props.bot.promptInjection === 'none' ? (

@@ -10,6 +10,7 @@ import {
   SESSION_HISTORY_FIRST_PAGE_LIMIT,
   SessionHistoryRequestCoordinator,
   selectHistoryPreloadCandidates,
+  historyStateFromPage,
 } from '../src/dashboard/web/session-history/history-client.js';
 import type { HistoryMessageItem, HistoryState } from '../src/dashboard/web/session-history/types.js';
 
@@ -29,6 +30,18 @@ function jsonResponse(messages: HistoryMessageItem[]): Response {
 }
 
 describe('Dashboard session-history browser LRU', () => {
+  it('preserves local execution source and missing-transcript status through the page and cache', () => {
+    const cache = new SessionHistoryLruCache();
+    const local = historyStateFromPage('private-local', {
+      ok: true, source: 'local', hint: 'local_history_unavailable', messages: [], hasMore: false,
+    });
+    cache.put('private-local', local, false);
+    expect(cache.get('private-local')?.state).toMatchObject({ source: 'local', hint: 'local_history_unavailable', messages: [] });
+    const remote = historyStateFromPage('private-local', { ok: true, messages: [message('om_real')], hasMore: false });
+    cache.put('private-local', remote, false);
+    expect(cache.get('private-local')?.state.source).toBeUndefined();
+    expect(cache.get('private-local')?.state.hint).toBeUndefined();
+  });
   it('keeps an expanded bounded LRU and only the latest eighty messages per session', () => {
     const cache = new SessionHistoryLruCache();
     for (let session = 0; session < SESSION_HISTORY_CACHE_MAX_SESSIONS + 1; session += 1) {

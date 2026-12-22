@@ -1150,6 +1150,17 @@ describe('buildSessionCard', () => {
     expect(card.header.title.content).not.toContain('ou_x');
   });
 
+  it.each(['codex', 'antigravity'] as const)('offers restart and disconnect for managed %s clients', cli => {
+    for (const card of [
+      buildSessionCard(SID, ROOT, URL, TITLE, cli, true, 'shared-client'),
+      buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle', cli, 'hidden', 'nonce', undefined, 'shared-client'),
+    ]) {
+      expect(card).toContain('"action":"restart"');
+      expect(card).toContain('"action":"disconnect"');
+      expect(card).not.toContain('"action":"close"');
+    }
+  });
+
   it('should default to "Claude" display name when cliId is omitted', () => {
     // The cliName is used in the restart button text; without showManageButtons
     // we won't see it, but with showManageButtons we can verify it.
@@ -1442,6 +1453,36 @@ describe('buildStreamingCard', () => {
   const URL = 'https://example.com/term';
   const TITLE = 'Stream Task';
   const CONTENT = '```\n$ npm test\nAll passed\n```';
+
+  it.each([true, false])('keeps the pin and guarded unpin inside More (adopt=%s)', adopted => {
+    const modelPin = { model: 'test-pin', setAt: 'pin-revision', source: 'command', active: true };
+    const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle', 'codex-app', 'hidden',
+      'nonce', undefined, adopted, false, 'zh', undefined, undefined, false, { modelPin } as any));
+    const panel = card.elements.find((el: any) => el.tag === 'collapsible_panel'
+      && el.elements.some((item: any) => item.text?.content?.includes(modelPin.model)));
+    expect(panel.expanded).toBe(false);
+    expect(card.elements.filter((el: any) => el !== panel).some((el: any) =>
+      el.text?.content?.includes(modelPin.model) || el.actions?.some((a: any) => a.value?.action === 'session_model_unpin'))).toBe(false);
+    const unpin = panel.elements.filter((item: any) => item.value?.action === 'session_model_unpin');
+    expect(unpin).toHaveLength(adopted ? 0 : 1);
+    if (!adopted) expect(unpin[0].value.expected_pin_set_at).toBe(modelPin.setAt);
+  });
+
+  it.each([true, false])('creates the More panel from the pin alone when no other controls exist (adopt=%s)', adopted => {
+    const modelPin = { model: 'pin-only-model', setAt: 'pin-only-revision', source: 'command', active: true };
+    // Positional args through usage(17), then four undefined option slots, then hiddenButtons(22).
+    const card = parse(buildStreamingCard(SID, ROOT, '', TITLE, '', 'idle', 'codex-app', 'hidden',
+      'nonce', undefined, adopted, false, 'zh', undefined, undefined, false, { modelPin } as any,
+      undefined, undefined, undefined, undefined, ['output']));
+    const panels = card.elements.filter((el: any) => el.tag === 'collapsible_panel');
+    expect(panels).toHaveLength(1);
+    const panel = panels[0];
+    // No output/local/write-link/effort/advisor controls: the panel holds only the pin notice (+ unpin).
+    expect(panel.elements).toHaveLength(adopted ? 1 : 2);
+    expect(panel.elements[0].text?.content).toContain(modelPin.model);
+    const unpin = panel.elements.filter((item: any) => item.value?.action === 'session_model_unpin');
+    expect(unpin).toHaveLength(adopted ? 0 : 1);
+  });
 
   it('should return valid JSON', () => {
     const json = buildStreamingCard(SID, ROOT, URL, TITLE, CONTENT, 'working');
@@ -2024,16 +2065,16 @@ describe('buildStreamingCard', () => {
   // ── Action buttons ─────────────────────────────────────────────────────
 
   describe('action buttons', () => {
-    it('should include terminal button with multi_url', () => {
+    it('should include terminal button with multi_url inside the more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
-      const actions = findActions(card);
+      const actions = panelButtons(card);
       const termBtn = actions.find((a: any) => a.multi_url);
       expect(termBtn).toBeDefined();
       expectDirectUrl(termBtn.multi_url.url, URL);
       expectDirectUrl(termBtn.multi_url.pc_url, URL);
       expect(termBtn.multi_url.android_url).toBe(URL);
       expect(termBtn.multi_url.ios_url).toBe(URL);
-      expect(termBtn.type).toBe('primary');
+      expect(termBtn.type).toBe('default');
     });
 
     it('should include get_write_link button inside the more-actions panel', () => {
@@ -2111,13 +2152,13 @@ describe('buildStreamingCard', () => {
 
     it('splits idle controls into a primary row and a more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
-      // Primary row: terminal URL, compact, restart, close (idle has no turn to stop).
+      // Primary row: compact, restart, close (idle has no turn to stop).
       // allActions only walks action containers, so panel buttons are excluded.
       expect(allActions(card).map((a: any) => a.value?.action ?? 'url'))
-        .toEqual(['url', 'compact_session', 'restart', 'close']);
+        .toEqual(['compact_session', 'restart', 'close']);
       // Low-frequency controls move into the titled collapsible panel.
-      expect(panelButtons(card).map((b: any) => b.value.action))
-        .toEqual(['toggle_display', 'get_write_link']);
+      expect(panelButtons(card).map((b: any) => b.value?.action ?? 'url'))
+        .toEqual(['url', 'toggle_display', 'get_write_link']);
       expect(morePanel(card).header.title.content).toContain('更多操作');
       expect(morePanel(card).expanded).toBe(false);
     });

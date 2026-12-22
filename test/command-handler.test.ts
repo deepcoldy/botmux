@@ -6814,6 +6814,16 @@ describe('handleCommand', () => {
   // ─── /restart ───────────────────────────────────────────────────────────
 
   describe('/restart', () => {
+    it.each([
+      { cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/codex.sock' },
+      { cliId: 'antigravity', sharedServer: { transport: 'agy-connect', serverFile: '/tmp/server', home: '/tmp' } },
+    ])('restarts the owned $cliId client', async binding => {
+      const ds = makeDaemonSession();
+      Object.assign(ds.session, binding, { cliSessionId: 'native-id' });
+      await handleCommand('/restart', ROOT_ID, makeLarkMessage('/restart'), makeDeps(ds), LARK_APP_ID);
+      expect(requestSessionRestart).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'slash' }), expect.anything());
+    });
+
     it('rejects restart for adopted sessions without creating an attempt', async () => {
       const ds = makeDaemonSession({
         adoptedFrom: { source: 'tmux', target: 'shared-pane' } as any,
@@ -17118,6 +17128,51 @@ describe('Codex App /effort command', () => {
       ROOT_ID,
       t('cmd.effort.task_not_submitted', { task: '复查结果' }),
     );
+  });
+
+  it('confirms /modelpin from the matching Codex App restart without another turn', async () => {
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({
+      ...defaultGetBot(id), config: { ...defaultGetBot(id).config, cliId: 'codex-app' },
+    })) as any);
+    const ds = makeDaemonSession({
+      worker: { killed: false, send: vi.fn() } as any, workerReady: true, cliReady: true, lastScreenStatus: 'idle',
+      session: makeSession({ cliId: 'codex-app', backendType: 'pty', codexProfile: 'fixture' }),
+      activeModel: 'old-model', activeReasoningEffort: 'high',
+    });
+    const deps = makeDeps(ds);
+    await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin gpt-6.3-astra medium'), deps, LARK_APP_ID);
+    const request = vi.mocked(requestSessionRestart).mock;
+    const observer = request.calls.at(-1)![1];
+    const attemptId = request.results.at(-1)!.value.attemptId;
+    const replies = vi.mocked(deps.sessionReply).mock.calls;
+    expect(replies).toHaveLength(1);
+    ds.codexAppRestartRuntime = { attemptId, model: 'gpt-6.3-astra', reasoningEffort: 'medium' };
+    await observer.notify('succeeded', attemptId);
+    expect(replies).toHaveLength(2);
+    expect(replies[1][1]).toContain('✅');
+    expect(replies[1][1]).toContain('gpt-6.3-astra');
+    expect(replies[1][1]).toContain('medium');
+    await observer.notify('succeeded', 'unrelated');
+    expect(replies).toHaveLength(2);
+    ds.codexAppRestartRuntime = { attemptId, model: 'different-model', reasoningEffort: 'high' };
+    await observer.notify('succeeded', attemptId);
+    expect(replies.at(-1)![1]).toContain('⚠️');
+    expect(replies.at(-1)![1]).toContain('different-model');
+    expect(replies.at(-1)![1]).toContain('high');
+    ds.workerReady = false;
+    await observer.notify('succeeded', attemptId);
+    ds.workerReady = true;
+    const currentPin = ds.session.modelPin!;
+    ds.session.modelPin = { ...currentPin, model: 'another' };
+    await observer.notify('succeeded', attemptId);
+    ds.session.modelPin = currentPin;
+    deps.activeSessions.clear();
+    await observer.notify('succeeded', attemptId);
+    deps.activeSessions.set(sessionKey(ROOT_ID, LARK_APP_ID), ds);
+    ds.session.modelPin = undefined;
+    await observer.notify('failed', attemptId);
+    await observer.notify('succeeded', attemptId);
+    expect(replies).toHaveLength(3);
   });
 
   it('hot-switches AtomCode /modelpin live, rolls back on invalid, and falls back to restart on unavailable', async () => {

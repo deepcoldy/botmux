@@ -14,12 +14,15 @@ import { join } from 'node:path';
 import ts from 'typescript';
 import { controllerForSession } from '../../src/core/session-controller.js';
 import { activeSessionKey, sessionAnchorId } from '../../src/core/types.js';
+import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
 import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime } from '../../src/services/session-contract.js';
 import { decideCodexAppSettlementActivationToken } from '../../src/services/queued-activation-reconcile.js';
 import { hasConfirmedNativeGrokEffort, noteExplicitEffortPreferenceEdit } from '../../src/core/terminal-effort-writeback.js';
 import { assertSessionLaunchModelChoiceAllowed, resolveQoderEffortIntent } from '../../src/core/session-model.js';
 import { applyRespawnConfigPatch } from '../../src/core/respawn-config-patch.js';
+import { blocksAdoptRestart, isExternalTerminalAdoptSession, isRestartableSharedClient } from '../../src/core/shared-adopt.js';
+import { isRemoteBackendSession } from '../../src/core/persistent-backend.js';
 import { traexHomeFromSpawn } from '../../src/services/transcript-resolver.js';
 import { resolveNextForkLaunchFacts } from '../../src/core/assistant-mode.js';
 import { cliModelMayKeepReasoningEffort } from '../../src/services/codex-reasoning-effort.js';
@@ -103,6 +106,7 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   // set when re-verifying an uncertain suspend; sliced closures erase module
   // scope, so each fixture gets a fresh empty set (no worker is retiring).
   lifecycleRetiringWorkers: () => new WeakMap<object, any>(),
+  latestWorkerRestartEpisodes: () => new WeakMap<object, number>(),
 };
 
 function resolvePoolDependency(scope: Record<string, any>, key: string | symbol): unknown {
@@ -127,6 +131,15 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'recordInternalWorkerOutputException') return recordInternalWorkerOutputException;
   if (key === 'internalTaskWorkerBotConfig') return scope[key] ??= loadWorkerPoolFunction('internalTaskWorkerBotConfig', scope);
   if (key === 'internalTaskWorkerInitFlags') return scope[key] ??= loadWorkerPoolFunction('internalTaskWorkerInitFlags', scope);
+  // PR #5814: isNativeWakeDirectSubmit is a top-level worker-pool helper called
+  // inside the sliced handleWorkerMessage closure. Source slicing erases the
+  // module binding, so wire the real pure predicate or the with(scope) Proxy
+  // resolves it to undefined (bun shard + direct vitest harness both throw).
+  if (key === 'isNativeWakeDirectSubmit') return scope[key] ??= loadWorkerPoolFunction('isNativeWakeDirectSubmit', scope);
+  // PR #5828: ordinaryTurnRecoveryEligible/secret injection now use the
+  // identity-aware predicate; source slicing erases the lark-tool-binding import,
+  // so wire the real pure predicate or the Proxy resolves it to undefined.
+  if (key === 'larkToolIdentityEnabled') return larkToolIdentityEnabled;
   if (key === 'InternalParentWaitStore') return InternalParentWaitStore;
   if (key === 'randomUUID') return randomUUID;
   if (key === 'isDutyTurn') return isDutyTurn;
@@ -209,6 +222,13 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'noteExplicitEffortPreferenceEdit') return noteExplicitEffortPreferenceEdit;
   if (key === 'assertSessionLaunchModelChoiceAllowed') return assertSessionLaunchModelChoiceAllowed;
   if (key === 'applyRespawnConfigPatch') return applyRespawnConfigPatch;
+  if (key === 'blocksAdoptRestart') return blocksAdoptRestart;
+  if (key === 'isExternalTerminalAdoptSession') return isExternalTerminalAdoptSession;
+  if (key === 'isRestartableSharedClient') return isRestartableSharedClient;
+  if (key === 'isRemoteBackendSession') return isRemoteBackendSession;
+  if (key === 'isPreRestartExit' || key === 'noteWorkerRestartEpisode') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
   if (key === 'traexHomeFromSpawn') return traexHomeFromSpawn;
   if (key === 'isAdoptedActiveSession' || key === 'isTraexActiveSession') {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
@@ -357,7 +377,7 @@ export function getWorkerPoolSourceFile(): ts.SourceFile {
   return workerPoolSourceFile;
 }
 
-function createPoolScopeProxy(scope: Record<string, any>): Proxy<Record<string, any>> {
+function createPoolScopeProxy(scope: Record<string, any>): Record<string, any> {
   return new Proxy(scope, {
     has: (_target, key) => key !== Symbol.unscopables,
     get: (target, key) => resolvePoolDependency(target, key),

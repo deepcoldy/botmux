@@ -1,3 +1,5 @@
+import { recordCrossChatFollowThreadBinding, recordDispatchFollowThread, crossChatFollowThreadPath, persistCrossChatFollowThreadOffBeforeProvider } from '../src/services/cross-chat-follow-thread-store.js';
+import { resolveCrossChatFollowedThread } from '../src/services/cross-chat-thread-binding.js';
 import { capabilityOn } from '../src/services/trigger-user-auth.js';
 import { answerDispatchTaskConsent, assertDispatchTaskApproved, confirmDispatchTask, deliverApprovedDispatchTask, deliverStickyDispatchWithUser, readTaskBinding, TASK_CONSENT_ACTION } from '../src/im/lark/dispatch-task-consent.js';
 import { createDispatchReportBinding } from '../src/core/dispatch-report-binding.js';
@@ -75,7 +77,7 @@ function harness(overrides: Record<string, unknown> = {}, isHost = false) {
   const send = vi.fn(async () => 'om_kickoff');
   const resolveUnionIdFromOpenId = vi.fn(async () => 'on_alice');
   const scope: any = {
-    capabilityOn, readJsonBody: async () => body, DISPATCH_USER_DELIVERY_MAX_BYTES, JsonBodyTooLargeError,
+    recordDispatchFollowThread, capabilityOn, readJsonBody: async () => body, DISPATCH_USER_DELIVERY_MAX_BYTES, JsonBodyTooLargeError,
     findActiveBySessionId: (id: string) => id === ds.session.sessionId ? ds : undefined,
     authorizeSessionScopedIpc, isTrustedHostIpcRequest: () => isHost, selfDaemonLarkAppId: 'cli_source',
     validateCodexAppManagedSendOrigin, isCodexAppCliId,
@@ -267,11 +269,195 @@ function screenReady(queue: CodexBridgeQueue, cliId = 'traex', quotaPending: unk
     isExistingAppServerSharedBridge: () => false, codexBridgeFallbackActive: () => false,
     codexRpcEngine: undefined, cliAdapter: undefined, promptReadyDisplacedTurns: [],
     activeTurnAuthority: { snapshot: () => undefined },
+    // Native-wake per-frame episode fence (worker.ts module state + helper).
+    // These lifecycle cases never arm a native wake, so the episode is absent and
+    // the evidence check is permissive; the identifier must exist in the bare
+    // with(scope) sandbox because the sliced markPromptReady reads it directly.
+    activeNativeWakeEpisodeId: undefined,
+    activeNativeWakeReadinessRevision: undefined,
+    promptReadinessRevision: 0,
+    idleReadinessEvidenceIsCurrent: () => true,
   };
   const run = new Function('scope', `with (scope) { ${readyCode}; return markPromptReady; }`)(scope);
   try { run(); } catch (err) { if (err !== released) throw err; }
   return release.mock.calls.length > 0;
 }
+
+describe('cross-chat dispatch follow-up', () => {
+  const sourceSession = { sessionId: 'source-session', larkAppId: 'cli_source', chatId: 'oc_source',
+    status: 'active', scope: 'chat', rootMessageId: 'oc_source', followThreadEpoch: 'epoch1' } as const;
+  const local = { ...sourceSession, sessionId: 'local', chatId: 'oc_target', scope: 'thread', rootMessageId: 'om_root' } as const;
+  const resolve = (candidate: string, includeLocal = false) => resolveCrossChatFollowedThread({
+    dataDir, larkAppId: sourceSession.larkAppId, chatId: local.chatId, candidateRootIds: [candidate],
+    sessions: includeLocal ? [sourceSession, local] : [sourceSession],
+  });
+
+  it.each([false, true])('routes actual mentions without creating a report (registered=%s)', async registered => {
+    const h = harness();
+    h.scope.isRegisteredDispatchRoot = () => registered;
+    Object.assign(h.ds.session, sourceSession);
+    expect((await h.run()).status).toBe(200);
+    for (const candidate of ['om_root', 'om_kickoff']) {
+      expect(resolve(candidate)).toMatchObject({ sourceSessionId: sourceSession.sessionId, sourceTurnId: 'om_human',
+        followedRootMessageId: 'om_root', sourceReceiptMessageId: 'om_kickoff' });
+    }
+    expect(resolve('om_root', true)).toBeNull();
+    expect(h.send).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the newer turn when the first accepted kickoff returns last', async () => {
+    const launch = (turnId: string) => {
+      const h = harness({ originTurnId: turnId, targetAppIds: [] });
+      Object.assign(h.ds.session, sourceSession);
+      h.ds.managedTurnOrigin.turnId = h.ds.activeInteractiveTurn.turnId = turnId;
+      return h;
+    };
+    const old = launch('om_old');
+    const fresh = launch('om_new');
+    const accepted = Promise.withResolvers<void>();
+    const receipt = Promise.withResolvers<string>();
+    old.send.mockImplementationOnce(() => {
+      accepted.resolve();
+      return receipt.promise;
+    });
+    const pending = old.run();
+    await accepted.promise;
+    fresh.send.mockResolvedValueOnce('om_new_post');
+    expect((await fresh.run()).status).toBe(200);
+    const admitted = resolve('om_root');
+    expect(admitted).toMatchObject({ sourceTurnId: 'om_new', sourceReceiptMessageId: 'om_new_post' });
+    receipt.resolve('om_old_post');
+    expect((await pending).status).toBe(200);
+    expect(resolve('om_root')).toEqual(admitted);
+    expect(resolve('om_old_post')).toEqual(admitted);
+  });
+
+  it('deduplicates direct launches by operation across A → B → A in one turn', () => {
+    const other = { ...sourceSession, sessionId: 'other' };
+    const lookup = () => resolveCrossChatFollowedThread({ dataDir, larkAppId: sourceSession.larkAppId,
+      chatId: local.chatId, candidateRootIds: ['om_root'], sessions: [sourceSession, other] });
+    const launch = (sessionId: string, dispatchId: string, sentAtMs: number) => {
+      expect(recordDispatchFollowThread({ dataDir, sessionId, dispatchId, sentAtMs,
+        sourceTurnId: 'om_same', followThreadEpoch: sourceSession.followThreadEpoch,
+        targetChatId: local.chatId, messageId: 'om_root' })).toBe(true);
+    };
+    launch(sourceSession.sessionId, 'a1', 1000);
+    launch(other.sessionId, 'b1', 2000);
+    launch(sourceSession.sessionId, 'a1', 2500);
+    expect(lookup()?.sourceSessionId).toBe(other.sessionId);
+    launch(sourceSession.sessionId, 'a2', 3000);
+    expect(lookup()?.sourceSessionId).toBe(sourceSession.sessionId);
+    launch(sourceSession.sessionId, 'a2', 4000);
+    expect(readFileSync(crossChatFollowThreadPath(dataDir, sourceSession.sessionId), 'utf8').trim().split('\n')).toHaveLength(2);
+  });
+
+  it('resolves old parents to the same latest dispatcher as the daemon root recheck', async () => {
+    const other = { ...sourceSession, sessionId: 'other', chatId: 'oc_other', rootMessageId: 'oc_other' };
+    const activeSessions = new Map([sourceSession, other].map(session => [session.chatId, { ...session, session }]));
+    const findCrossChatFollowedThread = daemonEntry('findCrossChatFollowedThread', {
+      activeSessions, config: { session: { dataDir } }, resolveCrossChatFollowedThread,
+    });
+    const isCurrent = daemonEntry('crossChatFollowUpIsCurrent', {
+      activeSessions, findCrossChatFollowedThread, sessionKey: (anchor: string) => anchor, logger: { info: vi.fn() },
+    });
+    const lookup = (candidate = 'om_root') => findCrossChatFollowedThread([candidate], local.chatId, sourceSession.larkAppId);
+    const reply = () => ({ larkAppId: sourceSession.larkAppId, messageId: 'om_reply', crossChatThreadFollowUp: lookup('om_post_1') });
+    const now = vi.spyOn(performance, 'now');
+    try {
+      for (const [index, caller] of [sourceSession, other, sourceSession].entries()) {
+        now.mockReturnValue(1000 + index);
+        const turnId = 'om_human_' + index;
+        const h = harness({ sessionId: caller.sessionId, originTurnId: turnId, targetAppIds: [] });
+        h.ds.chatId = caller.chatId;
+        Object.assign(h.ds.session, caller);
+        h.ds.managedTurnOrigin.turnId = h.ds.activeInteractiveTurn.turnId = turnId;
+        h.send.mockResolvedValueOnce('om_post_' + index);
+        expect((await h.run()).status).toBe(200);
+        expect(lookup()).toMatchObject({ sourceSessionId: caller.sessionId, sourceTurnId: turnId });
+      }
+      expect(resolve('om_post_2')).toMatchObject({ sourceTurnId: 'om_human_2' });
+      expect(lookup('om_post_0')).toEqual(lookup());
+      const admitted = reply();
+      expect(admitted.crossChatThreadFollowUp).toEqual(lookup());
+      expect(isCurrent(admitted)).toBe(true);
+      expect(resolve('om_post_0', true)).toBeNull();
+      expect(recordDispatchFollowThread({ dataDir, sessionId: sourceSession.sessionId, followThreadEpoch: sourceSession.followThreadEpoch,
+        targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, messageId: 'om_post_0', sentAtMs: Date.now() })).toBe(true);
+      expect(lookup()).toMatchObject({ sourceTurnId: 'om_human_2' });
+      persistCrossChatFollowThreadOffBeforeProvider({ dataDir, sessionId: sourceSession.sessionId,
+        targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, followThreadEpoch: sourceSession.followThreadEpoch });
+      expect(resolve('om_post_2')).toBeNull();
+      expect(isCurrent(admitted)).toBe(false);
+      expect(recordCrossChatFollowThreadBinding(dataDir, sourceSession.sessionId, {
+        sentAtMs: performance.timeOrigin + 2000, deliveryKind: 'detoured_send', targetChatId: local.chatId,
+        targetRootMessageId: local.rootMessageId, messageId: 'om_reopen',
+        crossChatFollowThread: 'at', followThreadEpoch: sourceSession.followThreadEpoch,
+      })).toBe(true);
+      expect(reply().crossChatThreadFollowUp).toMatchObject({ sourceReceiptMessageId: 'om_reopen' });
+      expect(isCurrent(reply())).toBe(true);
+      expect(isCurrent(admitted)).toBe(false);
+    } finally { now.mockRestore(); }
+  });
+
+  it('preserves an explicit off across dispatch and allows a new epoch', async () => {
+    const h = harness();
+    Object.assign(h.ds.session, sourceSession);
+    persistCrossChatFollowThreadOffBeforeProvider({ dataDir, sessionId: sourceSession.sessionId,
+      targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, followThreadEpoch: sourceSession.followThreadEpoch });
+    expect((await h.run()).status).toBe(200);
+    expect(resolve('om_root')).toBeNull();
+    h.ds.session.followThreadEpoch = 'epoch2';
+    h.send.mockResolvedValueOnce('om_second');
+    expect((await h.run()).status).toBe(200);
+    expect(resolveCrossChatFollowedThread({ dataDir, larkAppId: sourceSession.larkAppId, chatId: local.chatId,
+      candidateRootIds: ['om_root'], sessions: [h.ds.session] })).toMatchObject({ followThreadEpoch: 'epoch2' });
+  });
+
+  it('does not bind same-chat or rejected writes', async () => {
+    const h = harness();
+    h.ds.chatId = local.chatId;
+    expect((await h.run()).status).toBe(200);
+    h.ds.chatId = sourceSession.chatId;
+    h.send.mockRejectedValueOnce(new Error('rejected'));
+    expect((await h.run()).status).toBe(502);
+    expect(() => readFileSync(crossChatFollowThreadPath(dataDir, sourceSession.sessionId))).toThrow(/ENOENT/);
+  });
+
+  it('keeps the original epoch if the session resets during the provider write', async () => {
+    const h = harness();
+    Object.assign(h.ds.session, sourceSession);
+    h.send.mockImplementationOnce(async () => {
+      h.ds.session.followThreadEpoch = 'epoch2';
+      return 'om_kickoff';
+    });
+    expect((await h.run()).status).toBe(200);
+    expect(resolve('om_root')).toBeTruthy();
+    expect(resolveCrossChatFollowedThread({ dataDir, larkAppId: sourceSession.larkAppId, chatId: local.chatId,
+      candidateRootIds: ['om_root'], sessions: [h.ds.session] })).toBeNull();
+  });
+
+  it('keeps an off-period receipt as an alias so a later reopen expands the old parent', () => {
+    const oldParent = 'om_old_parent';
+    // Off is persisted before the receipt's binding lands.
+    persistCrossChatFollowThreadOffBeforeProvider({ dataDir, sessionId: sourceSession.sessionId,
+      targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, followThreadEpoch: sourceSession.followThreadEpoch });
+    // The late receipt arrives while off is authoritative.
+    expect(recordDispatchFollowThread({ dataDir, sessionId: sourceSession.sessionId,
+      followThreadEpoch: sourceSession.followThreadEpoch, sourceTurnId: 'om_old_turn',
+      targetChatId: local.chatId, targetRootMessageId: local.rootMessageId, messageId: oldParent, sentAtMs: 1000 })).toBe(true);
+    // Off still blocks routing before the explicit reopen.
+    expect(resolve(oldParent)).toBeNull();
+    // Explicit at reopen bound to the same root.
+    expect(recordCrossChatFollowThreadBinding(dataDir, sourceSession.sessionId, {
+      sentAtMs: 5000, deliveryKind: 'detoured_send', targetChatId: local.chatId,
+      targetRootMessageId: local.rootMessageId, messageId: 'om_reopen',
+      crossChatFollowThread: 'at', followThreadEpoch: sourceSession.followThreadEpoch,
+    })).toBe(true);
+    // The withdrawn root leaves only the old parent; its alias mapping must
+    // expand to the root and route to the reopen owner.
+    expect(resolve(oldParent)).toMatchObject({ sourceReceiptMessageId: 'om_reopen' });
+  });
+});
 
 describe('dispatch user IPC end-to-end identity binding', () => {
   it('does not sign a personal delegation for an owner actor with no opt-in', async () => {
@@ -1141,8 +1327,8 @@ describe('dispatch user IPC end-to-end identity binding', () => {
     const h = harness();
     deliverPassthrough(h, 'om_bot_card');
     const fromMessage = vi.fn(async () => messageSenderUnionIdFromDetail({
-      items: [{ sender: { sender_type: 'app', id_type: 'union_id', id: 'on_card_sender' } }],
-    }));
+      items: [{ message_id: 'om_bot_card', sender: { sender_type: 'app', id_type: 'union_id', id: 'on_card_sender' } }],
+    }, 'om_bot_card'));
     const fromContact = vi.fn(async () => 'on_click_operator');
     await expect(resolveDispatchSenderUnionId(
       h.ds.session, 'om_bot_card', 'cli_source', 'ou_alice', fromMessage, fromContact,

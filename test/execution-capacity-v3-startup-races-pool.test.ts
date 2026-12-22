@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,8 +13,8 @@ import type { ExecutionCapacityPort, ExecutionCapacityPreparation, AttemptLeaseB
 
 // Real receiver process boot (native receiver + sqlite) can exceed the default
 // unit 30s test timeout on a contended GitHub-hosted runner. The setup ready-IPC
-// bound is 60s; give the outer test room without changing strict semantic race
-// windows or explicit per-it timeouts (e.g. 5s/20s).
+// bound is 60s; give the outer test room while positive fixture waits retain
+// their own bounds and negative race-observation windows stay fixed.
 vi.setConfig({ testTimeout: 120_000 });
 let dataDir: string;
 vi.mock('../src/config.js', async original => {
@@ -59,7 +60,7 @@ let executions: Array<{ request: RunNodeRequest; finish(status?: RunNodeResult['
 let captureLabel: string;
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const hash = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
-async function ready(predicate: () => boolean, why: string, bound = 20_000) {
+async function ready(predicate: () => boolean, why: string, bound = 30_000) {
   const end = Date.now() + bound;
   while (!predicate() && Date.now() < end) await sleep(10);
   if (!predicate()) throw new Error(`fixture setup did not reach ${why}`);
@@ -69,9 +70,7 @@ async function ready(predicate: () => boolean, why: string, bound = 20_000) {
 // the positive-timeout flake the condition wait removes.
 const NEGATIVE_OBSERVE_MS = 500;
 function sqlState(db: DatabaseSyncLike) {
-  if (!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='executing_session_capacity'").get()) return undefined;
-  const row = db.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string } | undefined;
-  return row ? JSON.parse(row.value) : undefined;
+  return readIndependentCapacityLedger(db);
 }
 function events() { return readJournal(join(runDir, 'journal.ndjson')); }
 function aPrepared(): ExecutionCapacityPreparation | undefined {
@@ -442,7 +441,16 @@ describe('post-await real ephemeral pool and native child authority', () => {
         const prepared = originalPreparation(grant), attemptId = prepared.subject.attemptId!;
         expect(nativeChildren).toEqual([]); expect(runNode).not.toHaveBeenCalled();
         expect(sqlState(observerB!)!.records[prepared.subject.subjectId]).toMatchObject({ token: grant.token, launchStage: 'bound', spawnAttempted: false });
-        const decision = startupCut(kind); release(); await sleep(1100);
+        const decision = startupCut(kind); release();
+        if (kind === 'control') {
+          await ready(() => {
+            const worker = nativeChildren.find(w => w.request.attemptId === attemptId);
+            return !!worker && worker.sent.some(m => m.type === 'init') && worker.sent.some(m => m.type === 'raw_input');
+          }, 'native worker init and raw input after bind ACK');
+        }
+        // Readiness proves the first messages landed; keep the original quiet
+        // window so a late duplicate init/input is still observed.
+        await sleep(1100);
         captureStartup(`PA-V3-POOL-POST-BIND-${kind}`, prepared, { prepared, grant, decision, observed: await observedRuntime(), nativeWorkers: nativeChildProjection(), runNodeAttempts: runNode.mock.calls.map(([r]) => r.attemptId) });
         const oldWorkers = nativeChildren.filter(w => w.request.attemptId === attemptId);
         if (kind === 'control') {
@@ -481,7 +489,16 @@ describe('post-await real ephemeral pool and native child authority', () => {
         if (kind === 'cancel') await ready(() => Boolean(request.cancelSignal?.aborted), 'existing runtime consumes actual durable cancellation');
         if (kind === 'signal') expect(request.cancelSignal?.aborted).toBe(true);
         captureStartup(`PA-V3-POOL-POST-${phase.toUpperCase()}-${kind}-held`, prepared, { prepared, grant, decision, nativeWorkers: nativeChildProjection(), requestAborted: request.cancelSignal?.aborted });
-        release(); await sleep(1100);
+        release();
+        if (kind === 'control') {
+          await ready(() => {
+            const worker = nativeChildren.find(w => w.request.attemptId === attemptId);
+            return !!worker && worker.sent.some(m => m.type === 'init') && worker.sent.some(m => m.type === 'raw_input');
+          }, `native worker init and raw input after ${phase} ACK`);
+        }
+        // Readiness only proves the first messages landed; keep the original
+        // quiet window so a late duplicate init/input is still observed.
+        await sleep(1100);
         captureStartup(`PA-V3-POOL-POST-${phase.toUpperCase()}-${kind}`, prepared, { prepared, grant, decision, nativeWorkers: nativeChildProjection(), observed: await observedRuntime(), requestAborted: request.cancelSignal?.aborted });
         const old = nativeChildren.filter(w => w.request.attemptId === attemptId);
         if (kind === 'control') {

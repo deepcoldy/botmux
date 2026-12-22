@@ -131,7 +131,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   goalStatusCard: boolean;
   /** Mid-turn replies (see BotConfig.followUpReply). Default false; only true persists. */
   followUpReply: boolean;
-  /** Fold intermediate waiting updates while watching background tasks. Default false; only true persists. */
+  /** Fold intermediate waiting updates while watching background tasks. Default TRUE; only explicit false persists. */
   foldBackgroundUpdates: boolean;
   privateCard: boolean;
   /** Compact overflow menu (terminal/model/close) on ordinary reply cards.
@@ -259,7 +259,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       writableTerminalLinkInCard: c.writableTerminalLinkInCard === true,
       goalStatusCard: c.goalStatusCard === true,
       followUpReply: c.followUpReply === true,
-      foldBackgroundUpdates: c.foldBackgroundUpdates === true,
+      foldBackgroundUpdates: c.foldBackgroundUpdates !== false,
       privateCard: c.privateCard === true,
       replyCardActions: c.replyCardActions === true,
       replyCardNextStep: c.replyCardNextStep !== false,
@@ -329,7 +329,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       writableTerminalLinkInCard: false,
       goalStatusCard: false,
       followUpReply: false,
-      foldBackgroundUpdates: false,
+      foldBackgroundUpdates: true,
       privateCard: false,
       replyCardActions: false,
       replyCardNextStep: true,
@@ -526,7 +526,7 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'writableTerminalLinkInCard', patch.writableTerminalLinkInCard);
     apply(entry, 'goalStatusCard', patch.goalStatusCard);
     apply(entry, 'followUpReply', patch.followUpReply);
-    apply(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
+    applyDefaultTrue(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
     apply(entry, 'privateCard', patch.privateCard);
     apply(entry, 'replyCardActions', patch.replyCardActions);
     // Next step is default-TRUE: false persists, true/absent clears the key.
@@ -629,7 +629,7 @@ async function updateBotCardPrefsInternal(
         writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true,
         goalStatusCard: entry.goalStatusCard === true,
         followUpReply: entry.followUpReply === true,
-        foldBackgroundUpdates: entry.foldBackgroundUpdates === true,
+        foldBackgroundUpdates: entry.foldBackgroundUpdates !== false,
         privateCard: entry.privateCard === true,
         replyCardActions: entry.replyCardActions === true,
         replyCardNextStep: entry.replyCardNextStep !== false,
@@ -756,7 +756,8 @@ async function updateBotCardPrefsInternal(
     bot.config.followUpReply = patch.followUpReply || undefined;
   }
   if (patch.foldBackgroundUpdates !== undefined) {
-    bot.config.foldBackgroundUpdates = patch.foldBackgroundUpdates || undefined;
+    // Default true: store false explicitly, clear (→ default on) when true.
+    bot.config.foldBackgroundUpdates = patch.foldBackgroundUpdates === false ? false : undefined;
   }
   if (patch.privateCard !== undefined) {
     bot.config.privateCard = patch.privateCard || undefined;

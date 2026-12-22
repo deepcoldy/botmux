@@ -94,7 +94,10 @@ const closeWorkerSessionMock = vi.fn(async () => ({ ok: true, outcome: 'closed',
 const findQuarantinedRoutingConflictMock = vi.fn((_key: string, _appId: string): unknown => undefined);
 const runAutoWorktreeCommitMock = vi.fn(async () => {});
 let activeRegistryMock: Map<string, DaemonSession> | null = null;
-vi.mock('../src/core/worker-pool.js', () => ({
+vi.mock('../src/core/worker-pool.js', async importOriginal => ({
+  // Bun 1.5 exposes only factory-provided exports; preserve every real helper
+  // this module's consumers import, not only the mocks listed below.
+  ...(await importOriginal<typeof import('../src/core/worker-pool.js')>()),
   reconcileExecutionCapacityBeforeRestore: vi.fn(),
   resumeExecutionCapacityQueue: vi.fn(),
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),

@@ -41,7 +41,7 @@ export interface SetupBotFlags {
   allowedUsers?: string;
   allowedChatGroups?: string;
   showInTeam?: string;
-  /** AI 在后台盯长任务时将等待期间的中间进展收进折叠区（默认 false）。 */
+  /** AI 在后台盯长任务时将等待期间的中间进展收进折叠区（默认 true；仅显式 false 落盘）。 */
   foldBackgroundUpdates?: string;
   /** 实时卡片标题优先展示手动重命名或 CLI 自动总结的会话标题（默认 false）。 */
   streamingCardAutoTitle?: string;
@@ -167,7 +167,7 @@ export const SETUP_CLI_USAGE = `botmux setup — 脚本化（非 TUI）用法
   --allowed-chat-groups <g>  可对话群 chat_id（oc_xxx，逗号分隔）
   --show-in-team <bool>      平台团队页是否展示（默认 true）
   --fold-background-updates <bool>
-                             AI 在后台盯长任务时等待进展收进折叠区，不刷屏发新消息（默认 false）
+                             AI 在后台盯长任务时等待进展收进折叠区，不刷屏发新消息（默认 true）
   --streaming-card-auto-title <bool>
                              实时卡片标题优先展示手动重命名或 CLI 自动总结标题，并跟随更新（默认 false）
   --brand <feishu|lark>      租户类型（仅 add）

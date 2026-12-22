@@ -245,7 +245,7 @@ import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflig
 export { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
 import { rehomeReplyTargetState, inheritTurnReplyRouting } from './reply-target.js';
-import { isSharedAdoptSession } from './shared-adopt.js';
+import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import {
   configuredRuntimeDisplayName,
   sessionConfiguredRuntimeDisplayName,
@@ -3591,11 +3591,35 @@ export async function handleCommand(
               break;
             }
           }
-          const restart = applyNow ? requestSessionRestart(ds, { source: 'slash', notify: async status => {
-            if (status === 'failed' || status === 'timed_out') await sessionReply(rootId, '话题模型设置已保存，但 CLI 重启未完成；请空闲后 /restart。');
+          let saving: Promise<string> | undefined;
+          const restart = applyNow ? requestSessionRestart(ds, { source: 'slash', notify: async (status, attemptId) => {
+            if (status === 'in_progress' || status === 'cancelled') return;
+            // Keep delivery ordered even if restart beats the initial IM reply.
+            await saving?.catch(() => undefined);
+            if (pinCliId === 'codex-app' && (activeSessions.get(sessionKey(rootId, ds.larkAppId)) !== ds
+              || ds.session.status !== 'active' || ds.worker !== hotWorker || hotWorker?.killed
+              || ds.workerGeneration !== hotGeneration || ds.session.modelPin?.setAt !== writtenPin?.setAt
+              || ds.session.modelPin?.model !== writtenPin?.model || ds.session.modelPin?.effort !== writtenPin?.effort)) return;
+            if (status === 'failed' || status === 'timed_out') {
+              await sessionReply(rootId, '话题模型设置已保存，但 CLI 重启未完成；请空闲后 /restart。');
+              return;
+            }
+            if (pinCliId !== 'codex-app' || !writtenPin || !ds.workerReady || isSessionRestartInFlight(ds)) return;
+            const actual = ds.codexAppRestartRuntime;
+            if (actual && actual.attemptId !== attemptId) return;
+            if (!actual) {
+              await sessionReply(rootId, 'Codex App 已重启，尚未收到本次运行的模型信息，无法确认切换结果。');
+              return;
+            }
+            const label = actual.model + (actual.reasoningEffort ? ` · ${actual.reasoningEffort}` : '');
+            const matched = actual.model === writtenPin.model && (!writtenPin.effort || actual.reasoningEffort === writtenPin.effort);
+            await sessionReply(rootId, matched ? `✅ 已切换至 ${label}` : `⚠️ 未确认固定设置完全生效，当前运行的是 ${label}。`);
           } }) : undefined;
-          await sessionReply(rootId, (ds.session.modelPin ? `已保存话题固定：${ds.session.modelPin.model}${ds.session.modelPin.effort ? ` · ${ds.session.modelPin.effort}` : '（未固定推理强度，沿用会话/CLI 默认）'}` : '已解除话题固定，恢复既有模型解析规则')
+          saving = sessionReply(rootId, (ds.session.modelPin ? `已保存话题固定：${ds.session.modelPin.model}${ds.session.modelPin.effort ? ` · ${ds.session.modelPin.effort}` : '（未固定推理强度，沿用会话/CLI 默认）'}` : '已解除话题固定，恢复既有模型解析规则')
             + (restart && !restart.startFailure ? '，正在重启 CLI 应用。' : '，下次启动 CLI 生效；可空闲后 /restart。'));
+          if (restart && !restart.startFailure && pinCliId === 'codex-app' && writtenPin) {
+            await saving.catch(error => logger.warn(`[${logTag}] /modelpin progress reply failed: ${String(error)}`));
+          } else await saving;
         } catch (error) { await sessionReply(rootId, String(error instanceof Error ? error.message : error)); }
         break;
       }
@@ -4922,7 +4946,7 @@ export async function handleCommand(
 
       case '/restart': {
         if (ds) {
-          if (isSharedAdoptSession(ds)) {
+          if (blocksAdoptRestart(ds)) {
             await sessionReply(rootId, t('card.action.adopt_no_restart', undefined, loc));
             break;
           }

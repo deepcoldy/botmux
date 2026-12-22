@@ -30,9 +30,11 @@ import { setIpcAuthSecret, setLarkAppId, startIpcServer } from '../src/core/dash
 import {
   initCompiledWiki,
   lintCompiledWiki,
+  prepareSessionWikiPointer,
   renderWikiL1Index,
   writeWikiInboxNote,
 } from '../src/core/wiki/index.js';
+import { parseWikiFrontmatter } from '../src/core/wiki/linter.js';
 import { withFileLock } from '../src/utils/file-lock.js';
 import {
   BOT_MEMORY_DEFAULT_MUTATION_MAX_BYTES,
@@ -3209,6 +3211,8 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
       autoCompileUserDisabled: false,
     }), 'utf8');
     const reloaded = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
+    expect(reloaded.autoCompile.enabled).toBe(false);
+    expect(reloaded.autoCompileArmed).toBe(false);
     expect(reloaded.autoCompile.scheduleMode).toBe('interval');
     expect(reloaded.autoCompile.intervalMinutes).toBe(45);
     expect(reloaded.autoCompile.approvalMode).toBe('manual');
@@ -4122,5 +4126,124 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
     expect(readdirSync(join(wikiRoot, 'inbox', 'archive')).some((name) => name.endsWith('.md'))).toBe(true);
     expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).processedInbox)
       .toContain(proposal!.processedInboxKeys![0]);
+  });
+
+  it('saveBotMemoryPage preserves optional v2 frontmatter fields and rebuilds index.md lifecycle markers for session injection', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const wikiRoot = enabled.root!;
+
+    const target = await saveBotMemoryPage(
+      APP_ID,
+      {
+        category: 'decision',
+        title: 'New Routing Contract',
+        summary: 'Current production routing contract',
+        body: 'All traffic routes via the new contract.',
+      },
+      makeOpts(),
+    );
+    const oldPage = await saveBotMemoryPage(
+      APP_ID,
+      {
+        category: 'decision',
+        title: 'Legacy Routing Contract',
+        summary: 'Superseded routing rule',
+        body: 'Old routing notes.',
+      },
+      makeOpts(),
+    );
+    const deprecatedPage = await saveBotMemoryPage(
+      APP_ID,
+      {
+        category: 'pattern',
+        title: 'Deprecated Sync Hook',
+        summary: 'Retained only for historical context',
+        body: 'Do not reuse in new services.',
+      },
+      makeOpts(),
+    );
+
+    // Annotate existing formal pages with optional v2 frontmatter fields on disk.
+    const v2Raw = [
+      '---',
+      'title: "Legacy Routing Contract"',
+      'type: decision',
+      'updated: 2026-12-21',
+      'summary: "Superseded routing rule"',
+      'aliases:',
+      '  - "Alpha-Legacy"',
+      '  - "Router-V1"',
+      'status: superseded',
+      `superseded_by: "${target.path}"`,
+      'assumptions:',
+      '  - "Single region traffic only"',
+      'review_after: 2027-06-30',
+      'owners:',
+      '  - "owner-a"',
+      'scope: "service:gateway"',
+      '---',
+      '',
+      'Old routing notes.',
+      '',
+    ].join('\n');
+    writeFileSync(join(wikiRoot, ...oldPage.path.split('/')), v2Raw, 'utf8');
+
+    const deprecatedRaw = [
+      '---',
+      'title: "Deprecated Sync Hook"',
+      'type: pattern',
+      'updated: 2026-12-21',
+      'summary: "Retained only for historical context"',
+      'status: deprecated',
+      '---',
+      '',
+      'Do not reuse in new services.',
+      '',
+    ].join('\n');
+    writeFileSync(join(wikiRoot, ...deprecatedPage.path.split('/')), deprecatedRaw, 'utf8');
+
+    const detailBefore = await getBotMemoryPage(APP_ID, oldPage.path, makeOpts());
+    await saveBotMemoryPage(
+      APP_ID,
+      {
+        path: oldPage.path,
+        title: 'Legacy Routing Contract',
+        summary: 'Superseded routing rule (updated)',
+        body: 'Updated archival note after migration.',
+        expectedEtag: detailBefore.etag,
+      },
+      makeOpts(),
+    );
+
+    const savedRaw = readFileSync(join(wikiRoot, ...oldPage.path.split('/')), 'utf8');
+    const parsed = parseWikiFrontmatter(savedRaw);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.data?.aliases).toEqual(['Alpha-Legacy', 'Router-V1']);
+    expect(parsed.data?.status).toBe('superseded');
+    expect(parsed.data?.superseded_by).toBe(target.path);
+    expect(parsed.data?.assumptions).toEqual(['Single region traffic only']);
+    expect(parsed.data?.review_after).toBe('2027-06-30');
+    expect(parsed.data?.owners).toEqual(['owner-a']);
+    expect(parsed.data?.scope).toBe('service:gateway');
+
+    expect(lintCompiledWiki(wikiRoot).ok).toBe(true);
+
+    // Rebuilt on-disk index.md must surface lifecycle markers and preserve v1 formatting.
+    const indexRaw = readFileSync(join(wikiRoot, 'index.md'), 'utf8');
+    expect(indexRaw).toContain(
+      `- [Legacy Routing Contract](${oldPage.path}) — [superseded -> ${target.path}] Superseded routing rule (updated)`,
+    );
+    expect(indexRaw).toContain(
+      `- [Deprecated Sync Hook](${deprecatedPage.path}) — [deprecated] Retained only for historical context`,
+    );
+    expect(indexRaw).toContain(
+      `- [New Routing Contract](${target.path}) — Current production routing contract`,
+    );
+
+    // End-to-end session injection reads on-disk index.md and surfaces lifecycle markers.
+    const pointerRes = prepareSessionWikiPointer({ config: { root: wikiRoot } });
+    expect(pointerRes.pointer).not.toBeNull();
+    expect(pointerRes.pointer!.promptBlock).toContain(`[superseded -> ${target.path}]`);
+    expect(pointerRes.pointer!.promptBlock).toContain('[deprecated]');
   });
 });

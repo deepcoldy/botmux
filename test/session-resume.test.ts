@@ -470,12 +470,19 @@ describe('resumeSession', () => {
       if (!r.ok) expect(r.error).toBe('adopt_unsupported');
     });
 
-    it('returns adopt_unsupported for a disconnected existing App Server adopt', async () => {
+    it.each([
+      { cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/codex.sock' },
+      { cliId: 'antigravity', sharedServer: { transport: 'agy-connect', serverFile: '/tmp/server', home: '/tmp' } },
+    ])('keeps disconnected $cliId shares detached on generic resume', async binding => {
       const s = sessionStore.createSession('oc_chat', 'om_root', 'Codex App: shared thread');
-      s.cliId = 'codex';
-      s.cliSessionId = '019e-existing-app-server-thread';
-      s.existingAppServerEndpoint = 'unix:///home/testuser/.codex/app-server-control/app-server-control.sock';
-      sessionStore.updateSession(s);
+      const before = structuredClone(s);
+      Object.assign(s, binding, { cliSessionId: 'de944915-f46a-444e-a8e1-70afdd4fb7c4' });
+      sessionStore.updateSession(s, s.sharedServer ? {
+        antigravitySharedBindingTransition: {
+          expectedSharedServer: before.sharedServer, expectedCliSessionId: before.cliSessionId,
+          expectedLastTurn: before.lastTurn, expectedLastHumanMessageAt: before.lastHumanMessageAt,
+        },
+      } : {});
       sessionStore.closeSession(s.sessionId);
 
       const r = await resumeSession(s.sessionId, new Map());

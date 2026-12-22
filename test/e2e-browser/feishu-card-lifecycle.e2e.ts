@@ -48,8 +48,8 @@ export function registerMidsceneSuites(): void {
 
       // --- Step 1: Verify the card's main row; the output toggle is folded under 更多操作 ---
       await agent.aiAssert(
-        '主内容区正在显示的测试话题里，当前会话的流式卡片主行有"打开 Web 终端"和"关闭会话"按钮，' +
-          '按钮下方有可以展开的"更多操作"',
+        '主内容区正在显示的测试话题里，当前会话的流式卡片主行有"关闭会话"等操作按钮，' +
+          '按钮下方有可以展开的"更多操作"面板，"打开 Web 终端"收在面板内（折叠时看不到是正常的）',
       );
 
       // --- Step 2: Turn the output on from 更多操作 ---

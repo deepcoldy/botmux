@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -64,8 +65,7 @@ const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value
 function note(step: string, value: Record<string, unknown>) { evidence.push({ step, ...structuredClone(value) }); }
 function committed(ds: DaemonSession) {
   observer ??= openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'), { readOnly: true });
-  const hit = observer.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string };
-  return JSON.parse(hit.value).records[ds.session.sessionId];
+  return readIndependentCapacityLedger(observer).records[ds.session.sessionId];
 }
 function make(label: string, history = false): DaemonSession {
   const n = ++nextRow;
@@ -229,16 +229,13 @@ describe('ordinary capacity: real SQLite and native controller', () => {
       // Let the real first tick establish the fair-queue initiator inventory.
       await vi.advanceTimersByTimeAsync(1000);
       const before = state();
-      const originalParse = JSON.parse;
+      const readSpy = vi.spyOn(store, 'readExecutionCapacityState');
+      const mutateSpy = vi.spyOn(store, 'mutateExecutionCapacity');
       let ledgerReads = 0;
-      // Count without retaining decoded ledgers in mock call/result histories.
-      JSON.parse = ((text: string, reviver?: any) => {
-        const result = originalParse(text, reviver);
-        if (result?.botId === APP && result?.records) ledgerReads++;
-        return result;
-      }) as typeof JSON.parse;
-      try { await vi.advanceTimersByTimeAsync(1000); }
-      finally { JSON.parse = originalParse; }
+      try {
+        await vi.advanceTimersByTimeAsync(1000);
+        ledgerReads = readSpy.mock.calls.length + mutateSpy.mock.calls.length;
+      } finally { readSpy.mockRestore(); mutateSpy.mockRestore(); }
       expect(state()).toEqual(before);
       expect(held()).toHaveLength(1);
       expect(external.spawn).toHaveBeenCalledTimes(1);
