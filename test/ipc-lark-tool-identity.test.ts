@@ -1262,7 +1262,7 @@ describe('platform-issued user credentials in a bound session', () => {
         ['lark-cli', 'bytedcli'], ['lark-cli', 'bytedcli'], ['bytedcli'],
       ]);
       expect(register.mock.results.map(result => result.value)).toEqual([true, true]);
-      expect(dm.mock.calls[1][2]).toContain(t('card.platform_authorization.hint'));
+      expect(dm.mock.calls[1][2]).toContain(t('card.platform_authorization.pending_hint'));
       expect(await split.json()).toMatchObject({
         error: 'platform_scope_not_enabled', message: expect.stringContaining(t('provider_auth.platform_in_place')),
       });
@@ -1301,7 +1301,7 @@ describe('platform-issued user credentials in a bound session', () => {
       const cards = chatType === 'group' ? ephemeral.mock.calls.map(call => call[3]) : dm.mock.calls.map(call => call[2]);
       expect(cards).toHaveLength(2);
       const hints = cards.map(card => JSON.parse(card as string).elements.at(-1).text.content);
-      expect(hints[0]).toBe(t('card.platform_authorization.hint'));
+      expect(hints[0]).toBe(t('card.platform_authorization.pending_hint'));
       expect(hints[1]).toBe(t('card.platform_authorization.manual_hint'));
       await vi.advanceTimersByTimeAsync(5_000);
       expect(status.mock.calls.map(([id]) => id)).toEqual(['cr_wide', 'cr_wide']);
@@ -1393,7 +1393,7 @@ describe('platform-issued user credentials in a bound session', () => {
       const response = await request('user');
       expect(response.status).toBe(403);
       expect(await response.json()).toMatchObject({ error: expect.stringContaining(t('provider_auth.platform_in_place')) });
-      expect(dm.mock.calls[0][2]).toContain(t('card.platform_authorization.hint'));
+      expect(dm.mock.calls[0][2]).toContain(t('card.platform_authorization.pending_hint'));
       expect(recallProvenIdentityContent(dir, 'tool-session', 'om_turn', 'lark-cli')).toBeUndefined();
       await vi.advanceTimersByTimeAsync(10_000);
       expect(ready).toBe(true);

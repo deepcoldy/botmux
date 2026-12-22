@@ -15,7 +15,6 @@ import * as larkBinding from '../src/core/lark-tool-binding.js';
 import * as platform from '../src/core/platform-credential-source.js';
 import { bumpCliAuthEpoch } from '../src/services/cli-auth-epoch.js';
 import * as people from '../src/services/person-directory.js';
-import { t } from '../src/i18n/index.js';
 
 const APP = 'cli_direct_auth';
 const SESSION = 'sess_direct_auth';
