@@ -13,6 +13,7 @@ import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import { TraexAutoModelController } from '../src/services/traex-auto-model.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import { createSubmitFailureChainController } from '../src/services/submit-failure-chain.js';
 
 // Execute the actual worker handler with a controlled backend. Importing the
 // whole worker would start its IPC/runtime; a copy of the handler would miss
@@ -51,6 +52,9 @@ function harness(delivered = true, interruptKey?: 'ctrlc' | 'esc', cliId = 'code
     publishActiveRuntime: vi.fn(), emitReadyCodexTurns: vi.fn(),
     cliAdapter: interruptKey ? { id: cliId, interruptKey } : undefined,
     inflightInputs, pendingMessages, send, log: vi.fn(), tuiPromptBlocking: true,
+    submitFailureChains: createSubmitFailureChainController(),
+    argvDurableInitialPromptCompletion: undefined,
+    spawnArgvTurnStartCancelled: false,
     flushPending: vi.fn(), scheduleOneShotAfterAction: vi.fn(),
     runAfterAmbiguousSubmissionWrites: async (_backend: unknown, action: () => unknown) => action(),
     sendCriticalControlKey: controlKey,

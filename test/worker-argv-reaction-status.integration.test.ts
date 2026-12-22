@@ -309,7 +309,7 @@ setInterval(() => {}, 1_000);
       cliId: 'traex',
       cliPathOverride: fakeTraex,
       modelBackendVariant: 'max',
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -367,7 +367,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'oh-my-pi',
       cliPathOverride: fakeOmp,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -382,13 +382,12 @@ setInterval(() => {}, 1_000);
     } satisfies DaemonToWorker);
     await waitForLog(child, logs, 'Writing to PTY (flush): "ordinary OMP turn');
 
+    expect(messages.some(message =>
+      message.type === 'final_output' && message.turnId === 'om_omp_turn'), logs.join('')).toBe(false);
+
     appendFileSync(transcriptPath,
       ompTranscriptRecord('u1', null, 'user', 'ordinary OMP turn')
       + ompTranscriptRecord('a1', 'u1', 'assistant', 'OMP final answer', 'stop'));
-
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 2_200));
-    expect(messages.some(message =>
-      message.type === 'final_output' && message.turnId === 'om_omp_turn')).toBe(false);
 
     const finalMessage = await waitForMessage(
       child,
@@ -455,7 +454,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'ebsd',
       cliPathOverride: fakeEbsd,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -583,7 +582,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -681,7 +680,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -783,7 +782,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId: 'deadbeef-1234-4678-9abc-def01234567a',
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -867,7 +866,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1015,7 +1014,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1144,7 +1143,7 @@ setInterval(() => {
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1243,7 +1242,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1334,7 +1333,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1424,7 +1423,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1474,7 +1473,7 @@ setInterval(() => {}, 1_000);
     mkdirSync(dataDir, { recursive: true });
     const ds: any = {
       session: { sessionId: 'sid-worker-grok-first-turn', status: 'active', cliId: 'grok', workerGeneration: 1 },
-      initConfig: { cliId: 'grok', backendType: 'pty' },
+      initConfig: { cliId: 'grok', backendType: 'tmux' },
       larkAppId: 'app_test', workerGeneration: 1,
     };
     const store = new SessionContractStore(root, 'app_test');
@@ -1549,7 +1548,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'grok',
       cliPathOverride: fakeGrok,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1793,7 +1792,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'mtr',
       cliPathOverride: fakeMtr,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',

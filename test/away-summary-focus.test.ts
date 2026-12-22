@@ -290,7 +290,7 @@ describe('which sessions take focus reports', () => {
 
   it('Claude Code from 2.1.325 in a tmux or pty pane botmux launched', () => {
     expect(awaySummaryFocusRefusal(claude)).toBeUndefined();
-    expect(awaySummaryFocusRefusal({ ...claude, backendType: 'pty' })).toBeUndefined();
+    expect(awaySummaryFocusRefusal({ ...claude, backendType: 'tmux' })).toBeUndefined();
     expect(awaySummaryFocusRefusal({ ...claude, cliVersion: '2.1.325 (Claude Code)' })).toBeUndefined();
   });
 

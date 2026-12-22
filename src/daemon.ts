@@ -387,6 +387,8 @@ import { noteDurableIngressWaiting } from './core/durable-ingress-wait.js';
 import { permanentStartupFailureCloseOperationId } from './core/worker-start-failure.js';
 import { requestDurableSessionControl } from './services/durable-session-control-request.js';
 import { buildSessionControlPendingCard } from './im/lark/session-control-pending-card.js';
+import { buildBusyCloseConfirmCard } from './im/lark/close-busy-confirm.js';
+import { guardCloseEffectWithBusyConfirmation } from './core/session-close-busy-runtime.js';
 import {
   createDurableGroupContextRecallFacade,
   readDurableGroupContextRecalls,
@@ -1088,6 +1090,7 @@ import {
 import {
   runDetachedBotTurnAdmission,
   runDetachedBotTurnMutation,
+  SESSION_CLOSE_ADMISSION_TIMEOUT_MS,
   tryWithBotTurnMutation,
   withBotTurnAdmission,
   withBotTurnMutation,
@@ -1534,6 +1537,7 @@ import { decideDocCommentEdit } from './core/doc-comment-edit-authority.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
 import { renderBufferedSenderBlock } from './core/session-manager.js';
 import { shutdownBackendDisposition } from './core/persistent-backend.js';
+import { normalizeBackendType } from './core/backend-type.js';
 import {
   abortRemoteShutdownFleet,
   canAbortVerifiedExitedRemotePreparation,
@@ -2189,7 +2193,6 @@ function vcMeetingBootBackingMissing(sessionId: string, destroy: boolean): boole
   const liveBackend = ds ? getSessionPersistentBackendType(ds) : undefined;
   const persistedSession = ds?.session ?? sessionStore.getSession(sessionId);
   const persistedBackend = liveBackend ?? persistedSession?.backendType;
-  if (persistedBackend === 'pty') return true;
   const backendTypes: readonly PersistentBackendType[] = isSuspendableBackendType(persistedBackend)
     ? [persistedBackend]
     : VC_MEETING_PERSISTENT_BACKENDS.filter(vcMeetingPersistentBackendAvailable);
@@ -2835,9 +2838,9 @@ function createVcMeetingRuntimeLeaseRecovery(deps: VcMeetingRuntimeLeaseRecovery
 export const __testOnly_createVcMeetingRuntimeLeaseRecovery = createVcMeetingRuntimeLeaseRecovery;
 
 function resolveVcMeetingMissingPersistentScope(sessionId: string): VcMeetingRuntimePersistentScope {
-  const backendType = sessionStore.getSession(sessionId)?.backendType;
+  const backendType = normalizeBackendType(sessionStore.getSession(sessionId)?.backendType);
   if (isSuspendableBackendType(backendType)) return backendType;
-  return backendType === 'pty' ? 'none' : 'unknown';
+  return 'unknown';
 }
 
 export const __testOnly_vcMeetingPersistentScope = {
@@ -2857,8 +2860,7 @@ const vcMeetingRuntimeLeaseRecovery = createVcMeetingRuntimeLeaseRecovery({
   resolvePersistentScope(ds) {
     const backendType = getSessionPersistentBackendType(ds);
     if (backendType) return backendType;
-    const explicit = ds.initConfig?.backendType ?? ds.session.backendType;
-    return explicit === 'pty' ? 'none' : 'unknown';
+    return 'unknown';
   },
   resolveMissingPersistentScope: resolveVcMeetingMissingPersistentScope,
   resolvePersistentTarget(sessionId, ds) {
@@ -31149,7 +31151,7 @@ function deliverPassthroughToExistingSession(
     // A failed IPC enqueue must not replace the business turn's reply binding.
     // beginReplyTargetTurn replaces its maps rather than mutating the old maps.
     const sessionBindingKeys = ['quoteTargetId', 'quoteTargetSenderOpenId', 'quoteTargetSenderIsBot',
-      'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough', 'replyThreadAliases',
+      'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough', 'replyTargetsEvictedAt', 'replyThreadAliases',
       'currentReplyTarget', 'lastCallerOpenId'];
     const savedBinding = [
       ...sessionBindingKeys.map(key => ({ target: ds.session, key, descriptor: Object.getOwnPropertyDescriptor(ds.session, key) })),
@@ -44118,6 +44120,22 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               ds,
               ds.session.suspendedColdResume ? 'idle' : undefined,
             ),
+            guardCloseEffect: (sessionId, effect) => guardCloseEffectWithBusyConfirmation(
+              () => findActiveBySessionId(sessionId),
+              effect,
+              action => tryWithBotTurnMutation(
+                cfg.larkAppId,
+                SESSION_CLOSE_ADMISSION_TIMEOUT_MS,
+                action,
+              ),
+            ),
+            buildBusyCloseCard: (session, busy, rootId) => buildBusyCloseConfirmCard({
+              sessionId: session.sessionId,
+              rootId,
+              larkAppId: session.larkAppId ?? cfg.larkAppId,
+              chatId: session.chatId,
+              cliId: session.cliLaunchSnapshot?.cliId ?? session.cliId ?? cfg.cliId,
+            }, busy, localeForBot(cfg.larkAppId)),
             buildPendingCard: action => buildSessionControlPendingCard(
               action,
               localeForBot(cfg.larkAppId),

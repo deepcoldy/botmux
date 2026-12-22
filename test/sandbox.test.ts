@@ -799,11 +799,10 @@ describe('prepareDirectSandbox tmux argument transport', () => {
 
 describe('sandbox tree across a detach-style worker exit', () => {
   it('outlives the worker only for a persistent pane that owns a tree', () => {
-    for (const backendType of ['tmux', 'zellij', 'herdr', 'zmx']) {
+    for (const backendType of ['tmux', 'zellij', 'herdr', 'zmx', 'hc']) {
       expect(sandboxTreeSurvivesWorkerExit({ ownsTree: true, backendType, persistentSessionName: 'bmx-1' })).toBe(true);
     }
-    // PTY owns its CLI: it dies with the worker, so its tree is cleaned up.
-    expect(sandboxTreeSurvivesWorkerExit({ ownsTree: true, backendType: 'pty', persistentSessionName: 'bmx-1' })).toBe(false);
+    // A persistent backend without a frozen target has nothing to reattach.
     expect(sandboxTreeSurvivesWorkerExit({ ownsTree: true, backendType: 'tmux', persistentSessionName: undefined })).toBe(false);
     // Unsandboxed: nothing to keep.
     expect(sandboxTreeSurvivesWorkerExit({ ownsTree: false, backendType: 'tmux', persistentSessionName: 'bmx-1' })).toBe(false);

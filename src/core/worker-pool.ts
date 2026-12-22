@@ -49,7 +49,7 @@ import { bytedcliWorkerRetirementPending, deferBytedcliWorkerRetirement } from '
 import { NATIVE_GATEWAY_CORE_CREDENTIAL_ENV } from './native-gateway-credential.js';
 import { gatewayMergedTurnsEnabled } from './runtime-mode.js';
 import { rememberCoreOnlyGoal, rememberCoreOnlyLimit } from './core-only-progress.js';
-import { ensureClaudeFolderTrust } from './claude-folder-trust.js';
+import { ensureClaudeFolderTrust, updateClaudeStateFile } from './claude-folder-trust.js';
 import { cascadeTiming } from './cli-idle-wait.js';
 export { ensureClaudeFolderTrust } from './claude-folder-trust.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
@@ -81,7 +81,7 @@ import {
   reconcileTypeAheadPromptTurns,
 } from './type-ahead-prompt-queue.js';
 import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from './message-delivery.js';
-import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
+import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus, type SessionCommandContext } from '../services/session-contract.js';
 import { runtimeStartRefusal } from '../services/runtime-reservation.js';
 import { observeTraexInstall, observeReattachedTraexSnapshot, verifyReattachedTraexSnapshotFresh } from '../services/traex-install-watch.js';
 import { observeTraexSnapshotSource } from '../services/traex-snapshot-install.js';
@@ -276,7 +276,7 @@ import {
   initialPiLaunchSessionTitle,
 } from './initial-native-rename.js';
 import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './reply-delivery.js';
-import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, substituteOwnerDeliveryDecision, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
+import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, prunedEvictedAdmittedAtMs, substituteOwnerDeliveryDecision, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
@@ -453,6 +453,7 @@ import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHisto
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
 import { ReplyCardWithdrawnError, TurnReplyCardStore } from '../services/turn-reply-card.js';
+import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
@@ -498,7 +499,7 @@ import {
   settleRemoteFinalRedeliveryAck,
   noteRemoteFinalRedeliveryPersisted,
 } from './remote-final-redelivery-ack.js';
-import { normalizeReplyFooter, resolveReplyFooterPolicy } from '../services/reply-footer.js';
+import { normalizeReplyFooter, resolveReplyFooterPolicy, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { measureReplyTiming, replyFooterPresentation, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
 import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
@@ -527,7 +528,8 @@ import {
   isStrongManagedHerdrAgentName,
   managedHerdrAgentName,
 } from '../adapters/backend/session-backend-selector.js';
-import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
+import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnWithOrigin, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
+import { isLegacyPtyBackend } from './backend-type.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
@@ -1231,6 +1233,8 @@ export function getDaemonReplyCardRenderSnapshot(
   ds: DaemonSession,
   options: {
     turnId?: string;
+    /** 只用于判断页脚带不带会话名的轮次；不参与耗时归属（历史卡片不计本轮耗时）。 */
+    footerTurnId?: string;
     dispatchAttempt?: number;
     finalTiming?: { durationMs?: number; executionStartedAtMs?: number; enqueuedAt?: number };
     replyModel?: string;
@@ -1262,7 +1266,8 @@ export function getDaemonReplyCardRenderSnapshot(
       usage.reasoningEffortSource = options.replyReasoningEffort ? 'last-execution' : undefined;
     }
   }
-  return { usage: withDaemonModelDisplayName(ds, usage), ...replyFooterPresentation(normalizeReplyFooter(cfg), ds.session.sessionId),
+  return { usage: withDaemonModelDisplayName(ds, usage), ...replyFooterPresentation(normalizeReplyFooter(cfg), ds.session.sessionId,
+    footerSessionNameForTurn(ds, normalizeReplyFooter(cfg), options.footerTurnId ?? options.turnId)),
     ...(remoteReplyCardCanStop(ds) ? { remoteInterrupt: true } : {}),
     ...(consoleUrl ? { consoleUrl } : {}), ...(timing ? { timing } : {}) };
 }
@@ -1711,7 +1716,7 @@ import { anchorUsageForDaemonSession, recordOwnershipForDaemonSession, recordUsa
 import { isCodexAppCliId, isCodexFamilyCliId, type CliId } from '../adapters/cli/types.js';
 import { isStructuredBridgeAdoptCli, isStructuredBridgeLifecycleBlockingCli } from '../services/structured-bridge-clis.js';
 import { hasTurnTerminalCapability } from '../services/turn-terminal-capability.js';
-import { ensureGatewayEntry } from './plugins/mcp/gateway-installer.js';
+import { ensureGatewayEntry, removeOwnedClaudeGateway } from './plugins/mcp/gateway-installer.js';
 import { readPeerCrossRef } from '../services/peer-cross-ref-store.js';
 import { readBotsInfoJson } from '../services/bots-info-cache.js';
 import { applyInlineMentions } from '../im/lark/inline-mentions.js';
@@ -1766,6 +1771,7 @@ import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons }
 import { retryCancelledActivationPersistence } from './deferred-schedule-settlement.js';
 import { retainQueuedActivationRawInput } from './pending-repo-journal.js';
 import { failedTurnRewindInFlight, mergeFailedTurnInput, planFailedTurnRewind, turnAnswersInChat } from './failed-turn-rewind.js';
+import { startupExitHint } from './cli-startup-failure.js';
 import { decideAutoRestart, type RestartCounter } from './restart-policy.js';
 import { BackendOutageCoordinator, recoveryEligibility, type BackendOutageDeps, type BackendOutageTimings } from './backend-outage-coordinator.js';
 import { buildBackendOutageCard, formatBackendOutageSummary } from './backend-outage-card.js';
@@ -1781,6 +1787,7 @@ import {
   createCliAutoTitlePoller,
   currentCliAutoTitle,
   readLiveCliAutoTitle,
+  resolveNamedSessionTitle,
   resolveStreamingCardTitle,
 } from './cli-auto-title.js';
 import { antigravityTurnFailedWithoutOutput, resolveAntigravityTranscriptPath } from '../services/antigravity-transcript.js';
@@ -1954,7 +1961,8 @@ const BTW_ANSWER_MAX_CHARS = 6_000;
 // and the real result is delivered as a visible message. So it can afford a
 // larger fence as a last-resort safety net. The COMMON hang, however, is not a
 // slow teardown — it's the worker ACKing the detach in ~9ms but then wedging in
-// node-pty's native process-exit teardown (a still-open web-terminal client PTY
+// A worker may fail to exit cleanly after a close/detach request (a busy event
+// loop or a blocked native addon). SIGKILL is the bounded safety backstop, not
 // blocks `process.exit()` in the reader-thread join; the JS event loop is
 // already stopped so the worker cannot self-rescue). We handle that below by
 // force-killing the worker once its ACK proves the observer already detached, so
@@ -1964,7 +1972,7 @@ export const TRANSFER_DETACH_FENCE_PICKER_MS = 8_000;
 // it. The ACK proves killCli({preserveSandbox:true}) already ran — backend
 // detached, CLI/tmux/sandbox left intact for the replacement — so the ACKed
 // worker process is disposable. Give it a brief window to exit cleanly on its
-// own; if node-pty's exit teardown wedges it (the real bug), SIGKILL it rather
+// own; if its exit path wedges, SIGKILL it rather
 // than stranding the transfer behind the full fence. Short because a healthy
 // worker exits within a few ms of the ACK.
 const TRANSFER_DETACH_POST_ACK_KILL_MS = 300;
@@ -4120,6 +4128,10 @@ async function patchTurnTerminalCarrier(
   superseded: () => boolean,
   /** Called right before the write: from here a failure may have landed. */
   onWrite: () => void = () => {},
+  /** Re-validate the kind after the card reads/Kit resolution, which await.
+   *  May return a corrected kind (e.g. silent -> completed when the answer
+   *  lands in that window) or throw to abort the write. */
+  revalidateKind?: (kind: TurnTerminalReceiptKind) => TurnTerminalReceiptKind | undefined,
 ): Promise<'patched' | 'no_footer' | 'unpatchable'> {
   const detail = await getTopicMessageDetail(ds.larkAppId, messageId, { userCardContent: true });
   const cardJson = messageCardContent(detail, ds.chatId);
@@ -4130,12 +4142,13 @@ async function patchTurnTerminalCarrier(
   if (!existing) return nextStepPlacement(cardJson) ? 'no_footer' : 'unpatchable';
   if (existing.alreadyApplied) return 'patched';
   const cardId = await resolveCardKitId(ds.larkAppId, messageId);
-  const footer = buildTurnTerminalFooterPatch(cardJson, kind, locale, { superseded: superseded() })!;
+  const effectiveKind = revalidateKind ? (revalidateKind(kind) ?? kind) : kind;
+  const footer = buildTurnTerminalFooterPatch(cardJson, effectiveKind, locale, { superseded: superseded() })!;
   // Ordinary send cards have no CardKit stream writes. Use one stable operation
   // across retries; a card with a conflicting sequence falls back to the strip
   // rather than rewriting its (potentially normalized) answer body.
   const uuid = `trf_${createHash('sha256')
-    .update(`${ds.larkAppId}\0${messageId}\0${kind}`)
+    .update(`${ds.larkAppId}\0${messageId}\0${effectiveKind}`)
     .digest('hex').slice(0, 47)}`;
   onWrite();
   await patchCardStreamElement(
@@ -6045,17 +6058,12 @@ function taskContinuationWorkerExitRecovery(
   if (!state || (state.status !== 'active' && state.status !== 'backoff')
     || state.currentWorkerGeneration !== workerGeneration) return undefined;
 
-  const frozenBackend = ds.initConfig?.backendType ?? ds.session.backendType;
   let action: TaskContinuationWorkerExitRecovery['action'] = 'fail';
-  if (frozenBackend === 'pty') {
-    action = 'resume';
-  } else {
-    try {
-      const target = persistentBackendTargetForSession(ds);
-      if (target) action = probePersistentBackendTarget(target) === 'missing' ? 'resume' : 'fail';
-    } catch {
-      action = 'fail';
-    }
+  try {
+    const target = persistentBackendTargetForSession(ds);
+    if (target) action = probePersistentBackendTarget(target) === 'missing' ? 'resume' : 'fail';
+  } catch {
+    action = 'fail';
   }
   return {
     leaseId: state.leaseId,
@@ -7053,10 +7061,29 @@ function runnerDeliveryBotRecipientOpenId(
 }
 
 // 旁问、进度等轻量回复没有用量快照，仍遵循同一组页脚偏好。
-function auxiliaryReplyPresentation(ds: DaemonSession) {
+// turnId 必须是这张卡实际投递用的轮次：定时任务注入在跑的会话时不改 currentTurnId。
+function auxiliaryReplyPresentation(ds: DaemonSession, turnId: string | undefined) {
   let cfg: BotConfig;
   try { cfg = getBot(ds.larkAppId).config; } catch { return undefined; }
-  return replyFooterPresentation(normalizeReplyFooter(cfg), ds.session.sessionId);
+  const preferences = normalizeReplyFooter(cfg);
+  return replyFooterPresentation(preferences, ds.session.sessionId, footerSessionNameForTurn(ds, preferences, turnId));
+}
+
+/** 会话名只在本会话所在的群和话题里显示：卡片所属轮次改投定时结果目标或私聊提问人时只留短 ID。
+ *  轮次口径与 scopedReplyTo 相同（fallbackTurnId）；判断不出来（如定时结果配置异常）时同样不带名字。
+ *  投递层 sendPrivateReply 另有一道去名兜底。 */
+function footerSessionNameForTurn(
+  ds: DaemonSession, preferences: ReplyFooterPreferences, turnId: string | undefined,
+): string | undefined {
+  if (preferences.replyFooterSession !== true) return undefined;
+  try {
+    if (privateReplyEnabled(ds.session, fallbackTurnId(ds, turnId))) return undefined;
+    // 没拿到卡片轮次时，当前轮次若改投别处也不带名字（多判一次只会少显示名字）。
+    if (turnId === undefined && ds.currentTurnId && privateReplyEnabled(ds.session, ds.currentTurnId)) return undefined;
+  } catch {
+    return undefined;
+  }
+  return resolveNamedSessionTitle(ds.session);
 }
 
 function daemonCardFooterRecipientOpenId(ds: DaemonSession): string | undefined {
@@ -9922,7 +9949,7 @@ function isLiveWorkFrameAfterTerminal(
  * turns (current turn pointer / dispatch high-water) and a direct-submit
  * episode recorded in `postTerminalLiveWorkAt`.
  */
-function sessionHasLiveWorkAfterTerminal(ds: DaemonSession): boolean {
+export function sessionHasLiveWorkAfterTerminal(ds: DaemonSession): boolean {
   if (ds.lastTurnTerminalStatus !== 'completed') return false;
   if (sessionHasLiveTurn(ds)) return true;
   const highWater = ds.turnDispatchAttemptHighWater;
@@ -12326,15 +12353,25 @@ export function ensureCliSkills(cliId: CliId, cliPathOverride?: string, opts?: C
   skillsInstalledCliIds.add(installKey);
 }
 
-/**
- * Ensure per-CLI environment is set up for this daemon lifecycle: install
- * built-in skills and the single stable Botmux MCP Gateway entry.
- * Both steps are idempotent and best-effort.
- */
+const checkedClaudeGatewayPaths = new Set<string>();
+
+/** 锁忙时留给下次 ensureCliEnv 重试，其他结果每个进程只检查一次。 */
+function cleanupClaudeGatewayOnce(path: string): void {
+  if (checkedClaudeGatewayPaths.has(path)) return;
+  const result = updateClaudeStateFile(path, state => removeOwnedClaudeGateway(state?.mcpServers) ? state : undefined);
+  if (result !== 'locked') checkedClaudeGatewayPaths.add(path);
+}
+
 export function ensureCliEnv(cliId: CliId, cliPathOverride?: string, opts?: CliAdapterOptions): void {
   cleanupGlobalBotmuxSkillsOnce();
+  const defaultStatePath = join(homedir(), '.claude.json');
+  cleanupClaudeGatewayOnce(defaultStatePath);
   ensureCliSkills(cliId, cliPathOverride, opts);
-  const report = ensureGatewayEntry(createCliAdapterSync(cliId, cliPathOverride, opts));
+  const adapter = createCliAdapterSync(cliId, cliPathOverride, opts);
+  if (adapter.mcpGateway?.delivery === 'session-flag' && adapter.mcpGateway.configPath !== defaultStatePath) {
+    cleanupClaudeGatewayOnce(adapter.mcpGateway.configPath);
+  }
+  const report = ensureGatewayEntry(adapter);
   if (report.warning) logger.warn(`[mcp-gateway] ${cliId}: ${report.warning}`);
 }
 
@@ -12399,6 +12436,9 @@ export function killWorker(
   ds: DaemonSession,
   opts: {
     remoteCloseCommitRequestId?: string;
+    /** Scoped close operation created by closeSession, including its exact
+     * runtime target. Legacy request-less callers leave this absent. */
+    sessionCommand?: SessionCommandContext;
     codexCleanupRelease?: import('../services/codex-cleanup-release.js').CodexCleanupRelease;
     /** Set by the authoritative mojo close once its cancel is PROVEN, so the
      *  best-effort orphan teardown below does not cancel the same session again. */
@@ -12480,14 +12520,28 @@ export function killWorker(
     }
     return;
   }
+  // Resolve the close target only now, after closeSession's flush and any remote
+  // prepare has finished. A replacement can bind while those awaits are open;
+  // never fall back to the predecessor runtime captured when close began.
+  const sessionCommand = opts.sessionCommand ? { ...opts.sessionCommand } : undefined;
+  if (sessionCommand) {
+    Reflect.deleteProperty(sessionCommand, 'runtime');
+    const runtime = controllerForSession(ds)?.currentWorkerRuntime();
+    if (runtime) sessionCommand.runtime = runtime;
+  }
   try {
     if (opts.remoteCloseCommitRequestId) {
       ds.worker.send({
         type: 'close_commit',
         requestId: opts.remoteCloseCommitRequestId,
+        ...(sessionCommand ? { sessionCommand } : {}),
       } as DaemonToWorker);
     } else {
-      ds.worker.send({ type: 'close', ...(opts.codexCleanupRelease ? { codexCleanupRelease: opts.codexCleanupRelease } : {}) } as DaemonToWorker);
+      ds.worker.send({
+        type: 'close',
+        ...(sessionCommand ? { sessionCommand } : {}),
+        ...(opts.codexCleanupRelease ? { codexCleanupRelease: opts.codexCleanupRelease } : {}),
+      } as DaemonToWorker);
     }
   } catch { /* IPC already closed */ }
   if (opts.remoteCloseCommitRequestId
@@ -12664,7 +12718,7 @@ export async function detachWorkerForTransfer(
   };
   // Once the worker ACKs, its observer is already detached (killCli ran); the
   // process itself is disposable. A healthy worker exits within a few ms, but a
-  // web-terminal client PTY makes node-pty's process.exit() teardown wedge the
+  // A stuck worker must not strand transfer after its ACK. Use a bounded post-ACK kill;
   // process for the whole fence (JS loop already stopped → it can't self-kill).
   // So on ACK, arm a short grace timer, then SIGKILL — turning an 8s stall into
   // a ~300ms one. Cleared if the worker exits on its own first.
@@ -12673,7 +12727,7 @@ export async function detachWorkerForTransfer(
     if (postAckKillTimer || exited) return;
     postAckKillTimer = setTimeout(() => {
       if (exited) return;
-      logger.info(`[${tag(ds)}] Detach ACK received but worker still alive after ${TRANSFER_DETACH_POST_ACK_KILL_MS}ms (node-pty exit wedge); SIGKILL`);
+      logger.info(`[${tag(ds)}] Detach ACK received but worker still alive after ${TRANSFER_DETACH_POST_ACK_KILL_MS}ms (exit timeout); SIGKILL`);
       try { w.kill('SIGKILL'); } catch { /* already gone */ }
     }, TRANSFER_DETACH_POST_ACK_KILL_MS);
     postAckKillTimer.unref?.();
@@ -12846,7 +12900,7 @@ export function destroyLivePaneBeforeRestart(ds: DaemonSession): void {
 
 /** The backend a session's CLI actually runs on (worker-reported first). */
 function sessionEnvBackendType(ds: DaemonSession, botCfg: BotConfig): BackendType {
-  return ds.initConfig?.backendType ?? ds.session?.backendType ?? botCfg.backendType ?? 'pty';
+  return ds.initConfig?.backendType ?? ds.session?.backendType ?? botCfg.backendType ?? 'tmux';
 }
 
 /**
@@ -16912,7 +16966,7 @@ export function sessionUsesClaudeCode(ds: DaemonSession): boolean {
 /** Session settings apply only at a launch BotMux owns. */
 export function supportsClaudeSessionSettings(ds: DaemonSession): boolean {
   const backend = ds.initConfig?.backendType ?? ds.session.backendType;
-  if (!sessionUsesClaudeCode(ds) || (backend !== 'pty' && backend !== 'tmux' && backend !== 'hc')
+  if (!sessionUsesClaudeCode(ds) || (backend !== 'tmux' && backend !== 'hc')
     || (ds.initConfig?.cliId && ds.initConfig.cliId !== 'claude-code') || ds.session.cliLaunchSnapshot?.state === 'pending'
     || ds.initConfig?.wrapperCli || ds.session.wrapperCli || ds.session.cliLaunchSnapshot?.wrapperCli
     || isSharedAdoptSession(ds) || ds.initConfig?.workflowNodeSession || isWorkflowNodeSessionMarker(ds.session.workflowNode)
@@ -17133,7 +17187,7 @@ export function sessionReasoningControl(ds: DaemonSession): CardUsageSnapshot['r
 export function topicReasoningControl(ds: DaemonSession): { model: string; choices: readonly string[]; selected?: string; active?: string; pending: boolean } | undefined {
   const cfg = ds.initConfig ?? ds.session;
   if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId) !== 'traex'
-    || !['pty', 'tmux', 'hc'].includes(cfg.backendType ?? '') || cfg.wrapperCli || ds.initConfig?.traexAutoModel?.enabled
+    || !['tmux', 'hc'].includes(cfg.backendType ?? '') || cfg.wrapperCli || ds.initConfig?.traexAutoModel?.enabled
     || ds.initConfig?.workflowNodeSession || isSharedAdoptSession(ds)
     || sandboxBoolValue(cfg.sandbox) || sandboxEnabled() || ds.initConfig?.readIsolation) return;
   const model = ds.activeModel?.trim() || cfg.model?.trim();
@@ -18895,11 +18949,13 @@ function promptInjectionUpdater(appId: string): SessionPromptInjectionUpdater {
       if (row.pid && defaultPidLiveness(row.pid)) return false;
       if (row.suspendedColdResume) return true;
       if (!ds) return false;
-      const target = persistentBackendTargetForSession(ds);
+      const target = ds.session.backendTypeMigratedFrom === 'pty' && !ds.session.persistentBackendTarget
+        ? undefined : persistentBackendTargetForSession(ds);
       if (target) return probePersistentBackendTarget(target) === 'missing';
-      // PTY has no persistent backing. With no live owner and no accepted
-      // input, only its next cold launch will consume this configuration.
-      return (ds.initConfig?.backendType ?? row.backendType ?? getBot(appId).config.backendType ?? config.daemon.backendType) === 'pty';
+      // A legacy direct-PTY row has no persistent backing. With no live owner
+      // and no accepted input, only its next cold launch consumes this config;
+      // the update itself is applied now, just as before the backend migration.
+      return ds.session.backendTypeMigratedFrom === 'pty' && !ds.session.persistentBackendTarget;
     },
     lock: fn => withBotTurnMutation(appId, fn),
     coldUpdate: async (ds, owns, commit) => {
@@ -19672,6 +19728,10 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
   const freshAttempt = !joined && !supersededUnsettledOperation;
   const work: Promise<CloseSessionResult> = controller.flushPrimary().then(() => closeSessionBody(sessionId, {
     ...opts,
+    sessionCommand: {
+      version: 2,
+      operationId: operation.operationId,
+    },
     // Preserve the ordinary close path when no internal observer has joined.
     get onExecutionStopped() { return observers.size || marker ? onStopped : undefined; },
     trackRetirement: retired => { flight.retired = retired; },
@@ -19696,10 +19756,10 @@ export function closeSession(sessionId: string, opts?: Parameters<typeof closeSe
 
 async function closeSessionBody(
   sessionId: string,
-  opts?: { onExecutionStopped?: () => void; trackRetirement?: (retired: Promise<void>) => void; executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
+  opts?: { sessionCommand?: SessionCommandContext; onExecutionStopped?: () => void; trackRetirement?: (retired: Promise<void>) => void; executionCapacityRecovery?: { token: string; timeoutMs?: number }; awaitWorkerExit?: boolean; workspaceRetirement?: Session['workspaceRetirement']; cardVisibility?: 'private' | 'public'; explicitClose?: boolean; userClosed?: boolean; backgroundExecutionCleanup?: boolean; archiveCodex?: boolean; remoteOrphanProof?: true; onArchiveError?: (error: string) => Promise<unknown>; onCodexCleanupRelease?: (ticket: CodexCleanupReleaseTicket) => void; onClosedCardQueued?: (receipt: Promise<boolean>, replyTargetKey?: string) => void },
 ): Promise<CloseSessionResult> {
   // `awaitWorkerExit` (default true): whether to block on the worker process
-  // actually exiting before returning. A busy CLI wedges in node-pty teardown
+  // actually exiting before returning. A busy CLI can stall its teardown
   // and only dies at the ~7s SIGKILL backstop, so callers behind a tight ACK
   // window (the Lark card "关闭会话" button, whose callback must ACK inside ~3s
   // or the client surfaces the "code: 300000" toast) pass false: the logical
@@ -20033,6 +20093,7 @@ async function closeSessionBody(
       // not send a duplicate cancel.
       retireWorkerProcessOnly(ds, 'remote_orphan_terminalized');
     } else killWorker(ds, {
+      ...(opts?.sessionCommand ? { sessionCommand: opts.sessionCommand } : {}),
       ...(codexArchiveReleaseTicket ? { codexCleanupRelease: codexArchiveReleaseTicket.request } : {}),
       ...(preparedRemoteRequestId ? { remoteCloseCommitRequestId: preparedRemoteRequestId } : {}),
       // The prepare above already proved this cancel; the durable row cleared the
@@ -22478,7 +22539,7 @@ export function updateCodexCliEffort(
   if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'codex'
     || !worker || worker.killed || !ds.workerReady
     || ds.session.status !== 'active' || isSessionTransferring(ds)
-    || !['pty', 'tmux', 'hc'].includes(cfg.backendType ?? '') || cfg.wrapperCli
+    || !['tmux', 'hc'].includes(cfg.backendType ?? '') || cfg.wrapperCli
     || sandboxBoolValue(cfg.sandbox) || sandboxEnabled() || ds.initConfig?.readIsolation
     || sharedAdopt
     || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds) || !effortAuthorityAllowed(canApply)) {
@@ -26063,6 +26124,14 @@ export function __testOnly_setExecutionCapacityRestoreSnapshotHook(
 /** Reconcile before the restore loop can fork any journal head. A reservation
  * with no attempted spawn is known not-executed; every other interrupted
  * receipt stays explicitly quarantined until backing absence is proved. */
+function persistentTargetForCapacityRecovery(session: Session, appId: string): PersistentBackendTarget | undefined {
+  // A legacy direct-PTY row has no real hc terminal yet. Never synthesize an hc
+  // target whose unrelated core could answer "missing" and bypass the exact
+  // direct-terminal transcript proof. Real hc rows keep their ordinary probe.
+  if (session.backendTypeMigratedFrom === 'pty' && !session.persistentBackendTarget) return undefined;
+  return persistentBackendTargetForSession({ session, larkAppId: appId, adoptedFrom: session.adoptedFrom } as DaemonSession);
+}
+
 export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): void {
   const appId = callbacks?.larkAppId ?? sessions.find(session => session.larkAppId)?.larkAppId;
   if (!appId || (!executionPolicyFor(appId).enabled && !sessions.some(session => session.executionCapacity))) return;
@@ -26081,8 +26150,7 @@ export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): vo
       seedExistingExecutionCapacity(appId, [{ sessionId: session.sessionId, generation: record.workerGeneration, backgroundTasks: record.backgroundTasks }], DAEMON_BOOT_ID);
       record = sessionStore.readExecutionCapacityState(appId)!.records[initial.sessionId];
     }
-    const target = session ? persistentBackendTargetForSession({ session, larkAppId: appId,
-      adoptedFrom: session.adoptedFrom } as DaemonSession) : undefined;
+    const target = session ? persistentTargetForCapacityRecovery(session, appId) : undefined;
     const snapshot = executionCapacityRecoveryReceipt(record, sessionStore.getOwnedSession(record.sessionId), JSON.stringify(target ?? null));
     // A primitive candidate barrier is not a stop/liveness proof. No external
     // process/backing observation is used before the durable fence commits.
@@ -26297,7 +26365,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
               if (due) {
                 executionCapacityReprobeLastAt.set(record.sessionId, probeNow);
                 const row = sessionStore.getOwnedSession(record.sessionId) ?? ds.session;
-                const target = row ? persistentBackendTargetForSession({ session: row, larkAppId: appId, adoptedFrom: row.adoptedFrom } as DaemonSession) : undefined;
+                const target = row ? persistentTargetForCapacityRecovery(row, appId) : undefined;
                 nonPersistentBackend = !target;
                 if (record.workerPid && record.workerProcStart) {
                   const birth = readWorkerProcessStart(record.workerPid);
@@ -31148,12 +31216,23 @@ function forkWorkerPrepared(
   // (`~/.claude.json` for claude, `.claude-runtime/.claude.json` for seed).
   const familyAdapter = createCliAdapterSync(agentCfg.cliId, agentCfg.cliPathOverride, { configDir: agentCfg.cliConfigDir });
   if (familyAdapter.claudeStateJsonPath) ensureClaudeFolderTrust(cwd, familyAdapter.claudeStateJsonPath);
-  const resolvedBackendType = resolvePairedSpawnBackendType(
+  // Resolve precedence (session stamp > bot config > daemon default), pairing
+  // (remote-CLI/backend invariant), and the legacy-pty origin of the FINAL
+  // backend. The normalization collapses `pty`→`hc`; carrying that origin lets the
+  // worker keep its OSC-CLI → tmux migration preference instead of hard-failing on
+  // hc's lossy hidden-OSC path. Pairing may fall back to the daemon default, in
+  // which case the origin is re-bound to that default source.
+  const spawnBackend = resolvePairedSpawnWithOrigin(
     agentCfg.cliId,
-    ds.session.backendType,
-    botCfg.backendType,
+    [
+      { value: ds.session.backendType, legacyPty: ds.session.backendTypeMigratedFrom === 'pty' },
+      { value: botCfg.backendType, legacyPty: botCfg.backendTypeMigratedFrom === 'pty' },
+      { value: config.daemon.backendType, legacyPty: isLegacyPtyBackend(process.env.BACKEND_TYPE) },
+    ],
     config.daemon.backendType,
   );
+  const resolvedBackendType = spawnBackend.backendType;
+  const legacyPtyBackend = spawnBackend.legacyPty;
   // External launches and managed credential sources own their environment.
   if (ds.triggerEnv && (isRemoteBackendType(resolvedBackendType) || resolvedBackendType === 'orca'
     || ds.session.adoptedFrom || existingAppServerEndpoint || sharedServer || agentCfg.cliLaunchMode
@@ -31163,6 +31242,14 @@ function forkWorkerPrepared(
   if (ds.session.cliId !== agentCfg.cliId || ds.session.backendType !== resolvedBackendType) {
     ds.session.cliId = agentCfg.cliId;
     ds.session.backendType = resolvedBackendType;
+    // Persist the legacy-pty origin in the SAME provisional stamp write. The
+    // worker's durable target arrives in a later IPC; if the daemon crashes in
+    // that window, recovery must still see the origin instead of a marker-less hc
+    // stamp that would otherwise outrank the still-legacy Bot source. The target
+    // ACK handler clears this marker once a real target is durable.
+    if (legacyPtyBackend && !isRemoteBackendType(resolvedBackendType)) {
+      ds.session.backendTypeMigratedFrom = 'pty';
+    }
     sessionStore.updateSession(ds.session);
   }
   const initSessionEnv = resolveSessionEnvForSession(ds, botCfg, resolvedBackendType);
@@ -31727,6 +31814,7 @@ function forkWorkerPrepared(
     // getSessionPersistentBackendType). A brand-new session (no stamp) resolves
     // from live config, so a dashboard backend switch only affects NEW sessions.
     backendType: resolvedBackendType,
+    ...(legacyPtyBackend ? { legacyPtyBackend: true as const } : {}),
     hcHerdrTabTitle: resolvedBackendType === 'hc' && botCfg.hcHerdrTabs === true ? ds.session.title : undefined,
     herdrIdlePollMaxMs: resolvedBackendType === 'herdr' ? botCfg.herdrIdlePollMaxMs : undefined,
     // Shared Herdr is not derivable from sessionId: preserve the exact host +
@@ -35278,13 +35366,19 @@ function setupWorkerHandlers(
         break;
       }
       case 'persistent_backend_target': {
+        const ackPersisted = () => {
+          if (msg.persistId) worker.send({ type: 'persistent_backend_target_ack', persistId: msg.persistId });
+        };
         const prior = ds.session.nativeStatusRelayWitness;
         if (msg.retiredNativeStatusRelayNonce !== undefined && prior) {
           if (!ownsLifecycleMutation() || ds.workerGeneration !== workerGeneration
             || prior.relay.launchNonceDigest !== msg.retiredNativeStatusRelayNonce || !nativeStatusRelayProcessRetired(prior)
             || !sessionStore.replaceRetiredNativeStatusRelayTarget(ds.session, workerGeneration, msg.retiredNativeStatusRelayNonce, msg.target)) {
             logger.warn(`[${t}] Refusing to replace an unretired native tmux relay route`);
+            break;
           }
+          Reflect.deleteProperty(ds.session, 'backendTypeMigratedFrom');
+          ackPersisted();
           break;
         }
         if (prior && effectiveCliId === 'claude-code' && ds.session.backendType === 'tmux'
@@ -35294,8 +35388,28 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Refusing to move a checkpointed native tmux route without retirement`);
           break;
         }
-        ds.session.persistentBackendTarget = msg.target;
-        sessionStore.updateSession(ds.session);
+        const previousInitBackend = ds.initConfig?.backendType;
+        try {
+          if (msg.target && ds.session.backendType !== msg.target.backendType) {
+            logger.info(`[${t}] effective backend ${ds.session.backendType ?? '(unset)'} → ${msg.target.backendType}; freezing the automatic fallback beside its persistent target`);
+            ds.session.backendType = msg.target.backendType;
+            if (ds.initConfig) ds.initConfig.backendType = msg.target.backendType;
+          }
+          ds.session.persistentBackendTarget = msg.target;
+          if (msg.target) Reflect.deleteProperty(ds.session, 'backendTypeMigratedFrom');
+          sessionStore.updateSession(ds.session);
+        } catch (error) {
+          // updateSession has already rebuilt ds.session from the LATEST durable
+          // row. Never overwrite that with stale pre-call snapshots: a concurrent
+          // committed target may be newer than the one this handler started with.
+          const committedBackend = ds.session.backendType;
+          if (ds.initConfig) {
+            if (previousInitBackend === undefined) Reflect.deleteProperty(ds.initConfig, 'backendType');
+            else ds.initConfig.backendType = committedBackend ?? previousInitBackend;
+          }
+          throw error;
+        }
+        ackPersisted();
         break;
       }
       case 'terminal_viewer_presence':
@@ -40468,6 +40582,9 @@ function setupWorkerHandlers(
         // A fresh launch that carried this session's Advisor and died before it
         // became ready (a model Claude Code will not take as an advisor exits
         // at launch): drop the choice so the restart below starts without it.
+        if (msg.startupFailure) {
+          logger.warn(`[${t}] CLI startup exited (code=${msg.code ?? '?'}, hint=${startupExitHint(msg.logTail, stderrRing.render({ maxLines: 10, maxChars: 1500 }))})`);
+        }
         const advisorDropped = msg.startupFailure ? dropClaudeAdvisorAfterStartupFailure(ds, msg.logTail) : undefined;
         if (advisorDropped) {
           logger.warn(`[${t}] Claude Code exited at launch with --advisor ${advisorDropped}; the session's Advisor choice was cleared for the retry`);
@@ -41343,7 +41460,7 @@ function setupWorkerHandlers(
               }),
               render: (markdown, imageKeys) => buildCanonicalFinalReplyCard({
                 markdown: repairReplyMarkdown(markdown), imageKeys,
-                presentation: auxiliaryReplyPresentation(ds),
+                presentation: auxiliaryReplyPresentation(ds, msg.turnId),
                 recipientOpenId: msg.callerOpenId && !finalReplyFooterRecipientIsBot(ds, msg, msg.callerOpenId)
                   ? msg.callerOpenId : undefined,
                 brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
@@ -43071,6 +43188,150 @@ function setupWorkerHandlers(
         const interimCarrierOnly = msg.status === 'completed'
           && !!visibleCarrier
           && !terminalCarrier;
+        // A final already delivered for this exact turn (or by the host turn
+        // that absorbed it) is positive answer evidence. The in-memory carrier
+        // can be absent after a detoured send or daemon restart; the durable
+        // turn-send ledger is authoritative.
+        const ownFinalAlreadyDelivered = (): boolean => {
+          try {
+            const ledger = new TurnSendLedger(config.session.dataDir);
+            if (ledger.readFinalForAttempt({
+              larkAppId: ds.larkAppId,
+              sessionId: msg.sessionId,
+              turnId: msg.turnId,
+              dispatchAttempt: msg.dispatchAttempt,
+            })?.messageId) return true;
+            if (absorbedHost && hostSettledMemberInLedger(
+              absorbedHost.hostTurnId, absorbedHost.hostDispatchAttempt, msg.turnId,
+            )) return true;
+          } catch {
+            // Terminal UI must not fail on a transient ledger read; the
+            // protected-result check remains the fail-closed guard.
+          }
+          return false;
+        };
+        /** A final delivered to the same visible destination after this turn's
+         *  inbound message was accepted already answered that position. A
+         *  queued duplicate turn (e.g. a peer bot's internal completion that
+         *  was also injected as an internal event) must not later post a
+         *  contradictory "no reply needed" receipt over it. */
+        const otherTurnFinalDeliveredAtSamePosition = (): boolean => {
+          if (msg.status !== 'completed') return false;
+          // This turn's admission time. replyTargets is bounded and may have
+          // evicted an old in-flight turn; recover its EXACT preserved admission
+          // from the prune record's evictedAt (never the max watermark, which can
+          // be newer than this turn and skip a valid late final).
+          let sinceMs = Date.parse(ds.session.replyTargets?.[msg.turnId]?.updatedAt ?? '');
+          if (!Number.isFinite(sinceMs)) {
+            // Entry pruned: recover its EXACT preserved admission. New writes keep
+            // it in the separate evicted-at map; the brief R3 build stored a
+            // structured object in the watermark field, which we still read.
+            const evictedIso = ds.session.replyTargetsEvictedAt?.[msg.turnId];
+            if (evictedIso) {
+              sinceMs = Date.parse(evictedIso);
+            } else {
+              const evictedAtMs = prunedEvictedAdmittedAtMs(
+                ds.session.replyTargetsPrunedThrough, msg.turnId,
+              );
+              if (evictedAtMs !== undefined) sinceMs = evictedAtMs;
+            }
+          }
+          if (!Number.isFinite(sinceMs)) return false;
+          try {
+            const ledger = new TurnSendLedger(config.session.dataDir);
+            const target = terminalReplyContext?.target;
+            const inThread = terminalReplyContext?.inThread === true;
+            // Position root: an explicit thread/quote target, else the per-turn
+            // root for a native-topic turn whose frozen target is plain. Never
+            // borrow the current session anchor: an old turn may belong to a
+            // different topic than the anchor the session has since moved to.
+            const expectedRoot = target && target.mode !== 'plain'
+              ? target.rootMessageId
+              : (inThread ? ds.session.replyTargets?.[msg.turnId]?.rootMessageId : undefined);
+            for (const record of ledger.listFinalsForSession({
+              larkAppId: ds.larkAppId,
+              sessionId: msg.sessionId,
+            })) {
+              if (record.turnId === msg.turnId) continue;
+              // schedule-result:* are per-destination fan-out receipts (scheduled
+              // DM/chat delivery) written without a position marker; ledger kind
+              // 'final' is their receipt mechanism, not a same-position answer.
+              if (record.turnId.startsWith('schedule-result:')
+                || record.turnId.startsWith('schedule-topic:')) {
+                continue;
+              }
+              const final = record.final;
+              if (!final) continue;
+              // Use delivery completion: a slow send can start before this turn's
+              // admission (sentAtMs) and only land afterwards (deliveredAtMs).
+              const deliveredAt = final.deliveredAtMs;
+              const landedAtMs = typeof deliveredAt === 'number' && Number.isFinite(deliveredAt)
+                ? deliveredAt
+                : final.sentAtMs;
+              if (typeof landedAtMs !== 'number' || !Number.isFinite(landedAtMs) || landedAtMs < sinceMs) continue;
+              const marker = final.marker;
+              if (marker?.responseKind && marker.responseKind !== 'final') continue;
+              const markerChat = marker?.targetChatId
+                ?? (marker?.targetSessionId === msg.sessionId ? ds.chatId : undefined);
+              if (markerChat && markerChat !== ds.chatId) continue;
+              const markerRoot = marker?.targetRootMessageId;
+              if (expectedRoot) {
+                if (markerRoot !== expectedRoot) continue;
+              } else {
+                // A rooted marker belongs to a thread, not the top-level position.
+                if (markerRoot) continue;
+                // A native-topic turn with no resolvable root still cannot be
+                // answered by a rootless top-level final.
+                if (inThread) continue;
+              }
+              return true;
+            }
+          } catch (err) {
+            logger.debug(
+              `[${t}] Same-position final check skipped for ${msg.turnId.substring(0, 8)}: `
+              + `${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          return false;
+        };
+        // Drop this turn's deliberate-silence idle label once durable evidence
+        // shows it was answered, so a late final cannot leave the card header
+        // stuck on 「判定无需回复」. Clearing only the flag is not enough: an
+        // already-rendered streaming card keeps the old label until repainted.
+        const clearSilentIdleAndRepaint = (): void => {
+          if (ds.silentIdleTurnId !== msg.turnId) return;
+          ds.silentIdleTurnId = undefined;
+          scheduleActiveRuntimePatch(ds);
+        };
+        const ledgerProvesAnswered = (): boolean => ownFinalAlreadyDelivered()
+          || (terminalReplyContext?.requesterIsBot === true
+            && msg.status === 'completed'
+            && msg.outputDisposition === 'nothing_to_send'
+            && otherTurnFinalDeliveredAtSamePosition());
+        // Cross-chat peer-bot messages are internal peer updates (e.g. a
+        // Worker's completion card mirrored into the Router's cross-chat
+        // follow thread). Their silence must never generate an owner-facing
+        // auto receipt or a "handled / no reply" terminal strip.
+        const internalCrossChatBotTurn = !requiresReply
+          && terminalReplyContext?.requesterIsBot === true
+          && !!terminalReplyContext?.crossChatOrigin;
+        const silentTurnAlreadyAnswered = msg.status === 'completed'
+          && msg.outputDisposition === 'nothing_to_send'
+          && !visibleCarrier
+          && (internalCrossChatBotTurn
+            || (terminalReplyContext?.requesterIsBot === true && otherTurnFinalDeliveredAtSamePosition()));
+        // A replayed terminal can arrive after the answering final landed; the
+        // first run already claimed the receipt and may have set the silent idle
+        // flag, while the settled/dedup branches below skip drain/write-boundary
+        // cleanup. Clear the stale flag and repaint here at the synchronous
+        // decision point for every delivery (first run the flag is not set yet,
+        // so this is a no-op).
+        if (msg.status === 'completed'
+          && (ownFinalAlreadyDelivered()
+            || (terminalReplyContext?.requesterIsBot === true
+              && otherTurnFinalDeliveredAtSamePosition()))) {
+          clearSilentIdleAndRepaint();
+        }
         let terminalReceiptKind: TurnTerminalReceiptKind | undefined;
         // An explicit progress/auxiliary send is positive proof that the
         // visible card is non-final. The CLI already persists responseKind;
@@ -43079,10 +43340,15 @@ function setupWorkerHandlers(
           // A successful explicit send is visible output even though the
           // model's final assistant block is the required suppression sentinel.
           // Only a genuinely bodyless turn may claim "AI determined no reply".
-          terminalReceiptKind = msg.outputDisposition === 'nothing_to_send' && !terminalCarrier
-            ? 'silent'
-            : 'completed';
-          terminalReceiptKind = externalAuthorizationTerminalReceiptKindFor(ds, msg.turnId, terminalReceiptKind);
+          if (silentTurnAlreadyAnswered) {
+            terminalReceiptKind = undefined;
+          } else {
+            terminalReceiptKind = msg.outputDisposition === 'nothing_to_send'
+              && !terminalCarrier && !ownFinalAlreadyDelivered()
+              ? 'silent'
+              : 'completed';
+            terminalReceiptKind = externalAuthorizationTerminalReceiptKindFor(ds, msg.turnId, terminalReceiptKind);
+          }
         }
         if (msg.status === 'completed' && ds.authorizationWaitTurns?.has(msg.turnId)) {
           terminalReceiptKind = 'awaiting_authorization';
@@ -43170,7 +43436,23 @@ function setupWorkerHandlers(
           const supersededBotReceipt = () => !requiresReply
             && terminalReplyContext?.requesterIsBot === true
             && (fromStaleRoute || (!!ds.currentTurnId && !sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId)));
-          if (supersededBotReceipt() || protectedReceiptBlocked()) return;
+          // Cross-chat peer-bot updates are internal mirrors; their silence
+          // must never generate an owner-facing auto receipt. A final already
+          // delivered at the same position also satisfies the receipt.
+          const internalBotCrossChatReceipt = () => terminalReplyContext?.requesterIsBot === true
+            && !!terminalReplyContext?.crossChatOrigin;
+          const receiptNoLongerNeeded = () => supersededBotReceipt()
+            || internalBotCrossChatReceipt()
+            || ownFinalAlreadyDelivered()
+            || (terminalReplyContext?.requesterIsBot === true
+              && msg.status === 'completed'
+              && msg.outputDisposition === 'nothing_to_send'
+              && otherTurnFinalDeliveredAtSamePosition())
+            || protectedReceiptBlocked();
+          if (receiptNoLongerNeeded()) {
+            if (ledgerProvesAnswered()) clearSilentIdleAndRepaint();
+            return;
+          }
           const posted = ds.silentReceiptTurnIds ?? (ds.silentReceiptTurnIds = new Set());
           if (posted.has(msg.turnId)) return;
           // Claim BEFORE sending so a replay racing this await cannot double-post;
@@ -43178,6 +43460,14 @@ function setupWorkerHandlers(
           posted.add(msg.turnId);
           trimOldest(posted, SILENT_RECEIPT_DEDUPE_MAX);
           const finish = beginFinalOutputDelivery(ds, msg.turnId);
+          // Use the exact turn's frozen destination (never a newer turn's
+          // mutable target). A cross-chat follow-up replies in its followed
+          // thread rather than leaking into the source chat.
+          const receiptReplyTarget = terminalReplyContext?.crossChatOrigin
+            ? { mode: 'thread' as const, rootMessageId: terminalReplyContext.crossChatOrigin.followedRootMessageId }
+            : requiresReply
+              ? frozenSink.context.target
+              : terminalReplyContext?.target;
           void scopedReply(
             recovery?.kind === 'partial' || recovery?.kind === 'uncertain' ? recovery.text :
               tr(requiresReply ? 'worker.required_reply_missing' : 'worker.silent_turn_receipt', undefined, localeForBot(ds.larkAppId)),
@@ -43185,7 +43475,8 @@ function setupWorkerHandlers(
             msg.turnId,
             { uuid: silentTurnReceiptUuid(ds.session.sessionId, msg.turnId),
               beforeWrite: () => {
-                if (supersededBotReceipt() || protectedReceiptBlocked()) {
+                if (receiptNoLongerNeeded()) {
+                  if (ledgerProvesAnswered()) clearSilentIdleAndRepaint();
                   throw receiptSuppressedBeforeWrite;
                 }
                 if (requiresReply && answered()) throw receiptSuppressedBeforeWrite;
@@ -43196,9 +43487,7 @@ function setupWorkerHandlers(
                   try { verifyRecoveryWrite(); } catch { throw receiptSuppressedBeforeWrite; }
                 }
               },
-              ...(requiresReply ? {
-                replyTarget: frozenSink.context.target,
-              } : {}) },
+              ...(receiptReplyTarget ? { replyTarget: receiptReplyTarget } : {}) },
           ).catch(err => {
             // Intentionally suppressed at the write boundary. Keep the claim
             // so replay cannot resurrect the obsolete receipt.
@@ -43237,11 +43526,16 @@ function setupWorkerHandlers(
           // would advertise 「已处理 · 判定无需回复」 over a turn that is still
           // working — and beginNewTurn has already passed, so nothing clears it.
           // Unknown lineage (HTTP/async-only sessions) stays trusted.
-          if (!ds.currentTurnId || sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId)) {
+          if (!ownFinalAlreadyDelivered()
+            && !silentTurnAlreadyAnswered
+            && (!ds.currentTurnId || sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId))) {
             ds.silentIdleTurnId = msg.turnId;
             if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
           }
-          if (explicitMention && !shouldPostTerminalReceipt) postSilentTextReceipt();
+          // A dispatched task's silence is reported only when no final already
+          // answered this position and this is not an internal cross-chat peer
+          // update (which must stay silent).
+          if (explicitMention && !shouldPostTerminalReceipt && !silentTurnAlreadyAnswered) postSilentTextReceipt();
         }
         // Daemon-owned auto terminal state for ordinary Lark turns in the
         // legacy/send UI. The presentation follows the last visible carrier:
@@ -43255,7 +43549,9 @@ function setupWorkerHandlers(
         // behavior and failed/ambiguous/cancelled never enter this branch.
         if (terminalReplyContext && (shouldPostTerminalReceipt || awaitInterimFinalCarrier)) {
           const settled = ds.terminalReceiptTurnIds ?? (ds.terminalReceiptTurnIds = new Set());
-          const replyTarget = { ...terminalReplyContext.target };
+          const replyTarget = terminalReplyContext.crossChatOrigin
+            ? { mode: 'thread' as const, rootMessageId: terminalReplyContext.crossChatOrigin.followedRootMessageId }
+            : { ...terminalReplyContext.target };
           const receiptUuid = turnTerminalReceiptUuid(ds.session.sessionId, msg.turnId);
           // Carrier routing after the answer drain, shared by the immediate
           // receipt and the deferred interim decision. The caller owns the
@@ -43263,6 +43559,27 @@ function setupWorkerHandlers(
           // Resolves 'stale' when a newer turn left this one nothing to render.
           const routeAfterDrain = async (kind: TurnTerminalReceiptKind): Promise<'stale' | undefined> => {
             if (protectedReceiptBlocked()) return undefined;
+            // Re-decide after the answer drain: the answering final can land in
+            // this window after the synchronous 'silent' decision. Reclassify to
+            // 'completed' when this turn's own final is now durable (so the
+            // footer/idle/strip surfaces render the answer state, not silence);
+            // drop the receipt entirely when a sibling final already answered
+            // the same position for a bot turn. This covers the footer PATCH
+            // and live-card label branches that have no write-boundary fence.
+            if (kind === 'silent') {
+              if (ownFinalAlreadyDelivered()) {
+                kind = 'completed';
+                // The synchronous idle label may already be set; this turn did
+                // answer, so drop the contradictory flag and repaint the card.
+                clearSilentIdleAndRepaint();
+              } else if (terminalReplyContext?.requesterIsBot === true
+                && otherTurnFinalDeliveredAtSamePosition()) {
+                // A silent label may already have been scheduled/rendered before
+                // the final landed; rebuild the live card from the cleared flag.
+                clearSilentIdleAndRepaint();
+                return undefined;
+              }
+            }
             const carrier = ds.turnTerminalCarriers?.get(msg.turnId);
             // A footer write that was sent and failed may still have landed
             // (commit-unknown); a read or card-id failure before it wrote nothing.
@@ -43280,7 +43597,23 @@ function setupWorkerHandlers(
                   || !!ds.currentTurnId && !sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId);
                 try {
                   const patched = await patchTurnTerminalCarrier(ds, carrier.messageId, kind, superseded,
-                    () => { footerWriteAttempted = true; });
+                    () => { footerWriteAttempted = true; },
+                    // Re-validate after the card detail/Kit reads: the answering
+                    // final can land in that await. An own final reclassifies the
+                    // footer to 'completed'; a same-position sibling aborts.
+                    () => {
+                      if (kind !== 'silent') return undefined;
+                      if (ownFinalAlreadyDelivered()) {
+                        clearSilentIdleAndRepaint();
+                        return 'completed';
+                      }
+                      if (terminalReplyContext?.requesterIsBot === true
+                        && otherTurnFinalDeliveredAtSamePosition()) {
+                        clearSilentIdleAndRepaint();
+                        throw receiptSuppressedBeforeWrite;
+                      }
+                      return undefined;
+                    });
                   if (patched === 'patched') {
                     if (kind === 'awaiting_authorization') {
                       const outcome = recordExternalAuthorizationWaitCard(ds, msg.turnId, carrier.messageId);
@@ -43294,13 +43627,20 @@ function setupWorkerHandlers(
                       }
                     }
                     // The footer receipt is this card's first CardKit write;
-                    // the next-step row only goes on after it.
-                    if (kind === 'completed') noteSettledReplyCard(carrier.messageId);
+                    // the next-step row only goes on after it. A silent kind can
+                    // be reclassified to completed inside the write revalidation.
+                    if (kind === 'completed'
+                      || (kind === 'silent' && ownFinalAlreadyDelivered())) {
+                      noteSettledReplyCard(carrier.messageId);
+                    }
                     return undefined;
                   }
                   // No footer to carry the receipt (turned off for this bot):
                   // the rows still belong on the card.
-                  if (patched === 'no_footer' && kind === 'completed') noteSettledReplyCard(carrier.messageId);
+                  if (patched === 'no_footer'
+                    && (kind === 'completed' || (kind === 'silent' && ownFinalAlreadyDelivered()))) {
+                    noteSettledReplyCard(carrier.messageId);
+                  }
                   else if (kind === 'completed' && replyCardRowsWanted) {
                     logger.info(`[${t}] Reply card rows skipped for ${msg.turnId.substring(0, 16)}: reply card is not editable`);
                   }
@@ -43309,6 +43649,10 @@ function setupWorkerHandlers(
                   // than retrying a structurally unpatchable payload.
                   break;
                 } catch (err) {
+                  // Suppressed at the write boundary: a durable final now answers
+                  // this position. Stop immediately; do not retry or fall through
+                  // to a contradictory strip.
+                  if (err === receiptSuppressedBeforeWrite) return undefined;
                   if (attempt + 1 === TERMINAL_RECEIPT_RETRY_BACKOFF_MS.length) {
                     logger.warn(
                       `[${t}] Terminal carrier PATCH exhausted for `
@@ -43386,10 +43730,25 @@ function setupWorkerHandlers(
                   msg.turnId,
                   { uuid: receiptUuid, replyTarget, beforeWrite: () => {
                     if (protectedReceiptBlocked()) throw receiptSuppressedBeforeWrite;
+                    // Re-check at the write boundary: the drain/backoff window
+                    // can let the answering final land after the synchronous
+                    // 'silent' decision. A silent strip over an already-answered
+                    // position would be the contradictory receipt this change
+                    // removes. 'completed' stays valid once a final exists.
+                    if (kind === 'silent'
+                      && (ownFinalAlreadyDelivered()
+                        || (terminalReplyContext?.requesterIsBot === true
+                          && otherTurnFinalDeliveredAtSamePosition()))) {
+                      clearSilentIdleAndRepaint();
+                      throw receiptSuppressedBeforeWrite;
+                    }
                   } },
                 );
                 return undefined;
               } catch (err) {
+                // Suppressed at the write boundary: never retry a receipt the
+                // durable ledger has already made obsolete.
+                if (err === receiptSuppressedBeforeWrite) return undefined;
                 if (attempt + 1 === TERMINAL_RECEIPT_RETRY_BACKOFF_MS.length) throw err;
                 logger.warn(
                   `[${t}] Terminal receipt retry ${attempt + 1} for `
@@ -44193,7 +44552,7 @@ function setupWorkerHandlers(
         const cardJson = buildBtwReplyCard({
           question: msg.question,
           answer: repairReplyMarkdown(btwAnswer),
-          presentation: auxiliaryReplyPresentation(ds),
+          presentation: auxiliaryReplyPresentation(ds, turnId),
           recipientOpenId,
           brand: codexSide ? '' : renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
           locale: loc,
@@ -44322,7 +44681,7 @@ function setupWorkerHandlers(
         const answer = text.length > ABSORBED_REPLY_MAX_CHARS
           ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}`
           : text;
-        const presentation = auxiliaryReplyPresentation(ds);
+        const presentation = auxiliaryReplyPresentation(ds, msg.turnId);
         // Mid-turn progress matches `botmux send --response-kind progress`: a
         // plain body-only card without the heavy contextual title/label chrome.
         // Folded follow-up answers keep the contextual header so users can tell
@@ -44466,7 +44825,7 @@ function setupWorkerHandlers(
         const recipientOpenId = daemonCardFooterRecipientOpenId(ds);
         // This is a historical exchange, so carry the current display policy
         // without attributing the active turn's execution timing to it.
-        const renderSnapshot = getDaemonReplyCardRenderSnapshot(ds, {}, effectiveCliId);
+        const renderSnapshot = getDaemonReplyCardRenderSnapshot(ds, { footerTurnId: msg.turnId }, effectiveCliId);
         const cardJson = buildContextualReplyCard({
           title: tr('card.adopt_last_round', undefined, localeForBot(ds.larkAppId)),
           userText: msg.userText,
@@ -45773,7 +46132,7 @@ async function deliverAntigravityBackgroundCarriers(
     const answer = text.length > ABSORBED_REPLY_MAX_CHARS
       ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}` : text;
     const card = buildCanonicalFinalReplyCard({ markdown: repairReplyMarkdown(answer), brand: '', locale: loc,
-      presentation: auxiliaryReplyPresentation(ds),
+      presentation: auxiliaryReplyPresentation(ds, identity.turnId),
       workingDir: ds.workingDir, localHomeLinkMode: daemonCardLocalHomeLinkMode(ds) });
     state.snapshot = { sessionId, card };
   }
@@ -48212,7 +48571,9 @@ function deliverFinalOutput(
               ...(feedbackPolicy && feedback ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
             }, (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.replyTurnId ?? msg.turnId,
               frozenReplyTarget ? { uuid, beforeWrite, replyTarget: frozenReplyTarget } : { uuid, beforeWrite }),
-            { dispatchAttempt: msg.dispatchAttempt, owns: () => { assertFinalStillNeeded(); return isStillOwned(); },
+            { dispatchAttempt: msg.dispatchAttempt,
+              ...(frozenReplyTarget ? { deliveredTarget: frozenReplyTarget } : {}),
+              owns: () => { assertFinalStillNeeded(); return isStillOwned(); },
               ...(resultBinding ? { onPublication: publication => { finalPublication = publication; } } : {}) })
           : undefined;
       const sendFinal = (content: string) => scopedReply(
@@ -48324,6 +48685,7 @@ function deliverFinalOutput(
         recordOncallGroupDelivery(config.session.dataDir, {
           appId: ds.larkAppId, chatId: ds.chatId, messageId, sessionId: ds.session.sessionId, rootId: sessionAnchorId(ds),
           questionId: msg.replyTurnId ?? msg.turnId,
+          deliveredTarget: takeLarkDeliveryTarget(ds.larkAppId, messageId) ?? unifiedReply?.record.deliveredTarget ?? frozenReplyTarget,
           answer: privateIntake ? '' : explicit?.finalText ?? safeAssistantText,
           card: JSON.parse(explicit?.finalCard ?? cardJson), nativeLink, privateIntake,
         });

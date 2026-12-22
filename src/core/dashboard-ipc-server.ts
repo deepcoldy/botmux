@@ -118,7 +118,7 @@ import {
   parseByteRange,
 } from './decision-board/files.js';
 import type { CodexCleanupReleaseTicket } from '../services/codex-cleanup-release.js';
-import { botHomeForSessionDataDir, botUsesIsolatedCodexHome, hasReadableHostCodexAgents, hostCodexAgentsPath, hostCodexConfigPath, isolatedCodexAgentsPath, isolatedCodexConfigPath, resyncIsolatedCodexConfig } from '../services/codex-isolated-config.js';
+import { CODEX_AGENTS_OVERRIDE_FILE, botHomeForSessionDataDir, botUsesIsolatedCodexHome, hasReadableHostCodexAgents, hostCodexAgentsPath, hostCodexConfigPath, isolatedCodexAgentsPath, isolatedCodexConfigPath, resyncIsolatedCodexConfig } from '../services/codex-isolated-config.js';
 import { readTurnRegistration } from './trigger-registration.js';
 import { lookupTurnResultRequest } from './turn-result-routes.js';
 import { normalizeCalendarBinding, normalizeCalendarDayType, listWorkCalendars, previewTaskCalendar } from '../services/work-calendar.js';
@@ -7590,12 +7590,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const page = resolved.authorizeUrl;
     const tag = resolved.error.match(/\[reason=[a-z_]+\]/)?.[0];
     if (!delegated && ds && !ephemeralWorkflow && definitelyNotAuthorized(resolved.error)) {
-      const asked = await askPlatformToAuthorize({ botConfig: bot, openId: sender,
+      const asked = await askPlatformToAuthorize({ botConfig: bot, openId: sender, tools: ['lark-cli'],
         sessionId: params.sessionId, turnId: senderTurnId,
         replyAnchor: platformAuthorizationReplyAnchorFor(ds, senderTurnId),
         inPlaceDelivery: directPlatformAuthorizationDelivery({
           ds, botConfig: bot, openId: sender, turnId: senderTurnId,
-          ...(sender === baseSender && !botActorOwner ? { continuationTurnId: turnId } : {}),
+          ...(sender === baseSender && !botActorOwner ? { continuationTurnId: turnId, boundLarkOnDemand: true } : {}),
           sessionDataDir: config.session.dataDir, isCurrent: credentialRequestStillCurrent,
         }),
         isCurrent: credentialRequestStillCurrent });
@@ -16360,7 +16360,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
         // Same pairing rule as the worker spawn: a remote CLI id dictates its
         // backend even with no explicit backendType; reconcile a local CLI on a
         // remote backend. cfg.mojo carries the provably-remote proof.
-        const sBackendType = resolvePairedBackendId(sCfg.cliId, sCfg.backendType, config.daemon.backendType) ?? 'pty';
+        const sBackendType = resolvePairedBackendId(sCfg.cliId, sCfg.backendType, config.daemon.backendType) ?? 'tmux';
         // Worker spawn gate: a LOCAL backend can still refuse a file sandbox
         // (herdr / zellij / zmx / orca; local mojo without a remote proof).
         const sSandboxCapable = backendSandboxCompatibilityError({
@@ -16420,7 +16420,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     sandboxNetworkProxyEnv: (() => {
       try {
         const botConfig = getBot(cachedLarkAppId).config;
-        const backendType = (resolvePairedBackendId(botConfig.cliId, botConfig.backendType, config.daemon.backendType) ?? 'pty') as BackendType;
+        const backendType = (resolvePairedBackendId(botConfig.cliId, botConfig.backendType, config.daemon.backendType) ?? 'tmux') as BackendType;
         // Same env view the worker's policy pre-check sees, so the template's
         // proxy hint includes the global sessionEnv layer and is never stale.
         return proxyEnvKeys(sessionNetworkPolicyEnvView(process.env, botConfig, backendType));
@@ -18270,7 +18270,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       readIsolationSupported: readIsolationEnforceableFor(bot.config),
       // The summary must follow the just-saved CLI/backend pairing without a full page reload.
       localSandboxApplies: localSandboxApplies(
-        resolvePairedBackendId(bot.config.cliId, bot.config.backendType, config.daemon.backendType) ?? 'pty',
+        resolvePairedBackendId(bot.config.cliId, bot.config.backendType, config.daemon.backendType) ?? 'tmux',
         bot.config.mojo,
       ),
       effectiveSandboxMode: effectiveBotSandboxMode(bot.config),
@@ -19351,6 +19351,8 @@ ipcRoute('GET', '/api/bot-codex-config', requireBoundBot(async (_req, res) => {
   const hostPath = hostCodexConfigPath();
   const agentsPath = isolatedCodexAgentsPath(config.session.dataDir, cachedLarkAppId);
   const hostAgentsPath = hostCodexAgentsPath();
+  const agentsOverridePath = isolatedCodexAgentsPath(config.session.dataDir, cachedLarkAppId, CODEX_AGENTS_OVERRIDE_FILE);
+  const hostAgentsOverridePath = hostCodexAgentsPath(undefined, CODEX_AGENTS_OVERRIDE_FILE);
   jsonRes(res, 200, {
     ok: true,
     isolated: botUsesIsolatedCodexHome(cfg),
@@ -19362,22 +19364,31 @@ ipcRoute('GET', '/api/bot-codex-config', requireBoundBot(async (_req, res) => {
     agentsExists: existsSync(agentsPath),
     hostAgentsPath,
     hostAgentsExists: hasReadableHostCodexAgents(hostAgentsPath),
+    agentsOverridePath,
+    agentsOverrideExists: existsSync(agentsOverridePath),
+    hostAgentsOverridePath,
+    hostAgentsOverrideExists: hasReadableHostCodexAgents(hostAgentsOverridePath),
   });
 }));
 
 // POST /api/bot-codex-config/resync — back the per-bot config.toml up to
 // `config.toml.bak-<timestamp>` and replace it with the host copy (both 0600);
-// AGENTS.md likewise when the host has one.
+// Both instruction files likewise when present on the host.
 // Only for bots whose new sessions use the isolated CODEX_HOME; running
 // sessions keep the config their Codex already loaded.
 ipcRoute('POST', '/api/bot-codex-config/resync', requireBoundBot(async (req, res) => {
   const appId = cachedLarkAppId;
   let expectedHostAgents: boolean | undefined;
+  let expectedHostAgentsOverride: boolean | undefined;
   try {
-    const body = await readJsonBody<{ expectedHostAgents?: unknown }>(req, 4096);
+    const body = await readJsonBody<{ expectedHostAgents?: unknown; expectedHostAgentsOverride?: unknown }>(req, 4096);
     if (body?.expectedHostAgents !== undefined) {
       if (typeof body.expectedHostAgents !== 'boolean') return jsonRes(res, 400, { ok: false, error: 'invalid_expected_host_agents' });
       expectedHostAgents = body.expectedHostAgents;
+    }
+    if (body?.expectedHostAgentsOverride !== undefined) {
+      if (typeof body.expectedHostAgentsOverride !== 'boolean') return jsonRes(res, 400, { ok: false, error: 'invalid_expected_host_agents_override' });
+      expectedHostAgentsOverride = body.expectedHostAgentsOverride;
     }
   } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
   if (cachedLarkAppId !== appId) return jsonRes(res, 409, { ok: false, error: 'bot_binding_changed' });
@@ -19396,6 +19407,7 @@ ipcRoute('POST', '/api/bot-codex-config/resync', requireBoundBot(async (req, res
     const result = resyncIsolatedCodexConfig({
       botHome: botHomeForSessionDataDir(config.session.dataDir, appId),
       expectedHostAgents,
+      expectedHostAgentsOverride,
       stripHostExtensions,
     });
     if (!result.ok) {
@@ -19563,7 +19575,7 @@ function dashboardSandboxEnvForce(): 'oncall' | 'scratch' | null {
  * leg, still honouring readIsolation (it implies oncall).
  */
 function effectiveBotSandboxMode(cfg: BotConfig): SandboxMode {
-  const backendType = resolvePairedBackendId(cfg.cliId, cfg.backendType, config.daemon.backendType) ?? 'pty';
+  const backendType = resolvePairedBackendId(cfg.cliId, cfg.backendType, config.daemon.backendType) ?? 'tmux';
   try {
     return resolveLocalSandboxMode({
       backendType,
@@ -20202,7 +20214,7 @@ botConfigPutRoute<{ policy?: unknown }>('/api/bot-sandbox-network-policy', 'sand
     const policy = botConfig.sandboxNetworkPolicy;
     // Same env view the worker's policy pre-check evaluates (daemon env +
     // composed global/bot session overlay), so warnings predict the refusal.
-    const backendType = (resolvePairedBackendId(botConfig.cliId, botConfig.backendType, config.daemon.backendType) ?? 'pty') as BackendType;
+    const backendType = (resolvePairedBackendId(botConfig.cliId, botConfig.backendType, config.daemon.backendType) ?? 'tmux') as BackendType;
     return { ok: true, sandboxNetworkPolicy: policy ?? null, warnings: policy ? networkPolicyWarnings(policy, sessionNetworkPolicyEnvView(process.env, botConfig, backendType)) : [] };
   },
 });
@@ -20370,7 +20382,7 @@ ipcRoute('PUT', '/api/bot-backend-type', requireBoundBot(async (req, res) => {
   }
   const r = await backendTypeStore.updateBotBackendType(cachedLarkAppId, next);
   if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason });
-  jsonRes(res, 200, { ok: true, backendType: r.backendType, effectiveBackendType, version: availability.version });
+  jsonRes(res, 200, { ok: true, backendType: r.backendType, effectiveBackendType: availability.backendType, version: availability.version });
 }));
 
 // 实时切换 UI 语言（locale），无需重启 daemon。`botmux lang` / Dashboard 语言开关

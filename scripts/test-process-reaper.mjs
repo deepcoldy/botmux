@@ -12,7 +12,7 @@
  * been deleted; no broad process-name, tmux-socket or host-fleet scan is used.
  */
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 export const TMUX_SERVER_LOG_BASENAME = 'tmux-servers.tsv';
@@ -290,9 +290,23 @@ function discoverTmuxServers(sockets) {
   let ok = true;
   let entries = [];
   try { entries = readdirSync('/proc'); } catch { return { ok: false, refs: [] }; }
+  const reaperUid = typeof process.geteuid === 'function' ? process.geteuid() : null;
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
+    if (reaperUid !== null) {
+      let ownerUid;
+      try { ownerUid = statSync(join('/proc', entry)).uid; }
+      catch (error) {
+        if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') ok = false;
+        continue;
+      }
+      // The fence and its outer runner start every test server under their own
+      // uid. Never inspect or signal another uid's tmux fleet: on a non-root CI
+      // runner, scandir on an unrelated root server's fd fails with EACCES and
+      // must not turn an otherwise-provable private absence into unknown.
+      if (ownerUid !== reaperUid) continue;
+    }
     let comm;
     try { comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim(); } catch { continue; }
     if (comm !== 'tmux: server') continue;

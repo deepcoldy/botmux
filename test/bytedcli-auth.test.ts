@@ -180,6 +180,36 @@ describe('describeBytedcliAuth — status without credentials', () => {
     expect(await mod.describeBytedcliAuth(ALICE)).toEqual({ state: 'authorized', expiresAt });
   });
 
+  it('reports the login end so a routine access-token rollover is not "expiring soon"', async () => {
+    const mod = await fresh();
+    authorize(mod, ALICE);
+    const now = Date.parse('2030-01-01T00:00:00.000Z');
+    statuses.set(mod.bytedcliHomeFor(ALICE), {
+      code: 0,
+      stdout: envelope({
+        authenticated: true,
+        bytecloud_auth: {
+          authType: 'user',
+          expiresAt: '2030-01-01T00:05:00Z',
+          refreshTokenExpiresAt: '2030-01-31T08:00:00.080202+08:00',
+        },
+      }),
+    });
+    const bytedcli = await mod.describeBytedcliAuth(ALICE);
+    expect(bytedcli.refreshExpiresAt).toBe('2030-01-31T00:00:00.080Z');
+    const { projectToolCredentialHealth } = await import('../src/services/credential-health.js');
+    const health = (at: number) => projectToolCredentialHealth({
+      openId: ALICE, coverage: 'local-stores',
+      tools: {
+        bytedcli: { ...bytedcli, basis: 'provider-probe' },
+        'lark-cli': { state: 'unknown', basis: 'file-present' },
+        'user-token': { state: 'unknown', basis: 'expiry-check' },
+      },
+    }, at).tools.bytedcli.expiringSoon;
+    expect(health(now)).toBe(false);
+    expect(health(Date.parse('2030-01-30T23:55:00Z'))).toBe(true);
+  });
+
   it('ignores an out-of-range expiry and still treats the login as authorized', async () => {
     const mod = await fresh();
     authorize(mod, ALICE);

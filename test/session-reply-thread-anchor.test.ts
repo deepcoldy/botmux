@@ -20,6 +20,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   replyMessage: vi.fn(async () => 'om_reply'),
+  updateMessage: vi.fn(async () => undefined),
   sendMessage: vi.fn(async () => 'om_top'),
   sendUserMessage: vi.fn(async () => 'om_private'),
   getChatMode: vi.fn(async () => 'group' as 'group' | 'topic' | 'p2p'),
@@ -35,7 +36,8 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 
 vi.mock('../src/im/lark/client.js', async () => {
   const actual = await vi.importActual<any>('../src/im/lark/client.js');
-  return { ...actual, getMessageDetail: mocks.getMessageDetail, replyMessage: mocks.replyMessage, sendMessage: mocks.sendMessage, sendUserMessage: mocks.sendUserMessage, getChatMode: mocks.getChatMode };
+  return { ...actual, getMessageDetail: mocks.getMessageDetail, replyMessage: mocks.replyMessage,
+    updateMessage: mocks.updateMessage, sendMessage: mocks.sendMessage, sendUserMessage: mocks.sendUserMessage, getChatMode: mocks.getChatMode };
 });
 
 vi.mock('../src/services/vc-meeting-listener-topic-store.js', () => ({
@@ -76,7 +78,14 @@ vi.mock('../src/services/vc-meeting-listener-topic-store.js', () => ({
 }));
 
 import { createTopicMessageLookupCache } from '../src/cli/topic-send-guard.js';
-import { registerBot } from '../src/bot-registry.js';
+import { registerBot, getBot } from '../src/bot-registry.js';
+import { updateTurnReplyCard } from '../src/core/turn-reply-card.js';
+import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { noteLarkDeliveryTarget } from '../src/im/lark/delivery-target.js';
+import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { replyFooterPresentation } from '../src/services/reply-card-render.js';
+import { buildAbsorbedTurnSettlementGate } from '../src/core/reply-message.js';
+import { OncallGroupStore } from '../src/services/oncall-group-store.js';
 import { config } from '../src/config.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -145,6 +154,7 @@ describe('sessionReply chat-scope chokepoint — shared fold-back anchoring', ()
     config.session.dataDir = mkdtempSync(join(tmpdir(), 'botmux-private-route-'));
     mocks.sendUserMessage.mockResolvedValue('om_private');
     mocks.replyMessage.mockReset().mockResolvedValue('om_reply');
+    mocks.updateMessage.mockReset().mockResolvedValue(undefined);
     mocks.getMessageDetail.mockReset();
     mocks.sendMessage.mockResolvedValue('om_top');
     mocks.getChatMode.mockResolvedValue('group');
@@ -689,5 +699,62 @@ describe('sessionReply chat-scope chokepoint — shared fold-back anchoring', ()
       uuid: plainUuid,
     });
     expect(mocks.replyMessage.mock.calls[1][5]).toBe(redirected1);
+  });
+
+  it('persists the actual topic redirect for unified delivery and absorbed-turn settlement', async () => {
+    activeSessions.clear();
+    const NAME = '本群会话名';
+    const ds = seedSharedSession();
+    ds.session.rootMessageId = 'om_original_topic';
+    ds.session.title = NAME;
+    ds.session.titleSource = 'user';
+    getBot(APP).config.replyFooterSession = true;
+    getBot(APP).config.replyCardMode = 'unified';
+    getBot(APP).config.oncallGroup = { enabled: true, chatIds: [CHAT] };
+    mocks.getChatMode.mockResolvedValue('topic');
+    mocks.replyMessage.mockImplementation(async (_app, messageId) => {
+      noteLarkDeliveryTarget(APP, 'om_redirected_card', { mode: 'thread', rootMessageId: messageId, chatId: CHAT });
+      return 'om_redirected_card';
+    });
+    const named = buildCanonicalFinalReplyCard({ brand: '', markdown: 'redirected answer',
+      presentation: replyFooterPresentation({ replyFooterSession: true }, ds.session.sessionId, NAME) });
+    await updateTurnReplyCard(ds, 'om_turn_a', { kind: 'start' },
+      (body, type, uuid) => sessionReply(CHAT, body, type, APP, 'om_turn_a', {
+        sourceSessionId: ds.session.sessionId,
+        replyTarget: { mode: 'plain', chatId: CHAT }, uuid,
+      }), { deliveredTarget: { mode: 'plain', chatId: CHAT } });
+    expect(new TurnReplyCardStore(config.session.dataDir).read({
+      larkAppId: APP, sessionId: ds.session.sessionId, turnId: 'om_turn_a',
+    })?.deliveredTarget).toEqual({ mode: 'thread', rootMessageId: 'om_original_topic', chatId: CHAT });
+    expect(new OncallGroupStore(config.session.dataDir).findSource(APP, 'om_redirected_card')?.deliveredTarget)
+      .toEqual({ mode: 'thread', rootMessageId: 'om_original_topic', chatId: CHAT });
+    // A later PATCH has no new create receipt. It must not downgrade either
+    // durable target back to the plain pre-dispatch intent.
+    await updateTurnReplyCard(ds, 'om_turn_a', { kind: 'final', text: 'redirected answer', card: named, source: 'explicit' },
+      (body, type, uuid) => sessionReply(CHAT, body, type, APP, 'om_turn_a', {
+        sourceSessionId: ds.session.sessionId,
+        replyTarget: { mode: 'plain', chatId: CHAT }, uuid,
+      }), { deliveredTarget: { mode: 'plain', chatId: CHAT } });
+    const record = new TurnReplyCardStore(config.session.dataDir).read({
+      larkAppId: APP, sessionId: ds.session.sessionId, turnId: 'om_turn_a',
+    });
+    expect(record?.deliveredTarget).toEqual({ mode: 'thread', rootMessageId: 'om_original_topic', chatId: CHAT });
+    expect(new OncallGroupStore(config.session.dataDir).findSource(APP, 'om_redirected_card')?.deliveredTarget)
+      .toEqual({ mode: 'thread', rootMessageId: 'om_original_topic', chatId: CHAT });
+    expect(mocks.updateMessage.mock.calls.at(-1)?.[2]).toContain(NAME);
+    const turn = { turnId: 'om_B', inputConsumed: true, absorbedIntoTurnId: 'om_turn_a' };
+    const marker = { sessionId: ds.session.sessionId, turnId: 'om_turn_a' };
+    const gateInput = {
+      session: {
+        sessionId: ds.session.sessionId, scope: 'chat' as const,
+        turnReplyContexts: { om_B: { target: { mode: 'thread' as const, rootMessageId: 'om_original_topic' } } },
+      },
+      originSessionId: ds.session.sessionId, originDispatchAttempt: undefined,
+      preSendAbsorbedTurnIds: new Set(['om_B']), privateReply: false,
+      replyTargetSenderOpenId: undefined, explicitReplyTo: undefined,
+      routingOverride: false, excludedSendKind: false, crossPrincipalInterruption: false,
+    };
+    expect(buildAbsorbedTurnSettlementGate({ ...gateInput, actualDeliveredTarget: record?.deliveredTarget })(turn, marker)).toBe(true);
+    expect(buildAbsorbedTurnSettlementGate({ ...gateInput, actualDeliveredTarget: { mode: 'plain', chatId: CHAT } })(turn, marker)).toBe(false);
   });
 });

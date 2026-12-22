@@ -112,11 +112,10 @@ export async function snapshotToPng(
   if (!snap) return null;
   const terminal = await buildTransientTerminal(snap);
   try {
-    // Read the actual viewport — baseY may have shifted if the snapshot
-    // ended with a newline that triggered a normal-buffer scroll. We want
-    // the *current* visible rows, not buffer rows 0..N-1 which may be
-    // stale scrollback after that scroll.
-    const startY = terminal.buffer.active.baseY;
+    // This is already a viewport snapshot, not a live output stream. Trailing
+    // blank rows may move baseY while seeding; that is an artifact, not a new
+    // viewport. Rows 0..snap.rows still hold the captured pane.
+    const startY = 0;
     // Loaded lazily: @napi-rs/canvas is a native addon that a compiled binary may
     // lack. A static import here would fail the worker at module init instead of
     // only failing this screenshot.
@@ -142,8 +141,8 @@ export async function snapshotToText(
   if (!snap) return null;
   const terminal = await buildTransientTerminal(snap);
   try {
-    // Read from the actual current viewport (see snapshotToPng comment).
-    const startY = terminal.buffer.active.baseY;
+    // Never follow a baseY produced by trailing blank rows in the seed.
+    const startY = 0;
     const text = readViewportText(terminal, { filter: opts.filter && !opts.includeUnfiltered, startY, rows: snap.rows });
     return {
       ...snap,

@@ -1,124 +1,206 @@
-import * as nativePty from 'node-pty';
-import { read, readSync } from 'node:fs';
-import type { Readable } from 'node:stream';
+import { constants as osConstants } from 'node:os';
+import { StringDecoder } from 'node:string_decoder';
 
-export type { IPty } from 'node-pty';
+export interface IDisposable { dispose(): void }
+export interface IPtyExitEvent { exitCode: number; signal: number }
 
-/** Bun idle-retry delays (ms) used after nudgeRead, before falling back to 20ms. */
-const FAST_RETRY_DELAYS = [1, 1, 2, 2, 4, 4, 8, 8, 16];
-const readNudgers = new WeakMap<nativePty.IPty, () => void>();
-
-/** Call right after writing input that the child will echo. Under Bun the
- * reader below polls an idle PTY every 20ms, which adds ~10ms on average to
- * every keystroke echo; this switches it to a short fast-poll window (1ms
- * backing off to 16ms over ~45ms). Node's libuv reader wakes on epoll and has
- * no such delay, so this is a no-op there, and callers that never nudge keep
- * the exact previous behaviour. */
-export function nudgeRead(terminal: nativePty.IPty): void {
-  readNudgers.get(terminal)?.();
+/**
+ * The small Bun.Terminal compatibility surface Botmux uses for local attach clients.
+ * not a dependency: Bun.Terminal supplies the process and pseudo-terminal.
+ */
+export interface IPty {
+  readonly pid: number;
+  write(data: string | Uint8Array): void;
+  /** Write, then run cb after Bun reports the bytes flushed to the PTY. */
+  writeAndDrain?(data: string | Uint8Array, cb: () => void): void;
+  resize(cols: number, rows: number): void;
+  kill(signal?: NodeJS.Signals | number): void;
+  /** Stop delivering output until resume(); bytes are retained in order. */
+  pause(): void;
+  resume(): void;
+  onData(cb: (data: any) => void): IDisposable;
+  onExit(cb: (event: IPtyExitEvent) => void): IDisposable;
 }
 
-/** Upper bound on one exit drain. A PTY whose child side has closed holds far
- * less (n_tty's 4KB plus its flip buffer); the cap only stops a drain that
- * another holder of the terminal keeps feeding. */
-const EXIT_DRAIN_LIMIT = 1024 * 1024;
+export interface PtySpawnOptions {
+  name?: string;
+  cols?: number;
+  rows?: number;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  /** null preserves raw bytes; utf8 (the default) uses a streaming decoder. */
+  encoding?: BufferEncoding | null;
+}
 
-/** Read what the kernel still holds for the master. Never blocks: the master
- * is nonblocking, and once the child side has closed an empty PTY fails with
- * EIO instead of waiting. */
-function drainMaster(fd: number, push: (chunk: Buffer) => unknown): void {
-  const buffer = Buffer.alloc(64 * 1024);
-  for (let total = 0; total < EXIT_DRAIN_LIMIT;) {
-    let bytesRead: number;
-    try { bytesRead = readSync(fd, buffer, 0, buffer.length, null); } catch { return; }
-    if (!bytesRead) return;
-    push(Buffer.from(buffer.subarray(0, bytesRead)));
-    total += bytesRead;
+interface BunTerminalLike {
+  readonly closed: boolean;
+  write(data: string | Uint8Array): number;
+  resize(cols: number, rows: number): void;
+  close(): void;
+}
+
+interface BunSubprocessLike {
+  readonly pid: number;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  readonly exited: Promise<number>;
+  readonly terminal?: BunTerminalLike;
+  kill(signal?: NodeJS.Signals | number): void;
+}
+
+/** Bun.Terminal is event-driven; the old nudgeRead polling hint is now a no-op. */
+export function nudgeRead(_terminal: IPty): void { /* Bun native terminal needs no read nudge. */ }
+
+function signalNumber(signal: NodeJS.Signals | null): number {
+  return signal ? (osConstants.signals[signal] ?? 0) : 0;
+}
+
+/**
+ * Spawn an interactive process on Bun's native terminal. No native .node addon
+ * is loaded. Node callers get an explicit runtime error rather than a fallback
+ * dependency; production daemon/dashboard/worker entrypoints all run under Bun.
+ */
+export function spawn(file: string, args: string[], options: PtySpawnOptions): IPty {
+  const bun = (globalThis as unknown as { Bun?: { spawn?: unknown } }).Bun;
+  if (!process.versions.bun || typeof bun?.spawn !== 'function') {
+    throw new Error('botmux 的本地终端后端需要 Bun.Terminal；请使用 Bun 运行该入口（纯 Node.js 不再提供 PTY 实现）');
   }
-}
+  if (options.encoding !== undefined && options.encoding !== null
+    && !/^utf-?8$/i.test(options.encoding)) {
+    throw new Error(`Bun.Terminal wrapper supports utf8 or encoding:null, got ${options.encoding}`);
+  }
 
-/** Preserve node-pty's process, writing, resizing and exit handling. Bun's
- * tty.ReadStream uses a file reader which destroys a nonblocking PTY on
- * EAGAIN, closing its master and sending SIGHUP to the child. Retry reads on
- * this stream instance only; do not patch tty/fs globals or shared dependencies.
- * node-pty 1.1 exposes its Unix reader as _socket and its master as fd. */
-export const spawn: typeof nativePty.spawn = (file, args, options) => {
-  const terminal = nativePty.spawn(file, args, options);
-  if (process.platform === 'win32') return terminal;
-  const unix = terminal as nativePty.IPty & { _socket?: Readable; fd?: number };
-  const socket = unix._socket;
-  const fd = unix.fd;
-  // Mocked PTYs have no Unix reader/master.
-  if (!socket || typeof fd !== 'number') return terminal;
-
-  // Keep the child's last output when the reader ends at exit. The master is
-  // still open at both points below, so read it dry before letting them through:
-  // - libuv (Node) ends a tty stream once epoll reports POLLHUP and one read
-  //   comes back short, without reading again; n_tty hands out at most 4KB
-  //   per read, so more of the child's output can still be queued.
-  // - node-pty destroys the reader 200ms after the child exits if it has not
-  //   closed by then, which a stalled event loop reaches with output queued.
-  let ended = false;
-  let reading = false;
-  let destroyAfterRead: (() => void) | undefined;
-  const push = socket.push.bind(socket);
-  const destroy = socket.destroy;
-  socket.push = (chunk, encoding) => {
-    if (chunk === null && !ended) { drainMaster(fd, push); ended = true; }
-    return push(chunk, encoding);
-  };
-  socket.destroy = (...rest) => {
-    if (!rest[0] && !ended && !socket.destroyed) {
-      // A read in flight may already hold part of the tail: land it first.
-      if (reading) { destroyAfterRead = () => socket.destroy(...rest); return socket; }
-      drainMaster(fd, push);
+  const raw = options.encoding === null;
+  const decoder = raw ? null : new StringDecoder('utf8');
+  const dataCbs = new Set<(data: any) => void>();
+  const exitCbs = new Set<(event: IPtyExitEvent) => void>();
+  const queued: Array<string | Buffer> = [];
+  let paused = false;
+  let exited = false;
+  let exitEvent: IPtyExitEvent | undefined;
+  const drainWaiters = new Set<() => void>();
+  let terminal: BunTerminalLike | undefined;
+  const notifyDrain = (): void => {
+    for (const cb of [...drainWaiters]) {
+      drainWaiters.delete(cb);
+      try { cb(); } catch { /* listener crash is isolated */ }
     }
-    return destroy.apply(socket, rest);
   };
-  if (!process.versions.bun) return terminal;
 
-  let retry: ReturnType<typeof setTimeout> | undefined;
-  let retryAttempt: (() => void) | undefined;
-  let fastRetries = 0;
-  socket.once('close', () => { if (retry) clearTimeout(retry); });
-  readNudgers.set(terminal, () => {
-    fastRetries = FAST_RETRY_DELAYS.length;
-    // Waiting out an idle retry: read now. A read already in flight picks up
-    // the fast delays when it comes back with EAGAIN.
-    if (retry && retryAttempt) {
-      clearTimeout(retry);
-      retry = setTimeout(retryAttempt, 0);
+  const deliver = (chunk: string | Buffer): void => {
+    for (const cb of [...dataCbs]) {
+      try { cb(chunk); } catch { /* one listener must not kill terminal IO */ }
     }
+  };
+  const pump = (): void => {
+    while (!paused && dataCbs.size > 0 && queued.length > 0) deliver(queued.shift()!);
+  };
+  const receive = (bytes: Uint8Array): void => {
+    if (exited && terminal?.closed) return;
+    if (raw) queued.push(Buffer.from(bytes));
+    else {
+      const text = decoder!.write(bytes);
+      if (text) queued.push(text);
+    }
+    pump();
+  };
+
+  let proc: BunSubprocessLike;
+  try {
+    const spawnTerminal = (bun.spawn as unknown as (options: unknown) => BunSubprocessLike);
+    proc = spawnTerminal({
+      cmd: [file, ...args],
+      cwd: options.cwd ?? process.cwd(),
+      env: {
+        ...Object.fromEntries(Object.entries(options.env ?? process.env)
+          .filter((entry): entry is [string, string] => typeof entry[1] === 'string')),
+        TERM: options.name ?? 'xterm-256color',
+      },
+      terminal: {
+        name: options.name ?? 'xterm-256color',
+        cols: options.cols ?? 80,
+        rows: options.rows ?? 24,
+        data(_term: BunTerminalLike, bytes: Uint8Array) { receive(bytes); },
+        drain: notifyDrain,
+      },
+    });
+  } catch (error) {
+    throw new Error(`Bun.Terminal 无法启动 ${file}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+  terminal = proc.terminal;
+  if (!terminal) {
+    try { proc.kill('SIGKILL'); } catch { /* best effort */ }
+    throw new Error('Bun.Terminal 启动后没有返回 terminal 句柄');
+  }
+
+  const handle: IPty = {
+    pid: proc.pid,
+    write(data) {
+      if (exited || terminal!.closed) throw new Error('terminal is closed');
+      terminal!.write(data);
+    },
+    writeAndDrain(data, cb) {
+      if (exited || terminal!.closed) { queueMicrotask(cb); return; }
+      drainWaiters.add(cb);
+      try { terminal!.write(data); }
+      catch (error) {
+        drainWaiters.delete(cb);
+        throw error;
+      }
+    },
+    resize(cols, rows) {
+      if (!exited && !terminal!.closed) terminal!.resize(cols, rows);
+    },
+    kill(signal = 'SIGTERM') {
+      if (!exited) proc.kill(signal);
+    },
+    pause() { paused = true; },
+    resume() { paused = false; pump(); },
+    onData(cb) {
+      dataCbs.add(cb);
+      pump();
+      return { dispose() { dataCbs.delete(cb); } };
+    },
+    onExit(cb) {
+      if (exitEvent) {
+        const event = exitEvent;
+        queueMicrotask(() => cb(event));
+        return { dispose() { exitCbs.delete(cb); } };
+      }
+      exitCbs.add(cb);
+      return { dispose() { exitCbs.delete(cb); } };
+    },
+  };
+
+  // Bun delivers the final terminal bytes before resolving Subprocess.exited
+  // (including when another holder keeps the PTY open). Flushing the streaming
+  // decoder here therefore preserves the exit tail without a polling/drain hack.
+  void proc.exited.then(code => {
+    if (decoder) {
+      const tail = decoder.end();
+      if (tail) queued.push(tail);
+    }
+    exitEvent = { exitCode: code, signal: signalNumber(proc.signalCode) };
+    // Process exit is the final backpressure boundary: deliver every queued byte
+    // before notifying exit, even if a visible client had paused delivery.
+    paused = false;
+    exited = true;
+    pump();
+    for (const cb of [...exitCbs]) {
+      try { cb(exitEvent); } catch { /* listener crash is isolated */ }
+    }
+    exitCbs.clear();
+    notifyDrain();
+    try { if (!terminal!.closed) terminal!.close(); } catch { /* already closed */ }
+  }, error => {
+    exitEvent = { exitCode: proc.exitCode ?? 1, signal: signalNumber(proc.signalCode) };
+    exited = true;
+    for (const cb of [...exitCbs]) {
+      try { cb(exitEvent); } catch { /* listener crash is isolated */ }
+    }
+    exitCbs.clear();
+    notifyDrain();
   });
-  socket._read = (size: number) => {
-    const buffer = Buffer.alloc(Math.min(size || 64 * 1024, 64 * 1024));
-    const attempt = () => {
-      retry = undefined;
-      retryAttempt = undefined;
-      if (socket.destroyed) return;
-      reading = true;
-      read(fd, buffer, 0, buffer.length, null, (error, bytesRead) => {
-        reading = false;
-        if (socket.destroyed) return;
-        if (error?.code === 'EAGAIN' || error?.code === 'EWOULDBLOCK' || error?.code === 'EINTR') {
-          // Yield instead of spinning while the terminal is idle. Backpressure
-          // remains Readable's responsibility: it requests the next _read.
-          const delay = fastRetries > 0 ? FAST_RETRY_DELAYS[FAST_RETRY_DELAYS.length - fastRetries--] : 20;
-          retryAttempt = attempt;
-          retry = setTimeout(attempt, delay);
-        } else if (error) {
-          // node-pty already handles EIO on normal PTY termination. Keep its
-          // original close/exit ordering and surface other errors as before.
-          socket.destroy(error);
-        } else {
-          socket.push(bytesRead ? buffer.subarray(0, bytesRead) : null);
-        }
-        const pending = destroyAfterRead;
-        destroyAfterRead = undefined;
-        pending?.();
-      });
-    };
-    attempt();
-  };
-  return terminal;
-};
+
+  return handle;
+}

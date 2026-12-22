@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { evaluateVcMeetingConsumerIsolation } from '../src/services/vc-meeting-consumer-isolation.js';
 
 describe('VC meeting consumer managed side-effect isolation (plan B: operator owns sandbox)', () => {
-  it.each(['pty', 'tmux', 'hc'] as const)(
+  it.each(['tmux', 'hc'] as const)(
     'reports a real boundary for a Linux sandbox on the %s backend',
     (backendType) => {
       expect(evaluateVcMeetingConsumerIsolation({
@@ -29,7 +29,7 @@ describe('VC meeting consumer managed side-effect isolation (plan B: operator ow
     expect(evaluateVcMeetingConsumerIsolation({
       sandbox: undefined,
       platform: 'linux',
-      backendType: 'pty',
+      backendType: 'tmux',
     })).toEqual({ ok: true, isolated: false });
   });
 
@@ -49,7 +49,7 @@ describe('VC meeting consumer managed side-effect isolation (plan B: operator ow
     expect(evaluateVcMeetingConsumerIsolation({
       sandbox: true,
       platform: 'darwin',
-      backendType: 'pty',
+      backendType: 'tmux',
     })).toMatchObject({ ok: false, reason: 'platform_unsupported' });
   });
 
@@ -57,7 +57,7 @@ describe('VC meeting consumer managed side-effect isolation (plan B: operator ow
     expect(evaluateVcMeetingConsumerIsolation({
       sandbox: false,
       platform: 'darwin',
-      backendType: 'pty',
+      backendType: 'tmux',
     })).toEqual({ ok: true, isolated: false });
   });
 
@@ -67,12 +67,12 @@ describe('VC meeting consumer managed side-effect isolation (plan B: operator ow
     expect(evaluateVcMeetingConsumerIsolation({
       sandbox: 'scratch',
       platform: 'linux',
-      backendType: 'pty',
+      backendType: 'tmux',
     })).toEqual({ ok: true, isolated: false });
     expect(evaluateVcMeetingConsumerIsolation({
       sandbox: 'oncall',
       platform: 'linux',
-      backendType: 'pty',
+      backendType: 'tmux',
     })).toEqual(expect.objectContaining({ ok: true, isolated: true }));
   });
 });

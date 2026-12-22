@@ -14,7 +14,7 @@
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { resolveCommand } from '../src/adapters/cli/registry.js';

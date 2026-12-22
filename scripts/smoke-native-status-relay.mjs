@@ -44,7 +44,7 @@ async function runSmoke(binary, imageDigest) {
   assert.equal(process.platform, 'linux', 'the native relay smoke requires Linux');
   assert.equal(process.env.BOTMUX_FENCED_RUN, '1', 'use scripts/fenced-run.ts to launch the smoke');
   assert.ok(binary && /^[a-f0-9]{64}$/.test(imageDigest ?? ''), 'expected a compiled binary and helper SHA-256');
-  const { spawn } = await import('node-pty');
+  const { spawn } = await import('../src/utils/pty.ts');
   const { NATIVE_RELAY_ARGV0, nativeRelayArgv } = await import('../dist/core/program-status-relay-launch.js');
   const root = mkdtempSync(join(tmpdir(), 'botmux-native-relay-smoke-'));
   const plan = JSON.stringify({

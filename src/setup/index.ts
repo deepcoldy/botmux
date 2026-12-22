@@ -3,17 +3,15 @@
  * a fresh machine that just `npm i -g botmux`'d gets tmux + screenshot fonts
  * provisioned without manual setup.
  *
- * - tmux is required (PTY 退役): when it's GENUINELY ABSENT and a bot wants the
- *   tmux backend, cli.ts hard-fails `start`/`restart` (non-zero exit, no pm2
- *   spawn) — see shouldHardFailStartupForMissingTmux. A present-but-broken tmux
- *   degrades gracefully via the per-session worker gate instead. It is only
- *   probed/installed when a configured bot resolves to the tmux backend.
+ * - tmux is preferred. When tmux is missing or its functional probe fails,
+ *   ensureHc() prepares the integrated herdr-core backend automatically;
+ *   startup aborts only when tmux and hc are both unavailable. A present-but-
+ *   broken tmux may still hold live sessions, so reattach wins before fallback.
  * - fonts are nice-to-have: failures only print a warning.
  * - herdr is on-demand: only runs when at least one bot in bots.json has
  *   `backendType: 'herdr'`. Avoids dragging an extra binary onto every host.
- * - hc (herdr-core) is probed, never installed, only when a bot resolves to
- *   `backendType: 'hc'`; see shouldHardFailStartupForMissingHc for when that
- *   blocks startup.
+ * - hc (herdr-core) is also prepared on demand for explicit hc bots and legacy
+ *   pty rows; BOTMUX_HC_BIN remains an exclusive override and never downloads.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -25,8 +23,9 @@ import { getDefaultLocale } from '../i18n/index.js';
 import { ensureFonts, type FontResult } from './ensure-fonts.js';
 import { ensureHerdr, type HerdrResult } from './ensure-herdr.js';
 import { ensureHerdrIntegrations, type HerdrIntegrationResult } from './ensure-herdr-integrations.js';
-import { HC_MIN_VERSION, hcBinaryCandidates, hcBotmuxRoot, probeHcAvailability, type HcAvailability } from './ensure-hc.js';
+import { HC_MIN_VERSION, ensureHc, hcBinaryCandidates, hcBotmuxRoot, probeHcAvailability, type HcAvailability } from './ensure-hc.js';
 import { isBotEntryDisabled } from '../core/bot-entry-disabled.js';
+import { normalizeBackendType } from '../core/backend-type.js';
 import type { CliId } from '../adapters/cli/types.js';
 
 export interface HcDependencyResult {
@@ -55,7 +54,7 @@ export { botmuxFontDir } from './ensure-fonts.js';
  *     session to protect — so refusing to start loses nothing.
  *   - at least one bot actually wants the tmux backend (`anyBotWantsTmux`). A
  *     box whose bots all run pty/herdr/zellij/zmx doesn't need tmux at all.
- *   - the operator hasn't opted into the PTY escape hatch (`BACKEND_TYPE=pty`).
+ *   - integrated hc can be prepared (`hcAvailable`).
  *
  * Crucially we do NOT hard-fail when the binary IS present but its functional
  * probe failed: that probe is the same disposable `tmux new-session` check the
@@ -68,10 +67,12 @@ export function shouldHardFailStartupForMissingTmux(opts: {
   tmuxInstalled: boolean;
   tmuxBinaryPresent: boolean;
   anyBotWantsTmux: boolean;
-  ptyOptIn: boolean;
+  hcAvailable: boolean;
 }): boolean {
-  if (opts.ptyOptIn) return false;
+  if (opts.hcAvailable) return false;
   if (opts.tmuxInstalled) return false;
+  // A present-but-broken tmux may still hold live sessions. Let the daemon
+  // reattach them; the worker applies the joint tmux/hc gate per launch.
   if (opts.tmuxBinaryPresent) return false;
   return opts.anyBotWantsTmux;
 }
@@ -111,7 +112,7 @@ export function selectStartupBotBackends(
   defaultBackend: string | undefined,
 ): Array<string | undefined> {
   return selectEnabledBotEntries(entries)
-    .map(bot => bot.backendType ?? defaultBackend);
+    .map(bot => normalizeBackendType(bot.backendType ?? defaultBackend));
 }
 
 /**
@@ -143,7 +144,7 @@ export function selectActiveSessionBackendsForEnabledBots(
     if (row.status !== 'active') continue;
     const appId = appIdOf(session);
     if (appId && disabledOnlyAppIds.has(appId)) continue;
-    backends.push(typeof row.backendType === 'string' ? row.backendType : undefined);
+    backends.push(normalizeBackendType(row.backendType));
   }
   return backends;
 }
@@ -182,6 +183,15 @@ export function shouldHardFailStartupForMissingHc(opts: {
 export function checkHcDependency(env: NodeJS.ProcessEnv = process.env): HcDependencyResult {
   return {
     availability: probeHcAvailability({ env }),
+    binaryPresent: hcBinaryCandidates(env).some(candidate => existsSync(candidate)),
+  };
+}
+
+/** Prepare the integrated fallback, then return the same dependency snapshot. */
+export async function prepareHcDependency(env: NodeJS.ProcessEnv = process.env): Promise<HcDependencyResult> {
+  const availability = await ensureHc({ env, onLine: line => console.log(`[hc] ${line}`) });
+  return {
+    availability,
     binaryPresent: hcBinaryCandidates(env).some(candidate => existsSync(candidate)),
   };
 }
@@ -227,46 +237,33 @@ function herdrCliIds(): CliId[] {
 /** A bot resolves to hc by its own `backendType`, else BACKEND_TYPE (the built-in default is never hc). */
 function anyBotWantsHc(defaultBackend: string | undefined = process.env.BACKEND_TYPE): boolean {
   return selectEnabledBotEntries(readBotsJsonRaw())
-    .some(bot => (bot.backendType ?? defaultBackend) === 'hc');
+    .some(bot => normalizeBackendType(bot.backendType ?? defaultBackend) === 'hc');
 }
 
 export async function ensureDependencies(options: { tmuxRequired?: boolean } = {}): Promise<DependenciesReport> {
   const platform = detectPlatform();
 
-  // tmux: REQUIRED (PTY 退役) for bots on the tmux backend. PTY is no longer an
-  // automatic fallback, so a host without functional tmux can't start those
-  // sessions unless the operator explicitly opts into the PTY escape hatch
-  // (BACKEND_TYPE=pty). Surface this loudly instead of pretending
-  // "常规对话不受影响" — that was true under the old silent-fallback behavior
-  // and is now misleading. A fleet with no tmux-backend bot neither probes nor
-  // installs it.
+  // tmux remains the default. Any tmux requirement that cannot be satisfied,
+  // and every explicit hc selection, prepares the integrated hc fallback.
   const tmuxRequired = options.tmuxRequired !== false;
   const tmux: TmuxResult = tmuxRequired
     ? await ensureTmux(platform)
     : { installed: false, freshInstall: false, reason: 'not required by configured backends' };
-  const ptyOptIn = (process.env.BACKEND_TYPE ?? '').toLowerCase() === 'pty';
-  if (!tmuxRequired) {
-    // Nothing to report: no configured bot uses the tmux backend.
+  let hc: HcDependencyResult | undefined;
+  if (tmuxRequired && !tmux.installed) {
+    hc = await prepareHcDependency();
+    if (hc.availability.ok) {
+      console.warn('⚠️ 本机 tmux 不可用，已自动兜底使用内置 hc（herdr-core）持久会话后端');
+      console.warn(`    tmux 原因：${tmux.reason ?? '未知'}`);
+    } else {
+      console.error('❌ 本机 tmux 与内置 hc（herdr-core）均不可用');
+      console.error(`    tmux：${tmux.reason ?? '未知'}`);
+      console.error(`    hc：${hc.availability.reason}`);
+    }
   } else if (tmux.installed) {
     if (!tmux.freshInstall) console.log(`✓ tmux ${tmux.version} (existing)`);
-    // Advisory only: a tmux that passed the functional probe keeps working.
     const advice = tmuxRecommendationWarning(tmux.version, getDefaultLocale());
     if (advice) console.warn(advice);
-  } else if (ptyOptIn) {
-    console.warn('');
-    console.warn('⚠️  tmux 不可用，但已显式设置 BACKEND_TYPE=pty —— 将使用 PTY 后端兜底。');
-    console.warn(`    原因：${tmux.reason ?? '未知'}`);
-    console.warn('    注意：PTY 会话不跨 daemon 重启存活，/adopt 与多人 Web 终端不可用。');
-    console.warn('');
-  } else {
-    console.error('');
-    console.error('❌  tmux 不可用，botmux 会话将无法启动。');
-    console.error(`    原因：${tmux.reason ?? '未知'}`);
-    if (tmux.manualCommand) console.error(`    请安装：${tmux.manualCommand}`);
-    console.error('    安装好 tmux 后重试即可。');
-    console.error('    （如确需在没有 tmux 的环境运行，可显式设置环境变量 BACKEND_TYPE=pty 用 PTY 后端兜底，');
-    console.error('      但 PTY 会话不跨 daemon 重启存活，仅作应急。）');
-    console.error('');
   }
 
   // Fonts second — best-effort.
@@ -298,16 +295,13 @@ export async function ensureDependencies(options: { tmuxRequired?: boolean } = {
       console.warn('⚠️  herdr 安装失败，使用 herdr backend 的 bot 将无法启动');
       console.warn(`    原因：${herdr.reason ?? '未知'}`);
       if (herdr.manualCommand) console.warn(`    手动尝试：${herdr.manualCommand}`);
-      console.warn('    临时方案：把对应 bot 的 backendType 改回 "tmux" 或 "pty"');
+      console.warn('    临时方案：把对应 bot 的 backendType 改回 "tmux" 或 "hc"');
       console.warn('');
     }
   }
 
-  let hc: HcDependencyResult | undefined;
-  if (anyBotWantsHc()) {
-    hc = checkHcDependency();
-    reportHcDependency(hc);
-  }
+  if (anyBotWantsHc() && !hc) hc = await prepareHcDependency();
+  if (hc) reportHcDependency(hc);
 
   return { tmux, fonts, herdr, herdrIntegrations, hc };
 }
@@ -318,9 +312,9 @@ export function reportHcDependency(hc: HcDependencyResult): void {
     return;
   }
   console.warn('');
-  console.warn('⚠️  herdr-core 不可用，backendType 为 "hc" 的 bot 新会话将无法启动');
+  console.warn('⚠️  herdr-core 不可用，backendType 为 "hc" 的 bot 新会话将无法启动，tmux 也无法自动兜底');
   console.warn(`    原因：${hc.availability.reason}`);
-  console.warn(`    botmux 不会自动安装 herdr-core：请把 >= ${HC_MIN_VERSION.join('.')} 的二进制放到 ${join(hcBotmuxRoot(), 'bin', 'herdr-core')}、PATH 上，或用 BOTMUX_HC_BIN 指定绝对路径`);
+  console.warn(`    botmux 会释放内嵌版本或下载固定版本到 ${join(hcBotmuxRoot(), 'bin', 'herdr-core')}；也可用 BOTMUX_HC_BIN 指定绝对路径（最低 ${HC_MIN_VERSION.join('.')}）`);
   console.warn('    临时方案：把对应 bot 的 backendType 改回 "tmux"');
   console.warn('');
 }
@@ -346,7 +340,6 @@ export interface BotStartDependencyInput {
   isApiOnly?: boolean;
   /** True on 0->1 transition (no bot daemon currently online). */
   isFirstBotTransition: boolean;
-  ptyOptIn: boolean;
   quiet?: boolean;
   installTimeoutMs?: number;
   /** Skip network font downloads in fenced test runs. */
@@ -364,6 +357,7 @@ export interface BotStartDependencyOverrides {
   ensureHerdr?: typeof ensureHerdr;
   ensureHerdrIntegrations?: typeof ensureHerdrIntegrations;
   checkHcDependency?: typeof checkHcDependency;
+  ensureHc?: typeof ensureHc;
 }
 
 /**
@@ -383,46 +377,53 @@ export async function ensureBotStartDependencies(
   const runEnsureFonts = overrides.ensureFonts ?? ensureFonts;
   const runEnsureHerdr = overrides.ensureHerdr ?? ensureHerdr;
   const runEnsureHerdrIntegrations = overrides.ensureHerdrIntegrations ?? ensureHerdrIntegrations;
-  const runCheckHc = overrides.checkHcDependency ?? checkHcDependency;
+  const runEnsureHc = overrides.ensureHc ?? ensureHc;
 
-  if (input.effectiveBackend === 'tmux' && !input.ptyOptIn) {
+  if (input.effectiveBackend === 'tmux') {
     try {
       const tmux = await runEnsureTmux(undefined, {
         quiet,
         installTimeoutMs,
         aptUpdateTimeoutMs: 30_000,
       });
-      if (shouldHardFailStartupForMissingTmux({
-        tmuxInstalled: tmux.installed,
-        tmuxBinaryPresent: tmux.binaryPresent === true,
-        anyBotWantsTmux: true,
-        ptyOptIn: input.ptyOptIn,
-      })) {
-        const parts = ['tmux 未安装，无法启动默认 tmux 后端的机器人。'];
-        if (tmux.manualCommand) parts.push(`请先安装：${tmux.manualCommand}`);
-        else if (tmux.reason) parts.push(tmux.reason);
-        parts.push('或在应急场景设置 BACKEND_TYPE=pty（或将机器人 backendType 设为 "pty"）。');
-        return {
-          ok: false,
-          reason: 'dependency_missing',
-          message: parts.join(' '),
-        };
+      if (!tmux.installed) {
+        const hc = await runEnsureHc({ onLine: line => { if (!quiet) console.log(`[hc] ${line}`); } });
+        if (!hc.ok && shouldHardFailStartupForMissingTmux({
+          tmuxInstalled: false,
+          tmuxBinaryPresent: tmux.binaryPresent === true,
+          anyBotWantsTmux: true,
+          hcAvailable: false,
+        })) {
+          return {
+            ok: false,
+            reason: 'dependency_missing',
+            message: `tmux 与内置 hc（herdr-core）均不可用：tmux=${tmux.reason ?? '未知'}；hc=${hc.reason}`,
+          };
+        }
       }
-    } catch {
-      // Internal probe errors degrade gracefully to per-session checks (PR#249).
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'dependency_missing',
+        message: `tmux/hc 依赖准备失败：${err instanceof Error ? err.message : String(err)}`,
+      };
     }
   } else if (input.effectiveBackend === 'hc') {
     try {
-      const hc = runCheckHc();
-      if (!hc.availability.ok && !hc.binaryPresent) {
+      const hc = await runEnsureHc({ onLine: line => { if (!quiet) console.log(`[hc] ${line}`); } });
+      if (!hc.ok) {
         return {
           ok: false,
           reason: 'dependency_missing',
-          message: `herdr-core (hc) 不可用：${hc.availability.reason}。请安装 >= ${HC_MIN_VERSION.join('.')} 到 ${join(hcBotmuxRoot(), 'bin', 'herdr-core')}、PATH 或通过 BOTMUX_HC_BIN 指定路径。`,
+          message: `herdr-core (hc) 不可用：${hc.reason}。botmux 会自动准备固定版本到 ${join(hcBotmuxRoot(), 'bin', 'herdr-core')}；也可用 BOTMUX_HC_BIN 指定路径。`,
         };
       }
-    } catch {
-      // Probe exception is non-fatal.
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'dependency_missing',
+        message: `herdr-core (hc) 准备失败：${err instanceof Error ? err.message : String(err)}`,
+      };
     }
   } else if (input.effectiveBackend === 'herdr') {
     try {

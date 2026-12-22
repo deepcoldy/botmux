@@ -16,6 +16,7 @@
  * constants), so the scenarios run concurrently.
  */
 import { type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -99,9 +100,9 @@ function startWorker(
 
   const logs: string[] = [];
   const notices: string[] = [];
-  const sessionId = `grokstartup${name}${Date.now().toString(36)}`;
-  // Node, not the current runtime: node-pty under Bun closes the master on the
-  // first EAGAIN (see test/helpers/ts-runner.ts nodeTsRunnerPrefix).
+  // The first eight characters name both the pane and its private tmux server.
+  // A timestamp prefix collides when the concurrent fixtures start in one ms.
+  const sessionId = `${randomUUID()}-grok-${name}`;
   const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
     cwd: resolve('.'),
     env: {
@@ -111,6 +112,7 @@ function startWorker(
       GROK_HOME: grokHome,
       SESSION_DATA_DIR: root,
       BOTMUX_SESSION_ID: sessionId,
+      BOTMUX_TMUX_SOCKET: `grok-${sessionId.slice(0, 8)}`,
       LARK_APP_ID: 'app_grok_startup',
       LARK_APP_SECRET: 'secret',
       ...extraEnv,
@@ -134,7 +136,7 @@ function startWorker(
     workingDir: work,
     cliId: 'grok',
     cliPathOverride: fake,
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     larkAppId: 'app_grok_startup',
     larkAppSecret: 'secret',

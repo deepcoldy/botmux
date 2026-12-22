@@ -48,7 +48,7 @@ it('finish(succeeded) keeps the retired row closed: a new group message starts f
   bot.resolvedAllowedUsers = ['ou_fixture'];
   store.init(APP); initSessionGroups(APP); pool.setActiveSessionsRegistry(active);
   const session = store.createSession(CHAT, 'om_original', 'recycle group fixture', 'group', 'chat');
-  Object.assign(session, { larkAppId: APP, workingDir: workspace, backendType: 'pty', cliId: 'claude-code', cliSessionId: 'cli-native-original' }); store.updateSession(session);
+  Object.assign(session, { larkAppId: APP, workingDir: workspace, backendType: 'riff', cliId: 'claude-code', cliSessionId: 'cli-native-original' }); store.updateSession(session);
   const ds = { session, larkAppId: APP, chatId: CHAT, chatType: 'group', scope: 'chat', workingDir: workspace,
     worker: null, workerPort: null, workerToken: null, lastMessageAt: 1, lastScreenStatus: 'idle' } as DaemonSession;
   active.set(activeSessionKey(ds), ds);

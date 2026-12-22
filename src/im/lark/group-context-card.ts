@@ -511,6 +511,9 @@ function normalizeActionLabel(raw: string): string {
  *  a hand-maintained string list. */
 const DESKTOP_ACTION_I18N_KEYS = [
   'card.btn.open_terminal',
+  // #5921：流式状态卡改用精简文案 card.btn.terminal，必须一并纳入，否则
+  // analyzeCardValue 会把这个带链接的运行时控件当成未知动作 / 作者内容。
+  'card.btn.terminal',
   'card.btn.open_writable_terminal',
   'card.btn.get_write_link',
   'card.btn.close_session',

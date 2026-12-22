@@ -126,7 +126,7 @@ function startReplayWorker(terminalDelayMs: number) {
     cliPathOverride: fakeTraex,
     cliSessionId: tape.nativeSessionId,
     resume: true,
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     larkAppId: 'app_test',
     larkAppSecret: 'secret',

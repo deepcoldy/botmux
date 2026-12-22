@@ -162,7 +162,7 @@ process.stdin.on('data', chunk => {
     cliId: 'claude-code',
     cliPathOverride: fakeClaude,
     cliSessionId,
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     resume: true,
     larkAppId: 'app_test',

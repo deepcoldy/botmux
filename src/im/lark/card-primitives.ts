@@ -56,13 +56,17 @@ export function larkMdDiv(content: string): { tag: 'div'; text: { tag: 'lark_md'
   return { tag: 'div', text: { tag: 'lark_md', content } };
 }
 
-/** 回调按钮：`{ tag, text, type, value }`（点击回传 value 给 card.action.trigger）。 */
+export interface CardButtonConfirm { title: PlainText; text: PlainText }
+
+/** 回调按钮：`{ tag, text, type, value[, confirm] }`（点击回传 value 给
+ *  card.action.trigger）。confirm 使用飞书原生二次确认弹窗；省略时不新增任何键。 */
 export function callbackButton(
   text: string,
   type: string,
   value: Record<string, unknown>,
-): { tag: 'button'; text: PlainText; type: string; value: Record<string, unknown> } {
-  return { tag: 'button', text: plainText(text), type, value };
+  confirm?: CardButtonConfirm,
+): { tag: 'button'; text: PlainText; type: string; value: Record<string, unknown>; confirm?: CardButtonConfirm } {
+  return { tag: 'button', text: plainText(text), type, value, ...(confirm ? { confirm } : {}) };
 }
 
 /** 链接按钮：`{ tag, text, type, multi_url }`（点击直接打开 URL，不回调）。 */

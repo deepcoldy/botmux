@@ -18,7 +18,7 @@
  * Run:  pnpm vitest run test/coco-streaming.e2e.ts
  */
 import { describe, it, expect, afterEach } from 'vitest';
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
 import { createCocoAdapter } from '../src/adapters/cli/coco.js';

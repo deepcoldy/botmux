@@ -117,6 +117,7 @@ console.log((r.stdout ?? '').trim().split('\\n').pop());
     const run = runInPrivateMountNs(`${PRELUDE}
 import { writeFileSync } from 'node:fs';
 import { spawnNodeTsScript } from './test/helpers/ts-runner.js';
+import { privateNamespaceTmuxEnv, settlePrivateNamespaceTmux } from './test/helpers/private-namespace-tmux.js';
 const base = ${JSON.stringify(base)};
 const work = join(base, 'work');
 mkdirSync(work);
@@ -127,16 +128,20 @@ mkdirSync(join(tree, 'root'), { recursive: true });
 writeFileSync(join(tree, 'scratch.json'), JSON.stringify({ v: 1, sid: 'storage-switched', storage: 'disk', lower: '/',
   merged: join(tree, 'root'), upper: join(tree, 'upper'), work: join(tree, 'work'), subs: [], createdAt: 1 }));
 const messages = [];
+const { tmuxRoot, env: workerEnv } = privateNamespaceTmuxEnv(base, {
+  ...process.env, HOME: join(base, 'home'), SESSION_DATA_DIR: dataDir, BOTMUX_SANDBOX: 'scratch', BOTMUX_NO_CLAIM: '1',
+});
 const worker = spawnNodeTsScript('src/worker.ts', [], {
-  env: { ...process.env, HOME: join(base, 'home'), SESSION_DATA_DIR: dataDir, BOTMUX_SANDBOX: 'scratch', BOTMUX_NO_CLAIM: '1' },
+  env: workerEnv,
   stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
 });
 worker.on('message', m => messages.push(m));
 worker.send({ type: 'init', sessionId: 'storage-switched', chatId: 'oc_fixture', rootMessageId: 'om_fixture', workingDir: work,
-  cliId: 'claude-code', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', larkAppId: 'app_test', larkAppSecret: 'fixture-secret' });
+  cliId: 'claude-code', cliPathOverride: '/bin/true', backendType: 'tmux', prompt: '', larkAppId: 'app_test', larkAppSecret: 'fixture-secret' });
 const deadline = Date.now() + 45_000;
 while (Date.now() < deadline && !messages.some(m => m.type === 'ready' || m.type === 'error')) await new Promise(r => setTimeout(r, 100));
 worker.kill('SIGKILL');
+settlePrivateNamespaceTmux(tmuxRoot, base, workerEnv);
 console.log(JSON.stringify({ errors: messages.filter(m => m.type === 'error').map(m => m.message), ready: messages.some(m => m.type === 'ready') }));
 `, { tmpfs: [base], env, timeoutMs: 90_000 });
     const result = lastJsonLine<{ errors: string[]; ready: boolean }>(run);
