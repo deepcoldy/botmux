@@ -317,6 +317,35 @@ describe('an input that really is lost', () => {
     expect(w.warned()).toEqual([]);
   });
 
+  it('does not clear peer ambiguity when our late enqueue triggers the abandonment drop', async () => {
+    // Two textless peers predate this write; one unlocatable remove leaves an
+    // unresolved count and one real peer ahead of us. The turn ends just after
+    // our write, and OUR enqueue lands past the 20s grace. observe(enqueue)
+    // runs dropAbandoned before inserting that enqueue, so a guard that only
+    // looks for a maybeOurs item already in the mirror misses the ambiguity.
+    const w = worker();
+    const at = (offsetMs: number, event: Record<string, unknown>): void =>
+      append({ ...event, timestamp: new Date(T0 + offsetMs).toISOString() });
+    at(-40_000, { type: 'queue-operation', operation: 'enqueue' });
+    at(-39_000, { type: 'queue-operation', operation: 'enqueue' });
+    at(-38_000, { type: 'queue-operation', operation: 'remove', reason: 'absorbed_mid_turn', content: 'peer A' });
+    user(FIRST);
+    await w.send('second', SECOND_TEXT);
+    // Explicit event times: turn end at +1s, our textless enqueue at +21s
+    // (past the grace, inside the 60s enqueue window), peer dequeue at +22s.
+    at(1_000, { type: 'system', subtype: 'turn_duration' });
+    at(21_000, { type: 'queue-operation', operation: 'enqueue' });
+    at(22_000, { type: 'queue-operation', operation: 'dequeue' });
+    // Cross the grace and several 20s recheck beats.
+    await pass(60 * SECOND);
+    expect(w.warned()).toEqual([]);
+    // The peer dequeue already consumed the front slot; our text lands later.
+    user(SECOND_TEXT);
+    await pass(MINUTE);
+    expect(w.confirmed).toEqual(['second']);
+    expect(w.warned()).toEqual([]);
+  });
+
   it('still reports at the hold limit when an ambiguous queue never resolves', async () => {
     const w = worker();
     user(FIRST);
