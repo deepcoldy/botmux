@@ -31619,6 +31619,7 @@ function forkWorkerPrepared(
   const effectiveInstanceBinding = effectiveCodexInstanceBinding(ds.session.cliInstanceBinding, ds.session);
   initMsg = {
     type: 'init',
+    ...(isCodexAppCliId(agentCfg.cliId) ? { managedOriginAckGeneration: workerGeneration } : {}),
     ...internalTaskWorkerInitFlags(ds),
     ...(botCfg.internalTaskExecution?.enabled ? { internalParentWaitEnabled: true as const } : {}),
     sessionTmpRoot: pinSessionTempRoot(ds, opts.reattachLiveBackend === true || isSharedAdoptSession(ds)),
@@ -43983,12 +43984,33 @@ function setupWorkerHandlers(
       }
 
       case 'managed_turn_origin': {
-        if (ds.worker !== worker) {
+        const acknowledge = (ok: boolean, error?: string): void => {
+          if (!msg.requestId) return;
+          try {
+            worker.send({
+              type: 'managed_turn_origin_applied',
+              sessionId: msg.sessionId,
+              requestId: msg.requestId,
+              workerGeneration: msg.workerGeneration ?? 0,
+              ...(msg.turnId ? { turnId: msg.turnId } : {}),
+              ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+              capability: msg.capability,
+              ok,
+              ...(error ? { error } : {}),
+            } satisfies DaemonToWorker);
+          } catch {
+            // A disconnected worker cannot acquire the submission barrier; its
+            // bounded wait fails closed without affecting the daemon.
+          }
+        };
+        if (ds.worker !== worker || (msg.requestId && msg.workerGeneration !== workerGeneration)) {
           logger.warn(`[${t}] Ignored managed_turn_origin from stale worker generation`);
+          acknowledge(false, 'stale_worker_generation');
           break;
         }
         if (msg.sessionId !== ds.session.sessionId) {
           logger.warn(`[${t}] Dropped managed_turn_origin with mismatched sessionId`);
+          acknowledge(false, 'session_mismatch');
           break;
         }
         // flushPrimary() can resume publications out of order across turns as
@@ -44014,6 +44036,7 @@ function setupWorkerHandlers(
           if (publicationSequence <= order.highestSequence
             || publicationSequence <= (executionPublication?.revokedSequence ?? 0)) {
             logger.warn(`[${t}] Dropped managed_turn_origin with a non-increasing authenticated publication sequence`);
+            acknowledge(false, 'non_increasing_publication');
             break;
           }
           // Advance at the authenticated boundary, before any later validation
@@ -44028,6 +44051,7 @@ function setupWorkerHandlers(
         if (revokedCaps && revokedCaps.workerGeneration === ds.workerGeneration
           && revokedCaps.tokens.has(msg.capability)) {
           logger.warn(`[${t}] Dropped managed_turn_origin whose capability was already revoked in this worker generation`);
+          acknowledge(false, 'capability_revoked');
           break;
         }
         // A publication can be newer than the capability the terminal happened
@@ -44045,6 +44069,7 @@ function setupWorkerHandlers(
           && currentOrigin.dispatchAttempt === msg.dispatchAttempt;
         if (exactExecutionTerminal && !sameBackgroundHeldOrigin) {
           logger.warn(`[${t}] Dropped managed_turn_origin for a terminal execution in this worker generation`);
+          acknowledge(false, 'execution_terminal');
           break;
         }
         // Isolated children use one stable per-session pathname visible through
@@ -44057,6 +44082,7 @@ function setupWorkerHandlers(
           if (!/^[a-f0-9]{64}$/.test(msg.originChannelId)) {
             ds.managedTurnOrigin = undefined;
             logger.error(`[${t}] Refused managed origin publication with an invalid pane channel`);
+            acknowledge(false, 'invalid_origin_channel');
             break;
           }
           try {
@@ -44087,6 +44113,7 @@ function setupWorkerHandlers(
           } catch (err) {
             ds.managedTurnOrigin = undefined;
             logger.error(`[${t}] Failed to publish daemon-owned managed origin capability: ${err instanceof Error ? err.message : String(err)}`);
+            acknowledge(false, 'capability_write_failed');
             break;
           }
         }
@@ -44165,6 +44192,13 @@ function setupWorkerHandlers(
           && !['succeeded', 'failed', 'cancelled'].includes(sessionController!.store.execution(sessionController!.ref, admitted.executionId)!.phase)) {
           cb.onManagedTurnOrigin?.(ds, admitted.turnId);
         }
+        const applied = ds.managedTurnOrigin;
+        const appliedExact = ds.worker === worker
+          && ds.workerGeneration === workerGeneration
+          && applied?.capability === msg.capability
+          && applied.turnId === msg.turnId
+          && applied.dispatchAttempt === msg.dispatchAttempt;
+        acknowledge(appliedExact, appliedExact ? undefined : 'origin_not_current');
         break;
       }
 
@@ -49380,6 +49414,7 @@ function forkAdoptWorkerUnmetered(
   }
   initMsg = {
     type: 'init',
+    ...(isCodexAppCliId(adoptedCliId) ? { managedOriginAckGeneration: workerGeneration } : {}),
     ...internalTaskWorkerInitFlags(ds),
     sessionTmpRoot: pinSessionTempRoot(ds, true),
     sessionId: ds.session.sessionId,

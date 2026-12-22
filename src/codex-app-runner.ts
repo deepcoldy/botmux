@@ -631,7 +631,7 @@ try {
 let controlSeq = 0;
 let controlAckedSeq = 0;
 let controlSentThrough = 0;
-const controlQueue: Array<{ seq: number; kind: string; payload: JsonObject }> = [];
+const controlQueue: Array<{ seq: number; kind: string; payload: JsonObject; onAck?: () => void }> = [];
 let controlFatal = false;
 let controlSocket: Socket | undefined;
 let controlChallenge: string | undefined;
@@ -752,7 +752,9 @@ function connectControlSocket(): void {
         flushControlQueue();
       } else if (action.type === 'ack' && controlAccepted) {
         if (action.seq > controlAckedSeq) controlAckedSeq = action.seq;
-        while (controlQueue[0] && controlQueue[0].seq <= controlAckedSeq) controlQueue.shift();
+        while (controlQueue[0] && controlQueue[0].seq <= controlAckedSeq) {
+          controlQueue.shift()!.onAck?.();
+        }
       } else if (action.type === 'guide_queue' && controlSupportsTurnInterrupt) {
         const epoch = activeTurn?.epoch;
         const guide = action.turnEpoch === epoch ? tryAdmitSteer(action.tailId) : Promise.resolve(false);
@@ -781,14 +783,14 @@ function connectControlSocket(): void {
   });
 }
 
-function emitMarker(kind: string, payload: JsonObject): void {
+function emitMarker(kind: string, payload: JsonObject, onAck?: () => void): void {
   if (controlQueue.length >= CONTROL_QUEUE_MAX_RECORDS) {
     controlFatal = true;
     console.error('Codex App control queue exceeded its fail-closed bound');
     process.exit(2);
     return;
   }
-  controlQueue.push({ seq: ++controlSeq, kind, payload });
+  controlQueue.push({ seq: ++controlSeq, kind, payload, onAck });
   flushControlQueue();
 }
 
@@ -1134,17 +1136,25 @@ const TURN_ACTIVITY_MARKER_MIN_INTERVAL_MS = 5_000;
  * notifications can arrive many times per second; submitted/completed edges
  * are always emitted.
  */
-function emitTurnActivity(turn: ActiveTurn, phase: 'submitted' | 'progress' | 'completed', force = false): void {
+function emitTurnActivity(
+  turn: ActiveTurn,
+  phase: 'submitted' | 'progress' | 'completed',
+  force = false,
+): void | Promise<void> {
   const atMs = Date.now();
-  if (!force && atMs - turn.lastActivityMarkerAtMs < TURN_ACTIVITY_MARKER_MIN_INTERVAL_MS) return;
+  if (phase === 'progress' && !force && atMs - turn.lastActivityMarkerAtMs < TURN_ACTIVITY_MARKER_MIN_INTERVAL_MS) return;
   turn.lastActivityMarkerAtMs = atMs;
-  const replyTurnId = phase === 'progress' ? replyOwner(turn)?.replyTurnId : undefined;
-  emitMarker('activity', {
+  const replyTurnId = phase === 'completed' ? undefined : replyOwner(turn)?.replyTurnId;
+  const payload = {
     phase,
     atMs,
     ...(replyTurnId ? { replyTurnId } : {}),
     ...(turn.nativeTurnId ? { turnId: turn.nativeTurnId } : {}),
-  });
+  };
+  if (phase === 'submitted' && replyTurnId) {
+    return new Promise<void>(resolve => emitMarker('activity', payload, resolve));
+  }
+  emitMarker('activity', payload);
 }
 
 function publishTurnThinking(turn: ActiveTurn, method: string, params: JsonObject): void {
@@ -3178,9 +3188,10 @@ async function runTurn(message: QueuedInput): Promise<void> {
     turn.startResponsePending = true;
   }
   activeTurn = turn;
-  // This edge proves the runner decoded and dequeued Botmux's control line,
-  // even if app-server stalls before acknowledging turn/start.
-  emitTurnActivity(turn, 'submitted', true);
+  // The worker processes signed records in order, including the previous
+  // final. Tools can run as soon as turn/start is sent, so wait for the
+  // worker to publish this dispatch's identity before crossing that boundary.
+  await emitTurnActivity(turn, 'submitted');
   let built = buildCodexAppTurnStartParams({
     threadId: tid,
     cwd: args.cwd,

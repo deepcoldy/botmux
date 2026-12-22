@@ -1596,7 +1596,7 @@ it('creates after same-turn revoke/republication without reviving the busy hint'
   h.ds.activeInteractiveTurn = { turnId: 'om_kickoff', caller: {
     senderType: 'user', requestLarkAppId: 'cli_target', requestUserOpenId: 'ou_user_target',
   } };
-  const scope = { ds: h.ds, worker, t: 'test', botCfg: {}, randomBytes,
+  const scope = { ds: h.ds, worker, workerGeneration: h.ds.workerGeneration, t: 'test', botCfg: {}, randomBytes,
     logger: { warn: vi.fn(), error: vi.fn() },
     currentGatewayCallerOpenId: (ds: any, turnId: string) => pickTurnReplyTarget(ds.session, turnId)?.senderOpenId,
     currentTurnProcessIdentities: () => undefined,
