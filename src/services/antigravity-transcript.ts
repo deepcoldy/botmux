@@ -1207,6 +1207,29 @@ export function hasAntigravityPendingTasks(state: AntigravityTranscriptState): b
     || hasUnresolvedRecoveredTask(state);
 }
 
+/** Shared-server (`agy-connect`) write admission guard: a predecessor turn
+ *  whose native attribution has not settled yet. A new explicit USER_INPUT
+ *  while any of these is set is judged `antigravity_shared_turn_overlap` by
+ *  the drainer's `unresolvedPredecessor`/`blockSharedTurn` logic.
+ *
+ *  The transient fields (`sourceTurnId`/`hasOpenTurn`/`provisionalFinal`/
+ *  `endedWithError`) are dropped by `clearAntigravityTranscriptTurnState` once
+ *  the trailing final or terminal settles, so the queue re-drives then.
+ *  `sharedTurnAttributionBlocked` is the sticky fail-stop boundary: it also
+ *  vetoes admission, but its release needs reconnect/convergence recovery
+ *  rather than a plain idle edge. */
+export function hasUnresolvedAntigravitySharedPredecessor(
+  state: AntigravityTranscriptState | undefined,
+): boolean {
+  return !!state && !!(
+    state.sourceTurnId
+    || state.hasOpenTurn
+    || state.provisionalFinal
+    || state.endedWithError
+    || state.sharedTurnAttributionBlocked
+  );
+}
+
 /** Clear orphaned turn-blocking background waits while preserving standing
  *  daemon tracking, cursor provenance, and any held provisional final. Used
  *  only after Antigravity's own `conversation_summaries.db` confirms the
