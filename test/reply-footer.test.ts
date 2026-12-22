@@ -7,7 +7,7 @@ const D = REPLY_FOOTER_SESSION_NAME_DELIMITER;
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
 import { markGroupContextCardPurpose, projectGroupContextCard } from '../src/im/lark/group-context-card.js';
 import { buildTurnTerminalFooterPatch } from '../src/im/lark/card-builder.js';
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter, replyFooterTemplateRequirements, selectFooterUsageFields } from '../src/services/reply-footer.js';
+import { REPLY_FOOTER_KEYS, normalizeReplyFooter, projectSendUsageSnapshot, replyFooterTemplateRequirements, selectFooterUsageFields } from '../src/services/reply-footer.js';
 import { t } from '../src/i18n/index.js';
 
 const facts: CardUsageSnapshot = {
@@ -695,5 +695,57 @@ describe('reply footer tokens, custom template, and per-reply extra', () => {
     expect(gated.tokens).toEqual({ in: 10, out: 2 });
     expect(gated.cost).toEqual({ amount: 1, currency: 'usd' });
     expect((gated as any).credits).toBeUndefined();
+  });
+
+  it('projects a legacy /usage IPC snapshot through the same gate while keeping runtime identity', () => {
+    // Regression: a successful old-daemon `/usage` response (no /reply-render-
+    // snapshot) used to be returned verbatim, bypassing extension merge and the
+    // context/quota leak gate. The IPC transform must preserve identity but gate
+    // hidden metrics exactly like the offline fallback.
+    const legacy: any = {
+      context: { usedTokens: 100, windowTokens: 1000, percentUsed: 10 },
+      quota: { fiveHourPercent: 90 },
+      tokens: { in: 10, out: 2 },
+      cost: { amount: 0.93, currency: 'usd' },
+      credits: 1.5,
+      extensionSegments: ['team-pro'],
+      model: 'gpt-5',
+      reasoningEffort: 'high',
+      reasoningEffortSource: 'selected',
+      modelBackendVariant: 'max',
+    };
+    const runtime = { model: 'gpt-5', reasoningEffort: 'high' };
+
+    // Default selective gate (streaming/off, no tokens/cost/extras requested).
+    const stripped = projectSendUsageSnapshot(legacy, runtime, {
+      fullUsage: false, includeTokens: false, includeCost: false, includeExtras: false,
+    });
+    expect(stripped.context).toBeNull();
+    expect((stripped as any).quota).toBeUndefined();
+    expect(stripped.tokens).toBeNull();
+    expect((stripped as any).cost).toBeUndefined();
+    expect((stripped as any).credits).toBeUndefined();
+    expect((stripped as any).extensionSegments).toBeUndefined();
+    // Runtime identity from the daemon snapshot survives.
+    expect(stripped.model).toBe('gpt-5');
+    expect((stripped as any).reasoningEffortSource).toBe('selected');
+    expect((stripped as any).modelBackendVariant).toBe('max');
+
+    // Extras requested keeps credits/extension but still hides context/quota.
+    const extras = projectSendUsageSnapshot(legacy, runtime, {
+      fullUsage: false, includeTokens: false, includeCost: false, includeExtras: true,
+    });
+    expect(extras.context).toBeNull();
+    expect((extras as any).quota).toBeUndefined();
+    expect(extras.credits).toBe(1.5);
+    expect(extras.extensionSegments).toEqual(['team-pro']);
+
+    // Full usage (usageDisplay=footer or template needsContext) passes through.
+    const full = projectSendUsageSnapshot(legacy, runtime, {
+      fullUsage: true, includeTokens: false, includeCost: false, includeExtras: false,
+    });
+    expect(full.context?.percentUsed).toBe(10);
+    expect((full as any).quota.fiveHourPercent).toBe(90);
+    expect(full.extensionSegments).toEqual(['team-pro']);
   });
 });

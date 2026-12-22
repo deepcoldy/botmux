@@ -216,17 +216,45 @@ export function parseReplyFooterEnv(value: string | undefined): ReplyFooterPrefe
 export function selectFooterUsageFields(
   full: Pick<CardUsageSnapshot, 'tokens' | 'cost' | 'credits' | 'extensionSegments'>,
   opts: { includeTokens?: boolean; includeCost?: boolean; includeExtras?: boolean },
-): Pick<CardUsageSnapshot, 'context' | 'tokens'>
-  & Partial<Pick<CardUsageSnapshot, 'cost' | 'credits' | 'extensionSegments'>> {
+): Pick<CardUsageSnapshot, 'context' | 'quota' | 'tokens' | 'cost' | 'credits' | 'extensionSegments'> {
   return {
+    // Selective reply-footers never carry context occupancy or account quota;
+    // explicit undefined keys also neutralize the same fields when this projection
+    // is spread over a legacy/old-daemon snapshot that still contains them.
     context: null,
+    quota: undefined,
     tokens: opts.includeTokens ? full.tokens : null,
-    ...(opts.includeCost && full.cost ? { cost: full.cost } : {}),
-    ...(opts.includeExtras && typeof full.credits === 'number' ? { credits: full.credits } : {}),
-    ...(opts.includeExtras && Array.isArray(full.extensionSegments) && full.extensionSegments.length > 0
-      ? { extensionSegments: full.extensionSegments }
-      : {}),
+    cost: opts.includeCost && full.cost ? full.cost : undefined,
+    credits: opts.includeExtras && typeof full.credits === 'number' ? full.credits : undefined,
+    extensionSegments: opts.includeExtras && Array.isArray(full.extensionSegments) && full.extensionSegments.length > 0
+      ? full.extensionSegments
+      : undefined,
   };
+}
+
+/**
+ * Project a snapshot received from the daemon `/usage` IPC (including a legacy
+ * daemon that still returns full context/quota and no extension segments) for
+ * the `botmux send` reply footer. Runtime identity fields on the snapshot
+ * (model/effort/variant/display name) are preserved; only the gated metric
+ * fields are neutralized. `fullUsage` (usageDisplay=footer or template needs
+ * context) passes the snapshot through unchanged.
+ */
+export function projectSendUsageSnapshot(
+  snapshot: CardUsageSnapshot,
+  runtime: Pick<CardUsageSnapshot, 'model' | 'reasoningEffort'>,
+  opts: { fullUsage: boolean; includeTokens: boolean; includeCost: boolean; includeExtras: boolean },
+): CardUsageSnapshot {
+  if (opts.fullUsage) return { ...runtime, ...snapshot };
+  return {
+    ...runtime,
+    ...snapshot,
+    ...selectFooterUsageFields(snapshot, {
+      includeTokens: opts.includeTokens,
+      includeCost: opts.includeCost,
+      includeExtras: opts.includeExtras,
+    }),
+  } as CardUsageSnapshot;
 }
 
 /** One effective policy for every footer block, including actions and custom cards. */

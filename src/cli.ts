@@ -8958,6 +8958,26 @@ function findDaemon(larkAppId?: string): DaemonDescriptorLite | null {
 /** Prefer the resident daemon's incremental transcript cache. Older/offline
  * daemons and isolated environments fall back to the local reader; either path
  * degrades to explicit unavailable facts without blocking the reply. */
+/** Merge bot-level cardFooterExtension segments into a send usage snapshot.
+ *  Shared by the legacy `/usage` IPC branch and the offline transcript fallback
+ *  so an old daemon response without extensionSegments is still enriched.
+ *  Cache-only/non-blocking and best-effort; a cold producer leaves the snapshot
+ *  untouched (so a current daemon's already-present segments are preserved). */
+function mergeSendBotExtension(snapshot: CardUsageSnapshot, larkAppId: string | undefined): CardUsageSnapshot {
+  try {
+    if (!larkAppId) return snapshot;
+    const bot = getBot(larkAppId);
+    if (!bot) return snapshot;
+    return mergeCardFooterExtensionSegments(
+      snapshot,
+      { larkAppId, cliId: bot.config.cliId, botName: bot.config.name },
+      bot.config.cardFooterExtension,
+    ) as CardUsageSnapshot;
+  } catch {
+    return snapshot;
+  }
+}
+
 async function readCardUsageSnapshotForSend(
   session: SessionData,
   larkAppId: string,
@@ -8967,6 +8987,17 @@ async function readCardUsageSnapshotForSend(
     ...(session.model?.trim() ? { model: session.model.trim() } : {}),
     ...(session.reasoningEffort?.trim() ? { reasoningEffort: session.reasoningEffort.trim() } : {}),
   };
+  // Resolve footer policy once; both the legacy `/usage` IPC branch and the
+  // offline fallback must apply the same leakage projection / extras gating.
+  const footerPolicy = larkAppId
+    ? resolveReplyFooterPolicy(resolveReplyFooterPreferences(larkAppId))
+    : resolveReplyFooterPolicy();
+  const showFooterUsage = resolveUsageDisplay(larkAppId) === 'footer'
+    || (footerPolicy.usage && footerPolicy.templateReqs.needsContext);
+  const showFooterTokens = footerPolicy.tokens;
+  const showFooterExtras = footerPolicy.usage && footerPolicy.templateReqs.needsExtras;
+  const costDisplay = larkAppId ? resolveCostDisplay(larkAppId) : DEFAULT_COST_DISPLAY;
+
   let daemonPort: number | undefined;
   try {
     daemonPort =
@@ -8985,7 +9016,20 @@ async function readCardUsageSnapshotForSend(
       if (response.ok) {
         const body = await response.json() as { usage?: unknown };
         const normalized = normalizeCardUsageSnapshot(body.usage);
-        if (normalized) return { ...configuredRuntime, ...normalized };
+        if (normalized) {
+          // A current daemon already projected + merged extensions; a legacy
+          // daemon may return full metrics without extensionSegments. Enrich and
+          // re-project through the same gate as the offline fallback so a legacy
+          // `/usage` response cannot leak context/quota or drop `{extension}`.
+          // Runtime identity on the snapshot is preserved by the helper.
+          const withExtension = mergeSendBotExtension(normalized, larkAppId || session.larkAppId);
+          return projectSendUsageSnapshot(withExtension, configuredRuntime, {
+            fullUsage: showFooterUsage,
+            includeTokens: showFooterTokens && Boolean(withExtension.tokens),
+            includeCost: costDisplay !== 'off' && Boolean(withExtension.cost),
+            includeExtras: showFooterExtras,
+          });
+        }
       }
     } catch {
       // No host secret, old daemon, timeout, or transient IPC failure: use the
@@ -9000,14 +9044,6 @@ async function readCardUsageSnapshotForSend(
   // `replyFooterTokens`, or `replyFooterTemplate` requests specific metrics,
   // session cost and/or cumulative tokens still surface without leaking hidden
   // context/quota.
-  const footerPolicy = larkAppId
-    ? resolveReplyFooterPolicy(resolveReplyFooterPreferences(larkAppId))
-    : resolveReplyFooterPolicy();
-  const showFooterUsage = resolveUsageDisplay(larkAppId) === 'footer'
-    || (footerPolicy.usage && footerPolicy.templateReqs.needsContext);
-  const showFooterTokens = footerPolicy.tokens;
-  const showFooterExtras = footerPolicy.usage && footerPolicy.templateReqs.needsExtras;
-  const costDisplay = larkAppId ? resolveCostDisplay(larkAppId) : DEFAULT_COST_DISPLAY;
   if (!showFooterUsage && costDisplay === 'off' && !showFooterTokens && !showFooterExtras) {
     return configuredRuntime;
   }
@@ -9074,17 +9110,7 @@ async function readCardUsageSnapshotForSend(
     // Mirror the daemon snapshot reader: merge bot-level cardFooterExtension
     // segments so the offline/old-daemon fallback can render `{extension}` (and
     // the default extension row). Cache-only/non-blocking; best-effort.
-    const mergedWithExtension = (() => {
-      try {
-        const extBot = larkAppId ? getBot(larkAppId) : undefined;
-        if (!extBot) return merged;
-        return mergeCardFooterExtensionSegments(
-          merged,
-          { larkAppId: resolvedLarkAppId ?? larkAppId, cliId: extBot.config.cliId, botName: extBot.config.name },
-          extBot.config.cardFooterExtension,
-        );
-      } catch { return merged; }
-    })();
+    const mergedWithExtension = mergeSendBotExtension(merged, resolvedLarkAppId ?? larkAppId);
     if (!showFooterUsage) {
       return {
         ...configuredRuntime,
@@ -12775,7 +12801,7 @@ import { noteReplyFooterHomeMessage, replyCardRecordBelongsToHome, setReplyFoote
 import { takeLarkDeliveryTarget } from './im/lark/delivery-target.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { currentBotIsApiOnly } from './cli/api-only-gate.js';
-import { normalizeReplyFooterExtra, parseReplyFooterEnv, REPLY_FOOTER_EXTRA_MAX_CHARS, resolveReplyFooterPolicy, selectFooterUsageFields } from './services/reply-footer.js';
+import { normalizeReplyFooterExtra, parseReplyFooterEnv, projectSendUsageSnapshot, REPLY_FOOTER_EXTRA_MAX_CHARS, resolveReplyFooterPolicy, selectFooterUsageFields } from './services/reply-footer.js';
 import { isCardCostCurrency, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from './services/model-pricing.js';
 import { withModelDisplayName } from './services/model-display-name.js';
 import { config } from './config.js';
