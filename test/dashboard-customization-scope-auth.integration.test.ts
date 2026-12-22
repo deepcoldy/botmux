@@ -172,14 +172,13 @@ describe('Dashboard: the customization API\'s WeCom scope', () => {
 });
 
 it('sends a signed-out session link through the existing platform login and returns to the original conversation', async () => {
-  const { base, cookie, configDir } = await startDashboard();
+  const { base, cookie } = await startDashboard();
   const path = '/session-history/test-guidance';
   const landing = '/#/sessions?history=test-guidance';
   const follow = (headers: Record<string, string> = {}, pathname = path) =>
     fetch(base + pathname, { headers, redirect: 'manual' });
-  expect((await follow()).headers.get('location')).toBe(landing);
-  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ remoteAccess: true }));
-
+  // The helper already bound a platform, and #5986 makes bound machines enable
+  // central-platform links by default, so the signed-out link starts at login.
   await vi.waitFor(async () => {
     const response = await follow();
     expect(response.status).toBe(302);
