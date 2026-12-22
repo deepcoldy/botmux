@@ -45,7 +45,7 @@ Just send these commands directly in a topic, and the daemon intercepts and hand
 | `/dash` | Alias of `/dashboard link`: privately returns the current dashboard admin home URL (for direct local access it looks like `http://<host>:<port>/?t=<token>#/`; with remote access or a reverse proxy configured, the matching address is used instead; requester-only ephemeral card in plain groups, DM in topic groups/topic replies/p2p; allowedUsers only; `/dash` and `/dashboard link` work in groups without an @; no session or worktree is created; re-run after a token rotation to get the fresh link) |
 | `/dashboard trae-login [status\|cancel]` | Admin-only native TRAE enterprise login via DM on Linux hosts with flock/setpriv. After authorization, send `/dashboard trae-login complete <requestID> <fullCallbackURL>` only in this bot's DM, then check status. No model or active session is required; expires after 10 minutes and does not log out first. Remote, wrapper, Forge, sandbox and device-isolated environments are unsupported. Sessions sharing TRAE_HOME use the same login. |
 | `@bot /project enable\|status\|roles\|disable` | Enable, inspect, configure agent roles, or leave project-group mode in the current ordinary group (owner/allowedUsers only; does not consume a session slot) |
-| `@bot /context-sharing on\|off\|status` | Enable, disable, or inspect group context sharing (off by default; owner/allowedUsers only; no extra model turn) |
+| `@bot /context-sharing on\|on-demand\|strict\|off\|status` | Enable, select lookup policy, disable, or inspect group context sharing (off by default; owner/allowedUsers only; no extra model turn) |
 | `/insight` | owner-only: instantly posts a "session insight summary" card for the current session (aggregate metrics + rule suggestions; action-span detail / per-turn reconciliation / conversation replay live on the Dashboard "Insights" page) |
 | `/vc prepare <meeting link or number> [--qa auto\|off]` | Use the current regular group as a meeting-prep chat and reuse the same Agent session during the meeting; `--qa` controls in-meeting auto Q&A (default `auto`). Send it from a regular group's chat-scope session; topic sessions are not supported. All `/vc` subcommands are bot-owner only |
 | `/vc status [meeting number]` | View meeting-prep records; with a meeting number, show only that meeting |
@@ -394,6 +394,8 @@ In a real Lark group, mention any bot managed by this deployment:
 
 ```text
 @bot /context-sharing on
+@bot /context-sharing on-demand
+@bot /context-sharing strict
 @bot /context-sharing status
 @bot /context-sharing off
 ```
@@ -402,7 +404,7 @@ The group-wide switch is off by default. Enabling it stores progress, not backgr
 
 Only a human owner/member of that bot's `allowedUsers` can inspect or change the switch; ordinary talk grants and other bots do not qualify. DMs and API virtual sessions are unsupported. Sessions configured with `promptInjection=none` explicitly do not receive automatic background.
 
-The count is unverified on first use or when history is incomplete. When enabled, the bot can use `history` and `quoted` for missing context in this group. Clients may retain lookup results.All enabled groups use this behavior after an upgrade. Disabled groups stay off. Old caches are preserved. See [Multi-bot collaboration](/en/multi-bot).
+The count is unverified on first use or when history is incomplete. A plain `on` enables strict count-only mode and blocks `history`/`quoted` lookups. Only an explicit `on-demand` lets the bot use `history` and `quoted` for missing context in this group; clients may retain lookup results. `strict` blocks these reads. Upgrades do not change permissions for enabled groups or remove old caches. See [Multi-bot collaboration](/en/multi-bot).
 
 ## 📄 Feishu Doc Comment Entry
 

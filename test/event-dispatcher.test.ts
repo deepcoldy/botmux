@@ -19121,15 +19121,13 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     await realRm(gcDataDir, { recursive: true, force: true });
   });
 
-  it('旧群升级后只在被提及时激活，终端和 Codex 都不注入旁听正文', async () => {
+  it('只与另一 bot 讨论和更正，随后本 bot 的唯一一次激活自动收到完整来源链', async () => {
     const chatId = 'oc_group_context_acceptance';
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always' });
     mockReadFileSync.mockImplementation((path: unknown) => String(path).endsWith('group-context-settings.json')
       ? JSON.stringify({ schemaVersion: 1, configs: { [chatId]: { enabled: true, mode: 'history', maxContextChars: 8000, retentionDays: 30, maxMessages: 10000 } } })
       : '[]');
-    await realMkdir(pathJoin(gcDataDir, 'group-context-progress'), { recursive: true });
-    const { getGroupContextSettings } = await import('../src/services/group-context-settings-store.js');
-    setGroupContextSettingsResolver(getGroupContextSettings);
+    await realMkdir(pathJoin(gcDataDir, 'group-context-delivery'), { recursive: true });
     const now = Date.now();
     const otherMention = [{ key: '@_peer', name: 'Peer', id: { open_id: OTHER_BOT_OPEN_ID } }];
     for (const [messageId, text, offset] of [
@@ -19149,7 +19147,6 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
-    expect(listGroupContextMessages(MY_APP_ID, chatId).messages).toHaveLength(0);
     const { prepareGroupContextForTurn } = await import('../src/services/group-context-runtime.js');
     const { buildNewTopicCliInput } = await import('../src/core/session-manager.js');
     let input: ReturnType<typeof buildNewTopicCliInput> | undefined;
@@ -19163,10 +19160,11 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     await capturedHandlers['im.message.receive_v1'](trigger);
     await vi.waitFor(() => expect(input).toBeDefined());
     expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
-    expect(input!.content).toContain('botmux history');
-    expect(input!.content).not.toMatch(/蒸汽火车|同行建议/);
+    expect(input!.content).toContain('取消蒸汽火车，保留瀑布');
+    expect(input!.content).toContain('同行建议');
+    expect(input!.content).toContain('sender_type="bot"');
     expect(input!.codexAppInput?.text).toBe('最终方案');
-    expect(JSON.stringify(input!.codexAppInput?.additionalContext)).not.toMatch(/蒸汽火车|同行建议/);
+    expect(JSON.stringify(input!.codexAppInput?.additionalContext)).toContain('取消蒸汽火车');
   });
 
   it('没 @ 本 bot 的群消息：进共享记录（唤醒与否仍由原路由决定，本钩子不参与）', async () => {

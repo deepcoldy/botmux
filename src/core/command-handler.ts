@@ -265,6 +265,7 @@ import { recordCreatedWorktree } from '../services/botmux-worktree-store.js';
 import { offerWorktreeCleanup, runWorktreeCleanupJob, scrubWorktreeCleanupError } from './worktree-cleanup-run.js';
 import { runProjectGroupSlashCommand } from './project-group-command.js';
 import { runGroupContextSlashCommand } from './group-context-command.js';
+import { isGroupContextProgressMode } from '../services/group-context-settings-store.js';
 
 // ─── Exported constants ──────────────────────────────────────────────────────
 
@@ -8073,9 +8074,32 @@ export async function handleCommand(
           break;
         }
 
-        const key = !result.settings.enabled ? 'cmd.context_sharing.progress_off'
-          : 'cmd.context_sharing.progress_on';
-        await sessionReply(rootId, t(key, undefined, loc));
+        if (isGroupContextProgressMode(result.settings)) {
+          const key = !result.settings.enabled ? 'cmd.context_sharing.progress_off'
+            : result.settings.allowHistoryLookup ? 'cmd.context_sharing.on_demand' : 'cmd.context_sharing.progress_on';
+          await sessionReply(rootId, t(key, undefined, loc));
+          break;
+        }
+        if (result.kind === 'status') {
+          const recallNote = t(`cmd.context_sharing.recall.${result.recall.state}`, undefined, loc)
+            + (result.recall.stale ? `\n${t('cmd.context_sharing.recall.stale', undefined, loc)}` : '');
+          await sessionReply(rootId, t(result.settings.enabled
+            ? 'cmd.context_sharing.status_on'
+            : 'cmd.context_sharing.status_off', {
+            max: String(result.settings.maxContextChars),
+          }, loc) + `\n\n${recallNote}`);
+          break;
+        }
+
+        const responseKey = result.enabled
+          ? (result.changed ? 'cmd.context_sharing.enabled' : 'cmd.context_sharing.already_enabled')
+          : (result.changed ? 'cmd.context_sharing.disabled' : 'cmd.context_sharing.already_disabled');
+        const recallNote = result.enabled && result.recall
+          ? `\n\n${t(`cmd.context_sharing.recall.${result.recall.state}`, undefined, loc)}`
+            + (result.recall.stale ? `\n${t('cmd.context_sharing.recall.stale', undefined, loc)}` : '')
+          : '';
+        await sessionReply(rootId, t(responseKey, { max: String(result.settings.maxContextChars) }, loc) + recallNote);
+        logger.info(`[${logTag}] /context-sharing ${result.enabled ? 'on' : 'off'} chat=${chatId}`);
         break;
       }
 

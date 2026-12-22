@@ -12294,9 +12294,14 @@ async function authorizeContextLookup(sid: string, chatId: string) {
   const state = groupContextReadState(chatId, dataDir);
   const { policy } = state;
   const checked = new Map([[chatId, state]]);
-  const foreignSource = source && source.chatId !== chatId ? source : undefined;
-  if (foreignSource) checked.set(foreignSource.chatId, groupContextReadState(foreignSource.chatId, dataDir));
-  if (policy === 'unavailable' || (foreignSource && (policy !== 'normal' || checked.get(foreignSource.chatId)?.policy !== 'normal'))) {
+  if (source) checked.set(source.chatId, groupContextReadState(source.chatId, dataDir));
+  // The policy is group-wide, so a `--session-id` override to another session
+  // in the SAME chat carries no cross-group escalation: the target chat policy
+  // above already governs it. Only a cross-chat override needs both chats to be
+  // unrestricted (e.g. a strict caller borrowing an on-demand session).
+  const sourceCrossChat = !!source && source.chatId !== chatId;
+  if (policy === 'strict'
+    || (sourceCrossChat && (policy !== 'normal' || checked.get(source.chatId)?.policy !== 'normal'))) {
     console.error('Context Sharing: 当前查阅策略不允许读取这些消息。');
     process.exit(1);
   }

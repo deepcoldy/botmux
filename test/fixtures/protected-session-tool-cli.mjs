@@ -60,8 +60,8 @@ const original = {
     delete process.env.BOTMUX_TEST_ROTATE_LOOKUP;
     const settings = new URL('../../src/services/group-context-settings-store.ts', import.meta.url).href;
     const { setGroupContextSettings } = globalThis.Bun ? await import(settings) : await tsImport(settings, import.meta.url);
-    for (const enabled of [false, true]) {
-      await setGroupContextSettings(chatId, { enabled }, process.env.SESSION_DATA_DIR);
+    for (const allowHistoryLookup of [false, true]) {
+      await setGroupContextSettings(chatId, { allowHistoryLookup }, process.env.SESSION_DATA_DIR);
     }
   }
   if (process.env.BOTMUX_TEST_CAPTURE_HTTP === '1') console.error(`CAPTURE_PROVIDER=${method}:${url.pathname}`);
