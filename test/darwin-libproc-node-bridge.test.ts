@@ -101,6 +101,22 @@ describe.skipIf(process.platform === 'darwin' || process.platform === 'win32')('
     expect(callLog(bridge.log)).toEqual(['bsd']);
   });
 
+  it('threads includeZombie through the public Node wrapper to the bridge arg', () => {
+    const bridge = createFakeBridge();
+    setPlatformForTest('darwin');
+    __setDarwinLibprocProviderForTest(null);
+    __setForceNodeBunBridgeForTest(true);
+    process.env.BUN_BIN = bridge.bin;
+
+    // Default (no zombie flag): bridge is told '0' and returns a live row.
+    expect(darwinReadLiveProcessBsdInfo(301)).toMatchObject({ pid: 301, status: 2 });
+    // includeZombie: wrapper tells the bridge '1'; the fake libproc returns SZOMB
+    // and the wrapper retains it instead of filtering it out.
+    expect(darwinReadLiveProcessBsdInfo(301, { includeZombie: true }))
+      .toMatchObject({ pid: 301, status: DARWIN_SZOMB });
+    expect(callLog(bridge.log)).toEqual(['bsd', 'bsd']);
+  });
+
   it('uses holder birth tokens returned by the async scan without another bridge call', async () => {
     const bridge = createFakeBridge();
     setPlatformForTest('darwin');
@@ -470,10 +486,12 @@ function executeEmbeddedBridgeBsd(argvTail: string[]): { logs: string[]; args: b
 }
 
 describe('embedded Node bridge bsd zombie argument', () => {
-  it('passes arg=1 and reads the zombie row only when the flag is set', () => {
+  it('passes a nonzero arg and reads the zombie row only when the flag is set', () => {
     const withFlag = executeEmbeddedBridgeBsd(['bsd', '301', '1']);
     expect(withFlag.thrown).toBeUndefined();
-    expect(withFlag.args).toEqual([1n]);
+    expect(withFlag.args).toHaveLength(1);
+    // The XNU contract is "arg != 0"; don't pin the internal constant value.
+    expect(withFlag.args[0] > 0n).toBe(true);
     expect(JSON.parse(withFlag.logs[0])).toMatchObject({ pid: 301, status: DARWIN_SZOMB });
 
     const withoutFlag = executeEmbeddedBridgeBsd(['bsd', '301', '0']);
