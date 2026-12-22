@@ -166,7 +166,7 @@ export type QuotaRotateAntigravityResult =
       error: string;
     };
 
-interface ParsedTokenFile {
+export interface ParsedAntigravityTokenFile {
   rawJson: string;
   email?: string;
   normalizedEmail?: string;
@@ -177,6 +177,8 @@ interface ParsedTokenFile {
   refreshToken: string;
   accessToken: string;
 }
+
+type ParsedTokenFile = ParsedAntigravityTokenFile;
 
 interface ResolvedPaths {
   vaultDir: string;
@@ -291,6 +293,16 @@ function readValidatedTokenFile(path: string): { ok: true; token: ParsedTokenFil
   } catch {
     return { ok: false, reason: 'unreadable' };
   }
+  return parseAntigravityTokenRaw(rawJson);
+}
+
+/**
+ * Parse and structurally validate an Antigravity OAuth token JSON string.
+ * Pure so link-time convergence can reuse the vault's exact identity and
+ * freshness rules without touching the file system. Never exposes token
+ * strings in the failure reason.
+ */
+export function parseAntigravityTokenRaw(rawJson: string): { ok: true; token: ParsedTokenFile } | { ok: false; reason: string } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);
@@ -628,7 +640,7 @@ function accountIdentityConflicts(
   return Boolean(stateEmail && token.normalizedEmail && stateEmail !== token.normalizedEmail);
 }
 
-function sameTokenIdentity(live: ParsedTokenFile, target: ParsedTokenFile): boolean {
+function sameAntigravityTokenIdentity(live: ParsedTokenFile, target: ParsedTokenFile): boolean {
   // A known account email is never replaced by an email-less live file. The
   // reverse is safe when the secret identity matches: agy may add the email on
   // a later refresh of a snapshot that originally had none.
@@ -646,7 +658,7 @@ function sameTokenIdentity(live: ParsedTokenFile, target: ParsedTokenFile): bool
  */
 function liveMatchesTargetToken(live: ParsedTokenFile | undefined, target: ParsedTokenFile): boolean {
   if (!live) return false;
-  if (!sameTokenIdentity(live, target)) return false;
+  if (!sameAntigravityTokenIdentity(live, target)) return false;
   if (isTokenFresher(target, live)) return false;
   if (target.refreshToken && live.refreshToken !== target.refreshToken) return false;
   if (target.accessToken && live.accessToken !== target.accessToken && !isTokenFresher(live, target)) return false;

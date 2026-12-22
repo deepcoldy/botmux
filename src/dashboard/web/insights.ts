@@ -539,8 +539,9 @@ function isSummaryRow(row: SafeInsightOverviewSession): boolean {
   return report?.status === 'transcript_missing' || report?.status === 'unsupported_cli' || report?.status === 'parse_error';
 }
 
-export async function fetchInsightsSummary(): Promise<SafeInsightOverview> {
-  const body = await requestJson<{ overview?: SafeInsightOverview }>('/api/insights/summary?limit=200', { cache: 'no-store' });
+export async function fetchInsightsSummary(options: { force?: boolean } = {}): Promise<SafeInsightOverview> {
+  const suffix = options.force ? '&refresh=1' : '';
+  const body = await requestJson<{ overview?: SafeInsightOverview }>(`/api/insights/summary?limit=200${suffix}`, { cache: 'no-store' });
   const overview = body?.overview;
   if (!Array.isArray(overview?.sessions) || !Number.isSafeInteger(overview.meta?.analyzedSessions)
     || overview.meta.analyzedSessions < 0 || !overview.sessions.every(isSummaryRow)) {

@@ -5728,6 +5728,12 @@ export function BotAgentSection(props: {
   const [modelBackendVariant, setModelBackendVariant] = useState<'' | 'standard' | 'max'>(bot.modelBackendVariant ?? '');
   const [modelBackendVariantTouched, setModelBackendVariantTouched] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<'' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'>(bot.reasoningEffort ?? '');
+  // Tracks explicit user edits to the effort picker. Antigravity tier/orchestrator
+  // models encode the tier in the model id and the loaded config filters a legacy
+  // persisted level out of `bot.reasoningEffort`; an untouched save must omit the
+  // field so the server inherits/keeps the disk pair instead of treating the empty
+  // picker as an explicit clear.
+  const [reasoningEffortTouched, setReasoningEffortTouched] = useState(false);
   const [serviceTier, setServiceTier] = useState<'' | 'default' | 'priority' | 'ultrafast'>(bot.serviceTier ?? '');
   const [serviceTierTouched, setServiceTierTouched] = useState(false);
   const currentAgentAppId = useRef(providerBotKey(bot));
@@ -5804,6 +5810,7 @@ export function BotAgentSection(props: {
     setModelBackendVariant(bot.modelBackendVariant ?? '');
     setModelBackendVariantTouched(false);
     setReasoningEffort(bot.reasoningEffort ?? '');
+    setReasoningEffortTouched(false);
     setCodexProfile(bot.codexProfile ?? '');
     setCodexProfileTouched(false);
     setCodexProfileAutoCleared(false);
@@ -6213,7 +6220,16 @@ export function BotAgentSection(props: {
         ...(saveCliId === 'traex' && (autoModelTouched || autoModelEnabled)
           ? { traexAutoModel: autoConfig.config ?? null } : {}),
         ...(isBackendVariantCliId(saveCliId) && modelBackendVariantTouched ? { modelBackendVariant } : {}),
-        reasoningEffort: cliSupportsReasoningEffort(cliKey) ? effectiveReasoningEffort : '',
+        ...(cliSupportsReasoningEffort(cliKey)
+          // An untouched Antigravity picker omits the field so the server keeps
+          // the disk pair (a tier/orchestrator model filters the legacy level
+          // out of the loaded config; it must survive unrelated saves and
+          // restore when switching back to a base model). Other CLIs keep the
+          // always-send contract so an invalid historical level is purged.
+          ? (reasoningEffortTouched || saveCliId !== 'antigravity'
+            ? { reasoningEffort: effectiveReasoningEffort }
+            : {})
+          : { reasoningEffort: '' }),
         ...((serviceTierTouched || serviceTier !== effectiveServiceTier) && isCodexSelection
           ? { serviceTier: effectiveServiceTier }
           : {}),
@@ -6486,6 +6502,7 @@ export function BotAgentSection(props: {
           agentSelectionKey: res.body.selectionKey ?? 'riff',
         });
         setReasoningEffort(res.body.reasoningEffort ?? '');
+        setReasoningEffortTouched(false);
         setServiceTier(res.body.serviceTier ?? '');
         setNativeModelMode(nativePolicyModeFrom(savedNativePolicy?.model));
         setNativeModel(savedNativePolicy?.model?.mode === 'custom' ? savedNativePolicy.model.value : '');
@@ -6857,7 +6874,10 @@ export function BotAgentSection(props: {
                   value: reasoningEffort, label: `${reasoningEffort} (${tr('botDefaults.launcherSavedUnconfirmed')})`, disabled: true,
                 }] : []),
               ]}
-              onChange={next => setReasoningEffort(next as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra')}
+              onChange={next => {
+                setReasoningEffortTouched(true);
+                setReasoningEffort(next as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra');
+              }}
             />
           </div>
         </div>

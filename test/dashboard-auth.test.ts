@@ -1174,6 +1174,7 @@ describe('decideDashboardAuth — publicReadOnly mode', () => {
       '/api/feedback/analytics/trend',
       '/api/feedback/analytics/reasons',
       '/api/feedback/analytics/deliveries',
+      '/api/insights/summary',
       '/api/bot-onboarding/ob-1',
       // Allow-list is fail-closed: these read endpoints are NOT public-readable
       // (role/persona content, per-bot oncall config, CLI option metadata).
@@ -1252,6 +1253,7 @@ describe('Workbench H5 capability boundary', () => {
       ['GET', '/api/sessions/s1/write-link'],
       ['GET', '/api/bots'],
       ['GET', '/api/settings'],
+      ['GET', '/api/insights/summary'],
       ['GET', '/api/some-future-route'],
     ] as const) {
       expect(workbenchH5Capability(method, pathname), `${method} ${pathname}`).toBeNull();
