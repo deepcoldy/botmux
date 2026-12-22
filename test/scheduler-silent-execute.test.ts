@@ -26,7 +26,7 @@ import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Session, ScheduledTask } from '../src/types.js';
 import type { DaemonSession } from '../src/core/types.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
@@ -385,6 +385,71 @@ describe('personal result task execution', () => {
     expect(sendUserMessageMock.mock.calls[0]![2]).toContain('长名称巡检');
     expect(replyMessageMock.mock.calls.map(call => call[2])).toEqual(['服务正常']);
     expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reuses the first-admission route on a same-turn continuation after the task is renamed', async () => {
+    const active = new Map<string, DaemonSession>();
+    const turnId = 'schedule:task0001:00000000-0000-4000-8000-0000000000d1';
+    const task = baseTask({ name: '旧任务名', executionPosition: 'task',
+      resultDelivery: { users: ['ou_a'], chats: [] } });
+    await executeScheduledTask(task, active, refreshCliVersion, undefined, { runId: 'reuse-r1', turnId });
+    const ds = [...active.values()][0]!;
+    ds.session.cliId = 'claude-code';
+    const frozenTitle = ds.session.scheduledRun!.resultDelivery!.topicTitle!;
+    expect(frozenTitle).toContain('旧任务名');
+    // A rename while parked must not make the same-turn retry re-freeze a title
+    // that disagrees with the immutable route already persisted.
+    await expect(executeScheduledTask({ ...task, name: '新任务名' }, active, refreshCliVersion, undefined,
+      { runId: 'reuse-r1', turnId })).resolves.toBeTruthy();
+    expect(ds.session.scheduledRun!.resultDelivery!.topicTitle).toBe(frozenTitle);
+  });
+
+  it.each([
+    ['old non-silent default route lacks the generated title', false,
+      { users: ['ou_a'], chats: [], position: 'task' }],
+    ['old silent topic route freezes a topic position', true,
+      { users: ['ou_a'], chats: [], position: 'task' }],
+  ] as const)('keeps the pre-upgrade route on same-turn retry: %s', async (_label, silent, oldRouteShape) => {
+    const active = new Map<string, DaemonSession>();
+    const turnId = 'schedule:task0001:00000000-0000-4000-8000-0000000000d2';
+    const task = baseTask({ name: '升级巡检', executionPosition: 'task', silent,
+      resultDelivery: { users: ['ou_a'], chats: [] } });
+    await executeScheduledTask(task, active, refreshCliVersion, undefined, { runId: 'upgrade-r1', turnId });
+    const ds = [...active.values()][0]!;
+    ds.session.cliId = 'claude-code';
+    // Simulate a route/snapshot written by the previous release: the old shape
+    // predates the generated name title and the silent->top-level remap.
+    ds.session.scheduledRun!.resultDelivery = oldRouteShape as any;
+    if (ds.session.scheduledRuns?.[turnId]) {
+      ds.session.scheduledRuns[turnId]!.resultDelivery = oldRouteShape as any;
+    }
+    const routeDir = join(config.session.dataDir, 'schedule-result-routes', ds.session.sessionId);
+    const routeFile = join(routeDir, readdirSync(routeDir).find(name => name.startsWith('result-route-'))!);
+    const record = JSON.parse(readFileSync(routeFile, 'utf8'));
+    record.resultDelivery = oldRouteShape;
+    writeFileSync(routeFile, JSON.stringify(record));
+    // Retry the exact same turn; it must adopt the admitted route instead of
+    // re-deriving the new shape and colliding with the immutable store.
+    await expect(executeScheduledTask(task, active, refreshCliVersion, undefined,
+      { runId: 'upgrade-r1', turnId })).resolves.toBeTruthy();
+    expect(ds.session.scheduledRun!.resultDelivery).toMatchObject(oldRouteShape);
+  });
+
+  it('falls back to the durable route when the bounded run cache was evicted', async () => {
+    const active = new Map<string, DaemonSession>();
+    const turnId = 'schedule:task0001:00000000-0000-4000-8000-0000000000d3';
+    const task = baseTask({ name: '缓存淘汰巡检', executionPosition: 'task',
+      resultDelivery: { users: ['ou_a'], chats: [] } });
+    await executeScheduledTask(task, active, refreshCliVersion, undefined, { runId: 'evict-r1', turnId });
+    const ds = [...active.values()][0]!;
+    ds.session.cliId = 'claude-code';
+    const frozenTitle = ds.session.scheduledRun!.resultDelivery!.topicTitle!;
+    // Evict the in-session run metadata; only the durable route remains.
+    ds.session.scheduledRun = undefined as any;
+    ds.session.scheduledRuns = undefined;
+    await expect(executeScheduledTask({ ...task, name: '改名后' }, active, refreshCliVersion, undefined,
+      { runId: 'evict-r1', turnId })).resolves.toBeTruthy();
+    expect(ds.session.scheduledRun!.resultDelivery!.topicTitle).toBe(frozenTitle);
   });
 
   it.each(['top-level', 'new-topic', 'task'] as const)('sends silent personal %s results directly after run history eviction', async position => {
