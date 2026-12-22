@@ -466,13 +466,13 @@ import { setUsageLedgerPricingResolver, setUsageLedgerProviderResolver, setUsage
 import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.js';
 import { resolvePricingConfig } from './services/model-pricing.js';
 import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripCommandLaneMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
-import { getGroupContextSettings, groupContextReadPolicy, listEnabledGroupContextChatIds, listAttributedGroupContextChatIds } from './services/group-context-settings-store.js';
+import { getGroupContextSettings, groupContextReadPolicy, listEnabledGroupContextChatIds } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn } from './services/group-context-runtime.js';
 import { groupContextConversationForTurn } from './services/group-context-location.js';
 import { groupContextQuery } from './services/group-context.js';
 import { groupContextEpoch } from './services/group-context-prompt.js';
-import { shouldReconcileRecallForApp } from './services/group-context-recall-gate.js';
+import { resolveRecallReconcile } from './services/group-context-recall-gate.js';
 import { confirmNativeGroupContextTurn, confirmNativeGroupContextInput } from './services/group-context-native.js';
 import { resolveInboundAudio } from './im/lark/audio-transcribe.js';
 import { expandMergeForward } from './im/lark/merge-forward.js';
@@ -43235,23 +43235,26 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         logger.debug(`[${cfg.larkAppId}] message-updated event subscription check failed: ${err?.message ?? err}`);
       });
       // Reconcile the optional im.message.recalled_v1 subscription only for an
-      // app with app-scoped evidence of group-context use: the app itself
-      // enabled a group sessionlessly (attribution on the settings record) or
-      // has app-bound sessions in an enabled group. The helper can submit an
-      // incremental subscription add when the cached open-platform login is
-      // valid, so an unrelated app sharing the registry must not be written.
-      // Legacy own-store rows missing larkAppId are normalized to this app.
-      if (shouldReconcileRecallForApp({
+      // app that is actually a member of an enabled group. Membership is the
+      // authoritative, app-scoped signal: the settings registry is group-wide
+      // and readable by every managed app, but the event subscription is a
+      // per-app platform write. It also recovers legacy sessionless enablement.
+      // Fire-and-forget so membership queries never block boot; an inconclusive
+      // membership check falls back to this app's bound session evidence.
+      void resolveRecallReconcile({
         appId: cfg.larkAppId,
         enabledChatIds: listEnabledGroupContextChatIds(),
-        attributedChatIds: listAttributedGroupContextChatIds(cfg.larkAppId),
         sessions: sessionStore.listSessions(),
         isChatEnabled: chatId => getGroupContextSettings(cfg.larkAppId, chatId).enabled,
-      })) {
-        ensureMessageRecalledEventSubscribed(cfg.larkAppId).catch(err => {
+        isMember: chatId => botInChat(cfg.larkAppId, chatId),
+      }).then(shouldReconcile => {
+        if (!shouldReconcile) return;
+        void ensureMessageRecalledEventSubscribed(cfg.larkAppId).catch(err => {
           logger.debug(`[${cfg.larkAppId}] message-recalled event subscription check failed: ${err?.message ?? err}`);
         });
-      }
+      }).catch(err => {
+        logger.debug(`[${cfg.larkAppId}] recall reconcile gate failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
       ensureChatDisbandedEventSubscribed(cfg.larkAppId).catch(err => {
         logger.debug(`[${cfg.larkAppId}] chat-disbanded event subscription check failed: ${err?.message ?? err}`);
       });

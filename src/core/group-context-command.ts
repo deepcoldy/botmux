@@ -115,7 +115,6 @@ export async function runGroupContextSlashCommand(
   let settings: GroupContextSettings;
   try {
     settings = await setGroupContextSettings(input.chatId, patch, deps.dataDir, {
-      actingAppId: input.larkAppId,
       beforeWrite(previous) {
         if (!stillAdmin()) throw revoked;
         if (previous.enabled !== current.enabled || previous.allowHistoryLookup !== current.allowHistoryLookup

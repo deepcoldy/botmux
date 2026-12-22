@@ -15,7 +15,6 @@ import {
   getGroupContextSettings,
   groupContextReadPolicy,
   installGroupContextSettingsReadSnapshot,
-  listAttributedGroupContextChatIds,
   setGroupContextSettings,
 } from '../src/services/group-context-settings-store.js';
 import { createDurableConfigCoordinator } from '../src/services/durable-config-coordinator.js';
@@ -62,17 +61,6 @@ describe('group context settings store', () => {
       expect(JSON.stringify(configs)).toBe(before);
       await expect(setGroupContextSettings('oc_history', { mode: 'history' }, dir)).rejects.toThrow();
     } finally { dispose(); }
-  });
-
-  it('attributes sessionless enablement to the acting app and scopes reads per app', async () => {
-    const dir = dataDir();
-    await setGroupContextSettings('oc_team', { enabled: true }, dir, { actingAppId: 'cli_appA' });
-    await setGroupContextSettings('oc_team', { allowHistoryLookup: true }, dir, { actingAppId: 'cli_appA' });
-    expect(listAttributedGroupContextChatIds('cli_appA', dir)).toEqual(['oc_team']);
-    expect(listAttributedGroupContextChatIds('cli_appB', dir)).toEqual([]);
-    // Disabling removes the chat from the attributed-enabled read.
-    await setGroupContextSettings('oc_team', { enabled: false }, dir, { actingAppId: 'cli_appA' });
-    expect(listAttributedGroupContextChatIds('cli_appA', dir)).toEqual([]);
   });
 
   it('defaults sharing off for every managed bot in an unconfigured group', () => {

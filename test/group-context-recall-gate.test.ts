@@ -1,89 +1,107 @@
 import { describe, expect, it } from 'vitest';
-import { shouldReconcileRecallForApp } from '../src/services/group-context-recall-gate.js';
+import { resolveRecallReconcile } from '../src/services/group-context-recall-gate.js';
 
-const enabled = () => true;
+const noSessions = [];
+const enabledAlways = () => true;
 
-describe('shouldReconcileRecallForApp', () => {
-  it('reconciles for the app that enabled a group sessionlessly even with zero sessions', () => {
-    // The /context-sharing command creates no model session, so enablement is
-    // recorded per acting app; that app must still backfill recall after restart.
-    expect(shouldReconcileRecallForApp({
-      appId: 'cli_app',
-      enabledChatIds: ['oc_team'],
-      attributedChatIds: ['oc_team'],
-      sessions: [],
-      isChatEnabled: enabled,
-    })).toBe(true);
+function membership(map: Record<string, boolean | undefined>) {
+  return async (chatId: string) => map[chatId];
+}
+
+describe('resolveRecallReconcile', () => {
+  it('reconciles when the app is a member of an enabled chat, even with zero sessions (legacy sessionless)', async () => {
+    // An old sessionless enable record has no attribution and no sessions;
+    // actual membership is the recovery signal.
+    await expect(resolveRecallReconcile({
+      appId: 'cli_appA',
+      enabledChatIds: ['oc_team_a'],
+      sessions: noSessions,
+      isChatEnabled: enabledAlways,
+      isMember: membership({ oc_team_a: true }),
+    })).resolves.toBe(true);
   });
 
-  it('does not reconcile an unrelated app that only shares the registry', () => {
-    // A deployment-wide enabled chat must not cause an app that is neither a
-    // member nor the enabler to write its own platform event subscription.
-    expect(shouldReconcileRecallForApp({
-      appId: 'cli_other',
-      enabledChatIds: ['oc_team'],
-      attributedChatIds: [],
-      sessions: [],
-      isChatEnabled: enabled,
-    })).toBe(false);
+  it('does not reconcile an unrelated app that is not in the enabled chat', async () => {
+    // The shared registry has an enabled group, but app B is explicitly not a
+    // member and has no local evidence: no per-app subscription write.
+    await expect(resolveRecallReconcile({
+      appId: 'cli_appB',
+      enabledChatIds: ['oc_team_a'],
+      sessions: noSessions,
+      isChatEnabled: enabledAlways,
+      isMember: membership({ oc_team_a: false }),
+    })).resolves.toBe(false);
   });
 
-  it('normalizes legacy own-store rows missing larkAppId to the current app', () => {
-    // A row in this app-bound own store may predate the larkAppId field; the
-    // strict field equality used to exclude it.
-    expect(shouldReconcileRecallForApp({
+  it('treats an explicit non-membership as authoritative even with a stale session row', async () => {
+    await expect(resolveRecallReconcile({
       appId: 'cli_app',
-      enabledChatIds: [],
-      attributedChatIds: [],
+      enabledChatIds: ['oc_a'],
+      sessions: [{ larkAppId: 'cli_app', chatId: 'oc_a', chatType: 'group' }],
+      isChatEnabled: enabledAlways,
+      isMember: membership({ oc_a: false }),
+    })).resolves.toBe(false);
+  });
+
+  it('falls back to app-bound sessions when membership is inconclusive', async () => {
+    await expect(resolveRecallReconcile({
+      appId: 'cli_app',
+      enabledChatIds: ['oc_a'],
+      sessions: [{ larkAppId: 'cli_app', chatId: 'oc_a', chatType: 'group' }],
+      isChatEnabled: enabledAlways,
+      isMember: membership({ oc_a: undefined }),
+    })).resolves.toBe(true);
+  });
+
+  it('normalizes legacy session rows missing larkAppId during the fallback', async () => {
+    await expect(resolveRecallReconcile({
+      appId: 'cli_app',
+      enabledChatIds: ['oc_legacy'],
       sessions: [{ chatId: 'oc_legacy', chatType: 'group' }],
       isChatEnabled: chatId => chatId === 'oc_legacy',
-    })).toBe(true);
+      isMember: membership({ oc_legacy: undefined }),
+    })).resolves.toBe(true);
   });
 
-  it('matches a current-app session with an explicit appId and enabled chat', () => {
-    expect(shouldReconcileRecallForApp({
+  it('excludes explicit other-app rows and p2p/disabled chats in the fallback', async () => {
+    const base = {
       appId: 'cli_app',
-      enabledChatIds: [],
-      attributedChatIds: [],
-      sessions: [{ larkAppId: 'cli_app', chatId: 'oc_a', chatType: 'group' }],
-      isChatEnabled: () => true,
-    })).toBe(true);
-  });
-
-  it('excludes a row that explicitly belongs to a different app', () => {
-    expect(shouldReconcileRecallForApp({
-      appId: 'cli_app',
-      enabledChatIds: [],
-      attributedChatIds: [],
+      enabledChatIds: ['oc_a'],
+      isChatEnabled: enabledAlways,
+      isMember: membership({ oc_a: undefined }),
+    };
+    await expect(resolveRecallReconcile({
+      ...base,
       sessions: [{ larkAppId: 'cli_other', chatId: 'oc_a', chatType: 'group' }],
-      isChatEnabled: () => true,
-    })).toBe(false);
-  });
-
-  it('excludes p2p sessions and disabled chats', () => {
-    expect(shouldReconcileRecallForApp({
-      appId: 'cli_app',
-      enabledChatIds: [],
-      attributedChatIds: [],
+    })).resolves.toBe(false);
+    await expect(resolveRecallReconcile({
+      ...base,
       sessions: [{ larkAppId: 'cli_app', chatId: 'oc_dm', chatType: 'p2p' }],
-      isChatEnabled: () => true,
-    })).toBe(false);
-    expect(shouldReconcileRecallForApp({
-      appId: 'cli_app',
-      enabledChatIds: [],
-      attributedChatIds: [],
+    })).resolves.toBe(false);
+    await expect(resolveRecallReconcile({
+      ...base,
       sessions: [{ larkAppId: 'cli_app', chatId: 'oc_a', chatType: 'group' }],
       isChatEnabled: () => false,
-    })).toBe(false);
+    })).resolves.toBe(false);
   });
 
-  it('stays false for a default-off deployment with no enabled chat and no sessions', () => {
-    expect(shouldReconcileRecallForApp({
+  it('returns false for a default-off deployment with no enabled chats', async () => {
+    await expect(resolveRecallReconcile({
       appId: 'cli_app',
       enabledChatIds: [],
-      attributedChatIds: [],
-      sessions: [],
-      isChatEnabled: enabled,
-    })).toBe(false);
+      sessions: noSessions,
+      isChatEnabled: enabledAlways,
+      isMember: membership({}),
+    })).resolves.toBe(false);
+  });
+
+  it('falls back when one chat is unknown and another is definitively not a member', async () => {
+    await expect(resolveRecallReconcile({
+      appId: 'cli_app',
+      enabledChatIds: ['oc_known_out', 'oc_unknown'],
+      sessions: [{ larkAppId: 'cli_app', chatId: 'oc_unknown', chatType: 'group' }],
+      isChatEnabled: enabledAlways,
+      isMember: membership({ oc_known_out: false, oc_unknown: undefined }),
+    })).resolves.toBe(true);
   });
 });
