@@ -1725,7 +1725,7 @@ function isTrailingPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean 
     if (/^(?:发送给：|Sent to:)\s*(?:<at\s+id=[^>\s]+><\/at>|@\S+)(?:\s+(?:<at\s+id=[^>\s]+><\/at>|@\S+))*$/i.test(text)) {
       return true;
     }
-    if (/^(?:sid:\s*[A-Za-z0-9_-]+|⏱\s*\S.+|(?:耗时|执行|等待|Elapsed|Waiting|Duration)[:：\s]\S.+|(?:上下文|Context)\s+\S.+|↑\d.+)$/i.test(text)) {
+    if (/^(?:sid:\s*[A-Za-z0-9_-]+|⏱\s*\S.+|⏳\s*\S.+|(?:耗时|执行|等待|Elapsed|Waiting|Duration)[:：\s]\S.+|(?:上下文|Context)\s+\S.+|↑\d.+)$/i.test(text)) {
       return true;
     }
     return false;

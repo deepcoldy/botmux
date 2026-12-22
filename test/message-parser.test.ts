@@ -1353,6 +1353,27 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
   });
 
+  it.each([
+    ['compact hourglass wait', '⏳ 6s'],
+    ['compact hourglass wait with execution timer', '⏳ 6s · ⏱ 1m'],
+    ['legacy localized wait', '等待 6s'],
+    ['compact execution timer', '⏱ 1m'],
+  ])('strips a single-text compact telemetry footer in the carrier fallback: %s', (_label, footerText) => {
+    const carrier = '\u2063'.repeat(12);
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        // Only the 12-char purpose carrier signs the paragraph; the ordinary
+        // four-character footer marker is absent, so the single-text footer
+        // allowlist must recognize compact telemetry shapes by their symbol.
+        [{ tag: 'text', text: `${footerText}${carrier}` }],
+      ],
+    };
+
+    expect(extractCardContent(JSON.stringify(card))).toBe('正文内容');
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('正文内容');
+  });
+
   it('still strips a genuine signed footer even when followed by a split trailing purpose carrier (#5724)', () => {
     const card = {
       elements: [
