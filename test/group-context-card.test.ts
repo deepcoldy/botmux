@@ -9,6 +9,7 @@ import { buildCanonicalFinalReplyCard, buildImageCardElements, REPLY_CARD_FOOTER
 import { extractCardContent, extractResources } from '../src/im/lark/message-parser.js';
 import { stampBotmuxCallbackMarkers } from '../src/im/lark/callback-button-marker.js';
 import { t } from '../src/i18n/index.js';
+import { hasReplyFooterSessionName, replyFooterPresentation, stripReplyFooterSessionName } from '../src/services/reply-card-render.js';
 import type { TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
 
 const presentation = { showProcess: true, showToolResults: true, canStop: true, showLiveUsage: true };
@@ -190,6 +191,38 @@ describe('group-context card projection', () => {
     expect([...(runtimeFooter.content as string).matchAll(/\u2063{4,}/g)].map(match => match[0].length))
       .toEqual([REPLY_CARD_FOOTER_MARKER.length, 12]);
     expect(markGroupContextCardPurpose(runtime, 'runtime')).toBe(runtime);
+  });
+
+  it.each([
+    ['name last, standard footer', { compact: false, execution: 5000 }],
+    ['name first, compact footer', { compact: true, execution: 5000 }],
+    ['name only', { compact: true }],
+  ])('keeps the purpose and the session-name delimiters through repeated stamping: %s', (_label, { compact, execution }) => {
+    const build = (name?: string) => buildCanonicalFinalReplyCard({ markdown: '正文内容', brand: '', presentation: {
+      ...replyFooterPresentation({ replyFooterSession: true, replyFooterCompact: compact }, 'a1b2c3d4', name),
+      ...(execution ? { timing: { executionDurationMs: execution } } : {}),
+    } });
+    const once = markGroupContextCardPurpose(build('接口改造'), 'message');
+    expect(projectGroupContextCard(once)?.kind).toBe('conversation');
+    expect(markGroupContextCardPurpose(once, 'message')).toBe(once);
+    // send 先打 message，统一回复卡再改打 turn-message；名字仍能换回短 ID。
+    const restamped = markGroupContextCardPurpose(once, 'turn-message');
+    expect(restamped).toBe(markGroupContextCardPurpose(build('接口改造'), 'turn-message'));
+    expect(hasReplyFooterSessionName(restamped)).toBe(true);
+    expect(JSON.parse(stripReplyFooterSessionName(restamped, 'a1b2c3d4')))
+      .toEqual(JSON.parse(markGroupContextCardPurpose(build(), 'turn-message')));
+  });
+
+  it('keeps the purpose of a compact footer that only carries a recipient', () => {
+    const card = buildCanonicalFinalReplyCard({ markdown: '正文内容', brand: '', recipientOpenId: 'ou_owner',
+      presentation: { footerPreferences: { replyFooterCompact: true } } });
+    for (const [purpose, length, kind] of [['message', 13, 'conversation'], ['runtime', 12, 'runtime'], ['turn-message', 14, 'unresolved']] as const) {
+      const marked = markGroupContextCardPurpose(card, purpose);
+      const footer = JSON.parse(marked).body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+      expect([...(footer.content as string).matchAll(/\u2063+/g)].map(match => match[0].length)).toEqual([REPLY_CARD_FOOTER_MARKER.length, length]);
+      expect(projectGroupContextCard(marked)?.kind).toBe(kind);
+      expect(markGroupContextCardPurpose(marked, purpose)).toBe(marked);
+    }
   });
 
   it('inlines a standalone purpose marker without adding a blank footer row', () => {
