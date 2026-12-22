@@ -2,6 +2,7 @@ import { readFileSync, readlinkSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { collectSessionLineagePids } from '../core/preview-port-owner.js';
 import {
+  DARWIN_SZOMB,
   darwinListLiveProcessParents,
   darwinReadExecutableImage,
   darwinReadLiveProcessBsdInfo,
@@ -9,6 +10,7 @@ import {
   darwinReadProcessArgsAndEnv,
   darwinReadProcessStartIdentity,
   darwinReadProcessStdioIdentity,
+  formatDarwinProcessStartIdentity,
   type DarwinExecutableImage,
 } from '../utils/darwin-libproc.js';
 import { procStatFieldsAfterComm, procStatStartTimeDigits } from '../utils/proc-stat.js';
@@ -24,8 +26,14 @@ export interface CodexAppProcessIdentity {
  * engine, never a live engine. Unreadable/invalid metadata is not exit proof. */
 export function codexAppEngineHasExited(identity: CodexAppProcessIdentity, procRoot = '/proc'): boolean {
   if (darwin(procRoot)) {
-    const token = start(identity.enginePid, procRoot);
-    if (token) return token !== identity.engineProcStart;
+    // Read the BSD row once, retaining zombies: an unreaped SZOMB engine is an
+    // exited episode even though its birth token is still readable. A matching
+    // birth token on a live process means the same episode is still running.
+    const info = darwinReadLiveProcessBsdInfo(identity.enginePid, { includeZombie: true });
+    if (info) {
+      if (info.status === DARWIN_SZOMB) return true;
+      return formatDarwinProcessStartIdentity(info) !== identity.engineProcStart;
+    }
     try { process.kill(identity.enginePid, 0); return false; }
     catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
   }

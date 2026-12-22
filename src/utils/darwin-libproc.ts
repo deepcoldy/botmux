@@ -10,6 +10,14 @@ export const DARWIN_PROC_PIDLISTFDS = 1;
 export const DARWIN_PROC_PIDTBSDINFO = 3;
 export const DARWIN_PROC_PIDT_SHORTBSDINFO = 13;
 export const DARWIN_PROC_PIDFDSOCKETINFO = 3;
+// XNU `PROC_PIDFDPIPEINFO` (bsd/sys/proc_info.h) is flavor 6 on every supported
+// release (macOS 10.15–15). Its payload is `struct pipe_fdinfo`:
+//   proc_fileinfo(24) + pipe_info { vinfo_stat(136); pipe_handle@136; ... }
+// so the kernel writes 184 bytes and `pipe_handle` (a hash of the kernel
+// `struct pipe`, identical for fds inheriting the same endpoint) is at abs 160.
+export const DARWIN_PROC_PIDFDPIPEINFO = 6;
+export const DARWIN_PIPE_FDINFO_SIZE = 184;
+export const DARWIN_PIPE_HANDLE_OFFSET = 160;
 export const DARWIN_PROX_FDTYPE_SOCKET = 2;
 export const DARWIN_PROC_FP_SHARED = 1;
 export const DARWIN_SOCKINFO_TCP = 2;
@@ -75,8 +83,9 @@ export interface DarwinProcArgs {
 
 /** Same inherited pipe endpoint, not its peer endpoint. */
 export function parseDarwinPipeFdIdentity(buf: Uint8Array): string | undefined {
-  if (buf.byteLength !== 208) return undefined;
-  const handle = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getBigUint64(176, true);
+  if (buf.byteLength < DARWIN_PIPE_FDINFO_SIZE) return undefined;
+  const handle = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+    .getBigUint64(DARWIN_PIPE_HANDLE_OFFSET, true);
   return handle === 0n ? undefined : 'pipe:' + handle;
 }
 
@@ -647,9 +656,9 @@ function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
 
     readProcessPipeFdIdentity(pid: number, fd: number): string | undefined {
       if (!Number.isSafeInteger(pid) || pid <= 1 || !Number.isSafeInteger(fd) || fd < 0) return undefined;
-      const buf = new Uint8Array(208);
-      const got = ffi.proc_pidfdinfo(pid, fd, 6, ffi.ptr(buf), buf.length);
-      return got === buf.length ? parseDarwinPipeFdIdentity(buf) : undefined;
+      const buf = new Uint8Array(DARWIN_PIPE_FDINFO_SIZE);
+      const got = ffi.proc_pidfdinfo(pid, fd, DARWIN_PROC_PIDFDPIPEINFO, ffi.ptr(buf), buf.length);
+      return got === DARWIN_PIPE_FDINFO_SIZE ? parseDarwinPipeFdIdentity(buf) : undefined;
     },
 
     readProcessPath(pid: number): string | undefined {
@@ -800,10 +809,11 @@ const addChild = (map, ppid, pid) => {
 const op = process.argv[1];
 if (op === 'stdio') {
   const pid = Number(process.argv[2]), fd = Number(process.argv[3]);
-  const pipe = new Uint8Array(208);
+  // PROC_PIDFDPIPEINFO=6 -> struct pipe_fdinfo, 184 bytes; pipe_handle @160.
+  const pipe = new Uint8Array(184);
   let identity = null;
   if (lib.symbols.proc_pidfdinfo(pid, fd, 6, ptr(pipe), pipe.length) === pipe.length) {
-    const handle = new DataView(pipe.buffer).getBigUint64(176, true);
+    const handle = new DataView(pipe.buffer).getBigUint64(160, true);
     if (handle !== 0n) identity = 'pipe:' + handle;
   }
   if (!identity) {
@@ -1139,16 +1149,18 @@ export function __setForceNodeBunBridgeForTest(force: boolean): void {
   cachedBunExecutable = undefined;
 }
 
-/** Read non-zombie BSD process metadata on Darwin via `proc_pidinfo(PROC_PIDTBSDINFO)`. */
+/** Read non-zombie BSD process metadata on Darwin via `proc_pidinfo(PROC_PIDTBSDINFO)`.
+ * Pass `includeZombie` to retain SZOMB rows so exit proofs can classify an
+ * unreaped zombie as exited (the kernel keeps its birth token readable). */
 export function darwinReadLiveProcessBsdInfo(
   pid: number,
-  options?: { allowNodeBridge?: boolean },
+  options?: { allowNodeBridge?: boolean; includeZombie?: boolean },
 ): DarwinProcessBsdInfo | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
   const provider = getInProcessDarwinProvider();
   if (provider) {
     const info = provider.readProcessBsdInfo(pid);
-    return info && info.status !== DARWIN_SZOMB ? info : undefined;
+    return info && (options?.includeZombie || info.status !== DARWIN_SZOMB) ? info : undefined;
   }
   if (options?.allowNodeBridge === false) return undefined;
   const raw = runNodeBunBridgeSync(['bsd', String(pid)]) as {
@@ -1161,7 +1173,7 @@ export function darwinReadLiveProcessBsdInfo(
     startTvsec: string;
     startTvusec: string;
   } | null;
-  if (!raw || raw.status === DARWIN_SZOMB) return undefined;
+  if (!raw || (!options?.includeZombie && raw.status === DARWIN_SZOMB)) return undefined;
   return {
     pid: raw.pid,
     ppid: raw.ppid,

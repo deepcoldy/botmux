@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
-import { captureAttachedCodexAppProcessIdentity, captureCodexAppProcessIdentity, verifyCodexAppProcessIdentity } from '../src/services/codex-app-process-attestation.js';
-import { __setDarwinLibprocProviderForTest, __setForceNodeBunBridgeForTest, parseDarwinPipeFdIdentity, darwinReadProcessStdioIdentity, type DarwinLibprocProvider } from '../src/utils/darwin-libproc.js';
+import { codexAppEngineHasExited, captureAttachedCodexAppProcessIdentity, captureCodexAppProcessIdentity, verifyCodexAppProcessIdentity } from '../src/services/codex-app-process-attestation.js';
+import { DARWIN_SZOMB, __setDarwinLibprocProviderForTest, __setForceNodeBunBridgeForTest, parseDarwinPipeFdIdentity, darwinReadProcessStdioIdentity, type DarwinLibprocProvider } from '../src/utils/darwin-libproc.js';
 
 const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
-const nodes = new Map<number, { parent: number; path: string; argv: string[]; birth: bigint; endpoints: string[] }>();
+const nodes = new Map<number, { parent: number; path: string; argv: string[]; birth: bigint; endpoints: string[]; zombie?: boolean }>();
 const identity = { launcherPid: 60, launcherProcStart: '60.000001', enginePid: 70, engineProcStart: '70.000001' };
 let reads = 0;
 let reuse = false;
@@ -14,7 +14,7 @@ const provider: DarwinLibprocProvider = {
     const n = nodes.get(pid);
     if (!n) return undefined;
     const birth = reuse && pid === 70 && ++reads > 1 ? n.birth + 1n : n.birth;
-    return { pid, ppid: n.parent, uid: 501, status: 2, comm: 'runtime', name: 'runtime', startTvsec: birth, startTvusec: 1n };
+    return { pid, ppid: n.parent, uid: 501, status: n.zombie ? DARWIN_SZOMB : 2, comm: 'runtime', name: 'runtime', startTvsec: birth, startTvusec: 1n };
   },
   readProcessParentInfo: pid => { const n = nodes.get(pid); return n ? { pid, ppid: n.parent, status: 2 } : 'gone'; },
   listProcessSocketFds: () => [],
@@ -73,12 +73,35 @@ describe('macOS signed Codex App process proof', () => {
     reuse = true;
     expect(captureCodexAppProcessIdentity(60)).toBeUndefined();
   });
-  it('parses only complete nonzero kernel pipe endpoints', () => {
-    const buf = new Uint8Array(208);
+  it('parses the real XNU pipe_fdinfo layout (184 bytes, handle @160)', () => {
+    // Kernel ABI pinned from apple-oss-distributions/xnu bsd/sys/proc_info.h +
+    // bsd/kern/proc_info.c: LP64 `struct pipe_fdinfo` is 184 bytes and
+    // `pipe_handle` sits at offset 160. Offset 176 is `pipe_status`, not a handle.
+    const REAL_SIZE = 184;
+    const HANDLE_OFF = 160;
+    const buf = new Uint8Array(REAL_SIZE);
     expect(parseDarwinPipeFdIdentity(buf)).toBeUndefined();
-    new DataView(buf.buffer).setBigUint64(176, 123n, true);
-    expect(parseDarwinPipeFdIdentity(buf)).toBe('pipe:123');
-    expect(parseDarwinPipeFdIdentity(buf.subarray(0, 207))).toBeUndefined();
+    new DataView(buf.buffer).setBigUint64(HANDLE_OFF, 0x123456789abcdef0n, true);
+    expect(parseDarwinPipeFdIdentity(buf)).toBe('pipe:1311768467463790320');
+    // A truncated payload cannot carry the full struct.
+    expect(parseDarwinPipeFdIdentity(buf.subarray(0, REAL_SIZE - 1))).toBeUndefined();
+    // A nonzero pipe_status at offset 176 must not be mistaken for the handle.
+    const statusOnly = new Uint8Array(REAL_SIZE);
+    new DataView(statusOnly.buffer).setInt32(176, 3, true);
+    expect(parseDarwinPipeFdIdentity(statusOnly)).toBeUndefined();
+    // Writing the status field beside a valid handle leaves the handle intact.
+    new DataView(buf.buffer).setInt32(176, 3, true);
+    expect(parseDarwinPipeFdIdentity(buf)).toBe('pipe:1311768467463790320');
+    // The earlier 208-byte/@176 guess was never a kernel response; a buffer
+    // carrying a value only at @176 yields no identity at the correct offset.
+    const wrongLayout = new Uint8Array(208);
+    new DataView(wrongLayout.buffer).setBigUint64(176, 123n, true);
+    expect(parseDarwinPipeFdIdentity(wrongLayout)).toBeUndefined();
+  });
+  it('treats an unreaped zombie engine as exited on macOS', () => {
+    expect(codexAppEngineHasExited(identity)).toBe(false);
+    nodes.get(70)!.zombie = true;
+    expect(codexAppEngineHasExited(identity)).toBe(true);
   });
   it('admits only fresh tools after the signed native root is published', () => {
     nodes.set(90, { parent: 1, path: '/bin/botmux', argv: ['botmux'], birth: 90n, endpoints: [] });
