@@ -16,6 +16,11 @@ import {
   resolveAntigravityCredentialLayoutFromCliDir,
   selectAntigravityTokenPath,
 } from './antigravity-credentials.js';
+import {
+  isTokenFresher,
+  parseAntigravityTokenRaw,
+  sameAntigravityTokenIdentity,
+} from './antigravity-accounts.js';
 import { openDatabaseSyncOrThrow } from './sqlite-compat.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLock } from '../utils/file-lock.js';
@@ -240,57 +245,118 @@ const ANTIGRAVITY_RELINKABLE_OAUTH_TOKEN_BASENAMES = new Set<string>([
   ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME,
 ]);
 
+function errnoCode(err: unknown): string | undefined {
+  return (err as NodeJS.ErrnoException | null | undefined)?.code;
+}
+
 function lstatOrUndefined(path: string): Stats | undefined {
   try {
     return lstatSync(path);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined;
+    if (errnoCode(err) === 'ENOENT') return undefined;
     throw err;
   }
 }
 
 /**
+ * Create `target` as a symlink to `linkTarget`, recovering from a concurrent
+ * creator's `EEXIST` by re-lstat. Returns `undefined` when this call created
+ * the link; otherwise the lstat state the racing creator left behind. The fs
+ * ops are injectable so the EEXIST branch is deterministically testable.
+ */
+export function createSymlinkOrRecover(
+  target: string,
+  linkTarget: string,
+  ops: { lstat: typeof lstatSync; symlink: typeof symlinkSync } = { lstat: lstatSync, symlink: symlinkSync },
+): Stats | undefined {
+  try {
+    ops.symlink(linkTarget, target);
+    return undefined;
+  } catch (err) {
+    if (errnoCode(err) !== 'EEXIST') throw err;
+  }
+  try {
+    return ops.lstat(target);
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return undefined;
+    throw err;
+  }
+}
+
+/**
+ * A detached regular OAuth token can be either a stale mirror left by a host
+ * account switch or a credential `agy` just refreshed / the user logged into
+ * inside the topic. Promote it to the host only when it is the SAME identity
+ * and at least as fresh as the host token, reusing the account vault's exact
+ * identity/freshness rules. The host file must be a regular file (never
+ * rewrite a foreign symlink). Returns true when the host was updated.
+ *
+ * A failure to write the host propagates BEFORE the caller replaces the
+ * detached file, so the only copy of a fresh credential is never destroyed.
+ */
+function promoteFresherDetachedTokenToHost(target: string, source: string): boolean {
+  let detachedRaw: string;
+  let hostRaw: string;
+  try {
+    detachedRaw = readFileSync(target, 'utf8');
+    hostRaw = readFileSync(source, 'utf8');
+  } catch {
+    return false;
+  }
+  const detached = parseAntigravityTokenRaw(detachedRaw);
+  const host = parseAntigravityTokenRaw(hostRaw);
+  if (!detached.ok || !host.ok) return false;
+  if (!sameAntigravityTokenIdentity(detached.token, host.token)) return false;
+  if (!isTokenFresher(detached.token, host.token)) return false;
+  if (!lstatSync(source).isFile()) return false;
+  atomicWriteFileSync(source, detachedRaw, { mode: 0o600, durable: true });
+  return true;
+}
+
+/**
  * Link a shared host Antigravity file into an isolated topic store, and
- * atomically re-link detached regular OAuth token files back to the host.
+ * converge detached regular OAuth token files back to the host.
  *
  * `agy` refreshes OAuth tokens via temp-file + `rename()`, which replaces a
- * Botmux-created symlink with a standalone regular file. Subsequent host
- * account switches or sign-outs then update only `~/.gemini/antigravity-cli/`,
- * leaving old isolated topics stuck on the stale token even across `/restart`.
- * Replacing via a sibling temp symlink + `renameSync` leaves no missing-token
- * window, removing stale detached regular tokens when the host source is gone
- * mirrors a dangling symlink on logout/flavor switch, and any foreign symlink
- * or non-OAuth-token regular file is preserved untouched.
+ * Botmux-created symlink with a standalone regular file. A later host account
+ * switch updates only `~/.gemini/antigravity-cli/`, so old isolated topics can
+ * stay on the stale account across `/restart`. For a detached regular token
+ * while the host source exists:
+ *  - if it is the same account and newer (rotated refresh token / newer access
+ *    token), promote it to the host first so no refreshed credential is lost and
+ *    the vault's later sync-back keeps all copies aligned;
+ *  - otherwise (different account after a host switch, older, or unparseable)
+ *    atomically replace it with the host relative symlink via a sibling temp
+ *    symlink + `renameSync`, leaving no missing-token window.
+ *
+ * When the host source is absent the detached file is left untouched: it may be
+ * the only copy of a topic-local login or a rotated token, and deleting it would
+ * also desync a preserved non-empty unified selector marker. Propagating an
+ * explicit host logout/flavor switch needs provenance (a follow-up), not
+ * `isFile()` alone. Foreign symlinks, directories and non-OAuth-token regular
+ * files are always preserved.
  */
 function ensureSharedAntigravityFileLink(shared: string, root: string, file: string): void {
   const source = join(shared, file);
   const target = join(root, file);
   const isRelinkableToken = ANTIGRAVITY_RELINKABLE_OAUTH_TOKEN_BASENAMES.has(file);
   if (!existsSync(source)) {
-    if (!isRelinkableToken) return;
-    const st = lstatOrUndefined(target);
-    if (st?.isFile()) {
-      try {
-        unlinkSync(target);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
-      }
-    }
+    // Missing host source: never delete isolated state here. Non-token shared
+    // files keep the historical no-op; detached tokens are preserved so a
+    // topic-local credential and its selector stay consistent.
     return;
   }
   const linkTarget = join('..', '..', file);
   let st = lstatOrUndefined(target);
   if (!st) {
-    try {
-      symlinkSync(linkTarget, target);
-      return;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
-      st = lstatOrUndefined(target);
-      if (!st) return;
-    }
+    const recovered = createSymlinkOrRecover(target, linkTarget);
+    if (!recovered) return; // this call created the symlink
+    st = recovered; // a concurrent creator won the race; converge below
   }
   if (!isRelinkableToken || !st.isFile()) return;
+  // A fresh same-identity detached credential is promoted before replacement;
+  // a host-write error throws here and leaves the detached file intact.
+  promoteFresherDetachedTokenToHost(target, source);
   const tmpLink = join(root, `.${file}.${randomUUID()}.tmp`);
   symlinkSync(linkTarget, tmpLink);
   try {

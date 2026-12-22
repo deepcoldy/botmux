@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
+import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, createSymlinkOrRecover, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
 import { resolveAntigravityCredentialLayoutFromCliDir, selectAntigravityTokenPath } from '../src/services/antigravity-credentials.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
@@ -232,6 +232,65 @@ describe('Antigravity topic state', () => {
     expect(lstatSync(unifiedTarget).isSymbolicLink()).toBe(true);
     expect(readlinkSync(unifiedTarget)).toBe(join('..', '..', 'antigravity-oauth-token-unified'));
     expect(readFileSync(unifiedTarget, 'utf8')).toContain('new@example.test');
+  });
+
+  it('createSymlinkOrRecover creates the link on the happy path', () => {
+    const { home } = fixture();
+    const target = join(home, 'tok');
+    const result = createSymlinkOrRecover(target, '../../tok');
+    expect(result).toBeUndefined();
+    expect(lstatSync(target).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(target)).toBe(join('..', '..', 'tok'));
+  });
+
+  it('createSymlinkOrRecover recovers when a concurrent creator wins EEXIST', () => {
+    const { home } = fixture();
+    const target = join(home, 'tok');
+    const winner = join(home, 'winner');
+    writeFileSync(winner, 'winner');
+    // Fault injection: simulate losing the race — our symlink call throws
+    // EEXIST while the winning creator has already published the link.
+    const ops = {
+      lstat: lstatSync,
+      symlink: ((linkTarget: string, path: string) => {
+        symlinkSync(winner, path);
+        const err = new Error('EEXIST') as NodeJS.ErrnoException;
+        err.code = 'EEXIST';
+        throw err;
+      }) as typeof symlinkSync,
+    };
+    const result = createSymlinkOrRecover(target, '../../tok', ops);
+    expect(result?.isSymbolicLink()).toBe(true);
+    expect(readlinkSync(target)).toBe(winner);
+  });
+
+  it('createSymlinkOrRecover returns undefined when EEXIST racer vanished', () => {
+    const { home } = fixture();
+    const target = join(home, 'tok');
+    const ops = {
+      lstat: lstatSync,
+      symlink: (() => {
+        const err = new Error('EEXIST') as NodeJS.ErrnoException;
+        err.code = 'EEXIST';
+        throw err;
+      }) as typeof symlinkSync,
+    };
+    expect(createSymlinkOrRecover(target, '../../tok', ops)).toBeUndefined();
+    expect(existsSync(target)).toBe(false);
+  });
+
+  it('createSymlinkOrRecover rethrows non-EEXIST errors', () => {
+    const { home } = fixture();
+    const target = join(home, 'tok');
+    const ops = {
+      lstat: lstatSync,
+      symlink: (() => {
+        const err = new Error('EACCES') as NodeJS.ErrnoException;
+        err.code = 'EACCES';
+        throw err;
+      }) as typeof symlinkSync,
+    };
+    expect(() => createSymlinkOrRecover(target, '../../tok', ops)).toThrow(/EACCES/);
   });
 
   it.each(['../other', '/absolute', '..', 'a/b', 'a\\b', ''])('rejects unsafe topic identities: %s', id => {

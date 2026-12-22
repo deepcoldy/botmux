@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   antigravitySessionStateDir,
@@ -16,7 +16,6 @@ import {
 import { antigravityBridgeSpec, createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
 import { readLiveCliAutoTitle } from '../src/core/cli-auto-title.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
-import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const roots: string[] = [];
 const savedHomes: Array<string | undefined> = [];
@@ -560,35 +559,194 @@ describe('Antigravity terminal topic state isolation', () => {
     expect(readdirSync(root).some(name => name.endsWith('.tmp'))).toBe(false);
   });
 
-  it('removes stale detached regular oauth token files when the host logs out or switches token flavor', () => {
+  it('preserves a detached oauth token when the host source is gone instead of deleting the only copy', () => {
     const { home, shared } = fixture();
-    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'old@example.test' }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({
+      id_token_email: 'old@example.test',
+      token: { access_token: 'AT-OLD', refresh_token: 'RT-OLD', expiry: '2020-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
     writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
     const root = prepareAntigravityTerminalState({ home, sessionId: 'detached-logout' });
     const unifiedTarget = join(root, 'antigravity-oauth-token-unified');
 
-    // Simulate agy detaching unified token via atomic rename.
+    // agy detaches the token via atomic rename; the detached file is the only
+    // copy of a freshly rotated credential once the host source is removed.
     const tmp = join(root, '.antigravity-oauth-token-unified.refresh');
-    writeFileSync(tmp, JSON.stringify({ unified: true, id_token_email: 'stale@example.test' }), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({
+      id_token_email: 'old@example.test',
+      token: { access_token: 'AT-NEW', refresh_token: 'RT-NEW-ROTATED', expiry: '2099-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
     renameSync(tmp, unifiedTarget);
-    expect(lstatSync(unifiedTarget).isFile()).toBe(true);
-
-    // Host signs out of unified (removes unified token & flag).
     rmSync(join(shared, 'antigravity-oauth-token-unified'));
     rmSync(join(shared, 'antigravity-oauth-token-unified-session'));
-    prepareAntigravityTerminalState({ home, sessionId: 'detached-logout' });
-    expect(existsSync(unifiedTarget)).toBe(false);
-    const loggedOutLayout = resolveAntigravityCredentialLayoutFromCliDir(root);
-    expect(existsSync(selectAntigravityTokenPath(loggedOutLayout))).toBe(false);
 
-    // Also verify unified -> legacy flavor switch cleans detached unified and links legacy.
-    writeFileSync(unifiedTarget, JSON.stringify({ unified: true, id_token_email: 'stale2@example.test' }), { mode: 0o600 });
-    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'legacy@example.test' }));
+    prepareAntigravityTerminalState({ home, sessionId: 'detached-logout' });
+    // The isolated credential must survive (master behavior) rather than being
+    // unlinked before the account reconciliation can sync it back.
+    expect(lstatSync(unifiedTarget).isFile()).toBe(true);
+    expect(JSON.parse(readFileSync(unifiedTarget, 'utf8')).token.refresh_token).toBe('RT-NEW-ROTATED');
+  });
+
+  it('keeps selector and token consistent across a unified -> legacy flavor switch with a non-empty marker', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({
+      id_token_email: 'u@example.test',
+      token: { access_token: 'AU', refresh_token: 'RU', expiry: '2099-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'flavor-nonempty' });
+    const unifiedTarget = join(root, 'antigravity-oauth-token-unified');
+    const flagTarget = join(root, 'antigravity-oauth-token-unified-session');
+
+    // agy atomically rewrites the token and turns the selector into a non-empty
+    // regular marker that the ownership boundary preserves.
+    const tokenTmp = join(root, '.u.tmp');
+    writeFileSync(tokenTmp, JSON.stringify({
+      id_token_email: 'u@example.test',
+      token: { access_token: 'AU2', refresh_token: 'RU2', expiry: '2099-02-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    renameSync(tokenTmp, unifiedTarget);
+    const flagTmp = join(root, '.flag.tmp');
+    writeFileSync(flagTmp, 'non-empty-session-selector');
+    renameSync(flagTmp, flagTarget);
+
+    // Host switches flavor: removes unified pair, adds legacy.
+    rmSync(join(shared, 'antigravity-oauth-token-unified'));
+    rmSync(join(shared, 'antigravity-oauth-token-unified-session'));
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({
+      id_token_email: 'l@example.test',
+      token: { access_token: 'AL', refresh_token: 'RL', expiry: '2099-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
     syncAntigravityTerminalSharedLinks(root, home);
-    expect(existsSync(unifiedTarget)).toBe(false);
+
+    // The preserved non-empty marker keeps selecting unified, so the unified
+    // token must still exist (never leave the selector pointing at a missing file).
+    const layout = resolveAntigravityCredentialLayoutFromCliDir(root);
+    const selected = selectAntigravityTokenPath(layout);
+    expect(selected.endsWith('antigravity-oauth-token-unified')).toBe(true);
+    expect(existsSync(selected)).toBe(true);
+    expect(JSON.parse(readFileSync(unifiedTarget, 'utf8')).token.refresh_token).toBe('RU2');
+    expect(lstatSync(join(root, 'antigravity-oauth-token')).isSymbolicLink()).toBe(true);
+  });
+
+  it('converges to legacy when the flavor switch removes the empty/botmux unified marker', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({
+      id_token_email: 'u@example.test',
+      token: { access_token: 'AU', refresh_token: 'RU', expiry: '2099-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'flavor-empty' });
+    const unifiedTarget = join(root, 'antigravity-oauth-token-unified');
+    const tokenTmp = join(root, '.u.tmp');
+    writeFileSync(tokenTmp, JSON.stringify({
+      id_token_email: 'u@example.test',
+      token: { access_token: 'AU2', refresh_token: 'RU2', expiry: '2099-02-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    renameSync(tokenTmp, unifiedTarget);
+
+    rmSync(join(shared, 'antigravity-oauth-token-unified'));
+    rmSync(join(shared, 'antigravity-oauth-token-unified-session'));
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({
+      id_token_email: 'l@example.test',
+      token: { access_token: 'AL', refresh_token: 'RL', expiry: '2099-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    syncAntigravityTerminalSharedLinks(root, home);
+
+    const layout = resolveAntigravityCredentialLayoutFromCliDir(root);
+    const selected = selectAntigravityTokenPath(layout);
+    expect(selected.endsWith('antigravity-oauth-token')).toBe(true);
+    expect(readFileSync(selected, 'utf8')).toContain('l@example.test');
+  });
+
+  it('promotes a fresher same-account rotated token back to the host before re-linking', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({
+      id_token_email: 'same@example.test',
+      token: { access_token: 'AT-OLD', refresh_token: 'RT-OLD', expiry: '2026-12-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'rotate' });
+    const unifiedTarget = join(root, 'antigravity-oauth-token-unified');
+    const tmp = join(root, '.refresh.tmp');
+    writeFileSync(tmp, JSON.stringify({
+      id_token_email: 'same@example.test',
+      token: { access_token: 'AT-NEW', refresh_token: 'RT-NEW-ROTATED', expiry: '2099-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    renameSync(tmp, unifiedTarget);
+
+    prepareAntigravityTerminalState({ home, sessionId: 'rotate' });
+
+    // Target is a symlink again, and reading it (through to the host) yields the
+    // rotated credential that was promoted rather than the stale host value.
+    expect(lstatSync(unifiedTarget).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(unifiedTarget, 'utf8')).token.refresh_token).toBe('RT-NEW-ROTATED');
+    expect(JSON.parse(readFileSync(join(shared, 'antigravity-oauth-token-unified'), 'utf8')).token.refresh_token)
+      .toBe('RT-NEW-ROTATED');
+  });
+
+  it('replaces a detached token when the host switched to a different account', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({
+      id_token_email: 'new@example.test',
+      token: { access_token: 'AT-NEW', refresh_token: 'RT-NEW', expiry: '2099-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'switch-acct' });
+    const unifiedTarget = join(root, 'antigravity-oauth-token-unified');
+    // Isolated detached file still holds the previous account.
+    const tmp = join(root, '.old.tmp');
+    writeFileSync(tmp, JSON.stringify({
+      id_token_email: 'old@example.test',
+      token: { access_token: 'AT-OLD', refresh_token: 'RT-OLD', expiry: '2099-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    renameSync(tmp, unifiedTarget);
+
+    prepareAntigravityTerminalState({ home, sessionId: 'switch-acct' });
+
+    expect(lstatSync(unifiedTarget).isSymbolicLink()).toBe(true);
+    const body = JSON.parse(readFileSync(unifiedTarget, 'utf8'));
+    expect(body.id_token_email).toBe('new@example.test');
+    expect(body.token.refresh_token).toBe('RT-NEW');
+  });
+
+  it('does not promote an older same-account detached token over the newer host token', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({
+      id_token_email: 'same@example.test',
+      token: { access_token: 'AT-HOST', refresh_token: 'RT-HOST', expiry: '2099-12-31T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'older-detached' });
     const legacyTarget = join(root, 'antigravity-oauth-token');
+    const tmp = join(root, '.old.tmp');
+    writeFileSync(tmp, JSON.stringify({
+      id_token_email: 'same@example.test',
+      token: { access_token: 'AT-OLD', refresh_token: 'RT-OLD', expiry: '2020-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    renameSync(tmp, legacyTarget);
+
+    prepareAntigravityTerminalState({ home, sessionId: 'older-detached' });
+
     expect(lstatSync(legacyTarget).isSymbolicLink()).toBe(true);
-    expect(readFileSync(legacyTarget, 'utf8')).toContain('legacy@example.test');
+    expect(JSON.parse(readFileSync(legacyTarget, 'utf8')).token.refresh_token).toBe('RT-HOST');
+    expect(JSON.parse(readFileSync(join(shared, 'antigravity-oauth-token'), 'utf8')).token.refresh_token)
+      .toBe('RT-HOST');
+  });
+
+  it('keeps a topic-local login when the host has no token at prepare time', () => {
+    const { home } = fixture();
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'local-login' });
+    const unifiedTarget = join(root, 'antigravity-oauth-token-unified');
+    const tmp = join(root, '.login.tmp');
+    writeFileSync(tmp, JSON.stringify({
+      id_token_email: 'local@example.test',
+      token: { access_token: 'AT-LOCAL', refresh_token: 'RT-LOCAL', expiry: '2099-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    renameSync(tmp, unifiedTarget);
+
+    prepareAntigravityTerminalState({ home, sessionId: 'local-login' });
+    expect(lstatSync(unifiedTarget).isFile()).toBe(true);
+    expect(JSON.parse(readFileSync(unifiedTarget, 'utf8')).token.refresh_token).toBe('RT-LOCAL');
   });
 
   it('preserves foreign symlinks at oauth token names and regular files at non-oauth shared basenames', () => {
@@ -622,45 +780,6 @@ describe('Antigravity terminal topic state isolation', () => {
     expect(lstatSync(mcpTarget).isFile()).toBe(true);
     expect(readFileSync(mcpTarget, 'utf8')).toBe('{"local":true}');
   });
-
-  it('tolerates concurrent first prepares racing to create the same token links', async () => {
-    // Several fresh waves: a single 12-process burst only collides with some
-    // probability, so repeat to make the EEXIST recovery a real regression guard.
-    for (let wave = 0; wave < 5; wave++) {
-      const { home, shared } = fixture();
-      writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'a@example.test' }));
-      writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ id_token_email: 'a@example.test' }));
-      writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
-      const session = `race-cold-${wave}`;
-      const goPath = join(home, 'race-go');
-      const childSource = `
-const { existsSync } = await import('node:fs');
-const { prepareAntigravityTerminalState } = await import('./src/services/antigravity-acp-state.js');
-const deadline = Date.now() + 30_000;
-while (!existsSync(${JSON.stringify(goPath)}) && Date.now() < deadline) await new Promise(resolveWait => setTimeout(resolveWait, 2));
-prepareAntigravityTerminalState({ home: ${JSON.stringify(home)}, sessionId: ${JSON.stringify(session)} });`;
-      const children = Array.from({ length: 12 }, () => spawnTsEvalWithRepoImports(childSource, {
-        cwd: resolve('.'),
-        stdio: ['ignore', 'ignore', 'pipe'],
-      }));
-      // Release all children at once so their first-link creation overlaps.
-      writeFileSync(goPath, 'go');
-      const outcomes = await Promise.all(children.map(child => new Promise<{ code: number | null; stderr: string }>((done) => {
-        let stderr = '';
-        child.stderr?.on('data', chunk => { stderr += chunk.toString(); });
-        child.on('close', code => done({ code, stderr }));
-        child.on('error', error => done({ code: -1, stderr: String(error) }));
-      })));
-      for (const outcome of outcomes) {
-        expect(outcome.code, outcome.stderr).toBe(0);
-        expect(outcome.stderr).toBe('');
-      }
-      const root = antigravityTerminalStateDir(session, home);
-      expect(lstatSync(join(root, 'antigravity-oauth-token')).isSymbolicLink()).toBe(true);
-      expect(lstatSync(join(root, 'antigravity-oauth-token-unified')).isSymbolicLink()).toBe(true);
-      expect(readdirSync(root).filter(name => name.endsWith('.tmp'))).toHaveLength(0);
-    }
-  }, 120_000);
 
   it.each(['../other', '/absolute', '..', 'a/b', 'a\\b', ''])('rejects unsafe topic identities: %s', id => {
     expect(() => antigravityTerminalStateName(id)).toThrow();
