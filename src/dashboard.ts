@@ -279,7 +279,7 @@ import {
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
-import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES } from './core/personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
@@ -315,7 +315,13 @@ import type { WorkspaceMetadata } from './core/workspace-metadata.js';
 import { deleteWhiteboard, listWhiteboards, readWhiteboard, whiteboardEnabled } from './services/whiteboard-store.js';
 import { isLocalDevInstall, botmuxVersionAt, diskVersionAt, botmuxCliEntryAt, botmuxInstallRoot, bakedBinaryVersion } from './utils/install-info.js';
 import { formatRunningDaemonsRestartSummary } from './utils/daemon-version-display.js';
-import { checkNode, detectBotmuxInstalls, resolveCurrentVersion, resolveCurrentVersionAt } from './utils/install-diagnostics.js';
+import {
+  checkNode,
+  detectBotmuxInstalls,
+  resolveCurrentVersion,
+  resolveCurrentVersionAt,
+  invalidateResolveCurrentVersionCache,
+} from './utils/install-diagnostics.js';
 import {
   fetchLatestVersion,
   fetchReleaseLatestVersion,
@@ -2616,9 +2622,9 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
 function resolveDashboardSettings(): ResolvedDashboardSettings {
   const global = readGlobalConfig();
   const dashboard = global.dashboard ?? {};
-  const remoteAccess = global.remoteAccess === true;
-  // Use the same config snapshot for both switches: an environment override in
-  // isRemoteAccessEnabled() must not make this display disagree with the write.
+  // 展示值与所有链接派生点同源：已绑定且未显式 false 才为 true（缺省随绑定默认开）。
+  // 同一个布尔再传给 OAuth 回调派生，保证设置开关、回调基址与实际链接口径一致。
+  const remoteAccess = isRemoteAccessEnabled();
   const oauthRedirect = resolveOAuthRedirectBase({ global, remoteAccess });
   const codexNotifier = resolveCodexNotifierConfig();
   const botSnapshot = settingsBotSnapshot();
@@ -3205,6 +3211,9 @@ async function runLocalDevUpdate(forceToken?: string): Promise<{ dir: string; ch
     throw e;
   }
   const after = gitHeadSha(dir);
+  // The update rewrites HEAD/refs in this same process; drop the cached
+  // describe result for this checkout before reading the post-update version.
+  invalidateResolveCurrentVersionCache(dir);
   const newVersion = resolveCurrentVersionAt(dir);
   return { dir, changed: before === '' || after === '' ? true : before !== after, oldVersion, newVersion, head: after, backupRef };
 }
@@ -6073,7 +6082,10 @@ const server = createServer(async (req, res) => {
       ...(replicaPoolRegistry ? { registry: replicaPoolRegistry } : {}),
       localFallback: {
         localReplicaId: replicaPoolConfig.replicaId,
-        versionTag: readBotmuxVersion(),
+        // Lazy: constructing these route deps happens for every request before
+        // route matching; the git describe derivation must only run when the
+        // replica/cluster fallback snapshot is actually built.
+        versionTag: () => readBotmuxVersion(),
         startedAt: dashboardStartedAt,
         listLocalBots: () => {
           const rows = aggregator.getSessions();
@@ -6121,7 +6133,10 @@ const server = createServer(async (req, res) => {
         : {}),
       localFallback: {
         localReplicaId: replicaPoolConfig.replicaId,
-        versionTag: readBotmuxVersion(),
+        // Lazy: constructing these route deps happens for every request before
+        // route matching; the git describe derivation must only run when the
+        // replica/cluster fallback snapshot is actually built.
+        versionTag: () => readBotmuxVersion(),
         startedAt: dashboardStartedAt,
         listLocalBots: () => {
           const rows = aggregator.getSessions();

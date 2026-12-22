@@ -373,7 +373,10 @@ async function finishSuccessfulBinding(
   let configUpdated = true;
   try {
     const current = (deps.readGlobalConfig ?? readGlobalConfig)();
-    // 只有用户从未显式设置过时，首次/后续绑定才默认打开远程访问。
+    // 只有用户从未显式设置过时，首次/后续绑定才把 remoteAccess 落为 true。
+    // 这是显式化写值；运行时判据 isRemoteAccessEnabled() 本身已是
+    // 「已绑定且未显式 false ⇒ 开」，所以缺这个键的旧机器也会默认走平台链接。
+    // 显式 false 永远保留（重绑不覆盖），OAuth 自动派生也遵循同一条边界。
     if (current.remoteAccess === undefined) patch.remoteAccess = true;
     // OAuth follows the same opt-in boundary. An explicit null is a durable
     // loopback choice, not a missing value; a manual origin always wins.
