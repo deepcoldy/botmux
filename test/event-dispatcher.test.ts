@@ -9618,7 +9618,12 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         promptText: 'please answer',
         customPrompt: 'Answer briefly',
         personalSubstitute: true,
-        ownerPolicy: { personal: true, ownerSendSignature: '— personal' },
+        ownerPolicy: {
+          personal: true,
+          transport: 'plugin',
+          personalOwner: { openId: 'ou_sub' },
+          ownerSendSignature: '— personal',
+        },
       }),
     }));
   });
@@ -9841,6 +9846,76 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(prefixedForHumanBridge, expect.objectContaining({
       substituteTrigger: undefined,
     }));
+  });
+
+  it('personalSubstitute platform: explains unsupported personal DMs only for an explicit personal request', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: true, dmRequirePrefix: true, transport: 'platform',
+    };
+    const ordinary = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatType: 'p2p', content: JSON.stringify({ text: 'hello' }) });
+    await capturedHandlers['im.message.receive_v1'](ordinary);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(ordinary, expect.objectContaining({ substituteTrigger: undefined }));
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+
+    handlers.handleNewTopic.mockClear();
+    const explicit = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_platform_dm',
+      content: JSON.stringify({ text: '/ai hello again' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](explicit);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(mockReplyMessage).toHaveBeenCalledOnce();
+    expect(mockReplyMessage.mock.calls[0]?.slice(0, 3)).toEqual([
+      MY_APP_ID, 'om_platform_dm', expect.stringContaining('暂不支持个人私聊'),
+    ]);
+  });
+
+  it.each([
+    { label: 'manual pause', paused: true, keywords: undefined },
+    { label: 'keyword miss', paused: false, keywords: ['urgent'] },
+  ])('personalSubstitute platform: denied explicit P2P stays out of ordinary Bot execution after $label', async ({ paused, keywords }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.paused = paused;
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: true, dmRequirePrefix: true, transport: 'platform', ...(keywords ? { keywords } : {}),
+    };
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: `om_platform_denied_${paused}`,
+      content: JSON.stringify({ text: '/ai ordinary question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(mockReplyMessage).toHaveBeenCalledOnce();
+    expect(mockReplyMessage.mock.calls[0]?.[2]).toContain('暂不支持个人私聊');
+  });
+
+  it('personalSubstitute platform: does not intercept explicit P2P when DM substitute is disabled', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: false, dmRequirePrefix: true, transport: 'platform',
+    };
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_platform_dm_disabled',
+      content: JSON.stringify({ text: '/ai ordinary bot question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    // With DM substitution off the explicit-prefix DM must fall through to the
+    // Bot's own private-chat route instead of being consumed by the unsupported
+    // platform-P2P notice.
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic.mock.calls[0][0]).toBe(event);
+    const noticeCalls = mockReplyMessage.mock.calls.filter(call => String(call[2] ?? '').includes('暂不支持个人私聊'));
+    expect(noticeCalls).toHaveLength(0);
   });
 
   for (const chatMode of ['group', 'topic'] as const) {

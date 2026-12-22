@@ -1,10 +1,12 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot } from '../src/bot-registry.js';
+import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
+import { applyConfigField, findConfigField } from '../src/services/bot-config-store.js';
 import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { BotAgentSection } from '../src/dashboard/web/bot-defaults-page.js';
 import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
@@ -118,6 +120,40 @@ describe('Dashboard reasoning effort save and reload', () => {
     await save();
     expect(stored().reasoningEffort).toBe('high');
     expect(loadBotConfigs()[0]!.reasoningEffort).toBe('high');
+    await renderStored();
+    expect(effortPicker().props.value).toBe('high');
+  });
+
+  it('preserves the untouched Antigravity tier legacy effort through the real form save', async () => {
+    // P2-3: the real BotAgentSection always submitted reasoningEffort, and the
+    // loaded config filters the tier model's legacy level to ''; an untouched save
+    // must therefore omit the field so the server keeps the disk pair instead of
+    // treating the empty picker as an explicit clear.
+    await setup('antigravity', 'gemini-4-neon-high', 'high');
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+    expect(effortPicker().props.value).toBe('');
+    await save();
+    expect(stored()).toMatchObject({ cliId: 'antigravity', model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+    expect(getBot(appId).config.reasoningEffort).toBeUndefined();
+  });
+
+  it('purges a permanently illegal Antigravity level on an untouched base-model save', async () => {
+    // R2-P2-2: legacy disk has gemini-4-neon + ultra (filtered out of memory at
+    // load, picker empty). An untouched save omits the field; the server must
+    // reconcile the inherited illegal value instead of returning 400.
+    await setup('antigravity', 'gemini-4-neon', 'ultra');
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+    await save();
+    expect(stored()).toMatchObject({ cliId: 'antigravity', model: 'gemini-4-neon' });
+    expect(stored().reasoningEffort).toBeUndefined();
+  });
+
+  it('restores the Antigravity legacy effort in the real form when switching tier to a base model', async () => {
+    await setup('antigravity', 'gemini-4-neon-high', 'high');
+    act(() => renderer!.root.findByProps({ dataInput: 'agentModel' }).props.onChange('gemini-4-neon'));
+    await save();
+    expect(stored()).toMatchObject({ cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high' });
+    expect(getBot(appId).config.reasoningEffort).toBe('high');
     await renderStored();
     expect(effortPicker().props.value).toBe('high');
   });
@@ -258,5 +294,274 @@ exit 0
     });
     expect(badRes.status).toBe(400);
     expect(await badRes.json()).toMatchObject({ error: 'reasoning_effort_not_supported_by_model' });
+  });
+
+  it('legacy Antigravity bots.json with model+effort allows switching to tier/orchestrator/base models and unrelated edits via /config and Dashboard while rejecting explicit incompatible effort', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-agy-legacy-'));
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    const seedLegacy = () => {
+      __testOnly_resetBotRegistry();
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId,
+        larkAppSecret: 'fixture',
+        cliId: 'antigravity',
+        model: 'gemini-4-neon-high',
+        reasoningEffort: 'high',
+      }]));
+      loadBotConfigs().forEach(registerBot);
+      setLarkAppId(appId);
+    };
+    seedLegacy();
+    // Config load filters the legacy incompatible effort from memory without failing boot.
+    expect(getBot(appId).config.reasoningEffort).toBeUndefined();
+
+    // 1. /config & /models write path (applyConfigField):
+    // 1a. Editing an unrelated field succeeds without breaking on legacy disk pair.
+    const unrelated = await applyConfigField(appId, findConfigField('idleSuspendMinutes')!, 30);
+    expect(unrelated.ok).toBe(true);
+    expect(stored()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high', idleSuspendMinutes: 30 });
+
+    // 1b. Switching model to another built-in tier model succeeds and clears legacy disk effort.
+    const toXhigh = await applyConfigField(appId, findConfigField('model')!, 'gemini-4-neon-xhigh');
+    expect(toXhigh.ok).toBe(true);
+    expect(stored().model).toBe('gemini-4-neon-xhigh');
+    expect(stored().reasoningEffort).toBeUndefined();
+    expect(getBot(appId).config.reasoningEffort).toBeUndefined();
+
+    // 1c. Switching legacy config to orchestrator model succeeds and clears legacy disk effort.
+    seedLegacy();
+    const toOrch = await applyConfigField(appId, findConfigField('model')!, 'gemini-pro-orchestrator');
+    expect(toOrch.ok).toBe(true);
+    expect(stored().model).toBe('gemini-pro-orchestrator');
+    expect(stored().reasoningEffort).toBeUndefined();
+    expect(getBot(appId).config.reasoningEffort).toBeUndefined();
+
+    // 1d. Switching legacy config to an effort-capable base model retains compatible effort on disk and restores memory.
+    seedLegacy();
+    const toBase = await applyConfigField(appId, findConfigField('model')!, 'gemini-4-neon');
+    expect(toBase.ok).toBe(true);
+    expect(stored()).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+    expect(getBot(appId).config.reasoningEffort).toBe('high');
+
+    // 1e. Explicitly setting reasoningEffort on a disallowed model is still rejected.
+    seedLegacy();
+    const explicitBad = await applyConfigField(appId, findConfigField('reasoningEffort')!, 'high');
+    expect(explicitBad).toMatchObject({ ok: false, reason: 'reasoning_effort_not_supported_by_model' });
+
+    // 2. Dashboard /api/bot-agent PUT path:
+    seedLegacy();
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+
+    // 2a. Switching model without explicit reasoningEffort field auto-clears legacy effort.
+    const dashToXhigh = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-4-neon-xhigh' }),
+    });
+    expect(dashToXhigh.status).toBe(200);
+    expect(stored().model).toBe('gemini-4-neon-xhigh');
+    expect(stored().reasoningEffort).toBeUndefined();
+    expect(getBot(appId).config.reasoningEffort).toBeUndefined();
+
+    // 2b. Switching legacy config to orchestrator without explicit effort succeeds and clears effort.
+    seedLegacy();
+    const dashToOrch = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-pro-orchestrator' }),
+    });
+    expect(dashToOrch.status).toBe(200);
+    expect(stored().model).toBe('gemini-pro-orchestrator');
+    expect(stored().reasoningEffort).toBeUndefined();
+
+    // 2c. Switching legacy config to base model without explicit effort preserves effort on disk and restores memory.
+    seedLegacy();
+    const dashToBase = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-4-neon' }),
+    });
+    expect(dashToBase.status).toBe(200);
+    expect(stored()).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+    expect(getBot(appId).config.reasoningEffort).toBe('high');
+
+    // 2d. Unrelated Dashboard agent edit (same cliId + model, omitting reasoningEffort) preserves untouched legacy disk effort.
+    seedLegacy();
+    const dashUnrelated = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-4-neon-high', turnInactivityTimeoutMs: 60000 }),
+    });
+    expect(dashUnrelated.status).toBe(200);
+    expect(stored()).toMatchObject({
+      model: 'gemini-4-neon-high',
+      reasoningEffort: 'high',
+      turnInactivityTimeoutMs: 60000,
+    });
+    expect(getBot(appId).config.reasoningEffort).toBeUndefined();
+
+    // 2e. Explicitly submitting incompatible reasoningEffort via Dashboard is rejected.
+    seedLegacy();
+    const dashExplicitBad = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-4-neon-xhigh', reasoningEffort: 'high' }),
+    });
+    expect(dashExplicitBad.status).toBe(400);
+    expect(await dashExplicitBad.json()).toMatchObject({ error: 'reasoning_effort_not_supported_by_model' });
+  });
+});
+
+describe('R2 inherited-effort reconciliation on the Dashboard API', () => {
+  it('reconciles a codex ultra inherited when switching to an Antigravity base model without an effort field', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-r2-crosscli-'));
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex', model: 'gpt-5.5', reasoningEffort: 'ultra',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+
+    // The real form omits reasoningEffort for an untouched Antigravity picker.
+    const res = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-4-neon' }),
+    });
+    expect(res.status).toBe(200);
+    expect(stored()).toMatchObject({ cliId: 'antigravity', model: 'gemini-4-neon' });
+    expect(stored().reasoningEffort).toBeUndefined();
+    expect(getBot(appId).config.reasoningEffort).toBeUndefined();
+  });
+
+  it('preserves an unchanged tier pair verified level when the effort field is absent', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-r2-unchanged-tier-'));
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId, larkAppSecret: 'fixture', cliId: 'antigravity', model: 'gemini-4-neon-high', reasoningEffort: 'high',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+
+    const res = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      // Same model/cli, unrelated field, effort omitted (real untouched form).
+      body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-4-neon-high', turnInactivityTimeoutMs: 60000 }),
+    });
+    expect(res.status).toBe(200);
+    expect(stored()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+  });
+});
+
+describe('R3 empty-model (CLI default) reconciliation', () => {
+  async function seedTierLegacyAndServer() {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-r3-emptymodel-'));
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId, larkAppSecret: 'fixture', cliId: 'antigravity', model: 'gemini-4-neon-high', reasoningEffort: 'high',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    return `http://127.0.0.1:${server.port}`;
+  }
+
+  it.each(['', undefined])('keeps recoverable effort when model is cleared (%s)', async modelValue => {
+    const base = await seedTierLegacyAndServer();
+    const body: Record<string, unknown> = { cliId: 'antigravity' };
+    if (modelValue !== undefined) body.model = modelValue;
+    const res = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    expect(res.status).toBe(200);
+    expect(stored().model).toBeUndefined();
+    // CLI default model supports low/medium/high, so high is recoverable.
+    expect(stored().reasoningEffort).toBe('high');
+  });
+});
+
+describe('R4 cross-entry ordering and case normalization', () => {
+  async function seedAgy(baseModel: string, effort?: string) {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-r4-'));
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId, larkAppSecret: 'fixture', cliId: 'antigravity', model: baseModel,
+      ...(effort === undefined ? {} : { reasoningEffort: effort }),
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    return `http://127.0.0.1:${server.port}`;
+  }
+
+  it('Dashboard case-only model rewrite keeps the restorable legacy effort', async () => {
+    const base = await seedAgy('Gemini-4-Neon-High', 'high');
+    const res = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-4-neon-high' }),
+    });
+    expect(res.status).toBe(200);
+    expect(stored()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+  });
+
+  it('a delayed Dashboard post-lock mirror cannot invert a concurrent /config base+high commit', async () => {
+    const base = await seedAgy('gemini-4-neon', 'high');
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseA: () => void = () => {};
+    const aReleaseHeld = new Promise<void>(resolve => { releaseA = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      if (!gateArmed && String(path).endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest);
+        await aReleaseHeld;
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      // A: Dashboard base+high -> tier (effort omitted), held after real unlock.
+      const aPromise = originalFetch(`${base}/api/bot-agent`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-4-neon-high' }),
+      });
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+
+      // B: /config tier -> base; C: /config write high.
+      const modelSpec = findConfigField('model')!;
+      const effortSpec = findConfigField('reasoningEffort')!;
+      const b = await applyConfigField(appId, modelSpec, 'gemini-4-neon');
+      expect(b.ok).toBe(true);
+      const c = await applyConfigField(appId, effortSpec, 'high');
+      expect(c.ok).toBe(true);
+      expect(stored()).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+      expect(getBot(appId).config).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+
+      // Release A's delayed post-lock mirror; it must not roll memory back.
+      releaseA();
+      const aRes = await aPromise;
+      expect(aRes.status).toBe(200);
+      expect(stored()).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+      expect(getBot(appId).config).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseA();
+    }
   });
 });

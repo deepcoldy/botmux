@@ -5353,6 +5353,13 @@ async function prepareSubstituteModeAdmission(
       if (!personalSubstituteTargetIsCurrent(trigger.target, mode.targets)) {
         return 'personal_gate_target_changed';
       }
+      if ((trigger.ownerPolicy?.transport ?? 'plugin') !== (mode.personalSubstitute.transport ?? 'plugin')) {
+        return 'personal_transport_changed';
+      }
+      if (mode.personalSubstitute.transport === 'platform'
+          && (trigger.target.appId || (!trigger.target.openId && !trigger.target.unionId))) {
+        return 'personal_owner_identity_required';
+      }
       const decision = evaluatePersonalSubstituteGate({
         mode,
         chatType: evidence.chatType,
@@ -5415,6 +5422,13 @@ async function prepareSubstituteModeAdmission(
   }
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
+    ...(mode?.personalSubstitute ? {
+      transport: mode.personalSubstitute.transport ?? 'plugin' as const,
+      personalOwner: {
+        ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
+        ...(trigger.target.unionId ? { unionId: trigger.target.unionId } : {}),
+      },
+    } : {}),
     ...(mode?.ownerSendSignature !== undefined ? { ownerSendSignature: mode.ownerSendSignature } : {}),
     ...(trigger.personalEvidence?.bridge ? {
       personalBridge: {

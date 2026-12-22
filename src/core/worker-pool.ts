@@ -302,7 +302,7 @@ import {
 } from './bot-actor-owner-actor.js';
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
-import { ATOMCODE_REASONING_EFFORTS, ONLYLOOPS_REASONING_EFFORTS, cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
+import { ATOMCODE_REASONING_EFFORTS, ONLYLOOPS_REASONING_EFFORTS, antigravityModelDisallowsEffortFlag, cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
 import { isQoderReasoningEffort, type QoderReasoningEffort } from '../services/qoder-model-catalog.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
@@ -6666,12 +6666,20 @@ function sessionAgentConfig(
   recordLaunchModel(ds, model, { reattach: options.reattachLiveBackend === true });
   // Effort is frozen per session, but whether it is *supported* depends on the
   // model this spawn actually uses — which is resolved live above, not frozen.
-  // TraeX's live catalogue owns capability. Claude's launch resolver omits
-  // an incompatible level for this start without clearing the saved choice.
-  // Codex drops only what its table refutes: a level on a model the table does
-  // not know may be catalogue-verified, and the worker's launch check decides.
+  // TraeX's live catalogue owns capability. Claude's launch resolver omits an
+  // incompatible level without clearing the saved choice. Antigravity keeps the
+  // saved choice only while the launch model encodes the tier itself (hyphenated
+  // tier / orchestrator / -thinking / parenthesized label): the resolver omits
+  // --effort for that start so switching back to a base model restores it. On an
+  // effort-capable base model the normal keep-rule still purges out-of-table
+  // historical levels (xhigh/max/ultra). Codex drops only what its table refutes:
+  // a level on a model the table does not know may be catalogue-verified, and
+  // the worker's launch check decides.
+  const antigravityEncodesTier = ds.session.cliId === 'antigravity'
+    && antigravityModelDisallowsEffortFlag(model);
   if (ds.session.reasoningEffort && !modelChoice.traexAutoModel
       && ds.session.cliId !== 'traex' && ds.session.cliId !== 'claude-code'
+      && !antigravityEncodesTier
       && !cliModelMayKeepReasoningEffort(ds.session.cliId, model, ds.session.reasoningEffort)
       && !(config.terminalEffortWriteback && hasConfirmedNativeGrokEffort(ds.session, model))) {
     ds.session.reasoningEffort = undefined;
