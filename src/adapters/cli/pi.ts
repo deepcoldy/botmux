@@ -341,22 +341,48 @@ export function materializePiTurnBoundaryExtension(
   return undefined;
 }
 
-/** Extract EVERY `--extension <path>` / `--extension=<path>` value from the FINAL
- *  argv. The argv is the single source of truth for what Pi/OMP will actually
- *  open, so policy/Darwin grants must be derived from it rather than re-resolving
- *  (which could diverge for an injected/non-deterministic resolver). */
+/** Extract EVERY `--extension <path>` / `--extension=<path>` / `-e <path>` /
+ *  `-e<path>` value from the FINAL argv. The argv is the single source of truth
+ *  for what Pi/OMP will actually open, so policy/Darwin grants must be derived
+ *  from it rather than re-resolving (which could diverge for an injected/
+ *  non-deterministic resolver).
+ *
+ * Syntax matched against the real Pi/OMP help and launch probes:
+ *  - Pi: `--extension, -e <path>` (separate value, repeatable); OMP:
+ *    `-e, --extension=<value>`.
+ *  - The separated value is consumed VERBATIM even when it starts with `-`
+ *    (`--extension -unverified.js` is a real load); skipping dash-prefixed
+ *    values let an untrusted extension bypass the guard.
+ *  - A standalone `--` ends option parsing: tokens after it are positional
+ *    (message / @file), so a later `--extension` is text, not a flag. */
 export function extractAllPiExtensionArgvPaths(args: readonly string[]): string[] {
   const out: string[] = [];
+  let optionsEnded = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
-    if (arg === '--extension') {
+    if (optionsEnded) break;
+    if (arg === '--') {
+      optionsEnded = true;
+      continue;
+    }
+    if (arg === '--extension' || arg === '-e') {
       const value = args[i + 1];
-      if (value !== undefined && !value.startsWith('-')) {
+      // Consume the next token literally; do NOT filter leading `-` (see above).
+      if (value !== undefined) {
         out.push(value);
         i++;
       }
-    } else if (arg.startsWith('--extension=')) {
+      continue;
+    }
+    if (arg.startsWith('--extension=')) {
       out.push(arg.slice('--extension='.length));
+      continue;
+    }
+    // Attached short form `-e<path>` / `-e=<path>` (commander accepts `-evalue`).
+    if (arg.startsWith('-e') && arg.length > 2) {
+      let value = arg.slice(2);
+      if (value.startsWith('=')) value = value.slice(1);
+      if (value) out.push(value);
     }
   }
   return out;

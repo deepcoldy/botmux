@@ -2790,11 +2790,34 @@ describe('verified extension carve vs explicit deny precedence', () => {
     expect(() => buildFsPolicy(ctx({
       verifiedReadonlyRoots: [extRoot],
       mandatoryDenyPaths: ['/Users/u/.botmux/pi-skills'],
-    }))).toThrowError(/overlaps an explicit sandbox deny/);
+    }))).toThrowError(/overlaps an effective deny/);
     expect(() => buildFsPolicy(ctx({
       verifiedReadonlyRoots: [extRoot],
       protectedDenyPaths: [extRoot],
-    }))).toThrowError(/overlaps an explicit sandbox deny/);
+    }))).toThrowError(/overlaps an effective deny/);
+  });
+
+  it('includes every root that actually enters finalDenyPaths in the conflict check (R17 masked root)', () => {
+    // hostOnlyDenyPaths flows into hostOnlyRoots -> policy.finalDenyPaths, which
+    // compileToSeatbelt emits as its LAST deny pass BEFORE the final carve allow.
+    // A masked credential root nested in the carve must still refuse, not be
+    // re-opened by the later whole-subtree carve.
+    const maskedNested = `${extRoot}/private-cred`;
+    try {
+      buildFsPolicy(ctx({
+        verifiedReadonlyRoots: [extRoot],
+        hostOnlyDenyPaths: [maskedNested],
+      }));
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsPolicyConfigError);
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain(maskedNested);
+    }
+    // The same root is visibly present in the policy's finalDenyPaths when no
+    // verified carve conflicts (control: the wiring is real).
+    const policy = buildFsPolicy(ctx({ hostOnlyDenyPaths: ['/Users/u/.botmux/other-host-root'] }));
+    expect(policy.finalDenyPaths).toContain('/Users/u/.botmux/other-host-root');
   });
 
   it('still emits the carve through the broad internal HOME authority seal (the non-secret extension exception)', () => {

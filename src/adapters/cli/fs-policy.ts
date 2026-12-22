@@ -2026,29 +2026,57 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ...(ctx.withholdSendCredential ? [ctx.botHome, ...(ctx.outbox ? [ctx.outbox] : [])] : []),
   ])].map(path => normalizeFsPath(path)).filter((path): path is string => !!path);
 
+  // The final Seatbelt deny pass: host-only roots (shared multi-bot
+  // `session-turns/turns.sqlite` and `link-refs`), masked bytedcli credential
+  // roots, and withheld lark keystores / assistant session stores when sealed.
+  // These are emitted AFTER the ordinary rules but BEFORE the last read carves,
+  // so a verified carve overlapping one would otherwise re-open it. Compute the
+  // normalized list once and feed it into BOTH the conflict check and the policy.
+  const rawFinalDenyPaths: string[] = [
+    ...hostOnlyRoots,
+    ...maskedHostBytedcliRoots,
+    ...(sealLarkKeyStore ? [
+      ...withheldLarkStores,
+      ...(ctx.assistantMode ? [
+        `${ctx.sessionDataDir}/session-stores`,
+        ...(ctx.loadedBotsConfigPath ? [ctx.loadedBotsConfigPath] : []),
+        `${ctx.botmuxHome}/bots.json`,
+        `${ctx.botmuxHome}/.dashboard-secret`,
+        `${ctx.botmuxHome}/.dashboard-token`,
+        `${ctx.botmuxHome}/.api-tokens.json`,
+      ] : []),
+    ] : []),
+  ];
+  const finalDenyPaths = [...new Set(
+    rawFinalDenyPaths
+      .map(normalizeFsPath)
+      .filter((p): p is string => p !== null),
+  )];
+
   // A trust-verified extension carve is allowed to pierce the broad internal
-  // authority/HOME seal, but NEVER an operator-explicit / mandatory / protected
-  // deny ceiling: on Seatbelt the carve is emitted last and would otherwise
+  // authority/HOME seal, but NEVER an explicit / mandatory / protected / final
+  // credential deny: on Seatbelt the carve is emitted last and would otherwise
   // re-open the denied path (last-match-wins). Refuse the spawn with an
   // actionable config error instead of either violating the deny or letting Pi
-  // fail on an unreadable extension.
+  // fail on an unreadable extension. `finalDenyPaths` covers the masked
+  // credential / host-only roots that the compiler emits as its last deny pass.
   const verifiedDenyConflicts = findCarveDenyConflicts(
     ctx.verifiedReadonlyRoots ?? [],
     [
       ...(resolvedUserPaths?.deny ?? []),
       ...(ctx.mandatoryDenyPaths ?? []),
       ...(ctx.protectedDenyPaths ?? []),
+      ...finalDenyPaths,
     ],
   );
   if (verifiedDenyConflicts.length > 0) {
     const first = verifiedDenyConflicts[0]!;
     throw new FsPolicyConfigError(
       'verified-root-deny-conflict',
-      `trust-verified Pi extension root ${first.carve} overlaps an explicit sandbox deny ${first.deny} `
-      + '(the deny is either an ancestor ceiling or a path nested inside the extension root); '
-      + 'explicit/mandatory/protected denies take precedence over the botmux-managed extension grant. '
-      + 'Remove the overlapping entry from sandboxPaths.deny / scratchDenyPaths (or the credential containment root) '
-      + 'or move the denied path away from the botmux pi-skills/extensions root.',
+      `trust-verified Pi extension root ${first.carve} overlaps an effective deny ${first.deny} `
+      + '(an operator/mandatory/protected/final credential deny that is either an ancestor ceiling '
+      + 'or a path nested inside the extension root); denies take precedence over the botmux-managed extension grant. '
+      + 'Remove the overlapping deny entry or move the denied path away from the botmux pi-skills/extensions root.',
     );
   }
 
@@ -2061,28 +2089,8 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ...(pinnedDirs.length ? { pinnedDirs } : {}),
     writeRegexes: [...(ctx.writeRegexes ?? [])],
     denyRegexes: [...(ctx.mandatoryDenyRegexes ?? [])],
-    // The final Seatbelt pass must cover host-only roots (including shared
-    // multi-bot `session-turns/turns.sqlite` and `link-refs`) unconditionally,
-    // plus withheld lark keystores and assistant session stores/secrets when
-    // sealed: an ancestor finalReadOnly grant would otherwise re-open them even
-    // when the ordinary rules exclude them.
-    finalDenyPaths: [...new Set([
-      ...hostOnlyRoots,
-      ...maskedHostBytedcliRoots,
-      ...(sealLarkKeyStore ? [
-        ...withheldLarkStores,
-        ...(ctx.assistantMode ? [
-          `${ctx.sessionDataDir}/session-stores`,
-          ...(ctx.loadedBotsConfigPath ? [ctx.loadedBotsConfigPath] : []),
-          `${ctx.botmuxHome}/bots.json`,
-          `${ctx.botmuxHome}/.dashboard-secret`,
-          `${ctx.botmuxHome}/.dashboard-token`,
-          `${ctx.botmuxHome}/.api-tokens.json`,
-        ] : []),
-      ] : []),
-    ]
-      .map(normalizeFsPath)
-      .filter((p): p is string => p !== null))],
+    // See finalDenyPaths above; the compiler emits these as its last deny pass.
+    finalDenyPaths,
     finalReadOnlyPaths,
     // Adapter-verified extension roots must also survive the Darwin HOME seal as
     // last-emitted read carves (Seatbelt last-match-wins).

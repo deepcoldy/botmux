@@ -10,7 +10,7 @@ import { isInsideDir } from './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { codexHome } from '../src/services/codex-paths.js';
 
@@ -59,6 +59,7 @@ import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapters/cli/traex.js';
 import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, ownerIsTrusted, extractAllPiExtensionArgvPaths, classifyVerifiedExtensionDir, resolveVerifiedPiExtensionRoots, isDaemonOwnedInitialPromptExtension, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from '../src/adapters/cli/pi-turn-boundary-extension-data.js';
+import { preparePiInitialPromptArg } from '../src/adapters/cli/pi-initial-prompt.js';
 import { buildFsPolicy, accessForPath } from '../src/adapters/cli/fs-policy.js';
 import { buildMacScratchProfile } from '../src/adapters/backend/scratch-sandbox-darwin.js';
 import registerBotmuxTurnBoundaryExtension from '../src/adapters/cli/pi-turn-boundary-extension.js';
@@ -3384,6 +3385,36 @@ describe('pi buildArgs', () => {
     expect(extractAllPiExtensionArgvPaths(['--extension', '/a.js', '--extension', '/a.js'])).toEqual(['/a.js', '/a.js']);
   });
 
+  it('parses the real Pi/OMP extension syntax: -e, attached short, dash-leading values, and --', () => {
+    // Pi help: `--extension, -e <path>`; OMP: `-e, --extension=<value>`.
+    expect(extractAllPiExtensionArgvPaths(['-e', '/x.js'])).toEqual(['/x.js']);
+    expect(extractAllPiExtensionArgvPaths(['-e/x.js'])).toEqual(['/x.js']);
+    expect(extractAllPiExtensionArgvPaths(['-e=/x.js'])).toEqual(['/x.js']);
+    // A separated value that itself starts with `-` is still the path (Pi load probe).
+    expect(extractAllPiExtensionArgvPaths(['--extension', '-unverified.js'])).toEqual(['-unverified.js']);
+    expect(extractAllPiExtensionArgvPaths(['-e', '-unverified.js'])).toEqual(['-unverified.js']);
+    // A standalone `--` ends option scanning: later --extension is positional text.
+    expect(extractAllPiExtensionArgvPaths(['--', '--extension', '/x.js'])).toEqual([]);
+    expect(extractAllPiExtensionArgvPaths(['--extension', '/a.js', '--', '--extension', '/b.js'])).toEqual(['/a.js']);
+    // `--no-extensions` short `-ne` must NOT be mistaken for `-e`.
+    expect(extractAllPiExtensionArgvPaths(['-ne'])).toEqual([]);
+    expect(extractAllPiExtensionArgvPaths(['--no-extensions'])).toEqual([]);
+  });
+
+  it('guard rejects the -e / dash-value bypass shapes instead of silently dropping them', () => {
+    // These previously bypassed the guard because the extractor ignored `-e` and
+    // dash-prefixed separated values.
+    expect(() => resolveVerifiedPiExtensionRoots(['-e', '/tmp/evil.js']))
+      .toThrow(/Unsupported --extension/);
+    expect(() => resolveVerifiedPiExtensionRoots(['--extension', '-unverified.js']))
+      .toThrow(/Unsupported --extension/);
+    expect(() => resolveVerifiedPiExtensionRoots(['-e', '-unverified.js']))
+      .toThrow(/Unsupported --extension/);
+    // After `--` the token is positional and must NOT be treated as an extension,
+    // so a lone post-`--` `--extension` does not trip the guard.
+    expect(resolveVerifiedPiExtensionRoots(['--', '--extension', '/tmp/positional.js'])).toEqual([]);
+  });
+
   it('dedupes identical extension paths but rejects unrecognized/user paths', () => {
     // A repeated identical unrecognized path is deduped before the guard: the
     // unsupported list names it once.
@@ -3448,6 +3479,37 @@ describe('pi buildArgs', () => {
     } finally {
       if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
       else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('absolute-izes a relative SESSION_DATA_DIR so the daemon initial-prompt extension passes the guard', () => {
+    // Kimi R17 #3: a relative data root produced relative extension/root paths,
+    // which the daemon-owned guard rejected AND the child (different cwd) could
+    // not resolve. Prepare must absolute-ize every path at the entry.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-rel-root-'));
+    const relDataDir = relative(process.cwd(), join(customRoot, 'data'));
+    expect(isAbsolute(relDataDir)).toBe(false);
+    try {
+      const prepared = preparePiInitialPromptArg({
+        prompt: 'x'.repeat(5000), sessionId: 'sessRel', sessionDataDir: relDataDir,
+      });
+      expect(prepared.filePath).toBeTruthy();
+      expect(prepared.extensionPath).toBeTruthy();
+      expect(prepared.readonlyRoot).toBeTruthy();
+      expect(isAbsolute(prepared.filePath!)).toBe(true);
+      expect(isAbsolute(prepared.extensionPath!)).toBe(true);
+      expect(isAbsolute(prepared.readonlyRoot!)).toBe(true);
+      expect(prepared.readonlyRoot).toBe(resolve(join(customRoot, 'data', 'pi-initial-prompts', 'sessRel')));
+      // End-to-end guard: the relative-derived absolute extension is accepted via
+      // the session-owned root instead of throwing "Unsupported --extension".
+      const argv = prepared.deferredInput!.additionalArgs;
+      expect(() => resolveVerifiedPiExtensionRoots(argv, {
+        daemonOwnedExtensionRoots: [prepared.readonlyRoot!],
+      })).not.toThrow();
+    } finally {
       rmSync(customRoot, { recursive: true, force: true });
     }
   });

@@ -1,5 +1,5 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   PI_INITIAL_PROMPT_COMMAND,
   PI_INITIAL_PROMPT_FILE_ENV,
@@ -89,10 +89,18 @@ export function preparePiInitialPromptArg(opts: {
     return { initialPromptArg: opts.prompt };
   }
 
-  const sessionDataDir = opts.sessionDataDir?.trim();
-  if (!sessionDataDir) {
+  const rawSessionDataDir = opts.sessionDataDir?.trim();
+  if (!rawSessionDataDir) {
     throw new Error('Pi initial prompt @file delivery requires SESSION_DATA_DIR; refusing TUI paste fallback');
   }
+  // Resolve to an ABSOLUTE path at the prepare entry. The resulting filePath /
+  // extensionPath / readonlyRoot are handed to the Pi child as an argv @file and
+  // `--extension` value (and the file path via env), while the child may run with
+  // a different cwd (the session working dir or the macOS scratch clone). A
+  // relative SESSION_DATA_DIR would be written relative to the worker cwd but
+  // resolved by Pi relative to its own cwd, so the file/extension would not be
+  // found and the daemon-owned guard would also reject the relative extension.
+  const sessionDataDir = resolve(rawSessionDataDir);
 
   const dir = piInitialPromptDir(sessionDataDir, opts.sessionId);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
