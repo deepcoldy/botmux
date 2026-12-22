@@ -46008,6 +46008,22 @@ async function deliverFinalOutputWithOutputControl(
   ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>, t: string,
   control: OutputDeliveryControl, target?: FrozenSessionReplyTarget,
 ): Promise<OutputReceipt | undefined> {
+  // finalOnly 过期/关闭/被取代的 Router 完成事件必须在进入 TurnSendLedger 之前
+  // 以「正式 suppressed 终态」收口：若走到 ledger 回调里再 onComplete(true) 且无
+  // messageId，会被 output_publication_unconfirmed 拒绝，反而变成 pending/attention/重试。
+  const finalOnlyGuardReason = checkFinalOnlyRouterDelivery({
+    dataDir: config.session.dataDir,
+    routerAppId: ds.larkAppId,
+    turnId: msg.turnId,
+    targetChatId: ds.chatId,
+  });
+  if (finalOnlyGuardReason) {
+    logger.info(
+      `[${t}] Suppressed stale/closed super-agent completion via output control `
+      + `(turn=${msg.turnId.substring(0, 24)}, reason=${finalOnlyGuardReason})`,
+    );
+    return { status: 'suppressed', owner: `superagent_final_only:${finalOnlyGuardReason}` };
+  }
   const dispatch = async (): Promise<OutputReceipt | undefined> => {
     const finish = beginFinalOutputDelivery(ds, msg.turnId);
     let frozenInitiator: ZeroPromptFinalInitiator | undefined;
@@ -48633,6 +48649,7 @@ function deliverFinalOutput(
 /** Test-only alias so the retry pipeline can be exercised without a real
  *  fork. Intentionally underscored to discourage non-test callers. */
 export const __testOnly_deliverFinalOutput = deliverFinalOutput;
+export const __testOnly_deliverFinalOutputWithOutputControl = deliverFinalOutputWithOutputControl;
 export const __testOnly_setupWorkerHandlers = setupWorkerHandlers;
 export const __testOnly_reserveWorkerGeneration = reserveWorkerGeneration;
 export const __testOnly_bindPreparedGroupContextWorker = bindPreparedGroupContextWorker;

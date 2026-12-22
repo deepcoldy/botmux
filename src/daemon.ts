@@ -46191,6 +46191,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       attachments: [],
       ...(input.ownerOpenId ? { ownerOpenId: input.ownerOpenId } : {}),
       sessionTitle: input.sessionTitle ?? 'Super-Agent 全局路由',
+      ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
     }, activeSessions, refreshCliVersion, {
       prepareTurnIdentity: (session, turnId) => prepareTurnCliIdentity(session, turnId),
     })),

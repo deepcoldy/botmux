@@ -2443,6 +2443,21 @@ export class SuperAgentStore {
       .run(final ? 'failed' : 'pending', error, nextAttemptAt, now, routerAppId, turnId);
   }
 
+  /**
+   * 内联 relay 已由 recordInternalCompletionPending 把 attempts 计到上限后，
+   * 直接把记录终态化为 failed（不再重复 +1），使恢复清扫不再注入第四次。
+   * 已 delivered 的行不回退。
+   */
+  markInternalCompletionExhausted(routerAppId: string, turnId: string, error: string, now: number): void {
+    this.db
+      .prepare(`
+        UPDATE sa_internal_completions
+        SET status = 'failed', last_error = ?, next_attempt_at = ?, updated_at = ?
+        WHERE router_app_id = ? AND turn_id = ? AND status IN ('pending', 'failed')
+      `)
+      .run(error, now, now, routerAppId, turnId);
+  }
+
   getFailureNotice(routerAppId: string, noticeKey: string): SuperAgentFailureNotice | undefined {
     const row = this.db
       .prepare('SELECT * FROM sa_failure_notices WHERE router_app_id = ? AND notice_key = ?')

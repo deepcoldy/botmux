@@ -202,6 +202,8 @@ export interface SuperAgentServiceDeps {
     prompt: string;
     ownerOpenId?: string;
     sessionTitle?: string;
+    /** 内部完成事件必须是独立串行回合：Router 忙碌时排队为下一回合，不能被 type-ahead 吸并进宿主回合而丢失 sa-relay turnId。 */
+    queueAfterActiveTurn?: true;
   }) => Promise<{ sessionId: string; created: boolean }>;
   /** 跨 daemon 投递给同机另一个 Worker Bot（走 host HMAC loopback IPC）。 */
   deliverPeerWorkerTurn?: (
@@ -433,15 +435,16 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     cardJson: string,
     fallbackText: string,
     replyInThread: boolean,
+    uuid?: string,
   ): Promise<string> {
     if (deps.replyCard) {
       try {
-        return await deps.replyCard(targetMessageId, cardJson, replyInThread);
+        return await deps.replyCard(targetMessageId, cardJson, replyInThread, uuid);
       } catch (err) {
         log('warn', `replyCard failed on ${targetMessageId}, falling back to text: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    return deps.replyText(targetMessageId, fallbackText, replyInThread);
+    return deps.replyText(targetMessageId, fallbackText, replyInThread, uuid);
   }
 
   async function tryResolveThreadId(messageId: string): Promise<string | undefined> {
@@ -1308,6 +1311,18 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         }
       }
 
+      // finalOnly 的核心承诺是来源会话只收到 Router 汇总后的最终结果。若 Worker 承载群
+      // 退化成来源会话本身（未配 defaultWorkerChatId、--chat 显式指向来源群，或建群失败
+      // 回退到来源群），Worker 种子与原生 final 会绕过 sa-relay 守卫直接泄漏到来源会话。
+      // 这里 fail closed：要求一个与来源不同的独立承载群，而不是静默破坏投递策略。
+      if (finalOnlyOrigin && workerChatId === effectiveOriginChatId) {
+        throw new SuperAgentError(
+          400,
+          'final_only_requires_separate_worker_chat',
+          `来源会话 ${effectiveOriginChatId} 启用了只交付最终结果，Worker 不能落在同一会话；请配置 superAgent.defaultWorkerChatId、用 --chat 指定独立承载群，或用 --new-group 建群。`,
+        );
+      }
+
       // 1. 先在目标承载群发一条子线程种子消息，获得稳定的 threadRootId（并尝试读取飞书 omt_ 话题 ID）
       const briefPreview = truncateField(brief, 300);
       const seedText = [
@@ -1706,7 +1721,23 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (priorReceipt) {
       // 恢复路径不重发卡，但必须用与首轮完全相同的规范正文结算 external，避免半步崩溃前后 reply_text 不一致。
       const priorInternal = isInternalRelayReceiptId(priorReceipt.globalMessageId);
+      const priorLateClose = priorReceipt.globalMessageId.startsWith('internal-router:late-close:');
       completeRelayDelivery(ticket, answerText, priorReceipt.globalMessageId, relayTurnId, ts);
+      if (priorLateClose) {
+        // 关闭后迟到回传已留痕：重放只返回同一结论，不再发子话题镜像卡。
+        return {
+          action: 'relay',
+          ticket,
+          globalChatId: ticket.originChatId,
+          lateAfterClose: true,
+          ignored: true,
+          ignoredReason: 'ticket_closed',
+          globalMessageId: '',
+          anchorSubscribed: false,
+          deduplicated: true,
+          ...(ticket.activeWorkerTurnId && ticket.activeWorkerTurnId !== relayTurnId ? { staleTurn: true } : {}),
+        };
+      }
       return {
         action: 'relay',
         ticket,
@@ -1794,6 +1825,13 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         noteExplicitCallback(deps.larkAppId, updated.ticketId, ts);
       }
       completeRelayDelivery(updated, answerText, undefined, relayTurnId, ts);
+      // 用稳定身份落 receipt + 稳定飞书 uuid，保证跨进程/响应丢失重放只留痕一次，不重复发镜像卡。
+      const lateCloseReceiptId = relayTurnId
+        ? `internal-router:late-close:${relayTurnId}`
+        : undefined;
+      const lateCloseUuid = relayTurnId && relaySessionId
+        ? stableSuperAgentUuid(['late-close-mirror', deps.larkAppId, relaySessionId, relayTurnId])
+        : undefined;
       let mirrorMessageId: string | undefined;
       if (!req.autoRelay && updated.workerThreadRoot && updated.workerChatId && updated.workerChatId !== updated.originChatId) {
         const mirrorCardJson = buildSuperAgentRelayMirrorCard({
@@ -1809,10 +1847,26 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           mirrorCardJson,
           mirrorFallbackText,
           true,
+          lateCloseUuid,
         ).catch(err => {
           log('warn', `late-after-close mirror to sub-thread ${updated.ticketId} failed: ${err instanceof Error ? err.message : String(err)}`);
           return undefined;
         });
+      }
+      if (relayTurnId && relaySessionId && lateCloseReceiptId) {
+        try {
+          db.recordRelayReceipt({
+            routerAppId: deps.larkAppId,
+            sessionId: relaySessionId,
+            turnId: relayTurnId,
+            ticketId: updated.ticketId,
+            kind: req.autoRelay === true ? 'auto' : 'explicit',
+            globalMessageId: lateCloseReceiptId,
+            createdAt: ts,
+          });
+        } catch (error) {
+          log('warn', `late-after-close receipt record failed for ${updated.ticketId}: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
       return {
         action: 'relay',
@@ -1895,6 +1949,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             prompt: deliveryPrompt,
             ...(updated.ownerOpenId ? { ownerOpenId: updated.ownerOpenId } : {}),
             sessionTitle,
+            queueAfterActiveTurn: true,
           });
           globalMessageId = `internal-router:${internalTurnId}`;
           internalCompletion = true;
@@ -1941,6 +1996,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             internalCompletion = true;
           } else {
             if (record.attempts >= SUPERAGENT_LIMITS.internalCompletionMaxAttempts) {
+              // 内联计数已到上限：先终态化为 failed，避免记录仍是 pending 被恢复清扫再注入一次，
+              // 再发 Owner 告警（claim 只允许 pending/failed，failed 行可认领）。
+              db.markInternalCompletionExhausted(deps.larkAppId, internalTurnId, errorText, ts);
+              // 行已在库中终态化为 failed；claim 以 DB 状态为准（允许 pending/failed）。
               await notifyInternalSyncFailureOnce(record);
             }
             internalCompletion = true;
@@ -2911,6 +2970,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             prompt: retryPrompt,
             ...(record.ownerOpenId ? { ownerOpenId: record.ownerOpenId } : {}),
             ...(record.sessionTitle ? { sessionTitle: record.sessionTitle } : {}),
+            queueAfterActiveTurn: true,
           });
         } catch (error) {
           const errorText = error instanceof Error ? error.message : String(error);

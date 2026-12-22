@@ -163,14 +163,14 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
     deliverLocalRouterTurn: async (input) => {
       if (acceptThenThrowLocalRouter) {
         acceptThenThrowLocalRouter = false;
-        localRouterTurns.push({ chatId: input.chatId, turnId: input.turnId, prompt: input.prompt, ownerOpenId: input.ownerOpenId });
+        localRouterTurns.push({ chatId: input.chatId, turnId: input.turnId, prompt: input.prompt, ownerOpenId: input.ownerOpenId, queueAfterActiveTurn: input.queueAfterActiveTurn });
         throw new Error('router_ipc_timeout_after_accept');
       }
       if (failLocalRouterRemaining > 0) {
         failLocalRouterRemaining--;
         throw new Error('router_pending_repo');
       }
-      localRouterTurns.push({ chatId: input.chatId, turnId: input.turnId, prompt: input.prompt, ownerOpenId: input.ownerOpenId });
+      localRouterTurns.push({ chatId: input.chatId, turnId: input.turnId, prompt: input.prompt, ownerOpenId: input.ownerOpenId, queueAfterActiveTurn: input.queueAfterActiveTurn });
       return { sessionId: 'sess_router_main', created: false };
     },
     deliverPeerWorkerTurn: async (targetAppId, payload) => {
@@ -3478,6 +3478,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       });
       expect(h.sentCards).toHaveLength(0);
       expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0]!.queueAfterActiveTurn).toBe(true);
       const eventPrompt = h.localRouterTurns[0]!.prompt;
       expect(eventPrompt).toContain('[Super-Agent 内部完成事件 | 工单 T-1 | relay=completed]');
       expect(eventPrompt).toContain('originChatId: oc_dm_user');
@@ -3898,6 +3899,16 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       expect(h.repliedCards[0]!.cardJson).toContain('迟到回传已留痕');
       expect(h.repliedCards[0]!.cardJson).toContain('工单已人工关闭');
       expect(h.ownerNotices).toHaveLength(0);
+
+      // 重放同一 session+turn 的迟到 relay：必须命中持久 receipt，不再发第二张镜像卡。
+      const replay = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '关闭后仍迟到完成', workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      expect(replay).toMatchObject({ lateAfterClose: true, deduplicated: true });
+      expect(h.repliedCards).toHaveLength(1);
+      expect(h.localRouterTurns).toHaveLength(0);
+
       const store = h.rawStore();
       try {
         const ticket = store.getTicket('cli_router', 'T-1');
@@ -3906,6 +3917,58 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       } finally {
         store.close();
       }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('finalOnly 缺独立 Worker 承载群时拒绝在来源会话建 worker，避免原生输出泄漏', async () => {
+    const cfg = { ...finalOnlyConfig(), defaultWorkerChatId: undefined };
+    const h = setupHarness(cfg as SuperAgentConfig);
+    try {
+      await expect(h.service.handleCli(
+        { action: 'route', isNew: true, title: '无独立承载群', brief: '必须 fail closed' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      )).rejects.toMatchObject({ code: 'final_only_requires_separate_worker_chat' });
+      // 种子消息与 Worker 回合都不得落到来源会话。
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.localWorkerTurns).toHaveLength(0);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('内联 relay 连续失败达上限后终态化为 failed，恢复清扫不再注入第四次', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '内联耗尽', brief: '验证终态' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${turnId}`;
+      h.failLocalRouterTimes(3);
+      const relayCtx = { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId };
+      const relayReq = { action: 'relay' as const, ticketId: 'T-1', status: 'completed' as const, message: '多次失败结果', workerTurnId: turnId };
+      await h.service.handleCli(relayReq, relayCtx);
+      await h.service.handleCli(relayReq, relayCtx);
+      const third = await h.service.handleCli(relayReq, relayCtx);
+      expect(third).toMatchObject({ internalSyncPending: true });
+
+      const store = h.rawStore();
+      try {
+        const rec = store.getInternalCompletion('cli_router', internalTurnId);
+        expect(rec?.status).toBe('failed');
+        expect(rec?.attempts).toBe(3);
+      } finally {
+        store.close();
+      }
+      expect(h.ownerNotices).toHaveLength(1);
+      // 失败注入在 harness 中不记录成功 turn；推进时间后清扫不得再注入 failed 行。
+      h.setNow(100_000);
+      await h.service.recoverStale();
+      expect(h.localRouterTurns).toHaveLength(0);
     } finally {
       h.service.close();
     }
