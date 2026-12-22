@@ -1121,6 +1121,15 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       if (target.larkAppId === deps.larkAppId && homeChatId && target.chatId === homeChatId && !targetRoot) {
         throw new SuperAgentError(400, 'cannot_adopt_router_session', '不能把全局 Router 主会话认领为子 Worker 工单');
       }
+      // finalOnly 同样要求被认领的 Worker 不在来源会话：否则该会话的原生 final 会绕过
+      // sa-relay 汇总直接出现在来源群。与 route --new 同一 fail-closed 约束。
+      if (finalOnlyOrigin && target.chatId === effectiveOriginChatId) {
+        throw new SuperAgentError(
+          400,
+          'final_only_requires_separate_worker_chat',
+          `来源会话 ${effectiveOriginChatId} 启用了只交付最终结果，不能认领落在同一会话的 Worker ${adoptId}；请改认领带独立承载群的会话，或先把该会话迁移到独立群。`,
+        );
+      }
 
       const adoptedTitle = truncateField(
         req.title || target.title || target.chatName || `桥接会话 ${target.sessionId.slice(0, 8)}`,
@@ -1481,6 +1490,15 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
     if (!isTicketBoundToWorker(ticket)) {
       throw new SuperAgentError(409, 'ticket_unbound', `工单 ${ticketId} 未绑定 Worker Thread`);
+    }
+    // finalOnly 对存量同源工单同样 fail-closed：该工单的 Worker 落在来源会话时，
+    // 追问的原生 final 仍会绕过 sa-relay 汇总直接泄漏。需把 Worker 迁到独立承载群后再续路由。
+    if (finalOnlyOrigin && ticket.workerChatId === effectiveOriginChatId) {
+      throw new SuperAgentError(
+        400,
+        'final_only_requires_separate_worker_chat',
+        `工单 ${ticketId} 的 Worker 落在来源会话 ${effectiveOriginChatId}，与只交付最终结果不兼容；请用独立 Worker 承载群新建/迁移工单后再路由。`,
+      );
     }
 
     const routeTurnId = externalWorkerTurnId ?? `sa-route:${ticket.ticketId}:${ts}`;

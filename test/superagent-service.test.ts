@@ -3938,6 +3938,73 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
     }
   });
 
+  it('finalOnly 拒绝认领落在来源会话的已有 Worker（adopt 同源兜底）', async () => {
+    // 跨群拓扑：来源群 oc_origin ≠ Router home oc_home，专门命中新增的同源 adopt 守卫。
+    const cfg: SuperAgentConfig = {
+      ...finalOnlyConfig(),
+      routerHomeChatId: 'oc_home',
+      finalOnlyOriginChats: ['oc_origin'],
+    };
+    const h = setupHarness(cfg);
+    try {
+      h.setPeerSessions([
+        {
+          sessionId: 'sess_adopt_origin',
+          larkAppId: 'cli_router',
+          botName: 'Self',
+          chatId: 'oc_origin',
+          chatType: 'group',
+          scope: 'thread',
+          rootMessageId: 'om_adopt_root',
+          title: '来源群里的老会话',
+          status: 'active',
+          lastActiveAt: 90_000,
+        },
+      ]);
+      const ownerCaller = { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_home', chatType: 'p2p', callerOpenId: 'ou_owner' };
+      await expect(h.service.handleCli(
+        { action: 'route', adoptSessionId: 'sess_adopt_origin', brief: '中途桥接来源会话', originChatId: 'oc_origin' },
+        ownerCaller,
+      )).rejects.toMatchObject({ code: 'final_only_requires_separate_worker_chat' });
+      expect(h.localWorkerTurns).toHaveLength(0);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('开启 finalOnly 后续路由同源存量工单被拒绝，不向来源会话再投 Worker 输入', async () => {
+    // 先在普通模式、无独立 Worker 承载群下建一个同源工单（worker 落在来源会话）。
+    const normalCfg: SuperAgentConfig = {
+      enabled: true,
+      routerSessionMode: 'unified',
+      routerHomeChatId: 'oc_dm_user',
+      includeDm: true,
+      globalChatIds: ['oc_dm_user'],
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    };
+    const h = setupHarness(normalCfg);
+    try {
+      const caller = { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' };
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '同源存量', brief: '普通模式建在来源会话' },
+        caller,
+      );
+      expect(h.localWorkerTurns[0]!.chatId).toBe('oc_dm_user');
+      // 配置即时开启 finalOnly（仍配独立 worker 群，但存量工单的 workerChatId 是来源群）。
+      h.setConfig(finalOnlyConfig());
+      await expect(h.service.handleCli(
+        { action: 'route', ticketId: routed.ticketId ?? 'T-1', message: '继续追问' },
+        caller,
+      )).rejects.toMatchObject({ code: 'final_only_requires_separate_worker_chat' });
+      // 没有新增 Worker 投递。
+      expect(h.localWorkerTurns).toHaveLength(1);
+    } finally {
+      h.service.close();
+    }
+  });
+
   it('内联 relay 连续失败达上限后终态化为 failed，恢复清扫不再注入第四次', async () => {
     const h = setupHarness(finalOnlyConfig());
     try {
