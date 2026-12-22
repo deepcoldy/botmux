@@ -8,6 +8,12 @@ const SCHEDULE_IPC_ERROR_TEXT: Record<string, string> = {
   schedule_mutation_scope_forbidden:
     '沙盒会话只能管理本会话所在群、且工作目录在当前目录或本 bot 角色库内的定时任务；'
     + '请到任务所在的群里操作，或到宿主终端操作。',
+  schedule_mutation_operator_denied:
+    '当前发起人不是本 bot 管理员（或无权管理这个定时任务），不能修改、暂停、恢复、运行或删除该定时任务；'
+    + '请由本 bot 管理员操作（非管理员仅可管理自己在原群创建的定时任务），或到 Dashboard / 宿主终端处理。未执行任何修改。',
+  schedule_mutation_current_human_required:
+    '本轮不是由本 bot 管理员（真人）直接发起的（例如机器人消息或定时任务自动执行回合），不能管理该定时任务；'
+    + '请由本 bot 管理员在会话中直接发起，或到 Dashboard / 宿主终端处理。未执行任何修改。',
   schedule_direct_task_limit:
     '本轮对话创建的定时任务已达上限（删除任务不会退回额度）；请在下一条消息里继续创建。',
   schedule_child_one_shot_disabled:
