@@ -379,6 +379,18 @@ describe('filterSelfBinaryExecEntries — standalone self runner parent-dir leak
   it('keeps a resolvedBin === process.execPath adapter from granting the sibling dir', () => {
     asCompiledBinary();
     const fixture = binaryFixture();
+    // Hermetic stand-in for a genuine second-stage CLI binary (e.g. the real
+    // codex bin): the host may not have `codex` on PATH in CI, so do not call
+    // adapter.sandboxExtraExecPaths(), which resolves the host binary.
+    const extraBinDir = join(fixture.root, 'real-cli');
+    mkdirSync(extraBinDir, { recursive: true });
+    const extraBin = join(extraBinDir, 'codex');
+    writeFileSync(extraBin, '#!/bin/sh\n');
+    chmodSync(extraBin, 0o755);
+
+    const safeCanonical = (p: string): string => {
+      try { return realpathSync(p); } catch { return p; }
+    };
     const savedExecPath = process.execPath;
     try {
       process.execPath = fixture.execPath;
@@ -393,17 +405,20 @@ describe('filterSelfBinaryExecEntries — standalone self runner parent-dir leak
       const rawEntries = [
         adapter.resolvedBin,
         ...layout.parentDirExecPaths,
-        ...(adapter.sandboxExtraExecPaths?.() ?? []),
+        extraBin,
       ];
       const filtered = filterSelfBinaryExecEntries(rawEntries, {
         standaloneBinary: layout.standaloneBinary,
         installRoot: layout.installRoot,
-        canonicalize: (p) => realpathSync(p),
+        canonicalize: safeCanonical,
       });
       const execDirs = execEntriesWithCliIdentityShell(filtered, {})
         .filter((p): p is string => typeof p === 'string' && !!p)
-        .map(p => dirname(realpathSync(p)));
+        .map(p => dirname(safeCanonical(p)));
 
+      // The real second-stage CLI bin dir is retained; the self binary's parent
+      // and the symlink bin dir are not granted.
+      expect(execDirs).toContain(extraBinDir);
       expect(execDirs).not.toContain(dirname(fixture.installRoot));
       expect(execDirs).not.toContain(fixture.binDir);
 
@@ -412,6 +427,7 @@ describe('filterSelfBinaryExecEntries — standalone self runner parent-dir leak
         execPaths: execDirs,
       }));
       expect(accessForPath(policy.rules, fixture.installRoot).access).toBe('readOnly');
+      expect(accessForPath(policy.rules, extraBin).access).toBe('readOnly');
       expect(accessForPath(policy.rules, fixture.sibling).access).toBe('none');
       expect(accessForPath(policy.rules, fixture.binDir).access).toBe('none');
     } finally {
