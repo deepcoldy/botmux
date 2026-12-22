@@ -243,9 +243,11 @@ function ensureTrustedExtensionDir(extDir: string): ChainResult {
       continue;
     }
     if (directoryTrust(st, uid) === 'ok') continue;
-    // The botmux-self-built final extensions dir may be tightened when it is a
-    // REAL directory we own. A symlink is never repaired (chmod would follow it).
-    if (isFinal && !st.isSymbolicLink() && uid !== undefined && st.uid === uid) {
+    // The botmux-self-built final extensions DIRECTORY may be tightened when it is
+    // a real directory we own. A regular file/socket (or a symlink — lstat reports
+    // isDirectory() false) is never chmod'd: doing so would mutate a non-directory
+    // entry the caller must instead reject as untrusted.
+    if (isFinal && st.isDirectory() && uid !== undefined && st.uid === uid) {
       try {
         chmodSync(cur, st.mode & ~0o022);
       } catch {

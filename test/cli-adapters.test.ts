@@ -3117,6 +3117,32 @@ describe('pi buildArgs', () => {
     }
   });
 
+  it('does not chmod a non-directory extensions entry; returns undefined and preserves its mode', () => {
+    // Kimi R7: the repair branch must require st.isDirectory(). A regular file
+    // named `extensions` (even owned by us, mode 0666) is untrusted and must not
+    // be mutated to 0644; materialization hard-refuses rather than rewriting it.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-ext-notdir-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const piSkillsDir = join(customRoot, 'pi-skills');
+    mkdirSync(piSkillsDir, { recursive: true });
+    const extensionsEntry = join(piSkillsDir, 'extensions');
+    writeFileSync(extensionsEntry, 'not a directory');
+    chmodSync(extensionsEntry, 0o666);
+    try {
+      expect(materializePiTurnBoundaryExtension()).toBeUndefined();
+      expect(lstatSync(extensionsEntry).isFile()).toBe(true);
+      expect(lstatSync(extensionsEntry).mode & 0o777).toBe(0o666);
+    } finally {
+      chmodSync(extensionsEntry, 0o644);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
   it('audits ancestors beyond a 64-level walk window and rejects a deep 0777 ancestor', () => {
     // Kimi finding: an ancestor-walk capped at 64 iterations could stop before the
     // filesystem root and miss a world-writable ancestor ~72 levels up, letting
