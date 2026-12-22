@@ -527,8 +527,8 @@ import {
   isStrongManagedHerdrAgentName,
   managedHerdrAgentName,
 } from '../adapters/backend/session-backend-selector.js';
-import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
-import { legacyPtyMigrationSignal } from './backend-type.js';
+import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolveSpawnBackendWithOrigin, reconcileRiffBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
+import { isLegacyPtyBackend } from './backend-type.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
@@ -31176,20 +31176,21 @@ function forkWorkerPrepared(
   // (`~/.claude.json` for claude, `.claude-runtime/.claude.json` for seed).
   const familyAdapter = createCliAdapterSync(agentCfg.cliId, agentCfg.cliPathOverride, { configDir: agentCfg.cliConfigDir });
   if (familyAdapter.claudeStateJsonPath) ensureClaudeFolderTrust(cwd, familyAdapter.claudeStateJsonPath);
-  const resolvedBackendType = resolvePairedSpawnBackendType(
+  // Resolve precedence (session stamp > bot config > daemon default) together
+  // with the legacy-pty origin of the WINNING source. The normalization collapses
+  // `pty`→`hc`; carrying that origin lets the worker keep its OSC-CLI → tmux
+  // migration preference instead of hard-failing on hc's lossy hidden-OSC path.
+  const spawnBackend = resolveSpawnBackendWithOrigin([
+    { value: ds.session.backendType, legacyPty: ds.session.backendTypeMigratedFrom === 'pty' },
+    { value: botCfg.backendType, legacyPty: botCfg.backendTypeMigratedFrom === 'pty' },
+    { value: config.daemon.backendType, legacyPty: isLegacyPtyBackend(process.env.BACKEND_TYPE) },
+  ]);
+  const resolvedBackendType = reconcileRiffBackendType(
     agentCfg.cliId,
-    ds.session.backendType,
-    botCfg.backendType,
+    spawnBackend.backendType,
     config.daemon.backendType,
   );
-  // The normalization above collapses the retired `pty` spelling to `hc`; carry
-  // the origin explicitly so the worker can keep its OSC-CLI → tmux migration
-  // preference instead of hard-failing on hc's lossy hidden-OSC path.
-  const legacyPtyBackend = legacyPtyMigrationSignal({
-    sessionMigratedFrom: ds.session.backendTypeMigratedFrom,
-    botMigratedFrom: botCfg.backendTypeMigratedFrom,
-    envBackendType: process.env.BACKEND_TYPE,
-  });
+  const legacyPtyBackend = spawnBackend.legacyPty;
   // External launches and managed credential sources own their environment.
   if (ds.triggerEnv && (isRemoteBackendType(resolvedBackendType) || resolvedBackendType === 'orca'
     || ds.session.adoptedFrom || existingAppServerEndpoint || sharedServer || agentCfg.cliLaunchMode

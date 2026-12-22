@@ -769,12 +769,14 @@ async function cmdServe(args: string[]): Promise<void> {
   const cli = getOpt('--cli') ?? process.env.BOTMUX_CORE_CLI;
   const workingDir = getOpt('--working-dir') ?? process.env.BOTMUX_CORE_WORKING_DIR;
   const stateDir = getOpt('--state-dir') ?? process.env.BOTMUX_CORE_STATE_DIR;
-  let backend = getOpt('--backend') ?? process.env.BOTMUX_CORE_BACKEND;
-  // Keep the retired `pty` spelling working for embedders/systemd units: the
-  // child entry normalizes it to hc anyway, so accept the alias at this boundary.
-  if (typeof backend === 'string' && backend.trim().toLowerCase() === 'pty') backend = 'hc';
-  if (backend !== undefined && backend !== 'tmux' && backend !== 'hc') {
-    console.error(`botmux serve --api-only: --backend must be tmux or hc (legacy pty maps to hc); got: ${backend}`);
+  const backend = getOpt('--backend') ?? process.env.BOTMUX_CORE_BACKEND;
+  // Accept the retired `pty` spelling but pass it through RAW to the core-only
+  // child: that entry normalizes pty→hc and records the migration origin, which
+  // the worker needs for the OSC-CLI → tmux redirect. Rewriting to hc here would
+  // destroy the origin before it is tagged.
+  const backendIsLegacyPty = typeof backend === 'string' && backend.trim().toLowerCase() === 'pty';
+  if (backend !== undefined && backend !== 'tmux' && backend !== 'hc' && !backendIsLegacyPty) {
+    console.error(`botmux serve --api-only: --backend must be tmux or hc (legacy pty is accepted and migrated); got: ${backend}`);
     process.exit(2);
   }
 

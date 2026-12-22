@@ -56,6 +56,23 @@ describe('backend-type store', () => {
     expect(registry.getBot('app_default').config.backendType).toBe('hc');
   });
 
+  it('clears the in-memory pty migration marker after an explicit backend edit', async () => {
+    // P2: a bot loaded from a legacy `pty` row carries backendTypeMigratedFrom;
+    // an explicit set must drop that origin immediately (no restart), otherwise
+    // the next session is still redirected by the stale marker.
+    loaded({ backendType: 'pty' });
+    const bot = registry.getBot('app_default').config as any;
+    expect(bot.backendType).toBe('hc');
+    expect(bot.backendTypeMigratedFrom).toBe('pty');
+    const r = await store.updateBotBackendType('app_default', 'hc');
+    expect(r.ok).toBe(true);
+    expect((registry.getBot('app_default').config as any).backendTypeMigratedFrom).toBeUndefined();
+    // Clearing the override likewise removes the bot's own migration origin.
+    const r2 = await store.updateBotBackendType('app_default', null);
+    expect(r2.ok).toBe(true);
+    expect((registry.getBot('app_default').config as any).backendTypeMigratedFrom).toBeUndefined();
+  });
+
   it('sets a per-bot backend override, round-tripping to disk and registry', async () => {
     loaded();
     const r = await store.updateBotBackendType('app_default', 'herdr');

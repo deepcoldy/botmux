@@ -125,13 +125,13 @@ describe('agent profile normalization', () => {
     expect(agentLinkedBots(doc, 'ag_good1')).toEqual(['cli_a']);
   });
 
-  it('migrates a legacy pty backend to hc instead of dropping the profile or its links', () => {
+  it('migrates a legacy pty backend to hc for non-OSC CLIs without dropping profile/links', () => {
     // Regression: the strict enum rejected `pty`, so decode dropped the whole
     // profile and the read-modify-write store persisted that deletion on edit.
     const { doc, dropped } = normalizeAgentProfilesDoc({
       version: 1,
       agents: [
-        { id: 'ag_pty1', name: 'legacy pty', backend: { backendType: 'pty' } },
+        { id: 'ag_pty1', name: 'legacy pty', exec: { cliId: 'claude-code' }, backend: { backendType: 'pty' } },
         { id: 'ag_pty2', name: 'legacy pty spelling', backend: { backendType: ' PTY ' } },
       ],
       links: { cli_pty: 'ag_pty1' },
@@ -141,6 +141,43 @@ describe('agent profile normalization', () => {
     expect(doc.agents[0]?.backend).toMatchObject({ backendType: 'hc' });
     expect(doc.agents[1]?.backend).toMatchObject({ backendType: 'hc' });
     expect(doc.links).toEqual({ cli_pty: 'ag_pty1' });
+  });
+
+  it('migrates a legacy pty profile for a hidden-OSC CLI to tmux and pushes tmux', () => {
+    // P1 follow-up: retaining the profile as plain hc would still make linbo-style
+    // CLIs hard-fail (hc loses their hidden OSC finals). The historical migration
+    // must choose tmux for the OSC set so Profile→sync→Bot is startable.
+    const { doc, dropped } = normalizeAgentProfilesDoc({
+      version: 1,
+      agents: [
+        { id: 'ag_linbo', name: 'linbo old pty', exec: { cliId: 'linbo' }, backend: { backendType: 'pty' } },
+        { id: 'ag_mira', name: 'mira old pty', exec: { cliId: 'mira' }, backend: { backendType: 'pty' } },
+      ],
+    });
+    expect(dropped).toEqual([]);
+    expect(doc.agents[0]?.backend).toMatchObject({ backendType: 'tmux' });
+    expect(doc.agents[1]?.backend).toMatchObject({ backendType: 'tmux' });
+    const requests = agentPushRequests(doc.agents[0]!, 'cli_linbo', ['backend']);
+    expect(requests).toContainEqual(expect.objectContaining({
+      section: 'backend',
+      body: { backendType: 'tmux' },
+    }));
+  });
+
+  it('rejects pty on NEW agent writes while allowing it only in historical decode', () => {
+    // P2: POST/PUT validateAgent uses normalizeAgentInput without the migration
+    // option, so new pty input must stay rejected (the API must not recreate pty).
+    const edit = normalizeAgentInput({ name: 'new', backend: { backendType: 'pty' } });
+    expect(edit).toEqual({ ok: false, error: 'backend:invalid_backend_type' });
+    const editSpelling = normalizeAgentInput({ name: 'new', backend: { backendType: ' PTY ' } });
+    expect(editSpelling).toEqual({ ok: false, error: 'backend:invalid_backend_type' });
+    // The explicit migration opt-in is what the historical doc decoder uses.
+    const migrated = normalizeAgentInput(
+      { name: 'old', exec: { cliId: 'linbo' }, backend: { backendType: 'pty' } },
+      { allowLegacyPtyMigration: true },
+    );
+    expect(migrated.ok).toBe(true);
+    if (migrated.ok) expect(migrated.value.backend).toMatchObject({ backendType: 'tmux' });
   });
 });
 

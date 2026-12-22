@@ -17,6 +17,7 @@ import { normalizeStartupCommandList, parseStartupCommandsInput } from '../core/
 import { isRemoteCliId, resolvePairedBackendId } from '../core/remote-cli-ids.js';
 import { supportsZeroPromptInjection } from '../core/zero-prompt-support.js';
 import { lookupCliSelection } from '../setup/cli-selection.js';
+import { APP_RUNNER_OSC_CLI_IDS } from '../services/turn-terminal-capability.js';
 
 export const AGENT_PROFILES_VERSION = 1;
 
@@ -169,15 +170,27 @@ function normalizeSandbox(raw: unknown): NormalizeResult<AgentSandboxConfig> {
   return { ok: true, value: { mode: raw.mode as AgentSandboxMode } };
 }
 
-function normalizeBackend(raw: unknown): NormalizeResult<AgentBackendConfig> {
+function isLegacyPtySpelling(value: string): boolean {
+  return value.trim().toLowerCase() === 'pty';
+}
+
+/**
+ * Normalize the backend section. NEW writes (POST/PUT) are strict: the retired
+ * `pty` spelling is rejected so the UI/API never silently recreates it. Only the
+ * historical document decoder passes `allowLegacyPty`, where a stored `pty` is
+ * migrated: hidden-OSC runner CLIs need tmux (hc drops their final/thread OSC),
+ * everything else maps to hc (the direct pty replacement).
+ */
+function normalizeBackend(
+  raw: unknown,
+  opts: { allowLegacyPty?: boolean; cliId?: string } = {},
+): NormalizeResult<AgentBackendConfig> {
   if (!isRecord(raw)) return { ok: false, error: 'invalid_backend' };
   let backendType = str(raw.backendType);
-  // `pty` was a released backend spelling. Map it to hc instead of rejecting
-  // the whole profile: the read-modify-write store would otherwise persist the
-  // filtered document and permanently erase the profile (and its bot links).
-  // Inline on purpose: this model is shared with the browser bundle and must
-  // not pull in the logger-backed core normalizer.
-  if (backendType.trim().toLowerCase() === 'pty') backendType = 'hc';
+  if (isLegacyPtySpelling(backendType)) {
+    if (!opts.allowLegacyPty) return { ok: false, error: 'invalid_backend_type' };
+    backendType = opts.cliId && APP_RUNNER_OSC_CLI_IDS.has(opts.cliId) ? 'tmux' : 'hc';
+  }
   if (backendType && !(AGENT_BACKEND_TYPES as readonly string[]).includes(backendType)) {
     return { ok: false, error: 'invalid_backend_type' };
   }
@@ -210,19 +223,28 @@ const SECTION_NORMALIZERS: { [K in AgentSection]: (raw: unknown) => NormalizeRes
 /**
  * 归一化可编辑部分（名称、说明、各分组）。`null` / 缺省的分组表示「不设置」。
  * 任一已给出的分组非法即整体拒绝，不做静默丢弃。
+ *
+ * `allowLegacyPtyMigration` is true ONLY for decoding a historical agents.json
+ * document; the POST/PUT edit path leaves it false so new `pty` input is rejected.
  */
-export function normalizeAgentInput(raw: unknown): NormalizeResult<Omit<AgentProfile, 'id' | 'createdAt' | 'updatedAt'>> {
+export function normalizeAgentInput(
+  raw: unknown,
+  opts: { allowLegacyPtyMigration?: boolean } = {},
+): NormalizeResult<Omit<AgentProfile, 'id' | 'createdAt' | 'updatedAt'>> {
   if (!isRecord(raw)) return { ok: false, error: 'invalid_agent' };
   const name = str(raw.name);
   if (!name) return { ok: false, error: 'name_required' };
   if (name.length > AGENT_NAME_MAX) return { ok: false, error: 'name_too_long' };
   const description = typeof raw.description === 'string' ? raw.description.trim() : '';
   if (description.length > AGENT_DESCRIPTION_MAX) return { ok: false, error: 'description_too_long' };
+  const legacyCliId = isRecord(raw.exec) ? str(raw.exec.cliId) : '';
   const out: Omit<AgentProfile, 'id' | 'createdAt' | 'updatedAt'> = { name, description };
   for (const section of AGENT_SECTIONS) {
     const value = raw[section];
     if (value === undefined || value === null) continue;
-    const normalized = SECTION_NORMALIZERS[section](value);
+    const normalized = section === 'backend'
+      ? normalizeBackend(value, { allowLegacyPty: opts.allowLegacyPtyMigration, cliId: legacyCliId || undefined })
+      : SECTION_NORMALIZERS[section](value);
     if (!normalized.ok) return { ok: false, error: `${section}:${normalized.error}` };
     (out as Record<string, unknown>)[section] = normalized.value;
   }
@@ -245,7 +267,9 @@ export function normalizeAgentProfilesDoc(raw: unknown): { doc: AgentProfilesDoc
   for (const entry of Array.isArray(raw.agents) ? raw.agents : []) {
     const id = isRecord(entry) ? entry.id : undefined;
     if (!isAgentId(id) || seen.has(id)) { dropped.push(String(id)); continue; }
-    const normalized = normalizeAgentInput(entry);
+    // Historical document read: migrate the retired pty spelling instead of
+    // dropping the profile. New POST/PUT input goes through strict validateAgent.
+    const normalized = normalizeAgentInput(entry, { allowLegacyPtyMigration: true });
     if (!normalized.ok) { dropped.push(id); continue; }
     seen.add(id);
     const createdAt = finiteTime((entry as Record<string, unknown>).createdAt, 0);

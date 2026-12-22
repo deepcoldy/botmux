@@ -4541,11 +4541,15 @@ function maybeSynthesizeCoreOnlyConfig(env: NodeJS.ProcessEnv = process.env): Bo
   // configuration and passes the choice here); anything else fails instead of
   // falling back. The choice is limited to this synthetic apiOnly Bot and never
   // changes fleet defaults.
-  const coreBackend = normalizeBackendType(env.BOTMUX_CORE_BACKEND);
+  const coreBackendRaw = env.BOTMUX_CORE_BACKEND;
+  const coreBackend = normalizeBackendType(coreBackendRaw);
   if (coreBackend !== undefined && !(CORE_ONLY_BACKENDS as readonly string[]).includes(coreBackend)) {
     throw new Error(`Core-only BOTMUX_CORE_BACKEND must be a supported session backend, got: ${coreBackend}`);
   }
-  if (coreBackend) entry.backendType = coreBackend;
+  // Pass the RAW spelling into the parser: for the retired `pty` it normalizes
+  // to hc AND records backendTypeMigratedFrom so the OSC-CLI redirect survives.
+  // Assigning the already-normalized `hc` here would erase that origin.
+  if (coreBackendRaw) entry.backendType = coreBackendRaw;
   if (env.BOTMUX_CORE_MODEL) entry.model = env.BOTMUX_CORE_MODEL;
   if (env.BOTMUX_CORE_CODEX_AUTH_SYNC === 'isolated') entry.codexAuthSync = 'isolated';
   // Route through the normal parser so the synthesized entry gets identical

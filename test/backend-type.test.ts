@@ -4,14 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   isLegacyPtyBackend,
-  legacyPtyMigrationSignal,
   normalizeBackendType,
   parseEditableBackendType,
   resetLegacyBackendWarningForTests,
 } from '../src/core/backend-type.js';
-import { resolveSpawnBackendType } from '../src/core/persistent-backend.js';
+import { resolveSpawnBackendType, resolveSpawnBackendWithOrigin } from '../src/core/persistent-backend.js';
 import { selectSessionBackend } from '../src/adapters/backend/session-backend-selector.js';
-import { parseBotConfigsFromText } from '../src/bot-registry.js';
+import { parseBotConfigsFromText, synthesizeCoreOnlyBotConfig } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -53,16 +52,66 @@ describe('removed pty configuration compatibility', () => {
     expect(bot?.backendTypeMigratedFrom).toBe('pty');
   });
 
-  it('detects the legacy pty spelling and aggregates the migration origin', () => {
+  it('tags the core-only synthesized bot when BOTMUX_CORE_BACKEND is the legacy pty', () => {
+    // P1: serve --api-only --backend pty must preserve the origin through the
+    // core-only synthesis (the parent must pass the raw spelling, not pre-normalize).
+    const bot = synthesizeCoreOnlyBotConfig({
+      BOTMUX_CORE_ONLY: '1',
+      BOTMUX_API_ONLY_BOT: 'local_probe',
+      BOTMUX_CORE_CLI: 'linbo',
+      BOTMUX_CORE_BACKEND: 'pty',
+      HOME: root,
+    });
+    expect(bot.backendType).toBe('hc');
+    expect((bot as any).backendTypeMigratedFrom).toBe('pty');
+    // The origin-aware resolver then flags this winning bot source.
+    const resolved = resolveSpawnBackendWithOrigin([
+      { value: undefined },
+      { value: bot.backendType, legacyPty: (bot as any).backendTypeMigratedFrom === 'pty' },
+      { value: 'tmux' },
+    ]);
+    expect(resolved).toEqual({ backendType: 'hc', legacyPty: true });
+  });
+
+  it('detects the legacy pty spelling', () => {
     expect(isLegacyPtyBackend('pty')).toBe(true);
     expect(isLegacyPtyBackend('  PTY ')).toBe(true);
     expect(isLegacyPtyBackend('hc')).toBe(false);
     expect(isLegacyPtyBackend(undefined)).toBe(false);
-    expect(legacyPtyMigrationSignal({})).toBe(false);
-    expect(legacyPtyMigrationSignal({ sessionMigratedFrom: 'pty' })).toBe(true);
-    expect(legacyPtyMigrationSignal({ botMigratedFrom: 'pty' })).toBe(true);
-    expect(legacyPtyMigrationSignal({ envBackendType: 'PTY' })).toBe(true);
-    expect(legacyPtyMigrationSignal({ envBackendType: 'tmux' })).toBe(false);
+  });
+
+  it('ties the legacy origin to the WINNING precedence source, not an OR', () => {
+    // Session stamp wins and is explicit hc: stale bot pty + env pty must not redirect.
+    expect(resolveSpawnBackendWithOrigin([
+      { value: 'hc', legacyPty: false },
+      { value: 'hc', legacyPty: true },
+      { value: 'hc', legacyPty: isLegacyPtyBackend('pty') },
+    ])).toEqual({ backendType: 'hc', legacyPty: false });
+
+    // Bot wins over daemon default: explicit bot hc clears the env pty origin.
+    expect(resolveSpawnBackendWithOrigin([
+      { value: undefined },
+      { value: 'hc', legacyPty: false },
+      { value: 'hc', legacyPty: true },
+    ])).toEqual({ backendType: 'hc', legacyPty: false });
+
+    // A migrated bot pty (marker) is the winner and carries the origin.
+    expect(resolveSpawnBackendWithOrigin([
+      { value: undefined },
+      { value: 'hc', legacyPty: true },
+      { value: 'tmux', legacyPty: false },
+    ])).toEqual({ backendType: 'hc', legacyPty: true });
+
+    // Only the daemon default exists and its raw env was pty.
+    expect(resolveSpawnBackendWithOrigin([
+      { value: undefined },
+      { value: undefined },
+      { value: 'hc', legacyPty: true },
+    ])).toEqual({ backendType: 'hc', legacyPty: true });
+
+    // Nothing resolves → tmux, no origin.
+    expect(resolveSpawnBackendWithOrigin([])).toEqual({ backendType: 'tmux', legacyPty: false });
+    expect(resolveSpawnBackendType('pty' as never, undefined, 'tmux')).toBe('hc');
   });
 
   it('maps a durable session row to hc on every session-store read', () => {

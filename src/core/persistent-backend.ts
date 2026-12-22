@@ -14,7 +14,7 @@
 import { execFileSync } from 'node:child_process';
 import { getBot } from '../bot-registry.js';
 import { isRemoteBackendId, reconcilePairedBackendId } from './remote-cli-ids.js';
-import { normalizeBackendType } from './backend-type.js';
+import { isLegacyPtyBackend, normalizeBackendType } from './backend-type.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
 import { guardedRetiredTmuxPaneKillArgs, guardedTmuxPaneArgs, readGuardedTmuxPaneOutput } from '../adapters/backend/tmux-exact-pane-guard.js';
 import { HerdrBackend, type HerdrAgentListing } from '../adapters/backend/herdr-backend.js';
@@ -105,6 +105,38 @@ export function resolveSpawnBackendType(
 ): BackendType {
   return normalizeBackendType(sessionStamp) ?? normalizeBackendType(botType)
     ?? normalizeBackendType(defaultType) ?? 'tmux';
+}
+
+export interface SpawnBackendSource {
+  /** Already-normalized (or raw) backend value for this precedence source. */
+  value: unknown;
+  /** True when this source's raw spelling was the retired `pty` (e.g. the
+   *  session/bot `backendTypeMigratedFrom` marker or a raw env spelling). */
+  legacyPty?: boolean;
+}
+
+export interface ResolvedSpawnBackend {
+  backendType: BackendType;
+  /** Legacy-pty origin of the SINGLE source that won precedence. Never an OR
+   *  across sources: a stale global BACKEND_TYPE=pty must not redirect a bot
+   *  that explicitly chose hc/tmux. */
+  legacyPty: boolean;
+}
+
+/**
+ * Precedence-identical companion to {@link resolveSpawnBackendType} that keeps
+ * the legacy-pty origin tied to the winning source. Callers pass each source
+ * already carrying its migration marker (session row marker, parsed bot marker,
+ * raw BACKEND_TYPE env).
+ */
+export function resolveSpawnBackendWithOrigin(sources: readonly SpawnBackendSource[]): ResolvedSpawnBackend {
+  for (const source of sources) {
+    const normalized = normalizeBackendType(source.value);
+    if (normalized !== undefined) {
+      return { backendType: normalized, legacyPty: source.legacyPty === true || isLegacyPtyBackend(source.value) };
+    }
+  }
+  return { backendType: 'tmux', legacyPty: false };
 }
 
 /**

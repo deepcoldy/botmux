@@ -73,7 +73,23 @@ function decodeAgentProfiles(path: string, text: string): AgentProfilesDoc {
   }
   const { doc, dropped } = normalizeAgentProfilesDoc(raw);
   if (dropped.length) logger.warn(`[agent-profiles] ignoring invalid agents in ${path}: ${dropped.join(', ')}`);
+  const legacyPtyCount = countLegacyPtyBackendAgents(raw);
+  if (legacyPtyCount > 0) {
+    logger.warn(`[agent-profiles] ${path}: migrated ${legacyPtyCount} agent profile(s) from the removed pty backend (OSC runner CLIs → tmux, others → hc)`);
+  }
   return doc;
+}
+
+/** Count historical profiles still spelling the retired `pty` backend. */
+function countLegacyPtyBackendAgents(raw: unknown): number {
+  if (!raw || typeof raw !== 'object' || !Array.isArray((raw as { agents?: unknown }).agents)) return 0;
+  let count = 0;
+  for (const entry of (raw as { agents: unknown[] }).agents) {
+    const backend = (entry as { backend?: unknown } | null)?.backend;
+    const value = (backend as { backendType?: unknown } | null)?.backendType;
+    if (typeof value === 'string' && value.trim().toLowerCase() === 'pty') count += 1;
+  }
+  return count;
 }
 
 async function writeAgentProfilesAtomic(path: string, doc: AgentProfilesDoc): Promise<void> {

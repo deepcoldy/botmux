@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawnBunScript } from './helpers/ts-runner.js';
+import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 // Regression for the pty → hc migration wiring: the daemon normalizes the retired
@@ -34,16 +35,16 @@ async function spawnInitAndCollect(opts: {
   mkdirSync(tmuxTmp, { recursive: true });
   const bots = join(root, '.botmux', 'bots.json');
   writeFileSync(bots, JSON.stringify([{ larkAppId: 'app_fixture', larkAppSecret: '', apiOnly: true, cliId: opts.cliId }]));
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
+  // Strip an inherited TMUX/TMUX_PANE: otherwise the client ignores TMUX_TMPDIR
+  // and cleanup could signal the caller's own tmux server.
+  const env: NodeJS.ProcessEnv = privateTmuxEnv(tmuxTmp, {
     HOME: root,
     SHELL: '/bin/sh',
-    TMUX_TMPDIR: tmuxTmp,
     SESSION_DATA_DIR: data,
     BOTS_CONFIG: bots,
     BOTMUX_NO_CLAIM: '1',
     BOTMUX_HC_OFFLINE: '1',
-  };
+  });
   const sessionId = randomUUID();
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
@@ -72,8 +73,9 @@ async function spawnInitAndCollect(opts: {
     logs,
     cleanup: () => {
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
-      // Scoped to this test's private TMUX_TMPDIR; never touches the fleet socket.
-      spawnSync('tmux', ['kill-server'], { env: { ...process.env, TMUX_TMPDIR: tmuxTmp }, stdio: 'ignore', timeout: 5000 });
+      // Scoped to this test's private tmux root with inherited TMUX stripped;
+      // never signals the caller's server.
+      spawnSync('tmux', ['kill-server'], { env: privateTmuxEnv(tmuxTmp), stdio: 'ignore', timeout: 5000 });
       rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     },
   };
