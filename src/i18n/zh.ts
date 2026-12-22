@@ -110,6 +110,8 @@ export const messages: Record<string, string> = {
   'card.action.details_opening': '正在当前会话中打开执行明细。',
   'card.action.details_existing': '本轮执行明细已在当前会话中显示。',
   'card.btn.open_terminal': '🖥️ 打开 Web 终端',
+  // 流式状态卡主按钮行首位的精简文案：完整标签在窄卡主行太占地方。
+  'card.btn.terminal': '🖥️ 终端',
   'card.btn.open_writable_terminal': '🖥️ 打开可操作 Web 终端',
   'card.group_join.title': '入群预排查',
   'card.group_join.working': '入群预排查 · 进行中',

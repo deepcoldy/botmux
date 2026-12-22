@@ -41,6 +41,22 @@ export function isPureLegacyRuntimeStatus(record: GroupContextContentRecord): bo
   return lines.length === 1 && PURE_LEGACY_STATUS_LINE.test(lines[0] ?? '');
 }
 
+// Compact terminal label (card.btn.terminal, #5921) flattened as a markdown
+// link `[<label>](<url>)`. It must be matched by its exact link label, never as
+// a bare substring: ordinary bot cards can legitimately contain the words
+// 「终端 / Terminal」 in their title or body prose.
+const MARKDOWN_LINK_RE = /\[([^\[\]]*)\]\s*\(/gu;
+function stripLeadingEmoji(value: string): string {
+  return value.replace(/^[\s\uFE0F\u200D\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]+/u, '').trim();
+}
+function hasCompactTerminalControl(text: string): boolean {
+  for (const match of text.matchAll(MARKDOWN_LINK_RE)) {
+    const label = stripLeadingEmoji(match[1] ?? '');
+    if (label === '终端' || label === 'Terminal') return true;
+  }
+  return false;
+}
+
 /** Presentation-only: deleted records must still be persisted to prevent resurrection. */
 export function isGroupContextNoise(record: GroupContextContentRecord): boolean {
   const text = record.text.trim();
@@ -49,7 +65,10 @@ export function isGroupContextNoise(record: GroupContextContentRecord): boolean 
   if (record.msgType === 'post' && (text === 'Working' || text === 'Completed') && !record.resourceRefs?.length) return true;
   return Boolean(record.deleted && isLegacyRuntimeEnvelope(record))
     || record.msgType === 'interactive' && !hasCanonicalCardContent(record) && text.startsWith('[卡片: 🖥️')
-      && ['打开 Web 终端', 'Web terminal', '获取操作链接', '关闭会话'].some((action) => text.includes(action));
+      // 完整按钮短语保留给旧卡 / 其它卡片表面；精简文案只认精确的终端链接标签，
+      // 不能用裸「终端 / Terminal」includes 整张卡，否则正文/标题里的普通用词会误吞。
+      && (['打开 Web 终端', 'Web terminal', '获取操作链接', '关闭会话'].some((action) => text.includes(action))
+        || hasCompactTerminalControl(text));
 }
 
 export function isUnavailableGroupContextCard(record: GroupContextContentRecord): boolean {
