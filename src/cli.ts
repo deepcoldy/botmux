@@ -12746,6 +12746,7 @@ import {
 import { replyFooterPresentation, withoutReplyFooterSessionName, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
 import { resolveNamedSessionTitle } from './core/cli-auto-title.js';
 import { noteReplyFooterHomeMessage, replyCardRecordBelongsToHome, setReplyFooterSessionHome } from './im/lark/reply-footer-home.js';
+import { takeLarkDeliveryTarget } from './im/lark/delivery-target.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { currentBotIsApiOnly } from './cli/api-only-gate.js';
 import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
@@ -18592,6 +18593,9 @@ async function cmdSend(
           noteReplyFooterHomeMessage(replyRecord.chatId, replyRecord.messageId);
         }
         let delivered: Awaited<ReturnType<typeof replyStore.update>> | undefined;
+        let createdReplyTarget = deferredTopicRootMessageIdForOutput
+          ? { mode: 'thread' as const, rootMessageId: deferredTopicRootMessageIdForOutput }
+          : sendTarget;
         // Set only when the reply-store actually invokes the Lark create/PATCH
         // transport for this delivery. The store's finalDelivered idempotent
         // early-return and progress-text saves do not publish plugin card
@@ -18620,12 +18624,12 @@ async function cmdSend(
               await revalidateIsolatedOriginBeforeEffect();
               return readiness?.nativeThinkingVisible === true;
             },
-            deliveredTarget: () => deferredTopicRootMessageIdForOutput
-              ? { mode: 'thread', rootMessageId: deferredTopicRootMessageIdForOutput }
-              : sendTarget,
-            send: (body, uuid) => {
+            deliveredTarget: () => createdReplyTarget,
+            send: async (body, uuid) => {
               unifiedContentPublished = true;
-              return dispatchPrimaryUnlocked(body, 'interactive', undefined, completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : (uuid ?? providerUuid));
+              const messageId = await dispatchPrimaryUnlocked(body, 'interactive', undefined, completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : (uuid ?? providerUuid));
+              if (messageId) createdReplyTarget = takeLarkDeliveryTarget(appId, messageId) ?? createdReplyTarget;
+              return messageId;
             },
             patch: (id, body) => {
               unifiedContentPublished = true;
@@ -18830,6 +18834,7 @@ async function cmdSend(
     if (oncallGroupCard && messageId) {
       recordOncallGroupDelivery(resolveDataDir(), { appId, chatId: targetChatId, messageId, sessionId: sid, rootId: s.scope === 'chat' ? s.chatId : s.rootMessageId,
         questionId: oncallTurnId ?? messageId,
+        deliveredTarget: takeLarkDeliveryTarget(appId, messageId) ?? replyCardDeliveredTarget ?? sendTarget,
         answer: privateOncallIntake ? '' : text, card: oncallGroupCard, nativeLink: nativeOncallLink, privateIntake: privateOncallIntake, dispatchAttempt: originDispatchAttempt });
     }
 

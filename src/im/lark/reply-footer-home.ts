@@ -56,6 +56,8 @@ export function noteReplyFooterHomeReply(targetMessageId: string, replyId: strin
  *  runtime import cycle. */
 export interface ReplyFooterCardRecord {
   chatId?: string;
+  sessionId?: string;
+  messageId?: string;
   /** Prepared daemon anchor root. Deliberately NOT trusted for thread-scope
    *  home proof: it stays the home anchor even when the create was detoured. */
   rootId?: string;
@@ -93,10 +95,45 @@ export function replyCardRecordBelongsToHome(
   anchor: ReplyFooterHomeAnchor,
 ): boolean {
   if (!record || typeof record.chatId !== 'string' || record.chatId !== anchor.chatId) return false;
-  if (anchor.scope === 'chat') return true;
-  // Thread scope: only the provider-proven create target proves the topic.
   const target = record.deliveredTarget;
-  if (!target || target.mode !== 'thread') return false;
+  // Every scope needs actual delivery evidence. Prepared rootId/chatId alone
+  // cannot prove where an existing card was created.
+  if (!target) return false;
+  if (anchor.scope === 'chat') {
+    // A chat-scope session may still be redirected into a topic, including a
+    // followed thread in another chat. Plain targets carry their own chat;
+    // thread/quote require the chat observed in the provider receipt.
+    return target.chatId === anchor.chatId;
+  }
+  if (target.mode !== 'thread') return false;
+  if (target.chatId !== undefined && target.chatId !== anchor.chatId) return false;
   return !!anchor.rootMessageId && typeof target.rootMessageId === 'string'
     && target.rootMessageId === anchor.rootMessageId;
+}
+
+export type ReplyFooterDeliveryTarget = NonNullable<ReplyFooterCardRecord['deliveredTarget']>;
+
+/** Shared by every daemon publisher. Existing messages always require their
+ * persisted delivery proof; only a first create may use a target snapshot. */
+export function stripReplyFooterSessionNameForRecord(
+  record: ReplyFooterCardRecord | undefined,
+  anchor: ReplyFooterHomeAnchor,
+  body: string,
+  createTarget?: ReplyFooterDeliveryTarget,
+): string {
+  const candidate = record?.messageId
+    ? record
+    : { ...record, ...(createTarget ? { deliveredTarget: createTarget } : {}) };
+  return replyCardRecordBelongsToHome(candidate, anchor)
+    ? body : stripReplyFooterSessionName(body, replyFooterShortSessionId(record?.sessionId));
+}
+
+/** Restore a record's scope/root from its session row when one is available.
+ * Missing session evidence deliberately degrades to thread/unknown. */
+export function replyFooterHomeAnchorForRecord(
+  record: ReplyFooterCardRecord,
+  session?: { scope?: string; rootMessageId?: string },
+): ReplyFooterHomeAnchor {
+  return { chatId: record.chatId ?? '', scope: session?.scope,
+    rootMessageId: session?.rootMessageId ?? record.rootId };
 }

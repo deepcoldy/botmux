@@ -16,6 +16,7 @@ import { deleteMessage, updateMessage } from '../src/im/lark/client.js';
 import { TurnReplyCardStore, type TurnReplyCardTransport } from '../src/services/turn-reply-card.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { replyFooterPresentation } from '../src/services/reply-card-render.js';
 
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '' } } }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn(() => ({ context: null, tokens: null })) }));
@@ -115,6 +116,26 @@ describe('settledReplyCardProcess scheduling and restart catch-up', () => {
     expect(hasPanel(card)).toBe(false); expect(card).toContain(answer);
     expect(deleteMessage).not.toHaveBeenCalled();
     expect(store.read(key)).toMatchObject({ processSettled: 'stripped' });
+  });
+
+  it('strip does not reintroduce the session name on a cross-topic card', async () => {
+    const NAME = '跨话题会话名';
+    bot.config.replyFooterSession = true;
+    setMode('strip');
+    const named = buildCanonicalFinalReplyCard({ brand: '', markdown: answer,
+      presentation: replyFooterPresentation({ replyFooterSession: true }, key.sessionId, NAME) });
+    await store.update(key, { kind: 'final', text: answer, card: named, source: 'explicit' }, io);
+    const record = store.read(key)!;
+    record.deliveredTarget = { mode: 'quote', rootMessageId: 'om_other_topic_msg' };
+    writeFileSync(join(store.directory, `${store.id(key)}.json`), JSON.stringify(record));
+    await terminal();
+    vi.mocked(updateMessage).mockClear();
+    await drain(vi.advanceTimersByTimeAsync(DELAY + 1_000));
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    const card = vi.mocked(updateMessage).mock.calls[0][2] as string;
+    expect(card).not.toContain(NAME);
+    expect(card).toContain('sid: session_');
+    expect(hasPanel(card)).toBe(false);
   });
 
   it('recall withdraws a card whose answer was sent as its own message', async () => {

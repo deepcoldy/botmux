@@ -118,14 +118,29 @@ describe("replyCardRecordBelongsToHome (cross-process unified PATCH topic bindin
     expect(replyCardRecordBelongsToHome(null, threadHome)).toBe(false);
   });
 
-  it("requires the same chat", () => {
+  it("requires the same chat and rejects a thread receipt observed in another chat", () => {
     expect(replyCardRecordBelongsToHome(
       { chatId: "oc_other", deliveredTarget: { mode: "thread", rootMessageId: "om_root" } }, threadHome)).toBe(false);
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_home", deliveredTarget: { mode: "thread", rootMessageId: "om_root", chatId: "oc_other" } }, threadHome)).toBe(false);
   });
 
-  it("treats the whole chat as home for chat-scope sessions", () => {
+  it("requires delivery evidence for the whole chat in chat scope", () => {
     const chatHome = { chatId: "oc_home", scope: "chat", rootMessageId: "om_root" };
-    expect(replyCardRecordBelongsToHome({ chatId: "oc_home", rootId: "om_anything" }, chatHome)).toBe(true);
-    expect(replyCardRecordBelongsToHome({ chatId: "oc_other" }, chatHome)).toBe(false);
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_home", deliveredTarget: { mode: "plain", chatId: "oc_home" } }, chatHome)).toBe(true);
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_home", deliveredTarget: { mode: "thread", rootMessageId: "om_anything", chatId: "oc_home" } }, chatHome)).toBe(true);
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_home", deliveredTarget: { mode: "quote", rootMessageId: "om_anything", chatId: "oc_home" } }, chatHome)).toBe(true);
+    // A legacy record, a non-plain target without its observed chat, and an
+    // actually foreign target are all unknown/not-home rather than same-chat proof.
+    expect(replyCardRecordBelongsToHome({ chatId: "oc_home", rootId: "om_anything" }, chatHome)).toBe(false);
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_home", deliveredTarget: { mode: "thread", rootMessageId: "om_anything" } }, chatHome)).toBe(false);
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_home", deliveredTarget: { mode: "thread", rootMessageId: "om_anything", chatId: "oc_foreign" } }, chatHome)).toBe(false);
+    expect(replyCardRecordBelongsToHome(
+      { chatId: "oc_other", deliveredTarget: { mode: "plain", chatId: "oc_other" } }, chatHome)).toBe(false);
   });
 });

@@ -1,5 +1,6 @@
 import { assertMessageTopicAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from '../../cli/topic-send-guard.js';
 import { guardReplyFooterSessionName, noteReplyFooterHomeMessage, noteReplyFooterHomeReply } from './reply-footer-home.js';
+import { noteLarkDeliveryTarget } from './delivery-target.js';
 import { readFileSync, writeFileSync, createWriteStream, createReadStream, mkdirSync, mkdtempSync, rmSync, statSync, existsSync, lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, extname, basename, join } from 'node:path';
@@ -772,6 +773,11 @@ export async function sendMessage(
         content: sendProviderContent,
       },
     });
+    if (verdict.accept) {
+      noteLarkDeliveryTarget(larkAppId, messageId, {
+        mode: 'plain', chatId: typeof res.data?.chat_id === 'string' ? res.data.chat_id : chatId,
+      });
+    }
     // Only write the interactive card snapshot when the delivery is safe and the
     // resolved content is authoritative; an ambiguous replay must not overwrite
     // the original message's snapshot with the unsent retry card.
@@ -964,6 +970,13 @@ export async function replyMessage(
         content: replyProviderContent,
       },
     });
+    if (replyVerdict.accept) {
+      const actualChatId = typeof res.data?.chat_id === 'string' ? res.data.chat_id
+        : typeof replyChatId === 'string' ? replyChatId : undefined;
+      noteLarkDeliveryTarget(larkAppId, replyId, replyInThread
+        ? { mode: 'thread', rootMessageId: replyRootId ?? messageId, ...(actualChatId ? { chatId: actualChatId } : {}) }
+        : { mode: 'quote', rootMessageId: effectiveTargetId, ...(actualChatId ? { chatId: actualChatId } : {}) });
+    }
     if (msgType === 'interactive' && replyVerdict.accept && replyVerdict.writeCard) {
       recordCardSnapshot(replyId, replyVerdict.content, {
         larkAppId,

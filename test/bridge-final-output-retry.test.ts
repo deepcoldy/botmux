@@ -7421,6 +7421,47 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply.mock.calls[1][1]).not.toContain('改过的名字');
   });
 
+  it('keeps the session name out when daemon final PATCHes a cross-topic unified card', async () => {
+    vi.useRealTimers();
+    const NAME = '跨话题会话名';
+    const bot = getBot('app_test');
+    bot.config.replyCardMode = 'unified';
+    bot.config.replyFooterSession = true;
+    vi.mocked(getBot).mockReturnValue(bot);
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'thread';
+    ds.session.scope = 'thread';
+    ds.session.cliId = 'claude-code';
+    ds.session.title = NAME;
+    ds.session.titleSource = 'user';
+    ds.currentTurnId = 'om_cross_topic_turn';
+    const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: ds.currentTurnId };
+    const { TurnReplyCardStore } = await import('../src/services/turn-reply-card.js');
+    const store = new TurnReplyCardStore(config.session.dataDir);
+    await store.prepare(key, { mode: 'unified', chatId: ds.chatId, rootId: ds.session.rootMessageId });
+    // Same durable shape as a CLI progress created by --reply-to in another topic.
+    await store.update(key, { kind: 'progress', text: 'cross-topic progress' }, {
+      render: () => JSON.stringify({ schema: '2.0', body: { elements: [] } }),
+      send: async () => 'om_foreign_card',
+      patch: async () => undefined,
+      beforeEffect: () => undefined,
+      isWithdrawn: () => false,
+      deliveredTarget: () => ({ mode: 'quote', rootMessageId: 'om_other_topic_msg' }),
+    });
+    const sessionReply = vi.fn(async () => 'om_unexpected_create');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+    __testOnly_deliverFinalOutput(ds, { type: 'final_output', kind: 'bridge', content: 'daemon final',
+      lastUuid: 'cross-topic-final', turnId: ds.currentTurnId }, 'tag', 0);
+    await vi.waitFor(() => expect(store.read(key)?.finalDelivered).toBe(true), { timeout: 5000 });
+    const foreignPatches = updateMessageMock.mock.calls.filter(call => call[1] === 'om_foreign_card');
+    expect(foreignPatches.length).toBeGreaterThan(0);
+    expect(JSON.stringify(foreignPatches)).not.toContain(NAME);
+    expect(JSON.stringify(foreignPatches)).toContain('sid: sid-fina');
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+
   it('keeps the entire footer hidden across daemon final-output retries', async () => {
     const bot = getBot('app_test');
     bot.config.replyFooterEnabled = false;

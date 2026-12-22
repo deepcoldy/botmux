@@ -7,6 +7,11 @@ import { spawnSyncTsScript } from './helpers/ts-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { createDispatchReportBinding, loadOrCreateDispatchReportBindingSecret } from '../src/core/dispatch-report-binding.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { updateTurnReplyCard } from '../src/core/turn-reply-card.js';
+import { config } from '../src/config.js';
+import { registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
+import type { DaemonSession } from '../src/core/types.js';
+import { OncallGroupStore } from '../src/services/oncall-group-store.js';
 
 /**
  * A dispatched sub-topic (opened by `botmux dispatch`) whose binding verifies
@@ -547,6 +552,45 @@ describe("unified reply card keeps the session name across progress and final", 
         expect(JSON.stringify(request.body)).not.toContain("接口改造");
       }
     } finally {
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("a final PATCH of a daemon-created home card keeps the name and persists its delivered target", async () => {
+    const env = unifiedEnv();
+    const previousDataDir = config.session.dataDir;
+    try {
+      config.session.dataDir = env.dataDir;
+      registerBot({ larkAppId: "cli_test", larkAppSecret: "x", cliId: "codex",
+        replyFooterSession: true, replyCardMode: "unified", cotEnabled: false,
+        oncallGroup: { enabled: true, chatIds: ["oc_home"] } } as never);
+      const ds = {
+        larkAppId: "cli_test", chatId: "oc_home", chatType: "group", scope: "thread",
+        currentTurnId: env.turn,
+        session: {
+          sessionId: "sid_u", larkAppId: "cli_test", cliId: "codex", chatId: "oc_home", chatType: "group",
+          scope: "thread", rootMessageId: "om_root", title: "接口改造", titleSource: "user",
+          status: "active", createdAt: "2026-10-18T00:00:00.000Z", workingDir: env.root,
+        },
+      } as DaemonSession;
+      // The daemon creates the card before the independent CLI final process.
+      await updateTurnReplyCard(ds, env.turn, { kind: "start" }, async () => "om_daemon_home_card");
+      const created = new TurnReplyCardStore(env.dataDir).read({ larkAppId: "cli_test", sessionId: "sid_u", turnId: env.turn });
+      expect(created?.messageId).toBe("om_daemon_home_card");
+      expect(created?.deliveredTarget).toEqual({ mode: "thread", rootMessageId: "om_root" });
+      expect(new OncallGroupStore(env.dataDir).findSource("cli_test", "om_daemon_home_card")?.deliveredTarget)
+        .toEqual({ mode: "thread", rootMessageId: "om_root" });
+      config.session.dataDir = previousDataDir;
+      __testOnly_resetBotRegistry();
+
+      const final = env.run(["--response-kind", "final", "final answer"]);
+      const patch = final.filter(request => request.method === "PATCH");
+      expect(patch).toHaveLength(1);
+      expect(patch[0].path).toContain("om_daemon_home_card");
+      expect(named(patch[0])).toBe(true);
+    } finally {
+      config.session.dataDir = previousDataDir;
+      __testOnly_resetBotRegistry();
       rmSync(env.root, { recursive: true, force: true });
     }
   }, 120_000);
