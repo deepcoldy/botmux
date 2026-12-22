@@ -8974,7 +8974,11 @@ async function prewarmDocCommentSession(ds: DaemonSession, sub: DocSubscription)
   ds.session.lastMessageAt = new Date(ds.lastMessageAt).toISOString();
   if (sub.workingDir && (!ds.worker || ds.worker.killed)) {
     ds.workingDir = sub.workingDir;
-    ds.session.workingDir = sub.workingDir;
+    // The watch subscription binds this conversation to a concrete directory
+    // (an explicit --dir or the project in effect at watch time). Record it as
+    // a pin so a stale 'bot-default' source cannot make the next cold fork
+    // re-resolve the default and silently drop the binding.
+    bindSessionWorkingDir(ds.session, sub.workingDir);
     // An explicit doc-watch cwd replaces the previous repo selection. Keeping
     // a multi-Riff stamp would make the cold refork ignore this new directory.
     ds.session.riffRepoDirs = undefined;
