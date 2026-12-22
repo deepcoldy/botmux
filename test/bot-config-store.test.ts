@@ -1970,6 +1970,16 @@ describe('bot-config store', () => {
     expect(registry.getBot(appId).config.reasoningEffort).toBeUndefined();
   });
 
+  it('treats a case-only Antigravity model rewrite as the same tier and keeps legacy effort', async () => {
+    // R4-P2-2: Antigravity ids match case-insensitively; Gemini-4-Neon-High and
+    // gemini-4-neon-high are the same tier, so the restorable effort must survive.
+    const { store } = await loaded({ cliId: 'antigravity', model: 'Gemini-4-Neon-High', reasoningEffort: 'high' });
+    const modelSpec = store.findConfigField('model')!;
+    const r = await store.applyConfigField('app_default', modelSpec, 'gemini-4-neon-high');
+    expect(r.ok).toBe(true);
+    expect(readConfig()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+  });
+
   it('purges a permanently illegal Antigravity level on an unchanged base-model rewrite', async () => {
     const { store } = await loaded({ cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'ultra' });
     const modelSpec = store.findConfigField('model')!;

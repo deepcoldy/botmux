@@ -17714,6 +17714,14 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     let committedQoderPermissionMode: QoderPermissionMode | undefined;
     let committedDisableCliBypass = false;
     let qoderBypassMemoryPublish = false;
+    // Authoritative committed model/effort/variant for ordered in-lock memory
+    // publication. The post-rmw mirror must not reassign these after unlock,
+    // where a delayed Dashboard write could invert a concurrent /config commit.
+    let committedPairMemory: {
+      model?: string;
+      reasoningEffort?: BotConfig['reasoningEffort'];
+      modelBackendVariant?: BotConfig['modelBackendVariant'];
+    } | undefined;
     const r = await rmwBotEntry<{
       error?: string;
       message?: string;
@@ -17884,7 +17892,12 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
           : entryUsesBackendVariantCli ? storedModelBackendVariant : undefined)
         : undefined;
       const entryModel = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined;
-      const antigravityModelOrCliChanged = selected.cliId !== entry.cliId || (model || undefined) !== entryModel;
+      // Antigravity matches model ids case-insensitively; a case-only rewrite is
+      // the same tier and must not count as a real switch that drops legacy effort.
+      const modelChangedForEffort = selected.cliId === 'antigravity'
+        ? (model || undefined)?.toLowerCase() !== entryModel?.toLowerCase()
+        : (model || undefined) !== entryModel;
+      const antigravityModelOrCliChanged = selected.cliId !== entry.cliId || modelChangedForEffort;
       let nextReasoningEffort = supportsReasoningEffort
         ? (reasoningEffortFieldPresent ? reasoningEffort ?? undefined : entry.reasoningEffort)
         : undefined;
@@ -18165,6 +18178,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
       committedDisableCliBypass = entry.disableCliBypass === true;
       qoderBypassMemoryPublish = true;
+      committedPairMemory = {
+        model: model || undefined,
+        reasoningEffort: !supportsReasoningEffort ? undefined : (nextReasoningEffort ?? undefined),
+        modelBackendVariant: supportsModelBackendVariant ? nextModelBackendVariant : undefined,
+      };
       return { write: true, result: { nextReasoningEffort, nextServiceTier, nextModelBackendVariant, nextNativeSubagentRuntimeState, nextTraexAutoModel, nextCodexRpcInput, remoteCleared } };
     }, {
       onCommitted: () => {
@@ -18176,6 +18194,13 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         const committedBot = getBot(larkAppId);
         committedBot.config.qoderPermissionMode = committedQoderPermissionMode;
         committedBot.config.disableCliBypass = committedDisableCliBypass;
+        // Model/effort/variant are published under the lock in commit order too,
+        // so a delayed Dashboard mirror cannot invert a concurrent /config commit.
+        if (committedPairMemory) {
+          committedBot.config.model = committedPairMemory.model;
+          committedBot.config.modelBackendVariant = committedPairMemory.modelBackendVariant;
+          committedBot.config.reasoningEffort = committedPairMemory.reasoningEffort;
+        }
       },
     });
     if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason });
@@ -18207,14 +18232,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     if (selected.wrapperCli) bot.config.wrapperCli = selected.wrapperCli;
     else bot.config.wrapperCli = undefined;
     bot.config.cliLaunchMode = selected.cliLaunchMode;
-    bot.config.model = model || undefined;
+    // model / modelBackendVariant / reasoningEffort are published in onCommitted
+    // in commit order; mirroring them here post-lock could invert a concurrent
+    // /config commit (Dashboard × /config cross-entry interleaving).
     bot.config.traexAutoModel = r.result.nextTraexAutoModel;
     bot.config.codexRpcInput = r.result.nextCodexRpcInput;
-    bot.config.modelBackendVariant = supportsModelBackendVariant
-      ? r.result.nextModelBackendVariant
-      : undefined;
-    if (!supportsReasoningEffort) bot.config.reasoningEffort = undefined;
-    else bot.config.reasoningEffort = r.result.nextReasoningEffort ?? undefined;
     if (!supportsServiceTier) bot.config.serviceTier = undefined;
     else bot.config.serviceTier = r.result.nextServiceTier ?? undefined;
     updateBotNativeSubagentRuntime(

@@ -713,6 +713,27 @@ it('shows the current TraeX topic selection separately from a waiting model pin'
   expect(ds.session.modelPin.effort).toBe('high');
 });
 
+it('does not describe a retained tier-model effort as the current pin-note selection', () => {
+  // R4-P3: current model is a tier id that encodes the level and launches without
+  // --effort; the retained session medium must not appear as the active choice.
+  const base = {
+    session: {
+      cliId: 'antigravity' as const,
+      reasoningEffort: 'medium',
+      modelPin: { model: 'gemini-4-neon', effort: 'high', source: 'card', setBy: 'owner', setAt: new Date().toISOString() },
+    },
+  } as any;
+  const tierDs = { ...base, activeModel: 'gemini-4-neon-high' } as any;
+  expect(resolveSessionModelPinView(tierDs, { cliId: 'antigravity' } as any)?.pendingEffortNote).toBeUndefined();
+
+  // Positive control: on a different effort-capable base current model the
+  // retained level is still reported as the current selection alongside the pin.
+  const baseDs = { ...base, activeModel: 'gemini-4-carbon' } as any;
+  const note = resolveSessionModelPinView(baseDs, { cliId: 'antigravity' } as any)?.pendingEffortNote;
+  expect(note).toContain('medium');
+  expect(note).toContain('high');
+});
+
 it.each([
   ['ds.adoptedFrom', (ds: any) => { ds.adoptedFrom = { source: 'external' }; }],
   ['session.adoptedFrom', (ds: any) => { ds.session.adoptedFrom = { source: 'external' }; }],

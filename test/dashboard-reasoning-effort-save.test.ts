@@ -1,6 +1,7 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -489,5 +490,78 @@ describe('R3 empty-model (CLI default) reconciliation', () => {
     expect(stored().model).toBeUndefined();
     // CLI default model supports low/medium/high, so high is recoverable.
     expect(stored().reasoningEffort).toBe('high');
+  });
+});
+
+describe('R4 cross-entry ordering and case normalization', () => {
+  async function seedAgy(baseModel: string, effort?: string) {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-r4-'));
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId, larkAppSecret: 'fixture', cliId: 'antigravity', model: baseModel,
+      ...(effort === undefined ? {} : { reasoningEffort: effort }),
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    return `http://127.0.0.1:${server.port}`;
+  }
+
+  it('Dashboard case-only model rewrite keeps the restorable legacy effort', async () => {
+    const base = await seedAgy('Gemini-4-Neon-High', 'high');
+    const res = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-4-neon-high' }),
+    });
+    expect(res.status).toBe(200);
+    expect(stored()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+  });
+
+  it('a delayed Dashboard post-lock mirror cannot invert a concurrent /config base+high commit', async () => {
+    const base = await seedAgy('gemini-4-neon', 'high');
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseA: () => void = () => {};
+    const aReleaseHeld = new Promise<void>(resolve => { releaseA = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      if (!gateArmed && String(path).endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest);
+        await aReleaseHeld;
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      // A: Dashboard base+high -> tier (effort omitted), held after real unlock.
+      const aPromise = originalFetch(`${base}/api/bot-agent`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-4-neon-high' }),
+      });
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+
+      // B: /config tier -> base; C: /config write high.
+      const modelSpec = findConfigField('model')!;
+      const effortSpec = findConfigField('reasoningEffort')!;
+      const b = await applyConfigField(appId, modelSpec, 'gemini-4-neon');
+      expect(b.ok).toBe(true);
+      const c = await applyConfigField(appId, effortSpec, 'high');
+      expect(c.ok).toBe(true);
+      expect(stored()).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+      expect(getBot(appId).config).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+
+      // Release A's delayed post-lock mirror; it must not roll memory back.
+      releaseA();
+      const aRes = await aPromise;
+      expect(aRes.status).toBe(200);
+      expect(stored()).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+      expect(getBot(appId).config).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseA();
+    }
   });
 });

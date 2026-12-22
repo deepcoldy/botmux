@@ -296,8 +296,18 @@ export function resolveSessionModelPinView(
   const effort = resolveQoderEffortIntent(ds, botCfg, model)
     ?? resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort);
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
-  const currentEffort = (cliId === 'claude-code' || cliId === 'qodercli') ? ds.activeReasoningEffort
+  let currentEffort = (cliId === 'claude-code' || cliId === 'qodercli') ? ds.activeReasoningEffort
     : resolveTopicReasoningEffort(ds.session, cliId, ds.activeModel, undefined) ?? ds.session.reasoningEffort ?? ds.activeReasoningEffort;
+  // The pin note describes the CURRENT model's selection. For Antigravity a tier
+  // or orchestrator id encodes the level and the launch omits --effort, so an
+  // unfiltered retained session level must not be reported as the active choice
+  // (mirrors card-runtime-identity filtering against the final current model).
+  if (cliId === 'antigravity' && currentEffort) {
+    const currentEffortModel = ds.activeModel?.trim() || model;
+    if (!(reasoningEffortsForCliModel('antigravity', currentEffortModel) as readonly string[]).includes(currentEffort)) {
+      currentEffort = undefined;
+    }
+  }
   return modelPinView(ds.session, botCfg, { spawnModelOverride: ds.spawnModelOverride, model, effort,
     currentModel: ds.activeModel, currentEffort, adopted: isPinSuspendedForAdopt(ds) });
 }

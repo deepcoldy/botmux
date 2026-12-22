@@ -1075,7 +1075,12 @@ async function applyConfigFieldInternal(
       if (nextCliId !== 'antigravity') {
         return { write: false, result: 'reasoning_effort_not_supported_by_model' };
       }
-      const modelOrCliChanged = nextCliId !== currentCliId || (nextModel ?? undefined) !== currentModel;
+      // Antigravity model ids are matched case-insensitively by its predicates
+      // and pin resolution, so a case-only rewrite (Gemini-X-High -> gemini-x-high)
+      // is the same tier and must not be treated as a real switch that drops the
+      // restorable legacy effort. Claude etc. keep exact comparison elsewhere.
+      const modelChanged = (nextModel ?? undefined)?.toLowerCase() !== currentModel?.toLowerCase();
+      const modelOrCliChanged = nextCliId !== currentCliId || modelChanged;
       const effortIsVerifiedAgyLevel = (ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(nextReasoningEffort);
       if (!modelOrCliChanged && effortIsVerifiedAgyLevel) {
         // Preserve the untouched legacy pair on disk; launch resolution filters it.
