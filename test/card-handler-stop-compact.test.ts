@@ -2132,7 +2132,10 @@ describe('live card rendering of command buttons and the apply-now effort note',
   it('folded layout: the command button sits in the primary row before close', () => {
     const card = build({ folded: true, usage: usage(), hidden: HIDDEN });
     const primary = card.elements.find((e: any) => e.tag === 'action' && e.layout === 'flow');
-    expect(primary.actions.map((b: any) => b.value?.action ?? 'terminal')).toEqual(['run_card_command', 'restart', 'close']);
+    expect(primary.actions.map((b: any) => b.value?.action ?? 'terminal')).toEqual(['terminal', 'run_card_command', 'restart', 'close']);
+    // The terminal entry is the first primary button and keeps the compact label.
+    expect(primary.actions[0].text.content).toBe('🖥️ 终端');
+    expect(primary.actions[0].type).toBe('primary');
   });
 
   it('renders no command button without configured buttons or for an adopted pane', () => {
@@ -2216,9 +2219,10 @@ describe('live card rendering of command buttons and the apply-now effort note',
     });
 
     it('folded layout: the picker opens the more-actions panel even when nothing else is in it', () => {
-      const hidden = [...HIDDEN, 'writeLink', 'terminal'];
+      const hidden = [...HIDDEN, 'writeLink'];
       const panelOf = (card: any) => card.elements.find((e: any) => e.tag === 'collapsible_panel');
-      // Nothing else would open the panel on this card.
+      // The terminal button lives in the primary row, so hiding output/writeLink
+      // leaves the panel empty on a card without the advisor picker.
       expect(panelOf(build({ folded: true, usage: { context: null, tokens: null }, hidden }))).toBeUndefined();
       const panel = panelOf(build({ folded: true, usage: picker(), hidden }));
       expect(advisorSelects(panel)).toHaveLength(1);
