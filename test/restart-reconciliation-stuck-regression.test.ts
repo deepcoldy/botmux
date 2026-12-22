@@ -28,6 +28,7 @@ const CONCURRENCY = { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 };
 
 let handle: IpcServerHandle | null = null;
 let seq = 0;
+const sessionReplyMock = vi.fn(async () => 'om_reply');
 
 function makeWorkerlessSession(): DaemonSession {
   const idx = ++seq;
@@ -96,6 +97,7 @@ function clearReconciliationFence(ds: DaemonSession): void {
 }
 
 beforeEach(() => {
+  sessionReplyMock.mockClear();
   workerPool.__testOnly_resetRestartCoordinator();
   workerPool.restartCounts.clear();
   sessionStore.init(APP_ID);
@@ -108,7 +110,7 @@ beforeEach(() => {
   vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_notice');
   vi.spyOn(larkClient, 'sendMessage').mockResolvedValue('om_notice');
   workerPool.initWorkerPool({
-    sessionReply: vi.fn(async () => 'om_reply'),
+    sessionReply: sessionReplyMock,
     getSessionWorkingDir: () => '/tmp',
     getActiveCount: () => 1,
     closeSession: vi.fn(),
@@ -171,5 +173,47 @@ describe('workerless restart when execution-capacity rejects with submission_req
     // After clearing the fence, the session is clean and not wedged in restart_in_progress.
     clearReconciliationFence(ds);
     expect(workerPool.isSessionRestartInFlight(ds)).toBe(false);
+  });
+
+  it('rolls back a pending managed resume-import when the restart fork is rejected', () => {
+    const ds = makeWorkerlessSession();
+    fenceSessionForReconciliation(ds);
+
+    // Simulate a deferred managed resume-import that had already swapped the
+    // active identity to the imported target (command-handler adopt flow).
+    ds.session.pendingSharedResumeImport = 'imported-target';
+    ds.session.cliSessionId = 'imported-target';
+    ds.hasHistory = true;
+    ds.session.pendingSharedResumeImportPrevious = {
+      cliSessionId: 'previous-cli',
+      hasHistory: false,
+      workingDir: '/tmp/previous-project',
+      title: 'previous conversation',
+      projectRouteRevision: 1,
+      pendingSharedResumeImport: undefined,
+      pendingSharedResumeImportGeneration: undefined,
+      pendingForkSession: undefined,
+      projectImportPending: undefined,
+      adoptedFrom: undefined,
+      projectImportSource: undefined,
+    } as unknown as DaemonSession['session'];
+    // Persist the swapped import identity, matching the production adopt flow:
+    // the capacity admission freezes legacy creator birth via an atomic store
+    // mutation that re-hydrates the row, so unpersisted in-memory fields would
+    // be lost before the rejection settlement runs.
+    sessionStore.updateSession(ds.session);
+
+    const req = workerPool.requestSessionRestart(ds, { source: 'dashboard', notify: () => undefined });
+
+    expect(req?.startFailure).toBeDefined();
+    expect(workerPool.isSessionRestartInFlight(ds)).toBe(false);
+    // The rejected fork must settle the resume-import transaction: identity and
+    // history restored to the pre-import snapshot, pending markers cleared.
+    expect(ds.session.cliSessionId).toBe('previous-cli');
+    expect(ds.hasHistory).toBe(false);
+    expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+    expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
+    // The rollback notifies the operator that the import start failed.
+    expect(sessionReplyMock).toHaveBeenCalled();
   });
 });

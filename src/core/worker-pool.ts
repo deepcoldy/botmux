@@ -14107,6 +14107,11 @@ export function requestSessionRestart(
         resume: ds.hasHistory,
         restartAttemptId: attemptId,
       }, {
+        // We only observe admission to settle the restart coordinator. Passing
+        // our own onAdmission otherwise makes forkWorker treat the caller as
+        // owning settlement and skip settleResumeImportWithoutCallback, leaving a
+        // pending managed resume-import unrolled-back on a rejected restart.
+        preserveResumeImportSettlement: true,
         onAdmission: outcome => {
           if (outcome !== 'rejected') return;
           forkRejected = true;

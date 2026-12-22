@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +18,7 @@ import { clearBotmuxPromptEnv } from '../../skills/zero-injection.js';
 
 import { delay } from '../../utils/timing.js';
 import { logger } from '../../utils/logger.js';
+import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { drainPiTranscript, findPiTranscriptBySessionId, findPiTranscriptByPid, piSessionUsesBotmuxDir } from '../../services/pi-transcript.js';
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
 import { builtinSkillsOffered, nativeGatewayAskHintBlock } from '../../skills/injection-mode.js';
@@ -78,7 +79,12 @@ export function materializePiTurnBoundaryExtension(): string | undefined {
   try {
     if (!existsSync(extPath) || readFileSync(extPath, 'utf8') !== PI_TURN_BOUNDARY_EXTENSION_SOURCE) {
       mkdirSync(extDir, { recursive: true, mode: 0o755 });
-      writeFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { encoding: 'utf8', mode: 0o644 });
+      // Atomic temp-file + rename: several worker generations can materialize
+      // this shared fixed path concurrently (first deploy / content upgrade).
+      // A truncating write lets a concurrent reader (another worker about to
+      // launch pi) observe an empty/partial extension, which pi rejects
+      // fatally. Readers must see only the complete old or new content.
+      atomicWriteFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { mode: 0o644 });
     }
     return extPath;
   } catch {
