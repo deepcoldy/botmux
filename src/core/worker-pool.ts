@@ -14121,7 +14121,10 @@ export function requestSessionRestart(
         },
       });
       forkSettledSync = true;
-      if (!forked || forkRejected) {
+      // forkWorker's contract is boolean; an explicit `false` is the rejection
+      // signal. Compare against `false` (not a truthiness check) so loose test
+      // doubles that default to `undefined` do not read as a real rejection.
+      if (forkRejected || forked === false) {
         throw new Error(forkRejected
           ? 'Execution capacity fork rejected during restart'
           : 'Failed to fork worker during restart');

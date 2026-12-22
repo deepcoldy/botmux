@@ -38,6 +38,7 @@ import { REPLY_DELIVERY_ENV } from '../../src/services/send-completion-hint.js';
 import { automaticScheduledInputTask, coalesceAutomaticScheduledInputs, isHeldBotInput, isQueuedScheduleRun, visibleTurnInputAllowsTypeAhead, waitsForVisibleTurnOnly, promoteInteractiveInputPastQuotaSchedules, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { isCriticalInterruptKey } from '../../src/adapters/backend/critical-control-key.js';
+import { isStandaloneBinary } from '../../src/core/self-spawn.js';
 import { revalidateRestoredTaskContinuation } from '../../src/core/task-continuation-caller.js';
 import { isUnsentInputReplayable, removeTakenUnsentInputs } from '../../src/services/unsent-input-journal.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -1017,6 +1018,11 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // function's free variable must resolve to the real pure implementation
     // (returns false for non-atomcode cli ids such as the TraeX gate tests).
     if (key === 'shouldSkipScratchResumeProbe') return shouldSkipScratchResumeProbe;
+    // The sandbox install-root guard calls isStandaloneBinary at the top of
+    // spawnCliBody; the with(scope) slice cannot see worker.ts's self-spawn
+    // import. Wire the real detector (false under source/bun test) so the
+    // extracted function takes the same derivation as a source-mode worker.
+    if (key === 'isStandaloneBinary') return isStandaloneBinary;
     // #3952 added model-removal evidence calls inside emitReadyCodexTurns /
     // handleExactTurnInterrupt; extracted-function harnesses resolve the real
     // pure policy instead of falling back to an undefined global.
