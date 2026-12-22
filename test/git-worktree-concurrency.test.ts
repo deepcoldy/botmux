@@ -644,6 +644,48 @@ describe('createRepoWorktree concurrency', () => {
     expect(readFileSync(join(brokenAdmin, 'HEAD'), 'utf8')).toBe(`${nullOid}\n`);
   }, 15_000);
 
+  it('recovers when an initializing HEAD is replaced by a resolvable ref in place without removal', async () => {
+    // Pins the "null OID -> non-null, resolvable HEAD" recovery branch. The
+    // replacement must rewrite the SAME admin HEAD in place (git's symbolic-ref
+    // replacement) while the registration stays on disk. Releasing via delete-then
+    // re-add makes recovery often take the ENOENT branch instead, so a mutation
+    // that breaks only the resolvable-HEAD branch can survive nondeterministically.
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance before in-place HEAD transition');
+    const upstreamHead = git(upstream, 'rev-parse', 'HEAD');
+    const id = 'inplace-transition';
+    const transitionPath = join(tempRoot, id);
+    const transitionAdmin = join(repo, '.git', 'worktrees', id);
+    const nullOid = '0'.repeat(40);
+    mkdirSync(transitionPath, { recursive: true });
+    mkdirSync(transitionAdmin, { recursive: true });
+    writeFileSync(join(transitionPath, '.git'), `gitdir: ${transitionAdmin}\n`);
+    writeFileSync(join(transitionAdmin, 'gitdir'), `${join(transitionPath, '.git')}\n`);
+    writeFileSync(join(transitionAdmin, 'commondir'), '../..\n');
+    writeFileSync(join(transitionAdmin, 'HEAD'), `${nullOid}\n`);
+
+    const badHeadLog = join(tempRoot, 'transition-bad-heads.log');
+    const fetchLog = join(tempRoot, 'transition-fetches.log');
+    useGitShim({
+      WT_TEST_FETCH_BAD_HEAD_LOG: badHeadLog,
+      WT_TEST_FETCH_LOG: fetchLog,
+    });
+
+    const readinessDeadline = performance.now() + HEAD_RACE_OUTER_MS - CLEANUP_MARGIN_MS;
+    const creation = createRepoWorktree(repo, { slug: 'head-transition-recover', strictFetch: true });
+    // The first strict fetch has observed the null HEAD and failed. Rewrite the
+    // SAME HEAD in place to a ref that already resolves locally, mirroring git's
+    // symbolic-ref replacement; never unlink the admin entry or its target pointer.
+    await waitForReadiness('transition: null HEAD observed by fetch', () => existsSync(badHeadLog), readinessDeadline);
+    writeFileSync(join(transitionAdmin, 'HEAD'), 'ref: refs/heads/master\n');
+
+    const result = await creation;
+
+    expect(readFileSync(join(transitionAdmin, 'HEAD'), 'utf8')).toBe('ref: refs/heads/master\n');
+    expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master', 'master']);
+    expect(git(result.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+  }, HEAD_RACE_OUTER_MS);
+
   it('retries a fetch that observes the transient null HEAD of a concurrent worktree add', async () => {
     const { upstream, repo } = makeUpstreamAndClone();
     git(upstream, 'commit', '--allow-empty', '-m', 'advance');
