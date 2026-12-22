@@ -2,7 +2,7 @@
 
 ## 待发布
 
-- [群上下文共享](docs/design/2026-10-05-group-context-sharing.md) 仍默认关闭。首次 `/context-sharing on` 为严格模式：只提示新增条数和最早时间，不缓存旁听正文，也不提供 `history`/`quoted` 原文补查。管理员显式 `/context-sharing on-demand` 后机器人才可按需查本群原文（结果可能保留在客户端会话中），`/context-sharing strict` 禁止补查。已开启的群不会自动切换；升级不会自动删除旧数据。
+- [群上下文共享](docs/design/2026-10-05-group-context-sharing.md) 仍默认关闭。`/context-sharing on` 和 `on-demand` 现在都只提示新增条数和最早时间，允许机器人按需查本群原文（客户端可能保留查询结果）；`strict` 禁止补查。升级后旧正文群改用按需查阅，不再自动注入正文和附件，不清理旧文件。已有进度群不会因升级获得新权限；管理员可以发 `on` 切换。
 
 - Webhook 可以指定新会话的工作目录：管理员通过 `PUT /api/connectors/<id>` 给单轮对话连接器设置 `target.workingDirRoot` 后，请求体里的 `workingDir` 必须是根目录内已存在的目录（按真实路径判断），新开的会话就在该目录运行，有没有调用人身份都按同一规则处理；目录在根目录外、不存在，或请求落到工作目录不同的已有会话时返回 `400 bad_request`。连接器没设根目录时 `workingDir` 仍只是事件数据，其他调用方不受影响。见 [Webhook 文档](docs-site/docs/zh/webhook.md)。
 

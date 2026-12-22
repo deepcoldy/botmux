@@ -404,7 +404,7 @@ The group-wide switch is off by default. Enabling it stores progress, not backgr
 
 Only a human owner/member of that bot's `allowedUsers` can inspect or change the switch; ordinary talk grants and other bots do not qualify. DMs and API virtual sessions are unsupported. Sessions configured with `promptInjection=none` explicitly do not receive automatic background.
 
-The count is unverified on first use or when history is incomplete. A plain `on` enables strict count-only mode and blocks `history`/`quoted` lookups. Only an explicit `on-demand` lets the bot use `history` and `quoted` for missing context in this group; clients may retain lookup results. `strict` blocks these reads. Upgrades do not change permissions for enabled groups or remove old caches. See [Multi-bot collaboration](/en/multi-bot).
+The count is unverified on first use or when history is incomplete. `on` and `on-demand` both report counts and the earliest timestamp and allow `history` and `quoted` lookups in this group. Clients may retain results. `strict` blocks lookups. Legacy full-history groups switch to on-demand reads on upgrade. Restricted progress groups stay restricted until an administrator sends `on`. Old caches are not removed. See [Multi-bot collaboration](/en/multi-bot).
 
 ## 📄 Feishu Doc Comment Entry
 
