@@ -32,6 +32,32 @@ describe('TurnSendLedger', () => {
     }
   });
 
+  it('lists finals from legacy flat ledger records for the cross-turn matcher', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ledger-list-legacy-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const legacyKey = { larkAppId: 'cli_legacy', sessionId: 'session_legacy', turnId: 'turn_legacy' };
+      await ledger.execute(legacyKey, 'final', 'legacy final', async () => 'om_legacy', {
+        sentAtMs: 1_700_000_000_000,
+      });
+      // Move the session-scoped record to the pre-session-layout flat path.
+      const sessionDir = turnSendLedgerSessionDir(root, legacyKey.sessionId);
+      const file = readdirSync(sessionDir).find(name => name.endsWith('.json'))!;
+      renameSync(join(sessionDir, file), join(root, 'turn-send-ledger', file));
+
+      const records = ledger.listFinalsForSession({
+        larkAppId: legacyKey.larkAppId,
+        sessionId: legacyKey.sessionId,
+      });
+      expect(records).toHaveLength(1);
+      expect(records[0]?.final?.messageId).toBe('om_legacy');
+      // Other apps/sessions stay filtered out.
+      expect(ledger.listFinalsForSession({ larkAppId: 'cli_other', sessionId: legacyKey.sessionId })).toHaveLength(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('keeps unmarked final publishers on their existing contract when the global rollout switch is on', async () => {
     const root = mkdtempSync(join(tmpdir(), 'handoff-unmarked-'));
     const previous = process.env.BOTMUX_FINAL_OUTPUT_HANDOFF;

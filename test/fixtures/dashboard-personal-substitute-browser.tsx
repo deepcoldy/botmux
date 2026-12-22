@@ -1,6 +1,7 @@
 // Real SettingsPage with deterministic, non-sensitive fixture data. Browser tests
 // provide all API responses; no host configuration is read or written.
 import React from 'react';
+import '../helpers/dashboard-i18n-register.js';
 import { createRoot } from 'react-dom/client';
 import { SettingsPage } from '../../src/dashboard/web/settings-page.js';
 

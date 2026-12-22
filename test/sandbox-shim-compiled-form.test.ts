@@ -37,7 +37,7 @@
 
 import { describe, it, expect, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { botmuxShimExecLine, botmuxCliInvocation, prepareDirectSandbox, probeHostCredentialIsolationMechanism } from '../src/adapters/backend/sandbox.js';
@@ -61,7 +61,32 @@ describe('sandbox botmux shim — compiled binary form', () => {
 
   it('execs the binary itself, with argv forwarded', () => {
     asCompiledBinary();
-    expect(botmuxShimExecLine()).toBe(`#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`);
+    expect(botmuxShimExecLine()).toBe(`#!/bin/sh\nexec ${JSON.stringify(realpathSync(process.execPath))} "$@"\n`);
+  });
+
+  it('resolves a symlinked executable to the real file granted inside the sandbox', () => {
+    asCompiledBinary();
+    const dir = mkdtempSync(join(tmpdir(), 'sbx-shim-symlink-'));
+    const real = join(dir, 'real-botmux');
+    const alias = join(dir, 'botmux-link');
+    writeFileSync(real, '#!/bin/sh\nprintf "REAL:%s\\n" "$@"\n', { mode: 0o755 });
+    chmodSync(real, 0o755);
+    symlinkSync(real, alias);
+    const savedExecPath = process.execPath;
+    try {
+      process.execPath = alias;
+      const shim = join(dir, 'botmux-shim');
+      writeFileSync(shim, botmuxShimExecLine(), { mode: 0o755 });
+      chmodSync(shim, 0o755);
+      const source = readFileSync(shim, 'utf8');
+      expect(source).toContain(JSON.stringify(realpathSync(real)));
+      expect(source).not.toContain(JSON.stringify(alias));
+      const result = spawnSync(shim, ['send', 'hello world'], { encoding: 'utf8' });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toBe('REAL:send\nREAL:hello world\n');
+    } finally {
+      process.execPath = savedExecPath;
+    }
   });
 
   it('the emitted shim actually runs and forwards args (not merely string-matched)', () => {
@@ -75,7 +100,7 @@ describe('sandbox botmux shim — compiled binary form', () => {
     chmodSync(fake, 0o755);
 
     const shim = join(dir, 'botmux');
-    writeFileSync(shim, botmuxShimExecLine().replace(JSON.stringify(process.execPath), JSON.stringify(fake)), { mode: 0o755 });
+    writeFileSync(shim, botmuxShimExecLine().replace(JSON.stringify(realpathSync(process.execPath)), JSON.stringify(fake)), { mode: 0o755 });
     chmodSync(shim, 0o755);
 
     const r = spawnSync(shim, ['send', 'hello world'], { encoding: 'utf-8' });
@@ -228,10 +253,9 @@ describe.skipIf(process.platform !== 'linux' || !bwrapUsable)('sandbox shim over
   }
 
   it('skips the overlay when the trusted path IS this executable (no self-recursion)', () => {
-    // The real binary stays reachable regardless: execPaths always contains
-    // dirname(canonical(process.execPath)) (worker.ts), so an absolute-path call
-    // lands on it directly, and PATH-shaped `botmux` still goes through
-    // /run/sbxbin.
+    // The real binary stays reachable regardless: source/npm exposes the
+    // interpreter parent via execPaths; standalone exposes realpath(execPath)
+    // as the exact installRoot file. PATH-shaped `botmux` uses /run/sbxbin.
     expect(overlayTargets(process.execPath)).toEqual([]);
   });
 
