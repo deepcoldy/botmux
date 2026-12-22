@@ -40,6 +40,7 @@ function harness(options: { settle?: boolean; dbOnly?: boolean } = {}) {
     busyProbeRegion, stripAnsiScreenText: (text: string) => text,
     CURSOR_FOLLOW_UPS_PANEL,
     traexQuestionHoldsIdle: () => false, reattachedTurnStillOpen: () => false,
+    hasLiveAntigravityPendingTasks: () => false,
     hasStructuredLifecycleBlock: () => false,
     codexBridgeFallbackActive: () => false,
     codexBridgeQueue: { hasBlockingTurn: () => false },
@@ -57,7 +58,7 @@ function harness(options: { settle?: boolean; dbOnly?: boolean } = {}) {
   };
   scope.busyReadyDeferral.defer({ reason: 'busy-marker', source: 'initial', turnId: 'turn-1', dispatchAttempt: 1 });
   for (const name of ['cancelTurnTerminalReadyRecovery', 'markPromptReadyFromBusyProbe',
-    'handleBusyProbeSettleAbort', 'probeBusyPatternIdle', 'stopBusyPatternIdleProbe',
+    'deferBusyReady', 'handleBusyProbeSettleAbort', 'probeBusyPatternIdle', 'stopBusyPatternIdleProbe',
     'scheduleBusyPatternIdleProbe', 'maybeForceReadyOnStaleBusyMarker',
     'recoverDeferredPromptReadyAtTurnTerminal', 'stopReattachIdleProbe']) scope[name] = loadWorkerFunction(name, scope);
   scope.scheduleReattachIdleProbe = loadWorkerFunction('scheduleReattachIdleProbe', scope);
@@ -83,6 +84,27 @@ describe('terminal prompt-ready recovery', () => {
     // 历史状态已滚出检测窗口，正文里引用的 Working... 也不应阻塞输入。
     scope.screen = 'Working...\r\n' + 'output\r\n'.repeat(20)
       + 'The log said Working... and exited.\r\n>' + '\r\n'.repeat(28);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('holds an Antigravity idle probe until its background task inventory drains', async () => {
+    const { scope } = harness();
+    let pending = true;
+    scope.cliAdapter = {
+      id: 'antigravity', busyPattern: /BUSY/, readyPattern: /COMPOSER/,
+      isSessionBusy: () => false,
+    };
+    scope.awaitingFirstPrompt = false;
+    scope.screen = 'COMPOSER';
+    scope.hasLiveAntigravityPendingTasks = () => pending;
+    scope.scheduleBusyPatternIdleProbe('Antigravity queued-message');
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.busyPatternIdleProbeTimer).not.toBeNull();
+
+    pending = false;
     await vi.advanceTimersByTimeAsync(500);
     expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
   });

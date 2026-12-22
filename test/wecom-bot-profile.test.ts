@@ -107,9 +107,13 @@ describe('WeCom profile canonical writes',()=>{
   expect(f.service.get(f.id).botConfig).not.toHaveProperty('serviceTier');expect(f.service.get(f.id).botConfig).not.toHaveProperty('dshRuntime');
   expect(JSON.parse(readFileSync(f.file,'utf8')).managedCore.botConfig).toMatchObject({sandbox:true,startupCommands:['/model opus']});
  });
- it.each(['pty','tmux','herdr','zellij','zmx','riff','mojo','remote-runner','orca'])('persists backend %s without altering a platform identity',async backend=>{
+ it.each(['tmux','hc','herdr','zellij','zmx','riff','mojo','remote-runner','orca'])('persists backend %s without altering a platform identity',async backend=>{
   const f=fixture();await f.service.patch(f.id,{revision:f.service.get(f.id).revision,backend});
   expect(f.service.get(f.id).backend).toBe(backend);expect(JSON.parse(readFileSync(f.file,'utf8')).botId).toBe(f.config.botId);
+ });
+ it('rejects pty as a new backend edit',async()=>{
+  const f=fixture();
+  await expect(f.service.patch(f.id,{revision:f.service.get(f.id).revision,backend:'pty'})).rejects.toThrow('wecom_invalid_configuration');
  });
 });
 

@@ -1,10 +1,11 @@
 /**
- * herdr-core (`hc`) discovery for the opt-in `hc` backend.
+ * herdr-core (`hc`) discovery and automatic preparation.
  *
- * botmux does not install hc and never modifies a user's own copy: it only
- * picks a binary new enough to drive botmux's private core
- * (src/adapters/backend/hc/core.ts). The session selector hard-gates on the
- * reason returned here, like the zmx gate.
+ * BOTMUX_HC_BIN remains an exclusive override (notably for the test fence).
+ * Otherwise discovery prefers the managed data-root binary, then PATH. When no
+ * usable binary exists, ensureHc() releases the standalone build's embedded
+ * asset or installs the pinned upstream release into botmux's own bin dir.
+ * The user's ~/.local/bin/hc is never modified.
  */
 import { execFileSync } from 'node:child_process';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
@@ -178,6 +179,8 @@ export function discoverHcBinary(opts: HcAvailabilityOptions = {}): HcAvailabili
 }
 
 let cached: { key: string; result: HcAvailability; at: number } | undefined;
+const ensureInflight = new Map<string, Promise<HcAvailability>>();
+let ensureFailure: { key: string; result: HcAvailability; at: number } | undefined;
 
 /** {@link discoverHcBinary}, cached per discovery input; failures expire after a short while. */
 export function probeHcAvailability(opts: HcAvailabilityOptions = {}): HcAvailability {
@@ -193,6 +196,54 @@ export function probeHcAvailability(opts: HcAvailabilityOptions = {}): HcAvailab
   return result;
 }
 
+export interface EnsureHcOptions extends HcAvailabilityOptions {
+  arch?: string;
+  /** false permits discovery + embedded materialization, but no network. */
+  allowDownload?: boolean;
+  onLine?: (line: string) => void;
+}
+
+/**
+ * Return a usable hc, preparing botmux's own pinned copy when necessary.
+ * Explicit BOTMUX_HC_BIN and fenced/offline/test runs never trigger a download.
+ * Concurrent callers in one process share preparation; failures back off for
+ * the same short window as negative discovery to avoid a download storm.
+ */
+export async function ensureHc(opts: EnsureHcOptions = {}): Promise<HcAvailability> {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const key = JSON.stringify([
+    platform, opts.arch ?? process.arch, env.BOTMUX_HC_BIN ?? '', hcBotmuxRoot(env), env.PATH ?? '',
+    opts.allowDownload !== false,
+  ]);
+  const existing = probeHcAvailability({ env, platform });
+  if (env.BOTMUX_HC_BIN?.trim()) return existing;
+  if (existing.ok) {
+    const { managedHcRepairNeeded } = await import('./hc-prebuilt.js');
+    if (!managedHcRepairNeeded(env, existing.bin)) return existing;
+  }
+  const now = Date.now();
+  if (ensureFailure?.key === key && now - ensureFailure.at < HC_NEGATIVE_CACHE_MS) return ensureFailure.result;
+  const current = ensureInflight.get(key);
+  if (current) return current;
+  const pending = (async () => {
+    const { prepareHc } = await import('./hc-prebuilt.js');
+    return prepareHc(opts);
+  })();
+  ensureInflight.set(key, pending);
+  try {
+    const result = await pending;
+    ensureFailure = result.ok ? undefined : { key, result, at: Date.now() };
+    cached = result.ok ? { key: JSON.stringify([platform, env.BOTMUX_HC_BIN ?? '', hcBotmuxRoot(env), env.PATH ?? '']), result, at: Date.now() } : cached;
+    return result;
+  } finally {
+    ensureInflight.delete(key);
+  }
+}
+
 export function resetHcAvailabilityCache(): void {
   cached = undefined;
+  ensureFailure = undefined;
+  // In-flight work is intentionally not cancelled; its completion publishes
+  // the same verified result to current and future callers.
 }

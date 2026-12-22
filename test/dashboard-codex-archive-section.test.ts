@@ -116,7 +116,7 @@ describe('codexArchiveInapplicableReason / codexArchiveSectionVisible', () => {
   const codex = { cliId: 'codex', backendType: null, defaultBackendType: 'tmux' };
   it('mirrors the bot-level part of the daemon ownership check', () => {
     expect(codexArchiveInapplicableReason(codex)).toBeNull();
-    expect(codexArchiveInapplicableReason({ ...codex, cliId: 'codex-app', defaultBackendType: 'pty' })).toBeNull();
+    expect(codexArchiveInapplicableReason({ ...codex, cliId: 'codex-app', defaultBackendType: 'tmux' })).toBeNull();
     expect(codexArchiveInapplicableReason({ ...codex, cliId: 'claude-code' })).toBe('not-codex');
     expect(codexArchiveInapplicableReason({ ...codex, wrapperCli: 'ttadk' })).toBe('wrapper');
     expect(codexArchiveInapplicableReason({ ...codex, sandboxMode: 'scratch' })).toBe('scratch');

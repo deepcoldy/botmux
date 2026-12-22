@@ -474,7 +474,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
-  it.each([undefined, 'pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const)('keeps verified local native backend %s available', backendType => {
+  it.each([undefined, 'tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const)('keeps verified local native backend %s available', backendType => {
     expect(() => analyzerFor(settings, fixture('codex', { cliConfigDir: undefined, backendType }), reviewDataDir)).not.toThrow();
     expect(deps.spawn).not.toHaveBeenCalled();
   });

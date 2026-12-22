@@ -113,7 +113,9 @@ async function runScenario(scenario: Scenario): Promise<ScenarioRun> {
   const probe = `hard-cap-probe-${scenario.name.split(':')[0]!.trim()}`;
 
   const logs: string[] = [];
-  const sessionId = `hardcap${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+  // tmux names use the session id's short leading segment; put the entropy
+  // first so the three concurrent scenarios cannot share one persistent pane.
+  const sessionId = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}-hardcap`;
   // Node, not "whatever runs this file": the whole point here is a real PTY, and
   // node-pty's `tty.ReadStream` closes the master on the first EAGAIN read under
   // Bun — the kernel then SIGHUPs the fake CLI ~5ms after spawn, so the held
@@ -127,6 +129,7 @@ async function runScenario(scenario: Scenario): Promise<ScenarioRun> {
       USERPROFILE: root,
       SESSION_DATA_DIR: root,
       BOTMUX_SESSION_ID: sessionId,
+      BOTMUX_TMUX_SOCKET: `hardcap-${sessionId.slice(0, 8)}`,
       BOTMUX_CHATTY: scenario.chattyPty ? '1' : '0',
       LARK_APP_ID: 'app_hard_cap',
       LARK_APP_SECRET: 'secret',
@@ -150,7 +153,7 @@ async function runScenario(scenario: Scenario): Promise<ScenarioRun> {
     workingDir: root,
     cliId: 'dsh-tui',
     cliPathOverride: fakeCli,
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     turnId: `turn-${scenario.name}-init`,
     larkAppId: 'app_hard_cap',

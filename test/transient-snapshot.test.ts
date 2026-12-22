@@ -217,4 +217,19 @@ describe('snapshotToText', () => {
     });
     expect(result?.cells?.length).toBeGreaterThan(0);
   });
+
+  it('preserves leading text when the captured viewport ends with blank rows', async () => {
+    const backend = {
+      getPaneSize: vi.fn(() => ({ cols: 80, rows: 50 })),
+      captureCurrentScreen: vi.fn(),
+      captureViewport: vi.fn(() => 'Error: 429 Too Many Requests\r\n' + '\r\n'.repeat(49)),
+    };
+    const result = await snapshotToText(backend, 80, 50, {
+      filter: true, cells: true, includeUnfiltered: true,
+    });
+
+    expect(result?.content).toContain('429 Too Many Requests');
+    expect(result?.unfilteredContent).toContain('429 Too Many Requests');
+    expect(result?.cells?.some(row => row.some(cell => cell.ch.includes('4')))).toBe(true);
+  });
 });

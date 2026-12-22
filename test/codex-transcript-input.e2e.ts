@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { spawn, type IPty } from 'node-pty';
+import { spawn, type IPty } from '../src/utils/pty.js';
 import xterm from '@xterm/headless';
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { codexNativeComposerState } from '../src/services/codex-terminal-session.js';

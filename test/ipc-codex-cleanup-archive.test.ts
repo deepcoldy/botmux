@@ -22,7 +22,7 @@ let handle: IpcServerHandle | undefined;
 afterEach(async () => { await handle?.close(); handle = undefined; vi.restoreAllMocks(); vi.mocked(setCodexAppThreadArchived).mockReset(); });
 
 async function close(idleCleanup: boolean, enabled: boolean, patch: Partial<Session> = {}, fail = false, worker?: any) {
-  const row = { sessionId: 'mock-cleanup', status: 'active', cliId: 'codex', backendType: 'pty', larkAppId: 'mock-bot',
+  const row = { sessionId: 'mock-cleanup', status: 'active', cliId: 'codex', backendType: 'tmux', larkAppId: 'mock-bot',
     cliSessionId: 'mock-native', codexCleanupTarget: { threadId: 'mock-native', codexHome: '/tmp/mock-codex', codexBin: '/tmp/mock-codex-bin' },
     ...patch } as Session;
   vi.spyOn(pool, 'findActiveBySessionId').mockReturnValue({ session: row, larkAppId: row.larkAppId, worker } as any);

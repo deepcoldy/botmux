@@ -29,7 +29,7 @@ vi.mock('node:child_process', () => {
   };
 });
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),
@@ -53,7 +53,7 @@ vi.mock('../src/config.js', () => ({
   config: {
     web: { externalHost: 'localhost' },
     session: { dataDir: '/tmp/test-sessions' },
-    daemon: { backendType: 'pty', cliId: 'claude-code' },
+    daemon: { backendType: 'tmux', cliId: 'claude-code' },
     bypassCodexHookTrust: true,
   },
 }));
@@ -150,7 +150,7 @@ function followUpOpts(overrides: Record<string, unknown> = {}) {
     larkAppId: LARK_APP_ID,
     // claude-code 经 spawn chokepoint 钉在本地后端；B3 fail-closed 后必须显式传
     // 本地后端类型才允许 hook 模式（undefined 一律 inline）。
-    sessionBackendType: 'pty' as const,
+    sessionBackendType: 'tmux' as const,
     // hook 模式按 (turnId, fingerprint) 绑定 sidecar；缺失 turnId 会回退 inline。
     turnId: TURN_ID,
     sender: { openId: 'ou_sender', type: 'user' as const, name: 'Sender' },
@@ -163,7 +163,7 @@ function mockLiveWorker(initConfig: Record<string, unknown>): void {
   activeRegistryMock.mockReturnValue(new Map([['test-session-key', {
     session: { sessionId: SESSION_ID, status: 'active' },
     larkAppId: LARK_APP_ID,
-    initConfig: { sessionId: SESSION_ID, backendType: 'pty', ...initConfig },
+    initConfig: { sessionId: SESSION_ID, backendType: 'tmux', ...initConfig },
     worker: { killed: false, connected: true },
   }]]));
 }
@@ -808,7 +808,7 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
       session: { sessionId: SESSION_ID, status: 'active' },
       larkAppId: LARK_APP_ID,
       // 旧 init 指向 per-bot 目录，但读它的 worker 已不可信。
-      initConfig: { sessionId: SESSION_ID, backendType: 'pty', cliId: 'claude-code', credentialsSourceDir: '/acc/b', sandbox: 'off' },
+      initConfig: { sessionId: SESSION_ID, backendType: 'tmux', cliId: 'claude-code', credentialsSourceDir: '/acc/b', sandbox: 'off' },
       worker: workerState,
     }]]));
     getBotMock.mockReturnValue({
@@ -1025,7 +1025,7 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
       session: { sessionId: SESSION_ID, status: 'active' },
       larkAppId: LARK_APP_ID,
       adoptedFrom: 'tmux-1',
-      initConfig: { sessionId: SESSION_ID, backendType: 'pty', cliId: 'claude-code' },
+      initConfig: { sessionId: SESSION_ID, backendType: 'tmux', cliId: 'claude-code' },
       worker: { killed: false, connected: true },
     }]]));
     const r3 = buildFollowUpCliInput('ds adoptedFrom', SESSION_ID, followUpOpts());
@@ -1076,7 +1076,7 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
     activeRegistryMock.mockReturnValue(new Map([['k', {
       session: { sessionId: SESSION_ID, status: 'active' },
       larkAppId: LARK_APP_ID,
-      initConfig: { sessionId: SESSION_ID, backendType: 'pty', cliId: 'claude-code', sandbox: 'oncall' },
+      initConfig: { sessionId: SESSION_ID, backendType: 'tmux', cliId: 'claude-code', sandbox: 'oncall' },
       reportedIdentityModel: { model: 'single', sandboxEngaged: true, loopbackShared: false, workerPid: 1, workerGeneration: 1, reportedAt: 1 },
       worker: { killed: false, connected: true },
     }]]));
@@ -1156,7 +1156,7 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     larkAppId: LARK_APP_ID,
     whiteboardId: 'wb_1',
     turnId: TURN_ID,
-    sessionBackendType: 'pty' as const,
+    sessionBackendType: 'tmux' as const,
     ...overrides,
   });
 
@@ -1391,8 +1391,8 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     ['已有 hasHistory', { worker: null, hasHistory: true, session: { sessionId: SESSION_ID, status: 'active' } }],
     ['已有 workerGeneration', { worker: null, hasHistory: false, workerGeneration: 1, session: { sessionId: SESSION_ID, status: 'active', workerGeneration: 1 } }],
     ['已有 cliSessionId', { worker: null, hasHistory: false, session: { sessionId: SESSION_ID, status: 'active', cliSessionId: 'prior-sid' } }],
-    ['已有 initConfig', { worker: null, hasHistory: false, initConfig: { backendType: 'pty', cliId: 'claude-code' }, session: { sessionId: SESSION_ID, status: 'active' } }],
-    ['死亡 worker', { worker: { killed: true, connected: false }, hasHistory: false, initConfig: { backendType: 'pty', cliId: 'claude-code' }, session: { sessionId: SESSION_ID, status: 'active' } }],
+    ['已有 initConfig', { worker: null, hasHistory: false, initConfig: { backendType: 'tmux', cliId: 'claude-code' }, session: { sessionId: SESSION_ID, status: 'active' } }],
+    ['死亡 worker', { worker: { killed: true, connected: false }, hasHistory: false, initConfig: { backendType: 'tmux', cliId: 'claude-code' }, session: { sessionId: SESSION_ID, status: 'active' } }],
     ['adopted 会话', { worker: null, hasHistory: false, adoptedFrom: 'tmux-1', session: { sessionId: SESSION_ID, status: 'active', adoptedFrom: 'tmux-1' } }],
   ] as const)('已登记在 activeSessions 的非全新 opening（%s）：fail-closed 回退 inline', (_label, dsEntry) => {
     activeRegistryMock.mockReturnValue(new Map([['k', { larkAppId: LARK_APP_ID, ...dsEntry }]]));
@@ -1426,16 +1426,16 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
   });
 
   it('plannedOpeningBackendType 严格与 forkWorker 后端优先级和远端配对规则一致', () => {
-    expect(plannedOpeningBackendType({ initConfig: { backendType: 'tmux' } as any, session: { backendType: 'pty' } }, 'claude-code', { backendType: 'herdr' })).toBe('tmux');
+    expect(plannedOpeningBackendType({ initConfig: { backendType: 'tmux' } as any, session: { backendType: 'tmux' } }, 'claude-code', { backendType: 'herdr' })).toBe('tmux');
     expect(plannedOpeningBackendType({ initConfig: undefined, session: { backendType: 'tmux' } }, 'claude-code', { backendType: 'herdr' })).toBe('tmux');
     expect(plannedOpeningBackendType({ initConfig: undefined, session: { backendType: undefined } }, 'claude-code', { backendType: 'herdr' })).toBe('herdr');
-    expect(plannedOpeningBackendType({ initConfig: undefined, session: { backendType: undefined } }, 'claude-code', { backendType: undefined })).toBe('pty');
+    expect(plannedOpeningBackendType({ initConfig: undefined, session: { backendType: undefined } }, 'claude-code', { backendType: undefined })).toBe('tmux');
     // claude-code 遇到误配的远端后端 → 折回 daemon 默认本地后端
-    expect(plannedOpeningBackendType({ initConfig: undefined, session: { backendType: undefined } }, 'claude-code', { backendType: 'riff' })).toBe('pty');
+    expect(plannedOpeningBackendType({ initConfig: undefined, session: { backendType: undefined } }, 'claude-code', { backendType: 'riff' })).toBe('tmux');
     // 远端 CLI 强制走其同名远端后端
-    expect(plannedOpeningBackendType({ initConfig: undefined, session: { backendType: 'pty' } }, 'riff', { backendType: 'pty' })).toBe('riff');
+    expect(plannedOpeningBackendType({ initConfig: undefined, session: { backendType: 'tmux' } }, 'riff', { backendType: 'tmux' })).toBe('riff');
     // Retired initConfig from a different CLI must not shadow the new CLI's planned backend.
-    expect(plannedOpeningBackendType({ initConfig: { cliId: 'codex', backendType: 'tmux' } as any, session: { backendType: undefined } }, 'claude-code', { backendType: 'pty' })).toBe('pty');
+    expect(plannedOpeningBackendType({ initConfig: { cliId: 'codex', backendType: 'tmux' } as any, session: { backendType: undefined } }, 'claude-code', { backendType: 'tmux' })).toBe('tmux');
   });
 
   it('首字节为 ! 或 /（含不可见字符或前导空白，或前挂 sharedGroupContext）：fail-closed 保留 <user_message> 防 Bash/斜杠命令直达输入框', () => {
@@ -1564,7 +1564,7 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
       session: { sessionId: SESSION_ID, status: 'active' },
       larkAppId: LARK_APP_ID,
       worker: { killed: false, connected: true },
-      initConfig: { sessionId: SESSION_ID, cliId: 'claude-code', backendType: 'pty', sandbox: 'off' },
+      initConfig: { sessionId: SESSION_ID, cliId: 'claude-code', backendType: 'tmux', sandbox: 'off' },
     } as any;
 
     const liveReplay = prepareHookEnvelopeForReplay({
@@ -1664,7 +1664,7 @@ describe('promptHookRunsInCli — the UserPromptSubmit hook runs on every submit
   });
 
   it('runs on every backend that hosts the CLI on this host, hc included', () => {
-    for (const sessionBackendType of ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const) {
+    for (const sessionBackendType of ['tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const) {
       expect(promptHookRunsInCli(target({ sessionBackendType }))).toBe(true);
     }
   });

@@ -233,7 +233,7 @@ describe('Claude PTY readiness before native submit evidence', () => {
       bridgeQueue: queue,
       bridgeJsonlPath: '/test/claude.jsonl',
       bridgeTranscriptGeneration: 1,
-      backend: {}, effectiveBackendType: 'pty', cliSpawnGeneration: cliGeneration, cliRestartInProgress: false,
+      backend: {}, effectiveBackendType: 'tmux', cliSpawnGeneration: cliGeneration, cliRestartInProgress: false,
       cliAdapter: { busyPattern: /esc to interrupt/ },
       lastInitConfig: { cliId: 'claude-code' },
       idleDetector: detector, currentBotmuxTurnId: turnId, currentBotmuxDispatchAttempt: undefined,
@@ -1097,7 +1097,7 @@ describe('worker Claude open-turn wiring regressions (#3702 adversarial fixes)',
       const controller = new SessionController(ds, store);
       const producer = controller.bindWorker(1).worker;
       const runtime = controller.reserveBinding('b1', producer);
-      controller.bindRuntime('b1', producer, { backend: 'pty', physicalId: '111:start', nativeSessionId: 'native-1', proof: 'process_start' });
+      controller.bindRuntime('b1', producer, { backend: 'tmux', physicalId: '111:start', nativeSessionId: 'native-1', proof: 'process_start' });
       const eventScope = new WorkerSessionEventScope(ref, producer);
       const binding = eventScope.beginRuntime();
       eventScope.assign(binding.bindingId, runtime);

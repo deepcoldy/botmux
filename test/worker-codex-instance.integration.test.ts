@@ -76,7 +76,7 @@ setInterval(() => {}, 1000);
   child.stdout?.on('data', chunk => logs.push(chunk.toString()));
   child.stderr?.on('data', chunk => logs.push(chunk.toString()));
   child.send({ type: 'init', sessionId: 'instance-worker-test', chatId: 'oc_fixture', rootMessageId: 'om_fixture', workingDir: dataDir,
-    cliId: 'codex', cliPathOverride: cli, backendType: 'pty', prompt: '', readIsolation,
+    cliId: 'codex', cliPathOverride: cli, backendType: 'tmux', prompt: '', readIsolation,
     cliInstanceBinding: { version: 1, source: 'default', instanceId: 'a', cliId: 'codex', codexHome: home, authMode: 'isolated' },
     larkAppId: 'app_test', larkAppSecret: 'fixture-secret',
     ...initOverrides,

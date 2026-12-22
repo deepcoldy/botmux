@@ -9,9 +9,7 @@
  * its relay outbox BY INODE, so the tree must survive until the successor
  * worker re-serves it; the successor then has to re-wire the watcher and
  * re-publish the relay capability, and a request written INSIDE the pane must
- * be consumed by the host. PTY owns its CLI (it dies with the worker), so its
- * daemon-restart exit keeps removing the tree. Only a real close removes it for
- * a persistent pane.
+ * be consumed by the host. Only a real close removes the persistent pane's tree.
  *
  * Fully hermetic: HOME, BOTMUX_HOME, SESSION_DATA_DIR and bots.json live in a
  * temp dir, and `tmux` on PATH is a shim pinned to a private socket. Runs as
@@ -31,7 +29,7 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 import { scratchMountRuntimeAvailable } from './helpers/scratch-mount-probe.js';
-import { isBunRuntime, nodeTsRunnerPrefix, resolveNodeExecutable, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { attachTargetPersistenceAck, isBunRuntime, nodeTsRunnerPrefix, resolveNodeExecutable, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import {
   attachSandboxOutbox,
@@ -55,7 +53,7 @@ import {
 } from '../scripts/test-process-reaper.mjs';
 
 type SandboxFlavour = 'off' | 'credential-only' | 'oncall' | 'scratch';
-type Backend = 'tmux' | 'pty';
+type Backend = 'tmux';
 type Detach = 'restore' | 'transfer';
 
 // Precompile src/ once so ~80 worker starts and host-relayed `botmux send`
@@ -531,6 +529,7 @@ exec '${realTmux}' -S '${socket}' "$@"
             return spawn(command, ['--require', crashHook, ...prefixArgs, 'src/worker.ts'], { env: workerEnv, stdio });
           })()
         : modules.spawn(modules.path('worker.ts'), [], { env: workerEnv, stdio });
+      attachTargetPersistenceAck(worker);
       workers.add(worker);
       let logs = '';
       const errors: string[] = [];
@@ -736,7 +735,10 @@ describeBatched(`${flavour} sandbox tree across a real worker lifecycle`, flavou
       expect(fatal, first.logs()).toContain('退出码 3');
       expect(fatal).not.toContain('fake-cli: injected startup failure');
       expect(first.logs()).toContain('retired the tmux session it had created');
-      expect(first.logs(), fatal).toContain('fake-cli: injected startup failure');
+      // The 160-column renderer may soft-wrap a long relay diagnostic in the
+      // middle of the marker. Join terminal rows before checking that the
+      // complete local-only reason survived; the fatal IPC stays unnormalised.
+      expect(first.logs().replace(/\r?\n/g, ''), fatal).toContain('fake-cli: injected startup failure');
       expect(lab.paneAlive()).toBe(false);
       expect(lab.starts()).toEqual([]);
       expect(existsSync(lab.sessionRoot), first.logs()).toBe(false);
@@ -894,34 +896,6 @@ describeBatched(`${flavour} sandbox tree across a real worker lifecycle`, flavou
       await vi.waitFor(() => expect(existsSync(lab.sessionRoot), second.logs()).toBe(false), { timeout: 20_000 });
   }), 240_000);
 
-  // PTY owns its CLI: the worker's exit ends it, so nothing survives to re-serve.
-  it.skipIf(!runtime)('pty × restore: a daemon-restart exit ends the CLI and removes its tree', () => withLab({ flavour, backend: 'pty' }, async (lab) => {
-      const first = lab.start('boot-1');
-      await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
-      await vi.waitFor(() => expect(existsSync(lab.capabilityLeaf), first.logs()).toBe(true), { timeout: 20_000 });
-      expect(lab.cliHostPids().length, first.logs()).toBe(1);
-      const merged = flavour === 'scratch' ? lab.scratchMerged() : null;
-      await lab.stop(first.worker, 'SIGTERM');
-      await vi.waitFor(() => expect(lab.cliHostPids(), first.logs()).toEqual([]), { timeout: 20_000 });
-      expect(existsSync(lab.sessionRoot), first.logs()).toBe(false);
-      if (merged) expect(isMountpoint(merged)).toBe(false);
-  }), 120_000);
-
-  // Transfer already kept the tree for the replacement worker (which cold-spawns
-  // over it); pinned so a unified preserve decision cannot regress it.
-  it.skipIf(!runtime)('pty × transfer: keeps the tree for the replacement, which cold-spawns and serves it', () => withLab({ flavour, backend: 'pty' }, async (lab) => {
-      const first = lab.start('boot-1');
-      await vi.waitFor(() => expect(lab.starts().length, first.logs()).toBe(1), { timeout: 60_000 });
-      await vi.waitFor(() => expect(existsSync(lab.capabilityLeaf), first.logs()).toBe(true), { timeout: 20_000 });
-      await lab.stop(first.worker, 'transfer');
-      await vi.waitFor(() => expect(lab.cliHostPids(), first.logs()).toEqual([]), { timeout: 20_000 });
-      expect(existsSync(lab.outbox), first.logs()).toBe(true);
-      const second = lab.start('boot-2');
-      await vi.waitFor(() => expect(lab.starts().length, second.logs()).toBe(2), { timeout: 60_000 });
-      await vi.waitFor(() => expect(existsSync(lab.capabilityLeaf), second.logs()).toBe(true), { timeout: 20_000 });
-      await lab.stop(second.worker, 'close');
-      await vi.waitFor(() => expect(existsSync(lab.sessionRoot), second.logs()).toBe(false), { timeout: 20_000 });
-  }), 120_000);
 });
 }
 

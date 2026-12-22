@@ -185,8 +185,11 @@ describe('企微配置与长结果', () => {
       }
       expect(errorOf(() => new WecomHttpCore(coreUrl)).message, coreUrl).toBe(remote.message);
     }
-    // Valid values parse as before, the managed core's port still checked against the coreUrl's.
-    expect(parseWecomConfig({ ...valid, managedCore })).toEqual({ ...valid, managedCore });
+    // Valid values parse, historical pty migrates to hc, and the managed core's
+    // port is still checked against the coreUrl's.
+    expect(parseWecomConfig({ ...valid, managedCore })).toEqual({
+      ...valid, managedCore: { ...managedCore, backend: 'hc' },
+    });
     expect(parseWecomConfig({ ...valid, coreUrl: 'http://127.0.0.1', managedCore: { ...managedCore, port: 80 } }).coreUrl).toBe('http://127.0.0.1');
     expect(() => parseWecomConfig({ ...valid, managedCore: { ...managedCore, port: 12346 } })).toThrow(/托管 core 配置无效/);
   });

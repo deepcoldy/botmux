@@ -23,7 +23,7 @@
  *      streaming-card screenshots use, which is why screenshots never garbled.
  *
  * So whenever a tmux capture is available (pipe mode) we prefer it. A
- * non-tmux PtyBackend has no pane to capture, so it falls back to the raw
+ * non-tmux Bun.Terminal backend has no pane to capture, so it falls back to the raw
  * scrollback replay (its CLIs are generally not redraw-heavy TUIs, and there
  * is no better source).
  */

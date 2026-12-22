@@ -201,7 +201,9 @@ describe('no test file may use a vitest-only `expect.poll`', () => {
       visit(sf);
     }
     expect(offenders).toEqual([]);
-  });
+    // Parsing the entire suite is real filesystem and compiler work; allow for
+    // full-run I/O contention without weakening the whole-suite scan above.
+  }, 120_000);
 });
 
 describe('no test file may use a bare empty-array each row', () => {

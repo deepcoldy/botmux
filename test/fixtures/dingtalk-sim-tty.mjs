@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createInterface } from 'node:readline';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import * as pty from 'node-pty';
+import * as pty from '../../src/utils/pty.js';
 
 assert.equal(process.env.BOTMUX_FENCED_RUN,'1');
 const home = realpathSync(process.env.HOME);

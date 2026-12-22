@@ -67,7 +67,7 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao export t
   }, 100_000);
 
   it('export recovery retries the real output journal after only the mode barrier committed', async () => {
-    const s = startScenario({ fresh: true, exportOnly: true, backend: 'pty', handoff: true });
+    const s = startScenario({ fresh: true, exportOnly: true, backend: 'tmux', handoff: true });
     await s.waitUntil(() => s.assignmentText().includes('first task'), 'first assignment proof', 30_000);
     const journal = new WorkerOutputJournal(s.dataDir, 'app_doubao', s.sessionId);
     rmSync(journal.directory, { recursive: true });

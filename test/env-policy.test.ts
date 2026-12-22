@@ -97,6 +97,23 @@ describe('per-bot environment policy', () => {
     expect(child.BOTMUX_FEISHU_OPEN_API_BASE_URL).toBeUndefined();
     expect(child.BOTMUX_LARK_OPEN_API_BASE_URL).toBeUndefined();
   });
+  it('keeps hc discovery/offline knobs in the strict worker control env but not the CLI child', () => {
+    // R-review P1: BOTMUX_HC_BIN/OFFLINE are consumed by the worker's
+    // ensureHc/prepareHc; the strict worker allowlist previously dropped them, so
+    // a pinned binary / offline contract was ignored. They must not reach the
+    // CLI child (the pane never resolves hc itself).
+    const base = {
+      ...host,
+      BOTMUX_HC_BIN: '/opt/herdr-core',
+      BOTMUX_HC_OFFLINE: '1',
+    };
+    const worker = buildBotWorkerEnv(base, { mode: 'strict' });
+    expect(worker.BOTMUX_HC_BIN).toBe('/opt/herdr-core');
+    expect(worker.BOTMUX_HC_OFFLINE).toBe('1');
+    const child = buildSessionChildEnv(worker, { mode: 'strict' });
+    expect(child.BOTMUX_HC_BIN).toBeUndefined();
+    expect(child.BOTMUX_HC_OFFLINE).toBeUndefined();
+  });
   it('keeps the whole core-only configuration in a strict worker, so it re-synthesizes its daemon bot', () => {
     // The worker reloads bot configs itself; under BOTMUX_CORE_ONLY=1 that is
     // the synthetic bot built from these keys, which must match the daemon's.

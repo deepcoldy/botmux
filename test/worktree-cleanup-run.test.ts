@@ -12,7 +12,10 @@ const h = {
   lock: vi.fn(async (_dir: string, fn: () => Promise<unknown>) => fn()),
   safety: new Map<string, { dirty?: boolean; ahead?: number; aheadKnown?: boolean; omitAheadKnown?: boolean }>(),
 };
-vi.mock('node:fs', () => ({ existsSync: (dir: string) => dir !== '/gone' }));
+vi.mock('node:fs', () => ({
+  ...process.getBuiltinModule('node:fs'),
+  existsSync: (dir: string) => dir !== '/gone',
+}));
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '/data' } } }));
 vi.mock('../src/services/git-worktree.js', () => ({
   worktreeRootFor: vi.fn(async (dir: string) => dir === '/gone' || dir === '/outside' ? null : dir.replace(/^(\/wt\/[a-z]+).*$/, '$1')),

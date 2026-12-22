@@ -26,18 +26,18 @@ describe('resolveLocalSandboxMode (shared worker ↔ auto-worktree fail-closed r
   // wraps the WHOLE resolution (config / readIsolation / env), and mojo is
   // exempt ONLY when provably fully remote. There is no no-transport arm (#899).
   it('resolves the tri-state for a local backend exactly like resolveSandboxMode', () => {
-    expect(resolveLocalSandboxMode({ backendType: 'pty', configSandbox: true })).toBe('oncall');
-    expect(resolveLocalSandboxMode({ backendType: 'pty', configSandbox: 'scratch' })).toBe('scratch');
-    expect(resolveLocalSandboxMode({ backendType: 'pty', readIsolation: true })).toBe('oncall');
-    expect(resolveLocalSandboxMode({ backendType: 'pty', envValue: '1' })).toBe('oncall');
+    expect(resolveLocalSandboxMode({ backendType: 'tmux', configSandbox: true })).toBe('oncall');
+    expect(resolveLocalSandboxMode({ backendType: 'tmux', configSandbox: 'scratch' })).toBe('scratch');
+    expect(resolveLocalSandboxMode({ backendType: 'tmux', readIsolation: true })).toBe('oncall');
+    expect(resolveLocalSandboxMode({ backendType: 'tmux', envValue: '1' })).toBe('oncall');
     expect(resolveLocalSandboxMode({ backendType: 'tmux', configSandbox: true, envValue: 'scratch' })).toBe('scratch');
-    expect(resolveLocalSandboxMode({ backendType: 'pty' })).toBe('off');
+    expect(resolveLocalSandboxMode({ backendType: 'tmux' })).toBe('off');
     expect(resolveLocalSandboxMode({ backendType: 'tmux', configSandbox: false, readIsolation: false })).toBe('off');
   });
 
   it('throws (fail closed) on an unparseable config value or BOTMUX_SANDBOX for a local backend', () => {
-    expect(() => resolveLocalSandboxMode({ backendType: 'pty', configSandbox: 'nope' })).toThrow();
-    expect(() => resolveLocalSandboxMode({ backendType: 'pty', envValue: 'yes' })).toThrow();
+    expect(() => resolveLocalSandboxMode({ backendType: 'tmux', configSandbox: 'nope' })).toThrow();
+    expect(() => resolveLocalSandboxMode({ backendType: 'tmux', envValue: 'yes' })).toThrow();
   });
 
   it('exempts riff and remote-runner whatever the inputs — the remote exemption wraps everything', () => {
@@ -123,11 +123,11 @@ describe('reconcileRiffBackendType (finding G — pairing invariant at the spawn
   it('falls back to the daemon default when a non-riff CLI carries backendType=riff', () => {
     expect(reconcileRiffBackendType('codex', 'riff', 'tmux')).toBe('tmux');
     expect(reconcileRiffBackendType('codex-app', 'riff', 'tmux')).toBe('tmux');
-    expect(reconcileRiffBackendType('claude-code', 'riff', 'pty')).toBe('pty');
+    expect(reconcileRiffBackendType('claude-code', 'riff', 'pty')).toBe('hc');
   });
 
-  it('degrades to pty when the daemon default itself is misconfigured as riff', () => {
-    expect(reconcileRiffBackendType('codex', 'riff', 'riff' as any)).toBe('pty');
+  it('degrades to tmux when the daemon default itself is misconfigured as riff', () => {
+    expect(reconcileRiffBackendType('codex', 'riff', 'riff' as any)).toBe('tmux');
   });
 
   it('passes through manual non-riff overrides', () => {

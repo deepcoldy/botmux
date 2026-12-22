@@ -104,7 +104,7 @@ export function confirmCodexModelPinApplication(
 export function supportsCodexModelSelection(session: CodexModelSelectionSession): boolean {
   return session.cliId === 'codex' && !session.adoptedFrom
     && !session.existingAppServerEndpoint && !session.dispatchLaunchSpec
-    && (!session.backendType || ['pty', 'tmux', 'hc'].includes(session.backendType));
+    && (!session.backendType || ['tmux', 'hc'].includes(session.backendType));
 }
 
 /** Read confirmed native SETTINGS, never turn_context (which can describe an

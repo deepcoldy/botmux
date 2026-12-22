@@ -2,8 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, cpSync } from 'node:fs';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { findMissingAskEnv } from '../src/core/ask-args.js';
 import { inheritBotEnv } from '../src/core/env-policy.js';
@@ -27,7 +26,7 @@ if (realTmux) cases.push({ cliId: 'claude-code', scope: 'chat', restore: true })
  * Returns null on timeout so the caller fails with diagnostics instead of
  * hanging.
  */
-function waitForJsonReport(path: string, timeoutMs: number): Record<string, unknown> | null {
+async function waitForJsonReport(path: string, timeoutMs: number): Promise<Record<string, unknown> | null> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
@@ -37,7 +36,7 @@ function waitForJsonReport(path: string, timeoutMs: number): Record<string, unkn
       // Not created yet / empty truncate window / partially written JSON — keep polling.
     }
     if (Date.now() >= deadline) return null;
-    spawnSync('sleep', ['0.05']);
+    await new Promise(resolve => setTimeout(resolve, 50));
   }
 }
 
@@ -45,7 +44,10 @@ describe('strict worker IPC to real CLI child', () => {
   it.each(cases)('$cliId enforces $scope policy and identity (unstamped tmux restore=$restore)', async ({ cliId, scope, restore }) => {
     const sessionId = randomUUID();
     const tmuxSession = `bmx-${sessionId.slice(0, 8)}`;
-    const dir = mkdtempSync(join(restore ? '/tmp' : tmpdir(), 'worker-env-probe-'));
+    // Bun nests tmpdir() below a second temporary HOME. Both the managed
+    // socket and the worker's legacy /tmp probe must stay within sockaddr_un's
+    // path limit, or the read-isolation liveness probe correctly fails closed.
+    const dir = mkdtempSync(join('/tmp', 'worker-env-probe-'));
     if (process.env.BOTMUX_TEST_FONT_DIR) {
       mkdirSync(join(dir, '.botmux'), { recursive: true });
       cpSync(process.env.BOTMUX_TEST_FONT_DIR, join(dir, '.botmux', 'fonts'), { recursive: true });
@@ -80,13 +82,21 @@ console.log('Ready >'); setTimeout(() => {}, 30000);
 `;
     writeFileSync(script, source, { mode: 0o700 });
     writeFileSync(bots, JSON.stringify([{ larkAppId: 'app_probe', larkAppSecret: '', apiOnly: true, cliId }]));
+    // Legacy probing temporarily selects /tmp in the worker. Re-pin every real
+    // invocation to this lab's root; the fenced tmux on PATH still validates it.
+    const tmuxBin = join(dir, 'tmux-bin');
+    mkdirSync(tmuxBin);
+    writeFileSync(join(tmuxBin, 'tmux'), `#!/bin/sh\nexport TMUX_TMPDIR=${JSON.stringify(dir)}\nexec ${JSON.stringify(realTmux!)} "$@"\n`, { mode: 0o700 });
     const env: NodeJS.ProcessEnv = { ...inheritBotEnv(process.env, { mode: 'strict' }), HOME: dir, SESSION_DATA_DIR: join(dir, 'data'),
-      BOTMUX_TMUX_SOCKET: `strict-env-${sessionId}`,
+      BOTMUX_TMUX_SOCKET: `strict-${sessionId.slice(0, 8)}`,
       BOTS_CONFIG: bots, BOTMUX_NO_CLAIM: '1', HOUSEHOLD_API_CREDENTIAL: 'household-sentinel', FINANCE_SERVICE_SECRET: 'finance-sentinel', UNLISTED_CLOUD_CREDENTIAL: 'host-sentinel', SIBLING_AUTH: 'sibling-sentinel', HTTPS_PROXY: 'proxy-sentinel' };
+    env.PATH = `${tmuxBin}:${env.PATH ?? ''}`;
+    // Legacy default-server probes must stay inside this test's private root;
+    // strict child-env filtering does not give the worker backend another root.
+    env.TMUX_TMPDIR = dir;
     if (restore) {
-      // Seed the legacy default server in a private root. Both the worker's
+      // Seed the legacy default server in the same private root. Both the worker's
       // label-based launch probe and its absolute socket probe use this root.
-      env.TMUX_TMPDIR = dir;
       env.BOTMUX_TMUX_SOCKET = 'default';
       execFileSync(realTmux!, ['-L', 'default', '-f', '/dev/null', 'new-session', '-d', '-s', tmuxSession, '/bin/sleep', '60'], { env, stdio: 'ignore' });
       oldPid = Number(execFileSync(realTmux!, ['-L', 'default', 'display-message', '-p', '-t', tmuxSession, '#{pane_pid}'], { env, encoding: 'utf8' }));
@@ -95,15 +105,16 @@ console.log('Ready >'); setTimeout(() => {}, 30000);
     let diagnostics = '';
     worker.stdout?.on('data', data => diagnostics += String(data));
     worker.stderr?.on('data', data => diagnostics += String(data));
+    worker.on('error', error => { diagnostics += `\nworker spawn error: ${String(error)}\n`; });
     try {
       worker.send({ type: 'init', sessionId, chatId: 'virtual_probe', rootMessageId: scope === 'thread' ? 'om_probe' : 'oc_probe',
-        workingDir: dir, cliId, cliPathOverride: script, backendType: restore ? 'tmux' : 'pty', prompt: '',
+        workingDir: dir, cliId, cliPathOverride: script, backendType: 'tmux', prompt: '',
         apiOnly: true, larkAppId: 'app_probe', larkAppSecret: '', ownerOpenId: 'ou_owner',
         envPolicy: { mode: 'strict', inherit: ['HTTPS_PROXY'] }, env: { MODEL_AUTH: 'bot-sentinel', OPENAI_API_KEY: 'own-model-auth' },
         ...(cliId === 'codex' ? { codexAuthSync: 'isolated' } : {}),
         loadedBotsConfigPath: bots, loadedBotsConfigProvenance: 'loaded', promptInjection: 'none' });
-      const reportJson = waitForJsonReport(report, 20000);
-      expect(reportJson, diagnostics).not.toBeNull();
+      const reportJson = await waitForJsonReport(report, 20000);
+      if (!reportJson) throw new Error(`fake CLI did not publish its report; worker=${JSON.stringify({ pid: worker.pid, connected: worker.connected, exitCode: worker.exitCode, signalCode: worker.signalCode })}\n${diagnostics}`);
       const { askEnv, ...checks } = reportJson as { askEnv: NodeJS.ProcessEnv } & Record<string, unknown>;
       expect(findMissingAskEnv(askEnv)).toBeNull();
       for (const [key, ok] of Object.entries(checks)) expect(ok, `${key}\n${diagnostics}`).toBe(true);
@@ -113,7 +124,7 @@ console.log('Ready >'); setTimeout(() => {}, 30000);
       }
     } finally {
       const exited = once(worker, 'exit');
-      if (worker.connected) worker.send({ type: 'close' });
+      try { if (worker.connected) worker.send({ type: 'close' }, () => {}); } catch { /* it may have exited after the connected check */ }
       const killTimeout = setTimeout(() => worker.kill('SIGKILL'), 5000);
       try { if (worker.exitCode === null && worker.signalCode === null) await exited; }
       finally { clearTimeout(killTimeout); }

@@ -46,7 +46,7 @@ describe('actual native worker credential domain', () => {
     vi.spyOn(botRegistry, 'getOwnerOpenId').mockReturnValue(undefined);
     vi.spyOn(loginTarget, 'resolveTraeLoginTarget').mockReturnValue({ root: f.root, bin: '/native/traecli', env: { ...process.env } });
     vi.spyOn(cliRegistry, 'createCliAdapterSync').mockReturnValue({ resolvedBin: '/native/traecli' } as ReturnType<typeof cliRegistry.createCliAdapterSync>);
-    const ds = { larkAppId: 'app', workerGeneration: 1, session: { cliId: 'traex' }, initConfig: { cliId: 'traex', backendType: 'pty', env } } as unknown as DaemonSession;
+    const ds = { larkAppId: 'app', workerGeneration: 1, session: { cliId: 'traex' }, initConfig: { cliId: 'traex', backendType: 'tmux', env } } as unknown as DaemonSession;
     rememberCredentialRevision(ds);
     expect(authenticationFailureMetadata(ds, f.record, 1)).toEqual({ domain: credentialDomain(f.root, '/native/traecli'), revision: 0 });
     ds.initConfig!.env = { TRAECLI_ACCESS_TOKEN: 'fixture-token-override' }; rememberCredentialRevision(ds);
@@ -59,7 +59,7 @@ describe('actual native worker credential domain', () => {
     vi.spyOn(botRegistry, 'getOwnerOpenId').mockReturnValue(undefined);
     const target = vi.spyOn(loginTarget, 'resolveTraeLoginTarget').mockReturnValue({ root: join(homedir(), '.trae'), bin: '/native/traecli', env: { ...process.env } });
     vi.spyOn(cliRegistry, 'createCliAdapterSync').mockReturnValue({ resolvedBin: '/native/traecli' } as ReturnType<typeof cliRegistry.createCliAdapterSync>);
-    const ds = { larkAppId: 'app', workerGeneration: 1, session: { cliId: 'traex' }, initConfig: { cliId: 'traex', backendType: 'pty', ...policy } } as unknown as DaemonSession;
+    const ds = { larkAppId: 'app', workerGeneration: 1, session: { cliId: 'traex' }, initConfig: { cliId: 'traex', backendType: 'tmux', ...policy } } as unknown as DaemonSession;
     rememberCredentialRevision(ds);
     expect(authenticationFailureMetadata(ds, f.record, 1)).toEqual({ domain: credentialDomain(join(homedir(), '.trae'), '/native/traecli'), revision: 0 });
     target.mockReturnValue({ root: f.root, bin: '/native/traecli', env: { ...process.env } }); rememberCredentialRevision(ds);
@@ -75,7 +75,7 @@ describe('actual native worker credential domain', () => {
     vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
     const ds = { larkAppId: 'app', chatId: 'oc_chat', workerGeneration: 1,
       session: { sessionId: 's', status: 'active', cliId: 'traex', workerGeneration: 1 },
-      initConfig: { cliId: 'traex', backendType: 'pty' },
+      initConfig: { cliId: 'traex', backendType: 'tmux' },
       lastCliInputTurnId: 'om_late', lastUserPrompt: 'late prompt', lastCliInput: 'late input' } as unknown as DaemonSession;
     const health = modelCredentialHealthStore();
     const domain = credentialDomain(f.root, '/native/traecli');
@@ -108,7 +108,7 @@ describe('actual native worker credential domain', () => {
     const turnId = 'schedule:direct01:33333333-3333-3333-3333-333333333333';
     const ds = { larkAppId: 'app', chatId: 'oc_chat', workerGeneration: 1,
       session: { sessionId: 's', status: 'active', cliId: 'traex', workerGeneration: 1 },
-      initConfig: { cliId: 'traex', backendType: 'pty' },
+      initConfig: { cliId: 'traex', backendType: 'tmux' },
       lastCliInputTurnId: turnId, lastUserPrompt: 'scheduled prompt', lastCliInput: 'scheduled input' } as unknown as DaemonSession;
     const caller = { senderType: 'user', requestLarkAppId: 'app', requestUserOpenId: 'ou_original' } as const;
     const health = modelCredentialHealthStore();

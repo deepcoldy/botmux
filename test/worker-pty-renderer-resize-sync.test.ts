@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
 import { headlessRendererFollowsWebResize } from '../src/adapters/backend/types.js';
+import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
+import { preferredManagedTmuxSocket } from '../src/adapters/backend/tmux-socket.js';
 import { resolveInheritedSpawnGrid, isValidTerminalGrid } from '../src/utils/render-dimensions.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
@@ -14,10 +16,24 @@ import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const children: ChildProcess[] = [];
 const tempDirs: string[] = [];
+const tmuxSessionIds: string[] = [];
 
-afterEach(() => {
-  for (const child of children.splice(0)) {
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+afterEach(async () => {
+  const stopping = children.splice(0).map(async child => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const stopped = new Promise<void>(done => child.once('exit', () => done()));
+    child.kill('SIGKILL');
+    await Promise.race([stopped, new Promise<void>(done => setTimeout(done, 2_000))]);
+  });
+  await Promise.all(stopping);
+  // Persistent panes deliberately survive a hard-killed worker. Remove only
+  // this file's sessions on its fenced socket before deleting their cwd/root.
+  for (const sessionId of tmuxSessionIds.splice(0)) {
+    TmuxBackend.killSession(
+      TmuxBackend.sessionName(sessionId),
+      preferredManagedTmuxSocket(),
+      process.env.TMUX_TMPDIR,
+    );
   }
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -98,13 +114,13 @@ describe('PTY headless renderer resize sync', () => {
     }
   });
 
-  it('broadcasts follower grid updates to read-only viewers on owned pty sessions', () => {
+  it('broadcasts follower grid updates to read-only viewers on owned tmux sessions', () => {
     const reader = { readyState: WebSocket.OPEN, send: vi.fn() };
     const writer = { readyState: WebSocket.OPEN, send: vi.fn() };
     const backend = {};
     const scope = {
-      effectiveBackendType: 'pty',
-      isPipeMode: false,
+      effectiveBackendType: 'tmux',
+      isPipeMode: true,
       lastInitConfig: { adoptMode: false },
       backend,
       webResizedBackendGrid: { backend, cols: 211, rows: 45 },
@@ -117,7 +133,7 @@ describe('PTY headless renderer resize sync', () => {
     expect(writer.send).not.toHaveBeenCalled();
   });
 
-  it('keeps read-only resize local and syncs renderer on writable PTY resize end-to-end', async () => {
+  it('keeps read-only resize local and syncs the screen on writable tmux resize end-to-end', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-pty-resize-sync-'));
     tempDirs.push(root);
     const dataDir = join(root, 'session');
@@ -154,6 +170,7 @@ setInterval(() => {}, 1_000);
     chmodSync(fakeCli, 0o755);
 
     const sessionId = randomUUID();
+    tmuxSessionIds.push(sessionId);
     const logs: string[] = [];
     const child = spawnTsScript(resolve('src/worker.ts'), [], {
       cwd: resolve('.'),
@@ -197,7 +214,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'cursor',
       cliPathOverride: fakeCli,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'test resize sync',
       larkAppId: 'app_pty_resize_sync',
       larkAppSecret: 'secret',
@@ -232,8 +249,9 @@ setInterval(() => {}, 1_000);
 
     // Wait for worker screen_update (driven by headless renderer) to report the 211x45 redraw.
     await waitFor(
-      () => latestScreenContent.includes('SIZE=211x45'),
-      `renderer never observed SIZE=211x45; last screen:\n${latestScreenContent}`,
+      () => latestScreenContent.includes('SIZE=211x45')
+        && (latestScreenContent.match(/\[i\] Running\s+12\.1k tokens/g) ?? []).length === 1,
+      `renderer never settled on one 211x45 frame; last screen:\n${latestScreenContent}`,
     );
 
     const runningMatches = latestScreenContent.match(/\[i\] Running\s+12\.1k tokens/g) ?? [];
@@ -255,8 +273,8 @@ describe('headless renderer grid follows authoritative local resize only', () =>
     captureCurrentScreen: () => '',
   };
 
-  it('syncs for a local PTY backend', () => {
-    expect(headlessRendererFollowsWebResize('pty', {})).toBe(true);
+  it('syncs for a non-observe local terminal backend', () => {
+    expect(headlessRendererFollowsWebResize('tmux', {})).toBe(true);
   });
 
   it('does not sync for observe backends (tmux pipe / hc) that render transient snapshots', () => {
@@ -310,8 +328,8 @@ describe('web resize grid validation', () => {
   });
 });
 
-describe('PTY grid survives an in-worker CLI restart', () => {
-  it('replacement PTY spawns at the last writable web grid and read-only pins match', async () => {
+describe('tmux grid is re-observed after an in-worker CLI restart', () => {
+  it('replacement pane and new read-only pins use the actual respawn grid', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-pty-restart-grid-'));
     tempDirs.push(root);
     const dataDir = join(root, 'session');
@@ -340,6 +358,7 @@ setInterval(() => {}, 1_000);
     chmodSync(fakeCli, 0o755);
 
     const sessionId = randomUUID();
+    tmuxSessionIds.push(sessionId);
     const logs: string[] = [];
     const child = spawnTsScript(resolve('src/worker.ts'), [], {
       cwd: resolve('.'),
@@ -358,6 +377,7 @@ setInterval(() => {}, 1_000);
     child.stdout?.on('data', chunk => logs.push(String(chunk)));
     child.stderr?.on('data', chunk => logs.push(String(chunk)));
 
+    let promptReady = false;
     const readyPromise = new Promise<Extract<WorkerToDaemon, { type: 'ready' }>>((resolveReady, rejectReady) => {
       const timer = setTimeout(() => rejectReady(new Error(`worker ready timeout\n${logs.join('')}`)), 15_000);
       child.on('message', raw => {
@@ -365,6 +385,8 @@ setInterval(() => {}, 1_000);
         if (message.type === 'ready') {
           clearTimeout(timer);
           resolveReady(message);
+        } else if (message.type === 'prompt_ready') {
+          promptReady = true;
         } else if (message.type === 'error') {
           clearTimeout(timer);
           rejectReady(new Error(`worker error: ${message.message}\n${logs.join('')}`));
@@ -380,7 +402,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'cursor',
       cliPathOverride: fakeCli,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'test restart grid',
       larkAppId: 'app_pty_restart_grid',
       larkAppSecret: 'secret',
@@ -407,6 +429,11 @@ setInterval(() => {}, 1_000);
     );
     const oldPid = framesText().match(/GRIDMARK boot pid=(\d+) cols=160 rows=50/)?.[1];
     expect(oldPid).toBeTruthy();
+    await waitFor(
+      () => promptReady,
+      `Cursor did not become prompt-ready before restart: ${logs.join('')}`,
+      20_000,
+    );
 
     // Writable resize to a non-default grid.
     writeSocket.send(JSON.stringify({ type: 'resize', cols: 100, rows: 30 }));
@@ -415,24 +442,29 @@ setInterval(() => {}, 1_000);
       `writable resize not observed: ${framesText().slice(-800)} logs=${logs.join('').slice(-1200)}`,
     );
 
-    // Trigger an in-worker CLI restart: a fresh PtyBackend is spawned.
-    child.send({ type: 'restart', reason: 'operator' } satisfies DaemonToWorker);
+    // A tmux restart destroys the old persistent pane and cold-spawns a new one.
+    // Unlike removed direct PTY/hc spawn inheritance, tmux's new pane itself is
+    // authoritative: observe its actual default grid rather than reusing the
+    // retired pane's browser resize record.
+    child.send({ type: 'restart', reason: 'operator', attemptId: 'grid-restart' } satisfies DaemonToWorker);
     await waitFor(
-      () => new RegExp(`GRIDMARK boot pid=(?!${oldPid}\\b)\\d+ cols=100 rows=30`).test(framesText()),
-      `replacement PTY did not inherit 100x30; frames tail:\n${framesText().slice(-1000)}`,
+      () => new RegExp(`GRIDMARK boot pid=(?!${oldPid}\\b)\\d+ cols=160 rows=50`).test(framesText()),
+      `replacement tmux pane did not start at its actual 160x50 grid; frames tail:\n${framesText().slice(-1000)}\nlogs:\n${logs.join('')}`,
       20_000,
     );
 
-    // A new read-only viewer must be pinned to the inherited grid, not 160x50.
+    // A new read-only viewer must follow the replacement's real grid, not the
+    // retired pane's stale 100x30 web resize.
     const readFrames: string[] = [];
     const readSocket = await openSocket(
       `ws://127.0.0.1:${ready.port}/?viewToken=${encodeURIComponent(ready.viewToken!)}`,
       readFrames,
     );
     await waitFor(
-      () => readFrames.join('').includes('\x1b]1989;100;30\x07'),
-      `read-only pin after restart missing 100x30: ${JSON.stringify(readFrames)}`,
+      () => readFrames.join('').includes('\x1b]1989;160;50\x07'),
+      `read-only pin after restart did not match the replacement grid: ${JSON.stringify(readFrames)}`,
     );
+    expect(readFrames.join('')).not.toContain('\x1b]1989;100;30\x07');
 
     writeSocket.close();
     readSocket.close();
