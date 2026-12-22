@@ -519,6 +519,45 @@ describe('TurnSendLedger', () => {
     }
   });
 
+  it('keeps an expired-mtime reservation while its target record still survives', async () => {
+    // The mtime gate alone would remove an old reservation once the horizon
+    // passes; the live-record mapping is the only thing retaining it when the
+    // record is pinned by an acceptance marker (e.g. an uncertain protected arm).
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-turn-send-ledger-'));
+    try {
+      const ledger = new TurnSendLedger(dataDir);
+      const target = { kind: 'user' as const, id: 'ou_live' };
+      const targetKey = { ...key,
+        turnId: scheduleResultTargetTurnId('schedule:task-live', target, 'answer') };
+      const serializationKey = { ...key,
+        turnId: scheduleResultTargetSerializationTurnId('schedule:task-live', target) };
+      const reservationPath = join(
+        ledger.sessionDirectory(serializationKey.sessionId),
+        `.schedule-result-event-${ledger.id(serializationKey)}.json`,
+      );
+
+      const eventAtMs = await ledger.reserveScheduleResultEventAtMs(serializationKey);
+      await ledger.execute(targetKey, 'final', 'done-live', async () => 'om_live',
+        { scheduleResultEventAtMs: eventAtMs });
+      ledger.retainFinal(targetKey);
+
+      const future = Date.now() + 31 * 24 * 60 * 60_000;
+      const result = await ledger.pruneCompleted(future);
+      expect(result.removed).toBe(0);
+      expect(existsSync(ledger.recordPath(targetKey))).toBe(true);
+      expect(existsSync(reservationPath)).toBe(true);
+
+      // Releasing the pin lets the expired record and its now-unmatched
+      // reservation be swept together.
+      ledger.releaseRetainedFinal(targetKey);
+      await expect(ledger.pruneCompleted(future + 1)).resolves.toEqual({ removed: 1, retained: 0 });
+      expect(existsSync(ledger.recordPath(targetKey))).toBe(false);
+      expect(existsSync(reservationPath)).toBe(false);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('runs automatic completed-record pruning at most once per day', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-turn-send-ledger-'));
     try {
