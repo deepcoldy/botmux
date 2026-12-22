@@ -593,7 +593,11 @@ describe('explicit high-sensitivity scope grants', () => {
     expect(calls[0]!.body).not.toHaveProperty('cloudJwtRegions');
   });
 
-  it.each([undefined, [], ['im:message:readonly']])('withholds a default or narrower token when actual scopes are %j', async grantedScopes => {
+  it.each([
+    [undefined],
+    [[]],
+    [['im:message:readonly']],
+  ])('withholds a default or narrower token when actual scopes are %j', async grantedScopes => {
     const { calls, http } = fakeHttp([{ status: 200, json: {
       ok: true, tool: 'lark-cli', unionId: 'on_alice', expiresAt: future(),
       ...(grantedScopes !== undefined ? { grantedScopes } : {}),

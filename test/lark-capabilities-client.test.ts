@@ -137,7 +137,7 @@ describe('lark capabilities client', () => {
 
   it.each([
     null,
-    [],
+    [[]],
     {},
     { ...READY, larkUserScopesStatus: undefined },
     { ...READY, sendAsUserSupported: 'yes' },
