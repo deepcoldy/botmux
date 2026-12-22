@@ -13,6 +13,7 @@ import { existsSync } from 'node:fs';
 import {
   SUPERAGENT_LIMITS,
   isExternalAllChatsGroup,
+  isFinalOnlyOrigin,
   isGlobalRouterSurface,
   isSuperAgentSubscriptionKind,
   isTicketActiveStatus,
@@ -45,6 +46,8 @@ import {
   formatConvergedRouterPrompt,
   formatExternalInboundRouterPrompt,
   formatHandbackRouterPrompt,
+  formatInternalCompletionFailureNotice,
+  formatInternalCompletionRouterPrompt,
   formatPassthroughWorkerPrompt,
   renderSuperAgentRouterContextBlock,
   renderSuperAgentWorkerContextBlock,
@@ -205,6 +208,8 @@ export interface SuperAgentServiceDeps {
     targetAppId: string,
     payload: SuperAgentWorkerDeliverPayload,
   ) => Promise<{ ok: boolean; sessionId?: string; error?: string }>;
+  /** 现有独立 Owner 故障/诊断私信通道（不用于任务结果，不带原始内容）。 */
+  notifyOwner?: (content: string) => Promise<boolean>;
   /** Worker Bot 跨 daemon 回传给 Router Bot（relay / handback）。 */
   forwardRouterCallback?: (
     routerAppId: string,
@@ -596,6 +601,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const ts = message.now ?? now();
     const senderIsOwner = message.senderIsOwner ?? (deps.isOwnerOpenId ? deps.isOwnerOpenId(message.senderOpenId) : false);
     const dmOpen = message.dmOpen ?? dmOpenToEveryone();
+    const finalOnlyOrigin = isFinalOnlyOrigin(cfg, message.chatId);
     const decision = decideSuperAgentInboundRoute({
       config: cfg,
       message: { ...message, senderIsOwner, dmOpen, now: ts },
@@ -702,13 +708,20 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         });
         if (!failed) return superseded();
         log('warn', `converge ${message.chatId}/${message.messageId} -> ${resolvedHomeChatId} failed: ${errorText}`);
-        await deps
-          .replyText(
-            message.messageId,
-            `⚠️ 汇聚到全局 Router 会话失败（${errorText}），请稍后重试。`,
-            false,
-          )
-          .catch(() => undefined);
+        if (finalOnlyOrigin) {
+          await notifyFinalOnlyFailureOnce(
+            `${message.messageId}:converge`,
+            '⚠️ 有一条消息暂时未能进入全局汇总，已保留内部记录；请稍后重试或重新发送。',
+          );
+        } else {
+          await deps
+            .replyText(
+              message.messageId,
+              `⚠️ 汇聚到全局 Router 会话失败（${errorText}），请稍后重试。`,
+              false,
+            )
+            .catch(() => undefined);
+        }
         return { handled: true, outcome: 'router_converge_failed', homeChatId: resolvedHomeChatId, error: errorText };
       }
     }
@@ -824,13 +837,20 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         now: now(),
       });
       if (!settled) return superseded();
-      await deps
-        .replyText(
-          message.messageId,
-          `⚠️ 直通路由到 ${primaryTicket.ticketId} 失败（${errorText}），请稍后重试或直接发新消息由全局 Router 处理。`,
-          false,
-        )
-        .catch(() => undefined);
+      if (finalOnlyOrigin) {
+        await notifyFinalOnlyFailureOnce(
+          `${message.messageId}:passthrough_failed`,
+          '⚠️ 有一条消息未能直通到子任务，已保留内部记录；请稍后重试或重新发送。',
+        );
+      } else {
+        await deps
+          .replyText(
+            message.messageId,
+            `⚠️ 直通路由到 ${primaryTicket.ticketId} 失败（${errorText}），请稍后重试或直接发新消息由全局 Router 处理。`,
+            false,
+          )
+          .catch(() => undefined);
+      }
       return {
         handled: true,
         outcome: 'passthrough_failed',
@@ -848,6 +868,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       now: now(),
     });
     if (!settled) return superseded();
+    if (finalOnlyOrigin && errors.length > 0) {
+      await notifyFinalOnlyFailureOnce(
+        `${message.messageId}:partial`,
+        '⚠️ 有一条消息只直通到部分子任务，另有子任务未能送达，已保留内部记录。',
+      );
+    }
 
     let receiptMessageId: string | undefined;
     // 如果用户在私聊里直接点开子线程回复串发消息（rootId 正是该子线程的 workerThreadRoot），
@@ -875,7 +901,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
     }
 
-    if (deliveredTickets.length > 0 && isGlobalRouterSurface(cfg, message.chatId, message.chatType, { isOwner: senderIsOwner, dmOpen }) && !typedDirectlyInsideSubThread) {
+    const suppressPassthroughReceipt = finalOnlyOrigin;
+    if (deliveredTickets.length > 0 && isGlobalRouterSurface(cfg, message.chatId, message.chatType, { isOwner: senderIsOwner, dmOpen }) && !typedDirectlyInsideSubThread && !suppressPassthroughReceipt) {
       const ticketLabel = deliveredTickets.map(t => `${t.ticketId}（${t.title}）`).join('、');
       const partialNote = errors.length > 0 ? `\n⚠️ 部分投递失败：${errors.join('；')}` : '';
       receiptMessageId = await deps
@@ -925,7 +952,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         });
       } catch { /* 原始异常优先，恢复清扫/消息重投仍可接管 */ }
       if (!failedSettle) return superseded();
-      await deps.replyText(message.messageId, `⚠️ 消息已交接，但后续记账失败（${errorText}）；重试将按原回合幂等处理。`, false).catch(() => undefined);
+      if (isFinalOnlyOrigin(deps.getConfig(), message.chatId)) {
+        await notifyFinalOnlyFailureOnce(
+          `${message.messageId}:post_handoff`,
+          '⚠️ 有一条消息已交接，但后续记录未完成，已保留内部记录。',
+        );
+      } else {
+        await deps.replyText(message.messageId, `⚠️ 消息已交接，但后续记账失败（${errorText}）；重试将按原回合幂等处理。`, false).catch(() => undefined);
+      }
       if (handoff.routerHomeChatId) {
         return { handled: true, outcome: 'router_converge_failed', homeChatId: handoff.routerHomeChatId, error: errorText };
       }
@@ -1033,6 +1067,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       : (isUnifiedRouterMode(cfg) && homeChatId && caller.chatId === homeChatId && routerState?.lastOriginChatId
           ? routerState.lastOriginChatId
           : caller.chatId);
+    const finalOnlyOrigin = isFinalOnlyOrigin(cfg, effectiveOriginChatId);
     const routeSourceMessageId = req.externalRequestId?.trim()
       ? `external:${req.externalRequestId.trim()}`
       : routerState?.lastOriginChatId === effectiveOriginChatId
@@ -1189,7 +1224,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       const latestTicket = db.getTicket(deps.larkAppId, ticket.ticketId) ?? ticket;
       const adoptedLabel = [target.botName ?? target.larkAppId, target.chatName ?? target.chatId].filter(Boolean).join(' · ');
       let receiptMessageId: string | undefined;
-      if (target.chatId !== effectiveOriginChatId) {
+      if (target.chatId !== effectiveOriginChatId && !finalOnlyOrigin) {
         try {
           const fallbackText = `🔗 已中途桥接至已有工作会话（${adoptedLabel}）：**${latestTicket.ticketId} · ${latestTicket.title}**\n后续直接引用本消息或发送 \`#${latestTicket.ticketId} ...\` 即可零延迟直通。`;
           const cardJson = buildSuperAgentReceiptCard({
@@ -1285,7 +1320,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       const initialSubs: Array<{ kind: 'thread' | 'anchor_msg' | 'external'; chatId: string; refId: string }> = [
         { kind: 'thread', chatId: workerChatId, refId: threadRoot },
       ];
-      if (workerChatId === effectiveOriginChatId) {
+      if (workerChatId === effectiveOriginChatId && !finalOnlyOrigin) {
         initialSubs.push({ kind: 'anchor_msg', chatId: effectiveOriginChatId, refId: threadRoot });
       }
       if (req.externalChatId?.trim() && req.externalRefId?.trim()) {
@@ -1381,8 +1416,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           }) ?? latestTicket;
         }
       }
-      let receiptMessageId: string | undefined = workerChatId === effectiveOriginChatId ? threadRoot : undefined;
-      if (workerChatId !== effectiveOriginChatId) {
+      let receiptMessageId: string | undefined = !finalOnlyOrigin && workerChatId === effectiveOriginChatId ? threadRoot : undefined;
+      if (workerChatId !== effectiveOriginChatId && !finalOnlyOrigin) {
         try {
           const fallbackText = createdGroup
             ? `🆕 已新建跟进群「${createdGroupName ?? latestTicket.title}」并路由工单 **${latestTicket.ticketId}** · ${latestTicket.title}\n后续直接**引用本消息**或发送 \`#${latestTicket.ticketId} ...\` 即可零延迟直通该子线程。`
@@ -1488,17 +1523,19 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     });
 
     let receiptMessageId: string | undefined;
-    try {
-      const fallbackText = `↪ 已路由追问到 **${updated.ticketId}** · ${updated.title}（后续引用本消息可直接免推理直通）。`;
-      const cardJson = buildSuperAgentReceiptCard({
-        ticket: updated,
-        mode: 'existing',
-        brief: message,
-        brand: brand(),
-      });
-      receiptMessageId = await sendCardWithTextFallback(effectiveOriginChatId, cardJson, fallbackText);
-      db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
-    } catch { /* best-effort receipt */ }
+    if (!finalOnlyOrigin) {
+      try {
+        const fallbackText = `↪ 已路由追问到 **${updated.ticketId}** · ${updated.title}（后续引用本消息可直接免推理直通）。`;
+        const cardJson = buildSuperAgentReceiptCard({
+          ticket: updated,
+          mode: 'existing',
+          brief: message,
+          brand: brand(),
+        });
+        receiptMessageId = await sendCardWithTextFallback(effectiveOriginChatId, cardJson, fallbackText);
+        db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
+      } catch { /* best-effort receipt */ }
+    }
 
     return {
       action: 'route',
@@ -1509,17 +1546,117 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     };
   }
 
+  function isInternalRelayReceiptId(globalMessageId: string | undefined): boolean {
+    return typeof globalMessageId === 'string' && globalMessageId.startsWith('internal-router:');
+  }
+
+  /** 已接受旧提示后再降级为较早回合时，用独立 turnId 补发更正，避免被旧 turnId 的会话收据去重。 */
+  function internalCompletionCorrectionTurnId(turnId: string): string {
+    return `sa-relay-stale:${turnId}`;
+  }
+
+  function buildInternalCompletionCorrectionPrompt(prompt: string): string {
+    const downgraded = prompt.replace('staleTurn: false', 'staleTurn: true（较早回合）');
+    if (downgraded.includes('本条是对同一完成事件的更正')) return downgraded;
+    return `${downgraded}\n- 本条是对同一完成事件的更正：此前若已收到该工单同一回传的旧提示，旧提示均已过时，不得再按旧提示把结果当作当前结论交付；只按本条 staleTurn=true 规则留痕或静默。`;
+  }
+
+  async function trySendFailureNotice(noticeKey: string): Promise<void> {
+    if (!deps.notifyOwner) return;
+    const db = getStore();
+    const claimedAt = now();
+    if (!db.claimFailureNotice(deps.larkAppId, noticeKey, claimedAt)) return;
+    const notice = db.getFailureNotice(deps.larkAppId, noticeKey);
+    if (!notice) return;
+    try {
+      const sent = await deps.notifyOwner(notice.content);
+      if (!sent) {
+        const failedAt = now();
+        db.rescheduleFailureNotice(
+          deps.larkAppId,
+          noticeKey,
+          'owner_notify_unavailable',
+          failedAt + SUPERAGENT_LIMITS.internalCompletionRetryDelayMs,
+          failedAt,
+        );
+        log('warn', `finalOnly failure notice not delivered (${noticeKey}); owner channel unavailable, will retry`);
+        return;
+      }
+      db.markFailureNoticeSent(deps.larkAppId, noticeKey, now());
+    } catch (err) {
+      const failedAt = now();
+      db.rescheduleFailureNotice(
+        deps.larkAppId,
+        noticeKey,
+        truncateField(err instanceof Error ? err.message : String(err), 500),
+        failedAt + SUPERAGENT_LIMITS.internalCompletionRetryDelayMs,
+        failedAt,
+      );
+      log('warn', `finalOnly failure notice failed (${noticeKey}); will retry: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function notifyFinalOnlyFailureOnce(key: string, content: string): Promise<void> {
+    if (!deps.notifyOwner) return;
+    const db = getStore();
+    const ts = now();
+    const notice = db.recordFailureNoticePending({
+      routerAppId: deps.larkAppId,
+      noticeKey: key,
+      content,
+      nextAttemptAt: ts,
+      now: ts,
+    });
+    if (notice.status === 'sent') return;
+    await trySendFailureNotice(key);
+  }
+
+  async function notifyInternalSyncFailureOnce(record: {
+    turnId: string;
+    ticketId: string;
+    stale: boolean;
+  }): Promise<void> {
+    if (!deps.notifyOwner) {
+      log('warn', `internal completion ${record.ticketId} failed permanently; owner failure channel unavailable`);
+      return;
+    }
+    const db = getStore();
+    if (!db.claimInternalCompletionNotice(deps.larkAppId, record.turnId, now())) return;
+    try {
+      const sent = await deps.notifyOwner(formatInternalCompletionFailureNotice(record.stale));
+      if (!sent) {
+        const failedAt = now();
+        db.releaseInternalCompletionNotice(
+          deps.larkAppId,
+          record.turnId,
+          failedAt + SUPERAGENT_LIMITS.internalCompletionRetryDelayMs,
+          failedAt,
+        );
+        log('warn', `internal completion failure notice not delivered for ${record.ticketId}; owner channel unavailable, will retry`);
+      }
+    } catch (err) {
+      const failedAt = now();
+      db.releaseInternalCompletionNotice(
+        deps.larkAppId,
+        record.turnId,
+        failedAt + SUPERAGENT_LIMITS.internalCompletionRetryDelayMs,
+        failedAt,
+      );
+      log('warn', `internal completion failure notice failed for ${record.ticketId}; will retry: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   function completeRelayDelivery(
     ticket: SuperAgentTicket,
     content: string,
-    globalMessageId: string,
+    globalMessageId: string | undefined,
     workerTurnId: string | undefined,
     nowMs: number,
   ): void {
     const db = getStore();
     // 这些完成步骤均可重复执行：receipt 已提交但任一半步崩溃时，重试必须补齐，
     // 不能因 deduplicated 提前返回而让 external 请求永久 pending。
-    if (isTicketReusableStatus(ticket.status)) {
+    if (isTicketReusableStatus(ticket.status) && globalMessageId && !isInternalRelayReceiptId(globalMessageId)) {
       db.subscribe(deps.larkAppId, ticket.ticketId, 'anchor_msg', ticket.originChatId, globalMessageId, nowMs);
     }
     if (workerTurnId) {
@@ -1531,6 +1668,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     req: SuperAgentCliRequest,
     context: { workerAppId?: string; workerChatId?: string; workerThreadRoot?: string; workerTurnId?: string; workerSessionId?: string },
   ): Promise<Record<string, unknown>> {
+    const cfg = deps.getConfig();
     const db = getStore();
     const ts = now();
     const explicitId = req.ticketId ? normalizeTicketId(req.ticketId) : null;
@@ -1567,13 +1705,16 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       : undefined;
     if (priorReceipt) {
       // 恢复路径不重发卡，但必须用与首轮完全相同的规范正文结算 external，避免半步崩溃前后 reply_text 不一致。
+      const priorInternal = isInternalRelayReceiptId(priorReceipt.globalMessageId);
       completeRelayDelivery(ticket, answerText, priorReceipt.globalMessageId, relayTurnId, ts);
       return {
         action: 'relay',
         ticket,
         globalChatId: ticket.originChatId,
-        globalMessageId: priorReceipt.globalMessageId,
-        anchorSubscribed: isTicketReusableStatus(ticket.status),
+        ...(priorInternal
+          ? { internalCompletion: true, globalMessageId: '' }
+          : { globalMessageId: priorReceipt.globalMessageId }),
+        anchorSubscribed: !priorInternal && isTicketReusableStatus(ticket.status),
         deduplicated: true,
         ...(ticket.activeWorkerTurnId && ticket.activeWorkerTurnId !== relayTurnId ? { staleTurn: true } : {}),
       };
@@ -1595,6 +1736,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
     const updated = application.ticket;
     const staleTurn = application.stale;
+    const finalOnly = isFinalOnlyOrigin(cfg, updated.originChatId);
+    const enabledCfg = cfg?.enabled === true ? cfg : undefined;
 
     const statusBadge = staleTurn
       ? '↩ 较早回合回传'
@@ -1626,22 +1769,211 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }),
     });
 
-    const fallbackText = [
-      `[${updated.ticketId} · ${updated.title}] ${statusBadge}`,
-      answerText,
-      '',
-      `（直接**引用本消息**或发送 \`#${updated.ticketId} ...\` 可直通回该子线程）`,
-    ].join('\n');
+    const sendVisibleRelayCard = async (): Promise<string> => {
+      const fallbackText = [
+        `[${updated.ticketId} · ${updated.title}] ${statusBadge}`,
+        answerText,
+        '',
+        `（直接**引用本消息**或发送 \`#${updated.ticketId} ...\` 可直通回该子线程）`,
+      ].join('\n');
+      const cardJson = buildSuperAgentRelayCard({
+        ticket: updated,
+        status: req.status,
+        content: cardContent,
+        brand: brand(),
+        autoRelay: req.autoRelay === true,
+        stale: staleTurn,
+      });
+      return sendCardWithTextFallback(updated.originChatId, cardJson, fallbackText, relayUuid);
+    };
 
-    const cardJson = buildSuperAgentRelayCard({
-      ticket: updated,
-      status: req.status,
-      content: cardContent,
-      brand: brand(),
-      autoRelay: req.autoRelay === true,
-      stale: staleTurn,
-    });
-    const globalMessageId = await sendCardWithTextFallback(updated.originChatId, cardJson, fallbackText, relayUuid);
+    if (finalOnly && updated.status === 'closed') {
+      // 人工关闭优先：迟到回传只保留工单摘要历史与子话题镜像留痕，不向 Router 注入会被当作当前结论的完成事件，
+      // 也不向只交付最终结果的来源会话发卡。
+      if (!req.autoRelay && !staleTurn) {
+        noteExplicitCallback(deps.larkAppId, updated.ticketId, ts);
+      }
+      completeRelayDelivery(updated, answerText, undefined, relayTurnId, ts);
+      let mirrorMessageId: string | undefined;
+      if (!req.autoRelay && updated.workerThreadRoot && updated.workerChatId && updated.workerChatId !== updated.originChatId) {
+        const mirrorCardJson = buildSuperAgentRelayMirrorCard({
+          ticket: updated,
+          status: req.status,
+          content: cardContent,
+          stale: staleTurn,
+          lateAfterClose: true,
+        });
+        const mirrorFallbackText = `📝 [迟到回传已留痕 · ${updated.ticketId}] ${statusBadge}\n${answerText}\n（工单已人工关闭，结果仅保留历史记录，未向 Router 注入完成事件、未向来源会话发卡）`;
+        mirrorMessageId = await replyCardWithTextFallback(
+          updated.workerThreadRoot,
+          mirrorCardJson,
+          mirrorFallbackText,
+          true,
+        ).catch(err => {
+          log('warn', `late-after-close mirror to sub-thread ${updated.ticketId} failed: ${err instanceof Error ? err.message : String(err)}`);
+          return undefined;
+        });
+      }
+      return {
+        action: 'relay',
+        ticket: updated,
+        globalChatId: updated.originChatId,
+        lateAfterClose: true,
+        ignored: true,
+        ignoredReason: 'ticket_closed',
+        ...(mirrorMessageId ? { mirrorMessageId } : {}),
+        globalMessageId: '',
+        anchorSubscribed: false,
+        staleTurn,
+      };
+    }
+
+    let globalMessageId: string | undefined;
+    let internalCompletion = false;
+    let internalSyncFailed = false;
+    let internalTurnId: string | undefined;
+    if (finalOnly && enabledCfg) {
+      // 只交付最终结果：不向来源会话发卡，改为向 Router 会话注入结构化内部完成事件。
+      // 先注入成功再落 receipt；注入用稳定 sa-* turnId 幂等，失败则保留可恢复记录并后台重试，
+      // 绝不回退原始回传卡片（否则会把 Worker 原文/路径/较早回合重新发到只交付最终结果的入口）。
+      const unified = isUnifiedRouterMode(enabledCfg);
+      const routerTargetChatId = unified
+        ? resolveUnifiedHomeChatId(enabledCfg, db.getRouterState(deps.larkAppId), updated.originChatId)
+        : updated.originChatId;
+      // 无 turnId 的 legacy 回传也必须使用稳定幂等键：用来源/内容派生而非当前时间，
+      // 这样模糊失败重试与重复回传都落在同一内部事件身份上。
+      const stableTurnKey = relayTurnId ?? `legacy-${createHash('sha256').update(JSON.stringify([
+        deps.larkAppId,
+        updated.ticketId,
+        relaySessionId ?? '',
+        req.status ?? '',
+        staleTurn,
+        answerText,
+      ])).digest('hex').slice(0, 24)}`;
+      internalTurnId = `sa-relay:${deps.larkAppId}:${updated.ticketId}:${relaySessionId ?? 'nosess'}:${stableTurnKey}`;
+      const sessionTitle = unified ? 'Super-Agent 全局唯一路由' : 'Super-Agent 全局路由';
+      const internalPrompt = formatInternalCompletionRouterPrompt({
+        ticket: updated,
+        content: answerText,
+        ...(req.status ? { status: req.status } : {}),
+        autoRelay: req.autoRelay === true,
+        stale: staleTurn,
+        ...(context.workerAppId ? { workerAppId: context.workerAppId } : {}),
+        ...(context.workerChatId ? { workerChatId: context.workerChatId } : {}),
+        ...(context.workerThreadRoot ? { workerThreadRoot: context.workerThreadRoot } : {}),
+        ...(relayTurnId ? { workerTurnId: relayTurnId } : {}),
+        originChatId: updated.originChatId,
+      });
+      const existingCompletion = db.getInternalCompletion(deps.larkAppId, internalTurnId);
+      if (existingCompletion?.status === 'delivered') {
+        // 同一稳定身份已成功同步过（legacy 无 receipt 路径也靠这里去重），不再重复注入。
+        globalMessageId = `internal-router:${internalTurnId}`;
+        internalCompletion = true;
+      } else {
+        // pending 记录若在恢复前已因新回合降级，或已标记 corrective，则必须继续用独立更正身份投递，
+        // 不能拿原 turnId 重投而被已接受的旧提示收据静默去重。
+        const downgradedExisting = Boolean(existingCompletion && !existingCompletion.stale && staleTurn);
+        const useCorrection = existingCompletion?.corrective === true || downgradedExisting;
+        const deliveryPrompt = existingCompletion?.corrective === true
+          ? existingCompletion.prompt
+          : downgradedExisting
+            ? buildInternalCompletionCorrectionPrompt(existingCompletion!.prompt)
+            : internalPrompt;
+        const deliveryTurnId = useCorrection
+          ? internalCompletionCorrectionTurnId(internalTurnId)
+          : internalTurnId;
+        if (downgradedExisting && existingCompletion?.status === 'pending') {
+          db.markInternalCompletionStale(deps.larkAppId, internalTurnId, deliveryPrompt, ts);
+        }
+        try {
+          if (await isUnsupportedUnifiedHome(enabledCfg, routerTargetChatId, unified ? 'group' : undefined)) {
+            throw new Error('router_home_mode_unsupported');
+          }
+          await deps.deliverLocalRouterTurn({
+            chatId: routerTargetChatId,
+            turnId: deliveryTurnId,
+            prompt: deliveryPrompt,
+            ...(updated.ownerOpenId ? { ownerOpenId: updated.ownerOpenId } : {}),
+            sessionTitle,
+          });
+          globalMessageId = `internal-router:${internalTurnId}`;
+          internalCompletion = true;
+          db.recordInternalCompletionDelivered({
+            routerAppId: deps.larkAppId,
+            turnId: internalTurnId,
+            ticketId: updated.ticketId,
+            originChatId: updated.originChatId,
+            targetChatId: routerTargetChatId,
+            prompt: deliveryPrompt,
+            stale: useCorrection ? true : staleTurn,
+            corrective: useCorrection,
+            ...(updated.ownerOpenId ? { ownerOpenId: updated.ownerOpenId } : {}),
+            sessionTitle,
+            ...(relaySessionId ? { workerSessionId: relaySessionId } : {}),
+            ...(relayTurnId ? { workerTurnId: relayTurnId } : {}),
+            receiptKind: req.autoRelay === true ? 'auto' : 'explicit',
+            now: ts,
+          });
+        } catch (err) {
+          const errorText = err instanceof Error ? err.message : String(err);
+          log('warn', `internal completion event failed for ${updated.ticketId}; retained for internal retry: ${errorText}`);
+          const record = db.recordInternalCompletionPending({
+            routerAppId: deps.larkAppId,
+            turnId: internalTurnId,
+            ticketId: updated.ticketId,
+            originChatId: updated.originChatId,
+            targetChatId: routerTargetChatId,
+            prompt: deliveryPrompt,
+            stale: useCorrection ? true : staleTurn,
+            corrective: useCorrection,
+            ...(updated.ownerOpenId ? { ownerOpenId: updated.ownerOpenId } : {}),
+            sessionTitle,
+            ...(relaySessionId ? { workerSessionId: relaySessionId } : {}),
+            ...(relayTurnId ? { workerTurnId: relayTurnId } : {}),
+            receiptKind: req.autoRelay === true ? 'auto' : 'explicit',
+            error: truncateField(errorText, 500),
+            nextAttemptAt: ts + SUPERAGENT_LIMITS.internalCompletionRetryDelayMs,
+            now: ts,
+          });
+          if (record.status === 'delivered') {
+            // 之前同一 turnId 已成功注入过；本次重复投递失败不能把已交付结果重新标成待重试。
+            globalMessageId = `internal-router:${internalTurnId}`;
+            internalCompletion = true;
+          } else {
+            if (record.attempts >= SUPERAGENT_LIMITS.internalCompletionMaxAttempts) {
+              await notifyInternalSyncFailureOnce(record);
+            }
+            internalCompletion = true;
+            internalSyncFailed = true;
+          }
+        }
+      }
+    } else {
+      globalMessageId = await sendVisibleRelayCard();
+    }
+
+    if (internalSyncFailed) {
+      // 结果已由 applyRelayForTurn 落库并完整保留在 sa_internal_completions；不写假 receipt/anchor，
+      // 保留既有 explicit 回调去重与 external 结算，后续由恢复清扫按同一 turnId 幂等补注入。
+      if (!req.autoRelay && !staleTurn) {
+        noteExplicitCallback(deps.larkAppId, updated.ticketId, ts);
+      }
+      completeRelayDelivery(updated, answerText, undefined, relayTurnId, ts);
+      return {
+        action: 'relay',
+        ticket: updated,
+        globalChatId: updated.originChatId,
+        internalCompletion: true,
+        internalSyncPending: true,
+        globalMessageId: '',
+        anchorSubscribed: false,
+        staleTurn,
+      };
+    }
+    if (!globalMessageId) {
+      throw new SuperAgentError(500, 'relay_delivery_missing', `工单 ${updated.ticketId} 回传未产生有效投递结果`);
+    }
+
     const recordedReceipt = relayTurnId && relaySessionId
       ? db.recordRelayReceipt({
           routerAppId: deps.larkAppId,
@@ -1654,13 +1986,16 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         })
       : undefined;
     if (recordedReceipt && !recordedReceipt.created) {
+      const receiptInternal = isInternalRelayReceiptId(recordedReceipt.receipt.globalMessageId);
       completeRelayDelivery(updated, answerText, recordedReceipt.receipt.globalMessageId, relayTurnId, ts);
       return {
         action: 'relay',
         ticket: updated,
         globalChatId: updated.originChatId,
-        globalMessageId: recordedReceipt.receipt.globalMessageId,
-        anchorSubscribed: isTicketReusableStatus(updated.status),
+        ...(receiptInternal
+          ? { internalCompletion: true, globalMessageId: '' }
+          : { globalMessageId: recordedReceipt.receipt.globalMessageId }),
+        anchorSubscribed: !receiptInternal && isTicketReusableStatus(updated.status),
         deduplicated: true,
         staleTurn,
       };
@@ -1668,7 +2003,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (!req.autoRelay && !staleTurn) {
       noteExplicitCallback(deps.larkAppId, updated.ticketId, ts);
     }
-    // 闭环关键：回传消息立即登记为 anchor_msg，并按精确 Worker turn 结算 external 请求。
+    // 闭环关键：回传消息立即登记为 anchor_msg（抑制态不登记假 id），并按精确 Worker turn 结算 external 请求。
     completeRelayDelivery(updated, answerText, globalMessageId, relayTurnId, ts);
 
     // 双向可见性：子话题在不同群且非宿主自动兜底（Worker 自己已在子话题发过 final 正文）时，同步在子话题内镜像展示完整回传卡
@@ -1678,10 +2013,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ticket: updated,
         status: req.status,
         content: cardContent,
-        globalMessageId,
         stale: staleTurn,
+        ...(internalCompletion ? { internal: true } : { globalMessageId }),
       });
-      const mirrorFallbackText = `📤 [已回传主入口 · ${updated.ticketId}] ${statusBadge}\n${answerText}\n（主入口 ${updated.originChatId}，消息 ${globalMessageId}）`;
+      const mirrorFallbackText = internalCompletion
+        ? `📥 [已内部同步给 Router · ${updated.ticketId}] ${statusBadge}\n${answerText}\n（来源会话 ${updated.originChatId} 启用只交付最终结果，未展示回传卡片；等待 Root 汇总）`
+        : `📤 [已回传主入口 · ${updated.ticketId}] ${statusBadge}\n${answerText}\n（主入口 ${updated.originChatId}，消息 ${globalMessageId}）`;
       mirrorMessageId = await replyCardWithTextFallback(
         updated.workerThreadRoot,
         mirrorCardJson,
@@ -1697,9 +2034,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       action: 'relay',
       ticket: updated,
       globalChatId: updated.originChatId,
-      globalMessageId,
+      ...(internalCompletion ? { internalCompletion: true, globalMessageId: '' } : { globalMessageId }),
       ...(mirrorMessageId ? { mirrorMessageId } : {}),
-      anchorSubscribed: isTicketReusableStatus(updated.status),
+      anchorSubscribed: !internalCompletion && isTicketReusableStatus(updated.status),
       staleTurn,
     };
   }
@@ -2541,6 +2878,88 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         } finally {
           trackActive(activeExternalRequests, requestId, -1);
         }
+      }
+
+      const internalRecoveries = db.listDueInternalCompletions(deps.larkAppId, now(), 20);
+      for (const record of internalRecoveries) {
+        if (closed) break;
+        const currentTicket = db.getTicket(deps.larkAppId, record.ticketId);
+        if (!currentTicket || currentTicket.status === 'closed') {
+          const reason = currentTicket ? 'ticket_closed' : 'ticket_not_found';
+          db.markInternalCompletionCancelled(deps.larkAppId, record.turnId, reason, now());
+          log('info', `internal completion ${record.ticketId} cancelled before retry: ${reason}`);
+          continue;
+        }
+        let retryPrompt = record.prompt;
+        let corrective = record.corrective;
+        // pending 期间工单已进入新回合（legacy 无 workerTurnId 同样按当前 activeWorkerTurnId 判定）：
+        // 恢复时降级为较早回合留痕，不能按当前结论交付。
+        const becameStale = !record.stale && Boolean(currentTicket.activeWorkerTurnId)
+          && currentTicket.activeWorkerTurnId !== (record.workerTurnId ?? '');
+        if (becameStale) {
+          retryPrompt = buildInternalCompletionCorrectionPrompt(record.prompt);
+          corrective = true;
+          db.markInternalCompletionStale(deps.larkAppId, record.turnId, retryPrompt, now());
+        }
+        const deliveryTurnId = corrective
+          ? internalCompletionCorrectionTurnId(record.turnId)
+          : record.turnId;
+        try {
+          await deps.deliverLocalRouterTurn({
+            chatId: record.targetChatId,
+            turnId: deliveryTurnId,
+            prompt: retryPrompt,
+            ...(record.ownerOpenId ? { ownerOpenId: record.ownerOpenId } : {}),
+            ...(record.sessionTitle ? { sessionTitle: record.sessionTitle } : {}),
+          });
+        } catch (error) {
+          const errorText = error instanceof Error ? error.message : String(error);
+          const failedAt = now();
+          const attempts = record.attempts + 1;
+          const final = attempts >= SUPERAGENT_LIMITS.internalCompletionMaxAttempts;
+          db.markInternalCompletionRetryFailure(
+            deps.larkAppId,
+            record.turnId,
+            truncateField(errorText, 500),
+            failedAt + SUPERAGENT_LIMITS.internalCompletionRetryDelayMs * attempts,
+            final,
+            failedAt,
+          );
+          log('warn', `internal completion retry failed for ${record.ticketId} (attempt ${attempts}): ${errorText}`);
+          if (final) {
+            await notifyInternalSyncFailureOnce(db.getInternalCompletion(deps.larkAppId, record.turnId) ?? record);
+          }
+          continue;
+        }
+        const doneAt = now();
+        db.markInternalCompletionDelivered(deps.larkAppId, record.turnId, doneAt);
+        if (record.workerTurnId && record.workerSessionId) {
+          try {
+            db.recordRelayReceipt({
+              routerAppId: deps.larkAppId,
+              sessionId: record.workerSessionId,
+              turnId: record.workerTurnId,
+              ticketId: record.ticketId,
+              kind: record.receiptKind ?? 'explicit',
+              globalMessageId: `internal-router:${record.turnId}`,
+              createdAt: doneAt,
+            });
+          } catch (error) {
+            log('warn', `internal completion receipt record failed for ${record.ticketId}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+
+      const noticeRetries = db.listInternalCompletionNoticeRetries(deps.larkAppId, now(), 20);
+      for (const record of noticeRetries) {
+        if (closed) break;
+        await notifyInternalSyncFailureOnce(record);
+      }
+
+      const failureNotices = db.listDueFailureNotices(deps.larkAppId, now(), 20);
+      for (const notice of failureNotices) {
+        if (closed) break;
+        await trySendFailureNotice(notice.noticeKey);
       }
     } finally {
       recoveryRunning = false;

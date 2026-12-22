@@ -10,6 +10,7 @@ import {
   requestTerminalWakeHoldForFork,
 } from './terminal-viewer-presence.js';
 import { withActiveSessionKeyLock } from './active-session-key-lock.js';
+import { checkFinalOnlyRouterDelivery } from './superagent/final-delivery-guard.js';
 export { withActiveSessionKeyLock };
 import { preflightRequesterAuth } from './requester-auth-preflight.js';
 import { acquireFailureDispatcherMention, recordFailureDispatcherMention, releaseFailureDispatcherMention } from './failure-notice-dispatcher-mention.js';
@@ -46900,6 +46901,22 @@ function deliverFinalOutput(
       : (frozenScheduledTurnId === scheduledTurn ? scheduledTurn : undefined);
   if (!isStillOwned()) {
     onComplete?.(false);
+    return;
+  }
+  // finalOnly 来源会话的自动最终答复发送前校验：Router 注入的完成事件若对应工单已关闭或已进入新回合，
+  // 旧回合结论不得作为当前结果发到 Owner 私聊（只留工单历史/子话题留痕）。
+  const finalOnlyGuardReason = checkFinalOnlyRouterDelivery({
+    dataDir: config.session.dataDir,
+    routerAppId: ds.larkAppId,
+    turnId: msg.turnId,
+    targetChatId: ds.chatId,
+  });
+  if (finalOnlyGuardReason) {
+    logger.info(
+      `[${t}] Suppressed stale/closed super-agent completion final `
+      + `(turn=${msg.turnId.substring(0, 24)}, reason=${finalOnlyGuardReason})`,
+    );
+    onComplete?.(true);
     return;
   }
   const assertProtectedFinalOpen = (): void => {

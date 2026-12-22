@@ -420,13 +420,20 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
     }
     const verify = openDatabaseSyncOrThrow(dbPath);
     try {
-      expect((verify.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(9);
+      expect((verify.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(12);
       const ticketCols = verify.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name: string }>;
       expect(ticketCols.some(col => col.name === 'completed_worker_generation')).toBe(true);
       const eventCols = verify.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name: string }>;
       expect(eventCols.some(col => col.name === 'worker_turns')).toBe(true);
       const externalCols = verify.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name: string }>;
       expect(externalCols.some(col => col.name === 'worker_generation')).toBe(true);
+      const completionCols = verify.prepare('PRAGMA table_info(sa_internal_completions)').all() as Array<{ name: string }>;
+      expect(completionCols.some(col => col.name === 'prompt')).toBe(true);
+      expect(completionCols.some(col => col.name === 'next_attempt_at')).toBe(true);
+      expect(completionCols.some(col => col.name === 'corrective')).toBe(true);
+      const noticeCols = verify.prepare('PRAGMA table_info(sa_failure_notices)').all() as Array<{ name: string }>;
+      expect(noticeCols.some(col => col.name === 'notice_key')).toBe(true);
+      expect(noticeCols.some(col => col.name === 'claimed_at')).toBe(true);
     } finally {
       verify.close();
     }
